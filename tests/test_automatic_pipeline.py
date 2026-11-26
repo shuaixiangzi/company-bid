@@ -48,12 +48,20 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
     def transport(endpoint, payload, secret, timeout):
         data = json.loads(payload["messages"][1]["content"])
         calls.append(data.get("task_type", "writing"))
-        if data.get("task_type") == "extract_requirements":
+        if data.get("task_type") == "build_document_map":
+            result = {"schema_version": "document-map-v1", "document_zones": [], "toc_entries": [],
+                      "format_sections": [], "table_note_bindings": [], "illustration_blocks": []}
+        elif data.get("task_type") == "extract_high_risk_checklist":
+            assert "requirements" not in data and "plan" not in data
+            result = {"items": []}
+        elif data.get("task_type") == "resolve_format_ambiguity":
+            result = {"decisions": []}
+        elif data.get("task_type") == "extract_requirements":
             blocks = data["window"]["blocks"]
             def cite(block):
                 return {key: block[key] for key in ("source_id", "block_id", "locator")}
-            heading = next(b for b in blocks if b["text"] == "一 公司基本情况表")
-            grid = next(b for b in blocks if b["kind"] == "table")
+            heading = next((b for b in blocks if b["text"] == "一 公司基本情况表"), None)
+            grid = next((b for b in blocks if b["kind"] == "table"), None)
             requirements = []
             for block in blocks:
                 text = block["text"]
@@ -63,10 +71,11 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
                     requirements.append({"citation": cite(block), "category": "qualification", "response_mode": "attachment", "format_status": "not_prescribed", "attachment_keywords": ["营业执照"]})
                 elif text.startswith("响应文件须"):
                     requirements.append({"citation": cite(block), "category": "procedure", "response_mode": "procedure", "format_status": "not_prescribed"})
+            chapters = [{"title": heading["text"], "level": 1, "citation": cite(heading),
+                         "content_block_ids": [heading["block_id"], grid["block_id"]], "requirement_indices": [], "status": "prescribed"}] if heading and grid else []
             result = {"window_id": data["window"]["window_id"], "processing_declaration": "processed_not_semantically_accepted", "unresolved_block_ids": [],
-                      "requirements": requirements, "format_status": "specified",
-                      "format_chapters": [{"title": heading["text"], "level": 1, "citation": cite(heading),
-                        "content_block_ids": [heading["block_id"], grid["block_id"]], "requirement_indices": [], "status": "prescribed"}]}
+                      "requirements": requirements, "format_status": "specified" if chapters else "none_verified",
+                      "format_chapters": chapters}
         elif data.get("task_type") == "map_form_fields":
             result = {"grid_sha256": data["grid_sha256"], "fills": [
                 {"row": 1, "column": 1, "fact_id": "ADDRESS", "label_row": 1,
@@ -92,14 +101,16 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
     rid = executor.create_run({"manifest": manifest})
     state = executor.execute(rid, stop_after="N3")
     assert state["status"] == "paused_debug", state.get("error_code")
-    assert calls == ["extract_requirements", "map_form_fields"]
+    assert calls[0] == "build_document_map" and calls.count("map_form_fields") == 1
+    assert "extract_requirements" in calls
+    n3_call_count = len(calls)
     # New executor instance exercises persisted node/unit boundaries.
     executor = build_executor(root, config)
     state = executor.resume(rid)
     assert state["status"] == "succeeded", state.get("error_code")
-    assert calls == ["extract_requirements", "map_form_fields", "writing"]
+    assert calls[n3_call_count:] == ["writing"]
     report = inspect_diagnostics(root, rid)
-    assert report["evidence_status"] == "available" and report["actual_call_attempts"] == 3
+    assert report["evidence_status"] == "available" and report["actual_call_attempts"] == len(calls)
     assert [n["node_key"] for n in report["nodes"]] == [f"N{i}" for i in range(7)]
     out = executor.output(rid)
     assert out["input_kind"] == "automatic"
@@ -116,5 +127,5 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
     assert "响应文件须在截止时间前上传。" not in "\n".join(p.text for p in output_doc.paragraphs)
     child = executor.fork(rid, "N6")
     assert executor.resume(child)["status"] == "succeeded"
-    assert len(calls) == 3 and file_sha256(artifact) == original_hash
+    assert len(calls) == n3_call_count + 1 and file_sha256(artifact) == original_hash
     assert inspect_diagnostics(root, child)["actual_call_attempts"] == 0

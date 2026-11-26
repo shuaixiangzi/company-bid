@@ -753,7 +753,7 @@ def build_contract_clause_indexes(documents: list, blocks: dict) -> list:
 
 def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | None = None,
              contract_clause_indexes: list | None = None, source_items: list | None = None,
-             legacy_sources: bool = False) -> tuple[list, list]:
+             legacy_sources: bool = False, document_map: dict | None = None) -> tuple[list, list]:
     if manifest is None:
         config, manifest = replay_window_inputs(config, manifest)
     limit = config.get("window_max_chars", 14000)
@@ -769,6 +769,10 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                   for key, block in blocks.items()}
     windows, ledger = [], []
     packing = {}
+    map_boundaries = set()
+    if document_map is not None:
+        from .document_map_usage import window_map_context
+        map_boundaries.update(row["start_block_id"] for row in document_map["document_zones"])
     if config.get(CONTRACT_PACKING) == WHOLE_CLAUSES:
         indexes = contract_clause_indexes if contract_clause_indexes is not None else build_contract_clause_indexes(documents, blocks)
         packing = {index["source_id"]: index for index in indexes}
@@ -777,6 +781,20 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         source_id = document["source_id"]
         reservations = (clause_reservations(packing[source_id], document, blocks, limit, block_limit)
                         if source_id in packing else {})
+        if document_map is not None:
+            ordered = [blocks[item["block_id"]] for unit in document["units"] for item in unit["blocks"]]
+            origin = ordered[0]["ordinal"] if ordered else 0
+            costs = [0]
+            for block in ordered:
+                costs.append(costs[-1] + block_cost(block))
+            for section in document_map["format_sections"]:
+                start, end = blocks[section["start_block_id"]], blocks[section["end_block_id"]]
+                if start["source_id"] != source_id or section["format_role"] not in {"prescribed_form_table", "prescribed_letter"}:
+                    continue
+                left, right = start["ordinal"] - origin, end["ordinal"] - origin + 1
+                count, chars = right - left, costs[right] - costs[left]
+                if count <= block_limit and chars <= limit:
+                    reservations[start["block_id"]] = max(reservations.get(start["block_id"], (0, 0)), (count, chars))
 
         def flush():
             nonlocal pending, size
@@ -806,7 +824,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 _fail(cost > limit, "SOURCE_BLOCK_EXCEEDS_WINDOW_LIMIT")
                 # Never mix separate native PDF chapters merely to fill capacity.
                 # This changes ownership, not original blocks or source semantics.
-                if pending and document.get("format") == "pdf" and _chapter_boundary(block):
+                if pending and (block["block_id"] in map_boundaries or document.get("format") == "pdf" and _chapter_boundary(block)):
                     flush()
                 reservation = reservations.get(block["block_id"])
                 if pending and reservation:
@@ -906,6 +924,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
             window["safe_skip_blocks"] = local_skips
             window["reference_context"] = _reference_context_packets(document, source_blocks, window)
             window["context_identity"] = _window_context_identity(window)
+            if document_map is not None:
+                window["document_map_context"] = window_map_context(window, document_map, blocks)
     if PRICE_SCORING_CONFIG_KEY in config:
         _bind_price_scoring_source(windows, documents, blocks, footer_skips, config[PRICE_SCORING_CONFIG_KEY])
     if SCORING_ROW_SOURCE_CONFIG_KEY in config:
@@ -3526,6 +3546,9 @@ def extraction_window_payload(window: dict, window_config: dict) -> dict:
     """Build the same frozen request for full extraction and isolated diagnostics."""
     window_config = replay_window_policy(window_config)
     instructions = _EXTRACT_INSTRUCTIONS
+    if "document_map_context" in window:
+        instructions += (" document_map_context仅用于判断结构和区分说明/模板/示例，引用仍须选择冻结原文。"
+                         "示例图及其示例主体不提供本项目任何事实。")
     if (any(block.get("illustration_source_use") for block in [*window["blocks"], *window.get("adjacent_context", [])]) or
             any(packet.get("illustration_source_uses") for packet in window.get("reference_context", {}).get("packets", []))):
         instructions += _ILLUSTRATION_INSTRUCTIONS
@@ -3766,7 +3789,8 @@ def _parallel_contract_predecessor(ctx, window, predecessor):
     return read
 
 
-def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: dict, *, legacy_sources: bool = False) -> dict:
+def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: dict, *, legacy_sources: bool = False,
+                         document_map_call=None) -> dict:
     """N2: extract every tender window, then merge only identical assertions."""
     manifest = _json(manifest)
     blocks, units, documents = _index(parsed, manifest)
@@ -3777,8 +3801,15 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     _capture(ctx, "n2-contract-clause-indexes", {"items": indexes})
     _fail(bool(getattr(ctx, "_capture_failed", False)), "DIAGNOSTICS_CAPTURE_FAILED")
     source_items = source_item_review.discover_source_items({"documents": documents})
+    document_map = None
+    if degrade:
+        _fail(any(unit["coverage"]["status"] not in {"read", "empty"} for document in documents for unit in document["units"]),
+              "TENDER_READING_INCOMPLETE")
+        from .document_map import build_document_map
+        document_map = build_document_map(ctx, parsed, footer_block_ids=_pdf_footer_skips(blocks), call_json=document_map_call)
     windows, ledger = _windows(documents, blocks, window_config, manifest=manifest,
-                               contract_clause_indexes=indexes, source_items=source_items, legacy_sources=legacy_sources)
+                               contract_clause_indexes=indexes, source_items=source_items, legacy_sources=legacy_sources,
+                               document_map=document_map)
     concurrency = config.get("window_concurrency", 1)
     from .unit_concurrency import MAX_WINDOW_CONCURRENCY
     _fail(type(concurrency) is not int or not 1 <= concurrency <= MAX_WINDOW_CONCURRENCY, "WINDOW_CONCURRENCY_INVALID")
@@ -3822,6 +3853,7 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
         output["source_clause_repairs"] = source_repairs
         _capture(ctx, "n2-source-clause-repairs", {"items": source_repairs})
     if degrade:
+        output["document_map"] = document_map
         output["unresolved_source_review"] = pending
         output["status"] = "ok_with_issues" if output["unresolved_source_review"] else "ok"
     _capture(ctx, "n2-coverage-report", output)

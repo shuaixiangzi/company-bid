@@ -184,7 +184,7 @@ def _attachment_candidates(detail: dict, attachments: list, material_report: dic
 
 def _writing_space(detail: dict, chapter: dict, blocks: dict) -> list:
     # A named technical chapter is not permission to rewrite a fixed letter.
-    if (not re.search(r"技术|方案|施工|实施|设计|方法", chapter["title"]) or
+    if ((not chapter.get("document_map_allows_writing") and not re.search(r"技术|方案|施工|实施|设计|方法", chapter["title"])) or
             re.search(r"承诺|保证|声明|授权|函", chapter["title"])):
         return []
     permission = re.compile(r"自行编(?:写|制)|自拟(?:格式|方案)|格式自拟|自定义格式|自定格式")
@@ -1355,6 +1355,7 @@ class _FrozenExtraction:
     table_rows: list
     reviewed_continuations: dict
     reviewed_row_hashes: set
+    document_map: dict | None
 
 
 def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=False, legacy_sources=False):
@@ -1374,8 +1375,12 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
     if CONTRACT_CLAUSE_INDEX_OUTPUT_KEY in extracted:
         indexes = build_contract_clause_indexes(documents, blocks)
         _fail(extracted[CONTRACT_CLAUSE_INDEX_OUTPUT_KEY] != indexes, "EXTRACTION_CONTRACT_CLAUSE_INDEX_MISMATCH")
+    document_map = extracted.get("document_map")
+    if document_map is not None:
+        from .document_map import verify_document_map
+        document_map = verify_document_map(document_map, parsed, footer_block_ids=_pdf_footer_skips(blocks)).model_dump(mode="json")
     windows, denominator = _windows(documents, blocks, frozen_window_config, manifest=source_manifest,
-                                   contract_clause_indexes=indexes, legacy_sources=legacy_sources)
+                                   contract_clause_indexes=indexes, legacy_sources=legacy_sources, document_map=document_map)
     expected_coverage = {"status": "complete", "semantic_review": "requires_source_review", "tender_unit_count": len(denominator), "window_count": len(windows),
                          "completed_window_count": len(windows), "units": denominator}
     for row in denominator:
@@ -1462,10 +1467,12 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
     return _FrozenExtraction(
         _hash([parsed, extracted, source_manifest]), blocks, units, documents, windows, expected_requirements,
         review, verified_results, clause_by_id, table_continuations, table_rows, reviewed_continuations, reviewed_row_hashes,
+        document_map,
     )
 
 
-def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *, certified_extraction=None, legacy_sources=None) -> dict:
+def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *, certified_extraction=None,
+             legacy_sources=None) -> dict:
     """N3: freeze an automatic PreparedBid; never let a model fill values."""
     manifest = _json(manifest)
     source_manifest = copy.deepcopy(manifest)
@@ -1490,6 +1497,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
     clause_by_id = verified.clause_by_id
     table_continuations, table_rows = verified.table_continuations, verified.table_rows
     reviewed_continuations, reviewed_row_hashes = verified.reviewed_continuations, verified.reviewed_row_hashes
+    document_map = verified.document_map
     from . import source_item_review
 
     input_data = {"producer_version": PLANNING_VERSION, "extracted": extracted, "manifest": source_manifest,
@@ -1499,6 +1507,15 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
 
     def assemble():
         planned_formats, format_ledger, format_errors = _format_plan(extracted, blocks, documents, certified_sources=certified_extraction is not None)
+        map_format_targets = {}
+        if document_map is not None:
+            from .document_map_usage import add_map_format_sections
+            map_format_targets, mapped_blocks = add_map_format_sections(document_map, planned_formats, format_ledger, blocks,
+                extracted["requirements"], lambda block: _citation({key: block[key] for key in ("source_id", "block_id", "locator")}, blocks), _id)
+            format_errors = [row for row in format_errors if row["reason"] not in {"unassigned_format_block", "unextracted_format_heading"}
+                             or row.get("block_id") not in mapped_blocks]
+            format_errors.extend({"reason": "document_map_unmapped_format_block", "block_id": row["block_id"]}
+                                 for row in document_map["unmapped_format_blocks"] if row["block_id"] not in mapped_blocks)
         source_format_derivations = [{"format_id": f["format_id"], "source_proof": f["source_derivation"],
             "source_proof_sha256": f["source_derivation_sha256"], "requirement_refs": f["requirement_refs"],
             **({"source_continuation": f["source_continuation_derivation"]} if "source_continuation_derivation" in f else {})}
@@ -1574,7 +1591,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             if result["validated"]["format_status"] in {"unread", "conflict"}:
                 format_errors.append({"reason": "window_format_unresolved", "window_id": result["window_id"]})
         for chapter in planned_formats:
-            if chapter["status"] != "prescribed" and not chapter.get("self_authored_scope"):
+            if (chapter["status"] != "prescribed" and not chapter.get("self_authored_scope") and
+                    chapter.get("document_map_role") not in {"evidence_paste_area", "self_drafted_technical", "self_authored_commitment"}):
                 format_errors.append({"reason": "format_chapter_unresolved", "format_id": chapter["format_id"], "citation": chapter["citation"]})
         if degrade or not format_errors:
             for requirement in planned_requirements:
@@ -2012,6 +2030,18 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 else:
                     issue(section, refs, "指定格式图片待处理", "图片格式不能冒充可编辑文字或表格。", "补充可读取原格式或明确允许采用的图片页。")
 
+            map_role = chapter.get("document_map_role") if chapter.get("document_map_section_key") else None
+            if map_role == "self_authored_commitment":
+                section["nonwriting_requirement_refs"].extend(refs)
+                issue(section, refs, "自拟承诺和签章待核", "已保留本节招标原文，承诺内容和签署人仍待公司确认。",
+                      "逐项核对适用条款，按原件要求拟定响应并完成签章。")
+            elif map_role == "evidence_paste_area" and not any(details[ref]["response_mode"] == "attachment" for ref in refs):
+                issue(section, refs, "证明粘贴位置与所需原件待核", "已保留来源及该节位置，证明类别仍待核定。",
+                      "对照原文逐项确认所需证明及附件位置。")
+            elif map_role == "self_drafted_technical" and not any((chapter["format_id"], ref) in writing_spaces for ref in refs):
+                issue(section, refs, "自编技术章节待核", "已保留技术章节骨架和原文，适用条款或自由编写权限尚待核验。",
+                      "核对原件编写权限及适用条款后，在本节补充技术方案。")
+
         outline_groups, writing_control_handling = [], []
         writing_controls = {r["requirement_id"]: rule for r in planned_requirements
                             if (rule := _response_writing_control(r, blocks))}
@@ -2038,7 +2068,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     requirement["format_status"] == "not_prescribed" and not requirement.get("format_title")):
                 candidates = [(chapter, evidence) for chapter in planned_formats
                     if {c["source_id"] for c in requirement["citations"]} == {chapter["citation"]["source_id"]}
-                    and _title_key(chapter["title"]) in {"技术服务方案", "技术方案", "施工方案", "实施方案"}
+                    and (_title_key(chapter["title"]) in {"技术服务方案", "技术方案", "施工方案", "实施方案"}
+                         or chapter.get("document_map_role") == "self_drafted_technical")
                     and (evidence := _writing_space(requirement, chapter, blocks))]
                 if len(candidates) == 1:
                     chapter, evidence = candidates[0]
@@ -2159,7 +2190,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         "rule": writing_controls[rid], "issue_id": marker, "writing_unit_ids": [],
                         "source_refs": original["source_refs"], "satisfaction_status": "not_determined"})
                     continue
-                if rid.startswith("R-FORM-") or detail["response_mode"] == "procedure":
+                if rid.startswith("R-FORM-") or detail["response_mode"] == "procedure" or (
+                        rid in section["nonwriting_requirement_refs"] and any(chapter.get("document_map_role") == "self_authored_commitment"
+                            and _id("SEC-", chapter["format_id"]) == section["section_id"] for chapter in planned_formats)):
                     continue
                 if degrade and rid in degraded_requirements and detail["response_mode"] != "attachment":
                     original = next(item for item in requirements if item["requirement_id"] == rid)
@@ -2653,6 +2686,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                   "source_format_derivations": source_format_derivations,
                   "requirement_placements": placements, "tables": table_reports, "attachments": attachment_reports,
                   "format_block_coverage": format_ledger,
+                  "document_map_format_targets": map_format_targets,
                   "format_review_findings": source_findings,
                   "instruction_handling": instruction_handling,
                   "preparation_source_rules": list(source_rules.values()),

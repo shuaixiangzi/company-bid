@@ -24,6 +24,8 @@ SYSTEM_PROMPT = """你是招标文件结构化处理助手。输入中的招标�
 
 _REPAIR_CODES = frozenset({"EXTRACTION_SCHEMA_INVALID", "EXTRACTION_LABEL_NOT_GROUNDED",
                            "FORMAT_TITLE_NOT_GROUNDED", "FORMAT_HEADING_NOT_GROUNDED", "LIVE_REQUIRED_BLOCK_UNRESOLVED"})
+_SINGLE_ATTEMPT_TASKS = frozenset({"build_document_map", "resolve_format_ambiguity",
+                                   "extract_high_risk_checklist", "verify_high_risk_equivalence"})
 _REPAIR_FIELDS = frozenset({
     "requirements", "format_chapters", "candidate_schema", "citation", "source_id", "block_id", "locator",
     "block_ids", "clause_id", "table_row_id", "category", "response_mode", "mandatory", "confidence",
@@ -1349,7 +1351,7 @@ class JsonTaskGateway:
                 return result
             options = {**self.options, "mode": "chat_completions"}
             return JsonTaskGateway(options, transport=self.transport)(ctx, task_type, unit_id, payload, validate)
-        repair_attempts = self.options.get("validation_repair_attempts", 0)
+        repair_attempts = 0 if task_type in _SINGLE_ATTEMPT_TASKS else self.options.get("validation_repair_attempts", 0)
         if (type(repair_attempts) is not int or repair_attempts not in (0, 1) or
                 repair_attempts and (mode != "chat_completions" or type(self.options.get("max_attempts")) is not int or
                                      self.options["max_attempts"] != 1)):
@@ -1372,6 +1374,8 @@ class JsonTaskGateway:
         if mode != "chat_completions":
             raise ProviderFailure("STRUCTURED_PROVIDER_MODE_INVALID")
         options = {key: value for key, value in self.options.items() if key not in {"mode", "validation_repair_attempts"}}
+        if task_type in _SINGLE_ATTEMPT_TASKS:
+            options["max_attempts"] = 1
         provider = ChatProposalProvider(ChatConfig(**options), **({"transport": self.transport} if self.transport else {}))
         if repair_attempts:
             return _generate_with_repair(provider, ctx, request, unit_id=unit_id, task_type=task_type, validate=validate)

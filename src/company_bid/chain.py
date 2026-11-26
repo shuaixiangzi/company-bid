@@ -87,6 +87,11 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
                                    legacy_sources=legacy_sources)
         return JsonTaskGateway(options, value.get("recorded_candidates", {}))
 
+    def structure_gateway(caller, prefix):
+        if caller.options.get("mode") == "chat_completions" or any(key.startswith(prefix + ":") for key in caller.recorded):
+            return caller
+        return None
+
     def extract(ctx, value):
         from .extraction import extract_requirements
         caller = gateway(ctx, value)
@@ -94,7 +99,8 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
         if diagnostic:
             caller.preflight(ctx, value)
         extracted = extract_requirements(ctx, value["parsed"], value["manifest"], caller,
-                                         ctx.execution_config.get("extraction", {}), legacy_sources=legacy_sources)
+                                         ctx.execution_config.get("extraction", {}), legacy_sources=legacy_sources,
+                                         document_map_call=structure_gateway(caller, "build_document_map"))
         result = {**value, "extracted": extracted}
         if diagnostic:
             result["diagnostic_replay"] = {**caller.summary(), "publication_status": "diagnostic_only"}
@@ -142,17 +148,19 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
     # what the handler consumes, including fork(execution_config=...) calls.
     extraction_keys = tuple(dict.fromkeys(("structured_provider", extraction_provider_key, "extraction",
                                           "run_purpose", "diagnostic_replay")))
-    mapping_keys = tuple(dict.fromkeys(("mapping_provider", mapping_provider_key, "planning") +
+    mapping_keys = tuple(dict.fromkeys(("mapping_provider", mapping_provider_key, "planning", "run_purpose") +
                          (() if settings.get("mapping_provider") else ("structured_provider",))))
     reading_keys = ("reading", "ocr") + (("provider",) if settings.get("ocr") is not None and "provider" not in settings["ocr"] else ())
     planning_source = version(*core, "extraction.py", "source_clauses.py", "table_continuations.py", "planning.py",
                               "preparation_rules.py", "material_matching.py", "slots.py", "provider.py",
-                              "structured.py", "native_layout.py", "source_format.py", "source_format_contracts.py")
+                              "structured.py", "native_layout.py", "source_format.py", "source_format_contracts.py",
+                              "document_map.py", "document_map_usage.py", "format_review.py", "grounding.py")
     layout_dependencies = [importlib.metadata.version(name) for name in ("pdfplumber", "pypdfium2")]
     planning_version = hashlib.sha256("|".join([planning_source, *layout_dependencies]).encode()).hexdigest()
     return [NodeSpec("N0", freeze_version, freeze, config_keys=()),
             NodeSpec("N1", parser_version, read, config_keys=reading_keys),
-            NodeSpec("N2", version(*core, "extraction.py", "source_clauses.py", "table_continuations.py", "provider.py", "structured.py", "diagnostic_replay.py"), extract,
+            NodeSpec("N2", version(*core, "extraction.py", "source_clauses.py", "table_continuations.py", "provider.py", "structured.py",
+                     "diagnostic_replay.py", "document_map.py", "document_map_usage.py", "grounding.py"), extract,
                      config_keys=extraction_keys),
             NodeSpec("N3", planning_version, plan,
                      config_keys=mapping_keys)]
