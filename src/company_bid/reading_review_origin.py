@@ -1,6 +1,7 @@
 """Authenticate the official call cited by an independent PDF image transcription."""
 from __future__ import annotations
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from .material_ocr_quality import _regions
 from .provider import ProviderFailure
 from .tender_ocr_replay import REVIEWABLE_FAILURE, _TenderOrigin, _authenticate, _one, _require, _same, _sha
@@ -30,7 +31,7 @@ def verify_review_origin(ctx, binding: dict, *, source_id, source_sha256, page, 
     """Validate original bytes, outcome, trace and billable receipt independently of the new text."""
     try:
         _require(ctx.node_key == "N1" and ctx.artifact_scope == "diagnostic" and ctx._state["capture_policy"] is True
-                 and ctx.execution_config.get("run_purpose") == "diagnostic_replay"
+                 and ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES
                  and binding["run_id"] != ctx.run_id, "DIAGNOSTIC_SCOPE_REQUIRED")
         origin = _TenderOrigin(ctx.executor.store, binding["run_id"])
         unit_id = binding["unit_id"]

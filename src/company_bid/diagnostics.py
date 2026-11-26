@@ -7,6 +7,7 @@ from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from .storage import LocalStore, StorageError, digest
 from .runtime import ProviderBudgetLedgerError, call_budget_summary
 
@@ -188,7 +189,7 @@ def inspect_diagnostics(root: Path, run_id: str) -> dict:
                 doc = documents[0]
                 first, last, total = (scope[key] for key in ("first_page", "last_page", "source_page_count"))
                 if (state.get("artifact_scope") != "diagnostic" or
-                        state["execution_config"].get("run_purpose") != "diagnostic_replay" or
+                        state["execution_config"].get("run_purpose") not in DIAGNOSTIC_PURPOSES or
                         coverage.get("publication_status") != "diagnostic_only" or
                         coverage.get("coverage_basis") != "diagnostic_original_pdf_range" or
                         any(type(value) is not int for value in (first, last, total)) or

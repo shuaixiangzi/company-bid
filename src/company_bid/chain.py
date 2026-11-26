@@ -5,6 +5,7 @@ import hashlib
 import importlib.metadata
 from pathlib import Path
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES, historical_extraction_keys
 from .intake import IntakeManifest
 from .models import PreparedBid, file_sha256
 from .provider import ProviderFailure
@@ -12,13 +13,13 @@ from .runtime import NodeSpec
 from .structured import JsonTaskGateway
 
 
-def intake_nodes(root: Path, version, settings: dict):
+def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = False):
     extraction_options = settings.get("structured_provider", settings.get("provider", {}))
     if (settings.get("provider", {}).get("mode") == "diagnostic_mixed" or
             settings.get("mapping_provider", {}).get("mode") == "diagnostic_mixed"):
         raise ProviderFailure("DIAGNOSTIC_PROVIDER_SCOPE_INVALID")
     if extraction_options.get("mode") == "diagnostic_mixed":
-        if (settings.get("run_purpose") != "diagnostic_replay" or
+        if (settings.get("run_purpose") not in DIAGNOSTIC_PURPOSES or
                 settings.get("mapping_provider", {}).get("mode") not in {"recorded", "chat_completions", "prepared"}):
             raise ProviderFailure("DIAGNOSTIC_PROVIDER_SCOPE_INVALID")
 
@@ -82,7 +83,8 @@ def intake_nodes(root: Path, version, settings: dict):
             options = {"mode": "recorded"}
         if options.get("mode") == "diagnostic_mixed":
             return JsonTaskGateway(options, value.get("recorded_candidates", {}),
-                                   diagnostic_replay=ctx.execution_config.get("diagnostic_replay"))
+                                   diagnostic_replay=ctx.execution_config.get("diagnostic_replay"),
+                                   legacy_sources=legacy_sources)
         return JsonTaskGateway(options, value.get("recorded_candidates", {}))
 
     def extract(ctx, value):
@@ -92,7 +94,7 @@ def intake_nodes(root: Path, version, settings: dict):
         if diagnostic:
             caller.preflight(ctx, value)
         extracted = extract_requirements(ctx, value["parsed"], value["manifest"], caller,
-                                         ctx.execution_config.get("extraction", {}))
+                                         ctx.execution_config.get("extraction", {}), legacy_sources=legacy_sources)
         result = {**value, "extracted": extracted}
         if diagnostic:
             result["diagnostic_replay"] = {**caller.summary(), "publication_status": "diagnostic_only"}
@@ -101,8 +103,10 @@ def intake_nodes(root: Path, version, settings: dict):
     def plan(ctx, value):
         from .planning import plan_bid
         from .material_matching import material_candidate_report
+        if not legacy_sources and historical_extraction_keys({"extraction": value["extracted"].get("window_config")}):
+            raise ProviderFailure("LEGACY_EXTRACTION_PURPOSE_REQUIRED")
         result = plan_bid(ctx, value["extracted"], value["parsed"], value["manifest"], gateway(ctx, value, mapping=True),
-                          ctx.execution_config.get("planning", {}))
+                          ctx.execution_config.get("planning", {}), legacy_sources=legacy_sources)
         prepared = PreparedBid.model_validate(result)
         if prepared.input_kind != "automatic":
             raise ProviderFailure("AUTOMATIC_PLAN_ORIGIN_INVALID")

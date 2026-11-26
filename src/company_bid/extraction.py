@@ -17,67 +17,8 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import source_item_review
+from .chain_purpose import legacy_window_scope, replay_window_inputs, replay_window_policy
 
-from .contract_annex_sources import (
-    CONTRACT_ANNEX_SOURCE_CONFIG_KEY, build_contract_annex_proof, contract_annex_pages, normalize_contract_annex_config,
-)
-from .contract_annex_intro import (
-    RESOLUTION_KEY as CONTRACT_ANNEX_INTRO_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_ANNEX_INTRO_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_ANNEX_INTRO_CONTEXT_KEY,
-    bind_contract_annex_intro, following_owner_matches, normalize_contract_annex_intro_config, resolve_contract_annex_intro,
-)
-from .contract_annex_list import (
-    RESOLUTION_KEY as CONTRACT_ANNEX_LIST_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_ANNEX_LIST_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_ANNEX_LIST_CONTEXT_KEY,
-    SOURCE_ERROR as CONTRACT_ANNEX_LIST_SOURCE_ERROR,
-    bind_contract_annex_list, normalize_contract_annex_list_config, resolve_contract_annex_list,
-)
-from .contract_annex_numbered_items import (
-    RESOLUTION_KEY as CONTRACT_ANNEX_NUMBERED_ITEMS_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_ANNEX_NUMBERED_ITEMS_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_ANNEX_NUMBERED_ITEMS_CONTEXT_KEY,
-    SOURCE_ERROR as CONTRACT_ANNEX_NUMBERED_ITEMS_SOURCE_ERROR,
-    NumberedItemSelectionError, bind_contract_annex_numbered_items, normalize_contract_annex_numbered_items_config,
-    resolve_contract_annex_numbered_items,
-)
-from .contract_annex_predecessor import (
-    RESOLUTION_KEY as CONTRACT_ANNEX_PREDECESSOR_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_ANNEX_PREDECESSOR_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_ANNEX_PREDECESSOR_CONTEXT_KEY,
-    SOURCE_ERROR as CONTRACT_ANNEX_PREDECESSOR_SOURCE_ERROR,
-    bind_contract_annex_predecessor, normalize_contract_annex_predecessor_config, resolve_contract_annex_predecessor,
-)
-from .contract_operative_line import (
-    RESOLUTION_KEY as CONTRACT_OPERATIVE_LINE_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_OPERATIVE_LINE_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_OPERATIVE_LINE_CONTEXT_KEY,
-    SOURCE_ERROR as CONTRACT_OPERATIVE_LINE_SOURCE_ERROR,
-    bind_contract_operative_line, normalize_contract_operative_line_config, resolve_contract_operative_line,
-)
-from .contract_performance_record import (
-    RESOLUTION_KEY as CONTRACT_PERFORMANCE_RECORD_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_PERFORMANCE_RECORD_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_PERFORMANCE_RECORD_CONTEXT_KEY,
-    SOURCE_ERROR as CONTRACT_PERFORMANCE_RECORD_SOURCE_ERROR,
-    bind_contract_performance_record, normalize_contract_performance_record_config, project_contract_performance_record,
-)
-from .contract_attachment_citation_split import (
-    RESOLUTION_KEY as CONTRACT_ATTACHMENT_CITATION_SPLIT_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_ATTACHMENT_CITATION_SPLIT_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_ATTACHMENT_CITATION_SPLIT_CONTEXT_KEY,
-    bind_contract_attachment_citation_split, normalize_contract_attachment_citation_split_config,
-    split_contract_attachment_selection,
-)
-from .contract_acceptance_sources import (
-    CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_CONFIG_KEY, SOURCE_ERROR as CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_ERROR,
-    build_contract_insurance_acceptance_proof, normalize_contract_insurance_acceptance_config,
-)
-from .contract_interested_parties_sources import (
-    CONTRACT_INTERESTED_PARTIES_SOURCE_CONFIG_KEY, build_contract_interested_parties_proof,
-    normalize_contract_interested_parties_config,
-)
 from .extraction_illustrations import (
     CONFIG_KEY as _ILLUSTRATIVE_OCR_REGIONS,
     ILLUSTRATION_SOURCE_CONFIG_KEY,
@@ -98,43 +39,57 @@ from .contract_clause_resolution import (
     bind_contract_clause_windows, resolve_contract_clause_boundaries, verify_contract_clause_predecessor,
     PERFORMANCE_EVIDENCE_POLICY, performance_evidence_scopes, performance_evidence_scope,
 )
-from .contract_optional_fields import (
-    RESOLUTION_KEY as CONTRACT_OPTIONAL_FIELDS_RESOLUTION_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_OPTIONAL_FIELDS_CONTEXT_KEY,
-    bind_optional_contract_fields, resolve_optional_contract_fields,
-)
-from .contract_heading_only_annex import (
-    RESOLUTION_KEY as CONTRACT_HEADING_ONLY_ANNEX_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as CONTRACT_HEADING_ONLY_ANNEX_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as CONTRACT_HEADING_ONLY_ANNEX_CONTEXT_KEY,
-    bind_heading_only_annex, normalize_heading_only_annex_config, resolve_heading_only_annex,
-)
-from .native_reviewed_label_wrap import (
-    RESOLUTION_KEY as NATIVE_REVIEWED_LABEL_WRAP_RESOLUTION_KEY,
-    SOURCE_CONFIG_KEY as NATIVE_REVIEWED_LABEL_WRAP_CONFIG_KEY,
-    WINDOW_CONTEXT_KEY as NATIVE_REVIEWED_LABEL_WRAP_CONTEXT_KEY,
-    bind_reviewed_label_wrap, normalize_reviewed_label_wrap_config, resolve_reviewed_label_wrap,
-)
-from .response_authority_tail import authority_tail_proof
-from .price_scoring_sources import PRICE_SCORING_CONFIG_KEY, normalize_price_scoring_config, prove_price_scoring_source
-from .response_cover_sources import RESPONSE_COVER_CONFIG_KEY, build_response_cover_proof, normalize_response_cover_config
-from .response_cell_reflow_sources import (
-    RESPONSE_CELL_REFLOW_CONFIG_KEY, RESPONSE_CELL_REFLOW_RULE, normalize_response_cell_reflow_config,
-    reflow_lf_offsets,
-)
-from .response_letter_sources import (
-    RESPONSE_LETTER_CONFIG_KEY, build_response_letter_proof, normalize_response_letter_config,
-)
-from .response_review_table_sources import (
-    RESPONSE_REVIEW_TABLE_CONFIG_KEY, build_response_review_table_proof, normalize_response_review_table_config,
-    response_review_native_blocks,
-)
-from .scoring_row_sources import (
-    SCORING_ROW_SOURCE_CONFIG_KEY, build_scoring_row_source_proof, normalize_scoring_row_source_config, resolve_scoring_row_selectors,
-)
 from .table_continuations import (
     build_table_continuations, build_table_row_catalog, scoring_table_continuation_issues,
 )
+
+
+# Frozen legacy wire keys. Keeping the names here does not load the source-proof implementations.
+CONTRACT_ANNEX_SOURCE_CONFIG_KEY = 'contract_annex_source_resolution'
+CONTRACT_ANNEX_INTRO_RESOLUTION_KEY = 'native_contract_annex_intro_resolution'
+CONTRACT_ANNEX_INTRO_CONFIG_KEY = 'contract_annex_intro_source'
+CONTRACT_ANNEX_INTRO_CONTEXT_KEY = 'native_contract_annex_intro_context'
+CONTRACT_ANNEX_LIST_RESOLUTION_KEY = 'native_contract_annex_list_resolution'
+CONTRACT_ANNEX_LIST_CONFIG_KEY = 'contract_annex_list_source'
+CONTRACT_ANNEX_LIST_CONTEXT_KEY = 'native_contract_annex_list_context'
+CONTRACT_ANNEX_LIST_SOURCE_ERROR = 'CONTRACT_ANNEX_LIST_SOURCE_MISMATCH'
+CONTRACT_ANNEX_NUMBERED_ITEMS_RESOLUTION_KEY = 'native_contract_annex_numbered_items_resolution'
+CONTRACT_ANNEX_NUMBERED_ITEMS_CONFIG_KEY = 'contract_annex_numbered_items_source'
+CONTRACT_ANNEX_NUMBERED_ITEMS_CONTEXT_KEY = 'native_contract_annex_numbered_items_context'
+CONTRACT_ANNEX_NUMBERED_ITEMS_SOURCE_ERROR = 'CONTRACT_ANNEX_NUMBERED_ITEMS_SOURCE_MISMATCH'
+CONTRACT_ANNEX_PREDECESSOR_RESOLUTION_KEY = 'native_contract_annex_predecessor_resolution'
+CONTRACT_ANNEX_PREDECESSOR_CONFIG_KEY = 'contract_annex_predecessor_source'
+CONTRACT_ANNEX_PREDECESSOR_CONTEXT_KEY = 'native_contract_annex_predecessor_context'
+CONTRACT_ANNEX_PREDECESSOR_SOURCE_ERROR = 'CONTRACT_ANNEX_PREDECESSOR_SOURCE_MISMATCH'
+CONTRACT_OPERATIVE_LINE_RESOLUTION_KEY = 'native_contract_operative_line_resolution'
+CONTRACT_OPERATIVE_LINE_CONFIG_KEY = 'contract_operative_line_source'
+CONTRACT_OPERATIVE_LINE_CONTEXT_KEY = 'native_contract_operative_line_context'
+CONTRACT_OPERATIVE_LINE_SOURCE_ERROR = 'CONTRACT_OPERATIVE_LINE_SOURCE_MISMATCH'
+CONTRACT_PERFORMANCE_RECORD_RESOLUTION_KEY = 'native_contract_performance_record_resolution'
+CONTRACT_PERFORMANCE_RECORD_CONFIG_KEY = 'contract_performance_record_source'
+CONTRACT_PERFORMANCE_RECORD_CONTEXT_KEY = 'native_contract_performance_record_context'
+CONTRACT_PERFORMANCE_RECORD_SOURCE_ERROR = 'CONTRACT_PERFORMANCE_RECORD_SOURCE_MISMATCH'
+CONTRACT_ATTACHMENT_CITATION_SPLIT_RESOLUTION_KEY = 'native_contract_attachment_citation_split_resolution'
+CONTRACT_ATTACHMENT_CITATION_SPLIT_CONFIG_KEY = 'contract_attachment_citation_split_source'
+CONTRACT_ATTACHMENT_CITATION_SPLIT_CONTEXT_KEY = 'native_contract_attachment_citation_split_context'
+CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_CONFIG_KEY = 'contract_insurance_acceptance_source_resolution'
+CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_ERROR = 'CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_PROOF_MISMATCH'
+CONTRACT_INTERESTED_PARTIES_SOURCE_CONFIG_KEY = 'contract_interested_parties_source_resolution'
+CONTRACT_OPTIONAL_FIELDS_RESOLUTION_KEY = 'native_contract_optional_field_resolution'
+CONTRACT_OPTIONAL_FIELDS_CONTEXT_KEY = 'native_contract_optional_field_context'
+CONTRACT_HEADING_ONLY_ANNEX_RESOLUTION_KEY = 'native_contract_heading_only_annex_resolution'
+CONTRACT_HEADING_ONLY_ANNEX_CONFIG_KEY = 'contract_heading_only_annex_source'
+CONTRACT_HEADING_ONLY_ANNEX_CONTEXT_KEY = 'native_contract_heading_only_annex_context'
+NATIVE_REVIEWED_LABEL_WRAP_RESOLUTION_KEY = 'native_reviewed_label_wrap_resolution'
+NATIVE_REVIEWED_LABEL_WRAP_CONFIG_KEY = 'native_reviewed_label_wrap_source'
+NATIVE_REVIEWED_LABEL_WRAP_CONTEXT_KEY = 'native_reviewed_label_wrap_context'
+PRICE_SCORING_CONFIG_KEY = 'price_scoring_source_resolution'
+RESPONSE_COVER_CONFIG_KEY = 'response_cover_source_resolution'
+RESPONSE_CELL_REFLOW_CONFIG_KEY = 'response_cell_reflow_source_resolution'
+RESPONSE_CELL_REFLOW_RULE = 'native_pdf_reviewed_cell_lf_relocation_v1'
+RESPONSE_LETTER_CONFIG_KEY = 'response_letter_source_resolution'
+RESPONSE_REVIEW_TABLE_CONFIG_KEY = 'response_review_table_source_resolution'
+SCORING_ROW_SOURCE_CONFIG_KEY = 'scoring_row_source_resolution'
 
 
 EXTRACTION_VERSION = "requirements-window-v21"
@@ -636,31 +591,43 @@ def extraction_window_config(config: dict) -> dict:
             raise PlanningError(str(exc)) from None
     if PRICE_SCORING_CONFIG_KEY in config:
         try:
+            from .price_scoring_sources import normalize_price_scoring_config
+
             frozen[PRICE_SCORING_CONFIG_KEY] = normalize_price_scoring_config(config[PRICE_SCORING_CONFIG_KEY])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     if SCORING_ROW_SOURCE_CONFIG_KEY in config:
         try:
+            from .scoring_row_sources import normalize_scoring_row_source_config
+
             frozen[SCORING_ROW_SOURCE_CONFIG_KEY] = normalize_scoring_row_source_config(config[SCORING_ROW_SOURCE_CONFIG_KEY])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     if RESPONSE_COVER_CONFIG_KEY in config:
         try:
+            from .response_cover_sources import normalize_response_cover_config
+
             frozen[RESPONSE_COVER_CONFIG_KEY] = normalize_response_cover_config(config[RESPONSE_COVER_CONFIG_KEY])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     if RESPONSE_REVIEW_TABLE_CONFIG_KEY in config:
         try:
+            from .response_review_table_sources import normalize_response_review_table_config
+
             frozen[RESPONSE_REVIEW_TABLE_CONFIG_KEY] = normalize_response_review_table_config(config[RESPONSE_REVIEW_TABLE_CONFIG_KEY])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     if RESPONSE_LETTER_CONFIG_KEY in config:
         try:
+            from .response_letter_sources import normalize_response_letter_config
+
             frozen[RESPONSE_LETTER_CONFIG_KEY] = normalize_response_letter_config(config[RESPONSE_LETTER_CONFIG_KEY])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     if RESPONSE_CELL_REFLOW_CONFIG_KEY in config:
         try:
+            from .response_cell_reflow_sources import normalize_response_cell_reflow_config
+
             frozen[RESPONSE_CELL_REFLOW_CONFIG_KEY] = normalize_response_cell_reflow_config(config[RESPONSE_CELL_REFLOW_CONFIG_KEY])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -671,11 +638,15 @@ def extraction_window_config(config: dict) -> dict:
             raise PlanningError(str(exc)) from None
     if CONTRACT_ANNEX_SOURCE_CONFIG_KEY in config:
         try:
+            from .contract_annex_sources import normalize_contract_annex_config
+
             frozen[CONTRACT_ANNEX_SOURCE_CONFIG_KEY] = normalize_contract_annex_config(config[CONTRACT_ANNEX_SOURCE_CONFIG_KEY])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     if CONTRACT_INTERESTED_PARTIES_SOURCE_CONFIG_KEY in config:
         try:
+            from .contract_interested_parties_sources import normalize_contract_interested_parties_config
+
             frozen[CONTRACT_INTERESTED_PARTIES_SOURCE_CONFIG_KEY] = normalize_contract_interested_parties_config(
                 config[CONTRACT_INTERESTED_PARTIES_SOURCE_CONFIG_KEY])
         except ValueError as exc:
@@ -683,60 +654,80 @@ def extraction_window_config(config: dict) -> dict:
     key = CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_CONFIG_KEY
     if key in config:
         try:
+            from .contract_acceptance_sources import normalize_contract_insurance_acceptance_config
+
             frozen[key] = normalize_contract_insurance_acceptance_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_HEADING_ONLY_ANNEX_CONFIG_KEY
     if key in config:
         try:
+            from .contract_heading_only_annex import normalize_heading_only_annex_config
+
             frozen[key] = normalize_heading_only_annex_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_ATTACHMENT_CITATION_SPLIT_CONFIG_KEY
     if key in config:
         try:
+            from .contract_attachment_citation_split import normalize_contract_attachment_citation_split_config
+
             frozen[key] = normalize_contract_attachment_citation_split_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_ANNEX_INTRO_CONFIG_KEY
     if key in config:
         try:
+            from .contract_annex_intro import normalize_contract_annex_intro_config
+
             frozen[key] = normalize_contract_annex_intro_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_ANNEX_LIST_CONFIG_KEY
     if key in config:
         try:
+            from .contract_annex_list import normalize_contract_annex_list_config
+
             frozen[key] = normalize_contract_annex_list_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_ANNEX_PREDECESSOR_CONFIG_KEY
     if key in config:
         try:
+            from .contract_annex_predecessor import normalize_contract_annex_predecessor_config
+
             frozen[key] = normalize_contract_annex_predecessor_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_ANNEX_NUMBERED_ITEMS_CONFIG_KEY
     if key in config:
         try:
+            from .contract_annex_numbered_items import normalize_contract_annex_numbered_items_config
+
             frozen[key] = normalize_contract_annex_numbered_items_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_OPERATIVE_LINE_CONFIG_KEY
     if key in config:
         try:
+            from .contract_operative_line import normalize_contract_operative_line_config
+
             frozen[key] = normalize_contract_operative_line_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = CONTRACT_PERFORMANCE_RECORD_CONFIG_KEY
     if key in config:
         try:
+            from .contract_performance_record import normalize_contract_performance_record_config
+
             frozen[key] = normalize_contract_performance_record_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
     key = NATIVE_REVIEWED_LABEL_WRAP_CONFIG_KEY
     if key in config:
         try:
+            from .native_reviewed_label_wrap import normalize_reviewed_label_wrap_config
+
             frozen[key] = normalize_reviewed_label_wrap_config(config[key])
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -751,9 +742,9 @@ def build_contract_clause_indexes(documents: list, blocks: dict) -> list:
 
 
 def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | None = None,
-             contract_clause_indexes: list | None = None, source_items: list | None = None) -> tuple[list, list]:
+             contract_clause_indexes: list | None = None, source_items: list | None = None,
+             legacy_sources: bool = False) -> tuple[list, list]:
     if manifest is None:
-        from .extraction_replay_scope import replay_window_inputs
         config, manifest = replay_window_inputs(config, manifest)
     limit = config.get("window_max_chars", 14000)
     block_limit = config.get("window_max_blocks", 60)
@@ -925,11 +916,16 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         _bind_contract_insurance_acceptance_source(windows, documents, blocks, config[CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_CONFIG_KEY])
     if contract_clause_indexes:
         bind_contract_clause_windows(windows, contract_clause_indexes, blocks, footer_skips)
-        bind_optional_contract_fields(windows, documents, contract_clause_indexes, blocks)
+        if legacy_sources or legacy_window_scope():
+            from .contract_optional_fields import bind_optional_contract_fields
+
+            bind_optional_contract_fields(windows, documents, contract_clause_indexes, blocks)
     if CONTRACT_HEADING_ONLY_ANNEX_CONFIG_KEY in config:
         indexes = (contract_clause_indexes if contract_clause_indexes is not None
                    else build_contract_clause_indexes(documents, blocks))
         try:
+            from .contract_heading_only_annex import bind_heading_only_annex
+
             bind_heading_only_annex(windows, documents, indexes, blocks, footer_skips, manifest,
                                     config[CONTRACT_HEADING_ONLY_ANNEX_CONFIG_KEY])
         except ValueError as exc:
@@ -938,6 +934,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[CONTRACT_ATTACHMENT_CITATION_SPLIT_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .contract_attachment_citation_split import bind_contract_attachment_citation_split
+
                 bind_contract_attachment_citation_split(windows, documents, blocks, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -945,6 +943,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[CONTRACT_ANNEX_INTRO_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .contract_annex_intro import bind_contract_annex_intro
+
                 bind_contract_annex_intro(windows, documents, blocks, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -952,6 +952,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[CONTRACT_ANNEX_LIST_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .contract_annex_list import bind_contract_annex_list
+
                 bind_contract_annex_list(windows, documents, blocks, footer_skips, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -959,6 +961,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[CONTRACT_ANNEX_PREDECESSOR_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .contract_annex_predecessor import bind_contract_annex_predecessor
+
                 bind_contract_annex_predecessor(windows, documents, blocks, footer_skips, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -966,6 +970,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[CONTRACT_ANNEX_NUMBERED_ITEMS_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .contract_annex_numbered_items import bind_contract_annex_numbered_items
+
                 bind_contract_annex_numbered_items(windows, documents, blocks, footer_skips, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -973,6 +979,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[CONTRACT_OPERATIVE_LINE_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .contract_operative_line import bind_contract_operative_line
+
                 bind_contract_operative_line(windows, documents, blocks, footer_skips, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -980,6 +988,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[CONTRACT_PERFORMANCE_RECORD_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .contract_performance_record import bind_contract_performance_record
+
                 bind_contract_performance_record(windows, documents, blocks, footer_skips, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -987,6 +997,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         try:
             review = config[NATIVE_REVIEWED_LABEL_WRAP_CONFIG_KEY]
             for scope in review if isinstance(review, list) else [review]:
+                from .native_reviewed_label_wrap import bind_reviewed_label_wrap
+
                 bind_reviewed_label_wrap(windows, documents, blocks, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
@@ -999,6 +1011,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
 
 def _bind_price_scoring_source(windows, documents, blocks, footer_skips, config):
     try:
+        from .price_scoring_sources import normalize_price_scoring_config, prove_price_scoring_source
+
         config = normalize_price_scoring_config(config)
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -1026,6 +1040,8 @@ def _bind_price_scoring_source(windows, documents, blocks, footer_skips, config)
 
 def _bind_scoring_row_source(windows, blocks, footer_skips, config):
     try:
+        from .scoring_row_sources import normalize_scoring_row_source_config
+
         config = normalize_scoring_row_source_config(config)
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -1081,6 +1097,8 @@ def _bind_response_review_table_source(windows, documents, blocks, footer_skips,
         unit.get("coverage", {}).get("status") != "read" or unit["coverage"].get("origin") != "native" or
         any(unit["coverage"].get(key) for key in ("unread_objects", "unmapped_glyphs", "error_code", "ignored_objects"))
         for unit in pages), "RESPONSE_REVIEW_TABLE_PAGE_NOT_NATIVE_COMPLETE")
+    from .response_review_table_sources import build_response_review_table_proof, response_review_native_blocks
+
     native = response_review_native_blocks(blocks.values(), source["source_id"], page)
     indexes = {window["window_id"]: i for i, window in enumerate(windows)}
     index = indexes.get(config["window_id"])
@@ -1118,6 +1136,8 @@ def _bind_response_letter_source(windows, config):
 
 def _bind_response_cell_reflow_source(windows, documents, config):
     try:
+        from .response_cell_reflow_sources import normalize_response_cell_reflow_config
+
         config = normalize_response_cell_reflow_config(config)
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -1161,6 +1181,8 @@ def _bind_contract_annex_source(windows, documents, blocks, footer_skips, config
           "CONTRACT_ANNEX_SOURCE_WINDOW_SCOPE_MISMATCH")
     window, owner_window = windows[reference], windows[owner]
     try:
+        from .contract_annex_sources import build_contract_annex_proof, contract_annex_pages
+
         pages = contract_annex_pages(config, matching[0], blocks)
         footer = footer_skips.get(pages[3][-1]["block_id"])
         proof = build_contract_annex_proof(config, pages, footer)
@@ -1505,6 +1527,8 @@ def _native_pdf_attachment_cell_match(label, citation, available, window, *, uni
 
 
 def _reviewed_attachment_cell_match(label, citation, available, window):
+    from .response_cell_reflow_sources import reflow_lf_offsets
+
     model_lfs = reflow_lf_offsets(label)
     if not model_lfs:
         return None
@@ -2079,6 +2103,8 @@ def _verified_price_scoring_resolution(raw: dict, window: dict) -> dict | None:
     _fail(not isinstance(context, dict) or set(context) != {"config", "native_blocks", "footer_proof", "continuation_owner_window_id"},
           "PRICE_SCORING_SOURCE_WINDOW_SCOPE_MISMATCH")
     try:
+        from .price_scoring_sources import normalize_price_scoring_config, prove_price_scoring_source
+
         config = normalize_price_scoring_config(context["config"])
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2118,6 +2144,8 @@ def _scoring_row_proof(window: dict) -> tuple[dict, dict]:
     _fail(not isinstance(context, dict) or set(context) != {"config", "native_blocks", "footer_proof"},
           "SCORING_ROW_SOURCE_WINDOW_SCOPE_MISMATCH")
     try:
+        from .scoring_row_sources import build_scoring_row_source_proof, normalize_scoring_row_source_config
+
         config = normalize_scoring_row_source_config(context["config"])
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2139,6 +2167,8 @@ def _verified_scoring_row_resolution(raw: dict, window: dict) -> dict | None:
     config, proof = _scoring_row_proof(window)
     _fail(not isinstance(raw, dict) or raw.get("window_id") != config["window_id"] or
           _hash(raw) != config["raw_candidate_sha256"], "SCORING_ROW_SOURCE_RAW_RESPONSE_MISMATCH")
+    from .scoring_row_sources import resolve_scoring_row_selectors
+
     resolution = resolve_scoring_row_selectors(config, raw, proof)
     _fail(resolution is None, "SCORING_ROW_SOURCE_SELECTOR_MISMATCH")
     return resolution
@@ -2149,6 +2179,8 @@ def _response_cover_proof(window: dict) -> tuple[dict, dict]:
     _fail(not isinstance(context, dict) or set(context) != {"config", "native_blocks", "tender_blocks", "footer_proof"},
           "RESPONSE_COVER_SOURCE_WINDOW_SCOPE_MISMATCH")
     try:
+        from .response_cover_sources import build_response_cover_proof, normalize_response_cover_config
+
         config = normalize_response_cover_config(context["config"])
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2199,6 +2231,11 @@ def _response_review_table_proof(window):
     _fail(not isinstance(context, dict) or set(context) != {"config", "native_blocks", "footer_proofs"},
           "RESPONSE_REVIEW_TABLE_WINDOW_SCOPE_MISMATCH")
     try:
+        from .response_review_table_sources import (
+            build_response_review_table_proof,
+            normalize_response_review_table_config,
+        )
+
         config = normalize_response_review_table_config(context["config"])
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2271,7 +2308,14 @@ def _response_letter_proof(window):
     _fail(not isinstance(owner, dict) or set(owner) != {"config", "native_blocks", "footer_proofs"},
           "RESPONSE_LETTER_WINDOW_SCOPE_MISMATCH")
     try:
+        from .response_letter_sources import build_response_letter_proof, normalize_response_letter_config
+
         config = normalize_response_letter_config(context["config"])
+        from .response_review_table_sources import (
+            build_response_review_table_proof,
+            normalize_response_review_table_config,
+        )
+
         owner_config = normalize_response_review_table_config(owner["config"])
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2400,6 +2444,8 @@ def _verified_response_cell_reflow_resolution(raw: dict, window: dict) -> dict |
     if RESPONSE_CELL_REFLOW_CONFIG_KEY not in window:
         return None
     try:
+        from .response_cell_reflow_sources import normalize_response_cell_reflow_config
+
         config = normalize_response_cell_reflow_config(window[RESPONSE_CELL_REFLOW_CONFIG_KEY])
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2479,6 +2525,8 @@ def _contract_annex_proof(window):
     _fail(not isinstance(context, dict) or set(context) != {"config", "pages", "footer"},
           "CONTRACT_ANNEX_SOURCE_PROOF_MISMATCH")
     try:
+        from .contract_annex_sources import build_contract_annex_proof, normalize_contract_annex_config
+
         config = normalize_contract_annex_config(context["config"])
         proof = build_contract_annex_proof(config, context["pages"], context["footer"])
     except (ValueError, KeyError, IndexError, TypeError):
@@ -2527,6 +2575,11 @@ def _contract_interested_parties_proof(window):
     error = "CONTRACT_INTERESTED_PARTIES_SOURCE_PROOF_MISMATCH"
     _fail(not isinstance(context, dict) or set(context) != {"config", "lines"}, error)
     try:
+        from .contract_interested_parties_sources import (
+            build_contract_interested_parties_proof,
+            normalize_contract_interested_parties_config,
+        )
+
         config = normalize_contract_interested_parties_config(context["config"])
         lines = context["lines"]
         first, tail, _ = config["block_ids"]
@@ -2587,6 +2640,11 @@ def _contract_insurance_acceptance_proof(window):
     context = window[CONTRACT_INSURANCE_ACCEPTANCE_SOURCE_CONFIG_KEY]
     _fail(not isinstance(context, dict) or set(context) != {"config", "insurance", "acceptance"}, error)
     try:
+        from .contract_acceptance_sources import (
+            build_contract_insurance_acceptance_proof,
+            normalize_contract_insurance_acceptance_config,
+        )
+
         config = normalize_contract_insurance_acceptance_config(context["config"])
         insurance, acceptance = context["insurance"], context["acceptance"]
         proof = build_contract_insurance_acceptance_proof(config, insurance, acceptance)
@@ -2678,6 +2736,8 @@ def _contract_optional_fields_resolution(raw, window):
     data = _validate_response_schema(normalized, _LiveWindowResponse)
     processing = _window_processing_ledger(window, data["unresolved_block_ids"])
     critical = [row["block_id"] for row in processing["blocks"] if row["status"] == "supplied" and row["self_reported_unresolved"]]
+    from .contract_optional_fields import resolve_optional_contract_fields
+
     return resolve_optional_contract_fields(raw, data, window, critical)
 
 
@@ -2689,6 +2749,8 @@ def _contract_heading_only_annex_resolution(raw, window):
     processing = _window_processing_ledger(window, data["unresolved_block_ids"])
     critical = [row["block_id"] for row in processing["blocks"]
                 if row["status"] == "supplied" and row["self_reported_unresolved"]]
+    from .contract_heading_only_annex import resolve_heading_only_annex
+
     return resolve_heading_only_annex(raw, data, window, critical)
 
 
@@ -2702,6 +2764,8 @@ def _contract_annex_intro_resolution(raw, window, *, data=None, critical=None):
         processing = _window_processing_ledger(window, data["unresolved_block_ids"])
         critical = [row["block_id"] for row in processing["blocks"]
                     if row["status"] == "supplied" and row["self_reported_unresolved"]]
+    from .contract_annex_intro import resolve_contract_annex_intro
+
     return resolve_contract_annex_intro(raw, data, window, critical)
 
 
@@ -2716,6 +2780,8 @@ def _contract_annex_list_resolution(raw, window, *, data=None, critical=None):
         critical = [row["block_id"] for row in ledger["blocks"]
                     if row["status"] == "supplied" and row["self_reported_unresolved"]]
     try:
+        from .contract_annex_list import resolve_contract_annex_list
+
         resolution = resolve_contract_annex_list(raw, data, window, critical)
     except (ValueError, KeyError, TypeError, IndexError):
         raise PlanningError(CONTRACT_ANNEX_LIST_SOURCE_ERROR) from None
@@ -2775,6 +2841,8 @@ def _verified_contract_attachment_citation_split(raw, window, data=None):
         normalized, _ = _normalize_source_selectors(raw, window)
         data = _validate_response_schema(normalized, _LiveWindowResponse)
     try:
+        from .contract_attachment_citation_split import split_contract_attachment_selection
+
         resolution = split_contract_attachment_selection(raw, data, window)
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2794,6 +2862,8 @@ def _verified_contract_annex_numbered_items(raw, window, data=None):
         normalized, _ = _normalize_source_selectors(raw, window)
         data = _validate_response_schema(normalized, _LiveWindowResponse)
     try:
+        from .contract_annex_numbered_items import NumberedItemSelectionError, resolve_contract_annex_numbered_items
+
         resolution = resolve_contract_annex_numbered_items(raw, data, window)
     except NumberedItemSelectionError as exc:
         raise PlanningError(str(exc), exc.diagnostic_context) from None
@@ -2819,6 +2889,8 @@ def _contract_operative_line_resolution(raw, window, data=None):
         normalized, _ = _normalize_source_selectors(raw, window)
         data = _validate_response_schema(normalized, _LiveWindowResponse)
     try:
+        from .contract_operative_line import resolve_contract_operative_line
+
         resolution = resolve_contract_operative_line(raw, data, window)
         proof = resolution["proof"]
         role = proof["scope"].get("role_projection")
@@ -2864,6 +2936,8 @@ def _verified_reviewed_label_wrap(raw, window, data=None):
     try:
         requirement = data["requirements"][context["scope"]["candidate_index"]]
         citation = _citation(requirement["citation"], available, safe_skips, clauses, continuations, rows)
+        from .native_reviewed_label_wrap import resolve_reviewed_label_wrap
+
         return resolve_reviewed_label_wrap(raw, requirement, window, citation)
     except (KeyError, TypeError, IndexError, ValueError) as exc:
         if isinstance(exc, PlanningError):
@@ -2887,6 +2961,8 @@ def _contract_performance_record_resolution(raw, window, *, validated=None):
             citation["label_grounding"] = _label_grounding(original, available, window)
         else:
             original = validated["requirements"][index]
+        from .contract_performance_record import project_contract_performance_record
+
         return project_contract_performance_record(raw, original, window)
     except (ValueError, KeyError, TypeError, IndexError) as error:
         if isinstance(error, PlanningError):
@@ -2905,6 +2981,8 @@ def _contract_annex_predecessor_resolution(raw, window, predecessor_result, *, d
         critical = [row["block_id"] for row in processing["blocks"]
                     if row["status"] == "supplied" and row["self_reported_unresolved"]]
     try:
+        from .contract_annex_predecessor import resolve_contract_annex_predecessor
+
         return resolve_contract_annex_predecessor(raw, data, window, critical, predecessor_result)
     except ValueError as exc:
         raise PlanningError(str(exc)) from None
@@ -2940,8 +3018,8 @@ def validate_live_window(raw: dict, window: dict, *, predecessor_result=None) ->
     annex = _verified_contract_annex_resolution(raw, window)
     continuation = _verified_contract_interested_parties_resolution(raw, window)
     acceptance = _verified_contract_insurance_acceptance_resolution(raw, window)
-    optional_fields = resolve_optional_contract_fields(raw, data, window, critical)
-    heading_only_annex = resolve_heading_only_annex(raw, data, window, critical)
+    optional_fields = _contract_optional_fields_resolution(raw, window)
+    heading_only_annex = _contract_heading_only_annex_resolution(raw, window)
     annex_intro = _contract_annex_intro_resolution(raw, window, data=data, critical=critical)
     annex_list = _contract_annex_list_resolution(raw, window, data=data, critical=critical)
     annex_predecessor = _contract_annex_predecessor_resolution(raw, window, predecessor_result, data=data, critical=critical)
@@ -3206,6 +3284,8 @@ def _close_deferred_context(windows: list[dict], results: list[dict]) -> dict:
         if intro := result.get(CONTRACT_ANNEX_INTRO_RESOLUTION_KEY):
             proof = intro["proof"]
             owner_id = proof["following_owner_window_id"]
+            from .contract_annex_intro import following_owner_matches
+
             guard(not following_owner_matches(proof, by_window.get(owner_id, {})), "CONTRACT_ANNEX_INTRO_OWNER_MISMATCH",
                   window_id=identity, owner_window_id=owner_id, source_id=window["source_id"])
         for deferred in result["processing"]["deferred_context"]:
@@ -3333,8 +3413,6 @@ _ILLUSTRATION_INSTRUCTIONS = (
 
 def extraction_window_payload(window: dict, window_config: dict) -> dict:
     """Build the same frozen request for full extraction and isolated diagnostics."""
-    from .extraction_replay_scope import replay_window_policy
-
     window_config = replay_window_policy(window_config)
     instructions = _EXTRACT_INSTRUCTIONS
     if (any(block.get("illustration_source_use") for block in [*window["blocks"], *window.get("adjacent_context", [])]) or
@@ -3574,7 +3652,7 @@ def _parallel_contract_predecessor(ctx, window, predecessor):
     return read
 
 
-def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: dict) -> dict:
+def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: dict, *, legacy_sources: bool = False) -> dict:
     """N2: extract every tender window, then merge only identical assertions."""
     manifest = _json(manifest)
     blocks, units, documents = _index(parsed, manifest)
@@ -3585,7 +3663,7 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     _fail(bool(getattr(ctx, "_capture_failed", False)), "DIAGNOSTICS_CAPTURE_FAILED")
     source_items = source_item_review.discover_source_items({"documents": documents})
     windows, ledger = _windows(documents, blocks, window_config, manifest=manifest,
-                               contract_clause_indexes=indexes, source_items=source_items)
+                               contract_clause_indexes=indexes, source_items=source_items, legacy_sources=legacy_sources)
     concurrency = config.get("window_concurrency", 1)
     from .unit_concurrency import MAX_WINDOW_CONCURRENCY
     _fail(type(concurrency) is not int or not 1 <= concurrency <= MAX_WINDOW_CONCURRENCY, "WINDOW_CONCURRENCY_INVALID")
@@ -3767,6 +3845,8 @@ def _repair_numbered_procedure_spans(windows: list[dict], results: list[dict]) -
 
 
 def reviewed_authority_tail(window, raw):
+    from .response_authority_tail import authority_tail_proof
+
     proof = authority_tail_proof(window, raw)
     _fail(proof is None, "RESPONSE_AUTHORITY_TAIL_SOURCE_MISMATCH")
     return proof

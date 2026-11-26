@@ -9,6 +9,7 @@ import unicodedata
 
 from pydantic import Field, ValidationError, model_validator
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from . import material_deepseek_ocr as official
 from .ocr import (DEEPSEEK_OCR_VERSION, RasterOptions, _IDENTITY, _Request, _SHA,
                   _Strict, _fail, _prepare_image, _read_source, renderer_version)
@@ -225,7 +226,7 @@ def _replay(ctx, target, image, preparation, provider, request):
 def create_deepseek_ocr(ctx, options: dict):
     local, provider = validate_options(options)
     replay_only = local.recorded_targets is not None
-    if replay_only and (ctx.execution_config.get("run_purpose") != "diagnostic_replay" or ctx.artifact_scope != "diagnostic"):
+    if replay_only and (ctx.execution_config.get("run_purpose") not in DIAGNOSTIC_PURPOSES or ctx.artifact_scope != "diagnostic"):
         _fail("OCR_REPLAY_DIAGNOSTIC_SCOPE_REQUIRED")
     fingerprint = official.engine_fingerprint(provider)
     stopped = None

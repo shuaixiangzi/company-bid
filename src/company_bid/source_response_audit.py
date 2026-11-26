@@ -12,7 +12,6 @@ import re
 from collections import Counter, defaultdict
 
 from .extraction import _index, _pdf_footer_skips, _raw_grid
-from .response_review_table_sources import RESPONSE_REVIEW_TABLE_TITLE, build_response_review_table_proof, response_review_native_blocks
 from .storage import digest
 from .table_continuations import build_table_continuations, build_table_row_catalog
 
@@ -176,6 +175,10 @@ def build_source_response_audit(parsed: dict, manifest: dict, package: dict) -> 
         raise ValueError("SOURCE_AUDIT_DUPLICATE_SOURCE")
     reviewed_rows = {}
     if any("; reviewed_row_proof_sha256=" in (item.get("locator") or "") for item in sources.values()):
+        from .response_review_table_sources import (
+            RESPONSE_REVIEW_TABLE_TITLE, build_response_review_table_proof, response_review_native_blocks,
+        )
+
         for document in documents:
             if document.get("format") != "pdf":
                 continue

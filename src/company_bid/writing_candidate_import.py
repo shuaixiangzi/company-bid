@@ -13,6 +13,7 @@ import json
 import re
 from pathlib import Path
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from .models import (HeadingBlock, ListBlock, ParagraphBlock, PreparedBid,
                      ProposalContent, TableBlock, file_sha256)
 from .project_constraint_runtime import load_project_constraints, validate_project_constraint_context
@@ -209,7 +210,7 @@ class DiagnosticWritingCandidateImport:
         return packet, raw, snapshots
 
     def _prepare(self, ctx, prepared_dict, base_inputs):
-        _require(ctx.execution_config.get("run_purpose") == "diagnostic_replay" and ctx.artifact_scope == "diagnostic"
+        _require(ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES and ctx.artifact_scope == "diagnostic"
                  and ctx.execution_config.get("debug_capture") is True, "PURPOSE_REQUIRED")
         _require(ctx.execution_config.get("writing_candidate_import") == self.config
                  and ctx.execution_config.get("provider") == self.options, "CONFIG_CHANGED")

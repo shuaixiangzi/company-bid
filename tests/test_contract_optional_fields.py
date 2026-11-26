@@ -61,7 +61,7 @@ def windows(tmp_path, change=None, *, first_article=18):
     blocks, _, documents = _index(parsed, manifest)
     config = {"window_max_blocks": 86}
     plain, _ = _windows(documents, blocks, config, manifest=manifest)
-    indexed, _ = _windows(documents, blocks, config, manifest=manifest,
+    indexed, _ = _windows(documents, blocks, config, manifest=manifest, legacy_sources=True,
                           contract_clause_indexes=build_contract_clause_indexes(documents, blocks))
     old, = plain
     current, = indexed

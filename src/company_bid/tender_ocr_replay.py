@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from . import material_deepseek_ocr as official
 from .material_ocr_replay import _OCROrigin, _request_body
 from .observability import redact_payload
@@ -53,7 +54,7 @@ class _TenderOrigin(_OCROrigin):
         config = self.state["execution_config"]
         runs = self.state["execution_attempts"]
         _require(self.state["config_hash"] == digest(config)
-                 and _same(config, {"pipeline": "automatic", "run_purpose": "diagnostic_replay"})
+                 and config.get("pipeline") == "automatic" and config.get("run_purpose") in DIAGNOSTIC_PURPOSES
                  and _same(self.state["observability"], {"trace_status": "captured", "capture_status": "captured"})
                  and runs and all(r.get("ended_at") and r.get("trace_status") == "captured" and
                                   r.get("status") in {"succeeded", "failed", "paused_debug"} for r in runs),
@@ -246,7 +247,7 @@ def authenticate_tender_ocr(ctx, *, binding, image, preparation, purpose):
     """Return raw candidate and provenance without consulting credentials or HTTP."""
     try:
         _require(ctx.node_key == "N1" and ctx.artifact_scope == "diagnostic" and ctx._state["capture_policy"] is True and
-                 ctx.execution_config.get("run_purpose") == "diagnostic_replay" and binding["run_id"] != ctx.run_id,
+                 ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES and binding["run_id"] != ctx.run_id,
                  "DIAGNOSTIC_SCOPE_REQUIRED")
         origin = _TenderOrigin(ctx.executor.store, binding["run_id"])
         payload, raw, body, source, reservation, billing, prior_error, historical_required_text = _authenticate(

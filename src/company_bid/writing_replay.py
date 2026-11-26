@@ -12,6 +12,7 @@ import json
 import re
 from pathlib import Path
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from .diagnostic_replay import _OriginRun
 from .diagnostics import inspect_diagnostics
 from .models import (HeadingBlock, ListBlock, ParagraphBlock, PreparedBid,
@@ -227,7 +228,7 @@ class DiagnosticWritingProvider:
             revalidated_this_attempt_count=0, correction_completed_this_attempt_count=0,
             replay_checkpoint_reuse_count=0, correction_checkpoint_reuse_count=0)
         try:
-            _require(ctx.node_key == "N4" and ctx.execution_config.get("run_purpose") == "diagnostic_replay"
+            _require(ctx.node_key == "N4" and ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES
                      and ctx.execution_config.get("debug_capture", True) is True and ctx.artifact_scope == "diagnostic"
                      and ctx.execution_config.get("writing_replay") == self.config, "PURPOSE_REQUIRED")
             spec = self.config
@@ -411,7 +412,7 @@ def validate_correction_links(ctx, value, package):
     """Rebuild N5's expectations from frozen N3/config, not N4's own report."""
     if ctx.execution_config.get("provider", {}).get("mode") != MODE:
         return []
-    _require(ctx.execution_config.get("run_purpose") == "diagnostic_replay" and ctx.artifact_scope == "diagnostic", "PURPOSE_REQUIRED")
+    _require(ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES and ctx.artifact_scope == "diagnostic", "PURPOSE_REQUIRED")
     nodes = {node["key"]: node for node in ctx._state["nodes"]}
     _require(nodes.get("N3", {}).get("status") == "succeeded" and nodes.get("N4", {}).get("status") == "succeeded", "SOURCE_PREFIX_INVALID")
     prepared_dict = ctx.executor._checkpoint_data(nodes["N3"])["prepared"]

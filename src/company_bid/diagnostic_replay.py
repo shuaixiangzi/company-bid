@@ -14,6 +14,8 @@ import re
 import threading
 from pathlib import Path
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
+from .contract_clause_packing import POLICY_KEY, WHOLE_CLAUSES
 from .provider import ChatConfig, ProviderFailure, build_json_request
 from .storage import LocalStore, digest
 
@@ -60,7 +62,7 @@ def _options(config, state=None):
         # explicit in the frozen source run and be proved again per live unit.
         _require(isinstance(state, dict) and state.get("status") in {"succeeded", "failed"},
                  "SOURCE_NOT_SEALED")
-        _require(config.get("run_purpose") == "diagnostic_replay" and
+        _require(config.get("run_purpose") in DIAGNOSTIC_PURPOSES and
                  config.get("debug_capture", True) is True and state.get("capture_policy") is True and
                  state.get("artifact_scope") == "diagnostic", "SOURCE_DIAGNOSTIC_PURPOSE_INVALID")
         _require(state.get("execution_config") == config and state.get("config_hash") == digest(config),
@@ -326,6 +328,8 @@ class DiagnosticReplay:
     def _source_window(self, run, payload, unit_id):
         from .extraction import _index, _windows, extraction_window_payload
         value, n1 = self._n1(run)
+        _require(payload["window_config"].get(POLICY_KEY) ==
+                 run.state["execution_config"].get("extraction", {}).get(POLICY_KEY), "SOURCE_WINDOW_MISMATCH")
         # _n1 still authenticates the checkpoint bytes, complete data hash and
         # project scope on EVERY lookup; originals are sealed before and after
         # the complete preflight. Only deterministic
@@ -634,7 +638,7 @@ class DiagnosticReplay:
         self._source_file_hashes = {}
         self._source_file_paths = {}
         try:
-            _require(ctx.execution_config.get("run_purpose") == "diagnostic_replay" and
+            _require(ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES and
                      ctx.execution_config.get("diagnostic_replay") == self.config and
                      ctx.execution_config.get("debug_capture", True) and
                      getattr(ctx, "artifact_scope", "diagnostic") == "diagnostic", "PURPOSE_REQUIRED")
@@ -662,6 +666,9 @@ class DiagnosticReplay:
             extraction = ctx.execution_config.get("extraction", {})
             window_config = {"window_max_chars": extraction.get("window_max_chars", 14000),
                              "window_max_blocks": extraction.get("window_max_blocks", 60)}
+            if POLICY_KEY in extraction:
+                _require(extraction[POLICY_KEY] == WHOLE_CLAUSES, "CONFIG_INVALID")
+                window_config[POLICY_KEY] = extraction[POLICY_KEY]
             self.window_config = window_config
             windows, _ = _windows(documents, blocks, window_config)
             self.windows = {window["window_id"]: window for window in windows}

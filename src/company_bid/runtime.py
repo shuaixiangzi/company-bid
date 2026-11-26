@@ -603,7 +603,7 @@ class NodeContext:
 
 
 class Executor:
-    def __init__(self, root: Path, nodes: list[NodeSpec], execution_config: dict):
+    def __init__(self, root: Path, nodes: list[NodeSpec], execution_config: dict, *, prepare_new_config=None):
         if not nodes or len({node.key for node in nodes}) != len(nodes):
             raise RuntimeContractError("Provide at least one node with unique keys.")
         for node in nodes:
@@ -615,6 +615,7 @@ class Executor:
             raise RuntimeContractError("Execution configuration must be a JSON object.")
         self.store = LocalStore(root)
         self.nodes = list(nodes)
+        self._prepare_new_config = prepare_new_config
         self.execution_config = redact_payload(execution_config)
         digest(self.execution_config)
 
@@ -629,7 +630,7 @@ class Executor:
 
     def _artifact_scope(self, state: dict, value: dict | None = None) -> str:
         if (state.get("artifact_scope") == "diagnostic" or
-                state["execution_config"].get("run_purpose") == "diagnostic_replay" or
+                state["execution_config"].get("run_purpose") in {"diagnostic_replay", "legacy_diagnostic_replay"} or
                 diagnostic_artifact(value)):
             state["artifact_scope"] = "diagnostic"
         return state.get("artifact_scope", "standard")
@@ -679,6 +680,8 @@ class Executor:
     def create_run(self, initial_input: dict) -> str:
         if not isinstance(initial_input, dict):
             raise RuntimeContractError("Initial input must be a JSON object.")
+        if self._prepare_new_config is not None and self._prepare_new_config(self.execution_config) != self.execution_config:
+            raise ConfigurationChangedError("Build an executor with the new run's execution configuration.")
         run_id = uuid.uuid4().hex
         self.store.run_dir(run_id).mkdir(parents=True, exist_ok=False)
         initial_input = redact_payload(initial_input)
@@ -949,6 +952,10 @@ class Executor:
         if from_node not in keys:
             raise RuntimeContractError("Unknown fork node.")
         start = keys.index(from_node)
+        new_config = execution_config if execution_config is not None else self.execution_config
+        if self._prepare_new_config is not None:
+            new_config = self._prepare_new_config(new_config)
+        new_config = redact_payload(new_config)
         with process_lock(self.store.run_dir(run_id) / ".lock"):
             parent = self.store.read_state(run_id)
             if initial_input is not None and start != 0:
@@ -962,7 +969,6 @@ class Executor:
                     self._artifact_scope(parent, self._checkpoint_data(record))
                 except ArtifactIntegrityError as exc:
                     raise CheckpointInvalidError(record["key"]) from exc
-                new_config = execution_config if execution_config is not None else self.execution_config
                 old_config = parent["execution_config"]
                 # Capture policy changes affect diagnostics, not node output.
                 config_keys = self.nodes[index].config_keys
@@ -972,7 +978,7 @@ class Executor:
                     raise ConfigurationChangedError("The selected prefix has changed configuration dependencies; fork earlier.")
                 consumed_keys = ((set(old_config) | set(new_config)) - {"debug_capture"}
                                  if config_keys is None or old_keys is None else set(config_keys) | set(old_keys))
-                if any(old_config.get(key) != redact_payload(new_config).get(key) for key in consumed_keys):
+                if any(old_config.get(key) != new_config.get(key) for key in consumed_keys):
                     raise ConfigurationChangedError("The selected prefix consumes changed configuration; fork earlier.")
             if not repair:
                 self._validate(parent)
@@ -987,8 +993,7 @@ class Executor:
                         except ArtifactIntegrityError:
                             pass  # The original repair contract discards this suffix.
             initial = initial_input if initial_input is not None else self.store.read_json(parent["initial_input_ref"])
-            config = execution_config if execution_config is not None else self.execution_config
-            child_executor = Executor(self.store.root, self.nodes, config)
+            child_executor = Executor(self.store.root, self.nodes, new_config)
             child_id = child_executor.create_run(initial)
             child = self.store.read_state(child_id)
             child.update(parent_run_id=run_id, fork_from_node=from_node, fork_reason="checkpoint_repair" if repair else "rerun",

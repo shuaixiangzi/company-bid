@@ -4,15 +4,18 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import platform
+from functools import partial
 from pathlib import Path
 
+from .chain_purpose import (DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES, DIAGNOSTIC_REPLAY,
+                            LEGACY_DIAGNOSTIC_REPLAY, historical_extraction_keys)
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock, ListBlock,
                      ParagraphBlock, PreparedBid, ProposalContent, Section, TableBlock,
                      file_sha256)
 from .provider import ChatConfig, ChatProposalProvider, PreparedProposalProvider, ProviderFailure
 from .rendering import render_package
 from .runtime import Executor, NodeSpec, diagnostic_artifact
-from .storage import digest
+from .storage import LocalStore, digest
 
 
 class PipelineFailure(RuntimeError):
@@ -21,7 +24,7 @@ class PipelineFailure(RuntimeError):
         super().__init__(code)
 
 
-def _version(*names: str) -> str:
+def _version(*names: str, legacy_sources: bool = False) -> str:
     # Node-owned helpers are explicit transitive inputs. Extending an N3 helper
     # must invalidate N3 without relabeling unchanged N0/N1/N2 implementations.
     dependencies = {"runtime.py": ("unit_concurrency.py",),
@@ -33,21 +36,10 @@ def _version(*names: str) -> str:
                     "tender_ocr_replay.py": ("material_ocr_replay.py",),
                     "reading_source_review.py": ("reading_review_origin.py",),
                     "reading_review_origin.py": ("tender_ocr_replay.py", "material_ocr_quality.py"),
-                    "extraction.py": ("extraction_illustrations.py", "extraction_replay_scope.py", "price_scoring_sources.py",
-                                      "scoring_row_sources.py", "response_cover_sources.py", "response_review_table_sources.py",
-                                      "response_letter_sources.py", "response_cell_reflow_sources.py", "response_authority_tail.py",
-                                      "contract_annex_sources.py", "contract_interested_parties_sources.py",
-                                      "contract_acceptance_sources.py", "contract_clause_index.py",
-                                      "contract_clause_resolution.py", "contract_clause_packing.py", "contract_optional_fields.py",
-                                      "contract_heading_only_annex.py", "contract_attachment_citation_split.py", "contract_annex_intro.py",
-                                      "native_reviewed_label_wrap.py", "contract_annex_list.py", "contract_operative_line.py",
-                                      "contract_performance_record.py", "contract_annex_predecessor.py",
-                                      "contract_annex_numbered_items.py", "source_item_review.py"),
+                    "chain.py": ("chain_purpose.py",),
+                    "extraction.py": ("chain_purpose.py", "extraction_illustrations.py", "contract_clause_index.py",
+                                      "contract_clause_resolution.py", "contract_clause_packing.py", "source_item_review.py"),
                     "source_item_review.py": ("qualification_source_items.py", "staff_scoring_source_items.py"),
-                    "contract_annex_list.py": ("native_numbered_clause_spans.py",),
-                    "contract_operative_line.py": ("contract_operative_line_scope.py",),
-                    "extraction_replay_scope.py": ("extraction_failed_scoring_replay.py", "extraction_numbered_clause_replay.py",
-                                                   "extraction_optional_fields_replay.py", "extraction_window_lineage.py"),
                     "source_format.py": ("source_format_scope.py",),
                     "source_response_audit.py": ("extraction.py", "table_continuations.py"),
                     "planning.py": ("format_navigation.py", "self_authored_form_scope.py", "plan_component_controls.py", "project_constraint_runtime.py", "format_continuation_sources.py", "contract_pending_plan.py", "contract_review_slots.py", "writing_plan.py", "response_organization.py", "project_identity.py", "commitment_planning.py", "reviewed_source_actions.py", "material_recall.py", "personnel_source_handoff.py", "personnel_proof_routes.py"),
@@ -66,6 +58,19 @@ def _version(*names: str) -> str:
                     "structured.py": ("material_heading_sources.py", "format_continuation_sources.py", "contract_blank_sources.py",
                                       "contract_pending_repair.py", "adjacent_owner_sources.py", "citation_gap_sources.py"),
                     "contract_pending_repair.py": ("contract_review_slots.py",)}
+    if legacy_sources:
+        dependencies["extraction.py"] += ("legacy_chain.py", "extraction_replay_scope.py", "price_scoring_sources.py",
+            "scoring_row_sources.py", "response_cover_sources.py", "response_review_table_sources.py",
+            "response_letter_sources.py", "response_cell_reflow_sources.py", "response_authority_tail.py",
+            "contract_annex_sources.py", "contract_interested_parties_sources.py", "contract_acceptance_sources.py",
+            "contract_optional_fields.py", "contract_heading_only_annex.py", "contract_attachment_citation_split.py",
+            "contract_annex_intro.py", "native_reviewed_label_wrap.py", "contract_annex_list.py",
+            "contract_operative_line.py", "contract_performance_record.py", "contract_annex_predecessor.py",
+            "contract_annex_numbered_items.py")
+        dependencies["contract_annex_list.py"] = ("native_numbered_clause_spans.py",)
+        dependencies["contract_operative_line.py"] = ("contract_operative_line_scope.py",)
+        dependencies["extraction_replay_scope.py"] = ("extraction_failed_scoring_replay.py", "extraction_numbered_clause_replay.py",
+            "extraction_optional_fields_replay.py", "extraction_window_lineage.py")
     expanded = list(dict.fromkeys(names))
     for name in expanded:
         for dependency in dependencies.get(name, ()):
@@ -89,91 +94,58 @@ def validate_sources(prepared: PreparedBid) -> None:
             raise PipelineFailure("SOURCE_HASH_MISMATCH")
 
 
-def build_executor(root: Path, config: dict) -> Executor:
+def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None) -> Executor:
     root = Path(root).resolve()
+    frozen = False
+    if frozen_run_id is not None:
+        state = LocalStore(root).read_state(frozen_run_id)
+        frozen = config == state["execution_config"] and digest(config) == state["config_hash"]
+    purpose = config.get("run_purpose")
+    if config.get("pipeline") == "automatic" and purpose is None and not frozen:
+        config = {**config, "run_purpose": DEFAULT_AUTOMATIC_CHAIN}
+        purpose = DEFAULT_AUTOMATIC_CHAIN
+    structured = config.get("structured_provider", config.get("provider", {}))
+    legacy_keys = historical_extraction_keys(config)
+    legacy_sources = purpose == LEGACY_DIAGNOSTIC_REPLAY or (
+        frozen and purpose == DIAGNOSTIC_REPLAY and bool(legacy_keys))
+    if legacy_keys and not legacy_sources:
+        raise PipelineFailure("LEGACY_EXTRACTION_PURPOSE_REQUIRED")
+    if legacy_sources:
+        from .legacy_chain import validate_legacy_extraction
+
+        validate_legacy_extraction(config, PipelineFailure)
+
+    def prepare_new_config(options):
+        purpose = options.get("run_purpose")
+        if options.get("pipeline") == "automatic" and purpose is None:
+            options = {**options, "run_purpose": DEFAULT_AUTOMATIC_CHAIN}
+            purpose = DEFAULT_AUTOMATIC_CHAIN
+        explicitly_legacy = purpose == LEGACY_DIAGNOSTIC_REPLAY
+        if historical_extraction_keys(options) and not explicitly_legacy:
+            raise PipelineFailure("LEGACY_EXTRACTION_PURPOSE_REQUIRED")
+        if legacy_sources != explicitly_legacy:
+            raise PipelineFailure("RUN_PURPOSE_CHANGED_REBUILD_EXECUTOR")
+        if explicitly_legacy:
+            validate_legacy_extraction(options, PipelineFailure)
+        return options
+
     extraction = config.get("extraction")
     from .contract_clause_packing import POLICY_KEY, WHOLE_CLAUSES
-    from .contract_heading_only_annex import SOURCE_CONFIG_KEY as HEADING_ONLY_ANNEX_CONFIG_KEY
-    from .extraction_failed_scoring_replay import (
-        FAILED_CONTRACT_HEADING_ONLY_ANNEX_REPLAY, FAILED_CONTRACT_OPTIONAL_FIELDS_REPLAY, FAILED_NUMBERED_CONTRACT_CLAUSE_REPLAY,
-    )
-    from .extraction_window_lineage import CONFIG_KEY as FAILED_WINDOW_LINEAGE, lineage_extraction_keys
 
-    structured = config.get("structured_provider", config.get("provider", {}))
-    if (config.get("pipeline") == "automatic" and isinstance(structured, dict)
+    if (not frozen and config.get("pipeline") == "automatic" and isinstance(structured, dict)
             and structured.get("mode") == "chat_completions" and not config.get("diagnostic_replay")
             and (extraction is None or isinstance(extraction, dict) and POLICY_KEY not in extraction)):
         extraction = {**(extraction or {}), POLICY_KEY: WHOLE_CLAUSES}
         config = {**config, "extraction": extraction}
-    scoring_keys = {"price_scoring_source_resolution", "failed_scoring_replay"}
-    row_keys = {"scoring_row_source_resolution", "failed_scoring_rows_replay"}
-    cover_keys = {"response_cover_source_resolution", "failed_response_cover_replay"}
-    review_keys = {"response_review_table_source_resolution", "failed_response_review_table_replay"}
-    letter_keys = {"response_letter_source_resolution", "failed_response_letter_replay"}
-    reflow_keys = {"response_cell_reflow_source_resolution", "failed_response_cell_reflow_replay"}
-    illustration_keys = {"illustration_source_resolution", "failed_illustration_replay"}
-    annex_keys = {"contract_annex_source_resolution", "failed_contract_annex_replay"}
-    interested_parties_keys = {"contract_interested_parties_source_resolution", "failed_contract_interested_parties_replay"}
-    insurance_acceptance_keys = {"contract_insurance_acceptance_source_resolution",
-                                 "failed_contract_insurance_acceptance_replay"}
-    heading_only_annex_keys = {HEADING_ONLY_ANNEX_CONFIG_KEY, FAILED_CONTRACT_HEADING_ONLY_ANNEX_REPLAY}
-    if isinstance(extraction, dict) and lineage_extraction_keys().intersection(extraction):
-        if not (heading_only_annex_keys | {FAILED_WINDOW_LINEAGE}).issubset(extraction):
-            raise PipelineFailure("FAILED_WINDOW_LINEAGE_CONFIG_INVALID")
-    if isinstance(extraction, dict) and heading_only_annex_keys.intersection(extraction):
-        if not (heading_only_annex_keys | {FAILED_CONTRACT_OPTIONAL_FIELDS_REPLAY}).issubset(extraction):
-            raise PipelineFailure("FAILED_CONTRACT_HEADING_ONLY_ANNEX_CONFIG_INVALID")
-    if isinstance(extraction, dict) and FAILED_CONTRACT_OPTIONAL_FIELDS_REPLAY in extraction:
-        if FAILED_NUMBERED_CONTRACT_CLAUSE_REPLAY not in extraction:
-            raise PipelineFailure("FAILED_CONTRACT_OPTIONAL_FIELDS_CONFIG_INVALID")
-    if isinstance(extraction, dict) and FAILED_NUMBERED_CONTRACT_CLAUSE_REPLAY in extraction:
-        if not insurance_acceptance_keys.issubset(extraction):
-            raise PipelineFailure("FAILED_NUMBERED_CONTRACT_CLAUSE_CONFIG_INVALID")
-    if isinstance(extraction, dict) and insurance_acceptance_keys.intersection(extraction):
-        if not (insurance_acceptance_keys | interested_parties_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_CONTRACT_INSURANCE_ACCEPTANCE_CONFIG_INVALID")
-    if isinstance(extraction, dict) and interested_parties_keys.intersection(extraction):
-        if not (interested_parties_keys | annex_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_CONTRACT_INTERESTED_PARTIES_CONFIG_INVALID")
-    if isinstance(extraction, dict) and annex_keys.intersection(extraction):
-        if not (annex_keys | illustration_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_CONTRACT_ANNEX_CONFIG_INVALID")
-    if isinstance(extraction, dict) and illustration_keys.intersection(extraction):
-        if not (illustration_keys | reflow_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_ILLUSTRATION_CONFIG_INVALID")
-    if isinstance(extraction, dict) and reflow_keys.intersection(extraction):
-        if not (reflow_keys | letter_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_RESPONSE_CELL_REFLOW_CONFIG_INVALID")
-    if isinstance(extraction, dict) and letter_keys.intersection(extraction):
-        if not (letter_keys | review_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_RESPONSE_LETTER_CONFIG_INVALID")
-    if isinstance(extraction, dict) and review_keys.intersection(extraction):
-        if not (review_keys | cover_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_RESPONSE_REVIEW_TABLE_CONFIG_INVALID")
-    if isinstance(extraction, dict) and cover_keys.intersection(extraction):
-        if not (cover_keys | row_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_RESPONSE_COVER_CONFIG_INVALID")
-    if isinstance(extraction, dict) and row_keys.intersection(extraction):
-        if not (row_keys | scoring_keys).issubset(extraction):
-            raise PipelineFailure("FAILED_SCORING_ROWS_CONFIG_INVALID")
-    if isinstance(extraction, dict) and scoring_keys.intersection(extraction):
-        if not scoring_keys.issubset(extraction) or "failed_cell_wrap_replay" not in extraction:
-            raise PipelineFailure("FAILED_SCORING_CONFIG_INVALID")
-    if isinstance(extraction, dict) and "failed_cell_wrap_replay" in extraction:
-        provider = config.get("structured_provider", config.get("provider"))
-        if (config.get("pipeline") != "automatic" or config.get("run_purpose") != "diagnostic_replay"
-                or not isinstance(provider, dict) or provider.get("mode") != "diagnostic_mixed"):
-            raise PipelineFailure("FAILED_SCORING_REPLAY_MODE_REQUIRED" if "failed_scoring_replay" in extraction
-                                  else "FAILED_CELL_WRAP_REPLAY_MODE_REQUIRED")
     reading = config.get("reading")
     if isinstance(reading, dict) and reading.get("pdf_region_reviews"):
         ocr = config.get("ocr")
-        if (config.get("pipeline") != "automatic" or config.get("run_purpose") != "diagnostic_replay"
+        if (config.get("pipeline") != "automatic" or purpose not in DIAGNOSTIC_PURPOSES
                 or (ocr is not None and not (isinstance(ocr, dict) and ocr.get("engine") == "deepseek_ocr"
                     and isinstance(ocr.get("recorded_targets"), list) and "live_targets" not in ocr))):
             raise PipelineFailure("READING_SOURCE_REVIEW_OFFLINE_REQUIRED")
     if isinstance(reading, dict) and reading.get("diagnostic_pdf_range") is not None and (
-            config.get("pipeline") != "automatic" or config.get("run_purpose") != "diagnostic_replay"):
+            config.get("pipeline") != "automatic" or purpose not in DIAGNOSTIC_PURPOSES):
         raise PipelineFailure("DIAGNOSTIC_ORIGINAL_PDF_SCOPE_INVALID")
     if ("review_before_writing" in config and type(config["review_before_writing"]) is not bool
             or (config.get("review_before_writing") or "project_answer_snapshot" in config)
@@ -182,7 +154,7 @@ def build_executor(root: Path, config: dict) -> Executor:
     from .material_ocr_budget import validate_pipeline_ocr_budget
     budget_config = config
     tender_ocr = config.get("ocr")
-    if (config.get("run_purpose") == "diagnostic_replay" and isinstance(tender_ocr, dict)
+    if (purpose in DIAGNOSTIC_PURPOSES and isinstance(tender_ocr, dict)
             and tender_ocr.get("engine") == "deepseek_ocr" and isinstance(tender_ocr.get("recorded_targets"), list)):
         from .ocr import official_tender_options
 
@@ -191,9 +163,10 @@ def build_executor(root: Path, config: dict) -> Executor:
         official_tender_options(tender_ocr)
         budget_config = {**config, "ocr": None}
     validate_pipeline_ocr_budget(budget_config)
+    version = partial(_version, legacy_sources=legacy_sources)
     if config.get("pipeline") == "library":
         from .library_pipeline import build_library_executor
-        return build_library_executor(root, config, _version)
+        return build_library_executor(root, config, version)
 
     def freeze(ctx, value):
         prepared = PreparedBid.model_validate(value["prepared"])
@@ -680,20 +653,20 @@ def build_executor(root: Path, config: dict) -> Executor:
     commitment_versions = (("commitment_drafting.py", "commitment_prompt.py", "commitment_planning.py")
         if config.get("provider", {}).get("mode") == "diagnostic_writing_commitment_partition" else ())
     review_versions = ("project_review.py", "project_questions.py", "project_answers.py")
-    nodes = [NodeSpec("N0", _version(*shared), freeze, config_keys=()),
-             NodeSpec("N4", _version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", *commitment_versions),
+    nodes = [NodeSpec("N0", version(*shared), freeze, config_keys=()),
+             NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", *commitment_versions),
                       draft, config_keys=("provider", "project_answer_snapshot") + writing_replay_keys),
-             NodeSpec("N5", _version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", *commitment_versions), check,
+             NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", *commitment_versions), check,
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot")),
-             NodeSpec("N6", _version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
+             NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
                                      "operator_summary.py", "review_source_context.py", "material_source_review.py", "material_recall.py"), render,
                       config_keys=("document_style", "review_document_mode", "reading"))]
     if config.get("pipeline", "prepared") == "automatic":
         from .chain import intake_nodes
-        nodes = intake_nodes(root, _version, config) + nodes[1:]
+        nodes = intake_nodes(root, version, config, legacy_sources=legacy_sources) + nodes[1:]
     elif config.get("pipeline", "prepared") != "prepared":
         raise PipelineFailure("PIPELINE_MODE_INVALID")
     if config.get("review_before_writing"):
         from .project_review import ProjectReviewExecutor
-        return ProjectReviewExecutor(root, nodes, execution_config=config)
-    return Executor(root, nodes, execution_config=config)
+        return ProjectReviewExecutor(root, nodes, execution_config=config, prepare_new_config=prepare_new_config)
+    return Executor(root, nodes, execution_config=config, prepare_new_config=prepare_new_config)

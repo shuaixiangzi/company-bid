@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from .diagnostic_replay import _OriginRun
 from .observability import redact_payload
 from .storage import digest
@@ -57,7 +58,7 @@ class _OCROrigin(_OriginRun):
                  "SOURCE_NOT_SEALED")
         config = self.state.get("execution_config", {})
         _require(self.state.get("config_hash") == digest(config)
-                 and config.get("run_purpose") == "diagnostic_replay"
+                 and config.get("run_purpose") in DIAGNOSTIC_PURPOSES
                  and self.state.get("artifact_scope") == "diagnostic"
                  and self.state.get("capture_policy") is True
                  and self.state.get("observability", {}).get("trace_status") == "captured"

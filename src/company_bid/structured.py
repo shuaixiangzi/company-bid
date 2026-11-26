@@ -1319,16 +1319,19 @@ def _generate_with_repair(provider, ctx, request, *, unit_id, task_type, validat
 
 class JsonTaskGateway:
     def __init__(self, options: dict, recorded_candidates: dict | None = None, *, transport=None,
-                 diagnostic_replay: dict | None = None):
+                 diagnostic_replay: dict | None = None, legacy_sources: bool = False):
         self.options = options
         self.recorded = recorded_candidates or {}
         self.transport = transport
         self.replay = None
         if options.get("mode") == "diagnostic_mixed":
-            from .extraction_replay_scope import ExtractionDiagnosticReplay
+            if legacy_sources:
+                from .extraction_replay_scope import ExtractionDiagnosticReplay as Replay
+            else:
+                from .diagnostic_replay import DiagnosticReplay as Replay
             config = ChatConfig(**{key: value for key, value in options.items()
                                    if key not in {"mode", "validation_repair_attempts"}})
-            self.replay = ExtractionDiagnosticReplay(diagnostic_replay, config)
+            self.replay = Replay(diagnostic_replay, config)
 
     def preflight(self, ctx, value):
         if self.replay is None:

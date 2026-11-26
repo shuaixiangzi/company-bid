@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from .diagnostic_replay import _OriginRun
 from .provider import ChatConfig, ProviderFailure, build_json_request
 from .semantic_materials import PROMPT_VERSION, SYSTEM_PROMPT, validate_response
@@ -93,7 +94,7 @@ class AuthenticatedSemanticProvider:
     is_recorded_replay = True
 
     def __init__(self, ctx, chat_config: ChatConfig, binding: dict):
-        _require(ctx.execution_config.get("run_purpose") == "diagnostic_replay"
+        _require(ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES
             and ctx.artifact_scope == "diagnostic" and ctx.node_key == "N3"
             and ctx.execution_config.get("debug_capture", True) is True
             and ctx._state.get("capture_policy") is True, "DIAGNOSTIC_N3_REQUIRED")

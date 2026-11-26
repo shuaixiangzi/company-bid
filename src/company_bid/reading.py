@@ -28,6 +28,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pypdf import PdfReader
 
+from .chain_purpose import DIAGNOSTIC_PURPOSES
 from .pdf_table_geometry import discover_pdf_tables, embedded_pdf_glyph_measurements, object_box
 from .pdf_text_lines import horizontal_matrix as _horizontal_matrix, native_baseline_tops, pdf_page_text_lines, projected_chars
 from .reading_source_review import (KIND as _SOURCE_REVIEW_KIND, VERSION as _SOURCE_REVIEW_VERSION,
@@ -1033,7 +1034,7 @@ def _review_targets(ctx, inputs, sources, options, ocr):
     ocr_options = runtime.get("ocr")
     recorded = (isinstance(ocr_options, dict) and ocr_options.get("engine") == "deepseek_ocr" and
                 isinstance(ocr_options.get("recorded_targets"), list) and "live_targets" not in ocr_options)
-    if (runtime.get("run_purpose") != "diagnostic_replay" or getattr(ctx, "artifact_scope", None) != "diagnostic" or
+    if (runtime.get("run_purpose") not in DIAGNOSTIC_PURPOSES or getattr(ctx, "artifact_scope", None) != "diagnostic" or
             runtime.get("debug_capture", True) is not True or
             (ocr_options is not None or ocr is not None) and not recorded):
         raise ReadingFailure("READING_SOURCE_REVIEW_DIAGNOSTIC_SCOPE_REQUIRED")
@@ -1066,7 +1067,7 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
         raise ReadingFailure("READING_SOURCE_SET_INVALID")
     review_targets = _review_targets(ctx, documents, sources, options, ocr)
     selected = options.diagnostic_pdf_range
-    if selected and (getattr(ctx, "execution_config", {}).get("run_purpose") != "diagnostic_replay"
+    if selected and (getattr(ctx, "execution_config", {}).get("run_purpose") not in DIAGNOSTIC_PURPOSES
                      or getattr(ctx, "artifact_scope", None) != "diagnostic"
                      or len(sources) != 1 or sources[0].role != "tender" or documents[0].get("kind") != "tender"
                      or documents[0].get("provenance") != "original" or documents[0].get("synthetic")

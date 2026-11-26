@@ -1294,3 +1294,11 @@ v95 开账 4.0931001 USD，累计新增 0.2809281 USD。收账 4.3740282 / 6.22 
 从仓库根目录设置 `PYTHONPATH=src` 后，执行 `python -B scripts/audit_frozen_planning.py --output .local/n2-root-cause-audit/<新名称>.private.local.json` 可复验。脚本核对封存基线、原页图与逐窗证据，仅创建新报告。全本仍有阻断时保留来源明细并返回退出码 1。定版报告为 `.local/n2-root-cause-audit/jiuquan-v95-format-structure-final.private.local.json`，SHA-256 为 `a8c007e51aa41ba72b6803ca0ce598910cf0ae6a552a87cc3d937baa4b53f5e5`。
 
 定版回归覆盖 27 个相关测试模块，760 项通过。包括目标版本只使 N3 失效、同名目的地和缺引文的负对照、原表保护、承诺签章归属、技术文件待办进入 Word，以及离线执行和历史文件保护。本轮子任务实施与交叉复核使用 GPT-6.2 Sol。
+
+## M1.5 Phase A1　默认链与历史专项回放隔离
+
+新自动任务冻结 `run_purpose=default_automatic_chain`。该入口在加载专项实现前拒绝历史提取配置。历史单样本模块及配置验证仅由显式 `legacy_diagnostic_replay` 入口和已认证的旧配置回放使用。普通 `diagnostic_replay` 继续支持通用候选认证。版本摘要按用途分流，历史模块改动只影响使用它的回放版本。旧记录继续以原冻结配置查看，继承旧配置创建新运行时须明确指定用途。
+
+使用受控测试环境运行 `python -m pytest -q tests/test_clean_default_chain_isolation.py tests/test_version_scope.py tests/test_failed_scoring_replay_gate.py tests/test_contract_optional_fields.py`，145 项通过，0 跳过。守护测试覆盖合成 Word 的 N0～N6 及 N6 断点再渲染，拦截历史模块导入和源码读取。酒泉 v95 的 100 页冻结 N1 按默认配置重建请求，旧诊断配置单独通过冻结状态校验，复验前后状态文件摘要一致。真实验证止于本地请求重建，模型和 OCR 调用均为 0，累计保护账本无新增。
+
+恢复时优先查看原运行。需重新运行历史诊断时，用显式历史用途另建受控子运行，按现有节点版本及源证据校验复用检查点。酒泉封存 N2 的离线认证与通用规划验收在后续批次记录。

@@ -74,7 +74,9 @@ def main(argv=None):
             print(json.dumps({"prepared": str(args.directory / "prepared.json"), "synthetic": True}))
             return 0
         config = read_json(args.config) if args.config else {"provider": {"mode": "prepared"}, "debug_capture": True}
+        frozen_run_id = None
         if args.command in ("project-questions", "apply-project-answers", "resume", "step"):
+            frozen_run_id = args.run_id
             frozen = LocalStore(args.root).read_state(args.run_id)["execution_config"]
             if args.config is None:
                 config = frozen
@@ -84,6 +86,9 @@ def main(argv=None):
                         config.setdefault(key, frozen[key])
             if args.command in ("project-questions", "apply-project-answers") and config != frozen:
                 raise ProviderFailure("PROJECT_REVIEW_CONFIG_CHANGED")
+        if args.command in ("inspect", "result", "diagnostic-result") and args.config is None:
+            frozen_run_id = args.run_id
+            config = LocalStore(args.root).read_state(args.run_id)["execution_config"]
         if args.command == "rerun":
             frozen = LocalStore(args.root).read_state(args.run_id)["execution_config"]
             if args.config is None:
@@ -124,7 +129,7 @@ def main(argv=None):
             if not secret or "\n" in secret or len(secret) > 512:
                 raise ProviderFailure("LOCAL_CREDENTIAL_INVALID")
             os.environ[auth_env] = secret
-        executor = build_executor(args.root, config)
+        executor = build_executor(args.root, config, frozen_run_id=frozen_run_id)
         input_key = {"automatic": "manifest", "library": "library_input"}.get(config.get("pipeline"), "prepared")
         if args.command == "project-questions":
             from .project_review import export_review
@@ -155,7 +160,7 @@ def main(argv=None):
                            "proposals": read_json(args.proposals) if args.proposals else {}}
                 if args.recorded_candidates:
                     initial["recorded_candidates"] = read_json(args.recorded_candidates)
-            run_id = executor.fork(args.run_id, args.from_node, initial_input=initial, execution_config=config)
+            run_id = executor.fork(args.run_id, args.from_node, initial_input=initial)
             result = executor.inspect(run_id)
         elif args.command == "repair":
             run_id = executor.repair(args.run_id)

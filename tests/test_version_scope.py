@@ -3,6 +3,13 @@ from pathlib import Path
 import pytest
 
 from company_bid.pipeline import build_executor
+from test_clean_default_chain_isolation import LEGACY_MODULES
+
+
+def legacy_settings(extraction, *, provider_mode="diagnostic_mixed"):
+    return {"pipeline": "automatic", "run_purpose": "legacy_diagnostic_replay",
+            "structured_provider": {"mode": provider_mode}, "mapping_provider": {"mode": "recorded"},
+            "extraction": extraction}
 
 
 @pytest.mark.parametrize("keys", [
@@ -14,7 +21,7 @@ def test_insurance_acceptance_recovery_requires_proof_and_interested_parties_his
     from company_bid.pipeline import PipelineFailure
 
     with pytest.raises(PipelineFailure, match="FAILED_CONTRACT_INSURANCE_ACCEPTANCE_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": {key: {} for key in keys}})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {})))
 
 
 @pytest.mark.parametrize("keys", [
@@ -26,7 +33,7 @@ def test_interested_parties_recovery_requires_proof_and_annex_history(tmp_path, 
     from company_bid.pipeline import PipelineFailure
 
     with pytest.raises(PipelineFailure, match="FAILED_CONTRACT_INTERESTED_PARTIES_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": {key: {} for key in keys}})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {})))
 
 
 @pytest.mark.parametrize("keys", [
@@ -38,7 +45,7 @@ def test_contract_annex_recovery_requires_proof_and_illustration_history(tmp_pat
     from company_bid.pipeline import PipelineFailure
 
     with pytest.raises(PipelineFailure, match="FAILED_CONTRACT_ANNEX_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": {key: {} for key in keys}})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {})))
 
 
 @pytest.mark.parametrize("keys", [
@@ -50,7 +57,7 @@ def test_illustration_recovery_requires_its_proof_and_authenticated_predecessor(
     from company_bid.pipeline import PipelineFailure
 
     with pytest.raises(PipelineFailure, match="FAILED_ILLUSTRATION_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": {key: {} for key in keys}})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {})))
 
 
 def test_complete_illustration_history_config_requires_diagnostic_mode(tmp_path):
@@ -64,7 +71,7 @@ def test_complete_illustration_history_config_requires_diagnostic_mode(tmp_path)
             "response_cell_reflow_source_resolution", "failed_response_cell_reflow_replay",
             "illustration_source_resolution", "failed_illustration_replay"}
     with pytest.raises(PipelineFailure, match="FAILED_SCORING_REPLAY_MODE_REQUIRED"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": dict.fromkeys(keys, {})})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {}), provider_mode="prepared"))
 
 
 @pytest.mark.parametrize("keys", [
@@ -76,7 +83,7 @@ def test_cell_reflow_recovery_requires_its_proof_and_authenticated_predecessor(t
     from company_bid.pipeline import PipelineFailure
 
     with pytest.raises(PipelineFailure, match="FAILED_RESPONSE_CELL_REFLOW_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": {key: {} for key in keys}})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {})))
 
 
 @pytest.mark.parametrize("keys", [
@@ -88,7 +95,7 @@ def test_letter_recovery_requires_its_proof_and_prior_review_replay(tmp_path, ke
     from company_bid.pipeline import PipelineFailure
 
     with pytest.raises(PipelineFailure, match="FAILED_RESPONSE_LETTER_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": {key: {} for key in keys}})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {})))
 
 
 @pytest.mark.parametrize("keys", [
@@ -100,7 +107,7 @@ def test_review_table_recovery_requires_source_proof_and_prior_cover_replay(tmp_
     from company_bid.pipeline import PipelineFailure
 
     with pytest.raises(PipelineFailure, match="FAILED_RESPONSE_REVIEW_TABLE_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": {key: {} for key in keys}})
+        build_executor(tmp_path, legacy_settings(dict.fromkeys(keys, {})))
 
 
 @pytest.mark.parametrize("changed_file, affected", [
@@ -191,6 +198,10 @@ def test_review_table_recovery_requires_source_proof_and_prior_cover_replay(tmp_
 ])
 def test_local_code_change_invalidates_only_nodes_that_consume_it(tmp_path, monkeypatch, changed_file, affected):
     config = {"pipeline": "automatic", "provider": {"mode": "prepared"}}
+    is_legacy = Path(changed_file).stem in LEGACY_MODULES
+    if is_legacy:
+        legacy = legacy_settings({})
+        before_legacy = {node.key: node.version for node in build_executor(tmp_path, legacy).nodes}
     before = {node.key: node.version for node in build_executor(tmp_path, config).nodes}
     original = Path.read_text
 
@@ -200,7 +211,10 @@ def test_local_code_change_invalidates_only_nodes_that_consume_it(tmp_path, monk
 
     monkeypatch.setattr(Path, "read_text", changed)
     after = {node.key: node.version for node in build_executor(tmp_path, config).nodes}
-    assert {key for key in before if before[key] != after[key]} == affected
+    assert {key for key in before if before[key] != after[key]} == (set() if is_legacy else affected)
+    if is_legacy:
+        after_legacy = {node.key: node.version for node in build_executor(tmp_path, legacy).nodes}
+        assert {key for key in before_legacy if before_legacy[key] != after_legacy[key]} == affected
 
 
 def test_explicit_extraction_and_mapping_configs_do_not_depend_on_writing_limits(tmp_path):

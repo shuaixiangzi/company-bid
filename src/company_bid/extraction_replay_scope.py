@@ -4,9 +4,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
-from contextlib import contextmanager
-from contextvars import ContextVar
 
+from .chain_purpose import scoped_legacy_windows
 from .contract_heading_only_annex import SOURCE_CONFIG_KEY as HEADING_ONLY_ANNEX_CONFIG_KEY
 from .diagnostic_replay import DiagnosticReplay, _id, _one, _require
 from .extraction_failed_scoring_replay import (
@@ -36,35 +35,9 @@ from .storage import digest
 FAILED_CELL_WRAP_REPLAY = "failed_cell_wrap_replay"
 _LABEL_FAILURE = "EXTRACTION_LABEL_NOT_GROUNDED"
 _CELL_WRAP_PROOF = "native_pdf_cell_lf_join_v1"
-_window_inputs = ContextVar("replay_window_inputs", default=None)
-
-
-@contextmanager
 def _scope(regions, manifest, packing=None):
     _require(packing is None or packing == WHOLE_CLAUSES, "CONFIG_INVALID")
-    token = _window_inputs.set((regions, manifest, packing))
-    try:
-        yield
-    finally:
-        _window_inputs.reset(token)
-
-
-def replay_window_inputs(config, manifest):
-    """Legacy wire requests omit whole-document reviews. Only replay binds them here."""
-    scope = _window_inputs.get()
-    if manifest is not None or scope is None:
-        return config, manifest
-    regions, authenticated_manifest, _ = scope
-    config = replay_window_policy(config)
-    return ({**config, CONFIG_KEY: regions} if regions is not None else config), authenticated_manifest
-
-
-def replay_window_policy(config):
-    """Apply the active N2 run's frozen packing decision to the reconstructed wire."""
-    scope = _window_inputs.get()
-    if scope is None or scope[2] is None:
-        return config
-    return {**config, POLICY_KEY: scope[2]}
+    return scoped_legacy_windows(regions, manifest, packing)
 
 
 class ExtractionDiagnosticReplay(DiagnosticReplay):

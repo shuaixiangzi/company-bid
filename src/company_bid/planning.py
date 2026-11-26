@@ -11,18 +11,11 @@ import re
 
 from pydantic import Field
 
+from .chain_purpose import historical_extraction_keys
 from .models import (PreparedBid, SourceRef, SourceContextProof, RequirementSourceContext,
                      context_digest, source_context_operator)
 from .slots import has_fill_marker, whole_cell_slot
 from .source_clauses import build_clause_catalog
-from .contract_annex_list import RESOLUTION_KEY as CONTRACT_ANNEX_LIST_RESOLUTION_KEY
-from .price_scoring_sources import PRICE_SCORING_CONFIG_KEY
-from .response_letter_sources import build_response_letter_proof
-from .response_review_table_sources import (
-    RESPONSE_REVIEW_TABLE_CONFIG_KEY, RESPONSE_REVIEW_TABLE_RULE, build_response_review_table_proof,
-    response_review_native_blocks,
-)
-from .scoring_row_sources import SCORING_ROW_SOURCE_CONFIG_KEY
 from .contract_clause_packing import POLICY_KEY as CONTRACT_PACKING
 from .extraction import (
     EXTRACTION_VERSION, PlanningError, Text, _Strict, _WindowResponse,
@@ -30,6 +23,8 @@ from .extraction import (
     _citation, _validate_window, _merge_results, _wire_candidate, _raw_grid, extraction_window_config,
     _heading_level, _pdf_footer_skips, extract_requirements, _validate_normalized_window_result, _close_deferred_context,
     _chapter_boundary, _repair_numbered_procedure_spans, build_contract_clause_indexes, CONTRACT_CLAUSE_INDEX_OUTPUT_KEY,
+    CONTRACT_ANNEX_LIST_RESOLUTION_KEY, PRICE_SCORING_CONFIG_KEY, RESPONSE_REVIEW_TABLE_CONFIG_KEY,
+    SCORING_ROW_SOURCE_CONFIG_KEY,
 )
 from .table_continuations import build_table_continuations, build_table_row_catalog
 from .preparation_rules import preparation_rule, manual_signing_submission, proof_compilation
@@ -915,10 +910,12 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
         rebuilt_reviews = {}
         for chapter in formats:
             proof = chapter.get("source_derivation", {})
-            if proof.get("rule") == RESPONSE_REVIEW_TABLE_RULE and proof.get("source_id") == document["source_id"]:
+            if proof.get("rule") == "native_pdf_preliminary_response_table_v1" and proof.get("source_id") == document["source_id"]:
                 anchor = chapter["citation"]["block_id"]
                 page = proof["physical_page"]
                 if page not in rebuilt_reviews:
+                    from .response_review_table_sources import build_response_review_table_proof, response_review_native_blocks
+
                     native = response_review_native_blocks(blocks.values(), document["source_id"], page)
                     config = {"source_id": document["source_id"], "source_sha256": document["sha256"], "physical_page": page}
                     rebuilt_reviews[page] = build_response_review_table_proof(config, native, footer_skips)
@@ -930,6 +927,8 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
                 owned_letter_ids = letter_ids[:12]
                 continuation = chapter.get("source_continuation_derivation")
                 if continuation is not None:
+                    from .response_letter_sources import build_response_letter_proof
+
                     rebuilt_letter = build_response_letter_proof(continuation, rebuilt_reviews[page])
                     if (anchor != letter_ids[0] or rebuilt_letter != continuation or
                             continuation["heading_block_id"] != anchor):
@@ -1335,7 +1334,8 @@ def _remote_format_resolution(requirement, chapter, ledger, blocks, windows, doc
             "format_source_coverage": copy.deepcopy(rows), "full_N2_coverage_sha256": _hash(coverage)}
 
 
-def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict) -> dict:
+def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *,
+             legacy_sources: bool | None = None) -> dict:
     """N3: freeze an automatic PreparedBid; never let a model fill values."""
     manifest = _json(manifest)
     source_manifest = copy.deepcopy(manifest)
@@ -1359,8 +1359,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
     if CONTRACT_CLAUSE_INDEX_OUTPUT_KEY in extracted:
         indexes = build_contract_clause_indexes(documents, blocks)
         _fail(extracted[CONTRACT_CLAUSE_INDEX_OUTPUT_KEY] != indexes, "EXTRACTION_CONTRACT_CLAUSE_INDEX_MISMATCH")
+    if legacy_sources is None:
+        legacy_sources = bool(historical_extraction_keys({"extraction": frozen_window_config}))
     windows, denominator = _windows(documents, blocks, frozen_window_config, manifest=source_manifest,
-                                   contract_clause_indexes=indexes)
+                                   contract_clause_indexes=indexes, legacy_sources=legacy_sources)
     expected_coverage = {"status": "complete", "semantic_review": "requires_source_review", "tender_unit_count": len(denominator), "window_count": len(windows),
                          "completed_window_count": len(windows), "units": denominator}
     for row in denominator:

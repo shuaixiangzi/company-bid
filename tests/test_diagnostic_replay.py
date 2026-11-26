@@ -244,6 +244,9 @@ def target_run(source, *, spec=None, options_change=None, value_change=None,
     if value_change:
         value_change(value)
     calls, gateways = [], []
+    legacy_sources = source.get("legacy_sources", False)
+    if legacy_sources and purpose == "diagnostic_replay":
+        purpose = "legacy_diagnostic_replay"
 
     def send(endpoint, payload, secret, timeout):
         calls.append(copy.deepcopy(payload))
@@ -255,7 +258,7 @@ def target_run(source, *, spec=None, options_change=None, value_change=None,
               "extraction": source.get("extraction", {}), "debug_capture": True}
 
     def execute(ctx, data):
-        gateway = JsonTaskGateway(options, transport=send, diagnostic_replay=spec)
+        gateway = JsonTaskGateway(options, transport=send, diagnostic_replay=spec, legacy_sources=legacy_sources)
         gateways.append(gateway)
         if preflight:
             gateway.preflight(ctx, data)
@@ -302,6 +305,7 @@ def failed_without_http(result):
 @pytest.fixture
 def source_failed_cell_wrap(tmp_path, monkeypatch):
     source = make_source_run(tmp_path, monkeypatch, failed_first=True, two_windows=True, failed_cell_label=True)
+    source["legacy_sources"] = True
     root = source["executor"].store.run_dir(source["run"])
     terminal = next(row for row in rows(root / "events.jsonl") if row["event"] == "call.failed")
     source["extraction"] = {**source["extraction"], "failed_cell_wrap_replay": {
@@ -414,7 +418,7 @@ def test_failed_cell_wrap_cannot_buy_a_request_when_binding_or_evidence_invalid(
 
 
 def test_invalid_illustration_region_stops_mixed_preflight_before_an_unbound_window(source_run):
-    source = {**source_run, "extraction": {**source_run.get("extraction", {}),
+    source = {**source_run, "legacy_sources": True, "extraction": {**source_run.get("extraction", {}),
                                             "illustrative_ocr_regions": [{"source_id": "unbound"}]}}
     spec = {**replay_config(source), "bindings": {}}
     result = target_run(source, spec=spec)
@@ -423,7 +427,7 @@ def test_invalid_illustration_region_stops_mixed_preflight_before_an_unbound_win
 
 
 def test_mixed_replay_resolves_origin_with_its_own_region_scope(source_run, monkeypatch):
-    source = {**source_run, "extraction": {**source_run.get("extraction", {}), "illustrative_ocr_regions": []}}
+    source = {**source_run, "legacy_sources": True, "extraction": {**source_run.get("extraction", {}), "illustrative_ocr_regions": []}}
     manifests = []
     original = extraction.illustration_source_uses
 
