@@ -1,0 +1,613 @@
+"""Independent tender-requirement recall and conservative plan coverage checks."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .document_map import DocumentMapV1
+from .source_item_review import _citation_ranges
+from .storage import digest
+
+
+AUDIT_VERSION = "high-risk-audit-v1"
+AUDIT_UNIT = "n3-high-risk-audit"
+EXTRACT_TASK = "extract_high_risk_checklist"
+VERIFY_TASK = "verify_high_risk_equivalence"
+MAX_EXTRACT_CALLS = 3
+_FALLBACK_PAGE_LIMIT = 25
+_DEFAULT_INPUT_LIMIT = 24000
+_VERIFY_LIMIT = 12
+_RISK_ZONE_ROLES = {"qualification", "evaluation_scoring", "notice_or_bidder_info"}
+
+RiskType = Literal[
+    "disqualification_gate", "qualification_requirement", "scoring_criterion",
+    "quotation_or_price_cap", "personnel_or_social_security", "signing_or_authorization",
+    "mandatory_certificate_or_screenshot",
+]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class AuditSourceSelection(_Strict):
+    block_id: str = Field(min_length=1)
+    row: int | None = Field(default=None, ge=0)
+    column: int | None = Field(default=None, ge=0)
+    quote: str = Field(min_length=1)
+
+
+class HighRiskChecklistItem(_Strict):
+    risk_type: RiskType
+    summary: str = Field(min_length=1, max_length=60)
+    source_block_ids: list[str] = Field(min_length=1, max_length=24)
+    source_spans: list[AuditSourceSelection] = Field(min_length=1, max_length=48)
+    key_constraints: list[str] = Field(max_length=48)
+
+
+class _Checklist(_Strict):
+    items: list[HighRiskChecklistItem]
+
+
+class _EquivalenceClaim(_Strict):
+    audit_item_id: str
+    requirement_id: str | None
+    confidence: Literal["high", "medium", "low"]
+    rationale: str = Field(max_length=120)
+
+
+class _EquivalenceResponse(_Strict):
+    claims: list[_EquivalenceClaim]
+
+
+class HighRiskAuditError(ValueError):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def _require(condition, code):
+    if not condition:
+        raise HighRiskAuditError(code)
+
+
+def _strict(model, value):
+    try:
+        return model.model_validate(value)
+    except ValidationError:
+        raise HighRiskAuditError("HIGH_RISK_AUDIT_SCHEMA_INVALID") from None
+
+
+_RISK_TERMS = (
+    ("disqualification_gate", re.compile(r"废标|无效(?:投标|响应)|否决|不予(?:受理|评审)|不得参加|拒收")),
+    ("quotation_or_price_cap", re.compile(r"最高(?:投标)?限价|(?:报价|投标)上限|控制价|报价(?:金额|不得|超过)|总价不得")),
+    ("personnel_or_social_security", re.compile(r"社保|社会保险|养老保险|劳动合同|退休返聘|项目经理|项目负责人|技术负责人|拟派人员")),
+    ("signing_or_authorization", re.compile(r"签字|签名|签章|盖章|授权委托|密封|封装|法定代表人")),
+    ("mandatory_certificate_or_screenshot", re.compile(r"许可证|证书|营业执照|截图|证件|资质|信用记录")),
+    ("qualification_requirement", re.compile(r"资格(?:审查|条件|要求)|业绩|联合体|独立法人|失信|财务报告")),
+    ("scoring_criterion", re.compile(r"评分|得分|扣分|加分|[满上限最高]{1,3}\s*\d+\s*分")),
+)
+_OPERATIVE = re.compile(r"必须|应当|应(?:具备|提供|提交|满足|有)|须|不得|不予|无效|拒收|至少|不低于|不高于|"
+                        r"不少于|不超过|加\s*\d|扣\s*\d|得\s*\d|近\s*[一二两三四五六七八九十\d]")
+_LITERAL = re.compile(r"(?:[不未无](?:得|予|可|能|满(?:足)?|少于|低于|超过|高于|具有|提供|符合|允许)|"
+                      r"至少|至多|仅限|同时|或|且|除外|除非|否则|废标|否决|无效|"
+                      r"(?:[0-9０-９]+(?:[.．,，][0-9０-９]+)*(?:\s*(?:个(?:月|工作日)|工作日|小时|分钟|亿元|万元|"
+                      r"年|月|日|时|人|次|份|项|元|分|[%％‰]|级|等))?|"
+                      r"[一二两三四五六七八九十百千万]+\s*(?:个月|工作日|小时|万元|年|月|日|人|次|份|项|元|分|级))|"
+                      r"项目经理|项目负责人|技术负责人|现场人员|退休返聘|社会保险|社保|劳动合同|法定代表人|"
+                      r"营业执照|授权委托书|信用记录|签字|签章|盖章|截图)")
+_CLAUSE_BOUNDARY = re.compile(r"[。；;]")
+_NUMBERED_RULE = re.compile(r"^\s*(?:[（(][一二三四五六七八九十\d]+[）)]|[一二三四五六七八九十\d]+[.．、])\s*\S")
+
+
+def _compact(value: str) -> str:
+    return "".join(value.split())
+
+
+def _index_source(parsed: dict) -> dict[str, dict]:
+    _require(parsed.get("coverage", {}).get("required_complete") is not False, "TENDER_READING_INCOMPLETE")
+    blocks = {}
+    for document in parsed.get("documents", []):
+        if document["role"] != "tender":
+            continue
+        for logical_page, unit in enumerate(document["units"], 1):
+            coverage = unit.get("coverage", {})
+            _require(coverage.get("status", "read") in {"read", "empty"} and not coverage.get("unread_objects"),
+                     "TENDER_READING_INCOMPLETE")
+            for raw in unit["blocks"]:
+                block_id = raw["block_id"]
+                _require(block_id not in blocks and raw["source_id"] == document["source_id"],
+                         "HIGH_RISK_AUDIT_SOURCE_INVALID")
+                block = {**raw, "page": unit.get("page"), "logical_page": logical_page,
+                         "source_sha256": document["sha256"], "ordinal": len(blocks)}
+                if block["kind"] == "table":
+                    block["text"] = "\n".join("\t".join(row) for row in block["rows"])
+                blocks[block_id] = block
+    return blocks
+
+
+def _scope(blocks, document_map):
+    selected, coverage_roles, excluded = {}, defaultdict(set), set()
+    if document_map is not None:
+        outline = _strict(DocumentMapV1, document_map)
+        _require(outline.required_reading_complete, "TENDER_READING_INCOMPLETE")
+        ordered = list(blocks)
+        illustrated = {image.block_id for image in outline.illustration_blocks}
+        for zone in outline.document_zones:
+            _require(not zone.reading_incomplete, "TENDER_READING_INCOMPLETE")
+            first, last = blocks.get(zone.start_block_id), blocks.get(zone.end_block_id)
+            _require(first is not None and last is not None and first["source_id"] == last["source_id"]
+                     and first["ordinal"] <= last["ordinal"], "HIGH_RISK_AUDIT_MAP_SOURCE_INVALID")
+            zone_blocks = ordered[first["ordinal"]:last["ordinal"] + 1]
+            if zone.zone_role in {"cover", "toc"}:
+                excluded.update(zone_blocks)
+                continue
+            if not zone.is_high_risk_audit_scope and zone.zone_role not in _RISK_ZONE_ROLES:
+                continue
+            coverage_roles[first["source_id"]].add(zone.zone_role)
+            for block_id in zone_blocks:
+                if block_id not in illustrated and blocks[block_id]["kind"] in {"paragraph", "table"}:
+                    selected[block_id] = zone.zone_role
+    fallback_sources = {block["source_id"] for block in blocks.values() if not _RISK_ZONE_ROLES <= coverage_roles[block["source_id"]]}
+    if fallback_sources:
+        hit_pages = {(item["source_id"], item["page"] or item["logical_page"])
+                     for block_id, item in blocks.items()
+                     if block_id not in excluded and item["source_id"] in fallback_sources
+                     and (item["page"] or item["logical_page"]) <= _FALLBACK_PAGE_LIMIT
+                     and item["kind"] in {"paragraph", "table"}
+                     and any(pattern.search(item.get("text", "")) for _, pattern in _RISK_TERMS)}
+        for block_id, item in blocks.items():
+            if (block_id not in excluded and item["kind"] in {"paragraph", "table"} and
+                    (item["source_id"], item["page"] or item["logical_page"]) in hit_pages):
+                selected.setdefault(block_id, "audit_scope_fallback")
+    return {block_id: selected[block_id] for block_id in blocks if block_id in selected}, bool(fallback_sources)
+
+
+def _cell_text(block, row, column):
+    if block["kind"] == "table":
+        _require(row is not None and column is not None and row < len(block["rows"])
+                 and column < len(block["rows"][row]), "HIGH_RISK_AUDIT_CELL_INVALID")
+        return block["rows"][row][column]
+    _require(block["kind"] == "paragraph" and row is None and column is None, "HIGH_RISK_AUDIT_CELL_INVALID")
+    return block.get("text", "")
+
+
+def _interval(text: str, quote: str) -> tuple[int, int]:
+    start = text.find(quote)
+    _require(bool(quote.strip()) and start >= 0 and text.find(quote, start + 1) < 0,
+             "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE")
+    return start, start + len(quote)
+
+
+def _clause_span(text, start, stop):
+    preceding = max((match.end() for match in _CLAUSE_BOUNDARY.finditer(text, 0, start)), default=0)
+    boundary = _CLAUSE_BOUNDARY.search(text, max(start, stop - 1))
+    following = boundary.end() if boundary else len(text)
+    while preceding < start and text[preceding].isspace():
+        preceding += 1
+    while following > stop and text[following - 1].isspace():
+        following -= 1
+    return preceding, following
+
+
+def _ground_item(item: HighRiskChecklistItem, blocks, allowed) -> dict:
+    locations = []
+    for selection in item.source_spans:
+        _require(selection.block_id in allowed and selection.block_id in blocks, "HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE")
+        block = blocks[selection.block_id]
+        text = _cell_text(block, selection.row, selection.column)
+        start, stop = _interval(text, selection.quote)
+        clause_start, clause_stop = _clause_span(text, start, stop)
+        locations.append({"block_id": block["block_id"], "source_id": block["source_id"],
+                          "source_sha256": block["source_sha256"], "locator": block["locator"], "page": block["page"],
+                          "row": selection.row, "column": selection.column, "start_char": start, "end_char": stop,
+                          "quote": selection.quote, "clause_start_char": clause_start,
+                          "clause_end_char": clause_stop, "clause_quote": text[clause_start:clause_stop]})
+    reference_ids = list(dict.fromkeys(location["block_id"] for location in locations))
+    _require(reference_ids == item.source_block_ids and len({location["source_id"] for location in locations}) == 1
+             and reference_ids == sorted(reference_ids, key=lambda block_id: blocks[block_id]["ordinal"]),
+             "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
+    order = [(blocks[loc["block_id"]]["ordinal"], loc["row"] if loc["row"] is not None else -1,
+              loc["column"] if loc["column"] is not None else -1, loc["start_char"], loc["end_char"]) for loc in locations]
+    _require(order == sorted(set(order)), "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
+    excerpts = [location["clause_quote"] for location in locations]
+    literal_constraints = [match.group() for text in excerpts for match in _LITERAL.finditer(text)]
+    for constraint in item.key_constraints:
+        _require(bool(constraint.strip()) and any(constraint in text for text in excerpts),
+                 "HIGH_RISK_AUDIT_CONSTRAINT_UNGROUNDED")
+    proof = [[row["block_id"], row["row"], row["column"], row["clause_start_char"], row["clause_end_char"]]
+             for row in locations]
+    return {"audit_item_id": "AUD-" + digest([item.risk_type, proof])[:24], "risk_type": item.risk_type,
+            "summary": " ".join(excerpts[0].split())[:60], "proposed_summary": item.summary,
+            "source_block_ids": reference_ids, "locations": locations,
+            "key_constraints": list(dict.fromkeys([*item.key_constraints, *literal_constraints]))}
+
+
+def _risk_type(text: str, zone_role: str) -> RiskType | None:
+    for kind, pattern in _RISK_TERMS:
+        if pattern.search(text):
+            return kind
+    if zone_role == "qualification" and (_OPERATIVE.search(text) or _NUMBERED_RULE.match(text)):
+        return "qualification_requirement"
+    if zone_role == "evaluation_scoring" and _OPERATIVE.search(text):
+        return "scoring_criterion"
+    return None
+
+
+def _wire_item(kind, block_id, selections):
+    return HighRiskChecklistItem(risk_type=kind, summary=" ".join(selections[0].quote.split())[:60],
+                                 source_block_ids=[block_id], source_spans=selections, key_constraints=[])
+
+
+def _fallback_items(blocks, scope):
+    for block_id, role in scope.items():
+        block = blocks[block_id]
+        if block["kind"] == "paragraph":
+            text = block.get("text", "").strip()
+            kind = _risk_type(text, role)
+            if kind is not None and (_OPERATIVE.search(text) or _RISK_TERMS[0][1].search(text)
+                                     or role == "qualification" and _NUMBERED_RULE.match(text)):
+                yield _wire_item(kind, block_id, [AuditSourceSelection(block_id=block_id, quote=text)])
+        elif block["kind"] == "table":
+            for row_number, row in enumerate(block["rows"]):
+                joined = " ".join(row)
+                kind = _risk_type(joined, role)
+                if kind is None or not (_OPERATIVE.search(joined) or _RISK_TERMS[0][1].search(joined)):
+                    continue
+                selections = [AuditSourceSelection(block_id=block_id, row=row_number, column=column, quote=cell)
+                              for column, cell in enumerate(row) if cell.strip()]
+                if 0 < len(selections) <= 48:
+                    yield _wire_item(kind, block_id, selections)
+
+
+_EXTRACT_INSTRUCTIONS = (
+    "独立核对招标文件中会导致废标、关键扣分、资格不符、报价超限或签章/密封错误的条款。"
+    "sources 每项为 [原文块ID, 原件ID, 物理页码, 行号或null, 列号或null, 原文]，表格坐标从0开始。"
+    "source_spans 选择完全可见的原文单元，分别填写块ID、原文逐字引文和原生表格坐标。"
+    "跨块的共同条件、岗位、否定、数字、单位、年限、例外和证书名都需保留并各自引用。"
+    "source_block_ids 是引用块按原序去重的列表。key_constraints 仅填写所引单元内逐字出现的约束。"
+    "示意案例、表头自身、空栏和非当前招标事实不能列为操作要求。"
+)
+_VERIFY_INSTRUCTIONS = (
+    "仅复核给定的疑点与候选原要求是否同一要求，逐项对齐适用主体、条件、数字和单位、否定及例外。"
+    "仅在等价明确时返回对应 requirement_id；否则返回 null。不允许补写公司事实或生成替代要求。"
+)
+
+
+def _json_chars(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def _coord(location):
+    return location["block_id"], location["row"], location["column"]
+
+
+def _source_rows(blocks, scope):
+    for block_id in scope:
+        block = blocks[block_id]
+        base = [block_id, block["source_id"], block["page"]]
+        if block["kind"] == "paragraph" and block.get("text", "").strip():
+            yield [*base, None, None, block["text"]]
+        elif block["kind"] == "table":
+            for row, cells in enumerate(block["rows"]):
+                for column, text in enumerate(cells):
+                    if text.strip():
+                        yield [*base, row, column, text]
+
+
+def _extraction_payloads(blocks, scope, limit):
+    rows = list(_source_rows(blocks, scope))
+    base = {"producer_version": AUDIT_VERSION, "task_instructions": _EXTRACT_INSTRUCTIONS,
+            "output_contract": _Checklist.model_json_schema()}
+    room = limit - _json_chars({**base, "task_type": EXTRACT_TASK, "sources": [], "batch": MAX_EXTRACT_CALLS})
+    _require(not rows or room > 0, "HIGH_RISK_AUDIT_INPUT_BUDGET_EXCEEDED")
+    packets = []
+    packet, spent = [], 0
+    # Pack one paragraph or native table row together whenever possible.
+    # Explicitly report parts omitted by the global request ceiling.
+    groups = []
+    for row in rows:
+        key = row[0], row[3]
+        if groups and groups[-1][0] == key:
+            groups[-1][1].append(row)
+        else:
+            groups.append((key, [row]))
+    for _, group in groups:
+        size = sum(_json_chars(row) + 2 for row in group)
+        if size > room:
+            continue
+        if spent + size > room:
+            packets.append(packet)
+            if len(packets) >= MAX_EXTRACT_CALLS:
+                packet, spent = [], 0
+                break
+            packet, spent = [], 0
+        packet.extend(group)
+        spent += size
+    if packet and len(packets) < MAX_EXTRACT_CALLS:
+        packets.append(packet)
+    included_coords = {(row[0], row[3], row[4]) for packet in packets for row in packet}
+    omitted = [{"block_id": row[0], "page": row[2], "row": row[3], "column": row[4]}
+               for row in rows if (row[0], row[3], row[4]) not in included_coords]
+    return [{**base, "batch": index, "sources": packet} for index, packet in enumerate(packets, 1)], omitted
+
+
+def _located_items(values, blocks, scope, allowed_parts=None):
+    items = []
+    for value in values:
+        item = _ground_item(value, blocks, scope)
+        if allowed_parts is not None:
+            _require(all(_coord(location) in allowed_parts for location in item["locations"]),
+                     "HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE")
+        items.append(item)
+    return items
+
+
+def _run_extraction(ctx, call_json, requests, blocks, scope):
+    items = []
+    for payload in requests:
+        unit_id = f"{AUDIT_UNIT}-extract-{payload['batch']:02d}"
+        selected = {(row[0], row[3], row[4]) for row in payload["sources"]}
+
+        def validate(value):
+            candidate = _strict(_Checklist, value)
+            _located_items(candidate.items, blocks, scope, selected)
+            return candidate.model_dump(mode="json")
+
+        checkpoint = ctx.run_unit(unit_id, {"producer_version": AUDIT_VERSION, "request_sha256": digest(payload)},
+                                  lambda: validate(call_json(ctx, EXTRACT_TASK, unit_id, payload, validate)))
+        items.extend(_located_items(_strict(_Checklist, checkpoint).items, blocks, scope, selected))
+    return items
+
+
+def _placement_index(plan) -> tuple[dict, dict]:
+    prepared = plan.get("prepared", plan)
+    by_id = {item["requirement_id"]: item for item in prepared.get("requirements", [])}
+    landed = defaultdict(list)
+
+    def record(item, kind, identity):
+        for rid in item.get("requirement_refs", item.get("requirement_ids", [])):
+            if rid in by_id:
+                landed[rid].append({"kind": kind, "placement_id": item[identity],
+                                    "section_id": item.get("section_id")})
+
+    visible = {item["section_id"] for item in prepared.get("sections", []) if item.get("render_body", True)}
+    for section in prepared.get("sections", []):
+        if section["section_id"] not in visible:
+            continue
+        refs = section.get("requirement_refs", [])
+        if len(refs) == 1 and (section.get("fixed_content") or section.get("fact_refs")):
+            record(section, "section", "section_id")
+        for task in section.get("writing_tasks", []):
+            record({**task, "section_id": section["section_id"]}, "writing_task", "unit_id")
+    for key, kind, id_key in (("tables", "table", "table_id"), ("attachments", "attachment", "attachment_id"),
+                              ("issues", "issue", "issue_id")):
+        for item in prepared.get(key, []):
+            if item.get("section_id") in visible:
+                record(item, kind, id_key)
+    for item in prepared.get("review_actions", []):
+        refs = item.get("requirement_refs", [])
+        if len(refs) == 1 and refs[0] in by_id and item.get("instruction") and (
+            _compact(item.get("source_requirement", "")) == _compact(by_id[refs[0]]["text"])
+        ):
+            record(item, "review_action", "action_id")
+    for item in plan.get("project_questions", prepared.get("project_questions", [])):
+        if item.get("key"):
+            record(item, "project_question", "key")
+    return by_id, landed
+
+
+def _citations_index(requirements, blocks):
+    required = {}
+    by_block = defaultdict(set)
+    for requirement in requirements:
+        rid = requirement["requirement_id"]
+        _require(rid not in required, "HIGH_RISK_AUDIT_REQUIREMENT_ID_DUPLICATE")
+        required[rid] = requirement, defaultdict(list)
+        if requirement.get("ignored"):
+            continue
+        for citation in requirement.get("citations", []):
+            valid = True
+            try:
+                block = blocks.get(citation["block_id"])
+                ids = citation.get("block_ids") or [citation["block_id"]]
+                valid = (block is not None and all(item in blocks and blocks[item]["source_id"] == citation["source_id"]
+                                                  for item in ids)
+                         and block["locator"] == citation["locator"] and citation["quote"] == requirement["text"])
+                ranges = _citation_ranges(citation, blocks) if valid else {}
+            except (KeyError, TypeError, IndexError):
+                valid, ranges = False, {}
+            _require(valid and bool(ranges), "HIGH_RISK_AUDIT_REQUIREMENT_CITATION_INVALID")
+            for coord, span in ranges.items():
+                by_block[coord[0]].add(rid)
+                required[rid][1][coord].append(span)
+    return required, by_block
+
+
+def _located_in(location, ranges):
+    start, stop = location["clause_start_char"], location["clause_end_char"]
+    for left, right in sorted(ranges.get(_coord(location), [])):
+        if left > start:
+            break
+        start = max(start, right)
+        if start >= stop:
+            return True
+    return False
+
+
+def _overlaps(location, ranges):
+    start, stop = location["clause_start_char"], location["clause_end_char"]
+    return any(start < right and left < stop for left, right in ranges.get(_coord(location), []))
+
+
+def _constraints_in(item, text):
+    compact = _compact(text)
+    return all(_compact(value) in compact for value in item["key_constraints"])
+
+
+def _compatible_placement(item, requirement, placements):
+    actionable = {"table", "attachment", "issue", "section", "writing_task", "project_question"}
+    if item["risk_type"] in {"signing_or_authorization", "quotation_or_price_cap", "disqualification_gate"}:
+        actionable.add("review_action")
+    if requirement.get("category") == "procedure" or requirement.get("response_mode") == "procedure":
+        actionable &= {"review_action", "project_question", "issue"}
+    return [placement for placement in placements if placement["kind"] in actionable]
+
+
+def _compare(items, indexed, by_block, planned, landed):
+    results = []
+    for item in items:
+        nearby = set().union(*(by_block[block_id] for block_id in item["source_block_ids"]))
+        refs = sorted(rid for rid in nearby if any(_overlaps(location, indexed[rid][1]) for location in item["locations"]))
+        exact = []
+        for rid in refs:
+            requirement, ranges = indexed[rid]
+            if all(_located_in(location, ranges) for location in item["locations"]) and _constraints_in(item, requirement["text"]):
+                exact.append(rid)
+        placements = [dict(place, requirement_id=rid) for rid in exact if rid in planned
+                      and _compact(indexed[rid][0]["text"]) == _compact(planned[rid]["text"])
+                      for place in _compatible_placement(item, indexed[rid][0], landed[rid])]
+        if placements:
+            status, reason = "covered", "source_scope_constraints_and_plan_placement"
+        elif exact:
+            status, reason = "weakly_covered", "source_scope_without_concrete_plan_placement"
+        else:
+            status, reason = "critical_gap", "source_clause_or_constraint_missing_from_n2"
+        results.append({**item, "status": status, "reason": reason, "requirement_refs": exact or refs, "placements": placements})
+    return results
+
+
+def _equivalence_candidates(item, indexed, planned, landed):
+    full_clause = _compact("\n".join(location["clause_quote"] for location in item["locations"]))
+    candidates = []
+    for rid, (requirement, ranges) in indexed.items():
+        if (not ranges or rid not in planned or rid in item["requirement_refs"] or
+                _compact(requirement["text"]) != full_clause or _compact(planned[rid]["text"]) != full_clause
+                or not _constraints_in(item, requirement["text"])):
+            continue
+        placements = _compatible_placement(item, requirement, landed[rid])
+        if placements and not set(item["source_block_ids"]).intersection(key[0] for key in ranges):
+            candidates.append({"requirement_id": rid, "requirement": requirement["text"],
+                               "placements": placements, "source_block_ids": sorted({key[0] for key in ranges})})
+    return candidates
+
+
+def _verify(ctx, call_json, results, indexed, planned, landed, limit):
+    base = {"producer_version": AUDIT_VERSION, "task_instructions": _VERIFY_INSTRUCTIONS,
+            "output_contract": _EquivalenceResponse.model_json_schema(), "items": []}
+    allowed = {}
+    for item in results:
+        if item["status"] == "covered":
+            continue
+        candidates = _equivalence_candidates(item, indexed, planned, landed)
+        if not candidates:
+            continue
+        row = {"audit_item_id": item["audit_item_id"], "risk_type": item["risk_type"], "key_constraints": item["key_constraints"],
+               "source_excerpts": item["locations"], "candidates": candidates}
+        if len(allowed) < _VERIFY_LIMIT and _json_chars({**base, "task_type": VERIFY_TASK, "items": [*base["items"], row]}) <= limit:
+            base["items"].append(row)
+            allowed[item["audit_item_id"]] = {candidate["requirement_id"]: candidate for candidate in candidates}
+    if not allowed:
+        return False
+
+    def validate(value):
+        return _strict(_EquivalenceResponse, value).model_dump(mode="json")
+
+    unit = f"{AUDIT_UNIT}-verify"
+    response = ctx.run_unit(unit, {"producer_version": AUDIT_VERSION, "request_sha256": digest(base)},
+                            lambda: validate(call_json(ctx, VERIFY_TASK, unit, base, validate)))
+    seen = defaultdict(list)
+    for claim in _strict(_EquivalenceResponse, response).claims:
+        seen[claim.audit_item_id].append(claim)
+    for item in results:
+        claims = seen[item["audit_item_id"]]
+        if len(claims) != 1 or claims[0].confidence != "high":
+            continue
+        lookup = allowed.get(item["audit_item_id"], {})
+        proof = lookup.get(claims[0].requirement_id)
+        if proof:
+            item.update(status="covered_elsewhere", reason="equivalent_frozen_clause_with_concrete_plan_placement",
+                        equivalence_proof=proof)
+    return True
+
+
+_ACTION = {
+    "disqualification_gate": "逐项比对原文否决条件与标书及递交资料，确认每个前提均有明确处理。",
+    "qualification_requirement": "核对原件资格条件、对应证明和实际适用范围，确认标书中有明确落点。",
+    "scoring_criterion": "按原表逐项核对评分条件、分值和响应位置，处理尚未覆盖的条件。",
+    "quotation_or_price_cap": "核对原文限价、计价范围与单位，并核对最终报价表。",
+    "personnel_or_social_security": "按岗位、用工方式和时间范围核对拟派人员及相应证明。",
+    "signing_or_authorization": "核对签署人、授权、盖章和递交范围，按原件要求办理。",
+    "mandatory_certificate_or_screenshot": "核对证件或截图原件、适用范围、有效期及标书中的证明落点。",
+}
+
+
+def _findings(items):
+    findings = []
+    for item in items:
+        if item["status"] not in {"critical_gap", "weakly_covered"}:
+            continue
+        findings.append({"finding_id": f"G-{len(findings) + 1:03d}", "audit_item_id": item["audit_item_id"],
+                         "status": item["status"], "risk_type": item["risk_type"], "reason": item["reason"],
+                         "title": item["summary"], "action": _ACTION[item["risk_type"]],
+                         "quote": "\n".join(location["clause_quote"] for location in item["locations"]),
+                         "locations": item["locations"], "source_block_ids": item["source_block_ids"],
+                         "source_refs": [], "requirement_refs": item["requirement_refs"], "section_ids": [],
+                         "key_constraints": item["key_constraints"]})
+    return findings
+
+
+def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_json=None, annotated_items=None, verify=False) -> dict:
+    """Audit frozen tender requirements after deriving an independent source checklist."""
+    blocks = _index_source(parsed)
+    scope, scope_fallback = _scope(blocks, document_map)
+    options = getattr(call_json, "options", {})
+    limit = options.get("max_input_chars", _DEFAULT_INPUT_LIMIT)
+    _require(type(limit) is int and 0 < limit <= 100000, "HIGH_RISK_AUDIT_INPUT_LIMIT_INVALID")
+    mode = "offline_annotations" if annotated_items is not None else "independent_provider" if call_json else "rule_preview"
+    requests, omitted = _extraction_payloads(blocks, scope, limit) if mode == "independent_provider" else ([], [])
+    annotations = _strict(_Checklist, {"items": annotated_items}) if annotated_items is not None else None
+    input_data = {"producer_version": AUDIT_VERSION, "source_sha256": digest(parsed),
+                  "map_sha256": digest(document_map), "requirements_sha256": digest(requirements),
+                  "plan_sha256": digest(plan), "mode": mode, "verify": bool(verify and call_json),
+                  "annotation_sha256": digest(annotations.model_dump(mode="json")) if annotations else None,
+                  "request_sha256s": [digest(payload) for payload in requests]}
+
+    def execute():
+        indexed, by_block = _citations_index(requirements, blocks)
+        planned, landed = _placement_index(plan)
+        if annotations is not None:
+            items = _located_items(annotations.items, blocks, scope)
+        elif call_json is not None:
+            items = _run_extraction(ctx, call_json, requests, blocks, scope)
+        else:
+            items = _located_items(_fallback_items(blocks, scope), blocks, scope)
+        unique = {}
+        for item in items:
+            identity = item["audit_item_id"]
+            if identity in unique:
+                unique[identity]["key_constraints"] = list(dict.fromkeys([
+                    *unique[identity]["key_constraints"], *item["key_constraints"]]))
+            else:
+                unique[identity] = item
+        ordered = sorted(unique.values(), key=lambda item: (blocks[item["source_block_ids"][0]]["ordinal"],
+                         item["locations"][0]["row"] or 0, item["locations"][0]["start_char"], item["risk_type"]))
+        results = _compare(ordered, indexed, by_block, planned, landed)
+        verified = bool(verify and call_json and _verify(ctx, call_json, results, indexed, planned, landed, limit))
+        findings = _findings(results)
+        partial = mode != "independent_provider" or scope_fallback or bool(omitted) or not scope or not results
+        report = {"schema_version": AUDIT_VERSION, "status": "ok_with_issues" if findings or partial else "ok",
+                  "scope_status": "partial_scope" if partial else "selected_scope_audited",
+                  "semantic_review": "requires_source_review", "basis": mode, "audit_scope_fallback": scope_fallback,
+                  "scope_block_ids": list(scope), "omitted_source_parts": omitted,
+                  "extraction_call_count": len(requests), "equivalence_called": verified,
+                  "items": results, "findings": findings}
+        ctx.capture("n3-high-risk-audit-report", report)
+        return report
+
+    return ctx.run_unit(AUDIT_UNIT, input_data, execute)

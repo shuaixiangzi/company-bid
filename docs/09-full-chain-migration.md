@@ -1328,3 +1328,11 @@ v95 开账 4.0931001 USD，累计新增 0.2809281 USD。收账 4.3740282 / 6.22 
 仅处理 N3 尚存歧义，按同一事项去重，每批最多 10 项、全 run 最多 6 批。疑点、前后两页来源摘要和地图节进入一次结构化请求。程序检查证据、原题、实际表形和引用唯一性，复核失败后保留原处置和原件，传输、完整性和预算错误继续硬停。检查点保存每项建议与程序核验，不以模型结论替代来源。
 
 `python -m pytest -q tests/test_bounded_resolver.py tests/test_document_map.py tests/test_readable_source_degradation.py` 25 项通过。覆盖拒答、界外证据、置信不足、调用上限、传输失败和用实际 Executor 保存检查点。模型及 OCR 调用均为零。
+
+### Phase B3　独立高危防漏
+
+独立审计按地图选高危来源，仅向提取通道输入冻结招标原文。每个原文引用核对到页、块、行列与字符区间。程序再比对 N2 引文、关键约束和 N3 实际落点，保留弱覆盖及高危缺口。提取最多三次，跨处等价复核最多一次，程序可逐项验证等价时才撤下缺口。部分覆盖、来源投影及规则预检均有明确状态。
+
+用 `scripts/audit_frozen_high_risk.py` 验证酒泉封存的全部 59 窗，并用独立的原文资格标注作为第二通道。完整计划中目标条款为 `covered`。仅从内存中的 N2 删除该强制资格要求后，同一条原文成为 `critical_gap`，本次检出 1/1。定位、约束和历史状态不变。本轮没有模型/OCR 调用，也没有估计全本召回率。证据 `.local/n2-root-cause-audit/jiuquan-high-risk-audit-b3-deletion-release.private.local.json`，SHA-256 `d95acf445ff4f836ef1aa5f29656c4421912787d38551135de2e4527fc2fd7f5`。
+
+`python -m pytest -q tests/test_high_risk_audit.py tests/test_document_map.py tests/test_provider.py` 验证来源存在性、同行约束、错误行关联、程序事项弱覆盖、独立请求隔离及调用次数限制。实现和离线复核使用 GPT-6.2 Sol，项目 Provider 保持未调用。

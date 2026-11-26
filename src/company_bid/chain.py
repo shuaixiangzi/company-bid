@@ -114,7 +114,8 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
         structure = gateway(ctx, value)
         result = plan_bid(ctx, value["extracted"], value["parsed"], value["manifest"], gateway(ctx, value, mapping=True),
                           ctx.execution_config.get("planning", {}), legacy_sources=legacy_sources,
-                          resolver_call=structure_gateway(structure, "resolve_format_ambiguity"))
+                          resolver_call=structure_gateway(structure, "resolve_format_ambiguity"),
+                          audit_call=structure_gateway(structure, "extract_high_risk_checklist"))
         prepared = PreparedBid.model_validate(result)
         if prepared.input_kind != "automatic":
             raise ProviderFailure("AUTOMATIC_PLAN_ORIGIN_INVALID")
@@ -157,7 +158,7 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
                               "preparation_rules.py", "material_matching.py", "slots.py", "provider.py",
                               "structured.py", "native_layout.py", "source_format.py", "source_format_contracts.py",
                               "document_map.py", "document_map_usage.py", "format_review.py", "grounding.py",
-                              "bounded_resolver.py")
+                              "bounded_resolver.py", "high_risk_audit.py")
     layout_dependencies = [importlib.metadata.version(name) for name in ("pdfplumber", "pypdfium2")]
     planning_version = hashlib.sha256("|".join([planning_source, *layout_dependencies]).encode()).hexdigest()
     return [NodeSpec("N0", freeze_version, freeze, config_keys=()),

@@ -1472,7 +1472,7 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
 
 
 def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *, certified_extraction=None,
-             legacy_sources=None, resolver_call=None) -> dict:
+             legacy_sources=None, resolver_call=None, audit_call=None) -> dict:
     """N3: freeze an automatic PreparedBid; never let a model fill values."""
     manifest = _json(manifest)
     source_manifest = copy.deepcopy(manifest)
@@ -2742,6 +2742,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         scope_notices = personnel_scope_notices(personnel_items)
         register_personnel_proof_issues([*personnel_routes, *scope_notices], personnel_items, sections, tables, attachments, issues, issue)
         output = PreparedBid.model_validate(output_values).model_dump(mode="json")
+        audit = {}
+        if degrade and document_map is not None:
+            from .high_risk_audit import run_high_risk_audit
+            audit = run_high_risk_audit(ctx, parsed, document_map, extracted["requirements"], output,
+                                        call_json=audit_call, verify=config.get("verify_high_risk_equivalence", True))
         report = {"producer_version": PLANNING_VERSION, "parsed_hash": _hash(parsed),
                   "writing_refinement": writing_refinement, "response_organization": response_organization,
                   "native_response_formats": native_formats,
@@ -2758,6 +2763,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                   "document_map_format_targets": map_format_targets,
                   "format_review_findings": source_findings,
                   "bounded_format_resolver": resolver_records,
+                  "high_risk_audit": audit,
                   "instruction_handling": instruction_handling,
                   "preparation_source_rules": list(source_rules.values()),
                   "source_context_proofs": list(source_context_proofs.values()),
@@ -2783,7 +2789,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                              "review_actions": len(review_actions), "pending_review": len(review_actions),
                              "commercial_constraints": sum(action["kind"] == "commercial_constraint" for action in review_actions),
                              "procedure_actions": sum(action["kind"] == "procedure" for action in review_actions)},
-                  "coverage": extracted["coverage"], "status": "ok_with_issues" if issues or review_actions or source_findings else "ok"}
+                  "coverage": extracted["coverage"], "status": "ok_with_issues" if issues or review_actions or source_findings or
+                  audit.get("status") == "ok_with_issues" else "ok"}
         if review is not None:
             report["source_item_review"] = {"status": review["status"], "counts": review["counts"]}
         from .material_matching import material_candidate_report
