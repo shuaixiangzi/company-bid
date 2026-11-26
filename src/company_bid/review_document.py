@@ -69,15 +69,23 @@ def _material_header_suffix(line):
     return ""
 
 
-def material_review_report(ctx):
-    """Read the completed N3 unit used by this run, even after an N6-only fork."""
+def _planning_review_unit(ctx):
     n3 = next((node for node in ctx._state["nodes"] if node["key"] == "N3"), None)
     if n3 is None or n3["status"] != "succeeded":
-        return None
+        return n3, None, None
     assembly = n3["units"].get("plan-assemble")
     if assembly is None or assembly["status"] != "succeeded":
-        return None
+        return n3, None, None
     report = ctx.executor._checkpoint_data(assembly).get("report")
+    return n3, assembly, report
+
+
+def material_review_report(ctx):
+    """Read the completed N3 unit used by this run, even after an N6-only fork."""
+    return _material_review_report(*_planning_review_unit(ctx))
+
+
+def _material_review_report(n3, assembly, report):
     if not report:
         return None
     run_id = assembly["output_ref"]["path"].split("/")[1]
@@ -92,6 +100,15 @@ def material_review_report(ctx):
     return {"changes": report.get("material_recall_issue_changes", []),
             "proof_groups": report.get("material_matching", {}).get("proof_groups", []),
             "validation_failures": failed}
+
+
+def layered_review_inputs(ctx):
+    planning_unit = _planning_review_unit(ctx)
+    report = planning_unit[2] or {}
+    audit = report.get("high_risk_audit") or {}
+    return {"material_review_report": _material_review_report(*planning_unit),
+            "high_risk_findings": audit.get("findings", ()), "audit_scope_status": audit.get("scope_status", "not_run"),
+            "format_findings": report.get("format_review_findings", ())}
 
 
 def _numeric_conflict_evidence(unit, failed, sources):
@@ -388,7 +405,7 @@ def _location(source):
     return title
 
 
-def task_list_catalog(package):
+def task_list_catalog(package, *, include_source_contexts=False):
     sources={s.source_id:s for s in package.sources}
     requirements={r.requirement_id:r for r in package.requirements}
     quotes=OrderedDict()
@@ -398,7 +415,11 @@ def task_list_catalog(package):
             row["source_refs"]=list(dict.fromkeys([*row["source_refs"],*refs]))
     def req_sources(refs):
         return list(dict.fromkeys(s for rid in refs for s in requirements[rid].source_refs))
-    for r in package.requirements:add(r.text,r.source_refs)
+    for r in package.requirements:
+        add(r.text,r.source_refs)
+        if include_source_contexts:
+            for context in r.source_contexts:
+                add(context.text, context.source_refs)
     for issue in package.issues:add(issue.source_requirement,req_sources(issue.requirement_refs))
     for action in package.review_actions:
         add(action.source_requirement,action.source_refs)
@@ -433,7 +454,7 @@ def task_list_catalog(package):
             "sources":sources,"requirement_quote_ids":{r.requirement_id:ids[owner[r.text]] for r in package.requirements}}
 
 
-def mark_summary_target(paragraph, bookmarks, kind, key):
+def mark_summary_target(paragraph, bookmarks, kind, key, *, run=None):
     number = bookmarks.get((kind, key))
     if number is None:
         return
@@ -442,8 +463,12 @@ def mark_summary_target(paragraph, bookmarks, kind, key):
     start.set(qn("w:name"), f"bid_review_{number}")
     end = OxmlElement("w:bookmarkEnd")
     end.set(qn("w:id"), str(number))
-    paragraph._p.insert_element_before(start, "w:r")
-    paragraph._p.append(end)
+    if run is None:
+        paragraph._p.insert_element_before(start, "w:r")
+        paragraph._p.append(end)
+    else:
+        run._r.addprevious(start)
+        run._r.addnext(end)
 
 
 def _summary_link(paragraph, label, number, style):
@@ -668,3 +693,466 @@ def render_task_list(package, *, material_review_report=None, glyph_maps=None):
                     paragraph("以下片段的表格布局待核：原文完整保留，列及合并关系尚未可靠恢复，请回原件核对。",bold=True)
                 paragraph(fragment["text"])
     return doc,index
+
+
+_BODY_MARKER = re.compile(r"【待补\s+(M-[0-9]{3,})(?:\s*[:：][^】]*)?】")
+_NATIVE_MARKER = re.compile(r"M-[0-9]{3,}")
+
+
+def _body_issue_ids(document, package):
+    """Compare rendered markers with issue ownership before publishing either file."""
+    from .rendering import RenderingError
+
+    response_sections = {section.section_id for section in package.sections
+                         if section.document_role == "response" and section.render_body}
+    expected = {issue.issue_id for issue in package.issues if issue.section_id in response_sections}
+    rendered, printed_brackets = set(), set()
+    for paragraph in document.element.body.xpath(".//w:p"):
+        printed_brackets.update(_BODY_MARKER.findall("".join(paragraph.xpath("./w:r/w:t/text()"))))
+        for run in paragraph.xpath("./w:r[w:rPr/w:color[@w:val='A80000']]"):
+            marker = "".join(run.xpath("./w:t/text()")).strip()
+            if _NATIVE_MARKER.fullmatch(marker):
+                rendered.add(marker)
+            else:
+                rendered.update(_BODY_MARKER.findall(marker))
+    if rendered != expected or printed_brackets - expected:
+        raise RenderingError("REVIEW_BODY_ISSUE_MARKER_MISMATCH")
+    return rendered
+
+
+def _brief(text, limit):
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _table_slots(section, issue_id):
+    result = []
+    for block in section.blocks:
+        if block.kind != "table":
+            continue
+        table = block.table
+        for row_number, row in enumerate(table.rows, 1):
+            for column_number, (cell, label) in enumerate(zip(row, table.columns), 1):
+                if issue_id in cell.issue_refs:
+                    if re.fullmatch(r"(?:第\s*\d+\s*列|(?:原列\s*|col|C)\d+)", label, re.I):
+                        header_cells = [header[column_number - 1].text.strip() for header in
+                                        table.rows[:table.repeat_header_rows] if not table.header_from_columns]
+                        label = next((text for text in reversed(header_cells) if text), f"第{column_number}列")
+                    result.append({"table_id": table.table_id, "table_title": table.title,
+                                   "row": row_number + int(table.header_from_columns), "column": column_number,
+                                   "field": label})
+    return result
+
+
+def _layered_rows(package, catalog, body_ids, report):
+    from .operator_summary import contract_only_issue, contract_review, pending_bucket
+    from .review_source_context import material_stage_display
+
+    sections = {section.section_id: section for section in package.sections}
+    requirements, sources = catalog["requirements"], catalog["sources"]
+    counter = {"C": 0, "P": 0, "D": 0}
+
+    def new_id(prefix):
+        counter[prefix] += 1
+        return f"{prefix}-{counter[prefix]:03d}"
+
+    changes = {change["issue_id"]: change for change in report.get("changes", ())}
+    groups = {group["group_id"]: group for group in report.get("proof_groups", ())}
+    details, appendix_issues, actions = [], [], []
+    contract_ids = {rid for section in package.sections if section.document_role == "review" and contract_review(section.title)
+                    for rid in section.requirement_refs}
+    section_order = {key: order for order, key in enumerate(sections)}
+    for issue in sorted(package.issues, key=lambda item: section_order[item.section_id]):
+        section = sections[issue.section_id]
+        original = issue.model_dump(mode="json")
+        reason, source_changes = _display_source_review_status(original, changes.get(issue.issue_id), groups,
+            report.get("validation_failures", {}), sources)
+        reason, reason_changes = _display_reason(reason)
+        reason, label_changes, material_qids = _display_material_requirement_labels(reason, issue, catalog)
+        reason, stage_changes, stage_qids = material_stage_display(reason, issue, catalog, list(changes.values()))
+        action, action_changes = _display_action(issue.action)
+        refs = list(dict.fromkeys(ref for rid in issue.requirement_refs for ref in requirements[rid].source_refs))
+        contexts = [context for rid in issue.requirement_refs for context in requirements[rid].source_contexts]
+        slots = _table_slots(section, issue.issue_id)
+        in_body = issue.issue_id in body_ids
+        contract = contract_only_issue(issue, section) and all(rid in contract_ids for rid in issue.requirement_refs)
+        trace_id = new_id("C" if contract and not in_body else "D")
+        row = {"display_id": issue.issue_id if in_body else trace_id, "appendix_id": trace_id, "issue_id": issue.issue_id,
+               "title": issue.title, "section_id": section.section_id, "section_title": section.title,
+               "bucket": pending_bucket(issue, section, requirements), "severity": issue.severity, "reason": reason,
+               "action": action, "slots": slots, "requirement_refs": issue.requirement_refs, "source_refs": refs,
+               "source_quote": issue.source_requirement, "locations": list(dict.fromkeys(_location(sources[ref]) for ref in refs)),
+               "quote_ids": list(dict.fromkeys([catalog["quote_ids"][issue.source_requirement], *material_qids, *stage_qids,
+                                               *(catalog["quote_ids"][context.text] for context in contexts)])),
+               "source_contexts": [context.model_dump(mode="json") for context in contexts],
+               "original_issue": original, "transformations": source_changes + reason_changes + label_changes + stage_changes + action_changes}
+        (details if in_body else appendix_issues).append(row)
+    for action in package.review_actions:
+        refs = list(dict.fromkeys([*action.source_refs, *(item.source_ref for item in action.source_scope_contexts)]))
+        is_contract = all(rid in contract_ids for rid in action.requirement_refs)
+        actions.append({"display_id": new_id("C" if is_contract else "P"), "action_id": action.action_id,
+                        "requirement_refs": action.requirement_refs, "source_refs": refs, "source_quote": action.source_requirement,
+                        "quote_ids": list(dict.fromkeys(catalog["quote_ids"][text] for text in
+                            [action.source_requirement, *(item.text for item in action.source_scope_contexts)])),
+                        "locations": list(dict.fromkeys(_location(sources[ref]) for ref in refs)),
+                        "original_action": action.model_dump(mode="json")})
+    return details, appendix_issues, actions, lambda: new_id("D")
+
+
+def _layered_findings(items, bucket, prefix, catalog, sections):
+    from .rendering import RenderingError
+
+    result = []
+    for item in items:
+        if bucket == "risk" and item.get("status") not in {"critical_gap", "weakly_covered"}:
+            continue
+        requirements = item.get("requirement_refs", ())
+        reported_refs = item.get("source_refs", ())
+        package_requirements = [catalog["requirements"][rid] for rid in requirements if rid in catalog["requirements"]]
+        refs = list(dict.fromkeys([*(ref for ref in reported_refs if ref in catalog["sources"]),
+                                   *(ref for requirement in package_requirements for ref in requirement.source_refs)]))
+        frozen_positions = item.get("source_positions", item.get("locations", ()))
+        reported_locations = [*item.get("source_locations", ()), *(value for value in frozen_positions if isinstance(value, str))]
+        for position in frozen_positions:
+            if isinstance(position, dict) and position.get("page"):
+                label = f"招标文件 第{position['page']}页"
+                if position.get("row") is not None and position.get("column") is not None:
+                    label += f"，第{position['row'] + 1}行第{position['column'] + 1}列"
+                reported_locations.append(label)
+            elif isinstance(position, dict) and position.get("locator"):
+                locator = position["locator"]
+                paragraph = re.search(r"paragraph\[(\d+)\]", locator)
+                table = re.search(r"table\[(\d+)\]", locator)
+                reported_locations.append(f"招标文件 第{int(paragraph[1])+1}段" if paragraph else
+                                          f"招标文件 表{int(table[1])+1}" if table else locator)
+        locations = list(dict.fromkeys([*reported_locations, *(_location(catalog["sources"][ref]) for ref in refs)]))
+        position = item.get("physical_page")
+        if position and f"招标文件 第{position}页" not in locations:
+            locations.append(f"招标文件 第{position}页")
+        title, quote, action = (item.get(key) for key in ("title", "quote", "action"))
+        ident = item.get("display_id") or item.get("finding_id") or f"{prefix}-{len(result)+1:03d}"
+        positioned_format = bucket == "format" and any(isinstance(position, dict) and position.get("locator")
+                                                        and position.get("block_id") for position in frozen_positions)
+        if not (re.fullmatch(prefix + r"-[0-9]{3,}", ident) and title and (quote or positioned_format) and action and locations
+                and (refs or item.get("source_block_ids")) and all(row["display_id"] != ident for row in result)):
+            raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+        section_ids = set(item.get("section_ids", ()))
+        section_titles = list(dict.fromkeys([*(section.title for sid, section in sections.items()
+            if sid in section_ids or (section.document_role == "response" and section.render_body and
+                                      any(rid in requirements for rid in section.requirement_refs))),
+            *(candidate["title"] for candidate in item.get("candidates", ()))]))
+        result.append({**item, "bucket": bucket, "display_id": ident, "title": title, "quote": quote,
+                       "action": action, "source_refs": refs, "locations": locations, "source_positions": frozen_positions,
+                       "section_titles": section_titles, "reported_source_refs": reported_refs})
+    return result
+
+
+def _detail_groups(details):
+    groups = {}
+    for row in details:
+        slots = row["slots"]
+        table_ids = {slot["table_id"] for slot in slots}
+        if len(table_ids) > 1:
+            disposition = (row["issue_id"],)
+        else:
+            target = ("table", slots[0]["table_id"]) if slots else ("paragraph", row["title"])
+            disposition = (target, row["severity"], row["reason"], row["action"])
+        groups.setdefault((row["section_id"], disposition), []).append(row)
+    return list(groups.values())
+
+
+def _layered_front(document, package, summary):
+    from .rendering import _font, _plain
+
+    style = package.style
+    bookmarks = {}
+
+    def ranges(paragraph, ids):
+        targets = [("issue" if ident.startswith("M-") else "appendix", ident, ident) for ident in sorted(set(ids))]
+        for index, group in enumerate(_summary_link_ranges(targets)):
+            if index:
+                paragraph.add_run("、")
+            ends = [group[0], group[-1]] if len(group) > 3 else group
+            for offset, (kind, ident, label) in enumerate(ends):
+                if offset:
+                    paragraph.add_run(" 至 " if len(group) > 3 else "、")
+                if kind == "issue":
+                    _summary_link(paragraph, label, bookmarks.setdefault((kind, ident), len(bookmarks) + 1), style)
+                else:
+                    paragraph.add_run(label)
+
+    document.add_paragraph("投标待补清单", "Title")
+    _plain(document, package.project.name, style, keep_next=True)
+    if package.synthetic:
+        _plain(document, "合成测试样本，仅用于系统验证。", style, keep_next=True)
+    document.add_paragraph("经办必办总表", "Heading 1")
+    _plain(document, "先核对高危事项，再按下表分工。M 编号可跳到本文件明细；其余编号请查《办理与诊断附录》。", style)
+    for group in summary["sections"]:
+        document.add_paragraph(group["title"], "Heading 2")
+        if group["key"] == "risk" and summary["audit_scope_status"] != "selected_scope_audited":
+            message = ("本次未执行独立高危审计，请对照招标原件逐项核查。" if summary["audit_scope_status"] == "not_run" else
+                       "本次审计仅覆盖部分来源，请对照招标原件逐项核查。")
+            _plain(document, message, style)
+        if not group["items"]:
+            if group["key"] != "risk" or summary["audit_scope_status"] == "selected_scope_audited":
+                _plain(document, "本次清单未列出此类事项。", style)
+        for item in group["items"]:
+            heading = _plain(document, "□ " + _brief(item["title"], 80), style, bold=True, keep_next=True)
+            if "quote" in item:
+                heading.clear()
+                _font(heading.add_run(f"□ {item['display_id']}　{_brief(item['title'], 70)}"), name=style.font_family,
+                      bold=True, color="A80000" if group["key"] == "risk" else None)
+                _plain(document, _brief("、".join(item["locations"][:2]) + "　" + (item["quote"] or "核对原件图像"), 145),
+                       style, keep_next=True)
+                if item.get("key_constraints"):
+                    _plain(document, "约束　" + _brief("、".join(item["key_constraints"]), 84), style, keep_next=True)
+                if item["section_titles"]:
+                    _plain(document, "相关章节　" + _brief("、".join(item["section_titles"]), 68), style, keep_next=True)
+                _plain(document, item.get("contact", "标书经办人") + "　" + _brief(item["action"], 90), style)
+                continue
+            if item.get("available"):
+                _plain(document, _brief("".join(item["available"]), 110), style, keep_next=True)
+            if item.get("next_steps"):
+                _plain(document, _brief("　".join([item.get("contact", "标书经办人"), "".join(item["next_steps"])]), 135),
+                       style, keep_next=True)
+            destinations = "、".join(item.get("destinations", ()))
+            paragraph = _plain(document, _brief(destinations, 86) + "　", style)
+            ranges(paragraph, [*item.get("display_ids", ()), *item.get("action_display_ids", ())])
+    return bookmarks
+
+
+def _layered_details(document, package, groups, bookmarks, trace):
+    from .rendering import _font, _format_table, _indent
+
+    style = package.style
+    heading = document.add_paragraph("按投标文件章节核对待补明细", "Heading 1")
+    heading.paragraph_format.page_break_before = True
+    document.add_paragraph("按编号定位正文。D 编号对应《办理与诊断附录》中的完整办理原因和招标原文。")
+    if not groups:
+        document.add_paragraph("本次投标正文暂无待补编号。")
+        return
+    table = document.add_table(rows=1, cols=3)
+    for cell, label in zip(table.rows[0].cells, ("正文编号", "章节及待补位置", "办理动作及附录")):
+        cell.text = label
+    section_id = None
+    for grouped in groups:
+        first = grouped[0]
+        numbers, location, action = table.add_row().cells
+        row_ids = [row["display_id"] for row in grouped]
+        slots = [slot for row in grouped for slot in row["slots"]]
+        table_names = list(dict.fromkeys(slot["table_title"] for slot in slots))
+        if first["section_id"] != section_id:
+            section_id = first["section_id"]
+            location.text = _brief(first["section_title"], 58)
+        if slots:
+            fields = "、".join(dict.fromkeys(_brief(slot["field"], 18) for slot in slots if slot["field"].strip()))
+            name = "、".join(_brief(title, 30) for title in table_names if title != first["section_title"])
+            count = len({(slot["table_id"], slot["row"], slot["column"]) for slot in slots})
+            disposition = "待核" if first["severity"] == "warning" else "待填"
+            content = f"{name + '　' if name else ''}本表共 {count} 处{disposition}" + (f"（{fields}）" if fields else "")
+            if count == 1:
+                content += f" 第{slots[0]['row']}行第{slots[0]['column']}列"
+        else:
+            content = _brief(first["title"], 54)
+            if len(grouped) > 1:
+                content += f"　共 {len(grouped)} 项"
+        if location.text:
+            location.add_paragraph(content)
+        else:
+            location.text = content
+        action.text = ("待核　" if first["severity"] == "warning" else "待补　") + _brief(first["action"], 64)
+        appendix = [row["appendix_id"] for row in grouped]
+        appendix_ranges = _summary_link_ranges([("appendix", ident, ident) for ident in appendix])
+        action.add_paragraph("、".join(f"{group[0][2]} 至 {group[-1][2]}" if len(group) > 2 else
+                                      "、".join(item[2] for item in group) for group in appendix_ranges))
+        paragraph = numbers.paragraphs[0]
+        for index, ident in enumerate(row_ids):
+            if index % 2:
+                paragraph.add_run("、")
+            elif index:
+                paragraph = numbers.add_paragraph()
+            run = _font(paragraph.add_run(ident), name=style.font_family, size=style.table_pt)
+            mark_summary_target(paragraph, bookmarks, "issue", ident, run=run)
+        trace.append({"section_id": first["section_id"], "issue_ids": row_ids, "appendix_ids": appendix,
+                      "slots": slots, "requirement_refs": list(dict.fromkeys(rid for row in grouped for rid in row["requirement_refs"])),
+                      "source_refs": list(dict.fromkeys(ref for row in grouped for ref in row["source_refs"]))})
+    _format_table(document, table, [1.35, 2.35, 3.25], style)
+    border = table._tbl.tblPr.find(qn("w:tblBorders"))
+    for edge in border:
+        edge.set(qn("w:color"), "D9D9D9")
+    for index, row in enumerate(table.rows):
+        if index == 0:
+            for fill in row._tr.xpath("./w:tc/w:tcPr/w:shd"):
+                fill.set(qn("w:fill"), "EEEEEE")
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                _indent(paragraph._p, 0, style.table_pt)
+
+
+def _layered_appendix(document, package, catalog, index, next_id, glyph_maps):
+    from .rendering import RenderingError, _plain, _render_section_content, _render_table
+    from .source_format_rendering import recover_review_source_tables, render_review_source_table
+
+    style = package.style
+    source_ids = {entry["display_id"]: next_id() for entry in catalog["entries"]}
+
+    def paragraph(text, *, bold=False, keep_next=False):
+        return _plain(document, text, style, bold=bold, keep_next=keep_next)
+
+    def heading(label, title):
+        paragraph(f"{label}　{title}", bold=True, keep_next=True)
+
+    def provenance(row):
+        if row.get("requirement_refs"):
+            paragraph("要求编号　" + "、".join(row["requirement_refs"]), keep_next=True)
+        quote_ids = row.get("quote_ids", ())
+        if quote_ids:
+            paragraph("原文索引　" + "、".join(source_ids[ident] for ident in quote_ids), keep_next=True)
+        paragraph("；".join(row["locations"]))
+
+    document.add_paragraph("办理与诊断附录", "Title")
+    paragraph(package.project.name)
+    if package.synthetic:
+        paragraph("合成测试样本，仅用于系统验证。", keep_next=True)
+    paragraph("本文件保留合同约定、程序办理及完整来源。请按主清单编号回查；附件、判定和适用条件仍需人工核对。")
+    issues = [*index["issues"], *index["appendix_issues"]]
+    issue_labels = {row["issue_id"]: row["appendix_id"] for row in issues}
+    for title, prefix in (("合同待约定与履约提示", "C-"), ("招标程序与适用条件核对", "P-"),
+                          ("办理明细与资料核验", "D-")):
+        document.add_paragraph(title, "Heading 1")
+        if prefix == "C-":
+            paragraph("以下事项属于合同待约定或履约阶段核对。")
+        selected = [row for row in issues if row["appendix_id"].startswith(prefix)]
+        selected_actions = [row for row in index["actions"] if row["display_id"].startswith(prefix)]
+        if not (selected or selected_actions):
+            paragraph("本次未列出此类事项。")
+        for row in selected:
+            heading(row["appendix_id"], row["title"])
+            provenance(row)
+            paragraph("位置　" + row["section_title"])
+            paragraph(row["reason"])
+            paragraph(row["action"])
+        for row in selected_actions:
+            heading(row["display_id"], "待线下办理" if row["original_action"]["status"] == "pending_manual" else "适用条件待核")
+            provenance(row)
+            if row["original_action"]["source_scope_status"] != "not_applicable":
+                paragraph("适用范围尚待确认。").paragraph_format.keep_with_next = True
+            paragraph(row["original_action"]["instruction"])
+    if index["findings"]:
+        document.add_paragraph("高危事项与格式待核来源", "Heading 1")
+        for row in index["findings"]:
+            heading(row["display_id"], row["title"])
+            provenance(row)
+            paragraph(row["quote"] or "请按位置核对原件图像或空栏。")
+            if row["section_titles"]:
+                paragraph("相关章节　" + "、".join(row["section_titles"]))
+            paragraph(row["action"])
+    review = [section for section in package.sections if section.document_role == "review" and section.render_body]
+    if review:
+        document.add_paragraph("补充核对内容", "Heading 1")
+        seen = set()
+        for section in review:
+            label = next_id()
+            heading(label, _excerpt_heading(section.title, section.requirement_refs, catalog))
+            quotes, refs, tables, attachments = [], [], [], []
+            for block in section.blocks:
+                refs.extend(block.issue_refs)
+                if block.kind == "paragraph":
+                    quotes.append(catalog["quote_ids"][_body_quote(block.text)])
+                elif block.kind == "list":
+                    quotes.extend(catalog["quote_ids"][text] for text in block.items)
+                elif block.kind == "issue":
+                    refs.append(block.issue_id)
+                elif block.kind == "heading":
+                    paragraph(block.text, bold=True)
+                elif block.kind == "attachment":
+                    attachments.append(block.attachment_id)
+                    _render_section_content(document, package, section.model_copy(update={"blocks": [block.model_copy(update={"issue_refs": []})],
+                                                                                          "native_format": None}),
+                                            seen_attachment_groups=seen)
+                elif block.kind == "table":
+                    tables.append(block.table.table_id)
+                    rows = []
+                    for row in block.table.rows:
+                        values = []
+                        for cell in row:
+                            refs.extend(cell.issue_refs)
+                            text = _BODY_MARKER.sub("", cell.text).strip()
+                            labels = "、".join(issue_labels[ref] for ref in cell.issue_refs)
+                            values.append(cell.model_copy(update={"issue_refs": [], "text": " ".join(filter(None, (text, labels)))}))
+                        rows.append(values)
+                    _render_table(document, block.table.model_copy(update={"rows": rows}), {}, style)
+            quote_ids = list(dict.fromkeys(quotes))
+            ids = list(dict.fromkeys(refs))
+            index["review_sections"].append({"display_id": label, "section_id": section.section_id, "title": section.title,
+                   "requirement_refs": section.requirement_refs, "quote_ids": quote_ids, "issue_ids": ids,
+                   "appendix_ids": [issue_labels[ident] for ident in ids], "table_ids": tables,
+                   "attachment_ids": attachments})
+            if quote_ids:
+                paragraph("原文索引　" + "、".join(source_ids[ident] for ident in quote_ids))
+            if ids:
+                paragraph("相关编号　" + "、".join(issue_labels[ident] for ident in ids))
+    document.add_paragraph("原文摘录与来源定位", "Heading 1").paragraph_format.page_break_before = True
+    table_cache = {}
+    compositions = {}
+    for row in issues:
+        quote = row["source_quote"]
+        components = tuple((catalog["requirements"][rid].text, tuple(catalog["requirements"][rid].source_refs))
+                           for rid in row["requirement_refs"])
+        if "\t" in quote and len(components) > 1 and "；".join(text for text, _ in components) == quote:
+            compositions.setdefault(quote, set()).add(components)
+    for entry in catalog["entries"]:
+        ident = entry["display_id"]
+        entry["appendix_id"] = source_ids[ident]
+        heading(source_ids[ident], ident)
+        paragraph("；".join(entry["locations"]), keep_next=True)
+        options = {"glyph_maps": glyph_maps} if glyph_maps is not None else {}
+        items = compositions.get(entry["text"], ())
+        if len(items) == 1:
+            options["issue_components"] = next(iter(items))
+        layout = recover_review_source_tables(entry["text"], entry["source_refs"], catalog["sources"], table_cache, **options)
+        if layout["status"] == "failed":
+            raise RenderingError("REVIEW_SOURCE_TABLE_SOURCE_VALIDATION_FAILED")
+        index["source_quote_layout"].append({"display_id": ident, "appendix_id": source_ids[ident], **layout})
+        for fragment in layout["fragments"]:
+            if fragment["kind"] == "table":
+                render_review_source_table(document, fragment, style)
+            elif fragment["text"].strip():
+                if fragment.get("layout_status") == "unsupported":
+                    paragraph("以下片段保留完整原文。表格列及合并关系待回原件核对。", bold=True)
+                paragraph(fragment["text"])
+
+
+def render_layered_review(package, bid, *, material_review_report=None, glyph_maps=None, high_risk_findings=(),
+                          audit_scope_status="not_run", format_findings=()):
+    from .operator_summary import build_layered_summary
+    from .rendering import _base_document, _page_furniture, _typeface
+
+    body_ids = _body_issue_ids(bid, package)
+    catalog = task_list_catalog(package, include_source_contexts=True)
+    report = material_review_report or {}
+    details, appendix_issues, actions, next_id = _layered_rows(package, catalog, body_ids, report)
+    sections = {section.section_id: section for section in package.sections}
+    findings = [*_layered_findings(high_risk_findings, "risk", "G", catalog, sections),
+                *_layered_findings(format_findings, "format", "F", catalog, sections)]
+    summary = build_layered_summary(package, catalog, details, appendix_issues, actions, findings)
+    summary["audit_scope_status"] = audit_scope_status
+    index = {"mode": "layered", "schema_version": "review-document-index-v2", "operator_summary": summary,
+             "body_issue_ids": [row["issue_id"] for row in details], "issues": details,
+             "appendix_issues": appendix_issues, "actions": actions, "findings": findings,
+             "detail_groups": [], "requirement_quote_ids": catalog["requirement_quote_ids"],
+             "requirements": [item.model_dump(mode="json") for item in package.requirements],
+             "source_index": [source.model_dump(mode="json") for source in package.sources],
+             "source_quotes": catalog["entries"], "review_sections": [], "source_quote_layout": [],
+             "material_review_report": report}
+    main = _base_document(package, "投标待补清单")
+    appendix = _base_document(package, "办理与诊断附录")
+    for document in (main, appendix):
+        title = document.styles["Title"]
+        _typeface(title._element.get_or_add_rPr(), package.style.font_family, 24)
+        title.paragraph_format.space_after = Pt(8)
+        _page_furniture(document.sections[0], package.style, numbered=True, start=1)
+    bookmarks = _layered_front(main, package, summary)
+    _layered_details(main, package, _detail_groups(details), bookmarks, index["detail_groups"])
+    _layered_appendix(appendix, package, catalog, index, next_id, glyph_maps)
+    return main, appendix, index

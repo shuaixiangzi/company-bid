@@ -1336,3 +1336,15 @@ v95 开账 4.0931001 USD，累计新增 0.2809281 USD。收账 4.3740282 / 6.22 
 用 `scripts/audit_frozen_high_risk.py` 验证酒泉封存的全部 59 窗，并用独立的原文资格标注作为第二通道。完整计划中目标条款为 `covered`。仅从内存中的 N2 删除该强制资格要求后，同一条原文成为 `critical_gap`，本次检出 1/1。定位、约束和历史状态不变。本轮没有模型/OCR 调用，也没有估计全本召回率。证据 `.local/n2-root-cause-audit/jiuquan-high-risk-audit-b3-deletion-release.private.local.json`，SHA-256 `d95acf445ff4f836ef1aa5f29656c4421912787d38551135de2e4527fc2fd7f5`。
 
 `python -m pytest -q tests/test_high_risk_audit.py tests/test_document_map.py tests/test_provider.py` 验证来源存在性、同行约束、错误行关联、程序事项弱覆盖、独立请求隔离及调用次数限制。实现和离线复核使用 GPT-6.2 Sol，项目 Provider 保持未调用。
+
+### Phase B4　经办人三级待补清单
+
+默认自动链在 N6 同时交付投标文件、待补清单和独立的办理与诊断附录。主清单前部给出经办分工，将未解决的高危漏项和格式疑点放在对应区块。章内相同原因和动作的事项合并展示，正文实际印出的每个 `M` 编号都须在明细中可查。合同履约、招标程序及诊断分别使用 `C`、`P`、`D` 编号。要求 ID、原文、适用条件、原表位置及来源引用保存在附录和受控 JSON 中。原编号与产物按历史版本保留。
+
+首份巡检沿用 v74 `4ffe12d4959f45668f05530265dde8b1` 的冻结输入，认证复用 N0～N5，仅在诊断子运行 `5e0b6fc9932e4d56a91c001b5e6ba307` 重做 N6。相同的 WPS 引擎重导出旧主清单 266 页，新主清单 18 页，前 4 页为经办总表，后 14 页为正文待补明细。前 3 页已列人员与社保、公司资质和业绩、报价及签署的实际办理动作。独立附录 367 页。明细归并为 75 行，PDF 回读确认 229 个正文编号全部在明细中。126 个历史核对事项和 211 项办理均在附录及索引可查。917 个附录编号回读齐全，74 个 DOCX 书签和 78 个 WPS PDF 链接区域均核对为清单内部跳转。逐页验证 PDF 文字编号并检查主清单整页缩览，附录进行样页视觉核对。历史投标文件对比有四段源生排版空白差异，媒体和其他部件一致。同代码下切换两种清单模式的合成投标文件全组件一致。
+
+本次真实回放首页标明未执行独立高危审计。`G` 风险、`F` 格式待核、缺源拒发、编号双向校验及提到合同条款的投标证据仍须在首页可查，均用合成输入复验。待补清单及原清单相关模块共 87 项通过，加入自动链和默认隔离测试共 101 项通过，零跳过。模型和 OCR 均零调用。恢复与证据见 `.local/b4/` 中的 `replay_n6.py`、`replay-5e0b6fc9932e4d56a91c001b5e6ba307.private.local.json`、`pdf-verification-5e0b6fc9932e4d56a91c001b5e6ba307.private.local.json` 及 `final2-*-qa/`。
+
+```text
+python -m pytest -q tests/test_layered_review_document.py tests/test_review_document.py tests/test_review_document_index.py tests/test_operator_summary.py tests/test_review_document_role.py tests/test_review_document_status.py tests/test_review_document_shared_notes.py tests/test_automatic_pipeline.py tests/test_clean_default_chain_isolation.py
+```

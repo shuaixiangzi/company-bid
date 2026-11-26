@@ -753,18 +753,21 @@ def _mark_diagnostic(document, package):
 
 
 def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bool = False,
-                   review_document_mode: str = "full_trace", material_review_report=None, glyph_maps=None) -> dict:
-    """Assemble both files completely and exclusively; never overwrite results.
+                   review_document_mode: str = "full_trace", material_review_report=None, glyph_maps=None,
+                   high_risk_findings=(), audit_scope_status="not_run", format_findings=()) -> dict:
+    """Assemble the companion files completely and exclusively; never overwrite results.
 
     Pagination uses real Word fields. The caller must visually verify the
     target Word/WPS render. M1 embeds only verified PNG/JPEG attachment bytes.
     """
     package = DocumentPackage.model_validate(package.model_dump())
-    if review_document_mode not in {"full_trace", "task_list"}:
+    if review_document_mode not in {"full_trace", "task_list", "layered"}:
         raise ValueError("REVIEW_DOCUMENT_MODE_INVALID")
     output_dir = Path(output_dir)
     prefix = "诊断回放-" if diagnostic else ""
     targets = {"bid_docx": output_dir / (prefix + "投标文件.docx"), "issues_docx": output_dir / (prefix + "待补清单.docx")}
+    if review_document_mode == "layered":
+        targets["review_appendix_docx"] = output_dir / (prefix + "办理与诊断附录.docx")
     if any(path.exists() for path in targets.values()):
         raise FileExistsError("output already exists; use a new immutable result directory")
     _validate_files(package)
@@ -775,17 +778,25 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package)
             review_index = None
+            documents = {"bid_docx": bid}
             if review_document_mode == "task_list":
                 from .review_document import render_task_list
                 issues, review_index = render_task_list(package, material_review_report=material_review_report,
                                                         glyph_maps=glyph_maps)
+            elif review_document_mode == "layered":
+                from .review_document import render_layered_review
+                issues, appendix, review_index = render_layered_review(package, bid,
+                    material_review_report=material_review_report, glyph_maps=glyph_maps,
+                    high_risk_findings=high_risk_findings, audit_scope_status=audit_scope_status,
+                    format_findings=format_findings)
+                documents["review_appendix_docx"] = appendix
             else:
                 issues = _render_issues(package)
-            if diagnostic:
-                _mark_diagnostic(bid, package)
-                _mark_diagnostic(issues, package)
-            bid.save(staged["bid_docx"])
-            issues.save(staged["issues_docx"])
+            documents["issues_docx"] = issues
+            for key, document in documents.items():
+                if diagnostic:
+                    _mark_diagnostic(document, package)
+                document.save(staged[key])
             for key, target in targets.items():
                 with target.open("xb") as dest:
                     published.append(target)
@@ -804,4 +815,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if review_index is not None:
         result["review_document_index"] = review_index
         result["warnings"][1] = "按编号核对待补与办理事项；完整来源原文见清单中的原文附录。"
+    if review_document_mode == "layered":
+        result["issue_ids"] = review_index["body_issue_ids"]
+        result["warnings"][1] = "按正文编号核对主清单；完整原文和办理来源见《办理与诊断附录》。"
     return result

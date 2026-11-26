@@ -1,0 +1,135 @@
+from collections import Counter
+from copy import deepcopy
+import re
+from zipfile import ZipFile
+
+from docx import Document
+import pytest
+
+from company_bid.models import DocumentPackage
+from company_bid.pipeline import build_executor
+from company_bid.rendering import RenderingError, _render_bid, render_package
+from company_bid.review_document import render_layered_review
+from test_review_document import review_package
+from test_review_document_role import PROPOSAL, prepared_data
+
+
+def visible(document):
+    return "\n".join("".join(p.xpath(".//w:t/text()")) for p in document.element.body.xpath(".//w:p"))
+
+
+def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attachments(tmp_path):
+    package = review_package(tmp_path)
+    before = deepcopy(package.model_dump(mode="json"))
+    risk = {"finding_id": "G-001", "status": "critical_gap", "title": "专职人员资格待核",
+            "quote": "专职人员不少于2人。", "action": "向人事经办人核对人数及证书。",
+            "source_block_ids": ["SYNTHETIC-RISK"], "source_locations": ["招标文件 第18页"],
+            "requirement_refs": ["R-N2-WITHOUT-N3-PLACEMENT"]}
+    form = {"finding_id": "F-001", "status": "needs_human_confirm", "title": "签章表式待核",
+            "quote": "盖章处", "action": "对照原件核对表尾及盖章位置。", "source_block_ids": ["SYNTHETIC-FORM"],
+            "locations": [{"block_id": "SYNTHETIC-FORM", "page": 19, "locator": "pdf/page[19]/table[0]"}]}
+    covered = {**risk, "finding_id": "G-002", "status": "covered", "title": "已明确落位的合成项"}
+    result = render_package(package, tmp_path / "layered", review_document_mode="layered",
+                            high_risk_findings=[risk, covered], format_findings=[form])
+    legacy = render_package(package, tmp_path / "prior", review_document_mode="task_list")
+    with ZipFile(result["bid_docx"]["path"]) as a, ZipFile(legacy["bid_docx"]["path"]) as b:
+        assert {name: a.read(name) for name in a.namelist()} == {name: b.read(name) for name in b.namelist()}
+    bid = Document(result["bid_docx"]["path"])
+    main = Document(result["issues_docx"]["path"])
+    appendix = Document(result["review_appendix_docx"]["path"])
+    index = result["review_document_index"]
+    body_ids = set(re.findall(r"【待补 (M-\d+)", visible(bid)))
+    details = "\n".join(cell.text for table in main.tables for row in table.rows for cell in row.cells)
+    assert body_ids == set(result["issue_ids"]) == set(re.findall(r"M-\d+", details)) == {"M-001"}
+    assert len(appendix.inline_shapes) == 1
+    assert all("合成测试样本" in visible(document) for document in (main, appendix))
+    assert "M-002" not in visible(main) and "M-002" not in visible(appendix)
+    assert "G-001" in visible(main) and "招标文件 第18页" in visible(main) and "不少于2人" in visible(main)
+    assert "F-001" in visible(main) and "第19页" in visible(main) and "G-002" not in visible(main)
+    assert main.element.xpath(".//w:r[w:rPr/w:color[@w:val='A80000']]//w:t/text()")[0].startswith("□ G-001")
+    assert {row["issue_id"] for row in index["appendix_issues"]} == {"M-002"}
+    assert index["appendix_issues"][0]["display_id"].startswith("C-")
+    assert {row["action_id"] for row in index["actions"]} == {action.action_id for action in package.review_actions}
+    assert {row["display_id"] for row in index["findings"]} == {"G-001", "F-001"}
+    assert index["findings"][0]["requirement_refs"] == ["R-N2-WITHOUT-N3-PLACEMENT"]
+    entries = {row["display_id"]: row for row in index["source_quotes"]}
+    for issue in [*index["issues"], *index["appendix_issues"]]:
+        entry = entries[issue["quote_ids"][0]]
+        assert issue["source_quote"] in entry["text"]
+        assert issue["requirement_refs"] and set(issue["source_refs"]) <= set(entry["source_refs"])
+        assert issue["appendix_id"] in visible(appendix)
+        assert entry["appendix_id"] in visible(appendix)
+    assert package.model_dump(mode="json") == before
+
+
+def test_repeated_slots_merge_without_losing_individual_identifiers_or_coordinates(tmp_path):
+    original = review_package(tmp_path)
+    data = original.model_dump(mode="json")
+    issue = data["issues"][0]
+    section = next(row for row in data["sections"] if row["section_id"] == issue["section_id"])
+    table = next(block["table"] for block in section["blocks"] if block["kind"] == "table")
+    slot = next(cell for row in table["rows"] for cell in row if issue["issue_id"] in cell["issue_refs"])
+    slot["issue_refs"].append("M-003")
+    data["issues"].append({**issue, "issue_id": "M-003"})
+    package = DocumentPackage.model_validate(data)
+    main, _, index = render_layered_review(package, _render_bid(package))
+    assert len(index["detail_groups"]) == 1
+    (group,) = index["detail_groups"]
+    assert group["issue_ids"] == ["M-001", "M-003"] and len(group["appendix_ids"]) == 2
+    assert len({(slot["row"], slot["column"]) for slot in group["slots"]}) == 1
+    assert "本表共 1 处待填" in visible(main)
+    starts = main.element.xpath(".//w:bookmarkStart/@w:id")
+    ends = main.element.xpath(".//w:bookmarkEnd/@w:id")
+    assert Counter(starts) == Counter(ends)
+
+
+def test_marker_mismatch_and_unbound_findings_block_publication_as_integrity_errors(tmp_path, monkeypatch):
+    from company_bid import rendering
+
+    package = review_package(tmp_path)
+    impl = rendering._render_bid
+
+    def altered(package):
+        bid = impl(package)
+        bid.add_paragraph("【待补 M-002】")  # Exists only in the old review-only content.
+        return bid
+
+    monkeypatch.setattr(rendering, "_render_bid", altered)
+    path = tmp_path / "mismatch"
+    with pytest.raises(RenderingError, match="REVIEW_BODY_ISSUE_MARKER_MISMATCH"):
+        render_package(package, path, review_document_mode="layered")
+    assert not list(path.glob("*.docx"))
+    monkeypatch.setattr(rendering, "_render_bid", impl)
+    with pytest.raises(RenderingError, match="REVIEW_FINDING_SOURCE_UNAVAILABLE"):
+        render_package(package, tmp_path / "unbound", review_document_mode="layered", high_risk_findings=[
+            {"status": "critical_gap", "title": "无来源的合成高危项", "quote": "人数不少于2人", "action": "复核人数"}])
+
+
+def test_n6_publishes_three_artifacts_and_indexes_layered_output_without_debug_capture(tmp_path):
+    data = prepared_data(tmp_path)
+    root = tmp_path / "runtime"
+    executor = build_executor(root, {"provider": {"mode": "prepared"}, "review_document_mode": "layered",
+                                     "debug_capture": False})
+    run_id = executor.create_run({"prepared": data, "proposals": {"S2": PROPOSAL}})
+    state = executor.execute(run_id)
+    assert state["status"] == "succeeded"
+    output = executor.output(run_id)
+    assert set(output["files"]) == {"bid_docx", "issues_docx", "review_appendix_docx"}
+    assert output["review_document_mode"] == "layered"
+    ref = output["review_document_index"]["ref"]
+    assert ref not in list(output["files"].values())
+    index = executor.store.read_json(ref)
+    assert output["issue_ids"] == index["body_issue_ids"] == ["M-001"]
+
+
+def test_bid_proof_review_stays_in_l1_if_heading_mentions_contract(tmp_path):
+    data = review_package(tmp_path).model_dump(mode="json")
+    section = next(item for item in data["sections"] if item["section_id"] == "S-REVIEW")
+    section["title"] = "1.10.1 技术标准和要求和合同条款及格式中的关键条款均以星号标记"
+    issue = next(item for item in data["issues"] if item["issue_id"] == "M-002")
+    issue["title"] = "关键条款逐项响应及证据待核"
+    package = DocumentPackage.model_validate(data)
+    main, _, index = render_layered_review(package, _render_bid(package))
+    row = next(item for item in index["appendix_issues"] if item["issue_id"] == "M-002")
+    assert row["display_id"].startswith("D-")
+    assert row["display_id"] in visible(main)

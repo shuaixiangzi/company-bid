@@ -471,3 +471,101 @@ def build_operator_summary(package: DocumentPackage, catalog: dict) -> dict:
             "other_issue_ids": [ident for ident in summary.issues if ident not in assigned_issues],
             "other_action_ids": [ident for ident in summary.actions if ident not in assigned_actions],
             "details_note": "完整要求、未纳入摘要的事项及证据，见后文逐项清单和原文附录。"}
+
+
+LAYERED_SECTIONS = (
+    ("risk", "高危漏项与废标复核"),
+    ("personnel", "拟派人员与社保及劳动合同"),
+    ("qualification", "公司资质业绩审计与信誉截图"),
+    ("quotation", "报价限价与商务参数"),
+    ("signing", "签字盖章授权与自拟承诺确认"),
+    ("format", "格式归属与原文歧义待确认"),
+)
+
+_CONTRACT_REVIEW = re.compile(r"^(?:第[〇零一二三四五六七八九十百0-9]+[章节篇]\s*)?(?:合同(?:条款|范本|原文|附件|模板|履约|待约定)|履约阶段)")
+_PERSONNEL = re.compile(r"拟派|项目(?:经理|负责人)|技术负责人|现场人员|社保|社会保险|退休返聘|劳动合同|用工|人员要求")
+_QUALIFICATION = re.compile(r"资质|资格|证明|证书|业绩|审计|信誉|信用|营业执照|截图|原件读取|财务")
+_QUOTATION = re.compile(r"报价|限价|单价|总价|税率|工期|质保期|商务参数")
+_SIGNING = re.compile(r"签章|签字|签署|签名|盖章|授权|自拟承诺|承诺书|代表人")
+_BID_EVIDENCE_ISSUE = re.compile(r"已附证明|(?:证明材料|原件|证书)(?:读取|待核|缺失|未)|证据待核|资质待核|资格待核|拟派人员|未获唯一匹配")
+_WORK_INSTRUCTIONS = {
+    "personnel": ("本项目人员安排及人事经办人", "逐岗核对人选、劳动关系和证明，补齐对应材料。"),
+    "qualification": ("公司资质及证明材料经办人", "核对证明原件、有效期和适用条件，补齐缺件或截图。"),
+    "quotation": ("负责本次报价的经办人", "按原表确认商务参数，填回相关报价字段。"),
+    "signing": ("本次签署人及用章经办人", "核对授权、签章位置和日期，按原表办理。"),
+    "format": ("标书经办人", "按编号回到对应章节及原件，核对原文要求和适用位置。"),
+}
+
+
+def contract_review(title: str) -> bool:
+    """Recognize already scoped contract headings, without inferring duty from generic words."""
+    return bool(_CONTRACT_REVIEW.match(title.strip()))
+
+
+def contract_only_issue(issue, section) -> bool:
+    return contract_review(section.title) and not _BID_EVIDENCE_ISSUE.search(issue.title)
+
+
+def pending_bucket(issue, section, requirements) -> str:
+    """Assign pending evidence to a work group using its field and actual section."""
+    text = issue.title + " " + section.title
+    if _SIGNING.search(issue.title):
+        return "signing"
+    if _PERSONNEL.search(text):
+        return "personnel"
+    if _QUOTATION.search(text):
+        return "quotation"
+    if _SIGNING.search(section.title):
+        return "signing"
+    if _QUALIFICATION.search(text) or any(requirements[rid].category == "qualification" for rid in issue.requirement_refs):
+        return "qualification"
+    return "format"
+
+
+def build_layered_summary(package, catalog, details, appendix_issues, actions, findings):
+    """Keep evidence-backed actions and account for each issue outside their original groups."""
+    source_summary = build_operator_summary(package, catalog)
+    groups = {key: [] for key, _ in LAYERED_SECTIONS}
+    issues = {row["issue_id"]: row["display_id"] for row in [*details, *appendix_issues]}
+    action_labels = {row["action_id"]: row["display_id"] for row in actions}
+    seen = set()
+    for item in source_summary["items"]:
+        if item["key"] == "submission":
+            continue
+        key = "qualification" if item["key"] == "performance" else item["key"]
+        active = [ident for ident in item["issue_ids"] if not issues[ident].startswith("C-")]
+        active_actions = [ident for ident in item["action_ids"] if not action_labels[ident].startswith("C-")]
+        if not (active or active_actions):
+            continue
+        seen.update(active)
+        groups[key].append({**item, "display_ids": [issues[ident] for ident in active],
+                            "issue_ids": active, "action_display_ids": [action_labels[ident] for ident in active_actions]})
+    # A condensed row already names the chapter, affected field and action. In
+    # the overview, references to such rows need no second copy of that prose.
+    additional = {key: [] for key in _WORK_INSTRUCTIONS}
+    for row in [*details, *appendix_issues]:
+        if row["issue_id"] in seen or row["display_id"].startswith("C-"):
+            continue
+        additional[row["bucket"]].append(row)
+    for key, rows in additional.items():
+        if not rows:
+            continue
+        contact, instruction = _WORK_INSTRUCTIONS[key]
+        groups[key].append({"title": f"逐项核对本组其余 {len(rows)} 项", "display_ids": [row["display_id"] for row in rows],
+                            "destinations": list(dict.fromkeys(row["section_title"] for row in rows)),
+                            "issue_ids": [row["issue_id"] for row in rows], "contact": contact,
+                            "next_steps": [instruction]})
+    format_groups = {}
+    for finding in findings:
+        if finding["bucket"] == "risk":
+            groups["risk"].append(finding)
+        else:
+            format_groups.setdefault((finding["title"], finding["action"]), []).append(finding)
+    for (title, action), matching in format_groups.items():
+        destinations = list(dict.fromkeys(value for row in matching for value in (*row["locations"], *row["section_titles"])))
+        groups["format"].append({"title": title, "contact": "标书经办人", "next_steps": [action],
+                                 "display_ids": [row["display_id"] for row in matching],
+                                 "destinations": destinations})
+    return {"schema_version": "operator-summary-v2", "sections": [
+        {"key": key, "title": title, "items": groups[key]} for key, title in LAYERED_SECTIONS
+    ], "legacy_summary": source_summary}

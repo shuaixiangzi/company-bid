@@ -604,7 +604,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             package_data["style"] = ctx.execution_config["document_style"]
         package = DocumentPackage.model_validate(package_data)
         diagnostic = ctx.artifact_scope == "diagnostic" or diagnostic_artifact(value)
-        review_mode = ctx.execution_config.get("review_document_mode", "full_trace")
+        default_review_mode = "layered" if ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN else "full_trace"
+        review_mode = ctx.execution_config.get("review_document_mode", default_review_mode)
         review_inputs = {}
         if review_mode == "task_list":
             from .review_document import material_review_report
@@ -612,6 +613,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                 "material_review_report": material_review_report(ctx),
                 "glyph_maps": ctx.execution_config.get("reading", {}).get("glyph_maps"),
             }
+        elif review_mode == "layered":
+            from .review_document import layered_review_inputs
+            review_inputs = {**layered_review_inputs(ctx), "glyph_maps": ctx.execution_config.get("reading", {}).get("glyph_maps")}
         rendered = render_package(package, ctx.artifact_dir / "documents", diagnostic=diagnostic,
                                   review_document_mode=review_mode, **review_inputs)
         review_index = rendered.pop("review_document_index", None)
@@ -625,7 +629,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             review_capture = ctx.capture("review-document-index", {"index_ref": review_index_ref,
                                                                    "mode": review_mode})
         files = {}
-        for key in ("bid_docx", "issues_docx"):
+        file_keys = ("bid_docx", "issues_docx", "review_appendix_docx") if review_mode == "layered" else ("bid_docx", "issues_docx")
+        for key in file_keys:
             path = Path(rendered[key]["path"])
             files[key] = ctx.store_bytes(("diagnostic-" if diagnostic else "") + key + ".docx", path.read_bytes(),
                                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
@@ -660,7 +665,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot")),
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
                                      "operator_summary.py", "review_source_context.py", "material_source_review.py", "material_recall.py"), render,
-                      config_keys=("document_style", "review_document_mode", "reading"))]
+                      config_keys=("document_style", "review_document_mode", "reading", "run_purpose"))]
     if config.get("pipeline", "prepared") == "automatic":
         from .chain import intake_nodes
         nodes = intake_nodes(root, version, config, legacy_sources=legacy_sources) + nodes[1:]
