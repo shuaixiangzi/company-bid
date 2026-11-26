@@ -50,7 +50,7 @@ def _version(*names: str) -> str:
                                                    "extraction_optional_fields_replay.py", "extraction_window_lineage.py"),
                     "source_format.py": ("source_format_scope.py",),
                     "source_response_audit.py": ("extraction.py", "table_continuations.py"),
-                    "planning.py": ("plan_component_controls.py", "project_constraint_runtime.py", "format_continuation_sources.py", "contract_pending_plan.py", "contract_review_slots.py", "writing_plan.py", "response_organization.py", "project_identity.py", "commitment_planning.py", "reviewed_source_actions.py", "material_recall.py", "personnel_source_handoff.py", "personnel_proof_routes.py"),
+                    "planning.py": ("format_navigation.py", "self_authored_form_scope.py", "plan_component_controls.py", "project_constraint_runtime.py", "format_continuation_sources.py", "contract_pending_plan.py", "contract_review_slots.py", "writing_plan.py", "response_organization.py", "project_identity.py", "commitment_planning.py", "reviewed_source_actions.py", "material_recall.py", "personnel_source_handoff.py", "personnel_proof_routes.py"),
                     "project_review.py": ("personnel_source_handoff.py", "personnel_proof_routes.py"),
                     "personnel_source_handoff.py": ("source_item_review.py", "personnel_role_scope.py"),
                     "material_recall.py": ("semantic_materials.py", "material_source_selection.py", "semantic_replay.py", "evidence.py", "material_reviewed_pages.py"),

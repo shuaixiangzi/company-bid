@@ -10,6 +10,38 @@ from .source_format import _sha, _font, _centered, _paragraph, _can_join, _fill_
 
 
 VERSION = "source-response-format-v2"
+_SELF_AUTHORED_LABEL = "【以下为招标原文。承诺内容待公司逐项核实、确认并签章】"
+_SELF_AUTHORED_STATUS = "self_authored_pending_company_confirmation"
+
+
+def self_authored_commitment_content(proof, blocks, scoped_source, section_source_refs):
+    """Keep the numbered source paragraphs and editable, empty signing fields."""
+    from .extraction import PlanningError
+    from .self_authored_form_scope import RULE
+
+    roles = ([("salutation", [proof["salutation_block_id"]])] if proof["salutation_block_id"] else [])
+    roles.append(("introducer", [proof["introducer_block_id"]]))
+    roles.extend(("obligation", item["block_ids"]) for item in proof["numbered_items"])
+    roles.extend(("seal", [key]) for key in proof["seal_block_ids"])
+    roles.append(("date", [proof["date_block_id"]]))
+    ids = [proof["title_block_id"], *(key for _, group in roles for key in group)]
+    if (proof["rule"] != RULE or ids != proof["content_block_ids"] or
+            format_digest({key: value for key, value in proof.items() if key != "proof_sha256"}) != proof["proof_sha256"]):
+        raise PlanningError("SELF_AUTHORED_COMMITMENT_CONTENT_SCOPE_INVALID")
+
+    fixed = [{"kind": "paragraph", "text": _SELF_AUTHORED_LABEL, "source_refs": section_source_refs}]
+    for role, group in roles:
+        first = blocks[group[0]]
+        original = "\n".join(blocks[key]["text"] for key in group)
+        ref = scoped_source({"source_id": first["source_id"], "block_id": group[0], "block_ids": group,
+                             "locator": first["locator"], "quote": original})
+        text = original
+        if role == "seal":
+            text = re.sub(r"([：:])[_＿﹍﹎—\s]*(?=[（(])", r"\1________________ ", original, count=1)
+        elif role == "date":
+            text = re.sub(r"[_＿﹍﹎—\s]*([年月日])", r"________\1", original)
+        fixed.append({"kind": "paragraph", "text": text, "source_refs": [ref]})
+    return fixed
 
 
 def _quote_ref(ref, block, source_map):
@@ -181,6 +213,24 @@ def recover_all(ctx, sections, formats, blocks, source_map, tables, facts, manif
         source=source_map.get(chapter["citation"]["source_id"])
         if source is None:
             row["reason"]="source_missing";continue
+        self_authored = chapter.get("self_authored_scope")
+        if self_authored is not None:
+            expected = self_authored_commitment_content(self_authored, blocks, scoped_source,
+                                                        [scoped_source(chapter["citation"])])
+            ids = self_authored["content_block_ids"]
+            if (chapter["status"] != "not_prescribed" or chapter.get("source_role") != "self_authored_commitment" or
+                    ids != chapter["content_block_ids"] or self_authored["source_sha256"] != source["sha256"] or
+                    section["fixed_content"] != expected or not section.get("render_body", True) or
+                    any(section.get(key) for key in ("fact_refs", "writing_tasks", "table_refs", "attachment_refs", "native_format"))):
+                raise PlanningError("SELF_AUTHORED_COMMITMENT_CONTENT_SCOPE_INVALID")
+            for key in ids:
+                if key in claimed and claimed[key] != sid:
+                    raise PlanningError("NATIVE_SCOPE_MULTIPLE_BLOCK_OWNERS")
+                claimed[key] = sid
+            row.update(status=_SELF_AUTHORED_STATUS, reason="source_explicitly_delegates_format",
+                       body_review_status="pending_manual", physical_pages=sorted({blocks[key]["page"] for key in ids}),
+                       source_proof_sha256=self_authored["proof_sha256"])
+            continue
         if not section["fixed_content"] and chapter.get("source_role") != "prescribed_cover":
             body=[blocks[key] for key in chapter["content_block_ids"]][1:]
             if body and all(b["kind"]=="paragraph" and re.fullmatch(r"[（(](?:内容)?格式自拟(?:[，,][^（）()\n]+)?[）)]",b["text"].strip()) for b in body):
@@ -243,9 +293,10 @@ def recover_all(ctx, sections, formats, blocks, source_map, tables, facts, manif
             ctx.capture("n3-native-scope-unaccounted",{"format_id":chapter["format_id"],"block_ids":missing})
             raise PlanningError("NATIVE_SCOPE_UNACCOUNTED_SOURCE_BLOCK",{"format_id":chapter["format_id"],"block_ids":missing})
         coverage.append({"format_id":chapter["format_id"],"owners":[{"block_id":key,"section_id":claimed[key]} for key in chapter["content_block_ids"]]})
+    self_drafted_statuses = {"self_drafted_no_prescribed_body", _SELF_AUTHORED_STATUS}
     report={"schema_version":VERSION,"formats":results,"delegated_sections":delegations,"source_ownership":coverage,
-        "all_format_paths_accounted":all(r["status"] in {"source_layout_recovered","self_drafted_no_prescribed_body"} for r in results),
-        "all_prescribed_layouts_recovered":all(r["status"]=="source_layout_recovered" for r in results if r["status"]!="self_drafted_no_prescribed_body"),
+        "all_format_paths_accounted":all(r["status"] == "source_layout_recovered" or r["status"] in self_drafted_statuses for r in results),
+        "all_prescribed_layouts_recovered":all(r["status"]=="source_layout_recovered" for r in results if r["status"] not in self_drafted_statuses),
         "unrecovered_is_implementation_gap_not_company_material_absence":True}
     ctx.capture("n3-native-format-plan",report)
     return report

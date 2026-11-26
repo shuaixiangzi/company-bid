@@ -36,11 +36,13 @@ from .preparation_rules import preparation_rule, manual_signing_submission, proo
 from .plan_component_controls import collect_plan_controls, component_targets
 from .project_constraint_runtime import plan_project_constraints
 from .format_continuation_sources import fixed_letter_items as _fixed_letter_items
+from .format_navigation import discover_format_navigation
+from .self_authored_form_scope import is_self_authored_commitment_title, prove_self_authored_commitment
 from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 
 
-PLANNING_VERSION = "bid-plan-v29"
+PLANNING_VERSION = "bid-plan-v30"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -723,7 +725,16 @@ def _instruction_placements(ledger, sections, attachments, actions, issues):
     return results, errors
 
 
-def _source_format_additions(extracted, blocks, documents, formats):
+_CONTENTS_ROLES = {"document_contents_heading", "document_contents_entry"}
+
+
+def _format_body(document, blocks, footer_skips):
+    return sorted((block for key, block in blocks.items() if block["source_id"] == document["source_id"]
+                   and key not in footer_skips and not re.search(r"(?:^|/)(?:header|footer)\d*\.xml", block["locator"])),
+                  key=lambda block: block["ordinal"])
+
+
+def _source_format_additions(extracted, blocks, documents, formats, *, navigation_by_source=None):
     """Recover only source-proven outer sections, never invent a response body.
 
     A complete N2 requirement must already quote the native source. The two
@@ -741,14 +752,16 @@ def _source_format_additions(extracted, blocks, documents, formats):
                 u.get("coverage", {}).get("unread_objects") or u.get("coverage", {}).get("unmapped_glyphs") or
                 u.get("coverage", {}).get("error_code") for u in doc["units"]):
             continue
-        body = sorted((b for b in blocks.values() if b["source_id"] == doc["source_id"] and b["block_id"] not in skips),
-                      key=lambda b: b["ordinal"])
+        body = _format_body(doc, blocks, skips)
         units = {u["unit_id"]: u for u in doc["units"]}
         roles = _format_source_roles(doc, body)
+        navigation = (navigation_by_source[doc["source_id"]] if navigation_by_source is not None else
+                      discover_format_navigation(doc, body, format_chapters=formats, requirements=extracted["requirements"],
+                                                 footer_block_ids=skips))
         for index, heading in enumerate(body):
-            if heading["block_id"] in existing or not _native_source_line(heading):
+            if heading["block_id"] in existing or heading["block_id"] in navigation or not _native_source_line(heading):
                 continue
-            ancestors = [b for b in body[:index] if _chapter_boundary(b)]
+            ancestors = [b for b in body[:index] if _chapter_boundary(b) and b["block_id"] not in navigation]
             if (not ancestors or not re.search(r"(?:投标|响应|报价).{0,18}(?:格式|组成)", ancestors[-1]["text"]) or
                     heading["block_id"] in roles or not re.match(r"^[1-9]\d*(?:[.、．]|\s)\s*[^\d]", heading["text"])):
                 continue
@@ -869,8 +882,12 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
     """
     formats = copy.deepcopy(extracted.get("format_chapters", []))
     format_blocks = {key: block for key, block in blocks.items() if not block.get("illustration_source_use")}
-    formats.extend(_source_format_additions(extracted, format_blocks, documents, formats))
     footer_skips = _pdf_footer_skips(blocks)
+    bodies = {doc["source_id"]: _format_body(doc, format_blocks, footer_skips) for doc in documents}
+    navigation_by_source = {doc["source_id"]: discover_format_navigation(
+        doc, bodies[doc["source_id"]], format_chapters=formats, requirements=extracted["requirements"],
+        footer_block_ids=footer_skips) for doc in documents}
+    formats.extend(_source_format_additions(extracted, format_blocks, documents, formats, navigation_by_source=navigation_by_source))
     ledger, errors = list(footer_skips.values()), []
     ledger.extend({"source_id": block["source_id"], "block_id": key, "locator": block["locator"],
                    "kind": block["kind"], "status": "illustration_source", "format_id": None,
@@ -880,12 +897,18 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
     for anchor in set(anchors) & set(footer_skips):
         errors.append({"reason": "format_anchor_is_page_footer", "block_id": anchor})
     for document in documents:
-        body = [block for block in format_blocks.values() if block["source_id"] == document["source_id"] and
-                block["block_id"] not in footer_skips and
-                not re.search(r"(?:^|/)(?:header|footer)\d*\.xml", block["locator"])]
-        body.sort(key=lambda block: block["ordinal"])
+        body = bodies[document["source_id"]]
         positions = {block["block_id"]: i for i, block in enumerate(body)}
         source_roles = _format_source_roles(document, body)
+        navigation = navigation_by_source[document["source_id"]]
+        contents_ids = {key for key, role in navigation.items() if role["source_role"] in _CONTENTS_ROLES}
+        for key, route in navigation.items():
+            previous = source_roles.get(key)
+            if previous and previous["source_role"] not in {"source_contents", "format_region_boundary"}:
+                errors.append({"reason": "source_role_conflict", "block_id": key,
+                               "source_role": previous["source_role"], "navigation_role": route["source_role"]})
+            else:
+                source_roles[key] = route
         cover_regions = []
         reviewed_regions = {}
         reviewed_body = set()
@@ -948,6 +971,19 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
             cover_regions.append((start, start + len(members), "source_proven_prescribed_cover"))
             for key in set(member_ids[1:]) & set(anchors):
                 errors.append({"reason": "ambiguous_prescribed_cover_source", "block_id": key, "format_id": anchors[key]["format_id"]})
+        for anchor, chapter in anchors.items():
+            if anchor not in positions or not is_self_authored_commitment_title(chapter["title"]):
+                continue
+            proof = prove_self_authored_commitment(chapter, body, anchors, document, extracted["requirements"])
+            if proof is None:
+                errors.append({"reason": "self_authored_commitment_scope_unresolved", "block_id": anchor,
+                               "format_id": chapter["format_id"], "locator": body[positions[anchor]]["locator"]})
+                continue
+            chapter.update(source_role="self_authored_commitment", n2_format_status=chapter["status"],
+                           status="not_prescribed", self_authored_scope=proof)
+            ids = proof["content_block_ids"]
+            reviewed_regions[anchor] = (positions[anchor], positions[ids[-1]] + 1, ids)
+            reviewed_body.update(ids[1:])
         auxiliary = {key for key, role in source_roles.items()
                      if role["source_role"] != "prescribed_cover"}
         for anchor in set(anchors) & auxiliary:
@@ -963,9 +999,10 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
         regions.extend((start, end, "source_proven_response_form") for start, end, _ in reviewed_regions.values())
         for i, block in enumerate(body):
             text = block.get("text", "").strip()
-            if (block["kind"] == "paragraph" and _heading_level(text) == 0 and
+            if (block["block_id"] not in contents_ids and block["kind"] == "paragraph" and _heading_level(text) == 0 and
                     re.search(r"(?:投标|响应|报价).{0,18}(?:格式|组成)", text) and not re.search(r"\.{2,}|…{2,}", text)):
-                end = next((j for j in range(i + 1, len(body)) if _heading_level(body[j].get("text", "")) == 0), len(body))
+                end = next((j for j in range(i + 1, len(body)) if body[j]["block_id"] not in contents_ids and
+                            _heading_level(body[j].get("text", "")) == 0), len(body))
                 regions.append((i, end, "explicit_format_region"))
         for anchor, chapter in anchors.items():
             if anchor not in positions:
@@ -987,6 +1024,7 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
                 errors.append({"reason": "format_region_has_no_grounded_chapter", "block_id": body[start]["block_id"],
                                "locator": body[start]["locator"]})
         relevant = {i for start, end, _ in regions for i in range(start, end)}
+        relevant.update(positions[key] for key in navigation)
         owners, boundaries = {}, {}
         for chapter in formats:
             anchor = chapter["citation"]["block_id"]
@@ -1018,7 +1056,7 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
                     re.search(r"(?:表|函|书|资料|方案|声明|承诺)$", text) and
                     not (_heading_level(text) == 0 and re.search(r"(?:投标|响应|报价).{0,18}(?:格式|组成)", text))):
                 errors.append({"reason": "unextracted_format_heading", "block_id": block_id, "locator": block["locator"]})
-            instruction_requirements = []
+            instruction_requirements = source_role.get("instruction_requirements", [])
             if block_id in auxiliary:
                 status, owner = source_role["source_role"], None
                 if status == "preparation_instruction":
@@ -1050,6 +1088,9 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
                 errors.append({"reason": "unread_editable_format_image", "block_id": block_id, "locator": block["locator"]})
             row = {"source_id": block["source_id"], "block_id": block_id, "locator": block["locator"],
                    "kind": block["kind"], "status": status, "format_id": owner["format_id"] if owner else None}
+            if owner and owner.get("self_authored_scope"):
+                row["self_authored_scope_sha256"] = owner["self_authored_scope"]["proof_sha256"]
+                row["source_layout_policy"] = "self_authored"
             if source_role:
                 row.update(copy.deepcopy(source_role))
                 row["instruction_requirements"] = instruction_requirements
@@ -1468,7 +1509,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             if result["validated"]["format_status"] in {"unread", "conflict"}:
                 format_errors.append({"reason": "window_format_unresolved", "window_id": result["window_id"]})
         for chapter in planned_formats:
-            if chapter["status"] != "prescribed":
+            if chapter["status"] != "prescribed" and not chapter.get("self_authored_scope"):
                 format_errors.append({"reason": "format_chapter_unresolved", "format_id": chapter["format_id"], "citation": chapter["citation"]})
         if not format_errors:
             for requirement in planned_requirements:
@@ -1479,14 +1520,18 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 if proof:
                     format_associations.append(proof)
                     joint_formats[requirement["requirement_id"]] = {target["format_id"] for target in proof["targets"]}
+        composition_procedures = {item["requirement_id"] for row in format_ledger
+                                  if row.get("source_role") == "response_composition_heading"
+                                  for item in row["instruction_requirements"] if item["response_mode"] == "procedure"}
         for requirement in planned_requirements:
             title = requirement.get("format_title")
             joint_ids = joint_formats.get(requirement["requirement_id"], set())
             matches = [chapter for chapter in planned_formats if chapter["format_id"] in joint_ids] if joint_ids else [
-                chapter for chapter in planned_formats if title and _title_key(title) == _title_key(chapter["title"])]
-            if not matches and not title:
+                chapter for chapter in planned_formats if title and _title_key(title) == _title_key(chapter["title"])
+                and not chapter.get("self_authored_scope")]
+            if not matches and not title and requirement["requirement_id"] not in composition_procedures:
                 matches = [chapter for chapter in planned_formats if len(_title_key(chapter["title"])) >= 4 and
-                           chapter.get("source_role") != "prescribed_cover" and
+                           chapter.get("source_role") not in {"prescribed_cover", "self_authored_commitment"} and
                            _title_key(chapter["title"]) in _normal(requirement["text"])]
             if len(matches) > 1 and not joint_ids:
                 format_errors.append({"reason": "ambiguous_grounded_format_title", "requirement_id": requirement["requirement_id"],
@@ -1511,6 +1556,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 format_region_resolutions.append(region_resolution)
                 needs_format = unresolved = False
             matching_formats = [chapter for chapter in planned_formats if requirement["requirement_id"] in chapter["requirement_refs"] or
+                                not chapter.get("self_authored_scope") and
                                 _title_key(requirement.get("format_title") or "") == _title_key(chapter["title"])]
             located = bool(matching_formats)
             if requirement["response_mode"] == "table":
@@ -1560,6 +1606,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             "errors": format_errors, "n2_candidate_mutation": False, "n2_requirements_sha256": _hash(extracted["requirements"]),
             "status": "failed" if format_errors else "source_proven" if format_associations else "not_needed"})
         _capture(ctx, "n3-format-coverage", {"producer_version": PLANNING_VERSION, "blocks": format_ledger,
+                                             "self_authored_commitment_scopes": [f["self_authored_scope"] for f in planned_formats
+                                                                               if f.get("self_authored_scope")],
                                              "format_associations": format_associations,
                                              "format_region_resolutions": format_region_resolutions,
                                              "remote_format_resolutions": remote_format_resolutions,
@@ -1648,6 +1696,27 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             details[raw["requirement_id"]] = ({**raw, "format_status": "prescribed"} if any(
                 item["requirement_id"] == raw["requirement_id"] for item in remote_format_resolutions) else raw)
 
+        composition_checks, technical_reference_checks = {}, {}
+        for row in format_ledger:
+            route = row.get("navigation_route", {})
+            if route.get("status") != "destination_needs_source_review":
+                continue
+            if row.get("source_role") == "response_composition_entry":
+                checks, quotes = composition_checks, [route["source_text"]]
+            elif row.get("source_role") == "response_preparation_instruction":
+                checks = technical_reference_checks
+                quotes = route["reference_texts"]
+            else:
+                continue
+            for rid in route["requirement_ids"]:
+                for quote in quotes:
+                    if quote in details[rid]["text"]:
+                        checks.setdefault(rid, {}).setdefault(quote, None)
+
+        def reference_check_instruction(quotes):
+            references_text = "、".join(f"“{quote}”" for quote in quotes)
+            return f"查明{references_text}所指技术文件的原件和版本。核对适用内容并记录对应的响应正文位置。"
+
         review_actions = []
         for requirement in requirements:
             if requirement["response_mode"] != "procedure":
@@ -1679,6 +1748,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 action["instruction"] = "按保留的完整合同原文逐项明确待约定字段及来源回指；甲方信息由甲方确认，未确定值或适用性，不将本记录视为已履行或已满足。"
             if requirement["requirement_id"] in reviewed_actions_by_id:
                 review_actions[-1]["instruction"] = reviewed_actions_by_id[requirement["requirement_id"]]["instruction"]
+            rid = requirement["requirement_id"]
+            if rid in composition_checks:
+                entries = "、".join(composition_checks[rid])
+                review_actions[-1]["instruction"] += (
+                    f" 清单中的{entries}仍待核对。逐项确认应采用的原文表式、证明原件或正文位置。")
+            if rid in technical_reference_checks:
+                review_actions[-1]["instruction"] += " " + reference_check_instruction(technical_reference_checks[rid])
 
         def issue(section, refs, title, reason, action):
             value = {"issue_id": f"M-{len(issues) + 1:03d}", "title": title, "section_id": section["section_id"],
@@ -1731,7 +1807,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         for chapter in sorted(planned_formats, key=lambda value: blocks[value["citation"]["block_id"]]["ordinal"]):
             title_key = _title_key(chapter["title"])
             refs = list(dict.fromkeys([*chapter["requirement_refs"],
-                         *(r["requirement_id"] for r in planned_requirements if _title_key(r.get("format_title") or "") == title_key)]))
+                         *(r["requirement_id"] for r in planned_requirements if not chapter.get("self_authored_scope")
+                           and _title_key(r.get("format_title") or "") == title_key)]))
             refs = [ref for ref in refs if ref not in assigned or chapter["format_id"] in joint_formats.get(ref, set())]
             # The prescribed chapter itself is a grounded structural obligation,
             # even if no semantic requirement was extracted beside its heading.
@@ -1755,6 +1832,31 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 prescribed_cover_section_id = section["section_id"]
             section_formats[section["section_id"]] = chapter["status"]
             assigned.update(refs)
+            self_authored = chapter.get("self_authored_scope")
+            if self_authored is not None:
+                from .source_format_scope import self_authored_commitment_content
+
+                source_rids = set(self_authored["requirement_refs"])
+                _fail(set(refs) != source_rids | {structural_id} or any(
+                    details[rid]["response_mode"] != "fixed_text" or
+                    rid in contract_bindings or rid in contract_review_bindings or
+                    rid in global_control_ids or rid in pending_response_bodies
+                    for rid in source_rids), "SELF_AUTHORED_COMMITMENT_RESPONSE_ROUTING_CONFLICT")
+                section["fixed_content"] = self_authored_commitment_content(
+                    self_authored, blocks, scoped_source, structural["source_refs"])
+                section["source_refs"] = list(dict.fromkeys(
+                    ref for item in section["fixed_content"] for ref in item["source_refs"]))
+                section["nonwriting_requirement_refs"] = list(refs)
+                marker = issue(section, refs, "自拟承诺逐项核实及签章待办",
+                    "招标原文列有具体义务并允许自拟格式，每项仍需公司核实和确认。",
+                    "对照原文逐项核实公司实际情况，确认完整承诺正文后线下填写签章栏及日期。")
+                next(value for value in issues if value["issue_id"] == marker)["source_requirement"] = structural_citation["quote"]
+                pending_body_reports.append({"section_id": section["section_id"], "requirement_refs": refs,
+                    "source_refs": section["source_refs"], "source_requirement": structural_citation["quote"],
+                    "decision": "self_authored_commitment_pending_company_confirmation", "issue_id": marker,
+                    "source_proof_sha256": self_authored["proof_sha256"], "status": "pending_manual",
+                    "satisfaction_status": "not_determined"})
+                continue
             permission_blocks = {key for (format_id, _), citations in writing_spaces.items()
                                  if format_id == chapter["format_id"] for citation in citations
                                  for key in citation.get("block_ids", [citation["block_id"]])}
@@ -2228,6 +2330,16 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                                 if context["operator"] == "exclude_commercial_quotation")
                 if contexts:
                     task["completion_criteria"].append("父条件适用性尚未核验，不得声称已确认适用或将拟实施内容表述为公司事实。")
+
+        for rid, quotes in technical_reference_checks.items():
+            if details[rid]["response_mode"] != "writing":
+                continue
+            section = next((section for section in sections
+                            if any(rid in task["requirement_refs"] for task in section["writing_tasks"])), None)
+            if section is not None:
+                issue(section, [rid], "所引技术文件待核对", "编写说明引用的技术文件尚未确认原件及适用范围。",
+                      reference_check_instruction(quotes))
+                issues[-1]["severity"] = "warning"
 
         compilations = {item["requirement_id"] for row in format_ledger for item in row.get("instruction_requirements", [])
                         if item.get("proof_compilation")}
