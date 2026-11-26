@@ -578,6 +578,9 @@ def _validate_reference_context(window: dict) -> None:
 def extraction_window_config(config: dict) -> dict:
     frozen = {"window_max_chars": config.get("window_max_chars", 14000),
               "window_max_blocks": config.get("window_max_blocks", 60)}
+    if "readable_source_review" in config:
+        _fail(config["readable_source_review"] is not True, "WINDOW_REVIEW_CONFIGURATION_INVALID")
+        frozen["readable_source_review"] = True
     if source_item_review.CLAIMS_POLICY in config:
         _fail(config[source_item_review.CLAIMS_POLICY] != source_item_review.POLICY_VERSION, "SOURCE_ITEM_POLICY_INVALID")
         frozen[source_item_review.CLAIMS_POLICY] = source_item_review.POLICY_VERSION
@@ -842,6 +845,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         # all response-format chapters. It must never truncate silently.
         _fail(len(catalog) > 500, "SOURCE_HEADING_CATALOG_EXCEEDS_LIMIT")
         for window in (value for value in windows if value["source_id"] == document["source_id"]):
+            if config.get("readable_source_review"):
+                window["readable_source_review"] = True
             window["source_format"] = document.get("format")
             window["source_sha256"] = document["sha256"]
             window["context_boundary_decisions"] = []
@@ -1961,7 +1966,7 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
             seen_titles.add(key)
         except PlanningError as exc:
             raise _candidate_error(exc, chapter, "format_chapter", index) from None
-    _fail(data["format_status"] in {"unread", "conflict"} and
+    _fail(not window.get("readable_source_review") and data["format_status"] in {"unread", "conflict"} and
           any(r["format_status"] == "not_prescribed" and r["response_mode"] == "writing" for r in data["requirements"]),
           "FORMAT_UNREAD_CANNOT_BECOME_FREE_WRITING")
     _fail(bool(data["format_chapters"]) and data["format_status"] == "none_verified", "FORMAT_STATUS_CONFLICT")
@@ -3026,7 +3031,7 @@ def validate_live_window(raw: dict, window: dict, *, predecessor_result=None) ->
     resolved = (resolution or cover or annex or continuation or acceptance or optional_fields or heading_only_annex or
                 annex_intro or annex_list or annex_predecessor or
                 _contract_boundary_resolution(raw, window, predecessor_result, data=data, critical=critical))
-    if critical and (resolved is None or critical != resolved["resolved_block_ids"]):
+    if critical and not window.get("readable_source_review") and (resolved is None or critical != resolved["resolved_block_ids"]):
         raise PlanningError("LIVE_REQUIRED_BLOCK_UNRESOLVED", {"field": "unresolved_block_ids", "block_ids": critical})
     # This is application normalization from frozen input,
     # not repaired model-reported IDs. Recorded/internal v1-v4 remains strict.
@@ -3324,7 +3329,7 @@ def _close_deferred_context(windows: list[dict], results: list[dict]) -> dict:
                                  owner_result.get(CONTRACT_ANNEX_PREDECESSOR_RESOLUTION_KEY)))
             source_resolved = next((basis for basis, source in resolved_sources
                                     if source is not None and deferred["block_id"] in source["resolved_block_ids"]), None)
-            guard(deferred["block_id"] in owner_result["processing"]["unresolved_block_ids"] and not source_resolved,
+            guard(not window.get("readable_source_review") and deferred["block_id"] in owner_result["processing"]["unresolved_block_ids"] and not source_resolved,
                   "DEFERRED_CONTEXT_OWNER_TARGET_UNRESOLVED", **context)
             if predecessor := result.get(CONTRACT_ANNEX_PREDECESSOR_RESOLUTION_KEY):
                 handoffs = [row for row in predecessor["deferred_to_following_window"]
@@ -3355,6 +3360,28 @@ def _close_deferred_context(windows: list[dict], results: list[dict]) -> dict:
     return {"schema_version": "deferred-context-closure-v1", "status": "structurally_closed",
             "basis": "all_frozen_target_windows_processed_v1", "semantic_review": "requires_source_review",
             "target_window_count": len(windows), "completed_target_window_count": len(results), "items": items}
+
+
+def unresolved_source_review(windows, results):
+    """Keep every unresolved readable source unless an actual grounded quote covers it."""
+    owners = {block["block_id"]: (window, block) for window in windows for block in window["blocks"]}
+    covered = set()
+    declared = {}
+    for result in results:
+        validated = result["validated"]
+        for item in [*validated["requirements"], *validated["format_chapters"]]:
+            citation = item["citation"]
+            for key in citation.get("block_ids") or [citation["block_id"]]:
+                if key in owners and owners[key][1]["text"].strip() and owners[key][1]["text"] in citation["quote"]:
+                    covered.add(key)
+        processing = result["processing"]
+        eligible = {entry["block_id"] for entry in processing["blocks"] if entry["status"] == "supplied"}
+        eligible.update(entry["block_id"] for entry in processing["deferred_context"])
+        for key in (key for key in processing["unresolved_block_ids"] if key in eligible):
+            declared.setdefault(key, []).append(result["window_id"])
+    return [{"reason": "unresolved_source_review", "block_id": key, "window_id": owners[key][0]["window_id"],
+             "declared_by_window_ids": declared[key]}
+            for key in sorted(declared.keys() - covered, key=lambda value: owners[value][1]["ordinal"])]
 
 
 _EXTRACT_INSTRUCTIONS = (
@@ -3657,7 +3684,8 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     manifest = _json(manifest)
     blocks, units, documents = _index(parsed, manifest)
     _fail(parsed.get("coverage", {}).get("required_complete") is False, "TENDER_READING_INCOMPLETE")
-    window_config = extraction_window_config(config)
+    degrade = getattr(ctx, "execution_config", {}).get("run_purpose") == "default_automatic_chain"
+    window_config = extraction_window_config({**config, "readable_source_review": True} if degrade else config)
     indexes = build_contract_clause_indexes(documents, blocks)
     _capture(ctx, "n2-contract-clause-indexes", {"items": indexes})
     _fail(bool(getattr(ctx, "_capture_failed", False)), "DIAGNOSTICS_CAPTURE_FAILED")
@@ -3692,7 +3720,8 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     for row in ledger:
         row["window_ids"] = [w["window_id"] for w in windows if row["unit_id"] in w["unit_ids"]]
         _fail(not row["window_ids"], "WINDOW_UNIT_DENOMINATOR_MISMATCH")
-    _fail(not requirements and not formats, "NO_REQUIREMENTS_FOUND")
+    pending = unresolved_source_review(windows, results) if degrade else []
+    _fail(not requirements and not formats and not pending, "NO_REQUIREMENTS_FOUND")
     output = {"schema_version": "1.1", "producer_version": EXTRACTION_VERSION,
               source_item_review.REVIEW_KEY: source_review,
               "parsed_hash": _hash(parsed), "window_config": window_config,
@@ -3705,6 +3734,9 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     if source_repairs:
         output["source_clause_repairs"] = source_repairs
         _capture(ctx, "n2-source-clause-repairs", {"items": source_repairs})
+    if degrade:
+        output["unresolved_source_review"] = pending
+        output["status"] = "ok_with_issues" if output["unresolved_source_review"] else "ok"
     _capture(ctx, "n2-coverage-report", output)
     return output
 

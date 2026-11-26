@@ -1302,3 +1302,11 @@ v95 开账 4.0931001 USD，累计新增 0.2809281 USD。收账 4.3740282 / 6.22 
 使用受控测试环境运行 `python -m pytest -q tests/test_clean_default_chain_isolation.py tests/test_version_scope.py tests/test_failed_scoring_replay_gate.py tests/test_contract_optional_fields.py`，145 项通过，0 跳过。守护测试覆盖合成 Word 的 N0～N6 及 N6 断点再渲染，拦截历史模块导入和源码读取。酒泉 v95 的 100 页冻结 N1 按默认配置重建请求，旧诊断配置单独通过冻结状态校验，复验前后状态文件摘要一致。真实验证止于本地请求重建，模型和 OCR 调用均为 0，累计保护账本无新增。
 
 恢复时优先查看原运行。需重新运行历史诊断时，用显式历史用途另建受控子运行，按现有节点版本及源证据校验复用检查点。酒泉封存 N2 的离线认证与通用规划验收在后续批次记录。
+
+### Phase A2　已读原文的待核出稿
+
+使用 `scripts/preflight_frozen_plan.py` 从受控运行读取冻结的 N1、N2 与 59 份原请求及原响应。旧版认证在兼容路径独立完成，当前 N3 通过已验证的输入与原表证据接收结果。规划配置为空，网络、子进程和运行目录写入均被拦截。旧状态的字节摘要相同。
+
+酒泉 100 页材料匹配与规划到达 `ok_with_issues`。计划含 518 条要求（含原格式和待核位置派生项）、495 个章节、118 个写作任务、11 张表。46 个格式疑点均保留引用和待核处置，其中 34 个未归属段落、2 个未定位标题、2 个窗口格式疑点、3 个标题歧义、5 个表式回指未定。涉及第 31～43 页中的 10 页。冻结材料 0 条，采用附件 0 件。本次未出酒泉 Word，模型和 OCR 调用均为零。
+
+证据 `.local/n2-root-cause-audit/generalized-format-preflight-release.private.local.json`，SHA-256 `2a99016fcc95180bbb336cd691c6e84e0a4ff05c40096c11d5592ad1ab01522e`。复验使用脚本参数 `--runtime .local/v74-second/runtime --run 30c24ba968a94522baaaa47c872295e3 --frozen-plan .local/v78/frozen/requests.private.local.json --output <新的受控证据路径>`。旧版状态和结果继续用于历史审计。

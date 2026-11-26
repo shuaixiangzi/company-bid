@@ -8,10 +8,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+from dataclasses import dataclass
 
 from pydantic import Field
 
-from .chain_purpose import historical_extraction_keys
 from .models import (PreparedBid, SourceRef, SourceContextProof, RequirementSourceContext,
                      context_digest, source_context_operator)
 from .slots import has_fill_marker, whole_cell_slot
@@ -23,6 +23,7 @@ from .extraction import (
     _citation, _validate_window, _merge_results, _wire_candidate, _raw_grid, extraction_window_config,
     _heading_level, _pdf_footer_skips, extract_requirements, _validate_normalized_window_result, _close_deferred_context,
     _chapter_boundary, _repair_numbered_procedure_spans, build_contract_clause_indexes, CONTRACT_CLAUSE_INDEX_OUTPUT_KEY,
+    unresolved_source_review,
     CONTRACT_ANNEX_LIST_RESOLUTION_KEY, PRICE_SCORING_CONFIG_KEY, RESPONSE_REVIEW_TABLE_CONFIG_KEY,
     SCORING_ROW_SOURCE_CONFIG_KEY,
 )
@@ -32,12 +33,13 @@ from .plan_component_controls import collect_plan_controls, component_targets
 from .project_constraint_runtime import plan_project_constraints
 from .format_continuation_sources import fixed_letter_items as _fixed_letter_items
 from .format_navigation import discover_format_navigation
+from .format_review import CORRUPT_FORMAT_FINDINGS, format_review_findings, unowned_format_groups
 from .self_authored_form_scope import is_self_authored_commitment_title, prove_self_authored_commitment
 from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 
 
-PLANNING_VERSION = "bid-plan-v30"
+PLANNING_VERSION = "bid-plan-v31"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -868,7 +870,7 @@ def _fixed_native_table_notes(body, anchors):
     return result
 
 
-def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, list, list]:
+def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_sources=False) -> tuple[list, list, list]:
     """Account for whole structural format regions, including window continuations.
 
     A grounded chapter anchor is necessary. Unclaimed non-heading continuation
@@ -913,7 +915,9 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
             if proof.get("rule") == "native_pdf_preliminary_response_table_v1" and proof.get("source_id") == document["source_id"]:
                 anchor = chapter["citation"]["block_id"]
                 page = proof["physical_page"]
-                if page not in rebuilt_reviews:
+                if certified_sources:
+                    rebuilt_reviews[page] = proof
+                elif page not in rebuilt_reviews:
                     from .response_review_table_sources import build_response_review_table_proof, response_review_native_blocks
 
                     native = response_review_native_blocks(blocks.values(), document["source_id"], page)
@@ -927,9 +931,11 @@ def _format_plan(extracted: dict, blocks: dict, documents: list) -> tuple[list, 
                 owned_letter_ids = letter_ids[:12]
                 continuation = chapter.get("source_continuation_derivation")
                 if continuation is not None:
-                    from .response_letter_sources import build_response_letter_proof
+                    rebuilt_letter = continuation
+                    if not certified_sources:
+                        from .response_letter_sources import build_response_letter_proof
 
-                    rebuilt_letter = build_response_letter_proof(continuation, rebuilt_reviews[page])
+                        rebuilt_letter = build_response_letter_proof(continuation, rebuilt_reviews[page])
                     if (anchor != letter_ids[0] or rebuilt_letter != continuation or
                             continuation["heading_block_id"] != anchor):
                         errors.append({"reason": "reviewed_letter_continuation_mismatch", "block_id": anchor})
@@ -1334,19 +1340,28 @@ def _remote_format_resolution(requirement, chapter, ledger, blocks, windows, doc
             "format_source_coverage": copy.deepcopy(rows), "full_N2_coverage_sha256": _hash(coverage)}
 
 
-def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *,
-             legacy_sources: bool | None = None) -> dict:
-    """N3: freeze an automatic PreparedBid; never let a model fill values."""
-    manifest = _json(manifest)
-    source_manifest = copy.deepcopy(manifest)
-    if config.get("semantic_material_recall") is not None:
-        from .material_recall import RecallOptions
-        recall_options = RecallOptions.model_validate(config["semantic_material_recall"])
-        if recall_options.additional_evidence:
-            from .material_source_selection import extend_material_evidence
-            manifest = extend_material_evidence(ctx, manifest, parsed, recall_options.additional_evidence)
-    _fail("map_table_fields" in config and type(config["map_table_fields"]) is not bool, "PLANNING_CONFIGURATION_INVALID")
+@dataclass(frozen=True)
+class _FrozenExtraction:
+    input_sha256: str
+    blocks: dict
+    units: dict
+    documents: list
+    windows: list
+    requirements: list
+    review: dict | None
+    window_results: list
+    clause_by_id: dict
+    table_continuations: list
+    table_rows: list
+    reviewed_continuations: dict
+    reviewed_row_hashes: set
+
+
+def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=False, legacy_sources=False):
+    """Authenticate previous N2 output before planning or transferring a frozen run."""
+    manifest = source_manifest
     blocks, units, documents = _index(parsed, manifest)
+    _fail(parsed.get("coverage", {}).get("required_complete") is False, "TENDER_READING_INCOMPLETE")
     _fail(extracted.get("producer_version") != EXTRACTION_VERSION or extracted.get("parsed_hash") != _hash(parsed),
           "EXTRACTION_INPUT_MISMATCH")
     _fail(extracted.get("coverage", {}).get("status") != "complete", "EXTRACTION_COVERAGE_INCOMPLETE")
@@ -1359,8 +1374,6 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
     if CONTRACT_CLAUSE_INDEX_OUTPUT_KEY in extracted:
         indexes = build_contract_clause_indexes(documents, blocks)
         _fail(extracted[CONTRACT_CLAUSE_INDEX_OUTPUT_KEY] != indexes, "EXTRACTION_CONTRACT_CLAUSE_INDEX_MISMATCH")
-    if legacy_sources is None:
-        legacy_sources = bool(historical_extraction_keys({"extraction": frozen_window_config}))
     windows, denominator = _windows(documents, blocks, frozen_window_config, manifest=source_manifest,
                                    contract_clause_indexes=indexes, legacy_sources=legacy_sources)
     expected_coverage = {"status": "complete", "semantic_review": "requires_source_review", "tender_unit_count": len(denominator), "window_count": len(windows),
@@ -1385,6 +1398,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         verified_results.append({**result, "validated": validated})
     _fail(extracted.get("deferred_context_closure") != _close_deferred_context(windows, verified_results),
           "EXTRACTION_DEFERRED_CLOSURE_MISMATCH")
+    if frozen_window_config.get("readable_source_review"):
+        pending = unresolved_source_review(windows, verified_results)
+        _fail(extracted.get("unresolved_source_review") != pending, "EXTRACTION_SOURCE_REVIEW_MISMATCH")
     merge_results, source_repairs = _repair_numbered_procedure_spans(windows, verified_results)
     _fail(extracted.get("source_clause_repairs", []) != source_repairs, "EXTRACTION_SOURCE_CLAUSE_REPAIRS_MISMATCH")
     from .contract_clause_resolution import PERFORMANCE_EVIDENCE_POLICY
@@ -1403,11 +1419,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         _fail(review != expected_review, "EXTRACTION_SOURCE_ITEM_REVIEW_MISMATCH")
         _fail(any(row["role_scope_status"] in {"role_mismatch", "unlinked_claim", "incomplete_claim_source"}
                   for row in review["items"]), "EXTRACTION_SOURCE_ITEM_ROLE_CONFLICT")
-        if source_item_review.CLAIMS_POLICY in frozen_window_config:
+        if source_item_review.CLAIMS_POLICY in frozen_window_config and not degrade:
             _fail(any("requested_source_item_not_addressed" in row["findings"]
                       or "source_context_unresolved" in row["findings"] or row["role_scope_status"] == "source_scope_unresolved"
                       for row in review["items"]), "EXTRACTION_SOURCE_ITEM_PENDING")
-        _fail(any(row["source_status"] in {"missing", "partial", "other_use_only"} and row["kind"] == "qualification"
+        _fail(not degrade and any(row["source_status"] in {"missing", "partial", "other_use_only"} and row["kind"] == "qualification"
                   for row in review["items"]), "EXTRACTION_QUALIFICATION_SOURCE_GAP")
     uses = {block["block_id"]: block["illustration_source_use"] for window in windows for block in window["blocks"]
             if "illustration_source_use" in block}
@@ -1438,6 +1454,43 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                    for row in [*proof["independent_requirement_rows"], proof["rows"][-1]]]
     table_rows.extend(review_rows)
     reviewed_row_hashes = {row["proof_sha256"] for row in review_rows}
+    if legacy_sources:
+        _, _, historical_format_errors = _format_plan(extracted, blocks, documents)
+        _fail(any(row["reason"] in CORRUPT_FORMAT_FINDINGS for row in historical_format_errors),
+              "REQUIRED_FORMAT_UNREAD_OR_CORRUPTED")
+
+    return _FrozenExtraction(
+        _hash([parsed, extracted, source_manifest]), blocks, units, documents, windows, expected_requirements,
+        review, verified_results, clause_by_id, table_continuations, table_rows, reviewed_continuations, reviewed_row_hashes,
+    )
+
+
+def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *, certified_extraction=None, legacy_sources=None) -> dict:
+    """N3: freeze an automatic PreparedBid; never let a model fill values."""
+    manifest = _json(manifest)
+    source_manifest = copy.deepcopy(manifest)
+    degrade = getattr(ctx, "execution_config", {}).get("run_purpose") == "default_automatic_chain"
+    if config.get("semantic_material_recall") is not None:
+        from .material_recall import RecallOptions
+        recall_options = RecallOptions.model_validate(config["semantic_material_recall"])
+        if recall_options.additional_evidence:
+            from .material_source_selection import extend_material_evidence
+            manifest = extend_material_evidence(ctx, manifest, parsed, recall_options.additional_evidence)
+    _fail("map_table_fields" in config and type(config["map_table_fields"]) is not bool, "PLANNING_CONFIGURATION_INVALID")
+    if legacy_sources is None:
+        from .chain_purpose import historical_extraction_keys
+        purpose = getattr(ctx, "execution_config", {}).get("run_purpose")
+        legacy_sources = purpose == "legacy_diagnostic_replay" or (purpose == "diagnostic_replay" and
+            bool(historical_extraction_keys({"extraction": extracted.get("window_config")})))
+    verified = certified_extraction or verify_extraction_inputs(
+        extracted, parsed, source_manifest, degrade=degrade, legacy_sources=legacy_sources)
+    _fail(verified.input_sha256 != _hash([parsed, extracted, source_manifest]), "EXTRACTION_INPUT_MISMATCH")
+    blocks, units, documents, windows = verified.blocks, verified.units, verified.documents, verified.windows
+    expected_requirements, review, verified_results = verified.requirements, verified.review, verified.window_results
+    clause_by_id = verified.clause_by_id
+    table_continuations, table_rows = verified.table_continuations, verified.table_rows
+    reviewed_continuations, reviewed_row_hashes = verified.reviewed_continuations, verified.reviewed_row_hashes
+    from . import source_item_review
 
     input_data = {"producer_version": PLANNING_VERSION, "extracted": extracted, "manifest": source_manifest,
                   "parsed_hash": _hash(parsed), "config": config}
@@ -1445,7 +1498,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         input_data["material_manifest"] = manifest
 
     def assemble():
-        planned_formats, format_ledger, format_errors = _format_plan(extracted, blocks, documents)
+        planned_formats, format_ledger, format_errors = _format_plan(extracted, blocks, documents, certified_sources=certified_extraction is not None)
         source_format_derivations = [{"format_id": f["format_id"], "source_proof": f["source_derivation"],
             "source_proof_sha256": f["source_derivation_sha256"], "requirement_refs": f["requirement_refs"],
             **({"source_continuation": f["source_continuation_derivation"]} if "source_continuation_derivation" in f else {})}
@@ -1475,7 +1528,17 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             "catalog_summary": {"exhaustive": False, "coverage_status": "supported_contract_scope_not_detected"},
             "limitations": ["Only explicitly scoped native contract chapters are supported; other possible fields remain unclassified."]}
         _capture(ctx, "n3-contract-pending-plan", contract_pending)
-        _fail(bool(contract_pending["errors"]), "CONTRACT_PENDING_REQUIRES_SOURCE_REVIEW")
+        contract_review_reasons = {"contract_scope_not_proven", "contract_review_scope_or_reading_not_proven",
+            "contract_review_source_or_boundary_not_proven", "contract_pending_source_overlaps_technical_or_writing",
+            "derived_source_span_not_proven", "contract_review_complete_source_not_proven"}
+        _fail(any(not degrade or row["reason"] not in contract_review_reasons for row in contract_pending["errors"]),
+              "CONTRACT_PENDING_REQUIRES_SOURCE_REVIEW")
+        format_errors.extend(contract_pending["errors"])
+        if degrade:
+            format_errors.extend(extracted.get("unresolved_source_review", []))
+            format_errors.extend({"reason": "qualification_source_review", "block_ids": item.get("source_block_ids", [])}
+                for item in (review or {}).get("items", []) if item["kind"] == "qualification"
+                and item["source_status"] in {"missing", "partial", "other_use_only"})
         planned_requirements.extend(contract_pending["derived_requirements"])
         contract_source_review = contract_pending.get("source_review", {})
         planned_requirements.extend(contract_source_review.get("derived_requirements", []))
@@ -1513,7 +1576,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         for chapter in planned_formats:
             if chapter["status"] != "prescribed" and not chapter.get("self_authored_scope"):
                 format_errors.append({"reason": "format_chapter_unresolved", "format_id": chapter["format_id"], "citation": chapter["citation"]})
-        if not format_errors:
+        if degrade or not format_errors:
             for requirement in planned_requirements:
                 proof, error = _joint_response_formats(requirement, planned_formats, format_ledger, blocks, units,
                                                        documents, extracted["coverage"])
@@ -1530,7 +1593,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             joint_ids = joint_formats.get(requirement["requirement_id"], set())
             matches = [chapter for chapter in planned_formats if chapter["format_id"] in joint_ids] if joint_ids else [
                 chapter for chapter in planned_formats if title and _title_key(title) == _title_key(chapter["title"])
-                and not chapter.get("self_authored_scope")]
+                and (degrade or not chapter.get("self_authored_scope"))]
             if not matches and not title and requirement["requirement_id"] not in composition_procedures:
                 matches = [chapter for chapter in planned_formats if len(_title_key(chapter["title"])) >= 4 and
                            chapter.get("source_role") not in {"prescribed_cover", "self_authored_commitment"} and
@@ -1545,7 +1608,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     format_links.append({"requirement_id": requirement["requirement_id"], "format_id": chapter["format_id"],
                         "basis": next(p["rule"] for p in format_associations if p["requirement_id"] == requirement["requirement_id"]) if joint_ids else
                                  "exact_source_title_after_number_prefix_normalization", "title": chapter["title"]})
-        format_sources_complete = not format_errors
+        format_sources_complete = degrade or not format_errors
         for requirement in planned_requirements:
             if any(citation["block_id"] in {row["block_id"] for row in format_ledger if row["status"] == "skipped_page_footer"}
                    for citation in requirement["citations"]):
@@ -1558,7 +1621,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 format_region_resolutions.append(region_resolution)
                 needs_format = unresolved = False
             matching_formats = [chapter for chapter in planned_formats if requirement["requirement_id"] in chapter["requirement_refs"] or
-                                not chapter.get("self_authored_scope") and
+                                (degrade or not chapter.get("self_authored_scope")) and
                                 _title_key(requirement.get("format_title") or "") == _title_key(chapter["title"])]
             located = bool(matching_formats)
             if requirement["response_mode"] == "table":
@@ -1604,17 +1667,21 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                               "format_id": chapter["format_id"], "citation": chapter["citation"]})
                     else:
                         writing_spaces[(chapter["format_id"], requirement["requirement_id"])] = evidence
+        fatal_format_errors = [row for row in format_errors if row["reason"] in CORRUPT_FORMAT_FINDINGS]
+        format_status = "failed" if fatal_format_errors or (format_errors and not degrade) else "ok_with_issues" if format_errors else "complete"
         _capture(ctx, "n3-format-associations", {"producer_version": PLANNING_VERSION, "items": format_associations,
             "errors": format_errors, "n2_candidate_mutation": False, "n2_requirements_sha256": _hash(extracted["requirements"]),
-            "status": "failed" if format_errors else "source_proven" if format_associations else "not_needed"})
+            "status": format_status if format_errors else "source_proven" if format_associations else "not_needed"})
         _capture(ctx, "n3-format-coverage", {"producer_version": PLANNING_VERSION, "blocks": format_ledger,
                                              "self_authored_commitment_scopes": [f["self_authored_scope"] for f in planned_formats
                                                                                if f.get("self_authored_scope")],
                                              "format_associations": format_associations,
                                              "format_region_resolutions": format_region_resolutions,
                                              "remote_format_resolutions": remote_format_resolutions,
-                                             "errors": format_errors, "status": "failed" if format_errors else "complete"})
-        _fail(bool(format_errors), "REQUIRED_FORMAT_UNRESOLVED")
+                                             "errors": format_errors, "status": format_status})
+        _fail(bool(fatal_format_errors) and degrade, "REQUIRED_FORMAT_UNREAD_OR_CORRUPTED")
+        _fail(bool(format_errors) and not degrade, "REQUIRED_FORMAT_UNRESOLVED")
+        degraded_requirements = {row["requirement_id"] for row in format_errors if degrade and row.get("requirement_id")}
         recall_handled = {}
         for route, bindings in (("source_bound_contract_pending", contract_bindings),
                                 ("source_bound_contract_review", contract_review_bindings),
@@ -1812,6 +1879,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                          *(r["requirement_id"] for r in planned_requirements if not chapter.get("self_authored_scope")
                            and _title_key(r.get("format_title") or "") == title_key)]))
             refs = [ref for ref in refs if ref not in assigned or chapter["format_id"] in joint_formats.get(ref, set())]
+            if degrade:
+                refs = [ref for ref in refs if ref not in degraded_requirements and not chapter.get("self_authored_scope")
+                        or ref in (chapter.get("self_authored_scope") or {}).get("requirement_refs", [])]
             # The prescribed chapter itself is a grounded structural obligation,
             # even if no semantic requirement was extracted beside its heading.
             structural_citation = chapter["citation"]
@@ -2091,11 +2161,19 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     continue
                 if rid.startswith("R-FORM-") or detail["response_mode"] == "procedure":
                     continue
-                if section_formats.get(section["section_id"]) in {"unread", "conflict"}:
+                if degrade and rid in degraded_requirements and detail["response_mode"] != "attachment":
+                    original = next(item for item in requirements if item["requirement_id"] == rid)
+                    section["fixed_content"].append({"kind": "paragraph", "text": detail["text"], "source_refs": original["source_refs"]})
+                    section["nonwriting_requirement_refs"].append(rid)
+                    issue(section, [rid], "对应表式或原文范围待核对", "招标要求已读取，对应格式或填写位置仍待核定。",
+                          "核对实际表式、章节及签章条件，按招标原件补充对应响应。")
+                    issues[-1]["severity"] = "warning"
+                    continue
+                if not degrade and section_formats.get(section["section_id"]) in {"unread", "conflict"}:
                     raise PlanningError("REQUIRED_FORMAT_UNRESOLVED")
-                if detail.get("format_status") in {"unread", "conflict"}:
+                if not degrade and detail.get("format_status") in {"unread", "conflict"}:
                     raise PlanningError("REQUIRED_FORMAT_UNRESOLVED")
-                if detail.get("format_status") == "prescribed" and section["section_id"] not in section_formats:
+                if not degrade and detail.get("format_status") == "prescribed" and section["section_id"] not in section_formats:
                     raise PlanningError("REQUIRED_FORMAT_UNRESOLVED")
                 mode = detail["response_mode"]
                 if mode == "writing" and detail["category"] == "technical":
@@ -2368,7 +2446,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             format_ledger, sections, attachments, review_actions, issues)
         _capture(ctx, "n3-instruction-handling", {"items": instruction_handling, "errors": instruction_errors,
                                                "status": "failed" if instruction_errors else "mapped_pending"})
-        _fail(bool(instruction_errors), "PREPARATION_INSTRUCTION_HANDLING_UNRESOLVED")
+        _fail(bool(instruction_errors) and not degrade, "PREPARATION_INSTRUCTION_HANDLING_UNRESOLVED")
         _capture(ctx, "n3-pending-response-bodies", {"producer_version": PLANNING_VERSION,
             "items": pending_body_reports, "n2_candidate_mutation": False, "status": "pending_manual" if pending_body_reports else "not_needed"})
         association_placements = []
@@ -2391,7 +2469,81 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                                    "table_id": native_table["table_id"]})
         _capture(ctx, "n3-format-association-placement", {"items": association_placements, "errors": association_errors,
             "status": "failed" if association_errors else "mapped" if association_placements else "not_needed"})
-        _fail(bool(association_errors), "JOINT_FORMAT_ASSOCIATION_INCOMPLETE")
+        _fail(bool(association_errors) and not degrade, "JOINT_FORMAT_ASSOCIATION_INCOMPLETE")
+        source_findings = []
+        if degrade:
+            source_findings = format_review_findings([*format_errors, *instruction_errors, *(
+                {"reason": "joint_format_placement_unresolved", **row} for row in association_errors)],
+                blocks, planned_requirements, planned_formats, windows)
+            owners = {key: _id("SEC-", chapter["format_id"]) for chapter in planned_formats
+                      for key in [chapter["citation"]["block_id"], *chapter["content_block_ids"]]}
+            ranked = {_id("SEC-", chapter["format_id"]): blocks[chapter["citation"]["block_id"]]["ordinal"]
+                      for chapter in planned_formats}
+
+            def original_block_ref(key):
+                block = blocks[key]
+                if block["text"].strip() and not block.get("illustration_source_use"):
+                    return scoped_source({name: block[name] for name in ("source_id", "block_id", "locator")})
+                source_id = _id("SCOPE-", [key, block["source_id"], block["locator"]])
+                if source_id not in source_map:
+                    ref = {**source_map[block["source_id"]], "source_id": source_id, "locator": block["locator"]}
+                    source_map[source_id] = ref
+                    sources.append(ref)
+                return source_id
+
+            for keys in unowned_format_groups(source_findings, owners, blocks):
+                rid = _id("R-REVIEW-", keys)
+                refs_by_block = {key: original_block_ref(key) for key in keys}
+                quote = "\n".join(blocks[key]["text"] for key in keys if blocks[key]["text"].strip())
+                label = "原文结构待核"
+                if not quote:
+                    label = "该位置的原件图像待核"
+                source_refs = list(dict.fromkeys(refs_by_block.values()))
+                requirement = {"requirement_id": rid, "text": quote or label, "source_refs": source_refs,
+                               "mandatory": False, "response_mode": "fixed_text", "category": "procedure"}
+                requirements.append(requirement)
+                details[rid] = requirement
+                section = new_section(keys, label, [rid], source_refs=source_refs)
+                for key in keys:
+                    block = blocks[key]
+                    owners[key] = section["section_id"]
+                    source_ref = refs_by_block[key]
+                    if block["kind"] == "table":
+                        rows, merges, _ = _raw_grid(block)
+                        table_id = _id("TABLE-", [block["source_id"], key])
+                        tables.append({"table_id": table_id, "section_id": section["section_id"], "title": label,
+                            "columns": [f"C{i + 1}" for i in range(len(rows[0]))],
+                            "rows": [[{"text": cell} for cell in row] for row in rows], "merges": merges,
+                            "source_refs": [source_ref], "requirement_refs": [rid], "header_from_columns": False,
+                            "column_widths": block.get("column_widths", []), "repeat_header_rows": 0})
+                        section["table_refs"].append(table_id)
+                        section["fixed_content"].append({"kind": "table_ref", "table_ref": table_id, "source_refs": [source_ref]})
+                    elif block["text"].strip() or block["kind"] == "image":
+                        section["fixed_content"].append({"kind": "paragraph",
+                            "text": block["text"] if block["text"].strip() else f"原件图像待核（{block['locator']}）",
+                            "source_refs": [source_ref]})
+                marker = issue(section, [rid], label, "原件内容已保留，尚未确认在响应文件中的归属及填写方式。",
+                               "对照原件，将保留内容移至核定章节并按原表处理。")
+                issues[-1]["severity"] = "warning"
+                for finding in source_findings:
+                    if set(finding["source_block_ids"]) & set(keys):
+                        finding.setdefault("issue_refs", []).append(marker)
+                        if not finding["requirement_refs"]:
+                            finding["requirement_refs"].append(rid)
+                position = blocks[keys[0]]["ordinal"]
+                sections.pop()
+                index = next((i for i, item in enumerate(sections) if ranked.get(item["section_id"], float("inf")) > position), len(sections))
+                sections.insert(index, section)
+                ranked[section["section_id"]] = position
+                placements.append({"requirement_id": rid, "section_id": section["section_id"], "response_mode": "fixed_text", "render_body": True})
+            for finding in source_findings:
+                targets = {owners[key] for key in finding["source_block_ids"] if key in owners}
+                refs = set(finding["requirement_refs"])
+                finding["section_ids"] = [section["section_id"] for section in sections if section["section_id"] in targets
+                                          or refs.intersection(section["requirement_refs"])]
+                finding["source_refs"] = list(dict.fromkeys(original_block_ref(key) for key in finding["source_block_ids"]))
+            _capture(ctx, "n3-format-review-dispositions", {"status": "ok_with_issues" if source_findings else "ok",
+                                                          "findings": source_findings})
         response_organization = {}
         if config.get("organize_response", False):
             from .response_organization import organize_response
@@ -2501,6 +2653,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                   "source_format_derivations": source_format_derivations,
                   "requirement_placements": placements, "tables": table_reports, "attachments": attachment_reports,
                   "format_block_coverage": format_ledger,
+                  "format_review_findings": source_findings,
                   "instruction_handling": instruction_handling,
                   "preparation_source_rules": list(source_rules.values()),
                   "source_context_proofs": list(source_context_proofs.values()),
@@ -2526,7 +2679,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                              "review_actions": len(review_actions), "pending_review": len(review_actions),
                              "commercial_constraints": sum(action["kind"] == "commercial_constraint" for action in review_actions),
                              "procedure_actions": sum(action["kind"] == "procedure" for action in review_actions)},
-                  "coverage": extracted["coverage"], "status": "ok_with_issues" if issues or review_actions else "ok"}
+                  "coverage": extracted["coverage"], "status": "ok_with_issues" if issues or review_actions or source_findings else "ok"}
         if review is not None:
             report["source_item_review"] = {"status": review["status"], "counts": review["counts"]}
         from .material_matching import material_candidate_report

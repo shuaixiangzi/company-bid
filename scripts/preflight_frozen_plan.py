@@ -1,0 +1,57 @@
+"""Check a frozen N1/N2 pair with current planning while blocking all external I/O."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import platform
+
+from audit_frozen_planning import ReplayContext, controlled_existing, no_external_access, sha256
+from audit_n2_source_items import authenticate
+from company_bid.planning import plan_bid, verify_extraction_inputs
+from company_bid.storage import LocalStore, digest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--frozen-plan", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    controlled = (Path(__file__).resolve().parents[1] / ".local").resolve(strict=True)
+    runtime = controlled_existing(args.runtime, controlled)
+    output = controlled_existing(args.output.parent, controlled) / args.output.name
+    if output.is_relative_to(runtime) or output.exists() or not output.name.endswith(".private.local.json"):
+        parser.error("Use a new .private.local.json outside the historical runtime")
+    request_plan = json.loads(controlled_existing(args.frozen_plan, controlled).read_bytes())
+    store = LocalStore(runtime)
+    state_path = store.resolve(f"runs/{args.run}/state.json")
+    state_sha = sha256(state_path.read_bytes())
+    state = store.read_state(args.run)
+    context = ReplayContext({"run_purpose": "default_automatic_chain"})
+    platform.system()
+    with no_external_access(context):
+        frozen, extracted, source_evidence = authenticate(store, request_plan, state)
+        parsed, manifest = frozen["parsed"], frozen["manifest"]
+        verified = verify_extraction_inputs(extracted, parsed, manifest, legacy_sources=True)
+        prepared = plan_bid(context, extracted, parsed, manifest, context.call, {}, certified_extraction=verified)
+    report = context.captures["n3-planning-report"]["value"]
+    findings = report["format_review_findings"]
+    a2_status = {"status": report["status"], "counts": report["counts"],
+        "findings": len(findings), "findings_by_reason": dict(Counter(row["reason"] for row in findings)),
+        "findings_physical_pages": sorted({location["page"] for row in findings for location in row["locations"]
+                                           if location["page"] is not None}),
+        "historical_state_unchanged": state_sha == sha256(state_path.read_bytes()),
+        "external_calls": len(context.denied), "frozen_windows": len(source_evidence),
+        "material_records": len(manifest.get("material_records", [])), "planning_config": {}}
+    evidence = {"summary": a2_status, "report": report, "input_sha256": verified.input_sha256,
+                "n3_prepared_sha256": digest(prepared), "units": context.units,
+                "source_evidence": source_evidence, "denied": context.denied}
+    data = (json.dumps(evidence, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    with output.open("xb") as handle:
+        handle.write(data)
+    print(json.dumps(a2_status | {"evidence_sha256": sha256(data)}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
