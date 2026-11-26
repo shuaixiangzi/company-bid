@@ -149,4 +149,5 @@ def test_actual_windows_are_derived_from_the_ordered_stops(stopped_clause):
 
 def test_numbered_replay_config_requires_its_historical_recovery_chain(tmp_path):
     with pytest.raises(PipelineFailure, match="FAILED_NUMBERED_CONTRACT_CLAUSE_CONFIG_INVALID"):
-        build_executor(tmp_path, {"extraction": {FailedNumberedContractClauseReplay.replay_key: {}}})
+        build_executor(tmp_path, {"pipeline": "automatic", "run_purpose": "legacy_diagnostic_replay",
+                                  "extraction": {FailedNumberedContractClauseReplay.replay_key: {}}})

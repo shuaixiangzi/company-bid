@@ -187,7 +187,8 @@ def test_render_and_native_checks_require_only_two_proven_lines(tmp_path, extra)
 ])
 def test_heading_replay_requires_prior_authenticated_recovery(tmp_path, keys):
     with pytest.raises(PipelineFailure, match="FAILED_CONTRACT_HEADING_ONLY_ANNEX_CONFIG_INVALID"):
-        build_executor(tmp_path, {"pipeline": "automatic", "extraction": dict.fromkeys(keys, {})})
+        build_executor(tmp_path, {"pipeline": "automatic", "run_purpose": "legacy_diagnostic_replay",
+                                  "extraction": dict.fromkeys(keys, {})})
 
 
 def test_each_earlier_recovered_checkpoint_receives_its_verified_predecessor(monkeypatch):

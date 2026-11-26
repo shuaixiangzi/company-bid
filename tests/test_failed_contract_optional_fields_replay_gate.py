@@ -161,4 +161,5 @@ def test_cold_request_requires_every_unchanged_checkpoint(stopped_optional_field
 
 def test_optional_fields_gate_requires_the_historical_numbered_chain(tmp_path):
     with pytest.raises(PipelineFailure, match="FAILED_CONTRACT_OPTIONAL_FIELDS_CONFIG_INVALID"):
-        build_executor(tmp_path, {"extraction": {FailedContractOptionalFieldsReplay.replay_key: {}}})
+        build_executor(tmp_path, {"pipeline": "automatic", "run_purpose": "legacy_diagnostic_replay",
+                                  "extraction": {FailedContractOptionalFieldsReplay.replay_key: {}}})
