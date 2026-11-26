@@ -59,7 +59,8 @@ def _derived_requirements(report, prepared, parsed):
     return derived
 
 
-def _contract_pending_requirements(report, prepared, n1, requirements, *, allow_source_review=False):
+def _contract_pending_requirements(report, prepared, n1, requirements, *, allow_source_review=False,
+                                   readable_source_review=False):
     """Rebuild source derivations; a report is never its own expectation."""
     from .contract_pending_plan import contract_pending_plan
     from .contract_review_slots import _CONTRACT
@@ -74,7 +75,8 @@ def _contract_pending_requirements(report, prepared, n1, requirements, *, allow_
         if recorded and (recorded.get("bindings") or recorded.get("derived_requirements") or recorded.get("errors")):
             raise ProjectConstraintError("PROJECT_CONSTRAINT_CONTRACT_PENDING_CHANGED")
         return []
-    rebuilt = contract_pending_plan(requirements, n1["parsed"], n1["manifest"])
+    rebuilt = contract_pending_plan(requirements, n1["parsed"], n1["manifest"],
+                                    readable_source_review=readable_source_review)
     if (not isinstance(recorded, dict) or digest(recorded) != digest(rebuilt) or
             any(not allow_source_review or row["reason"] not in READABLE_CONTRACT_REVIEW for row in rebuilt["errors"])):
         raise ProjectConstraintError("PROJECT_CONSTRAINT_CONTRACT_PENDING_CHANGED")
@@ -296,7 +298,8 @@ def load_project_constraints(ctx, prepared=None):
         requirements = copy.deepcopy(n2["extracted"]["requirements"])
         requirements.extend(_derived_requirements(report, prepared, n1["parsed"]))
         requirements.extend(_contract_pending_requirements(report, prepared, n1, requirements,
-            allow_source_review=ctx.execution_config.get("run_purpose") == "default_automatic_chain"))
+            allow_source_review=ctx.execution_config.get("run_purpose") == "default_automatic_chain",
+            readable_source_review=bool(n2["extracted"].get("window_config", {}).get("readable_source_review"))))
         requirements.extend(_reviewed_action_requirements(report, prepared, n1, plan_input["config"], requirements))
         # Rebuild independently from the frozen source and pre-serialization
         # task identities. Never use the actual N4 context as an expectation.

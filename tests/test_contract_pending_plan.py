@@ -5,7 +5,7 @@ import pytest
 
 from company_bid.contract_pending_plan import contract_pending_plan
 from company_bid.contract_review_slots import contract_review_slot_catalog
-from company_bid.extraction import _citation, _index, _pdf_footer_skips
+from company_bid.extraction import _citation, _index, _pdf_footer_skips, _source_safe_skips
 from company_bid.storage import digest
 from test_contract_review_slots import (
     acceptance, attachment_tail, contract_tail, fees, ip_source, rights, source,
@@ -45,6 +45,38 @@ def test_complete_existing_requirement_only_gets_binding_and_remains_unchanged()
     assert proof["kind"] == "existing_complete_source_citations" and proof["original_requirement_unchanged"]
     assert (req, parsed, manifest) == original
     assert req["response_mode"] == "procedure"
+
+
+def test_readable_contract_binding_rechecks_adjacent_and_intervening_page_chrome():
+    parsed, manifest = source([
+        ["共同页眉", "第六章 合同条款", "第四条 费用",
+         "4.1本合同项下技术服务费用含税总额为： 元人民币，(大写：人民币 )；不", "第1页 共3页"],
+        ["共同页眉", "含税总额为： 元人民币，(大写：人民币 )；税率 %。",
+         "本费用为测试用固定总价，含全部人工费用，不得另行增加费用。", "第2页 共3页"],
+        ["共同页眉", "4.2费用按另行约定执行。", "第3页 共3页"],
+    ])
+    document = parsed["documents"][0]
+    document["page_geometry"] = [[0, 0, 595, 842] for _ in document["units"]]
+    for unit in document["units"]:
+        unit["blocks"][0]["bbox"] = [40, 16, 140, 28]
+        unit["blocks"][-1]["bbox"] = [240, 790, 355, 804]
+    blocks, _, documents = _index(parsed, manifest)
+    skips = _source_safe_skips(blocks, documents, readable_source_review=True)
+    selected = ["B1-3", "B1-4", "B2-0", "B2-1", "B2-2", "B2-3"]
+    wire = {key: blocks[selected[0]][key] for key in ("source_id", "block_id", "locator")}
+    citation = _citation({**wire, "block_ids": selected}, blocks, skips, readable_source_review=True)
+    assert citation["skipped_block_ids"] == ["B1-4", "B2-0", "B2-3"]
+    req = {"requirement_id": "R-EXISTING", "text": citation["quote"], "category": "commercial",
+           "response_mode": "procedure", "citations": [citation]}
+    result = contract_pending_plan([req], parsed, manifest, readable_source_review=True)
+    assert not result["errors"] and not result["derived_requirements"]
+    item, = result["bindings"]["R-EXISTING"]
+    assert item["text"] == req["text"] and item["block_ids"] == ["B1-3", "B2-1", "B2-2"]
+    assert item["source_proof"]["separated_page_headers"][0]["block_id"] == "B2-0"
+    invalid = copy.deepcopy(req)
+    invalid["citations"][0]["source_review_warnings"][0]["block_ids"].append("B3-2")
+    assert contract_pending_plan([invalid], parsed, manifest, readable_source_review=True)["errors"][0][
+        "source_error_code"] == "CITATION_SPAN_NOT_CONTIGUOUS"
 
 
 def test_omitted_requirement_is_derived_with_real_full_citation_and_source_provenance():

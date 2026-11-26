@@ -24,7 +24,9 @@ def contract_pending_source_groups(candidate, request, parsed, manifest):
         if (candidate["window_id"] != window["window_id"] or candidate.get("format_status") in {"unread", "conflict"} or
                 len(set(unresolved)) != len(unresolved) or not set(unresolved) <= available):
             return None
-        rows = [item for item in contract_review_slot_catalog(parsed, manifest)["items"]
+        catalog = contract_review_slot_catalog(parsed, manifest,
+                                               readable_source_review=bool(window.get("readable_source_review")))
+        rows = [item for item in catalog["items"]
                 if set(item["block_ids"]) & set(unresolved) & targets]
         groups, covered = [], set()
         for item in rows:
