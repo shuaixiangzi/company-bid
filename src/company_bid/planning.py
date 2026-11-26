@@ -1472,7 +1472,7 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
 
 
 def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *, certified_extraction=None,
-             legacy_sources=None) -> dict:
+             legacy_sources=None, resolver_call=None) -> dict:
     """N3: freeze an automatic PreparedBid; never let a model fill values."""
     manifest = _json(manifest)
     source_manifest = copy.deepcopy(manifest)
@@ -1553,9 +1553,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         format_errors.extend(contract_pending["errors"])
         if degrade:
             format_errors.extend(extracted.get("unresolved_source_review", []))
-            format_errors.extend({"reason": "qualification_source_review", "block_ids": item.get("source_block_ids", [])}
+            format_errors.extend({"reason": "qualification_source_review", "block_ids": [ref["block_id"] for ref in item["refs"]]}
                 for item in (review or {}).get("items", []) if item["kind"] == "qualification"
                 and item["source_status"] in {"missing", "partial", "other_use_only"})
+            format_errors.extend({"reason": "ungrounded_label_review", "requirement_id": item["requirement_id"], "citation": citation}
+                for item in extracted["requirements"] for citation in item["citations"] if citation.get("ungrounded_label_warnings"))
         planned_requirements.extend(contract_pending["derived_requirements"])
         contract_source_review = contract_pending.get("source_review", {})
         planned_requirements.extend(contract_source_review.get("derived_requirements", []))
@@ -1699,7 +1701,73 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                              "errors": format_errors, "status": format_status})
         _fail(bool(fatal_format_errors) and degrade, "REQUIRED_FORMAT_UNREAD_OR_CORRUPTED")
         _fail(bool(format_errors) and not degrade, "REQUIRED_FORMAT_UNRESOLVED")
-        degraded_requirements = {row["requirement_id"] for row in format_errors if degrade and row.get("requirement_id")}
+        resolver_records = []
+        if degrade and document_map is not None and resolver_call is not None:
+            from .bounded_resolver import resolve_format_findings
+            preliminary = format_review_findings(format_errors, blocks, planned_requirements, planned_formats, windows)
+            unique_questions = {}
+            for row in preliminary:
+                if row["reason"] in {"required_response_format_unresolved", "ambiguous_grounded_format_title", "unassigned_format_block",
+                                     "document_map_unmapped_format_block", "unresolved_source_review"} and row["source_block_ids"]:
+                    key = tuple(row["requirement_refs"] or row["source_block_ids"])
+                    unique_questions.setdefault(key, row)
+            questions = list(unique_questions.values())
+            resolver_records = resolve_format_findings(ctx, questions, document_map, blocks, planned_requirements,
+                call_json=resolver_call, max_calls=config.get("bounded_resolver_max_calls", 6))
+            questions_by_id = {row["finding_id"]: row for row in questions}
+            formats_by_id = {row["format_id"]: row for row in planned_formats}
+            confirmed_bindings = {}
+            conflicting = set()
+            owned_blocks = {key for chapter in planned_formats for key in chapter["content_block_ids"]}
+            resolved_blocks = set()
+            for record in resolver_records:
+                candidate = record["candidate"]
+                if not record["verified"]:
+                    continue
+                action = candidate["action"]
+                question = questions_by_id[record["finding_id"]]
+                keys = question["source_block_ids"]
+                if action == "mark_covered_by_existing_requirement" and question["reason"] == "unresolved_source_review":
+                    resolved_blocks.update((question["reason"], key) for key in keys)
+                    record["applied"] = True
+                if action not in {"bind_format_sections", "attach_to_neighbor_section"}:
+                    continue
+                target = map_format_targets.get(candidate["target_ids"][0])
+                if target is None or formats_by_id[target].get("self_authored_scope"):
+                    continue
+                if action == "attach_to_neighbor_section":
+                    chapter = formats_by_id[target]
+                    if (chapter["status"] != "prescribed" or chapter.get("document_map_role") != "prescribed_letter"
+                            or set(keys) & owned_blocks or any(blocks[key]["kind"] != "paragraph" for key in keys)):
+                        continue
+                    chapter["content_block_ids"] = sorted([*chapter["content_block_ids"], *keys], key=lambda key: blocks[key]["ordinal"])
+                    owned_blocks.update(keys)
+                    resolved_blocks.update((question["reason"], key) for key in keys)
+                    record["applied"] = True
+                    continue
+                if len(question["requirement_refs"]) != 1:
+                    continue
+                rid = question["requirement_refs"][0]
+                if rid in confirmed_bindings and confirmed_bindings[rid] != target:
+                    conflicting.add(rid)
+                else:
+                    confirmed_bindings[rid] = target
+            for rid, target in confirmed_bindings.items():
+                bindable_reasons = {"required_response_format_unresolved", "ambiguous_grounded_format_title"}
+                if rid in conflicting or any(row.get("requirement_id") == rid and row["reason"] not in {
+                    *bindable_reasons, "ungrounded_label_review"} for row in format_errors):
+                    continue
+                for chapter in planned_formats:
+                    chapter["requirement_refs"] = [ref for ref in chapter["requirement_refs"] if ref != rid]
+                formats_by_id[target]["requirement_refs"].append(rid)
+                joint_formats[rid] = {target}
+                format_errors = [row for row in format_errors if row.get("requirement_id") != rid or row["reason"] not in bindable_reasons]
+                format_links.append({"requirement_id": rid, "format_id": target, "basis": "bounded_resolver_source_checked",
+                                     "title": formats_by_id[target]["title"]})
+            format_errors = [row for row in format_errors if (row["reason"], row.get("block_id")) not in resolved_blocks]
+            _capture(ctx, "n3-bounded-resolver-report", {"decisions": resolver_records})
+        degraded_requirements = {row["requirement_id"] for row in format_errors if degrade and row.get("requirement_id")
+                                 and row["reason"] != "ungrounded_label_review"}
         recall_handled = {}
         for route, bindings in (("source_bound_contract_pending", contract_bindings),
                                 ("source_bound_contract_review", contract_review_bindings),
@@ -1896,7 +1964,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             refs = list(dict.fromkeys([*chapter["requirement_refs"],
                          *(r["requirement_id"] for r in planned_requirements if not chapter.get("self_authored_scope")
                            and _title_key(r.get("format_title") or "") == title_key)]))
-            refs = [ref for ref in refs if ref not in assigned or chapter["format_id"] in joint_formats.get(ref, set())]
+            refs = [ref for ref in refs if (ref not in assigned or chapter["format_id"] in joint_formats.get(ref, set()))
+                    and (not degrade or ref not in joint_formats or chapter["format_id"] in joint_formats[ref])]
             if degrade:
                 refs = [ref for ref in refs if ref not in degraded_requirements and not chapter.get("self_authored_scope")
                         or ref in (chapter.get("self_authored_scope") or {}).get("requirement_refs", [])]
@@ -2688,6 +2757,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                   "format_block_coverage": format_ledger,
                   "document_map_format_targets": map_format_targets,
                   "format_review_findings": source_findings,
+                  "bounded_format_resolver": resolver_records,
                   "instruction_handling": instruction_handling,
                   "preparation_source_rules": list(source_rules.values()),
                   "source_context_proofs": list(source_context_proofs.values()),

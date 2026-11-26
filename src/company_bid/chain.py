@@ -111,8 +111,10 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
         from .material_matching import material_candidate_report
         if not legacy_sources and historical_extraction_keys({"extraction": value["extracted"].get("window_config")}):
             raise ProviderFailure("LEGACY_EXTRACTION_PURPOSE_REQUIRED")
+        structure = gateway(ctx, value)
         result = plan_bid(ctx, value["extracted"], value["parsed"], value["manifest"], gateway(ctx, value, mapping=True),
-                          ctx.execution_config.get("planning", {}), legacy_sources=legacy_sources)
+                          ctx.execution_config.get("planning", {}), legacy_sources=legacy_sources,
+                          resolver_call=structure_gateway(structure, "resolve_format_ambiguity"))
         prepared = PreparedBid.model_validate(result)
         if prepared.input_kind != "automatic":
             raise ProviderFailure("AUTOMATIC_PLAN_ORIGIN_INVALID")
@@ -148,13 +150,14 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
     # what the handler consumes, including fork(execution_config=...) calls.
     extraction_keys = tuple(dict.fromkeys(("structured_provider", extraction_provider_key, "extraction",
                                           "run_purpose", "diagnostic_replay")))
-    mapping_keys = tuple(dict.fromkeys(("mapping_provider", mapping_provider_key, "planning", "run_purpose") +
+    mapping_keys = tuple(dict.fromkeys(("mapping_provider", mapping_provider_key, extraction_provider_key, "planning", "run_purpose") +
                          (() if settings.get("mapping_provider") else ("structured_provider",))))
     reading_keys = ("reading", "ocr") + (("provider",) if settings.get("ocr") is not None and "provider" not in settings["ocr"] else ())
     planning_source = version(*core, "extraction.py", "source_clauses.py", "table_continuations.py", "planning.py",
                               "preparation_rules.py", "material_matching.py", "slots.py", "provider.py",
                               "structured.py", "native_layout.py", "source_format.py", "source_format_contracts.py",
-                              "document_map.py", "document_map_usage.py", "format_review.py", "grounding.py")
+                              "document_map.py", "document_map_usage.py", "format_review.py", "grounding.py",
+                              "bounded_resolver.py")
     layout_dependencies = [importlib.metadata.version(name) for name in ("pdfplumber", "pypdfium2")]
     planning_version = hashlib.sha256("|".join([planning_source, *layout_dependencies]).encode()).hexdigest()
     return [NodeSpec("N0", freeze_version, freeze, config_keys=()),
