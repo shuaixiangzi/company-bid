@@ -544,3 +544,144 @@ def test_issue_composition_restores_empty_source_rows_only_when_present_in_exact
     assert result['status'] == 'restored'
     assert [proof['source_rows'] for proof in result['proofs']] == [[0], [0]]
     assert all('exact_blank_source_rows' not in proof for proof in result['proofs'])
+
+def substitute_native_cells(monkeypatch, cells):
+    from types import SimpleNamespace
+    from pdfplumber.page import Page
+
+    native_find_tables = Page.find_tables
+
+    def find_tables(page, *args, **kwargs):
+        first, *remaining = native_find_tables(page, *args, **kwargs)
+        replacement = SimpleNamespace(cells=cells(first), bbox=first.bbox)
+        return [replacement, *remaining]
+
+    monkeypatch.setattr(Page, "find_tables", find_tables)
+
+
+@pytest.mark.parametrize(("cells", "reason"), [
+    (lambda table: [(0, 0, 20)], "REVIEW_NATIVE_GRID_INVALID_CELL"),
+    (lambda table: [(0, 0, 0, 20)], "REVIEW_NATIVE_GRID_EMPTY"),
+    (lambda table: [(20, 0, 0, 20)], "REVIEW_NATIVE_GRID_INVALID_SPAN"),
+    (lambda table: [table.cells[0], table.cells[0]], "REVIEW_NATIVE_GRID_OVERLAP"),
+    (lambda table: table.cells[1:], "REVIEW_NATIVE_GRID_UNASSIGNED_TEXT"),
+], ids=["malformed-cell", "collapsed-grid", "negative-span", "overlap", "text-in-hole"])
+def test_authenticated_native_geometry_failure_preserves_exact_quote(source_grid, monkeypatch, cells, reason):
+    substitute_native_cells(monkeypatch, cells)
+    text, _ = source_grid
+    result = recover(source_grid)
+    assert result["status"] == "unsupported"
+    assert result["reason"] == reason
+    assert result["fragments"] == [{
+        "kind": "paragraph", "text": text, "layout_status": "unsupported", "layout_reason": reason,
+    }]
+    assert result["proofs"] == []
+
+
+@pytest.mark.parametrize("failure", ["missing-file", "hash-mismatch", "out-of-bounds", "invalid-glyphs", "unreadable-pdf"])
+def test_native_grid_source_or_configuration_failures_stay_hard(source_grid, failure):
+    from pathlib import Path
+
+    text, sources = source_grid
+    path = Path(sources["scope"]["path"])
+    options = {}
+    if failure == "missing-file":
+        path.unlink()
+    elif failure == "hash-mismatch":
+        with path.open("ab") as stream:
+            stream.write(b"\n")
+    elif failure == "out-of-bounds":
+        sources["scope"]["locator"] = sources["scope"]["locator"].replace("page[1]", "page[2]")
+    elif failure == "invalid-glyphs":
+        options["glyph_maps"] = [{
+            "source_sha256": sources["scope"]["sha256"], "font": "Synthetic",
+            "pages": [1], "codepoint": "U+F052", "replacement": "", "reason": "invalid empty replacement",
+        }]
+    else:
+        path.write_bytes(b"%PDF-1.7\n")
+        for source in sources.values():
+            source["sha256"] = file_sha256(path)
+
+    result = recover_review_source_tables(text, ["scope"], sources, **options)
+    assert result["status"] == "failed"
+    assert result["fragments"] == [{"kind": "paragraph", "text": text}]
+    assert result["proofs"] == []
+    if failure == "hash-mismatch":
+        assert result["reason"] == "source_hash_mismatch"
+    elif failure == "out-of-bounds":
+        assert result["reason"] == "source_page_out_of_range"
+
+
+def test_layered_publication_prints_geometry_warning_and_complete_original(source_grid, tmp_path, monkeypatch):
+    from company_bid.models import DocumentPackage
+    from company_bid.rendering import render_package
+    from test_review_document import review_package
+
+    substitute_native_cells(monkeypatch, lambda table: table.cells[1:])
+    quote, sources = source_grid
+    data = review_package(tmp_path).model_dump(mode="json")
+    data["sources"].extend({**source, "synthetic": True, "provenance": "synthetic"}
+                           for source in sources.values())
+    action = data["review_actions"][0]
+    requirement = next(row for row in data["requirements"] if row["requirement_id"] in action["requirement_refs"])
+    requirement.update(text=quote, source_refs=["scope"])
+    action.update(source_requirement=quote, source_refs=["scope"])
+    package = DocumentPackage.model_validate(data)
+    result = render_package(package, tmp_path / "released", review_document_mode="layered")
+    appendix = Document(result["review_appendix_docx"]["path"])
+    paragraphs = [paragraph.text for paragraph in appendix.paragraphs]
+    notice = "以下片段保留完整原文。表格列及合并关系待回原件核对。"
+    index = paragraphs.index(notice)
+    assert paragraphs[index + 1] == quote
+    layout = next(row for row in result["review_document_index"]["source_quote_layout"]
+                  if row["reason"] == "REVIEW_NATIVE_GRID_UNASSIGNED_TEXT")
+    assert layout["status"] == "unsupported"
+    assert layout["fragments"][0]["text"] == quote
+    assert "bid_docx" in result and "issues_docx" in result
+
+
+def test_aggregate_keeps_exact_geometry_reason_when_no_native_grid_is_restored(source_grid, monkeypatch):
+    substitute_native_cells(monkeypatch, lambda table: table.cells[1:])
+    text, sources = aggregate_fixture(source_grid)
+    result = recover_review_source_tables(text, ["part1", "part2"], sources)
+    reason = "REVIEW_NATIVE_GRID_UNASSIGNED_TEXT"
+    assert result["status"] == "unsupported"
+    assert result["reason"] == reason
+    assert result["fragments"] == [{
+        "kind": "paragraph", "text": text, "layout_status": "unsupported", "layout_reason": reason,
+    }]
+    assert result["proofs"] == []
+
+
+def test_issue_composition_keeps_exact_geometry_reason_and_full_text(source_grid, monkeypatch):
+    substitute_native_cells(monkeypatch, lambda table: table.cells[1:])
+    text, parts, sources = issue_composition_fixture(source_grid)
+    result = recover_review_source_tables(text, ["scope", "note"], sources, issue_components=parts)
+    reason = "REVIEW_NATIVE_GRID_UNASSIGNED_TEXT"
+    assert result["status"] == "unsupported"
+    assert result["reason"] == reason
+    assert result["fragments"] == [{
+        "kind": "paragraph", "text": text, "layout_status": "unsupported", "layout_reason": reason,
+    }]
+    assert result["proofs"] == []
+
+def test_aggregate_restores_healthy_table_beside_geometry_fallback(source_grid, monkeypatch):
+    first = True
+
+    def first_table_has_hole(table):
+        nonlocal first
+        if first:
+            first = False
+            return table.cells[1:]
+        return table.cells
+
+    substitute_native_cells(monkeypatch, first_table_has_hole)
+    text, sources = aggregate_fixture(source_grid)
+    result = recover_review_source_tables(text, ["part1", "part2"], sources)
+    assert result["status"] == "partially_restored"
+    assert len(result["proofs"]) == 1 and result["proofs"][0]["source_ref"] == "part2"
+    fallback, = [part for part in result["fragments"] if part.get("layout_status") == "unsupported"]
+    assert fallback["layout_reason"] == "REVIEW_NATIVE_GRID_UNASSIGNED_TEXT"
+    assert fallback["text"] == text[:fallback["quote_end"]]
+    assert "".join(part["text"] if part["kind"] == "paragraph" else
+                   "\n".join("\t".join(row) for row in part["rows"]) for part in result["fragments"]) == text

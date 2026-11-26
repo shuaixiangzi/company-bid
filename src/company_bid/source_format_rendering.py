@@ -284,9 +284,26 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
               name=package.style.font_family, size=9)
 
 # This appendix recovery is deliberately independent of response form filling.
-REVIEW_SOURCE_TABLE_VERSION = "review-source-tables-v5"
+REVIEW_SOURCE_TABLE_VERSION = "review-source-tables-v6"
 _REVIEW_NATIVE_GRID_VERSION = "review-native-pdf-grid-v2"
 _REVIEW_AGGREGATE_HASH_BYTE_BUDGET = 8 * 1024 * 1024
+
+
+_REVIEW_NATIVE_GEOMETRY_ERRORS = frozenset({
+    "REVIEW_NATIVE_GRID_INVALID_CELL", "REVIEW_NATIVE_GRID_EMPTY",
+    "REVIEW_NATIVE_GRID_INVALID_SPAN", "REVIEW_NATIVE_GRID_OVERLAP",
+    "REVIEW_NATIVE_GRID_UNASSIGNED_TEXT",
+})
+
+
+class _ReviewNativeGridUnsupported(ValueError):
+    """The source is available but its native table geometry is not supported."""
+
+
+def _review_geometry_fallback(text, reason):
+    return {"version": REVIEW_SOURCE_TABLE_VERSION, "status": "unsupported", "reason": reason,
+            "fragments": [{"kind": "paragraph", "text": text, "layout_status": "unsupported", "layout_reason": reason}],
+            "proofs": []}
 
 
 def _review_glyph_rules(configured_rules, source_sha, pages):
@@ -332,11 +349,11 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
 
     boxes = [tuple(float(value) for value in box) for box in table.cells if box is not None]
     if not boxes or any(len(box) != 4 or not all(math.isfinite(v) for v in box) for box in boxes):
-        raise ValueError("REVIEW_NATIVE_GRID_INVALID_CELL")
+        raise _ReviewNativeGridUnsupported("REVIEW_NATIVE_GRID_INVALID_CELL")
     xs = sorted({round(value, 3) for box in boxes for value in (box[0], box[2])})
     ys = sorted({round(value, 3) for box in boxes for value in (box[1], box[3])})
     if len(xs) < 2 or len(ys) < 2:
-        raise ValueError("REVIEW_NATIVE_GRID_EMPTY")
+        raise _ReviewNativeGridUnsupported("REVIEW_NATIVE_GRID_EMPTY")
     rows = [["" for _ in xs[:-1]] for _ in ys[:-1]]
     merges, occupied, transformations, top_aligned = [], set(), [], []
     def inside(box, x, y):
@@ -346,10 +363,10 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
         col, row = xs.index(left), ys.index(top)
         col_span, row_span = xs.index(right) - col, ys.index(bottom) - row
         if col_span < 1 or row_span < 1:
-            raise ValueError("REVIEW_NATIVE_GRID_INVALID_SPAN")
+            raise _ReviewNativeGridUnsupported("REVIEW_NATIVE_GRID_INVALID_SPAN")
         cells = {(r, c) for r in range(row, row + row_span) for c in range(col, col + col_span)}
         if cells & occupied:
-            raise ValueError("REVIEW_NATIVE_GRID_OVERLAP")
+            raise _ReviewNativeGridUnsupported("REVIEW_NATIVE_GRID_OVERLAP")
         occupied.update(cells)
         chars = [char for char in page.chars if inside(box, (char["x0"] + char["x1"]) / 2,
                                                      (char["top"] + char["bottom"]) / 2)]
@@ -382,7 +399,7 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
         x, y = (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2
         if (str(char.get("text", "")).strip() and inside(table.bbox, x, y) and
                 not any(inside(box, x, y) for box in boxes)):
-            raise ValueError("REVIEW_NATIVE_GRID_UNASSIGNED_TEXT")
+            raise _ReviewNativeGridUnsupported("REVIEW_NATIVE_GRID_UNASSIGNED_TEXT")
     result = {"block_id": "b-" + hashlib.sha256((source_id + "::" + locator).encode()).hexdigest()[:24],
               "source_id": source_id, "locator": locator, "rows": rows, "merges": merges,
               "column_widths": [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]}
@@ -516,6 +533,10 @@ def _recover_review_source_aggregate(text, source_refs, sources, cache, glyph_ma
             return fallback("aggregate_child_roundtrip_failed", "failed")
         cursor = end
     if not proofs:
+        geometry = next((part["layout_reason"] for part in scope_parts
+                         if part["layout_reason"] in _REVIEW_NATIVE_GEOMETRY_ERRORS), None)
+        if geometry:
+            return {**_review_geometry_fallback(text, geometry), "scope_parts": scope_parts}
         return fallback("aggregate_has_no_restored_tables")
     return {"version": REVIEW_SOURCE_TABLE_VERSION,
             "status": "partially_restored" if unsupported else "restored",
@@ -546,6 +567,7 @@ def _recover_review_issue_composition(text, components, source_refs, sources, ca
     cursor = 0
     aggregate_hash = hashlib.sha256(text.encode()).hexdigest()
     verified_files, recovered = set(), {}
+    geometry = None
     for component, component_refs in components:
         if not component or len(component_refs) != 1 or component_refs[0] not in refs:
             return fallback("issue_component_precise_source_required")
@@ -572,7 +594,9 @@ def _recover_review_issue_composition(text, components, source_refs, sources, ca
             recovered[child_key] = recover_review_source_tables(component, [ref], sources, cache,
                                                                   glyph_maps=glyph_maps, _measure_form=True)
         child = recovered[child_key]
-        if child["status"] not in {"restored", "not_applicable"}:
+        if child["status"] == "unsupported" and child["reason"] in _REVIEW_NATIVE_GEOMETRY_ERRORS:
+            geometry = geometry or child["reason"]
+        elif child["status"] not in {"restored", "not_applicable"}:
             return fallback("issue_component_layout_unresolved", child["status"])
         end = cursor + len(component)
         scope_parts.append({"source_ref": ref, "source_sha256": sha, "locator": locator, "quote_sha256": quote_hash,
@@ -596,16 +620,19 @@ def _recover_review_issue_composition(text, components, source_refs, sources, ca
             return fallback("issue_component_roundtrip_failed", "failed")
         cursor = end + 1
     if not proofs:
+        if geometry:
+            return {**_review_geometry_fallback(text, geometry), "scope_parts": scope_parts}
         return fallback("issue_composition_no_table")
     fragments = []
     for fragment in result:
-        if fragments and fragments[-1]["kind"] == fragment["kind"] == "paragraph":
+        if (fragments and fragments[-1]["kind"] == fragment["kind"] == "paragraph"
+                and fragments[-1].get("layout_reason") == fragment.get("layout_reason")):
             fragments[-1]["text"] += fragment["text"]
             fragments[-1]["quote_end"] = fragment["quote_end"]
         else:
             fragments.append(fragment)
-    return {"version": REVIEW_SOURCE_TABLE_VERSION, "status": "restored", "reason": None,
-            "fragments": fragments, "proofs": proofs, "scope_parts": scope_parts,
+    return {"version": REVIEW_SOURCE_TABLE_VERSION, "status": "partially_restored" if geometry else "restored",
+            "reason": geometry, "fragments": fragments, "proofs": proofs, "scope_parts": scope_parts,
             "composition_rule": "exact_ordered_n5_issue_components_v1", "aggregate_quote_sha256": aggregate_hash,
             "catalog_only_source_refs": [ref for ref in source_refs if ref not in {part["source_ref"] for part in scope_parts}]}
 
@@ -636,6 +663,7 @@ def recover_review_source_tables(text, source_refs, sources, cache=None, *, glyp
     import re
     from pathlib import Path
     import pdfplumber
+    from pdfplumber.utils.exceptions import PdfminerException
     from .models import context_digest, file_sha256
 
     source_map = sources if isinstance(sources, dict) else {s.source_id: s for s in sources}
@@ -830,7 +858,9 @@ def recover_review_source_tables(text, source_refs, sources, cache=None, *, glyp
             fragments.append({"kind": "paragraph", "text": text[cursor:]})
         return {"version": REVIEW_SOURCE_TABLE_VERSION, "status": "restored", "reason": None,
                 "fragments": fragments, "proofs": proofs}
-    except (OSError, ValueError, IndexError, KeyError, TypeError):
+    except _ReviewNativeGridUnsupported as error:
+        return _review_geometry_fallback(text, str(error))
+    except (OSError, ValueError, IndexError, KeyError, TypeError, PdfminerException):
         return fallback("native_source_parse_failed", "failed")
 
 
