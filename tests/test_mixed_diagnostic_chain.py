@@ -17,22 +17,26 @@ def config():
             "diagnostic_replay": {"schema_version": "diagnostic-replay-v1", "sources": {}, "bindings": {}}}
 
 
-@pytest.mark.parametrize("override", [
-    {"structured_provider": {"mode": "chat_completions"}},
-    {"structured_provider": {"mode": "recorded"}},
-    {"pipeline": "library"},
-    {"run_purpose": "production"},
+def legacy_config():
+    return {**config(), "run_purpose": "legacy_diagnostic_replay"}
+
+
+@pytest.mark.parametrize("override,error_code", [
+    ({"structured_provider": {"mode": "chat_completions"}}, "FAILED_CELL_WRAP_REPLAY_MODE_REQUIRED"),
+    ({"structured_provider": {"mode": "recorded"}}, "FAILED_CELL_WRAP_REPLAY_MODE_REQUIRED"),
+    ({"pipeline": "library"}, "FAILED_CELL_WRAP_REPLAY_MODE_REQUIRED"),
+    ({"run_purpose": "production"}, "LEGACY_EXTRACTION_PURPOSE_REQUIRED"),
 ])
-def test_declared_failed_response_replay_requires_mixed_n2(tmp_path, override):
-    settings = {**config(), "extraction": {"failed_cell_wrap_replay": {}}, **override}
-    with pytest.raises(PipelineFailure, match="FAILED_CELL_WRAP_REPLAY_MODE_REQUIRED"):
+def test_declared_failed_response_replay_requires_mixed_n2(tmp_path, override, error_code):
+    settings = {**legacy_config(), "extraction": {"failed_cell_wrap_replay": {}}, **override}
+    with pytest.raises(PipelineFailure, match=error_code):
         build_executor(tmp_path / "runtime", settings)
     assert not (tmp_path / "runtime").exists()
 
 
 @pytest.mark.parametrize("mode", ["chat_completions", "recorded"])
 def test_price_scoring_review_cannot_dispatch_standalone(tmp_path, mode):
-    settings = {**config(), "structured_provider": {"mode": mode}, "extraction": {
+    settings = {**legacy_config(), "structured_provider": {"mode": mode}, "extraction": {
         "price_scoring_source_resolution": {}, "failed_scoring_replay": {}, "failed_cell_wrap_replay": {}}}
     with pytest.raises(PipelineFailure, match="FAILED_SCORING_REPLAY_MODE_REQUIRED"):
         build_executor(tmp_path / "runtime", settings)
@@ -44,7 +48,7 @@ def test_incomplete_price_scoring_recovery_is_rejected(tmp_path, missing):
     options = {"price_scoring_source_resolution": {}, "failed_scoring_replay": {}, "failed_cell_wrap_replay": {}}
     del options[missing]
     with pytest.raises(PipelineFailure, match="FAILED_SCORING_CONFIG_INVALID"):
-        build_executor(tmp_path / "runtime", {**config(), "extraction": options})
+        build_executor(tmp_path / "runtime", {**legacy_config(), "extraction": options})
     assert not (tmp_path / "runtime").exists()
 
 
@@ -55,7 +59,7 @@ def test_scoring_row_review_requires_both_the_source_and_prior_prefix(tmp_path, 
                "failed_scoring_replay": {}, "price_scoring_source_resolution": {}, "failed_cell_wrap_replay": {}}
     del options[missing]
     with pytest.raises(PipelineFailure, match="FAILED_SCORING_ROWS_CONFIG_INVALID"):
-        build_executor(tmp_path / "runtime", {**config(), "extraction": options})
+        build_executor(tmp_path / "runtime", {**legacy_config(), "extraction": options})
     assert not (tmp_path / "runtime").exists()
 
 
@@ -67,7 +71,7 @@ def test_cover_review_requires_history_and_source(tmp_path, missing):
                "failed_scoring_replay": {}, "price_scoring_source_resolution": {}, "failed_cell_wrap_replay": {}}
     del options[missing]
     with pytest.raises(PipelineFailure, match="FAILED_RESPONSE_COVER_CONFIG_INVALID"):
-        build_executor(tmp_path / "runtime", {**config(), "extraction": options})
+        build_executor(tmp_path / "runtime", {**legacy_config(), "extraction": options})
     assert not (tmp_path / "runtime").exists()
 
 
@@ -124,6 +128,7 @@ def test_diagnostic_provenance_survives_planning_with_normal_mapping_provider(tm
     class Gateway:
         def __init__(self, options, recorded, **kwargs):
             self.options = options
+            self.recorded = recorded
             if options["mode"] == "diagnostic_mixed":
                 assert kwargs["diagnostic_replay"] == settings["diagnostic_replay"]
 
@@ -134,8 +139,9 @@ def test_diagnostic_provenance_survives_planning_with_normal_mapping_provider(tm
         def summary(self):
             return deepcopy(provenance)
 
-    def extracted(ctx, parsed, manifest, gateway, options):
+    def extracted(ctx, parsed, manifest, gateway, options, *, legacy_sources, **kwargs):
         assert events == ["preflight"]
+        assert not legacy_sources
         events.append("extraction")
         return {"coverage": {"scope": "synthetic-only"}}
 
