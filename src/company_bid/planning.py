@@ -1351,6 +1351,21 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
     expected_requirements, expected_formats = _merge_results(merge_results, contract_indexes=indexes if routing else ())
     _fail(expected_requirements != extracted.get("requirements") or expected_formats != extracted.get("format_chapters"),
           "EXTRACTION_MERGE_MISMATCH")
+    from . import source_item_review
+    review = extracted.get(source_item_review.REVIEW_KEY)
+    if extracted.get("schema_version") == "1.1" or review is not None:
+        expected_review = source_item_review.review_source_items(
+            source_item_review.discover_source_items({"documents": documents}), expected_requirements, verified_results, blocks,
+            role_claims_requested=source_item_review.CLAIMS_POLICY in frozen_window_config)
+        _fail(review != expected_review, "EXTRACTION_SOURCE_ITEM_REVIEW_MISMATCH")
+        _fail(any(row["role_scope_status"] in {"role_mismatch", "unlinked_claim", "incomplete_claim_source"}
+                  for row in review["items"]), "EXTRACTION_SOURCE_ITEM_ROLE_CONFLICT")
+        if source_item_review.CLAIMS_POLICY in frozen_window_config:
+            _fail(any("requested_source_item_not_addressed" in row["findings"]
+                      or "source_context_unresolved" in row["findings"] or row["role_scope_status"] == "source_scope_unresolved"
+                      for row in review["items"]), "EXTRACTION_SOURCE_ITEM_PENDING")
+        _fail(any(row["source_status"] in {"missing", "partial", "other_use_only"} and row["kind"] == "qualification"
+                  for row in review["items"]), "EXTRACTION_QUALIFICATION_SOURCE_GAP")
     uses = {block["block_id"]: block["illustration_source_use"] for window in windows for block in window["blocks"]
             if "illustration_source_use" in block}
     if uses:
@@ -2386,6 +2401,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                              "commercial_constraints": sum(action["kind"] == "commercial_constraint" for action in review_actions),
                              "procedure_actions": sum(action["kind"] == "procedure" for action in review_actions)},
                   "coverage": extracted["coverage"], "status": "ok_with_issues" if issues or review_actions else "ok"}
+        if review is not None:
+            report["source_item_review"] = {"status": review["status"], "counts": review["counts"]}
         from .material_matching import material_candidate_report
         report["material_candidates"] = material_candidate_report(requirements, manifest.get("material_records", []))
         _capture(ctx, "n3-planning-report", report)

@@ -122,7 +122,13 @@ def whole_book_control(n1_data, config, frozen_rows, rows, saved_units, publishe
 
     facts = {"tested": True, "window": by_unit[target]["index"], "candidate": candidate,
              "published_requirement_id": req_id}
-    check(run_whole_book(False) == published, "Unmodified full-book control differs from the published extraction")
+    replayed = run_whole_book(False)
+    if published.get("schema_version") == "1.0" and replayed.get("schema_version") == "1.1":
+        # The v1.1 source audit is additive. Compare every field in the original output.
+        replayed = replayed.copy()
+        replayed.pop("source_item_review")
+        replayed["schema_version"] = "1.0"
+    check(replayed == published, "Unmodified full-book control differs from the published extraction")
     try:
         output = run_whole_book(True)
     except extraction.PlanningError as error:

@@ -16,6 +16,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from . import source_item_review
+
 from .contract_annex_sources import (
     CONTRACT_ANNEX_SOURCE_CONFIG_KEY, build_contract_annex_proof, contract_annex_pages, normalize_contract_annex_config,
 )
@@ -621,6 +623,9 @@ def _validate_reference_context(window: dict) -> None:
 def extraction_window_config(config: dict) -> dict:
     frozen = {"window_max_chars": config.get("window_max_chars", 14000),
               "window_max_blocks": config.get("window_max_blocks", 60)}
+    if source_item_review.CLAIMS_POLICY in config:
+        _fail(config[source_item_review.CLAIMS_POLICY] != source_item_review.POLICY_VERSION, "SOURCE_ITEM_POLICY_INVALID")
+        frozen[source_item_review.CLAIMS_POLICY] = source_item_review.POLICY_VERSION
     if CONTRACT_PACKING in config:
         _fail(config[CONTRACT_PACKING] != WHOLE_CLAUSES, "CONTRACT_WINDOW_PACKING_INVALID")
         frozen[CONTRACT_PACKING] = WHOLE_CLAUSES
@@ -746,7 +751,7 @@ def build_contract_clause_indexes(documents: list, blocks: dict) -> list:
 
 
 def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | None = None,
-             contract_clause_indexes: list | None = None) -> tuple[list, list]:
+             contract_clause_indexes: list | None = None, source_items: list | None = None) -> tuple[list, list]:
     if manifest is None:
         from .extraction_replay_scope import replay_window_inputs
         config, manifest = replay_window_inputs(config, manifest)
@@ -985,6 +990,10 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 bind_reviewed_label_wrap(windows, documents, blocks, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
+    if source_item_review.CLAIMS_POLICY in config:
+        if source_items is None:
+            source_items = source_item_review.discover_source_items({"documents": documents})
+        source_item_review.bind_review_items(windows, source_items)
     return windows, ledger
 
 
@@ -2005,6 +2014,10 @@ def _normalize_source_selectors(raw: dict, window: dict) -> tuple[dict, dict]:
     available = {block["block_id"]: block for block in [*window["blocks"], *window.get("adjacent_context", [])]}
     if not isinstance(normalized, dict):
         return normalized, record
+    if source_item_review.CATALOG in window and source_item_review.CLAIMS in normalized:
+        claims = normalized.pop(source_item_review.CLAIMS)
+        _fail(not source_item_review.valid_claims(claims, window[source_item_review.CATALOG], normalized.get("requirements")),
+              "SOURCE_ITEM_MODEL_CLAIMS_INVALID")
     coordinates = ("source_id", "block_id", "locator")
     for field, candidate_type in (("requirements", "requirement"), ("format_chapters", "format_chapter")):
         items = normalized.get(field, [])
@@ -3337,8 +3350,12 @@ def extraction_window_payload(window: dict, window_config: dict) -> dict:
                                    NATIVE_REVIEWED_LABEL_WRAP_CONFIG_KEY, CONTRACT_ANNEX_LIST_CONFIG_KEY,
                                    CONTRACT_OPERATIVE_LINE_CONFIG_KEY, CONTRACT_PERFORMANCE_RECORD_CONFIG_KEY,
                                    CONTRACT_ANNEX_PREDECESSOR_CONFIG_KEY, CONTRACT_ANNEX_NUMBERED_ITEMS_CONFIG_KEY}}
+    contract = source_selected_output_contract()
+    if source_item_review.CATALOG in window:
+        contract["properties"][source_item_review.CLAIMS] = source_item_review.claim_schema()
+        instructions += " 对source_items_to_review逐项用source_item_scopes标出适用岗位，关联本窗实际处理该条的要求。不能判断的岗位留空，不得将资格、评分或共同备注相互代用。"
     return {"producer_version": EXTRACTION_VERSION, "window_config": model_config,
-            "task_instructions": instructions, "output_contract": source_selected_output_contract(),
+            "task_instructions": instructions, "output_contract": contract,
             "window": _model_window(window), "source_sha256": window["source_sha256"]}
 
 
@@ -3566,7 +3583,9 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     indexes = build_contract_clause_indexes(documents, blocks)
     _capture(ctx, "n2-contract-clause-indexes", {"items": indexes})
     _fail(bool(getattr(ctx, "_capture_failed", False)), "DIAGNOSTICS_CAPTURE_FAILED")
-    windows, ledger = _windows(documents, blocks, window_config, manifest=manifest, contract_clause_indexes=indexes)
+    source_items = source_item_review.discover_source_items({"documents": documents})
+    windows, ledger = _windows(documents, blocks, window_config, manifest=manifest,
+                               contract_clause_indexes=indexes, source_items=source_items)
     concurrency = config.get("window_concurrency", 1)
     from .unit_concurrency import MAX_WINDOW_CONCURRENCY
     _fail(type(concurrency) is not int or not 1 <= concurrency <= MAX_WINDOW_CONCURRENCY, "WINDOW_CONCURRENCY_INVALID")
@@ -3590,11 +3609,14 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
         raise
     merge_results, source_repairs = _repair_numbered_procedure_spans(windows, results)
     requirements, formats = _merge_results(merge_results, contract_indexes=indexes)
+    source_review = source_item_review.review_source_items(
+        source_items, requirements, results, blocks, role_claims_requested=source_item_review.CLAIMS_POLICY in window_config)
     for row in ledger:
         row["window_ids"] = [w["window_id"] for w in windows if row["unit_id"] in w["unit_ids"]]
         _fail(not row["window_ids"], "WINDOW_UNIT_DENOMINATOR_MISMATCH")
     _fail(not requirements and not formats, "NO_REQUIREMENTS_FOUND")
-    output = {"schema_version": "1.0", "producer_version": EXTRACTION_VERSION,
+    output = {"schema_version": "1.1", "producer_version": EXTRACTION_VERSION,
+              source_item_review.REVIEW_KEY: source_review,
               "parsed_hash": _hash(parsed), "window_config": window_config,
               "source_hashes": {d["source_id"]: d["sha256"] for d in documents},
               CONTRACT_CLAUSE_INDEX_OUTPUT_KEY: indexes, "contract_evidence_routing": PERFORMANCE_EVIDENCE_POLICY,
