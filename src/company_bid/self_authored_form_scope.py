@@ -4,7 +4,8 @@ from __future__ import annotations
 import hashlib
 import re
 
-from .extraction import PlanningError, _citation, _heading_level, _pdf_footer_skips
+from .extraction import PlanningError, _citation, _heading_level
+from .pdf_running_chrome import source_safe_skips
 from .storage import digest
 
 
@@ -119,11 +120,12 @@ def _members_and_slots(members: list[dict]) -> dict | None:
             "date_block_id": members[-1]["block_id"]}
 
 
-def _boundary_is_adjacent(document: dict, unit: dict, last: dict, following: dict | None) -> bool:
+def _boundary_is_adjacent(document: dict, unit: dict, last: dict, following: dict | None, safe_skips=None) -> bool:
     """Check the unfiltered N1 reading at the boundary, including omitted blocks."""
     tail = unit["blocks"][last["unit_ordinal"] + 1:]
     if following is not None and following["unit_id"] == unit["unit_id"]:
-        return bool(tail and tail[0]["block_id"] == following["block_id"] and
+        first = next((block for block in tail if safe_skips is None or block["block_id"] not in safe_skips), None)
+        return bool(first and first["block_id"] == following["block_id"] and
                     _native_line(following, unit, document["source_id"]))
     units = document["units"]
     position = units.index(unit)
@@ -134,19 +136,23 @@ def _boundary_is_adjacent(document: dict, unit: dict, last: dict, following: dic
         if position + 1 >= len(units):
             return False
         next_unit = units[position + 1]
+        first = next((block for block in next_unit["blocks"]
+                      if safe_skips is None or block["block_id"] not in safe_skips), None)
         if (not _read_native_page(next_unit) or next_unit.get("page") != unit["page"] + 1 or
-                following["unit_ordinal"] != 0 or not _native_line(following, next_unit, document["source_id"])):
+                not first or following["block_id"] != first["block_id"] or
+                not _native_line(following, next_unit, document["source_id"])):
             return False
     if not tail:
         return True
-    native_blocks = {block["block_id"]: {**block, "page": entry.get("page")}
-                     for entry in units for block in entry["blocks"]}
-    footers = _pdf_footer_skips(native_blocks)
-    return all(block["block_id"] in footers for block in tail)
+    if safe_skips is None:
+        native_blocks = {block["block_id"]: {**block, "page": entry.get("page")}
+                         for entry in units for block in entry["blocks"]}
+        safe_skips = source_safe_skips(native_blocks)
+    return all(block["block_id"] in safe_skips for block in tail)
 
 
 def prove_self_authored_commitment(chapter: dict, body: list[dict], anchors: dict, document: dict,
-                                 requirements: list[dict]) -> dict | None:
+                                 requirements: list[dict], *, safe_skips=None) -> dict | None:
     """Verify an exact frozen N2 citation against one complete native commitment.
 
     The bounded rule covers single-page native letters with numbered obligations
@@ -184,7 +190,7 @@ def prove_self_authored_commitment(chapter: dict, body: list[dict], anchors: dic
     if (roles is None or following is not None and (following.get("source_id") != source_id or
             following.get("kind") != "paragraph" or following.get("origin") != "native" or
             following.get("read_disposition") or not _independent_heading(following, title, anchors)) or
-            not _boundary_is_adjacent(document, unit, members[-1], following)):
+            not _boundary_is_adjacent(document, unit, members[-1], following, safe_skips)):
         return None
     owned = {block["block_id"]: block for block in members}
     if not _exact_citation(citation, owned):

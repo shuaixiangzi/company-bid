@@ -12,9 +12,10 @@ import re
 
 from .extraction import (
     PlanningError, _LiveWindowResponse, _citation, _hash, _heading_level,
-    _index, _normalize_source_selectors, _pdf_footer_skips, _windows,
+    _index, _normalize_source_selectors, _source_safe_skips, _windows,
     extraction_window_payload, validate_live_window,
 )
+from .pdf_running_chrome import FOOTER_STATUS, HEADER_STATUS
 from .storage import digest
 
 
@@ -95,7 +96,7 @@ def _native(block, units, source_id):
             not any(value.get("kind") == "image" for value in unit.get("blocks", [])))
 
 
-def _consecutive(members, all_blocks, skips):
+def _consecutive(members, all_blocks, skips, *, readable_review=False):
     """No missing native line/page may be hidden by source ordering."""
     for left, right in zip(members, members[1:]):
         between = [block for block in all_blocks if left["ordinal"] < block["ordinal"] < right["ordinal"]]
@@ -106,8 +107,16 @@ def _consecutive(members, all_blocks, skips):
         if left["unit_id"] == right["unit_id"]:
             if right_line != left_line + 1 or right["unit_ordinal"] != left["unit_ordinal"] + 1:
                 return False
-        elif right["page"] != left["page"] + 1 or right_line != 0 or any(
-                block["page"] != left["page"] for block in between):
+        elif right["page"] != left["page"] + 1:
+            return False
+        elif readable_review:
+            headers = [block for block in between if block["page"] == right["page"]]
+            if (right_line != len(headers) or right["unit_ordinal"] != len(headers) or any(
+                (block["page"], skips[block["block_id"]].get("status"))
+                not in {(left["page"], FOOTER_STATUS), (right["page"], HEADER_STATUS)}
+                for block in between)):
+                return False
+        elif right_line != 0 or any(block["page"] != left["page"] for block in between):
             return False
     return True
 
@@ -125,7 +134,9 @@ def format_continuation_source_proof(candidate, request, parsed, manifest, forma
             return None
         blocks, units, documents = _index(parsed, manifest)
         config = request["window_config"]
-        windows, _ = _windows(documents, blocks, config)
+        readable_review = bool(config.get("readable_source_review"))
+        skips = _source_safe_skips(blocks, documents, readable_source_review=readable_review)
+        windows, _ = _windows(documents, blocks, config, safe_skips=skips)
         matches = [window for window in windows if window["window_id"] == request["window"]["window_id"]]
         if len(matches) != 1 or extraction_window_payload(matches[0], config) != {
                 key: value for key, value in request.items() if key != "task_type"}:
@@ -163,7 +174,6 @@ def format_continuation_source_proof(candidate, request, parsed, manifest, forma
             return None
         all_blocks = sorted((block for block in blocks.values() if block["source_id"] == source_id),
                             key=lambda block: block["ordinal"])
-        skips = _pdf_footer_skips(blocks)
         body = [block for block in all_blocks if block["block_id"] not in skips]
         titles = [index for index, block in enumerate(body) if block.get("text") == title]
         if len(titles) != 1:
@@ -198,7 +208,8 @@ def format_continuation_source_proof(candidate, request, parsed, manifest, forma
         boundary = body[end] if end < len(body) else None
         if (not 3 <= len(members) <= 96 or any(not _native(block, units, source_id) for block in members) or
                 boundary is not None and not _native(boundary, units, source_id) or
-                not _consecutive([*members, *([boundary] if boundary else [])], all_blocks, skips)):
+                not _consecutive([*members, *([boundary] if boundary else [])], all_blocks, skips,
+                                 readable_review=readable_review)):
             return None
         numbered = [(block, _NUMBERED.fullmatch(block["text"].strip())) for block in members[1:]]
         numbered = [(block, match) for block, match in numbered if match]

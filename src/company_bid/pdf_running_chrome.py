@@ -18,6 +18,11 @@ FOOTER_STATUS = "skipped_page_footer"
 HEADER_STATUS = "skipped_page_header"
 
 _LEGACY_PAGE_NUMBER = re.compile(r"[-－—]?\s*(\d{1,4})\s*[-－—]?")
+_LEGACY_ASCII_PAGE_NUMBER = re.compile(r"[-－—]?\s*([0-9]{1,4})\s*[-－—]?")
+_LEGACY_SCORING_PAGE_NUMBER = re.compile(r"[-–—]?([0-9]{1,4})[-–—]?")
+_LEGACY_LAYOUT_PAGE_NUMBER = re.compile(r"\s*[-–—]?\s*\d+\s*[-–—]?\s*")
+_LEGACY_NATIVE_LINE = re.compile(r"pdf/page\[([0-9]+)\]/line\[([0-9]+)\]")
+LEGACY_PAGE_BOTTOM_PT = 650
 _PAGE_NUMBERS = (
     ("number", re.compile(r"[-–—‒−]?\s*(\d{1,4})\s*[-–—‒−]?")),
     ("chinese", re.compile(r"第\s*(\d{1,4})\s*页")),
@@ -34,6 +39,147 @@ _PROOF_FIELDS = (*_IDENTITY_FIELDS, "status", "rule", "reason", "evidence_pages"
 def legacy_page_number(text: str) -> int | None:
     match = _LEGACY_PAGE_NUMBER.fullmatch(text.strip())
     return int(match[1]) if match else None
+
+
+def legacy_ascii_page_number(text: str) -> int | None:
+    match = _LEGACY_ASCII_PAGE_NUMBER.fullmatch(text)
+    return int(match[1]) if match else None
+
+
+def legacy_staff_footer_marks(blocks, compact, bbox):
+    """Retain the archived scoring-table adjacency proof."""
+    candidates = {}
+    for index, block in enumerate(blocks):
+        if index + 1 < len(blocks) and blocks[index + 1].page == block.page:
+            continue
+        if block.readable and block.kind == "paragraph" and type(block.page) is int:
+            token = _LEGACY_SCORING_PAGE_NUMBER.fullmatch(compact(block.text))
+            if token and bbox(block):
+                candidates[block.page] = (int(token[1]), block)
+    return {page: block for page, (number, block) in candidates.items() if any(
+        candidates.get(page + step, (None,))[0] == number + step for step in (-1, 1))}
+
+
+def legacy_native_layout_footer_hint(text: str, bbox: list, width: float, height: float) -> bool:
+    """Retain the original layout hint for the historical workflow."""
+    return (bbox[1] >= height * .9 and abs((bbox[0] + bbox[2]) / 2 - width / 2) <= width * .1
+            and bool(_LEGACY_LAYOUT_PAGE_NUMBER.fullmatch(text)))
+
+
+def _legacy_bottom_line(box, *, inclusive=False, short_width=False):
+    return (bool(box) and (box[1] >= LEGACY_PAGE_BOTTOM_PT if inclusive else box[1] > LEGACY_PAGE_BOTTOM_PT)
+            and box[3] - box[1] <= 18 and (not short_width or box[2] - box[0] <= 60))
+
+
+def _legacy_footer_family(candidates, page, printed, box):
+    return [(index, other) for index, other, number, other_box in candidates
+            if other - number == page - printed and abs(other_box[1] - box[1]) <= 3
+            and abs(other_box[0] + other_box[2] - box[0] - box[2]) <= 16]
+
+
+def legacy_qualification_page_numbers(lines):
+    """Reproduce the archived qualification grammar's independent footer proof."""
+    pages = defaultdict(list)
+    for index, line in enumerate(lines):
+        if line.page is not None:
+            pages[line.page].append(index)
+    candidates, possible = [], set()
+    for page, indexes in pages.items():
+        index = indexes[-1]
+        line = lines[index]
+        if not line.native or line.kind != "paragraph":
+            continue
+        printed = legacy_page_number(line.value)
+        box = line.block.get("bbox")
+        if (printed is None or len(indexes) <= 1 or
+                not re.fullmatch(r"pdf/page\[\d+\]/line\[\d+\]", line.block.get("locator", "")) or
+                line.start != 0 or line.end != len(line.block["text"]) or
+                not _legacy_bottom_line(box, short_width=True)):
+            continue
+        possible.add(index)
+        text = line.value.strip()
+        dashed = text[0] in "-－—" and text[-1] in "-－—"
+        previous_boxes = [lines[earlier].block.get("bbox") for earlier in indexes[:-1]]
+        if all(previous and previous[3] < box[1] - (4 if dashed else 10) for previous in previous_boxes):
+            candidates.append((index, page, printed, box))
+    proven = set()
+    for index, page, printed, box in candidates:
+        family = _legacy_footer_family(candidates, page, printed, box)
+        if len(family) >= 3 and any(abs(page - other) == 1 for _, other in family):
+            proven.add(index)
+    return ([line for index, line in enumerate(lines) if index not in proven],
+            {lines[index].block["block_id"] for index in possible - proven})
+
+
+def legacy_contract_page_furniture(lines, bbox):
+    """Reproduce the archived numbered-contract index proof."""
+    by_page = defaultdict(list)
+    for index, line in enumerate(lines):
+        if type(line.block["page"]) is int:
+            by_page[line.block["page"]].append((index, line))
+    candidates, possible = [], set()
+    for page, page_lines in by_page.items():
+        index, line = page_lines[-1]
+        printed = legacy_ascii_page_number(line.heading_text)
+        box = bbox(line)
+        locator = _LEGACY_NATIVE_LINE.fullmatch(line.block["locator"])
+        if (printed is None or not locator or int(locator[1]) != page or
+                line.start != 0 or line.end != len(line.block["text"]) or
+                not _legacy_bottom_line(box, inclusive=True, short_width=True)):
+            continue
+        possible.add(index)
+        others = [bbox(other) for _, other in page_lines[:-1]]
+        if others and all(other is not None and other[3] <= box[1] - 10 for other in others):
+            candidates.append((index, page, printed, box))
+    proven = {}
+    for index, page, printed, box in candidates:
+        family = _legacy_footer_family(candidates, page, printed, box)
+        if len(family) >= 3 and any(abs(other - page) == 1 for _, other in family):
+            proven[index] = {**lines[index].position(include_text=True), "printed_page": printed, "bbox": box,
+                             "rule": "native_pdf_bottom_number_with_matching_page_sequence",
+                             "evidence_pages": [other for _, other in family],
+                             "evidence_block_ids": [lines[other].block["block_id"] for other, _ in family]}
+    return proven, possible - proven.keys()
+
+
+def legacy_pdf_footer_skips(blocks: dict) -> dict:
+    """Legacy extraction proof for frozen N1 inputs without page dimensions."""
+    candidates = []
+    for block in blocks.values():
+        box, text, page = block.get("bbox"), block.get("text", "").strip(), block.get("page")
+        printed = legacy_page_number(text)
+        if (block["kind"] != "paragraph" or type(page) is not int or printed is None or
+                not block["locator"].startswith(f"pdf/page[{page}]/") or not isinstance(box, list) or len(box) != 4 or
+                any(type(v) not in (int, float) or not math.isfinite(v) for v in box) or
+                not _legacy_bottom_line(box, inclusive=True) or not box[1] < box[3]):
+            continue
+        others = [other for other in blocks.values() if other["source_id"] == block["source_id"] and
+                  other.get("page") == page and other["block_id"] != block["block_id"] and other.get("bbox") and
+                  other["kind"] in {"paragraph", "table"}]
+        if any(other["bbox"][3] > box[1] + 1 for other in others):
+            continue
+        candidates.append((block, printed, (box[0] + box[2]) / 2))
+    skips = {}
+    for block, printed, center in candidates:
+        family = [(other, value) for other, value, x in candidates if other["source_id"] == block["source_id"] and
+                  abs(other["bbox"][1] - block["bbox"][1]) <= 3 and abs(x - center) <= 8 and
+                  other["page"] - value == block["page"] - printed]
+        if len({other["page"] for other, _ in family}) >= 3:
+            skips[block["block_id"]] = {"source_id": block["source_id"], "block_id": block["block_id"],
+                "locator": block["locator"], "kind": block["kind"], "page": block["page"], "bbox": block["bbox"],
+                "status": FOOTER_STATUS, "format_id": None, "printed_page": printed,
+                "reason": LEGACY_FOOTER_REASON, "rule": LEGACY_FOOTER_RULE,
+                "evidence_pages": sorted({other["page"] for other, _ in family})}
+    return skips
+
+
+def source_safe_skips(blocks: dict, documents=(), *, readable_source_review: bool = False) -> dict:
+    """Return the one applicable chrome proof for frozen source blocks."""
+    if not readable_source_review:
+        return legacy_pdf_footer_skips(blocks)
+    geometric_sources = {document["source_id"] for document in documents if "page_geometry" in document}
+    legacy_blocks = {key: block for key, block in blocks.items() if block["source_id"] not in geometric_sources}
+    return {**legacy_pdf_footer_skips(legacy_blocks), **build_running_chrome_skips(blocks, documents)}
 
 
 def page_number(text: str) -> tuple[str, int, int | None] | None:

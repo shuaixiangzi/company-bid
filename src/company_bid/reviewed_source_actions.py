@@ -10,14 +10,15 @@ from __future__ import annotations
 import hashlib
 import re
 
-from .extraction import PlanningError, _citation, _pdf_footer_skips
+from .extraction import PlanningError, _citation
+from .pdf_running_chrome import source_safe_skips
 from .storage import digest
 
 
 VERSION = "reviewed-source-actions-v1"
 
 
-def reviewed_source_actions(config, blocks, documents, existing):
+def reviewed_source_actions(config, blocks, documents, existing, *, safe_skips=None):
     if config is None:
         return [], {"version": VERSION, "status": "not_configured", "items": [], "n2_candidate_mutation": False}
     if not isinstance(config, dict) or set(config) != {"version", "review_sha256", "reviewer", "items"} or (
@@ -26,6 +27,8 @@ def reviewed_source_actions(config, blocks, documents, existing):
             or not isinstance(config["items"], list) or not 1 <= len(config["items"]) <= 40):
         raise PlanningError("SOURCE_REVIEW_CONFIG_INVALID")
     additions, proofs, seen = [], [], set()
+    if safe_skips is None:
+        safe_skips = source_safe_skips(blocks)
     document_map = {d["source_id"]: d for d in documents}
     for item in config["items"]:
         if not isinstance(item, dict) or set(item) != {"source_id", "source_sha256", "block_ids", "quote_sha256",
@@ -46,7 +49,7 @@ def reviewed_source_actions(config, blocks, documents, existing):
             raise PlanningError("SOURCE_REVIEW_CLASSIFICATION_INVALID")
         first = members[0]
         citation = _citation({"source_id": item["source_id"], "block_id": first["block_id"],
-                              "block_ids": ids, "locator": first["locator"]}, blocks, _pdf_footer_skips(blocks))
+                              "block_ids": ids, "locator": first["locator"]}, blocks, safe_skips)
         if hashlib.sha256(citation["quote"].encode()).hexdigest() != item["quote_sha256"]:
             raise PlanningError("SOURCE_REVIEW_QUOTE_CHANGED")
         identity = digest({"source_sha256": doc["sha256"], "block_ids": ids, "quote_sha256": item["quote_sha256"]})

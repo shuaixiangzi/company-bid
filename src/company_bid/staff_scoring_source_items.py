@@ -7,6 +7,8 @@ import json
 import re
 import unicodedata
 
+from .pdf_running_chrome import FOOTER_STATUS, legacy_staff_footer_marks
+
 
 _LABELS = {"评价项目", "评分项目", "评审项目", "评价因素", "评分因素", "评审因素", "评分项", "评分项名称",
            "评审项", "评审内容", "项目", "岗位", "岗位名称", "人员", "人员类别", "人员岗位", "人员职务"}
@@ -36,7 +38,6 @@ _NOTE = re.compile(r"(?:(?<=\n)|(?<=[。；;！？])|^)[ \t]*(?:[（(][ \t]*)?"
 _NEGATIVE_SCOPE = re.compile(r"除.{1,45}外|不(?:含|包括|适用)|另有要求")
 _TYPE_HEAD = re.compile(r"(?:有|具有|持有|具备|取得|提供|提交|符合|满足|拥有|通过|获得|至少)")
 _NOTE_ACTION = re.compile(r"(?:须|应|需|必须)?(?:提交|提供|附|出具|加盖|注明|核验|上传|证明|具备|具有|持有|均|按)")
-_FOOTER = re.compile(r"[-–—]?([0-9]{1,4})[-–—]?$")
 _TERMINAL = "。；;！？!?）)"
 
 
@@ -172,20 +173,6 @@ def _box(block):
             and box[0] < box[2] and box[1] < box[3]):
         return box
     return None
-
-
-def _footer_marks(blocks):
-    # A printed page number is furniture only when its neighbor has the next number.
-    candidates = {}
-    for i, block in enumerate(blocks):
-        if i + 1 < len(blocks) and blocks[i + 1].page == block.page:
-            continue
-        if block.readable and block.kind == "paragraph" and type(block.page) is int:
-            token = _FOOTER.fullmatch(_compact(block.text))
-            if token and _box(block):
-                candidates[block.page] = (int(token[1]), block)
-    return {page: block for page, (number, block) in candidates.items() if any(
-        candidates.get(page + step, (None,))[0] == number + step for step in (-1, 1))}
 
 
 def _header(rows):
@@ -512,7 +499,7 @@ def _orphan_rows(document, block, previous):
     return items
 
 
-def staff_scoring_items(parsed: dict) -> list[dict]:
+def staff_scoring_items(parsed: dict, *, safe_skips=None) -> list[dict]:
     """Produce source spans for native staff configuration scores and their notes.
 
     Pages are physical N1 page numbers. Cell indices and source offsets are zero based;
@@ -523,10 +510,15 @@ def staff_scoring_items(parsed: dict) -> list[dict]:
         if document.get("role") != "tender":
             continue
         blocks = list(_blocks(document))
-        footers = _footer_marks(blocks)
+        if safe_skips is None:
+            footers = legacy_staff_footer_marks(blocks, _compact, _box)
+        else:
+            footers = {block.page: block for block in blocks
+                       if safe_skips.get(block.value["block_id"], {}).get("status") == FOOTER_STATUS}
+        excluded = safe_skips or ()
         previous, group, groups = None, None, []
         for block in blocks:
-            if footers.get(block.page) is block:
+            if footers.get(block.page) is block or block.value["block_id"] in excluded:
                 continue
             table = _table(block, previous, footers)
             if table:

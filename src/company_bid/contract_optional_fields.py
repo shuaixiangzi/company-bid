@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 
+from .pdf_running_chrome import LEGACY_PAGE_BOTTOM_PT
 from .storage import digest
 
 
@@ -71,7 +72,7 @@ def _group(source_id, blocks, chapter, next_heading, prompt):
     footer = [_evidence(source_id, blocks, span) for span in chapter["skipped"]]
     if end is None or any(line is None for line in [*lines, *footer]):
         return None
-    if (len(footer) > 1 or any(line["bbox"][1] < 650 for line in footer) or
+    if (len(footer) > 1 or any(line["bbox"][1] < LEGACY_PAGE_BOTTOM_PT for line in footer) or
             not _ordered_lines(sorted([*lines, *footer, end], key=lambda line: line["ordinal"]))):
         return None
     starts = [line["bbox"][0] for line in lines[-6:]]

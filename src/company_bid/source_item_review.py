@@ -18,8 +18,8 @@ CATALOG = "source_items_to_review"
 CLAIMS = "source_item_scopes"
 
 
-def discover_source_items(parsed):
-    items = [*qualification_items(parsed), *staff_scoring_items(parsed)]
+def discover_source_items(parsed, *, safe_skips=None):
+    items = [*qualification_items(parsed, safe_skips=safe_skips), *staff_scoring_items(parsed, safe_skips=safe_skips)]
     if len({item["item_id"] for item in items}) != len(items):
         raise ValueError("SOURCE_ITEM_ID_COLLISION")
     return items

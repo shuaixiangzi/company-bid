@@ -20,6 +20,19 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_native_layout_uses_only_supplied_running_chrome_in_readable_mode(tmp_path):
+    path = native_pdf(tmp_path)
+    legacy = read_native_format_layout(path, sha(path), [1])
+    footer = next(line for line in legacy["pages"][0]["lines"] if line["text"] == "- 1 -")
+    assert footer["page_furniture_candidate"] == "page_number"
+    active = read_native_format_layout(path, sha(path), [1], furniture_locators=frozenset())
+    assert not any(line["page_furniture_candidate"] for line in active["pages"][0]["lines"])
+    proven = read_native_format_layout(path, sha(path), [1], furniture_locators=frozenset([footer["locator"]]))
+    measured = next(line for line in proven["pages"][0]["lines"] if line["locator"] == footer["locator"])
+    assert measured["page_furniture_candidate"] == "verified_running_chrome"
+    assert measured["text"] == footer["text"] and measured["bbox"] == footer["bbox"]
+
+
 def native_pdf(tmp_path, *, image=False, curve=False, rotated_text=False):
     path = tmp_path / "native.pdf"
     pdf = canvas.Canvas(str(path), pagesize=(600, 800))

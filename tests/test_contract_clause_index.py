@@ -5,6 +5,7 @@ import hashlib
 import pytest
 
 from company_bid.contract_clause_index import build_contract_clause_index
+from company_bid.pdf_running_chrome import FOOTER_STATUS, HEADER_STATUS, source_safe_skips
 from company_bid.storage import digest
 
 
@@ -35,6 +36,28 @@ def check_spans(result, blocks):
     assert result["quote"] == "\n".join(span["text"] for span in result["spans"])
     assert result["quote_sha256"] == hashlib.sha256(result["quote"].encode("utf-8")).hexdigest()
     assert result["proof_sha256"] == digest({k: v for k, v in result.items() if k != "proof_sha256"})
+
+
+def test_numbered_contract_ignores_only_shared_running_chrome():
+    header = {"text": "合同条款及格式", "bbox": [220, 30, 320, 43]}
+    numbered = lambda page: {"text": f"Page {page} of 3", "bbox": [250, 790, 340, 802]}
+    document, blocks = source(
+        [header, "合同正文", "第一条 范围", "1.1 须提交以下材料，", numbered(1)],
+        [header, "12", "以及报告。", "1.2 约定管理期限。", numbered(2)],
+        [header, "第二条 履行", "2.1 完成验收。", "（以下无正文）", numbered(3)],
+    )
+    document["page_geometry"] = [[0, 0, 595, 842]] * 3
+    skips = source_safe_skips(blocks, [document], readable_source_review=True)
+    indexed = build_contract_clause_index(document, blocks, safe_skips=skips)
+    assert len(indexed["sections"]) == 1
+    first, second, third = indexed["entries"]
+    assert [entry["clause_number"] for entry in (first, second, third)] == ["1.1", "1.2", "2.1"]
+    assert first["quote"] == "1.1 须提交以下材料，\n12\n以及报告。"
+    assert {proof["status"] for proof in first["skipped"]} == {FOOTER_STATUS, HEADER_STATUS}
+    assert all(entry["complete"] for entry in (first, second, third))
+    for entry in (first, second, third):
+        check_spans(entry, blocks)
+    assert build_contract_clause_index(document, blocks) != indexed
 
 
 def test_locates_native_body_excludes_toc_citations_quantity_and_annex():

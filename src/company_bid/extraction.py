@@ -12,7 +12,6 @@ import json
 import math
 import re
 import unicodedata
-import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -33,7 +32,7 @@ from .extraction_illustrations import (
 )
 from .source_clauses import build_clause_catalog
 from .pdf_running_chrome import (
-    FOOTER_STATUS, HEADER_STATUS, LEGACY_FOOTER_REASON, LEGACY_FOOTER_RULE, build_running_chrome_skips, legacy_page_number,
+    FOOTER_STATUS, HEADER_STATUS, legacy_pdf_footer_skips as _pdf_footer_skips, source_safe_skips as _source_safe_skips,
 )
 from .contract_clause_packing import POLICY_KEY as CONTRACT_PACKING, WHOLE_CLAUSES, block_cost, clause_reservations
 from .contract_clause_resolution import (
@@ -774,11 +773,11 @@ def extraction_window_config(config: dict) -> dict:
     return frozen
 
 
-def build_contract_clause_indexes(documents: list, blocks: dict) -> list:
+def build_contract_clause_indexes(documents: list, blocks: dict, *, safe_skips=None) -> list:
     """Build a source-position index independent of extraction windows."""
     from .contract_clause_index import build_contract_clause_index
 
-    return [build_contract_clause_index(document, blocks) for document in documents]
+    return [build_contract_clause_index(document, blocks, safe_skips=safe_skips) for document in documents]
 
 
 def _target_window(source_id, blocks):
@@ -866,7 +865,7 @@ def _fit_request_windows(window, prepare, config, protected_pairs, reservations)
 
 def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | None = None,
              contract_clause_indexes: list | None = None, source_items: list | None = None,
-             legacy_sources: bool = False, document_map: dict | None = None) -> tuple[list, list]:
+             legacy_sources: bool = False, document_map: dict | None = None, safe_skips=None) -> tuple[list, list]:
     if manifest is None:
         config, manifest = replay_window_inputs(config, manifest)
     limit = config.get("window_max_chars", 14000)
@@ -883,6 +882,10 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
     if uses:
         blocks = {key: (block | {"illustration_source_use": uses[key]}) if key in uses else block
                   for key, block in blocks.items()}
+    readable_review = bool(config.get("readable_source_review"))
+    footer_skips = (_source_safe_skips(blocks, documents, readable_source_review=readable_review)
+                    if safe_skips is None else safe_skips)
+    review_skips = footer_skips if readable_review else None
     windows, ledger = [], []
     packing = {}
     source_reservations = {}
@@ -891,7 +894,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         from .document_map_usage import window_map_context
         map_boundaries.update(row["start_block_id"] for row in document_map["document_zones"])
     if config.get(CONTRACT_PACKING) == WHOLE_CLAUSES:
-        indexes = contract_clause_indexes if contract_clause_indexes is not None else build_contract_clause_indexes(documents, blocks)
+        indexes = (contract_clause_indexes if contract_clause_indexes is not None else
+                   build_contract_clause_indexes(documents, blocks, safe_skips=review_skips))
         packing = {index["source_id"]: index for index in indexes}
     for document in documents:
         pending, size = [], 0
@@ -966,10 +970,9 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 size += cost
         flush()
     _fail(not ledger, "TENDER_READING_DENOMINATOR_EMPTY")
-    footer_skips = _source_safe_skips(blocks, documents, readable_source_review=config.get("readable_source_review"))
     if source_item_review.CLAIMS_POLICY in config and request_cap is not None:
         if source_items is None:
-            source_items = source_item_review.discover_source_items({"documents": documents})
+            source_items = source_item_review.discover_source_items({"documents": documents}, safe_skips=review_skips)
         source_item_review.bind_review_items(windows, source_items)
     budgeted_windows = []
     for document in documents:
@@ -1183,7 +1186,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
             raise PlanningError(str(exc)) from None
     if source_item_review.CLAIMS_POLICY in config and request_cap is None:
         if source_items is None:
-            source_items = source_item_review.discover_source_items({"documents": documents})
+            source_items = source_item_review.discover_source_items({"documents": documents}, safe_skips=review_skips)
         source_item_review.bind_review_items(windows, source_items)
     return windows, ledger
 
@@ -4275,20 +4278,22 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
             if request_max_input_chars is not None:
                 window_options[_REQUEST_INPUT_LIMIT] = request_max_input_chars
     window_config = extraction_window_config(window_options)
-    indexes = build_contract_clause_indexes(documents, blocks)
+    readable_review = bool(window_config.get("readable_source_review"))
+    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=readable_review)
+    review_skips = safe_skips if readable_review else None
+    indexes = build_contract_clause_indexes(documents, blocks, safe_skips=review_skips)
     _capture(ctx, "n2-contract-clause-indexes", {"items": indexes})
     _fail(bool(getattr(ctx, "_capture_failed", False)), "DIAGNOSTICS_CAPTURE_FAILED")
-    source_items = source_item_review.discover_source_items({"documents": documents})
+    source_items = source_item_review.discover_source_items({"documents": documents}, safe_skips=review_skips)
     document_map = None
     if degrade:
         _fail(any(unit["coverage"]["status"] not in {"read", "empty"} for document in documents for unit in document["units"]),
               "TENDER_READING_INCOMPLETE")
         from .document_map import build_document_map
-        document_map = build_document_map(ctx, parsed, footer_block_ids=_source_safe_skips(
-            blocks, documents, readable_source_review=True), call_json=document_map_call)
+        document_map = build_document_map(ctx, parsed, footer_block_ids=safe_skips, call_json=document_map_call)
     windows, ledger = _windows(documents, blocks, window_config, manifest=manifest,
                                contract_clause_indexes=indexes, source_items=source_items, legacy_sources=legacy_sources,
-                               document_map=document_map)
+                               document_map=document_map, safe_skips=safe_skips)
     concurrency = config.get("window_concurrency", 1)
     from .unit_concurrency import MAX_WINDOW_CONCURRENCY
     _fail(type(concurrency) is not int or not 1 <= concurrency <= MAX_WINDOW_CONCURRENCY, "WINDOW_CONCURRENCY_INVALID")
@@ -4755,48 +4760,3 @@ def _heading_level(text: str) -> int | None:
     if not _MINOR_HEADING.fullmatch(text):
         return None
     return 2 if text.startswith(("（", "(")) else min(3, len(re.match(r"\d+(?:\.\d+)*", text).group().split("."))) if text[:1].isdigit() else 1
-
-
-def _pdf_footer_skips(blocks: dict) -> dict:
-    """Recognize a page-number family, never an arbitrary numeric paragraph.
-
-    Historical N1 lacks page dimensions. This replay rule supports only a
-    bottom band below 650 PDF points, a bottommost short line and at least
-    three geometrically matching pages with a consistent printed/physical
-    page offset. Smaller/rotated pages remain unclassified, not deleted.
-    """
-    candidates = []
-    for block in blocks.values():
-        box, text, page = block.get("bbox"), block.get("text", "").strip(), block.get("page")
-        printed = legacy_page_number(text)
-        if (block["kind"] != "paragraph" or type(page) is not int or printed is None or
-                not block["locator"].startswith(f"pdf/page[{page}]/") or not isinstance(box, list) or len(box) != 4 or
-                any(type(v) not in (int, float) or not math.isfinite(v) for v in box) or
-                not (650 <= box[1] < box[3] and 0 < box[3] - box[1] <= 18)):
-            continue
-        others = [other for other in blocks.values() if other["source_id"] == block["source_id"] and
-                  other.get("page") == page and other["block_id"] != block["block_id"] and other.get("bbox") and
-                  other["kind"] in {"paragraph", "table"}]
-        if any(other["bbox"][3] > box[1] + 1 for other in others):
-            continue
-        candidates.append((block, printed, (box[0] + box[2]) / 2))
-    skips = {}
-    for block, printed, center in candidates:
-        family = [(other, value) for other, value, x in candidates if other["source_id"] == block["source_id"] and
-                  abs(other["bbox"][1] - block["bbox"][1]) <= 3 and abs(x - center) <= 8 and
-                  other["page"] - value == block["page"] - printed]
-        if len({other["page"] for other, _ in family}) >= 3:
-            skips[block["block_id"]] = {"source_id": block["source_id"], "block_id": block["block_id"],
-                "locator": block["locator"], "kind": block["kind"], "page": block["page"], "bbox": block["bbox"],
-                "status": FOOTER_STATUS, "format_id": None, "printed_page": printed,
-                "reason": LEGACY_FOOTER_REASON, "rule": LEGACY_FOOTER_RULE,
-                "evidence_pages": sorted({other["page"] for other, _ in family})}
-    return skips
-
-
-def _source_safe_skips(blocks: dict, documents: list[dict], *, readable_source_review: bool = False) -> dict:
-    if not readable_source_review:
-        return _pdf_footer_skips(blocks)
-    geometric_sources = {document["source_id"] for document in documents if "page_geometry" in document}
-    legacy_blocks = {key: block for key, block in blocks.items() if block["source_id"] not in geometric_sources}
-    return {**_pdf_footer_skips(legacy_blocks), **build_running_chrome_skips(blocks, documents)}

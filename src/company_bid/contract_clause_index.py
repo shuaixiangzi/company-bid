@@ -12,6 +12,7 @@ import hashlib
 import math
 import re
 
+from .pdf_running_chrome import HEADER_STATUS, legacy_ascii_page_number, legacy_contract_page_furniture
 from .storage import digest
 
 
@@ -34,8 +35,6 @@ _ITEM = re.compile(r"^[【\[]?[ \t　]*[（(](?P<paren>[1-9][0-9]{0,2})[）)][ \
 _SCALAR_ITEM = re.compile(r"^(?P<scalar>[1-9][0-9]{0,2})[.、](?![0-9.])[ \t　]*(?=\S)")
 _LETTER_ITEM = re.compile(r"^[（(](?P<letter>[a-zA-Z])[）)][ \t　]*(?=\S)")
 _INLINE_ITEM = re.compile(r"(?P<sep>[：:；;])[ \t　]*(?P<marker>[（(](?P<number>[1-9][0-9]{0,2})[）)])(?=[ \t　]*\S)")
-_PAGE_NUMBER = re.compile(r"^[-－—]?\s*([0-9]{1,4})\s*[-－—]?$")
-_PDF_LINE = re.compile(r"^pdf/page\[([0-9]+)\]/line\[([0-9]+)\]$")
 _SENTENCE_END = re.compile(r"[。！？；;.!?】）)》”]\s*$")
 
 
@@ -154,39 +153,6 @@ def _bbox(line):
     return None
 
 
-def _page_furniture(lines):
-    by_page = defaultdict(list)
-    for index, line in enumerate(lines):
-        if type(line.block["page"]) is int:
-            by_page[line.block["page"]].append((index, line))
-    candidates, possible = [], set()
-    for page, page_lines in by_page.items():
-        index, line = page_lines[-1]
-        match, box = _PAGE_NUMBER.fullmatch(line.heading_text), _bbox(line)
-        native_locator = _PDF_LINE.fullmatch(line.block["locator"])
-        if (not match or not box or not native_locator or int(native_locator[1]) != page or
-                line.start != 0 or line.end != len(line.block["text"]) or
-                box[1] < 650 or box[3] - box[1] > 18 or box[2] - box[0] > 60):
-            continue
-        possible.add(index)
-        others = [_bbox(other) for _, other in page_lines[:-1]]
-        if not others or any(other is None or other[3] > box[1] - 10 for other in others):
-            continue
-        candidates.append((index, page, int(match[1]), box))
-
-    proven = {}
-    for index, page, printed, box in candidates:
-        family = [(other_page, lines[other_index].block["block_id"]) for other_index, other_page, other_printed, other
-                  in candidates if other_page - other_printed == page - printed and
-                  abs(other[1] - box[1]) <= 3 and abs(other[0] + other[2] - box[0] - box[2]) <= 16]
-        if len(family) >= 3 and any(abs(other_page - page) == 1 for other_page, _ in family):
-            proven[index] = {**lines[index].position(include_text=True), "printed_page": printed, "bbox": box,
-                             "rule": "native_pdf_bottom_number_with_matching_page_sequence",
-                             "evidence_pages": [other_page for other_page, _ in family],
-                             "evidence_block_ids": [block_id for _, block_id in family]}
-    return proven, possible - proven.keys()
-
-
 def _blank_grid_overlays(lines):
     overlays = {}
     for index in range(1, len(lines) - 1):
@@ -210,11 +176,11 @@ def _blank_grid_overlays(lines):
     return overlays
 
 
-def _toc_lines(lines):
+def _toc_lines(lines, chrome=()):
     by_page = defaultdict(list)
     for index, line in enumerate(lines):
         page = line.block["page"]
-        if type(page) is int:
+        if type(page) is int and index not in chrome:
             by_page[page].append((index, line))
     excluded = set()
     for page_lines in by_page.values():
@@ -229,11 +195,13 @@ def _toc_lines(lines):
     return excluded
 
 
-def _quoted_lines(lines):
+def _quoted_lines(lines, chrome=()):
     """Treat a fully delimited multiline quotation as body content."""
     excluded, stack = set(), []
     pairs = {"“": "”", "‘": "’", "「": "」", "『": "』", "《": "》"}
     for index, line in enumerate(lines):
+        if index in chrome:
+            continue
         for char in line.heading_text:
             if stack and char == stack[-1][0]:
                 _, start = stack.pop()
@@ -243,8 +211,9 @@ def _quoted_lines(lines):
     return excluded
 
 
-def _scope_markers(lines, toc):
+def _scope_markers(lines, toc, chrome=()):
     discovered = {}
+    first_body = next((index for index in range(len(lines)) if index not in chrome), None)
     for index, line in enumerate(lines):
         text = line.heading_text
         if index in toc or not text or _TOC_LEADERS.search(text) or _ANNEX.match(text):
@@ -253,7 +222,7 @@ def _scope_markers(lines, toc):
         name = re.sub(rf"^第[0-9{_CN}]+(?:部分|篇|卷)[ \t　]*", "", text) if outer else text
         if _CONTRACT_TITLE.fullmatch(name):
             discovered[index] = "contract_heading"
-        elif (index == 0 or outer) and re.fullmatch(r"[^。，；：、！？\n]{1,65}合同", name):
+        elif (index == first_body or outer) and re.fullmatch(r"[^。，；：、！？\n]{1,65}合同", name):
             parties = {m[1] for candidate in lines[index + 1:index + 21]
                        if (m := _PARTY.match(candidate.heading_text))}
             if parties == {"甲", "乙"}:
@@ -266,6 +235,8 @@ def _scope_markers(lines, toc):
 def _chapter_heads(lines, start, end, toc, footer):
     candidates = [(index, number) for index in range(start, end) if index not in toc
                   and (number := _chapter(lines[index]))]
+    if not candidates:
+        return
     for (index, number), boundary in zip(candidates, [i for i, _ in candidates[1:]] + [end], strict=True):
         following = (lines[i] for i in range(index + 1, boundary) if i not in footer and i not in toc)
         first = next((line for line in following if line.display or not line.native), None)
@@ -311,7 +282,7 @@ def _range(lines, start, end, boundary, footer):
     return {"start": lines[start].position(), "end": {key: val for key, val in spans[-1].items() if key != "text"},
             "spans": spans, "block_ids": block_ids,
             "quote": quote, "quote_sha256": hashlib.sha256(quote.encode("utf-8")).hexdigest(), "next_boundary": boundary,
-            "skipped": [footer[i] for i in range(start, end) if i in footer and "printed_page" in footer[i]],
+            "skipped": [footer[i] for i in range(start, end) if i in footer and ("printed_page" in footer[i] or footer[i].get("status") == HEADER_STATUS)],
             "layout_evidence": [proof for proof in footer.values() if proof.get("owner", {}).get("block_id") in block_ids]}
 
 
@@ -337,13 +308,13 @@ def _bad_range(lines, start, end, footer, possible_footer):
     return issues
 
 
-def _inline_item_splits(lines, start, end, leading):
+def _inline_item_splits(lines, start, end, leading, chrome):
     """Recognize a complete colon-led and semicolon-separated same-level list."""
     matches = []
     pairs = {"“": "”", "‘": "’", "「": "」", "『": "』", "《": "》", "【": "】", "（": "）", "(": ")"}
     stack = []
     for index in range(start, end):
-        text = lines[index].text if lines[index].heading_text else ""
+        text = lines[index].text if (chrome is None or index not in chrome) and lines[index].heading_text else ""
         previous = 0
         for match in _INLINE_ITEM.finditer(text):
             for char in text[previous:match.start("marker")]:
@@ -363,8 +334,8 @@ def _inline_item_splits(lines, start, end, leading):
         return {}, False
     first_index, first = matches[0]
     intro = lines[first_index].text[:first.start("marker")]
-    last = next((line.display for line in reversed(lines[start:end]) if line.display and not
-                 _PAGE_NUMBER.fullmatch(line.display)), "")
+    last = next((lines[index].display for index in range(end - 1, start - 1, -1) if lines[index].display and
+                 (index not in chrome if chrome is not None else legacy_ascii_page_number(lines[index].display) is None)), "")
     order = sorted([(index, match.start("marker"), int(match["number"]), match["sep"]) for index, match in matches] +
                    [(index, 0, int(number), None) for index, _, number in leading])
     if (len(order) < 2 or stack or order[0][3] not in {None, "：", ":"} or
@@ -394,12 +365,14 @@ def _intro_spans(lines, start, end, first_item, footer):
     raise ValueError("CONTRACT_CLAUSE_INDEX_ITEM_POSITION_MISMATCH")
 
 
-def _items(lines, start, end, owner, boundary, footer, issues, *, allow_scalar=False, letter_only=False):
+def _items(lines, start, end, owner, boundary, footer, issues, *, allow_scalar=False, letter_only=False,
+           running_chrome=False):
     markers = []
     numbering_basis = "native_line_start_and_consecutive_numbering"
-    quoted = _quoted_lines(lines[start:end])
+    chrome = footer if running_chrome else None
+    quoted = _quoted_lines(lines[start:end], set(i - start for i in footer) if running_chrome else ())
     for index in range(start, end):
-        if index - start in quoted:
+        if index - start in quoted or chrome is not None and index in chrome:
             continue
         text = lines[index].heading_text
         match = (_LETTER_ITEM if letter_only else _ITEM).match(text)
@@ -409,7 +382,7 @@ def _items(lines, start, end, owner, boundary, footer, issues, *, allow_scalar=F
             style, number = next((key, value.lower()) for key, value in match.groupdict().items() if value)
             markers.append((index, style, number))
     if not letter_only and not allow_scalar:
-        splits, uncertain = _inline_item_splits(lines, start, end, markers)
+        splits, uncertain = _inline_item_splits(lines, start, end, markers, chrome)
         if uncertain:
             issues.append(_issue(lines, start, end, "inline_numbered_item_boundaries_unconfirmed"))
         if splits:
@@ -453,7 +426,7 @@ def _items(lines, start, end, owner, boundary, footer, issues, *, allow_scalar=F
             issues.append(_issue(lines, i, limit, "numbered_item_table_association_unconfirmed", item_id=item_id))
             complete = False
         nested = _items(lines, i + 1, limit, {**owner, "parent_item_id": item_id}, next_boundary,
-                        footer, issues, letter_only=True) if not letter_only and complete else []
+                        footer, issues, letter_only=True, running_chrome=running_chrome) if not letter_only and complete else []
         entry = {**owner, **part, "item_number": item_number, "item_style": style, "item_id": item_id,
                  "numbering_basis": numbering_basis, "complete": complete, "items": nested,
                  "intro_spans": _intro_spans(lines, i, limit, nested[0] if nested else None, footer)}
@@ -461,7 +434,7 @@ def _items(lines, start, end, owner, boundary, footer, issues, *, allow_scalar=F
     return entries
 
 
-def _chapter_entries(lines, start, end, scope, boundary, footer, possible_footer, quoted):
+def _chapter_entries(lines, start, end, scope, boundary, footer, possible_footer, quoted, *, running_chrome=False):
     issues = _bad_range(lines, start, end, footer, possible_footer)
     root = scope["chapter_number"]
     candidates, unexpected = [], []
@@ -497,7 +470,7 @@ def _chapter_entries(lines, start, end, scope, boundary, footer, possible_footer
         finding = _bad_range(lines, i, next_i, footer, possible_footer)
         complete = not finding and next_boundary["kind"] != "unconfirmed_section_end"
         children = _items(lines, i, next_i, {**scope, "parent_clause_number": clause_number}, next_boundary,
-                          footer, issues) if complete else []
+                          footer, issues, running_chrome=running_chrome) if complete else []
         entry = {**owner, **part, "clause_id": clause_id, "clause_number": clause_number,
                  "block_id": lines[i].block["block_id"], "locator": lines[i].block["locator"],
                  "items": children, "intro_spans": _intro_spans(lines, i, next_i, children[0] if children else None, footer),
@@ -507,14 +480,14 @@ def _chapter_entries(lines, start, end, scope, boundary, footer, possible_footer
     lead_end = candidates[0][0] if candidates else end
     chapter_items = _items(lines, start + 1, lead_end, {**scope, "parent_clause_number": None},
                            _boundary(lines, lead_end, "next_decimal_clause", clause_number=clauses[0]["clause_number"])
-                           if clauses else boundary, footer, issues, allow_scalar=True) if not _bad_range(
+                           if clauses else boundary, footer, issues, allow_scalar=True, running_chrome=running_chrome) if not _bad_range(
         lines, start + 1, lead_end, footer, possible_footer) else []
     if not clauses and not chapter_items:
         issues.append(_issue(lines, start, end, "chapter_has_no_supported_decimal_or_independent_items"))
     return clauses, _intro_spans(lines, start + 1, lead_end, chapter_items[0] if chapter_items else None, footer), chapter_items, issues
 
 
-def build_contract_clause_index(document: dict, blocks: dict) -> dict:
+def build_contract_clause_index(document: dict, blocks: dict, *, safe_skips=None) -> dict:
     """Return ordered decimal entries, chapter ranges, proven items and open ranges.
 
     Each span uses zero-based Python character offsets in one indexed N1 block.
@@ -529,10 +502,16 @@ def build_contract_clause_index(document: dict, blocks: dict) -> dict:
     if not lines:
         return {**result, "index_sha256": digest(result)}
 
-    footer, possible_footer = _page_furniture(lines)
+    if safe_skips is None:
+        footer, possible_footer = legacy_contract_page_furniture(lines, _bbox)
+        chrome = set()
+    else:
+        footer = {i: {**safe_skips[key], **line.position(include_text=True)} for i, line in enumerate(lines)
+                  if (key := line.block["block_id"]) in safe_skips}
+        chrome, possible_footer = set(footer), set()
     footer.update(_blank_grid_overlays(lines))
-    toc, quoted = _toc_lines(lines), _quoted_lines(lines)
-    markers = _scope_markers(lines, toc | quoted)
+    toc, quoted = _toc_lines(lines, chrome), _quoted_lines(lines, chrome)
+    markers = _scope_markers(lines, toc | quoted | chrome, chrome)
     starts = list(markers)
     for order, heading in enumerate(starts):
         if markers[heading] != "contract_heading":
@@ -542,7 +521,7 @@ def build_contract_clause_index(document: dict, blocks: dict) -> dict:
         body_chapter = None
         for i in range(heading + 1, end):
             line = lines[i]
-            if i in toc or i in quoted:
+            if i in toc or i in quoted or i in chrome:
                 continue
             number = _chapter(line)
             if number == 1 or body_chapter and number == body_chapter + 1:
@@ -562,7 +541,7 @@ def build_contract_clause_index(document: dict, blocks: dict) -> dict:
             if last is None or not last.native or not _SENTENCE_END.search(last.display):
                 end_kind = "unconfirmed_section_end"
         end_boundary = _boundary(lines, end, end_kind)
-        heads = list(_chapter_heads(lines, heading + 1, end, toc | quoted, footer))
+        heads = list(_chapter_heads(lines, heading + 1, end, toc | quoted | chrome, footer))
         section = {**scope, "heading": lines[heading].position(include_text=True), "next_boundary": end_boundary,
                    "chapters": [], "entry_ids": []}
         if not heads or heads[0][1] != 1:
@@ -586,7 +565,7 @@ def build_contract_clause_index(document: dict, blocks: dict) -> dict:
             if next_number is not None and next_number != chapter_number + 1:
                 boundary["kind"] = "unconfirmed_section_end"
             clauses, intro, items, issues = _chapter_entries(lines, start, limit, chapter_scope, boundary, footer,
-                                                           possible_footer, quoted)
+                                                           possible_footer, quoted | chrome, running_chrome=safe_skips is not None)
             result["unresolved"].extend({**issue, **chapter_scope} for issue in issues)
             chapter = {**chapter_scope, **_range(lines, start, limit, boundary, footer),
                        "heading": lines[start].position(include_text=True), "intro_spans": intro,

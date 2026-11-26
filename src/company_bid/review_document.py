@@ -905,32 +905,49 @@ def _finding_location(item):
     return _brief("第" + "、".join(labels) + "页", 18)
 
 
-def _front_findings(document, items, style):
+def _front_format_groups(findings):
+    groups = {}
+    for row in findings:
+        if row["bucket"] == "format":
+            key = (row.get("reason") or row["display_id"], row["title"], row["action"])
+            groups.setdefault(key, []).append(row)
+    return list(groups.values())
+
+
+def _front_findings(document, groups, style):
     from .rendering import _font
 
-    if not items:
+    if not groups:
         return
     table = document.add_table(rows=1, cols=4)
     for cell, label in zip(table.rows[0].cells, ("核对编号", "类别及页码", "事项摘要", "核查动作及附录")):
         cell.text = label
-    is_risk = items[0]["bucket"] == "risk"
-    for item in items:
+    is_risk = groups[0][0]["bucket"] == "risk"
+    for group in groups:
+        item = group[0]
         if is_risk:
             category, action = _COMPACT_RISK_ACTIONS.get(item.get("risk_type"), ("高危", item["action"]))
         else:
             category, action = "格式", _COMPACT_FORMAT_ACTIONS.get(item["action"], item["action"])
         number, location, summary, instruction = table.add_row().cells
-        ident = item["display_id"]
-        _font(number.paragraphs[0].add_run(f"□ {ident}"), name=style.font_family, bold=True,
+        ids = [member["display_id"] for member in group]
+        spans = _summary_link_ranges([("appendix", ident, ident) for ident in ids])
+        labels = "、".join(span[0][2] if len(span) == 1 else f"{span[0][2]} 至 {span[-1][2]}" for span in spans)
+        _font(number.paragraphs[0].add_run(f"□ {labels}"), name=style.font_family, bold=True,
               color="A80000" if is_risk else None)
-        location.text = category + " " + _finding_location(item)
-        summary.text = _brief(item["title"], 39)
-        instruction.text = _brief(action, 28) + f" 附录 {ident}"
-    widths = [1.0, 1.45, 3.55, 2.65] if is_risk else [1.0, 1.72, 2.70, 3.23]
+        locations = list(dict.fromkeys(location for member in group for location in member["locations"]))
+        location.text = category + " " + _finding_location({"locations": locations})
+        count = f"（{len(group)}项）" if len(group) > 1 else ""
+        summary.text = _brief(item["title"], 39 - len(count)) + count
+        instruction.text = _brief(action, 28) + (" 查附录同号" if len(group) > 1 else f" 附录 {ids[0]}")
+    if is_risk:
+        widths = [1.0, 1.45, 3.55, 2.65]
+    else:
+        widths = [2.35, 1.30, 2.50, 2.50] if any(len(group) > 1 for group in groups) else [1.0, 1.72, 2.70, 3.23]
     _compact_front_table(document, table, widths, style)
 
 
-def _layered_front(document, package, summary, findings):
+def _layered_front(document, package, summary, format_groups):
     from .rendering import _font, _plain
 
     style = package.style
@@ -992,7 +1009,7 @@ def _layered_front(document, package, summary, findings):
         front_line(message, keep_next=True)
     elif not risk["items"]:
         front_line("本次清单未列出此类事项。")
-    _front_findings(document, risk["items"], table_style)
+    _front_findings(document, [[item] for item in risk["items"]], table_style)
     business_groups = [(group["title"], group["items"]) for group in business if group["items"]]
     form_issues = [item for item in form["items"] if not any(ident.startswith("F-") for ident in item["display_ids"])]
     if form_issues:
@@ -1000,11 +1017,10 @@ def _layered_front(document, package, summary, findings):
     if business_groups:
         front_line("按事项分工办理", paragraph_style="Heading 2")
         business_table(business_groups)
-    format_findings = [row for row in findings if row["bucket"] == "format"]
-    if format_findings or not form_issues:
+    if format_groups or not form_issues:
         front_line(form["title"], paragraph_style="Heading 2")
-        if format_findings:
-            _front_findings(document, format_findings, table_style)
+        if format_groups:
+            _front_findings(document, format_groups, table_style)
         else:
             front_line("本次清单未列出此类事项。")
     return bookmarks
@@ -1226,11 +1242,13 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     sections = {section.section_id: section for section in package.sections}
     findings = [*_layered_findings(high_risk_findings, "risk", "G", catalog, sections),
                 *_layered_findings(format_findings, "format", "F", catalog, sections)]
+    format_groups = _front_format_groups(findings)
     summary = build_layered_summary(package, catalog, details, appendix_issues, actions, findings)
     summary["audit_scope_status"] = audit_scope_status
     index = {"mode": "layered", "schema_version": "review-document-index-v2", "operator_summary": summary,
              "body_issue_ids": [row["issue_id"] for row in details], "issues": details,
              "appendix_issues": appendix_issues, "actions": actions, "findings": findings,
+             "front_format_groups": [[row["display_id"] for row in group] for group in format_groups],
              "detail_groups": [], "requirement_quote_ids": catalog["requirement_quote_ids"],
              "requirements": [item.model_dump(mode="json") for item in package.requirements],
              "source_index": [source.model_dump(mode="json") for source in package.sources],
@@ -1243,7 +1261,7 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
         _typeface(title._element.get_or_add_rPr(), package.style.font_family, 24)
         title.paragraph_format.space_after = Pt(8)
         _page_furniture(document.sections[0], package.style, numbered=True, start=1)
-    bookmarks = _layered_front(main, package, summary, findings)
+    bookmarks = _layered_front(main, package, summary, format_groups)
     _layered_details(main, package, _detail_groups(details), bookmarks, index["detail_groups"])
     _layered_appendix(appendix, package, catalog, index, next_id, glyph_maps)
     return main, appendix, index

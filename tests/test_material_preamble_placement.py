@@ -59,3 +59,16 @@ def test_source_owner_or_order_conflict_is_explicit(mutation):
     if mutation=="target_not_empty": target["fixed_content"]=[{"kind":"paragraph", "text":"Already present"}]
     with pytest.raises(ValueError,match="MATERIAL_PREAMBLE_"):
         relocate(source,target,formats,blocks,known)
+
+
+def test_conflict_in_readable_chain_preserves_preamble_and_records_locations():
+    source, target, formats, blocks, known = fixture()
+    source["fixed_content"].append(deepcopy(source["fixed_content"][-1]))
+    before = deepcopy((source, target))
+    pending = []
+    assert _relocate_material_preamble([source], {"其他": target}, formats, blocks, known,
+        lambda _section, _refs: pytest.fail("ambiguous placement was applied"), pending=pending) == []
+    assert (source, target) == before
+    assert pending == [{"from_section_id": "PERFORMANCE", "to_section_id": "OTHER", "source_heading_block_id": "B0",
+                        "source_block_ids": ["B1", "B2"], "error_code": "MATERIAL_PREAMBLE_SOURCE_OWNER_AMBIGUOUS",
+                        "status": "original_placement_pending_review"}]

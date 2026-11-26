@@ -19,6 +19,7 @@ import unicodedata
 
 import pdfplumber
 
+from .pdf_running_chrome import legacy_native_layout_footer_hint
 from .pdf_table_geometry import discover_pdf_tables
 from .reading import PdfTableCellOwnershipError, SourceDocument, _pdf_table, _pdf_table_cell_characters
 from .pdf_text_lines import native_baseline_tops, pdf_page_text_lines
@@ -150,7 +151,7 @@ def _visible_heading_stroke(source, page, chars):
             "text_render_mode": 2, "glyph_count": len(widths), "stroke_widths_pt": sorted(set(widths))}
 
 
-def _physical_lines(source, page, table_boxes, number, heading_locator, outside_claims=()):
+def _physical_lines(source, page, table_boxes, number, heading_locator, outside_claims=(), *, furniture_locators=None):
     lines = []
     for index, text, bbox, chars, tops in pdf_page_text_lines(page, table_boxes, outside_claims):
         bbox = _box(bbox, page.width, page.height)
@@ -158,14 +159,14 @@ def _physical_lines(source, page, table_boxes, number, heading_locator, outside_
         alignment = _alignment(chars, [0., 0., float(page.width), float(page.height)])
         locator = f"pdf/page[{number}]/line[{index}]"
         stroke = _visible_heading_stroke(source, page, chars) if locator == heading_locator else None
-        footer_number = (bbox[1] >= page.height * .9 and
-                         abs((bbox[0] + bbox[2]) / 2 - page.width / 2) <= page.width * .1 and
-                         bool(re.fullmatch(r"\s*[-–—]?\s*\d+\s*[-–—]?\s*", text)))
+        furniture = (("verified_running_chrome" if locator in furniture_locators else None)
+                     if furniture_locators is not None else
+                     ("page_number" if legacy_native_layout_footer_hint(text, bbox, page.width, page.height) else None))
         lines.append({"locator": locator, "text": text,
             "text_sha256": hashlib.sha256(text.encode()).hexdigest(), "bbox": bbox,
             "runs": _runs(chars, order_tops=tops, fill_stroke_bold=stroke is not None),
             **({"native_heading_stroke": stroke} if stroke else {}),
-            "alignment_evidence": alignment, "page_furniture_candidate": "page_number" if footer_number else None,
+            "alignment_evidence": alignment, "page_furniture_candidate": furniture,
             "furniture_policy": "retained_for_cross_check_not_automatically_form_content"})
     return lines
 
@@ -236,7 +237,7 @@ def _horizontal_rules(page, tables, number, text_backgrounds=()):
     return result
 
 
-def _page_layout(source, page, number, heading_locator):
+def _page_layout(source, page, number, heading_locator, *, furniture_locators=None):
     _require(page.rotation == 0, "NATIVE_LAYOUT_UNSUPPORTED_ROTATION")
     _require(_number(page.page_obj.attrs.get("UserUnit", 1)) == 1, "NATIVE_LAYOUT_UNSUPPORTED_USER_UNIT")
     _require(page.width > 0 and page.height > 0, "NATIVE_LAYOUT_INVALID_PAGE")
@@ -263,7 +264,8 @@ def _page_layout(source, page, number, heading_locator):
     outside_claims = set()
     tables = [_table_layout(source, page, table, number, index, outside_claims=outside_claims)
               for index, table in enumerate(discovery.tables)]
-    lines = _physical_lines(source, page, [table["bbox"] for table in tables], number, heading_locator, outside_claims)
+    lines = _physical_lines(source, page, [table["bbox"] for table in tables], number, heading_locator, outside_claims,
+                            furniture_locators=furniture_locators)
     result = {"page_number": number, "locator": f"pdf/page[{number}]",
         "width_pt": float(page.width), "height_pt": float(page.height), "rotation": 0,
         "coordinate_system": "top_left_pdf_points", "lines": lines, "tables": tables,
@@ -276,7 +278,7 @@ def _page_layout(source, page, number, heading_locator):
     return result
 
 
-def read_native_format_layout(source_path, source_sha256, page_numbers, *, heading_locator=None):
+def read_native_format_layout(source_path, source_sha256, page_numbers, *, heading_locator=None, furniture_locators=None):
     """Read exact native pages; unsupported content raises a bounded failure.
 
     Pages are one-based and must be explicitly unique. Page-number furniture is
@@ -305,7 +307,8 @@ def read_native_format_layout(source_path, source_sha256, page_numbers, *, headi
     try:
         with pdfplumber.open(io.BytesIO(raw)) as document:
             _require(max(page_numbers) <= len(document.pages), "NATIVE_LAYOUT_PAGE_SCOPE_INVALID")
-            pages = [_page_layout(source, document.pages[number - 1], number, heading_locator) for number in page_numbers]
+            pages = [_page_layout(source, document.pages[number - 1], number, heading_locator,
+                                  furniture_locators=furniture_locators) for number in page_numbers]
     except NativeLayoutError:
         raise
     except Exception as exc:

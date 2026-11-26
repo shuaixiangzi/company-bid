@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import cached_property
 import re
 
+from .pdf_running_chrome import legacy_qualification_page_numbers
 from .storage import digest
 
 
@@ -27,8 +28,6 @@ _NOTE = re.compile(r"^\s*(?:备\s*注|注(?:释)?|说\s*明)(?:[（(]续[）)])?
 _EVIDENCE = re.compile(r"资格|资质|学历|职称|经验|劳动合同|聘用合同|社保|社会保险|工作经历|业绩|证书|证明|承诺|人员信息|须|需|应当")
 _CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 _ENUM = re.compile(rf"(?P<marker>[{_CIRCLED}]|[（(](?P<arabic>[1-9]\d*)[）)])")
-_PRINTED_PAGE = re.compile(r"[-－—]?\s*(\d{1,4})\s*[-－—]?")
-_PDF_LINE = re.compile(r"pdf/page\[\d+\]/line\[\d+\]")
 _TERMINAL = re.compile(r"[。；;！？!?）)]\s*$")
 
 
@@ -110,12 +109,14 @@ class _SourceText:
         return value[start:end], refs
 
 
-def _lines(document):
+def _lines(document, safe_skips=None):
     lines = []
     for unit in document["units"]:
         ignored = {entry.get("locator") for entry in unit.get("coverage", {}).get("ignored_objects", [])
                    if isinstance(entry, dict) and entry.get("locator")}
         for block in unit["blocks"]:
+            if safe_skips is not None and block["block_id"] in safe_skips:
+                continue
             if block.get("locator") in ignored:
                 block = {**block, "read_disposition": "ignored_by_reader"}
             page = unit.get("page")
@@ -126,36 +127,6 @@ def _lines(document):
                 if part[0].strip():
                     lines.append(_Line(block, page, part.start(), part.end()))
     return lines
-
-
-def _without_page_numbers(lines):
-    pages = defaultdict(list)
-    for i, line in enumerate(lines):
-        if line.page is not None:
-            pages[line.page].append(i)
-    candidates, possible = {}, set()
-    for page, indexes in pages.items():
-        line = lines[indexes[-1]]
-        if not line.native or line.kind != "paragraph":
-            continue
-        number, box = _PRINTED_PAGE.fullmatch(line.value.strip()), line.block.get("bbox")
-        if (number and box and len(indexes) > 1 and _PDF_LINE.fullmatch(line.block.get("locator", ""))
-                and line.start == 0 and line.end == len(line.block["text"])
-                and box[1] > 650 and box[3] - box[1] <= 18 and box[2] - box[0] <= 60):
-            possible.add(indexes[-1])
-            previous_boxes = [lines[index].block.get("bbox") for index in indexes[:-1]]
-            dashed = line.value.strip()[0] in "-－—" and line.value.strip()[-1] in "-－—"
-            if all(previous and previous[3] < box[1] - (4 if dashed else 10) for previous in previous_boxes):
-                candidates[page] = (indexes[-1], int(number[1]), box)
-    footer_indexes = set()
-    for page, (index, number, box) in candidates.items():
-        family = [other for other, (_, printed, coords) in candidates.items()
-                  if other - printed == page - number and abs(coords[1] - box[1]) <= 3
-                  and abs(coords[0] + coords[2] - box[0] - box[2]) <= 16]
-        if len(family) >= 3 and any(abs(page - other) == 1 for other in family):
-            footer_indexes.add(index)
-    return ([line for index, line in enumerate(lines) if index not in footer_indexes],
-            {lines[index].block["block_id"] for index in possible - footer_indexes})
 
 
 def _heading(value):
@@ -490,7 +461,7 @@ def _personnel_notes(lines, headings, source_id, unread_pages):
     return items
 
 
-def qualification_items(parsed) -> list[dict]:
+def qualification_items(parsed, *, safe_skips=None) -> list[dict]:
     """Return source items in scope order. Uncertain items require source review.
 
     Character offsets are half-open within the frozen N1 paragraph or table
@@ -506,7 +477,8 @@ def qualification_items(parsed) -> list[dict]:
                         and (unit.get("coverage", {}).get("status", "read") != "read"
                              or unit.get("coverage", {}).get("unread_objects")
                              or unit.get("coverage", {}).get("unmapped_glyphs"))}
-        lines, unresolved_footers = _without_page_numbers(_lines(document))
+        lines = _lines(document, safe_skips)
+        lines, unresolved_footers = legacy_qualification_page_numbers(lines) if safe_skips is None else (lines, set())
         headings = {index: heading for index, line in enumerate(lines) if line.native and line.kind == "paragraph"
                     and (heading := _heading(line.value))}
         source = document["source_id"]

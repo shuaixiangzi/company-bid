@@ -6,7 +6,7 @@ import pytest
 from docx import Document
 
 from company_bid.extraction import _index, extract_requirements
-from company_bid.personnel_source_handoff import build_personnel_source_items
+from company_bid.personnel_source_handoff import build_personnel_source_items, register_personnel_proof_issues
 from company_bid.planning import plan_bid
 from company_bid.pipeline import build_executor
 from company_bid.project_review import ProjectReviewExecutor, review_form, review_summary, submit_answers
@@ -38,6 +38,40 @@ def source_case(tmp_path):
 
     extracted = extract_requirements(None, parsed, manifest, caller, {})
     return manifest, parsed, extracted, clause
+
+
+def test_unplaced_personnel_proof_keeps_original_section_and_visible_issue():
+    hidden = {"section_id": "PROC", "title": "原始事项", "requirement_refs": ["R1"],
+              "render_body": False, "source_refs": ["ORIGINAL"], "document_role": "review"}
+    sections, issues = [deepcopy(hidden)], []
+    item = {"item_id": "PERSONNEL", "text": "应核对人员证明。", "native_refs": [{"page": 2}]}
+    route = {"item_id": "PERSONNEL", "kind": "personnel_roster", "title": "人员证明待核",
+             "requirement_ids": ["R1"], "source_refs": ["QUOTE"], "action": "逐项核对。", "candidates": []}
+
+    def section(identity, title, refs):
+        section = {"section_id": identity, "title": title, "requirement_refs": refs, "render_body": True,
+                   "source_refs": []}
+        sections.append(section)
+        return section
+
+    def issue(owner, refs, title, reason, action):
+        marker = f"M-{len(issues) + 1:03}"
+        issues.append({"issue_id": marker, "section_id": owner["section_id"], "requirement_refs": refs,
+                       "title": title, "reason": reason, "action": action})
+        return marker
+
+    with pytest.raises(ValueError, match="PERSONNEL_PROOF_SECTION_MISSING"):
+        register_personnel_proof_issues([deepcopy(route)], [item], sections, [], [], issues, issue)
+    second = deepcopy(route)
+    register_personnel_proof_issues([route, second], [item], sections, [], [], issues, issue, create_pending_section=section)
+    assert sections[0] == hidden and len(sections) == 2
+    pending = sections[1]
+    assert pending["requirement_refs"] == ["R1"] and pending["source_refs"] == ["QUOTE", "ORIGINAL"]
+    assert all(case["unplaced_requirement_ids"] == ["R1"] and
+               case["issue_locations"][0]["original_section_ids_by_requirement"] == {"R1": ["PROC"]}
+               for case in (route, second))
+    assert all(mark["section_id"] == pending["section_id"] and item["text"] in mark["reason"] and
+               "章节待确认" in mark["reason"] for mark in issues)
 
 
 @pytest.mark.parametrize("review_mode", ["full_trace", "task_list"])

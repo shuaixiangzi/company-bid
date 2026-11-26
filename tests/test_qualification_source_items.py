@@ -7,7 +7,9 @@ import re
 
 import pytest
 
+from company_bid.pdf_running_chrome import FOOTER_STATUS, HEADER_STATUS, source_safe_skips
 from company_bid.qualification_source_items import qualification_items
+from company_bid.source_item_review import discover_source_items
 
 
 def _source(*pages):
@@ -74,6 +76,34 @@ def test_numbered_requirements_follow_page_boundary_with_original_proof_and_cond
     assert first["navigation"] == [{"reason": "continuous_numbered_source_across_pages", "pages": [1, 2],
                                     "outcome": "resolved"}]
     _verify_refs(source, items)
+
+
+def test_qualification_uses_shared_running_chrome_to_preserve_exact_mandatory_span():
+    header = {"text": "采购资料通用页眉", "bbox": [220, 30, 320, 43]}
+    footer = lambda page: {"text": f"第{page}页 / 共3页", "bbox": [250, 790, 340, 802]}
+    source = _source(
+        [header, "3. 供应商资格要求", "3.1 适用人员为现场人员：（1）持有资质和", footer(1)],
+        [header, "保险证明；（2）如系退休返聘，应提供退休证明。", "4. 采购文件的获取", footer(2)],
+        [header, "5. 响应手续", footer(3)],
+    )
+    document = source["documents"][0]
+    document.update(format="pdf", page_geometry=[[0, 0, 595, 842]] * 3)
+    blocks = {block["block_id"]: {**block, "source_id": document["source_id"], "page": unit["page"]}
+              for unit in document["units"] for block in unit["blocks"]}
+    skips = source_safe_skips(blocks, [document], readable_source_review=True)
+    assert [proof["status"] for proof in skips.values()].count(FOOTER_STATUS) == 3
+    assert [proof["status"] for proof in skips.values()].count(HEADER_STATUS) == 3
+    strict = qualification_items(source)
+    assert any("共3页" in item["text"] for item in strict)
+    first, retired = discover_source_items(source, safe_skips=skips)
+    assert first["text"] == "持有资质和\n保险证明；"
+    assert retired["text"] == "如系退休返聘，应提供退休证明。"
+    assert first["navigation"] == [
+        {"reason": "continuous_numbered_source_across_pages", "pages": [1, 2], "outcome": "resolved"}]
+    assert all(ref["block_id"] not in skips for item in (first, retired)
+               for field in ("refs", "condition_refs", "section_refs") for ref in item.get(field, []))
+    _verify_refs(source, [first, retired])
+    assert document["units"][0]["blocks"][-1]["text"] == "第1页 / 共3页"
 
 
 def test_move_block_boundaries_without_changing_business_items_or_mix_nested_markers():

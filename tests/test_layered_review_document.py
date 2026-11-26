@@ -79,6 +79,26 @@ def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attac
     assert package.model_dump(mode="json") == before
 
 
+def test_layered_format_ranges_preserve_gaps_and_one_appendix_entry_per_finding(tmp_path):
+    package = review_package(tmp_path)
+    findings = []
+    for index in range(1, 5):
+        key = f"source-{index}"
+        findings.append({"finding_id": f"F-{index:03d}", "reason": "other" if index == 3 else "format_review",
+                         "title": "格式范围待核", "quote": f"第{index}条原文", "action": "对照原件核实归属。",
+                         "source_block_ids": [key], "locations": [{"block_id": key, "page": index,
+                             "locator": f"pdf/page[{index}]/line[0]"}]})
+    main, appendix, index = render_layered_review(package, _render_bid(package), format_findings=findings)
+    assert index["front_format_groups"] == [["F-001", "F-002", "F-004"], ["F-003"]]
+    table = next(table for table in main.tables if len(table.columns) == 4)
+    assert len(table.rows) == 3
+    assert table.cell(1, 0).text == "□ F-001 至 F-002、F-004"
+    assert "3项" in table.cell(1, 2).text and "查附录同号" in table.cell(1, 3).text
+    assert table.cell(2, 0).text == "□ F-003"
+    appendix_text = visible(appendix)
+    assert all(row["finding_id"] + "　" in appendix_text and row["quote"] in appendix_text for row in findings)
+
+
 def test_repeated_slots_merge_without_losing_individual_identifiers_or_coordinates(tmp_path):
     original = review_package(tmp_path)
     data = original.model_dump(mode="json")

@@ -16,6 +16,10 @@ from .source_format_contracts import NativeFormatLayout, format_digest, negative
 SOURCE_FORMAT_VERSION = "source-response-format-v1"
 
 
+class NativeFormatLayoutUnproved(ValueError):
+    """The source is intact, but its editable geometry cannot be proved."""
+
+
 def _sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -61,7 +65,7 @@ def _line_underlines(line, rules, index):
     for char in chars:
         position = line["text"].find(char["text"], cursor)
         if position < 0:
-            raise ValueError("NATIVE_FORMAT_CHARACTER_ALIGNMENT_FAILED")
+            raise NativeFormatLayoutUnproved("NATIVE_FORMAT_CHARACTER_ALIGNMENT_FAILED")
         indexed.append((position, position + len(char["text"]), char["bbox"]))
         cursor = position + len(char["text"])
     result = []
@@ -70,7 +74,7 @@ def _line_underlines(line, rules, index):
         right = [start for start, end, box in indexed if box[0] >= rule["x1"] - 1]
         start, end = (max(left) if left else 0), (min(right) if right else len(line["text"]))
         if start > end:
-            raise ValueError("NATIVE_FORMAT_RULE_RANGE_INVALID")
+            raise NativeFormatLayoutUnproved("NATIVE_FORMAT_RULE_RANGE_INVALID")
         # A vector stroke may underline printed text. It changes typography,
         # never authorizes a fill: _fill_line independently limits identity slots.
         result.append({"fixed_index": index, "start": start, "end": end,
@@ -79,7 +83,7 @@ def _line_underlines(line, rules, index):
     for slot in glyph_slots:
         boxes = [box for start,end,box in indexed if slot.start() <= start and end <= slot.end()]
         if len(boxes) != slot.end() - slot.start():
-            raise ValueError("NATIVE_UNDERSCORE_GLYPH_ALIGNMENT_FAILED")
+            raise NativeFormatLayoutUnproved("NATIVE_UNDERSCORE_GLYPH_ALIGNMENT_FAILED")
         bbox=[min(b[0] for b in boxes),min(b[1] for b in boxes),max(b[2] for b in boxes),max(b[3] for b in boxes)]
         result.append({"fixed_index":index,"start":slot.start(),"end":slot.end(),"width_pt":bbox[2]-bbox[0],
             "locator":f"{line['locator']}; chars[{slot.start()}:{slot.end()}]","basis":"native_underscore_glyphs","bbox":bbox})
@@ -200,7 +204,7 @@ def _cell_underlines(cell, rules):
     positions = [(i, c) for i, c in enumerate(text) if c.strip()]
     visible = [(band, char) for band, (_, members) in enumerate(bands) for char in sorted(members, key=lambda c:c["bbox"][0])]
     if any(len(char["text"]) != 1 for _,char in visible) or ''.join(char["text"] for _, char in visible) != ''.join(c for _,c in positions):
-        raise ValueError("NATIVE_CELL_RULE_CHARACTER_ALIGNMENT_FAILED")
+        raise NativeFormatLayoutUnproved("NATIVE_CELL_RULE_CHARACTER_ALIGNMENT_FAILED")
     mapped = [[] for _ in bands]
     for (band, char), (index, _) in zip(visible, positions):
         mapped[band].append((index, index + len(char["text"]), char["bbox"]))
@@ -208,13 +212,13 @@ def _cell_underlines(cell, rules):
     for rule in rules:
         candidates = [line for line in mapped if line and -2 <= rule["top"] - max(c[2][3] for c in line) <= 3]
         if len(candidates) != 1:
-            raise ValueError("NATIVE_CELL_RULE_BASELINE_AMBIGUOUS")
+            raise NativeFormatLayoutUnproved("NATIVE_CELL_RULE_BASELINE_AMBIGUOUS")
         line = candidates[0]
         left = [end for start,end,b in line if b[2] <= rule["x0"] + 1]
         right = [start for start,end,b in line if b[0] >= rule["x1"] - 1]
         start, end = max(left, default=line[0][0]), min(right, default=line[-1][1])
         if start > end or text[start:end].strip(" \t_＿"):
-            raise ValueError("NATIVE_CELL_RULE_NOT_AN_EXACT_BLANK")
+            raise NativeFormatLayoutUnproved("NATIVE_CELL_RULE_NOT_AN_EXACT_BLANK")
         result.append({"start":start,"end":end,"width_pt":rule["length_pt"],"locator":rule["locator"]})
     return result
 
@@ -237,6 +241,8 @@ def _recover_one(ctx, section, chapter, blocks, source, tables, facts, manifest,
     return recover_one(ctx, section, chapter, blocks, source, tables, facts, manifest, scoped_source)
 
 
-def recover_source_formats(ctx, sections, formats, blocks, source_map, tables, facts, manifest, scoped_source):
+def recover_source_formats(ctx, sections, formats, blocks, source_map, tables, facts, manifest, scoped_source,
+                           *, degrade=False, issue=None, issues=None, safe_skips=None):
     from .source_format_scope import recover_all
-    return recover_all(ctx, sections, formats, blocks, source_map, tables, facts, manifest, scoped_source)
+    return recover_all(ctx, sections, formats, blocks, source_map, tables, facts, manifest, scoped_source,
+                       degrade=degrade, issue=issue, issues=issues, safe_skips=safe_skips)

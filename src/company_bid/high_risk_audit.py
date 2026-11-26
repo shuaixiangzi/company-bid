@@ -133,8 +133,8 @@ def _index_source(parsed: dict) -> dict[str, dict]:
     return blocks
 
 
-def _scope(blocks, document_map):
-    selected, coverage_roles, excluded = {}, defaultdict(set), set()
+def _scope(blocks, document_map, *, safe_skips=None):
+    selected, coverage_roles, excluded = {}, defaultdict(set), set(safe_skips or ())
     if document_map is not None:
         outline = _strict(DocumentMapV1, document_map)
         _require(outline.required_reading_complete, "TENDER_READING_INCOMPLETE")
@@ -614,10 +614,11 @@ def _findings(items):
     return findings
 
 
-def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_json=None, annotated_items=None, verify=False) -> dict:
+def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_json=None, annotated_items=None, verify=False,
+                        safe_skips=None) -> dict:
     """Audit frozen tender requirements after deriving an independent source checklist."""
     blocks = _index_source(parsed)
-    scope, scope_fallback = _scope(blocks, document_map)
+    scope, scope_fallback = _scope(blocks, document_map, safe_skips=safe_skips)
     options = getattr(call_json, "options", {})
     limit = options.get("max_input_chars", _DEFAULT_INPUT_LIMIT)
     _require(type(limit) is int and 0 < limit <= 100000, "HIGH_RISK_AUDIT_INPUT_LIMIT_INVALID")

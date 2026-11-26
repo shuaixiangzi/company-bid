@@ -118,26 +118,51 @@ def personnel_scope_notices(items):
             for item in items if item.get("role_review")]
 
 
-def register_personnel_proof_issues(routes, items, sections, tables, attachments, issues, issue):
+def register_personnel_proof_issues(routes, items, sections, tables, attachments, issues, issue,
+                                   *, create_pending_section=None):
     by_id = {row["item_id"]: row for row in items}
+    pending = None
     for route in routes:
         locations = defaultdict(list)
+        original_locations = {}
         for rid in route["requirement_ids"]:
             owners = [s for s in sections if s.get("render_body", True) and rid in s["requirement_refs"]]
+            if pending is not None:
+                owners = [section for section in owners if section is not pending]
             if not owners:
-                if route["kind"] == "role_scope_review":
-                    route.setdefault("unplaced_requirement_ids", []).append(rid)
-                    continue
-                raise ValueError("PERSONNEL_PROOF_SECTION_MISSING")
-            table_owners = {t["section_id"] for t in tables if rid in t["requirement_refs"]}
-            owner = min(owners, key=lambda s: (s.get("document_role", "response") != "response",
-                        route["kind"] == "personnel_roster" and s["section_id"] not in table_owners,
-                        len(s["requirement_refs"])))
+                if create_pending_section is None:
+                    if route["kind"] == "role_scope_review":
+                        route.setdefault("unplaced_requirement_ids", []).append(rid)
+                        continue
+                    raise ValueError("PERSONNEL_PROOF_SECTION_MISSING")
+                route.setdefault("unplaced_requirement_ids", []).append(rid)
+                originals = [s for s in sections if s is not pending and rid in s["requirement_refs"]]
+                original_locations[rid] = [s["section_id"] for s in originals]
+                sources = [*route["source_refs"], *(ref for s in originals for ref in s["source_refs"])]
+                if pending is None:
+                    pending = create_pending_section("personnel-proof-pending-placement", "人员证明归属待核", [])
+                if rid not in pending["requirement_refs"]:
+                    pending["requirement_refs"].append(rid)
+                pending["source_refs"] = list(dict.fromkeys([*pending["source_refs"], *sources]))
+                owner = pending
+            else:
+                table_owners = {t["section_id"] for t in tables if rid in t["requirement_refs"]}
+                owner = min(owners, key=lambda s: (s.get("document_role", "response") != "response",
+                            route["kind"] == "personnel_roster" and s["section_id"] not in table_owners,
+                            len(s["requirement_refs"])))
             locations[owner["section_id"]].append(rid)
         reason, action, severity = personnel_issue_content(route, by_id[route["item_id"]], attachments)
         route["issue_locations"] = []
         for section_id, rids in locations.items():
             owner = next(s for s in sections if s["section_id"] == section_id)
-            marker = issue(owner, rids, route["title"], reason, action)
+            if owner is pending:
+                marker = issue(owner, rids, route["title"], "人员证明对应的响应章节待确认。" + reason,
+                    "对照原文与现有章节核实归属，再逐项办理。" + action)
+            else:
+                marker = issue(owner, rids, route["title"], reason, action)
             issues[-1]["severity"] = severity
-            route["issue_locations"].append({"issue_id": marker, "section_id": section_id, "requirement_ids": rids})
+            location = {"issue_id": marker, "section_id": section_id, "requirement_ids": rids}
+            if owner is pending:
+                location.update(status="pending_section_assignment", original_section_ids_by_requirement={
+                    rid: original_locations[rid] for rid in rids})
+            route["issue_locations"].append(location)

@@ -21,7 +21,7 @@ from .extraction import (
     EXTRACTION_VERSION, PlanningError, Text, _Strict, _WindowResponse,
     _EXTRACT_INSTRUCTIONS, _json, _hash, _id, _fail, _capture, _index, _windows,
     _citation, _validate_window, _merge_results, _wire_candidate, _raw_grid, extraction_window_config,
-    _heading_level, _pdf_footer_skips, extract_requirements, _validate_normalized_window_result, _close_deferred_context,
+    _heading_level, extract_requirements, _validate_normalized_window_result, _close_deferred_context,
     _chapter_boundary, _repair_numbered_procedure_spans, build_contract_clause_indexes, CONTRACT_CLAUSE_INDEX_OUTPUT_KEY,
     unresolved_source_review, _source_safe_skips,
     CONTRACT_ANNEX_LIST_RESOLUTION_KEY, PRICE_SCORING_CONFIG_KEY, RESPONSE_REVIEW_TABLE_CONFIG_KEY,
@@ -103,7 +103,7 @@ def _response_writing_control(requirement: dict, blocks: dict, *, safe_skips=Non
     if not rule or len(requirement["citations"]) != 1:
         return None
     citation = _citation(_wire_citation(requirement["citations"][0]), blocks,
-                         _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
+                         _source_safe_skips(blocks) if safe_skips is None else safe_skips)
     values = [blocks[key] for key in (citation.get("block_ids") or [citation["block_id"]])]
     if (not _native_source_span(values) or citation["quote"] != requirement["text"] or
             citation["quote"] != "\n".join(value["text"] for value in values)):
@@ -195,7 +195,7 @@ def _writing_space(detail: dict, chapter: dict, blocks: dict, *, safe_skips=None
     candidate_ids = list(dict.fromkeys([*(key for citation in detail["citations"]
                                         for key in (citation.get("block_ids") or [citation["block_id"]])),
                                        *chapter["content_block_ids"]]))
-    footer_skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
+    footer_skips = _source_safe_skips(blocks) if safe_skips is None else safe_skips
     result = []
     for key in candidate_ids:
         block = blocks[key]
@@ -585,7 +585,7 @@ def _numbered_child_context(role: dict, requirement: dict, blocks: dict, *, safe
     selected = citation.get("block_ids") or [citation["block_id"]]
     if not set(ids) <= set(selected) or set(selected) - set([*ids, *role["scope_block_ids"]]):
         return None
-    checked = _citation(_wire_citation(citation), blocks, _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
+    checked = _citation(_wire_citation(citation), blocks, _source_safe_skips(blocks) if safe_skips is None else safe_skips)
     if (checked["quote"] != requirement["text"] or checked["start"] != 0 or
             checked["end"] != len("\n".join(blocks[key]["text"] for key in selected))):
         return None
@@ -613,7 +613,7 @@ def _instruction_requirements(role: dict, extracted: dict, blocks: dict, *, safe
     if rule and not matches:
         first = blocks[ids[0]]
         citation = _citation({**{key: first[key] for key in ("source_id", "block_id", "locator")},
-                              "block_ids": ids}, blocks, _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
+                              "block_ids": ids}, blocks, _source_safe_skips(blocks) if safe_skips is None else safe_skips)
         derived = {"requirement_id": _id("R-PREP-", [role["role_proof_sha256"], rule]),
             "text": text, "citations": [citation], "response_mode": "procedure",
             "category": "commercial" if "商务类" in text else "procedure",
@@ -743,7 +743,7 @@ def _source_format_additions(extracted, blocks, documents, formats, *, navigatio
     from .material_heading_sources import _family, _PARENT
     additions = []
     existing = {f["citation"]["block_id"] for f in formats}
-    skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
+    skips = _source_safe_skips(blocks) if safe_skips is None else safe_skips
     for doc in documents:
         if doc.get("format") != "pdf" or any(
                 u.get("coverage", {}).get("status") not in {"read", "empty"} or
@@ -881,7 +881,9 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
     """
     formats = copy.deepcopy(extracted.get("format_chapters", []))
     format_blocks = {key: block for key, block in blocks.items() if not block.get("illustration_source_use")}
-    footer_skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
+    readable_review = bool(extracted.get("window_config", {}).get("readable_source_review"))
+    footer_skips = (_source_safe_skips(blocks, documents, readable_source_review=readable_review)
+                    if safe_skips is None else safe_skips)
     bodies = {doc["source_id"]: _format_body(doc, format_blocks, footer_skips) for doc in documents}
     navigation_by_source = {doc["source_id"]: discover_format_navigation(
         doc, bodies[doc["source_id"]], format_chapters=formats, requirements=extracted["requirements"],
@@ -982,7 +984,8 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
         for anchor, chapter in anchors.items():
             if anchor not in positions or not is_self_authored_commitment_title(chapter["title"]):
                 continue
-            proof = prove_self_authored_commitment(chapter, body, anchors, document, extracted["requirements"])
+            proof = prove_self_authored_commitment(chapter, body, anchors, document, extracted["requirements"],
+                                                  safe_skips=footer_skips if readable_review else None)
             if proof is None:
                 errors.append({"reason": "self_authored_commitment_scope_unresolved", "block_id": anchor,
                                "format_id": chapter["format_id"], "locator": body[positions[anchor]]["locator"]})
@@ -1238,7 +1241,7 @@ def _joint_response_formats(requirement, formats, ledger, blocks, units, documen
             "format_source_coverage": copy.deepcopy(list(by_id.values()))})
     if len({target["tables"][0]["block_id"] for target in targets}) != 2:
         return None, error
-    footer_skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
+    footer_skips = _source_safe_skips(blocks) if safe_skips is None else safe_skips
     body = sorted((block for block in blocks.values() if block["source_id"] == source_id and
                    block["block_id"] not in footer_skips), key=lambda block: block["ordinal"])
     positions = {block["block_id"]: i for i, block in enumerate(body)}
@@ -1282,7 +1285,7 @@ def _format_region_instruction(requirement, ledger, blocks, *, safe_skips=None):
     ids = citation.get("block_ids") or [citation["block_id"]]
     if any(not _native_source_line(blocks[key]) for key in ids):
         return None
-    checked = _citation(_wire_citation(citation), blocks, _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
+    checked = _citation(_wire_citation(citation), blocks, _source_safe_skips(blocks) if safe_skips is None else safe_skips)
     if checked["quote"] != "\n".join(blocks[key]["text"] for key in ids):
         return None
     candidates = [row for row in ledger if row.get("source_role") == "format_region_boundary" and
@@ -1373,19 +1376,22 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
     frozen_window_config = extracted.get("window_config")
     _fail(not isinstance(frozen_window_config, dict) or extraction_window_config(frozen_window_config) != frozen_window_config,
           "EXTRACTION_WINDOW_CONFIGURATION_MISSING")
-    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=frozen_window_config.get("readable_source_review"))
+    readable_review = bool(frozen_window_config.get("readable_source_review"))
+    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=readable_review)
+    review_skips = safe_skips if readable_review else None
     indexes = None
     _fail(CONTRACT_PACKING in frozen_window_config and CONTRACT_CLAUSE_INDEX_OUTPUT_KEY not in extracted,
           "EXTRACTION_CONTRACT_CLAUSE_INDEX_MISMATCH")
     if CONTRACT_CLAUSE_INDEX_OUTPUT_KEY in extracted:
-        indexes = build_contract_clause_indexes(documents, blocks)
+        indexes = build_contract_clause_indexes(documents, blocks, safe_skips=review_skips)
         _fail(extracted[CONTRACT_CLAUSE_INDEX_OUTPUT_KEY] != indexes, "EXTRACTION_CONTRACT_CLAUSE_INDEX_MISMATCH")
     document_map = extracted.get("document_map")
     if document_map is not None:
         from .document_map import verify_document_map
         document_map = verify_document_map(document_map, parsed, footer_block_ids=safe_skips).model_dump(mode="json")
     windows, denominator = _windows(documents, blocks, frozen_window_config, manifest=source_manifest,
-                                   contract_clause_indexes=indexes, legacy_sources=legacy_sources, document_map=document_map)
+                                   contract_clause_indexes=indexes, legacy_sources=legacy_sources, document_map=document_map,
+                                   safe_skips=safe_skips)
     expected_coverage = {"status": "complete", "semantic_review": "requires_source_review", "tender_unit_count": len(denominator), "window_count": len(windows),
                          "completed_window_count": len(windows), "units": denominator}
     for row in denominator:
@@ -1424,7 +1430,8 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
     review = extracted.get(source_item_review.REVIEW_KEY)
     if extracted.get("schema_version") == "1.1" or review is not None:
         expected_review = source_item_review.review_source_items(
-            source_item_review.discover_source_items({"documents": documents}), expected_requirements, verified_results, blocks,
+            source_item_review.discover_source_items({"documents": documents}, safe_skips=review_skips),
+            expected_requirements, verified_results, blocks,
             role_claims_requested=source_item_review.CLAIMS_POLICY in frozen_window_config)
         _fail(review != expected_review, "EXTRACTION_SOURCE_ITEM_REVIEW_MISMATCH")
         _fail(any(row["role_scope_status"] in {"role_mismatch", "unlinked_claim", "incomplete_claim_source"}
@@ -1476,6 +1483,18 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
     )
 
 
+def _original_review_block_ref(block, safe_skips, scoped_source, source_map, sources):
+    key = block["block_id"]
+    if key not in safe_skips and block["text"].strip() and not block.get("illustration_source_use"):
+        return scoped_source({name: block[name] for name in ("source_id", "block_id", "locator")})
+    source_id = _id("SCOPE-", [key, block["source_id"], block["locator"]])
+    if source_id not in source_map:
+        ref = {**source_map[block["source_id"]], "source_id": source_id, "locator": block["locator"]}
+        source_map[source_id] = ref
+        sources.append(ref)
+    return source_id
+
+
 def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *, certified_extraction=None,
              legacy_sources=None, resolver_call=None, audit_call=None) -> dict:
     """N3: freeze an automatic PreparedBid; never let a model fill values."""
@@ -1504,7 +1523,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
     reviewed_continuations, reviewed_row_hashes = verified.reviewed_continuations, verified.reviewed_row_hashes
     document_map = verified.document_map
     readable_source_review = bool(extracted["window_config"].get("readable_source_review"))
-    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=readable_source_review)
+    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=(
+        readable_source_review or degrade and certified_extraction is not None))
     from . import source_item_review
 
     input_data = {"producer_version": PLANNING_VERSION, "extracted": extracted, "manifest": source_manifest,
@@ -1568,9 +1588,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             format_errors.append({**row, **({"block_ids": locations} if locations else {})})
         if degrade:
             format_errors.extend(extracted.get("unresolved_source_review", []))
-            format_errors.extend({"reason": "qualification_source_review", "block_ids": [ref["block_id"] for ref in item["refs"]]}
+            format_errors.extend({"reason": "qualification_source_review", "block_ids": ids}
                 for item in (review or {}).get("items", []) if item["kind"] == "qualification"
-                and item["source_status"] in {"missing", "partial", "other_use_only"})
+                and item["source_status"] in {"missing", "partial", "other_use_only"}
+                and (ids := [ref["block_id"] for ref in item["refs"] if ref["block_id"] not in safe_skips]))
             format_errors.extend({"reason": "ungrounded_label_review", "requirement_id": item["requirement_id"], "citation": citation}
                 for item in extracted["requirements"] for citation in item["citations"] if citation.get("ungrounded_label_warnings"))
             format_errors.extend({"reason": warning["reason"], "requirement_id": item["requirement_id"], "citation": citation,
@@ -1589,7 +1610,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         contract_pending_handling = []
         from .reviewed_source_actions import reviewed_source_actions
         reviewed_additions, reviewed_source_report = reviewed_source_actions(
-            config.get("reviewed_source_actions"), blocks, documents, planned_requirements)
+            config.get("reviewed_source_actions"), blocks, documents, planned_requirements, safe_skips=safe_skips)
         planned_requirements.extend(reviewed_additions)
         reviewed_actions_by_id = {item["requirement_id"]: item for item in reviewed_source_report["items"]}
         _capture(ctx, "n3-reviewed-source-actions", reviewed_source_report)
@@ -1726,7 +1747,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         resolver_records = []
         if degrade and document_map is not None:
             from .bounded_resolver import resolve_format_findings
-            preliminary = format_review_findings(format_errors, blocks, planned_requirements, planned_formats, windows)
+            preliminary = format_review_findings(format_errors, blocks, planned_requirements, planned_formats, windows,
+                                                 safe_skips=safe_skips)
             bindable_reasons = {"required_response_format_unresolved", "ambiguous_grounded_format_title",
                                 "joint_deviation_format_pair_unresolved", "numbered_quotation_format_pair_unresolved"}
             unique_questions = {}
@@ -2639,24 +2661,16 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         if degrade:
             source_findings = format_review_findings([*format_errors, *instruction_errors, *(
                 {"reason": "joint_format_placement_unresolved", **row} for row in association_errors)],
-                blocks, planned_requirements, planned_formats, windows)
+                blocks, planned_requirements, planned_formats, windows, safe_skips=safe_skips)
             owners = {key: _id("SEC-", chapter["format_id"]) for chapter in planned_formats
                       for key in [chapter["citation"]["block_id"], *chapter["content_block_ids"]]}
             ranked = {_id("SEC-", chapter["format_id"]): blocks[chapter["citation"]["block_id"]]["ordinal"]
                       for chapter in planned_formats}
 
             def original_block_ref(key):
-                block = blocks[key]
-                if block["text"].strip() and not block.get("illustration_source_use"):
-                    return scoped_source({name: block[name] for name in ("source_id", "block_id", "locator")})
-                source_id = _id("SCOPE-", [key, block["source_id"], block["locator"]])
-                if source_id not in source_map:
-                    ref = {**source_map[block["source_id"]], "source_id": source_id, "locator": block["locator"]}
-                    source_map[source_id] = ref
-                    sources.append(ref)
-                return source_id
+                return _original_review_block_ref(blocks[key], safe_skips, scoped_source, source_map, sources)
 
-            for keys in unowned_format_groups(source_findings, owners, blocks):
+            for keys in unowned_format_groups(source_findings, owners, blocks, safe_skips=safe_skips):
                 rid = _id("R-REVIEW-", keys)
                 refs_by_block = {key: original_block_ref(key) for key in keys}
                 quote = "\n".join(blocks[key]["text"] for key in keys if blocks[key]["text"].strip())
@@ -2742,7 +2756,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             facts.extend(identity_facts)
             _capture(ctx, "n3-project-identity", identity_report)
             from .source_format import recover_source_formats
-            native_formats = recover_source_formats(ctx, sections, planned_formats, blocks, source_map, tables, facts, manifest, scoped_source)
+            layout_review = {"degrade": True, "issue": issue, "issues": issues, "safe_skips": safe_skips} if degrade else {}
+            native_formats = recover_source_formats(ctx, sections, planned_formats, blocks, source_map, tables, facts,
+                                                   manifest, scoped_source, **layout_review)
         output_values = {"input_kind": "automatic", "synthetic": manifest.get("synthetic", False),
                     "project": manifest["project"], "company": manifest["company"], "sources": sources, "facts": facts,
                     "requirements": requirements, "attachments": attachments, "issues": issues,
@@ -2793,7 +2809,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         personnel_review = review
         if personnel_review is None:
             personnel_review = source_item_review.review_source_items(
-                source_item_review.discover_source_items({"documents": documents}), expected_requirements, verified_results, blocks)
+                source_item_review.discover_source_items({"documents": documents},
+                    safe_skips=safe_skips if readable_source_review else None),
+                expected_requirements, verified_results, blocks)
         personnel_items = build_personnel_source_items(personnel_review, blocks, scoped_source, expected_requirements)
         personnel_routes = build_personnel_proof_routes(personnel_items, requirements, material_report, manifest)
         material_recall_issue_changes = []
@@ -2804,13 +2822,15 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             _capture(ctx, "n3-material-recall-issues", {"changes": material_recall_issue_changes,
                 "qualification_result": "not_determined", "assembly_candidates_added": 0})
         scope_notices = personnel_scope_notices(personnel_items)
-        register_personnel_proof_issues([*personnel_routes, *scope_notices], personnel_items, sections, tables, attachments, issues, issue)
+        register_personnel_proof_issues([*personnel_routes, *scope_notices], personnel_items, sections, tables,
+                                        attachments, issues, issue, create_pending_section=new_section if degrade else None)
         output = PreparedBid.model_validate(output_values).model_dump(mode="json")
         audit = {}
         if degrade and document_map is not None:
             from .high_risk_audit import run_high_risk_audit
             audit = run_high_risk_audit(ctx, parsed, document_map, extracted["requirements"], output,
-                                        call_json=audit_call, verify=config.get("verify_high_risk_equivalence", True))
+                                        call_json=audit_call, verify=config.get("verify_high_risk_equivalence", True),
+                                        safe_skips=safe_skips if readable_source_review else None)
         report = {"producer_version": PLANNING_VERSION, "parsed_hash": _hash(parsed),
                   "writing_refinement": writing_refinement, "response_organization": response_organization,
                   "native_response_formats": native_formats,

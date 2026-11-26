@@ -16,11 +16,12 @@ READABLE_CONTRACT_REVIEW = frozenset({
 })
 
 
-def format_review_findings(errors, blocks, requirements, formats, windows):
+def format_review_findings(errors, blocks, requirements, formats, windows, *, safe_skips=None):
     """Resolve each finding to frozen N1 locations without choosing a disputed owner."""
     requirements = {item["requirement_id"]: item for item in requirements}
     formats = {item["format_id"]: item for item in formats}
     windows = {item["window_id"]: item for item in windows}
+    safe_skips = safe_skips or {}
     findings = []
     seen = set()
     for row in errors:
@@ -39,6 +40,10 @@ def format_review_findings(errors, blocks, requirements, formats, windows):
                        "locator": formats[key]["citation"]["locator"]} for key in format_ids if key in formats]
         if not ids:
             ids.update(candidate["block_id"] for candidate in candidates)
+        if ids and not ids.difference(safe_skips):
+            continue
+        ids.difference_update(safe_skips)
+        candidates = [candidate for candidate in candidates if candidate["block_id"] not in safe_skips]
         ids = sorted(ids, key=lambda key: blocks[key]["ordinal"])
         candidate_review = row.get("candidate_source_review_pending") is True
         basis = (row["reason"], rid, tuple(ids), tuple(format_ids), candidate_review)
@@ -70,7 +75,7 @@ def format_review_findings(errors, blocks, requirements, formats, windows):
     return findings
 
 
-def unowned_format_groups(findings, owned, blocks):
+def unowned_format_groups(findings, owned, blocks, *, safe_skips=None):
     """Keep contiguous orphaned material in source order and within a document."""
     orphaned = {key for item in findings if item["reason"] in {
         "unassigned_format_block", "unextracted_format_heading", "document_map_unmapped_format_block",
@@ -78,7 +83,7 @@ def unowned_format_groups(findings, owned, blocks):
         "self_authored_commitment_scope_unresolved", "format_region_has_no_grounded_chapter",
         "unresolved_source_review", "heading_only_constraint_review",
     } and item.get("input_budget_reason") != "request_input_budget_limit" and not item.get("candidate_source_review_pending")
-        for key in item["source_block_ids"] if key not in owned}
+        for key in item["source_block_ids"] if key not in owned and key not in (safe_skips or {})}
     groups = []
     for key in sorted(orphaned, key=lambda key: blocks[key]["ordinal"]):
         block = blocks[key]

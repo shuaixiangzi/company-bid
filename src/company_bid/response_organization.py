@@ -45,7 +45,7 @@ def _proof_label_prefix(labels):
     return "已附证明：" + "；".join("“" + value + "”" for value in labels) + "。" if labels else ""
 
 
-def _relocate_material_preamble(main, subgroups, format_sections, blocks, known, add_refs):
+def _relocate_material_preamble(main, subgroups, format_sections, blocks, known, add_refs, *, pending=None):
     """Keep a proven 'other materials' introduction with its own subheading."""
     target = subgroups.get("其他")
     if target is None:
@@ -76,14 +76,22 @@ def _relocate_material_preamble(main, subgroups, format_sections, blocks, known,
                      and b["locator"].startswith(f"pdf/page[{page+1}]/") and b["text"] == f["title"]]
         if len(following) != 1:
             continue
-        moved = []
+        moved, conflict = [], None
         for source in tail:
             matches = [item for item in section["fixed_content"] if item["kind"] == "paragraph" and item["text"] == source["text"]]
             if len(matches) != 1:
-                raise ValueError("MATERIAL_PREAMBLE_SOURCE_OWNER_AMBIGUOUS")
+                conflict = "MATERIAL_PREAMBLE_SOURCE_OWNER_AMBIGUOUS"
+                break
             moved.append(matches[0])
-        if target["fixed_content"] or section["fixed_content"][-len(moved):] != moved:
-            raise ValueError("MATERIAL_PREAMBLE_ORDER_CONFLICT")
+        if conflict is None and (target["fixed_content"] or section["fixed_content"][-len(moved):] != moved):
+            conflict = "MATERIAL_PREAMBLE_ORDER_CONFLICT"
+        if conflict:
+            if pending is None:
+                raise ValueError(conflict)
+            pending.append({"from_section_id": section["section_id"], "to_section_id": target["section_id"],
+                "source_heading_block_id": anchor["block_id"], "source_block_ids": [b["block_id"] for b in tail],
+                "error_code": conflict, "status": "original_placement_pending_review"})
+            continue
         target["fixed_content"] = moved
         section["fixed_content"] = section["fixed_content"][:-len(moved)]
         target["source_refs"] = list(dict.fromkeys([*target["source_refs"], *(ref for item in moved for ref in item["source_refs"])]))
@@ -191,7 +199,14 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                                         "source_refs": item["source_refs"], "text_sha256": digest(item["text"])})
             section["fixed_content"] = retained
 
-    preamble_relocations = _relocate_material_preamble(main, subgroups, format_sections, blocks, known, add_refs)
+    preamble_pending = []
+    preamble_relocations = _relocate_material_preamble(main, subgroups, format_sections, blocks, known, add_refs,
+        pending=preamble_pending if preserve_grounded else None)
+    for pending in preamble_pending:
+        section = next(s for s in main if s["section_id"] == pending["from_section_id"])
+        pending["issue_id"] = marker(section, section["requirement_refs"], "原文说明归属待核",
+            "说明段落的归属或顺序未能唯一核实，原段落继续保留在现有章节。",
+            "对照原件标题、说明和相邻表格，确认说明段落的归属及顺序。", "warning")
 
     def topic_for(text):
         if re.search(r"业绩|历史项目|项目合同|中标通知|验收文件", text):return "业绩"
@@ -332,20 +347,30 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         if len(candidates) == 1:
             target = candidates[0]
             ordered = list(performance["attachment_refs"])
-            if target["attachment_refs"] or any(adopted[aid]["section_id"] != performance["section_id"] for aid in ordered):
+            if any(adopted[aid]["section_id"] != performance["section_id"] for aid in ordered):
                 raise ValueError("PERFORMANCE_APPENDIX_OWNER_CONFLICT")
-            for aid in ordered:
-                adopted[aid]["section_id"] = target["section_id"]
-                add_refs(target, adopted[aid]["requirement_refs"])
-            target["attachment_refs"] = ordered
-            performance["attachment_refs"] = []
-            for row in assembly:
-                if row["response_section_id"] == performance["section_id"]:
-                    row["original_response_section_id"] = performance["section_id"]
-                    row["response_section_id"] = target["section_id"]
-            placement.update(status="relocated_after_prescribed_table", to_section_id=target["section_id"],
-                attachment_ids=ordered, source_block_id=format_sections[target["section_id"]]["content_block_ids"][0],
-                qualification_result="not_determined")
+            if target["attachment_refs"]:
+                if not preserve_grounded:
+                    raise ValueError("PERFORMANCE_APPENDIX_OWNER_CONFLICT")
+                issue_id = marker(performance, performance["requirement_refs"], "业绩表与证明排列待核",
+                    "业绩表已有关联附件，两个来源明确的证明包分别保留在原章节。",
+                    "按原件表后附证明的要求核对两个证明包及对应表行，再调整附件顺序。", "warning")
+                placement.update(status="original_placement_pending_review", to_section_id=target["section_id"],
+                    attachment_ids=ordered, issue_id=issue_id, error_code="PERFORMANCE_APPENDIX_OWNER_CONFLICT",
+                    qualification_result="not_determined")
+            else:
+                for aid in ordered:
+                    adopted[aid]["section_id"] = target["section_id"]
+                    add_refs(target, adopted[aid]["requirement_refs"])
+                target["attachment_refs"] = ordered
+                performance["attachment_refs"] = []
+                for row in assembly:
+                    if row["response_section_id"] == performance["section_id"]:
+                        row["original_response_section_id"] = performance["section_id"]
+                        row["response_section_id"] = target["section_id"]
+                placement.update(status="relocated_after_prescribed_table", to_section_id=target["section_id"],
+                    attachment_ids=ordered, source_block_id=format_sections[target["section_id"]]["content_block_ids"][0],
+                    qualification_result="not_determined")
         appendix_placements.append(placement)
 
     for section in review:
@@ -403,6 +428,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
     return {"rule": "explicit_response_review_organization_v1", "role_changes": changes,
             "native_heading_relocations": relocations, "response_pending_links": pending_links,
             "native_preamble_relocations": preamble_relocations,
+            **({"native_preamble_pending": preamble_pending} if preamble_pending else {}),
             "proof_assembly": assembly, "section_order": [s["section_id"] for s in sections],
             "appendix_placements": appendix_placements,
             "lookup_issue_reclassifications": lookup_reclassifications,

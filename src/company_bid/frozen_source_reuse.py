@@ -206,12 +206,14 @@ def _check_inherited(value, inherited):
 def reuse_frozen_extraction(ctx, value, *, document_map_call=None):
     """Build the current document map and preserve every historical N2 result."""
     from .document_map import build_document_map
-    from .extraction import _pdf_footer_skips
+    from .pdf_running_chrome import source_safe_skips
 
     inherited = _load(ctx, value)
     _check_inherited(value, inherited)
-    document_map = build_document_map(ctx, value["parsed"], footer_block_ids=_pdf_footer_skips(inherited.verified["blocks"]),
-                                      call_json=document_map_call)
+    readable_review = ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
+    skips = source_safe_skips(inherited.verified["blocks"], inherited.verified["documents"],
+                              readable_source_review=readable_review)
+    document_map = build_document_map(ctx, value["parsed"], footer_block_ids=skips, call_json=document_map_call)
     ctx.capture("certified-source-reuse-extraction", {**inherited.evidence, "document_map_sha256": digest(document_map)})
     return {**value, "extracted": inherited.extracted, "certified_document_map": document_map}
 

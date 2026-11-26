@@ -11,12 +11,50 @@ from reportlab.pdfgen import canvas
 
 from company_bid.extraction import PlanningError, _citation, _id
 from company_bid.models import PreparedBid
+from company_bid.native_layout import NativeLayoutError
 from company_bid.pipeline import build_executor
 from company_bid.reading import SourceDocument, ReadingConfig, _read_pdf_page
 from company_bid.source_format import _recover_one, _fill_line
 from company_bid.source_format_contracts import format_digest
 from company_bid.source_format_scope import recover_all
 from test_source_format import Context
+
+
+@pytest.mark.parametrize("code", ["NATIVE_LAYOUT_TABLE_CELL_OWNERSHIP_AMBIGUOUS", "NATIVE_LAYOUT_SOURCE_HASH_MISMATCH"])
+def test_readable_native_layout_degrades_geometry_but_not_source_integrity(tmp_path, monkeypatch, code):
+    from company_bid import source_format_scope
+
+    data, _, chapter, blocks, source, scoped, manifest = scope_fixture(tmp_path, partial=True)
+    section, = data["sections"]
+    section.update(section_id=_id("SEC-", "FORMAT"), native_format=None)
+    original = deepcopy(section)
+    chapter.update(format_id="FORMAT", citation={"block_id": chapter["content_block_ids"][0],
+                                                "source_id": source["source_id"]})
+    source_map = {item["source_id"]: item for item in data["sources"]}
+    ctx = Context()
+    issues = []
+
+    def unavailable(*_args, **_options):
+        raise NativeLayoutError(code)
+
+    def issue(owner, refs, title, reason, action):
+        issues.append({"section_id": owner["section_id"], "requirement_refs": refs, "title": title, "reason": reason})
+        return "M-001"
+
+    monkeypatch.setattr(source_format_scope, "read_native_format_layout", unavailable)
+    args = (ctx, [section], [chapter], blocks, source_map, [], [], manifest, scoped)
+    with pytest.raises(PlanningError, match=code):
+        recover_all(*args)
+    if code == "NATIVE_LAYOUT_SOURCE_HASH_MISMATCH":
+        with pytest.raises(PlanningError, match=code):
+            recover_all(*args, degrade=True, issue=issue, issues=issues, safe_skips={})
+        assert not issues
+    else:
+        report = recover_all(*args, degrade=True, issue=issue, issues=issues, safe_skips={})
+        assert not report["all_prescribed_layouts_recovered"]
+        assert report["formats"][0]["reason"] == code and report["formats"][0]["issue_id"] == "M-001"
+        assert issues[0]["severity"] == "warning" and issues[0]["section_id"] == section["section_id"]
+    assert section == original
 
 
 def scope_fixture(tmp_path, *, partial=False, heading_only=False, cover=False):
