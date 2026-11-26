@@ -36,6 +36,10 @@ N2 也会从原生资格章节和人员评分表列出逐项核对清单，保�
 | [旧设计复用与原格式核对](docs/08-legacy-design-reuse.md) | 旧实现的实际接线、可借鉴合同与不能照搬的部分 |
 | [要点提取专项复核](docs/10-extraction-design-reuse.md) | 新旧读取、分窗、引用、查漏、校准、并发与恢复的逐项比较 |
 | [资料匹配与来源核对](docs/11-material-matching.md) | 近义词、候选检索、证明条件、装配入口和逐条恢复的范围 |
+| [通用主链改造与 M1.5 收口总计划](docs/12-generalization-and-m15-exit-plan.md) | 停止逐页打补丁、转向通用结构理解、分级降级与零补丁盲测收口 |
+| [全本结构地图、有界消解与降级规格](docs/13-document-map-and-degradation-spec.md) | Document Map、有界歧义消解、软换行归一化与硬停/降级边界 |
+| [高危防漏审计与经办人三级清单规格](docs/14-recall-audit-and-checklist-spec.md) | 高危废标区二通道防漏、三级待补清单瘦身与陌生标书盲测协议 |
+| [M2～M5 平台化交付路线图](docs/15-platform-delivery-m2-m5.md) | M1.5 冻结后的数据库/Worker、资料库、最小网页与三人部署验收 |
 
 ## 核心流程
 
