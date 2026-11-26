@@ -10,8 +10,8 @@ from company_bid.runtime import NodeSpec
 def runner(tmp_path, monkeypatch, *, known=False):
     row = {"key": "manager_name", "label": "本次拟派哪位项目负责人？", "status": "known" if known else "unresolved",
            "value": "样例人员" if known else None, "requirement_ids": ["R1"], "depends_on": None}
-    monkeypatch.setattr(review, "_rows", lambda executor, state, prepared: [row])
-    monkeypatch.setattr(review, "_apply", lambda store, prepared, rows, snapshot, ref: prepared)
+    monkeypatch.setattr(review, "_rows", lambda executor, state, prepared, report=None: [row])
+    monkeypatch.setattr(review, "_apply", lambda executor, state, prepared, rows, snapshot, ref: prepared)
     nodes = [NodeSpec("N" + str(i), "v1", lambda ctx, value: value, config_keys=()) for i in range(4)]
     nodes.append(NodeSpec("N4", "v1", lambda ctx, value: review.project_review_input(ctx, value),
                           config_keys=(review.SNAPSHOT_KEY,)))

@@ -38,6 +38,8 @@ class ProjectReviewExecutor(Executor):
         known = {row["key"]: row["value"] for row in form["questions"] if row["status"] == "known"}
         for row in form["questions"]:
             condition = row.get("depends_on")
+            if row.get("conditions", {}).get("source_item_status") == "pending_review":
+                continue
             if row["status"] != "known" and (not condition or known.get(condition["key"]) == condition["value"]):
                 return state
         return super().execute(run_id)
@@ -63,11 +65,23 @@ def require_offline_writing(config):
              "PROJECT_REVIEW_REQUIRES_OFFLINE_WRITING")
 
 
-def _rows(executor, state, prepared):
+def _personnel_report(executor, state, prepared):
+    assembly = _checkpoint(state).get("units", {}).get("plan-assemble")
+    if assembly is None:
+        return {}
+    _require(assembly["status"] == "succeeded", "PROJECT_REVIEW_PLAN_CHANGED")
+    value = executor._checkpoint_data(assembly)
+    _require(value["prepared"] == prepared, "PROJECT_REVIEW_PLAN_CHANGED")
+    return value["report"]
+
+
+def _rows(executor, state, prepared, report=None):
     from .project_questions import build_project_questions
     frozen = executor._checkpoint_data(next(node for node in state["nodes"] if node["key"] == "N0"))
     roles = frozen["manifest"]["source_roles"]
-    return build_project_questions(prepared, project_source_ids={
+    if report is None:
+        report = _personnel_report(executor, state, prepared)
+    return build_project_questions({**prepared, "personnel_source_items": report.get("personnel_source_items", [])}, project_source_ids={
         source_id for source_id, role in roles.items() if role == "project_supplement"})
 
 
@@ -77,11 +91,12 @@ def _checkpoint(state):
     return node
 
 
-def _form(run_id, node, plan_output, rows):
+def _form(run_id, node, plan_output, rows, scope_reviews=()):
     coverage = plan_output.get("chain_diagnostics", {}).get("parser_coverage", {})
     scope = coverage.get("diagnostic_pdf_range")
     return {"schema_version": FORM_VERSION, "run_id": run_id,
             **({"diagnostic_pdf_range": scope} if scope else {}),
+            **({"personnel_role_reviews": scope_reviews} if scope_reviews else {}),
             "project_id": plan_output["prepared"]["project"]["project_id"], "plan_sha256": node["output_hash"],
             "n3_artifact_id": node["output_ref"]["artifact_id"], "questions_sha256": digest(rows),
             "questions": rows, "reviewed_by": None, "answers": {}}
@@ -127,8 +142,9 @@ def review_form(executor, run_id):
     node = _checkpoint(state)
     plan_output = executor.output(run_id, "N3")
     prepared = plan_output["prepared"]
-    rows = _rows(executor, state, prepared)
-    form = _form(run_id, node, plan_output, rows)
+    report = _personnel_report(executor, state, prepared)
+    rows = _rows(executor, state, prepared, report)
+    form = _form(run_id, node, plan_output, rows, report.get("personnel_role_reviews", []))
     snapshot = _read_snapshot(executor.store, state, node, prepared, rows)
     if snapshot:
         form["answers"] = snapshot["answers"]
@@ -139,12 +155,22 @@ def _personnel_summary(row, value, official_deadline):
     from .project_answers import personnel_role_notes, personnel_role_requirements
     from .project_questions import QUALIFICATION_PERSONNEL
 
+    if row["conditions"].get("source_item_status") == "pending_review":
+        names = {"parent_clause": "岗位及人数", "source_scope": "来源、适用岗位或条款范围",
+                 "experience": "同类项目业绩证明", "labor_contract": "劳动合同",
+                 "payment": "社保缴费证明", "retirement": "退休返聘条件"}
+        pending = "、".join(names[item] for item in row["conditions"]["source_review_reasons"])
+        return ["资格项目经理条款待核。请对照招标原件核对" + pending + "。"]
     if row["key"] == QUALIFICATION_PERSONNEL:
-        prompt = "本次拟派哪位项目经理？请填写姓名和用工单位，并说明是在职还是退休返聘。"
+        prompt = "请填写本次拟派的项目经理姓名和用工单位。"
+        if row["conditions"].get("retirement_rehire"):
+            prompt += "请说明是在职还是退休返聘。"
     else:
         prompt = f"本次拟派哪些人担任{row['label'].removeprefix('评分')}？请逐人填写姓名和用工单位。"
-    lines = [prompt, "能提供哪个月份的本单位社保缴费凭证？已有凭证可填写月份和对应材料编号。",
-             *personnel_role_requirements(row)]
+    lines = [prompt]
+    if {person.get("employment_status") for person in (value or {}).get("people", [])} != {"retired_rehire"}:
+        lines.append("能提供哪个月份的本单位社保缴费凭证？已有凭证可填写月份和对应材料编号。")
+    lines.extend(personnel_role_requirements(row, value))
     if official_deadline is None:
         lines.append("正式递交截止时点尚待查证，凭证适用月份待核。")
     lines.append("可先填已知信息，尚未确定的人选和证明保留待核。")
@@ -241,8 +267,12 @@ def review_summary(form):
                     locator += f"第 {pdf[3]} 行"
             lines.append("相关条款：" + locator)
         lines.append("")
-    if not form["questions"]:
+    if not form["questions"] and not form.get("personnel_role_reviews"):
         lines.append("本次核对范围内没有需要补充的项目。")
+    for notice in form.get("personnel_role_reviews", []):
+        pages = list(dict.fromkeys(str(ref["page"]) for ref in notice["native_refs"] if ref["page"] is not None))
+        location = "（原件第 " + "、".join(pages) + " 页）" if pages else ""
+        lines.extend(["## " + notice["title"] + location, "", notice["action"], notice["source_text"], ""])
     return "\n".join(lines) + "\n"
 
 
@@ -280,8 +310,43 @@ def _source(store, ref, source_id, title, kind, synthetic):
                      synthetic=synthetic).model_dump(mode="json")
 
 
-def _apply(store, prepared, rows, snapshot, ref):
+def _refresh_personnel_issues(executor, state, prepared, updated, answers, answer_ref):
+    from .personnel_proof_routes import build_personnel_proof_routes
+    from .personnel_source_handoff import personnel_issue_content
+    from .project_questions import PERSONNEL_ROLES
+    people = {key: {p["name"]: [answer_ref] for p in answer["people"] if p.get("name")}
+              for key, answer in answers.items() if key in PERSONNEL_ROLES}
+    if not people:
+        return
+    report = _personnel_report(executor, state, prepared)
+    original = {r["item_id"]: r for r in report.get("personnel_proof_routes", [])}
+    if not original:
+        return
+    unit = _checkpoint(state)["units"]["plan-assemble"]
+    inputs = executor.store.read_json(unit["input_ref"])
+    _require(digest(inputs) == unit["input_hash"], "PROJECT_REVIEW_PERSONNEL_INPUT_CHANGED")
+    frozen = inputs.get("material_manifest", inputs["manifest"])
+    answer_source = next(s for s in updated["sources"] if s["source_id"] == answer_ref)
+    manifest = {**frozen, "sources": [*frozen["sources"], answer_source]}
+    items = report["personnel_source_items"]
+    routes = build_personnel_proof_routes(items, prepared["requirements"], report["material_matching"], manifest,
+                                          project_people=people)
+    _require({route["item_id"] for route in routes} == original.keys(), "PROJECT_REVIEW_PERSONNEL_SCOPE_CHANGED")
+    by_id = {row["item_id"]: row for row in items}
+    issues = {row["issue_id"]: row for row in updated["issues"]}
+    for route in routes:
+        before = original[route["item_id"]]
+        reason, action, severity = personnel_issue_content(route, by_id[route["item_id"]], updated["attachments"])
+        for location in before["issue_locations"]:
+            row = issues[location["issue_id"]]
+            _require(row["section_id"] == location["section_id"] and row["requirement_refs"] == location["requirement_ids"],
+                     "PROJECT_REVIEW_PERSONNEL_SCOPE_CHANGED")
+            row.update(reason=reason, action=action, severity=severity)
+
+
+def _apply(executor, state, prepared, rows, snapshot, ref):
     from .project_answers import apply_project_answers
+    store = executor.store
     plan = copy.deepcopy(prepared)
     source_id = "F-REVIEW-" + ref["sha256"]
     extra = [_source(store, ref, source_id, "本次项目信息确认记录", "manual_input", plan["synthetic"])]
@@ -294,6 +359,7 @@ def _apply(store, prepared, rows, snapshot, ref):
     plan["sources"].extend(extra)
     updated = apply_project_answers(plan, rows, snapshot["answers"], source_id,
                                     uploaded_payment_source_id="F-PAYMENT-" + proof["sha256"] if proof else None)
+    _refresh_personnel_issues(executor, state, prepared, updated, snapshot["answers"], source_id)
     return PreparedBid.model_validate(updated).model_dump(mode="json")
 
 
@@ -304,8 +370,9 @@ def submit_answers(executor, run_id, submission, payment_proof=None):
     # Authentication covers both the N3 prefix and the question generator.
     plan_output = executor.output(run_id, "N3")
     prepared = plan_output["prepared"]
-    rows = _rows(executor, state, prepared)
-    expected = _form(run_id, node, plan_output, rows)
+    report = _personnel_report(executor, state, prepared)
+    rows = _rows(executor, state, prepared, report)
+    expected = _form(run_id, node, plan_output, rows, report.get("personnel_role_reviews", []))
     _require(isinstance(submission, dict) and submission.keys() == expected.keys() and
              all(submission[key] == value for key, value in expected.items()
                  if key not in {"answers", "reviewed_by"}), "PROJECT_REVIEW_FORM_CHANGED")
@@ -337,7 +404,7 @@ def submit_answers(executor, run_id, submission, payment_proof=None):
                     previous_snapshot=state["execution_config"].get(SNAPSHOT_KEY, {}).get("sha256"),
                     reviewed_by=actor.strip(), recorded_at=utc_now())
     ref = executor.store.put_json(run_id, "project-answers", snapshot)
-    _apply(executor.store, prepared, rows, snapshot, ref)
+    _apply(executor, state, prepared, rows, snapshot, ref)
     config = {**state["execution_config"], SNAPSHOT_KEY: ref}
     child_id = executor.fork(run_id, "N4", execution_config=config)
     return child_id, config
@@ -355,7 +422,7 @@ def project_review_input(ctx, value):
     prepared = value["prepared"]
     rows = _rows(ctx.executor, ctx._state, prepared)
     snapshot = _read_snapshot(ctx.executor.store, ctx._state, _checkpoint(ctx._state), prepared, rows)
-    updated = _apply(ctx.executor.store, prepared, rows, snapshot, ref)
+    updated = _apply(ctx.executor, ctx._state, prepared, rows, snapshot, ref)
     artifacts = [ref] + ([snapshot["payment_proof"]] if snapshot["payment_proof"] else [])
     return {**value, "prepared": updated, "source_artifacts": [*value["source_artifacts"], *artifacts],
             "chain_diagnostics": {**value.get("chain_diagnostics", {}),

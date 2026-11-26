@@ -77,15 +77,19 @@ def _known(question):
 
 def _validate_role_answer(question, answer):
     key = question["key"]
+    if question["conditions"].get("source_item_status") == "pending_review":
+        raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_SOURCE_PENDING_REVIEW")
     if not isinstance(answer, dict) or set(answer) != {"people"} or not isinstance(answer["people"], list):
         raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_INVALID")
     people = answer["people"]
-    if key == QUALIFICATION_PERSONNEL and len(people) > 1:
+    if key == QUALIFICATION_PERSONNEL and len(people) > question["conditions"]["required_people"]:
         raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_QUALIFICATION_COUNT")
     fields = question["answer_fields"]["people"][0]
+    conditional = question.get("conditional_answer_fields", [])
+    recognized_fields = set(fields).union(*(entry["fields"] for entry in conditional))
     names = set()
     for person in people:
-        if not isinstance(person, dict) or not person or not set(person) <= set(fields) or any(
+        if not isinstance(person, dict) or not person or not set(person) <= recognized_fields or any(
                 not _one_line(value, 48 if field == "name" else 128) for field, value in person.items()):
             raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_INVALID")
         name = person.get("name")
@@ -101,6 +105,10 @@ def _validate_role_answer(question, answer):
                 {"retirement_proof_source_ref", "rehire_contract_source_ref"} & person.keys()
                 and employment != "retired_rehire"):
             raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_EMPLOYMENT_INVALID")
+        for entry in conditional:
+            condition = entry["depends_on"]
+            if entry["fields"].keys() & person.keys() and person.get(condition["field"]) != condition["value"]:
+                raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_EMPLOYMENT_INVALID")
 
 
 def validate_project_answer_values(questions: list[dict], answers: dict) -> None:
@@ -171,17 +179,16 @@ def personnel_role_notes(question, value, official_deadline=None):
                     terms.append("填报月份超出该月窗范围，请核对或补录")
         elif not retired:
             terms.append("凭证载明的缴费月份待核")
+        if month and question["conditions"]["months_to_prove"] > 1:
+            terms.append("本表只登记一个已知缴费月份，其余月份及凭证待核")
+        proof_fields = ()
         if question["key"] == QUALIFICATION_PERSONNEL:
-            terms.append(EMPLOYMENT_STATUSES[employment] + ("，人员关系待核" if employment != "unverified" else ""))
-            if retired:
-                proof_fields = ("retirement_proof_source_ref", "rehire_contract_source_ref")
-                if "labor_contract_source_ref" in person:
-                    proof_fields += ("labor_contract_source_ref",)
-                terms.append("按资格条款核对本次退休返聘的适用情形")
-            else:
-                proof_fields = ("labor_contract_source_ref",)
-        else:
-            proof_fields = ()
+            proof_fields = ("labor_contract_source_ref",)
+            if "employment_status" in question["answer_fields"]["people"][0]:
+                terms.append(EMPLOYMENT_STATUSES[employment] + ("，人员关系待核" if employment != "unverified" else ""))
+                if retired:
+                    proof_fields += ("retirement_proof_source_ref", "rehire_contract_source_ref")
+                    terms.append("劳动合同条款与本次退休返聘条件的适用关系待核")
         if not retired or "payment_source_ref" in person:
             proof_fields = ("payment_source_ref", *proof_fields)
         for field in proof_fields:
@@ -192,12 +199,15 @@ def personnel_role_notes(question, value, official_deadline=None):
     return notes
 
 
-def personnel_role_requirements(question):
+def personnel_role_requirements(question, value=None):
     terms = question["conditions"]
     notes = []
     if question["key"] == QUALIFICATION_PERSONNEL:
-        notes.extend([f"资格要求 {terms['required_people']} 名项目经理（负责人）。请核对本单位劳动合同。",
-                      "如为退休返聘，请分别核对退休证明和返聘劳务合同，并按资格条款核对该情形。"])
+        notes.append(f"资格要求 {terms['required_people']} 名项目经理（负责人）。")
+        statuses = {person.get("employment_status") for person in (value or {}).get("people", [])}
+        notes.append("请核对原文单列的本单位劳动合同条款。")
+        if "retired_rehire" in statuses and terms.get("retirement_rehire"):
+            notes.append("请核对退休证明和返聘劳务合同，并按资格原文确认返聘劳务合同能否作为劳动合同条款的证明。")
         if terms.get("requires_similar_project_experience_proof"):
             notes.append("请核对其作为项目经理（负责人）参与同类项目的业绩证明。")
     else:
@@ -214,8 +224,11 @@ def personnel_role_requirements(question):
         if table := terms.get("list_in"):
             notes.append(f"请在《{table}》列明现场工作人员。")
         notes.append("评分人员还须逐人核对加盖公章的证件扫描件。评分条款未载退休返聘替代凭证。")
-    notes.append(f"社保证明取投标截止日前近 {terms['window_months']} 个月内任意 {terms['months_to_prove']} 个月"
+    employee_scope = "在职情形的" if terms.get("retirement_rehire") else ""
+    notes.append(f"{employee_scope}社保证明取投标截止日前近 {terms['window_months']} 个月内任意 {terms['months_to_prove']} 个月"
                  "本单位缴费记录，须体现工伤、失业、养老并加盖社保公章。")
+    if terms["months_to_prove"] > 1:
+        notes.append("需核对多个月社保时，本表每人只登记一个已知缴费月份，其余月份及凭证仍待核。")
     return notes
 
 
@@ -570,20 +583,35 @@ def _apply_scoped_personnel(plan, questions, answers, sources):
         value = answers[key]
         _validate_role_proof_sources(question, value, sources)
         refs = question["requirement_ids"]
-        sections = [section for section in plan["sections"] if set(refs) <= set(section["requirement_refs"])
-                    and section["section_id"] != plan.get("prescribed_cover_section_id")]
-        if not sections:
-            raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_SECTION_MISSING")
-        target = min(sections, key=lambda section: (section["document_role"] != "response",
-                     bool(section.get("native_format")), len(section["requirement_refs"])))
         notes = personnel_role_notes(question, value, deadline if verified else None)
-        start, end = question["source_quote_range"]
-        quote = requirements[refs[0]]["text"][start:end]
-        plan["issues"].append({"issue_id": f"M-{next_number:03d}", "title": question["label"] + "材料待核",
-                               "section_id": target["section_id"], "requirement_refs": refs,
-                               "reason": "\n".join(notes), "action": "".join(personnel_role_requirements(question)),
-                               "source_requirement": quote, "severity": "warning"})
-        next_number += 1
+        sections = sorted((section for section in plan["sections"]
+                           if section["section_id"] != plan.get("prescribed_cover_section_id")),
+                          key=lambda section: (section["document_role"] != "response",
+                                               bool(section.get("native_format")), len(section["requirement_refs"])))
+        routes = {}
+        if "source_item_quotes" in question:
+            for ref in refs:
+                target = next((section for section in sections if ref in section["requirement_refs"]), None)
+                if target is None:
+                    raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_SECTION_MISSING")
+                routes.setdefault(target["section_id"], []).append(ref)
+        else:
+            target = next((section for section in sections if set(refs) <= set(section["requirement_refs"])), None)
+            if target is None:
+                raise ProjectAnswerError("PROJECT_ANSWER_PERSONNEL_SECTION_MISSING")
+            routes[target["section_id"]] = refs
+        for section_id, section_refs in routes.items():
+            if "source_item_quotes" in question:
+                quote = "\n".join(item["text"] for item in question["source_item_quotes"]
+                                  if set(item["requirement_ids"]).intersection(section_refs))
+            else:
+                start, end = question["source_quote_range"]
+                quote = requirements[refs[0]]["text"][start:end]
+            plan["issues"].append({"issue_id": f"M-{next_number:03d}", "title": question["label"] + "材料待核",
+                                   "section_id": section_id, "requirement_refs": section_refs,
+                                   "reason": "\n".join(notes), "action": "".join(personnel_role_requirements(question, value)),
+                                   "source_requirement": quote, "severity": "warning"})
+            next_number += 1
 
 
 def apply_project_answers(plan: dict, questions: list[dict], answers: dict, source_ref: str, *,

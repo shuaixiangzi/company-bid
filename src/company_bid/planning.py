@@ -40,7 +40,7 @@ from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 
 
-PLANNING_VERSION = "bid-plan-v28"
+PLANNING_VERSION = "bid-plan-v29"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -2356,6 +2356,14 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         _capture(ctx, "n3-outline-grouping", {"producer_version": PLANNING_VERSION,
             "placements": outline_groups, "writing_controls": writing_control_handling,
             "n2_candidate_mutation": False, "satisfaction_status": "not_determined"})
+        from .personnel_source_handoff import build_personnel_source_items, personnel_scope_notices, register_personnel_proof_issues
+        from .personnel_proof_routes import build_personnel_proof_routes
+        personnel_review = review
+        if personnel_review is None:
+            personnel_review = source_item_review.review_source_items(
+                source_item_review.discover_source_items({"documents": documents}), expected_requirements, verified_results, blocks)
+        personnel_items = build_personnel_source_items(personnel_review, blocks, scoped_source, expected_requirements)
+        personnel_routes = build_personnel_proof_routes(personnel_items, requirements, material_report, manifest)
         material_recall_issue_changes = []
         if config.get("semantic_material_recall") is not None:
             from .material_recall import annotate_material_issues
@@ -2363,6 +2371,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 issues, material_report, proof_assembly=response_organization.get("proof_assembly", []))
             _capture(ctx, "n3-material-recall-issues", {"changes": material_recall_issue_changes,
                 "qualification_result": "not_determined", "assembly_candidates_added": 0})
+        scope_notices = personnel_scope_notices(personnel_items)
+        register_personnel_proof_issues([*personnel_routes, *scope_notices], personnel_items, sections, tables, attachments, issues, issue)
         output = PreparedBid.model_validate(output_values).model_dump(mode="json")
         report = {"producer_version": PLANNING_VERSION, "parsed_hash": _hash(parsed),
                   "writing_refinement": writing_refinement, "response_organization": response_organization,
@@ -2370,6 +2380,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                   "commitment_writing_plan": commitment_plan,
                   "reviewed_source_actions": reviewed_source_report,
                   "material_matching": material_report,
+                  "personnel_source_items": personnel_items, "personnel_proof_routes": personnel_routes,
+                  "personnel_role_reviews": scope_notices,
                   "material_recall_issue_changes": material_recall_issue_changes,
                   "outline_grouping": outline_groups, "response_writing_controls": writing_control_handling,
                   "source_format_derivations": source_format_derivations,

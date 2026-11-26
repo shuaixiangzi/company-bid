@@ -144,8 +144,22 @@ _QUALIFICATION_PERSONNEL_CLAUSE = re.compile(
     + r"\(如是退休返聘人员,需提供退休证明和返聘劳务合同\)[;。]?$"
 )
 _QUALIFICATION_EXPERIENCE = re.compile(
-    r"^(?:自\d{4}年\d{1,2}月\d{1,2}日起(?:至今)?)?作为项目(?:经理\(负责人\)|负责人)"
+    r"^(?:自\d{4}年\d{1,2}月\d{1,2}日起(?:至今)?)?作为项目(?:经理(?:\(负责人\))?|负责人(?:\(项目经理\))?)"
     r"参与(?:过)?同类项目业绩,(?:须|应|需|必须)提供(?:有效)?证明(?:材料|资料)(?:[:。]|$)"
+)
+_QUALIFICATION_PARENT = re.compile(
+    r"^(?:本项目)?(?:拟派|拟投入)?项目(?:经理(?:\(负责人\))?|负责人(?:\(项目经理\))?)"
+    r"资格要求:(?P<count>[1-9]\d*|[一二两三四五六七八九十])人[,;。:]?$"
+)
+_QUALIFICATION_LABOR = re.compile(r"^(?:须|需|应|必须)?提供本单位劳动合同[;。]?$")
+_RETIREMENT_BRANCH = r"如(?:是|为)退休返聘人员,(?:需|须|应|必须)提供退休证明和返聘劳务合同"
+_QUALIFICATION_RETIREMENT = re.compile(rf"^(?:{_RETIREMENT_BRANCH}|\({_RETIREMENT_BRANCH}\))[;。]?$")
+_QUALIFICATION_PAYMENT = re.compile(
+    r"^(?:须|需|应|必须)?提供(?:投标|响应)截止日(?:之)?前近"
+    r"(?P<window>[1-9]\d*|[一二两三四五六七八九十])个?月内任意"
+    r"(?P<amount>[1-9]\d*|[一二两三四五六七八九十])个?月本单位缴纳社保的证明材料"
+    r"\(保险证明需体现:工伤、失业、养老并加盖社保公章\)"
+    rf"(?P<retirement>\({_RETIREMENT_BRANCH}\))?[;。]?$"
 )
 _QUALIFICATION_PERSONNEL_TEMPLATE = re.compile(
     r"^\d+(?:\.\d+)+[.、]?项目经理\(负责人\)投标截止日前近(?:6|六)个月内任意(?:一|1)个月"
@@ -193,15 +207,148 @@ def _personnel_text(text: str) -> str:
 
 def _original_quote_sources(req, sources, *, synthetic=False):
     refs = [sources[ref] for ref in req["source_refs"]]
-    quote_hash = "quote_sha256=" + hashlib.sha256(req["text"].encode()).hexdigest()
-    if refs and all(source["kind"] == "tender" and
-                    (source["provenance"] == "original" or synthetic and source["provenance"] == "synthetic") and
-                    quote_hash in source["locator"].split("; ") for source in refs):
+    if refs and all(_tender_quote(source, req["text"], synthetic) for source in refs):
         return refs
     return []
 
 
-def _scoped_personnel_requirements(prepared, sources, excluded):
+def _tender_quote(source, text, synthetic):
+    return (source["kind"] == "tender" and
+            (source["provenance"] == "original" or synthetic and source["provenance"] == "synthetic") and
+            "quote_sha256=" + hashlib.sha256(text.encode()).hexdigest() in source["locator"].split("; "))
+
+
+def _qualification_items(prepared):
+    if prepared.get("input_kind") != "automatic":
+        return []
+    return [item for item in prepared.get("personnel_source_items", [])
+            if item["kind"] == "qualification" and not item.get("role_review") and (
+                item["subject"] in {"项目经理", "项目负责人"}
+                or _QUALIFICATION_PARENT.fullmatch(_personnel_text(item["condition"] or item["text"])))]
+
+
+def _qualification_item_sources(item, requirements, sources, synthetic):
+    """Keep every independently linked requirement and verify its tender origin."""
+    origin = sources.get(item["source_id"])
+    if (not origin or origin["kind"] != "tender" or
+            origin["provenance"] not in ({"original", "synthetic"} if synthetic else {"original"})):
+        return {}, False
+    ids = item["requirement_ids"]
+    refs = set(item["source_refs"])
+    bound = {}
+    claimed = _personnel_text(item["text"])
+    payment = _QUALIFICATION_PAYMENT.fullmatch(claimed)
+    contains_item = False
+    for rid in ids:
+        if (req := requirements.get(rid)) is None:
+            continue
+        valid = [ref for ref in req["source_refs"] if ref in refs and (source := sources.get(ref))
+                 and (source["path"], source["sha256"]) == (origin["path"], origin["sha256"])
+                 and _tender_quote(source, req["text"], synthetic)]
+        if valid:
+            bound[rid] = valid
+            quoted = _personnel_text(req["text"])
+            if payment and not payment["retirement"] and re.search(re.escape(claimed) + r"\(如", quoted):
+                continue
+            contains_item |= claimed in quoted
+    return bound, (bool(claimed) and contains_item and set(bound) == set(ids)
+                   and refs == {ref for linked in bound.values() for ref in linked})
+
+
+def _complete_qualification_group(items, bindings):
+    """Accept a single, source-bound roster of subitems under its own parent."""
+    parents = [item for item in items if not item["condition"] and
+               _QUALIFICATION_PARENT.fullmatch(_personnel_text(item["text"]))]
+    if len(parents) != 1:
+        return {}, ["parent_clause"]
+    parent = parents[0]
+    if len({item["span_id"] for item in items if item["span_id"]}) != len(items):
+        return {}, ["source_scope"]
+    subjects = {parent["subject"]}
+    parent_refs = {ref for refs in bindings[parent["item_id"]][0].values() for ref in refs}
+    parts = defaultdict(list)
+    problems = []
+    for item in items:
+        is_parent = item is parent
+        if (not bindings[item["item_id"]][1] or item.get("source_status") != "covered"
+                or item.get("role_scope_status") not in {"matched", "not_reported"}
+                or set(item.get("subjects", [item["subject"]])) != subjects
+                or item["subject"] not in {"项目经理", "项目负责人"}
+                or item["source_id"] != parent["source_id"] or item["section"] != parent["section"]
+                or (is_parent and item.get("context_status") != "not_needed")
+                or (not is_parent and (item.get("context_status") != "covered"
+                    or item["condition_span_id"] != parent["span_id"]
+                    or item["condition"] != parent["text"]
+                    or not item["condition_refs"] or not set(item["condition_refs"]) <= parent_refs))):
+            problems.append("source_scope")
+            continue
+        if is_parent:
+            continue
+        text = _personnel_text(item["text"])
+        if _QUALIFICATION_EXPERIENCE.search(text):
+            parts["experience"].append(item)
+        elif _QUALIFICATION_LABOR.fullmatch(text):
+            parts["labor_contract"].append(item)
+        elif payment := _QUALIFICATION_PAYMENT.fullmatch(text):
+            parts["payment"].append(payment)
+        elif _QUALIFICATION_RETIREMENT.fullmatch(text):
+            parts["retirement"].append(item)
+        else:
+            problems.append("source_scope")
+    for part in ("experience", "labor_contract", "payment"):
+        if len(parts[part]) != 1:
+            problems.append(part)
+    if len(parts["retirement"]) > 1 or (parts["retirement"] and
+            any(payment["retirement"] for payment in parts["payment"])):
+        problems.append("retirement")
+    if problems:
+        return {}, list(dict.fromkeys(problems))
+    payment = parts["payment"][0]
+    def number(value):
+        return int(value) if value.isdigit() else _PAYMENT_NUMBER[value]
+    window, amount = number(payment["window"]), number(payment["amount"])
+    if amount > window:
+        return {}, ["payment"]
+    count = number(_QUALIFICATION_PARENT.fullmatch(_personnel_text(parent["text"]))["count"])
+    terms = {"required_people": count, "requires_labor_contract": True,
+             "requires_similar_project_experience_proof": True, "window_months": window,
+             "months_to_prove": amount, "payment_by_bidder": True,
+             "insurance_types": ["工伤", "失业", "养老"], "requires_social_insurance_seal": True}
+    if payment["retirement"] or parts["retirement"]:
+        terms["retirement_rehire"] = {"required_proofs": ["退休证明", "返聘劳务合同"]}
+    return terms, []
+
+
+def _qualification_source_question(prepared, sources, excluded, items):
+    requirements = {req["requirement_id"]: req for req in prepared["requirements"]
+                    if req["requirement_id"] not in excluded and req["category"] == "qualification"
+                    and req.get("mandatory", True) and req["response_mode"] != "procedure"}
+    bindings = {item["item_id"]: _qualification_item_sources(
+        item, requirements, sources, prepared.get("synthetic", False)) for item in items}
+    terms, problems = _complete_qualification_group(items, bindings)
+    ids = list(dict.fromkeys(rid for bound, _ in bindings.values() for rid in bound))
+    refs = list(dict.fromkeys(ref for bound, _ in bindings.values() for linked in bound.values() for ref in linked))
+    issues = [issue for issue in prepared["issues"] if issue["requirement_refs"]
+              and set(issue["requirement_refs"]) <= set(ids)]
+    evidence = [_source_location(sources[ref], "tender") for ref in refs]
+    if not problems:
+        evidence.extend(_related_proof("payment_evidence", prepared, ids, issues, sources))
+    question = {"key": QUALIFICATION_PERSONNEL, "label": PERSONNEL_ROLES[QUALIFICATION_PERSONNEL],
+                "status": "unresolved", "requirement_ids": ids, "source_refs": refs,
+                "issue_ids": [issue["issue_id"] for issue in issues], "evidence_refs": evidence,
+                "value": None, "value_source_refs": [], "depends_on": None,
+                "conditions": {"scope": "qualification", "source_item_status": "pending_review" if problems else "covered", **terms},
+                "source_item_ids": [item["item_id"] for item in items],
+                "source_item_quotes": [{"text": item["text"], "requirement_ids": list(bindings[item["item_id"]][0])}
+                                       for item in items if bindings[item["item_id"]][1]]}
+    if problems:
+        question["conditions"]["source_review_reasons"] = problems
+    else:
+        _personnel_answer_fields(question, conditional=True)
+    return question
+
+
+def _scoped_personnel_requirements(prepared, sources, excluded, *, has_qualification_items=False):
     """Recognize the complete qualification family and one technical score row.
 
     The normal CLI supplies the validated automatic N3 plan. In particular, a
@@ -223,7 +370,7 @@ def _scoped_personnel_requirements(prepared, sources, excluded):
         if req["category"] == "qualification" and all(
                 re.match(r"pdf/page\[\d+\]/line\[\d+\];", source["locator"]) for source in refs):
             clause = _personnel_text(req["text"])
-            if match := _QUALIFICATION_PERSONNEL_CLAUSE.fullmatch(clause):
+            if not has_qualification_items and (match := _QUALIFICATION_PERSONNEL_CLAUSE.fullmatch(clause)):
                 has_experience_proof = bool(_QUALIFICATION_EXPERIENCE.search(match["experience"]))
                 found["qualification"].append((req, (0, len(req["text"])), has_experience_proof))
                 isolated.add(rid)
@@ -241,7 +388,7 @@ def _scoped_personnel_requirements(prepared, sources, excluded):
                 and _SCORING_SITE.fullmatch(match["site"])):
             found["scoring"].append((req, rows[0].span(), False))
     groups = {scope: items[0] for scope, items in found.items() if len(items) == 1}
-    if "qualification" in groups:
+    if "qualification" in groups or has_qualification_items:
         isolated.update(templates)
     return groups, isolated
 
@@ -260,8 +407,6 @@ def _scoped_personnel_questions(prepared, sources, groups):
         evidence = [_source_location(sources[ref], "tender") for ref in refs]
         if complete:
             evidence.extend(_related_proof("payment_evidence", prepared, [rid], issues, sources))
-        fields = {"name": "姓名", "employer": "用工主体", "paid_month": "凭证载明的缴费月份（YYYY-MM）",
-                  "payment_source_ref": "社保缴费证明来源编号"}
         conditions = {"scope": scope, "window_months": 6, "months_to_prove": 1, "payment_by_bidder": True,
                       "insurance_types": ["工伤", "失业", "养老"], "requires_social_insurance_seal": True}
         if scope == "qualification":
@@ -269,18 +414,34 @@ def _scoped_personnel_questions(prepared, sources, groups):
                               retirement_rehire={"required_proofs": ["退休证明", "返聘劳务合同"]})
             if has_experience_proof:
                 conditions["requires_similar_project_experience_proof"] = True
-            fields.update(employment_status=list(EMPLOYMENT_STATUSES),
-                          labor_contract_source_ref="本单位劳动合同来源编号",
-                          retirement_proof_source_ref="退休证明来源编号",
-                          rehire_contract_source_ref="返聘劳务合同来源编号")
         else:
             conditions.update(requires_stamped_certificate_scans=True, **_SCORING_PERSONNEL_TERMS[key])
-        rows.append({"key": key, "label": label, "status": "unresolved", "requirement_ids": [rid],
-                     "issue_ids": [issue["issue_id"] for issue in issues], "source_refs": refs,
-                     "evidence_refs": evidence, "value": None, "value_source_refs": [],
-                     "conditions": conditions, "depends_on": None, "answer_fields": {"people": [fields]},
-                     "source_quote_range": list(span)})
+        question = {"key": key, "label": label, "status": "unresolved", "requirement_ids": [rid],
+                    "issue_ids": [issue["issue_id"] for issue in issues], "source_refs": refs,
+                    "evidence_refs": evidence, "value": None, "value_source_refs": [],
+                    "conditions": conditions, "depends_on": None, "source_quote_range": list(span)}
+        _personnel_answer_fields(question)
+        rows.append(question)
     return rows
+
+
+def _personnel_answer_fields(question, *, conditional=False):
+    fields = {"name": "姓名", "employer": "用工主体", "paid_month": "凭证载明的缴费月份（YYYY-MM）",
+              "payment_source_ref": "社保缴费证明来源编号"}
+    if question["key"] == QUALIFICATION_PERSONNEL:
+        fields["labor_contract_source_ref"] = "本单位劳动合同来源编号"
+        if question["conditions"].get("retirement_rehire"):
+            fields["employment_status"] = list(EMPLOYMENT_STATUSES)
+            retirement_fields = {"retirement_proof_source_ref": "退休证明来源编号",
+                                 "rehire_contract_source_ref": "返聘劳务合同来源编号"}
+            if conditional:
+                question["conditional_answer_fields"] = [{
+                    "depends_on": {"field": "employment_status", "value": "retired_rehire"},
+                    "fields": retirement_fields,
+                }]
+            else:
+                fields.update(retirement_fields)
+    question["answer_fields"] = {"people": [fields]}
 
 
 def _normalize(text: str) -> str:
@@ -482,7 +643,18 @@ def build_project_questions(prepared: dict, *, project_source_ids: set[str] | No
     manager_lots = set()
     contract_requirements = {ref for section in prepared["sections"] if _CONTRACT_SECTION.search(section["title"])
                              for ref in section["requirement_refs"]}
-    personnel_groups, isolated_personnel = _scoped_personnel_requirements(prepared, sources, contract_requirements)
+    qualification_items = _qualification_items(prepared)
+    pending_scope = {rid for item in prepared.get("personnel_source_items", []) if item.get("role_review")
+                     for rid in item["requirement_ids"]}
+    personnel_groups, isolated_personnel = _scoped_personnel_requirements(
+        prepared, sources, contract_requirements | pending_scope, has_qualification_items=bool(qualification_items))
+    qualification = (_qualification_source_question(prepared, sources, contract_requirements | pending_scope, qualification_items)
+                     if qualification_items else None)
+    personnel_deadline = {item["requirement_id"] for item, *_ in personnel_groups.values()}
+    if qualification:
+        isolated_personnel.update(qualification["requirement_ids"])
+        if qualification["conditions"]["source_item_status"] == "covered":
+            personnel_deadline.update(qualification["requirement_ids"])
     for requirement in prepared["requirements"]:
         rid = requirement["requirement_id"]
         refs = [ref for ref in requirement["source_refs"] if sources[ref]["kind"] == "tender" and
@@ -492,10 +664,10 @@ def build_project_questions(prepared: dict, *, project_source_ids: set[str] | No
             continue
         requirements[rid] = refs
         if rid in isolated_personnel:
-            if any(rid == item["requirement_id"] for item, *_ in personnel_groups.values()):
+            if rid in personnel_deadline:
                 relevant["deadline"].append(rid)
             continue
-        if personnel_groups and (notice := _PLATFORM_SUBMISSION_NOTICE.fullmatch(re.sub(r"\s+", "", text))):
+        if (personnel_groups or qualification) and (notice := _PLATFORM_SUBMISSION_NOTICE.fullmatch(re.sub(r"\s+", "", text))):
             originals = _original_quote_sources(requirement, sources)
             if originals and all(re.match(r"pdf/page\[\d+\]/line\[\d+\];", source["locator"]) for source in originals):
                 relevant["deadline"].append(rid)
@@ -503,7 +675,7 @@ def build_project_questions(prepared: dict, *, project_source_ids: set[str] | No
         if _AGENT_FORM.search(text):
             agent_forms.append(rid)
             continue
-        if (requirement["response_mode"] in {"table", "fixed_text"} and not _CORPORATE_TABLE.search(text)
+        if (rid not in pending_scope and requirement["response_mode"] in {"table", "fixed_text"} and not _CORPORATE_TABLE.search(text)
                 and (field := _MANAGER_FIELD.search(text))):
             relevant["manager_name"].append(rid)
             manager_roles.update(_MANAGER_SUBJECT.findall(field[0]))
@@ -515,7 +687,7 @@ def build_project_questions(prepared: dict, *, project_source_ids: set[str] | No
             for part in parts:
                 if _CONDITIONAL.search(part) or _SIGN_BRANCH.search(part):
                     continue
-                needs = _personnel_needs(part)
+                needs = set() if rid in pending_scope else _personnel_needs(part)
                 clause_needs.update(needs)
                 if "manager_name" in needs:
                     manager_roles.update(first or second for first, second in _MANAGER_APPOINTMENT.findall(part))
@@ -605,4 +777,6 @@ def build_project_questions(prepared: dict, *, project_source_ids: set[str] | No
                         "requirement_ids": ids, "issue_ids": [issue["issue_id"] for issue in issues], "source_refs": refs,
                         "evidence_refs": evidence, "value": value, "value_source_refs": value_refs,
                         "conditions": conditions, "depends_on": depends_on})
+    if qualification:
+        answers.append(qualification)
     return [*answers, *_scoped_personnel_questions(prepared, sources, personnel_groups)]
