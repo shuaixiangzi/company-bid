@@ -15,7 +15,7 @@ from .source_item_review import _citation_ranges
 from .storage import digest
 
 
-AUDIT_VERSION = "high-risk-audit-v3"
+AUDIT_VERSION = "high-risk-audit-v4"
 AUDIT_UNIT = "n3-high-risk-audit"
 EXTRACT_TASK = "extract_high_risk_checklist"
 VERIFY_TASK = "verify_high_risk_equivalence"
@@ -208,23 +208,24 @@ def _ground_item(item: HighRiskChecklistItem, blocks, allowed, allowed_parts=Non
         order = (block["ordinal"], -1 if selection.row is None else selection.row,
                  -1 if selection.column is None else selection.column)
         parts.append((selection, block, text, order))
+    parts.sort(key=lambda part: part[3])
     reference_ids = list(dict.fromkeys(selection.block_id for selection, _, _, _ in parts))
-    source_order = [order for _, _, _, order in parts]
-    _require(reference_ids == item.source_block_ids and len({block["source_id"] for _, block, _, _ in parts}) == 1
-             and source_order == sorted(source_order), "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
+    _require(set(reference_ids) == set(item.source_block_ids)
+             and len({block["source_id"] for _, block, _, _ in parts}) == 1,
+             "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
 
-    locations = []
-    for selection, block, text, _ in parts:
+    locations_by_position = {}
+    for selection, block, text, coordinate_order in parts:
         start, stop = _interval(text, selection.quote)
         clause_start, clause_stop = _clause_span(text, start, stop)
-        locations.append({"block_id": block["block_id"], "source_id": block["source_id"],
-                          "source_sha256": block["source_sha256"], "locator": block["locator"], "page": block["page"],
-                          "row": selection.row, "column": selection.column, "start_char": start, "end_char": stop,
-                          "quote": text[start:stop], "clause_start_char": clause_start,
-                          "clause_end_char": clause_stop, "clause_quote": text[clause_start:clause_stop]})
-    order = [(*part[3], located["start_char"], located["end_char"])
-             for part, located in zip(parts, locations, strict=True)]
-    _require(order == sorted(set(order)), "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
+        position = (*coordinate_order, start, stop)
+        locations_by_position[position] = {"block_id": block["block_id"], "source_id": block["source_id"],
+                                           "source_sha256": block["source_sha256"], "locator": block["locator"],
+                                           "page": block["page"], "row": selection.row, "column": selection.column,
+                                           "start_char": start, "end_char": stop, "quote": text[start:stop],
+                                           "clause_start_char": clause_start, "clause_end_char": clause_stop,
+                                           "clause_quote": text[clause_start:clause_stop]}
+    locations = [locations_by_position[position] for position in sorted(locations_by_position)]
     excerpts = [location["clause_quote"] for location in locations]
 
     constraints, warnings = [], []

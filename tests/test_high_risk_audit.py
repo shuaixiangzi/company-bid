@@ -320,3 +320,22 @@ def test_cross_chapter_overlap_reaches_review_without_dismissing_different_condi
     report = run(data, [existing], plan_for(existing), call_json=gateway,
                  annotated_items=[item("independent", original, constraints=["6个月", "项目负责人"])], verify=True)
     assert report["equivalence_called"] and report["findings"][0]["status"] == "critical_gap"
+
+
+def test_verified_coordinates_are_deduplicated_and_compared_in_original_order():
+    cells = [["岗位", "条件"], ["项目经理", "须提供2年证明"]]
+    data = qualification_source({"block_id": "table-order", "kind": "table", "rows": cells})
+    row = requirement(data, "table-order", "R-ordered", quote="\t".join(cells[1]), table_row=1)
+    candidate = item("table-order", cells[1][1], row=1, column=1, constraints=["项目经理", "2年"])
+    candidate["source_spans"].append({"block_id": "table-order", "row": 1, "column": 0, "quote": cells[1][0]})
+    candidate["source_spans"].append(dict(candidate["source_spans"][0]))
+    candidate["source_block_ids"].append("table-order")
+
+    def gateway(ctx, task, unit, payload, validate):
+        return validate({"items": [candidate]})
+
+    report = run(data, [row], plan_for(row, placement="table"), call_json=gateway)
+    assert report["rejected_candidates"] == []
+    assert report["items"][0]["status"] == "covered"
+    assert [location["column"] for location in report["items"][0]["locations"]] == [0, 1]
+    assert [location["quote"] for location in report["items"][0]["locations"]] == cells[1]
