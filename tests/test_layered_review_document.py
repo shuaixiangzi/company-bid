@@ -21,16 +21,19 @@ def visible(document):
 def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attachments(tmp_path):
     package = review_package(tmp_path)
     before = deepcopy(package.model_dump(mode="json"))
-    risk = {"finding_id": "G-001", "status": "critical_gap", "title": "专职人员资格待核",
-            "quote": "专职人员不少于2人。", "action": "向人事经办人核对人数及证书。",
+    constraints = ["专职人员不少于2人", "相关聘用期限须覆盖服务期"]
+    risk_quote = "专职人员不少于2人。" + "请逐项核对相关证明原件。" * 15 + "此处为摘录尾句。"
+    risk = {"finding_id": "G-001", "status": "critical_gap", "title": "专职人员不少于2人并核对资格与聘用期限" * 3,
+            "quote": risk_quote, "action": "向人事经办人核对人数及证书。", "key_constraints": constraints,
             "source_block_ids": ["SYNTHETIC-RISK"], "source_locations": ["招标文件 第18页"],
             "requirement_refs": ["R-N2-WITHOUT-N3-PLACEMENT"]}
     form = {"finding_id": "F-001", "status": "needs_human_confirm", "title": "签章表式待核",
             "quote": "盖章处", "action": "对照原件核对表尾及盖章位置。", "source_block_ids": ["SYNTHETIC-FORM"],
             "locations": [{"block_id": "SYNTHETIC-FORM", "page": 19, "locator": "pdf/page[19]/table[0]"}]}
     covered = {**risk, "finding_id": "G-002", "status": "covered", "title": "已明确落位的合成项"}
+    second_form = {**form, "finding_id": "F-002", "quote": "附件粘贴处"}
     result = render_package(package, tmp_path / "layered", review_document_mode="layered",
-                            high_risk_findings=[risk, covered], format_findings=[form])
+                            high_risk_findings=[risk, covered], format_findings=[form, second_form])
     legacy = render_package(package, tmp_path / "prior", review_document_mode="task_list")
     with ZipFile(result["bid_docx"]["path"]) as a, ZipFile(legacy["bid_docx"]["path"]) as b:
         assert {name: a.read(name) for name in a.namelist()} == {name: b.read(name) for name in b.namelist()}
@@ -44,13 +47,27 @@ def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attac
     assert len(appendix.inline_shapes) == 1
     assert all("合成测试样本" in visible(document) for document in (main, appendix))
     assert "M-002" not in visible(main) and "M-002" not in visible(appendix)
-    assert "G-001" in visible(main) and "招标文件 第18页" in visible(main) and "不少于2人" in visible(main)
-    assert "F-001" in visible(main) and "第19页" in visible(main) and "G-002" not in visible(main)
+    finding_tables = [table for table in main.tables if len(table.columns) == 4]
+    assert len(finding_tables) == 2
+    finding_rows = [row.cells for table in finding_tables for row in table.rows[1:]]
+    assert [cells[0].text for cells in finding_rows] == ["□ G-001", "□ F-001", "□ F-002"]
+    for cells, page in zip(finding_rows, (18, 19, 19)):
+        assert f"第{page}页" in cells[1].text
+        assert len(cells[2].text) <= 40
+        assert "附录 " + cells[0].text.removeprefix("□ ") in cells[3].text
+        assert all(run.font.size.pt == 10.5 for cell in cells for p in cell.paragraphs for run in p.runs)
+    assert "不少于2人" in finding_rows[0][2].text and "G-002" not in visible(main)
+    assert "此处为摘录尾句" not in visible(main) and "附件粘贴处" not in visible(main)
+    appendix_text = visible(appendix)
+    risk_entry = appendix_text.split("G-001　", 1)[1].split("F-001　", 1)[0]
+    assert "招标文件 第18页" in risk_entry and risk_quote in risk_entry
+    assert all(constraint in risk_entry for constraint in constraints)
+    assert "附件粘贴处" in appendix_text.split("F-002　", 1)[1]
     assert main.element.xpath(".//w:r[w:rPr/w:color[@w:val='A80000']]//w:t/text()")[0].startswith("□ G-001")
     assert {row["issue_id"] for row in index["appendix_issues"]} == {"M-002"}
     assert index["appendix_issues"][0]["display_id"].startswith("C-")
     assert {row["action_id"] for row in index["actions"]} == {action.action_id for action in package.review_actions}
-    assert {row["display_id"] for row in index["findings"]} == {"G-001", "F-001"}
+    assert {row["display_id"] for row in index["findings"]} == {"G-001", "F-001", "F-002"}
     assert index["findings"][0]["requirement_refs"] == ["R-N2-WITHOUT-N3-PLACEMENT"]
     entries = {row["display_id"]: row for row in index["source_quotes"]}
     for issue in [*index["issues"], *index["appendix_issues"]]:

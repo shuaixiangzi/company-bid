@@ -54,10 +54,14 @@ def format_review_findings(errors, blocks, requirements, formats, windows):
             title, action = "证明或字段检索词待核", "对照条款原文确认字段或证明名称，再核对资料。"
         elif row["reason"] == "qualification_source_review":
             title, action = "资格条件原文待复核", "对照原件核对资格条件及相应的响应或证明位置。"
+        budget_review = row["reason"] == "unresolved_source_review" and row.get("input_budget_reason") == "request_input_budget_limit"
+        if budget_review:
+            title, action = "原文超出单次提取容量，待人工核对", "对照完整原文确认要求、适用条件及响应位置。"
         findings.append({"finding_id": f"F-{len(findings) + 1:03d}", "reason": row["reason"], "status": "needs_human_confirm",
                          "title": title, "action": action,
                          "requirement_refs": [rid] if rid else [], "section_ids": [], "source_refs": [],
                          "source_block_ids": ids, "locations": locations, "candidates": candidates,
+                         **({"input_budget_reason": row["input_budget_reason"]} if budget_review else {}),
                          "quote": "\n".join(location["text"] for location in locations if location["text"].strip())})
     return findings
 
@@ -69,7 +73,8 @@ def unowned_format_groups(findings, owned, blocks):
         "format_content_outside_structural_boundary", "unread_editable_format_image",
         "self_authored_commitment_scope_unresolved", "format_region_has_no_grounded_chapter",
         "unresolved_source_review", "heading_only_constraint_review",
-    } for key in item["source_block_ids"] if key not in owned}
+    } and item.get("input_budget_reason") != "request_input_budget_limit"
+        for key in item["source_block_ids"] if key not in owned}
     groups = []
     for key in sorted(orphaned, key=lambda key: blocks[key]["ordinal"]):
         block = blocks[key]

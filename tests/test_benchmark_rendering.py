@@ -107,6 +107,64 @@ def test_explicit_heading_levels_and_page_breaks_follow_plan(tmp_path):
     assert all("2.1.1 2.1.1" not in p.text for p in doc.paragraphs)
 
 
+def test_generated_toc_labels_use_physical_source_pages_and_order(tmp_path):
+    data = package(tmp_path).model_dump()
+    original = next(source for source in data["sources"] if source["kind"] == "tender")
+    for index, locator in enumerate((
+        "pdf/page[7]/line[4]; through=pdf/page[8]/line[2]; blocks=source-a,source-b",
+        "pdf/page[10]/line[2]",
+        "pdf/page[10]/line[5]",
+        "docx/body[15]/paragraph[2]",
+    )):
+        source_id = f"source-{index}"
+        requirement_id = f"requirement-{index}"
+        source_text = f"原件未裁剪长文本 {index}"
+        data["sources"].append({**original, "source_id": source_id, "locator": locator})
+        data["requirements"].append({"requirement_id": requirement_id, "text": source_text,
+                                     "category": "technical", "source_refs": [source_id]})
+        data["sections"].append({"section_id": f"section-{index}", "title": "技术安排",
+                                 "requirement_refs": [requirement_id], "blocks": [
+            HeadingBlock(text="拟定实施措施", requirement_refs=[requirement_id], source_refs=[source_id]).model_dump(),
+            ParagraphBlock(text=source_text, source_refs=[source_id]).model_dump(),
+        ]})
+    original_package = DocumentPackage.model_validate(data)
+    frozen = original_package.model_dump()
+    result = render_package(original_package, tmp_path / "out")
+    assert original_package.model_dump() == frozen
+    doc = Document(result["bid_docx"]["path"])
+    headings = [(p.style.name, p.text) for p in doc.paragraphs if p.style.name.startswith("Heading")]
+    suffixes = ("原件第7–8页", "原件第10页，第1项", "原件第10页，第2项", "第1项")
+    assert [heading for heading in headings if heading[1].startswith(("技术安排", "拟定实施措施"))] == [
+        heading for suffix in suffixes for heading in (
+            ("Heading 1", f"技术安排（{suffix}）"), ("Heading 2", f"拟定实施措施（{suffix}）"))
+    ]
+    assert [p.text for p in doc.paragraphs if p.text.startswith("原件未裁剪长文本")] == [
+        f"原件未裁剪长文本 {index}" for index in range(4)
+    ]
+    assert any('TOC \\o "1-3" \\h' in node.text for node in doc._element.xpath(".//w:instrText"))
+
+
+def test_generated_labels_reserve_source_headings_and_existing_disambiguated_titles(tmp_path):
+    data = package(tmp_path).model_dump()
+    source_id = next(source["source_id"] for source in data["sources"] if source["kind"] == "tender")
+    for index, title, requirement_id, text in (
+        (1, "范围核对", "literal", "范围核对"),
+        (2, "范围核对", "R-FORM-test", "范围核对\n原件附注"),
+        (3, "范围核对（第1项）", "reserved", "唯一标题对应的原文"),
+        (4, "范围核对", "generated", "另一个由系统归类的原文"),
+    ):
+        data["requirements"].append({"requirement_id": requirement_id, "text": text,
+                                     "category": "technical", "source_refs": [source_id]})
+        data["sections"].append({"section_id": f"section-{index}", "title": title,
+                                 "requirement_refs": [requirement_id],
+                                 "blocks": [ParagraphBlock(text=text, source_refs=[source_id]).model_dump()]})
+    result = render_package(DocumentPackage.model_validate(data), tmp_path / "out")
+    doc = Document(result["bid_docx"]["path"])
+    assert [p.text for p in doc.paragraphs if p.style.name == "Heading 1" and p.text.startswith("范围核对")] == [
+        "范围核对", "范围核对", "范围核对（第1项）", "范围核对（第2项）",
+    ]
+
+
 def test_table_grid_cell_widths_and_borders_match_available_page_area(tmp_path):
     result = render_package(package(tmp_path), tmp_path / "out")
     doc = Document(result["bid_docx"]["path"])

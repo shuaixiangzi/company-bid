@@ -471,13 +471,13 @@ def mark_summary_target(paragraph, bookmarks, kind, key, *, run=None):
         run._r.addnext(end)
 
 
-def _summary_link(paragraph, label, number, style):
+def _summary_link(paragraph, label, number, style, *, size=None):
     from .rendering import _font
     link = OxmlElement("w:hyperlink")
     link.set(qn("w:anchor"), f"bid_review_{number}")
     # WPS also uses the explicit history flag when importing a local bookmark.
     link.set(qn("w:history"), "1")
-    run = _font(paragraph.add_run(label), name=style.font_family, size=style.body_pt)
+    run = _font(paragraph.add_run(label), name=style.font_family, size=style.body_pt if size is None else size)
     run.underline = True
     link.append(run._r)
     paragraph._p.append(link)
@@ -861,11 +861,87 @@ def _detail_groups(details):
     return list(groups.values())
 
 
-def _layered_front(document, package, summary):
+_COMPACT_RISK_ACTIONS = {
+    "disqualification_gate": ("否决", "核否决条件和递交资料"),
+    "qualification_requirement": ("资格", "核资格、适用范围和证明"),
+    "scoring_criterion": ("评分", "核评分条件、分值和响应位置"),
+    "quotation_or_price_cap": ("报价", "核限价、计价范围、单位和报价"),
+    "personnel_or_social_security": ("人员社保", "按岗位核用工、期限和证明"),
+    "signing_or_authorization": ("签署授权", "核签署人、盖章、授权和递交范围"),
+    "mandatory_certificate_or_screenshot": ("证件截图", "核证件或截图、有效期和适用范围"),
+}
+
+_COMPACT_FORMAT_ACTIONS = {
+    "对照招标原件和候选章节核对所属表式、原有填槽及证明位置。": "核表式、填槽和证明",
+    "对照合同原件核对条款范围、待约定字段及适用条款。": "核条款范围和空栏",
+    "对照条款原文确认字段或证明名称，再核对资料。": "核字段、证件名称和资料",
+    "对照原件核对资格条件及相应的响应或证明位置。": "核资格和证明位置",
+}
+
+
+def _compact_front_table(document, table, widths, style):
+    from .rendering import _format_table
+
+    _format_table(document, table, widths, style)
+    margins = table._tbl.tblPr.find(qn("w:tblCellMar"))
+    for edge in ("top", "bottom"):
+        margins.find(qn(f"w:{edge}")).set(qn("w:w"), "10")
+    for edge in table._tbl.tblPr.find(qn("w:tblBorders")):
+        edge.set(qn("w:color"), "D9D9D9")
+    for fill in table.rows[0]._tr.xpath("./w:tc/w:tcPr/w:shd"):
+        fill.set(qn("w:fill"), "EEEEEE")
+    for row in table.rows:
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.line_spacing = Pt(12.5)
+
+
+def _finding_location(item):
+    pages = sorted({int(page) for location in item["locations"] for page in re.findall(r"第\s*(\d+)\s*页", location)})
+    if not pages:
+        return _brief(item["locations"][0].removeprefix("招标文件 "), 14)
+    groups = _summary_link_ranges([("page", page, f"{page:05d}") for page in pages])
+    labels = [str(group[0][1]) if len(group) == 1 else f"{group[0][1]}–{group[-1][1]}" for group in groups]
+    return _brief("第" + "、".join(labels) + "页", 18)
+
+
+def _front_findings(document, items, style):
+    from .rendering import _font
+
+    if not items:
+        return
+    table = document.add_table(rows=1, cols=4)
+    for cell, label in zip(table.rows[0].cells, ("核对编号", "类别及页码", "事项摘要", "核查动作及附录")):
+        cell.text = label
+    is_risk = items[0]["bucket"] == "risk"
+    for item in items:
+        if is_risk:
+            category, action = _COMPACT_RISK_ACTIONS.get(item.get("risk_type"), ("高危", item["action"]))
+        else:
+            category, action = "格式", _COMPACT_FORMAT_ACTIONS.get(item["action"], item["action"])
+        number, location, summary, instruction = table.add_row().cells
+        ident = item["display_id"]
+        _font(number.paragraphs[0].add_run(f"□ {ident}"), name=style.font_family, bold=True,
+              color="A80000" if is_risk else None)
+        location.text = category + " " + _finding_location(item)
+        summary.text = _brief(item["title"], 39)
+        instruction.text = _brief(action, 28) + f" 附录 {ident}"
+    widths = [1.0, 1.45, 3.55, 2.65] if is_risk else [1.0, 1.72, 2.70, 3.23]
+    _compact_front_table(document, table, widths, style)
+
+
+def _layered_front(document, package, summary, findings):
     from .rendering import _font, _plain
 
     style = package.style
+    table_style = style.model_copy(update={"table_pt": 10.5})
     bookmarks = {}
+
+    def front_line(text, *, paragraph_style=None, keep_next=False):
+        paragraph = (document.add_paragraph(text, paragraph_style) if paragraph_style else
+                     _plain(document, text, style, keep_next=keep_next))
+        paragraph.paragraph_format.line_spacing = 1.0
+        return paragraph
 
     def ranges(paragraph, ids):
         targets = [("issue" if ident.startswith("M-") else "appendix", ident, ident) for ident in sorted(set(ids))]
@@ -877,47 +953,60 @@ def _layered_front(document, package, summary):
                 if offset:
                     paragraph.add_run(" 至 " if len(group) > 3 else "、")
                 if kind == "issue":
-                    _summary_link(paragraph, label, bookmarks.setdefault((kind, ident), len(bookmarks) + 1), style)
+                    _summary_link(paragraph, label, bookmarks.setdefault((kind, ident), len(bookmarks) + 1), style,
+                                  size=table_style.table_pt)
                 else:
                     paragraph.add_run(label)
 
-    document.add_paragraph("投标待补清单", "Title")
-    _plain(document, package.project.name, style, keep_next=True)
+    def business_table(groups):
+        table = document.add_table(rows=1, cols=2)
+        for cell, label in zip(table.rows[0].cells, ("办理事项及分工", "对应章节及编号")):
+            cell.text = label
+        for title, items in groups:
+            for offset, item in enumerate(items):
+                task, target = table.add_row().cells
+                briefing = task.paragraphs[0]
+                if offset == 0 and title:
+                    _font(briefing.add_run(title + "\n"), name=style.font_family, bold=True)
+                _font(briefing.add_run("□ " + _brief(item["title"], 62)), name=style.font_family, bold=True)
+                if item.get("next_steps"):
+                    briefing.add_run("\n" + _brief("　".join([item.get("contact", "标书经办人"),
+                                                             "".join(item["next_steps"])]), 135))
+                paragraph = target.paragraphs[0]
+                if item.get("destinations"):
+                    paragraph.add_run(_brief("、".join(item["destinations"]), 30) + "\n")
+                ranges(paragraph, [*item.get("display_ids", ()), *item.get("action_display_ids", ())])
+        _compact_front_table(document, table, [3.4, 2.7], table_style)
+
+    front_line("投标待补清单", paragraph_style="Title").paragraph_format.space_after = Pt(4)
+    front_line(package.project.name, keep_next=True)
     if package.synthetic:
-        _plain(document, "合成测试样本，仅用于系统验证。", style, keep_next=True)
-    document.add_paragraph("经办必办总表", "Heading 1")
-    _plain(document, "先核对高危事项，再按下表分工。M 编号可跳到本文件明细；其余编号请查《办理与诊断附录》。", style)
-    for group in summary["sections"]:
-        document.add_paragraph(group["title"], "Heading 2")
-        if group["key"] == "risk" and summary["audit_scope_status"] != "selected_scope_audited":
-            message = ("本次未执行独立高危审计，请对照招标原件逐项核查。" if summary["audit_scope_status"] == "not_run" else
-                       "本次审计仅覆盖部分来源，请对照招标原件逐项核查。")
-            _plain(document, message, style)
-        if not group["items"]:
-            if group["key"] != "risk" or summary["audit_scope_status"] == "selected_scope_audited":
-                _plain(document, "本次清单未列出此类事项。", style)
-        for item in group["items"]:
-            heading = _plain(document, "□ " + _brief(item["title"], 80), style, bold=True, keep_next=True)
-            if "quote" in item:
-                heading.clear()
-                _font(heading.add_run(f"□ {item['display_id']}　{_brief(item['title'], 70)}"), name=style.font_family,
-                      bold=True, color="A80000" if group["key"] == "risk" else None)
-                _plain(document, _brief("、".join(item["locations"][:2]) + "　" + (item["quote"] or "核对原件图像"), 145),
-                       style, keep_next=True)
-                if item.get("key_constraints"):
-                    _plain(document, "约束　" + _brief("、".join(item["key_constraints"]), 84), style, keep_next=True)
-                if item["section_titles"]:
-                    _plain(document, "相关章节　" + _brief("、".join(item["section_titles"]), 68), style, keep_next=True)
-                _plain(document, item.get("contact", "标书经办人") + "　" + _brief(item["action"], 90), style)
-                continue
-            if item.get("available"):
-                _plain(document, _brief("".join(item["available"]), 110), style, keep_next=True)
-            if item.get("next_steps"):
-                _plain(document, _brief("　".join([item.get("contact", "标书经办人"), "".join(item["next_steps"])]), 135),
-                       style, keep_next=True)
-            destinations = "、".join(item.get("destinations", ()))
-            paragraph = _plain(document, _brief(destinations, 86) + "　", style)
-            ranges(paragraph, [*item.get("display_ids", ()), *item.get("action_display_ids", ())])
+        front_line("合成测试样本，仅用于系统验证。", keep_next=True)
+    front_line("经办必办总表", paragraph_style="Heading 1")
+    front_line("先核对高危事项，再分工。M 编号跳转明细，其他编号查《办理与诊断附录》。")
+    risk, *business, form = summary["sections"]
+    front_line(risk["title"], paragraph_style="Heading 2")
+    if summary["audit_scope_status"] != "selected_scope_audited":
+        message = ("本次未执行独立高危审计，请对照招标原件逐项核查。" if summary["audit_scope_status"] == "not_run" else
+                   "本次审计仅覆盖部分来源，请对照招标原件逐项核查。")
+        front_line(message, keep_next=True)
+    elif not risk["items"]:
+        front_line("本次清单未列出此类事项。")
+    _front_findings(document, risk["items"], table_style)
+    business_groups = [(group["title"], group["items"]) for group in business if group["items"]]
+    form_issues = [item for item in form["items"] if not any(ident.startswith("F-") for ident in item["display_ids"])]
+    if form_issues:
+        business_groups.append(("原文与表式办理", form_issues))
+    if business_groups:
+        front_line("按事项分工办理", paragraph_style="Heading 2")
+        business_table(business_groups)
+    format_findings = [row for row in findings if row["bucket"] == "format"]
+    if format_findings or not form_issues:
+        front_line(form["title"], paragraph_style="Heading 2")
+        if format_findings:
+            _front_findings(document, format_findings, table_style)
+        else:
+            front_line("本次清单未列出此类事项。")
     return bookmarks
 
 
@@ -1044,6 +1133,8 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps):
             heading(row["display_id"], row["title"])
             provenance(row)
             paragraph(row["quote"] or "请按位置核对原件图像或空栏。")
+            if row.get("key_constraints"):
+                paragraph("约束　" + "、".join(row["key_constraints"]))
             if row["section_titles"]:
                 paragraph("相关章节　" + "、".join(row["section_titles"]))
             paragraph(row["action"])
@@ -1152,7 +1243,7 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
         _typeface(title._element.get_or_add_rPr(), package.style.font_family, 24)
         title.paragraph_format.space_after = Pt(8)
         _page_furniture(document.sections[0], package.style, numbered=True, start=1)
-    bookmarks = _layered_front(main, package, summary)
+    bookmarks = _layered_front(main, package, summary, findings)
     _layered_details(main, package, _detail_groups(details), bookmarks, index["detail_groups"])
     _layered_appendix(appendix, package, catalog, index, next_id, glyph_maps)
     return main, appendix, index

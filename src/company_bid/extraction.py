@@ -17,7 +17,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import source_item_review
-from .chain_purpose import legacy_window_scope, replay_window_inputs, replay_window_policy
+from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN, legacy_window_scope, replay_window_inputs, replay_window_policy
 
 from .extraction_illustrations import (
     CONFIG_KEY as _ILLUSTRATIVE_OCR_REGIONS,
@@ -94,6 +94,13 @@ SCORING_ROW_SOURCE_CONFIG_KEY = 'scoring_row_source_resolution'
 
 EXTRACTION_VERSION = "requirements-window-v21"
 CALLER_CANDIDATE_LOCATION = "caller structured candidate captured in this N2 unit; transport provenance is in call captures"
+_EXTRACTION_TASK = "extract_requirements"
+_REQUEST_INPUT_LIMIT = "request_max_input_chars"
+_DEFAULT_REQUEST_INPUT_LIMIT = 72_000
+_REQUEST_BUDGET_PROJECTION = "request_budget_projection"
+_REQUEST_BUDGET_REVIEW = "request_budget_review"
+_REQUEST_INPUT_BUDGET_REASON = "request_input_budget_limit"
+_EMPTY_CANDIDATE_LOCATION = "no model call: empty frozen window"
 _RESPONSE_REVIEW_MERGE_PROJECTION = "response_review_table_merge_projection"
 
 # The live output contract and deterministic guard use the same combinations.
@@ -431,7 +438,8 @@ def _model_window(window: dict) -> dict:
                                          CONTRACT_ANNEX_LIST_CONTEXT_KEY, CONTRACT_ANNEX_NUMBERED_ITEMS_CONTEXT_KEY,
                                          CONTRACT_OPERATIVE_LINE_CONTEXT_KEY,
                                          CONTRACT_PERFORMANCE_RECORD_CONTEXT_KEY, CONTRACT_ANNEX_PREDECESSOR_CONTEXT_KEY,
-                                         NATIVE_REVIEWED_LABEL_WRAP_CONTEXT_KEY}})
+                                         NATIVE_REVIEWED_LABEL_WRAP_CONTEXT_KEY, _REQUEST_BUDGET_PROJECTION,
+                                         _REQUEST_BUDGET_REVIEW}})
     for key in ("blocks", "adjacent_context"):
         for block in view.get(key, []):
             _model_source_block(block)
@@ -439,6 +447,20 @@ def _model_window(window: dict) -> dict:
         context = view["reference_context"]
         context["representation"] = "reading_text_only_v1"
         context["packets"] = [_model_reference_packet(packet) for packet in context["packets"]]
+    if projection := window.get(_REQUEST_BUDGET_PROJECTION):
+        local_ids = {block["block_id"] for key in ("blocks", "adjacent_context") for block in view[key]}
+        for key in ("blocks", "adjacent_context"):
+            for block in view[key]:
+                if block.get("text_basis") == "table_rows_tsv_v1":
+                    block.pop("text", None)  # The unchanged ordered cell grid carries this complete text.
+        for row in view["source_table_row_catalog"]:
+            row.pop("quote")
+            row["row_parts"] = projection["table_row_parts"][row["table_row_id"]]
+        headings = view["source_heading_catalog"]
+        view["source_heading_catalog"] = [heading for heading in headings if heading["block_id"] in local_ids]
+        context["unavailable"] = [{key: record[key] for key in ("trigger_block_ids", "reason")} for record in context["unavailable"]]
+        view[_REQUEST_BUDGET_PROJECTION] = {"adjacent_paragraph_limit": projection["adjacent_paragraph_limit"],
+            "remote_heading_count": len(headings) - len(view["source_heading_catalog"])}
     return view
 
 
@@ -585,6 +607,10 @@ def _validate_reference_context(window: dict) -> None:
 def extraction_window_config(config: dict) -> dict:
     frozen = {"window_max_chars": config.get("window_max_chars", 14000),
               "window_max_blocks": config.get("window_max_blocks", 60)}
+    if _REQUEST_INPUT_LIMIT in config:
+        cap = config[_REQUEST_INPUT_LIMIT]
+        _fail(type(cap) is not int or not 1 <= cap <= 100000, "WINDOW_REQUEST_INPUT_LIMIT_INVALID")
+        frozen[_REQUEST_INPUT_LIMIT] = cap
     if "readable_source_review" in config:
         _fail(config["readable_source_review"] is not True, "WINDOW_REVIEW_CONFIGURATION_INVALID")
         frozen["readable_source_review"] = True
@@ -751,6 +777,89 @@ def build_contract_clause_indexes(documents: list, blocks: dict) -> list:
     return [build_contract_clause_index(document, blocks) for document in documents]
 
 
+def _target_window(source_id, blocks):
+    return {"window_id": _id("extract-", [source_id, [block["block_id"] for block in blocks]]),
+            "source_id": source_id, "blocks": blocks,
+            "unit_ids": list(dict.fromkeys(block["unit_id"] for block in blocks))}
+
+
+def _request_input_chars(payload):
+    # JsonTaskGateway adds task_type before build_json_request checks this exact serialization.
+    return len(json.dumps({**payload, "task_type": _EXTRACTION_TASK}, ensure_ascii=False))
+
+
+def _fit_request_windows(window, prepare, config, protected_pairs, reservations):
+    """Fit each complete request before executing any extraction unit."""
+    cap = config[_REQUEST_INPUT_LIMIT]
+
+    def fit(candidate):
+        context = candidate["reference_context"]
+        chars = _request_input_chars(extraction_window_payload(candidate, config))
+        if chars <= cap:
+            return chars
+        packet_sizes = [(len(json.dumps(_model_reference_packet(packet), ensure_ascii=False)), packet)
+                        for packet in context["packets"]]
+        for packet_chars, packet in sorted(packet_sizes, key=lambda entry: -entry[0]):
+            context["packets"].remove(packet)
+            context["unavailable"].append({**{key: packet[key] for key in (
+                "trigger_block_ids", "trigger_routes", "source_id", "source_sha256", "chapter_start", "chapter_end",
+                "member_projection_sha256", "proof_sha256")}, "member_count": len(packet["member_block_ids"]),
+                "reason": _REQUEST_INPUT_BUDGET_REASON,
+                "required_chars": packet_chars})
+            candidate["context_identity"] = _window_context_identity(candidate)
+            chars = _request_input_chars(extraction_window_payload(candidate, config))
+            if chars <= cap:
+                break
+        return chars
+
+    def partition(candidate):
+        targets = candidate["blocks"]
+        choices = [index for index, (left, right) in enumerate(zip(targets, targets[1:]), 1)
+                   if (left["block_id"], right["block_id"]) not in protected_pairs]
+        if not choices:
+            return None
+        ranges = [(index, index + reservations[block["block_id"]][0]) for index, block in enumerate(targets)
+                  if block["block_id"] in reservations]
+        costs = [0]
+        for block in targets:
+            costs.append(costs[-1] + block_cost(block))
+        return min(choices, key=lambda index: (sum(start < index < end for start, end in ranges),
+                                              abs(costs[-1] - 2 * costs[index])))
+
+    def review_items(candidate):
+        ids = {block["block_id"] for block in candidate["blocks"]}
+        entries = [entry for entry in window.get(source_item_review.CATALOG, [])
+                   if any(ref["block_id"] in ids for ref in entry["refs"])]
+        if entries:
+            candidate[source_item_review.CATALOG] = entries
+        return candidate
+
+    def visit(candidate):
+        chars = fit(candidate)
+        if chars <= cap:
+            return [candidate]
+        split = partition(candidate)
+        if split is not None:
+            return [part for targets in (candidate["blocks"][:split], candidate["blocks"][split:])
+                    for part in visit(review_items(prepare(_target_window(candidate["source_id"], targets))))]
+        # For an atomic source scope, remove duplicated wire views and then
+        # ordinary neighboring paragraphs. The application retains the source.
+        for context_limit in (6, 0):
+            compact = review_items(prepare(_target_window(candidate["source_id"], candidate["blocks"]),
+                                           context_limit=context_limit, compact=True))
+            chars = fit(compact)
+            if chars <= cap:
+                return [compact]
+        if not candidate.get("readable_source_review"):
+            raise PlanningError("WINDOW_REQUEST_INPUT_LIMIT_UNSATISFIABLE", {"window_id": candidate["window_id"],
+                "input_chars": chars, "max_input_chars": cap})
+        compact[_REQUEST_BUDGET_REVIEW] = {"reason": _REQUEST_INPUT_BUDGET_REASON, "input_chars": chars,
+                                          "max_input_chars": cap, "block_ids": [block["block_id"] for block in compact["blocks"]]}
+        return [compact]
+
+    return visit(window)
+
+
 def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | None = None,
              contract_clause_indexes: list | None = None, source_items: list | None = None,
              legacy_sources: bool = False, document_map: dict | None = None) -> tuple[list, list]:
@@ -758,8 +867,11 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         config, manifest = replay_window_inputs(config, manifest)
     limit = config.get("window_max_chars", 14000)
     block_limit = config.get("window_max_blocks", 60)
+    request_cap = config.get(_REQUEST_INPUT_LIMIT)
     _fail(type(limit) is not int or not 256 <= limit <= 100000 or
           type(block_limit) is not int or not 1 <= block_limit <= 1000, "WINDOW_CONFIGURATION_INVALID")
+    _fail(_REQUEST_INPUT_LIMIT in config and (type(request_cap) is not int or not 1 <= request_cap <= 100000),
+          "WINDOW_REQUEST_INPUT_LIMIT_INVALID")
     try:
         uses = illustration_source_uses(documents, config.get(_ILLUSTRATIVE_OCR_REGIONS, []), _json(manifest))
     except IllustrationError as exc:
@@ -769,6 +881,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                   for key, block in blocks.items()}
     windows, ledger = [], []
     packing = {}
+    source_reservations = {}
     map_boundaries = set()
     if document_map is not None:
         from .document_map_usage import window_map_context
@@ -795,13 +908,12 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 count, chars = right - left, costs[right] - costs[left]
                 if count <= block_limit and chars <= limit:
                     reservations[start["block_id"]] = max(reservations.get(start["block_id"], (0, 0)), (count, chars))
+        source_reservations[source_id] = reservations
 
         def flush():
             nonlocal pending, size
             if pending:
-                windows.append({"window_id": _id("extract-", [source_id, [b["block_id"] for b in pending]]),
-                                "source_id": source_id, "blocks": pending,
-                                "unit_ids": list(dict.fromkeys(b["unit_id"] for b in pending))})
+                windows.append(_target_window(source_id, pending))
                 pending, size = [], 0
 
         for unit in document.get("units", []):
@@ -814,6 +926,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                            "locator": unit["locator"], "page": unit.get("page"), "reading_status": status,
                            "block_ids": [b["block_id"] for b in unit_blocks]})
             if not unit_blocks:
+                if request_cap is not None:
+                    flush()
                 windows.append({"window_id": _id("extract-", [source_id, unit["unit_id"], "empty"]),
                                 "source_id": source_id, "blocks": [], "unit_ids": [unit["unit_id"]]})
             for block in unit_blocks:
@@ -821,7 +935,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 # business fields and do not belong in a model request.
                 block = {key: value for key, value in block.items() if key not in {"image_ref", "bbox"}}
                 cost = block_cost(block)
-                _fail(cost > limit, "SOURCE_BLOCK_EXCEEDS_WINDOW_LIMIT")
+                _fail(request_cap is None and cost > limit, "SOURCE_BLOCK_EXCEEDS_WINDOW_LIMIT")
                 # Never mix separate native PDF chapters merely to fill capacity.
                 # This changes ownership, not original blocks or source semantics.
                 if pending and (block["block_id"] in map_boundaries or document.get("format") == "pdf" and _chapter_boundary(block)):
@@ -836,7 +950,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                     if binding:
                         caption = pending[-1]
                         caption_cost = block_cost(caption)
-                        _fail(caption_cost + cost > limit or block_limit < 2,
+                        _fail(request_cap is None and (caption_cost + cost > limit or block_limit < 2),
                               "CAPTION_TABLE_PAIR_EXCEEDS_WINDOW_LIMIT")
                         pending.pop()
                         size -= caption_cost
@@ -849,6 +963,11 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
         flush()
     _fail(not ledger, "TENDER_READING_DENOMINATOR_EMPTY")
     footer_skips = _pdf_footer_skips(blocks)
+    if source_item_review.CLAIMS_POLICY in config and request_cap is not None:
+        if source_items is None:
+            source_items = source_item_review.discover_source_items({"documents": documents})
+        source_item_review.bind_review_items(windows, source_items)
+    budgeted_windows = []
     for document in documents:
         source_blocks = [block for block in blocks.values() if block["source_id"] == document["source_id"]]
         line_edges = _native_pdf_line_edges(document, source_blocks)
@@ -868,8 +987,9 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                                 "title": text, "page": block.get("page"), "quote_sha256": hashlib.sha256(text.encode()).hexdigest()})
         # A title catalogue is source context, not an assertion that these are
         # all response-format chapters. It must never truncate silently.
-        _fail(len(catalog) > 500, "SOURCE_HEADING_CATALOG_EXCEEDS_LIMIT")
-        for window in (value for value in windows if value["source_id"] == document["source_id"]):
+        _fail(request_cap is None and len(catalog) > 500, "SOURCE_HEADING_CATALOG_EXCEEDS_LIMIT")
+
+        def prepare(window, *, context_limit=6, compact=False):
             if config.get("readable_source_review"):
                 window["readable_source_review"] = True
             window["source_format"] = document.get("format")
@@ -878,10 +998,11 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
             if not window["blocks"]:
                 window["context_identity"] = {"sha256": _hash([window["window_id"], document["sha256"], "empty_frozen_unit"]),
                                               "basis": "empty_frozen_unit_v1"}
-                continue
+                return window
             start, end = positions[window["blocks"][0]["block_id"]], positions[window["blocks"][-1]["block_id"]]
             sides = []
-            for indices in (range(start - 1, max(-1, start - 7), -1), range(end + 1, min(len(source_blocks), end + 7))):
+            for indices in (range(start - 1, max(-1, start - context_limit - 1), -1),
+                            range(end + 1, min(len(source_blocks), end + context_limit + 1))):
                 side = []
                 for index in indices:
                     block = source_blocks[index]
@@ -915,8 +1036,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
             window["native_pdf_line_edges"] = local_edges
             window["source_table_continuations"] = _table_continuation_view([proof for proof in table_continuations
                                                      if set(proof["block_ids"]) <= local_ids])
-            window["source_table_row_catalog"] = _table_row_view([row for row in table_rows
-                if set(row["block_ids"]) <= local_ids and target_ids.intersection(row["block_ids"])])
+            local_rows = [row for row in table_rows if set(row["block_ids"]) <= local_ids and target_ids.intersection(row["block_ids"])]
+            window["source_table_row_catalog"] = _table_row_view(local_rows)
             window["caption_table_bindings"] = [proof for proof in caption_bindings if set(proof["block_ids"]) <= target_ids]
             window["context_boundary_decisions"] = decisions
             window["source_clause_catalog"] = _clause_catalog_view(build_clause_catalog(window))
@@ -926,6 +1047,28 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
             window["context_identity"] = _window_context_identity(window)
             if document_map is not None:
                 window["document_map_context"] = window_map_context(window, document_map, blocks)
+            if compact:
+                window[_REQUEST_BUDGET_PROJECTION] = {"adjacent_paragraph_limit": context_limit,
+                    "table_row_parts": {row["table_row_id"]: [{key: part[key] for key in ("block_id", "row")}
+                                                             for part in row["parts"]] for row in local_rows}}
+            return window
+
+        source_windows = [window for window in windows if window["source_id"] == document["source_id"]]
+        if request_cap is not None:
+            protected_pairs = {tuple(proof["block_ids"]) for proof in caption_bindings}
+            for proof in table_continuations:
+                left, right = (positions[key] for key in proof["block_ids"])
+                ordered_ids = [block["block_id"] for block in source_blocks[left:right + 1]]
+                protected_pairs.update(zip(ordered_ids, ordered_ids[1:]))
+            for window in source_windows:
+                prepare(window)
+                budgeted_windows.extend(_fit_request_windows(window, prepare, config, protected_pairs, source_reservations[document["source_id"]])
+                                        if window["blocks"] else [window])
+        else:
+            for window in source_windows:
+                prepare(window)
+    if request_cap is not None:
+        windows = budgeted_windows
     if PRICE_SCORING_CONFIG_KEY in config:
         _bind_price_scoring_source(windows, documents, blocks, footer_skips, config[PRICE_SCORING_CONFIG_KEY])
     if SCORING_ROW_SOURCE_CONFIG_KEY in config:
@@ -1034,7 +1177,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 bind_reviewed_label_wrap(windows, documents, blocks, manifest, scope)
         except ValueError as exc:
             raise PlanningError(str(exc)) from None
-    if source_item_review.CLAIMS_POLICY in config:
+    if source_item_review.CLAIMS_POLICY in config and request_cap is None:
         if source_items is None:
             source_items = source_item_review.discover_source_items({"documents": documents})
         source_item_review.bind_review_items(windows, source_items)
@@ -2069,6 +2212,7 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
 def _window_processing_ledger(window: dict, unresolved_block_ids: list[str]) -> dict:
     """Frozen input accounting, never an assertion of model semantic coverage."""
     safe = {row["block_id"]: row for row in window.get("safe_skip_blocks", [])}
+    budget_review = window.get(_REQUEST_BUDGET_REVIEW)
     rows = []
     for block in window["blocks"]:
         ignored = block.get("read_disposition", {})
@@ -2081,19 +2225,27 @@ def _window_processing_ledger(window: dict, unresolved_block_ids: list[str]) -> 
             status, basis = "safe_footer", "frozen_window.safe_skip_blocks"
         elif is_context_only(block):
             status, basis = "illustration_context", "frozen_window.illustration_source_use"
+        elif budget_review:
+            status, basis = "request_budget_review", _REQUEST_INPUT_BUDGET_REASON
         rows.append({"block_id": block["block_id"], "source_id": block["source_id"], "locator": block["locator"],
-                     "status": status, "basis": basis, "self_reported_unresolved": block["block_id"] in unresolved_block_ids})
+                     "status": status, "basis": basis,
+                     "self_reported_unresolved": budget_review is None and block["block_id"] in unresolved_block_ids})
     adjacent = {block["block_id"]: block for block in window.get("adjacent_context", [])}
     deferred = [{"block_id": identity, "source_id": adjacent[identity]["source_id"], "locator": adjacent[identity]["locator"],
                  "status": "deferred_context", "basis": "frozen_window.adjacent_context"}
                 for identity in unresolved_block_ids if identity in adjacent and not is_context_only(adjacent[identity])]
-    return {"window_id": window["window_id"], "basis": "application_frozen_input_accounting_v1",
+    ledger = {"window_id": window["window_id"], "basis": "application_frozen_input_accounting_v1",
             "processing_declaration": "processed_not_semantically_accepted" if rows else "no_model_call_empty_window",
             "semantic_review": "requires_source_review",
             "source_sha256": window.get("source_sha256"), "context_identity": window.get("context_identity"),
             "unresolved_block_ids": list(unresolved_block_ids), "blocks": rows, "deferred_context": deferred,
             "counts": {status: sum(row["status"] == status for row in rows)
                        for status in ("supplied", "ignored_by_frozen_reader", "safe_footer")}}
+    if budget_review:
+        ledger["processing_declaration"] = "no_model_call_request_input_budget"
+        ledger["counts"]["request_budget_review"] = sum(row["status"] == "request_budget_review" for row in rows)
+        ledger[_REQUEST_BUDGET_REVIEW] = budget_review
+    return ledger
 
 
 def _inactive_reference_hints(raw: dict) -> dict:
@@ -3218,7 +3370,8 @@ def _validate_normalized_window_result(result: dict, window: dict, *, predecesso
           result.get("format_status_scope") != "window_target_blocks" or
           result.get("none_verified_means") != "none_in_this_window", "EXTRACTION_NORMALIZATION_MISMATCH")
     raw, confirmation = result.get("raw_model_candidate"), result.get("live_confirmation")
-    if window["blocks"]:
+    budget_review = window.get(_REQUEST_BUDGET_REVIEW)
+    if window["blocks"] and budget_review is None:
         _fail(not isinstance(raw, dict) or not isinstance(confirmation, dict), "EXTRACTION_LIVE_CONFIRMATION_MISSING")
         validated = validate_live_window(raw, window, predecessor_result=predecessor_result)
         expected = {key: raw[key] for key in ("window_id", "processing_declaration", "unresolved_block_ids")}
@@ -3227,9 +3380,9 @@ def _validate_normalized_window_result(result: dict, window: dict, *, predecesso
         unresolved = raw["unresolved_block_ids"]
     else:
         _fail(raw is not None or confirmation is not None, "EXTRACTION_EMPTY_WINDOW_CLAIM_INVALID")
-        validated = _validate_window({"reviewed_block_ids": [], "requirements": [], "format_chapters": [],
-                                      "format_status": "none_verified"}, window)
-        expected, unresolved, location = None, [], "no model call: empty frozen window"
+        validated = _validate_window(_local_window_candidate(window), window)
+        unresolved = budget_review["block_ids"] if budget_review else []
+        expected, location = None, _local_candidate_location(window)
     _fail(confirmation != expected or result.get("raw_model_candidate_location") != location or
           result.get("processing") != _window_processing_ledger(window, unresolved), "EXTRACTION_PROCESSING_LEDGER_MISMATCH")
     _fail(result.get("candidate") != _wire_candidate(validated) or result.get("validated") != validated,
@@ -3478,6 +3631,7 @@ def unresolved_source_review(windows, results):
     owners = {block["block_id"]: (window, block) for window in windows for block in window["blocks"]}
     covered = set()
     declared = {}
+    budget_pending = set()
     for result in results:
         validated = result["validated"]
         for item in [*validated["requirements"], *validated["format_chapters"]]:
@@ -3486,7 +3640,8 @@ def unresolved_source_review(windows, results):
                 if key in owners and owners[key][1]["text"].strip() and owners[key][1]["text"] in citation["quote"]:
                     covered.add(key)
         processing = result["processing"]
-        eligible = {entry["block_id"] for entry in processing["blocks"] if entry["status"] == "supplied"}
+        eligible = {entry["block_id"] for entry in processing["blocks"] if entry["status"] in {"supplied", "request_budget_review"}}
+        budget_pending.update(entry["block_id"] for entry in processing["blocks"] if entry["status"] == "request_budget_review")
         eligible.update(entry["block_id"] for entry in processing["deferred_context"])
         for key in (key for key in processing["unresolved_block_ids"] if key in eligible):
             declared.setdefault(key, []).append(result["window_id"])
@@ -3497,7 +3652,8 @@ def unresolved_source_review(windows, results):
                     and key not in {item["block_id"] for item in window.get("safe_skip_blocks", [])}
                     and not is_context_only(block)}
     return [{"reason": "unresolved_source_review", "block_id": key, "window_id": owners[key][0]["window_id"],
-             "declared_by_window_ids": declared[key]}
+             "declared_by_window_ids": declared[key],
+             **({"input_budget_reason": _REQUEST_INPUT_BUDGET_REASON} if key in budget_pending else {})}
             for key in sorted(declared.keys() - covered, key=lambda value: owners[value][1]["ordinal"])]
 
 
@@ -3562,6 +3718,10 @@ def extraction_window_payload(window: dict, window_config: dict) -> dict:
     if "document_map_context" in window:
         instructions += (" document_map_context仅用于判断结构和区分说明/模板/示例，引用仍须选择冻结原文。"
                          "示例图及其示例主体不提供本项目任何事实。")
+    if _REQUEST_BUDGET_PROJECTION in window:
+        instructions += (" request_budget_projection应用于原件不能再按块分窗时。表以完整rows及格网提供，省去等价TSV。"
+                         "表格条目row_parts按顺序列出原表block_id及从0起的行号，精确对应完整行选文。"
+                         "标题目录仅提供本窗目标和相邻标题，其余标题仍由各自目标窗处理。")
     if (any(block.get("illustration_source_use") for block in [*window["blocks"], *window.get("adjacent_context", [])]) or
             any(packet.get("illustration_source_uses") for packet in window.get("reference_context", {}).get("packets", []))):
         instructions += _ILLUSTRATION_INSTRUCTIONS
@@ -3584,17 +3744,41 @@ def extraction_window_payload(window: dict, window_config: dict) -> dict:
             "window": _model_window(window), "source_sha256": window["source_sha256"]}
 
 
+def _local_window_candidate(window):
+    return {"reviewed_block_ids": [block["block_id"] for block in window["blocks"]],
+            "requirements": [], "format_chapters": [], "format_status": "none_verified"}
+
+
+def _local_candidate_location(window):
+    if _REQUEST_BUDGET_REVIEW in window:
+        return "no model call: request input budget review"
+    return _EMPTY_CANDIDATE_LOCATION
+
+
 def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, predecessor_result=None) -> dict:
     """Execute one durable unit; this alone never declares the full N2 complete."""
     payload = extraction_window_payload(window, window_config)
 
     def execute():
+        budget_review = window.get(_REQUEST_BUDGET_REVIEW)
+        _fail(bool(budget_review) and (_REQUEST_INPUT_LIMIT not in window_config or not window.get("readable_source_review")),
+              "WINDOW_REQUEST_BUDGET_REVIEW_MISMATCH")
         _capture(ctx, "n2-window-partition", {"window_id": window["window_id"],
             "rule": (WHOLE_CLAUSES if window_config.get(CONTRACT_PACKING) == WHOLE_CLAUSES
                      else "native_pdf_chapter_then_bounded_capacity_v1"), "source_sha256": window["source_sha256"],
             "source_window_sha256": _hash(window), "window_config": payload["window_config"],
             "target_block_ids": [block["block_id"] for block in window["blocks"]],
             "scope": "one_window_not_whole_extraction_or_semantic_acceptance"})
+        if window["blocks"] and _REQUEST_INPUT_LIMIT in window_config:
+            chars, cap = _request_input_chars(payload), window_config[_REQUEST_INPUT_LIMIT]
+            if budget_review:
+                _fail(budget_review != {"reason": _REQUEST_INPUT_BUDGET_REASON, "input_chars": chars,
+                      "max_input_chars": cap, "block_ids": [block["block_id"] for block in window["blocks"]]} or chars <= cap,
+                      "WINDOW_REQUEST_BUDGET_REVIEW_MISMATCH")
+            else:
+                _fail(chars > cap, "WINDOW_REQUEST_INPUT_LIMIT_UNSATISFIABLE")
+            _capture(ctx, "n2-window-request-budget", {"window_id": window["window_id"], "input_chars": chars,
+                     "max_input_chars": cap, "disposition": _REQUEST_INPUT_BUDGET_REASON if budget_review else "within_limit"})
         # Deterministic source faults must stop before a paid request.
         try:
             _, _, _, clauses, proofs, table_rows = _window_source_catalogs(window)
@@ -3622,13 +3806,13 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         observer = getattr(ctx, "_observer", None)
         if observer is not None:
             observer.check()
-        processing = _window_processing_ledger(window, [])
+        processing = _window_processing_ledger(window, budget_review["block_ids"] if budget_review else [])
         source_selection = _normalize_source_selectors({}, window)[1]
         live_confirmation = None
         raw_model_candidate = None
         normalized_result = None
-        if not window["blocks"]:
-            candidate = {"reviewed_block_ids": [], "requirements": [], "format_chapters": [], "format_status": "none_verified"}
+        if not window["blocks"] or budget_review:
+            candidate = _local_window_candidate(window)
         else:
             validated_by_caller = []
             def validate_live(value):
@@ -3643,7 +3827,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
                 live_confirmation["raw_structured_candidate_sha256"] = _hash(value)
                 validated_by_caller.append(copy.deepcopy(result))
                 return result
-            candidate = call_json(ctx, "extract_requirements", window["window_id"], payload,
+            candidate = call_json(ctx, _EXTRACTION_TASK, window["window_id"], payload,
                                   validate_live)
             if validated_by_caller:
                 _fail(candidate != validated_by_caller[-1], "JSON_CALLER_VALIDATION_RESULT_MISMATCH")
@@ -3750,7 +3934,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         if inactive_hints["ignored_fields"]:
             _capture(ctx, "n2-inactive-reference-hints", {"window_id": window["window_id"], **inactive_hints})
         _capture(ctx, "n2-" + window["window_id"], {"candidate": candidate, "candidate_origin": "application_normalized",
-            "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else "no model call: empty frozen window",
+            "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else _local_candidate_location(window),
             "live_confirmation": live_confirmation,
             "raw_model_candidate": raw_model_candidate,
             "processing": processing, "inactive_reference_hints": inactive_hints,
@@ -3758,7 +3942,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         return {"window_id": window["window_id"], "unit_ids": window["unit_ids"],
                 "candidate": candidate, "candidate_origin": "application_normalized",
                 "format_status_scope": "window_target_blocks", "none_verified_means": "none_in_this_window",
-                "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else "no model call: empty frozen window",
+                "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else _local_candidate_location(window),
                 "raw_model_candidate": raw_model_candidate,
                 "live_confirmation": live_confirmation, "processing": processing, "inactive_reference_hints": inactive_hints,
                 "source_selection_normalization": source_selection,
@@ -3803,13 +3987,27 @@ def _parallel_contract_predecessor(ctx, window, predecessor):
 
 
 def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: dict, *, legacy_sources: bool = False,
-                         document_map_call=None) -> dict:
+                         document_map_call=None, request_max_input_chars: int | None = None) -> dict:
     """N2: extract every tender window, then merge only identical assertions."""
     manifest = _json(manifest)
     blocks, units, documents = _index(parsed, manifest)
     _fail(parsed.get("coverage", {}).get("required_complete") is False, "TENDER_READING_INCOMPLETE")
-    degrade = getattr(ctx, "execution_config", {}).get("run_purpose") == "default_automatic_chain"
-    window_config = extraction_window_config({CONTRACT_PACKING: WHOLE_CLAUSES, **config, "readable_source_review": True} if degrade else config)
+    degrade = getattr(ctx, "execution_config", {}).get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
+    window_options = {key: value for key, value in config.items() if key != _REQUEST_INPUT_LIMIT}
+    if degrade:
+        window_options = {CONTRACT_PACKING: WHOLE_CLAUSES, **window_options, "readable_source_review": True}
+        options = getattr(call_json, "options", {})
+        if not legacy_sources and not legacy_window_scope():
+            if options.get("mode") == "chat_completions":
+                cap = options.get("max_input_chars", _DEFAULT_REQUEST_INPUT_LIMIT)
+                _fail(request_max_input_chars is not None and request_max_input_chars != cap, "WINDOW_REQUEST_INPUT_LIMIT_INVALID")
+                request_max_input_chars = cap
+                if "max_input_chars" not in options:
+                    call_json = copy.copy(call_json)
+                    call_json.options = {**options, "max_input_chars": cap}
+            if request_max_input_chars is not None:
+                window_options[_REQUEST_INPUT_LIMIT] = request_max_input_chars
+    window_config = extraction_window_config(window_options)
     indexes = build_contract_clause_indexes(documents, blocks)
     _capture(ctx, "n2-contract-clause-indexes", {"items": indexes})
     _fail(bool(getattr(ctx, "_capture_failed", False)), "DIAGNOSTICS_CAPTURE_FAILED")

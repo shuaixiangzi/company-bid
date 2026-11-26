@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 from docx import Document
@@ -435,7 +436,8 @@ def _validate_files(package):
             raise RenderingError(f"attachment unreadable: {attachment.attachment_id}") from exc
 
 
-def _render_section_content(document, package, section, *, seen_attachment_groups=None):
+def _render_section_content(document, package, section, *, seen_attachment_groups=None,
+                            generated_headings=None):
     """Render the same editable content in its declared destination document."""
     style = package.style
     issues = {issue.issue_id: issue for issue in package.issues}
@@ -446,7 +448,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                        for row in block.table.rows for cell in row for ref in cell.issue_refs}
     for block in section.blocks:
         if isinstance(block, HeadingBlock):
-            document.add_paragraph(block.text, f"Heading {block.level}")
+            heading = document.add_paragraph(block.text, f"Heading {block.level}")
+            if generated_headings is not None and block.requirement_refs:
+                generated_headings.append((heading, block.requirement_refs, False))
         elif isinstance(block, ParagraphBlock):
             # Content provenance does not change the house body indentation.
             # Prescribed source geometry is rendered separately before this path.
@@ -493,6 +497,72 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             _issue_text(_plain(document, "", style), issues[issue_id], style)
 
 
+def _heading_key(text):
+    return " ".join(text.split())
+
+
+def _heading_source_pages(requirements, sources):
+    tender = [sources[ref] for item in requirements for ref in item.source_refs if sources[ref].kind == "tender"]
+    if len({(item.path, item.sha256) for item in tender}) != 1:
+        return ""
+    ranges = set()
+    for source in tender:
+        # A scoped quotation can extend through a later physical PDF page.
+        start = re.match(r"pdf/page\[(\d+)\](?=/|;|$)", source.locator)
+        if start:
+            first = int(start[1])
+            end = re.search(r";\s*through=pdf/page\[(\d+)\](?=/|;|$)", source.locator)
+            last = int(end[1]) if end else first
+            if first > 0 and last >= first:
+                ranges.add((first, last))
+    spans = []
+    for first, last in sorted(ranges):
+        if spans and first <= spans[-1][1] + 1:
+            spans[-1] = (spans[-1][0], max(last, spans[-1][1]))
+        else:
+            spans.append((first, last))
+    if not spans:
+        return ""
+    positions = "、".join(str(first) if first == last else f"{first}–{last}" for first, last in spans)
+    return f"原件第{positions}页"
+
+
+def _disambiguate_generated_headings(document, package, generated_headings):
+    """Qualify repeated presentation labels before the Word TOC field reads them."""
+    displayed = Counter(_heading_key(p.text) for p in document.paragraphs
+                        if p.style.name in {"Heading 1", "Heading 2", "Heading 3"})
+    requirements = {item.requirement_id: item for item in package.requirements}
+    sources = {item.source_id: item for item in package.sources}
+    repeated = []
+    for paragraph, refs, section_heading in generated_headings:
+        key = _heading_key(paragraph.text)
+        if displayed[key] < 2:
+            continue
+        related = [requirements[ref] for ref in refs]
+        # R-FORM carries the prescribed heading citation even for a form whose
+        # native layout could not be rendered. A complete quotation is also kept.
+        if any(_heading_key(item.text) == key or (section_heading and item.requirement_id.startswith("R-FORM-"))
+               for item in related):
+            continue
+        repeated.append((paragraph, key, _heading_source_pages(related, sources)))
+
+    by_location = Counter((key, location) for _, key, location in repeated)
+    ordinals = Counter()
+    used = set(displayed)
+    for paragraph, key, location in repeated:
+        suffix = f"（{location}）"
+        counter_key = (key, location)
+        if not location or by_location[counter_key] > 1 or _heading_key(paragraph.text + suffix) in used:
+            prefix = f"{location}，" if location else ""
+            while True:
+                ordinals[counter_key] += 1
+                suffix = f"（{prefix}第{ordinals[counter_key]}项）"
+                if _heading_key(paragraph.text + suffix) not in used:
+                    break
+        paragraph.add_run(suffix)
+        used.add(_heading_key(paragraph.text))
+
+
 def _render_bid(package):
     document = _base_document(package, package.title)
     style = package.style
@@ -511,6 +581,7 @@ def _render_bid(package):
     _page_furniture(body_page, style, numbered=True)
     body_sections_seen = 0
     seen_attachment_groups = set()
+    generated_headings = []
     native_page = False
     prior_partial = None
     for section in package.sections:
@@ -538,7 +609,8 @@ def _render_bid(package):
                 _page_furniture(page, style, numbered=True)
                 continuation = section.model_copy(update={"blocks": remaining, "native_format": None})
                 _render_section_content(document, package, continuation,
-                                        seen_attachment_groups=seen_attachment_groups)
+                                        seen_attachment_groups=seen_attachment_groups,
+                                        generated_headings=generated_headings)
             body_sections_seen += 1
             native_page = not bool(remaining)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -553,8 +625,11 @@ def _render_bid(package):
         elif body_sections_seen and (section.level == 1 or section.start_on_new_page):
             document.add_page_break()
         body_sections_seen += 1
-        document.add_paragraph(section.title, f"Heading {section.level}")
-        _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups)
+        heading = document.add_paragraph(section.title, f"Heading {section.level}")
+        generated_headings.append((heading, section.requirement_refs, True))
+        _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
+                                generated_headings=generated_headings)
+    _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
 
