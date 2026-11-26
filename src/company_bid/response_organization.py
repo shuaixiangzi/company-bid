@@ -107,6 +107,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
     # Keep the format section's original application identity.
     from .extraction import _id
     format_sections = {_id("SEC-", f["format_id"]): f for f in formats}
+    cover_ids = {section_id for section_id, chapter in format_sections.items()
+                 if chapter.get("source_role") == "prescribed_cover"}
     before = {s["section_id"]: copy.deepcopy(s) for s in sections}
     main, review, changes, new_sections = [], [], [], []
 
@@ -246,7 +248,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         text = details.get(rid, known[rid])["text"]
         target = subgroups.get(topic_for(text)) or family
         if target is None:
-            targets = [s for s in main if rid in s["requirement_refs"]]
+            targets = [s for s in main if rid in s["requirement_refs"] and s["section_id"] not in cover_ids]
             if len(targets) != 1:
                 continue
             target = targets[0]

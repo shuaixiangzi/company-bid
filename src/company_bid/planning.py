@@ -2007,6 +2007,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             # even if no semantic requirement was extracted beside its heading.
             structural_citation = chapter["citation"]
             if chapter.get("source_role") == "prescribed_cover":
+                if degrade:
+                    refs = [ref for ref in refs if details[ref]["response_mode"] in {"fixed_text", "procedure"}]
                 cover_ids = [item["block_id"] for item in chapter["cover_source_proof"]["members"]]
                 first = blocks[cover_ids[0]]
                 structural_citation = _citation({"source_id": first["source_id"], "block_id": cover_ids[0],

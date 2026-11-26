@@ -104,3 +104,21 @@ def test_cover_cannot_absorb_foreign_template_content(tmp_path):
     _, _, errors = _format_plan(extracted, blocks, documents)
     assert any(item["reason"] == "prescribed_cover_source_incomplete" for item in errors)
 
+
+def test_default_cover_never_becomes_the_owner_of_a_proof_requirement(tmp_path):
+    def include_incompatible_link(raw):
+        for chapter in raw["format_chapters"]:
+            if chapter["title"] == COVER[0]:
+                raw["requirements"].append({"citation": {"block_ids": ["COVER2"]}, "category": "qualification",
+                    "response_mode": "attachment", "format_status": "prescribed", "format_title": COVER[0]})
+                chapter["requirement_indices"] = [0]
+
+    manifest, parsed, extracted = cover_case(tmp_path, include_incompatible_link)
+    ctx = Context()
+    ctx.execution_config = {"run_purpose": "default_automatic_chain"}
+    planned = plan_bid(ctx, extracted, parsed, manifest, no_call, {})
+    cover = next(item for item in planned["sections"] if item["section_id"] == planned["prescribed_cover_section_id"])
+    proof = next(item for item in planned["requirements"] if item["response_mode"] == "attachment")
+    assert proof["requirement_id"] not in cover["requirement_refs"] and not cover["attachment_refs"]
+    assert any(proof["requirement_id"] in item["requirement_refs"] for item in planned["sections"] if item is not cover)
+
