@@ -182,7 +182,7 @@ class _LiveWindowResponse(_Strict):
         description="仅根级窗口的实际响应格式：specified必须有非空format_chapters；仅提及其它页格式时不得选specified。none_verified=none_in_this_window，非全书无格式；其它页catalog不构成本窗unread。此枚举不能填入requirements[].format_status；单条未指定格式用not_prescribed。")
 
 
-def source_selected_output_contract() -> dict:
+def source_selected_output_contract(*, allow_parent_context=False) -> dict:
     """Live wire schema: select frozen sources; the application copies text.
 
     The more permissive internal model remains compatible with old explicit
@@ -197,6 +197,13 @@ def source_selected_output_contract() -> dict:
     citation["properties"]["block_ids"]["description"] = "按原顺序选择1～24个已有canonical块ID；单块也须列出。应用从首ID的冻结来源派生坐标，不猜测或修正ID。"
     citation["properties"]["clause_id"]["description"] = "可选；仅technical/writing选择source_clause_catalog中的clause_id及其完整block_ids，坐标由应用从冻结来源派生；不得自造条款ID或截取文本。"
     citation["properties"]["table_row_id"]["description"] = "可选；选择source_table_row_catalog中的table_row_id及其完整block_ids，坐标由应用从冻结来源派生；不得与clause_id混用或拆掉续行、勾选及条件，不用于格式章节锚点。"
+    if allow_parent_context:
+        citation.pop("required")
+        citation["oneOf"] = [{"required": ["block_ids"]}, {"required": ["body_block_ids", "parent_context_block_ids"]}]
+        citation["properties"]["body_block_ids"] = {"type": "array", "minItems": 1, "maxItems": 24,
+            "items": {"type": "string"}, "description": "同一条义务的连续正文块。"}
+        citation["properties"]["parent_context_block_ids"] = {"type": "array", "minItems": 1, "maxItems": 12,
+            "items": {"type": "string"}, "description": "允许在要求中单独引用正文之前的连续共同前提，不作为正文标签的来源。"}
     citation["additionalProperties"] = False
     schema["$defs"]["_Requirement"]["allOf"] = [
         {"if": {"properties": {"response_mode": {"const": mode}}, "required": ["response_mode"]},
@@ -1646,6 +1653,60 @@ def _label_grounding(requirement, available, window, *, allow_native_cell_join=T
     return result
 
 
+def _normalize_readable_labels(requirement, available, window):
+    from .grounding import match_grounded_span_normalized
+
+    citation = requirement["citation"]
+    quote = citation["quote"]
+    _, cells = _attachment_table_intervals(citation, available)
+    intervals = list(cells)
+    verified_edges = set()
+    for edge in window.get("native_pdf_line_edges", []):
+        ids, boxes = edge.get("blocks", []), edge.get("boxes", [])
+        _fail(len(ids) != 2 or len(boxes) != 2 or any(key not in available for key in ids), "NATIVE_LINE_JOIN_EVIDENCE_INVALID")
+        left, right = ({**available[key], "bbox": box} for key, box in zip(ids, boxes, strict=True))
+        _fail(_native_pdf_line_edge(left, right, edge.get("column_right"), window.get("source_sha256"),
+                                   window.get("source_format")) != edge, "NATIVE_LINE_JOIN_EVIDENCE_INVALID")
+        verified_edges.add(tuple(ids))
+    if not citation.get("table_row_parts"):
+        offset = -citation["start"]
+        previous = None
+        for key in citation.get("block_ids") or [citation["block_id"]]:
+            block = available[key]
+            end = offset + len(block["text"])
+            if block["kind"] == "paragraph":
+                if (previous, key) in verified_edges:
+                    intervals[-1] = (intervals[-1][0], end)
+                else:
+                    intervals.append((offset, end))
+            previous = key
+            offset = end + 1
+    grounding, warnings = [], []
+    for field in ("required_fact_labels", "attachment_keywords", "reference_keywords"):
+        kept = []
+        for label_index, label in enumerate(requirement[field]):
+            matches = []
+            for left, right in intervals:
+                start, end = max(0, left), min(len(quote), right)
+                if start >= end:
+                    continue
+                matches.extend({"raw_start": start + match.raw_start, "raw_end": start + match.raw_end,
+                                "match_basis": match.match_basis}
+                               for match in match_grounded_span_normalized(quote[start:end], label))
+            if not matches:
+                warnings.append({"field": field, "label_index": label_index, "label": label,
+                                 "reason": "derived_label_not_grounded_in_selected_source"})
+                continue
+            matches.sort(key=lambda item: (item["raw_start"], item["raw_end"]))
+            grounding.append({"field": field, "label_index": len(kept), "label": label,
+                              "basis": "selected_text_whitespace_v1", "matches": matches})
+            kept.append(label)
+        requirement[field] = kept
+    citation["label_grounding"] = grounding
+    if warnings:
+        citation["ungrounded_label_warnings"] = warnings
+
+
 def _guard_heading_only_requirement(requirement, available, safe_skips, *, reviewed_operative=None):
     citation = requirement["citation"]
     ids = citation.get("block_ids") or [citation["block_id"]]
@@ -1919,7 +1980,10 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
                           index == response_cell_reflow["proof"]["candidate_index"] else None)
             label_wrap = (reviewed_label_wrap if reviewed_label_wrap is not None and
                           index == reviewed_label_wrap["candidate_index"] else None)
-            if label_wrap is not None:
+            if window.get("readable_source_review"):
+                _normalize_readable_labels(requirement, available, window)
+                grounding = requirement["citation"]["label_grounding"]
+            elif label_wrap is not None:
                 grounding = _label_grounding(requirement, available, window, response_cell_reflow=cell_proof,
                                              reviewed_label_wrap=label_wrap)
             elif cell_proof is not None:
@@ -2056,6 +2120,24 @@ def _normalize_source_selectors(raw: dict, window: dict) -> tuple[dict, dict]:
             citation = item.get("citation") if isinstance(item, dict) else None
             if not isinstance(citation, dict):
                 continue
+            if "body_block_ids" in citation or "parent_context_block_ids" in citation:
+                _fail(not window.get("readable_source_review") or candidate_type != "requirement" or
+                      "block_ids" in citation or any(key in citation for key in coordinates), "CITATION_PARENT_SELECTOR_INVALID")
+                parents = citation.pop("parent_context_block_ids", None)
+                body = citation.pop("body_block_ids", None)
+                _fail(not isinstance(parents, list) or not 1 <= len(parents) <= 12 or
+                      not isinstance(body, list) or not 1 <= len(body) <= 24 or
+                      any(not isinstance(key, str) or key not in available for key in [*parents, *body]),
+                      "CITATION_PARENT_SELECTOR_INVALID")
+                first = available[parents[0]]
+                _fail(any(available[key]["source_id"] != first["source_id"] for key in [*parents, *body]) or
+                      any(available[key]["kind"] != "paragraph" for key in parents) or
+                      max(available[key]["ordinal"] for key in parents) >= min(available[key]["ordinal"] for key in body),
+                      "CITATION_PARENT_SELECTOR_INVALID")
+                proof = _citation({**{key: first[key] for key in coordinates}, "block_ids": parents}, available,
+                                  {row["block_id"]: row for row in window.get("safe_skip_blocks", [])})
+                record.setdefault("parent_contexts", []).append({"candidate_index": index, "citation": proof})
+                citation["block_ids"] = body
             present = [key in citation for key in coordinates]
             if all(present):
                 continue  # Legacy coordinates must pass their original exact guard.
@@ -3007,7 +3089,7 @@ def validate_live_window(raw: dict, window: dict, *, predecessor_result=None) ->
                         if "quote" in item["citation"]:
                             error = PlanningError("LIVE_CITATION_QUOTE_FORBIDDEN")
                             raise _candidate_error(error, item, "requirement" if field == "requirements" else "format_chapter", index, "citation.quote")
-    normalized, _ = _normalize_source_selectors(raw, window)
+    normalized, source_selection = _normalize_source_selectors(raw, window)
     data = _validate_response_schema(normalized, _LiveWindowResponse)
     _fail(data["window_id"] != window["window_id"], "LIVE_WINDOW_ID_MISMATCH")
     unresolved = data["unresolved_block_ids"]
@@ -3081,6 +3163,8 @@ def validate_live_window(raw: dict, window: dict, *, predecessor_result=None) ->
     validated = _validate_window(internal, window, reviewed_scoring_rows=reviewed_rows, response_cover=cover,
                                  response_review_table=review_table, response_letter=letter,
                                  response_cell_reflow=cell_reflow, reviewed_label_wrap=label_wrap, reviewed_operative=operative)
+    for context in source_selection.get("parent_contexts", []):
+        validated["requirements"][context["candidate_index"]]["citation"]["parent_context"] = context["citation"]
     _response_review_table_merge_projection(validated, window, review_table)
     _contract_performance_record_resolution(raw, window, validated=validated)
     if continuation is not None:
@@ -3455,7 +3539,7 @@ def extraction_window_payload(window: dict, window_config: dict) -> dict:
                                    NATIVE_REVIEWED_LABEL_WRAP_CONFIG_KEY, CONTRACT_ANNEX_LIST_CONFIG_KEY,
                                    CONTRACT_OPERATIVE_LINE_CONFIG_KEY, CONTRACT_PERFORMANCE_RECORD_CONFIG_KEY,
                                    CONTRACT_ANNEX_PREDECESSOR_CONFIG_KEY, CONTRACT_ANNEX_NUMBERED_ITEMS_CONFIG_KEY}}
-    contract = source_selected_output_contract()
+    contract = source_selected_output_contract(allow_parent_context=bool(window.get("readable_source_review")))
     if source_item_review.CATALOG in window:
         contract["properties"][source_item_review.CLAIMS] = source_item_review.claim_schema()
         instructions += " 对source_items_to_review逐项用source_item_scopes标出适用岗位，关联本窗实际处理该条的要求。不能判断的岗位留空，不得将资格、评分或共同备注相互代用。"
@@ -3506,6 +3590,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         source_selection = _normalize_source_selectors({}, window)[1]
         live_confirmation = None
         raw_model_candidate = None
+        normalized_result = None
         if not window["blocks"]:
             candidate = {"reviewed_block_ids": [], "requirements": [], "format_chapters": [], "format_status": "none_verified"}
         else:
@@ -3528,6 +3613,8 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
                 _fail(candidate != validated_by_caller[-1], "JSON_CALLER_VALIDATION_RESULT_MISMATCH")
             else:
                 candidate = validate_live(candidate)
+            if window.get("readable_source_review"):
+                normalized_result = candidate
             # The supplied caller is not trusted to have invoked validate.
             # A validator's enriched citations are stripped to the wire
             # fields so the same check works with either caller convention.
@@ -3542,7 +3629,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         operative = _contract_operative_line_resolution(raw_model_candidate, window)
         effective_label_wrap = (operative and operative["original_label_wrap"]) or (annex_list and annex_list["original_label_wrap"]) or label_wrap
         reviewed_rows = row_resolution["proof"]["rows"] if row_resolution is not None else []
-        validated = _validate_window(candidate, window, reviewed_scoring_rows=reviewed_rows, response_cover=cover,
+        validated = normalized_result if normalized_result is not None else _validate_window(candidate, window, reviewed_scoring_rows=reviewed_rows, response_cover=cover,
                                      response_review_table=review_table, response_letter=letter,
                                      response_cell_reflow=cell_reflow, reviewed_label_wrap=effective_label_wrap,
                                      reviewed_operative=operative)
@@ -3685,7 +3772,7 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     blocks, units, documents = _index(parsed, manifest)
     _fail(parsed.get("coverage", {}).get("required_complete") is False, "TENDER_READING_INCOMPLETE")
     degrade = getattr(ctx, "execution_config", {}).get("run_purpose") == "default_automatic_chain"
-    window_config = extraction_window_config({**config, "readable_source_review": True} if degrade else config)
+    window_config = extraction_window_config({CONTRACT_PACKING: WHOLE_CLAUSES, **config, "readable_source_review": True} if degrade else config)
     indexes = build_contract_clause_indexes(documents, blocks)
     _capture(ctx, "n2-contract-clause-indexes", {"items": indexes})
     _fail(bool(getattr(ctx, "_capture_failed", False)), "DIAGNOSTICS_CAPTURE_FAILED")
@@ -4100,7 +4187,8 @@ def _wire_candidate(candidate: dict) -> dict:
         if isinstance(item.get("citation"), dict):
             item["citation"] = {key: value for key, value in item["citation"].items()
                                 if key not in {"unit_id", "page", "start", "end", "quote_sha256", "basis", "cell_refs",
-                                               "end_locator", "pages", "skipped_block_ids", "label_grounding",
+                                               "end_locator", "pages", "skipped_block_ids", "label_grounding", "parent_context",
+                                               "ungrounded_label_warnings",
                                                "clause_proof_sha256", "parent_quote_sha256", "table_continuation_proof_sha256", "block_parts",
                                                "table_row_parts", "table_row_parents", "table_row_proof_sha256"}}
     return candidate

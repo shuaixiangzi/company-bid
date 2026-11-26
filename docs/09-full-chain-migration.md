@@ -1310,3 +1310,9 @@ v95 开账 4.0931001 USD，累计新增 0.2809281 USD。收账 4.3740282 / 6.22 
 酒泉 100 页材料匹配与规划到达 `ok_with_issues`。计划含 518 条要求（含原格式和待核位置派生项）、495 个章节、118 个写作任务、11 张表。46 个格式疑点均保留引用和待核处置，其中 34 个未归属段落、2 个未定位标题、2 个窗口格式疑点、3 个标题歧义、5 个表式回指未定。涉及第 31～43 页中的 10 页。冻结材料 0 条，采用附件 0 件。本次未出酒泉 Word，模型和 OCR 调用均为零。
 
 证据 `.local/n2-root-cause-audit/generalized-format-preflight-release.private.local.json`，SHA-256 `2a99016fcc95180bbb336cd691c6e84e0a4ff05c40096c11d5592ad1ab01522e`。复验使用脚本参数 `--runtime .local/v74-second/runtime --run 30c24ba968a94522baaaa47c872295e3 --frozen-plan .local/v78/frozen/requests.private.local.json --output <新的受控证据路径>`。旧版状态和结果继续用于历史审计。
+
+### Phase A3　选文字符区间与分窗
+
+新任务优先给完整编号合同及附件条款留出窗口空间。软换行/空白匹配返回实际引文中的全部命中和字符起止。原生段落折行只在已核实的行连接内匹配，原生表格按单元格隔开。同一要求可选择两段分别连续的共同前提与正文，并分别存原文。匹配失败的衍生标签保留在受控警告中，原候选和引文不变。
+
+`python -m pytest -q tests/test_grounding_whitespace.py tests/test_deferred_context_closure.py tests/test_contract_clause_packing.py tests/test_clause_citations.py tests/test_native_table_cell_label_grounding.py` 89 项通过。覆盖数字、单位、否定、跨行列、跨窗与原引用兼容，模型和 OCR 调用均为零。旧窗口继续使用各自冻结配置。
