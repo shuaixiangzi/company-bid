@@ -93,13 +93,17 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
         return JsonTaskGateway(options, value.get("recorded_candidates", {}))
 
     def structure_gateway(caller, prefix):
-        if caller.options.get("mode") == "chat_completions" or any(key.startswith(prefix + ":") for key in caller.recorded):
+        if caller.options.get("mode") == "chat_completions" or any(
+                key.startswith(prefix + ":") for key in getattr(caller, "recorded", {})):
             return caller
         return None
 
     def extract(ctx, value):
         from .extraction import extract_requirements
         caller = gateway(ctx, value)
+        diagnostic = caller.options.get("mode") == "diagnostic_mixed"
+        if diagnostic:
+            caller.preflight(ctx, value)
         document_map_call = structure_gateway(caller, "build_document_map")
         if document_map_call is not None and ctx.execution_config.get("run_purpose") == "default_automatic_chain":
             limit = ctx.execution_config.get("extraction", {}).get("document_map_max_input_chars", 30000)
@@ -109,9 +113,6 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
         if SOURCE_REUSE_KEY in ctx.execution_config:
             from .frozen_source_reuse import reuse_frozen_extraction
             return reuse_frozen_extraction(ctx, value, document_map_call=document_map_call)
-        diagnostic = caller.options.get("mode") == "diagnostic_mixed"
-        if diagnostic:
-            caller.preflight(ctx, value)
         extracted = extract_requirements(ctx, value["parsed"], value["manifest"], caller,
                                          ctx.execution_config.get("extraction", {}), legacy_sources=legacy_sources,
                                          document_map_call=document_map_call)

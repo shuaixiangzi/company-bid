@@ -40,7 +40,8 @@ def format_review_findings(errors, blocks, requirements, formats, windows):
         if not ids:
             ids.update(candidate["block_id"] for candidate in candidates)
         ids = sorted(ids, key=lambda key: blocks[key]["ordinal"])
-        basis = (row["reason"], rid, tuple(ids), tuple(format_ids))
+        candidate_review = row.get("candidate_source_review_pending") is True
+        basis = (row["reason"], rid, tuple(ids), tuple(format_ids), candidate_review)
         if basis in seen:
             continue
         seen.add(basis)
@@ -57,11 +58,14 @@ def format_review_findings(errors, blocks, requirements, formats, windows):
         budget_review = row["reason"] == "unresolved_source_review" and row.get("input_budget_reason") == "request_input_budget_limit"
         if budget_review:
             title, action = "原文超出单次提取容量，待人工核对", "对照完整原文确认要求、适用条件及响应位置。"
+        if candidate_review:
+            title, action = "原文要求与响应位置待核", "对照完整原文核对适用条件，并确认正文、表格或证明落点。"
         findings.append({"finding_id": f"F-{len(findings) + 1:03d}", "reason": row["reason"], "status": "needs_human_confirm",
                          "title": title, "action": action,
                          "requirement_refs": [rid] if rid else [], "section_ids": [], "source_refs": [],
                          "source_block_ids": ids, "locations": locations, "candidates": candidates,
                          **({"input_budget_reason": row["input_budget_reason"]} if budget_review else {}),
+                         **({"candidate_source_review_pending": True} if candidate_review else {}),
                          "quote": "\n".join(location["text"] for location in locations if location["text"].strip())})
     return findings
 
@@ -73,7 +77,7 @@ def unowned_format_groups(findings, owned, blocks):
         "format_content_outside_structural_boundary", "unread_editable_format_image",
         "self_authored_commitment_scope_unresolved", "format_region_has_no_grounded_chapter",
         "unresolved_source_review", "heading_only_constraint_review",
-    } and item.get("input_budget_reason") != "request_input_budget_limit"
+    } and item.get("input_budget_reason") != "request_input_budget_limit" and not item.get("candidate_source_review_pending")
         for key in item["source_block_ids"] if key not in owned}
     groups = []
     for key in sorted(orphaned, key=lambda key: blocks[key]["ordinal"]):

@@ -11,7 +11,7 @@ import hashlib
 import re
 from collections import Counter, defaultdict
 
-from .extraction import _index, _pdf_footer_skips, _raw_grid
+from .extraction import _index, _raw_grid, _source_safe_skips
 from .storage import digest
 from .table_continuations import build_table_continuations, build_table_row_catalog
 
@@ -134,7 +134,7 @@ def _destinations(package, rid):
     return result
 
 
-def build_source_response_audit(parsed: dict, manifest: dict, package: dict) -> dict:
+def build_source_response_audit(parsed: dict, manifest: dict, package: dict, *, readable_source_review=False) -> dict:
     """Build from authenticated N1 and validated N4; caller captures privately.
 
     The function deliberately reports unmapped source text, not 'missing
@@ -164,7 +164,7 @@ def build_source_response_audit(parsed: dict, manifest: dict, package: dict) -> 
                 "unit_id": unit["unit_id"], "locator": unit["locator"], "page": unit.get("page"),
                 "block_count": len(unit.get("blocks", [])), "reading_status": status,
                 "disposition": disposition, "errors": errors})
-    footers = _pdf_footer_skips(blocks)
+    footers = _source_safe_skips(blocks, documents, readable_source_review=readable_source_review)
     row_catalog = []
     for document in documents:
         members = [b for b in blocks.values() if b["source_id"] == document["source_id"]]
@@ -256,7 +256,8 @@ def build_source_response_audit(parsed: dict, manifest: dict, package: dict) -> 
                     "unquoted_ranges": [{"start": a, "end": b, "text": text[a:b]} for a, b in ranges],
                     "semantic_review": "not_checked"}
             if block["block_id"] in footers:
-                item["footer_proof"] = footers[block["block_id"]]
+                proof = footers[block["block_id"]]
+                item["header_proof" if proof["status"] == "skipped_page_header" else "footer_proof"] = proof
             if block.get("read_disposition"):
                 item["read_disposition"] = block["read_disposition"]
             result.append(item)

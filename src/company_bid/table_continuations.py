@@ -12,6 +12,8 @@ import math
 import re
 from decimal import Decimal
 
+from .pdf_running_chrome import FOOTER_STATUS, HEADER_STATUS, checked_running_chrome_proof
+
 
 _HEADER = ["条款号", "条款名称", "编列内容"]
 _RULE = "native_pdf_table_continuation_v1"
@@ -87,30 +89,20 @@ def _grid(block: dict, source_id: str, boundary: str):
 
 def _footer(block: dict, evidence: dict, source_id: str, left_page: int):
     """Consume a pre-proved footer; never infer a skip from numeric text alone."""
-    if not isinstance(evidence, dict):
-        return None
-    stable = ("source_id", "block_id", "locator", "kind", "page", "status", "printed_page", "rule", "reason", "evidence_pages")
-    if any(key not in evidence for key in stable):
-        return None
-    pages, printed = evidence["evidence_pages"], evidence["printed_page"]
-    if (block.get("source_id") != source_id or block.get("kind") != "paragraph" or
-            block.get("origin") != "native" or block.get("read_disposition") or
-            block.get("page") != left_page or
-            any(evidence[key] != block.get(key) for key in ("source_id", "block_id", "locator", "kind", "page")) or
-            evidence["status"] != "skipped_page_footer" or evidence["rule"] != "pdf-page-footer-v1" or
-            evidence["reason"] != "bottommost_numeric_line_in_consistent_page_sequence" or
-            type(printed) is not int or not isinstance(pages, list) or len(pages) < 3 or
-            any(type(page) is not int or page < 1 for page in pages) or pages != sorted(set(pages)) or left_page not in pages):
-        return None
-    if not isinstance(block.get("text"), str):
-        return None
-    text = block["text"].strip()
-    number = re.fullmatch(r"[-－—]?\s*(\d{1,4})\s*[-－—]?", text)
-    if not number or int(number[1]) != printed:
-        return None
-    proof = {key: evidence[key] for key in stable}
+    proof = checked_running_chrome_proof(block, evidence, source_id, left_page, FOOTER_STATUS)
+    return _skip_member(block, proof, "footer") if proof is not None else None
+
+
+def _skip_member(block, proof, role):
     return {"block_id": block["block_id"], "locator": block["locator"], "ordinal": block["ordinal"],
-            "text_sha256": _text_hash(block["text"]), "footer_proof": proof, "footer_proof_sha256": _hash(proof)}
+            "text_sha256": _text_hash(block["text"]), f"{role}_proof": proof, f"{role}_proof_sha256": _hash(proof)}
+
+
+def _boundary_skip(block, evidence, source_id, left_page):
+    if block.get("page") == left_page:
+        return _footer(block, evidence, source_id, left_page)
+    proof = checked_running_chrome_proof(block, evidence, source_id, left_page + 1, HEADER_STATUS)
+    return _skip_member(block, proof, "header") if proof is not None else None
 
 
 def _scoring_header(row: list):
@@ -265,10 +257,11 @@ def _scoring_continuations(document: dict, body: list, safe_skips: dict) -> list
             continue
         following, skipped = index + 1, []
         while following < len(body) and body[following].get("kind") != "table":
-            footer = _footer(body[following], safe_skips.get(body[following]["block_id"]), document["source_id"], left["page"])
-            if footer is None:
+            chrome = _boundary_skip(body[following], safe_skips.get(body[following]["block_id"]),
+                                    document["source_id"], left["page"])
+            if chrome is None:
                 break
-            skipped.append(footer)
+            skipped.append(chrome)
             following += 1
         if following >= len(body):
             continue
@@ -310,7 +303,7 @@ def build_table_continuations(document: dict, source_blocks: list[dict], safe_sk
     """Return reproducible two-table proofs, or no proof for unknown structure.
 
     ``source_blocks`` may be a bounded window, but every intervening ordinal
-    must be present. ``safe_skips`` comes from the frozen reader footer proof;
+    must be present. ``safe_skips`` comes from the frozen running chrome proof;
     it is not a model-provided instruction. No block coordinates are needed.
     """
     source_id, source_hash = document.get("source_id"), document.get("sha256")
@@ -334,10 +327,11 @@ def build_table_continuations(document: dict, source_blocks: list[dict], safe_sk
         following = index + 1
         skipped = []
         while following < len(body) and body[following].get("kind") != "table":
-            footer = _footer(body[following], safe_skips.get(body[following]["block_id"]), source_id, left["page"])
-            if footer is None:
+            chrome = _boundary_skip(body[following], safe_skips.get(body[following]["block_id"]),
+                                    source_id, left["page"])
+            if chrome is None:
                 break
-            skipped.append(footer)
+            skipped.append(chrome)
             following += 1
         if following >= len(body):
             continue
@@ -469,9 +463,9 @@ def _build_front_matter_row_catalog(document: dict, source_blocks: list[dict], c
                 reserved.add((ids[0], len(blocks[ids[0]]["rows"]) - 1))
             reserved.add((ids[1], 1))
         for skip in proof.get("skipped_blocks", []) if isinstance(proof.get("skipped_blocks", []), list) else []:
-            footer = skip.get("footer_proof") if isinstance(skip, dict) else None
-            if isinstance(footer, dict) and isinstance(footer.get("block_id"), str):
-                safe_skips[footer["block_id"]] = footer
+            chrome = (skip.get("footer_proof") or skip.get("header_proof")) if isinstance(skip, dict) else None
+            if isinstance(chrome, dict) and isinstance(chrome.get("block_id"), str):
+                safe_skips[chrome["block_id"]] = chrome
     # Rebuild from frozen metadata so a stale or fabricated row/parent proof
     # cannot turn a half-clause into a selectable catalog entry.
     rebuilt = build_table_continuations(document, body, safe_skips)
@@ -548,9 +542,9 @@ def _rebuild_given_continuations(document: dict, body: list, continuations: list
             continue
         skipped = proof.get("skipped_blocks", [])
         for skip in skipped if isinstance(skipped, list) else []:
-            footer = skip.get("footer_proof") if isinstance(skip, dict) else None
-            if isinstance(footer, dict) and isinstance(footer.get("block_id"), str):
-                safe_skips[footer["block_id"]] = footer
+            chrome = (skip.get("footer_proof") or skip.get("header_proof")) if isinstance(skip, dict) else None
+            if isinstance(chrome, dict) and isinstance(chrome.get("block_id"), str):
+                safe_skips[chrome["block_id"]] = chrome
     return [proof for proof in build_table_continuations(document, body, safe_skips) if proof in continuations]
 
 

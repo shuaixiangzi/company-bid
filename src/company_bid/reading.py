@@ -28,7 +28,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pypdf import PdfReader
 
-from .chain_purpose import DIAGNOSTIC_PURPOSES
+from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES
 from .pdf_table_geometry import discover_pdf_tables, embedded_pdf_glyph_measurements, object_box
 from .pdf_text_lines import horizontal_matrix as _horizontal_matrix, native_baseline_tops, pdf_page_text_lines, projected_chars
 from .reading_source_review import (KIND as _SOURCE_REVIEW_KIND, VERSION as _SOURCE_REVIEW_VERSION,
@@ -822,21 +822,85 @@ def _xml_root(blob):
     return parse_xml(blob)
 
 
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+_VML = "{urn:schemas-microsoft-com:vml}"
+_EMPTY_VML_IMAGE = "{urn:schemas-microsoft-com:office:office}title"
+_DOCX_REL_PREFIX = qn("r:id").split("}", 1)[0] + "}"
+
+
+def _docx_textbox_tree(element):
+    return (element.tag, frozenset(element.attrib.items()), element.text,
+            tuple(_docx_textbox_tree(child) for child in element))
+
+
+def _docx_equivalent_textbox_branches(alternate):
+    """Prove a modern Word textbox and its VML alternate carry one payload."""
+    if [child.tag for child in alternate] != [_MC + "Choice", _MC + "Fallback"]:
+        return None
+    choice, fallback = alternate
+    requires = choice.get("Requires", "").split()
+    if (len(requires) != 1 or choice.nsmap.get(requires[0]) != _WPS or
+            [child.tag for child in choice] != [qn("w:drawing")] or
+            [child.tag for child in fallback] != [qn("w:pict")]):
+        return None
+    drawing, picture = choice[0], fallback[0]
+    if (len(drawing) != 1 or drawing[0].tag not in {qn("wp:anchor"), qn("wp:inline")} or
+            len(picture) != 1 or picture[0].tag not in {_VML + tag for tag in ("shape", "roundrect", "rect", "oval")}):
+        return None
+    graphic = drawing[0].find(qn("a:graphic"))
+    data = graphic.find(qn("a:graphicData")) if graphic is not None else None
+    if (data is None or data.get("uri") != _WPS or [child.tag for child in data] != [f"{{{_WPS}}}wsp"]):
+        return None
+    modern = data[0].find(f"{{{_WPS}}}txbx")
+    legacy = picture[0].find(_VML + "textbox")
+    if any(box is None or [child.tag for child in box] != [qn("w:txbxContent")] for box in (modern, legacy)):
+        return None
+    for branch, content in ((drawing, modern[0]), (picture, legacy[0])):
+        if list(branch.iter(qn("w:txbxContent"))) != [content] or any(child.tag != qn("w:p") for child in content):
+            return None
+        content_nodes = set(content.iter())
+        # A VML placeholder without attributes other than an empty title has
+        # no image payload. A relationship, source URI or other drawing stays unsupported.
+        for node in branch.iter():
+            if (node.tag in {qn("a:blip"), qn("w:object"), qn("w:altChunk"), _MC + "AlternateContent"} or
+                    node.tag == _VML + "imagedata" and any(key != _EMPTY_VML_IMAGE or value for key, value in node.attrib.items())):
+                return None
+            if node not in content_nodes and (node.tag == qn("w:t") or
+                    any(key.startswith(_DOCX_REL_PREFIX) for key in node.attrib) or
+                    node.tag == qn("wp:docPr") and (node.get("descr") or node.get("title"))):
+                return None
+    if _docx_textbox_tree(modern[0]) != _docx_textbox_tree(legacy[0]):
+        return None
+    return drawing, fallback
+
+
 def _docx_paragraph(source, paragraph, part, locator):
     blocks, requests, unsupported = [], [], []
     text = Paragraph(paragraph, part).text.strip()
     if text:
         blocks.append(_block(source, locator, "paragraph", text=text))
-    for index, textbox in enumerate(paragraph.iter(qn("w:txbxContent"))):
+    proved_drawings, alternate_nodes = set(), set()
+    for alternate in paragraph.iter(_MC + "AlternateContent"):
+        proof = _docx_equivalent_textbox_branches(alternate)
+        if proof is not None:
+            drawing, fallback = proof
+            proved_drawings.add(drawing)
+            alternate_nodes.update(fallback.iter())
+
+    def native_nodes(tag=None):
+        return (node for node in paragraph.iter(tag) if node not in alternate_nodes)
+
+    for index, textbox in enumerate(native_nodes(qn("w:txbxContent"))):
         if list(textbox.iter(qn("w:tbl"))):
             unsupported.append(locator + f"/textbox[{index}]/table")
         else:
-            text = "\n".join("".join(t.text or "" for t in p.iter(qn("w:t"))) for p in textbox.iter(qn("w:p"))).strip()
+            text = "\n".join(Paragraph(p, part).text for p in textbox.iter(qn("w:p"))).strip()
             if text:
                 blocks.append(_block(source, locator + f"/textbox[{index}]", "paragraph", text=text))
     # Word stores both modern drawings and legacy VML images through relationships.
     relationships = []
-    for node in paragraph.iter():
+    for node in native_nodes():
         if node.tag.endswith("}blip"):
             if node.get(qn("r:link")):
                 unsupported.append(locator + "/external-image")
@@ -861,16 +925,16 @@ def _docx_paragraph(source, paragraph, part, locator):
         except Exception:
             unsupported.append(image_locator + "/unreadable-image")
     for name in ("object", "altChunk", "ins", "del", "moveFrom", "moveTo"):
-        if list(paragraph.iter(qn("w:" + name))):
+        if any(native_nodes(qn("w:" + name))):
             unsupported.append(locator + "/" + name)
-    for index, drawing in enumerate(paragraph.iter(qn("w:drawing"))):
-        if not any(node.tag.endswith("}blip") for node in drawing.iter()):
+    for index, drawing in enumerate(native_nodes(qn("w:drawing"))):
+        if drawing not in proved_drawings and not any(node.tag.endswith("}blip") for node in drawing.iter()):
             unsupported.append(locator + f"/drawing[{index}]")
-    for index, pict in enumerate(paragraph.iter(qn("w:pict"))):
+    for index, pict in enumerate(native_nodes(qn("w:pict"))):
         if not any(node.tag.endswith("}imagedata") or node.tag == qn("w:txbxContent") for node in pict.iter()):
             unsupported.append(locator + f"/pict[{index}]")
     instructions, field_stack = [], []
-    for node in paragraph.iter():
+    for node in native_nodes():
         if node.tag == qn("w:fldChar"):
             field_type = node.get(qn("w:fldCharType"))
             if field_type == "begin":
@@ -883,7 +947,7 @@ def _docx_paragraph(source, paragraph, part, locator):
             else:
                 instructions.append(node.text or "")
     instructions.extend("".join(parts) for parts in field_stack)
-    instructions.extend(node.get(qn("w:instr"), "") for node in paragraph.iter(qn("w:fldSimple")))
+    instructions.extend(node.get(qn("w:instr"), "") for node in native_nodes(qn("w:fldSimple")))
     if any(text.strip().split(" ")[0].upper() not in {"PAGE", "NUMPAGES", "SECTIONPAGES", "TOC"} for text in instructions if text.strip()):
         unsupported.append(locator + "/uninterpreted-field")
     if any(unicodedata.category(symbol) == "Co" for block in blocks for symbol in block.text):
@@ -946,6 +1010,20 @@ def _docx_table(source, element, part, locator):
     return [block, *extra_blocks], requests, unsupported
 
 
+def _docx_structure_marker(element):
+    if element.tag == qn("w:sectPr"):
+        return True
+    if element.tag not in {qn("w:bookmarkStart"), qn("w:bookmarkEnd")} or len(element) or (element.text or "").strip():
+        return False
+    expected = {qn("w:id")}
+    if element.tag == qn("w:bookmarkStart"):
+        expected.update(qn("w:" + attr) for attr in ("name", "colFirst", "colLast"))
+        if not element.get(qn("w:name")):
+            return False
+    return (re.fullmatch(r"[+-]?[0-9]+", element.get(qn("w:id"), "")) is not None and
+            set(element.attrib) <= expected)
+
+
 def _read_docx_unit(source, element, part, locator, suffix, config, ocr):
     unit = ReadingUnit(unit_id=_unit_id(source, suffix), source_id=source.source_id,
                        locator=locator, coverage=UnitCoverage(status="empty"))
@@ -954,7 +1032,7 @@ def _read_docx_unit(source, element, part, locator, suffix, config, ocr):
             blocks, requests, unsupported = _docx_paragraph(source, element, part, locator)
         elif element.tag == qn("w:tbl"):
             blocks, requests, unsupported = _docx_table(source, element, part, locator)
-        elif element.tag == qn("w:body") and all(child.tag == qn("w:sectPr") for child in element):
+        elif element.tag == qn("w:body") and all(_docx_structure_marker(child) for child in element):
             blocks, requests, unsupported = [], [], []
         else:
             blocks, requests, unsupported = [], [], [locator]
@@ -988,8 +1066,8 @@ def _docx_specs(document):
         for index, child in enumerate(parent):
             child_locator = locator + f"/block[{index}]"
             child_suffix = suffix + f"-b{index:05d}"
-            if child.tag == qn("w:sectPr"):
-                continue  # Native page setup is metadata, not unparsed body content.
+            if _docx_structure_marker(child):
+                continue  # Native page setup and bookmark range markers are metadata.
             if child.tag == qn("w:sdt"):
                 content = child.find(qn("w:sdtContent"))
                 if content is not None:
@@ -1145,6 +1223,10 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
             except Exception:
                 raise ReadingFailure("READING_PDF_CORRUPTED") from None
             result["expected_units"] = page_count
+            if (source.role == "tender" and
+                    getattr(ctx, "execution_config", {}).get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN):
+                # Same coordinate space as the native paragraph and grid boxes.
+                result["page_geometry"] = [list(map(float, page.bbox)) for page in pdf.pages]
             with pdf:
                 first, last = 1, page_count
                 if selected:

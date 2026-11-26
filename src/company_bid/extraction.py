@@ -12,6 +12,7 @@ import json
 import math
 import re
 import unicodedata
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -31,6 +32,9 @@ from .extraction_illustrations import (
     verify_context_proof,
 )
 from .source_clauses import build_clause_catalog
+from .pdf_running_chrome import (
+    FOOTER_STATUS, HEADER_STATUS, LEGACY_FOOTER_REASON, LEGACY_FOOTER_RULE, build_running_chrome_skips, legacy_page_number,
+)
 from .contract_clause_packing import POLICY_KEY as CONTRACT_PACKING, WHOLE_CLAUSES, block_cost, clause_reservations
 from .contract_clause_resolution import (
     INDEX_OUTPUT_KEY as CONTRACT_CLAUSE_INDEX_OUTPUT_KEY,
@@ -962,7 +966,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 size += cost
         flush()
     _fail(not ledger, "TENDER_READING_DENOMINATOR_EMPTY")
-    footer_skips = _pdf_footer_skips(blocks)
+    footer_skips = _source_safe_skips(blocks, documents, readable_source_review=config.get("readable_source_review"))
     if source_item_review.CLAIMS_POLICY in config and request_cap is not None:
         if source_items is None:
             source_items = source_item_review.discover_source_items({"documents": documents})
@@ -1894,15 +1898,43 @@ def _guard_heading_only_requirement(requirement, available, safe_skips, *, revie
         raise PlanningError("HEADING_ONLY_REQUIREMENT_MISSES_CONSTRAINT", {"field": "citation", "adjacent_block_id": following[0]["block_id"]})
 
 
+def _citation_span_skips(span, available, safe_skips):
+    skipped = []
+    for left, right in zip(span, span[1:]):
+        between = [value for value in available.values() if left["ordinal"] < value["ordinal"] < right["ordinal"]]
+        _fail(right["ordinal"] - left["ordinal"] - 1 != len(between) or
+              any(value["block_id"] not in safe_skips for value in between), "CITATION_SPAN_NOT_CONTIGUOUS")
+        skipped.extend(value["block_id"] for value in between)
+    return skipped
+
+
 def _citation(citation: dict, available: dict, safe_skips: dict | None = None,
               clause_catalog: list[dict] | None = None, table_continuations: list[dict] | None = None,
-              table_rows: list[dict] | None = None) -> dict:
+              table_rows: list[dict] | None = None, *, readable_source_review: bool = False) -> dict:
     block = available.get(citation["block_id"])
     _fail(block is None or block["source_id"] != citation["source_id"] or
           block["locator"] != citation["locator"], "CITATION_LOCATION_INVALID")
     ids = citation.get("block_ids") or [citation["block_id"]]
     _fail(ids[0] != citation["block_id"] or len(set(ids)) != len(ids) or any(key not in available for key in ids), "CITATION_SPAN_ID_INVALID")
     span = [available[key] for key in ids]
+    safe_skips = safe_skips or {}
+    skipped, warnings = [], []
+    if readable_source_review and (removed := [key for key in ids if key in safe_skips]):
+        _fail(len(removed) == len(ids), "CITATION_SPAN_CONTAINS_PAGE_FOOTER")
+        _fail(any(value["source_id"] != block["source_id"] for value in span) or
+              ids != sorted(ids, key=lambda key: available[key]["ordinal"]), "CITATION_SPAN_ORDER_INVALID")
+        skipped = _citation_span_skips(span, available, safe_skips)
+        skipped.extend(removed)
+        if citation.get("quote") is not None and not (citation.get("clause_id") or citation.get("table_row_id")):
+            selected_text = "\n".join(value["text"] for value in span)
+            retained_text = "\n".join(value["text"] for value in span if value["block_id"] not in safe_skips)
+            _fail(citation["quote"] not in {selected_text, retained_text}, "CITATION_SPAN_MUST_QUOTE_ALL_BLOCKS")
+            citation = {**citation, "quote": retained_text}
+        ids = [key for key in ids if key not in safe_skips]
+        span = [available[key] for key in ids]
+        block = span[0]
+        citation = {**citation, "block_id": ids[0], "locator": block["locator"], "block_ids": ids}
+        warnings.append({"reason": "safe_running_chrome_removed_from_citation", "block_ids": removed})
     _fail(any(is_context_only(value) for value in span), "ILLUSTRATION_CONTEXT_NOT_CITABLE")
     if citation.get("table_row_id"):
         rows = [row for row in table_rows or [] if row["table_row_id"] == citation["table_row_id"]]
@@ -1911,12 +1943,17 @@ def _citation(citation: dict, available: dict, safe_skips: dict | None = None,
         _fail(any(citation[key] != row[key] for key in ("source_id", "block_id", "locator")) or ids != row["block_ids"],
               "TABLE_ROW_SOURCE_SELECTION_MISMATCH")
         _fail(citation.get("quote") is not None and citation["quote"] != row["quote"], "TABLE_ROW_QUOTE_MISMATCH")
-        return {**citation, "quote": row["quote"], "unit_id": block["unit_id"], "page": block.get("page"),
+        result = {**citation, "quote": row["quote"], "unit_id": block["unit_id"], "page": block.get("page"),
                 "start": 0, "end": len(row["quote"]), "basis": "frozen_table_rows_tsv_v1",
                 "end_locator": span[-1]["locator"], "pages": list(dict.fromkeys(value.get("page") for value in span)),
                 "skipped_block_ids": list(row.get("skipped_block_ids", [])), "quote_sha256": row["quote_sha256"],
                 "cell_refs": copy.deepcopy(row["cell_refs"]), "table_row_parts": copy.deepcopy(row["parts"]),
                 "table_row_parents": copy.deepcopy(row["tables"]), "table_row_proof_sha256": row["proof_sha256"]}
+        if warnings:
+            result["skipped_block_ids"] = sorted(set(skipped + result["skipped_block_ids"]),
+                                                key=lambda key: available[key]["ordinal"])
+            result["source_review_warnings"] = warnings
+        return result
     _fail(any(proof.get("exact_citation_block_ids") and set(proof["block_ids"]).intersection(ids) and
               ids != proof["exact_citation_block_ids"] for proof in table_continuations or []),
           "RESPONSE_REVIEW_TABLE_EXACT_FORM_SELECTION_REQUIRED")
@@ -1924,29 +1961,34 @@ def _citation(citation: dict, available: dict, safe_skips: dict | None = None,
     kinds = {value["kind"] for value in span}
     mixed = kinds == {"paragraph", "table"}
     tables = [value for value in span if value["kind"] == "table"]
+    table_ids = [value["block_id"] for value in tables]
+    partial_continuations = [proof for proof in table_continuations or []
+                             if set(proof["block_ids"]) & set(ids) and not set(proof["block_ids"]) <= set(ids)]
+    multiple_tables = len(tables) > 1 and (kinds == {"table"} or mixed)
+    if readable_source_review:
+        for value in tables:
+            rows, _, _ = _raw_grid(value)
+            _fail(value.get("text_basis") != "table_rows_tsv_v1" or
+                  value.get("text") != "\n".join("\t".join(row) for row in rows), "CITATION_TABLE_SOURCE_VIEW_MISMATCH")
     if len(span) > 1:
-        if kinds == {"table"} or mixed and len(tables) > 1:
-            table_ids = [value["block_id"] for value in tables]
+        if multiple_tables:
             matches = [proof for proof in table_continuations or [] if proof["block_ids"] == table_ids]
-            _fail(len(matches) != 1 or bool(citation.get("clause_id")), "TABLE_CONTINUATION_NOT_PROVEN")
-            table_proof = matches[0]
+            _fail(bool(citation.get("clause_id")) or not readable_source_review and len(matches) != 1,
+                  "TABLE_CONTINUATION_NOT_PROVEN")
+            _fail(len(matches) > 1, "TABLE_CONTINUATION_PROOF_INVALID")
+            table_proof = matches[0] if matches else None
         if mixed:
             _fail(bool(citation.get("clause_id")) or any(
                 value.get("text_basis") != "table_rows_tsv_v1" or
                 value.get("text") != "\n".join("\t".join(row) for row in value["rows"]) for value in tables),
                 "MIXED_CITATION_SOURCE_VIEW_INVALID")
-            _fail(any(set(proof["block_ids"]) & set(ids) and not set(proof["block_ids"]) <= set(ids)
-                      for proof in table_continuations or []), "TABLE_CONTINUATION_SELECTION_REQUIRED")
+            _fail(not readable_source_review and bool(partial_continuations), "TABLE_CONTINUATION_SELECTION_REQUIRED")
         _fail(any(value["source_id"] != block["source_id"] or
-                  (value["kind"] != "paragraph" and table_proof is None and not mixed) for value in span) or
+                  (value["kind"] != "paragraph" and not (table_proof or mixed or readable_source_review and multiple_tables))
+                  for value in span) or
               ids != sorted(ids, key=lambda key: available[key]["ordinal"]), "CITATION_SPAN_ORDER_INVALID")
-        _fail(any(key in (safe_skips or {}) for key in ids), "CITATION_SPAN_CONTAINS_PAGE_FOOTER")
-        skipped = []
-        for left, right in zip(span, span[1:]):
-            between = [value for value in available.values() if left["ordinal"] < value["ordinal"] < right["ordinal"]]
-            _fail(right["ordinal"] - left["ordinal"] - 1 != len(between) or
-                  any(value["block_id"] not in (safe_skips or {}) for value in between), "CITATION_SPAN_NOT_CONTIGUOUS")
-            skipped.extend(value["block_id"] for value in between)
+        _fail(any(key in safe_skips for key in ids), "CITATION_SPAN_CONTAINS_PAGE_FOOTER")
+        skipped.extend(_citation_span_skips(span, available, safe_skips))
         text = "\n".join(value.get("text", "") for value in span)
         table_text = "\n".join(value["text"] for value in tables)
         _fail(table_proof is not None and (table_proof["quote"] != table_text or
@@ -1954,8 +1996,12 @@ def _citation(citation: dict, available: dict, safe_skips: dict | None = None,
         _fail(not citation.get("clause_id") and citation.get("quote") is not None and citation["quote"] != text,
               "CITATION_SPAN_MUST_QUOTE_ALL_BLOCKS")
     else:
-        text, skipped = block.get("text", ""), []
-    # No trimming, omitted-block inference or source-ID repair is permitted.
+        text = block.get("text", "")
+    if readable_source_review and (partial_continuations or multiple_tables and table_proof is None):
+        warnings.append({"reason": "table_continuation_unproven_source_review", "block_ids": table_ids})
+    if skipped and warnings:
+        skipped = sorted(set(skipped), key=lambda key: available[key]["ordinal"])
+    # Only certified page furniture was excluded. Source text is verbatim.
     # A table block's text is its complete frozen rows-TSV citation view.
     clause = None
     if citation.get("clause_id"):
@@ -1982,14 +2028,16 @@ def _citation(citation: dict, available: dict, safe_skips: dict | None = None,
     if clause:
         result.update(basis="frozen_clause_span_v1", start=clause["start"], end=clause["end"],
                       clause_proof_sha256=clause["proof_sha256"], parent_quote_sha256=clause["parent_quote_sha256"])
-    if mixed or table_proof:
+    if mixed or multiple_tables:
         result.update(basis="consecutive_mixed_blocks_lf_v1" if mixed else "consecutive_native_tables_tsv_v1",
                       cell_refs=[{"block_id": value["block_id"], "row": r, "column": c}
                                  for value in tables for r, row in enumerate(value["rows"])
                                  for c, cell in enumerate(row) if cell])
         if table_proof:
             result["table_continuation_proof_sha256"] = table_proof["proof_sha256"]
-        if mixed:
+        elif readable_source_review:
+            result.pop("table_continuation_proof_sha256", None)
+        if mixed or readable_source_review:
             cursor, parts = 0, []
             for value in span:
                 end = cursor + len(value["text"])
@@ -2010,6 +2058,8 @@ def _citation(citation: dict, available: dict, safe_skips: dict | None = None,
                 offset += len(value) + int(c < len(row) - 1)
             offset += int(r < len(block["rows"]) - 1)
         result["cell_refs"] = cells
+    if warnings:
+        result["source_review_warnings"] = warnings
     return result
 
 
@@ -2066,7 +2116,7 @@ def _require_proven_table_tails(window: dict, proofs: list[dict]) -> None:
         raise PlanningError("TABLE_CONTINUATION_UNPROVEN", {"field": "source_table_continuations", "block_ids": unresolved})
 
 
-def _window_source_catalogs(window: dict):
+def _window_source_catalogs(window: dict, *, source_review_diagnostics: list | None = None):
     """Rebuild source evidence before paying for inference and when consuming it."""
     if CONTRACT_INTERESTED_PARTIES_SOURCE_CONFIG_KEY in window:
         _contract_interested_parties_proof(window)
@@ -2084,13 +2134,25 @@ def _window_source_catalogs(window: dict):
         {"source_id": window["source_id"], "sha256": window.get("source_sha256"), "format": window.get("source_format")},
         sorted(available.values(), key=lambda block: block["ordinal"]), safe_skips)
     _fail(window.get("source_table_continuations", []) != _table_continuation_view(table_continuations), "WINDOW_TABLE_CONTINUATIONS_MISMATCH")
-    _require_proven_table_tails(window, table_continuations)
+    readable = bool(window.get("readable_source_review"))
+    try:
+        _require_proven_table_tails(window, table_continuations)
+    except PlanningError as exc:
+        if not readable or exc.code != "TABLE_CONTINUATION_UNPROVEN":
+            raise
+        if source_review_diagnostics is not None:
+            source_review_diagnostics.append({"error_code": exc.code, "reason": "table_continuation_unproven_source_review",
+                                              **exc.diagnostic_context})
     scoring_issues = [issue for issue in scoring_table_continuation_issues(
         {"source_id": window["source_id"], "sha256": window.get("source_sha256"), "format": window.get("source_format")},
         list(available.values()), table_continuations) if issue["block_id"] in targets]
-    if scoring_issues:
+    if scoring_issues and not readable:
         raise PlanningError("SCORING_TABLE_CONTINUATION_UNPROVEN",
             {"field": "source_table_continuations", "issues": scoring_issues})
+    if scoring_issues and source_review_diagnostics is not None:
+        source_review_diagnostics.append({"error_code": "SCORING_TABLE_CONTINUATION_UNPROVEN",
+            "reason": "table_continuation_unproven_source_review", "field": "source_table_continuations",
+            "block_ids": list(dict.fromkeys(issue["block_id"] for issue in scoring_issues)), "issues": scoring_issues})
     table_rows = [row for row in build_table_row_catalog(
         {"source_id": window["source_id"], "sha256": window.get("source_sha256"), "format": window.get("source_format")},
         list(available.values()), table_continuations) if set(row["block_ids"]) & set(targets)]
@@ -2100,11 +2162,52 @@ def _window_source_catalogs(window: dict):
     return targets, available, safe_skips, clause_catalog, table_continuations, table_rows
 
 
+def _format_title_key(text):
+    return "".join(unicodedata.normalize("NFKC", text).split())
+
+
+def _record_readable_rejection(review, error, field, index, original, window):
+    if (error.code in {"CITATION_TABLE_SOURCE_VIEW_MISMATCH", "TABLE_CONTINUATION_PROOF_INVALID",
+                       "CLAUSE_SOURCE_PROOF_INVALID", "NATIVE_LINE_JOIN_EVIDENCE_INVALID"}
+            or error.code.startswith("SOURCE_TABLE_")):
+        raise error
+    kind = "requirement" if field == "requirements" else "format_chapter"
+    original = original if isinstance(original, dict) else {}
+    selector = original.get("citation")
+    selector = selector if isinstance(selector, dict) else {}
+    selected = {selector.get("block_id")} if isinstance(selector.get("block_id"), str) else set()
+    fields = [selector.get(key) for key in ("block_ids", "body_block_ids", "parent_context_block_ids")]
+    fields.append(original.get("content_block_ids"))
+    selected.update(value for values in fields if isinstance(values, list) for value in values if isinstance(value, str))
+    # A poisoned or missing selector affords no reliable narrower review scope.
+    # Preserve the readable owning window instead of trusting a guessed location.
+    targets = [block["block_id"] for block in window["blocks"] if block["kind"] in {"paragraph", "table"}
+               and not is_context_only(block)]
+    skipped = {row["block_id"] for row in window.get("safe_skip_blocks", [])}
+    targets = [key for key in targets if key not in skipped]
+    if error.code == "CITATION_SPAN_NOT_CONTIGUOUS":
+        owned = [index for index, key in enumerate(targets) if key in selected]
+        if len(owned) > 1:
+            selected.update(targets[owned[0]:owned[-1] + 1])
+    review["rejected_candidates"].append({
+        "error_code": error.code, "candidate_type": kind, "candidate_index": index,
+        "original_selector": copy.deepcopy({key: value for key, value in selector.items() if key != "quote"}),
+        **({"original_content_block_ids": copy.deepcopy(original["content_block_ids"])}
+           if "content_block_ids" in original else {}),
+        "target_block_ids": [key for key in targets if key in selected] or targets,
+    })
+
+
 def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), response_cover=None,
                      response_review_table=None, response_letter=None, response_cell_reflow=None,
-                     reviewed_label_wrap=None, reviewed_operative=None) -> dict:
+                     reviewed_label_wrap=None, reviewed_operative=None, source_review=None, original_candidates=None,
+                     original_indices=None, parent_contexts=None) -> dict:
     data = _validate_response_schema(raw, _WindowResponse)
-    targets, available, safe_skips, clause_catalog, table_continuations, table_rows = _window_source_catalogs(window)
+    readable = bool(window.get("readable_source_review"))
+    if readable and source_review is None:
+        source_review = {"rejected_candidates": [], "normalization_warnings": [], "window_diagnostics": []}
+    targets, available, safe_skips, clause_catalog, table_continuations, table_rows = _window_source_catalogs(
+        window, **({"source_review_diagnostics": source_review["window_diagnostics"]} if readable else {}))
     table_rows.extend(reviewed_scoring_rows)
     reviewed_continuation = []
     if response_review_table is not None:
@@ -2115,6 +2218,15 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
     _fail(len(set(data["reviewed_block_ids"])) != len(data["reviewed_block_ids"]) or
           set(data["reviewed_block_ids"]) != set(targets), "WINDOW_BLOCK_DENOMINATOR_MISMATCH")
     titles = {chapter["title"] for chapter in data["format_chapters"]} | {row["title"] for row in window.get("source_heading_catalog", [])}
+    normalized_titles = {_format_title_key(title) for title in titles} if readable else set()
+    accepted_requirements, accepted_formats, requirement_index = [], [], {}
+    original = original_candidates if original_candidates is not None else raw
+    indices = original_indices if original_indices is not None else {
+        key: range(len(data[key])) for key in ("requirements", "format_chapters")}
+
+    def warn(reason, **detail):
+        source_review["normalization_warnings"].append({"reason": reason, **detail})
+
     for index, requirement in enumerate(data["requirements"]):
         try:
             _fail(not (set(requirement["citation"]["block_ids"] or [requirement["citation"]["block_id"]]) & set(targets)),
@@ -2123,10 +2235,13 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
                   (requirement["category"] != "technical" or requirement["response_mode"] != "writing"),
                   "CLAUSE_RESPONSE_MODE_INVALID")
             selected_ids = requirement["citation"]["block_ids"] or [requirement["citation"]["block_id"]]
-            _fail(not requirement["citation"].get("table_row_id") and len(selected_ids) == 1 and
+            _fail(not readable and not requirement["citation"].get("table_row_id") and len(selected_ids) == 1 and
                   any(selected_ids[0] in proof["block_ids"] for proof in table_continuations),
                   "TABLE_CONTINUATION_SELECTION_REQUIRED")
-            requirement["citation"] = _citation(requirement["citation"], available, safe_skips, clause_catalog, table_continuations, table_rows)
+            requirement["citation"] = _citation(requirement["citation"], available, safe_skips, clause_catalog,
+                                                 table_continuations, table_rows, readable_source_review=readable)
+            _fail(readable and not set(requirement["citation"]["block_ids"] or
+                [requirement["citation"]["block_id"]]) & set(targets), "CITATION_OUTSIDE_REVIEW_WINDOW")
             if any(available[key].get("illustration_source_use") for key in selected_ids):
                 _fail(requirement["category"] != "procedure" or requirement["response_mode"] != "procedure" or
                       requirement["format_status"] != "not_prescribed" or requirement["format_title"] is not None or
@@ -2141,8 +2256,8 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
             except PlanningError as exc:
                 if not window.get("readable_source_review") or exc.code != "HEADING_ONLY_REQUIREMENT_MISSES_CONSTRAINT":
                     raise
-                requirement["citation"]["source_review_warnings"] = [{"reason": "heading_only_constraint_review",
-                    "additional_block_id": exc.diagnostic_context["adjacent_block_id"]}]
+                requirement["citation"].setdefault("source_review_warnings", []).append({
+                    "reason": "heading_only_constraint_review", "additional_block_id": exc.diagnostic_context["adjacent_block_id"]})
             cell_proof = (response_cell_reflow["proof"] if response_cell_reflow is not None and
                           index == response_cell_reflow["proof"]["candidate_index"] else None)
             label_wrap = (reviewed_label_wrap if reviewed_label_wrap is not None and
@@ -2159,7 +2274,9 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
                 grounding = _label_grounding(requirement, available, window)
             requirement["citation"]["label_grounding"] = grounding
             title = requirement["format_title"]
-            if title is not None and title not in quote and title not in titles:
+            if title is not None and title not in quote and title not in titles and not (readable and
+                    _format_title_key(title) and (_format_title_key(title) in normalized_titles
+                    or _format_title_key(title) in _format_title_key(quote))):
                 if not window.get("readable_source_review"):
                     raise PlanningError("FORMAT_TITLE_NOT_GROUNDED", {"field": "format_title"})
                 requirement["citation"].setdefault("source_review_warnings", []).append({"reason": "format_title_not_grounded"})
@@ -2168,14 +2285,27 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
             if rule and requirement["category"] not in rule[0]:
                 raise PlanningError(rule[1], {"field": "response_mode"})
         except PlanningError as exc:
-            raise _candidate_error(exc, requirement, "requirement", index) from None
+            if not readable:
+                raise _candidate_error(exc, requirement, "requirement", index) from None
+            original_index = indices["requirements"][index]
+            _record_readable_rejection(source_review, exc, "requirements", original_index,
+                                       original["requirements"][original_index], window)
+            continue
+        if readable:
+            original_index = indices["requirements"][index]
+            if parent_contexts and original_index in parent_contexts:
+                requirement["citation"]["parent_context"] = parent_contexts[original_index]
+            requirement_index[original_index] = len(accepted_requirements)
+            accepted_requirements.append(requirement)
     seen_titles = set()
     for index, chapter in enumerate(data["format_chapters"]):
         try:
             _fail(bool(chapter["citation"].get("clause_id")), "FORMAT_CLAUSE_SELECTION_FORBIDDEN")
             _fail(bool(chapter["citation"].get("table_row_id")), "FORMAT_TABLE_ROW_SELECTION_FORBIDDEN")
             _fail(chapter["citation"]["block_id"] not in targets, "FORMAT_ANCHOR_OUTSIDE_REVIEW_WINDOW")
-            chapter["citation"] = _citation(chapter["citation"], available, safe_skips, table_continuations=reviewed_continuation)
+            chapter["citation"] = _citation(chapter["citation"], available, safe_skips,
+                table_continuations=table_continuations if readable else reviewed_continuation, readable_source_review=readable)
+            _fail(chapter["citation"]["block_id"] not in targets, "FORMAT_ANCHOR_OUTSIDE_REVIEW_WINDOW")
             anchor_ids = chapter["citation"]["block_ids"] or [chapter["citation"]["block_id"]]
             _fail(any(available[key].get("illustration_source_use") for key in anchor_ids), "ILLUSTRATION_FORMAT_NOT_ALLOWED")
             proven_letter_tail = (response_letter is not None and index == response_letter["format_index"] and
@@ -2188,18 +2318,58 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
                                      and chapter["status"] == "prescribed" and chapter["level"] == 2
                                      and chapter["requirement_indices"] == [0])
             if chapter["title"] not in chapter["citation"]["quote"] and not (proven_letter_tail or proven_authority_tail):
-                raise PlanningError("FORMAT_HEADING_NOT_GROUNDED", {"field": "title"})
+                title = _format_title_key(chapter["title"])
+                if not readable or not title or title not in _format_title_key(chapter["citation"]["quote"]):
+                    raise PlanningError("FORMAT_HEADING_NOT_GROUNDED", {"field": "title"})
+                warn("format_heading_normalized", candidate_index=indices["format_chapters"][index])
             ids = chapter["content_block_ids"]
             _fail(len(set(ids)) != len(ids) or any(key not in targets for key in ids), "FORMAT_CONTENT_REFERENCE_INVALID")
             _fail(any(targets[key].get("illustration_source_use") for key in ids), "ILLUSTRATION_FORMAT_NOT_ALLOWED")
-            _fail(ids != sorted(ids, key=lambda key: available[key]["ordinal"]), "FORMAT_CONTENT_ORDER_INVALID")
-            _fail(any(type(i) is not int or not 0 <= i < len(data["requirements"]) for i in chapter["requirement_indices"]),
+            ordered = sorted(ids, key=lambda key: available[key]["ordinal"])
+            if ids != ordered:
+                _fail(not readable, "FORMAT_CONTENT_ORDER_INVALID")
+                chapter["content_block_ids"] = ordered
+                warn("format_content_source_order_normalized", candidate_index=indices["format_chapters"][index])
+            _fail(any(type(i) is not int or not 0 <= i < len(original["requirements"]) for i in chapter["requirement_indices"]),
                   "FORMAT_REQUIREMENT_REFERENCE_INVALID")
-            key = (chapter["title"], chapter["citation"]["block_id"])
-            _fail(key in seen_titles, "DUPLICATE_FORMAT_CHAPTER")
+            key = (_format_title_key(chapter["title"]) if readable else chapter["title"], chapter["citation"]["block_id"])
+            if key in seen_titles:
+                _fail(not readable, "DUPLICATE_FORMAT_CHAPTER")
+                prior = next(candidate for candidate in accepted_formats
+                    if (_format_title_key(candidate["title"]), candidate["citation"]["block_id"]) == key)
+                if (prior["content_block_ids"] != chapter["content_block_ids"] or prior["level"] != chapter["level"]
+                        or prior["status"] != chapter["status"] or prior["citation"]["block_ids"] != chapter["citation"]["block_ids"]):
+                    raise PlanningError("DUPLICATE_FORMAT_CHAPTER_CONFLICT")
+                warn("duplicate_format_chapter_removed", candidate_index=indices["format_chapters"][index])
+                prior["requirement_indices"] = list(dict.fromkeys([*prior["requirement_indices"],
+                    *(requirement_index[i] for i in chapter["requirement_indices"] if i in requirement_index)]))
+                continue
             seen_titles.add(key)
         except PlanningError as exc:
-            raise _candidate_error(exc, chapter, "format_chapter", index) from None
+            if not readable:
+                raise _candidate_error(exc, chapter, "format_chapter", index) from None
+            original_index = indices["format_chapters"][index]
+            _record_readable_rejection(source_review, exc, "format_chapters", original_index,
+                                       original["format_chapters"][original_index], window)
+            continue
+        if readable:
+            old_refs = chapter["requirement_indices"]
+            chapter["requirement_indices"] = list(dict.fromkeys(requirement_index[i] for i in old_refs if i in requirement_index))
+            if any(i not in requirement_index for i in old_refs):
+                warn("format_requirement_reference_rejected", candidate_index=indices["format_chapters"][index])
+            accepted_formats.append(chapter)
+    if readable:
+        data.update(requirements=accepted_requirements, format_chapters=accepted_formats)
+        status = data["format_status"]
+        if (bool(accepted_formats) and status == "none_verified" or
+                status == "specified" and not accepted_formats and response_cover is None):
+            data["format_status"] = "conflict"
+            warn("window_format_status_normalized", original_status=status)
+        if any(source_review.values()):
+            for key in ("rejected_candidates", "normalization_warnings"):
+                source_review[key].sort(key=lambda row: (row.get("candidate_type", ""), row.get("candidate_index", -1)))
+            data["candidate_source_review"] = source_review
+        return data
     _fail(not window.get("readable_source_review") and data["format_status"] in {"unread", "conflict"} and
           any(r["format_status"] == "not_prescribed" and r["response_mode"] == "writing" for r in data["requirements"]),
           "FORMAT_UNREAD_CANNOT_BECOME_FREE_WRITING")
@@ -2222,7 +2392,8 @@ def _window_processing_ledger(window: dict, unresolved_block_ids: list[str]) -> 
                 ignored.get("source_sha256") == window.get("source_sha256") and ignored.get("reason")):
             status, basis = "ignored_by_frozen_reader", "unit.coverage.ignored_objects"
         elif block["block_id"] in safe:
-            status, basis = "safe_footer", "frozen_window.safe_skip_blocks"
+            status = "safe_header" if safe[block["block_id"]].get("status") == HEADER_STATUS else "safe_footer"
+            basis = "frozen_window.safe_skip_blocks"
         elif is_context_only(block):
             status, basis = "illustration_context", "frozen_window.illustration_source_use"
         elif budget_review:
@@ -2241,6 +2412,8 @@ def _window_processing_ledger(window: dict, unresolved_block_ids: list[str]) -> 
             "unresolved_block_ids": list(unresolved_block_ids), "blocks": rows, "deferred_context": deferred,
             "counts": {status: sum(row["status"] == status for row in rows)
                        for status in ("supplied", "ignored_by_frozen_reader", "safe_footer")}}
+    if any(row["status"] == "safe_header" for row in rows):
+        ledger["counts"]["safe_header"] = sum(row["status"] == "safe_header" for row in rows)
     if budget_review:
         ledger["processing_declaration"] = "no_model_call_request_input_budget"
         ledger["counts"]["request_budget_review"] = sum(row["status"] == "request_budget_review" for row in rows)
@@ -2257,6 +2430,8 @@ def _inactive_reference_hints(raw: dict) -> dict:
     """
     ignored = []
     for index, requirement in enumerate(raw.get("requirements", [])):
+        if not isinstance(requirement, dict) or "response_mode" not in requirement:
+            continue
         values = requirement.get("reference_keywords", [])
         if requirement["response_mode"] != "writing" and values:
             ignored.append({"candidate_index": index, "field": "reference_keywords",
@@ -2314,7 +2489,8 @@ def _normalize_source_selectors(raw: dict, window: dict) -> tuple[dict, dict]:
                       max(available[key]["ordinal"] for key in parents) >= min(available[key]["ordinal"] for key in body),
                       "CITATION_PARENT_SELECTOR_INVALID")
                 proof = _citation({**{key: first[key] for key in coordinates}, "block_ids": parents}, available,
-                                  {row["block_id"]: row for row in window.get("safe_skip_blocks", [])})
+                                  {row["block_id"]: row for row in window.get("safe_skip_blocks", [])},
+                                  readable_source_review=bool(window.get("readable_source_review")))
                 record.setdefault("parent_contexts", []).append({"candidate_index": index, "citation": proof})
                 citation["block_ids"] = body
             present = [key in citation for key in coordinates]
@@ -3256,8 +3432,74 @@ def _contract_annex_predecessor_resolution(raw, window, predecessor_result, *, d
         raise PlanningError(CONTRACT_ANNEX_PREDECESSOR_SOURCE_ERROR) from None
 
 
-def validate_live_window(raw: dict, window: dict, *, predecessor_result=None) -> dict:
+def _validate_readable_live_window(raw, window, source_selection_out):
+    """Keep the reply envelope strict and localize row failures after reading is proved."""
+    _fail(not isinstance(raw, dict), "EXTRACTION_SCHEMA_INVALID")
+    fields = ("requirements", "format_chapters")
+    _fail(any(not isinstance(raw.get(field), list) for field in fields), "EXTRACTION_SCHEMA_INVALID")
+    envelope = {**raw, **{field: [] for field in fields}}
+    if source_item_review.CATALOG in window and source_item_review.CLAIMS in envelope:
+        claims = envelope.pop(source_item_review.CLAIMS)
+        _fail(not source_item_review.valid_claims(claims, window[source_item_review.CATALOG], raw["requirements"]),
+              "SOURCE_ITEM_MODEL_CLAIMS_INVALID")
+    data = _validate_response_schema(envelope, _LiveWindowResponse)
+    _fail(data["window_id"] != window["window_id"], "LIVE_WINDOW_ID_MISMATCH")
+    unresolved = data["unresolved_block_ids"]
+    targets = {block["block_id"] for block in window["blocks"]}
+    adjacent = {block["block_id"] for block in window.get("adjacent_context", [])}
+    if len(set(unresolved)) != len(unresolved) or not set(unresolved) <= targets | adjacent:
+        raise PlanningError("LIVE_UNRESOLVED_BLOCK_IDS_INVALID", {"field": "unresolved_block_ids", "block_ids": unresolved[:60]})
+    _, trace = _normalize_source_selectors({}, window)
+    review = {"rejected_candidates": [], "normalization_warnings": [], "window_diagnostics": []}
+    indexes = {field: [] for field in fields}
+    parent_contexts = {}
+    for field, model in zip(fields, (_Requirement, _FormatChapter), strict=True):
+        for index, item in enumerate(raw[field]):
+            try:
+                selector = item.get("citation") if isinstance(item, dict) else None
+                _fail(isinstance(selector, dict) and "quote" in selector, "LIVE_CITATION_QUOTE_FORBIDDEN")
+                normalized, item_trace = _normalize_source_selectors({field: [item]}, window)
+                entry = _validate_response_schema(normalized[field][0], model)
+            except PlanningError as exc:
+                _record_readable_rejection(review, exc, field, index, item, window)
+                continue
+            trace["selections"].extend({**selection, "candidate_index": index} for selection in item_trace["selections"])
+            for context in item_trace.get("parent_contexts", []):
+                proof = context["citation"]
+                parent_contexts[index] = proof
+                trace.setdefault("parent_contexts", []).append({"candidate_index": index, "citation": proof})
+            if field == "requirements" and entry["response_mode"] != "writing":
+                entry["reference_keywords"] = []
+            indexes[field].append(index)
+            data[field].append(entry)
+    if source_selection_out is not None:
+        source_selection_out.update(trace)
+    internal = {key: data[key] for key in (*fields, "format_status")}
+    internal["reviewed_block_ids"] = [block["block_id"] for block in window["blocks"]]
+    return _validate_window(internal, window, source_review=review, original_candidates=raw,
+                            original_indices=indexes, parent_contexts=parent_contexts)
+
+
+def _readable_pending_blocks(validated):
+    review = validated.get("candidate_source_review", {})
+    pending = {key for row in review.get("rejected_candidates", []) for key in row["target_block_ids"]}
+    pending.update(key for row in review.get("window_diagnostics", []) for key in row.get("block_ids", []))
+    pending.update(key for chapter in validated.get("format_chapters", [])
+                   for row in chapter["citation"].get("source_review_warnings", [])
+                   if row["reason"] == "table_continuation_unproven_source_review" for key in row["block_ids"])
+    return pending
+
+
+def _effective_unresolved(raw, validated, window):
+    pending = _readable_pending_blocks(validated)
+    return list(dict.fromkeys([*raw["unresolved_block_ids"], *(block["block_id"] for block in window["blocks"]
+                if block["block_id"] in pending)]))
+
+
+def validate_live_window(raw: dict, window: dict, *, predecessor_result=None, source_selection_out=None) -> dict:
     """Validate the actual source-selected wire, before internal enrichment."""
+    if window.get("readable_source_review"):
+        return _validate_readable_live_window(raw, window, source_selection_out)
     if isinstance(raw, dict):
         _fail("reviewed_block_ids" in raw, "LIVE_REVIEWED_BLOCK_IDS_FORBIDDEN")
         for field in ("requirements", "format_chapters"):
@@ -3269,6 +3511,8 @@ def validate_live_window(raw: dict, window: dict, *, predecessor_result=None) ->
                             error = PlanningError("LIVE_CITATION_QUOTE_FORBIDDEN")
                             raise _candidate_error(error, item, "requirement" if field == "requirements" else "format_chapter", index, "citation.quote")
     normalized, source_selection = _normalize_source_selectors(raw, window)
+    if source_selection_out is not None:
+        source_selection_out.update(source_selection)
     data = _validate_response_schema(normalized, _LiveWindowResponse)
     _fail(data["window_id"] != window["window_id"], "LIVE_WINDOW_ID_MISMATCH")
     unresolved = data["unresolved_block_ids"]
@@ -3373,14 +3617,16 @@ def _validate_normalized_window_result(result: dict, window: dict, *, predecesso
     budget_review = window.get(_REQUEST_BUDGET_REVIEW)
     if window["blocks"] and budget_review is None:
         _fail(not isinstance(raw, dict) or not isinstance(confirmation, dict), "EXTRACTION_LIVE_CONFIRMATION_MISSING")
-        validated = validate_live_window(raw, window, predecessor_result=predecessor_result)
+        source_selection = {}
+        validated = validate_live_window(raw, window, predecessor_result=predecessor_result, source_selection_out=source_selection)
         expected = {key: raw[key] for key in ("window_id", "processing_declaration", "unresolved_block_ids")}
         expected["raw_structured_candidate_sha256"] = _hash(raw)
         location = CALLER_CANDIDATE_LOCATION
-        unresolved = raw["unresolved_block_ids"]
+        unresolved = _effective_unresolved(raw, validated, window)
     else:
         _fail(raw is not None or confirmation is not None, "EXTRACTION_EMPTY_WINDOW_CLAIM_INVALID")
         validated = _validate_window(_local_window_candidate(window), window)
+        source_selection = _normalize_source_selectors({}, window)[1]
         unresolved = budget_review["block_ids"] if budget_review else []
         expected, location = None, _local_candidate_location(window)
     _fail(confirmation != expected or result.get("raw_model_candidate_location") != location or
@@ -3389,7 +3635,7 @@ def _validate_normalized_window_result(result: dict, window: dict, *, predecesso
           "EXTRACTION_VALIDATION_MISMATCH")
     _fail(result.get("inactive_reference_hints") != _inactive_reference_hints(raw or {}),
           "EXTRACTION_HINT_NORMALIZATION_MISMATCH")
-    _fail(result.get("source_selection_normalization") != _normalize_source_selectors(raw or {}, window)[1],
+    _fail(result.get("source_selection_normalization") != source_selection,
           "EXTRACTION_SOURCE_SELECTION_NORMALIZATION_MISMATCH")
     resolution = _verified_price_scoring_resolution(raw, window)
     _fail((PRICE_SCORING_CONFIG_KEY in result) != (resolution is not None) or result.get(PRICE_SCORING_CONFIG_KEY) != resolution,
@@ -3535,7 +3781,8 @@ def _close_deferred_context(windows: list[dict], results: list[dict]) -> dict:
             if exc.code == "EXTRACTION_PROCESSING_LEDGER_MISMATCH":
                 raw = result.get("raw_model_candidate", {})
                 if isinstance(raw, dict):
-                    expected = _window_processing_ledger(by_window[identity], raw.get("unresolved_block_ids", []))
+                    expected = _window_processing_ledger(by_window[identity],
+                        _effective_unresolved(raw, result.get("validated", {}), by_window[identity]))
                     actual = result.get("processing", {})
                     actual_rows = actual.get("deferred_context", []) if isinstance(actual, dict) else []
                     if not isinstance(actual_rows, list):
@@ -3629,11 +3876,12 @@ def _close_deferred_context(windows: list[dict], results: list[dict]) -> dict:
 def unresolved_source_review(windows, results):
     """Keep every unresolved readable source unless an actual grounded quote covers it."""
     owners = {block["block_id"]: (window, block) for window in windows for block in window["blocks"]}
-    covered = set()
+    covered, candidate_pending = set(), set()
     declared = {}
     budget_pending = set()
     for result in results:
         validated = result["validated"]
+        candidate_pending.update(_readable_pending_blocks(validated))
         for item in [*validated["requirements"], *validated["format_chapters"]]:
             citation = item["citation"]
             for key in citation.get("block_ids") or [citation["block_id"]]:
@@ -3653,8 +3901,9 @@ def unresolved_source_review(windows, results):
                     and not is_context_only(block)}
     return [{"reason": "unresolved_source_review", "block_id": key, "window_id": owners[key][0]["window_id"],
              "declared_by_window_ids": declared[key],
+             **({"candidate_source_review_pending": True} if key in candidate_pending else {}),
              **({"input_budget_reason": _REQUEST_INPUT_BUDGET_REASON} if key in budget_pending else {})}
-            for key in sorted(declared.keys() - covered, key=lambda value: owners[value][1]["ordinal"])]
+            for key in sorted(declared.keys() - (covered - candidate_pending), key=lambda value: owners[value][1]["ordinal"])]
 
 
 _EXTRACT_INSTRUCTIONS = (
@@ -3715,6 +3964,11 @@ def extraction_window_payload(window: dict, window_config: dict) -> dict:
     """Build the same frozen request for full extraction and isolated diagnostics."""
     window_config = replay_window_policy(window_config)
     instructions = _EXTRACT_INSTRUCTIONS
+    if window.get("readable_source_review"):
+        instructions += (" 跨页仅可略过safe_skip_blocks中已核实的原件页眉和页脚。若一项要求确实要引用物理连续的独立原表，"
+                         "可依原序引用全部相关段落和各完整表格块，禁止跳过正文或把未证明的表格合并成一个模板。")
+    if any(proof.get("status") == HEADER_STATUS for proof in window.get("safe_skip_blocks", [])):
+        instructions = instructions.replace("已经坐标和页序验证的页脚", "经重复文字、位置或页序验证的页眉和页脚")
     if "document_map_context" in window:
         instructions += (" document_map_context仅用于判断结构和区分说明/模板/示例，引用仍须选择冻结原文。"
                          "示例图及其示例主体不提供本项目任何事实。")
@@ -3780,13 +4034,18 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
             _capture(ctx, "n2-window-request-budget", {"window_id": window["window_id"], "input_chars": chars,
                      "max_input_chars": cap, "disposition": _REQUEST_INPUT_BUDGET_REASON if budget_review else "within_limit"})
         # Deterministic source faults must stop before a paid request.
+        source_review_diagnostics = []
         try:
-            _, _, _, clauses, proofs, table_rows = _window_source_catalogs(window)
+            _, _, _, clauses, proofs, table_rows = _window_source_catalogs(
+                window, source_review_diagnostics=source_review_diagnostics)
         except PlanningError as exc:
             _capture(ctx, "n2-source-context-preflight", {"window_id": window["window_id"],
                 "error_code": exc.code, "diagnostic_context": exc.diagnostic_context,
                 "actual_call_started": False})
             raise
+        if source_review_diagnostics:
+            _capture(ctx, "n2-source-context-preflight", {"window_id": window["window_id"],
+                "status": "readable_source_review", "warnings": source_review_diagnostics, "actual_call_started": False})
         if window.get("source_clause_catalog"):
             _capture(ctx, "n2-source-clause-boundaries", {"window_id": window["window_id"],
                 "basis": "application_generated_frozen_source", "clauses": clauses})
@@ -3817,12 +4076,20 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
             validated_by_caller = []
             def validate_live(value):
                 nonlocal processing, live_confirmation, raw_model_candidate, source_selection
-                selection = _normalize_source_selectors(value, window)[1]
-                _capture_source_selection(ctx, selection)
-                result = validate_live_window(value, window, predecessor_result=predecessor_result)
+                if window.get("readable_source_review"):
+                    selection = {}
+                    result = validate_live_window(value, window, predecessor_result=predecessor_result,
+                                                  source_selection_out=selection)
+                    if review := result.get("candidate_source_review"):
+                        _capture(ctx, "n2-candidate-source-review", {"window_id": window["window_id"], **review})
+                    _capture_source_selection(ctx, selection)
+                else:
+                    selection = _normalize_source_selectors(value, window)[1]
+                    _capture_source_selection(ctx, selection)
+                    result = validate_live_window(value, window, predecessor_result=predecessor_result)
                 source_selection = selection
                 raw_model_candidate = copy.deepcopy(value)
-                processing = _window_processing_ledger(window, value["unresolved_block_ids"])
+                processing = _window_processing_ledger(window, _effective_unresolved(value, result, window))
                 live_confirmation = {key: value[key] for key in ("window_id", "processing_declaration", "unresolved_block_ids")}
                 live_confirmation["raw_structured_candidate_sha256"] = _hash(value)
                 validated_by_caller.append(copy.deepcopy(result))
@@ -4017,7 +4284,8 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
         _fail(any(unit["coverage"]["status"] not in {"read", "empty"} for document in documents for unit in document["units"]),
               "TENDER_READING_INCOMPLETE")
         from .document_map import build_document_map
-        document_map = build_document_map(ctx, parsed, footer_block_ids=_pdf_footer_skips(blocks), call_json=document_map_call)
+        document_map = build_document_map(ctx, parsed, footer_block_ids=_source_safe_skips(
+            blocks, documents, readable_source_review=True), call_json=document_map_call)
     windows, ledger = _windows(documents, blocks, window_config, manifest=manifest,
                                contract_clause_indexes=indexes, source_items=source_items, legacy_sources=legacy_sources,
                                document_map=document_map)
@@ -4068,7 +4336,8 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
         output["unresolved_source_review"] = pending
         label_or_title_review = any(citation.get("ungrounded_label_warnings") or citation.get("source_review_warnings")
                                     for item in requirements for citation in item["citations"])
-        output["status"] = "ok_with_issues" if pending or label_or_title_review else "ok"
+        candidate_review = any(result["validated"].get("candidate_source_review") for result in results)
+        output["status"] = "ok_with_issues" if pending or label_or_title_review or candidate_review else "ok"
     _capture(ctx, "n2-coverage-report", output)
     return output
 
@@ -4428,6 +4697,7 @@ def _merge_results(results: list, *, contract_indexes=()) -> tuple[list, list]:
 
 def _wire_candidate(candidate: dict) -> dict:
     candidate = copy.deepcopy(candidate)
+    candidate.pop("candidate_source_review", None)
     for item in [*candidate.get("requirements", []), *candidate.get("format_chapters", [])]:
         if isinstance(item.get("citation"), dict):
             item["citation"] = {key: value for key, value in item["citation"].items()
@@ -4490,7 +4760,7 @@ def _heading_level(text: str) -> int | None:
 def _pdf_footer_skips(blocks: dict) -> dict:
     """Recognize a page-number family, never an arbitrary numeric paragraph.
 
-    N1 lacks page dimensions. Therefore this deliberately supports only a
+    Historical N1 lacks page dimensions. This replay rule supports only a
     bottom band below 650 PDF points, a bottommost short line and at least
     three geometrically matching pages with a consistent printed/physical
     page offset. Smaller/rotated pages remain unclassified, not deleted.
@@ -4498,8 +4768,8 @@ def _pdf_footer_skips(blocks: dict) -> dict:
     candidates = []
     for block in blocks.values():
         box, text, page = block.get("bbox"), block.get("text", "").strip(), block.get("page")
-        match = re.fullmatch(r"[-－—]?\s*(\d{1,4})\s*[-－—]?", text)
-        if (block["kind"] != "paragraph" or type(page) is not int or not match or
+        printed = legacy_page_number(text)
+        if (block["kind"] != "paragraph" or type(page) is not int or printed is None or
                 not block["locator"].startswith(f"pdf/page[{page}]/") or not isinstance(box, list) or len(box) != 4 or
                 any(type(v) not in (int, float) or not math.isfinite(v) for v in box) or
                 not (650 <= box[1] < box[3] and 0 < box[3] - box[1] <= 18)):
@@ -4509,7 +4779,7 @@ def _pdf_footer_skips(blocks: dict) -> dict:
                   other["kind"] in {"paragraph", "table"}]
         if any(other["bbox"][3] > box[1] + 1 for other in others):
             continue
-        candidates.append((block, int(match.group(1)), (box[0] + box[2]) / 2))
+        candidates.append((block, printed, (box[0] + box[2]) / 2))
     skips = {}
     for block, printed, center in candidates:
         family = [(other, value) for other, value, x in candidates if other["source_id"] == block["source_id"] and
@@ -4518,7 +4788,15 @@ def _pdf_footer_skips(blocks: dict) -> dict:
         if len({other["page"] for other, _ in family}) >= 3:
             skips[block["block_id"]] = {"source_id": block["source_id"], "block_id": block["block_id"],
                 "locator": block["locator"], "kind": block["kind"], "page": block["page"], "bbox": block["bbox"],
-                "status": "skipped_page_footer", "format_id": None, "printed_page": printed,
-                "reason": "bottommost_numeric_line_in_consistent_page_sequence", "rule": "pdf-page-footer-v1",
+                "status": FOOTER_STATUS, "format_id": None, "printed_page": printed,
+                "reason": LEGACY_FOOTER_REASON, "rule": LEGACY_FOOTER_RULE,
                 "evidence_pages": sorted({other["page"] for other, _ in family})}
     return skips
+
+
+def _source_safe_skips(blocks: dict, documents: list[dict], *, readable_source_review: bool = False) -> dict:
+    if not readable_source_review:
+        return _pdf_footer_skips(blocks)
+    geometric_sources = {document["source_id"] for document in documents if "page_geometry" in document}
+    legacy_blocks = {key: block for key, block in blocks.items() if block["source_id"] not in geometric_sources}
+    return {**_pdf_footer_skips(legacy_blocks), **build_running_chrome_skips(blocks, documents)}

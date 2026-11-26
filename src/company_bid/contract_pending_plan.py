@@ -10,7 +10,7 @@ import copy
 import re
 
 from .contract_review_slots import contract_review_slot_catalog
-from .extraction import PlanningError, _citation, _index, _pdf_footer_skips
+from .extraction import PlanningError, _citation, _index, _source_safe_skips
 from .storage import digest
 
 
@@ -29,7 +29,7 @@ def _citation_ids(citation):
     return ids if isinstance(ids, list) and all(isinstance(key, str) for key in ids) else []
 
 
-def _checked_citation(citation, requirement, blocks, skips):
+def _checked_citation(citation, requirement, blocks, skips, *, readable_source_review=False):
     """Recheck literal source coverage, independent of any N2 semantic label.
 
     Clause/table selector identities are not adopted as independent proof. A
@@ -42,7 +42,18 @@ def _checked_citation(citation, requirement, blocks, skips):
             not _citation_ids(citation)):
         raise PlanningError("CONTRACT_PENDING_CITATION_INVALID")
     wire = {key: copy.deepcopy(citation[key]) for key in _WIRE_FIELDS if key in citation}
-    checked = _citation(wire, blocks, skips)
+    if readable_source_review:
+        removed = [key for warning in citation.get("source_review_warnings", [])
+                   if warning["reason"] == "safe_running_chrome_removed_from_citation" for key in warning["block_ids"]]
+        if removed:
+            ids = _citation_ids(citation)
+            if (len(set(removed)) != len(removed) or set(ids) & set(removed) or
+                    any(key not in skips or key not in blocks for key in removed)):
+                raise PlanningError("CONTRACT_PENDING_CITATION_IDENTITY_MISMATCH")
+            selected = sorted([*ids, *removed], key=lambda key: blocks[key]["ordinal"])
+            first = blocks[selected[0]]
+            wire = {**wire, "block_id": first["block_id"], "locator": first["locator"], "block_ids": selected}
+    checked = _citation(wire, blocks, skips, readable_source_review=readable_source_review)
     if any(key in citation and citation[key] != checked.get(key) for key in _IDENTITY_FIELDS):
         raise PlanningError("CONTRACT_PENDING_CITATION_IDENTITY_MISMATCH")
     ids = checked.get("block_ids") or [checked["block_id"]]
@@ -63,7 +74,7 @@ def _derived_identity(item):
 
 
 def contract_source_review_plan(requirements: list[dict], parsed: dict, manifest: dict,
-                                *, pending_bindings: dict | None = None) -> dict:
+                                *, pending_bindings: dict | None = None, readable_source_review=False) -> dict:
     """Keep proved contract clauses out of standalone technical drafting.
 
     A contract source role establishes a review boundary, never acceptance of
@@ -77,7 +88,7 @@ def contract_source_review_plan(requirements: list[dict], parsed: dict, manifest
               "derivations": {}, "errors": [], "exhaustive": False, "n2_candidate_mutation": False,
               "satisfaction": "not_determined", "values_inferred": False}
     try:
-        catalog = contract_review_slot_catalog(parsed, manifest)
+        catalog = contract_review_slot_catalog(parsed, manifest, readable_source_review=readable_source_review)
         blocks, units, documents = _index(parsed, manifest)
     except (PlanningError, KeyError, TypeError, ValueError, AttributeError) as exc:
         result["errors"].append(_error("contract_review_source_unavailable", source_error_code=getattr(exc, "code", "SOURCE_STRUCTURE_INVALID")))
@@ -94,7 +105,7 @@ def contract_source_review_plan(requirements: list[dict], parsed: dict, manifest
             any(not isinstance(r.get("text"), str) or not isinstance(r.get("citations"), list) or not r["citations"] for r in requirements)):
         result["errors"].append(_error("contract_review_requirement_identity_invalid"))
         return result
-    skips = _pdf_footer_skips(blocks)
+    skips = _source_safe_skips(blocks, documents, readable_source_review=readable_source_review)
     documents_by_id = {document["source_id"]: document for document in documents}
     known_ids = set(ids)
     # The established IP-field handler already preserves these exact source
@@ -125,7 +136,8 @@ def contract_source_review_plan(requirements: list[dict], parsed: dict, manifest
                 if not source_ids & set(_citation_ids(citation)):
                     continue
                 try:
-                    _, covered = _checked_citation(citation, requirement, blocks, skips)
+                    _, covered = _checked_citation(
+                        citation, requirement, blocks, skips, readable_source_review=readable_source_review)
                     complete.update(covered)
                 except (PlanningError, KeyError, TypeError, ValueError) as exc:
                     result["errors"].append(_error("contract_review_overlapping_citation_not_proven",
@@ -141,11 +153,13 @@ def contract_source_review_plan(requirements: list[dict], parsed: dict, manifest
             body = [b for b in blocks.values() if b["source_id"] == clause["source_id"]]
             start = next(i for i, b in enumerate(body) if b["block_id"] == first["block_id"])
             stop = next(i for i, b in enumerate(body) if b["block_id"] == selected[-1]["block_id"]) + 1
-            ancestor = next(b for b in reversed(body[:start]) if _CONTRACT.fullmatch(b["text"]))
-            scope = next(b for b in reversed(body[:start]) if b["text"] == clause["scope"]["title"])
-            article = next(b for b in reversed(body[:start]) if _ARTICLE.fullmatch(b["text"]))
+            preceding = [b for b in reversed(body[:start]) if b["block_id"] not in skips]
+            ancestor = next(b for b in preceding if _CONTRACT.fullmatch(b["text"]))
+            scope = next(b for b in preceding if b["text"] == clause["scope"]["title"])
+            article = next(b for b in preceding if _ARTICLE.fullmatch(b["text"]))
             article_index = next(i for i, b in enumerate(body) if b["block_id"] == article["block_id"])
-            first_clause = next(i for i in range(article_index + 1, start + 1) if _CLAUSE.fullmatch(body[i]["text"]))
+            first_clause = next(i for i in range(article_index + 1, start + 1)
+                                if body[i]["block_id"] not in skips and _CLAUSE.fullmatch(body[i]["text"]))
             preamble = [b for b in body[article_index + 1:first_clause] if b["block_id"] not in skips]
             boundary = next(b for b in body[stop:] if b["block_id"] not in skips)
         except (PlanningError, KeyError, TypeError, ValueError, StopIteration) as exc:
@@ -192,7 +206,7 @@ def contract_source_review_plan(requirements: list[dict], parsed: dict, manifest
     return result
 
 
-def contract_pending_plan(requirements: list[dict], parsed: dict, manifest: dict) -> dict:
+def contract_pending_plan(requirements: list[dict], parsed: dict, manifest: dict, *, readable_source_review=False) -> dict:
     """Bind complete source coverage or derive a complete pending source item.
 
     ``errors`` must block automatic writing/adoption; callers must not discard
@@ -211,8 +225,8 @@ def contract_pending_plan(requirements: list[dict], parsed: dict, manifest: dict
         return result
     result["n2_requirements_sha256"] = digest(requirements)
     try:
-        catalog = contract_review_slot_catalog(parsed, manifest)
-        blocks, _, _ = _index(parsed, manifest)
+        catalog = contract_review_slot_catalog(parsed, manifest, readable_source_review=readable_source_review)
+        blocks, _, documents = _index(parsed, manifest)
     except (PlanningError, KeyError, TypeError, ValueError, AttributeError) as exc:
         result["errors"].append(_error("frozen_contract_source_unavailable", source_error_code=getattr(exc, "code", "SOURCE_STRUCTURE_INVALID")))
         return result
@@ -248,7 +262,7 @@ def contract_pending_plan(requirements: list[dict], parsed: dict, manifest: dict
                 result["errors"].append(_error("requirement_source_citation_missing_or_invalid", requirement_id=requirement["requirement_id"]))
     if result["errors"]:
         return result
-    skips = _pdf_footer_skips(blocks)
+    skips = _source_safe_skips(blocks, documents, readable_source_review=readable_source_review)
     catalog_ids = {key for item in catalog["items"] for key in item["block_ids"]}
     checked_requirements = {}
     for requirement in requirements:
@@ -260,7 +274,8 @@ def contract_pending_plan(requirements: list[dict], parsed: dict, manifest: dict
         for citation in candidates:
             overlapping.update(_citation_ids(citation))
             try:
-                canonical, covered = _checked_citation(citation, requirement, blocks, skips)
+                canonical, covered = _checked_citation(
+                    citation, requirement, blocks, skips, readable_source_review=readable_source_review)
                 checked.append(canonical)
                 complete.update(covered)
             except (PlanningError, KeyError, TypeError, ValueError) as exc:
@@ -325,6 +340,7 @@ def contract_pending_plan(requirements: list[dict], parsed: dict, manifest: dict
     result["catalog_summary"].update(bound_item_count=len({item["pending_id"] for items in result["bindings"].values() for item in items}),
                                       derived_requirement_count=len(result["derived_requirements"]))
     if not result["errors"]:
-        result["source_review"] = contract_source_review_plan(requirements, parsed, manifest, pending_bindings=result["bindings"])
+        result["source_review"] = contract_source_review_plan(
+            requirements, parsed, manifest, pending_bindings=result["bindings"], readable_source_review=readable_source_review)
         result["errors"].extend(result["source_review"]["errors"])
     return result

@@ -170,13 +170,16 @@ def _original_links(results):
         window_id = result["window_id"]
         for claim in raw.get(CLAIMS, []):
             claims[claim["item_id"]].append((window_id, claim))
-        candidates = raw.get("requirements", [])
-        validated = result["validated"]["requirements"]
+        checked_result = result["validated"]
+        rejected = {row["candidate_index"] for row in checked_result.get("candidate_source_review", {}).get("rejected_candidates", [])
+                    if row["candidate_type"] == "requirement"}
+        candidates = [(index, item) for index, item in enumerate(raw.get("requirements", [])) if index not in rejected]
+        validated = checked_result["requirements"]
         if len(candidates) != len(validated):
             # A split/merge needs its own proven lineage before crediting an original assertion.
             continue
         changes = {c["requirement_index"]: c for c in result.get("scoring_row_source_resolution", {}).get("changes", [])}
-        for idx, (original, checked) in enumerate(zip(candidates, validated, strict=True)):
+        for (idx, original), checked in zip(candidates, validated, strict=True):
             source = original["citation"]
             category = original["category"]
             change = changes.get(idx)
@@ -185,6 +188,9 @@ def _original_links(results):
                 category = change["category"]
             ids = tuple(source.get("block_ids") or [source.get("block_id")])
             cite = checked["citation"]
+            removed = {key for warning in cite.get("source_review_warnings", [])
+                       if warning["reason"] == "safe_running_chrome_removed_from_citation" for key in warning["block_ids"]}
+            ids = tuple(key for key in ids if key not in removed)
             if (_ids(cite) != ids or cite.get("clause_id") != source.get("clause_id")
                     or cite.get("table_row_id") != source.get("table_row_id")
                     or ("quote" in source and source["quote"] != cite["quote"])

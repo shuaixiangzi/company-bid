@@ -113,7 +113,8 @@ def test_real_executor_keeps_pending_rules_outside_body_and_current_price(tmp_pa
     checklist = Document(root / result["files"]["issues_docx"]["path"])
     appendix = Document(root / result["files"]["review_appendix_docx"]["path"])
     body = "\n".join(paragraph.text for paragraph in bid.paragraphs)
-    checklist_text = "\n".join(paragraph.text for paragraph in checklist.paragraphs)
+    checklist_text = "\n".join([*(paragraph.text for paragraph in checklist.paragraphs),
+                                *(cell.text for table in checklist.tables for row in table.rows for cell in row.cells)])
     appendix_text = "\n".join(paragraph.text for paragraph in appendix.paragraphs)
     assert all(text not in body for text in (LIMIT, TERM, SUBMIT, "RA-"))
     assert bid.tables[0].cell(0, 1).text == PRICE

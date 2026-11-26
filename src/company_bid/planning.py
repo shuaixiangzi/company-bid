@@ -23,7 +23,7 @@ from .extraction import (
     _citation, _validate_window, _merge_results, _wire_candidate, _raw_grid, extraction_window_config,
     _heading_level, _pdf_footer_skips, extract_requirements, _validate_normalized_window_result, _close_deferred_context,
     _chapter_boundary, _repair_numbered_procedure_spans, build_contract_clause_indexes, CONTRACT_CLAUSE_INDEX_OUTPUT_KEY,
-    unresolved_source_review,
+    unresolved_source_review, _source_safe_skips,
     CONTRACT_ANNEX_LIST_RESOLUTION_KEY, PRICE_SCORING_CONFIG_KEY, RESPONSE_REVIEW_TABLE_CONFIG_KEY,
     SCORING_ROW_SOURCE_CONFIG_KEY,
 )
@@ -90,7 +90,7 @@ def _wire_citation(citation: dict) -> dict:
     return {key: citation[key] for key in ("source_id", "block_id", "locator", "quote", "block_ids", "clause_id", "table_row_id") if key in citation}
 
 
-def _response_writing_control(requirement: dict, blocks: dict) -> str | None:
+def _response_writing_control(requirement: dict, blocks: dict, *, safe_skips=None) -> str | None:
     """Recognize complete instructions about a response, not a method to draft."""
     if requirement["category"] != "technical" or requirement["response_mode"] != "writing":
         return None
@@ -102,7 +102,8 @@ def _response_writing_control(requirement: dict, blocks: dict) -> str | None:
     rule = next((key for key, pattern in patterns.items() if re.fullmatch(pattern, text)), None)
     if not rule or len(requirement["citations"]) != 1:
         return None
-    citation = _citation(_wire_citation(requirement["citations"][0]), blocks, _pdf_footer_skips(blocks))
+    citation = _citation(_wire_citation(requirement["citations"][0]), blocks,
+                         _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
     values = [blocks[key] for key in (citation.get("block_ids") or [citation["block_id"]])]
     if (not _native_source_span(values) or citation["quote"] != requirement["text"] or
             citation["quote"] != "\n".join(value["text"] for value in values)):
@@ -182,7 +183,7 @@ def _attachment_candidates(detail: dict, attachments: list, material_report: dic
     return [item for item in attachments if item["attachment_id"] in allowed], policy
 
 
-def _writing_space(detail: dict, chapter: dict, blocks: dict) -> list:
+def _writing_space(detail: dict, chapter: dict, blocks: dict, *, safe_skips=None) -> list:
     # A named technical chapter is not permission to rewrite a fixed letter.
     if ((not chapter.get("document_map_allows_writing") and not re.search(r"技术|方案|施工|实施|设计|方法", chapter["title"])) or
             re.search(r"承诺|保证|声明|授权|函", chapter["title"])):
@@ -194,7 +195,7 @@ def _writing_space(detail: dict, chapter: dict, blocks: dict) -> list:
     candidate_ids = list(dict.fromkeys([*(key for citation in detail["citations"]
                                         for key in (citation.get("block_ids") or [citation["block_id"]])),
                                        *chapter["content_block_ids"]]))
-    footer_skips = _pdf_footer_skips(blocks)
+    footer_skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
     result = []
     for key in candidate_ids:
         block = blocks[key]
@@ -551,7 +552,7 @@ def _format_source_roles(document: dict, body: list[dict]) -> dict:
     return roles
 
 
-def _numbered_child_context(role: dict, requirement: dict, blocks: dict) -> dict | None:
+def _numbered_child_context(role: dict, requirement: dict, blocks: dict, *, safe_skips=None) -> dict | None:
     """Derive only two supported operators for a proved native circled child."""
     ids = role["instruction_block_ids"]
     if (role.get("scope_ambiguous") or not role.get("scope_block_ids") or
@@ -584,7 +585,7 @@ def _numbered_child_context(role: dict, requirement: dict, blocks: dict) -> dict
     selected = citation.get("block_ids") or [citation["block_id"]]
     if not set(ids) <= set(selected) or set(selected) - set([*ids, *role["scope_block_ids"]]):
         return None
-    checked = _citation(_wire_citation(citation), blocks, _pdf_footer_skips(blocks))
+    checked = _citation(_wire_citation(citation), blocks, _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
     if (checked["quote"] != requirement["text"] or checked["start"] != 0 or
             checked["end"] != len("\n".join(blocks[key]["text"] for key in selected))):
         return None
@@ -600,7 +601,7 @@ def _numbered_child_context(role: dict, requirement: dict, blocks: dict) -> dict
                                  for block_id in selected]}
 
 
-def _instruction_requirements(role: dict, extracted: dict, blocks: dict) -> tuple[list, list]:
+def _instruction_requirements(role: dict, extracted: dict, blocks: dict, *, safe_skips=None) -> tuple[list, list]:
     ids = role["instruction_block_ids"]
     text = "\n".join(blocks[key]["text"] for key in ids)
     matches = [item for item in extracted.get("requirements", []) if any(
@@ -612,7 +613,7 @@ def _instruction_requirements(role: dict, extracted: dict, blocks: dict) -> tupl
     if rule and not matches:
         first = blocks[ids[0]]
         citation = _citation({**{key: first[key] for key in ("source_id", "block_id", "locator")},
-                              "block_ids": ids}, blocks, _pdf_footer_skips(blocks))
+                              "block_ids": ids}, blocks, _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
         derived = {"requirement_id": _id("R-PREP-", [role["role_proof_sha256"], rule]),
             "text": text, "citations": [citation], "response_mode": "procedure",
             "category": "commercial" if "商务类" in text else "procedure",
@@ -671,7 +672,7 @@ def _instruction_requirements(role: dict, extracted: dict, blocks: dict) -> tupl
             if derived:
                 result["derived_requirement"] = derived
         elif role.get("scope_block_ids"):
-            derivation = _numbered_child_context(role, item, blocks)
+            derivation = _numbered_child_context(role, item, blocks, safe_skips=safe_skips)
             if derivation:
                 result["source_context_derivation"] = derivation
             else:
@@ -731,7 +732,7 @@ def _format_body(document, blocks, footer_skips):
                   key=lambda block: block["ordinal"])
 
 
-def _source_format_additions(extracted, blocks, documents, formats, *, navigation_by_source=None):
+def _source_format_additions(extracted, blocks, documents, formats, *, navigation_by_source=None, safe_skips=None):
     """Recover only source-proven outer sections, never invent a response body.
 
     A complete N2 requirement must already quote the native source. The two
@@ -742,7 +743,7 @@ def _source_format_additions(extracted, blocks, documents, formats, *, navigatio
     from .material_heading_sources import _family, _PARENT
     additions = []
     existing = {f["citation"]["block_id"] for f in formats}
-    skips = _pdf_footer_skips(blocks)
+    skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
     for doc in documents:
         if doc.get("format") != "pdf" or any(
                 u.get("coverage", {}).get("status") not in {"read", "empty"} or
@@ -870,7 +871,8 @@ def _fixed_native_table_notes(body, anchors):
     return result
 
 
-def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_sources=False) -> tuple[list, list, list]:
+def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_sources=False,
+                 safe_skips=None) -> tuple[list, list, list]:
     """Account for whole structural format regions, including window continuations.
 
     A grounded chapter anchor is necessary. Unclaimed non-heading continuation
@@ -879,12 +881,13 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
     """
     formats = copy.deepcopy(extracted.get("format_chapters", []))
     format_blocks = {key: block for key, block in blocks.items() if not block.get("illustration_source_use")}
-    footer_skips = _pdf_footer_skips(blocks)
+    footer_skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
     bodies = {doc["source_id"]: _format_body(doc, format_blocks, footer_skips) for doc in documents}
     navigation_by_source = {doc["source_id"]: discover_format_navigation(
         doc, bodies[doc["source_id"]], format_chapters=formats, requirements=extracted["requirements"],
         footer_block_ids=footer_skips) for doc in documents}
-    formats.extend(_source_format_additions(extracted, format_blocks, documents, formats, navigation_by_source=navigation_by_source))
+    formats.extend(_source_format_additions(extracted, format_blocks, documents, formats,
+                                           navigation_by_source=navigation_by_source, safe_skips=footer_skips))
     ledger, errors = list(footer_skips.values()), []
     ledger.extend({"source_id": block["source_id"], "block_id": key, "locator": block["locator"],
                    "kind": block["kind"], "status": "illustration_source", "format_id": None,
@@ -1065,7 +1068,8 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
             if block_id in auxiliary:
                 status, owner = source_role["source_role"], None
                 if status == "preparation_instruction":
-                    instruction_requirements, instruction_errors = _instruction_requirements(source_role, extracted, blocks)
+                    instruction_requirements, instruction_errors = _instruction_requirements(
+                        source_role, extracted, blocks, safe_skips=footer_skips)
                     errors.extend({"reason": reason, "block_id": block_id, "locator": block["locator"],
                                    "instruction_block_ids": source_role["instruction_block_ids"],
                                    "scope_block_ids": source_role.get("scope_block_ids", [])}
@@ -1130,7 +1134,7 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
     return formats, ledger, errors
 
 
-def _joint_response_formats(requirement, formats, ledger, blocks, units, documents, coverage):
+def _joint_response_formats(requirement, formats, ledger, blocks, units, documents, coverage, *, safe_skips=None):
     """Prove one joint obligation's two distinct native response tables.
 
     This recognizes a complete positive source sentence and a unique role pair,
@@ -1234,7 +1238,7 @@ def _joint_response_formats(requirement, formats, ledger, blocks, units, documen
             "format_source_coverage": copy.deepcopy(list(by_id.values()))})
     if len({target["tables"][0]["block_id"] for target in targets}) != 2:
         return None, error
-    footer_skips = _pdf_footer_skips(blocks)
+    footer_skips = _pdf_footer_skips(blocks) if safe_skips is None else safe_skips
     body = sorted((block for block in blocks.values() if block["source_id"] == source_id and
                    block["block_id"] not in footer_skips), key=lambda block: block["ordinal"])
     positions = {block["block_id"]: i for i, block in enumerate(body)}
@@ -1265,7 +1269,7 @@ def _joint_response_formats(requirement, formats, ledger, blocks, units, documen
     return proof, None
 
 
-def _format_region_instruction(requirement, ledger, blocks):
+def _format_region_instruction(requirement, ledger, blocks, *, safe_skips=None):
     """Bind a complete procedural chapter reference, not a bidder response form."""
     if requirement["category"] != "procedure" or requirement["response_mode"] != "procedure":
         return None
@@ -1278,7 +1282,7 @@ def _format_region_instruction(requirement, ledger, blocks):
     ids = citation.get("block_ids") or [citation["block_id"]]
     if any(not _native_source_line(blocks[key]) for key in ids):
         return None
-    checked = _citation(_wire_citation(citation), blocks, _pdf_footer_skips(blocks))
+    checked = _citation(_wire_citation(citation), blocks, _pdf_footer_skips(blocks) if safe_skips is None else safe_skips)
     if checked["quote"] != "\n".join(blocks[key]["text"] for key in ids):
         return None
     candidates = [row for row in ledger if row.get("source_role") == "format_region_boundary" and
@@ -1369,6 +1373,7 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
     frozen_window_config = extracted.get("window_config")
     _fail(not isinstance(frozen_window_config, dict) or extraction_window_config(frozen_window_config) != frozen_window_config,
           "EXTRACTION_WINDOW_CONFIGURATION_MISSING")
+    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=frozen_window_config.get("readable_source_review"))
     indexes = None
     _fail(CONTRACT_PACKING in frozen_window_config and CONTRACT_CLAUSE_INDEX_OUTPUT_KEY not in extracted,
           "EXTRACTION_CONTRACT_CLAUSE_INDEX_MISMATCH")
@@ -1378,7 +1383,7 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
     document_map = extracted.get("document_map")
     if document_map is not None:
         from .document_map import verify_document_map
-        document_map = verify_document_map(document_map, parsed, footer_block_ids=_pdf_footer_skips(blocks)).model_dump(mode="json")
+        document_map = verify_document_map(document_map, parsed, footer_block_ids=safe_skips).model_dump(mode="json")
     windows, denominator = _windows(documents, blocks, frozen_window_config, manifest=source_manifest,
                                    contract_clause_indexes=indexes, legacy_sources=legacy_sources, document_map=document_map)
     expected_coverage = {"status": "complete", "semantic_review": "requires_source_review", "tender_unit_count": len(denominator), "window_count": len(windows),
@@ -1443,7 +1448,7 @@ def verify_extraction_inputs(extracted, parsed, source_manifest, *, degrade=Fals
         _fail(clause["clause_id"] in clause_by_id and clause_by_id[clause["clause_id"]] != clause, "CLAUSE_CATALOG_ID_CONFLICT")
         clause_by_id[clause["clause_id"]] = clause
     table_continuations = [proof for document in documents for proof in build_table_continuations(
-        document, [block for block in blocks.values() if block["source_id"] == document["source_id"]], _pdf_footer_skips(blocks))]
+        document, [block for block in blocks.values() if block["source_id"] == document["source_id"]], safe_skips)]
     table_rows = [row for document in documents for row in build_table_row_catalog(
         document, [block for block in blocks.values() if block["source_id"] == document["source_id"]],
         [proof for proof in table_continuations if proof["source_id"] == document["source_id"]])]
@@ -1498,19 +1503,22 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
     table_continuations, table_rows = verified.table_continuations, verified.table_rows
     reviewed_continuations, reviewed_row_hashes = verified.reviewed_continuations, verified.reviewed_row_hashes
     document_map = verified.document_map
+    readable_source_review = bool(extracted["window_config"].get("readable_source_review"))
+    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=readable_source_review)
     from . import source_item_review
 
     input_data = {"producer_version": PLANNING_VERSION, "extracted": extracted, "manifest": source_manifest,
                   "parsed_hash": _hash(parsed), "config": config}
     if certified_extraction is not None and document_map is not None:
         from .document_map import verify_document_map
-        verify_document_map(document_map, parsed, footer_block_ids=_pdf_footer_skips(blocks))
+        verify_document_map(document_map, parsed, footer_block_ids=safe_skips)
         input_data["certified_document_map_sha256"] = _hash(document_map)
     if manifest != source_manifest:
         input_data["material_manifest"] = manifest
 
     def assemble():
-        planned_formats, format_ledger, format_errors = _format_plan(extracted, blocks, documents, certified_sources=certified_extraction is not None)
+        planned_formats, format_ledger, format_errors = _format_plan(
+            extracted, blocks, documents, certified_sources=certified_extraction is not None, safe_skips=safe_skips)
         map_format_targets = {}
         if document_map is not None:
             from .document_map_usage import add_map_format_sections
@@ -1545,7 +1553,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         contract_scope_present = any(_CONTRACT_SOURCE_HEADING.fullmatch(block["text"]) for block in blocks.values()
                                      if block["source_id"] in {document["source_id"] for document in documents
                                                                if document.get("format") == "pdf"})
-        contract_pending = contract_pending_plan(planned_requirements, parsed, manifest) if contract_scope_present else {
+        contract_pending = contract_pending_plan(
+            planned_requirements, parsed, manifest, readable_source_review=readable_source_review) if contract_scope_present else {
             "rule": "contract_pending_plan_v1", "derived_requirements": [], "bindings": {}, "binding_proofs": {},
             "derivations": {}, "errors": [], "n2_candidate_mutation": False,
             "catalog_summary": {"exhaustive": False, "coverage_status": "supported_contract_scope_not_detected"},
@@ -1566,7 +1575,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 for item in extracted["requirements"] for citation in item["citations"] if citation.get("ungrounded_label_warnings"))
             format_errors.extend({"reason": warning["reason"], "requirement_id": item["requirement_id"], "citation": citation,
                 "block_id": warning.get("additional_block_id")}
-                for item in extracted["requirements"] for citation in item["citations"] for warning in citation.get("source_review_warnings", []))
+                for item in extracted["requirements"] for citation in item["citations"] for warning in citation.get("source_review_warnings", [])
+                if warning["reason"] != "safe_running_chrome_removed_from_citation")
             format_errors.extend({"reason": "shared_source_context_review", "requirement_id": item["requirement_id"],
                                   "citations": [citation["parent_context"], citation]}
                 for item in extracted["requirements"] for citation in item["citations"] if citation.get("parent_context"))
@@ -1611,7 +1621,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         if degrade or not format_errors:
             for requirement in planned_requirements:
                 proof, error = _joint_response_formats(requirement, planned_formats, format_ledger, blocks, units,
-                                                       documents, extracted["coverage"])
+                                                       documents, extracted["coverage"], safe_skips=safe_skips)
                 if error:
                     format_errors.append(error)
                 if proof:
@@ -1642,13 +1652,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                  "exact_source_title_after_number_prefix_normalization", "title": chapter["title"]})
         format_sources_complete = degrade or not format_errors
         for requirement in planned_requirements:
-            if any(citation["block_id"] in {row["block_id"] for row in format_ledger if row["status"] == "skipped_page_footer"}
-                   for citation in requirement["citations"]):
+            if any(citation["block_id"] in safe_skips for citation in requirement["citations"]):
                 format_errors.append({"reason": "requirement_anchor_is_page_footer", "requirement_id": requirement["requirement_id"]})
             unresolved = requirement["format_status"] in {"unread", "conflict"}
             needs_format = (requirement["format_status"] == "prescribed" or requirement["response_mode"] in {"table", "fixed_text"} or
                             requirement["response_mode"] == "factual_response" and bool(requirement.get("format_title")))
-            region_resolution = _format_region_instruction(requirement, format_ledger, blocks) if format_sources_complete else None
+            region_resolution = _format_region_instruction(
+                requirement, format_ledger, blocks, safe_skips=safe_skips) if format_sources_complete else None
             if region_resolution is not None:
                 format_region_resolutions.append(region_resolution)
                 needs_format = unresolved = False
@@ -1693,7 +1703,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                       "citations": requirement["citations"]})
             if requirement["response_mode"] == "writing" and requirement["category"] == "technical":
                 for chapter in matching_formats:
-                    evidence = _writing_space(requirement, chapter, blocks)
+                    evidence = _writing_space(requirement, chapter, blocks, safe_skips=safe_skips)
                     if not evidence:
                         format_errors.append({"reason": "technical_writing_space_not_grounded", "requirement_id": requirement["requirement_id"],
                                               "format_id": chapter["format_id"], "citation": chapter["citation"]})
@@ -1721,6 +1731,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                 "joint_deviation_format_pair_unresolved", "numbered_quotation_format_pair_unresolved"}
             unique_questions = {}
             for row in preliminary:
+                if row.get("candidate_source_review_pending"):
+                    continue
                 if row["reason"] in {*bindable_reasons, "unassigned_format_block", "document_map_unmapped_format_block",
                                      "unresolved_source_review", "contract_scope_not_proven",
                                      "contract_review_scope_or_reading_not_proven"} and row["source_block_ids"]:
@@ -1798,10 +1810,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                          "title": formats_by_id[target]["title"]})
                 joint_formats[rid] = set(targets)
                 format_errors = [row for row in format_errors if row.get("requirement_id") != rid or row["reason"] not in bindable_reasons]
-            format_errors = [row for row in format_errors if (row["reason"], row.get("block_id")) not in resolved_blocks]
+            format_errors = [row for row in format_errors if row.get("candidate_source_review_pending")
+                             or (row["reason"], row.get("block_id")) not in resolved_blocks]
             _capture(ctx, "n3-bounded-resolver-report", {"decisions": resolver_records})
         degraded_requirements = {row["requirement_id"] for row in format_errors if degrade and row.get("requirement_id")
-                                 and row["reason"] != "ungrounded_label_review"}
+                                 and row["reason"] not in {"ungrounded_label_review", "table_continuation_unproven_source_review"}}
         recall_handled = {}
         for route, bindings in (("source_bound_contract_pending", contract_bindings),
                                 ("source_bound_contract_review", contract_review_bindings),
@@ -1827,8 +1840,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
 
         def scoped_source(citation):
             source_proof = reviewed_continuations.get(citation.get("table_continuation_proof_sha256"))
-            checked = _citation(_wire_citation(citation), blocks, _pdf_footer_skips(blocks), list(clause_by_id.values()),
-                                table_continuations + [source_proof] if source_proof else table_continuations, table_rows)
+            checked = _citation(_wire_citation(citation), blocks, safe_skips, list(clause_by_id.values()),
+                                table_continuations + [source_proof] if source_proof else table_continuations, table_rows,
+                                readable_source_review=readable_source_review)
             source_id = _id("SCOPE-", checked)
             if source_id not in source_map:
                 parent = source_map[checked["source_id"]]
@@ -2012,7 +2026,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 cover_ids = [item["block_id"] for item in chapter["cover_source_proof"]["members"]]
                 first = blocks[cover_ids[0]]
                 structural_citation = _citation({"source_id": first["source_id"], "block_id": cover_ids[0],
-                    "locator": first["locator"], "block_ids": cover_ids}, blocks, _pdf_footer_skips(blocks))
+                    "locator": first["locator"], "block_ids": cover_ids}, blocks, safe_skips)
             structural_id = _id("R-FORM-", [chapter["format_id"], structural_citation])
             structural = {"requirement_id": structural_id, "text": structural_citation["quote"],
                           "category": "fixed_table" if any(blocks[key]["kind"] == "table" for key in chapter["content_block_ids"]) else "procedure",
@@ -2149,7 +2163,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
 
         outline_groups, writing_control_handling = [], []
         writing_controls = {r["requirement_id"]: rule for r in planned_requirements
-                            if (rule := _response_writing_control(r, blocks))}
+                            if (rule := _response_writing_control(r, blocks, safe_skips=safe_skips))}
         contract_sections = {}
         for requirement in planned_requirements:
             rid = requirement["requirement_id"]
@@ -2175,7 +2189,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     if {c["source_id"] for c in requirement["citations"]} == {chapter["citation"]["source_id"]}
                     and (_title_key(chapter["title"]) in {"技术服务方案", "技术方案", "施工方案", "实施方案"}
                          or chapter.get("document_map_role") == "self_drafted_technical")
-                    and (evidence := _writing_space(requirement, chapter, blocks))]
+                    and (evidence := _writing_space(requirement, chapter, blocks, safe_skips=safe_skips))]
                 if len(candidates) == 1:
                     chapter, evidence = candidates[0]
                     section = next(item for item in sections if item["section_id"] == _id("SEC-", chapter["format_id"]))

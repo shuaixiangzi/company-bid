@@ -10,7 +10,8 @@ import hashlib
 import re
 import unicodedata
 
-from .extraction import _index, _pdf_footer_skips
+from .extraction import _index, _source_safe_skips
+from .pdf_running_chrome import FOOTER_STATUS, HEADER_STATUS
 from .storage import digest
 
 
@@ -95,12 +96,15 @@ def _continuous(span, units):
     return True
 
 
-def _attachment_start(body, index, units):
+def _attachment_start(body, index, units, chrome_proofs):
     block = body[index]
     if not _ATTACHMENT.fullmatch(block["text"]):
         return False
     if _line(block, units) == 0:
         return True
+    if index and chrome_proofs.get(body[index - 1]["block_id"], {}).get("status") == HEADER_STATUS:
+        if _line(body[index - 1], units) == 0 and block["unit_id"] == body[index - 1]["unit_id"]:
+            return _continuous(body[index - 1:index + 1], units)
     # An inline annex title followed immediately by its own article is also
     # bounded. A sequence of attachment references is not such a heading.
     return bool(index + 1 < len(body) and
@@ -119,7 +123,18 @@ def _attachment_reference_list(body, index, units):
     return any(_continuous(body[min(index, i):max(index, i) + 1], units) for i in peers)
 
 
-def _signature_boundaries(body, units, footer_proofs):
+def _separated_chrome(members, proofs):
+    result = {"separated_page_footers": []}
+    for block in members:
+        proof = proofs.get(block["block_id"])
+        if proof is None:
+            continue
+        role = "header" if proof["status"] == HEADER_STATUS else "footer"
+        result.setdefault(f"separated_page_{role}s", []).append({**_member(block), f"{role}_proof": proof})
+    return result
+
+
+def _signature_boundaries(body, units, chrome_proofs):
     """An explicit no-body marker plus a complete native signature page only."""
     result = {}
     for index, marker in enumerate(body):
@@ -130,10 +145,10 @@ def _signature_boundaries(body, units, footer_proofs):
         if next_index is None or body[next_index]["page"] != page + 1 or _line(body[next_index], units) != 0:
             continue
         intervening = body[index + 1:next_index]
-        if any(b["block_id"] not in footer_proofs for b in intervening):
+        if any(b["block_id"] not in chrome_proofs for b in intervening):
             continue
         signature = [b for b in body[next_index:] if b["unit_id"] == body[next_index]["unit_id"]]
-        content = [b for b in signature if b["block_id"] not in footer_proofs]
+        content = [b for b in signature if b["block_id"] not in chrome_proofs]
         if len(content) != 9 or not re.fullmatch(r"[（(]本页无正文，为《[^《》\r\n]{0,120}》签章页[）)]", content[0]["text"]):
             continue
         labels = ["甲方：", "（盖章）", "法定代表人（负责人）或委托代理人：", "日期：",
@@ -144,14 +159,13 @@ def _signature_boundaries(body, units, footer_proofs):
                          "members": [_member(b) for b in [marker, *content]],
                          "coverage": [{"unit_id": key, "coverage_sha256": digest(units[key]["coverage"])}
                                       for key in dict.fromkeys(b["unit_id"] for b in [marker, *signature])],
-                         "separated_page_footers": [{**_member(b), "footer_proof": footer_proofs[b["block_id"]]}
-                                                    for b in [*intervening, *signature] if b["block_id"] in footer_proofs]}
+                         **_separated_chrome([*intervening, *signature], chrome_proofs)}
     return result
 
 
-def _document_end_boundary(body, units, footer_proofs, document):
+def _document_end_boundary(body, units, chrome_proofs, document):
     """Only an expected final native page ending in a proved page footer."""
-    if not body or body[-1]["block_id"] not in footer_proofs:
+    if not body or chrome_proofs.get(body[-1]["block_id"], {}).get("status") != FOOTER_STATUS:
         return None
     footer = body[-1]
     final_unit = document["units"][-1]
@@ -161,7 +175,7 @@ def _document_end_boundary(body, units, footer_proofs, document):
         return None
     return {"kind": "expected_last_native_page_with_proven_footer", "expected_units": document["expected_units"],
             "last_unit_id": final_unit["unit_id"], "last_page_members": [_member(b) for b in final_page],
-            "coverage_sha256": digest(final_unit["coverage"]), "footer_proof": footer_proofs[footer["block_id"]]}
+            "coverage_sha256": digest(final_unit["coverage"]), "footer_proof": chrome_proofs[footer["block_id"]]}
 
 
 def _fields(text):
@@ -277,7 +291,7 @@ def _fields(text):
     return list(dict.fromkeys(kinds)), fields, issues
 
 
-def contract_review_slot_catalog(parsed: dict, manifest: dict) -> dict:
+def contract_review_slot_catalog(parsed: dict, manifest: dict, *, readable_source_review=False) -> dict:
     """Return independently read contract pending fields and explicit limits.
 
     Invalid source identities retain the existing N1 indexing error. Unread,
@@ -285,6 +299,7 @@ def contract_review_slot_catalog(parsed: dict, manifest: dict) -> dict:
     Caller must retain all original N2 obligations and review uncovered entries.
     """
     blocks, units, documents = _index(parsed, manifest)
+    safe_skips = _source_safe_skips(blocks, documents, readable_source_review=readable_source_review)
     result = {"rule": RULE, "exhaustive": False, "coverage_status": "limited_lexical_rules",
               "physical_blank_status": "not_determined", "satisfaction": "not_determined",
               "supported_forms": list(SUPPORTED_FORMS), "items": [], "uncovered_clauses": [],
@@ -306,16 +321,17 @@ def contract_review_slot_catalog(parsed: dict, manifest: dict) -> dict:
             result["unavailable_sources"].append({"source_id": source_id, "status": "not_eligible_for_slot_inference"})
             continue
         body = [b for b in blocks.values() if b["source_id"] == source_id]
-        footer_proofs = {key: proof for key, proof in _pdf_footer_skips(blocks).items()
+        chrome_proofs = {key: proof for key, proof in safe_skips.items()
                          if proof["source_id"] == source_id and _line(blocks[key], units) is not None}
-        footer_ids = set(footer_proofs)
         positions = {b["block_id"]: i for i, b in enumerate(body)}
-        attachment_starts = {i for i in range(len(body)) if _attachment_start(body, i, units)}
-        signature_boundaries = _signature_boundaries(body, units, footer_proofs)
-        document_end = _document_end_boundary(body, units, footer_proofs, document)
+        attachment_starts = {i for i in range(len(body)) if _attachment_start(body, i, units, chrome_proofs)}
+        signature_boundaries = _signature_boundaries(body, units, chrome_proofs)
+        document_end = _document_end_boundary(body, units, chrome_proofs, document)
         chapter = scope = article = None
         starts = []
         for i, block in enumerate(body):
+            if block["block_id"] in chrome_proofs:
+                continue
             text = block["text"]
             if _CHAPTER.fullmatch(text):
                 chapter, article = block, None
@@ -339,18 +355,19 @@ def contract_review_slot_catalog(parsed: dict, manifest: dict) -> dict:
 
         for start, ancestor, scope, article, clause in starts:
             end = next((i for i in range(start + 1, len(body))
-                        if _CLAUSE.fullmatch(body[i]["text"]) or _ARTICLE.fullmatch(body[i]["text"]) or
+                        if body[i]["block_id"] not in chrome_proofs and
+                        (_CLAUSE.fullmatch(body[i]["text"]) or _ARTICLE.fullmatch(body[i]["text"]) or
                         _CHAPTER.fullmatch(body[i]["text"]) or
                         i in attachment_starts or
                         (scope["kind"] == "main_contract" and i in signature_boundaries) or
-                        (_ATTACHMENT.fullmatch(body[i]["text"]) and not _attachment_reference_list(body, i, units))), None)
+                        (_ATTACHMENT.fullmatch(body[i]["text"]) and not _attachment_reference_list(body, i, units)))), None)
             end_is_document_footer = bool(end is None and document_end and scope["kind"] == "contract_attachment" and
                 start == len(body) - 2 and body[start]["unit_id"] == body[-1]["unit_id"] and
                 re.fullmatch(r"其他[：:]" + _EMPTY, _compact(clause[3])))
             if end_is_document_footer:
                 end = len(body) - 1
             raw = body[start:end] if end is not None else body[start:]
-            selected = [b for b in raw if b["block_id"] not in footer_ids]
+            selected = [b for b in raw if b["block_id"] not in chrome_proofs]
             identity = {"source_id": source_id, "scope": {k: v for k, v in scope.items() if k != "heading"},
                         "clause_number": clause[1] + "." + clause[2], "block_ids": [b["block_id"] for b in selected]}
             boundary = body[end] if end is not None else None
@@ -362,9 +379,10 @@ def contract_review_slot_catalog(parsed: dict, manifest: dict) -> dict:
                 end_is_document_footer))
             context = [ancestor, scope["heading"], article]
             article_index = positions[article["block_id"]]
-            first_clause = next((i for i in range(article_index + 1, start + 1) if _CLAUSE.fullmatch(body[i]["text"])), start)
+            first_clause = next((i for i in range(article_index + 1, start + 1)
+                                 if body[i]["block_id"] not in chrome_proofs and _CLAUSE.fullmatch(body[i]["text"])), start)
             preamble_raw = body[article_index + 1:first_clause]
-            preamble = [b for b in preamble_raw if b["block_id"] not in footer_ids]
+            preamble = [b for b in preamble_raw if b["block_id"] not in chrome_proofs]
             if (not boundary_ok or any(_line(b, units) is None for b in context) or
                     not _continuous([article, *preamble_raw, body[first_clause]], units) or
                     not _continuous([*raw, boundary], units)):
@@ -402,8 +420,7 @@ def contract_review_slot_catalog(parsed: dict, manifest: dict) -> dict:
                          "next_boundary": _member(boundary), "subclause_next_boundary": _member(sub_boundary),
                          "contract_end_boundary": signature_boundaries.get(end) if scope["kind"] == "main_contract" else None,
                          "document_end_boundary": document_end if end_is_document_footer else None,
-                         "separated_page_footers": [{**_member(b), "footer_proof": footer_proofs[b["block_id"]]}
-                                                    for b in [*preamble_raw, *raw] if b["block_id"] in footer_ids],
+                         **_separated_chrome([*preamble_raw, *raw], chrome_proofs),
                          "coverage": [{"unit_id": key, "coverage_sha256": digest(units[key]["coverage"])}
                                       for key in dict.fromkeys(b["unit_id"] for b in [*context, *preamble_raw, *raw, boundary])]}
                 owners = {field["owner_party"] for field in fields}

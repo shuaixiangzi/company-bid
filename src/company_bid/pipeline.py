@@ -63,7 +63,9 @@ def _version(*names: str, legacy_sources: bool = False) -> str:
                     "reading_review_origin.py": ("tender_ocr_replay.py", "material_ocr_quality.py"),
                     "chain.py": ("chain_purpose.py",),
                     "extraction.py": ("chain_purpose.py", "extraction_illustrations.py", "contract_clause_index.py",
-                                      "contract_clause_resolution.py", "contract_clause_packing.py", "source_item_review.py"),
+                                      "contract_clause_resolution.py", "contract_clause_packing.py", "source_item_review.py",
+                                      "pdf_running_chrome.py"),
+                    "table_continuations.py": ("pdf_running_chrome.py",),
                     "source_item_review.py": ("qualification_source_items.py", "staff_scoring_source_items.py"),
                     "source_format.py": ("source_format_scope.py",),
                     "source_response_audit.py": ("extraction.py", "table_continuations.py"),
@@ -619,7 +621,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             n1 = next(node for node in ctx._state["nodes"] if node["key"] == "N1")
             frozen_reading = ctx.executor._checkpoint_data(n1)
             audit = build_source_response_audit(frozen_reading["parsed"], frozen_reading["manifest"],
-                                                package.model_dump(mode="json"))
+                package.model_dump(mode="json"), readable_source_review=(
+                    ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN or
+                    bool(ctx.execution_config.get("extraction", {}).get("readable_source_review"))))
             capture = ctx.capture("source-response-audit", audit)
             checks["source_response_audit"] = {
                 key: audit[key] for key in ("version", "status", "semantic_completeness", "source_unit_count",
