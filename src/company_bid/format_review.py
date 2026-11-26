@@ -9,6 +9,12 @@ CORRUPT_FORMAT_FINDINGS = frozenset({
     "prescribed_cover_source_incomplete",
 })
 
+READABLE_CONTRACT_REVIEW = frozenset({
+    "contract_scope_not_proven", "contract_review_scope_or_reading_not_proven",
+    "contract_review_source_or_boundary_not_proven", "contract_pending_source_overlaps_technical_or_writing",
+    "derived_source_span_not_proven", "contract_review_complete_source_not_proven",
+})
+
 
 def format_review_findings(errors, blocks, requirements, formats, windows):
     """Resolve each finding to frozen N1 locations without choosing a disputed owner."""
@@ -40,9 +46,16 @@ def format_review_findings(errors, blocks, requirements, formats, windows):
         seen.add(basis)
         locations = [{field: blocks[key].get(field) for field in ("block_id", "source_id", "locator", "page", "kind", "text", "image_ref")}
                      for key in ids]
+        title, action = ("对应表式待确认" if rid else "格式归属与原文结构待确认",
+                         "对照招标原件和候选章节核对所属表式、原有填槽及证明位置。")
+        if row["reason"] in READABLE_CONTRACT_REVIEW:
+            title, action = "合同原文范围待核", "对照合同原件核对条款范围、待约定字段及适用条款。"
+        elif row["reason"] == "ungrounded_label_review":
+            title, action = "证明或字段检索词待核", "对照条款原文确认字段或证明名称，再核对资料。"
+        elif row["reason"] == "qualification_source_review":
+            title, action = "资格条件原文待复核", "对照原件核对资格条件及相应的响应或证明位置。"
         findings.append({"finding_id": f"F-{len(findings) + 1:03d}", "reason": row["reason"], "status": "needs_human_confirm",
-                         "title": "对应表式待确认" if rid else "格式归属与原文结构待确认",
-                         "action": "对照招标原件和候选章节核对所属表式、原有填槽及证明位置。",
+                         "title": title, "action": action,
                          "requirement_refs": [rid] if rid else [], "section_ids": [], "source_refs": [],
                          "source_block_ids": ids, "locations": locations, "candidates": candidates,
                          "quote": "\n".join(location["text"] for location in locations if location["text"].strip())})
@@ -55,7 +68,7 @@ def unowned_format_groups(findings, owned, blocks):
         "unassigned_format_block", "unextracted_format_heading", "document_map_unmapped_format_block",
         "format_content_outside_structural_boundary", "unread_editable_format_image",
         "self_authored_commitment_scope_unresolved", "format_region_has_no_grounded_chapter",
-        "unresolved_source_review",
+        "unresolved_source_review", "heading_only_constraint_review",
     } for key in item["source_block_ids"] if key not in owned}
     groups = []
     for key in sorted(orphaned, key=lambda key: blocks[key]["ordinal"]):

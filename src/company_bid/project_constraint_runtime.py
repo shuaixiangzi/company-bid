@@ -59,11 +59,12 @@ def _derived_requirements(report, prepared, parsed):
     return derived
 
 
-def _contract_pending_requirements(report, prepared, n1, requirements):
+def _contract_pending_requirements(report, prepared, n1, requirements, *, allow_source_review=False):
     """Rebuild source derivations; a report is never its own expectation."""
     from .contract_pending_plan import contract_pending_plan
     from .contract_review_slots import _CONTRACT
     from .extraction import _id
+    from .format_review import READABLE_CONTRACT_REVIEW
 
     recorded = report.get("contract_pending_plan")
     contract_present = any(_CONTRACT.fullmatch(block.get("text", ""))
@@ -74,8 +75,19 @@ def _contract_pending_requirements(report, prepared, n1, requirements):
             raise ProjectConstraintError("PROJECT_CONSTRAINT_CONTRACT_PENDING_CHANGED")
         return []
     rebuilt = contract_pending_plan(requirements, n1["parsed"], n1["manifest"])
-    if rebuilt["errors"] or not isinstance(recorded, dict) or digest(recorded) != digest(rebuilt):
+    if (not isinstance(recorded, dict) or digest(recorded) != digest(rebuilt) or
+            any(not allow_source_review or row["reason"] not in READABLE_CONTRACT_REVIEW for row in rebuilt["errors"])):
         raise ProjectConstraintError("PROJECT_CONSTRAINT_CONTRACT_PENDING_CHANGED")
+    if rebuilt["errors"]:
+        findings = report.get("format_review_findings", [])
+        for row in rebuilt["errors"]:
+            rid = row.get("requirement_id")
+            if not any(item["reason"] == row["reason"] and item["status"] == "needs_human_confirm" and
+                       item["source_refs"] and (rid is None or rid in item["requirement_refs"]) for item in findings):
+                raise ProjectConstraintError("PROJECT_CONSTRAINT_CONTRACT_PENDING_CHANGED")
+            if rid and (any(rid in task["requirement_refs"] for section in prepared["sections"] for task in section["writing_tasks"]) or
+                        not any(rid in issue["requirement_refs"] for issue in prepared["issues"])):
+                raise ProjectConstraintError("PROJECT_CONSTRAINT_CONTRACT_PENDING_CHANGED")
     known = {item["requirement_id"]: item for item in prepared["requirements"]}
     sources = {item["source_id"]: item for item in prepared["sources"]}
     original = {item["requirement_id"]: item for item in requirements}
@@ -121,11 +133,11 @@ def _contract_pending_requirements(report, prepared, n1, requirements):
         if ([{key: value for key, value in item.items() if key != "issue_id"} for item in blocking] != pending["blocking_issues"] or
                 [item["issue_id"] for item in blocking] != row["issue_ids"][1:]):
             raise ProjectConstraintError("PROJECT_CONSTRAINT_CONTRACT_PENDING_CHANGED")
-    reviewed = _contract_source_review_requirements(report, prepared, n1, requirements, rebuilt)
+    reviewed = _contract_source_review_requirements(report, prepared, n1, requirements, rebuilt, allow_source_review=allow_source_review)
     return copy.deepcopy([*derived.values(), *reviewed])
 
 
-def _contract_source_review_requirements(report, prepared, n1, requirements, rebuilt):
+def _contract_source_review_requirements(report, prepared, n1, requirements, rebuilt, *, allow_source_review=False):
     """Check the actual frozen disposition, not only its declared report."""
     from .extraction import _id
 
@@ -143,7 +155,7 @@ def _contract_source_review_requirements(report, prepared, n1, requirements, reb
 
     expected_rows = {(rid, item["review_id"]): item for rid, items in bindings.items() for item in items}
     rows = report.get("contract_source_review_handling", [])
-    if (review.get("errors") or len(rows) != len(expected_rows) or
+    if ((review.get("errors") and not allow_source_review) or len(rows) != len(expected_rows) or
             len({(row.get("requirement_id"), row.get("review_id")) for row in rows}) != len(rows)):
         changed()
     for rid, items in bindings.items():
@@ -283,7 +295,8 @@ def load_project_constraints(ctx, prepared=None):
             raise ProjectConstraintError("PROJECT_CONSTRAINT_PLAN_INPUT_CHANGED")
         requirements = copy.deepcopy(n2["extracted"]["requirements"])
         requirements.extend(_derived_requirements(report, prepared, n1["parsed"]))
-        requirements.extend(_contract_pending_requirements(report, prepared, n1, requirements))
+        requirements.extend(_contract_pending_requirements(report, prepared, n1, requirements,
+            allow_source_review=ctx.execution_config.get("run_purpose") == "default_automatic_chain"))
         requirements.extend(_reviewed_action_requirements(report, prepared, n1, plan_input["config"], requirements))
         # Rebuild independently from the frozen source and pre-serialization
         # task identities. Never use the actual N4 context as an expectation.

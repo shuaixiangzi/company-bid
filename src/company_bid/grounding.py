@@ -28,6 +28,14 @@ def _compact(text):
     return "".join(characters), offsets
 
 
+def _cuts_number(text, left, right):
+    if text[left].isdecimal() and left and (text[left - 1].isdecimal() or
+            left > 1 and text[left - 1] in ".," and text[left - 2].isdecimal()):
+        return True
+    return (text[right - 1].isdecimal() and right < len(text) and
+            (text[right].isdecimal() or right + 1 < len(text) and text[right] in ".," and text[right + 1].isdecimal()))
+
+
 def match_grounded_span_normalized(raw_text: str, selection: str) -> list[GroundedSpan]:
     """Return all exact or whitespace-only matches with original coordinates.
 
@@ -37,11 +45,14 @@ def match_grounded_span_normalized(raw_text: str, selection: str) -> list[Ground
     """
     if not selection.strip():
         return []
-    matches = {match.span(1): "exact" for match in re.finditer(f"(?=({re.escape(selection)}))", raw_text)}
+    matches = {match.span(1): "exact" for match in re.finditer(f"(?=({re.escape(selection)}))", raw_text)
+               if not _cuts_number(raw_text, *match.span(1))}
     compact_text, offsets = _compact(raw_text)
     compact_selection, _ = _compact(selection)
     for match in re.finditer(f"(?=({re.escape(compact_selection)}))", compact_text):
         start, end = match.span(1)
+        if _cuts_number(compact_text, start, end):
+            continue
         interval = offsets[start], offsets[end - 1] + 1
         matches.setdefault(interval, "normalized_whitespace_wrap")
     return [GroundedSpan(left, right, basis) for (left, right), basis in sorted(matches.items())]

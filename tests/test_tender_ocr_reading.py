@@ -55,7 +55,7 @@ def test_cli_credential_file_uses_official_ocr_env_for_prepared_writing(tmp_path
             assert os.environ["COMPANY_BID_API_KEY"] == "other-synthetic-provider"
             return {"run_id": run_id, "status": "pending"}
 
-    monkeypatch.setattr(cli, "build_executor", lambda *args: Probe())
+    monkeypatch.setattr(cli, "build_executor", lambda *args, **kwargs: Probe())
     assert cli.main(["--config", str(config), "--credential-file", str(credential), "inspect", "synthetic"]) == 0
     stream = capsys.readouterr()
     assert "synthetic-ocr-credential" not in stream.out + stream.err

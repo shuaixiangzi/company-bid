@@ -21,7 +21,7 @@ def text(document):
                       *(cell.text for table in document.tables for row in table.rows for cell in row.cells)])
 
 
-def runtime(tmp_path, monkeypatch, factory, *, mode="procedure", category="commercial", damage=None):
+def runtime(tmp_path, monkeypatch, factory, *, mode="procedure", category="commercial", damage=None, clean=False):
     parsed, _ = factory()
     manifest, _ = fixture(tmp_path)
     manifest["sources"][0]["source_id"] = "S"
@@ -61,6 +61,8 @@ def runtime(tmp_path, monkeypatch, factory, *, mode="procedure", category="comme
     monkeypatch.setattr("company_bid.planning._label_facts", forbidden)
     config = {"pipeline": "automatic", "debug_capture": True, "provider": {"mode": "prepared"},
               "planning": {"map_table_fields": False}, "extraction": {"window_max_chars": 14000, "window_max_blocks": 60}}
+    if clean:
+        config["run_purpose"] = "default_automatic_chain"
     root = tmp_path / "runtime"
     production = build_executor(root, config)
 
@@ -166,6 +168,16 @@ def test_production_missing_expected_page_evidence_stops_n3_instead_of_using_old
     done = executor.execute(run, stop_after="N6")
     assert done["status"] == "failed" and done["error_code"] == "CONTRACT_PENDING_REQUIRES_SOURCE_REVIEW"
     assert not done["nodes"][3].get("output_ref") and calls == ["extract_requirements"]
+
+
+def test_default_chain_carries_a_readable_contract_overlap_to_word(tmp_path, monkeypatch):
+    executor, run, calls, selected = runtime(tmp_path, monkeypatch, rights, category="technical", mode="writing", clean=True)
+    done = executor.execute(run)
+    assert done["status"] == "succeeded", done.get("error_code")
+    prepared = executor.output(run, "N3")["prepared"]
+    assert any(issue["source_requirement"] == selected["text"] and "合同" in issue["title"] for issue in prepared["issues"])
+    assert not any(section["writing_tasks"] or section["fact_refs"] for section in prepared["sections"])
+    assert set(calls) == {"extract_requirements"}
 
 
 def test_pending_planner_code_invalidates_all_runtime_consumers_and_not_n2(tmp_path, monkeypatch):

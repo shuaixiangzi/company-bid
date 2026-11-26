@@ -19,6 +19,12 @@ def test_amount_units_and_negation_keep_their_meaning(changed):
     assert not match_grounded_span_normalized("至少 10　万元", changed)
 
 
+@pytest.mark.parametrize("raw,fragment", [("110万元", "10万元"), ("1.50万元", "50万元"), ("1,200元", "200元"),
+                                             ("合计15.6", "合计15"), ("至少　110　万元", "10万元")])
+def test_numeric_fragment_cannot_borrow_part_of_a_different_amount(raw, fragment):
+    assert not match_grounded_span_normalized(raw, fragment)
+
+
 def test_multiple_labels_are_verified_within_original_table_cells(tmp_path):
     manifest, parsed = fixture(tmp_path)
     table = block(parsed, "TAB", "")
@@ -64,3 +70,8 @@ def test_common_parent_context_remains_a_separate_frozen_quote(tmp_path, duplica
         requirement = output["requirements"][0]
         assert requirement["citations"][0]["parent_context"]["quote"] == "下列要求均适用于夜间作业。"
         assert requirement["text"] == body["text"]
+        from company_bid.planning import plan_bid
+
+        plan = plan_bid(auto_context(), output, parsed, manifest, None, {})
+        assert any([item["text"] for item in section["fixed_content"]] == ["下列要求均适用于夜间作业。", body["text"]]
+                   and not section["writing_tasks"] for section in plan["sections"])

@@ -108,12 +108,15 @@ def test_real_executor_keeps_pending_rules_outside_body_and_current_price(tmp_pa
     root = executor.store.root
     bid = Document(root / result["files"]["bid_docx"]["path"])
     checklist = Document(root / result["files"]["issues_docx"]["path"])
+    appendix = Document(root / result["files"]["review_appendix_docx"]["path"])
     body = "\n".join(paragraph.text for paragraph in bid.paragraphs)
     checklist_text = "\n".join(paragraph.text for paragraph in checklist.paragraphs)
+    appendix_text = "\n".join(paragraph.text for paragraph in appendix.paragraphs)
     assert all(text not in body for text in (LIMIT, TERM, SUBMIT, "RA-"))
     assert bid.tables[0].cell(0, 1).text == PRICE
     assert "999999" not in "\n".join(cell.text for table in bid.tables for row in table.rows for cell in row.cells)
-    assert all(text in checklist_text for text in (LIMIT, TERM, SUBMIT, "尚未核验", "待线下办理", "来源定位", "尚未认定满足"))
+    assert all(text in appendix_text for text in (LIMIT, TERM, SUBMIT, "适用条件待核", "待线下办理"))
+    assert "报价限价与商务参数" in checklist_text
     assert "本次未自动检出待补项" not in checklist_text
     assert result["review_action_ids"] == [action["action_id"] for action in prepared["review_actions"]]
     assert inspect_diagnostics(root, run)["actual_call_attempts"] == 0
@@ -208,8 +211,12 @@ def test_required_commercial_explanation_is_not_silently_a_hidden_action(tmp_pat
 
 def test_fixed_text_still_requires_a_grounded_prescribed_format(tmp_path, monkeypatch):
     executor, initial = automatic(tmp_path, monkeypatch, unresolved_format=True)
-    state = executor.execute(executor.create_run(initial), stop_after="N3")
-    assert state["status"] == "failed" and state["error_code"] == "REQUIRED_FORMAT_UNRESOLVED"
+    run = executor.create_run(initial)
+    state = executor.execute(run, stop_after="N3")
+    assert state["status"] == "paused_debug", state.get("error_code")
+    prepared = executor.output(run, "N3")["prepared"]
+    assert any(issue["source_requirement"] == LIMIT and "待核" in issue["title"] for issue in prepared["issues"])
+    assert any(block["text"] == LIMIT for section in prepared["sections"] for block in section["fixed_content"])
 
 
 def test_commercial_action_can_share_a_prescribed_structural_section_without_rendering_rule(tmp_path, monkeypatch):
@@ -224,7 +231,7 @@ def test_commercial_action_can_share_a_prescribed_structural_section_without_ren
     assert executor.resume(run)["status"] == "succeeded"
     result = executor.output(run)
     bid = Document(executor.store.root / result["files"]["bid_docx"]["path"])
-    checklist = Document(executor.store.root / result["files"]["issues_docx"]["path"])
+    appendix = Document(executor.store.root / result["files"]["review_appendix_docx"]["path"])
     assert bid.tables[0].cell(0, 1).text == PRICE
     assert LIMIT not in "\n".join(paragraph.text for paragraph in bid.paragraphs)
-    assert LIMIT in "\n".join(paragraph.text for paragraph in checklist.paragraphs)
+    assert LIMIT in "\n".join(paragraph.text for paragraph in appendix.paragraphs)

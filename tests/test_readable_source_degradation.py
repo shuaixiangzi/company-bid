@@ -51,3 +51,19 @@ def test_unread_tender_still_stops_before_any_model_callback(tmp_path):
     parsed["documents"][0]["units"][0]["coverage"]["status"] = "failed"
     with pytest.raises(PlanningError, match="TENDER_READING_INCOMPLETE"):
         extract_requirements(auto_context(), parsed, manifest, lambda *_: pytest.fail("unexpected request"), {})
+
+
+def test_readable_source_without_model_selections_remains_visible(tmp_path):
+    manifest, parsed = fixture(tmp_path)
+    original = block(parsed, "Q", "请逐项核实维护人员与进场时间。")
+
+    def call(ctx, task, unit, payload, validate):
+        candidate = live_candidate(payload, selected(original))
+        candidate["requirements"] = []
+        return validate(candidate)
+
+    extracted = extract_requirements(auto_context(), parsed, manifest, call, {})
+    assert extracted["status"] == "ok_with_issues"
+    plan = plan_bid(auto_context(), extracted, parsed, manifest, None, {})
+    assert any(item["text"] == original["text"] for section in plan["sections"] for item in section["fixed_content"])
+    assert plan["issues"]

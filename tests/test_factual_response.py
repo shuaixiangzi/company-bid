@@ -207,22 +207,25 @@ def test_no_fact_label_is_an_issue_even_when_library_has_related_values(tmp_path
 
 @pytest.mark.parametrize("format_case", ["unread", "conflict", "prescribed", "title_missing"])
 def test_factual_mode_never_grants_permission_to_bypass_original_format(tmp_path, monkeypatch, format_case):
-    executor, run, _, calls = setup_chain(tmp_path, monkeypatch, format_case=format_case)
+    executor, run, conditions, calls = setup_chain(tmp_path, monkeypatch, format_case=format_case)
     state = executor.execute(run)
-    assert state["status"] == "failed" and state["error_code"] == "REQUIRED_FORMAT_UNRESOLVED"
-    assert state["nodes"][3]["status"] == "failed"
-    assert all(node["status"] == "pending" for node in state["nodes"][4:])
+    assert state["status"] == "succeeded", state.get("error_code")
+    prepared = executor.output(run, "N3")["prepared"]
+    assert any(issue["source_requirement"] == conditions[0] and "待核" in issue["title"] for issue in prepared["issues"])
+    assert any(block["text"] == conditions[0] for section in prepared["sections"] for block in section["fixed_content"])
+    assert all(not section["writing_tasks"] for section in prepared["sections"])
     assert calls == ["extract_requirements"]
     assert inspect_diagnostics(executor.store.root, run)["actual_call_attempts"] == 0
 
 
 @pytest.mark.parametrize("format_case", ["header_only", "numbered_header_only"])
 def test_header_only_prescribed_format_is_unresolved_even_with_all_facts(tmp_path, monkeypatch, format_case):
-    executor, run, _, calls = setup_chain(tmp_path, monkeypatch, facts="valid", format_case=format_case)
+    executor, run, conditions, calls = setup_chain(tmp_path, monkeypatch, facts="valid", format_case=format_case)
     state = executor.execute(run)
-    assert state["status"] == "failed" and state["error_code"] == "REQUIRED_FORMAT_UNRESOLVED"
-    assert state["nodes"][2]["status"] == "succeeded" and state["nodes"][3]["status"] == "failed"
-    assert all(node["status"] == "pending" for node in state["nodes"][4:])
+    assert state["status"] == "succeeded", state.get("error_code")
+    prepared = executor.output(run, "N3")["prepared"]
+    assert any(issue["source_requirement"] == conditions[0] and "待核" in issue["title"] for issue in prepared["issues"])
+    assert all("F-0" not in section["fact_refs"] for section in prepared["sections"])
     extracted = executor.output(run, "N2")["extracted"]
     chapter = extracted["format_chapters"][0]
     assert chapter["title"] == "信用声明书" and len(chapter["content_block_ids"]) == 1

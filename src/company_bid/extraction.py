@@ -1992,10 +1992,14 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
             if requirement["category"] == "technical" and requirement["response_mode"] == "writing":
                 _guard_clause_selection(requirement["citation"], available, clause_catalog)
             quote = requirement["citation"]["quote"]
-            if reviewed_operative is not None and index == reviewed_operative["candidate_index"]:
-                _guard_heading_only_requirement(requirement, available, safe_skips, reviewed_operative=reviewed_operative)
-            else:
-                _guard_heading_only_requirement(requirement, available, safe_skips)
+            try:
+                _guard_heading_only_requirement(requirement, available, safe_skips,
+                    reviewed_operative=reviewed_operative if reviewed_operative is not None and index == reviewed_operative["candidate_index"] else None)
+            except PlanningError as exc:
+                if not window.get("readable_source_review") or exc.code != "HEADING_ONLY_REQUIREMENT_MISSES_CONSTRAINT":
+                    raise
+                requirement["citation"]["source_review_warnings"] = [{"reason": "heading_only_constraint_review",
+                    "additional_block_id": exc.diagnostic_context["adjacent_block_id"]}]
             cell_proof = (response_cell_reflow["proof"] if response_cell_reflow is not None and
                           index == response_cell_reflow["proof"]["candidate_index"] else None)
             label_wrap = (reviewed_label_wrap if reviewed_label_wrap is not None and
@@ -2013,7 +2017,10 @@ def _validate_window(raw: dict, window: dict, *, reviewed_scoring_rows=(), respo
             requirement["citation"]["label_grounding"] = grounding
             title = requirement["format_title"]
             if title is not None and title not in quote and title not in titles:
-                raise PlanningError("FORMAT_TITLE_NOT_GROUNDED", {"field": "format_title"})
+                if not window.get("readable_source_review"):
+                    raise PlanningError("FORMAT_TITLE_NOT_GROUNDED", {"field": "format_title"})
+                requirement["citation"].setdefault("source_review_warnings", []).append({"reason": "format_title_not_grounded"})
+                requirement["format_title"], requirement["format_status"] = None, "conflict"
             rule = _RESPONSE_CATEGORY_RULES.get(requirement["response_mode"])
             if rule and requirement["category"] not in rule[0]:
                 raise PlanningError(rule[1], {"field": "response_mode"})
@@ -3483,6 +3490,12 @@ def unresolved_source_review(windows, results):
         eligible.update(entry["block_id"] for entry in processing["deferred_context"])
         for key in (key for key in processing["unresolved_block_ids"] if key in eligible):
             declared.setdefault(key, []).append(result["window_id"])
+    if not covered and not declared and all(not result["validated"]["requirements"] and not result["validated"]["format_chapters"]
+                                            for result in results):
+        declared = {key: [window["window_id"]] for key, (window, block) in owners.items()
+                    if block["kind"] in {"paragraph", "table"} and block["text"].strip()
+                    and key not in {item["block_id"] for item in window.get("safe_skip_blocks", [])}
+                    and not is_context_only(block)}
     return [{"reason": "unresolved_source_review", "block_id": key, "window_id": owners[key][0]["window_id"],
              "declared_by_window_ids": declared[key]}
             for key in sorted(declared.keys() - covered, key=lambda value: owners[value][1]["ordinal"])]
@@ -3855,7 +3868,9 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     if degrade:
         output["document_map"] = document_map
         output["unresolved_source_review"] = pending
-        output["status"] = "ok_with_issues" if output["unresolved_source_review"] else "ok"
+        label_or_title_review = any(citation.get("ungrounded_label_warnings") or citation.get("source_review_warnings")
+                                    for item in requirements for citation in item["citations"])
+        output["status"] = "ok_with_issues" if pending or label_or_title_review else "ok"
     _capture(ctx, "n2-coverage-report", output)
     return output
 
@@ -4220,7 +4235,7 @@ def _wire_candidate(candidate: dict) -> dict:
             item["citation"] = {key: value for key, value in item["citation"].items()
                                 if key not in {"unit_id", "page", "start", "end", "quote_sha256", "basis", "cell_refs",
                                                "end_locator", "pages", "skipped_block_ids", "label_grounding", "parent_context",
-                                               "ungrounded_label_warnings",
+                                               "ungrounded_label_warnings", "source_review_warnings",
                                                "clause_proof_sha256", "parent_quote_sha256", "table_continuation_proof_sha256", "block_parts",
                                                "table_row_parts", "table_row_parents", "table_row_proof_sha256"}}
     return candidate

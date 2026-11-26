@@ -33,6 +33,8 @@ def add_map_format_sections(document_map, planned, ledger, blocks, requirements,
     owners = {key: chapter for chapter in planned
               for key in [chapter["citation"]["block_id"], *chapter["content_block_ids"]]}
     ledger_by_id = {entry["block_id"]: entry for entry in ledger}
+    illustration_ids = {row["block_id"] for row in document_map["illustration_blocks"]}
+    illustration_ids.update(key for key, block in blocks.items() if block.get("illustration_source_use"))
     targets = {}
     notes = defaultdict(list)
     for binding in document_map["table_note_bindings"]:
@@ -40,7 +42,7 @@ def add_map_format_sections(document_map, planned, ledger, blocks, requirements,
     for mapped in document_map["format_sections"]:
         role = mapped["format_role"]
         anchor = mapped["title_block_id"]
-        if mapped["reading_incomplete"]:
+        if mapped["reading_incomplete"] or anchor in illustration_ids:
             continue
         if anchor in owners:
             chapter = owners[anchor]
@@ -51,7 +53,8 @@ def add_map_format_sections(document_map, planned, ledger, blocks, requirements,
                     chapter["document_map_role"] = role
                     chapter["document_map_allows_writing"] = mapped["allows_free_technical_writing"]
             continue
-        keys = sorted(set([anchor, *keys_by_section[mapped["section_key"]]]), key=lambda key: blocks[key]["ordinal"])
+        keys = sorted(set([anchor, *keys_by_section[mapped["section_key"]]]) - illustration_ids,
+                      key=lambda key: blocks[key]["ordinal"])
         if any(key in owners for key in keys):
             continue
         if role in {"instruction_or_composition", "illustration_example"}:

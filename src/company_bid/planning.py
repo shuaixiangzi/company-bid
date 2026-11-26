@@ -33,7 +33,7 @@ from .plan_component_controls import collect_plan_controls, component_targets
 from .project_constraint_runtime import plan_project_constraints
 from .format_continuation_sources import fixed_letter_items as _fixed_letter_items
 from .format_navigation import discover_format_navigation
-from .format_review import CORRUPT_FORMAT_FINDINGS, format_review_findings, unowned_format_groups
+from .format_review import CORRUPT_FORMAT_FINDINGS, READABLE_CONTRACT_REVIEW, format_review_findings, unowned_format_groups
 from .self_authored_form_scope import is_self_authored_commitment_title, prove_self_authored_commitment
 from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
@@ -1502,6 +1502,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
 
     input_data = {"producer_version": PLANNING_VERSION, "extracted": extracted, "manifest": source_manifest,
                   "parsed_hash": _hash(parsed), "config": config}
+    if certified_extraction is not None and document_map is not None:
+        from .document_map import verify_document_map
+        verify_document_map(document_map, parsed, footer_block_ids=_pdf_footer_skips(blocks))
+        input_data["certified_document_map_sha256"] = _hash(document_map)
     if manifest != source_manifest:
         input_data["material_manifest"] = manifest
 
@@ -1545,12 +1549,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             "catalog_summary": {"exhaustive": False, "coverage_status": "supported_contract_scope_not_detected"},
             "limitations": ["Only explicitly scoped native contract chapters are supported; other possible fields remain unclassified."]}
         _capture(ctx, "n3-contract-pending-plan", contract_pending)
-        contract_review_reasons = {"contract_scope_not_proven", "contract_review_scope_or_reading_not_proven",
-            "contract_review_source_or_boundary_not_proven", "contract_pending_source_overlaps_technical_or_writing",
-            "derived_source_span_not_proven", "contract_review_complete_source_not_proven"}
-        _fail(any(not degrade or row["reason"] not in contract_review_reasons for row in contract_pending["errors"]),
+        _fail(any(not degrade or row["reason"] not in READABLE_CONTRACT_REVIEW for row in contract_pending["errors"]),
               "CONTRACT_PENDING_REQUIRES_SOURCE_REVIEW")
-        format_errors.extend(contract_pending["errors"])
+        for row in contract_pending["errors"]:
+            locations = [] if row.get("block_id") or row.get("requirement_id") else [block["block_id"] for block in blocks.values()
+                if _CONTRACT_SOURCE_HEADING.fullmatch(block["text"]) and (not row.get("source_id") or block["source_id"] == row["source_id"])]
+            format_errors.append({**row, **({"block_ids": locations} if locations else {})})
         if degrade:
             format_errors.extend(extracted.get("unresolved_source_review", []))
             format_errors.extend({"reason": "qualification_source_review", "block_ids": [ref["block_id"] for ref in item["refs"]]}
@@ -1558,6 +1562,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 and item["source_status"] in {"missing", "partial", "other_use_only"})
             format_errors.extend({"reason": "ungrounded_label_review", "requirement_id": item["requirement_id"], "citation": citation}
                 for item in extracted["requirements"] for citation in item["citations"] if citation.get("ungrounded_label_warnings"))
+            format_errors.extend({"reason": warning["reason"], "requirement_id": item["requirement_id"], "citation": citation,
+                "block_id": warning.get("additional_block_id")}
+                for item in extracted["requirements"] for citation in item["citations"] for warning in citation.get("source_review_warnings", []))
+            format_errors.extend({"reason": "shared_source_context_review", "requirement_id": item["requirement_id"],
+                                  "citations": [citation["parent_context"], citation]}
+                for item in extracted["requirements"] for citation in item["citations"] if citation.get("parent_context"))
         planned_requirements.extend(contract_pending["derived_requirements"])
         contract_source_review = contract_pending.get("source_review", {})
         planned_requirements.extend(contract_source_review.get("derived_requirements", []))
@@ -2265,10 +2275,19 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     continue
                 if degrade and rid in degraded_requirements and detail["response_mode"] != "attachment":
                     original = next(item for item in requirements if item["requirement_id"] == rid)
+                    parents = list({context["quote_sha256"]: context for cite in detail["citations"]
+                                    if (context := cite.get("parent_context"))}.values())
+                    for parent in parents:
+                        section["fixed_content"].append({"kind": "paragraph", "text": parent["quote"],
+                                                         "source_refs": [scoped_source(parent)]})
                     section["fixed_content"].append({"kind": "paragraph", "text": detail["text"], "source_refs": original["source_refs"]})
                     section["nonwriting_requirement_refs"].append(rid)
-                    issue(section, [rid], "对应表式或原文范围待核对", "招标要求已读取，对应格式或填写位置仍待核定。",
-                          "核对实际表式、章节及签章条件，按招标原件补充对应响应。")
+                    if any(row.get("requirement_id") == rid and row["reason"] in READABLE_CONTRACT_REVIEW for row in format_errors):
+                        issue(section, [rid], "合同原文范围待核", "合同条款已读取，条款适用范围或待约定字段仍需核对。",
+                              "核对招标原件和待约定事项后填写已明确的信息。")
+                    else:
+                        issue(section, [rid], "对应表式或原文范围待核对", "招标要求已读取，对应格式或填写位置仍待核定。",
+                              "核对实际表式、章节及签章条件，按招标原件补充对应响应。")
                     issues[-1]["severity"] = "warning"
                     continue
                 if not degrade and section_formats.get(section["section_id"]) in {"unread", "conflict"}:
