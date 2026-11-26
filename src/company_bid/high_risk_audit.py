@@ -10,11 +10,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .document_map import DocumentMapV1
+from .grounding import _compact as _compact_with_offsets, match_grounded_span_normalized
 from .source_item_review import _citation_ranges
 from .storage import digest
 
 
-AUDIT_VERSION = "high-risk-audit-v2"
+AUDIT_VERSION = "high-risk-audit-v3"
 AUDIT_UNIT = "n3-high-risk-audit"
 EXTRACT_TASK = "extract_high_risk_checklist"
 VERIFY_TASK = "verify_high_risk_equivalence"
@@ -106,7 +107,7 @@ _NUMBERED_RULE = re.compile(r"^\s*(?:[（(][一二三四五六七八九十\d]+[�
 
 
 def _compact(value: str) -> str:
-    return "".join(value.split())
+    return _compact_with_offsets(value)[0]
 
 
 def _index_source(parsed: dict) -> dict[str, dict]:
@@ -178,10 +179,9 @@ def _cell_text(block, row, column):
 
 
 def _interval(text: str, quote: str) -> tuple[int, int]:
-    start = text.find(quote)
-    _require(bool(quote.strip()) and start >= 0 and text.find(quote, start + 1) < 0,
-             "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE")
-    return start, start + len(quote)
+    matches = match_grounded_span_normalized(text, quote.strip())
+    _require(len(matches) == 1, "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE")
+    return matches[0].raw_start, matches[0].raw_end
 
 
 def _clause_span(text, start, stop):
@@ -195,37 +195,62 @@ def _clause_span(text, start, stop):
     return preceding, following
 
 
-def _ground_item(item: HighRiskChecklistItem, blocks, allowed) -> dict:
-    locations = []
+def _ground_item(item: HighRiskChecklistItem, blocks, allowed, allowed_parts=None):
+    # Authenticate all claimed coordinates before inspecting quote content.
+    # A bad quote must not hide a different, out-of-scope selection.
+    parts = []
     for selection in item.source_spans:
         _require(selection.block_id in allowed and selection.block_id in blocks, "HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE")
         block = blocks[selection.block_id]
         text = _cell_text(block, selection.row, selection.column)
+        coord = selection.block_id, selection.row, selection.column
+        _require(allowed_parts is None or coord in allowed_parts, "HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE")
+        order = (block["ordinal"], -1 if selection.row is None else selection.row,
+                 -1 if selection.column is None else selection.column)
+        parts.append((selection, block, text, order))
+    reference_ids = list(dict.fromkeys(selection.block_id for selection, _, _, _ in parts))
+    source_order = [order for _, _, _, order in parts]
+    _require(reference_ids == item.source_block_ids and len({block["source_id"] for _, block, _, _ in parts}) == 1
+             and source_order == sorted(source_order), "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
+
+    locations = []
+    for selection, block, text, _ in parts:
         start, stop = _interval(text, selection.quote)
         clause_start, clause_stop = _clause_span(text, start, stop)
         locations.append({"block_id": block["block_id"], "source_id": block["source_id"],
                           "source_sha256": block["source_sha256"], "locator": block["locator"], "page": block["page"],
                           "row": selection.row, "column": selection.column, "start_char": start, "end_char": stop,
-                          "quote": selection.quote, "clause_start_char": clause_start,
+                          "quote": text[start:stop], "clause_start_char": clause_start,
                           "clause_end_char": clause_stop, "clause_quote": text[clause_start:clause_stop]})
-    reference_ids = list(dict.fromkeys(location["block_id"] for location in locations))
-    _require(reference_ids == item.source_block_ids and len({location["source_id"] for location in locations}) == 1
-             and reference_ids == sorted(reference_ids, key=lambda block_id: blocks[block_id]["ordinal"]),
-             "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
-    order = [(blocks[loc["block_id"]]["ordinal"], loc["row"] if loc["row"] is not None else -1,
-              loc["column"] if loc["column"] is not None else -1, loc["start_char"], loc["end_char"]) for loc in locations]
+    order = [(*part[3], located["start_char"], located["end_char"])
+             for part, located in zip(parts, locations, strict=True)]
     _require(order == sorted(set(order)), "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
     excerpts = [location["clause_quote"] for location in locations]
-    literal_constraints = [match.group() for text in excerpts for match in _LITERAL.finditer(text)]
-    for constraint in item.key_constraints:
-        _require(bool(constraint.strip()) and any(constraint in text for text in excerpts),
-                 "HIGH_RISK_AUDIT_CONSTRAINT_UNGROUNDED")
+
+    constraints, warnings = [], []
+    for index, constraint in enumerate(item.key_constraints):
+        # Each excerpt comes from one original paragraph or native cell.
+        for text in excerpts:
+            matches = match_grounded_span_normalized(text, constraint.strip())
+            if matches:
+                match = matches[0]
+                constraints.append(text[match.raw_start:match.raw_end])
+                break
+        else:
+            warnings.append({"code": "HIGH_RISK_AUDIT_CONSTRAINT_UNGROUNDED",
+                             "constraint_index": index, "candidate_constraint": constraint})
+
+    for text in excerpts:
+        compact, offsets = _compact_with_offsets(text)
+        constraints.extend(text[offsets[m.start()]:offsets[m.end() - 1] + 1] for m in _LITERAL.finditer(compact))
+
     proof = [[row["block_id"], row["row"], row["column"], row["clause_start_char"], row["clause_end_char"]]
              for row in locations]
-    return {"audit_item_id": "AUD-" + digest([item.risk_type, proof])[:24], "risk_type": item.risk_type,
+    identity = "AUD-" + digest([item.risk_type, proof])[:24]
+    return {"audit_item_id": identity, "risk_type": item.risk_type,
             "summary": " ".join(excerpts[0].split())[:60], "proposed_summary": item.summary,
             "source_block_ids": reference_ids, "locations": locations,
-            "key_constraints": list(dict.fromkeys([*item.key_constraints, *literal_constraints]))}
+            "key_constraints": list(dict.fromkeys(constraints))}, warnings
 
 
 def _risk_type(text: str, zone_role: str) -> RiskType | None:
@@ -337,31 +362,40 @@ def _extraction_payloads(blocks, scope, limit):
     return [{**base, "batch": index, "sources": packet} for index, packet in enumerate(packets, 1)], omitted
 
 
-def _located_items(values, blocks, scope, allowed_parts=None):
+def _located_items(values, blocks, scope, allowed_parts=None, *, batch=None, rejected=None, warnings=None):
     items = []
-    for value in values:
-        item = _ground_item(value, blocks, scope)
-        if allowed_parts is not None:
-            _require(all(_coord(location) in allowed_parts for location in item["locations"]),
-                     "HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE")
+    for index, value in enumerate(values):
+        reference = {"batch": batch, "candidate_index": index, "risk_type": value.risk_type}
+        try:
+            item, issues = _ground_item(value, blocks, scope, allowed_parts)
+        except HighRiskAuditError as exc:
+            if rejected is None or exc.code != "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE":
+                raise
+            rejected.append({**reference, "code": exc.code, "source_coordinates": [
+                {"block_id": part.block_id, "row": part.row, "column": part.column} for part in value.source_spans]})
+            continue
         items.append(item)
+        if warnings is not None:
+            warnings.extend({**reference, "audit_item_id": item["audit_item_id"], **issue} for issue in issues)
     return items
 
 
-def _run_extraction(ctx, call_json, requests, blocks, scope):
+def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings):
     items = []
     for payload in requests:
-        unit_id = f"{AUDIT_UNIT}-extract-{payload['batch']:02d}"
+        batch = payload["batch"]
+        unit_id = f"{AUDIT_UNIT}-extract-{batch:02d}"
         selected = {(row[0], row[3], row[4]) for row in payload["sources"]}
 
         def validate(value):
             candidate = _strict(_Checklist, value)
-            _located_items(candidate.items, blocks, scope, selected)
+            _located_items(candidate.items, blocks, scope, selected, rejected=[])
             return candidate.model_dump(mode="json")
 
         checkpoint = ctx.run_unit(unit_id, {"producer_version": AUDIT_VERSION, "request_sha256": digest(payload)},
                                   lambda: validate(call_json(ctx, EXTRACT_TASK, unit_id, payload, validate)))
-        items.extend(_located_items(_strict(_Checklist, checkpoint).items, blocks, scope, selected))
+        items.extend(_located_items(_strict(_Checklist, checkpoint).items, blocks, scope, selected,
+                                    batch=batch, rejected=rejected, warnings=warnings))
     return items
 
 
@@ -446,8 +480,7 @@ def _overlaps(location, ranges):
 
 
 def _constraints_in(item, text):
-    compact = _compact(text)
-    return all(_compact(value) in compact for value in item["key_constraints"])
+    return all(match_grounded_span_normalized(text, value) for value in item["key_constraints"])
 
 
 def _compatible_placement(item, requirement, placements):
@@ -496,7 +529,7 @@ def _equivalence_candidates(item, indexed, planned, landed):
         text = _compact(requirement["text"])
         if _compact(planned[rid]["text"]) != text:
             continue
-        overlap = sorted(value for value in required if value in text)
+        overlap = sorted(value for value in required if match_grounded_span_normalized(requirement["text"], value))
         risk = _risk_type(text, "")
         if text != full_clause and (risk != item["risk_type"] or not overlap):
             continue
@@ -593,10 +626,11 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     def execute():
         indexed, by_block = _citations_index(requirements, blocks)
         planned, landed = _placement_index(plan)
+        rejected, warnings = [], []
         if annotations is not None:
-            items = _located_items(annotations.items, blocks, scope)
+            items = _located_items(annotations.items, blocks, scope, rejected=rejected, warnings=warnings)
         elif call_json is not None:
-            items = _run_extraction(ctx, call_json, requests, blocks, scope)
+            items = _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings)
         else:
             items = _located_items(_fallback_items(blocks, scope), blocks, scope)
         unique = {}
@@ -612,13 +646,13 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
         results = _compare(ordered, indexed, by_block, planned, landed)
         verified = bool(verify and call_json and _verify(ctx, call_json, results, indexed, planned, landed, limit))
         findings = _findings(results)
-        partial = mode != "independent_provider" or scope_fallback or bool(omitted) or not scope or not results
-        report = {"schema_version": AUDIT_VERSION, "status": "ok_with_issues" if findings or partial else "ok",
+        partial = mode != "independent_provider" or scope_fallback or bool(omitted or rejected) or not scope or not results
+        report = {"schema_version": AUDIT_VERSION, "status": "ok_with_issues" if findings or warnings or partial else "ok",
                   "scope_status": "partial_scope" if partial else "selected_scope_audited",
                   "semantic_review": "requires_source_review", "basis": mode, "audit_scope_fallback": scope_fallback,
                   "scope_block_ids": list(scope), "omitted_source_parts": omitted,
                   "extraction_call_count": len(requests), "equivalence_called": verified,
-                  "items": results, "findings": findings}
+                  "items": results, "findings": findings, "warnings": warnings, "rejected_candidates": rejected}
         ctx.capture("n3-high-risk-audit-report", report)
         return report
 

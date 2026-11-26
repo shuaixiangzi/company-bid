@@ -12,7 +12,8 @@ from .chain_purpose import (DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES, DIAGNO
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock, ListBlock,
                      ParagraphBlock, PreparedBid, ProposalContent, Section, TableBlock,
                      file_sha256)
-from .provider import ChatConfig, ChatProposalProvider, PreparedProposalProvider, ProviderFailure
+from .provider import (DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ChatConfig, ChatProposalProvider,
+                       PreparedProposalProvider, ProviderFailure)
 from .rendering import render_package
 from .runtime import Executor, NodeSpec, diagnostic_artifact
 from .storage import LocalStore, digest
@@ -22,6 +23,23 @@ class PipelineFailure(RuntimeError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+DEFAULT_STRUCTURED_OUTPUT_TOKENS = 32_000
+
+
+def _default_structured_output(config: dict) -> dict:
+    if (config.get("pipeline") != "automatic" or config.get("run_purpose") != DEFAULT_AUTOMATIC_CHAIN
+            or config.get("diagnostic_replay")):
+        return config
+    structured = config.get("structured_provider", config.get("provider", {}))
+    if (not isinstance(structured, dict) or structured.get("mode") != "chat_completions"
+            or structured.get("endpoint") != DEEPSEEK_DIRECT_ENDPOINT or structured.get("model") != DEEPSEEK_DIRECT_MODEL
+            or ("structured_provider" in config and "max_output_tokens" in structured)):
+        return config
+    # Freeze the structure budget independently of the writer. The provider
+    # ledger reads the same cap when reserving the corresponding request.
+    return {**config, "structured_provider": {**structured, "max_output_tokens": DEFAULT_STRUCTURED_OUTPUT_TOKENS}}
 
 
 def _version(*names: str, legacy_sources: bool = False) -> str:
@@ -104,6 +122,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
     if config.get("pipeline") == "automatic" and purpose is None and not frozen:
         config = {**config, "run_purpose": DEFAULT_AUTOMATIC_CHAIN}
         purpose = DEFAULT_AUTOMATIC_CHAIN
+    if not frozen:
+        config = _default_structured_output(config)
     structured = config.get("structured_provider", config.get("provider", {}))
     legacy_keys = historical_extraction_keys(config)
     legacy_sources = purpose == LEGACY_DIAGNOSTIC_REPLAY or (
@@ -127,7 +147,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             raise PipelineFailure("RUN_PURPOSE_CHANGED_REBUILD_EXECUTOR")
         if explicitly_legacy:
             validate_legacy_extraction(options, PipelineFailure)
-        return options
+        return _default_structured_output(options)
 
     extraction = config.get("extraction")
     from .contract_clause_packing import POLICY_KEY, WHOLE_CLAUSES

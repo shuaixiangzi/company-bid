@@ -5,6 +5,7 @@ import pytest
 
 from company_bid.document_map import build_document_map
 from company_bid.high_risk_audit import HighRiskAuditError, run_high_risk_audit
+from company_bid.provider import ProviderFailure
 from company_bid.runtime import Executor, NodeSpec
 from test_document_map import paragraph, parsed, source
 from test_source_selected_citations import Context
@@ -115,8 +116,113 @@ def test_table_cell_coordinates_cannot_be_satisfied_by_adjacent_row_or_composed_
     assert result["items"][0]["status"] == "covered"
 
     annotated["source_spans"][0]["quote"] = "技术负责人须提供2年证明"
-    with pytest.raises(HighRiskAuditError, match="HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE"):
-        run(data, [correct], plan_for(correct), annotated_items=[annotated])
+    rejected = run(data, [correct], plan_for(correct), annotated_items=[annotated])
+    assert rejected["items"] == [] and len(rejected["rejected_candidates"]) == 1
+    assert rejected["scope_status"] == "partial_scope"
+
+    annotated["source_spans"][0]["quote"] = "须提供2年证明技术负责人"
+    rejected = run(data, [correct], plan_for(correct), annotated_items=[annotated])
+    assert rejected["items"] == [] and len(rejected["rejected_candidates"]) == 1
+
+
+@pytest.mark.parametrize("native_cell", [False, True])
+def test_soft_wrap_and_spacing_locate_exact_native_source_interval(native_cell):
+    quote = "不得低于12 \n万元并提交书面证明"
+    raw = f"报价门槛。  {quote}。后文另列。"
+    if native_cell:
+        data = qualification_source({"block_id": "custom", "kind": "table", "rows": [["报价", raw]]})
+    else:
+        data = qualification_source(paragraph("custom", raw))
+    candidate = item("custom", "不得低于 12万元并提交书面证明", row=0 if native_cell else None,
+                     column=1 if native_cell else None, constraints=["12万元", "不得低于"])
+    report = run(data, [], {}, annotated_items=[candidate])
+    assert report["rejected_candidates"] == []
+    audit = report["items"][0]
+    location = audit["locations"][0]
+    assert (location["start_char"], location["end_char"]) == (raw.index(quote), raw.index(quote) + len(quote))
+    assert location["quote"] == quote
+    assert (location["row"], location["column"]) == ((0, 1) if native_cell else (None, None))
+    assert {"12万元", "不得低于"} <= {"".join(value.split()) for value in audit["key_constraints"]}
+
+
+@pytest.mark.parametrize("quote", [
+    "拟派项目负责人须提供连续16个月社会保险证明",
+    "拟派项目负责人须提供连续6年社会保险证明",
+    "拟派项目负责人不得提供连续6个月社会保险证明",
+    "须提供资格证明",
+    "须提交1234份材料",
+])
+def test_unverified_quote_degrades_one_model_candidate_and_preserves_coverage(quote):
+    data = qualification_source(
+        paragraph("ambiguous", "须提供资 格证明，须提供资格证明。"),
+        paragraph("separate-numbers", "须提交12 34份材料。"),
+    )
+    valid = requirement(data, "other", "R-VALID")
+    target = {"须提供资格证明": "ambiguous", "须提交1234份材料": "separate-numbers"}.get(quote, "independent")
+
+    def gateway(ctx, task, unit, payload, validate):
+        return validate({"items": [item(target, quote), item("other", OTHER)]})
+
+    report = run(data, [valid], plan_for(valid), call_json=gateway)
+    assert report["status"] == "ok_with_issues" and report["scope_status"] == "partial_scope"
+    assert len(report["rejected_candidates"]) == 1
+    assert [(row["source_block_ids"], row["status"]) for row in report["items"]] == [(["other"], "covered")]
+
+
+def test_unverified_model_constraint_is_warned_and_original_hard_constraint_retained():
+    text = "供应商不得提交低于12 \n万元的报价。"
+    data = qualification_source(paragraph("price", text))
+
+    def gateway(ctx, task, unit, payload, validate):
+        candidate = item("price", "供应商不得提交低于12万元的报价",
+                         kind="quotation_or_price_cap", constraints=["12万元", "21万元"])
+        return validate({"items": [candidate]})
+
+    report = run(data, [], {}, call_json=gateway)
+    audit = report["items"][0]
+    assert report["rejected_candidates"] == []
+    assert {"不得", "12万元"} <= {"".join(value.split()) for value in audit["key_constraints"]}
+    assert "21万元" not in audit["key_constraints"]
+    assert report["warnings"]
+    assert audit["status"] == "critical_gap"
+
+
+@pytest.mark.parametrize(("candidate", "code"), [
+    (item("missing", "须提供证明"), "HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE"),
+    (item("independent", MANDATORY, row=0, column=0), "HIGH_RISK_AUDIT_CELL_INVALID"),
+    ({**item("independent", MANDATORY), "source_block_ids": ["other"]}, "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ({"risk_type": "invalid"}, "HIGH_RISK_AUDIT_SCHEMA_INVALID"),
+])
+def test_fabricated_source_coordinate_or_invalid_schema_stops_audit(candidate, code):
+    def gateway(ctx, task, unit, payload, validate):
+        return validate({"items": [item("other", OTHER), candidate]})
+
+    with pytest.raises(HighRiskAuditError, match=code):
+        run(qualification_source(), [], {}, call_json=gateway)
+
+
+def test_invalid_first_quote_cannot_hide_a_later_cell_outside_request_scope(monkeypatch):
+    table = {"block_id": "conditions", "kind": "table", "rows": [["技术负责人", "须提供2年证明"]]}
+    data = qualification_source(table)
+    selected = {"batch": 1, "sources": [["conditions", "T", 2, 0, 0, "技术负责人"]]}
+    monkeypatch.setattr("company_bid.high_risk_audit._extraction_payloads", lambda *_: ([selected], []))
+    candidate = item("conditions", "不存在的引文", row=0, column=0)
+    candidate["source_spans"].append({"block_id": "conditions", "row": 0, "column": 1, "quote": "须提供2年证明"})
+
+    def gateway(ctx, task, unit, payload, validate):
+        return validate({"items": [candidate]})
+
+    with pytest.raises(HighRiskAuditError, match="HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE"):
+        run(data, [], {}, call_json=gateway)
+
+
+@pytest.mark.parametrize("code", ["PROVIDER_TRUNCATED_OR_INCOMPLETE", "PROVIDER_TRANSPORT_FAILED", "PROVIDER_RUN_BUDGET_EXCEEDED"])
+def test_provider_failure_is_not_degraded_to_candidate_rejection(code):
+    def gateway(ctx, task, unit, payload, validate):
+        raise ProviderFailure(code)
+
+    with pytest.raises(ProviderFailure, match=code):
+        run(qualification_source(), [], {}, call_json=gateway)
 
 
 def test_fallback_scope_records_partial_audit_and_finds_numbered_clause():

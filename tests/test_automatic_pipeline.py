@@ -8,9 +8,18 @@ from PIL import Image
 from company_bid.diagnostics import inspect_diagnostics
 from company_bid.models import file_sha256
 from company_bid.pipeline import build_executor
+from company_bid.provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL
 
 
 def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_calls(tmp_path, monkeypatch):
+    _exercise_automatic_chain(tmp_path, monkeypatch, "https://example.invalid/chat", "test", 2500)
+
+
+def test_default_deepseek_uses_32000_for_map_and_audit_but_keeps_writer_cap(tmp_path, monkeypatch):
+    _exercise_automatic_chain(tmp_path, monkeypatch, DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, 32_000)
+
+
+def _exercise_automatic_chain(tmp_path, monkeypatch, endpoint, model, structured_tokens):
     tender = tmp_path / "tender.docx"
     document = Document()
     document.add_paragraph("一 公司基本情况表", "Heading 1")
@@ -44,10 +53,13 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
                 "synthetic": True, "preparation_note": "合成整链测试，不可投标。"}
     monkeypatch.setenv("TEST_CHAIN_API_KEY", "test-credential-canary")
     calls = []
+    output_caps = {}
 
     def transport(endpoint, payload, secret, timeout):
         data = json.loads(payload["messages"][1]["content"])
-        calls.append(data.get("task_type", "writing"))
+        task = data.get("task_type", "writing")
+        calls.append(task)
+        output_caps.setdefault(task, set()).add(payload["max_tokens"])
         if data.get("task_type") == "build_document_map":
             result = {"schema_version": "document-map-v1", "document_zones": [], "toc_entries": [],
                       "format_sections": [], "table_note_bindings": [], "illustration_blocks": []}
@@ -93,8 +105,9 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
     original_init = module.ChatProposalProvider.__init__
     monkeypatch.setattr(module.ChatProposalProvider, "__init__", lambda self, config, **kwargs: original_init(self, config, transport=transport, sleep=lambda _: None))
     config = {"pipeline": "automatic", "debug_capture": True,
-              "provider": {"mode": "chat_completions", "endpoint": "https://example.invalid/chat", "model": "test",
-                           "auth_env": "TEST_CHAIN_API_KEY", "max_attempts": 1, "max_run_calls": 20, "max_run_usd": 1},
+              "provider": {"mode": "chat_completions", "endpoint": endpoint, "model": model,
+                           "auth_env": "TEST_CHAIN_API_KEY", "max_attempts": 1, "max_output_tokens": 2500,
+                           "max_run_calls": 20, "max_run_usd": 1},
               "extraction": {"window_max_chars": 50000}, "planning": {"map_table_fields": True}}
     root = tmp_path / "runtime"
     executor = build_executor(root, config)
@@ -109,6 +122,9 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
     state = executor.resume(rid)
     assert state["status"] == "succeeded", state.get("error_code")
     assert calls[n3_call_count:] == ["writing"]
+    assert output_caps["build_document_map"] == {structured_tokens}
+    assert output_caps["extract_high_risk_checklist"] == {structured_tokens}
+    assert output_caps["writing"] == {2500}
     report = inspect_diagnostics(root, rid)
     assert report["evidence_status"] == "available" and report["actual_call_attempts"] == len(calls)
     assert [n["node_key"] for n in report["nodes"]] == [f"N{i}" for i in range(7)]
@@ -129,3 +145,15 @@ def test_complete_chain_preserves_original_grid_and_trace_and_rerenders_without_
     assert executor.resume(child)["status"] == "succeeded"
     assert len(calls) == n3_call_count + 1 and file_sha256(artifact) == original_hash
     assert inspect_diagnostics(root, child)["actual_call_attempts"] == 0
+
+
+def test_explicit_structured_output_cap_remains_frozen(tmp_path):
+    provider = {"mode": "chat_completions", "endpoint": DEEPSEEK_DIRECT_ENDPOINT, "model": DEEPSEEK_DIRECT_MODEL}
+    config = {"pipeline": "automatic", "provider": provider,
+              "structured_provider": {**provider, "max_output_tokens": 14_000}}
+    executor = build_executor(tmp_path, config)
+    run_id = executor.create_run({})
+    frozen = executor.inspect(run_id)["execution_config"]
+    assert frozen["structured_provider"] == config["structured_provider"]
+    assert "max_output_tokens" not in frozen["provider"]
+    assert build_executor(tmp_path, frozen, frozen_run_id=run_id).execution_config == frozen
