@@ -195,3 +195,22 @@ def test_equivalence_requires_one_grounded_duplicate_and_cannot_accept_unknown_t
     assert len(calls) == 1 and result["equivalence_called"]
     assert result["items"][0]["status"] == ("covered_elsewhere" if valid else "critical_gap")
     assert not result["findings"] if valid else result["findings"][0]["finding_id"] == "G-001"
+
+
+def test_cross_chapter_overlap_reaches_review_without_dismissing_different_conditions():
+    original = "拟派项目负责人须提供连续6个月社会保险证明，否则否决响应。"
+    other = "拟派项目负责人须提供累计6个月社会保险证明，否则否决响应。"
+    data = qualification_source(paragraph("elsewhere", other))
+    existing = requirement(data, "elsewhere", "R-OTHER")
+
+    def gateway(ctx, task, unit, payload, validate):
+        assert task == "verify_high_risk_equivalence"
+        audit = payload["items"][0]
+        assert audit["candidates"][0]["requirement_id"] == "R-OTHER"
+        assert "6个月" in audit["candidates"][0]["matching_constraints"]
+        return validate({"claims": [{"audit_item_id": audit["audit_item_id"], "requirement_id": "R-OTHER",
+                                     "confidence": "high", "rationale": "内容近似。"}]})
+
+    report = run(data, [existing], plan_for(existing), call_json=gateway,
+                 annotated_items=[item("independent", original, constraints=["6个月", "项目负责人"])], verify=True)
+    assert report["equivalence_called"] and report["findings"][0]["status"] == "critical_gap"

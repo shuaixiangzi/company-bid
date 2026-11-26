@@ -8,7 +8,7 @@ import platform
 
 from audit_frozen_planning import ReplayContext, controlled_existing, no_external_access, sha256
 from audit_n2_source_items import authenticate
-from company_bid.document_map import build_document_map
+from company_bid.document_map import build_document_map, document_map_preflight_stats
 from company_bid.extraction import _pdf_footer_skips
 from company_bid.planning import plan_bid, verify_extraction_inputs
 from company_bid.storage import LocalStore, digest
@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--frozen-plan", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--with-document-map", action="store_true")
+    parser.add_argument("--document-map-max-input-chars", type=int, default=30000)
     args = parser.parse_args()
     controlled = (Path(__file__).resolve().parents[1] / ".local").resolve(strict=True)
     runtime = controlled_existing(args.runtime, controlled)
@@ -39,7 +40,10 @@ def main():
         parsed, manifest = frozen["parsed"], frozen["manifest"]
         verified = verify_extraction_inputs(extracted, parsed, manifest, legacy_sources=True)
         if args.with_document_map:
-            document_map = build_document_map(context, parsed, footer_block_ids=_pdf_footer_skips(verified.blocks))
+            footer_ids = _pdf_footer_skips(verified.blocks)
+            map_wire = document_map_preflight_stats(parsed, footer_block_ids=footer_ids,
+                                                    max_input_chars=args.document_map_max_input_chars)
+            document_map = build_document_map(context, parsed, footer_block_ids=footer_ids)
             verified = replace(verified, document_map=document_map)
         prepared = plan_bid(context, extracted, parsed, manifest, context.call, {}, certified_extraction=verified)
     report = context.captures["n3-planning-report"]["value"]
@@ -55,7 +59,7 @@ def main():
         audit = report["high_risk_audit"]
         a2_status["document_map"] = {"basis": verified.document_map["basis"],
             "format_sections": len(verified.document_map["format_sections"]),
-            "unmapped_blocks": len(verified.document_map["unmapped_format_blocks"])}
+            "unmapped_blocks": len(verified.document_map["unmapped_format_blocks"]), "model_request_preflight": map_wire}
         a2_status["audit"] = {"basis": audit["basis"], "scope_status": audit["scope_status"],
                               "items": len(audit["items"]), "findings": len(audit["findings"])}
     evidence = {"summary": a2_status, "report": report, "input_sha256": verified.input_sha256,

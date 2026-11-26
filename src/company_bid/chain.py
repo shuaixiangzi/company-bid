@@ -6,6 +6,7 @@ import importlib.metadata
 from pathlib import Path
 
 from .chain_purpose import DIAGNOSTIC_PURPOSES, historical_extraction_keys
+from .frozen_source_reuse import CONFIG_KEY as SOURCE_REUSE_KEY, validate_reuse_config
 from .intake import IntakeManifest
 from .models import PreparedBid, file_sha256
 from .provider import ProviderFailure
@@ -14,6 +15,7 @@ from .structured import JsonTaskGateway
 
 
 def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = False):
+    validate_reuse_config(settings)
     extraction_options = settings.get("structured_provider", settings.get("provider", {}))
     if (settings.get("provider", {}).get("mode") == "diagnostic_mixed" or
             settings.get("mapping_provider", {}).get("mode") == "diagnostic_mixed"):
@@ -64,6 +66,9 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
                 "proposals": value.get("proposals", {}), "input_kind": "automatic"}
 
     def read(ctx, value):
+        if SOURCE_REUSE_KEY in ctx.execution_config:
+            from .frozen_source_reuse import reuse_frozen_reading
+            return reuse_frozen_reading(ctx, value)
         from .reading import read_documents
         manifest = value["manifest"]
         documents = [{**source, "role": manifest["source_roles"][source["source_id"]]}
@@ -95,12 +100,21 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
     def extract(ctx, value):
         from .extraction import extract_requirements
         caller = gateway(ctx, value)
+        document_map_call = structure_gateway(caller, "build_document_map")
+        if document_map_call is not None and ctx.execution_config.get("run_purpose") == "default_automatic_chain":
+            limit = ctx.execution_config.get("extraction", {}).get("document_map_max_input_chars", 30000)
+            if type(limit) is not int or not 1 <= limit <= 100000:
+                raise ProviderFailure("DOCUMENT_MAP_INPUT_LIMIT_INVALID")
+            document_map_call = JsonTaskGateway({**caller.options, "max_input_chars": limit}, caller.recorded)
+        if SOURCE_REUSE_KEY in ctx.execution_config:
+            from .frozen_source_reuse import reuse_frozen_extraction
+            return reuse_frozen_extraction(ctx, value, document_map_call=document_map_call)
         diagnostic = caller.options.get("mode") == "diagnostic_mixed"
         if diagnostic:
             caller.preflight(ctx, value)
         extracted = extract_requirements(ctx, value["parsed"], value["manifest"], caller,
                                          ctx.execution_config.get("extraction", {}), legacy_sources=legacy_sources,
-                                         document_map_call=structure_gateway(caller, "build_document_map"))
+                                         document_map_call=document_map_call)
         result = {**value, "extracted": extracted}
         if diagnostic:
             result["diagnostic_replay"] = {**caller.summary(), "publication_status": "diagnostic_only"}
@@ -109,11 +123,15 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
     def plan(ctx, value):
         from .planning import plan_bid
         from .material_matching import material_candidate_report
-        if not legacy_sources and historical_extraction_keys({"extraction": value["extracted"].get("window_config")}):
+        certified = None
+        if SOURCE_REUSE_KEY in ctx.execution_config:
+            from .frozen_source_reuse import restore_frozen_extraction
+            certified = restore_frozen_extraction(ctx, value)
+        if not legacy_sources and certified is None and historical_extraction_keys({"extraction": value["extracted"].get("window_config")}):
             raise ProviderFailure("LEGACY_EXTRACTION_PURPOSE_REQUIRED")
         structure = gateway(ctx, value)
         result = plan_bid(ctx, value["extracted"], value["parsed"], value["manifest"], gateway(ctx, value, mapping=True),
-                          ctx.execution_config.get("planning", {}), legacy_sources=legacy_sources,
+                          ctx.execution_config.get("planning", {}), legacy_sources=legacy_sources, certified_extraction=certified,
                           resolver_call=structure_gateway(structure, "resolve_format_ambiguity"),
                           audit_call=structure_gateway(structure, "extract_high_risk_checklist"))
         prepared = PreparedBid.model_validate(result)
@@ -137,11 +155,13 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
         if "diagnostic_replay" in value:
             output["chain_diagnostics"]["diagnostic_replay"] = value["diagnostic_replay"]
             output["chain_diagnostics"]["publication_status"] = "diagnostic_only"
+        if certified is not None:
+            output["chain_diagnostics"][SOURCE_REUSE_KEY] = value[SOURCE_REUSE_KEY]
         return output
 
     core = ("chain.py", "intake.py", "material_records.py", "models.py", "source_format_contracts.py", "runtime.py", "storage.py", "observability.py")
     freeze_version = hashlib.sha256((version(*core, "evidence.py") + "|" + importlib.metadata.version("pypdfium2")).encode()).hexdigest()
-    parser_version = hashlib.sha256((version(*core, "reading.py", "ocr.py", "provider.py") + "|" + "|".join(
+    parser_version = hashlib.sha256((version(*core, "reading.py", "ocr.py", "provider.py", "frozen_source_reuse.py") + "|" + "|".join(
         importlib.metadata.version(name) for name in ("pdfplumber", "pypdf", "pypdfium2", "python-docx"))).encode()).hexdigest()
     # Only actual dependencies invalidate a successful prefix. For example an
     # explicit extraction provider is independent of later writing parameters.
@@ -150,21 +170,21 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
     # Include selection switches even when absent: adding an override changes
     # what the handler consumes, including fork(execution_config=...) calls.
     extraction_keys = tuple(dict.fromkeys(("structured_provider", extraction_provider_key, "extraction",
-                                          "run_purpose", "diagnostic_replay")))
-    mapping_keys = tuple(dict.fromkeys(("mapping_provider", mapping_provider_key, extraction_provider_key, "planning", "run_purpose") +
+                                          "run_purpose", "diagnostic_replay", SOURCE_REUSE_KEY)))
+    mapping_keys = tuple(dict.fromkeys(("mapping_provider", mapping_provider_key, extraction_provider_key, "planning", "run_purpose", SOURCE_REUSE_KEY) +
                          (() if settings.get("mapping_provider") else ("structured_provider",))))
-    reading_keys = ("reading", "ocr") + (("provider",) if settings.get("ocr") is not None and "provider" not in settings["ocr"] else ())
+    reading_keys = ("reading", "ocr", SOURCE_REUSE_KEY) + (("provider",) if settings.get("ocr") is not None and "provider" not in settings["ocr"] else ())
     planning_source = version(*core, "extraction.py", "source_clauses.py", "table_continuations.py", "planning.py",
                               "preparation_rules.py", "material_matching.py", "slots.py", "provider.py",
                               "structured.py", "native_layout.py", "source_format.py", "source_format_contracts.py",
                               "document_map.py", "document_map_usage.py", "format_review.py", "grounding.py",
-                              "bounded_resolver.py", "high_risk_audit.py")
+                              "bounded_resolver.py", "high_risk_audit.py", "frozen_source_reuse.py")
     layout_dependencies = [importlib.metadata.version(name) for name in ("pdfplumber", "pypdfium2")]
     planning_version = hashlib.sha256("|".join([planning_source, *layout_dependencies]).encode()).hexdigest()
     return [NodeSpec("N0", freeze_version, freeze, config_keys=()),
             NodeSpec("N1", parser_version, read, config_keys=reading_keys),
             NodeSpec("N2", version(*core, "extraction.py", "source_clauses.py", "table_continuations.py", "provider.py", "structured.py",
-                     "diagnostic_replay.py", "document_map.py", "document_map_usage.py", "grounding.py"), extract,
+                     "diagnostic_replay.py", "document_map.py", "document_map_usage.py", "grounding.py", "frozen_source_reuse.py"), extract,
                      config_keys=extraction_keys),
             NodeSpec("N3", planning_version, plan,
                      config_keys=mapping_keys)]

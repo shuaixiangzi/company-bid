@@ -14,7 +14,7 @@ from .source_item_review import _citation_ranges
 from .storage import digest
 
 
-AUDIT_VERSION = "high-risk-audit-v1"
+AUDIT_VERSION = "high-risk-audit-v2"
 AUDIT_UNIT = "n3-high-risk-audit"
 EXTRACT_TASK = "extract_high_risk_checklist"
 VERIFY_TASK = "verify_high_risk_equivalence"
@@ -482,19 +482,31 @@ def _compare(items, indexed, by_block, planned, landed):
     return results
 
 
+def _equivalence_clause(item):
+    return _compact("\n".join(location["clause_quote"] for location in item["locations"]))
+
+
 def _equivalence_candidates(item, indexed, planned, landed):
-    full_clause = _compact("\n".join(location["clause_quote"] for location in item["locations"]))
+    full_clause = _equivalence_clause(item)
+    required = {_compact(value) for value in item["key_constraints"] if len(_compact(value)) >= 2}
     candidates = []
     for rid, (requirement, ranges) in indexed.items():
-        if (not ranges or rid not in planned or rid in item["requirement_refs"] or
-                _compact(requirement["text"]) != full_clause or _compact(planned[rid]["text"]) != full_clause
-                or not _constraints_in(item, requirement["text"])):
+        if not ranges or rid not in planned or rid in item["requirement_refs"]:
+            continue
+        text = _compact(requirement["text"])
+        if _compact(planned[rid]["text"]) != text:
+            continue
+        overlap = sorted(value for value in required if value in text)
+        risk = _risk_type(text, "")
+        if text != full_clause and (risk != item["risk_type"] or not overlap):
             continue
         placements = _compatible_placement(item, requirement, landed[rid])
         if placements and not set(item["source_block_ids"]).intersection(key[0] for key in ranges):
             candidates.append({"requirement_id": rid, "requirement": requirement["text"],
-                               "placements": placements, "source_block_ids": sorted({key[0] for key in ranges})})
-    return candidates
+                               "matching_constraints": overlap, "placements": placements,
+                               "source_block_ids": sorted({key[0] for key in ranges})})
+    return sorted(candidates, key=lambda value: (_compact(value["requirement"]) != full_clause,
+        -len(value["matching_constraints"]), value["requirement_id"]))[:3]
 
 
 def _verify(ctx, call_json, results, indexed, planned, landed, limit):
@@ -530,7 +542,7 @@ def _verify(ctx, call_json, results, indexed, planned, landed, limit):
             continue
         lookup = allowed.get(item["audit_item_id"], {})
         proof = lookup.get(claims[0].requirement_id)
-        if proof:
+        if proof and _compact(proof["requirement"]) == _equivalence_clause(item) and _constraints_in(item, proof["requirement"]):
             item.update(status="covered_elsewhere", reason="equivalent_frozen_clause_with_concrete_plan_placement",
                         equivalence_proof=proof)
     return True

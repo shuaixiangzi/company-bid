@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from itertools import groupby
 from typing import Literal
 
@@ -15,11 +16,12 @@ from .storage import digest
 
 
 DOCUMENT_MAP_VERSION = "document-map-v1"
+DOCUMENT_MAP_WIRE_VERSION = "document-map-outline-v2"
 SKELETON_VERSION = "skeleton-digest-v1"
 UNIT_ID = "document-map"
 TASK_TYPE = "build_document_map"
 _MAX_SEGMENTS = 3
-_DEFAULT_INPUT_CHARS = 24000
+_DEFAULT_INPUT_CHARS = 30000
 _HIGH_RISK_ROLES = {"notice_or_bidder_info", "qualification", "evaluation_scoring"}
 _READ_STATUSES = {"read", "empty"}
 
@@ -141,6 +143,14 @@ class UnmappedFormatBlock(_Strict):
     status: Literal["needs_human_confirm"] = "needs_human_confirm"
 
 
+class StructuralFinding(_Strict):
+    segment: int = Field(ge=1, le=_MAX_SEGMENTS)
+    kind: Literal["zone", "format_section", "toc_entry", "table_note", "illustration"]
+    item_number: int = Field(ge=1)
+    code: str = Field(pattern=r"^DOCUMENT_MAP_[A-Z_]+$")
+    block_ids: list[str]
+
+
 class DocumentMapV1(DocumentMapCandidate):
     document_zones: list[MappedZone]
     format_sections: list[MappedFormat]
@@ -151,7 +161,8 @@ class DocumentMapV1(DocumentMapCandidate):
     basis: Literal["deterministic_fallback", "bounded_model"]
     model_segment_count: int = Field(ge=0, le=_MAX_SEGMENTS)
     projected_segment_count: int = Field(ge=0, le=_MAX_SEGMENTS)
-    rejected_model_segment_count: int = Field(ge=0, le=1)
+    rejected_model_segment_count: int = Field(ge=0, le=_MAX_SEGMENTS)
+    structural_findings: list[StructuralFinding] = Field(default_factory=list)
 
 
 class DocumentMapError(ValueError):
@@ -400,7 +411,7 @@ def _validate_candidate(candidate: DocumentMapCandidate, index: _SourceIndex, *,
 
 
 def _finalize(candidate: DocumentMapCandidate, skeleton: SkeletonDigest, index: _SourceIndex,
-              *, model_segments=0, projected_segments=0, rejected_segments=0) -> DocumentMapV1:
+              *, model_segments=0, projected_segments=0, structural_findings=(), uses_model=False) -> DocumentMapV1:
     zones, sections = [], []
     by_block = {}
     for zone in sorted(candidate.document_zones, key=lambda item: index.order[item.start_block_id]):
@@ -438,9 +449,10 @@ def _finalize(candidate: DocumentMapCandidate, skeleton: SkeletonDigest, index: 
         **candidate.model_dump(exclude={"document_zones", "format_sections"}),
         document_zones=zones, format_sections=sections, skeleton_sha256=digest(skeleton.model_dump(mode="json")),
         required_reading_complete=skeleton.required_reading_complete, format_block_assignments=assignments,
-        unmapped_format_blocks=unmapped, basis="bounded_model" if model_segments and not rejected_segments else "deterministic_fallback",
+        unmapped_format_blocks=unmapped, basis="bounded_model" if uses_model else "deterministic_fallback",
         model_segment_count=model_segments, projected_segment_count=projected_segments,
-        rejected_model_segment_count=rejected_segments,
+        rejected_model_segment_count=len({item.segment for item in structural_findings}),
+        structural_findings=list(structural_findings),
     )
 
 
@@ -637,101 +649,366 @@ def deterministic_document_map(skeleton: SkeletonDigest) -> DocumentMapV1:
 
 
 _MAP_INSTRUCTIONS = (
-    "完成招标全本结构地图。rows 中每行依次为 [原件序号, 物理页或null, 原文块ID, 类型, 摘要, 元数据]。"
-    "P=段落，元数据为原字符数；T=表格，元数据为行列数；I=图片，元数据为像素尺寸和相邻文字。"
-    "bounds 按原件给出本段首尾块。heading_context 是前段标题提示，仅可作为背景。"
-    "只选择 rows 中的原文块ID，不得引用其他段、其他原件或推测未见内容。"
-    "区域以原件内连续块区间表示，保持原文顺序；同级不重叠。清楚覆盖响应格式区域。"
-    "格式小节必须位于响应格式区域内，真实父子关系才填 parent_section_key。"
-    "区分原表、函件、自拟承诺、证明粘贴、技术自拟、编制说明和示意图。"
-    "原表必须包含实际表格块。未知标题或未归属项不要强行挂入其他节。"
-    "目录目标不确定时填 null。标题只能逐字取自起点正文；没有标题时填 null。"
-    "识别前附表、资格、否决、评分、限价、签章密封与提交规则的高危审计范围。"
-    "禁止编写响应正文、猜填合同空栏或把示例信息作为公司事实。"
+    "构造招标结构地图。rows 每组为 [原件序号, 物理页或null, 骨架文本]，同组骨架按原顺序逐行。"
+    "普通行是 局部别名:段落；T是表格行列数和表头；I是图片像素尺寸。"
+    "首别名~尾别名#字符数 是折叠的连续普通段落，原文仍完整保留。折叠范围的两个端点只用于区域起止。"
+    "所有 block_id 字段填本次明确可见的数字别名字符串；不同段的别名不能混用。"
+    "bounds 给出各原件本段首尾；heading_context 是前段标题，仅作背景。"
+    "区域区间连续、同级不重叠。格式小节必须在响应格式区内；真实父子关系才填 parent_section_key。"
+    "区分原表、函件、自拟承诺、证明粘贴、技术自拟、编制说明和示意图。原表须包含实际表格。"
+    "标题逐字从起点截取；无法确定则填 null。目录目标不确定填 null。未知格式不要强行归类。"
+    "识别前附表、资格、否决、评分、报价、签章与递交规则的高危范围。"
+    "不得写响应正文、填合同空栏、从示例确定事实或推断折叠段落中的内容。"
 )
 
 
-def _row_wire(block_id: str, index: _SourceIndex, source_numbers: dict[str, int]) -> list:
-    line = index.blocks[block_id]
-    page = index.unit[block_id][1].page
-    prefix = [source_numbers[index.source[block_id]], page, block_id]
-    if line.kind == "table":
-        return [*prefix, "T", line.text, [line.row_count, line.column_count]]
-    if line.kind == "image":
-        return [*prefix, "I", "", [line.width_px, line.height_px, line.preceding_line, line.following_line]]
-    return [*prefix, "P", line.text, line.character_count]
+@dataclass(frozen=True)
+class _OutlineRow:
+    start: int
+    stop: int
+    kind: Literal["heading", "paragraph", "table", "image", "fold"]
+    value: str
+
+
+@dataclass(frozen=True)
+class _OutlineSegment:
+    payload: dict
+    aliases: dict[str, str]
+    boundary_aliases: frozenset[str]
+    explicit_aliases: frozenset[str]
+
+    @property
+    def folded_count(self) -> int:
+        return len(self.aliases) - len(self.explicit_aliases)
+
+
+def _outline_title(line: SkeletonLine) -> bool:
+    text = line.text.strip()
+    title = _bare_title(_heading_text(line))
+    return bool(
+        _zone_role(line) or _CHAPTER.match(text) or _ANNEX.match(text) or _TOC_LEADER.search(text)
+        or (title and not _MODAL.match(title) and len(title) <= 48 and (
+            _looks_like_heading(line) or _LETTERS.search(title) or _TECHNICAL.fullmatch(title)
+            or _INSTRUCTIONS.search(title) or _DIAGRAM.search(title) or _CAPTION.match(text)))
+    )
+
+
+def _outline_rows(index: _SourceIndex) -> list[_OutlineRow]:
+    paragraphs = defaultdict(list)
+    image_neighbors = set()
+    for position, block_id in enumerate(index.sequence):
+        line = index.blocks[block_id]
+        if line.kind == "paragraph" and line.text.strip():
+            paragraphs[index.source[block_id]].append(position)
+    for position, block_id in enumerate(index.sequence):
+        if index.blocks[block_id].kind != "image":
+            continue
+        neighbors = paragraphs[index.source[block_id]]
+        spot = bisect_left(neighbors, position)
+        image_neighbors.update(neighbors[max(0, spot - 1):spot + 1])
+
+    result, folded_start, folded_count, last_page = [], None, 0, None
+    for position, block_id in enumerate(index.sequence):
+        line = index.blocks[block_id]
+        page = (index.source[block_id], index.unit[block_id][1].page)
+        text = " ".join(line.text.split())
+        explicit = True
+        if line.kind == "table":
+            kind, value = "table", f"T{line.row_count}×{line.column_count}:{text}"
+        elif line.kind == "image":
+            kind, value = "image", f"I{line.width_px or '?'}×{line.height_px or '?'}"
+        elif _outline_title(line):
+            kind, value = "heading", text
+        elif (_NUMBER.match(text) or position in image_neighbors or _SIGNING.search(text) or _NOTE.match(text)
+              or (0 < len(text) <= 24 and not re.search(r"[。；，…]", text))):
+            kind, value = "paragraph", text
+        else:
+            explicit = False
+        if folded_start is not None and (explicit or page != last_page):
+            result.append(_OutlineRow(folded_start, position, "fold", str(folded_count)))
+            folded_start, folded_count = None, 0
+        if explicit:
+            result.append(_OutlineRow(position, position + 1, kind, value))
+        else:
+            folded_start = position if folded_start is None else folded_start
+            folded_count += line.character_count
+        last_page = page
+    if folded_start is not None:
+        result.append(_OutlineRow(folded_start, len(index.sequence), "fold", str(folded_count)))
+    return result
 
 
 def _wire_chars(value) -> int:
     return len(json.dumps(value, ensure_ascii=False))
 
 
-def _segment_ranges(skeleton: SkeletonDigest, index: _SourceIndex, rows: list[list], row_limit: int) -> list[tuple[int, int]]:
+def _compact_schema():
+    def strip(value):
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        if isinstance(value, dict):
+            return {key: (item if key == "title" else strip(item)) for key, item in value.items()
+                    if key not in {"default", "description"} and (key != "title" or isinstance(item, dict))}
+        return value
+
+    return strip(DocumentMapCandidate.model_json_schema())
+
+
+def _row_value(row: _OutlineRow, index: _SourceIndex, paragraph_limit: int) -> str:
+    if row.kind != "paragraph":
+        return row.value
+    if len(row.value) > paragraph_limit:
+        count = index.blocks[index.sequence[row.start]].character_count
+        return f"{row.value[:paragraph_limit]}…#{count}"
+    return row.value
+
+
+def _make_segment(rows, prior, index, sources, base, ordinal, count, paragraph_limit):
+    first, stop = rows[0].start, rows[-1].stop
+    block_ids = index.sequence[first:stop]
+    aliases = {str(i): block_id for i, block_id in enumerate(block_ids, 1)}
+    def alias(position):
+        return str(position - first + 1)
+
+    def scope(row):
+        key = index.sequence[row.start]
+        return index.source[key], index.unit[key][1].page
+
+    boundary, explicit, page_rows, bounds = set(), set(), [], []
+    for (source, page), group in groupby(rows, key=scope):
+        rendered = []
+        for row in group:
+            start_id, end_id = alias(row.start), alias(row.stop - 1)
+            boundary.update((start_id, end_id))
+            if row.kind == "fold":
+                marker = f"{start_id}~{end_id}#{row.value}"
+            else:
+                explicit.add(start_id)
+                marker = f"{start_id}:{_row_value(row, index, paragraph_limit)}"
+            rendered.append(marker)
+        page_rows.append([sources[source], page, "\n".join(rendered)])
+    for source, group in groupby(rows, key=lambda row: scope(row)[0]):
+        grouped = list(group)
+        bounds.append([sources[source], alias(grouped[0].start), alias(grouped[-1].stop - 1)])
+    previous_titles = defaultdict(list)
+    for row in prior:
+        line = index.blocks[index.sequence[row.start]]
+        if row.kind == "heading" and (_CHAPTER.match(line.text) or _zone_role(line)):
+            previous_titles[sources[index.source[line.block_id]]].append(row.value)
+    context = [[source, previous_titles[source][-3:]] for source, _, _ in bounds if previous_titles[source]]
+    reading_span = {str(sources[doc]): sorted({page for number, page, _ in page_rows if number == sources[doc] and page is not None})
+                    for doc in sources if any(row[0] == sources[doc] for row in bounds)}
+    payload = {**base, "segment": ordinal, "segment_count": count, "bounds": bounds, "heading_context": context,
+               "rows": page_rows, "source_pages": reading_span, "represented_block_count": len(block_ids),
+               "folded_block_count": len(block_ids) - len(explicit)}
+    return _OutlineSegment(payload, aliases, frozenset(boundary), frozenset(explicit))
+
+
+def _split_candidates(rows, weights, index, count):
+    if count == 1:
+        yield (0, len(rows))
+        return
+    eligible = []
+    for position in range(1, len(rows)):
+        left = index.sequence[rows[position - 1].stop - 1]
+        right = index.sequence[rows[position].start]
+        unit = index.unit[right][1]
+        if unit.page is None or unit is not index.unit[left][1]:
+            eligible.append(position)
+    if len(eligible) < count - 1:
+        return
+    total = weights[-1]
+    if count == 2:
+        for split in sorted(eligible, key=lambda pos: (abs(weights[pos] * 2 - total), pos))[:12]:
+            yield (0, split, len(rows))
+        return
+    first = sorted(eligible, key=lambda pos: (abs(weights[pos] * 3 - total), pos))[:4]
+    second = sorted(eligible, key=lambda pos: (abs(weights[pos] * 3 - 2 * total), pos))[:4]
+    for left in first:
+        for right in second:
+            if left < right:
+                yield (0, left, right, len(rows))
+
+
+def _segment_payloads(skeleton: SkeletonDigest, index: _SourceIndex, limit: int) -> list[_OutlineSegment]:
+    rows = _outline_rows(index)
     if not rows:
         return []
-    row_sizes = [_wire_chars(row) + 2 for row in rows]
-    total_chars = sum(row_sizes)
-    count = min(_MAX_SEGMENTS, max(1, (total_chars + row_limit - 1) // row_limit,
-                                  (sum(unit.page is not None for doc in skeleton.documents for unit in doc.units) + 79) // 80
-                                  if any(len(doc.units) > 300 and doc.units[0].page is not None for doc in skeleton.documents) else 1))
-    if count == 1:
-        return [(0, len(rows))]
-    stops, running = [0], 0
-    for position, size in enumerate(row_sizes, 1):
-        running += size
-        if len(stops) == count:
-            break
-        at_unit_end = position < len(rows) and index.unit[index.sequence[position - 1]][1] is not index.unit[index.sequence[position]][1]
-        if at_unit_end and running >= len(stops) * total_chars / count:
-            stops.append(position)
-    return list(zip(stops, [*stops[1:], len(rows)], strict=True))
+    sources = {doc.source_id: ordinal for ordinal, doc in enumerate(skeleton.documents, 1)}
+    base = {"producer_version": DOCUMENT_MAP_VERSION, "wire_version": DOCUMENT_MAP_WIRE_VERSION,
+            "task_instructions": _MAP_INSTRUCTIONS, "output_contract": _compact_schema()}
+    for count in range(1, _MAX_SEGMENTS + 1):
+        for paragraph_limit in (50, 26):
+            weights = [0]
+            for row in rows:
+                weights.append(weights[-1] + _wire_chars(_row_value(row, index, paragraph_limit)) + (12 if row.kind == "fold" else 6))
+            for splits in _split_candidates(rows, weights, index, count):
+                segments = [_make_segment(rows[start:stop], rows[:start], index, sources, base, ordinal, count, paragraph_limit)
+                            for ordinal, (start, stop) in enumerate(zip(splits, splits[1:]), 1)]
+                if all(_wire_chars({**segment.payload, "task_type": TASK_TYPE}) <= limit for segment in segments):
+                    return segments
+    raise DocumentMapError("DOCUMENT_MAP_INPUT_BUDGET_EXCEEDED", source_block_count=len(index.sequence),
+                           heading_count=sum(row.kind == "heading" for row in rows), segment_limit=_MAX_SEGMENTS,
+                           max_input_chars=limit)
 
 
-def _segment_payloads(skeleton: SkeletonDigest, index: _SourceIndex, limit: int) -> list[tuple[dict, bool]]:
-    source_numbers = {doc.source_id: ordinal for ordinal, doc in enumerate(skeleton.documents, 1)}
-    wire = [_row_wire(block_id, index, source_numbers) for block_id in index.sequence]
-    schema = DocumentMapCandidate.model_json_schema()
-    base = {"producer_version": DOCUMENT_MAP_VERSION, "skeleton_version": SKELETON_VERSION,
-            "task_instructions": _MAP_INSTRUCTIONS, "output_contract": schema}
-    row_limit = limit - _wire_chars({**base, "task_type": TASK_TYPE}) - 500
-    _require(not wire or row_limit > 0, "DOCUMENT_MAP_INPUT_BUDGET_EXCEEDED")
-    ranges = _segment_ranges(skeleton, index, wire, row_limit) if wire else []
-    result = []
-    prior_headings: dict[int, list[str]] = defaultdict(list)
-    for segment, (start, end) in enumerate(ranges, 1):
-        rows = wire[start:end]
-        bounds = []
-        for source, group in groupby(rows, key=lambda row: row[0]):
-            scoped = list(group)
-            bounds.append([source, scoped[0][2], scoped[-1][2]])
-        context = [[source, prior_headings[source][-3:]] for source, _, _ in bounds if prior_headings[source]]
-        payload = {**base, "segment": segment, "segment_count": len(ranges), "bounds": bounds,
-                   "heading_context": context, "rows": rows, "omitted_line_count": 0}
-        spent = _wire_chars({**payload, "task_type": TASK_TYPE, "rows": [], "omitted_line_count": len(rows)})
-        if _wire_chars({**payload, "task_type": TASK_TYPE}) > limit:
-            boundary_ids = {block_id for _, first, last in bounds for block_id in (first, last)}
-            priority = {}
-            for rank, row in enumerate(rows):
-                line = index.blocks[row[2]]
-                priority[rank] = (0 if row[2] in boundary_ids else
-                                  1 if _zone_role(line) or line.kind in {"table", "image"} or _TOC_LEADER.search(line.text) else
-                                  2 if _looks_like_heading(line) or _LETTERS.search(_bare_title(_heading_text(line))) else 3)
-            selected = []
-            for rank in sorted(priority, key=priority.__getitem__):
-                size = _wire_chars(rows[rank]) + 2
-                if spent + size <= limit:
-                    selected.append(rank)
-                    spent += size
-                else:
-                    _require(priority[rank] != 0, "DOCUMENT_MAP_INPUT_BUDGET_EXCEEDED")
-            payload["rows"] = [rows[rank] for rank in sorted(selected)]
-            payload["omitted_line_count"] = len(rows) - len(selected)
-        for row in rows:
-            line = index.blocks[row[2]]
-            if _zone_role(line) or _CHAPTER.match(_heading_text(line)):
-                prior_headings[row[0]].append(line.text)
-        result.append((payload, bool(payload["omitted_line_count"])))
-    return result
+def document_map_preflight_stats(parsed: dict, *, footer_block_ids=(), max_input_chars=_DEFAULT_INPUT_CHARS) -> dict:
+    """Measure bounded outgoing requests offline without returning any source text."""
+    _require(type(max_input_chars) is int and 0 < max_input_chars <= 100000, "DOCUMENT_MAP_INPUT_LIMIT_INVALID")
+    skeleton = build_skeleton_digest(parsed, footer_block_ids=footer_block_ids)
+    _require(skeleton.required_reading_complete, "TENDER_READING_INCOMPLETE")
+    index = _SourceIndex(skeleton)
+    segments = _segment_payloads(skeleton, index, max_input_chars)
+    outline = _outline_rows(index)
+    _require([block_id for segment in segments for block_id in segment.aliases.values()] == index.sequence,
+             "DOCUMENT_MAP_WIRE_DENOMINATOR_MISMATCH")
+    return {"wire_version": DOCUMENT_MAP_WIRE_VERSION, "tender_block_count": len(index.sequence),
+            "footer_block_count": len(skeleton.footer_block_ids), "heading_count": sum(row.kind == "heading" for row in outline),
+            "segments": [{"segment": segment.payload["segment"], "input_chars": _wire_chars({**segment.payload, "task_type": TASK_TYPE}),
+                          "block_count": len(segment.aliases), "folded_block_count": segment.folded_count,
+                          "visible_page_count": sum(len(pages) for pages in segment.payload["source_pages"].values())}
+                         for segment in segments]}
+
+
+_RECORD_KINDS = {
+    "document_zones": "zone", "format_sections": "format_section", "toc_entries": "toc_entry",
+    "table_note_bindings": "table_note", "illustration_blocks": "illustration",
+}
+_RANGE_FIELDS = {"start_block_id", "end_block_id"}
+_ANCHOR_FIELDS = {"title_block_id", "toc_block_id", "target_block_id", "table_block_id", "block_id"}
+_ANCHOR_LIST_FIELDS = {"note_block_ids", "related_requirement_block_ids"}
+
+
+def _record_references(record):
+    for field, value in record.model_dump().items():
+        if field in _RANGE_FIELDS | _ANCHOR_FIELDS and value is not None:
+            yield value
+        elif field in _ANCHOR_LIST_FIELDS:
+            yield from value
+
+
+def _normalize_record(record, segment: _OutlineSegment):
+    def reference(value, allowed):
+        _require(value in allowed, "DOCUMENT_MAP_ALIAS_UNAVAILABLE")
+        return segment.aliases[value]
+
+    row = record.model_dump()
+    for field, value in row.items():
+        if field in _RANGE_FIELDS:
+            allowed = segment.explicit_aliases if field == "start_block_id" and row.get("title") else segment.boundary_aliases
+            row[field] = reference(value, allowed)
+        elif field in _ANCHOR_FIELDS and value is not None:
+            row[field] = reference(value, segment.explicit_aliases)
+        elif field in _ANCHOR_LIST_FIELDS:
+            row[field] = [reference(item, segment.explicit_aliases) for item in value]
+    return type(record).model_validate(row)
+
+
+def _blank_candidate() -> DocumentMapCandidate:
+    return DocumentMapCandidate(schema_version=DOCUMENT_MAP_VERSION, document_zones=[], format_sections=[],
+                                toc_entries=[], table_note_bindings=[], illustration_blocks=[])
+
+
+def _isolated_validation(record, field, zones, index):
+    target = _blank_candidate()
+    if field in {"format_sections", "toc_entries"}:
+        target.document_zones = zones
+    if field == "format_sections":
+        record = record.model_copy(update={"parent_section_key": None})
+    setattr(target, field, [record])
+    _validate_candidate(target, index)
+
+
+def _overlapping_rows(rows, index):
+    spans = [(index.order[record.start_block_id], index.order[record.end_block_id], number, record)
+             for number, record in rows.items()]
+    active = []
+    for start, stop, number, item in sorted(spans, key=lambda row: (row[0], -row[1], row[2])):
+        active = [(end, prior, record) for end, prior, record in active if end >= start]
+        yield number, item, [(prior, record) for _, prior, record in active]
+        active.append((stop, number, item))
+
+
+def _drop_structure_conflicts(rows, field, index):
+    errors = {}
+    if field == "document_zones":
+        identities = Counter(record.zone_id for record in rows.values())
+        for number, record in rows.items():
+            if identities[record.zone_id] != 1:
+                errors[number] = "DOCUMENT_MAP_ZONE_DUPLICATE"
+        clear = {number: record for number, record in rows.items() if number not in errors}
+        for number, _, overlapping in _overlapping_rows(clear, index):
+            if overlapping:
+                for conflict in [number, *(prior for prior, _ in overlapping)]:
+                    errors[conflict] = "DOCUMENT_MAP_ZONE_OVERLAP"
+    elif field == "format_sections":
+        identities = Counter(record.section_key for record in rows.values())
+        by_key = {record.section_key: (number, record) for number, record in rows.items()
+                  if identities[record.section_key] == 1}
+        for number, record in rows.items():
+            if identities[record.section_key] != 1:
+                errors[number] = "DOCUMENT_MAP_FORMAT_KEY_DUPLICATE"
+            elif record.parent_section_key:
+                parent = by_key.get(record.parent_section_key)
+                if not parent or not (
+                    index.order[parent[1].start_block_id] < index.order[record.start_block_id]
+                    and index.order[record.end_block_id] <= index.order[parent[1].end_block_id]
+                ):
+                    errors[number] = "DOCUMENT_MAP_FORMAT_OVERLAP_OR_PARENT_INVALID"
+        clear = {number: record for number, record in rows.items() if number not in errors}
+        for number, record, overlapping in _overlapping_rows(clear, index):
+            ancestors = set()
+            parent = record.parent_section_key
+            while parent and parent in by_key and parent not in ancestors:
+                ancestors.add(parent)
+                parent = by_key[parent][1].parent_section_key
+            for prior, earlier in overlapping:
+                if earlier.section_key not in ancestors:
+                    errors[number] = errors[prior] = "DOCUMENT_MAP_FORMAT_OVERLAP_OR_PARENT_INVALID"
+    else:
+        def identity(record):
+            if field == "toc_entries":
+                return record.toc_block_id
+            if field == "table_note_bindings":
+                return record.table_block_id, record.binding_type
+            return record.block_id
+
+        identities = Counter(identity(record) for record in rows.values())
+        for number, record in rows.items():
+            if identities[identity(record)] != 1:
+                errors[number] = {
+                    "toc_entries": "DOCUMENT_MAP_TOC_DUPLICATE",
+                    "table_note_bindings": "DOCUMENT_MAP_TABLE_NOTE_DUPLICATE",
+                    "illustration_blocks": "DOCUMENT_MAP_ILLUSTRATION_DUPLICATE",
+                }[field]
+    if field == "format_sections":
+        for number, record in sorted(rows.items(), key=lambda row: index.order[row[1].start_block_id]):
+            if record.parent_section_key and record.parent_section_key in by_key and by_key[record.parent_section_key][0] in errors:
+                errors.setdefault(number, "DOCUMENT_MAP_FORMAT_OVERLAP_OR_PARENT_INVALID")
+    return errors
+
+
+def _accept_segment(candidate: DocumentMapCandidate, segment: _OutlineSegment, index: _SourceIndex):
+    accepted, findings = _blank_candidate(), []
+    for field, kind in _RECORD_KINDS.items():
+        rows, errors = {}, {}
+        proposed = getattr(candidate, field)
+        for number, record in enumerate(proposed, 1):
+            try:
+                normalized = _normalize_record(record, segment)
+                _isolated_validation(normalized, field, accepted.document_zones, index)
+            except DocumentMapError as error:
+                errors[number] = error.code
+            else:
+                rows[number] = normalized
+        errors.update(_drop_structure_conflicts(rows, field, index))
+        setattr(accepted, field, [row for number, row in rows.items() if number not in errors])
+        for number, code in sorted(errors.items()):
+            known = {segment.aliases[ref] for ref in _record_references(proposed[number - 1]) if ref in segment.boundary_aliases}
+            findings.append(StructuralFinding(segment=segment.payload["segment"], kind=kind, item_number=number,
+                                              code=code, block_ids=sorted(known, key=index.order.__getitem__)))
+    _validate_candidate(accepted, index)
+    return accepted, findings
 
 
 def _complete_zone_coverage(candidate: DocumentMapCandidate, fallback: DocumentMapCandidate, index: _SourceIndex) -> None:
@@ -764,8 +1041,7 @@ def _complete_zone_coverage(candidate: DocumentMapCandidate, fallback: DocumentM
 
 
 def _combine_segments(segments: list[DocumentMapCandidate], fallback: DocumentMapCandidate, index: _SourceIndex) -> DocumentMapCandidate:
-    combined = DocumentMapCandidate(schema_version=DOCUMENT_MAP_VERSION, document_zones=[], format_sections=[],
-                                    toc_entries=[], table_note_bindings=[], illustration_blocks=[])
+    combined = _blank_candidate()
     for segment in segments:
         zone_offset, section_offset = len(combined.document_zones), len(combined.format_sections)
         zone_ids = {zone.zone_id: f"seg-zone-{zone_offset + i + 1}" for i, zone in enumerate(segment.document_zones)}
@@ -778,7 +1054,31 @@ def _combine_segments(segments: list[DocumentMapCandidate], fallback: DocumentMa
         combined.table_note_bindings.extend(segment.table_note_bindings)
         combined.illustration_blocks.extend(segment.illustration_blocks)
     _complete_zone_coverage(combined, fallback, index)
+    _add_uncontested_fallback(combined, fallback, index)
     return combined
+
+
+def _add_uncontested_fallback(combined, fallback, index):
+    """Retain deterministic structure in gaps around accepted model records."""
+    spans = [index.span(item.start_block_id, item.end_block_id) for item in combined.format_sections]
+    response = [index.span(zone.start_block_id, zone.end_block_id) for zone in combined.document_zones
+                if zone.zone_role == "response_format_section"]
+    accepted_fallback = {}
+    for section in fallback.format_sections:
+        start, end = index.span(section.start_block_id, section.end_block_id)
+        parent = accepted_fallback.get(section.parent_section_key)
+        if ((section.parent_section_key is not None and parent is None)
+                or not any(first <= start <= end <= last for first, last in response)
+                or any(start <= last and first <= end for first, last in spans)):
+            continue
+        new_key = f"FS-{len(combined.format_sections) + 1:03d}"
+        accepted_fallback[section.section_key] = new_key
+        combined.format_sections.append(section.model_copy(update={"section_key": new_key, "parent_section_key": parent}))
+    note_keys = {(row.table_block_id, row.binding_type) for row in combined.table_note_bindings}
+    combined.table_note_bindings.extend(row for row in fallback.table_note_bindings
+                                        if (row.table_block_id, row.binding_type) not in note_keys)
+    image_keys = {row.block_id for row in combined.illustration_blocks}
+    combined.illustration_blocks.extend(row for row in fallback.illustration_blocks if row.block_id not in image_keys)
 
 
 def _revalidate_output(value: dict, skeleton: SkeletonDigest, index: _SourceIndex) -> DocumentMapV1:
@@ -793,11 +1093,19 @@ def _revalidate_output(value: dict, skeleton: SkeletonDigest, index: _SourceInde
     _validate_candidate(checked, index)
     _require(result.projected_segment_count <= result.model_segment_count and
              result.rejected_model_segment_count <= result.model_segment_count, "DOCUMENT_MAP_CHECKPOINT_IDENTITY_INVALID")
+    findings = result.structural_findings
+    _unique(((item.segment, item.kind, item.item_number) for item in findings), "DOCUMENT_MAP_CHECKPOINT_IDENTITY_INVALID")
+    for item in findings:
+        _require(item.segment <= result.model_segment_count and all(ref in index.blocks for ref in item.block_ids)
+                 and item.block_ids == sorted(set(item.block_ids), key=index.order.__getitem__),
+                 "DOCUMENT_MAP_CHECKPOINT_IDENTITY_INVALID")
     if result.basis == "deterministic_fallback":
         checked = _fallback_candidate(skeleton, index)
+    else:
+        _require(result.model_segment_count > 0, "DOCUMENT_MAP_CHECKPOINT_IDENTITY_INVALID")
     rebuilt = _finalize(checked, skeleton, index, model_segments=result.model_segment_count,
                         projected_segments=result.projected_segment_count,
-                        rejected_segments=result.rejected_model_segment_count)
+                        structural_findings=findings, uses_model=result.basis == "bounded_model")
     _require(result == rebuilt, "DOCUMENT_MAP_CHECKPOINT_IDENTITY_INVALID")
     return rebuilt
 
@@ -815,11 +1123,15 @@ def build_document_map(ctx, parsed: dict, *, footer_block_ids=(), call_json=None
     options = getattr(call_json, "options", {})
     limit = options.get("max_input_chars", _DEFAULT_INPUT_CHARS)
     _require(type(limit) is int and 0 < limit <= 100000, "DOCUMENT_MAP_INPUT_LIMIT_INVALID")
-    payloads = _segment_payloads(skeleton, index, limit) if call_json is not None and skeleton.required_reading_complete else []
+    try:
+        segments = _segment_payloads(skeleton, index, limit) if call_json is not None and skeleton.required_reading_complete else []
+    except DocumentMapError as error:
+        ctx.capture("n2-document-map-sizing-failed", {"error_code": error.code, **error.diagnostic_context})
+        raise
     skeleton_dump = skeleton.model_dump(mode="json")
     input_identity = {"schema_version": DOCUMENT_MAP_VERSION, "skeleton_sha256": digest(skeleton_dump),
                       "mode": "bounded_model" if call_json is not None else "deterministic_fallback",
-                      "segment_request_sha256": [digest(payload) for payload, _ in payloads]}
+                      "segment_request_sha256": [digest(item.payload) for item in segments]}
 
     def execute():
         ctx.capture("n2-document-skeleton", skeleton_dump)
@@ -829,46 +1141,45 @@ def build_document_map(ctx, parsed: dict, *, footer_block_ids=(), call_json=None
         if not skeleton.required_reading_complete:
             ctx.capture("n2-document-map-incomplete", _finalize(fallback, skeleton, index).model_dump(mode="json"))
             raise DocumentMapError("TENDER_READING_INCOMPLETE")
-        segments, projected_count, rejected_count = [], 0, 0
-        for payload, projected in payloads:
+        accepted, findings = [], []
+        for segment in segments:
+            payload = segment.payload
             unit_id = f"{UNIT_ID}-segment-{payload['segment']:02d}"
-            allowed = {row[2] for row in payload["rows"]}
+            ctx.capture("n2-document-map-aliases", {"unit_id": unit_id, "request_sha256": digest(payload),
+                         "aliases": segment.aliases, "boundary_aliases": sorted(segment.boundary_aliases),
+                         "explicit_aliases": sorted(segment.explicit_aliases)})
+            _require(not getattr(ctx, "_capture_failed", False), "DIAGNOSTICS_CAPTURE_FAILED")
 
             def validate(value):
                 proposal = _candidate(value)
-                error_code = None
-                try:
-                    _validate_candidate(proposal, index, allowed=allowed)
-                except DocumentMapError as error:
-                    error_code = error.code
-                return {"candidate": proposal.model_dump(mode="json"), "rejected_structure_code": error_code}
+                checked, issues = _accept_segment(proposal, segment, index)
+                return {"candidate": proposal.model_dump(mode="json"), "accepted": checked.model_dump(mode="json"),
+                        "findings": [row.model_dump(mode="json") for row in issues]}
 
             def run_segment():
                 value = call_json(ctx, TASK_TYPE, unit_id, payload, validate)
                 _require(isinstance(value, dict), "DOCUMENT_MAP_SCHEMA_INVALID")
                 return validate(value) if "schema_version" in value else value
 
-            segment = ctx.run_unit(unit_id, {"schema_version": DOCUMENT_MAP_VERSION,
-                "skeleton_sha256": input_identity["skeleton_sha256"], "request_sha256": digest(payload)}, run_segment)
-            _require(isinstance(segment, dict) and "candidate" in segment and segment == validate(segment["candidate"]),
+            result = ctx.run_unit(unit_id, {"wire_version": DOCUMENT_MAP_WIRE_VERSION,
+                "skeleton_sha256": input_identity["skeleton_sha256"], "request_sha256": digest(payload),
+                "alias_map_sha256": digest(segment.aliases)}, run_segment)
+            _require(isinstance(result, dict) and "candidate" in result and result == validate(result["candidate"]),
                      "DOCUMENT_MAP_SEGMENT_CHECKPOINT_INVALID")
-            segments.append(_candidate(segment["candidate"]))
-            projected_count += int(projected)
-            if segment["rejected_structure_code"]:
-                rejected_count = 1
-                ctx.capture("n2-document-map-structure-rejected", {"unit_id": unit_id, "code": segment["rejected_structure_code"]})
-                break
-        candidate = _combine_segments(segments, fallback, index) if segments and not rejected_count else fallback
+            accepted.append(_candidate(result["accepted"]))
+            findings.extend(StructuralFinding.model_validate(row) for row in result["findings"])
+        uses_model = any(getattr(candidate, field) for candidate in accepted for field in _RECORD_KINDS)
+        candidate = _combine_segments(accepted, fallback, index) if uses_model else fallback
         _validate_candidate(candidate, index)
-        result = _finalize(candidate, skeleton, index, model_segments=len(segments), projected_segments=projected_count,
-                           rejected_segments=rejected_count)
+        result = _finalize(candidate, skeleton, index, model_segments=len(segments), uses_model=uses_model,
+                           projected_segments=sum(bool(segment.folded_count) for segment in segments),
+                           structural_findings=findings)
         value = result.model_dump(mode="json")
         ctx.capture("n2-document-map", value)
         return value
 
     value = ctx.run_unit(UNIT_ID, input_identity, execute)
     result = _revalidate_output(value, skeleton, index)
-    _require((result.model_segment_count <= len(payloads) if result.rejected_model_segment_count else
-              result.model_segment_count == len(payloads)) and result.projected_segment_count ==
-             sum(projected for _, projected in payloads[:result.model_segment_count]), "DOCUMENT_MAP_CHECKPOINT_IDENTITY_INVALID")
+    _require(result.model_segment_count == len(segments) and result.projected_segment_count ==
+             sum(bool(segment.folded_count) for segment in segments), "DOCUMENT_MAP_CHECKPOINT_IDENTITY_INVALID")
     return result.model_dump(mode="json")

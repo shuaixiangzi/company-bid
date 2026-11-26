@@ -5,7 +5,7 @@ import hashlib
 import pytest
 
 from company_bid.models import SectionPlan, WritingTask
-from company_bid.writing_plan import refine_writing_plan
+from company_bid.writing_plan import consolidate_technical_sections, refine_writing_plan
 
 
 def sha(text):
@@ -60,6 +60,30 @@ def case():
 
 def refine(data):
     return refine_writing_plan(*data[:6])
+
+
+def test_default_drafting_groups_keep_every_source_and_respect_protected_sections():
+    from company_bid.extraction import _id
+
+    original, details, blocks, _, _, _, _ = case()
+    sections = []
+    for task in original[0]["writing_tasks"]:
+        rid = task["requirement_refs"][0]
+        sections.append({**original[0], "section_id": _id("SEC-", rid), "requirement_refs": [rid],
+            "source_refs": [rid], "writing_tasks": [task], "fixed_content": [], "table_refs": [],
+            "attachment_refs": [], "fact_refs": []})
+    protected = next(section for section in sections if section["requirement_refs"] == ["FORMAT"])
+    issue = {"section_id": sections[1]["section_id"], "requirement_refs": ["CP"]}
+    map_data = {"document_zones": [
+        {"zone_id": "Z1", "title": "项目范围", "start_block_id": "block-FORMAT", "end_block_id": "block-TRAINING"},
+        {"zone_id": "Z2", "title": "评审", "start_block_id": "block-STANDARDS-A", "end_block_id": "block-ASSEMBLY"}]}
+    report = consolidate_technical_sections(sections, details, blocks, [{"format_id": "FORMAT"}], map_data, [issue])
+    assert protected in sections and len(sections) < len(details)
+    assert set().union(*(set(section["requirement_refs"]) for section in sections)) == set(details)
+    assert issue["section_id"] in {entry["section_id"] for entry in report if "CP" in entry["requirement_refs"]}
+    for section in sections:
+        for task in section["writing_tasks"]:
+            assert set(task["must_cover"]) == {details[rid]["text"] for rid in task["requirement_refs"]}
 
 
 def reference(data, text, *, rid="old", read=True, role="reference_bid"):

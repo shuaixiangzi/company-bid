@@ -1520,6 +1520,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                              or row.get("block_id") not in mapped_blocks]
             format_errors.extend({"reason": "document_map_unmapped_format_block", "block_id": row["block_id"]}
                                  for row in document_map["unmapped_format_blocks"] if row["block_id"] not in mapped_blocks)
+            format_errors.extend({"reason": "document_map_structure_needs_review", "block_ids": row["block_ids"]}
+                                 for row in document_map.get("structural_findings", []) if row["block_ids"])
         source_format_derivations = [{"format_id": f["format_id"], "source_proof": f["source_derivation"],
             "source_proof_sha256": f["source_derivation_sha256"], "requirement_refs": f["requirement_refs"],
             **({"source_continuation": f["source_continuation_derivation"]} if "source_continuation_derivation" in f else {})}
@@ -1712,18 +1714,22 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         _fail(bool(fatal_format_errors) and degrade, "REQUIRED_FORMAT_UNREAD_OR_CORRUPTED")
         _fail(bool(format_errors) and not degrade, "REQUIRED_FORMAT_UNRESOLVED")
         resolver_records = []
-        if degrade and document_map is not None and resolver_call is not None:
+        if degrade and document_map is not None:
             from .bounded_resolver import resolve_format_findings
             preliminary = format_review_findings(format_errors, blocks, planned_requirements, planned_formats, windows)
+            bindable_reasons = {"required_response_format_unresolved", "ambiguous_grounded_format_title",
+                                "joint_deviation_format_pair_unresolved", "numbered_quotation_format_pair_unresolved"}
             unique_questions = {}
             for row in preliminary:
-                if row["reason"] in {"required_response_format_unresolved", "ambiguous_grounded_format_title", "unassigned_format_block",
-                                     "document_map_unmapped_format_block", "unresolved_source_review"} and row["source_block_ids"]:
+                if row["reason"] in {*bindable_reasons, "unassigned_format_block", "document_map_unmapped_format_block",
+                                     "unresolved_source_review", "contract_scope_not_proven",
+                                     "contract_review_scope_or_reading_not_proven"} and row["source_block_ids"]:
                     key = tuple(row["requirement_refs"] or row["source_block_ids"])
                     unique_questions.setdefault(key, row)
-            questions = list(unique_questions.values())
+            questions = sorted(unique_questions.values(), key=lambda row: (row["reason"] not in bindable_reasons,
+                not row["requirement_refs"]))
             resolver_records = resolve_format_findings(ctx, questions, document_map, blocks, planned_requirements,
-                call_json=resolver_call, max_calls=config.get("bounded_resolver_max_calls", 6))
+                call_json=resolver_call, max_calls=config.get("bounded_resolver_max_calls", 6), deterministic=True)
             questions_by_id = {row["finding_id"]: row for row in questions}
             formats_by_id = {row["format_id"]: row for row in planned_formats}
             confirmed_bindings = {}
@@ -1737,10 +1743,36 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 action = candidate["action"]
                 question = questions_by_id[record["finding_id"]]
                 keys = question["source_block_ids"]
+                disposition = record.get("disposition")
+                if disposition == "contract_blank_pending_value":
+                    record["applied"] = "original_blank_preserved_pending_value"
+                    continue
+                if action == "bind_format_sections":
+                    binding = record.get("binding")
+                    if not binding:
+                        continue
+                    targets = tuple(map_format_targets.get(key) for key in binding["target_section_keys"])
+                    if any(target is None for target in targets) or len(set(targets)) != len(targets):
+                        continue
+                    rid = binding["requirement_id"]
+                    if disposition == "needs_human_confirm" or any(formats_by_id[target].get("self_authored_scope") for target in targets):
+                        format_errors.append({"reason": "bounded_format_binding_pending_review", "requirement_id": rid,
+                                              "format_ids": list(targets)})
+                        record["applied"] = "pending_relationship_only"
+                        continue
+                    if disposition != "bind":
+                        continue
+                    if rid in confirmed_bindings and confirmed_bindings[rid] != targets:
+                        conflicting.add(rid)
+                    else:
+                        confirmed_bindings[rid] = targets
+                    continue
+                if disposition != "apply_advisory":
+                    continue
                 if action == "mark_covered_by_existing_requirement" and question["reason"] == "unresolved_source_review":
                     resolved_blocks.update((question["reason"], key) for key in keys)
                     record["applied"] = True
-                if action not in {"bind_format_sections", "attach_to_neighbor_section"}:
+                if action != "attach_to_neighbor_section":
                     continue
                 target = map_format_targets.get(candidate["target_ids"][0])
                 if target is None or formats_by_id[target].get("self_authored_scope"):
@@ -1754,26 +1786,18 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     owned_blocks.update(keys)
                     resolved_blocks.update((question["reason"], key) for key in keys)
                     record["applied"] = True
-                    continue
-                if len(question["requirement_refs"]) != 1:
-                    continue
-                rid = question["requirement_refs"][0]
-                if rid in confirmed_bindings and confirmed_bindings[rid] != target:
-                    conflicting.add(rid)
-                else:
-                    confirmed_bindings[rid] = target
-            for rid, target in confirmed_bindings.items():
-                bindable_reasons = {"required_response_format_unresolved", "ambiguous_grounded_format_title"}
+            for rid, targets in confirmed_bindings.items():
                 if rid in conflicting or any(row.get("requirement_id") == rid and row["reason"] not in {
                     *bindable_reasons, "ungrounded_label_review"} for row in format_errors):
                     continue
                 for chapter in planned_formats:
                     chapter["requirement_refs"] = [ref for ref in chapter["requirement_refs"] if ref != rid]
-                formats_by_id[target]["requirement_refs"].append(rid)
-                joint_formats[rid] = {target}
+                for target in targets:
+                    formats_by_id[target]["requirement_refs"].append(rid)
+                    format_links.append({"requirement_id": rid, "format_id": target, "basis": "bounded_resolver_source_checked",
+                                         "title": formats_by_id[target]["title"]})
+                joint_formats[rid] = set(targets)
                 format_errors = [row for row in format_errors if row.get("requirement_id") != rid or row["reason"] not in bindable_reasons]
-                format_links.append({"requirement_id": rid, "format_id": target, "basis": "bounded_resolver_source_checked",
-                                     "title": formats_by_id[target]["title"]})
             format_errors = [row for row in format_errors if (row["reason"], row.get("block_id")) not in resolved_blocks]
             _capture(ctx, "n3-bounded-resolver-report", {"decisions": resolver_records})
         degraded_requirements = {row["requirement_id"] for row in format_errors if degrade and row.get("requirement_id")
@@ -2551,7 +2575,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             next(value for value in issues if value["issue_id"] == marker)["severity"] = "warning"
 
         writing_refinement = {}
-        if config.get("refine_writing_tasks", False):
+        if config.get("refine_writing_tasks", degrade):
             from .writing_plan import refine_writing_plan
             writing_refinement = refine_writing_plan(sections, details, blocks, units, source_map, references)
             for control in writing_refinement.get("controls", []):
@@ -2562,6 +2586,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     "对照本条原文核对各技术单元、适用条件及评分内容；当前未认定已满足。")
                 next(i for i in issues if i["issue_id"] == marker)["severity"] = "warning"
                 control["issue_id"] = marker
+            if degrade:
+                from .writing_plan import consolidate_technical_sections
+                writing_refinement["consolidated_units"] = consolidate_technical_sections(
+                    sections, details, blocks, planned_formats, document_map, issues)
             _capture(ctx, "n3-writing-refinement", writing_refinement)
         instruction_handling, instruction_errors = _instruction_placements(
             format_ledger, sections, attachments, review_actions, issues)
@@ -2666,10 +2694,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             _capture(ctx, "n3-format-review-dispositions", {"status": "ok_with_issues" if source_findings else "ok",
                                                           "findings": source_findings})
         response_organization = {}
-        if config.get("organize_response", False):
+        if config.get("organize_response", degrade):
             from .response_organization import organize_response
             response_organization = organize_response(sections, requirements, details, planned_formats, blocks,
-                issues, attachments, manifest, material_report)
+                issues, attachments, manifest, material_report, preserve_grounded=degrade,
+                unresolved_response_refs=degraded_requirements)
             placements = [{"requirement_id": rid, "section_id": section["section_id"],
                 "response_mode": details[rid]["response_mode"], "render_body": section["render_body"],
                 "document_role": section.get("document_role", "response")}
@@ -2803,7 +2832,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                   "component_dispositions": component_matrix, "component_number_conflicts": conflict_handling,
                   "global_critical_controls": global_control_handling,
                   "project_constraints": project_constraints,
-                  "counts": {"requirements": len(requirements), "sections": len(sections), "writing_tasks": sum(len(s["writing_tasks"]) for s in sections),
+                  "counts": {"requirements": len(requirements), "sections": len(sections),
+                             "response_sections": sum(s.get("document_role") != "review" and s["render_body"] for s in sections),
+                             "writing_tasks": sum(len(s["writing_tasks"]) for s in sections),
                              "tables": len(tables), "attachments": len(attachments), "issues": len(issues),
                              "review_actions": len(review_actions), "pending_review": len(review_actions),
                              "commercial_constraints": sum(action["kind"] == "commercial_constraint" for action in review_actions),

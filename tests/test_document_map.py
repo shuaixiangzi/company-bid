@@ -9,6 +9,7 @@ from company_bid.document_map import (
     build_document_map,
     build_skeleton_digest,
     deterministic_document_map,
+    document_map_preflight_stats,
     validate_document_map,
     verify_document_map,
 )
@@ -156,16 +157,18 @@ def test_adjacent_continuation_extends_a_section_and_preserves_unknown_new_headi
 
 def test_model_structural_rejection_uses_verified_fallback_but_schema_failure_stops(tmp_path):
     original = parsed(response_source())
-    replies = [wire(zones=[zone("formats", "nonexistent")]), {"malformed": True}]
+    replies = iter([True, False])
 
     def gateway(ctx, task, unit, payload, validate):
-        return validate(replies.pop(0))
+        candidate = wire(zones=[zone(payload["bounds"][0][1], "nonexistent")]) if next(replies) else {"malformed": True}
+        return validate(candidate)
 
     executor = Executor(tmp_path, [NodeSpec("N2", "v1", lambda ctx, value: build_document_map(ctx, value, call_json=gateway))], {})
     first_id = executor.create_run(original)
     assert executor.execute(first_id)["status"] == "succeeded"
     result = executor.output(first_id)
     assert result["basis"] == "deterministic_fallback" and result["rejected_model_segment_count"] == 1
+    assert result["structural_findings"][0]["block_ids"] == ["cover"]
     assert verify_document_map(result, original).model_dump(mode="json") == result
     tampered = copy.deepcopy(original)
     tampered["documents"][0]["units"][0]["blocks"][0]["text"] += "新增原文"
@@ -175,8 +178,76 @@ def test_model_structural_rejection_uses_verified_fallback_but_schema_failure_st
     assert second_state["status"] == "failed" and second_state["error_code"] == "DOCUMENT_MAP_SCHEMA_INVALID"
 
 
+def visible_alias(payload, text):
+    return next(line.split(":", 1)[0] for _, _, rows in payload["rows"] for line in rows.splitlines() if text in line)
+
+
+def test_model_bad_zone_and_bad_section_do_not_discard_other_valid_structure(tmp_path):
+    data = parsed(response_source())
+    def gateway(ctx, task, unit, payload, validate):
+        formats = visible_alias(payload, "第二章 响应文件格式")
+        form = visible_alias(payload, "1. 报价表")
+        note = visible_alias(payload, "备注：所报金额")
+        signing = visible_alias(payload, "供应商盖章")
+        return validate(wire(
+            zones=[zone(formats, signing), zone("absent", form, identity="bad")],
+            formats=[section(form, note), section(signing, signing, identity="bad-section")],
+        ))
+
+    executor = Executor(tmp_path, [NodeSpec("N2", "v1", lambda ctx, value: build_document_map(ctx, value, call_json=gateway))], {})
+    run = executor.create_run(data)
+    assert executor.execute(run)["status"] == "succeeded"
+    result = executor.output(run)
+    assert result["basis"] == "bounded_model" and result["rejected_model_segment_count"] == 1
+    assert [row["code"] for row in result["structural_findings"]] == [
+        "DOCUMENT_MAP_ALIAS_UNAVAILABLE", "DOCUMENT_MAP_FORMAT_TABLE_MISSING",
+    ]
+    assert result["structural_findings"][1]["block_ids"] == ["seal"]
+    assert any(row["start_block_id"] == "formats" and row["end_block_id"] == "seal" for row in result["document_zones"])
+    assert any(row["title_block_id"] == "form" and row["end_block_id"] == "note" for row in result["format_sections"])
+    assert verify_document_map(result, data).model_dump(mode="json") == result
+
+
+def test_folded_aliases_can_mark_bounds_but_cannot_be_used_as_evidence(tmp_path):
+    body = "本段只是需要折叠保留位置的长正文。" * 8
+    data = parsed(source("T", [[paragraph("formats", "第一章 响应文件格式"),
+                                paragraph("p1", body), paragraph("p2", body),
+                                paragraph("p3", body), paragraph("last", "3. 附件资料")]]))
+    def gateway(ctx, task, unit, payload, validate):
+        rows = payload["rows"][0][2].splitlines()
+        assert "2~4#" in rows[1]
+        return validate(wire(zones=[zone("1", "4")],
+                             formats=[section("2", "4", role="prescribed_letter"),
+                                      section("3", "4", role="prescribed_letter", identity="interior")]))
+
+    executor = Executor(tmp_path, [NodeSpec("N2", "v1", lambda ctx, value: build_document_map(ctx, value, call_json=gateway))], {})
+    run = executor.create_run(data)
+    assert executor.execute(run)["status"] == "succeeded"
+    result = executor.output(run)
+    assert result["document_zones"][0]["end_block_id"] == "p3"
+    assert len(result["structural_findings"]) == 2
+    assert all(item["code"] == "DOCUMENT_MAP_ALIAS_UNAVAILABLE" for item in result["structural_findings"])
+    assert all(row["title_block_id"] not in {"p1", "p2", "p3"} for row in result["format_sections"])
+
+
+def test_preflight_accounts_for_all_pages_and_refuses_a_ceiling_that_would_drop_headings():
+    pages = [[paragraph(f"heading-{i}", f"第{i}章 业务能力要求"), paragraph(f"body-{i}", "长原文段落内有多个条件。" * 90)]
+             for i in range(1, 101)]
+    data = parsed(source("T", pages))
+    stats = document_map_preflight_stats(data, max_input_chars=12000)
+    assert len(stats["segments"]) <= 2
+    assert stats["tender_block_count"] == sum(part["block_count"] for part in stats["segments"]) == 200
+    assert sum(part["visible_page_count"] for part in stats["segments"]) == 100
+    assert stats["heading_count"] == 100
+    assert all(part["input_chars"] <= 12000 for part in stats["segments"])
+    assert sum(part["folded_block_count"] for part in stats["segments"]) == 100
+    with pytest.raises(DocumentMapError, match="DOCUMENT_MAP_INPUT_BUDGET_EXCEEDED"):
+        document_map_preflight_stats(data, max_input_chars=100)
+
+
 def test_segment_budget_and_durable_resume_do_not_repeat_success(tmp_path, monkeypatch):
-    pages = [[paragraph(f"p-{page}-{line}", "SOURCE-CANARY" * 5) for line in range(25)] for page in range(12)]
+    pages = [[paragraph(f"frozen-id-{page}-{line}", f"第{line + 1}章 " + "SOURCE-CANARY" * 3)
+              for line in range(25)] + [paragraph(f"body-{page}", "SOURCE-CANARY" * 10)] for page in range(12)]
     data = parsed(source("T", pages))
     monkeypatch.setenv("TEST_DOCUMENT_MAP_KEY", "offline-transport-key")
     options = {"mode": "chat_completions", "endpoint": "https://example.invalid/chat", "model": "synthetic",
@@ -189,7 +260,8 @@ def test_segment_budget_and_durable_resume_do_not_repeat_success(tmp_path, monke
         calls.append(request["segment"])
         assert request["task_type"] == "build_document_map"
         assert len(json.dumps(request, ensure_ascii=False)) <= options["max_input_chars"]
-        assert request["omitted_line_count"] > 0
+        assert request["folded_block_count"] > 0
+        assert "frozen-id" not in payload["messages"][-1]["content"]
         if calls == [1, 2]:
             raise URLError("offline transport interruption")
         response = wire(zones=[zone(request["bounds"][0][1], request["bounds"][0][2], role="other")])
@@ -205,11 +277,11 @@ def test_segment_budget_and_durable_resume_do_not_repeat_success(tmp_path, monke
     reused = first["nodes"][0]["units"]["document-map-segment-01"]["output_ref"]
     restarted = Executor(tmp_path, specs, {"debug_capture": True})
     resumed = restarted.resume(run)
-    assert resumed["status"] == "succeeded" and calls == [1, 2, 2, 3]
+    assert resumed["status"] == "succeeded" and calls == [1, 2, 2]
     assert resumed["nodes"][0]["units"]["document-map-segment-01"]["output_ref"] == reused
     result = restarted.output(run)
-    assert result["model_segment_count"] == result["projected_segment_count"] == 3
-    assert len(result["document_zones"]) == 3
+    assert result["model_segment_count"] == result["projected_segment_count"] == 2
+    assert len(result["document_zones"]) == 2
     ordinary = "\n".join(path.read_text(encoding="utf-8") for path in (tmp_path / "runs" / run).glob("*.jsonl"))
     assert "SOURCE-CANARY" not in ordinary and "offline-transport-key" not in ordinary
 def test_planning_map_roles_keep_original_shape_and_table_note():

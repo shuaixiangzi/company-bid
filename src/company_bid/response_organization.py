@@ -97,7 +97,7 @@ def _relocate_material_preamble(main, subgroups, format_sections, blocks, known,
 
 
 def organize_response(sections, requirements, details, formats, blocks, issues, attachments,
-                      manifest, material_report):
+                      manifest, material_report, *, preserve_grounded=False, unresolved_response_refs=()):
     """Change presentation, never eligibility or the original requirement text.
 
     A review-only obligation always receives an explicit response-side pending
@@ -136,7 +136,13 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
 
     for section in sections:
         old_role = section.get("document_role", "response")
-        if section["section_id"] in format_sections or section["writing_tasks"]:
+        keep_original = section["fixed_content"] and any(
+            rid in unresolved_response_refs or known[rid]["response_mode"] == "factual_response"
+            for rid in section["requirement_refs"])
+        preserve = preserve_grounded and section["render_body"] and (any(section[field] for field in (
+            "fact_refs", "attachment_refs", "table_refs")) or keep_original
+            or any(rid.startswith("R-REVIEW-") for rid in section["requirement_refs"]))
+        if section["section_id"] in format_sections or section["writing_tasks"] or preserve:
             section["document_role"] = "response"
             chapter = format_sections.get(section["section_id"])
             if chapter and re.match(r"^\d+\s+\S", chapter["title"]):
@@ -368,6 +374,29 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                         child["level"] = 3;arranged.append(child)
             arranged.extend(s for s in family_children if s not in arranged)
     arranged.extend(summary_groups.values())
+    grouped_review = []
+    if preserve_grounded:
+        issue_sections = {item["section_id"] for item in issues}
+        saved_review, groups = [], {}
+        for section in review:
+            if section["render_body"] or section["section_id"] in issue_sections or any(
+                    known[rid]["response_mode"] != "procedure" for rid in section["requirement_refs"]):
+                saved_review.append(section)
+                continue
+            category = tuple(sorted({known[rid]["category"] for rid in section["requirement_refs"]}))
+            owner = groups.get(category)
+            if owner is None:
+                owner = {**section, "title": "招标程序及商务约束待核对"}
+                groups[category] = owner
+                saved_review.append(owner)
+            else:
+                owner["requirement_refs"] = list(dict.fromkeys([*owner["requirement_refs"], *section["requirement_refs"]]))
+                owner["source_refs"] = list(dict.fromkeys([*owner["source_refs"], *section["source_refs"]]))
+                owner["nonwriting_requirement_refs"] = list(dict.fromkeys([
+                    *owner["nonwriting_requirement_refs"], *section["nonwriting_requirement_refs"]]))
+                grouped_review.append({"from_section_id": section["section_id"], "to_section_id": owner["section_id"],
+                                       "requirement_refs": section["requirement_refs"]})
+        review = saved_review
     sections[:] = [*arranged, *review]
     return {"rule": "explicit_response_review_organization_v1", "role_changes": changes,
             "native_heading_relocations": relocations, "response_pending_links": pending_links,
@@ -375,5 +404,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             "proof_assembly": assembly, "section_order": [s["section_id"] for s in sections],
             "appendix_placements": appendix_placements,
             "lookup_issue_reclassifications": lookup_reclassifications,
-            "source_sections_preserved": all(key in {s["section_id"] for s in sections} for key in before),
+            "grouped_review_sections": grouped_review,
+            "source_sections_preserved": all(key in {s["section_id"] for s in sections} |
+                {row["from_section_id"] for row in grouped_review} for key in before),
             "satisfaction_status": "not_determined"}

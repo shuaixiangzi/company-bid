@@ -243,6 +243,81 @@ def _merge(tasks, section_id):
     return result
 
 
+def consolidate_technical_sections(sections, details, blocks, planned_formats, document_map, issues):
+    """Group short drafting units within one source chapter without removing obligations."""
+    protected = {_identity("SEC-", form["format_id"]) for form in planned_formats}
+    scope_for_block = {}
+    zones = (document_map or {}).get("document_zones", [])
+    for zone in zones:
+        first, last = blocks[zone["start_block_id"]], blocks[zone["end_block_id"]]
+        for identity, block in blocks.items():
+            if block["source_id"] == first["source_id"] and first["ordinal"] <= block["ordinal"] <= last["ordinal"]:
+                scope_for_block[identity] = zone["zone_id"]
+    by_scope = {}
+    for section in sections:
+        tasks = section["writing_tasks"]
+        if (section["section_id"] in protected or len(tasks) != 1 or section["level"] != 1 or
+                any(section[field] for field in ("fixed_content", "table_refs", "attachment_refs", "fact_refs", "nonwriting_requirement_refs"))):
+            continue
+        task = tasks[0]
+        if task["format_status"] != "not_prescribed" or task["table_refs"] or task.get("source_context_refs"):
+            continue
+        refs = task["requirement_refs"]
+        if section["requirement_refs"] != refs or any(details[rid]["category"] != "technical" for rid in refs):
+            continue
+        sources = {(blocks[c["block_id"]]["source_id"], scope_for_block.get(c["block_id"]))
+                   for rid in refs for c in details[rid]["citations"]}
+        if len(sources) != 1:
+            continue
+        source, zone = next(iter(sources))
+        by_scope.setdefault((source, zone, task["operation"], tuple(task["reference_refs"])), []).append(section)
+    replacements, removed, report = {}, {}, []
+    issues_by_section = {}
+    for issue in issues:
+        issues_by_section.setdefault(issue["section_id"], []).append(issue)
+
+    def combine(group, zone_title):
+        if len(group) < 2:
+            return
+        refs = _unique(rid for item in group for rid in item["requirement_refs"])
+        original_ids = [item["section_id"] for item in group]
+        identity = _identity("SEC-", ["technical-source-group-v1", original_ids])
+        result = {**group[0], "section_id": identity, "title": zone_title, "requirement_refs": refs,
+                  "source_refs": _unique(ref for item in group for ref in item["source_refs"])}
+        task = _merge([item["writing_tasks"][0] for item in group], identity)
+        task["title"] = "按源文逐项编制实施方法及控制措施"
+        result["writing_tasks"] = [task]
+        replacements[original_ids[0]] = result
+        removed.update({original: identity for original in original_ids})
+        for original in original_ids:
+            for issue in issues_by_section.get(original, []):
+                issue["section_id"] = identity
+        report.append({"section_id": identity, "source_section_ids": original_ids,
+                       "source_unit_ids": [item["writing_tasks"][0]["unit_id"] for item in group],
+                       "writing_unit_id": task["unit_id"], "requirement_refs": refs,
+                       "must_cover_sha256": [_sha(text) for text in task["must_cover"]]})
+
+    zone_titles = {zone["zone_id"]: (zone.get("title") or "") for zone in zones}
+    for (_, zone, _, _), candidates in by_scope.items():
+        title = zone_titles.get(zone, "").strip()
+        title = (title[:45] + "拟实施技术响应") if title else "拟实施技术响应"
+        group, requirements, chars = [], 0, 0
+        for section in candidates:
+            task = section["writing_tasks"][0]
+            count = len(task["must_cover"])
+            size = sum(len(text) for text in task["must_cover"])
+            if group and (requirements + count > 8 or chars + size > 3200):
+                combine(group, title)
+                group, requirements, chars = [], 0, 0
+            group.append(section)
+            requirements += count
+            chars += size
+        combine(group, title)
+    sections[:] = [replacements.get(item["section_id"], item) for item in sections
+                   if item["section_id"] not in removed or item["section_id"] in replacements]
+    return report
+
+
 def _schedule_context(task, section, details, blocks, units, sources, report):
     """Link a read service-period requirement without interpreting its dates.
 

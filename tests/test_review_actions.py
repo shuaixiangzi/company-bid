@@ -93,7 +93,10 @@ def test_real_executor_keeps_pending_rules_outside_body_and_current_price(tmp_pa
     assert prepared["tables"][0]["rows"][0][1]["text"] == PRICE
     assert prepared["tables"][0]["rows"][0][1]["fact_refs"] == ["F-PRICE"]
     assert not prepared["issues"]
-    assert sum(not section["render_body"] for section in prepared["sections"]) == 3
+    hidden = [section for section in prepared["sections"] if not section["render_body"]]
+    assert len(hidden) == 2
+    assert {ref for section in hidden for ref in section["requirement_refs"]} == {
+        ref for action in prepared["review_actions"] for ref in action["requirement_refs"]}
     assert executor.resume(run)["status"] == "succeeded"
     result = executor.output(run)
     package = executor.output(run, "N4")["package"]
