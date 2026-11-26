@@ -10,8 +10,8 @@ from pydantic import ValidationError
 
 from company_bid import pipeline
 from company_bid.models import PreparedBid, ProposalContent, ReferenceExcerpt
-from company_bid.provider import ChatProposalProvider
 from company_bid.sample import create_synthetic_sample
+from company_bid.writing_generation import WritingProposalProvider
 
 
 def input_with_tasks(tmp_path):
@@ -50,13 +50,15 @@ def proposal():
 
 
 def config():
-    return {"debug_capture": True, "provider": {"mode": "chat_completions", "endpoint": "https://offline.invalid/chat/completions",
+    return {"debug_capture": True, "run_purpose": "default_automatic_chain",
+            "provider": {"mode": "chat_completions", "endpoint": "https://offline.invalid/chat/completions",
             "model": "offline", "auth_env": "WRITING_TEST_SECRET", "max_attempts": 1, "max_run_calls": 5, "max_run_usd": 1}}
 
 
 def inject(monkeypatch, transport):
     monkeypatch.setenv("WRITING_TEST_SECRET", "WRITING_SECRET_CANARY")
-    monkeypatch.setattr(pipeline, "ChatProposalProvider", lambda options: ChatProposalProvider(options, transport=transport, sleep=lambda _: None))
+    monkeypatch.setattr(pipeline, "WritingProposalProvider", lambda options: WritingProposalProvider(
+        options, transport=transport, sleep=lambda _: None))
 
 
 def response(content):
@@ -113,19 +115,26 @@ def test_unknown_or_prescribed_format_never_calls_prose_provider(tmp_path, monke
     assert calls == []
 
 
-def test_omitted_must_cover_is_saved_as_failed_call_not_success(tmp_path, monkeypatch):
+def test_omitted_must_cover_keeps_body_and_records_degraded_review(tmp_path, monkeypatch):
     initial = input_with_tasks(tmp_path)
-    invalid = proposal()
-    invalid["coverage"].pop()
-    inject(monkeypatch, lambda *args: response(invalid))
+    partial = proposal()
+    partial["coverage"].pop()
+    inject(monkeypatch, lambda *args: response(partial))
     root = tmp_path / "runtime"
     runner = pipeline.build_executor(root, config())
     run = runner.create_run(initial)
-    result = runner.execute(run)
-    assert result["status"] == "failed" and result["error_code"] == "WRITING_COVERAGE_INCOMPLETE"
-    assert result["nodes"][1]["units"]["UNIT-1"]["status"] == "failed"
-    events = (root / "runs" / run / "events.jsonl").read_text()
-    assert '"call.failed"' in events and '"call.completed"' not in events
+    result = runner.execute(run, stop_after="N5")
+    assert result["status"] == "paused_debug"
+    assert result["nodes"][1]["units"]["UNIT-1"]["status"] == "succeeded"
+    data = runner.output(run, "N5")
+    review = data["validation"]["writing_units"][0]
+    assert review["coverage_status"] == "degraded_for_review"
+    assert review["raw_coverage"] == partial["coverage"]
+    assert len(review["coverage"]) == 1
+    section = data["package"]["sections"][1]
+    assert [block["text"] for block in section["blocks"] if block["kind"] == "paragraph"] == partial["paragraphs"] * 2
+    events = (root / "runs" / run / "events.jsonl").read_text(encoding="utf-8")
+    assert '"call.completed"' in events and '"call.failed"' not in events
     assert "WRITING_SECRET_CANARY" not in events
 
 

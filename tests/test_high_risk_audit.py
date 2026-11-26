@@ -339,3 +339,40 @@ def test_verified_coordinates_are_deduplicated_and_compared_in_original_order():
     assert report["items"][0]["status"] == "covered"
     assert [location["column"] for location in report["items"][0]["locations"]] == [0, 1]
     assert [location["quote"] for location in report["items"][0]["locations"]] == cells[1]
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_contract_body_and_annex_are_excluded_even_if_map_flags_them(use_fallback):
+    data = parsed(source("T", [
+        [paragraph("notice", "第一章 采购公告"), paragraph("price", "最高投标限价为9万元。")],
+        [paragraph("qualification", "第二章 资格要求"), paragraph("qualification-proof", OTHER)],
+        [paragraph("evaluation", "第三章 评审办法"), paragraph("score", "评分最多5分。")],
+        [paragraph("formats", "第四章 投标文件格式"), paragraph("signing", "供应商应在报价函上签章。"),
+         paragraph("terms", "第五章 合同条款"), paragraph("terms-line", "合同双方必须签章。")],
+        [paragraph("annex", "合同附件1"), paragraph("annex-line", "附件由双方盖章。")],
+    ]))
+    ctx = Context()
+    outline = build_document_map(ctx, data)
+    for zone in outline["document_zones"]:
+        if zone["zone_role"] in {"contract_terms", "contract_annex", "response_format_section"}:
+            zone["is_high_risk_audit_scope"] = True
+        if use_fallback and zone["zone_role"] == "evaluation_scoring":
+            zone.update(zone_role="other", is_high_risk_audit_scope=False)
+
+    sent = set()
+
+    def gateway(ctx, task, unit, payload, validate):
+        sent.update(row[0] for row in payload["sources"])
+        return validate({"items": [item("price", "最高投标限价为9万元。", kind="quotation_or_price_cap")]})
+
+    report = run_high_risk_audit(ctx, data, outline, [], {}, call_json=gateway)
+    assert set(report["scope_block_ids"]) == sent
+    assert {"price", "qualification-proof", "score", "signing"} <= sent
+    assert sent.isdisjoint({"terms", "terms-line", "annex", "annex-line"})
+    assert report["omitted_source_parts"] == []
+    assert report["audit_scope_fallback"] is use_fallback
+    assert report["scope_status"] == ("partial_scope" if use_fallback else "selected_scope_audited")
+
+    data["documents"][0]["units"][-1]["coverage"] = {"status": "needs_ocr"}
+    with pytest.raises(HighRiskAuditError, match="TENDER_READING_INCOMPLETE"):
+        run_high_risk_audit(ctx, data, outline, [], {}, call_json=gateway)

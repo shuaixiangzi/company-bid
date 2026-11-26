@@ -1,0 +1,134 @@
+"""Regression coverage for the normal paid writing entry point, with offline transports."""
+
+import json
+
+import pytest
+
+from company_bid.provider import ChatConfig
+from company_bid.runtime import Executor, NodeSpec
+from company_bid.writing_generation import WritingProposalProvider
+
+
+BODY = {
+    "paragraphs": ["核对作业许可。", "记录测点和检查条件。", "发现异常时安排复测。"],
+    "steps": ["提交复核记录。"],
+}
+
+
+def claim(item_index, paragraphs=None, steps=None):
+    return {"item_index": item_index, "paragraph_indices": paragraphs or [], "step_indices": steps or []}
+
+
+def run_writer(tmp_path, monkeypatch, must_cover, candidate, *, finish_reason="stop", raw_content=None):
+    monkeypatch.setenv("WRITING_COVERAGE_TEST_KEY", "writing-coverage-test-token")
+    request = []
+    content = json.dumps(candidate, ensure_ascii=False) if raw_content is None else raw_content
+
+    def transport(endpoint, payload, secret, timeout):
+        request.append(payload)
+        return {"choices": [{"finish_reason": finish_reason, "message": {"content": content}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}}
+
+    options = ChatConfig(endpoint="https://offline.invalid/chat/completions", model="offline",
+                         auth_env="WRITING_COVERAGE_TEST_KEY", max_attempts=1, max_run_usd=1)
+    provider = WritingProposalProvider(options, transport=transport)
+    section = {
+        "section_id": "WRITE-CHECK",
+        "writing_task": {
+            "unit_id": "WRITE-CHECK",
+            "title": "拟实施检查",
+            "objective": "生成可复核的操作记录",
+            "must_cover": must_cover,
+            "requirement_refs": ["R-CHECK"],
+            "forbidden_fields": ["公司身份"],
+            "completion_criteria": ["涵盖检查和复核"],
+            "operation": "bounded_new_draft",
+            "no_reference_reason": "无适用参考",
+        },
+    }
+
+    def write(ctx, _):
+        return provider.generate(ctx, section, []).model_dump(mode="json")
+
+    executor = Executor(tmp_path, [NodeSpec("N4", "writing-coverage-regression", write)], {"debug_capture": True})
+    run_id = executor.create_run({})
+    result = executor.execute(run_id)
+    assert len(request) == 1
+    return executor, run_id, result, request[0]
+
+
+def assert_body_and_evidence(output, raw_coverage, status):
+    assert {key: output[key] for key in BODY} == BODY
+    assert output["coverage_status"] == status
+    assert output["raw_coverage"] == raw_coverage
+
+
+def test_compound_must_cover_keeps_all_body_and_folds_subnumber_indices(tmp_path, monkeypatch):
+    raw = [claim(0, [0]), claim(1, [1]), claim(2, [2], [0])]
+    compound = "1. 核对作业许可。\n2. 记录测点。\n3. 安排异常复测。"
+    executor, run_id, result, wire = run_writer(tmp_path, monkeypatch, [compound], {**BODY, "coverage": raw})
+
+    assert result["status"] == "succeeded"
+    output = executor.output(run_id)
+    assert_body_and_evidence(output, raw, "normalized_for_review")
+    assert output["coverage"] == [claim(0, [0, 1, 2], [0])]
+    sent = json.loads(wire["messages"][-1]["content"])
+    assert sent["section"]["writing_task"]["must_cover"] == [compound]
+    assert sent["coverage_contract"] == {"must_cover_count": 1, "valid_item_index_range": [0, 0]}
+
+
+def test_duplicate_claims_merge_and_out_of_bounds_indices_are_removed(tmp_path, monkeypatch):
+    raw = [claim(1, [2, -1], [99]), claim(0, [0, 4], [0, 0]), claim(7, [2]), claim(0, [0, 1])]
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查", "复核"], {**BODY, "coverage": raw})
+
+    assert result["status"] == "succeeded"
+    output = executor.output(run_id)
+    assert_body_and_evidence(output, raw, "normalized_for_review")
+    assert output["coverage"] == [claim(0, [0, 1], [0]), claim(1, [2])]
+
+
+@pytest.mark.parametrize("coverage_present,raw", [
+    (False, None),
+    (True, []),
+    (True, {"unexpected": "COVERAGE-CANARY-NOT-PUBLIC"}),
+])
+def test_missing_or_malformed_coverage_keeps_all_body_without_fabricating_links(
+        tmp_path, monkeypatch, coverage_present, raw):
+    candidate = {**BODY, **({"coverage": raw} if coverage_present else {})}
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查", "复核"], candidate)
+
+    assert result["status"] == "succeeded"
+    output = executor.output(run_id)
+    assert_body_and_evidence(output, raw, "degraded_for_review")
+    assert output["coverage"] == []
+    ordinary = (tmp_path / "runs" / run_id / "events.jsonl").read_text(encoding="utf-8")
+    assert "COVERAGE-CANARY-NOT-PUBLIC" not in ordinary
+
+
+def test_unlocatable_claims_do_not_fill_missing_must_cover_item(tmp_path, monkeypatch):
+    raw = [claim(0, [0]), claim(1, [50], [30]), {"item_index": "junk"}, "not-an-object"]
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查", "复核"], {**BODY, "coverage": raw})
+
+    assert result["status"] == "succeeded"
+    output = executor.output(run_id)
+    assert_body_and_evidence(output, raw, "degraded_for_review")
+    assert output["coverage"] == [claim(0, [0])]
+
+
+@pytest.mark.parametrize(("candidate", "finish_reason", "raw_content", "error_code"), [
+    ({**BODY, "coverage_status": "as_provided_for_review"}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "raw_coverage": []}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "facts": ["无来源事实"]}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "paragraphs": []}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "paragraphs": ["   "]}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "paragraphs": "非列表正文"}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    (BODY, "stop", '{"paragraphs":', "PROVIDER_SCHEMA_INVALID"),
+    (BODY, "length", None, "PROVIDER_TRUNCATED_OR_INCOMPLETE"),
+])
+def test_true_publication_failures_remain_hard(tmp_path, monkeypatch, candidate, finish_reason, raw_content, error_code):
+    _, _, result, _ = run_writer(tmp_path, monkeypatch, ["检查"], candidate,
+                                 finish_reason=finish_reason, raw_content=raw_content)
+    assert result["status"] == "failed"
+    assert result["error_code"] == error_code
+    assert result["nodes"][0].get("output_ref") is None
+

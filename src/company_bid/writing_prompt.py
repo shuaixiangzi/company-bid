@@ -24,3 +24,12 @@ project_constraints.unresolved仅表示本次有限识别的未决或不支持�
 coverage必须逐项对应must_cover，每项恰好一次；索引均从0开始，指向实际段落或步骤。
 coverage仅是待审查的内容定位，不表示要求已通过。没有writing_task时省略coverage。
 不要输出Markdown代码围栏。"""
+
+
+WRITING_COVERAGE_PROMPT_VERSION = "m1-writing-unit-5"
+WRITING_COVERAGE_PROMPT = SYSTEM_PROMPT + """
+coverage_contract.must_cover_count 是顶层 must_cover 总条数。
+只使用 coverage_contract.valid_item_index_range 的整数，即 0 到总条数减 1。
+一条 must_cover 中的 1.、2.、3. 等子编号都是该条内部内容，不另设 item_index。
+一条包含多个子编号时，只输出该顶层 item_index 一次，并填写对应的多个段落或步骤下标。
+无法定位到正文的条目可留给人工检查，不得编造覆盖记录或通过覆盖下标声称业务要求已满足。"""

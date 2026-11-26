@@ -17,6 +17,7 @@ from .provider import (DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ChatConf
 from .rendering import render_package
 from .runtime import Executor, NodeSpec, diagnostic_artifact
 from .storage import LocalStore, digest
+from .writing_generation import WritingProposal, WritingProposalProvider
 
 
 class PipelineFailure(RuntimeError):
@@ -26,20 +27,26 @@ class PipelineFailure(RuntimeError):
 
 
 DEFAULT_STRUCTURED_OUTPUT_TOKENS = 32_000
+DEFAULT_WRITING_OUTPUT_TOKENS = 16_000
 
 
-def _default_structured_output(config: dict) -> dict:
+def _is_direct_chat(options):
+    return (isinstance(options, dict) and options.get("mode") == "chat_completions"
+            and options.get("endpoint") == DEEPSEEK_DIRECT_ENDPOINT and options.get("model") == DEEPSEEK_DIRECT_MODEL)
+
+
+def _default_output_caps(config: dict) -> dict:
     if (config.get("pipeline") != "automatic" or config.get("run_purpose") != DEFAULT_AUTOMATIC_CHAIN
             or config.get("diagnostic_replay")):
         return config
-    structured = config.get("structured_provider", config.get("provider", {}))
-    if (not isinstance(structured, dict) or structured.get("mode") != "chat_completions"
-            or structured.get("endpoint") != DEEPSEEK_DIRECT_ENDPOINT or structured.get("model") != DEEPSEEK_DIRECT_MODEL
-            or ("structured_provider" in config and "max_output_tokens" in structured)):
-        return config
-    # Freeze the structure budget independently of the writer. The provider
-    # ledger reads the same cap when reserving the corresponding request.
-    return {**config, "structured_provider": {**structured, "max_output_tokens": DEFAULT_STRUCTURED_OUTPUT_TOKENS}}
+    writer = config.get("provider", {})
+    structured = config.get("structured_provider", writer)
+    if _is_direct_chat(writer) and "max_output_tokens" not in writer:
+        config = {**config, "provider": {**writer, "max_output_tokens": DEFAULT_WRITING_OUTPUT_TOKENS}}
+    if _is_direct_chat(structured) and ("structured_provider" not in config or "max_output_tokens" not in structured):
+        # Freeze the structured limit independently of the writing request size.
+        config = {**config, "structured_provider": {**structured, "max_output_tokens": DEFAULT_STRUCTURED_OUTPUT_TOKENS}}
+    return config
 
 
 def _version(*names: str, legacy_sources: bool = False) -> str:
@@ -123,7 +130,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         config = {**config, "run_purpose": DEFAULT_AUTOMATIC_CHAIN}
         purpose = DEFAULT_AUTOMATIC_CHAIN
     if not frozen:
-        config = _default_structured_output(config)
+        config = _default_output_caps(config)
     structured = config.get("structured_provider", config.get("provider", {}))
     legacy_keys = historical_extraction_keys(config)
     legacy_sources = purpose == LEGACY_DIAGNOSTIC_REPLAY or (
@@ -147,7 +154,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             raise PipelineFailure("RUN_PURPOSE_CHANGED_REBUILD_EXECUTOR")
         if explicitly_legacy:
             validate_legacy_extraction(options, PipelineFailure)
-        return _default_structured_output(options)
+        return _default_output_caps(options)
 
     extraction = config.get("extraction")
     from .contract_clause_packing import POLICY_KEY, WHOLE_CLAUSES
@@ -225,7 +232,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             provider = PreparedProposalProvider(value["proposals"])
         elif provider_options["mode"] == "chat_completions":
             options = {k: v for k, v in provider_options.items() if k != "mode"}
-            provider = ChatProposalProvider(ChatConfig(**options))
+            provider_class = (WritingProposalProvider if ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
+                              else ChatProposalProvider)
+            provider = provider_class(ChatConfig(**options))
         elif provider_options["mode"] == "diagnostic_writing_mixed":
             from .writing_replay import DiagnosticWritingProvider
             provider = DiagnosticWritingProvider(provider_options, ctx.execution_config.get("writing_replay"))
@@ -339,6 +348,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                        "project_constraint_source_refs": project_source_refs,
                                        "context_review_status": "not_checked" if source_contexts else "not_applicable",
                                        "semantic_status": "requires_source_review"}}
+                    if isinstance(proposal, WritingProposal):
+                        result["review"].update(coverage_status=proposal.coverage_status, raw_coverage=proposal.raw_coverage)
                     if correction_scope is not None:
                         result["review"].update(correction_context_requirement_refs=[item["requirement_id"]
                             for item in correction_scope["requirements"]],
@@ -374,7 +385,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                     blocks.extend(task_output["blocks"])
                 if plan.kind == "technical" and not plan.writing_tasks and not plan.fixed_content and plan.render_body:
                     proposal = provider.generate(ctx, plan_data, requirements)
-                    proposal = ProposalContent.model_validate(proposal.model_dump())
+                    proposal = ProposalContent.model_validate(proposal.model_dump(include=set(ProposalContent.model_fields)))
                     for paragraph in proposal.paragraphs:
                         blocks.append(ParagraphBlock(text=paragraph, content_role="proposal", requirement_refs=plan.requirement_refs))
                     if proposal.steps:
@@ -679,7 +690,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         if config.get("provider", {}).get("mode") == "diagnostic_writing_commitment_partition" else ())
     review_versions = ("project_review.py", "project_questions.py", "project_answers.py")
     nodes = [NodeSpec("N0", version(*shared), freeze, config_keys=()),
-             NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", *commitment_versions),
+             NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_generation.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", *commitment_versions),
                       draft, config_keys=("provider", "project_answer_snapshot") + writing_replay_keys),
              NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", *commitment_versions), check,
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot")),

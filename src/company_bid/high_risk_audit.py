@@ -15,7 +15,7 @@ from .source_item_review import _citation_ranges
 from .storage import digest
 
 
-AUDIT_VERSION = "high-risk-audit-v4"
+AUDIT_VERSION = "high-risk-audit-v5"
 AUDIT_UNIT = "n3-high-risk-audit"
 EXTRACT_TASK = "extract_high_risk_checklist"
 VERIFY_TASK = "verify_high_risk_equivalence"
@@ -24,6 +24,7 @@ _FALLBACK_PAGE_LIMIT = 25
 _DEFAULT_INPUT_LIMIT = 24000
 _VERIFY_LIMIT = 12
 _RISK_ZONE_ROLES = {"qualification", "evaluation_scoring", "notice_or_bidder_info"}
+_EXCLUDED_ZONE_ROLES = {"cover", "toc", "contract_terms", "contract_annex"}
 
 RiskType = Literal[
     "disqualification_gate", "qualification_requirement", "scoring_criterion",
@@ -145,15 +146,20 @@ def _scope(blocks, document_map):
             _require(first is not None and last is not None and first["source_id"] == last["source_id"]
                      and first["ordinal"] <= last["ordinal"], "HIGH_RISK_AUDIT_MAP_SOURCE_INVALID")
             zone_blocks = ordered[first["ordinal"]:last["ordinal"] + 1]
-            if zone.zone_role in {"cover", "toc"}:
+            if zone.zone_role in _EXCLUDED_ZONE_ROLES:
                 excluded.update(zone_blocks)
                 continue
             if not zone.is_high_risk_audit_scope and zone.zone_role not in _RISK_ZONE_ROLES:
                 continue
-            coverage_roles[first["source_id"]].add(zone.zone_role)
             for block_id in zone_blocks:
                 if block_id not in illustrated and blocks[block_id]["kind"] in {"paragraph", "table"}:
                     selected[block_id] = zone.zone_role
+    # Contract performance terms do not participate in tender-gate auditing,
+    # even when a model flags them or fallback finds a bid-gate page nearby.
+    for block_id in excluded:
+        selected.pop(block_id, None)
+    for block_id, role in selected.items():
+        coverage_roles[blocks[block_id]["source_id"]].add(role)
     fallback_sources = {block["source_id"] for block in blocks.values() if not _RISK_ZONE_ROLES <= coverage_roles[block["source_id"]]}
     if fallback_sources:
         hit_pages = {(item["source_id"], item["page"] or item["logical_page"])

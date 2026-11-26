@@ -155,5 +155,5 @@ def test_explicit_structured_output_cap_remains_frozen(tmp_path):
     run_id = executor.create_run({})
     frozen = executor.inspect(run_id)["execution_config"]
     assert frozen["structured_provider"] == config["structured_provider"]
-    assert "max_output_tokens" not in frozen["provider"]
+    assert frozen["provider"]["max_output_tokens"] == 16_000
     assert build_executor(tmp_path, frozen, frozen_run_id=run_id).execution_config == frozen
