@@ -34,13 +34,14 @@ from .plan_component_controls import collect_plan_controls, component_targets
 from .project_constraint_runtime import plan_project_constraints
 from .format_continuation_sources import fixed_letter_items as _fixed_letter_items
 from .format_navigation import discover_format_navigation
-from .format_review import CORRUPT_FORMAT_FINDINGS, READABLE_CONTRACT_REVIEW, format_review_findings, unowned_format_groups
+from .format_review import (CORRUPT_FORMAT_FINDINGS, READABLE_CONTRACT_REVIEW, READABLE_COVER_OMISSION,
+                            format_review_findings, ocr_review_findings, unowned_format_groups)
 from .self_authored_form_scope import is_self_authored_commitment_title, prove_self_authored_commitment
 from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 
 
-PLANNING_VERSION = "bid-plan-v32"
+PLANNING_VERSION = "bid-plan-v33"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -873,7 +874,7 @@ def _fixed_native_table_notes(body, anchors):
 
 
 def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_sources=False,
-                 safe_skips=None) -> tuple[list, list, list]:
+                 safe_skips=None, allow_readable_cover_review=False) -> tuple[list, list, list]:
     """Account for whole structural format regions, including window continuations.
 
     A grounded chapter anchor is necessary. Unclaimed non-heading continuation
@@ -982,6 +983,27 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
             cover_regions.append((start, start + len(members), "source_proven_prescribed_cover"))
             for key in set(member_ids[1:]) & set(anchors):
                 errors.append({"reason": "ambiguous_prescribed_cover_source", "block_id": key, "format_id": anchors[key]["format_id"]})
+        pending_cover_blocks = set()
+        if allow_readable_cover_review:
+            coverage_by_unit = {unit["unit_id"]: unit["coverage"] for unit in document["units"]}
+            for key, role in source_roles.items():
+                if role["source_role"] != "prescribed_cover" or key in anchors:
+                    continue
+                proof = role["role_proof"]
+                members = proof["members"]
+                if (proof["rule"] != "native_format_source_role_v1" or members[0]["block_id"] != key or
+                        any(member["block_id"] in anchors for member in members)):
+                    continue
+                coverage = coverage_by_unit[members[0]["unit_id"]]
+                if coverage["status"] != "read" or any(coverage.get(field) for field in (
+                        "unread_objects", "unmapped_glyphs", "error_code")):
+                    continue
+                member_ids = [item["block_id"] for item in members]
+                pending_cover_blocks.update(member_ids)
+                cover_regions.append((positions[key], positions[member_ids[-1]] + 1, "prescribed_cover_pending_review"))
+            if pending_cover_blocks:
+                for chapter in formats:
+                    chapter["content_block_ids"] = [key for key in chapter["content_block_ids"] if key not in pending_cover_blocks]
         for anchor, chapter in anchors.items():
             if anchor not in positions or not is_self_authored_commitment_title(chapter["title"]):
                 continue
@@ -996,8 +1018,8 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
             ids = proof["content_block_ids"]
             reviewed_regions[anchor] = (positions[anchor], positions[ids[-1]] + 1, ids)
             reviewed_body.update(ids[1:])
-        auxiliary = {key for key, role in source_roles.items()
-                     if role["source_role"] != "prescribed_cover"}
+        auxiliary = pending_cover_blocks | {key for key, role in source_roles.items()
+                                            if role["source_role"] != "prescribed_cover"}
         for anchor in set(anchors) & auxiliary:
             errors.append({"reason": "source_role_conflict", "block_id": anchor,
                            "format_id": anchors[anchor]["format_id"],
@@ -1071,6 +1093,8 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
             instruction_requirements = source_role.get("instruction_requirements", [])
             if block_id in auxiliary:
                 status, owner = source_role["source_role"], None
+                if block_id in pending_cover_blocks:
+                    status = "prescribed_cover_pending_review"
                 if status == "preparation_instruction":
                     instruction_requirements, instruction_errors = _instruction_requirements(
                         source_role, extracted, blocks, safe_skips=footer_skips)
@@ -1127,6 +1151,9 @@ def _format_plan(extracted: dict, blocks: dict, documents: list, *, certified_so
     for row in covers:
         chapter = anchors.get(row["block_id"])
         member_ids = [item["block_id"] for item in row["role_proof"]["members"]]
+        if row["status"] == "prescribed_cover_pending_review":
+            errors.append({"reason": READABLE_COVER_OMISSION, "block_id": row["block_id"], "block_ids": member_ids})
+            continue
         expected = set(member_ids)
         if (chapter is None or chapter["status"] != "prescribed" or
                 {chapter["citation"]["block_id"], *chapter["content_block_ids"]} != expected or
@@ -1539,7 +1566,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
 
     def assemble():
         planned_formats, format_ledger, format_errors = _format_plan(
-            extracted, blocks, documents, certified_sources=certified_extraction is not None, safe_skips=safe_skips)
+            extracted, blocks, documents, certified_sources=certified_extraction is not None, safe_skips=safe_skips,
+            allow_readable_cover_review=degrade and not legacy_sources)
         map_format_targets = {}
         if document_map is not None:
             from .document_map_usage import add_map_format_sections
@@ -1547,8 +1575,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 extracted["requirements"], lambda block: _citation({key: block[key] for key in ("source_id", "block_id", "locator")}, blocks), _id)
             format_errors = [row for row in format_errors if row["reason"] not in {"unassigned_format_block", "unextracted_format_heading"}
                              or row.get("block_id") not in mapped_blocks]
+            pending_cover_blocks = {row["block_id"] for row in format_ledger if row["status"] == "prescribed_cover_pending_review"}
             format_errors.extend({"reason": "document_map_unmapped_format_block", "block_id": row["block_id"]}
-                                 for row in document_map["unmapped_format_blocks"] if row["block_id"] not in mapped_blocks)
+                                 for row in document_map["unmapped_format_blocks"]
+                                 if row["block_id"] not in mapped_blocks and row["block_id"] not in pending_cover_blocks)
             format_errors.extend({"reason": "document_map_structure_needs_review", "block_ids": row["block_ids"]}
                                  for row in document_map.get("structural_findings", []) if row["block_ids"])
         source_format_derivations = [{"format_id": f["format_id"], "source_proof": f["source_derivation"],
@@ -2733,6 +2763,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 finding["section_ids"] = [section["section_id"] for section in sections if section["section_id"] in targets
                                           or refs.intersection(section["requirement_refs"])]
                 finding["source_refs"] = list(dict.fromkeys(original_block_ref(key) for key in finding["source_block_ids"]))
+            source_findings.extend(ocr_review_findings(parsed["documents"], offset=len(source_findings)))
             _capture(ctx, "n3-format-review-dispositions", {"status": "ok_with_issues" if source_findings else "ok",
                                                           "findings": source_findings})
         response_organization = {}

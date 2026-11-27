@@ -1,10 +1,15 @@
 """A readable clause may await review. Reading and checkpoint integrity still gate N3."""
 import copy
+import hashlib
 
 import pytest
 
 from company_bid.extraction import PlanningError, extract_requirements
+from company_bid.models import DocumentPackage
+from company_bid.pipeline import build_executor
 from company_bid.planning import plan_bid
+from company_bid.rendering import _render_bid
+from company_bid.review_document import render_layered_review
 from test_source_selected_citations import Context, block, fixture, live_candidate, selected
 
 
@@ -67,3 +72,69 @@ def test_readable_source_without_model_selections_remains_visible(tmp_path):
     plan = plan_bid(auto_context(), extracted, parsed, manifest, None, {})
     assert any(item["text"] == original["text"] for section in plan["sections"] for item in section["fixed_content"])
     assert plan["issues"]
+
+
+def test_ocr_degradations_flow_from_frozen_n1_into_compact_l1_and_page_level_appendix(tmp_path):
+    manifest, parsed = fixture(tmp_path)
+    line = block(parsed, "Q", "合成项目须核对进场时间。")
+    tender, = parsed["documents"]
+    first, = tender["units"]
+
+    def warning(coverage, locator, *, page_only=False):
+        code = "OCR_NO_TEXT" if page_only else "OCR_MARKUP_INVALID"
+        kind = "ocr_page_non_text_degraded" if page_only else "ocr_local_image_degraded"
+        prefix = "PAGE_OCR_NON_TEXT_UNCONFIRMED" if page_only else "LOCAL_IMAGE_OCR_UNCONFIRMED"
+        coverage.setdefault("warnings", []).append(f"{prefix}:{locator}:{code}")
+        coverage.setdefault("transformations", []).append({"kind": kind, "locator": locator, "error_code": code,
+            "disposition": "needs_human_source_check"})
+
+    for locator in ("pdf/page[1]/image[0]", "pdf/page[1]/image[1]", "pdf/page[1]/image[0]", "pdf/page[8]/image[2]"):
+        warning(first["coverage"], locator)
+    first["coverage"]["warnings"].append("LOCAL_IMAGE_OCR_UNCONFIRMED:pdf/page[1]/image[7]:OCR_MARKUP_INVALID")
+    second = {"unit_id": "U2", "source_id": "T", "locator": "pdf/page[2]", "page": 2,
+              "coverage": {"status": "empty"}, "blocks": []}
+    warning(second["coverage"], second["locator"], page_only=True)
+    tender["units"].append(second)
+
+    supplement = {"source_id": "T-SUPPLEMENT", "role": "project_supplement", "format": "pdf", "units": [
+        {"unit_id": "PS1", "source_id": "T-SUPPLEMENT", "locator": "pdf/page[1]", "page": 1,
+         "coverage": {"status": "read"}, "blocks": []}]}
+    warning(supplement["units"][0]["coverage"], "pdf/page[1]/image[0]")
+    parsed["documents"].append(supplement)
+    manifest["source_roles"]["T-SUPPLEMENT"] = "project_supplement"
+    manifest["sources"].append({**manifest["sources"][0], "source_id": "T-SUPPLEMENT", "title": "规范附件",
+                                "path": str(tmp_path / "supplement.txt"), "kind": "manual_input"})
+    for source, document in zip(manifest["sources"], parsed["documents"], strict=True):
+        content = source["title"].encode()
+        (tmp_path / source["path"]).write_bytes(content)
+        source["sha256"] = document["sha256"] = hashlib.sha256(content).hexdigest()
+
+    def no_requirements(ctx, task, unit, payload, validate):
+        wire = live_candidate(payload, selected(line))
+        wire["requirements"] = []
+        return validate(wire)
+
+    ctx = auto_context()
+    extracted = extract_requirements(ctx, parsed, manifest, no_requirements, {})
+    prepared = plan_bid(ctx, extracted, parsed, manifest, None, {})
+    findings = [row for row in ctx.captures["n3-planning-report"]["format_review_findings"]
+                if row["reason"] == "source_image_ocr_review"]
+    assert [(item["source_refs"], item["ocr_review"]["page"], len(item["locations"])) for item in findings] == [
+        (["T"], 1, 2), (["T"], 2, 1), (["T-SUPPLEMENT"], 1, 1)]
+    assert all(not row["quote"] for row in findings)
+
+    executor = build_executor(tmp_path / "assembly", {"provider": {"mode": "prepared"}})
+    run_id = executor.create_run({"prepared": prepared})
+    executor.execute(run_id, stop_after="N5")
+    package = DocumentPackage.model_validate(executor.output(run_id, "N5")["package"])
+    main, appendix, index = render_layered_review(package, _render_bid(package), format_findings=findings)
+    table = next(table for table in main.tables if table.cell(0, 0).text == "格式核对事项")
+    assert len(table.rows) == 3
+    assert "2处嵌入图、1页图像内容待核" in table.cell(1, 0).text
+    assert "虚构招标资料 第1–2页" in table.cell(1, 1).text
+    assert "规范附件 第1页" in table.cell(2, 1).text
+    assert [[row["finding_id"] for row in findings[:2]], [findings[2]["finding_id"]]] == index["front_format_groups"]
+    appendix_text = "\n".join(p.text for p in appendix.paragraphs)
+    assert "虚构招标资料 第1页 嵌入图2" in appendix_text
+    assert "虚构招标资料 第2页" in appendix_text
+    assert "规范附件 第1页 嵌入图1" in appendix_text

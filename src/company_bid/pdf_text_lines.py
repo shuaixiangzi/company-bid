@@ -81,26 +81,72 @@ def _outside(boxes, item):
                    for box in boxes)
 
 
+_ROTATED_DIRECTIONS = {90: ("rtl", "ttb"), 180: ("btt", "rtl"), 270: ("ltr", "btt")}
+
+
+def native_pdf_text_rotation(page):
+    """Recognize a page whose native glyphs rotate together with /Rotate."""
+    rotation = getattr(page, "rotation", 0)
+    if rotation not in _ROTATED_DIRECTIONS:
+        return 0
+    visible = [char for char in page.chars if char["text"].strip()]
+    for char in visible:
+        matrix = char.get("matrix")
+        if not isinstance(matrix, (list, tuple)) or len(matrix) != 6:
+            return 0
+        a, b, c, d, _, _ = matrix
+        if rotation == 90:
+            a, b, c, d = -b, a, -d, c
+        elif rotation == 180:
+            a, b, c, d = -a, -b, -c, -d
+        else:
+            a, b, c, d = b, -a, d, -c
+        if not (a > 0 and d > 0 and abs(b) < .0001 and abs(c) < .0001):
+            return 0
+    return rotation if visible else 0
+
+
+def native_pdf_line_position(box, rotation):
+    left, top, right, bottom = box
+    if rotation == 90:
+        return -right, top
+    if rotation == 180:
+        return -bottom, -right
+    if rotation == 270:
+        return left, -bottom
+    return top, left
+
+
 def pdf_page_text_lines(page, table_boxes, claimed_table_chars=()):
     """Share projected line text and exact original glyph geometry between N1 and N3."""
     chars = [char for char in page.chars if id(char) not in claimed_table_chars] if claimed_table_chars else page.chars
-    tops = native_baseline_tops([char for char in chars if _outside(table_boxes, char)])
-    words = (extract_words(projected_chars(chars, tops), return_chars=True)
-             if tops or claimed_table_chars else page.extract_words(return_chars=True))
+    rotation = native_pdf_text_rotation(page)
+    if rotation:
+        line_dir, char_dir = _ROTATED_DIRECTIONS[rotation]
+        words = extract_words(chars, return_chars=True, line_dir=line_dir, char_dir=char_dir,
+                              line_dir_rotated=line_dir, char_dir_rotated=char_dir)
+        tops = {}
+    else:
+        tops = native_baseline_tops([char for char in chars if _outside(table_boxes, char)])
+        words = (extract_words(projected_chars(chars, tops), return_chars=True)
+                 if tops or claimed_table_chars else page.extract_words(return_chars=True))
+    for word in words:
+        word["line_position"], word["word_position"] = native_pdf_line_position(
+            [word[key] for key in ("x0", "top", "x1", "bottom")], rotation)
     groups = []
-    for word in sorted(words, key=lambda item: (round(item["top"], 1), item["x0"])):
+    for word in sorted(words, key=lambda item: (round(item["line_position"], 1), item["word_position"])):
         chars = [char.get("_native_char", char) for char in word["chars"]]
         geometry = {"x0": min(char["x0"] for char in chars), "x1": max(char["x1"] for char in chars),
                     "top": min(char["top"] for char in chars), "bottom": max(char["bottom"] for char in chars)}
         if not _outside(table_boxes, geometry):
             continue
         entry = {**word, "native_chars": chars, "geometry": geometry}
-        if groups and abs(groups[-1][0]["top"] - word["top"]) <= 3:
+        if groups and abs(groups[-1][0]["line_position"] - word["line_position"]) <= 3:
             groups[-1].append(entry)
         else:
             groups.append([entry])
     for index, group in enumerate(groups):
-        group.sort(key=lambda word: word["x0"])
+        group.sort(key=lambda word: word["word_position"])
         text = " ".join(str(word["text"]) for word in group).strip()
         if text:
             boxes = [word["geometry"] for word in group]

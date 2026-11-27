@@ -15,6 +15,48 @@ READABLE_CONTRACT_REVIEW = frozenset({
     "derived_source_span_not_proven", "contract_review_complete_source_not_proven",
 })
 
+READABLE_COVER_OMISSION = "prescribed_cover_extraction_omitted"
+OCR_REVIEW = "source_image_ocr_review"
+
+_OCR_WARNINGS = {"ocr_local_image_degraded": "LOCAL_IMAGE_OCR_UNCONFIRMED",
+                 "ocr_page_non_text_degraded": "PAGE_OCR_NON_TEXT_UNCONFIRMED"}
+
+
+def ocr_review_findings(documents, *, offset):
+    """Collect confirmed reader dispositions without interpreting image contents."""
+    findings = []
+    for document in documents:
+        if document["role"] not in {"tender", "project_supplement"}:
+            continue
+        source_id = document["source_id"]
+        pages = {}
+        for unit in document["units"]:
+            coverage = unit["coverage"]
+            if (coverage["status"] not in {"read", "empty"} or
+                    any(coverage.get(key) for key in ("unread_objects", "unmapped_glyphs", "error_code"))):
+                continue
+            warnings = set(coverage.get("warnings", []))
+            for change in coverage.get("transformations", []):
+                kind, locator, error = (change.get(key) for key in ("kind", "locator", "error_code"))
+                if (kind not in _OCR_WARNINGS or change.get("disposition") != "needs_human_source_check" or
+                        not isinstance(locator, str) or not isinstance(error, str) or
+                        not (locator == unit["locator"] or locator.startswith(unit["locator"] + "/")) or
+                        f"{_OCR_WARNINGS[kind]}:{locator}:{error}" not in warnings):
+                    continue
+                page = unit.get("page")
+                pages.setdefault(page, {}).setdefault((kind, locator), {
+                    "source_id": source_id, "unit_id": unit["unit_id"], "page": page, "locator": locator,
+                    "warning": _OCR_WARNINGS[kind], "error_code": error})
+        for page, by_object in pages.items():
+            locations = list(by_object.values())
+            findings.append({"finding_id": f"F-{offset + len(findings) + 1:03d}", "reason": OCR_REVIEW,
+                             "status": "needs_human_confirm", "title": "原件图像内容待核",
+                             "action": "请人工对照原件核对。", "quote": "", "source_refs": [source_id],
+                             "locations": locations, "ocr_review": {"source_id": source_id, "page": page,
+                                 "local_image_count": sum(kind == "ocr_local_image_degraded" for kind, _ in by_object),
+                                 "non_text_page_count": int(any(kind == "ocr_page_non_text_degraded" for kind, _ in by_object))}})
+    return findings
+
 
 def format_review_findings(errors, blocks, requirements, formats, windows, *, safe_skips=None):
     """Resolve each finding to frozen N1 locations without choosing a disputed owner."""
@@ -60,6 +102,8 @@ def format_review_findings(errors, blocks, requirements, formats, windows, *, sa
             title, action = "证明或字段检索词待核", "对照条款原文确认字段或证明名称，再核对资料。"
         elif row["reason"] == "qualification_source_review":
             title, action = "资格条件原文待复核", "对照原件核对资格条件及相应的响应或证明位置。"
+        elif row["reason"] == READABLE_COVER_OMISSION:
+            title, action = "指定封面格式待核", "按原件核对封面版式、填写项与签章位置。"
         budget_review = row["reason"] == "unresolved_source_review" and row.get("input_budget_reason") == "request_input_budget_limit"
         if budget_review:
             title, action = "原文超出单次提取容量，待人工核对", "对照完整原文确认要求、适用条件及响应位置。"
@@ -81,7 +125,7 @@ def unowned_format_groups(findings, owned, blocks, *, safe_skips=None):
         "unassigned_format_block", "unextracted_format_heading", "document_map_unmapped_format_block",
         "format_content_outside_structural_boundary", "unread_editable_format_image",
         "self_authored_commitment_scope_unresolved", "format_region_has_no_grounded_chapter",
-        "unresolved_source_review", "heading_only_constraint_review",
+        "unresolved_source_review", "heading_only_constraint_review", READABLE_COVER_OMISSION,
     } and item.get("input_budget_reason") != "request_input_budget_limit" and not item.get("candidate_source_review_pending")
         for key in item["source_block_ids"] if key not in owned and key not in (safe_skips or {})}
     groups = []

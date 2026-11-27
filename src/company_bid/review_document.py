@@ -413,12 +413,16 @@ def _locator_position(locator, *, page=None, row=None, column=None):
     return label
 
 
+def _source_title(source):
+    fallback = {"tender": "招标文件", "company_material": "公司材料", "reference_bid": "人工参考"}.get(source.kind, "原件")
+    title = source.title or fallback
+    return fallback if re.search(r"[a-f0-9]{20,}|\.local[/\\]|[A-Za-z]:[/\\]", title, re.IGNORECASE) else title
+
+
 def _location(source):
     """Only reader-facing page/paragraph/table positions, never artifact paths."""
     locator=source.locator
-    title=source.title or {"tender":"招标文件","company_material":"公司材料","reference_bid":"人工参考"}.get(source.kind,"原件")
-    if re.search(r"[a-f0-9]{20,}|\.local[/\\]|[A-Za-z]:[/\\]",title,re.IGNORECASE):
-        title={"tender":"招标文件","company_material":"公司材料","reference_bid":"人工参考"}.get(source.kind,"原件")
+    title=_source_title(source)
     pages=list(dict.fromkeys(int(x) for x in re.findall(r"pdf/page\[(\d+)\]",locator)))
     if pages:
         position="第"+"至".join(str(x) for x in pages)+"页"
@@ -843,6 +847,30 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
         refs = list(dict.fromkeys([*(ref for ref in reported_refs if ref in catalog["sources"]),
                                    *(ref for requirement in package_requirements for ref in requirement.source_refs)]))
         frozen_positions = item.get("source_positions", item.get("locations", ()))
+        ident = item.get("display_id") or item.get("finding_id") or f"{prefix}-{len(result)+1:03d}"
+        if not re.fullmatch(prefix + r"-[0-9]{3,}", ident) or any(row["display_id"] == ident for row in result):
+            raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+        ocr_review = item.get("ocr_review")
+        if ocr_review:
+            source_id = ocr_review["source_id"]
+            if (bucket != "format" or refs != [source_id] or not frozen_positions or any(
+                    not isinstance(position, dict) or position.get("source_id") != source_id or
+                    position.get("page") != ocr_review["page"] or not position.get("unit_id") or
+                    not position.get("locator") for position in frozen_positions)):
+                raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+            source_title = _source_title(catalog["sources"][source_id])
+            locations = []
+            for position in frozen_positions:
+                locator = position["locator"]
+                label = _locator_position(locator, page=position["page"])
+                image = re.search(r"/image\[(\d+)\]$", locator)
+                if image:
+                    label += f" 嵌入图{int(image[1]) + 1}"
+                locations.append(f"{source_title} {label}".strip())
+            result.append({**item, "bucket": bucket, "display_id": ident, "locations": locations,
+                           "source_positions": frozen_positions, "section_titles": [], "reported_source_refs": reported_refs,
+                           "source_title": source_title})
+            continue
         reported_locations = [*item.get("source_locations", ()), *(value for value in frozen_positions if isinstance(value, str))]
         for position in frozen_positions:
             if isinstance(position, dict):
@@ -855,11 +883,9 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
         if position and f"招标文件 第{position}页" not in locations:
             locations.append(f"招标文件 第{position}页")
         title, quote, action = (item.get(key) for key in ("title", "quote", "action"))
-        ident = item.get("display_id") or item.get("finding_id") or f"{prefix}-{len(result)+1:03d}"
         positioned_format = bucket == "format" and any(isinstance(position, dict) and position.get("locator")
                                                         and position.get("block_id") for position in frozen_positions)
-        if not (re.fullmatch(prefix + r"-[0-9]{3,}", ident) and title and (quote or positioned_format) and action and locations
-                and (refs or item.get("source_block_ids")) and all(row["display_id"] != ident for row in result)):
+        if not (title and (quote or positioned_format) and action and locations and (refs or item.get("source_block_ids"))):
             raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
         section_ids = set(item.get("section_ids", ()))
         section_titles = list(dict.fromkeys([*(section.title for sid, section in sections.items()
@@ -921,6 +947,12 @@ def _compact_front_table(document, table, widths, style):
                 paragraph.paragraph_format.line_spacing = Pt(10.75)
 
 
+def _page_range_label(pages):
+    groups = _summary_link_ranges([("page", page, f"{page:05d}") for page in sorted(set(pages))])
+    labels = [str(group[0][1]) if len(group) == 1 else f"{group[0][1]}–{group[-1][1]}" for group in groups]
+    return _brief("第" + "、".join(labels) + "页", 18)
+
+
 def _finding_location(item):
     # A table's row and column identify the actual scoring criterion, which a page
     # number or a citation to the whole table cannot do.
@@ -932,13 +964,11 @@ def _finding_location(item):
                                       row=position.get("row"), column=position.get("column"))
             if label:
                 return label
-    pages = sorted({int(page) for location in item["locations"] for page in re.findall(r"第\s*(\d+)\s*页", location)})
+    pages = {int(page) for location in item["locations"] for page in re.findall(r"第\s*(\d+)\s*页", location)}
     if not pages:
         location = item["locations"][0].removeprefix("招标文件 ")
         return _locator_position(location) or ("原件位置见附录" if location.startswith("word/") else _brief(location, 18))
-    groups = _summary_link_ranges([("page", page, f"{page:05d}") for page in pages])
-    labels = [str(group[0][1]) if len(group) == 1 else f"{group[0][1]}–{group[-1][1]}" for group in groups]
-    return _brief("第" + "、".join(labels) + "页", 18)
+    return _page_range_label(pages)
 
 
 def _front_format_groups(findings):
@@ -947,7 +977,7 @@ def _front_format_groups(findings):
         if row["bucket"] == "format":
             # A single operator action can cover several diagnostic reasons.
             # The individual facts and locations remain attached to each F ID.
-            key = (row["title"], row["action"])
+            key = (row["title"], row["action"], row.get("ocr_review", {}).get("source_id"))
             groups.setdefault(key, []).append(row)
     return list(groups.values())
 
@@ -1032,6 +1062,17 @@ def _front_risk_table(document, groups, style):
     _compact_front_table(document, table, [2.0, 6.65], style)
 
 
+def _ocr_review_summary(group):
+    images = sum(row["ocr_review"]["local_image_count"] for row in group)
+    pages = sum(row["ocr_review"]["non_text_page_count"] for row in group)
+    parts = []
+    if images:
+        parts.append(f"{images}处嵌入图")
+    if pages:
+        parts.append(f"{pages}页图像")
+    return "、".join(parts) + "内容待核"
+
+
 def _front_format_table(document, groups, style):
     from .rendering import _font
 
@@ -1048,10 +1089,18 @@ def _front_format_table(document, groups, style):
         spans = _summary_link_ranges([("appendix", ident, ident) for ident in ids])
         labels = "、".join(span[0][2] if len(span) == 1 else f"{span[0][2]} 至 {span[-1][2]}" for span in spans)
         locations = list(dict.fromkeys(location for member in group for location in member["locations"]))
-        location = _finding_location(item if len(group) == 1 else {"locations": locations})
-        count = f"（{len(group)}项）" if len(group) > 1 else ""
+        title = item["title"]
+        if item.get("ocr_review"):
+            title = _ocr_review_summary(group)
+            pages = [row["ocr_review"]["page"] for row in group if row["ocr_review"]["page"] is not None]
+            position = _page_range_label(pages) if pages else "图像位置见附录"
+            location = _brief(item["source_title"], 24) + " " + position
+            count = ""
+        else:
+            location = _finding_location(item if len(group) == 1 else {"locations": locations})
+            count = f"（{len(group)}项）" if len(group) > 1 else ""
         description = summary.paragraphs[0]
-        _font(description.add_run("□ " + _brief(item["title"], 39 - len(count)) + count),
+        _font(description.add_run("□ " + _brief(title, 39 - len(count)) + count),
               name=style.font_family, bold=True)
         description.add_run("。" + _brief(action, 28))
         target.text = location + "　" + labels
@@ -1257,7 +1306,8 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
         for row in index["findings"]:
             heading(row["display_id"], row["title"])
             provenance(row)
-            paragraph(row["quote"] or "请按位置核对原件图像或空栏。")
+            paragraph(_ocr_review_summary([row]) if row.get("ocr_review") else
+                      row["quote"] or "请按位置核对原件图像或空栏。")
             if row.get("key_constraints"):
                 paragraph("约束　" + "、".join(row["key_constraints"]))
             if row["section_titles"]:

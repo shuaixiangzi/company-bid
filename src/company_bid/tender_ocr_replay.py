@@ -6,8 +6,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from .chain_purpose import DIAGNOSTIC_PURPOSES
+from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES
 from . import material_deepseek_ocr as official
+from .material_ocr_budget import _prior_tender_reservation
 from .material_ocr_replay import _OCROrigin, _request_body
 from .observability import redact_payload
 from .provider import ProviderFailure
@@ -17,6 +18,7 @@ from .storage import digest
 
 VERSION = "tender-ocr-recorded.v1"
 REVIEWABLE_FAILURE = "OCR_IMAGE_REGION_REVIEW_REQUIRED"
+_PLATFORM_REVIEWABLE_FAILURES = ("OCR_MARKUP_INVALID",)
 _CALL_EVENTS = {"call.started", "call.completed", "call.failed"}
 
 
@@ -46,6 +48,7 @@ class _TenderOrigin(_OCROrigin):
         self.store, self.root, self.run_id = store, store.root, run_id
         self.evidence = {}
         self.source_refs = []
+        self.directory = store.run_dir(run_id)
         self.state_raw = self._file("state.json")
         self.state = json.loads(self.state_raw)
         _require(_same(self.state, {"schema_version": "m1.local.v1", "run_id": run_id,
@@ -65,10 +68,12 @@ class _TenderOrigin(_OCROrigin):
         self.events, self.spans = self._rows("events.jsonl"), self._rows("spans.jsonl")
 
     def _file(self, name):
-        directory = self.store.run_dir(self.run_id)
-        path = directory / name
-        _require(path.resolve(strict=True).parent == directory and path.stat().st_size <= 30_000_000, "ORIGIN_FILE_LIMIT")
-        return super()._file(name)
+        path = self.directory / name
+        _require(path.resolve(strict=True).parent == self.directory and path.stat().st_size <= 30_000_000,
+                 "ORIGIN_FILE_LIMIT")
+        raw = path.read_bytes()
+        self.evidence[path.relative_to(self.root).as_posix()] = raw
+        return raw
 
     def target(self, unit_id, allowed_failures):
         node, unit, inputs, _, _ = self.unit("N1", unit_id, successful=False)
@@ -131,13 +136,46 @@ class _TenderOrigin(_OCROrigin):
             self.store.read_bytes(ref)
 
 
+class _PlatformTenderOrigin(_TenderOrigin):
+    def __init__(self, store, pointer, row):
+        from .tender_deepseek_ocr import validate_options
+
+        snapshot, token = row
+        run_id = pointer["run_id"]
+        self.store, self.root, self.run_id = store, store.root, run_id
+        self.directory = self.root / "runs" / run_id / "attempts" / str(token)
+        self.evidence = {}
+        self.source_refs = []
+        self.state = store._load_snapshot(run_id, snapshot)
+        self.evidence[snapshot["path"]] = store.read_bytes(snapshot)
+        self.snapshot = snapshot
+        config = self.state["execution_config"]
+        _require(self.state["status"] in {"succeeded", "failed", "paused_debug"}
+                 and self.state.get("artifact_scope", "standard") == "standard"
+                 and self.state.get("capture_policy") is True
+                 and _same(self.state["observability"], {"trace_status": "captured", "capture_status": "captured"})
+                 and _same(config, {"pipeline": "automatic", "run_purpose": DEFAULT_AUTOMATIC_CHAIN,
+                                    "platform_model_backend": "deepseek"}), "SOURCE_DIAGNOSTICS_INVALID")
+        self.config, self.options = validate_options(config["ocr"])
+        self.fingerprint = official.engine_fingerprint(self.options)
+        _require(self.config.recorded_targets is None, "ACTUAL_CALL_REQUIRED")
+        self.events, self.spans = self._rows("events.jsonl"), self._rows("spans.jsonl")
+
+    def unchanged(self):
+        _require(self.store.db.state_ref(self.run_id) == self.snapshot, "SOURCE_CHANGED")
+        for path, raw in self.evidence.items():
+            _require(self.store.resolve(path).read_bytes() == raw, "SOURCE_CHANGED")
+        for ref in self.source_refs:
+            self.store.read_bytes(ref)
+
+
 def _authenticate(origin, binding, image, preparation, purpose, *, allowed_failures=(REVIEWABLE_FAILURE,)):
     identity, raster, purchase_key = (preparation[key] for key in ("identity", "renderer", "purchase_key"))
     unit_id, call_id = binding["unit_id"], binding["call_id"]
     node, inputs, output, attempt, expected_failed = origin.target(unit_id, allowed_failures)
     provider_error = attempt.get("error_code") if expected_failed else None
-    if provider_error == "OCR_OUTPUT_INCOMPLETE":
-        provider_error = "MATERIAL_OCR_OUTPUT_INCOMPLETE"
+    if provider_error in {"OCR_OUTPUT_INCOMPLETE", "OCR_MARKUP_INVALID"}:
+        provider_error = "MATERIAL_" + provider_error
     _require(unit_id == "tender-ocr-" + digest(identity) and
              _same(inputs, {"identity": identity, "renderer": raster, "options": origin.options,
                  "engine_fingerprint": origin.fingerprint, "purchase_key": purchase_key}) and
@@ -243,6 +281,25 @@ def _authenticate(origin, binding, image, preparation, purpose, *, allowed_failu
     return payload, raw, body, source_ref, reservation, response["billing"], outcome["error_code"], inputs["required_text"]
 
 
+def _snapshot_replay(ctx, origin, binding, image, preparation, purpose, *, allowed_failures):
+    payload, raw, body, source, reservation, billing, prior_error, historical_required_text = _authenticate(
+        origin, binding, image, preparation, purpose, allowed_failures=allowed_failures)
+    origin.unchanged()
+    raw_ref = ctx.store_bytes("tender-ocr-recorded-response.bin", raw)
+    body_ref = ctx.store_bytes("tender-ocr-recorded-request.bin", body)
+    _require(raw_ref["sha256"] == binding["raw_response_sha256"] and body_ref["sha256"] == reservation["input_hash"],
+             "SNAPSHOT_HASH_CHANGED")
+    evidence = [{"origin_path": path, "sha256": _sha(data)} for path, data in sorted(origin.evidence.items())]
+    provenance = {"version": VERSION, "origin": binding, "origin_source_ref": source, "purpose": purpose,
+        "image_sha256": preparation["identity"]["image_sha256"], "historical_error_code": prior_error,
+        "historical_required_text": historical_required_text,
+        "historical_reservation": reservation, "historical_billing": billing, "evidence_hashes": evidence,
+        "raw_response_ref": raw_ref, "request_body_ref": body_ref, "actual_external_call": False,
+        "response_reused": True, "new_fee_reservations": 0}
+    origin.unchanged()
+    return payload, provenance
+
+
 def authenticate_tender_ocr(ctx, *, binding, image, preparation, purpose):
     """Return raw candidate and provenance without consulting credentials or HTTP."""
     try:
@@ -250,25 +307,45 @@ def authenticate_tender_ocr(ctx, *, binding, image, preparation, purpose):
                  ctx.execution_config.get("run_purpose") in DIAGNOSTIC_PURPOSES and binding["run_id"] != ctx.run_id,
                  "DIAGNOSTIC_SCOPE_REQUIRED")
         origin = _TenderOrigin(ctx.executor.store, binding["run_id"])
-        payload, raw, body, source, reservation, billing, prior_error, historical_required_text = _authenticate(
-            origin, binding, image, preparation, purpose)
-        origin.unchanged()
-        raw_ref = ctx.store_bytes("tender-ocr-recorded-response.bin", raw)
-        body_ref = ctx.store_bytes("tender-ocr-recorded-request.bin", body)
-        _require(raw_ref["sha256"] == binding["raw_response_sha256"] and body_ref["sha256"] == reservation["input_hash"],
-                 "SNAPSHOT_HASH_CHANGED")
-        evidence = [{"origin_path": path, "sha256": _sha(data)} for path, data in sorted(origin.evidence.items())]
-        provenance = {"version": VERSION, "origin": binding, "origin_source_ref": source, "purpose": purpose,
-            "image_sha256": preparation["identity"]["image_sha256"], "historical_error_code": prior_error,
-            "historical_required_text": historical_required_text,
-            "historical_reservation": reservation, "historical_billing": billing, "evidence_hashes": evidence,
-            "raw_response_ref": raw_ref, "request_body_ref": body_ref, "actual_external_call": False,
-            "response_reused": True, "new_fee_reservations": 0}
-        origin.unchanged()
-        return payload, provenance
+        return _snapshot_replay(ctx, origin, binding, image, preparation, purpose,
+                                allowed_failures=(REVIEWABLE_FAILURE,))
     except ProviderFailure as exc:
         if exc.code.startswith("OCR_REPLAY_"):
             raise
         raise ProviderFailure("OCR_REPLAY_SOURCE_INVALID") from None
+    except Exception:
+        raise ProviderFailure("OCR_REPLAY_SOURCE_INVALID") from None
+
+
+def authenticate_platform_tender_ocr(ctx, *, image, preparation, purpose):
+    """Reuse a sealed same-project purchase, with current validation still required."""
+    store = ctx.executor.store
+    key = preparation["purchase_key"]
+    try:
+        path = store.resolve("ocr-purchases/" + key + ".json")
+        try:
+            pointer = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        run_id, call_id = pointer["run_id"], pointer["call_id"]
+        if run_id == ctx.run_id:
+            return None  # run_unit handles a completed checkpoint in the same run.
+        row = store.db.tender_ocr_origin(store.claim, run_id, call_id)
+        if row is None:
+            raise ProviderFailure("OCR_PURCHASE_ALREADY_RESERVED")
+        if not _prior_tender_reservation(store, pointer, key):
+            return None  # An intent without a reservation could never dispatch.
+        if row[1] is None:
+            raise ProviderFailure("OCR_PURCHASE_ALREADY_RESERVED")
+        origin = _PlatformTenderOrigin(store, pointer, row)
+        unit_id = "tender-ocr-" + digest(preparation["identity"])
+        terminal = _one((event for event in origin.events if _same(event, {"unit_id": unit_id, "call_id": call_id})
+                        and event["event"] in {"call.completed", "call.failed"}), "CALL_OUTCOME_INVALID")
+        binding = {"run_id": run_id, "unit_id": unit_id, "call_id": call_id, "trace_id": terminal["trace_id"],
+                   "span_id": terminal["span_id"], "raw_response_sha256": terminal["output_hash"]}
+        return _snapshot_replay(ctx, origin, binding, image, preparation, purpose,
+                                allowed_failures=_PLATFORM_REVIEWABLE_FAILURES)
+    except ProviderFailure:
+        raise
     except Exception:
         raise ProviderFailure("OCR_REPLAY_SOURCE_INVALID") from None

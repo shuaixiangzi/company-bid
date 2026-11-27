@@ -33,6 +33,7 @@ def add_map_format_sections(document_map, planned, ledger, blocks, requirements,
     owners = {key: chapter for chapter in planned
               for key in [chapter["citation"]["block_id"], *chapter["content_block_ids"]]}
     ledger_by_id = {entry["block_id"]: entry for entry in ledger}
+    reserved = {entry["block_id"] for entry in ledger if entry["status"] == "prescribed_cover_pending_review"}
     illustration_ids = {row["block_id"] for row in document_map["illustration_blocks"]}
     illustration_ids.update(key for key, block in blocks.items() if block.get("illustration_source_use"))
     targets = {}
@@ -55,7 +56,7 @@ def add_map_format_sections(document_map, planned, ledger, blocks, requirements,
             continue
         keys = sorted(set([anchor, *keys_by_section[mapped["section_key"]]]) - illustration_ids,
                       key=lambda key: blocks[key]["ordinal"])
-        if any(key in owners for key in keys):
+        if any(key in owners or key in reserved for key in keys):
             continue
         if role in {"instruction_or_composition", "illustration_example"}:
             # Existing structural guards or the source review section retain these

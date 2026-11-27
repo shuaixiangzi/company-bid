@@ -100,7 +100,10 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
             PLATFORM_BACKEND: backend, PRE_WRITING: pause_before_writing,
             "platform_budget": RunBudget.from_environment().as_dict(),
             "provider": {**provider, "mode": "chat_completions"},
-            "ocr": {**ocr, "expected_renderer_version": renderer_version()},
+            "ocr": {**ocr, "expected_renderer_version": renderer_version(),
+                    **({"stop_on_new_call_failure": True}
+                       if backend == "deepseek" and os.environ.get("COMPANY_BID_PLATFORM_STOP_ON_NEW_OCR_FAILURE") == "1"
+                       else {})},
             "reading": {"ocr_version": DEEPSEEK_OCR_VERSION},
             "planning": {"semantic_material_recall": {"enabled": True, "read_selected_originals": True,
                                                         "max_queries": 24, "defer_excess_queries": True,
@@ -125,6 +128,11 @@ class _PlatformClaimStore(FencedStore):
         """Read only an internally addressed OCR purchase reservation's run."""
         self.guard.check()
         return self._load_snapshot(run_id, self.db.state_ref(run_id))
+
+    def replay_tender_ocr(self, ctx, *, image, preparation, purpose):
+        from ..tender_ocr_replay import authenticate_platform_tender_ocr
+
+        return authenticate_platform_tender_ocr(ctx, image=image, preparation=preparation, purpose=purpose)
 
     def resolve(self, relative: str) -> Path:
         if getattr(self, "ocr_transport", None) is not None and relative.startswith("ocr-purchases/"):

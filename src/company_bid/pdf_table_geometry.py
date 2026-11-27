@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from ctypes import byref, c_double, c_float, c_int, create_string_buffer
 from dataclasses import dataclass
+import math
 import re
 
 from pdfplumber.table import Table, TableSettings
@@ -15,6 +16,32 @@ from .pdf_text_lines import horizontal_matrix
 
 def object_box(obj):
     return tuple(obj[key] for key in ("x0", "top", "x1", "bottom"))
+
+
+def pdf_visible_bounds(page):
+    """Return the visible page in native source coordinates and PDF user space."""
+    left, bottom, right, top = page.page_obj.mediabox
+    crop_left, crop_bottom, crop_right, crop_top = page.page_obj.cropbox
+    visible = (max(left, crop_left), max(bottom, crop_bottom), min(right, crop_right), min(top, crop_top))
+    x0, y0, x1, y1 = visible
+    if not all(math.isfinite(value) for value in visible) or x0 >= x1 or y0 >= y1:
+        raise ValueError("invalid visible page bounds")
+    width, height = x1 - x0, y1 - y0
+    if page.rotation == 0:
+        x, y = x0 - left, top - y1
+    elif page.rotation == 90:
+        x, y = y0 - bottom, x0 - left
+        width, height = height, width
+    elif page.rotation == 180:
+        x, y = right - x1, y0 - bottom
+    elif page.rotation == 270:
+        x, y = top - y1, right - x1
+        width, height = height, width
+    else:
+        raise ValueError("invalid page rotation")
+    media_x, media_y = page.mediabox[:2]
+    x, y = media_x + x, media_y + y
+    return (x, y, x + width, y + height), visible
 
 
 def _contains(outer, inner, padding=0):

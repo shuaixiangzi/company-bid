@@ -422,6 +422,118 @@ def test_real_executor_restart_only_retries_failed_ocr_unit(tmp_path, monkeypatc
     assert all(done["nodes"][0]["units"][key]["output_ref"] == value for key, value in saved.items())
 
 
+def test_docx_batched_checkpoints_preserve_reading_and_retry_only_failed_image(tmp_path):
+    document = Document()
+    for index in range(260):
+        document.add_paragraph(f"Native paragraph {index}")
+    image = tmp_path / "image.png"
+    Image.new("RGB", (30, 30), "white").save(image)
+    document.add_picture(str(image))
+    document.add_paragraph("Final paragraph")
+    document.add_table(rows=1, cols=1).cell(0, 0).text = "Native table"
+    document.sections[0].header.paragraphs[0].text = "Native header"
+    path = tmp_path / "mixed.docx"
+    document.save(path)
+    src = source(path)
+    config = {"ocr_version": "stub"}
+    expected = read_documents(Context(), [src], config, echo_ocr)
+    calls = []
+
+    def ocr(request):
+        calls.append((request["unit_id"], request["locator"], request["image_sha256"]))
+        if len(calls) == 1:
+            raise TimeoutError
+        return echo_ocr(request)
+
+    def runner():
+        return Executor(tmp_path / "runtime", [NodeSpec("N1", "docx-restart-test",
+            lambda ctx, value: read_documents(ctx, [value], config, ocr))], execution_config={})
+
+    first = runner()
+    run = first.create_run(src)
+    failed = first.execute(run)
+    units = failed["nodes"][0]["units"]
+    assert failed["status"] == "failed"
+    assert len(units) == 4 and failed["error_code"] == "OCR_FAILED_OR_IDENTITY_INVALID"
+    saved = {key: unit["output_ref"] for key, unit in units.items() if unit["status"] == "succeeded"}
+    batches = [first.store.read_json(unit["input_ref"]) for key, unit in units.items()
+               if "-docx-native-batch-" in key]
+    assert [len(batch["members"]) for batch in batches] == [256, 4, 3]
+    assert calls[0][0] == expected["documents"][0]["units"][260]["unit_id"]
+
+    restarted = runner()
+    done = restarted.resume(run)
+    assert done["status"] == "succeeded" and calls == [calls[0], calls[0]]
+    assert restarted.output(run) == expected
+    assert all(done["nodes"][0]["units"][key]["output_ref"] == ref for key, ref in saved.items())
+
+
+def test_docx_resume_with_single_block_checkpoint_keeps_legacy_layout(tmp_path):
+    document = Document()
+    for index in range(10):
+        document.add_paragraph(f"Paragraph {index}")
+    path = tmp_path / "legacy.docx"
+    document.save(path)
+    calls = []
+
+    class LegacyContext:
+        def __init__(self, ctx):
+            self.capture = ctx.capture
+            self.ctx = ctx
+
+        def run_unit(self, unit_id, identity, fn):
+            if calls:
+                raise RuntimeError("Interrupt after initial legacy checkpoint")
+            calls.append(unit_id)
+            return self.ctx.run_unit(unit_id, identity, fn)
+
+    def runner(*, legacy=False):
+        return Executor(tmp_path / "runtime", [NodeSpec("N1", "docx-restart-test",
+            lambda ctx, value: read_documents(LegacyContext(ctx) if legacy else ctx, [value], {}))], execution_config={})
+
+    first = runner(legacy=True)
+    run = first.create_run(source(path))
+    failed = first.execute(run)
+    assert failed["status"] == "failed"
+    old_unit = failed["nodes"][0]["units"][calls[0]]
+
+    restarted = runner()
+    done = restarted.resume(run)
+    assert done["status"] == "succeeded"
+    units = restarted.output(run)["documents"][0]["units"]
+    assert set(done["nodes"][0]["units"]) == {unit["unit_id"] for unit in units}
+    assert done["nodes"][0]["units"][calls[0]] == old_unit
+
+
+def test_docx_failed_native_batch_preserves_all_logical_reading_units(tmp_path):
+    document = Document()
+    document.add_paragraph("Before the unresolved object")
+    paragraph = document.add_paragraph("Contains an unsupported object")
+    field = OxmlElement("w:fldSimple")
+    field.set(qn("w:instr"), "INCLUDETEXT external.docx")
+    paragraph._element.append(field)
+    document.add_paragraph("After the unresolved object")
+    path = tmp_path / "unread.docx"
+    document.save(path)
+    src = source(path)
+
+    class BatchContext(Context):
+        def node_record_snapshot(self):
+            return {"units": self.outputs}
+
+    prior = Context()
+    grouped = BatchContext()
+    with pytest.raises(ReadingFailure) as old_failure:
+        read_documents(prior, [src], {})
+    with pytest.raises(ReadingFailure) as new_failure:
+        read_documents(grouped, [src], {})
+
+    assert len(prior.calls) == 3 and len(grouped.calls) == 1 and not grouped.outputs
+    assert new_failure.value.code == old_failure.value.code
+    assert new_failure.value.result == old_failure.value.result
+    assert grouped.captures == prior.captures
+
+
 def test_empty_ocr_response_cannot_complete_a_scanned_page(tmp_path):
     path = pdf(tmp_path / "scan.pdf", ["IMAGE"])
     def ocr(request):return {key: request[key] for key in ("source_id", "unit_id", "locator", "page")} | {"text": ""}

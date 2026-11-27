@@ -595,8 +595,9 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
         if finding["bucket"] == "risk":
             groups["risk"].append(finding)
         else:
-            format_groups.setdefault((finding["title"], finding["action"]), []).append(finding)
-    for (title, action), matching in format_groups.items():
+            key = (finding["title"], finding["action"], finding.get("ocr_review", {}).get("source_id"))
+            format_groups.setdefault(key, []).append(finding)
+    for (title, action, _), matching in format_groups.items():
         destinations = list(dict.fromkeys(value for row in matching for value in (*row["locations"], *row["section_titles"])))
         groups["format"].append({"title": title, "contact": "标书经办人", "next_steps": [action],
                                  "display_ids": [row["display_id"] for row in matching],

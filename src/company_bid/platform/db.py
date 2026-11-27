@@ -351,6 +351,26 @@ class Database:
                 raise NotFound("Resource unavailable.")
             return row["state_ref"]
 
+    def tender_ocr_origin(self, claim, run_id, call_id):
+        """Locate the sealed journal of a completed real OCR dispatch in this project."""
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            origin = connection.execute(_RUN + " WHERE r.run_id = %s AND r.project_id = %s",
+                (run_id, claim.project_id)).fetchone()
+            if origin is None:
+                return None
+            if origin["status"] not in {"succeeded", "failed", "paused_debug"}:
+                return origin["state_ref"], None
+            transport = connection.execute("""SELECT n.fencing_token
+                FROM provider_call_attempts p JOIN node_attempts n
+                ON n.run_id = p.run_id AND n.attempt_id = p.node_attempt_id
+                WHERE p.run_id = %s AND p.call_id = %s AND p.call_attempt = 1
+                AND p.call_kind = 'ocr' AND p.simulated = false AND n.node_key = 'N1'
+                AND p.transport_status = 'response_received'""", (run_id, call_id)).fetchone()
+            if transport is None:
+                return origin["state_ref"], None
+            return origin["state_ref"], transport["fencing_token"]
+
     @staticmethod
     def _replay(connection, actor_id, project_id, idempotency_key, request_hash):
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200:

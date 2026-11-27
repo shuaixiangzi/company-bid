@@ -1,4 +1,6 @@
 import json
+from types import SimpleNamespace
+from uuid import uuid4
 
 from docx import Document
 from PIL import Image
@@ -6,14 +8,16 @@ import pytest
 
 from company_bid import material_deepseek_ocr as official
 from company_bid.ocr import DEEPSEEK_OCR_VERSION, create_ocr
+from company_bid.platform.store import SnapshotStore
 from company_bid.reading import read_documents
 from company_bid.runtime import Executor, NodeSpec
 from company_bid.storage import json_bytes
+from company_bid.tender_ocr_replay import authenticate_platform_tender_ocr
 from test_ocr import pdf, source
 from test_tender_deepseek_ocr import KEY, options, payload, region, stub, target
 
 
-def chain(root, path, config, *, diagnostic=True):
+def chain(root, path, config, *, diagnostic=True, platform=False):
     def freeze(ctx, _):
         ref = ctx.store_bytes("original-source" + path.suffix, path.read_bytes())
         doc = {**source(path), "path": str(ctx.executor.store.resolve(ref["path"]))}
@@ -26,6 +30,8 @@ def chain(root, path, config, *, diagnostic=True):
     execution = {"pipeline": "automatic", "ocr": config, "debug_capture": True}
     if diagnostic:
         execution["run_purpose"] = "diagnostic_replay"
+    if platform:
+        execution.update(run_purpose="default_automatic_chain", platform_model_backend="deepseek")
     return Executor(root, [NodeSpec("N0", "freeze", freeze), NodeSpec("N1", "read", read)], execution)
 
 
@@ -188,3 +194,74 @@ def test_truncated_origin_cannot_receive_review_approval(monkeypatch, tmp_path):
     _, state = execute(replay)
     assert state["status"] == "failed" and state["error_code"] == "OCR_REPLAY_SOURCE_UNIT_INVALID"
     assert not state.get("call_budget") and not calls
+
+
+@pytest.mark.parametrize(("previous", "denied", "expected"), [
+    ("ok", False, None),
+    ("ok", True, "OCR_PURCHASE_ALREADY_RESERVED"),
+    ("malformed", False, "OCR_MARKUP_INVALID"),
+    ("tampered", False, "OCR_REPLAY_SOURCE_INVALID"),
+])
+def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp_path, previous, denied, expected):
+    path = pdf(tmp_path / "scan.pdf")
+    response_text = "<｜ref｜>" if previous == "malformed" else region("冻结文字")
+    calls = stub(monkeypatch, json_bytes(payload(response_text)))
+    live = chain(tmp_path / "store", path, options(), diagnostic=False, platform=True)
+    old, state = execute(live)
+    assert len(calls) == 1
+    assert state.get("error_code") == ("OCR_MARKUP_INVALID" if previous == "malformed" else None)
+    root = live.store.run_dir(old)
+    journal = root / "attempts" / "1"
+    journal.mkdir(parents=True)
+    for name in ("events.jsonl", "spans.jsonl"):
+        (journal / name).write_bytes((root / name).read_bytes())
+    sealed = live.store.put_json(old, "executor-state", state)
+    binding = recorded_targets(live, old)[0]["origin"]
+    if previous == "tampered":
+        captures = state["nodes"][1]["attempts"][0]["captures"]
+        response = next(live.store.read_json(item["ref"]) for item in captures
+                        if item["name"] == "response-" + binding["call_id"])
+        raw = live.store.resolve(response["raw_response_ref"]["path"])
+        raw.write_bytes(raw.read_bytes() + b"x")
+
+    class ReplayStore(SnapshotStore):
+        claim = SimpleNamespace(project_id=uuid4().hex)
+        replay_tender_ocr = staticmethod(authenticate_platform_tender_ocr)
+
+        def read_purchase_state(self, run_id):
+            return self._load_snapshot(run_id, self.db.state_ref(run_id))
+
+    class OriginLookup:
+        def tender_ocr_origin(self, claim, run_id, call_id):
+            assert (claim, run_id, call_id) == (ReplayStore.claim, old, binding["call_id"])
+            return None if denied else (sealed, 1)
+
+        def state_ref(self, run_id):
+            assert run_id == old
+            return sealed
+
+    pending_http = no_http(monkeypatch)
+    replay = chain(live.store.root, path, options(), diagnostic=False, platform=True)
+    replay.store = ReplayStore(live.store.root, OriginLookup())
+    new, result = execute(replay)
+    assert new != old and result.get("error_code") == expected
+    assert not pending_http and not result.get("call_budget")
+    assert result.get("artifact_scope", "standard") == "standard"
+    if expected is None:
+        assert replay.output(new)["documents"][0]["units"][0]["blocks"][0]["text"] == "冻结文字"
+
+
+def test_platform_first_fresh_local_ocr_failure_stops_later_dispatch(monkeypatch, tmp_path):
+    path = tmp_path / "two-local-images.docx"
+    document = Document()
+    for i in (0, 1):
+        image = tmp_path / f"local-{i}.png"
+        Image.new("RGB", (80, 30), (70, 50 * i, 60)).save(image)
+        document.add_paragraph("独立原生文字").add_run().add_picture(str(image))
+    document.save(path)
+    calls = stub(monkeypatch, json_bytes(payload("<｜ref｜>")))
+    ex = chain(tmp_path / "store", path, options(stop_on_new_call_failure=True),
+               diagnostic=False, platform=True)
+    _, state = execute(ex)
+    assert state["status"] == "failed" and state["error_code"] == "OCR_NEW_CALL_MARKUP_INVALID"
+    assert len(calls) == len(state["call_budget"]["reservations"]) == 1

@@ -20,6 +20,7 @@ from docx.oxml.ns import qn
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
+from .pdf_table_geometry import pdf_visible_bounds
 from .provider import ChatConfig, ChatProposalProvider, ProviderFailure
 from .reading import OcrResponse, ReadingBlock, _bounded_ocr_code
 
@@ -151,7 +152,7 @@ def _check_dimensions(width: int, height: int, options: RasterOptions):
         _fail("OCR_IMAGE_DIMENSION_LIMIT")
 
 
-def _pdf_image(request: _Request, data: bytes, options: RasterOptions):
+def _pdf_image(request: _Request, data: bytes, options: RasterOptions, *, check_blank: bool = False):
     import pypdfium2
     import pdfplumber
     from pypdf import PdfReader
@@ -190,14 +191,23 @@ def _pdf_image(request: _Request, data: bytes, options: RasterOptions):
             if (request.ocr_version == DEEPSEEK_OCR_VERSION and box != actual or
                     any(abs(a - b) > 0.01 for a, b in zip(box, actual))):
                 _fail("OCR_REGION_IDENTITY_INVALID")
-            bounds = tuple(float(value) for value in page.bbox)
-            page_width, page_height = float(page.width), float(page.height)
-            clipped = [max(0.0, box[0]), max(0.0, box[1]), min(page_width, box[2]), min(page_height, box[3])]
-            if bounds[:2] != (0.0, 0.0) or not (clipped[0] < clipped[2] and clipped[1] < clipped[3]):
+            try:
+                bounds, physical_bounds = pdf_visible_bounds(page)
+            except ValueError:
                 _fail("OCR_REGION_GEOMETRY_UNSUPPORTED")
+            left, top, right, bottom = map(float, bounds)
+            clipped = [max(left, box[0]), max(top, box[1]), min(right, box[2]), min(bottom, box[3])]
+            if not (clipped[0] < clipped[2] and clipped[1] < clipped[3]):
+                _fail("OCR_REGION_GEOMETRY_UNSUPPORTED")
+            page_width, page_height = right - left, bottom - top
+            page_rotation = page.rotation
             region = {"bbox": list(box), "page_size": [page_width, page_height], "image_index": index}
             if clipped != list(box):
                 region["clipped_bbox"] = clipped
+            if left or top:
+                region["viewport_bbox"] = [left, top, right, bottom]
+                region["viewport_relative_bbox"] = [clipped[0] - left, clipped[1] - top,
+                                                    clipped[2] - left, clipped[3] - top]
     with pypdfium2.PdfDocument(data) as document:
         if len(document) != page_count or request.page > len(document):
             _fail("OCR_PAGE_IDENTITY_INVALID")
@@ -206,7 +216,9 @@ def _pdf_image(request: _Request, data: bytes, options: RasterOptions):
             width, height = page.get_size()
             if not all(math.isfinite(value) and value > 0 for value in (width, height)):
                 _fail("OCR_PAGE_GEOMETRY_INVALID")
-            if region and any(abs(a - b) > 0.1 for a, b in zip(region["page_size"], (width, height))):
+            if region and (page_rotation != page.get_rotation() or
+                           any(abs(a - b) > 0.1 for a, b in zip(physical_bounds, page.get_bbox())) or
+                           any(abs(a - b) > 0.1 for a, b in zip(region["page_size"], (width, height)))):
                 _fail("OCR_REGION_GEOMETRY_UNSUPPORTED")
             scale = options.render_dpi / 72
             _check_dimensions(math.ceil(width * scale), math.ceil(height * scale), options)
@@ -219,7 +231,7 @@ def _pdf_image(request: _Request, data: bytes, options: RasterOptions):
             page.close()
     full_size = list(image.size)
     if region:
-        x0, y0, x1, y1 = region.get("clipped_bbox", region["bbox"])
+        x0, y0, x1, y1 = region.get("viewport_relative_bbox", region.get("clipped_bbox", region["bbox"]))
         crop = (max(0, math.floor(x0 / width * image.width)),
                 max(0, math.floor(y0 / height * image.height)),
                 min(image.width, math.ceil(x1 / width * image.width)),
@@ -228,8 +240,13 @@ def _pdf_image(request: _Request, data: bytes, options: RasterOptions):
             _fail("OCR_REGION_GEOMETRY_UNSUPPORTED")
         image = image.crop(crop)
         region["pixel_crop"] = list(crop)
-    return image, {"object_kind": request.object_kind, "physical_page": request.page,
-                   "render_dpi": options.render_dpi, "full_page_pixels": full_size, "region": region}
+    detail = {"object_kind": request.object_kind, "physical_page": request.page,
+              "render_dpi": options.render_dpi, "full_page_pixels": full_size, "region": region}
+    if (check_blank and (region is None or region["pixel_crop"] == [0, 0, *full_size])
+            and not probe.pages[request.page - 1].get("/Annots") and not probe.trailer["/Root"].get("/AcroForm")
+            and image.mode == "RGB" and image.getextrema() == ((255, 255), (255, 255), (255, 255))):
+        detail["blank_rendered"] = True
+    return image, detail
 
 
 def _indexed(element, tag, index):
@@ -283,6 +300,7 @@ def _docx_image(request: _Request, data: bytes, options: RasterOptions):
             row = re.fullmatch(r"row\[(\d+)\]", token)
             cell = re.fullmatch(r"cell\[(\d+)\]", token)
             paragraph = re.fullmatch(r"paragraph\[(\d+)\]", token)
+            nested_table = re.fullmatch(r"nested-table\[(\d+)\]", token)
             if element is None:
                 _fail("OCR_DOCX_LOCATOR_INVALID")
             if block:
@@ -312,6 +330,8 @@ def _docx_image(request: _Request, data: bytes, options: RasterOptions):
                 element = target
             elif paragraph and element.tag == qn("w:tc"):
                 element = _indexed(element, "w:p", int(paragraph.group(1)))
+            elif nested_table and element.tag == qn("w:tc"):
+                element = _indexed(element, "w:tbl", int(nested_table.group(1)))
             else:
                 _fail("OCR_DOCX_LOCATOR_INVALID")
             position += 1
@@ -349,7 +369,7 @@ def _docx_image(request: _Request, data: bytes, options: RasterOptions):
     if hashlib.sha256(image_bytes).hexdigest() != request.image_sha256:
         _fail("OCR_DOCX_IMAGE_HASH_MISMATCH")
     with Image.open(io.BytesIO(image_bytes)) as original:
-        if original.format not in {"PNG", "JPEG"} or getattr(original, "n_frames", 1) != 1:
+        if original.format not in {"PNG", "JPEG", "GIF", "WEBP"} or getattr(original, "n_frames", 1) != 1:
             _fail("OCR_DOCX_IMAGE_FORMAT_UNSUPPORTED")
         _check_dimensions(*original.size, options)
         original.load()
@@ -359,12 +379,12 @@ def _docx_image(request: _Request, data: bytes, options: RasterOptions):
                    "embedded_image_sha256": request.image_sha256, "exif_orientation": orientation}
 
 
-def _prepare_image(request: _Request, data: bytes, options: RasterOptions):
+def _prepare_image(request: _Request, data: bytes, options: RasterOptions, *, check_blank: bool = False):
     try:
         if request.object_kind.startswith("pdf_"):
             if not data.startswith(b"%PDF-"):
                 _fail("OCR_SOURCE_FORMAT_INVALID")
-            image, detail = _pdf_image(request, data, options)
+            image, detail = _pdf_image(request, data, options, check_blank=check_blank)
         else:
             if not zipfile.is_zipfile(io.BytesIO(data)):
                 _fail("OCR_SOURCE_FORMAT_INVALID")

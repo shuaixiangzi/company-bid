@@ -11,6 +11,7 @@ from pydantic import Field, ValidationError, model_validator
 
 from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES
 from . import material_deepseek_ocr as official
+from .material_ocr_quality import MaterialOCRQualityFailure
 from .ocr import (DEEPSEEK_OCR_VERSION, RasterOptions, _IDENTITY, _Request, _SHA,
                   _Strict, _fail, _prepare_image, _read_source, renderer_version)
 from .provider import ProviderFailure
@@ -85,6 +86,7 @@ class _RecordedTarget(_LiveTarget):
 
 class _TenderOptions(RasterOptions):
     expected_renderer_version: str = Field(min_length=1, max_length=250)
+    stop_on_new_call_failure: bool = Field(default=False, strict=True)
     live_targets: list[_LiveTarget] | None = Field(default=None, max_length=1000)
     recorded_targets: list[_RecordedTarget] | None = Field(default=None, max_length=64)
 
@@ -138,7 +140,7 @@ def _purchase_key(request: _Request, raster: dict) -> str:
         region = raster["region"]
         crop = None
         if region is not None:
-            visible = region.get("clipped_bbox", region["bbox"])
+            visible = region.get("viewport_relative_bbox", region.get("clipped_bbox", region["bbox"]))
             if visible != [0.0, 0.0, *region["page_size"]]:
                 crop = [round(coord, 6) or 0 for coord in visible]
         location = {"page": request.page, "crop": crop}
@@ -237,6 +239,13 @@ def _replay(ctx, target, image, preparation, provider, request):
     binding = target.origin.model_dump(mode="json")
     payload, provenance = authenticate_tender_ocr(ctx, binding=binding, image=image, preparation=preparation,
         purpose=provider["purpose"])
+    return _validate_replay(ctx, payload, provenance, preparation, provider, request,
+                            required_text=target.required_text)
+
+
+def _validate_replay(ctx, payload, provenance, preparation, provider, request, *,
+                     required_text=(), automatic_production=False):
+    binding = provenance["origin"]
     metadata = {"operation": "tender_ocr_replay", "reused_from_run_id": binding["run_id"],
                 "input_hash": provenance["request_body_ref"]["sha256"], "output_hash": binding["raw_response_sha256"]}
     with ctx._observer.span("tender.ocr_replay", ctx._metadata(**metadata), links=[binding]):
@@ -246,12 +255,13 @@ def _replay(ctx, target, image, preparation, provider, request):
             candidate = official.parse_response(payload, width=raster["width"], height=raster["height"],
                 image_sha256=identity["image_sha256"], identity=identity, options=provider, call_id=binding["call_id"])
             required = Counter(map(_normalize_witness, provenance["historical_required_text"])) | Counter(
-                map(_normalize_witness, target.required_text))
-            reply = _reading_response(candidate, request, list(required.elements()))
+                map(_normalize_witness, required_text))
+            reply = _reading_response(candidate, request, list(required.elements()),
+                                      automatic_production=automatic_production)
             if provenance["historical_error_code"]:
-                _fail(provenance["historical_error_code"])
-        except (official.MaterialDeepSeekOCRFailure, ProviderFailure) as exc:
-            code = _provider_code(exc) if isinstance(exc, official.MaterialDeepSeekOCRFailure) else exc.code
+                _fail(provenance["historical_error_code"].removeprefix("MATERIAL_"))
+        except (official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure, ProviderFailure) as exc:
+            code = exc.code if isinstance(exc, ProviderFailure) else _provider_code(exc)
             _capture(ctx, "tender-ocr-replay-validation", {"status": "failed", "error_code": code,
                 "origin": binding, "details": getattr(exc, "details", {})})
             ctx.call_event("tender.ocr_replay.rejected", {**metadata, "error_code": code})
@@ -270,6 +280,8 @@ def create_deepseek_ocr(ctx, options: dict):
     if replay_only and (ctx.execution_config.get("run_purpose") not in DIAGNOSTIC_PURPOSES or ctx.artifact_scope != "diagnostic"):
         _fail("OCR_REPLAY_DIAGNOSTIC_SCOPE_REQUIRED")
     fingerprint = official.engine_fingerprint(provider)
+    automatic_production = (ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
+                            and local.live_targets is None and local.recorded_targets is None)
     stopped = None
 
     def recognize(raw_request: dict) -> dict:
@@ -289,7 +301,7 @@ def create_deepseek_ocr(ctx, options: dict):
             approved = recorded or next((target for target in local.live_targets or [] if target.matches(request)), None)
             if local.live_targets is not None and approved is None:
                 _fail("OCR_TARGET_NOT_APPROVED")
-            image, raster = _prepare_image(request, _read_source(request, local), local)
+            image, raster = _prepare_image(request, _read_source(request, local), local, check_blank=automatic_production)
             image_sha = raster["image_sha256"]
             if approved and approved.rendered_sha256 != image_sha:
                 _fail("OCR_TARGET_RENDERED_HASH_MISMATCH")
@@ -301,6 +313,10 @@ def create_deepseek_ocr(ctx, options: dict):
             preparation = {"identity": identity, "source_path": request.path, "renderer": raster,
                            "engine_fingerprint": fingerprint, "purchase_key": purchase_key,
                            "required_text": required_text}
+            if raster.get("blank_rendered"):
+                image_ref = ctx.store_bytes("tender-ocr-blank-page.png", image, "image/png")
+                _capture(ctx, "ocr-blank-render-confirmed", {**preparation, "image": image_ref})
+                _fail("OCR_RENDERED_BLANK")
 
             def perform() -> dict:
                 image_ref = ctx.store_bytes("tender-ocr-image.png", image, "image/png")
@@ -309,19 +325,29 @@ def create_deepseek_ocr(ctx, options: dict):
                     result = _replay(ctx, recorded, image, preparation, provider, request)
                 else:
                     image_path = ctx.executor.store.resolve(image_ref["path"])
-                    automatic_production = (ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
-                                            and local.live_targets is None and local.recorded_targets is None)
-                    try:
-                        result = official.recognize(ctx, image_path=image_path, image_sha256=image_sha, identity=identity,
-                            options=provider, purchase_key=purchase_key, operation="tender_ocr",
-                            validate_result=lambda result: _reading_response(
-                                result, request, required_text, automatic_production=automatic_production))
-                    except official.MaterialDeepSeekOCRFailure as exc:
-                        raise ProviderFailure(_provider_code(exc)) from None
+                    store = ctx.executor.store
+                    replay = getattr(store, "replay_tender_ocr", None)
+                    prior = (replay(ctx, image=image, preparation=preparation, purpose=provider["purpose"])
+                             if automatic_production and replay is not None
+                             and ctx.execution_config.get("platform_model_backend") == "deepseek" else None)
+                    if prior is not None:
+                        result = _validate_replay(ctx, *prior, preparation, provider, request,
+                                                  automatic_production=True)
+                    else:
+                        try:
+                            result = official.recognize(ctx, image_path=image_path, image_sha256=image_sha, identity=identity,
+                                options=provider, purchase_key=purchase_key, operation="tender_ocr",
+                                validate_result=lambda result: _reading_response(
+                                    result, request, required_text, automatic_production=automatic_production))
+                        except official.MaterialDeepSeekOCRFailure as exc:
+                            code = _provider_code(exc)
+                            if local.stop_on_new_call_failure and code in _LOCAL_OUTCOMES:
+                                code = "OCR_NEW_CALL_" + code.removeprefix("OCR_")
+                            raise ProviderFailure(code) from None
                 checkpoint = {"identity": identity, "image": image_ref, "reply": result["tender_ocr_response"],
                         "call_id": result["call_id"], "provider_request_id": result["provider_request_id"],
                         "response_raw_ref": result["response_raw_ref"], "response_raw_sha256": result["response_raw_sha256"]}
-                if recorded is not None:
+                if "replay_provenance" in result:
                     checkpoint["replay_provenance"] = result["replay_provenance"]
                 return checkpoint
 
@@ -337,6 +363,8 @@ def create_deepseek_ocr(ctx, options: dict):
             return result["reply"]
         except Exception as exc:
             code = _bounded_ocr_code(getattr(exc, "code", None)) or "OCR_ADAPTER_FAILED"
+            if code == "OCR_RENDERED_BLANK":
+                raise
             if code not in _LOCAL_OUTCOMES:
                 stopped = code
             if code != "DIAGNOSTICS_CAPTURE_FAILED":
@@ -347,4 +375,5 @@ def create_deepseek_ocr(ctx, options: dict):
             raise ProviderFailure(code) from None
 
     recognize.independent_object_errors = frozenset(_LOCAL_OUTCOMES - {"OCR_TARGET_NOT_APPROVED"})
+    recognize.confirmed_blank_code = "OCR_RENDERED_BLANK" if automatic_production else None
     return recognize

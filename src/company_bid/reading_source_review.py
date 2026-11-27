@@ -206,9 +206,10 @@ def review_box_on_page(record: dict, pixels: list[int]) -> list[float]:
     crop_left, crop_top, _, _ = raster["region"]["pixel_crop"]
     page_width, page_height = raster["region"]["page_size"]
     pixel_width, pixel_height = raster["full_page_pixels"]
+    origin_x, origin_y = raster["region"].get("viewport_bbox", (0, 0))[:2]
     x, y, right, bottom = pixels
     x0, y0, x1, y1 = record["bbox"]
-    return [max(x0, (crop_left + x) * page_width / pixel_width),
-            max(y0, (crop_top + y) * page_height / pixel_height),
-            min(x1, (crop_left + right) * page_width / pixel_width),
-            min(y1, (crop_top + bottom) * page_height / pixel_height)]
+    return [max(x0, origin_x + (crop_left + x) * page_width / pixel_width),
+            max(y0, origin_y + (crop_top + y) * page_height / pixel_height),
+            min(x1, origin_x + (crop_left + right) * page_width / pixel_width),
+            min(y1, origin_y + (crop_top + bottom) * page_height / pixel_height)]

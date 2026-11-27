@@ -3,6 +3,7 @@ import copy
 
 import pytest
 
+from company_bid.chain_purpose import DEFAULT_AUTOMATIC_CHAIN
 from company_bid.extraction import PlanningError, _index, extract_requirements
 from company_bid.planning import _format_plan, plan_bid
 from test_n3_source_roles import line
@@ -75,6 +76,44 @@ def test_source_cover_without_grounded_template_cannot_fall_back_to_generic_cove
     with pytest.raises(PlanningError, match="REQUIRED_FORMAT_UNRESOLVED"):
         plan_bid(ctx, extracted, parsed, manifest, no_call, {})
     assert any(item["reason"] == "prescribed_cover_source_incomplete" for item in ctx.captures["n3-format-coverage"]["errors"])
+
+
+def test_default_cover_omission_preserves_original_for_human_review(tmp_path):
+    def remove(raw):
+        raw["format_chapters"] = [item for item in raw["format_chapters"] if item["title"] != COVER[0]]
+        raw["format_status"] = "specified" if raw["format_chapters"] else "none_verified"
+
+    manifest, parsed, extracted = cover_case(tmp_path, remove)
+    ctx = Context()
+    ctx.execution_config = {"run_purpose": DEFAULT_AUTOMATIC_CHAIN}
+    result = plan_bid(ctx, extracted, parsed, manifest, no_call, {})
+    assert result["prescribed_cover_section_id"] is None
+    report = ctx.captures["n3-planning-report"]
+    finding, = [row for row in report["format_review_findings"] if row["reason"] == "prescribed_cover_extraction_omitted"]
+    assert report["status"] == "ok_with_issues"
+    assert finding["quote"] == "\n".join(COVER)
+    assert len(finding["source_refs"]) == len(COVER)
+    section, = [row for row in result["sections"] if row["section_id"] in finding["section_ids"]]
+    assert [block["text"] for block in section["fixed_content"]] == COVER
+    assert not section["fact_refs"] and not section["writing_tasks"]
+
+
+def test_default_cover_candidate_with_incomplete_proof_remains_fatal(tmp_path, monkeypatch):
+    manifest, parsed, extracted = cover_case(tmp_path)
+    from company_bid import planning
+
+    build_roles = planning._format_source_roles
+
+    def altered_roles(document, body):
+        roles = build_roles(document, body)
+        roles["COVER0"]["role_proof"]["members"].append({"block_id": "BODY"})
+        return roles
+
+    monkeypatch.setattr(planning, "_format_source_roles", altered_roles)
+    ctx = Context()
+    ctx.execution_config = {"run_purpose": DEFAULT_AUTOMATIC_CHAIN}
+    with pytest.raises(PlanningError, match="REQUIRED_FORMAT_UNREAD_OR_CORRUPTED"):
+        plan_bid(ctx, extracted, parsed, manifest, no_call, {})
 
 
 def test_semantic_cover_requirement_and_structural_template_share_one_source_cover(tmp_path):

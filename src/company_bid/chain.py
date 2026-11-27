@@ -162,7 +162,9 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
 
     core = ("chain.py", "intake.py", "material_records.py", "models.py", "source_format_contracts.py", "runtime.py", "storage.py", "observability.py")
     freeze_version = hashlib.sha256((version(*core, "evidence.py") + "|" + importlib.metadata.version("pypdfium2")).encode()).hexdigest()
-    parser_version = hashlib.sha256((version(*core, "reading.py", "ocr.py", "provider.py", "frozen_source_reuse.py") + "|" + "|".join(
+    parser_version = hashlib.sha256((version(*core, "reading.py", "ocr.py", "tender_deepseek_ocr.py", "tender_ocr_replay.py",
+                                            "pdf_text_lines.py", "pdf_table_geometry.py", "reading_source_review.py",
+                                            "provider.py", "frozen_source_reuse.py") + "|" + "|".join(
         importlib.metadata.version(name) for name in ("pdfplumber", "pypdf", "pypdfium2", "python-docx"))).encode()).hexdigest()
     # Only actual dependencies invalidate a successful prefix. For example an
     # explicit extraction provider is independent of later writing parameters.
