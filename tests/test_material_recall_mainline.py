@@ -222,6 +222,20 @@ def test_real_n3_query_limit_fails_before_calls_instead_of_silent_truncation(tmp
     assert calls == []
 
 
+def test_real_n3_defer_excess_queries_defers_overflow_explicitly(tmp_path, monkeypatch):
+    data = source_case(tmp_path, ["请附证明企业依法登记存续的文件。", "请提供本单位经营主体登记凭据。"])
+    calls = install_transport(monkeypatch)
+    ex = executor(tmp_path / "runtime", settings(max_queries=1, defer_excess_queries=True))
+    run = ex.create_run(data)
+    state = ex.execute(run)
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    report = matching_report(ex, run)["semantic_recall"]
+    assert report["status"] == "completed_with_deferred_queries"
+    assert report["counts"]["selected"] == 1 and report["counts"]["deferred"] == 1
+    assert any("尚未完成补找" in item["reason"] for item in ex.output(run)["prepared"]["issues"])
+
+
 def test_real_n3_unselected_queries_remain_deferred_not_absent(tmp_path, monkeypatch):
     data = source_case(tmp_path, ["请附证明企业依法登记存续的文件。", "请提供本单位经营主体登记凭据。"])
     selected = data["extracted"]["requirements"][0]["requirement_id"]

@@ -325,6 +325,69 @@ def test_standard_symbol_mt_pua_decodes_natively_while_wingdings_still_requires_
         _read_pdf_page(document, GlyphPage(symbol="\uf03d", font="FAAAFE+Wingdings2"), 1, ReadingConfig(), None)
 
 
+def test_docx_safe_fields_nested_tables_and_unsafe_fields(tmp_path):
+    from docx.oxml import parse_xml
+    doc = Document()
+    p = doc.add_paragraph("目录 ")
+    fld = parse_xml(
+        '<w:fldSimple xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'w:instr=" PAGEREF _Toc123 \\h "><w:r><w:t>12</w:t></w:r></w:fldSimple>'
+    )
+    p._p.append(fld)
+    outer = doc.add_table(rows=1, cols=2)
+    outer.cell(0, 0).text = "主项"
+    nested = outer.cell(0, 1).add_table(rows=1, cols=2)
+    nested.cell(0, 0).text = "子项A"
+    nested.cell(0, 1).text = "子项B"
+    ok_path = tmp_path / "safe-docx.docx"
+    doc.save(ok_path)
+    parsed = read_documents(Context(), [source(ok_path)], {})
+    assert parsed["coverage"]["complete"]
+    tbl_block = next(b for u in parsed["documents"][0]["units"] for b in u["blocks"] if b["kind"] == "table")
+    assert "子项A | 子项B" in tbl_block["rows"][0][1]
+
+    unsafe_doc = Document()
+    up = unsafe_doc.add_paragraph()
+    up._p.append(parse_xml(
+        '<w:fldSimple xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'w:instr=" INCLUDETEXT external.docx "><w:r><w:t>x</w:t></w:r></w:fldSimple>'
+    ))
+    bad_path = tmp_path / "unsafe-field.docx"
+    unsafe_doc.save(bad_path)
+    with pytest.raises(ReadingFailure, match="READING_INCOMPLETE") as caught:
+        read_documents(Context(), [source(bad_path)], {})
+    assert caught.value.result["coverage"]["required_unresolved_units"][0]["error_code"] == "DOCX_OBJECT_UNSUPPORTED"
+
+
+def test_automatic_chain_degrades_small_local_image_ocr_failure_with_warning(tmp_path):
+    from pypdf import PdfWriter
+    from company_bid.chain_purpose import DEFAULT_AUTOMATIC_CHAIN
+    from company_bid.provider import ProviderFailure
+
+    base = pdf(tmp_path / "base.pdf", ["IMAGE"])
+    out = tmp_path / "mixed-small-sig.pdf"
+    writer = PdfWriter(clone_from=base)
+    content = text("Tendering agent contact info", 25, 180) + "q 40 0 0 30 200 100 cm /Im1 Do Q\n"
+    writer.pages[0]["/Contents"].set_data(content.encode("ascii"))
+    writer.write(out)
+
+    def bad_markup(_req):
+        raise ProviderFailure("OCR_MARKUP_INVALID")
+
+    strict_ctx = Context()
+    with pytest.raises(ReadingFailure, match="OCR_MARKUP_INVALID"):
+        read_documents(strict_ctx, [source(out)], {"ocr_version": "stub"}, bad_markup)
+
+    auto_ctx = Context()
+    auto_ctx.execution_config = {"run_purpose": DEFAULT_AUTOMATIC_CHAIN}
+    parsed = read_documents(auto_ctx, [source(out)], {"ocr_version": "stub"}, bad_markup)
+    assert parsed["coverage"]["required_complete"]
+    unit = parsed["documents"][0]["units"][0]
+    assert any(w.startswith("LOCAL_IMAGE_OCR_UNCONFIRMED:pdf/page[1]/image[0]:OCR_MARKUP_INVALID")
+               for w in unit["coverage"]["warnings"])
+    assert any(t.get("kind") == "ocr_local_image_degraded" for t in unit["coverage"]["transformations"])
+
+
 def test_ignore_cannot_carry_over_to_changed_bytes_same_source_id(tmp_path):
     old = pdf(tmp_path / "old.pdf", ["IMAGE"]);new = pdf(tmp_path / "new.pdf", ["IMAGE", ""])
     config = {"ignored_objects": {source(old)["sha256"] + "::SRC-1::pdf/page[1]/image[0]": "Decorative in old source only"}}

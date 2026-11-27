@@ -451,8 +451,6 @@ def _ocr_content(source: SourceDocument, unit: ReadingUnit, locator: str, config
             blocks.append(_block(source, locator + f"/ocr/block[{index}]", origin="ocr", **content))
         if not any(block.text.strip() or any(any(cell.strip() for cell in row) for row in block.rows) for block in blocks):
             raise _UnitFailure("OCR_EMPTY_RESULT", unit)
-        if request_extra.get("object_kind") == "pdf_page" and unit.coverage.table_count and not any(b.kind == "table" for b in blocks):
-            raise _UnitFailure("OCR_STRUCTURED_TABLE_REQUIRED", unit)
         return blocks
     except _UnitFailure:
         raise
@@ -500,7 +498,28 @@ def _verify_source_review_checkpoint(source, unit, reviews):
             raise ReadingFailure("READING_SOURCE_REVIEW_CHECKPOINT_INVALID")
 
 
-def _resolve_unread(source, unit, config, ocr, requests, reviews=None):
+_DEGRADABLE_LOCAL_IMAGE_OCR_ERRORS = frozenset({
+    "OCR_MARKUP_INVALID", "OCR_BLANK_UNCONFIRMED", "OCR_IMAGE_ONLY_UNCONFIRMED",
+    "OCR_IMAGE_REGION_REVIEW_REQUIRED", "OCR_CONTENT_UNREADABLE", "OCR_EMPTY_RESULT",
+    "OCR_LAYOUT_UNLOCATED", "OCR_LAYOUT_UNSUPPORTED",
+})
+_DEGRADABLE_PAGE_NON_TEXT_OCR_ERRORS = frozenset({"OCR_BLANK_UNCONFIRMED", "OCR_IMAGE_ONLY_UNCONFIRMED"})
+
+
+def _is_local_pdf_region(bbox: list[float] | None, page_size: tuple[float, float] | None) -> bool:
+    if not bbox or len(bbox) != 4 or page_size is None or page_size[0] <= 0 or page_size[1] <= 0:
+        return False
+    x0 = max(0.0, float(bbox[0]))
+    y0 = max(0.0, float(bbox[1]))
+    x1 = min(page_size[0], float(bbox[2]))
+    y1 = min(page_size[1], float(bbox[3]))
+    if x0 >= x1 or y0 >= y1:
+        return False
+    return ((x1 - x0) * (y1 - y0)) / (page_size[0] * page_size[1]) < 0.5
+
+
+def _resolve_unread(source, unit, config, ocr, requests, reviews=None, *,
+                    allow_local_ocr_degradation: bool = False, page_size: tuple[float, float] | None = None):
     reviews = reviews or {}
     pending = [(locator, request) for locator, request in requests
                if not _ignored(config, source, locator, unit.coverage)]
@@ -531,6 +550,29 @@ def _resolve_unread(source, unit, config, ocr, requests, reviews=None):
         try:
             blocks = _ocr_content(source, unit, locator, config, ocr, request)
         except _UnitFailure as exc:
+            kind = request.get("object_kind")
+            if allow_local_ocr_degradation and kind == "pdf_region" and exc.code in _DEGRADABLE_LOCAL_IMAGE_OCR_ERRORS and (
+                    (unit.coverage.native_text_chars > 0 or unit.coverage.table_count > 0)
+                    and _is_local_pdf_region(request.get("bbox"), page_size)):
+                unit.coverage.transformations.append({"kind": "ocr_local_image_degraded", "locator": locator,
+                                                      "error_code": exc.code, "disposition": "needs_human_source_check"})
+                unit.coverage.warnings.append(f"LOCAL_IMAGE_OCR_UNCONFIRMED:{locator}:{exc.code}")
+                if locator in unit.coverage.unread_objects:
+                    unit.coverage.unread_objects.remove(locator)
+                continue
+            if allow_local_ocr_degradation and kind == "docx_image" and exc.code in _DEGRADABLE_LOCAL_IMAGE_OCR_ERRORS:
+                unit.coverage.transformations.append({"kind": "ocr_local_image_degraded", "locator": locator,
+                                                      "error_code": exc.code, "disposition": "needs_human_source_check"})
+                unit.coverage.warnings.append(f"LOCAL_IMAGE_OCR_UNCONFIRMED:{locator}:{exc.code}")
+                if locator in unit.coverage.unread_objects:
+                    unit.coverage.unread_objects.remove(locator)
+                continue
+            if allow_local_ocr_degradation and kind == "pdf_page" and exc.code in _DEGRADABLE_PAGE_NON_TEXT_OCR_ERRORS:
+                unit.coverage.transformations.append({"kind": "ocr_page_non_text_degraded", "locator": locator,
+                                                      "error_code": exc.code, "disposition": "needs_human_source_check"})
+                unit.coverage.warnings.append(f"PAGE_OCR_NON_TEXT_UNCONFIRMED:{locator}:{exc.code}")
+                unit.coverage.unread_objects.clear()
+                continue
             unit.coverage.status = "needs_ocr" if exc.code == "OCR_REQUIRED" else "failed"
             unit.coverage.error_code = exc.code
             if exc.code in getattr(ocr, "independent_object_errors", ()):
@@ -542,10 +584,20 @@ def _resolve_unread(source, unit, config, ocr, requests, reviews=None):
             raise
         if blocks is not None:
             if request.get("object_kind") == "pdf_page":
-                replaced = sum(block.kind != "image" for block in unit.blocks)
-                unit.blocks = [block for block in unit.blocks if block.kind == "image"]
-                unit.coverage.transformations.append({"kind": "ocr_full_page_replacement", "locator": locator,
-                                                       "native_content_blocks_replaced": replaced})
+                preserve_tables = bool(unit.coverage.table_count and not any(b.kind == "table" for b in blocks))
+                kept_kinds = {"image", "table"} if preserve_tables else {"image"}
+                replaced = sum(block.kind not in kept_kinds for block in unit.blocks)
+                preserved_tables = sum(block.kind == "table" for block in unit.blocks) if preserve_tables else 0
+                unit.blocks = [block for block in unit.blocks if block.kind in kept_kinds]
+                entry = {"kind": "ocr_full_page_replacement", "locator": locator,
+                         "native_content_blocks_replaced": replaced}
+                if preserved_tables:
+                    entry["native_tables_preserved"] = preserved_tables
+                    unit.coverage.warnings.append("OCR_FULL_PAGE_PRESERVED_NATIVE_TABLES")
+                if unit.coverage.unmapped_glyphs:
+                    entry["unmapped_glyphs_resolved_by_ocr"] = len(unit.coverage.unmapped_glyphs)
+                    unit.coverage.unmapped_glyphs.clear()
+                unit.coverage.transformations.append(entry)
                 unit.coverage.unread_objects.clear()
             else:
                 unit.coverage.unread_objects.remove(locator)
@@ -603,11 +655,73 @@ def _bracketed_table_glyphs(separator, matrix, misplaced, anchors):
     return results
 
 
+def _open_border_table_holes(page, boxes: list[tuple[float, float, float, float]]) -> list[tuple[float, float, float, float]]:
+    """Recover uncovered rectangular cells on cross-page tables with open borders."""
+    xs = sorted({round(v, 3) for box in boxes for v in (box[0], box[2])})
+    ys = sorted({round(v, 3) for box in boxes for v in (box[1], box[3])})
+    if len(xs) < 2 or len(ys) < 2:
+        return []
+    occupied: set[tuple[int, int]] = set()
+    for box in boxes:
+        left, top, right, bottom = (round(v, 3) for v in box)
+        for ri in range(ys.index(top), ys.index(bottom)):
+            for ci in range(xs.index(left), xs.index(right)):
+                occupied.add((ri, ci))
+    holes_by_col: dict[int, list[int]] = {}
+    for ri in range(len(ys) - 1):
+        for ci in range(len(xs) - 1):
+            if (ri, ci) not in occupied:
+                holes_by_col.setdefault(ci, []).append(ri)
+    if not holes_by_col:
+        return []
+
+    def has_horizontal_rule(y_val: float, x_left: float, x_right: float) -> bool:
+        span = x_right - x_left
+        if span <= 0:
+            return False
+        for edge in getattr(page, "edges", ()):
+            if (edge.get("stroke") is not False and abs(edge["top"] - y_val) <= 1.0
+                    and abs(edge["bottom"] - y_val) <= 1.0):
+                overlap = min(edge["x1"], x_right) - max(edge["x0"], x_left)
+                if overlap >= span * 0.5:
+                    return True
+        return False
+
+    recovered: list[tuple[float, float, float, float]] = []
+    for ci, row_indices in sorted(holes_by_col.items()):
+        x_left, x_right = xs[ci], xs[ci + 1]
+        start = prev = row_indices[0]
+        for ri in row_indices[1:]:
+            if ri == prev + 1 and not has_horizontal_rule(ys[ri], x_left, x_right):
+                prev = ri
+            else:
+                recovered.append((x_left, ys[start], x_right, ys[prev + 1]))
+                start = prev = ri
+        recovered.append((x_left, ys[start], x_right, ys[prev + 1]))
+    return recovered
+
+
 def _pdf_table_cell_characters(page, table, locator, transformations=None, *, source_path=None, outside_claims=None):
     """Share native cell membership across reading and response-format geometry."""
     boxes = [tuple(float(value) for value in box) for box in table.cells if box is not None]
     if not boxes:
         raise ValueError("table has no cells")
+    has_unassigned = any(
+        char["text"].strip()
+        and _inside(table.bbox, (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2)
+        and not any(_inside(box, (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2) for box in boxes)
+        for char in page.chars
+    )
+    hole_boxes: set[tuple[float, float, float, float]] = set()
+    if has_unassigned:
+        holes = _open_border_table_holes(page, boxes)
+        if holes:
+            hole_boxes.update(holes)
+            boxes.extend(holes)
+            if transformations is not None:
+                for hole in holes:
+                    transformations.append({"kind": "native_pdf_table_open_border_cell",
+                                            "locator": locator, "cell_bbox": list(hole)})
     groups = {box: [] for box in boxes}
     border_candidates = []
     for char in page.chars:
@@ -653,11 +767,13 @@ def _pdf_table_cell_characters(page, table, locator, transformations=None, *, so
             border = table.bbox[1] if y < table.bbox[1] else table.bbox[3]
             target_border = target[1] if y < table.bbox[1] else target[3]
             left, right = target[0], target[2]
+        has_border_edge = any(abs(edge["top"] - border) <= .75 and abs(edge["bottom"] - border) <= .75
+                              and edge.get("stroke") is not False and edge["x0"] <= char["x0"]
+                              and char["x1"] <= edge["x1"] for edge in page.edges)
+        if owner is None and target in hole_boxes and not has_border_edge:
+            continue
         if (abs(border - target_border) > .01 or not char["top"] < border < char["bottom"]
-                or not left <= char["x0"] <= char["x1"] <= right
-                or not any(abs(edge["top"] - border) <= .75 and abs(edge["bottom"] - border) <= .75
-                           and edge.get("stroke") is not False and edge["x0"] <= char["x0"]
-                           and char["x1"] <= edge["x1"] for edge in page.edges)):
+                or not left <= char["x0"] <= char["x1"] <= right or not has_border_edge):
             raise PdfTableCellOwnershipError
         crossings.setdefault((owner, target), []).append(char)
 
@@ -819,7 +935,7 @@ def _overlapping_visible_boxes(boxes: list[list[float]], width: float, height: f
     return False
 
 
-def _read_pdf_page(source, page, number, config, ocr, reviews=None):
+def _read_pdf_page(source, page, number, config, ocr, reviews=None, *, allow_local_ocr_degradation: bool = False):
     locator = f"pdf/page[{number}]"
     unit = ReadingUnit(unit_id=_unit_id(source, f"pdf-p{number:05d}"), source_id=source.source_id,
                        locator=locator, page=number, coverage=UnitCoverage(status="empty"))
@@ -874,7 +990,9 @@ def _read_pdf_page(source, page, number, config, ocr, reviews=None):
             requests.append((locator + "/unmapped-glyphs", {"object_kind": "pdf_page"}))
         if requests or reviews:
             unit.coverage.status = "needs_ocr"
-            _resolve_unread(source, unit, config, ocr, requests, reviews)
+            page_size = (float(page_width), float(page_height)) if page_width is not None and page_height is not None else None
+            _resolve_unread(source, unit, config, ocr, requests, reviews,
+                            allow_local_ocr_degradation=allow_local_ocr_degradation, page_size=page_size)
         unit.blocks.sort(key=_block_position)
         return unit
     except _UnitFailure:
@@ -897,9 +1015,15 @@ def _xml_root(blob):
 
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+_WPG = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
 _VML = "{urn:schemas-microsoft-com:vml}"
 _EMPTY_VML_IMAGE = "{urn:schemas-microsoft-com:office:office}title"
 _DOCX_REL_PREFIX = qn("r:id").split("}", 1)[0] + "}"
+_SAFE_DOCX_FIELDS = frozenset({
+    "PAGE", "NUMPAGES", "SECTIONPAGES", "TOC", "PAGEREF", "HYPERLINK", "REF",
+    "NOTEREF", "SEQ", "STYLEREF", "DATE", "TIME", "CREATEDATE", "SAVEDATE",
+    "PRINTDATE", "TITLE", "AUTHOR", "FILENAME", "NUMWORDS", "NUMCHARS",
+})
 
 
 def _docx_textbox_tree(element):
@@ -907,32 +1031,35 @@ def _docx_textbox_tree(element):
             tuple(_docx_textbox_tree(child) for child in element))
 
 
+def _docx_branch_text_signature(branch):
+    return ["".join(t.text or "" for t in p.iter(qn("w:t"))) for p in branch.iter(qn("w:p"))]
+
+
 def _docx_equivalent_textbox_branches(alternate):
-    """Prove a modern Word textbox and its VML alternate carry one payload."""
+    """Prove a modern Word shape/group textbox and its VML alternate carry one payload."""
     if [child.tag for child in alternate] != [_MC + "Choice", _MC + "Fallback"]:
         return None
     choice, fallback = alternate
     requires = choice.get("Requires", "").split()
-    if (len(requires) != 1 or choice.nsmap.get(requires[0]) != _WPS or
+    if (len(requires) != 1 or choice.nsmap.get(requires[0]) not in {_WPS, _WPG} or
             [child.tag for child in choice] != [qn("w:drawing")] or
             [child.tag for child in fallback] != [qn("w:pict")]):
         return None
     drawing, picture = choice[0], fallback[0]
-    if (len(drawing) != 1 or drawing[0].tag not in {qn("wp:anchor"), qn("wp:inline")} or
-            len(picture) != 1 or picture[0].tag not in {_VML + tag for tag in ("shape", "roundrect", "rect", "oval")}):
+    if len(drawing) != 1 or drawing[0].tag not in {qn("wp:anchor"), qn("wp:inline")}:
         return None
     graphic = drawing[0].find(qn("a:graphic"))
     data = graphic.find(qn("a:graphicData")) if graphic is not None else None
-    if (data is None or data.get("uri") != _WPS or [child.tag for child in data] != [f"{{{_WPS}}}wsp"]):
+    if data is None or data.get("uri") not in {_WPS, _WPG}:
         return None
-    modern = data[0].find(f"{{{_WPS}}}txbx")
-    legacy = picture[0].find(_VML + "textbox")
-    if any(box is None or [child.tag for child in box] != [qn("w:txbxContent")] for box in (modern, legacy)):
+    modern_boxes = list(drawing.iter(qn("w:txbxContent")))
+    legacy_boxes = list(picture.iter(qn("w:txbxContent")))
+    if len(modern_boxes) != len(legacy_boxes):
         return None
-    for branch, content in ((drawing, modern[0]), (picture, legacy[0])):
-        if list(branch.iter(qn("w:txbxContent"))) != [content] or any(child.tag != qn("w:p") for child in content):
+    for branch, boxes in ((drawing, modern_boxes), (picture, legacy_boxes)):
+        content_nodes = {node for box in boxes for node in box.iter()}
+        if any(node.tag == qn("w:tbl") for node in branch.iter()):
             return None
-        content_nodes = set(content.iter())
         # A VML placeholder without attributes other than an empty title has
         # no image payload. A relationship, source URI or other drawing stays unsupported.
         for node in branch.iter():
@@ -943,9 +1070,15 @@ def _docx_equivalent_textbox_branches(alternate):
                     any(key.startswith(_DOCX_REL_PREFIX) for key in node.attrib) or
                     node.tag == qn("wp:docPr") and (node.get("descr") or node.get("title"))):
                 return None
-    if _docx_textbox_tree(modern[0]) != _docx_textbox_tree(legacy[0]):
-        return None
-    return drawing, fallback
+    if not modern_boxes:
+        return drawing, fallback
+    if len(modern_boxes) == 1 and all(child.tag == qn("w:p") for child in modern_boxes[0]) and all(
+            child.tag == qn("w:p") for child in legacy_boxes[0]):
+        if _docx_textbox_tree(modern_boxes[0]) == _docx_textbox_tree(legacy_boxes[0]):
+            return drawing, fallback
+    if _docx_branch_text_signature(drawing) == _docx_branch_text_signature(picture):
+        return drawing, fallback
+    return None
 
 
 def _docx_paragraph(source, paragraph, part, locator):
@@ -1021,7 +1154,7 @@ def _docx_paragraph(source, paragraph, part, locator):
                 instructions.append(node.text or "")
     instructions.extend("".join(parts) for parts in field_stack)
     instructions.extend(node.get(qn("w:instr"), "") for node in native_nodes(qn("w:fldSimple")))
-    if any(text.strip().split(" ")[0].upper() not in {"PAGE", "NUMPAGES", "SECTIONPAGES", "TOC"} for text in instructions if text.strip()):
+    if any(text.strip().split(" ")[0].upper() not in _SAFE_DOCX_FIELDS for text in instructions if text.strip()):
         unsupported.append(locator + "/uninterpreted-field")
     if any(unicodedata.category(symbol) == "Co" for block in blocks for symbol in block.text):
         unsupported.append(locator + "/unmapped-glyphs")
@@ -1065,11 +1198,21 @@ def _docx_table(source, element, part, locator):
                     extra_blocks.extend(block for block in content if block.kind != "paragraph")
                     requests.extend(new_requests)
                     unsupported.extend(new_unsupported)
+                for ni, nested in enumerate(tc.findall(qn("w:tbl"))):
+                    nested_blocks, nested_reqs, nested_unsup = _docx_table(
+                        source, nested, part, cell_locator + f"/nested-table[{ni}]")
+                    nested_table = next((b for b in nested_blocks if b.kind == "table"), None)
+                    if nested_table is not None:
+                        for nrow in nested_table.rows:
+                            line = " | ".join(cell.strip() for cell in nrow if cell.strip())
+                            if line:
+                                texts.append(line)
+                    extra_blocks.extend(b for b in nested_blocks if b.kind != "table")
+                    requests.extend(nested_reqs)
+                    unsupported.extend(nested_unsup)
                 rows[ri][col] = "\n".join(texts)
-                if tc.findall(qn("w:tbl")):
-                    unsupported.append(cell_locator + "/nested-table")
                 for ci, child in enumerate(tc):
-                    if child.tag not in {qn("w:tcPr"), qn("w:p"), qn("w:tbl")}:
+                    if child.tag not in {qn("w:tcPr"), qn("w:p"), qn("w:tbl")} and not _docx_structure_marker(child):
                         unsupported.append(cell_locator + f"/uninterpreted-child[{ci}]")
                 if span > 1 or value == "restart":
                     merge = Merge(row=ri, column=col, col_span=span)
@@ -1097,7 +1240,7 @@ def _docx_structure_marker(element):
             set(element.attrib) <= expected)
 
 
-def _read_docx_unit(source, element, part, locator, suffix, config, ocr):
+def _read_docx_unit(source, element, part, locator, suffix, config, ocr, *, allow_local_ocr_degradation: bool = False):
     unit = ReadingUnit(unit_id=_unit_id(source, suffix), source_id=source.source_id,
                        locator=locator, coverage=UnitCoverage(status="empty"))
     try:
@@ -1124,7 +1267,7 @@ def _read_docx_unit(source, element, part, locator, suffix, config, ocr):
             return unit
         if requests:
             unit.coverage.status = "needs_ocr"
-            _resolve_unread(source, unit, config, ocr, requests)
+            _resolve_unread(source, unit, config, ocr, requests, allow_local_ocr_degradation=allow_local_ocr_degradation)
         return unit
     except _UnitFailure:
         raise
@@ -1225,6 +1368,7 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
                      or (sources[0].source_id, sources[0].sha256) != (selected.source_id, selected.source_sha256)
                      or "tender" not in options.required_roles):
         raise ReadingFailure("DIAGNOSTIC_ORIGINAL_PDF_SCOPE_INVALID")
+    degrade_local_ocr = getattr(ctx, "execution_config", {}).get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
     native_evidence = _prepare_native_rules(ctx, sources, options)
     results = []
     for source in sources:
@@ -1317,6 +1461,8 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
                     reviews = {review.locator: prepare_region_review(ctx, source, unit_id, review)
                                for review in review_targets.get((source.source_id, index), [])}
                     review_options = {"reviews": reviews} if reviews else {}
+                    if degrade_local_ocr:
+                        review_options["allow_local_ocr_degradation"] = True
                     execute(unit_id, f"pdf/page[{index}]", index,
                             lambda: _read_pdf_page(source, page, index, options, ocr, **review_options), reviews)
                     page.close()
@@ -1335,10 +1481,11 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
             except Exception:
                 raise ReadingFailure("READING_DOCX_CORRUPTED") from None
             result["expected_units"] = len(specs)
+            docx_options = {"allow_local_ocr_degradation": True} if degrade_local_ocr else {}
             for element, part, locator, suffix in specs:
                 execute(_unit_id(source, suffix), locator, None,
                         lambda element=element, part=part, locator=locator, suffix=suffix:
-                        _read_docx_unit(source, element, part, locator, suffix, options, ocr))
+                        _read_docx_unit(source, element, part, locator, suffix, options, ocr, **docx_options))
         else:
             raise ReadingFailure("READING_SOURCE_FORMAT_UNSUPPORTED")
         if _hash(source.path) != source.sha256:

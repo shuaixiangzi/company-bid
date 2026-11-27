@@ -315,8 +315,10 @@ def contract_review_slot_catalog(parsed: dict, manifest: dict, *, readable_sourc
                 parsed.get("coverage", {}).get("required_complete") is not True or
                 type(document.get("expected_units")) is not int or document["expected_units"] != len(document["units"]) or
                 [u.get("page") for u in document["units"]] != list(range(1, len(document["units"]) + 1)) or
-                any(u.get("coverage", {}).get("status") != "read" or
-                    any(u.get("coverage", {}).get(k) for k in ("unread_objects", "unmapped_glyphs", "error_code"))
+                any(u.get("coverage", {}).get("status") not in {"read", "empty"} or
+                    u.get("coverage", {}).get("unread_objects") or
+                    u.get("coverage", {}).get("error_code") or
+                    (u.get("coverage", {}).get("unmapped_glyphs") and u.get("coverage", {}).get("origin") == "native")
                     for u in document["units"])):
             result["unavailable_sources"].append({"source_id": source_id, "status": "not_eligible_for_slot_inference"})
             continue

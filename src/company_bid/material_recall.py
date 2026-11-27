@@ -27,6 +27,7 @@ class RecallOptions(BaseModel):
     read_selected_originals: bool = False
     original_ocr: dict | None = None
     max_queries: int = Field(default=12, ge=1, le=32)
+    defer_excess_queries: bool = False
     requirement_ids: list[str] | None = None
     provider: dict = Field(default_factory=dict)
     additional_evidence: list[dict] = Field(default_factory=list)
@@ -78,12 +79,23 @@ def plan_recall_scope(requirements: list, report: dict, settings: dict, handled_
     if selected is not None and (len(selected) != len(set(selected)) or any(
             rid not in reqs or routes[rid] == "outside_material_recall_scope" for rid in selected)):
         raise ProviderFailure("SEMANTIC_SELECTED_SCOPE_INVALID")
+    empty_catalog = options.defer_excess_queries and not report.get("proof_groups")
+    selected_so_far = 0
     rows = []
     for rid, route in routes.items():
         status = route
         if route == "semantic_recall_needed":
-            status = ("disabled_not_searched" if not options.enabled else
-                      "deferred_not_searched" if selected is not None and rid not in selected else "selected")
+            if not options.enabled:
+                status = "disabled_not_searched"
+            elif empty_catalog:
+                status = "no_candidate_in_frozen_catalog"
+            elif selected is not None and rid not in selected:
+                status = "deferred_not_searched"
+            elif options.defer_excess_queries and selected_so_far >= options.max_queries:
+                status = "deferred_not_searched"
+            else:
+                status = "selected"
+                selected_so_far += 1
         row = {"requirement_id": rid, "admission_route": route, "status": status}
         if rid in handled_routes:
             row["source_handling"] = copy.deepcopy(handled_routes[rid])

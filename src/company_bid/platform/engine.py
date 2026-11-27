@@ -103,6 +103,7 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
             "ocr": {**ocr, "expected_renderer_version": renderer_version()},
             "reading": {"ocr_version": DEEPSEEK_OCR_VERSION},
             "planning": {"semantic_material_recall": {"enabled": True, "read_selected_originals": True,
+                                                        "max_queries": 24, "defer_excess_queries": True,
                                                         "provider": provider, "original_ocr": ocr}},
             **({"platform_offline_version": OFFLINE_TRANSPORT_VERSION, "platform_ocr_recordings": recordings}
                if backend == "offline" else {})}

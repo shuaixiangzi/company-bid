@@ -9,7 +9,7 @@ import unicodedata
 
 from pydantic import Field, ValidationError, model_validator
 
-from .chain_purpose import DIAGNOSTIC_PURPOSES
+from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES
 from . import material_deepseek_ocr as official
 from .ocr import (DEEPSEEK_OCR_VERSION, RasterOptions, _IDENTITY, _Request, _SHA,
                   _Strict, _fail, _prepare_image, _read_source, renderer_version)
@@ -21,11 +21,12 @@ from .storage import digest
 _PURPOSE = "rich_layout_recognition"
 _PROVIDER_OPTIONS = {"engine", "endpoint", "purpose", "auth_env", "timeout_seconds", "max_attempts",
                      "max_run_calls", "max_run_usd", "reserve_usd_per_page", "expected_engine_fingerprint"}
-_TEXT_REGIONS = {"text", "title", "header", "footer", "page_number", "aside_text", "table_footnote"}
+_TEXT_REGIONS = {"text", "title", "sub_title", "header", "footer", "page_number", "aside_text",
+                 "table_footnote", "table_caption", "figure_caption", "caption", "footnote", "equation", "list"}
 _LOCAL_OUTCOMES = {"OCR_TARGET_NOT_APPROVED", "OCR_BLANK_UNCONFIRMED", "OCR_IMAGE_ONLY_UNCONFIRMED",
                    "OCR_IMAGE_REGION_REVIEW_REQUIRED", "OCR_TABLE_SOURCE_REVIEW_REQUIRED", "OCR_LAYOUT_UNSUPPORTED",
                    "OCR_LAYOUT_UNLOCATED", "OCR_CONTENT_UNREADABLE", "OCR_REVIEWED_TEXT_MISSING",
-                   "OCR_REPLAY_TARGET_NOT_BOUND"}
+                   "OCR_REPLAY_TARGET_NOT_BOUND", "OCR_MARKUP_INVALID"}
 _UNREADABLE_MARKER = re.compile(r"[\[【（(](?:无法识别|不可辨认|模糊不清|unreadable|illegible)[\]】）)]|<\?>", re.I)
 
 
@@ -144,38 +145,76 @@ def _purchase_key(request: _Request, raster: dict) -> str:
     return digest({"source_sha256": request.sha256, "location": location})
 
 
-def _reading_response(value: dict, request: _Request, required_text: list[str]) -> dict:
+def _ocr_table_block(table: dict) -> dict:
+    row_count, col_count = table["row_count"], table["column_count"]
+    rows = [["" for _ in range(col_count)] for _ in range(row_count)]
+    merges, header_rows = [], set()
+    for cell in table["cells"]:
+        r, c = cell["row"], cell["column"]
+        rows[r][c] = cell["text"]
+        if cell["rowspan"] > 1 or cell["colspan"] > 1:
+            merges.append({"row": r, "column": c, "row_span": cell["rowspan"], "col_span": cell["colspan"]})
+        if cell.get("tag") == "th":
+            header_rows.add(r)
+    return {"kind": "table", "rows": rows, "merges": merges,
+            "column_widths": [1.0] * col_count, "header_rows": sorted(header_rows)}
+
+
+def _reading_response(value: dict, request: _Request, required_text: list[str], *,
+                      automatic_production: bool = False) -> dict:
     regions = value["regions"]
-    if value["tables"] or any(region["kind"] == "table" for region in regions):
+    tables_by_region: dict[int, list[dict]] = {}
+    for table in value["tables"]:
+        tables_by_region.setdefault(table["source_region_index"], []).append(table)
+    if not automatic_production and (value["tables"] or any(region["kind"] == "table" for region in regions)):
         # Valid HTML describes proposed cell relations, with no source cell
         # boxes or widths. It cannot be used as the tender's original grid.
         _fail("OCR_TABLE_SOURCE_REVIEW_REQUIRED")
-    if not value["text"].strip():
+    if not value["text"].strip() and not (automatic_production and value["tables"]):
         _fail("OCR_IMAGE_ONLY_UNCONFIRMED" if regions and all(r["kind"] == "image" for r in regions)
               else "OCR_BLANK_UNCONFIRMED")
-    if any(region["kind"] == "image" for region in regions):
+    if not automatic_production and any(region["kind"] == "image" for region in regions):
         _fail("OCR_IMAGE_REGION_REVIEW_REQUIRED")
     if any(not region["normalized_boxes"] for region in regions):
         _fail("OCR_LAYOUT_UNLOCATED")
-    if len(regions) > 200 or any(region["kind"] not in _TEXT_REGIONS for region in regions):
+    if len(regions) > 200 or (not automatic_production and any(region["kind"] not in _TEXT_REGIONS for region in regions)):
         _fail("OCR_LAYOUT_UNSUPPORTED")
 
     blocks, seen = [], set()
     for region in regions:
+        if automatic_production and region["kind"] == "image" and not region["text"].strip():
+            continue
+        region_tables = tables_by_region.get(region["region_index"], [])
+        if automatic_production and region_tables:
+            for table in region_tables:
+                block = _ocr_table_block(table)
+                for row in block["rows"]:
+                    for cell in row:
+                        if any(marker in cell for marker in ("<｜", "｜>", "<|", "|>")) or any(
+                                c == "\ufffd" or unicodedata.category(c) in {"Cc", "Cf", "Co", "Cs"} and c not in "\t\r\n"
+                                for c in cell):
+                            _fail("OCR_CONTENT_UNREADABLE")
+                blocks.append(block)
+            continue
         text = region["text"]
         if (not text.strip() or any(marker in text for marker in ("<｜", "｜>", "<|", "|>"))
                 or _UNREADABLE_MARKER.search(text) or any(c == "\ufffd" or
                     unicodedata.category(c) in {"Cc", "Cf", "Co", "Cs"} and c not in "\t\r\n" for c in text)):
             _fail("OCR_CONTENT_UNREADABLE")
-        if len(re.findall(r"(?m)^\s*\|[^\n]+\|\s*$", text)) >= 2:
+        if not automatic_production and len(re.findall(r"(?m)^\s*\|[^\n]+\|\s*$", text)) >= 2:
             _fail("OCR_TABLE_SOURCE_REVIEW_REQUIRED")
         marker = (tuple(tuple(box) for box in region["normalized_boxes"]), text)
         if marker in seen:
             _fail("OCR_REPETITIVE_OUTPUT")
         seen.add(marker)
         blocks.append({"kind": "paragraph", "text": text})
+    if not blocks:
+        _fail("OCR_IMAGE_ONLY_UNCONFIRMED" if regions and all(r["kind"] == "image" for r in regions)
+              else "OCR_BLANK_UNCONFIRMED")
     if required_text:
-        normalized = _normalize_witness("\n".join(block["text"] for block in blocks))
+        all_texts = [block["text"] if block["kind"] == "paragraph"
+                     else "\n".join("\t".join(row) for row in block["rows"]) for block in blocks]
+        normalized = _normalize_witness("\n".join(all_texts))
         required = Counter(map(_normalize_witness, required_text))
         missing = []
         for snippet, expected in required.items():
@@ -270,10 +309,13 @@ def create_deepseek_ocr(ctx, options: dict):
                     result = _replay(ctx, recorded, image, preparation, provider, request)
                 else:
                     image_path = ctx.executor.store.resolve(image_ref["path"])
+                    automatic_production = (ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
+                                            and local.live_targets is None and local.recorded_targets is None)
                     try:
                         result = official.recognize(ctx, image_path=image_path, image_sha256=image_sha, identity=identity,
                             options=provider, purchase_key=purchase_key, operation="tender_ocr",
-                            validate_result=lambda result: _reading_response(result, request, required_text))
+                            validate_result=lambda result: _reading_response(
+                                result, request, required_text, automatic_production=automatic_production))
                     except official.MaterialDeepSeekOCRFailure as exc:
                         raise ProviderFailure(_provider_code(exc)) from None
                 checkpoint = {"identity": identity, "image": image_ref, "reply": result["tender_ocr_response"],

@@ -50,7 +50,7 @@ class _Strict(BaseModel):
 class RasterOptions(_Strict):
     render_dpi: int = Field(default=160, ge=72, le=300)
     max_image_pixels: int = Field(default=6_000_000, ge=1, le=6_000_000)
-    max_image_bytes: int = Field(default=1_500_000, ge=1, le=1_500_000)
+    max_image_bytes: int = Field(default=10_000_000, ge=1, le=20_000_000)
     max_image_edge: int = Field(default=3072, ge=1, le=3072)
     max_source_bytes: int = Field(default=150_000_000, ge=1, le=500_000_000)
 

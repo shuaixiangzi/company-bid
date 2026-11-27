@@ -260,3 +260,29 @@ def test_full_bleed_pdf_region_shares_full_page_purchase_key(monkeypatch, tmp_pa
     _, page_raster = _prepare_image(page_req, raw, RasterOptions())
     assert region_raster["region"]["clipped_bbox"] == [0.0, 0.0, 300.0, 220.0]
     assert _purchase_key(region_req, region_raster) == _purchase_key(page_req, page_raster)
+
+
+def test_default_automatic_chain_converts_validated_ocr_table_and_keeps_text_with_stamp(monkeypatch, tmp_path):
+    from company_bid.chain_purpose import DEFAULT_AUTOMATIC_CHAIN
+
+    path = pdf(tmp_path / "scan-table.pdf")
+    content = (region("第一章 技术规格书", "title", (10, 10, 900, 100))
+               + region("<table><tr><th>参数</th><th>指标</th></tr><tr><td>电压</td><td>24V</td></tr></table>",
+                        "table", (10, 120, 900, 600))
+               + region("", "image", (700, 700, 900, 900)))
+    calls = stub(monkeypatch, json_bytes(payload(content)))
+
+    def read(ctx, _):
+        return read_documents(ctx, [source(path)], {"ocr_version": DEEPSEEK_OCR_VERSION}, create_ocr(ctx, options()))
+
+    ex = Executor(tmp_path / "runtime", [NodeSpec("N1", "auto-ocr-v1", read)],
+                  {"pipeline": "automatic", "run_purpose": DEFAULT_AUTOMATIC_CHAIN, "ocr": options(), "debug_capture": True})
+    rid = ex.create_run({})
+    state = ex.execute(rid)
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    blocks = ex.output(rid)["documents"][0]["units"][0]["blocks"]
+    assert any(b["kind"] == "paragraph" and "技术规格书" in b["text"] for b in blocks)
+    tbl = next(b for b in blocks if b["kind"] == "table")
+    assert tbl["rows"] == [["参数", "指标"], ["电压", "24V"]]
+    assert tbl["header_rows"] == [0]
