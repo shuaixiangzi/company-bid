@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import warnings
 from pathlib import Path
@@ -58,7 +59,7 @@ def _serve(db: Database, host: str, port: int, *, plaintext_http: bool) -> None:
     session_secret = _required("COMPANY_BID_M2_SESSION_SECRET").encode("utf-8")
     observer = PlatformObserver(root / "observability" / "api", exporter=_trace_exporter())
     app = create_app(
-        db, Engine(db, root), staging_root=staging_root, session_secret=session_secret,
+        db, Engine.from_environment(db, root), staging_root=staging_root, session_secret=session_secret,
         secure_cookies=not plaintext_http, observer=observer,
     )
     uvicorn.run(app, host=host, port=port, access_log=False, forwarded_allow_ips="127.0.0.1")
@@ -71,6 +72,10 @@ def main() -> None:
     provision = actions.add_parser("create-user")
     provision.add_argument("username")
     provision.add_argument("--role", choices=["member", "superadmin"], default="member")
+    snapshots = actions.add_parser("import-company-snapshot")
+    snapshots.add_argument("manifest", type=Path)
+    snapshots.add_argument("--source-root", type=Path, required=True)
+    snapshots.add_argument("--actor-id", required=True)
     serve = actions.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -85,6 +90,18 @@ def main() -> None:
             return
         if args.action == "create-user":
             _create_user(db, args.username, args.role)
+            return
+        if args.action == "import-company-snapshot":
+            from uuid import UUID
+            from .library_m3 import Library, import_company_snapshot
+            from .uploads import LibraryProblem
+
+            library = Library(db, Path(_required("COMPANY_BID_M2_ROOT")))
+            try:
+                result = import_company_snapshot(library, UUID(args.actor_id).hex, args.manifest, args.source_root)
+            except LibraryProblem as problem:
+                parser.exit(1, json.dumps({"error": problem.code, "message": problem.message}, ensure_ascii=False) + "\n")
+            print(json.dumps(result, sort_keys=True))
             return
         if args.plaintext_http and args.host not in {"localhost", "127.0.0.1", "::1"}:
             parser.error("--plaintext-http requires a loopback listen address.")

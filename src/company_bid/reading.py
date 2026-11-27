@@ -416,7 +416,7 @@ def _ignored(config: ReadingConfig, source: SourceDocument, locator: str, covera
 
 def _bounded_ocr_code(value) -> str | None:
     if (isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", value) and
-            value.startswith(("PROVIDER_", "OCR_", "DIAGNOSTICS_"))):
+            value.startswith(("PROVIDER_", "OCR_", "DIAGNOSTICS_", "RUN_BUDGET_"))):
         return value
     return None
 
@@ -1312,6 +1312,8 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
         # denominator; the ledger still reports every other unresolved unit.
         code = next((gap["error_code"] for gap in gaps
                      if (gap.get("error_code") or "").startswith(("READING_NATIVE_IGNORE_", "READING_SOURCE_REVIEW_"))), None)
+        code = code or next((gap["error_code"] for gap in gaps
+                             if (gap.get("error_code") or "").startswith("RUN_BUDGET_")), None)
         code = code or next((code for gap in gaps if (code := _bounded_ocr_code(gap.get("error_code")))), None)
         if code is None:
             code = "OCR_REQUIRED" if any(gap["status"] == "needs_ocr" for gap in gaps) else "READING_INCOMPLETE"

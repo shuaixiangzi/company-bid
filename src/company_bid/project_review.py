@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import re
 from pathlib import Path
@@ -55,11 +56,12 @@ def _require(condition, code):
         raise ProviderFailure(code)
 
 
-def require_offline_writing(config):
+def require_offline_writing(config, *, platform_budgeted=False):
     # A new fork has its own run ledger. This release validates supplement
     # application with deterministic/fully replayed writing only.
     mode = config.get("provider", {"mode": "prepared"}).get("mode")
-    _require(mode in {"prepared", "diagnostic_writing_candidate_import"} or
+    platform = platform_budgeted and mode == "chat_completions" and isinstance(config.get("platform_budget"), dict)
+    _require(platform or mode in {"prepared", "diagnostic_writing_candidate_import"} or
              mode == "diagnostic_writing_commitment_partition" and
              bool(config.get("commitment_drafting", {}).get("reviewed_candidates")),
              "PROJECT_REVIEW_REQUIRES_OFFLINE_WRITING")
@@ -285,13 +287,15 @@ def export_review(executor, run_id):
             "question_count": len(form["questions"])}
 
 
-def _freeze_image(store, run_id, path):
+def _freeze_image(store, run_id, path, expected_sha256=None):
     # The CLI accepts an explicitly supplied original image. Never discover
     # evidence by traversing filesystem paths embedded in the answer JSON.
     limit = 32 * 1024 * 1024
     with Path(path).open("rb") as stream:
         content = stream.read(limit + 1)
     _require(len(content) <= limit, "PROJECT_PAYMENT_IMAGE_TOO_LARGE")
+    _require(expected_sha256 is None or hashlib.sha256(content).hexdigest() == expected_sha256,
+             "PROJECT_PAYMENT_SOURCE_HASH_MISMATCH")
     with Image.open(io.BytesIO(content)) as img:
         fmt = img.format
         _require(fmt in {"PNG", "JPEG"} and getattr(img, "n_frames", 1) == 1,
@@ -363,9 +367,10 @@ def _apply(executor, state, prepared, rows, snapshot, ref):
     return PreparedBid.model_validate(updated).model_dump(mode="json")
 
 
-def submit_answers(executor, run_id, submission, payment_proof=None):
+def submit_answers(executor, run_id, submission, payment_proof=None, *, payment_proof_sha256=None):
     state = executor.inspect(run_id)
-    require_offline_writing(state["execution_config"])
+    require_offline_writing(state["execution_config"],
+                            platform_budgeted=getattr(executor.store, "supports_budgeted_project_review", False))
     node = _checkpoint(state)
     # Authentication covers both the N3 prefix and the question generator.
     plan_output = executor.output(run_id, "N3")
@@ -392,7 +397,7 @@ def submit_answers(executor, run_id, submission, payment_proof=None):
     evidence_id = payment.get("source_ref") if isinstance(payment, dict) else None
     if payment_proof is not None:
         _require(evidence_id == UPLOAD_ALIAS, "PROJECT_PAYMENT_UPLOAD_UNBOUND")
-        proof = _freeze_image(executor.store, run_id, payment_proof)
+        proof = _freeze_image(executor.store, run_id, payment_proof, payment_proof_sha256)
         payment["source_ref"] = "F-PAYMENT-" + proof["sha256"]
     elif previous and previous["payment_proof"] and evidence_id == "F-PAYMENT-" + previous["payment_proof"]["sha256"]:
         proof = previous["payment_proof"]
@@ -418,7 +423,8 @@ def project_review_input(ctx, value):
             parent = ctx.executor.store.read_state(ctx._state["parent_run_id"])
             _require(not parent["execution_config"].get(SNAPSHOT_KEY), "PROJECT_REVIEW_STALE_DECISION")
         return value
-    require_offline_writing(ctx.execution_config)
+    require_offline_writing(ctx.execution_config,
+                            platform_budgeted=getattr(ctx.executor.store, "supports_budgeted_project_review", False))
     prepared = value["prepared"]
     rows = _rows(ctx.executor, ctx._state, prepared)
     snapshot = _read_snapshot(ctx.executor.store, ctx._state, _checkpoint(ctx._state), prepared, rows)

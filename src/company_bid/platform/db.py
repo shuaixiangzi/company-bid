@@ -19,6 +19,7 @@ from psycopg.types.json import Jsonb
 
 from ..runtime import call_budget_summary
 from ..storage import digest, json_bytes
+from .quotas import RunBudget, RunBudgetExceeded, configure_capacities
 
 
 SCHEMA = "company_bid_platform"
@@ -35,9 +36,23 @@ _PROJECT = """
 """
 _RUN = """
     SELECT r.run_id, r.project_id, r.parent_run_id, r.fork_from_node, r.config_hash,
-           r.initial_input_hash, r.node_manifest, r.trace_id, r.span_id, r.created_at,
+           r.initial_input_hash, r.node_manifest, r.trace_id, r.span_id, r.created_at, r.platform_budget,
+           r.platform_pre_writing,
            j.job_id, j.status, j.revision, j.cursor, j.pause_after, j.fencing_token,
            j.lease_expires_at, j.cancel_requested_at, j.error_code, j.updated_at,
+           CASE WHEN j.status = 'running' AND j.cancel_requested_at IS NULL AND j.lease_expires_at > clock_timestamp()
+                THEN (SELECT 'waiting_' || w.kind || '_slot' FROM work_slot_waiters w
+                      JOIN pg_stat_activity p ON p.pid = w.pid AND p.backend_start = w.backend_start
+                      WHERE w.run_id = j.run_id AND w.fencing_token = j.fencing_token ORDER BY w.ticket LIMIT 1)
+                WHEN j.status IN ('queued', 'retry_wait') AND j.available_at <= clock_timestamp()
+                AND (SELECT count(*) FROM jobs active WHERE active.status = 'running'
+                     AND active.lease_expires_at > clock_timestamp()) >=
+                    (SELECT capacity FROM platform_quota_limits WHERE kind = 'active_run')
+                THEN 'queued_active_run_slot'
+           END AS wait_reason,
+           (SELECT COALESCE(sum(extract(epoch FROM (COALESCE(a.ended_at,
+                        LEAST(clock_timestamp(), j.lease_expires_at)) - a.started_at))), 0)::double precision
+            FROM job_attempts a WHERE a.run_id = j.run_id) AS execution_seconds,
            jsonb_build_object('artifact_id', a.artifact_id, 'path', a.path, 'sha256', a.sha256,
                               'size_bytes', a.size_bytes, 'media_type', a.media_type) AS state_ref
     FROM generation_runs r
@@ -205,7 +220,7 @@ class Database:
 
     def migrate(self):
         directory = files(__package__).joinpath("migrations")
-        migrations = sorted((path for path in directory.iterdir() if re.fullmatch(r"\d{3}_[a-z_]+\.sql", path.name)),
+        migrations = sorted((path for path in directory.iterdir() if re.fullmatch(r"\d{3}_[a-z][a-z0-9_]*\.sql", path.name)),
                             key=lambda path: path.name)
         if not migrations:
             raise RuntimeError("The platform migrations are unavailable.")
@@ -227,6 +242,7 @@ class Database:
                     continue
                 connection.execute(source.decode("utf-8"), prepare=False)
                 connection.execute("INSERT INTO schema_migrations (version, sha256) VALUES (%s, %s)", (path.name, fingerprint))
+            configure_capacities(connection)
 
     def create_user(self, username, password_hash, role="member"):
         with self._transaction() as connection:
@@ -380,18 +396,29 @@ class Database:
             raise Conflict("An immutable artifact reference has changed.")
         return ref["artifact_id"]
 
-    def create_run(self, actor_id, project_id, idempotency_key, request_hash, *, state_ref, state,
-                   pause_after=None, expected_revision=None, trace_id=None, span_id=None):
+    def create_run(self, actor_id, project_id, idempotency_key, request_hash, *, state_ref=None, state=None,
+                   pause_after=None, expected_revision=None, trace_id=None, span_id=None, stage_factory=None,
+                   require_pre_writing=False, extra_input_ids=()):
         with self._transaction() as connection:
-            self._project(connection, actor_id, project_id, write=True, admin=pause_after is not None)
+            self._project(connection, actor_id, project_id, write=True)
             key_hash, replay = self._replay(connection, actor_id, project_id, idempotency_key, request_hash)
             if replay:
                 return self._run(connection, project_id, replay)
+            binder = None
+            if stage_factory is not None:
+                if state_ref is not None or state is not None:
+                    raise Conflict("Supply either a stage factory or a staged run.")
+                staged, binder = stage_factory(connection)
+                state_ref, state = staged.state_ref, staged.state
             run_id = _match(state["run_id"], _IDENTITY)
             manifest = _manifest(state)
             cursor = _cursor(state, manifest)
             parent_id = _optional(state.get("parent_run_id"), _IDENTITY)
             fork_at = _optional(state.get("fork_from_node"), _TOKEN)
+            config = state["execution_config"]
+            pre_writing = parent_id is None and pause_after == "N3" and config.get("platform_pre_writing") is True
+            if pause_after is not None and not pre_writing:
+                self._project(connection, actor_id, project_id, write=True, admin=True)
             if (state["status"] != "queued" or state["execution_attempts"] or
                     (parent_id is None and (cursor != 0 or expected_revision is not None or fork_at is not None))):
                 raise Conflict("A new run must start queued with a valid checkpoint prefix.")
@@ -400,6 +427,12 @@ class Database:
                 _revision(parent["revision"], expected_revision)
                 if cursor >= len(manifest) or cursor > parent["cursor"] or manifest[cursor]["key"] != fork_at:
                     raise Conflict("The selected fork prefix is unavailable.")
+            if require_pre_writing:
+                if (parent_id is None or parent["status"] != "paused_debug" or parent["pause_after"] != "N3" or
+                        parent["cursor"] != cursor or fork_at != "N4" or not self._run(connection, project_id, parent_id)["platform_pre_writing"]):
+                    raise Conflict("The parent has not paused at the project-information checkpoint.")
+            if extra_input_ids and (not require_pre_writing or binder is not None):
+                raise Conflict("Extra project inputs require a pre-writing fork.")
             _pause_node(pause_after, manifest, cursor)
             initial = _ref(state["initial_input_ref"])
             if initial["sha256"] != _match(state["initial_input_hash"], _HASH):
@@ -407,18 +440,26 @@ class Database:
             self._register(connection, project_id, run_id, "initial_input", initial)
             state_id = self._register(connection, project_id, run_id, "executor_state", _state_ref(state_ref, state))
             config_hash = _match(state["config_hash"], _HASH)
-            if digest(state["execution_config"]) != config_hash:
+            if digest(config) != config_hash:
                 raise Conflict("The frozen execution configuration identity is inconsistent.")
+            budget = config.get("platform_budget")
+            platform_budget = Jsonb(RunBudget.from_dict(budget).as_dict()) if budget is not None else None
             connection.execute("""INSERT INTO generation_runs (run_id, project_id, parent_run_id, fork_from_node, initial_input_artifact_id,
-                                  initial_input_hash, config_hash, node_manifest, trace_id, span_id)
-                                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                  initial_input_hash, config_hash, node_manifest, trace_id, span_id, platform_budget, platform_pre_writing)
+                                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                                (run_id, project_id, parent_id, fork_at, initial["artifact_id"], initial["sha256"],
                                 config_hash, Jsonb(manifest), _optional(trace_id, _IDENTITY),
-                                _optional(span_id, r"[0-9a-f]{16}")))
+                                _optional(span_id, r"[0-9a-f]{16}"), platform_budget, pre_writing))
             connection.execute("""INSERT INTO jobs (job_id, project_id, run_id, status, cursor, state_revision, state_artifact_id, pause_after)
                                   VALUES (%s, %s, %s, 'queued', %s, %s, %s, %s)""",
                                (uuid4().hex, project_id, run_id, cursor, _number(state["revision"]), state_id, pause_after))
             self._checkpoints(connection, project_id, run_id, state, parent_id)
+            if binder is not None:
+                binder(connection, run_id)
+            elif parent_id is not None:
+                from .library_m3 import Library
+
+                Library.inherit_run(connection, project_id, parent_id, run_id, extra_input_ids=extra_input_ids)
             self._record_command(connection, actor_id, project_id, key_hash, request_hash, run_id)
             self._audit(connection, "run.forked" if parent_id else "run.queued", actor_id=actor_id, project_id=project_id, run_id=run_id)
             return self._run(connection, project_id, run_id)
@@ -433,7 +474,15 @@ class Database:
             _revision(job["revision"], expected_revision)
             if job["status"] not in {"failed", "paused_debug", "retry_wait"}:
                 raise Conflict("This run cannot be resumed in its current state.")
+            if (job["error_code"] or "").startswith("RUN_BUDGET_"):
+                raise Conflict("The frozen run budget is exhausted. Fork from the failed node to use a new budget.")
             run = self._run(connection, project_id, run_id)
+            if run["platform_pre_writing"]:
+                if job["status"] == "paused_debug" and job["pause_after"] == "N3":
+                    raise Conflict("Submit or skip the project-information review to create the writing run.")
+                if pause_after not in {None, "N3"}:
+                    raise Conflict("The run is scheduled to pause at the project-information checkpoint.")
+                pause_after = "N3"
             _pause_node(pause_after, run["node_manifest"], job["cursor"])
             connection.execute("""UPDATE jobs SET status = 'queued', pause_after = %s, auto_retry_count = 0,
                                   available_at = clock_timestamp(), error_code = NULL, revision = revision + 1,
@@ -461,9 +510,10 @@ class Database:
     @staticmethod
     def _close_attempt(connection, job, status, error_code=None):
         identity = (job["run_id"], job["fencing_token"])
-        connection.execute("""UPDATE job_attempts SET status = %s, error_code = %s, ended_at = clock_timestamp()
+        connection.execute("""UPDATE job_attempts SET status = %s, error_code = %s,
+                              ended_at = LEAST(clock_timestamp(), %s::timestamptz)
                               WHERE run_id = %s AND fencing_token = %s AND status = 'running'""",
-                           (status, error_code, *identity))
+                           (status, error_code, job["lease_expires_at"], *identity))
         connection.execute("""UPDATE node_attempts SET status = 'interrupted', error_code = %s, ended_at = clock_timestamp()
                               WHERE run_id = %s AND fencing_token = %s AND status = 'running'""",
                            (error_code or "ATTEMPT_CLOSED", *identity))
@@ -484,6 +534,12 @@ class Database:
         # Each iteration releases its row lock before selecting another job.
         for _ in range(8):
             with self._transaction() as connection:
+                capacity = connection.execute("""SELECT capacity FROM platform_quota_limits
+                    WHERE kind = 'active_run' FOR UPDATE""").fetchone()["capacity"]
+                active = connection.execute("""SELECT count(*) AS n FROM jobs
+                    WHERE status = 'running' AND lease_expires_at > clock_timestamp()""").fetchone()["n"]
+                if active >= capacity:
+                    return None
                 job = connection.execute("""SELECT j.* FROM jobs j
                     WHERE (status IN ('queued', 'retry_wait') AND available_at <= clock_timestamp())
                        OR (status = 'running' AND lease_expires_at <= clock_timestamp())
@@ -532,6 +588,7 @@ class Database:
     def heartbeat(self, claim, lease_seconds):
         seconds = self._lease_duration(lease_seconds)
         with self._transaction() as connection:
+            connection.execute("SELECT capacity FROM platform_quota_limits WHERE kind = 'active_run' FOR SHARE")
             self._fence(connection, claim)
             connection.execute("UPDATE jobs SET lease_expires_at = clock_timestamp() + make_interval(secs => %s) WHERE job_id = %s",
                                (seconds, claim.job_id))
@@ -542,6 +599,70 @@ class Database:
             if job["cancel_requested_at"] is None:
                 raise Conflict("Cancellation has not been requested.")
             self._release(connection, job, "cancelled", error_code="CANCEL_REQUESTED")
+
+    @staticmethod
+    def _remaining_execution(connection, job, budget):
+        if budget is None:
+            return math.inf
+        elapsed = connection.execute("""SELECT COALESCE(sum(extract(epoch FROM
+            (COALESCE(ended_at, clock_timestamp()) - started_at))), 0)::double precision AS seconds
+            FROM job_attempts WHERE run_id = %s""", (job["run_id"],)).fetchone()["seconds"]
+        remaining = budget.max_execution_seconds - elapsed
+        if remaining <= 0:
+            raise RunBudgetExceeded("RUN_BUDGET_EXECUTION_SECONDS")
+        return remaining
+
+    @staticmethod
+    def _run_budget(connection, run_id):
+        value = connection.execute("SELECT platform_budget FROM generation_runs WHERE run_id = %s",
+                                   (run_id,)).fetchone()["platform_budget"]
+        return RunBudget.from_dict(value) if value is not None else None
+
+    def remaining_execution(self, claim):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim)
+            return self._remaining_execution(connection, job, self._run_budget(connection, claim.run_id))
+
+    def check_provider_budget(self, claim, kind, estimated_upper_usd):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim)
+            budget = self._run_budget(connection, claim.run_id)
+            if budget is None:
+                return
+            self._remaining_execution(connection, job, budget)
+            used = connection.execute("""SELECT count(*) FILTER (WHERE call_kind = %s) AS calls,
+                    COALESCE(sum(COALESCE(known_usage_cost_estimate_usd, estimated_upper_usd)), 0) AS costs
+                    FROM provider_call_attempts WHERE run_id = %s""", (kind, claim.run_id)).fetchone()
+            model = kind == "model"
+            if used["calls"] >= (budget.max_model_calls if model else budget.max_ocr_pages):
+                raise RunBudgetExceeded("RUN_BUDGET_MODEL_CALLS" if model else "RUN_BUDGET_OCR_PAGES")
+            if used["costs"] + estimated_upper_usd > budget.max_estimated_usd:
+                raise RunBudgetExceeded("RUN_BUDGET_ESTIMATED_USD")
+
+    def start_provider_transport(self, claim, call_id, attempt, simulated):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim)
+            self._remaining_execution(connection, job, self._run_budget(connection, claim.run_id))
+            row = connection.execute("""UPDATE provider_call_attempts p
+                SET transport_started_at = clock_timestamp(), simulated = %s
+                FROM node_attempts n
+                WHERE p.run_id = %s AND p.call_id = %s AND p.call_attempt = %s
+                  AND n.run_id = p.run_id AND n.attempt_id = p.node_attempt_id AND n.fencing_token = %s
+                  AND p.transport_started_at IS NULL RETURNING p.call_id""",
+                                     (simulated, claim.run_id, call_id, attempt, claim.fencing_token)).fetchone()
+            if row is None:
+                raise Conflict("Provider dispatch requires one unstarted reservation under the current lease.")
+
+    def finish_provider_transport(self, claim, call_id, attempt, status):
+        with self._transaction() as connection:
+            self._fence(connection, claim, cancelling=True)
+            connection.execute("""UPDATE provider_call_attempts p
+                SET transport_finished_at = clock_timestamp(), transport_status = %s
+                FROM node_attempts n
+                WHERE p.run_id = %s AND p.call_id = %s AND p.call_attempt = %s
+                  AND n.run_id = p.run_id AND n.attempt_id = p.node_attempt_id AND n.fencing_token = %s
+                  AND p.transport_started_at IS NOT NULL AND p.transport_finished_at IS NULL""",
+                               (status, claim.run_id, call_id, attempt, claim.fencing_token))
 
     def _checkpoints(self, connection, project_id, run_id, state, parent_id):
         expected = state["initial_input_hash"]
@@ -666,18 +787,20 @@ class Database:
             usage = item.get("usage", {})
             connection.execute("""INSERT INTO provider_call_attempts (run_id, call_id, call_attempt, node_attempt_id, unit_attempt_id,
                     reserved_at, estimated_upper_usd, settlement_status, known_usage_cost_estimate_usd,
-                    input_tokens, output_tokens, total_tokens, response_sha256)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    input_tokens, output_tokens, total_tokens, response_sha256, call_kind)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (run_id, call_id, call_attempt) DO UPDATE SET settlement_status = EXCLUDED.settlement_status,
                     known_usage_cost_estimate_usd = EXCLUDED.known_usage_cost_estimate_usd, input_tokens = EXCLUDED.input_tokens,
                     output_tokens = EXCLUDED.output_tokens, total_tokens = EXCLUDED.total_tokens, response_sha256 = EXCLUDED.response_sha256
                 WHERE provider_call_attempts.settlement_status = 'reserved_unknown_actual_cost'
                     AND provider_call_attempts.node_attempt_id = EXCLUDED.node_attempt_id
-                    AND provider_call_attempts.estimated_upper_usd = EXCLUDED.estimated_upper_usd""",
+                    AND provider_call_attempts.estimated_upper_usd = EXCLUDED.estimated_upper_usd
+                    AND provider_call_attempts.call_kind = EXCLUDED.call_kind""",
                 (run_id, item["call_id"], item["call_attempt"], item["node_attempt_id"], item.get("unit_attempt_id"),
                  _timestamp(item["reserved_at"]), Decimal(item["estimated_upper_usd"]),
                  item.get("settlement_status", "reserved_unknown_actual_cost"), item.get("known_usage_cost_estimate_usd"),
-                 usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens"), item.get("response_sha256")))
+                 usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens"), item.get("response_sha256"),
+                 item.get("call_kind", "model")))
 
     def _persist(self, connection, job, state_ref, state, status):
         run = self._run(connection, job["project_id"], job["run_id"])
@@ -691,6 +814,8 @@ class Database:
         revision = _number(state["revision"])
         if revision <= job["state_revision"] or cursor < job["cursor"]:
             raise Conflict("Executor progress cannot rewind or replace a snapshot.")
+        if run["platform_budget"] is not None and (cursor > job["cursor"] or status in {"succeeded", "paused_debug"}):
+            self._remaining_execution(connection, job, RunBudget.from_dict(run["platform_budget"]))
         if status == "succeeded" and cursor != len(run["node_manifest"]):
             raise Conflict("All frozen nodes must succeed before publication.")
         if status == "paused_debug" and (cursor == 0 or run["node_manifest"][cursor - 1]["key"] != job["pause_after"]):

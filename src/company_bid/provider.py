@@ -289,8 +289,12 @@ class ChatProposalProvider:
         """
         from .runtime import (ProviderBudgetLedgerError, ProviderBudgetPersistenceError,
                               ProviderUsageSettlementError, _valid_usage, usage_cost_estimate)
+        from .platform.quotas import RunBudgetExceeded, work_slot
 
-        secret = os.environ.get(self.config.auth_env, "")
+        store = getattr(getattr(ctx, "executor", None), "store", None)
+        adapter = getattr(store, "model_transport", None)
+        transport = self.transport if adapter is None else adapter
+        secret = os.environ.get(self.config.auth_env, "") if adapter is None else "platform-offline-test-credential"
         if not secret:
             raise ProviderFailure("PROVIDER_CREDENTIAL_MISSING")
         payload = build_json_request(self.config, user_input, system_prompt, image)
@@ -309,7 +313,7 @@ class ChatProposalProvider:
         call_id = uuid.uuid4().hex
         from .unit_concurrency import model_request_slot
         for attempt in range(1, self.config.max_attempts + 1):
-            with model_request_slot(ctx) as release_slot:
+            with model_request_slot(ctx) as release_slot, work_slot("model", ctx=ctx) as slot:
                 metadata = {"call_id": call_id, "call_attempt": attempt,
                             "provider": "opencode_go" if headers is not None else "chat_completions",
                             "unit_id": unit_id, "operation": task_type,
@@ -338,12 +342,13 @@ class ChatProposalProvider:
                     ctx.call_event("call.started", metadata)
                     try:
                         try:
-                            if headers is None:
-                                response = self.transport(self.config.endpoint, payload, secret, self.config.timeout_seconds)
-                            else:
-                                response = self.transport(self.config.endpoint, payload, secret, self.config.timeout_seconds, headers=headers)
+                            kwargs = {} if headers is None else {"headers": headers}
+                            response = slot.transport(call_id, attempt, transport, self.config.endpoint,
+                                                      payload, secret, slot.timeout(self.config.timeout_seconds),
+                                                      simulated=adapter is not None, **kwargs)
                         finally:
                             # Release before source validation can await prior windows.
+                            slot.release()
                             release_slot()
                         raw_body = response if isinstance(response, bytes) else None
                         if isinstance(response, bytes):
@@ -467,7 +472,8 @@ class ChatProposalProvider:
                             code, retryable = "DIAGNOSTICS_CAPTURE_FAILED", False
                     except ProviderFailure as error:
                         code = error.error_code
-                    except (ProviderUsageSettlementError, ProviderBudgetPersistenceError, ProviderBudgetLedgerError) as error:
+                    except (ProviderUsageSettlementError, ProviderBudgetPersistenceError, ProviderBudgetLedgerError,
+                            RunBudgetExceeded) as error:
                         code = error.code
                     except (ValidationError, ValueError, KeyError, TypeError, AttributeError) as error:
                         code = "PROVIDER_SCHEMA_INVALID"

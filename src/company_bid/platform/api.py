@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,7 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -43,6 +44,7 @@ CommandKey = Annotated[
 ]
 _MAX_REQUEST_SIZE = 16 * 1024
 _MAX_FIXTURE_SIZE = 1024 * 1024
+_UPLOAD_PATH = re.compile(r"/(?:projects/[^/]+/inputs|company/materials(?:/[^/]+/versions)?)$")
 _DELIVERY_NAMES = {
     "bid_docx": "投标文件.docx",
     "issues_docx": "待补清单.docx",
@@ -69,8 +71,23 @@ class EditProject(NewProject):
 
 
 class StartRun(RequestBody):
-    fixture_id: OpaqueID
+    fixture_id: OpaqueID | None = None
+    tender_input_id: OpaqueID | None = None
+    supplement_input_ids: list[OpaqueID] = Field(default_factory=list, max_length=32)
+    pause_before_writing: bool = False
     stop_after_node: NodeKey | None = None
+
+    @model_validator(mode="after")
+    def validate_run_mode(self):
+        if bool(self.fixture_id) == bool(self.tender_input_id):
+            raise ValueError("需要且仅允许一种招标输入")
+        if self.fixture_id and (self.pause_before_writing or self.supplement_input_ids):
+            raise ValueError("模拟任务不支持项目补充资料或写标前核对")
+        if self.tender_input_id and self.stop_after_node is not None:
+            raise ValueError("正式任务使用写标前核对接口")
+        if len(self.supplement_input_ids) != len(set(self.supplement_input_ids)):
+            raise ValueError("项目补充资料不得重复")
+        return self
 
 
 class RunCommand(RequestBody):
@@ -116,6 +133,7 @@ def _run_view(row: dict) -> dict:
     view = _public_fields(
         row, "project_id", "run_id", "job_id", "parent_run_id", "fork_from_node", "status", "revision",
         "cursor", "pause_after", "cancel_requested_at", "error_code", "created_at", "updated_at",
+        "wait_reason", "execution_seconds", "platform_budget",
     )
     keys = [node["key"] for node in row["node_manifest"]]
     cursor = row["cursor"]
@@ -189,6 +207,13 @@ class _BoundedRequestBody:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
+        if scope["method"] == "POST" and _UPLOAD_PATH.fullmatch(scope["path"]) and any(
+            key == b"content-type" and value.lower().startswith(b"multipart/form-data;")
+            for key, value in scope.get("headers", ())
+        ):
+            # These routes run the streaming upload parser and byte limiter.
+            await self._app(scope, receive, send)
+            return
         size = 0
 
         async def bounded_receive():
@@ -211,6 +236,11 @@ def create_app(
     secure_cookies: bool = True,
     observer: PlatformObserver | None = None,
 ) -> FastAPI:
+    from .library_api import install_library_routes
+    from .library_m3 import Library
+    from .run_api_m3 import register_pre_writing, result_view
+
+    library = Library(db, engine.store.root)
     staging_root = Path(staging_root).resolve()
     signer = SessionSigner(session_secret.encode("utf-8") if isinstance(session_secret, str) else session_secret)
     cookie_name = f"__Host-{SESSION_COOKIE}" if secure_cookies else SESSION_COOKIE
@@ -375,9 +405,20 @@ def create_app(
         previous = db.command_replay(actor["user_id"], project_id, key, request_hash)
         if previous is not None:
             return _run_result(request, previous)
-        initial_input = _read_fixture(staging_root, actor["user_id"], body.fixture_id)
-        staged = engine.stage_new(initial_input)
         trace_id, span_id = getattr(request.state, "trace_ids", (None, None))
+        if body.tender_input_id:
+            def stage_factory(connection):
+                frozen = library.freeze_for_run(connection, actor["user_id"], project_id,
+                                                body.tender_input_id, body.supplement_input_ids)
+                staged = engine.stage_new(frozen.initial_input, pause_before_writing=body.pause_before_writing)
+                return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
+
+            return _run_result(request, db.create_run(
+                actor["user_id"], project_id, key, request_hash, stage_factory=stage_factory,
+                pause_after="N3" if body.pause_before_writing else None, trace_id=trace_id, span_id=span_id,
+            ))
+        initial_input = _read_fixture(staging_root, actor["user_id"], body.fixture_id)
+        staged = engine.stage_new(initial_input, fixture=True)
         return _run_result(request, db.create_run(
             actor["user_id"], project_id, key, request_hash, state_ref=staged.state_ref,
             state=staged.state, pause_after=body.stop_after_node, trace_id=trace_id, span_id=span_id,
@@ -385,7 +426,10 @@ def create_app(
 
     @app.get("/projects/{project_id}/runs/{run_id}")
     def run(request: Request, project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(current_user)):
-        return _run_result(request, db.get_run(actor["user_id"], project_id, run_id))
+        row = db.get_run(actor["user_id"], project_id, run_id)
+        result = _run_result(request, row)
+        result.update(result_view(db, engine, actor["user_id"], row))
+        return result
 
     @app.post("/projects/{project_id}/runs/{run_id}/cancel")
     def cancel(
@@ -494,4 +538,6 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="diagnostic"'},
         )
 
+    install_library_routes(app, library, current_user)
+    register_pre_writing(app, db, engine, library, current_user, owned_project)
     return app

@@ -1,0 +1,115 @@
+"""HTTP endpoints for the M3 company library and uploaded project files."""
+
+from __future__ import annotations
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from .library_m3 import Library, MaterialPatch, MaterialWrite, ProfileWrite
+from .uploads import LibraryProblem, stream_upload
+
+
+def _opaque_id(value):
+    return UUID(value).hex
+
+
+OpaqueId = Annotated[str, BeforeValidator(_opaque_id)]
+_UPLOAD_SCHEMA = {
+    "requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        "type": "object", "properties": {"file": {"type": "string", "format": "binary"},
+                                         "metadata": {"type": "string", "description": "资料元数据 JSON"}},
+        "required": ["file", "metadata"],
+    }}}},
+}
+_INPUT_SCHEMA = {
+    "requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        "type": "object", "properties": {"file": {"type": "string", "format": "binary"},
+                                         "purpose": {"type": "string", "enum": ["tender", "supplement"]}},
+        "required": ["file", "purpose"],
+    }}}},
+}
+
+
+class IngestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int | None = Field(None, ge=1, le=2**31 - 1)
+
+
+def install_library_routes(app: FastAPI, library: Library, current_user):
+    router = APIRouter()
+
+    @app.exception_handler(LibraryProblem)
+    async def library_error(_, exc: LibraryProblem):
+        return JSONResponse(
+            {"detail": exc.code, "error": {"code": exc.code, "message": exc.message}},
+            status_code=exc.status,
+        )
+
+    @router.get("/company/profile")
+    def company_profile(actor: dict = Depends(current_user)):
+        return library.profile(actor["user_id"])
+
+    @router.put("/company/profile")
+    def revise_company_profile(body: ProfileWrite, actor: dict = Depends(current_user)):
+        return library.put_profile(actor["user_id"], body)
+
+    @router.get("/company/materials")
+    def materials(actor: dict = Depends(current_user)):
+        return library.materials(actor["user_id"])
+
+    async def save_material(request, actor_id, material_id=None):
+        await run_in_threadpool(library.require_admin, actor_id)
+        async with stream_upload(request, library.temporary_root, fields=frozenset({"metadata"}),
+                                 max_bytes=library.max_upload_bytes) as (incoming, values):
+            try:
+                metadata = MaterialWrite.model_validate_json(values["metadata"])
+            except (KeyError, ValidationError) as exc:
+                raise LibraryProblem("upload_invalid_metadata") from exc
+            row, _ = await run_in_threadpool(
+                library.add_material, actor_id, incoming, metadata, material_id=material_id,
+            )
+            return row
+
+    @router.post("/company/materials", status_code=201, openapi_extra=_UPLOAD_SCHEMA)
+    async def new_material(request: Request, actor: dict = Depends(current_user)):
+        return await save_material(request, actor["user_id"])
+
+    @router.get("/company/materials/{material_id}")
+    def material(material_id: OpaqueId, actor: dict = Depends(current_user)):
+        return library.material(actor["user_id"], material_id)
+
+    @router.patch("/company/materials/{material_id}")
+    def revise_material(material_id: OpaqueId, body: MaterialPatch, actor: dict = Depends(current_user)):
+        return library.edit_material(actor["user_id"], material_id, body)
+
+    @router.post("/company/materials/{material_id}/versions", status_code=201, openapi_extra=_UPLOAD_SCHEMA)
+    async def upload_version(request: Request, material_id: OpaqueId, actor: dict = Depends(current_user)):
+        return await save_material(request, actor["user_id"], material_id=material_id)
+
+    @router.post("/company/materials/{material_id}/ingest", status_code=202)
+    def ingest(material_id: OpaqueId, body: IngestRequest | None = None, actor: dict = Depends(current_user)):
+        return library.queue_ingest(actor["user_id"], material_id, body.version if body else None)
+
+    @router.get("/projects/{project_id}/inputs")
+    def inputs(project_id: OpaqueId, actor: dict = Depends(current_user)):
+        return library.inputs(actor["user_id"], project_id)
+
+    @router.post("/projects/{project_id}/inputs", status_code=201, openapi_extra=_INPUT_SCHEMA)
+    async def upload_input(request: Request, project_id: OpaqueId, actor: dict = Depends(current_user)):
+        await run_in_threadpool(library.require_project_owner, actor["user_id"], project_id)
+        async with stream_upload(request, library.temporary_root, fields=frozenset({"purpose"}),
+                                 max_bytes=library.max_upload_bytes) as (incoming, values):
+            return await run_in_threadpool(library.add_input, actor["user_id"], project_id, incoming,
+                                           values.get("purpose"))
+
+    @router.delete("/projects/{project_id}/inputs/{input_id}", status_code=204)
+    def delete_input(project_id: OpaqueId, input_id: OpaqueId, actor: dict = Depends(current_user)):
+        library.delete_input(actor["user_id"], project_id, input_id)
+        return Response(status_code=204)
+
+    app.include_router(router)

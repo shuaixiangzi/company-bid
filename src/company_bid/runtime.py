@@ -383,7 +383,8 @@ class NodeContext:
     @_admission_serialized
     def reserve_call(self, call_id: str, call_attempt: int, estimated_upper_usd,
                      max_run_usd: float, max_run_calls: int, *, input_usd_per_million=None,
-                     output_usd_per_million=None, unit_id: str | None = None, input_hash: str | None = None) -> None:
+                     output_usd_per_million=None, unit_id: str | None = None, input_hash: str | None = None,
+                     call_kind: str = "model") -> None:
         """Durably reserve BEFORE an actual request; unknown cost stays reserved.
 
         This operates under execute's OS lock. It is an M1 local budget guard,
@@ -402,6 +403,17 @@ class NodeContext:
                 raise ValueError
         except (InvalidOperation, ValueError, TypeError) as exc:
             raise ProviderBudgetError("Invalid local provider budget.") from exc
+        quota = getattr(self.executor.store, "quota", None)
+        if quota is not None:
+            if call_kind not in {"model", "ocr"}:
+                raise ProviderBudgetError("Invalid provider call kind.")
+            quota.before_call(call_kind, estimate)
+            # The legacy ledger validates one shared ceiling. Platform callers
+            # have separate authoritative model and OCR limits in PostgreSQL.
+            platform_budget = self.execution_config.get("platform_budget")
+            if platform_budget is not None:
+                max_run_calls = max(max_run_calls, platform_budget["max_model_calls"] + platform_budget["max_ocr_pages"])
+                limit = max(limit, Decimal(platform_budget["max_estimated_usd"]))
         budget = self._state.setdefault("call_budget", {"max_run_usd": str(limit), "max_run_calls": max_run_calls,
                                                         "reserved_upper_usd": "0", "reservation_count": 0, "reservations": []})
         if Decimal(budget["max_run_usd"]) != limit or budget["max_run_calls"] != max_run_calls:
@@ -432,6 +444,8 @@ class NodeContext:
                                        "unit_id": unit_id, "unit_attempt_id": self._active_unit.get("unit_attempt_id"),
                                        "input_hash": input_hash, "input_usd_per_million": rates[0], "output_usd_per_million": rates[1],
                                        "settlement_status": "reserved_unknown_actual_cost"})
+        if quota is not None:
+            changed["reservations"][-1]["call_kind"] = call_kind
         self._commit_call_budget(changed)
         self.call_event("call.reserved", {"call_id": call_id, "call_attempt": call_attempt,
                                           "count": changed["reservation_count"], "status": "admitted"})

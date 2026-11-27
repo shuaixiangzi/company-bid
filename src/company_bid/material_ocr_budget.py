@@ -61,7 +61,8 @@ def _prior_tender_reservation(store, pointer, purchase_key):
             not isinstance(pointer.get('call_id'), str) or not re.fullmatch(r'[0-9a-f]{32}', pointer['call_id']) or
             not isinstance(pointer.get('input_hash'), str) or not re.fullmatch(r'[0-9a-f]{64}', pointer['input_hash'])):
         raise ValueError('Invalid purchase intent.')
-    state = store.read_state(pointer['run_id'])
+    read_state = getattr(store, 'read_purchase_state', store.read_state)
+    state = read_state(pointer['run_id'])
     budget = state.get('call_budget', {})
     call_budget_summary(budget)
     call_id = pointer['call_id']
@@ -113,7 +114,7 @@ def reserve_tender_ocr(ctx, purchase_key, call_id, config, *, input_hash):
                                        'purchase_key': purchase_key, 'run_id': ctx.run_id,
                                        'call_id': call_id, 'input_hash': input_hash})
             ctx.reserve_call(call_id, 1, config['reserve_usd_per_page'], config['max_run_usd'],
-                             config['max_run_calls'], input_hash=input_hash)
+                             config['max_run_calls'], input_hash=input_hash, call_kind='ocr')
     except RunLockedError:
         raise ProviderFailure('OCR_PURCHASE_ADMISSION_BUSY') from None
     except (ProviderBudgetLedgerError, StorageError, OSError, ValueError, TypeError, KeyError):

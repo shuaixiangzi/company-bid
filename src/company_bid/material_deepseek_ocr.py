@@ -263,10 +263,21 @@ def _unique_json_object(pairs):
 def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_reference=None,
               purchase_key=None, operation="material_ocr", validate_result=None):
     """One request, durable reservation and capture; errors always propagate."""
+    from .platform.quotas import work_slot
+
+    with work_slot("ocr", ctx=ctx) as slot:
+        return _recognize(ctx, image_path, image_sha256, identity, options, numeric_reference,
+                          purchase_key, operation, validate_result, slot)
+
+
+def _recognize(ctx, image_path, image_sha256, identity, options, numeric_reference,
+               purchase_key, operation, validate_result, slot):
     preflight = uuid.uuid4().hex
     tender = operation == "tender_ocr"
     base = {"provider": "deepseek_official_ocr", "operation": "tender_ocr" if tender else "material_ocr"}
     secret = ""
+    store = getattr(getattr(ctx, "executor", None), "store", None)
+    adapter = getattr(store, "ocr_transport", None)
     try:
         _require(tender and isinstance(purchase_key, str) and _SHA.fullmatch(purchase_key) and callable(validate_result)
                  or operation == "material_ocr" and purchase_key is None and validate_result is None,
@@ -275,7 +286,7 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
         fingerprint = engine_fingerprint(config)
         _require(isinstance(identity, dict) and len(json_bytes(identity)) <= 65536
                  and identity.get("image_sha256") == image_sha256, "MATERIAL_OCR_IDENTITY_INVALID")
-        secret = os.environ.get(config["auth_env"], "")
+        secret = os.environ.get(config["auth_env"], "") if adapter is None else "platform-offline-test-credential"
         _require(15 < len(secret) < 512 and not any(c.isspace() for c in secret), "MATERIAL_OCR_CREDENTIAL_MISSING")
         _capture(ctx, "ocr-preflight-" + preflight, {"identity": identity, "options": config,
                  "image_sha256": image_sha256, "numeric_reference": numeric_reference}, secret)
@@ -297,7 +308,7 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
             reserve_tender_ocr(ctx, purchase_key, call_id, config, input_hash=request["body_sha256"])
         else:
             ctx.reserve_call(call_id, 1, config["reserve_usd_per_page"], config["max_run_usd"], config["max_run_calls"],
-                             input_hash=request["body_sha256"])
+                             input_hash=request["body_sha256"], call_kind="ocr")
     except Exception as exc:
         failure = _failure(exc, "MATERIAL_OCR_PREFLIGHT_FAILED")
         try:
@@ -309,6 +320,7 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
         raise failure from None
 
     metadata = {**base, "call_id": call_id, "call_attempt": 1, "input_hash": request["body_sha256"], "usage_status": "unknown"}
+    response_usage_status = "simulated" if adapter is not None else "not_token_billed"
     start = time.monotonic()
     with ctx.call_span(metadata) as span:
         context = span.get_span_context()
@@ -316,7 +328,15 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
         ctx.call_event("call.started", metadata)
         status, raw, payload, fee = None, None, None, None
         try:
-            status, headers, raw = _transport(body, media, secret, config["timeout_seconds"])
+            try:
+                transport = _transport if adapter is None else adapter
+                kwargs = {} if adapter is None else {"identity": identity, "image": image, "width": width,
+                                                     "height": height, "purpose": config["purpose"]}
+                status, headers, raw = slot.transport(call_id, 1, transport, body, media, secret,
+                                                      slot.timeout(config["timeout_seconds"]), simulated=adapter is not None,
+                                                      **kwargs)
+            finally:
+                slot.release()
             _require(type(status) is int and isinstance(headers, dict) and isinstance(raw, bytes), "MATERIAL_OCR_TRANSPORT_CONTRACT_INVALID")
             metadata["output_hash"] = hashlib.sha256(raw).hexdigest()
             if len(raw) <= MAX_RESPONSE_BYTES:
@@ -335,6 +355,9 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
                        "fee_status": "estimated_returned_pages" if fee is not None else "unknown_reservation_retained",
                        "reserve_usd_retained": config["reserve_usd_per_page"], "usd_is_fx_conversion": False,
                        "token_usage_is_billing": False, "provider_invoice": False, "pricing_source_url": PRICE_SOURCE}
+            if adapter is not None:
+                billing.update(provider_returned_pages=None, official_page_fee_estimate_cny=None,
+                               fee_status="not_incurred_simulated", simulated_returned_pages=fee)
             _capture(ctx, "response-" + call_id, {"call_id": call_id, "http_status": status,
                      "headers": headers, "raw_response_ref": raw_ref, "raw_received_sha256": metadata["output_hash"],
                      "raw_capture_status": "credential_echo_redacted" if secret_echo else "truncated" if len(raw) > MAX_RESPONSE_BYTES else "captured",
@@ -351,13 +374,13 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
             final_path, final_bytes, _, _ = _image(path, image_sha256)
             _require(final_path == path and final_bytes == image, "MATERIAL_OCR_IMAGE_CHANGED_DURING_CALL")
             result.update(billing=billing, response_raw_ref=raw_ref, response_raw_sha256=metadata["output_hash"],
-                          actual_external_call=True, response_reused=False, local_fallback=False)
+                          actual_external_call=adapter is None, response_reused=False, local_fallback=False)
             if tender:
                 result["tender_ocr_response"] = validate_result(result)
             _capture(ctx, "validation-" + call_id, {"call_id": call_id, "validation_status": "passed",
                      "validated_output": result, "validated_output_hash": digest(result)}, secret)
             metadata.update(http_status=status, elapsed_ms=round((time.monotonic() - start) * 1000),
-                            validation_status="passed", usage_status="not_token_billed")
+                            validation_status="passed", usage_status=response_usage_status)
             span.set_attributes(metadata)
             ctx.call_event("call.completed", metadata)
             return result
@@ -367,13 +390,15 @@ def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_refer
                 _capture(ctx, "validation-" + call_id, {"call_id": call_id, "validation_status": "failed",
                          "error_code": failure.code, "error_class": type(exc).__name__, "details": failure.details,
                          "http_status": status, "raw_response_available": raw is not None,
-                         "fee_pages": fee, "reserve_usd_retained": config["reserve_usd_per_page"],
+                         "fee_pages": fee if adapter is None else None, "reserve_usd_retained": config["reserve_usd_per_page"],
+                         **({"simulated_returned_pages": fee} if adapter is not None else {}),
                          "server_completion": "unknown" if status is None else "response_received",
                          "automatic_retry": False, "local_fallback": False}, secret)
             except MaterialDeepSeekOCRFailure as capture_error:
                 failure = capture_error
             metadata.update(elapsed_ms=round((time.monotonic() - start) * 1000), error_code=failure.code,
-                            validation_status="failed", usage_status="unknown" if fee is None else "not_token_billed")
+                            validation_status="failed",
+                            usage_status="unknown" if adapter is None and fee is None else response_usage_status)
             if status is not None:
                 metadata["http_status"] = status
             span.set_attributes(metadata)

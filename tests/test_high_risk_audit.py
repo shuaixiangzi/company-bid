@@ -62,6 +62,22 @@ def run(data, reqs, plan, **options):
     return run_high_risk_audit(ctx, data, outline, reqs, plan, **options)
 
 
+def test_submission_material_recall_ignores_generic_form_issue():
+    quote = "投标文件递交方式：送达216室或邮寄，现场代表须携带营业执照及身份证。"
+    data = qualification_source(paragraph("delivery", quote))
+    req = requirement(data, "delivery", "R-DELIVERY", category="commercial", mode="procedure")
+    plan = plan_for(req)
+    plan["prepared"]["review_actions"] = [{"action_id": "P-DELIVERY", "requirement_refs": ["R-DELIVERY"],
+                                             "source_requirement": quote, "instruction": "按原文办理"}]
+    issue, = plan["prepared"]["issues"]
+    issue.update(title="指定授权书待填写", action="核查签署人与格式")
+    findings = run(data, [req], plan)["findings"]
+    assert any(row["quote"] == quote and row["status"] == "weakly_covered" for row in findings)
+    issue.update(title="核对递交", action=quote)
+    findings = run(data, [req], plan)["findings"]
+    assert not any(row["quote"] == quote for row in findings)
+
+
 def test_independent_numbered_qualification_deletion_is_a_critical_gap():
     data = qualification_source()
     a = requirement(data, "independent", "R-A")

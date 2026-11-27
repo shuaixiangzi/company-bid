@@ -11,12 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .document_map import DocumentMapV1
 from .grounding import _compact as _compact_with_offsets, match_grounded_span_normalized
-from .high_risk_source_scan import native_evaluation_scope, scan_high_risk_sources
+from .high_risk_source_scan import covers_submission, native_evaluation_scope, scan_high_risk_sources
 from .source_item_review import _citation_ranges
 from .storage import digest
 
 
-AUDIT_VERSION = "high-risk-audit-v7"
+AUDIT_VERSION = "high-risk-audit-v8"
 AUDIT_UNIT = "n3-high-risk-audit"
 EXTRACT_TASK = "extract_high_risk_checklist"
 VERIFY_TASK = "verify_high_risk_equivalence"
@@ -572,6 +572,10 @@ def _compatible_placement(item, requirement, placements, *, ranges=None):
     verified = []
     for placement in placements:
         if placement["kind"] not in actionable:
+            continue
+        if item["risk_type"] == "disqualification_gate" and not covers_submission(
+            " ".join(location["clause_quote"] for location in item["locations"]), placement.get("evidence"),
+        ):
             continue
         if row_topic or gate_term:
             evidence = (_topic_text(value) for value in placement.get("evidence", ()))

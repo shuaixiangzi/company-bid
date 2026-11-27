@@ -1,6 +1,7 @@
 """Live N4 writing contract over the shared provider transport."""
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import Field, JsonValue, ValidationError
@@ -8,6 +9,73 @@ from pydantic import Field, JsonValue, ValidationError
 from .models import ProposalContent, WritingTask
 from .provider import ChatProposalProvider, validate_writing_context
 from .writing_prompt import WRITING_COVERAGE_PROMPT, WRITING_COVERAGE_PROMPT_VERSION
+
+
+_PROOF_TOPICS = {
+    "一般诚信评分": re.compile(r"一般(?:行政处罚|违法失信)|(?:诚信|信用)(?:情况|记录|信息|评分)"),
+    "业绩评分": re.compile(r"(?:同类|类似|历史|有效)?业绩(?:评分|情况|证明)?"),
+    "荣誉评分": re.compile(r"获奖荣誉|荣誉证书|获奖(?:情况|证明)|奖项"),
+    "社保证明": re.compile(r"(?:社保|社会保险)(?:证明|记录|信息|缴费)"),
+    "资格证照": re.compile(r"营业执照|资质证书|资格证书"),
+}
+_DELEGATED_QUERY = (r"由(?:采购人|招标人|代理机构|工作人员|评审人员|评标委员会)"
+                    r"(?:直接|统一|自行|负责|在[^。；，]{1,18}){0,2}查询")
+_PROOF_WAIVER = re.compile(r"(?:无需|无须|不必|不需要)(?:另行|单独)?(?:提供|提交|附上)(?:任何|相关|本项)?(?:证明|材料|凭证)|"
+                           r"免(?:于)?(?:交|提交|提供)(?:相关|本项)?(?:证明|材料)|"
+                           rf"(?P<delegated_query>{_DELEGATED_QUERY})")
+_SUBMIT_PROOF = re.compile(r"(?:另行|单独|应当|需|须|必须|同步|按.{0,18}规定)(?:再|另行)?(?:提供|提交|附上|附带)(?:相关|相应|本项)?(?:证明|材料|凭证)|"
+                           r"另(?:行)?附(?:相关|相应|本项)?(?:证明|材料|凭证)")
+_SEVERE_LIST = re.compile(r"(?:重大|严重)违法失信|失信被执行人")
+
+
+def scoring_proof_exemptions(requirements):
+    """Derive topic-specific exemptions only from the source requirements of this unit."""
+    result = {}
+    for requirement in requirements:
+        source = requirement.get("text", "")
+        for match in _PROOF_WAIVER.finditer(source):
+            before = source[max(0, match.start() - 180):match.start()]
+            after = source[match.end():match.end() + 35]
+            if match.group("delegated_query") and _SUBMIT_PROOF.search(after) and not _PROOF_WAIVER.search(after):
+                continue
+            topics = [(hit.start(), topic) for topic, pattern in _PROOF_TOPICS.items()
+                      for hit in pattern.finditer(before)]
+            if not topics:
+                topics = [(35 - hit.start(), topic) for topic, pattern in _PROOF_TOPICS.items()
+                          for hit in pattern.finditer(after)]
+            if topics:
+                _, topic = max(topics)
+                if topic != "一般诚信评分" or not _SEVERE_LIST.search(before[-50:]):
+                    result.setdefault(topic, match[0])
+    return result
+
+
+def reconcile_scoring_proof(proposal, exemptions):
+    """Repair conflicting proof instructions without changing requirement or coverage positions."""
+    if not exemptions:
+        return proposal, []
+    revisions = []
+    changes = {}
+    for field in ("paragraphs", "steps"):
+        items = []
+        for index, value in enumerate(getattr(proposal, field)):
+            parts = re.split(r"([。；;，,])", value)
+            for part_index in range(0, len(parts), 2):
+                clause = parts[part_index]
+                if _PROOF_WAIVER.search(clause) or not _SUBMIT_PROOF.search(clause):
+                    continue
+                conflicts = [topic for topic in exemptions if _PROOF_TOPICS[topic].search(clause)
+                             and (topic != "一般诚信评分" or not _SEVERE_LIST.search(clause))]
+                if not conflicts:
+                    continue
+                revisions.append({"field": field, "index": index, "topics": conflicts})
+                parts[part_index] = (
+                    f"{'、'.join(conflicts)}的免交事项按招标原文办理，投标人无需另附该项证明"
+                    "。其他事项按各自的原文要求办理"
+                )
+            items.append("".join(parts))
+        changes[field] = items
+    return (proposal.model_copy(update=changes), revisions) if revisions else (proposal, revisions)
 
 
 class WritingProposal(ProposalContent):
@@ -20,6 +88,8 @@ class WritingProposal(ProposalContent):
 
 def writing_payload(section: dict, requirements: list[dict]) -> dict:
     payload = {"section": section, "requirements": requirements}
+    if exemptions := scoring_proof_exemptions(requirements):
+        payload["scoring_proof_exemptions"] = exemptions
     if task := section.get("writing_task"):
         count = len(task["must_cover"])
         payload["coverage_contract"] = {
@@ -105,5 +175,9 @@ class WritingProposalProvider(ChatProposalProvider):
         result = self.generate_json(ctx, writing_payload(section, requirements),
                                     unit_id=section.get("section_id"), prompt_version=WRITING_COVERAGE_PROMPT_VERSION,
                                     system_prompt=WRITING_COVERAGE_PROMPT, validate=validate, task_type="writing")
-        return WritingProposal.model_validate(result)
+        proposal, revisions = reconcile_scoring_proof(WritingProposal.model_validate(result),
+                                                       scoring_proof_exemptions(requirements))
+        if revisions:
+            ctx.capture("writing-scoring-proof-exemptions", {"revisions": revisions})
+        return proposal
 

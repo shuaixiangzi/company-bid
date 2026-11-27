@@ -70,6 +70,13 @@ _HARD_DEADLINE = re.compile(r"截止时间\s*[:：]|截止时间.{0,16}\d{1,2}(?
                             r"(?:进场|开工|签订合同|签署合同|交付).{0,10}(?:[0-9一二两三四五六七八九十]+\s*(?:个)?(?:工作日|天|日|小时|周|月)|期限|截止)|"
                             r"(?:服务期限?|投标有效期|响应有效期|磋商有效期)\s*(?:[:：]|为|自|见|不少于|不得|至少)|"
                             r"(?:服务期限?|投标有效期|响应有效期|磋商有效期).{0,12}[0-9一二两三四五六七八九十]+\s*(?:个)?(?:年|月|天|日)")
+_SUBMISSION = re.compile(r"(?:递交|送达|提交)(?:本次)?(?:投标|响应|磋商)(?:文件|材料)|"
+                         r"(?:投标|响应|磋商)(?:文件|材料)(?:的)?(?:递交|送达|提交)")
+_SUBMISSION_DETAILS = {
+    "site": re.compile(r"\d+\s*(?:号楼|室|房|号)|(?:递交|送达|提交)(?:地点|地址)[：:]\S{4,}"),
+    "mail": re.compile(r"邮寄|快递|收件(?:人|地址)|签收"),
+    "papers": re.compile(r"(?:携带|随附|随同|出示|现场提交).{0,155}(?:身份证|营业执照|授权委托书|公函|证明材料)"),
+}
 _HARD_SEAL = re.compile(r"密封|封装.{0,20}(?:盖章|盖.{0,5}公章|加盖)|(?:封套|外包封|封袋|包装).{0,20}(?:盖章|盖.{0,5}公章|加盖)")
 _NO_SEAL_GATE = re.compile(r"^(?:\d+(?:\.\d+)+(?:[、.])?|\d+[、.])?(?:投标|响应)?(?:文件的?)?(?:封装|密封)(?:和?标记|要求)?[：:。]?$|"
                            r"(?:中标|成交)(?:后|供应商).{0,20}(?:档案|包装)")
@@ -531,12 +538,24 @@ def _business_kinds(quote):
                 r"(?:[一二三四五六七八九十\d]+[、.])?(?:项目|采购)?(?:预算金额|最高限价|报价要求)[:：]?", normalized
         ):
             yield "quotation_or_price_cap"
-    if _HARD_DEADLINE.search(normalized) and not re.search(r"^(?:澄清|修改|异议|质疑)(?:[／/](?:修改|澄清))?事项", normalized):
+    if (_HARD_DEADLINE.search(normalized) or submission_details(quote)) and not re.search(r"^(?:澄清|修改|异议|质疑)(?:[／/](?:修改|澄清))?事项", normalized):
         yield "disqualification_gate"
     if _HARD_SEAL.search(normalized) and _SEAL_NATURE.search(normalized) and not _NO_SEAL_GATE.search(normalized):
         yield "signing_or_authorization"
     if _labor_floors(normalized) != (False, False):
         yield "personnel_or_social_security"
+
+
+def submission_details(quote):
+    text = _normalized(quote)
+    return {kind for kind, pattern in _SUBMISSION_DETAILS.items() if pattern.search(text)} if _SUBMISSION.search(text) else set()
+
+
+def covers_submission(quote, evidence):
+    required = submission_details(quote)
+    if not required:
+        return True
+    return required <= set().union(*(submission_details(value) for value in evidence or ()))
 
 
 def _labor_floors(normalized):
@@ -637,9 +656,14 @@ def _hard_business(blocks, scope, indexed, landed, allowed, margins):
     for rid, (requirement, ranges) in indexed.items():
         if requirement.get("ignored"):
             continue
-        placements = {place["kind"] for place in landed.get(rid, [])}
-        l3_only = placements == {"review_action"}
+        placements = landed.get(rid, [])
+        kinds = {place["kind"] for place in placements}
         for unit in _business_units(blocks, ranges, allowed, margins):
+            text = " ".join(part[4] for part in unit)
+            unplaced = (submission_details(text) and not any(
+                place["kind"] != "review_action" and covers_submission(text, place.get("evidence"))
+                for place in placements
+            ))
             for kind in _business_unit_kind(unit):
                 proof = []
                 for block_id, row, column, start, text in unit:
@@ -649,7 +673,7 @@ def _hard_business(blocks, scope, indexed, landed, allowed, margins):
                     cited.setdefault(key, []).append((left, right))
                     proof.append((key, left, right))
                 identity = tuple(proof)
-                if l3_only and identity not in emitted:
+                if (kinds == {"review_action"} or kind == "disqualification_gate" and unplaced) and identity not in emitted:
                     emitted.add(identity)
                     spans = [_selection(block_id, text, row=row, column=column) for block_id, row, column, _, text in unit]
                     yield _business_candidate(kind, spans)

@@ -26,10 +26,12 @@ coverage仅是待审查的内容定位，不表示要求已通过。没有writin
 不要输出Markdown代码围栏。"""
 
 
-WRITING_COVERAGE_PROMPT_VERSION = "m1-writing-unit-5"
+WRITING_COVERAGE_PROMPT_VERSION = "writing-unit-6"
 WRITING_COVERAGE_PROMPT = SYSTEM_PROMPT + """
 coverage_contract.must_cover_count 是顶层 must_cover 总条数。
 只使用 coverage_contract.valid_item_index_range 的整数，即 0 到总条数减 1。
 一条 must_cover 中的 1.、2.、3. 等子编号都是该条内部内容，不另设 item_index。
 一条包含多个子编号时，只输出该顶层 item_index 一次，并填写对应的多个段落或步骤下标。
+当招标明确免交评审证明或由指定工作人员统一查询并提供结果时，保留该事项的办理主体及免交边界。
+不得把这些事项与须提交材料的事项合写成“由投标人另附证明”，也不得把免交范围扩大到不同事项。
 无法定位到正文的条目可留给人工检查，不得编造覆盖记录或通过覆盖下标声称业务要求已满足。"""

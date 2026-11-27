@@ -1,4 +1,4 @@
-"""Independent M2 Worker for PostgreSQL-fenced Executor runs."""
+"""Independent Worker for PostgreSQL-fenced Executor runs and ingestion."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from ..observability import ObservabilityWriteError, utc_now
 from ..runtime import _safe_error
 from .db import CancelRequested, Claim, Database, LeaseLost
 from .engine import Engine
+from .quotas import Quota
 from .store import AttemptStopped, FencedStore, LeaseGuard
 
 
@@ -113,12 +114,22 @@ class Worker:
     def run_once(self) -> bool:
         claim = self.db.claim(self.worker_id, self.lease_seconds)
         if claim is None:
-            return False
+            from .library_m3 import Library
+
+            return Library(self.db, self.engine.store.root).process_ingest_once(
+                self.worker_id, lease_seconds=self.lease_seconds, ocr_options=self.engine.ocr_options(),
+                bind_transports=self.engine.bind_transports)
 
         guard = LeaseGuard()
-        executor, store = self.engine.for_claim(claim, guard)
-        self._event(store, "worker.claimed", {"status": "running", "trace_id": claim.trace_id, "span_id": claim.span_id})
         with self._heartbeat(claim, guard), _enqueue_trace(claim):
+            try:
+                self.db.remaining_execution(claim)
+                executor, store = self.engine.for_claim(claim, guard)
+            except Exception as exc:
+                self._failed_setup(claim, exc)
+                return True
+            store.quota = Quota(self.db, claim, guard)
+            self._event(store, "worker.claimed", {"status": "running", "trace_id": claim.trace_id, "span_id": claim.span_id})
             try:
                 state = self.engine.execute_claim(executor, store)
             except AttemptStopped as exc:
@@ -142,6 +153,24 @@ class Worker:
                     self._terminal_events(store, state)
         return True
 
+    def _failed_setup(self, claim: Claim, exc: Exception) -> None:
+        try:
+            if isinstance(exc, psycopg.Error):
+                raise exc
+            if isinstance(exc, CancelRequested):
+                self.db.relinquish_cancelled(claim)
+            else:
+                self.db.fail(claim, _safe_error(exc)["error_code"])
+        except CancelRequested:
+            try:
+                self.db.relinquish_cancelled(claim)
+            except (LeaseLost, psycopg.Error):
+                _process_event("worker.setup_resolution_uncertain", "WORKER_OWNERSHIP_UNAVAILABLE")
+        except LeaseLost:
+            _process_event("worker.setup_lease_lost", "LEASE_LOST")
+        except psycopg.Error:
+            _process_event("worker.setup_persistence_uncertain", "DATABASE_UNAVAILABLE")
+
     def run_forever(self, *, idle_seconds: float = 0.5) -> None:
         idle = Event()
         while True:
@@ -154,7 +183,7 @@ class Worker:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = ArgumentParser(description="Run the offline company-bid M2 Worker.")
+    parser = ArgumentParser(description="Run the company-bid Worker.")
     parser.add_argument("--once", action="store_true", help="Process one available job and exit.")
     parser.add_argument("--id", default=uuid4().hex)
     args = parser.parse_args(argv)
@@ -164,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Set COMPANY_BID_M2_DSN and COMPANY_BID_M2_ROOT before starting the Worker.")
     try:
         db = Database(dsn)
-        worker = Worker(db, Engine(db, Path(root)), args.id)
+        worker = Worker(db, Engine.from_environment(db, Path(root)), args.id)
         if args.once:
             worker.run_once()
         else:
