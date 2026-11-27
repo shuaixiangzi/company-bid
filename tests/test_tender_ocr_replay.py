@@ -200,6 +200,7 @@ def test_truncated_origin_cannot_receive_review_approval(monkeypatch, tmp_path):
     ("ok", False, None),
     ("ok", True, "OCR_PURCHASE_ALREADY_RESERVED"),
     ("malformed", False, "OCR_MARKUP_INVALID"),
+    ("image_only", False, "OCR_IMAGE_ONLY_UNCONFIRMED"),
     ("strict_malformed", False, "OCR_MARKUP_INVALID"),
     ("strict_missing_policy", False, "OCR_REPLAY_SOURCE_UNIT_INVALID"),
     ("tampered", False, "OCR_REPLAY_SOURCE_INVALID"),
@@ -208,12 +209,14 @@ def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp
     path = pdf(tmp_path / "scan.pdf")
     strict = previous.startswith("strict_")
     malformed = strict or previous == "malformed"
-    response_text = "<｜ref｜>" if malformed else region("冻结文字")
+    image_only = previous == "image_only"
+    response_text = "<｜ref｜>" if malformed else region("", "image") if image_only else region("冻结文字")
     calls = stub(monkeypatch, json_bytes(payload(response_text)))
     live = chain(tmp_path / "store", path, options(stop_on_new_call_failure=strict), diagnostic=False, platform=True)
     old, state = execute(live)
     assert len(calls) == 1
-    origin_error = "OCR_NEW_CALL_MARKUP_INVALID" if strict else "OCR_MARKUP_INVALID" if malformed else None
+    origin_error = ("OCR_NEW_CALL_MARKUP_INVALID" if strict else "OCR_MARKUP_INVALID" if malformed
+                    else "OCR_IMAGE_ONLY_UNCONFIRMED" if image_only else None)
     assert state.get("error_code") == origin_error
     root = live.store.run_dir(old)
     journal = root / "attempts" / "1"
