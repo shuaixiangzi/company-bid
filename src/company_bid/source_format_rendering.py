@@ -216,7 +216,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
         page.top_margin = Pt(70 if partial else max(0., layout.heading_bbox[1] - 2))
     page.bottom_margin = Pt(36)
     if not append:
-        _page_furniture(page, package.style, numbered=True, start=1 if cover else None)
+        _page_furniture(page, package.style, numbered=not cover)
     heading = document.add_paragraph(layout.heading_text, "Title" if cover else f"Heading {section.level}")
     heading.alignment = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER,
                          "right": WD_ALIGN_PARAGRAPH.RIGHT}[layout.heading_alignment]

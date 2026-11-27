@@ -73,8 +73,8 @@ def history_plan_fixture(tmp_path):
 def test_actual_plan_preserves_previous_marker_numbers_and_adds_one_source_linked_pending_cell(tmp_path, monkeypatch):
     manifest, parsed, extracted = history_plan_fixture(tmp_path)
     original_guard = planning._guard_historical_table_fills
-    def former_mapping(block, blocks, fills, fact_map, manifest):
-        _, report = original_guard(block, blocks, fills, fact_map, manifest)
+    def former_mapping(block, blocks, fills, fact_map, manifest, **kwargs):
+        _, report = original_guard(block, blocks, fills, fact_map, manifest, **kwargs)
         report.update(blocked=[], retained_filled_count=len(fills))
         return fills, report
     with monkeypatch.context() as patch:

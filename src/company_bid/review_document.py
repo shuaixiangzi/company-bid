@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections import OrderedDict
+import unicodedata
+from collections import OrderedDict, defaultdict
 
 from docx.enum.section import WD_SECTION_START
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -760,23 +761,42 @@ def _brief(text, limit):
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
-def _table_slots(section, issue_id):
-    result = []
+def _table_slot_index(section):
+    result = defaultdict(list)
     for block in section.blocks:
         if block.kind != "table":
             continue
         table = block.table
         for row_number, row in enumerate(table.rows, 1):
             for column_number, (cell, label) in enumerate(zip(row, table.columns), 1):
-                if issue_id in cell.issue_refs:
+                if cell.issue_refs:
                     if re.fullmatch(r"(?:第\s*\d+\s*列|(?:原列\s*|col|C)\d+)", label, re.I):
                         header_cells = [header[column_number - 1].text.strip() for header in
                                         table.rows[:table.repeat_header_rows] if not table.header_from_columns]
                         label = next((text for text in reversed(header_cells) if text), f"第{column_number}列")
-                    result.append({"table_id": table.table_id, "table_title": table.title,
-                                   "row": row_number + int(table.header_from_columns), "column": column_number,
-                                   "field": label})
+                        if not table.repeat_header_rows and len(row) == 2 and column_number == 2:
+                            field = row[0].text.strip()
+                            if field and len(field) <= 24 and not row[0].issue_refs:
+                                label = field
+                    for issue_id in cell.issue_refs:
+                        result[issue_id].append({"table_id": table.table_id, "table_title": table.title,
+                            "row": row_number + int(table.header_from_columns), "column": column_number, "field": label})
     return result
+
+
+def _business_wording(text):
+    for original, display in (
+        ("格式归属与原文结构待确认", "表格与格式核对"),
+        ("原文结构待核", "表格与格式核对"),
+        ("语义目录补查", "资料库复查"),
+        ("目录补查", "资料库复查"),
+        ("词典阶段", "资料库匹配"),
+        ("冻结目录", "本次采用的资料库"),
+        ("同源历史声明", "历史资料备注"),
+        ("复用历史响应", "沿用既有资料核对结果"),
+    ):
+        text = text.replace(original, display)
+    return text
 
 
 def _layered_rows(package, catalog, body_ids, report):
@@ -797,6 +817,7 @@ def _layered_rows(package, catalog, body_ids, report):
     contract_ids = {rid for section in package.sections if section.document_role == "review" and contract_review(section.title)
                     for rid in section.requirement_refs}
     section_order = {key: order for order, key in enumerate(sections)}
+    slot_indexes = {sid: _table_slot_index(section) for sid, section in sections.items()}
     for issue in sorted(package.issues, key=lambda item: section_order[item.section_id]):
         section = sections[issue.section_id]
         original = issue.model_dump(mode="json")
@@ -808,14 +829,17 @@ def _layered_rows(package, catalog, body_ids, report):
         action, action_changes = _display_action(issue.action)
         refs = list(dict.fromkeys(ref for rid in issue.requirement_refs for ref in requirements[rid].source_refs))
         contexts = [context for rid in issue.requirement_refs for context in requirements[rid].source_contexts]
-        slots = _table_slots(section, issue.issue_id)
+        slots = slot_indexes[section.section_id].get(issue.issue_id, [])
         in_body = issue.issue_id in body_ids
         contract = contract_only_issue(issue, section) and all(rid in contract_ids for rid in issue.requirement_refs)
         trace_id = new_id("C" if contract and not in_body else "D")
         row = {"display_id": issue.issue_id if in_body else trace_id, "appendix_id": trace_id, "issue_id": issue.issue_id,
-               "title": issue.title, "section_id": section.section_id, "section_title": section.title,
-               "bucket": pending_bucket(issue, section, requirements), "severity": issue.severity, "reason": reason,
-               "action": action, "slots": slots, "requirement_refs": issue.requirement_refs, "source_refs": refs,
+               "title": _business_wording(issue.title), "section_id": section.section_id,
+               "section_title": _business_wording(section.title),
+               "bucket": pending_bucket(issue, section, requirements), "severity": issue.severity,
+               "reason": _business_wording(reason), "action": _business_wording(action),
+               "diagnostic_reason": reason, "diagnostic_action": action, "slots": slots,
+               "requirement_refs": issue.requirement_refs, "source_refs": refs,
                "source_quote": issue.source_requirement, "locations": list(dict.fromkeys(_location(sources[ref]) for ref in refs)),
                "quote_ids": list(dict.fromkeys([catalog["quote_ids"][issue.source_requirement], *material_qids, *stage_qids,
                                                *(catalog["quote_ids"][context.text] for context in contexts)])),
@@ -899,16 +923,11 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
 
 
 def _detail_groups(details):
+    from .operator_summary import pending_group_key
+
     groups = {}
     for row in details:
-        slots = row["slots"]
-        table_ids = {slot["table_id"] for slot in slots}
-        if len(table_ids) > 1:
-            disposition = (row["issue_id"],)
-        else:
-            target = ("table", slots[0]["table_id"]) if slots else ("paragraph", row["title"])
-            disposition = (target, row["severity"], row["reason"], row["action"])
-        groups.setdefault((row["section_id"], disposition), []).append(row)
+        groups.setdefault(pending_group_key(row), []).append(row)
     return list(groups.values())
 
 
@@ -983,9 +1002,23 @@ def _front_format_groups(findings):
 
 
 def _front_risk_groups(findings):
+    clauses = {}
+    for item in findings:
+        blocks = frozenset(item.get("source_block_ids", ()))
+        quote = re.sub(r"\s+", "", unicodedata.normalize("NFKC", item["quote"]))
+        coordinates = frozenset((pos.get("block_id"), pos.get("row"), pos.get("column"))
+                                for pos in item.get("source_positions", ()) if isinstance(pos, dict)
+                                and pos.get("row") is not None)
+        # Whole-table block IDs alone cannot identify a clause or scoring row.
+        key = (blocks, quote, coordinates) if blocks and quote else item["display_id"]
+        clauses.setdefault(key, []).append(item)
     groups = []
     current_gate_groups = {}
-    for item in findings:
+    for matches in clauses.values():
+        item = matches[0]
+        if len(matches) > 1:
+            groups.append([{**item, "related_findings": matches}])
+            continue
         source = item.get("structured_source") or {}
         key = source.get("group") if source.get("basis") == "enumerated_gate" else None
         group = current_gate_groups.get(key)
@@ -998,13 +1031,29 @@ def _front_risk_groups(findings):
     return groups
 
 
+_RISK_PREDICATE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|[％年月日天分时人次项份级档条周]|分钟|小时|工作日|万元|元)"
+    r"|[A-Z]{1,8}[- ]?\d+|[一二三四五六七八九十]+级"
+    r"|不得|无须|无需|禁止|否则|废标|否决|无效|不予|不接受|不符合|扣分|上限|限价|免于|必须"
+)
+
+
 def _risk_summary(item):
     source = item.get("structured_source") or {}
-    criterion = source.get("criterion")
+    quote = item.get("quote", "")
+    exceptions = signing_exemption_clauses(quote) if item.get("risk_type") == "signing_or_authorization" else ()
+    criterion = " ".join((source.get("criterion") or "；".join(exceptions)).split())
+    clauses = [" ".join(clause.split()).strip("。；！？") for clause in re.split(r"[。；！？\n]+", quote) if clause.strip()]
     if not criterion:
-        exceptions = signing_exemption_clauses(item["quote"]) if item.get("risk_type") == "signing_or_authorization" else ()
-        return "；".join(" ".join(clause.split()) for clause in exceptions) if exceptions else _brief(item["title"], 39)
-    criterion = " ".join(criterion.split())
+        criterion = clauses[0] if clauses else item["title"]
+    core = [clause for clause in clauses if clause not in criterion and _RISK_PREDICATE.search(clause)]
+    if core:
+        criterion = "；".join([criterion, *dict.fromkeys(core)])
+    elif not source.get("criterion") and not exceptions:
+        for clause in clauses[1:]:
+            if len(criterion) + len(clause) + 1 > 125:
+                break
+            criterion += "；" + clause
     number = source.get("group_number")
     if number is not None:
         marker = str(number).strip()
@@ -1017,6 +1066,10 @@ def _risk_summary(item):
         point = f"{point}分"
     if point and str(point) not in criterion:
         criterion = f"{criterion}（{point}）"
+    for constraint in item.get("key_constraints", ()):
+        label = " ".join(constraint.split())
+        if label and label not in criterion:
+            criterion += "；" + label
     return criterion
 
 
@@ -1034,6 +1087,21 @@ def _front_risk_table(document, groups, style):
         destination, summary = table.add_row().cells
         identification = destination.paragraphs[0]
         criterion = summary.paragraphs[0]
+        if item.get("related_findings"):
+            related = item["related_findings"]
+            members = [(_COMPACT_RISK_ACTIONS.get(row.get("risk_type"), ("高危", row["action"]))[0], row)
+                       for row in related]
+            ids = "、".join(row["display_id"] for _, row in members)
+            roles = "／".join(dict.fromkeys(role for role, _ in members))
+            _font(identification.add_run("□ " + ids), name=style.font_family, bold=True, color="A80000")
+            identification.add_run(f" {roles} {_finding_location(item)}")
+            summaries = list(dict.fromkeys(_risk_summary(row) for _, row in members))
+            criterion.add_run("；".join(text for text in summaries if not any(
+                text != other and text in other for other in summaries)))
+            for role, row in members:
+                status = "疑似漏项" if row["status"] == "critical_gap" else "响应待核"
+                criterion.add_run(f"。{role}（{row['display_id']}，{status}） {_business_wording(row['action']).rstrip('。')}")
+            continue
         if len(group) > 1:
             source = item["structured_source"]
             title = _brief(source.get("group_title") or "同组否决条件", 16)
@@ -1058,7 +1126,7 @@ def _front_risk_table(document, groups, style):
             action = "核免签章范围及填报真实性"
         elif source.get("action"):
             action = " ".join(source["action"].split()).rstrip("。")
-        criterion.add_run("。 " + _brief(action, 50))
+        criterion.add_run("。 " + _business_wording(action).rstrip("。"))
     _compact_front_table(document, table, [2.0, 6.65], style)
 
 
@@ -1083,13 +1151,13 @@ def _front_format_table(document, groups, style):
         cell.text = label
     for group in groups:
         item = group[0]
-        action = _COMPACT_FORMAT_ACTIONS.get(item["action"], item["action"])
+        action = _business_wording(_COMPACT_FORMAT_ACTIONS.get(item["action"], item["action"]))
         summary, target = table.add_row().cells
         ids = [member["display_id"] for member in group]
         spans = _summary_link_ranges([("appendix", ident, ident) for ident in ids])
         labels = "、".join(span[0][2] if len(span) == 1 else f"{span[0][2]} 至 {span[-1][2]}" for span in spans)
         locations = list(dict.fromkeys(location for member in group for location in member["locations"]))
-        title = item["title"]
+        title = _business_wording(item["title"])
         if item.get("ocr_review"):
             title = _ocr_review_summary(group)
             pages = [row["ocr_review"]["page"] for row in group if row["ocr_review"]["page"] is not None]
@@ -1145,13 +1213,13 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
                 briefing = task.paragraphs[0]
                 if offset == 0 and title:
                     _font(briefing.add_run(title + "\n"), name=style.font_family, bold=True)
-                _font(briefing.add_run("□ " + _brief(item["title"], 62)), name=style.font_family, bold=True)
+                _font(briefing.add_run("□ " + _brief(_business_wording(item["title"]), 62)), name=style.font_family, bold=True)
                 if item.get("next_steps"):
-                    briefing.add_run("\n" + _brief("　".join([item.get("contact", "标书经办人"),
-                                                             "".join(item["next_steps"])]), 135))
+                    steps = "　".join([item.get("contact", "标书经办人"), "".join(item["next_steps"])])
+                    briefing.add_run("\n" + _brief(_business_wording(steps), 135))
                 paragraph = target.paragraphs[0]
                 if item.get("destinations"):
-                    paragraph.add_run(_brief("、".join(item["destinations"]), 30) + "\n")
+                    paragraph.add_run(_brief(_business_wording("、".join(item["destinations"])), 30) + "\n")
                 ids = [*item.get("display_ids", ()), *item.get("action_display_ids", ())]
                 ranges(paragraph, ids or [source_ids[qid] for qid in item.get("primary_quote_ids", ())])
         _compact_front_table(document, table, [3.4, 2.7], table_style)
@@ -1174,7 +1242,7 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
     business_groups = [(group["title"], group["items"]) for group in business if group["items"]]
     form_issues = [item for item in form["items"] if not any(ident.startswith("F-") for ident in item["display_ids"])]
     if form_issues:
-        business_groups.append(("原文与表式办理", form_issues))
+        business_groups.append(("表格与格式办理", form_issues))
     if business_groups:
         front_line("按事项分工办理", paragraph_style="Heading 2")
         business_table(business_groups)
@@ -1188,6 +1256,7 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
 
 
 def _layered_details(document, package, groups, bookmarks, trace):
+    from .operator_summary import pending_table_scope, pending_table_slots
     from .rendering import _font, _format_table, _indent
 
     style = package.style
@@ -1204,19 +1273,16 @@ def _layered_details(document, package, groups, bookmarks, trace):
         first = grouped[0]
         numbers, location, action = table.add_row().cells
         row_ids = [row["display_id"] for row in grouped]
-        slots = [slot for row in grouped for slot in row["slots"]]
+        slots = pending_table_slots(grouped)
         table_names = list(dict.fromkeys(slot["table_title"] for slot in slots))
         if first["section_id"] != section_id:
             section_id = first["section_id"]
             location.text = _brief(first["section_title"], 58)
         if slots:
-            fields = "、".join(dict.fromkeys(_brief(slot["field"], 18) for slot in slots if slot["field"].strip()))
             name = "、".join(_brief(title, 30) for title in table_names if title != first["section_title"])
-            count = len({(slot["table_id"], slot["row"], slot["column"]) for slot in slots})
             disposition = "待核" if first["severity"] == "warning" else "待填"
-            content = f"{name + '　' if name else ''}本表共 {count} 处{disposition}" + (f"（{fields}）" if fields else "")
-            if count == 1:
-                content += f" 第{slots[0]['row']}行第{slots[0]['column']}列"
+            content = f"{name + '　' if name else ''}本表共 {len(slots)} 处{disposition}"
+            content += "　" + pending_table_scope(slots)
         else:
             content = _brief(first["title"], 54)
             if len(grouped) > 1:
@@ -1230,14 +1296,17 @@ def _layered_details(document, package, groups, bookmarks, trace):
         appendix_ranges = _summary_link_ranges([("appendix", ident, ident) for ident in appendix])
         action.add_paragraph("、".join(f"{group[0][2]} 至 {group[-1][2]}" if len(group) > 2 else
                                       "、".join(item[2] for item in group) for group in appendix_ranges))
-        paragraph = numbers.paragraphs[0]
-        for index, ident in enumerate(row_ids):
-            if index % 2:
-                paragraph.add_run("、")
-            elif index:
-                paragraph = numbers.add_paragraph()
-            run = _font(paragraph.add_run(ident), name=style.font_family, size=style.table_pt)
-            mark_summary_target(paragraph, bookmarks, "issue", ident, run=run)
+        ranges = _summary_link_ranges([("issue", ident, ident) for ident in sorted(row_ids)])
+        for offset, span in enumerate(ranges):
+            paragraph = numbers.add_paragraph() if offset else numbers.paragraphs[0]
+            ends = (span[0], span[-1]) if slots and len(span) > 2 else span
+            for index, (_, ident, label) in enumerate(ends):
+                if index:
+                    paragraph.add_run("～" if len(ends) < len(span) else "、")
+                run = _font(paragraph.add_run(label), name=style.font_family, size=style.table_pt)
+                mark_summary_target(paragraph, bookmarks, "issue", ident, run=run)
+            for _, ident, _ in span[1:-1] if len(ends) < len(span) else ():
+                mark_summary_target(paragraph, bookmarks, "issue", ident)
         trace.append({"section_id": first["section_id"], "issue_ids": row_ids, "appendix_ids": appendix,
                       "slots": slots, "requirement_refs": list(dict.fromkeys(rid for row in grouped for rid in row["requirement_refs"])),
                       "source_refs": list(dict.fromkeys(ref for row in grouped for ref in row["source_refs"]))})
@@ -1273,6 +1342,40 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
             paragraph("原文索引　" + "、".join(source_ids[ident] for ident in quote_ids), keep_next=True)
         paragraph("；".join(row["locations"]))
 
+    printed_sources = {}
+    originals = defaultdict(set)
+    for source in catalog["sources"].values():
+        if ";" not in source.locator:
+            originals[(source.path, source.sha256)].add(source.source_id)
+
+    def catalog_quote_positions(entry):
+        quote_hash = hashlib.sha256(entry["text"].encode()).hexdigest()
+        positions = set()
+        for ref in entry["source_refs"]:
+            source = catalog["sources"][ref]
+            locator, *fields = source.locator.split("; ")
+            if ("quote_sha256=" + quote_hash not in fields or
+                    any(field.startswith("cells=") or field.startswith("through=") and field != "through=" + locator
+                        for field in fields)):
+                continue
+            identities = originals[(source.path, source.sha256)]
+            if len(identities) == 1:
+                positions.add((next(iter(identities)), locator))
+        return frozenset(positions)
+
+    def quote_anchor(key):
+        previous = printed_sources.get(key)
+        if previous:
+            paragraph(f"同上引文 [{previous}]")
+        else:
+            label = f"SRC-{len(printed_sources) + 1:03d}"
+            printed_sources[key] = label
+            paragraph(f"[{label}]", bold=True, keep_next=True)
+        return printed_sources[key], previous is None
+
+    def slot_positions(row):
+        return "、".join(f"第{slot['row']}行第{slot['column']}列" for slot in row["slots"])
+
     document.add_paragraph("办理与诊断附录", "Title")
     paragraph(package.project.name)
     if package.synthetic:
@@ -1289,12 +1392,31 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
         selected_actions = [row for row in index["actions"] if row["display_id"].startswith(prefix)]
         if not (selected or selected_actions):
             paragraph("本次未列出此类事项。")
-        for row in selected:
-            heading(row["appendix_id"], row["title"])
-            provenance(row)
-            paragraph("位置　" + row["section_title"])
-            paragraph(row["reason"])
-            paragraph(row["action"])
+        shared_issues = {}
+        for group in _detail_groups(selected):
+            for row in group:
+                key = (group[0]["issue_id"], row["diagnostic_reason"], row["diagnostic_action"])
+                shared_issues.setdefault(key, []).append(row)
+        for group in shared_issues.values():
+            row = group[0]
+            shared_table = len(group) > 3 and row["slots"]
+            for member in group[:1] if shared_table else group:
+                heading(member["appendix_id"], row["slots"][0]["table_title"] if shared_table else member["title"])
+                provenance(member)
+                position = "位置　" + member["section_title"]
+                if member["slots"] and not shared_table:
+                    position += f" · {member['display_id']} {slot_positions(member)}"
+                paragraph(position)
+                paragraph(member["diagnostic_reason"])
+                paragraph(member["diagnostic_action"])
+            if shared_table:
+                for offset in range(0, len(group), 4):
+                    entries = []
+                    for member in group[offset:offset + 4]:
+                        indexes = "、".join(source_ids[ident] for ident in member["quote_ids"])
+                        labels = "／".join(dict.fromkeys([member["display_id"], member["appendix_id"]]))
+                        entries.append(f"{labels} {slot_positions(member)}（{indexes}）")
+                    paragraph("；".join(entries))
         for row in selected_actions:
             heading(row["display_id"], "待线下办理" if row["original_action"]["status"] == "pending_manual" else "适用条件待核")
             provenance(row)
@@ -1304,10 +1426,22 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
     if index["findings"]:
         document.add_paragraph("高危事项与格式待核来源", "Heading 1")
         for row in index["findings"]:
-            heading(row["display_id"], row["title"])
+            title = row["title"]
+            if title.strip().rstrip("。") == row.get("quote", "").strip().rstrip("。"):
+                title = _COMPACT_RISK_ACTIONS.get(row.get("risk_type"), ("招标原文核对", ""))[0]
+            heading(row["display_id"], title)
             provenance(row)
-            paragraph(_ocr_review_summary([row]) if row.get("ocr_review") else
-                      row["quote"] or "请按位置核对原件图像或空栏。")
+            if row.get("ocr_review") or not row["quote"]:
+                paragraph(_ocr_review_summary([row]) if row.get("ocr_review") else "请按位置核对原件图像或空栏。")
+            else:
+                positions = frozenset((pos.get("source_id") or pos.get("block_id"), pos["locator"])
+                                      for pos in row["source_positions"] if isinstance(pos, dict) and pos.get("locator"))
+                positions = positions or frozenset((ref, catalog["sources"][ref].locator) for ref in row["source_refs"])
+                positions = positions or frozenset((key, tuple(row["locations"])) for key in row.get("source_block_ids", ()))
+                key = (positions, row["quote"]) if positions else (row["display_id"], row["quote"])
+                row["source_quote_anchor"], first = quote_anchor(key)
+                if first:
+                    paragraph(row["quote"])
             if row.get("key_constraints"):
                 paragraph("约束　" + "、".join(row["key_constraints"]))
             if row["section_titles"]:
@@ -1380,9 +1514,19 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
         if layout["status"] == "failed":
             raise RenderingError("REVIEW_SOURCE_TABLE_SOURCE_VALIDATION_FAILED")
         index["source_quote_layout"].append({"display_id": ident, "appendix_id": source_ids[ident], **layout})
+        key = (catalog_quote_positions(entry), entry["text"])
+        if key in printed_sources and not layout["proofs"]:
+            entry["source_quote_anchor"], _ = quote_anchor(key)
+            continue
         for fragment in layout["fragments"]:
             if fragment["kind"] == "table":
-                render_review_source_table(document, fragment, style)
+                proof = fragment["proof"]
+                grid = "\n".join("\t".join(row) for row in fragment["rows"])
+                key = (proof["native_source_id"], proof["source_sha256"], proof["locator"],
+                       tuple(proof["source_rows"]), grid)
+                fragment["source_quote_anchor"], first = quote_anchor(key)
+                if first:
+                    render_review_source_table(document, fragment, style)
             elif fragment["text"].strip():
                 if fragment.get("layout_status") == "unsupported":
                     paragraph("以下片段保留完整原文。表格列及合并关系待回原件核对。", bold=True)
@@ -1408,7 +1552,8 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     index = {"mode": "layered", "schema_version": "review-document-index-v2", "operator_summary": summary,
              "body_issue_ids": [row["issue_id"] for row in details], "issues": details,
              "appendix_issues": appendix_issues, "actions": actions, "findings": findings,
-             "front_risk_groups": [[row["display_id"] for row in group] for group in risk_groups],
+             "front_risk_groups": [[member["display_id"] for row in group
+                                    for member in row.get("related_findings", [row])] for group in risk_groups],
              "front_format_groups": [[row["display_id"] for row in group] for group in format_groups],
              "detail_groups": [], "requirement_quote_ids": catalog["requirement_quote_ids"],
              "requirements": [item.model_dump(mode="json") for item in package.requirements],

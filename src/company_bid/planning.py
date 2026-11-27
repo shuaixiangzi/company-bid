@@ -42,7 +42,7 @@ from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 
 
-PLANNING_VERSION = "bid-plan-v33"
+PLANNING_VERSION = "bid-plan-v34"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -370,22 +370,205 @@ def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: d
                    "blank_anchor_count": len(blank), "filled_count": len(fills), "mapping_units": reasons}
 
 
-def _guard_historical_table_fills(block, blocks, fills, fact_map, manifest):
-    """A generic project identity cannot identify a row of historical work."""
-    rows, _, _ = _raw_grid(block)
+_RECORD_FIELDS = {
+    "project": r"项目名称|工程名称|标的名称",
+    "owner": r"(?:发包人|建设单位|业主|甲方|委托方)(?:名称)?",
+    "location": r"(?:项目|工程)?(?:所在地|地点)",
+    "price": r"合同(?:价格|金额|额)(?:人民币)?(?:万元|元)?",
+    "period": r"(?:开工|竣工|完工|服务|合同)(?:日期|时间|期限)",
+    "scope": r"工程质量|工程描述|项目概况|建设规模|履约评价",
+    "position": r"项目经理|技术负责人|担任职务",
+}
+_RECORD_TITLE = re.compile(r"业绩|已完成|近年完成|在建|正在施工|新承接|类似项目|简历")
+_TABLE_HEADER = re.compile(
+    r"序号|编号|名称|项目|内容|规格|型号|单位|数量|单价|总价|金额|报价|费率|税率|"
+    r"日期|时间|工期|地点|年份|要求|响应|偏差|页码|索引|备注|说明|类型|类别|"
+    r"等级|分值|评分|标准|参数|指标|岗位|人员|专业|职称|证书|证明|材料|措施|"
+    r"责任|联系人|方式|效果|阶段|周期|频次|比例|合计"
+)
+_TABLE_DATA = re.compile(
+    r"^(?:[（(]?\d+(?:\.\d+)?[）).、．]|(?:合计|小计|续表)(?:$|[：:]))"
+    r"|^[-+￥¥]?\d+(?:[.,]\d+)*(?:%|元|万元|人|台|套|项|天|年|月|日)?$"
+    r"|^\d{4}(?:年|[-/]\d{1,2})|[。；！？]|(?:有限公司|股份公司)$"
+)
+
+
+def _record_field(value):
+    label = _normal(value)
+    return next((key for key, pattern in _RECORD_FIELDS.items() if re.fullmatch(pattern, label)), None)
+
+
+def _infer_table_header_rows(rows, merges, caption):
+    """Infer only a leading label band; an unmarked continuation stays a data table."""
+    if len(rows) < 2 or len(rows[0]) < 3:
+        return 0
+    covered = {(r, c) for merge in merges
+               for r in range(merge["row"], merge["row"] + merge.get("row_span", 1))
+               for c in range(merge["column"], merge["column"] + merge.get("col_span", 1))
+               if (r, c) != (merge["row"], merge["column"])}
+
+    def labels(index):
+        return [value.strip() for c, value in enumerate(rows[index]) if (index, c) not in covered]
+
+    first = labels(0)
+    if len(first) < 2 or any(whole_cell_slot(value) or _TABLE_DATA.search(value) for value in first):
+        return 0
+    hits = sum(bool(_TABLE_HEADER.search(value) or _record_field(value)) for value in first)
+    # A caption helps a terse band of labels, but cannot turn a data row into a header.
+    if hits < 2 and not (hits == 1 and re.search(r"表$", _title_key(caption)) and
+                        all(len(value) <= 8 for value in first)):
+        return 0
+    if any(len(value) > 28 for value in first):
+        return 0
+    span = max((merge.get("row_span", 1) for merge in merges if merge["row"] == 0), default=1)
+    if span == 1 and len(rows) > 2 and any(merge["row"] == 0 and merge.get("col_span", 1) > 1 for merge in merges):
+        second = labels(1)
+        if second and all(_TABLE_HEADER.search(value) or _record_field(value) for value in second):
+            span = 2
+    if span > min(10, len(rows) - 1) or any(
+            any(whole_cell_slot(value) or len(value) > 28 or _TABLE_DATA.search(value) for value in labels(r))
+            for r in range(1, span)):
+        return 0
+    return span
+
+
+def _table_header_rows(block, rows, merges, caption):
+    header_rows = block.get("header_rows") or []
+    _fail(any(type(i) is not int or i < 0 or i >= len(rows) for i in header_rows), "SOURCE_TABLE_HEADER_INVALID")
+    if not header_rows:
+        return _infer_table_header_rows(rows, merges, caption) if block.get("origin") == "native" else 0
+    return next(i for i in range(len(rows) + 1) if i not in header_rows)
+
+
+_COVER_TITLE = re.compile(r"(?:(?:投标|响应)文件(?:封面)?|封面)")
+_SOURCE_REVIEW_TITLE = re.compile(
+    r"(?:(?:投标|响应|评标|评审|开标)(?:纪律|程序)|(?:通用)?禁止情形|"
+    r"(?:招标|采购)公告|(?:投标人|响应人|供应商)须知(?:前附表)?|"
+    r"(?:否决|无效)(?:投标|响应)(?:情形|条款)|(?:本项目|本次(?:招标|采购))?不接受联合体(?:投标|响应|参加)?)"
+)
+
+
+def _cover_shape(title, content):
+    if not _COVER_TITLE.fullmatch(_title_key(title)) or not content or any(
+            block["kind"] != "paragraph" or block.get("read_disposition") for block in content):
+        return False
+    text = _normal("\n".join(block["text"] for block in content))
+    return (bool(re.search(r"项目名称|工程名称", text)) and
+            bool(re.search(r"投标人|响应人|供应商", text)) and
+            bool(re.search(r"法定代表人|授权代表|年月日|日期|盖章|盖单位章", text)))
+
+
+def _recognize_prescribed_cover(formats, blocks, safe_skips):
+    if any(chapter.get("source_role") == "prescribed_cover" for chapter in formats):
+        return
+    candidates = []
+    for chapter in formats:
+        anchor = blocks[chapter["citation"]["block_id"]]
+        members = list(dict.fromkeys([anchor["block_id"], *chapter["content_block_ids"]]))
+        body = [blocks[key] for key in members[1:]]
+        if (chapter["status"] != "prescribed" or chapter["title"] != anchor["text"] or
+                not _cover_shape(chapter["title"], body) or
+                any(not block["text"].strip() or block["text"].strip() == chapter["title"] for block in body) or
+                any(block["source_id"] != anchor["source_id"] for block in body)):
+            continue
+        # A cover is a single uninterrupted original template. Do not take a
+        # partial selection or absorb a second format headed on the same page.
+        try:
+            citation = _citation({"source_id": anchor["source_id"], "block_id": anchor["block_id"],
+                                  "locator": anchor["locator"], "block_ids": members}, blocks, safe_skips)
+        except PlanningError:
+            continue
+        if citation["quote"] != "\n".join([chapter["title"], *(block["text"] for block in body)]):
+            continue
+        candidates.append((chapter, members, citation))
+    if len(candidates) == 1:
+        chapter, members, citation = candidates[0]
+        chapter.update(source_role="prescribed_cover", cover_source_proof={
+            "rule": "contiguous_cover_template_v1", "citation": citation,
+            "members": [{key: blocks[block_id][key] for key in ("block_id", "source_id", "locator")}
+                        for block_id in members]})
+
+
+def _source_review_excerpt(group, zone_role=None):
+    """Classify only source instructions with no response form or fillable content."""
+    if not group or any(block["kind"] != "paragraph" or has_fill_marker(block["text"]) or
+           re.search(r"(?:签[字章名署]|盖章|用印|项目名称|投标人|响应人)\s*[：:]$|"
+                     r"[（(](?:签字|签章|盖章|盖单位章)[）)]", block["text"].strip())
+           for block in group):
+        return False
+    first = _title_key(re.split(r"[：:。\n]", group[0]["text"], maxsplit=1)[0])
+    return bool(_SOURCE_REVIEW_TITLE.fullmatch(first) or
+                (zone_role in {"notice_or_bidder_info", "evaluation_scoring"} and
+                 not re.search(r"(?:表|函|书|声明|证明|承诺)$", first)))
+
+
+def _response_heading(text, *, has_table=False):
+    """Use the printed title and its numbering when laying out the response."""
+    from .document_map import _CHAPTER, _MODAL, _NUMBER, _bare_title
+
+    title = text.strip()
+    bare = _bare_title(title)
+    if not 0 < len(bare) <= 50 or _MODAL.match(bare) or re.search(r"[。；！？\n：:]", bare):
+        return None
+    number = _NUMBER.match(title)
+    if _CHAPTER.match(title) or re.match(r"^[一二三四五六七八九十]+[、.．]", title):
+        return title, 1
+    if number:
+        return title, min(3, len(re.split(r"[.．]", number[1])) + 1) if number[1] else 2
+    if re.match(r"^附表[一二三四五六七八九十\d]", title):
+        return title, 2
+    if re.search(r"(?:表|函|承诺书|委托书|方案|证明|清单)$", bare):
+        return title, 2 if has_table else None
+    return None
+
+
+def _split_review_groups(groups, blocks):
+    for keys in groups:
+        start = 0
+        for index, key in enumerate(keys[1:], 1):
+            block = blocks[key]
+            if block["kind"] != "paragraph":
+                continue
+            heading = _response_heading(block["text"])
+            bare = _title_key(block["text"]).rstrip("。")
+            if _SOURCE_REVIEW_TITLE.fullmatch(bare) or _COVER_TITLE.fullmatch(bare) or (
+                    heading and (heading[1] == 1 or re.search(r"(?:表|书|函|方案|材料|证明)$", bare))):
+                yield keys[start:index]
+                start = index
+        yield keys[start:]
+
+
+def _guard_historical_table_fills(block, blocks, fills, fact_map, manifest, *, section_heading=None):
+    """A generic project or bidder identity cannot identify a historical record."""
+    rows, merges, covered = _raw_grid(block)
     prior = [b for b in blocks.values() if b["source_id"] == block["source_id"] and
              b.get("unit_id") == block.get("unit_id") and b.get("page") == block.get("page") and
              b.get("ordinal", -1) < block.get("ordinal", -1)]
     caption = max(prior, key=lambda b: b["ordinal"]) if prior else None
-    headers = [_normal(value) for value in rows[0]]
-    columns = [c for c, label in enumerate(rows[0]) if _canonical(label) == _canonical("项目名称")]
-    record_labels = (bool(set(headers) & {"发包人", "建设单位", "业主"}),
-                     bool(set(headers) & {"服务日期", "服务时间", "合同日期"}),
-                     any(re.fullmatch(r"合同(?:额|金额)(?:万元|元)?", value) for value in headers))
-    historical = (caption is not None and caption["kind"] == "paragraph" and
-        caption.get("origin") == block.get("origin") == "native" and
-        re.fullmatch(r"(?:响应人|投标人|供应商|企业)?(?:历史业绩|业绩|已完成项目)(?:统计|一览|汇总|情况)表(?:后附业绩材料)?",
-                     _title_key(caption["text"])) is not None and bool(columns) and sum(record_labels) >= 2)
+    caption = next((item for item in (caption, section_heading) if item and
+                    item["kind"] == "paragraph" and item["source_id"] == block["source_id"] and
+                    item.get("origin") == block.get("origin") and block.get("origin") in {"native", "ocr"} and
+                    item["ordinal"] < block["ordinal"] and _RECORD_TITLE.search(_title_key(item["text"])) and
+                    (item is section_heading or ("表" in item["text"] or _heading_level(item["text"]) is not None)) and
+                    not re.search(r"[。；！？]", item["text"])), None)
+    fields = [[_record_field(value) for value in row] for row in rows]
+    targets = {}
+    if caption:
+        # Explicit headers may span more than one row, including source merges.
+        header_count = max(1, _table_header_rows(block, rows, merges, caption["text"]))
+        columns = {c: field for row in fields[:header_count] for c, field in enumerate(row) if field}
+        if "project" in columns.values() and len(set(columns.values())) >= 3:
+            targets.update({(r, c): field for r in range(header_count, len(rows)) for c, field in columns.items()})
+        else:
+            spans = {(merge["row"], merge["column"]): merge.get("col_span", 1) for merge in merges}
+            pairs = {(r, c + spans.get((r, c), 1)): field
+                     for r, row in enumerate(fields) for c, field in enumerate(row)
+                     if field and c + spans.get((r, c), 1) < len(row) and
+                     (r, c + spans.get((r, c), 1)) not in covered and
+                     (not row[c + spans.get((r, c), 1)] or not fields[r][c + spans.get((r, c), 1)])}
+            if "project" in pairs.values() and len(set(pairs.values())) >= 3:
+                targets = pairs
+    historical = bool(targets)
     report = {"rule": "source_historical_project_row_v1", "block_id": block["block_id"],
               "source_id": block["source_id"], "locator": block["locator"],
               "source_file_sha256": next(s["sha256"] for s in manifest["sources"] if s["source_id"] == block["source_id"]),
@@ -398,7 +581,13 @@ def _guard_historical_table_fills(block, blocks, fills, fact_map, manifest):
     if historical:
         for (row, column), fact_id in fills.items():
             fact = fact_map[fact_id]
-            if row <= 0 or column not in columns or _canonical(fact["label"]) != _canonical("项目名称"):
+            field = targets.get((row, column))
+            company = manifest.get("company", {}).get("name")
+            project_fill = field == "project" and (_canonical(fact["label"]) == "项目名称" or
+                                                   fact["value"] == manifest["project"]["name"])
+            owner_fill = field == "owner" and (_canonical(fact["label"]) == "投标人名称" or
+                                               bool(company and fact["value"] == company))
+            if not (project_fill or owner_fill):
                 continue
             # Atomic fact labels have no historical row/tuple binding. Retain
             # source-printed history, but never turn a current identity (or an
@@ -406,7 +595,8 @@ def _guard_historical_table_fills(block, blocks, fills, fact_map, manifest):
             del kept[(row, column)]
             report["blocked"].append({"row": row, "column": column, "fact": copy.deepcopy(fact),
                 "is_current_project_identity": fact["value"] == manifest["project"]["name"],
-                "reason": "historical_row_requires_explicit_source_bound_record_not_generic_project_identity"})
+                "reason": ("historical_row_requires_explicit_source_bound_record_not_generic_project_identity"
+                           if project_fill else "historical_owner_requires_explicit_source_bound_record_not_bidder_identity")})
     report["retained_filled_count"] = len(kept)
     return kept, report
 
@@ -1604,6 +1794,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                  if row["block_id"] not in mapped_blocks and row["block_id"] not in pending_cover_blocks)
             format_errors.extend({"reason": "document_map_structure_needs_review", "block_ids": row["block_ids"]}
                                  for row in document_map.get("structural_findings", []) if row["block_ids"])
+        _recognize_prescribed_cover(planned_formats, blocks, safe_skips)
         source_format_derivations = [{"format_id": f["format_id"], "source_proof": f["source_derivation"],
             "source_proof_sha256": f["source_derivation_sha256"], "requirement_refs": f["requirement_refs"],
             **({"source_continuation": f["source_continuation_derivation"]} if "source_continuation_derivation" in f else {})}
@@ -1996,18 +2187,21 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             references_text = "、".join(f"“{quote}”" for quote in quotes)
             return f"查明{references_text}所指技术文件的原件和版本。核对适用内容并记录对应的响应正文位置。"
 
-        review_actions = []
-        for requirement in requirements:
-            if requirement["response_mode"] != "procedure":
-                continue
+        def base_review_action(requirement):
             commercial = requirement["category"] == "commercial"
-            review_actions.append({"action_id": _id("RA-", requirement["requirement_id"]),
+            return {"action_id": _id("RA-", requirement["requirement_id"]),
                 "kind": "commercial_constraint" if commercial else "procedure",
                 "status": "not_checked" if commercial else "pending_manual",
                 "requirement_refs": [requirement["requirement_id"]], "source_refs": requirement["source_refs"],
                 "source_requirement": requirement["text"],
                 "instruction": "按来源规则核对本项目明确输入；尚未判断满足，不以规则值代替报价或履约承诺。" if commercial else
-                               "按来源要求线下办理并核对；本记录不代表事项已经完成。"})
+                               "按来源要求线下办理并核对；本记录不代表事项已经完成。"}
+
+        review_actions = []
+        for requirement in requirements:
+            if requirement["response_mode"] != "procedure":
+                continue
+            review_actions.append(base_review_action(requirement))
             rule = source_rules.get(requirement["requirement_id"])
             if rule:
                 action = review_actions[-1]
@@ -2111,7 +2305,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             requirements.append(structural)
             details[structural_id] = {**structural, "format_status": chapter["status"]}
             refs.append(structural_id)
-            section = new_section(chapter["format_id"], chapter["title"], refs, chapter["level"], structural["source_refs"])
+            level = chapter["level"]
+            if degrade:
+                heading = _response_heading(chapter["title"])
+                if heading and heading[1] is not None:
+                    level = heading[1]
+            section = new_section(chapter["format_id"], chapter["title"], refs, level, structural["source_refs"])
             if chapter.get("source_role") == "prescribed_cover":
                 _fail(prescribed_cover_section_id is not None, "MULTIPLE_PRESCRIBED_COVERS")
                 prescribed_cover_section_id = section["section_id"]
@@ -2201,7 +2400,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     table_owners[block_id] = section["section_id"]
                     rows, merges, covered = _raw_grid(block)
                     fills, report = _table_mapping(ctx, block, facts, source_map, manifest.get("source_roles", {}), call_json, config)
-                    fills, guard = _guard_historical_table_fills(block, blocks, fills, fact_map, manifest)
+                    fills, guard = _guard_historical_table_fills(block, blocks, fills, fact_map, manifest,
+                        section_heading=blocks[chapter["citation"]["block_id"]])
                     report.update(filled_count=len(fills), context_guard=guard)
                     table_reports.append(report)
                     blocked = {(item["row"], item["column"]): item for item in guard["blocked"]}
@@ -2225,11 +2425,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                 marker_id = issue(section, refs, f"{chapter['title']}原表第{r + 1}行第{c + 1}列待填写",
                                                   reason, "补充本项目明确输入；保持原表标签、单位和行列结构。")
                                 cells[r][c] = {"text": text, "fact_refs": [], "issue_refs": [marker_id]}
-                    header_rows = block.get("header_rows", [])
-                    _fail(any(type(i) is not int or i < 0 or i >= len(rows) for i in header_rows), "SOURCE_TABLE_HEADER_INVALID")
-                    repeat = 0
-                    while repeat in header_rows:
-                        repeat += 1
+                    repeat = _table_header_rows(block, rows, merges, chapter["title"])
                     tables.append({"table_id": table_id, "section_id": section["section_id"], "title": chapter["title"],
                                    "columns": [f"C{i + 1}" for i in range(len(rows[0]))], "rows": cells,
                                    "source_refs": [source_ref], "requirement_refs": refs, "merges": merges,
@@ -2739,19 +2935,34 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             def original_block_ref(key):
                 return _original_review_block_ref(blocks[key], safe_skips, scoped_source, source_map, sources)
 
-            for keys in unowned_format_groups(source_findings, owners, blocks, safe_skips=safe_skips):
+            zones = [(blocks[zone["start_block_id"]], blocks[zone["end_block_id"]], zone["zone_role"])
+                     for zone in (document_map or {}).get("document_zones", [])]
+            orphaned = unowned_format_groups(source_findings, owners, blocks, safe_skips=safe_skips)
+            for keys in _split_review_groups(orphaned, blocks):
                 rid = _id("R-REVIEW-", keys)
                 refs_by_block = {key: original_block_ref(key) for key in keys}
-                quote = "\n".join(blocks[key]["text"] for key in keys if blocks[key]["text"].strip())
-                label = "原文结构待核"
-                if not quote:
-                    label = "该位置的原件图像待核"
+                group = [blocks[key] for key in keys]
+                anchor = group[0]
+                quote = "\n".join(block["text"] for block in group if block["text"].strip())
+                has_table = any(block["kind"] == "table" for block in group)
+                heading = _response_heading(anchor["text"], has_table=has_table) if anchor["kind"] == "paragraph" else None
+                zone_role = next((role for first, last, role in zones
+                                  if first["source_id"] == anchor["source_id"] and
+                                  first["ordinal"] <= anchor["ordinal"] <= last["ordinal"]), None)
+                review_only = (_cover_shape(anchor["text"], group[1:]) or _source_review_excerpt(group, zone_role))
+                title, level = heading or ("招标原文核对" if review_only else
+                                           "补充响应表格" if has_table else "补充响应内容", 2)
+                mode = "procedure" if review_only else "fixed_text"
                 source_refs = list(dict.fromkeys(refs_by_block.values()))
-                requirement = {"requirement_id": rid, "text": quote or label, "source_refs": source_refs,
-                               "mandatory": False, "response_mode": "fixed_text", "category": "procedure"}
+                requirement = {"requirement_id": rid, "text": quote or "该位置的原件图像待核", "source_refs": source_refs,
+                               "mandatory": False, "response_mode": mode, "category": "procedure"}
                 requirements.append(requirement)
                 details[rid] = requirement
-                section = new_section(keys, label, [rid], source_refs=source_refs)
+                if review_only:
+                    review_actions.append(base_review_action(requirement))
+                section = new_section(keys, title, [rid], level or 2, source_refs=source_refs)
+                if review_only:
+                    section["document_role"] = "review"
                 for key in keys:
                     block = blocks[key]
                     owners[key] = section["section_id"]
@@ -2759,19 +2970,24 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     if block["kind"] == "table":
                         rows, merges, _ = _raw_grid(block)
                         table_id = _id("TABLE-", [block["source_id"], key])
-                        tables.append({"table_id": table_id, "section_id": section["section_id"], "title": label,
+                        tables.append({"table_id": table_id, "section_id": section["section_id"], "title": title,
                             "columns": [f"C{i + 1}" for i in range(len(rows[0]))],
                             "rows": [[{"text": cell} for cell in row] for row in rows], "merges": merges,
                             "source_refs": [source_ref], "requirement_refs": [rid], "header_from_columns": False,
-                            "column_widths": block.get("column_widths", []), "repeat_header_rows": 0})
+                            "column_widths": block.get("column_widths", []),
+                            "repeat_header_rows": _table_header_rows(block, rows, merges, title)})
                         section["table_refs"].append(table_id)
                         section["fixed_content"].append({"kind": "table_ref", "table_ref": table_id, "source_refs": [source_ref]})
-                    elif block["text"].strip() or block["kind"] == "image":
+                    elif (block["text"].strip() or block["kind"] == "image") and (
+                            review_only or not heading or key != keys[0]):
                         section["fixed_content"].append({"kind": "paragraph",
                             "text": block["text"] if block["text"].strip() else f"原件图像待核（{block['locator']}）",
                             "source_refs": [source_ref]})
-                marker = issue(section, [rid], label, "原件内容已保留，尚未确认在响应文件中的归属及填写方式。",
-                               "对照原件，将保留内容移至核定章节并按原表处理。")
+                marker = issue(section, [rid], "招标原文待核对" if review_only else "表格与格式核对",
+                               "原件及位置已保留，适用范围仍待核对。" if review_only else
+                               "原件内容已保留，尚未确认在响应文件中的归属及填写方式。",
+                               "对照原件核对该要求及其办理条件。" if review_only else
+                               "对照原件核对章节归属及表格填写要求。")
                 issues[-1]["severity"] = "warning"
                 for finding in source_findings:
                     if set(finding["source_block_ids"]) & set(keys):
@@ -2783,7 +2999,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 index = next((i for i, item in enumerate(sections) if ranked.get(item["section_id"], float("inf")) > position), len(sections))
                 sections.insert(index, section)
                 ranked[section["section_id"]] = position
-                placements.append({"requirement_id": rid, "section_id": section["section_id"], "response_mode": "fixed_text", "render_body": True})
+                placements.append({"requirement_id": rid, "section_id": section["section_id"], "response_mode": mode,
+                                   "render_body": True, "document_role": section.get("document_role", "response")})
             for finding in source_findings:
                 targets = {owners[key] for key in finding["source_block_ids"] if key in owners}
                 refs = set(finding["requirement_refs"])
@@ -2796,9 +3013,39 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         response_organization = {}
         if config.get("organize_response", degrade):
             from .response_organization import organize_response
+            formats_by_section = {_id("SEC-", chapter["format_id"]): chapter for chapter in planned_formats}
+            requirements_by_id = {requirement["requirement_id"]: requirement for requirement in requirements}
+            source_review_placements = []
+            for section in sections:
+                if not section["render_body"] or section.get("document_role") == "review" or any(
+                        section[field] for field in ("fact_refs", "table_refs", "attachment_refs", "writing_tasks")):
+                    continue
+                scoped = [details[rid] for rid in section["requirement_refs"]]
+                if any(item["response_mode"] not in {"procedure", "fixed_text"} or item.get("required_fact_labels")
+                       or item.get("attachment_keywords") for item in scoped):
+                    continue
+                chapter = formats_by_section.get(section["section_id"])
+                if chapter and chapter.get("source_role") == "prescribed_cover":
+                    continue
+                ids = ([chapter["citation"]["block_id"], *chapter["content_block_ids"]] if chapter else
+                       [key for item in scoped for citation in item.get("citations", ())
+                        for key in (citation.get("block_ids") or [citation["block_id"]])])
+                group = [blocks[key] for key in dict.fromkeys(ids)]
+                if not _source_review_excerpt(group):
+                    continue
+                section["document_role"] = "review"
+                source_review_placements.append({"section_id": section["section_id"], "source_block_ids": ids,
+                    "prior_modes": {rid: details[rid]["response_mode"] for rid in section["requirement_refs"]}})
+                for rid in section["requirement_refs"]:
+                    requirement = requirements_by_id[rid]
+                    if requirement["response_mode"] != "procedure":
+                        requirement["response_mode"] = "procedure"
+                        details[rid] = {**details[rid], "response_mode": "procedure"}
+                        review_actions.append(base_review_action(requirement))
             response_organization = organize_response(sections, requirements, details, planned_formats, blocks,
                 issues, attachments, manifest, material_report, preserve_grounded=degrade,
                 unresolved_response_refs=degraded_requirements | pending_response_bodies)
+            response_organization["source_review_placements"] = source_review_placements
             placements = [{"requirement_id": rid, "section_id": section["section_id"],
                 "response_mode": details[rid]["response_mode"], "render_body": section["render_body"],
                 "document_role": section.get("document_role", "response")}
@@ -2809,8 +3056,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         for pending in deferred_table_issues:
             table = next(t for t in tables if t["table_id"] == pending["table_id"])
             section = next(s for s in sections if s["section_id"] == table["section_id"])
-            marker = issue(section, pending["requirement_refs"], "历史业绩项目名称待填写",
+            owner = pending["guard"]["reason"] == "historical_owner_requires_explicit_source_bound_record_not_bidder_identity"
+            marker = issue(section, pending["requirement_refs"],
+                "历史或在建记录的业主名称待填写" if owner else "历史业绩项目名称待填写",
+                "原表记录的业主名称须由对应项目的原件确认。" if owner else
                 "原表要求填写历史业绩项目；当前投标项目名称不能作为历史业绩，尚无与本行完整对应的明确历史记录。",
+                "按对应项目的合同或证明原件填写业主名称。" if owner else
                 "依据本行业绩证明填写对应历史项目名称及其余记录字段；无明确对应资料时保留待补。")
             table["rows"][pending["row"]][pending["column"]]["issue_refs"] = [marker]
             pending["guard"]["issue_id"] = marker

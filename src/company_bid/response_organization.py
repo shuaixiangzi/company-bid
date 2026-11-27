@@ -152,7 +152,9 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         preserve = preserve_grounded and section["render_body"] and (any(section[field] for field in (
             "fact_refs", "attachment_refs", "table_refs")) or keep_original
             or any(rid.startswith("R-REVIEW-") for rid in section["requirement_refs"]))
-        if section["section_id"] in format_sections or section["writing_tasks"] or preserve:
+        if old_role == "review":
+            review.append(section)
+        elif section["section_id"] in format_sections or section["writing_tasks"] or preserve:
             section["document_role"] = "response"
             chapter = format_sections.get(section["section_id"])
             if chapter and re.match(r"^\d+\s+\S", chapter["title"]):

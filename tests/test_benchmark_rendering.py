@@ -26,10 +26,12 @@ def test_a4_cover_toc_and_body_have_separate_page_sections(tmp_path):
     title = next(p for p in doc.paragraphs if p.style.name == "Title")
     assert title.text == "投 标 文 件"
     assert title.runs[0].font.size.pt == 48
-    assert doc.sections[0]._sectPr.find(qn("w:pgNumType")).get(qn("w:start")) == "1"
-    for section in doc.sections[1:]:
-        assert section._sectPr.find(qn("w:pgNumType")).get(qn("w:start")) is None
-    assert all("PAGE" in section.footer._element.xml for section in doc.sections)
+    cover, toc, body = doc.sections
+    assert cover._sectPr.find(qn("w:pgNumType")) is None
+    assert toc._sectPr.find(qn("w:pgNumType")).get(qn("w:start")) == "1"
+    assert body._sectPr.find(qn("w:pgNumType")).get(qn("w:start")) is None
+    assert "PAGE" not in cover.footer._element.xml
+    assert all("PAGE" in section.footer._element.xml for section in (toc, body))
     assert not doc.styles["Title"]._element.xpath("./w:pPr/w:pBdr")
 
 

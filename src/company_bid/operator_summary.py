@@ -514,7 +514,7 @@ LAYERED_SECTIONS = (
     ("qualification", "公司资质业绩审计与信誉截图"),
     ("quotation", "报价限价与商务参数"),
     ("signing", "签字盖章授权与自拟承诺确认"),
-    ("format", "格式归属与原文歧义待确认"),
+    ("format", "表格与格式核对"),
 )
 
 _CONTRACT_REVIEW = re.compile(r"^(?:第[〇零一二三四五六七八九十百0-9]+[章节篇]\s*)?(?:合同(?:条款|范本|原文|附件|模板|履约|待约定)|履约阶段)")
@@ -557,39 +557,85 @@ def pending_bucket(issue, section, requirements) -> str:
     return "format"
 
 
+def pending_table_slots(rows):
+    slots = {(slot["table_id"], slot["row"], slot["column"]): slot for row in rows for slot in row["slots"]}
+    return list(slots.values())
+
+
+def pending_table_scope(slots):
+    rows = sorted({slot["row"] for slot in slots})
+    bands = []
+    for row in rows:
+        if bands and row == bands[-1][-1] + 1:
+            bands[-1].append(row)
+        else:
+            bands.append([row])
+    row_labels = [str(band[0]) if len(band) == 1 else f"{band[0]}～{band[-1]}" for band in bands]
+    fields = _unique_values(slot["field"].strip() for slot in slots if slot["field"].strip())
+    if len(row_labels) > 5:
+        row_labels = [f"{rows[0]}～{rows[-1]}（其中 {len(rows)} 行）"]
+    if len(fields) > 6:
+        fields = [*fields[:6], f"等 {len(fields)} 个字段"]
+    return "第" + "、".join(row_labels) + "行" + ("，字段：" + "、".join(fields) if fields else "")
+
+
+def pending_group_key(row):
+    ids = {slot["table_id"] for slot in row["slots"]}
+    if len(ids) == 1:
+        return row["section_id"], next(iter(ids)), row["severity"], row["action"]
+    target = ("issue", row["issue_id"]) if ids else ("paragraph", row["title"])
+    return row["section_id"], target, row["severity"], row["reason"], row["action"]
+
+
 def build_layered_summary(package, catalog, details, appendix_issues, actions, findings):
     """Keep evidence-backed actions and account for each issue outside their original groups."""
     source_summary = build_operator_summary(package, catalog)
     groups = {key: [] for key, _ in LAYERED_SECTIONS}
     issues = {row["issue_id"]: row["display_id"] for row in [*details, *appendix_issues]}
     action_labels = {row["action_id"]: row["display_id"] for row in actions}
+    table_groups = {}
+    for row in [*details, *appendix_issues]:
+        if row["slots"] and not row["display_id"].startswith("C-"):
+            table_groups.setdefault(pending_group_key(row), []).append(row)
+    table_issues = {row["issue_id"] for rows in table_groups.values() for row in rows}
     seen = set()
     for item in source_summary["items"]:
         if item["key"] == "submission":
             continue
         key = "qualification" if item["key"] in {"performance", "honors"} else item["key"]
-        active = [ident for ident in item["issue_ids"] if not issues[ident].startswith("C-")]
+        active = [ident for ident in item["issue_ids"] if not issues[ident].startswith("C-") and ident not in table_issues]
         active_actions = [ident for ident in item["action_ids"] if not action_labels[ident].startswith("C-")]
         if not (active or active_actions or not (item["issue_ids"] or item["action_ids"])):
             continue
         seen.update(active)
         groups[key].append({**item, "display_ids": [issues[ident] for ident in active],
                             "issue_ids": active, "action_display_ids": [action_labels[ident] for ident in active_actions]})
-    # A condensed row already names the chapter, affected field and action. In
-    # the overview, references to such rows need no second copy of that prose.
-    additional = {key: [] for key in _WORK_INSTRUCTIONS}
+    for rows in table_groups.values():
+        first = rows[0]
+        slots = pending_table_slots(rows)
+        contact, _ = _WORK_INSTRUCTIONS[first["bucket"]]
+        tables = _unique_values(slot["table_title"] for slot in slots)
+        disposition = "待核" if first["severity"] == "warning" else "待填"
+        groups[first["bucket"]].append({
+            "title": f"本表共 {len(slots)} 处{disposition} · " + "、".join(tables),
+            "display_ids": [row["display_id"] for row in rows], "issue_ids": [row["issue_id"] for row in rows],
+            "destinations": [first["section_title"]], "contact": contact,
+            "next_steps": [pending_table_scope(slots) + "。", first["action"]], "slots": slots,
+        })
+    seen.update(table_issues)
+    additional = {}
     for row in [*details, *appendix_issues]:
         if row["issue_id"] in seen or row["display_id"].startswith("C-"):
             continue
-        additional[row["bucket"]].append(row)
-    for key, rows in additional.items():
-        if not rows:
-            continue
+        additional.setdefault(pending_group_key(row), []).append(row)
+    for rows in additional.values():
+        first = rows[0]
+        key = first["bucket"]
         contact, instruction = _WORK_INSTRUCTIONS[key]
-        groups[key].append({"title": f"逐项核对本组其余 {len(rows)} 项", "display_ids": [row["display_id"] for row in rows],
-                            "destinations": list(dict.fromkeys(row["section_title"] for row in rows)),
+        groups[key].append({"title": first["title"], "display_ids": [row["display_id"] for row in rows],
+                            "destinations": [first["section_title"]],
                             "issue_ids": [row["issue_id"] for row in rows], "contact": contact,
-                            "next_steps": [instruction]})
+                            "next_steps": [first["action"] or instruction]})
     format_groups = {}
     for finding in findings:
         if finding["bucket"] == "risk":

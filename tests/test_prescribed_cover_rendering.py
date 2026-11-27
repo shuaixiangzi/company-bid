@@ -263,6 +263,7 @@ def test_body_section_order_and_page_breaks_remain_after_cover_skip(tmp_path):
     data = package_data(prepared_data(tmp_path))
     extra = copy.deepcopy(data["sections"][1])
     extra.update(section_id="BODY2", title="第二正文标题")
+    extra["blocks"].append(copy.deepcopy(extra["blocks"][0]))
     data["sections"].append(extra)
     output = render_package(DocumentPackage.model_validate(data), tmp_path / "ordered-output")
     bid = Document(output["bid_docx"]["path"])

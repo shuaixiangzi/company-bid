@@ -111,13 +111,15 @@ def _page_furniture(section, style, *, numbered, start=None):
         for paragraph in part.paragraphs:
             paragraph.clear()
             _indent(paragraph._p, 0, style.body_pt)
+    numbering = section._sectPr.find(qn("w:pgNumType"))
+    if not numbered and numbering is not None:
+        section._sectPr.remove(numbering)
     if numbered:
         footer = section.footer.paragraphs[0]
         footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
         _font(footer.add_run("第 "), name=style.font_family, size=10.5)
         _field(footer, "PAGE", font=style.font_family, size=10.5)
         _font(footer.add_run(" 页"), name=style.font_family, size=10.5)
-        numbering = section._sectPr.find(qn("w:pgNumType"))
         if numbering is None:
             numbering = OxmlElement("w:pgNumType")
             section._sectPr.insert_element_before(numbering, "w:cols", "w:docGrid")
@@ -217,7 +219,7 @@ def _plain(document, text, style, *, size=None, bold=False, align=WD_ALIGN_PARAG
 
 def _cover(document, package):
     style = package.style
-    _page_furniture(document.sections[0], style, numbered=True, start=1)
+    _page_furniture(document.sections[0], style, numbered=False)
     title = document.add_paragraph("投 标 文 件", "Title")
     title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title.paragraph_format.space_before = Pt(60)
@@ -248,7 +250,7 @@ def _prescribed_cover(document, package, section):
         render_native_section(document, package, section, cover=True)
         return
     style = package.style
-    _page_furniture(document.sections[0], style, numbered=True, start=1)
+    _page_furniture(document.sections[0], style, numbered=False)
     title = document.add_paragraph(section.title, "Title")
     title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title.paragraph_format.space_before = Pt(60)
@@ -563,6 +565,18 @@ def _disambiguate_generated_headings(document, package, generated_headings):
         used.add(_heading_key(paragraph.text))
 
 
+def _section_starts_page(section):
+    if not (section.level == 1 or section.start_on_new_page):
+        return False
+    if any(block.kind in {"table", "attachment", "list"} or
+           (block.kind == "paragraph" and block.content_role == "proposal")
+           for block in section.blocks):
+        return True
+    lines = [line.strip() for block in section.blocks if isinstance(block, ParagraphBlock)
+             for line in block.text.splitlines() if line.strip()]
+    return len(lines) > 1 or sum(len(line) for line in lines) >= 80
+
+
 def _render_bid(package):
     document = _base_document(package, package.title)
     style = package.style
@@ -573,7 +587,7 @@ def _render_bid(package):
         _prescribed_cover(document, package, next(section for section in package.sections if section.section_id == cover_id))
     toc_page = document.add_section(WD_SECTION_START.NEW_PAGE)
     _geometry(toc_page, style)
-    _page_furniture(toc_page, style, numbered=True)
+    _page_furniture(toc_page, style, numbered=True, start=1)
     _plain(document, "目 录", style, size=style.heading_pt[0], bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
     _field(_plain(document, "", style), 'TOC \\o "1-3" \\h \\z \\u', "请在 Word 或 WPS 中更新目录字段以显示实际页码。", font=style.font_family, size=style.body_pt)
     body_page = document.add_section(WD_SECTION_START.NEW_PAGE)
@@ -618,7 +632,7 @@ def _render_bid(package):
             continue
         prior_partial = None
         heading_starts_page = (
-            not native_page and body_sections_seen > 0 and (section.level == 1 or section.start_on_new_page)
+            not native_page and body_sections_seen > 0 and _section_starts_page(section)
         )
         if native_page:
             page = document.add_section(WD_SECTION_START.NEW_PAGE)
