@@ -780,8 +780,9 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     scope, scope_fallback, excluded = _scope(blocks, document_map, safe_skips=safe_skips,
                                              hard_business_scope=hard_business_scope)
     options = getattr(call_json, "options", {})
-    limit = options.get("max_input_chars", _DEFAULT_INPUT_LIMIT)
-    _require(type(limit) is int and 0 < limit <= 100000, "HIGH_RISK_AUDIT_INPUT_LIMIT_INVALID")
+    raw_limit = options.get("max_input_chars", _DEFAULT_INPUT_LIMIT)
+    _require(type(raw_limit) is int and 0 < raw_limit <= 100000, "HIGH_RISK_AUDIT_INPUT_LIMIT_INVALID")
+    limit = min(raw_limit, _DEFAULT_INPUT_LIMIT)
     mode = "offline_annotations" if annotated_items is not None else "independent_provider" if call_json else "rule_preview"
     requests, omitted = _extraction_payloads(blocks, scope, limit) if mode == "independent_provider" else ([], [])
     annotations = _strict(_Checklist, {"items": annotated_items}) if annotated_items is not None else None

@@ -574,3 +574,23 @@ def test_worker_insurance_accepts_both_word_orders_and_excludes_card_or_waiver(w
     report = run(data, [], {}, annotated_items=[])
     finding, = [entry for entry in report["findings"] if entry["risk_type"] == "personnel_or_social_security"]
     assert finding["source_block_ids"] == ["worker"]
+
+
+def test_high_risk_extract_caps_batch_size_even_when_provider_max_input_is_80k():
+    # Raising provider max_input_chars (e.g. 80K for semantic material catalogs) must not
+    # pack 80K chars into a single high-risk audit extract call and trigger 32K output truncation.
+    blocks = [paragraph(f"q-{i}", f"资格与废标条款第{i}条：" + "必须严格响应招标文件规定并提供证明。" * 25)
+              for i in range(60)]
+    data = qualification_source(*blocks)
+    ctx = Context()
+    outline = build_document_map(ctx, data)
+    payloads = []
+
+    def gateway(ctx, task, unit, payload, validate):
+        payloads.append(payload)
+        return validate({"items": []})
+
+    gateway.options = {"max_input_chars": 80000}
+    run_high_risk_audit(ctx, data, outline, [], {}, call_json=gateway)
+    assert len(payloads) >= 2
+    assert all(len(json.dumps(p, ensure_ascii=False)) <= 24000 for p in payloads)
