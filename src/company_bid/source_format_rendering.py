@@ -9,6 +9,55 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
 
+from .bidder_form_slots import bidder_address_context, bidder_form, bidder_form_slot, frozen_bidder_values
+
+
+def source_form_fills(package, section, *, cover=False, parent_title=""):
+    """Project bidder slots onto the editable document without changing source quotes."""
+    if not bidder_form(section.title, cover=cover, parent_title=parent_title):
+        return {}
+    sources = {item.source_id: item.model_dump() for item in package.sources}
+    values = frozen_bidder_values((item.model_dump() for item in package.facts), sources, package.company.name)
+    fills, address_owned = {}, True if cover else None
+    for index, block in enumerate(section.blocks):
+        if block.kind != "paragraph" or block.content_role != "neutral" or not any(
+                sources[ref]["kind"] == "tender" and sources[ref]["provenance"] in {"original", "synthetic"}
+                for ref in block.source_refs):
+            continue
+        address_owned = bidder_address_context(block.text, address_owned)
+        slot = bidder_form_slot(block.text, address_owned, identity_form="身份证明" in section.title)
+        if slot is None:
+            continue
+        start, end, field, signing = slot
+        if field in values:
+            fills[index] = start, end, values[field] + (" " if signing else "")
+        elif not signing or block.text[start:end].strip():
+            fills[index] = start, end, "【待补】"
+    return fills
+
+
+def filled_form_text(text, fill):
+    start, end, value = fill
+    return text[:start] + value + text[end:]
+
+
+def _form_fill_spans(text, spans, fill):
+    start, end, value = fill
+    delta = len(value) - (end - start)
+    adjusted = []
+    for left, right, width in spans:
+        if left <= start <= end <= right:
+            adjusted.append((left, right + delta, width))
+        elif left >= end:
+            adjusted.append((left + delta, right + delta, width))
+        elif right <= start:
+            adjusted.append((left, right, width))
+        else:
+            # The printed rule partially intersects an isolated blank, so it
+            # spans the replacement as well as any original underlined text.
+            adjusted.append((min(left, start), max(right, end) + delta, width))
+    return filled_form_text(text, fill), adjusted
+
 
 def native_font(name):
     return {"SimSun": "宋体", "SimHei": "黑体", "TimesNewRomanPS": "Times New Roman",
@@ -84,7 +133,7 @@ def _positioned_source_blanks(paragraph, element, text, spans, index):
     return True
 
 
-def _native_paragraph(document, section, element, gap, *, paragraph=None, package=None):
+def _native_paragraph(document, section, element, gap, *, paragraph=None, package=None, form_fills=None):
     from .rendering import _font, _indent
     ink = getattr(element, "ink_color_rgb", None)
     if paragraph is None:
@@ -126,6 +175,7 @@ def _native_paragraph(document, section, element, gap, *, paragraph=None, packag
     bindings = section.native_format.bindings
     for member, index in enumerate(element.fixed_indices):
         text = section.blocks[index].text
+        form_fill = (form_fills or {}).get(index)
         spans = []
         answer_span = None
         agent_span = None
@@ -136,10 +186,13 @@ def _native_paragraph(document, section, element, gap, *, paragraph=None, packag
             agent = native_agent_value(package, section, index, original)
             if agent:
                 answer_span = authorization_blank(original)
-        for line in [rule for rule in element.underlines if rule.fixed_index == index]:
-            if getattr(line,"basis","native_vector_rule") == "native_underscore_glyphs" and not any(
+        rules = [rule for rule in element.underlines if rule.fixed_index == index]
+        for line in rules:
+            if getattr(line, "basis", "native_vector_rule") == "native_underscore_glyphs" and not any(
                     binding.fixed_index == index and binding.source_rule == line for binding in bindings):
-                continue  # Unfilled underscore glyphs already remain in source text.
+                if not form_fill or any(getattr(rule, "basis", "native_vector_rule") == "native_vector_rule" and
+                                        rule.start <= line.start and line.end <= rule.end for rule in rules):
+                    continue
             start, end = line.start, line.end
             for binding in [b for b in bindings if b.fixed_index == index]:
                 delta = len(binding.replacement) - (binding.end - binding.start)
@@ -178,6 +231,8 @@ def _native_paragraph(document, section, element, gap, *, paragraph=None, packag
             spans = [(left, start + len(agent), points) if (left, right, points) == agent_span else
                      (left + delta, right + delta, points) if left >= end else (left, right, points)
                      for left, right, points in spans]
+        if form_fill and not agent:
+            text, spans = _form_fill_spans(text, spans, form_fill)
         cursor = 0
         positioned_blanks = _positioned_source_blanks(paragraph, element, text, spans, index)
         if ink and member:
@@ -205,7 +260,7 @@ def _same_baseline(previous, following):
 
 
 def render_native_section(document, package, section, *, cover=False, append=False, previous_source_bottom=None,
-                          index_tables=None):
+                          index_tables=None, parent_title=""):
     from .rendering import _font, _geometry, _indent, _issue_text, _page_furniture, _plain, _render_table
     layout = section.native_format
     page = document.sections[-1]
@@ -235,6 +290,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
               bold=layout.heading_bold)
     cursor = layout.heading_bbox[1] + layout.heading_font_size_pt * 1.25
     issues = {i.issue_id: i for i in package.issues}
+    form_fills = source_form_fills(package, section, cover=cover, parent_title=parent_title)
     previous, paragraph = None, None
     physical_page = layout.physical_page
     for element in layout.elements:
@@ -253,7 +309,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
         if element.kind == "paragraph":
             inline = _same_baseline(previous, element)
             paragraph = _native_paragraph(document, section, element, gap, paragraph=paragraph if inline else None,
-                                          package=package)
+                                          package=package, form_fills=form_fills)
             cursor = max(cursor if inline else 0., element.bbox[1] + element.line_spacing_pt * len(element.fixed_indices))
         else:
             if gap > .5:

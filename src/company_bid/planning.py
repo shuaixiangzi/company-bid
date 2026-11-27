@@ -43,7 +43,7 @@ from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 from .writing_plan import _clean_writing_title
 
 
-PLANNING_VERSION = "bid-plan-v34"
+PLANNING_VERSION = "bid-plan-v35"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -469,7 +469,7 @@ def _cover_shape(title, content):
                re.fullmatch(r"[^。；！？]{1,30}(?:投标|响应)文件(?:封面)?", _title_key(line)) for line in headings):
         return False
     text = _normal(title + "\n" + body)
-    return (bool(re.search(r"项目名称|工程名称|标段", text)) and
+    return (bool(re.search(r"(?:项目|工程|采购)(?:名称|编号)|标段", text)) and
             bool(re.search(r"投标人|响应人|供应商", text)) and
             bool(re.search(r"法定代表人|授权代表|年月日|日期|盖章|盖单位章", text)))
 
@@ -478,13 +478,29 @@ def _recognize_prescribed_cover(formats, blocks, safe_skips):
     if any(chapter.get("source_role") == "prescribed_cover" for chapter in formats):
         return
     candidates = []
+    navigation_titles = {"目录", "评审索引表", "评标索引表"}
     for chapter in formats:
         anchor = blocks[chapter["citation"]["block_id"]]
         members = list(dict.fromkeys([anchor["block_id"], *chapter["content_block_ids"]]))
+        # Some extraction headings name the second line (the document title)
+        # while the citation starts at the project caption. Use source order.
+        source_title = anchor["text"]
+        if chapter["title"] != source_title and (len(members) < 2 or
+                _title_key(chapter["title"]) != _title_key(blocks[members[1]]["text"]) or
+                not _COVER_TITLE.fullmatch(_title_key(chapter["title"]))):
+            continue
+        tail = []
+        for index, key in enumerate(members[1:], 1):
+            if (_normal(blocks[key]["text"]) in navigation_titles and
+                    re.search(r"年\s*月\s*日|日期[：:]", blocks[members[index - 1]]["text"]) and
+                    all(blocks[k]["kind"] == "paragraph" and (_normal(blocks[k]["text"]) in navigation_titles or
+                        _response_heading(blocks[k]["text"]) and not has_fill_marker(blocks[k]["text"]))
+                        for k in members[index:])):
+                members, tail = members[:index], members[index:]
+                break
         body = [blocks[key] for key in members[1:]]
-        if (chapter["status"] != "prescribed" or chapter["title"] != anchor["text"] or
-                not _cover_shape(chapter["title"], body) or
-                any(not block["text"].strip() or block["text"].strip() == chapter["title"] for block in body) or
+        if (chapter["status"] != "prescribed" or not _cover_shape(source_title, body) or
+                any(not block["text"].strip() or block["text"].strip() == source_title for block in body) or
                 any(block["source_id"] != anchor["source_id"] for block in body)):
             continue
         # A cover is a single uninterrupted original template. Do not take a
@@ -494,15 +510,23 @@ def _recognize_prescribed_cover(formats, blocks, safe_skips):
                                   "locator": anchor["locator"], "block_ids": members}, blocks, safe_skips)
         except PlanningError:
             continue
-        if citation["quote"] != "\n".join([chapter["title"], *(block["text"] for block in body)]):
+        if citation["quote"] != "\n".join([source_title, *(block["text"] for block in body)]):
             continue
-        candidates.append((chapter, members, citation))
+        candidates.append((chapter, members, citation, tail))
     if len(candidates) == 1:
-        chapter, members, citation = candidates[0]
-        chapter.update(source_role="prescribed_cover", cover_source_proof={
+        chapter, members, citation, tail = candidates[0]
+        chapter.update(title=blocks[members[0]]["text"],
+                       content_block_ids=[key for key in chapter["content_block_ids"] if key in members],
+                       source_role="prescribed_cover", cover_source_proof={
             "rule": "contiguous_cover_template_v1", "citation": citation,
             "members": [{key: blocks[block_id][key] for key in ("block_id", "source_id", "locator")}
                         for block_id in members]})
+        if tail:
+            anchor = blocks[tail[0]]
+            navigation_citation = _citation({key: anchor[key] for key in ("source_id", "block_id", "locator")}, blocks, safe_skips)
+            formats.append({"format_id": _id("FMT-", [chapter["format_id"], tail]), "title": anchor["text"],
+                            "level": 2, "citation": navigation_citation, "content_block_ids": tail,
+                            "requirement_refs": [], "status": "prescribed", "source_role": "response_navigation"})
 
 
 def _source_review_excerpt(group, zone_role=None):
@@ -2110,6 +2134,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         sources = copy.deepcopy(manifest["sources"])
         source_map = {item["source_id"]: item for item in sources}
         facts = _fact_index(manifest, limited_tender_scope=bool(parsed.get("coverage", {}).get("diagnostic_pdf_range")))
+        from .bidder_form_slots import bidder_address_context, bidder_form, bidder_form_slot, frozen_bidder_values
+        polish_forms = config.get("organize_response", degrade)
+        bidder_values = frozen_bidder_values(facts, source_map, manifest["company"]["name"]) if polish_forms else {}
         fact_map = {fact["fact_id"]: fact for fact in facts}
         requirements, details = [], {}
         sections, tables, attachments, issues, references = [], [], [], [], []
@@ -2293,6 +2320,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             return section
 
         assigned = set()
+        format_outline = []
         for chapter in sorted(planned_formats, key=lambda value: blocks[value["citation"]["block_id"]]["ordinal"]):
             title_key = _title_key(chapter["title"])
             refs = list(dict.fromkeys([*chapter["requirement_refs"],
@@ -2307,9 +2335,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             # even if no semantic requirement was extracted beside its heading.
             structural_citation = chapter["citation"]
             if chapter.get("source_role") == "prescribed_cover":
-                if degrade:
-                    refs = [ref for ref in refs if details[ref]["response_mode"] in {"fixed_text", "procedure"}]
                 cover_ids = [item["block_id"] for item in chapter["cover_source_proof"]["members"]]
+                refs = [ref for ref in refs if details[ref]["response_mode"] in {"fixed_text", "procedure"} and
+                        (not degrade or all(set(citation.get("block_ids") or [citation["block_id"]]).issubset(cover_ids)
+                                           for citation in details[ref].get("citations", [])))]
                 first = blocks[cover_ids[0]]
                 structural_citation = _citation({"source_id": first["source_id"], "block_id": cover_ids[0],
                     "locator": first["locator"], "block_ids": cover_ids}, blocks, safe_skips)
@@ -2327,9 +2356,18 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 if heading and heading[1] is not None:
                     level = heading[1]
             section = new_section(chapter["format_id"], chapter["title"], refs, level, structural["source_refs"])
+            while format_outline and format_outline[-1][0] >= level:
+                format_outline.pop()
+            parent_title = format_outline[-1][1] if format_outline else ""
+            format_outline.append((level, chapter["title"]))
+            if chapter.get("source_role") == "response_navigation":
+                section["document_role"] = "review" if config.get("organize_response", degrade) else "response"
             if chapter.get("source_role") == "prescribed_cover":
                 _fail(prescribed_cover_section_id is not None, "MULTIPLE_PRESCRIBED_COVERS")
                 prescribed_cover_section_id = section["section_id"]
+                if polish_forms and has_fill_marker(chapter["title"]):
+                    issue(section, refs, "封面标题字段待填写", "保留原件标题及填空位置。",
+                          "逐项核对本次项目和标段，按指定格式填写已确认的信息。")
             section_formats[section["section_id"]] = chapter["status"]
             assigned.update(refs)
             self_authored = chapter.get("self_authored_scope")
@@ -2365,6 +2403,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             instruction_only = bool(body_blocks) and all(block["kind"] == "paragraph" and (
                 _signable_drafting_instruction_only(block["text"]) or _writing_instruction_only(block["text"]))
                 for block in body_blocks)
+            company_form = polish_forms and bidder_form(chapter["title"], cover=section["section_id"] == prescribed_cover_section_id,
+                                                       parent_title=parent_title)
+            bidder_address = True if section["section_id"] == prescribed_cover_section_id else None
             for block_id in chapter["content_block_ids"]:
                 block = blocks[block_id]
                 source_ref = scoped_source({"source_id": block["source_id"], "block_id": block_id,
@@ -2395,6 +2436,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                             "satisfaction_status": "not_determined"})
                         continue
                     section["fixed_content"].append({"kind": "paragraph", "text": block["text"], "source_refs": [source_ref]})
+                    slot = None
+                    if company_form:
+                        bidder_address = bidder_address_context(block["text"], bidder_address)
+                        slot = bidder_form_slot(block["text"], bidder_address, identity_form="身份证明" in chapter["title"])
                     cover_blank = (chapter.get("source_role") == "prescribed_cover" and (
                         re.fullmatch(r"[^：:\n]{1,60}[：:]\s*", block["text"]) or
                         re.fullmatch(r"\s*年\s*月\s*日\s*", block["text"]) or "盖单位章" in block["text"]))
@@ -2408,7 +2453,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         issue(section, refs, "指定文字格式仍有待填写或签章字段",
                               "原文格式已保留，空白、日期和签章状态待核。",
                               "按原格式填写明确输入，核对签章适用范围后办理。")
-                    elif has_fill_marker(block["text"]) or cover_blank:
+                    elif (has_fill_marker(block["text"]) or cover_blank or slot) and not (
+                            slot and slot[2] in bidder_values and not slot[3]):
                         issue(section, refs, "指定文字格式待填写", "招标指定文字格式已保留，填报内容待核。",
                               "按原格式填写已核实的信息，并确认所填内容的真实性。")
                 elif block["kind"] == "table":
@@ -2958,6 +3004,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             "status": "failed" if association_errors else "mapped" if association_placements else "not_needed"})
         _fail(bool(association_errors) and not degrade, "JOINT_FORMAT_ASSOCIATION_INCOMPLETE")
         source_findings = []
+        preserved_format_headings = {}
         if degrade:
             source_findings = format_review_findings([*format_errors, *instruction_errors, *(
                 {"reason": "joint_format_placement_unresolved", **row} for row in association_errors)],
@@ -2998,6 +3045,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 section = new_section(keys, title, [rid], level or 2, source_refs=source_refs)
                 if review_only:
                     section["document_role"] = "review"
+                elif heading:
+                    preserved_format_headings[section["section_id"]] = {"title": title, "content_block_ids": keys,
+                        "citation": {"source_id": anchor["source_id"], "block_id": anchor["block_id"]}}
                 for key in keys:
                     block = blocks[key]
                     owners[key] = section["section_id"]
@@ -3091,7 +3141,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             response_organization = organize_response(sections, requirements, details, planned_formats, blocks,
                 issues, attachments, manifest, material_report, preserve_grounded=degrade,
                 unresolved_response_refs=degraded_requirements | pending_response_bodies,
-                rule_source_refs=rule_source_refs)
+                rule_source_refs=rule_source_refs, preserved_format_headings=preserved_format_headings)
             response_organization["source_review_placements"] = source_review_placements
             placements = [{"requirement_id": rid, "section_id": section["section_id"],
                 "response_mode": details[rid]["response_mode"], "render_body": section["render_body"],

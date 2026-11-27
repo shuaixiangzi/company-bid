@@ -26,6 +26,8 @@ from PIL import Image
 
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock,
                      ListBlock, ParagraphBlock, TableBlock, file_sha256)
+from .response_outline import cover_heading, heading_or_pending
+from .slots import whole_cell_slot
 
 
 class RenderingError(ValueError):
@@ -245,6 +247,8 @@ def _issue_text(paragraph, issue, style, *, compact=False):
 
 
 def _prescribed_cover(document, package, section):
+    from .source_format_rendering import filled_form_text, source_form_fills
+
     if section.native_format is not None:
         from .source_format_rendering import render_native_section
         render_native_section(document, package, section, cover=True)
@@ -257,9 +261,11 @@ def _prescribed_cover(document, package, section):
     title.paragraph_format.space_after = Pt(84)
     title.paragraph_format.keep_with_next = False
     _font(title.runs[0], name=style.font_family, size=style.cover_title_pt, bold=True)
-    for block in section.blocks:
+    fills = source_form_fills(package, section, cover=True)
+    for index, block in enumerate(section.blocks):
         if isinstance(block, ParagraphBlock):
-            paragraph = _plain(document, block.text, style, size=style.cover_meta_pt,
+            text = filled_form_text(block.text, fills[index]) if index in fills else block.text
+            paragraph = _plain(document, text, style, size=style.cover_meta_pt,
                                align=WD_ALIGN_PARAGRAPH.CENTER)
             paragraph.paragraph_format.space_after = Pt(18)
     issues = {issue.issue_id: issue for issue in package.issues}
@@ -442,8 +448,10 @@ def _validate_files(package):
 
 
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
-                            generated_headings=None, index_tables=None, index_headings=None):
+                            generated_headings=None, index_tables=None, index_headings=None, parent_title=""):
     """Render the same editable content in its declared destination document."""
+    from .source_format_rendering import filled_form_text, source_form_fills
+
     style = package.style
     issues = {issue.issue_id: issue for issue in package.issues}
     attachments = {item.attachment_id: item for item in package.attachments}
@@ -451,7 +459,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         seen_attachment_groups = set()
     table_issue_ids = {ref for block in section.blocks if isinstance(block, TableBlock)
                        for row in block.table.rows for cell in row for ref in cell.issue_refs}
-    for block in section.blocks:
+    fills = source_form_fills(package, section, parent_title=parent_title) if section.document_role == "response" else {}
+    for index, block in enumerate(section.blocks):
         if isinstance(block, HeadingBlock):
             heading = document.add_paragraph(block.text, f"Heading {block.level}")
             if index_headings is not None:
@@ -461,7 +470,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         elif isinstance(block, ParagraphBlock):
             # Content provenance does not change the house body indentation.
             # Prescribed source geometry is rendered separately before this path.
-            document.add_paragraph(block.text)
+            document.add_paragraph(filled_form_text(block.text, fills[index]) if index in fills else block.text)
         elif isinstance(block, ListBlock):
             for index, item in enumerate(block.items, 1):
                 document.add_paragraph(f"（{index}）{item}" if block.ordered else f"• {item}")
@@ -611,6 +620,8 @@ def _section_starts_page(section):
 
 _INDEX_FACTOR = re.compile(r"(?:评[审标]|评分)(?:因素|项目|标准|内容)(?:名称|及标准)?")
 _INDEX_PAGE = re.compile(r"(?:证明材料|投标文件|响应文件)?(?:所在|对应|索引|响应|应答)?页码(?:范围)?(?:[（(]页[）)])?")
+_INDEX_PERSON_ROLE = re.compile(r"项目经理|项目负责人|技术负责人|安全负责人|质量负责人")
+_INDEX_PROOF_TOPICS = (re.compile(r"业绩|类似(?:项目|工程)"), re.compile(r"资质|资格|证书"))
 _INDEX_TOPICS = tuple((re.compile(query), re.compile(destination)) for query, destination in (
     (r"营业执照|资质|安全生产许可证|基本情况", r"基本情况表?|资格审查资料|资质(?:证书|资料)|营业执照"),
     (r"财务|审计|资产负债", r"财务(?:状况|情况|审计)|审计报告"),
@@ -652,23 +663,28 @@ def _index_columns(spec):
     return None
 
 
-def _index_matches(labels, anchors, owner):
+def _index_matches(labels, anchors, owner, proof_sections, subject_labels):
     labels = [_index_key(label) for label in labels if label.strip()]
     if not labels:
         return []
     topics = [(destination, [match.group() for label in labels for match in query.finditer(label)])
               for query, destination in _INDEX_TOPICS]
+    roles = {role for label in subject_labels for role in _INDEX_PERSON_ROLE.findall(label)}
+    personnel_topics = [topic for topic in _INDEX_PROOF_TOPICS if any(topic.search(label) for label in subject_labels)]
     scores = {}
     for section_id, bookmark, title, related in anchors:
-        if ((section_id == owner and related) or not title or
+        if (section_id == owner or not title or
                 re.search(r"索引表|评审应答表|补充响应与待核事项", title)):
             continue
         for position, target in enumerate((title, *related)):
-            if len(target) < 3:
+            if len(target) < 3 or (roles and (not all(role in target for role in roles) or
+                                             not all(topic.search(target) for topic in personnel_topics))):
                 continue
             exact = any(target == label for label in labels)
             contained = any(target in label for label in labels)
-            score = 6 if exact else 5 if contained else 0
+            chapter_stem = re.sub(r"[（(][^（）()]+[）)]$", "", target)
+            chapter_match = position == 0 and chapter_stem != target and chapter_stem in labels
+            score = 6 if exact else 5 if contained or chapter_match else 0
             if not score:
                 for destination, hits in topics:
                     if hits and destination.search(target):
@@ -676,12 +692,29 @@ def _index_matches(labels, anchors, owner):
             if score:
                 # Prefer a heading located at the material over a parent
                 # whose match comes from an attachment or table further down.
-                scores[bookmark] = max(scores.get(bookmark, 0), 2 * score - bool(position))
+                scores[bookmark] = max(scores.get(bookmark, 0), 4 * score - 2 * bool(position) + (section_id in proof_sections))
     best = max(scores.values(), default=0)
-    return [name for name, score in scores.items() if score == best]
+    winners = [name for name, score in scores.items() if score == best]
+    if len(winners) > 1:
+        matching = [(section_id, name, title) for section_id, name, title, _ in anchors if name in winners]
+        matching_titles = [title for _, _, title in matching]
+        stems = {re.sub(r"[（(][^（）()]+[）)]$", "", title) for title in matching_titles}
+        # An index for an entire chapter may jump to the first substantive
+        # alternative of that chapter without selecting a branch as applicable.
+        if len(stems) == 1 and stems.intersection(labels) and all(title not in stems for title in matching_titles):
+            return winners[:1]
+        owners = {section_id for section_id, _, _ in matching}
+        if len(owners) == 1:
+            root = next(name for section_id, name, _, _ in anchors if section_id in owners)
+            if root in winners:
+                return [root]
+    return winners
 
 
-def _link_review_indexes(headings, tables, style):
+_PAGE_PENDING = re.compile(r"【待补(?:\s+M-\d+(?:\s*[:：][^】]*)?)?】")
+
+
+def _link_review_indexes(headings, tables, style, eligible, proof_sections, resolved_cells):
     anchors = []
     for number, (section_id, heading, related) in enumerate(headings, 1):
         name = f"bid_sec_{number:03d}"
@@ -691,7 +724,8 @@ def _link_review_indexes(headings, tables, style):
         end.set(qn("w:id"), str(number))
         heading._p.insert(1 if heading._p.pPr is not None else 0, start)
         heading._p.append(end)
-        anchors.append((section_id, name, _index_key(heading.text), tuple(map(_index_key, related))))
+        if section_id in eligible:
+            anchors.append((section_id, name, _index_key(heading.text), tuple(map(_index_key, related))))
     for owner, table, spec in tables:
         columns = _index_columns(spec)
         if columns is None:
@@ -701,14 +735,71 @@ def _link_review_indexes(headings, tables, style):
         merged_rows = {row for merge in spec.merges if merge.column <= page < merge.column + merge.col_span
                        for row in range(merge.row, merge.row + merge.row_span)}
         for index, row in enumerate(spec.rows):
-            if index + offset < header_rows or index in merged_rows or row[page].text.strip() or row[page].fact_refs:
+            if (index + offset < header_rows or index in merged_rows or row[page].fact_refs or
+                    not whole_cell_slot(_PAGE_PENDING.sub("", row[page].text))):
                 continue
-            matches = _index_matches([table.cell(index + offset, c).text for c in factors], anchors, owner)
+            factor_labels = [table.cell(index + offset, c).text for c in factors]
+            criteria_labels = [table.cell(index + offset, c).text for c in criteria]
+            subject_labels = factor_labels if any(_INDEX_PERSON_ROLE.search(label) for label in factor_labels) else criteria_labels
+            matches = _index_matches(factor_labels, anchors, owner, proof_sections, subject_labels)
             if not matches:
-                matches = _index_matches([table.cell(index + offset, c).text for c in criteria], anchors, owner)
+                matches = _index_matches(criteria_labels, anchors, owner, proof_sections, subject_labels)
             if len(matches) == 1:
                 paragraph = table.cell(index + offset, page).paragraphs[0]
+                paragraph.clear()
                 _field(paragraph, f"PAGEREF {matches[0]} \\h", font=style.font_family, size=style.table_pt)
+                resolved_cells.add((spec.table_id, index, page))
+
+
+def _index_target_sections(sections):
+    eligible, proofs, parents = set(), set(), []
+    for section in sections:
+        while parents and parents[-1].level >= section.level:
+            parents.pop()
+        if cover_heading(section.title):
+            parents.clear()
+            continue
+        if any(isinstance(b, (AttachmentBlock, ListBlock, TableBlock)) or
+                isinstance(b, ParagraphBlock) and not heading_or_pending(b.text, section.title) for b in section.blocks):
+            eligible.update(item.section_id for item in [*parents, section])
+        if any(isinstance(b, AttachmentBlock) for b in section.blocks):
+            proofs.add(section.section_id)
+        parents.append(section)
+    return eligible, proofs
+
+
+def _review_after_page_refs(package, resolved_cells):
+    """Keep a pending issue if any unresolved cell or other block still cites it."""
+    if not resolved_cells:
+        return package
+    resolved, retained = set(), set()
+    projected = {}
+    for section in package.sections:
+        for block in section.blocks:
+            retained.update(block.issue_refs)
+            if isinstance(block, TableBlock):
+                rows = []
+                for row, cells in enumerate(block.table.rows):
+                    values = []
+                    for column, cell in enumerate(cells):
+                        if cell.issue_refs and (block.table.table_id, row, column) in resolved_cells:
+                            resolved.update(cell.issue_refs)
+                            cell = cell.model_copy(update={"issue_refs": []})
+                        else:
+                            retained.update(cell.issue_refs)
+                        values.append(cell)
+                    rows.append(values)
+                if rows != block.table.rows:
+                    projected[block.table.table_id] = block.model_copy(update={"table": block.table.model_copy(update={"rows": rows})})
+    cleared = resolved - retained
+    if not projected:
+        return package
+    sections = [section.model_copy(update={"blocks": [
+        projected.get(block.table.table_id, block) if isinstance(block, TableBlock) else block
+        for block in section.blocks if not isinstance(block, IssueBlock) or block.issue_id not in cleared]})
+        for section in package.sections]
+    return package.model_copy(update={"sections": sections,
+        "issues": [issue for issue in package.issues if issue.issue_id not in cleared]})
 
 
 def _render_bid(package):
@@ -734,9 +825,14 @@ def _render_bid(package):
     attachments = {item.attachment_id: item.title for item in package.attachments}
     native_page = False
     prior_partial = None
-    for section in package.sections:
-        if section.document_role != "response" or not section.render_body or section.section_id == cover_id:
-            continue
+    body_sections = [section for section in package.sections if section.document_role == "response" and
+                     section.render_body and section.section_id != cover_id]
+    outline = []
+    for section in body_sections:
+        while outline and outline[-1].level >= section.level:
+            outline.pop()
+        parent_title = outline[-1].title if outline else ""
+        outline.append(section)
         related = tuple(dict.fromkeys(block.table.title if isinstance(block, TableBlock) else attachments[block.attachment_id]
                         for block in section.blocks if isinstance(block, (TableBlock, AttachmentBlock))))
         if section.native_format is not None:
@@ -751,7 +847,7 @@ def _render_bid(package):
                 document.add_section(WD_SECTION_START.NEW_PAGE)
             from .source_format_rendering import render_native_section
             heading = render_native_section(document, package, section, append=append,
-                previous_source_bottom=prior_partial[3] if append else None, index_tables=index_tables)
+                previous_source_bottom=prior_partial[3] if append else None, index_tables=index_tables, parent_title=parent_title)
             index_headings.append((section.section_id, heading, related))
             fixed_count = sum(len(e.fixed_indices) if e.kind == "paragraph" else 1
                               for e in section.native_format.elements)
@@ -764,7 +860,7 @@ def _render_bid(package):
                 _render_section_content(document, package, continuation,
                                         seen_attachment_groups=seen_attachment_groups,
                                         generated_headings=generated_headings, index_tables=index_tables,
-                                        index_headings=index_headings)
+                                        index_headings=index_headings, parent_title=parent_title)
             body_sections_seen += 1
             native_page = not bool(remaining)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -788,8 +884,11 @@ def _render_bid(package):
         index_headings.append((section.section_id, heading, related))
         _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
                                 generated_headings=generated_headings, index_tables=index_tables,
-                                index_headings=index_headings)
-    _link_review_indexes(index_headings, index_tables, style)
+                                index_headings=index_headings, parent_title=parent_title)
+    eligible, proofs = _index_target_sections(body_sections)
+    resolved_cells = set()
+    _link_review_indexes(index_headings, index_tables, style, eligible, proofs, resolved_cells)
+    document.part._resolved_review_index_cells = resolved_cells
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
@@ -1013,6 +1112,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         with tempfile.TemporaryDirectory(prefix=".render-", dir=output_dir) as staging:
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package)
+            package = _review_after_page_refs(package, bid.part._resolved_review_index_cells)
             review_index = None
             documents = {"bid_docx": bid}
             if review_document_mode == "task_list":
