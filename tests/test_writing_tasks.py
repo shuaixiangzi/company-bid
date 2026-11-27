@@ -138,6 +138,30 @@ def test_omitted_must_cover_keeps_body_and_records_degraded_review(tmp_path, mon
     assert "WRITING_SECRET_CANARY" not in events
 
 
+def test_writing_review_preserves_blank_cleanup_evidence(tmp_path, monkeypatch):
+    initial = input_with_tasks(tmp_path)
+    candidate = proposal()
+    expected_paragraphs = candidate["paragraphs"][:]
+    candidate["paragraphs"].insert(0, " ")
+    candidate["coverage"][0]["paragraph_indices"] = [0, 1]
+    candidate["coverage"][1]["paragraph_indices"] = [2]
+    inject(monkeypatch, lambda *args: response(candidate))
+    runner = pipeline.build_executor(tmp_path / "runtime", config())
+    run = runner.create_run(initial)
+
+    assert runner.execute(run, stop_after="N5")["status"] == "paused_debug"
+    reviews = runner.output(run, "N4")["writing_review"]
+    assert reviews == runner.output(run, "N5")["validation"]["writing_units"]
+    assert len(reviews) == 2
+    for review in reviews:
+        assert review["coverage_status"] == "normalized_for_review"
+        assert review["removed_blank_indices"] == {"paragraphs": [0]}
+        assert review["raw_coverage"] == candidate["coverage"]
+        assert [row["paragraph_indices"] for row in review["coverage"]] == [[0], [1]]
+    section = runner.output(run, "N5")["package"]["sections"][1]
+    assert [block["text"] for block in section["blocks"] if block["kind"] == "paragraph"] == expected_paragraphs * 2
+
+
 def test_style_only_child_reuses_frozen_writing_and_preserves_original_docx(tmp_path, monkeypatch):
     calls = []
     inject(monkeypatch, lambda *args: calls.append(1) or response(proposal()))

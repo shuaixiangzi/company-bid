@@ -352,6 +352,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                        "semantic_status": "requires_source_review"}}
                     if isinstance(proposal, WritingProposal):
                         result["review"].update(coverage_status=proposal.coverage_status, raw_coverage=proposal.raw_coverage)
+                        if proposal.removed_blank_indices:
+                            result["review"]["removed_blank_indices"] = proposal.removed_blank_indices
                     if correction_scope is not None:
                         result["review"].update(correction_context_requirement_refs=[item["requirement_id"]
                             for item in correction_scope["requirements"]],

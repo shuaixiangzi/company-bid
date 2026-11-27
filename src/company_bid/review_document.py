@@ -5,10 +5,11 @@ import hashlib
 import re
 from collections import OrderedDict
 
+from docx.enum.section import WD_SECTION_START
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Pt
+from docx.shared import Cm, Pt
 
 from .signing_review import signing_exemption_clauses
 from .storage import digest
@@ -903,13 +904,13 @@ _COMPACT_FORMAT_ACTIONS = {
 }
 
 
-def _compact_front_table(document, table, widths, style, *, line_pt=12.5):
+def _compact_front_table(document, table, widths, style):
     from .rendering import _format_table
 
     _format_table(document, table, widths, style)
     margins = table._tbl.tblPr.find(qn("w:tblCellMar"))
-    for edge in ("top", "bottom"):
-        margins.find(qn(f"w:{edge}")).set(qn("w:w"), "10")
+    for edge, padding in (("top", "2"), ("bottom", "2"), ("left", "65"), ("right", "65")):
+        margins.find(qn(f"w:{edge}")).set(qn("w:w"), padding)
     for edge in table._tbl.tblPr.find(qn("w:tblBorders")):
         edge.set(qn("w:color"), "D9D9D9")
     for fill in table.rows[0]._tr.xpath("./w:tc/w:tcPr/w:shd"):
@@ -917,7 +918,7 @@ def _compact_front_table(document, table, widths, style, *, line_pt=12.5):
     for row in table.rows:
         for cell in row.cells:
             for paragraph in cell.paragraphs:
-                paragraph.paragraph_format.line_spacing = Pt(line_pt)
+                paragraph.paragraph_format.line_spacing = Pt(10.75)
 
 
 def _finding_location(item):
@@ -1028,7 +1029,7 @@ def _front_risk_table(document, groups, style):
         elif source.get("action"):
             action = " ".join(source["action"].split()).rstrip("。")
         criterion.add_run("。 " + _brief(action, 50))
-    _compact_front_table(document, table, [2.0, 6.65], style, line_pt=12)
+    _compact_front_table(document, table, [2.0, 6.65], style)
 
 
 def _front_format_table(document, groups, style):
@@ -1054,7 +1055,7 @@ def _front_format_table(document, groups, style):
               name=style.font_family, bold=True)
         description.add_run("。" + _brief(action, 28))
         target.text = location + "　" + labels
-    _compact_front_table(document, table, [3.75, 4.9], style, line_pt=12)
+    _compact_front_table(document, table, [3.75, 4.9], style)
 
 
 def _layered_front(document, package, summary, risk_groups, format_groups, source_ids):
@@ -1141,8 +1142,7 @@ def _layered_details(document, package, groups, bookmarks, trace):
     from .rendering import _font, _format_table, _indent
 
     style = package.style
-    heading = document.add_paragraph("按投标文件章节核对待补明细", "Heading 1")
-    heading.paragraph_format.page_break_before = True
+    document.add_paragraph("按投标文件章节核对待补明细", "Heading 1")
     document.add_paragraph("按编号定位正文。D 编号对应《办理与诊断附录》中的完整办理原因和招标原文。")
     if not groups:
         document.add_paragraph("本次投标正文暂无待补编号。")
@@ -1342,7 +1342,7 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
 def render_layered_review(package, bid, *, material_review_report=None, glyph_maps=None, high_risk_findings=(),
                           audit_scope_status="not_run", format_findings=()):
     from .operator_summary import build_layered_summary
-    from .rendering import _base_document, _page_furniture, _typeface
+    from .rendering import _base_document, _geometry, _page_furniture, _typeface
 
     body_ids = _body_issue_ids(bid, package)
     catalog = task_list_catalog(package, include_source_contexts=True)
@@ -1373,7 +1373,16 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
         title.paragraph_format.space_after = Pt(8)
         _page_furniture(document.sections[0], package.style, numbered=True, start=1)
     source_ids = {entry["display_id"]: next_id() for entry in catalog["entries"]}
+    front = main.sections[0]
+    front.top_margin = min(front.top_margin, max(Cm(1.8), front.header_distance + Cm(0.3)))
+    front.bottom_margin = min(front.bottom_margin, max(Cm(2.25), front.footer_distance + Cm(0.5)))
     bookmarks = _layered_front(main, package, summary, risk_groups, format_groups, source_ids)
+    detail_page = main.add_section(WD_SECTION_START.NEW_PAGE)
+    separator = main.paragraphs[-1].paragraph_format
+    separator.space_before = separator.space_after = Pt(0)
+    separator.line_spacing = Pt(1)
+    _geometry(detail_page, package.style)
+    _page_furniture(detail_page, package.style, numbered=True)
     _layered_details(main, package, _detail_groups(details), bookmarks, index["detail_groups"])
     _layered_appendix(appendix, package, catalog, index, next_id, glyph_maps, source_ids)
     return main, appendix, index

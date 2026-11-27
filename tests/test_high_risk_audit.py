@@ -460,3 +460,101 @@ def test_one_generic_issue_cannot_cover_the_whole_numbered_gate_list(title, firs
     result = run(data, [req], plan, annotated_items=[])
     gates = [item for item in result["items"] if item.get("structured_source", {}).get("basis") == "enumerated_gate"]
     assert [item["status"] for item in gates] == [first_status, "weakly_covered"]
+
+
+@pytest.mark.parametrize("price_rule", ["", "价格得分按下列计分办法计算。"])
+def test_native_review_grids_override_unclassified_zones_with_only_verified_price_context(price_rule):
+    def table(key, rows):
+        return {"block_id": key, "kind": "table", "rows": rows}
+
+    score = [["评分项目", "权重", "评分准则", "响应情况"], ["价格", "10", price_rule, ""],
+             ["服务方案", "30", "提供设备台账得5分。", "待填写"]]
+    qual = [["评审因素", "评审标准", "响应情况"], ["资格性审查标准", "", ""],
+            ["营业执照", "须具备有效的营业执照。", "待填写"], ["报价有效性", "报价超出限价的视为无效。", ""]]
+    data = qualification_source(
+        paragraph("formula", "投标报价得分＝（评标基准价／投标报价）×100"),
+        paragraph("unrelated", "不得忽略下一节内容。"), table("scores", score),
+        paragraph("following-formula", "投标报价分根据调整系数计算。"),
+        paragraph("boundary", "第四章 技术要求"), paragraph("later-formula", "投标报价分＝基本分×80%"),
+        table("qual-check", qual), table("illustration", score), table("running", qual),
+        table("blank", [qual[0], ["营业执照", "", ""]]),
+        table("response-form", [["资格性审查应答表", "", ""], *qual]),
+        table("contract-scores", score), table("contract-annex", qual), table("toc-grid", score),
+    )
+    ctx = Context()
+    outline = build_document_map(ctx, data)
+    entries = [
+        ("notice", "intro", "notice_or_bidder_info"), ("qualification", "other", "qualification"),
+        ("formula", "following-formula", "other"), ("boundary", "response-form", "technical_spec"),
+        ("contract-scores", "contract-scores", "contract_terms"), ("contract-annex", "contract-annex", "contract_annex"),
+        ("toc-grid", "toc-grid", "toc"), ("evaluation", "evaluation-note", "evaluation_scoring"),
+    ]
+    outline["document_zones"] = [
+        {"zone_id": f"zone-{i}", "zone_role": role, "title": None, "start_block_id": start, "end_block_id": end,
+         "is_high_risk_audit_scope": role in {"notice_or_bidder_info", "qualification", "evaluation_scoring"},
+         "reading_incomplete": False}
+        for i, (start, end, role) in enumerate(entries)
+    ]
+    outline["illustration_blocks"] = [{"block_id": "illustration", "role": "diagram", "related_requirement_block_ids": []}]
+    report = run_high_risk_audit(ctx, data, outline, [], {}, annotated_items=[], safe_skips={"running"})
+    scope = set(report["scope_block_ids"])
+    assert {"scores", "formula", "following-formula", "qual-check"} <= scope
+    assert not {"unrelated", "boundary", "later-formula", "illustration", "running", "blank", "response-form", "contract-scores",
+                "contract-annex", "toc-grid"} & scope
+    scores = [entry for entry in report["findings"] if entry["structured_source"]["basis"] == "scoring_row"]
+    assert [entry["structured_source"]["row_anchor"]["row"] for entry in scores] == [1, 2]
+    assert scores[0]["source_block_ids"] == (["scores"] if price_rule else ["formula", "scores", "following-formula"])
+    assert scores[1]["source_block_ids"] == ["scores"]
+    assert all(entry["column"] != 3 for score in scores for entry in score["locations"] if entry["row"] is not None)
+    qualification = [entry for entry in report["findings"] if entry["structured_source"]["basis"] == "qualification_row"]
+    assert [entry["risk_type"] for entry in qualification] == ["qualification_requirement", "disqualification_gate"]
+    assert [entry["locations"][0]["row"] for entry in qualification] == [2, 3]
+
+
+def test_labor_floors_are_reported_for_appendix_only_or_absent_placements():
+    insurance = "供应商必须依法为拟派员工缴纳社会保险和住房公积金。"
+    compensation = "派驻人员月平均应发工资不得低于人民币3400元/人。"
+    unrelated = "拟派员工无需另行办理社会保险，费用已包含在报价测算中。"
+    data = qualification_source(paragraph("insurance", insurance), paragraph("pay", compensation),
+                                paragraph("incidental", unrelated),
+                                paragraph("coverage", "工作人员需告知员工保险政策及缴费方式。"),
+                                paragraph("exemption", "按有关规定，拟派人员无需另行办理社会保险。"))
+    req = requirement(data, "insurance", "R-insurance", category="commercial", mode="procedure")
+    plan = plan_for(req, placement="procedure")
+    plan["prepared"]["review_actions"] = [{"action_id": "P", "requirement_refs": ["R-insurance"],
+                                            "source_requirement": insurance, "instruction": "核对手续"}]
+    report = run(data, [req], plan, annotated_items=[])
+    findings = [entry for entry in report["findings"] if entry["risk_type"] == "personnel_or_social_security"]
+    assert [(entry["source_block_ids"], entry["status"]) for entry in findings] == [
+        (["insurance"], "weakly_covered"), (["pay"], "critical_gap"),
+    ]
+    assert "缴纳安排" in findings[0]["action"] and "应发工资底线" in findings[1]["action"]
+
+    visible = plan_for(req)
+    visible["prepared"]["review_actions"] = plan["prepared"]["review_actions"]
+    report = run(data, [req], visible, annotated_items=[])
+    assert not any(entry["source_block_ids"] == ["insurance"] for entry in report["findings"])
+
+
+@pytest.mark.parametrize("insurance", ["雇主责任险", "雇主责任保险", "意外伤害险", "意外伤害保险"])
+def test_mandatory_worker_insurance_names_are_retained_with_distinct_action(insurance):
+    data = qualification_source(
+        paragraph("worker", f"供应商须为本项目派驻工作人员投保{insurance}。"),
+        paragraph("incidental", f"本项目预算已涵盖不同类型{insurance}的参考成本。"),
+    )
+    report = run(data, [], {}, annotated_items=[])
+    finding, = [entry for entry in report["findings"] if entry["risk_type"] == "personnel_or_social_security"]
+    assert finding["source_block_ids"] == ["worker"]
+    assert insurance in finding["quote"] and "投保" in finding["action"]
+
+
+@pytest.mark.parametrize("wording", ["供应商应为派驻员工缴纳社保。", "派驻人员社保须由供应商缴纳。",
+                                     "派驻员工的社会保险由供应商足额缴纳。", "人员的雇主责任保险应由供应商购买。"])
+def test_worker_insurance_accepts_both_word_orders_and_excludes_card_or_waiver(wording):
+    data = qualification_source(
+        paragraph("worker", wording), paragraph("exempt", "派驻人员社保无须由供应商另行缴纳。"),
+        paragraph("card", "派驻人员应办理社保卡。"), paragraph("lookup", "派驻人员须办理社保查询。"),
+    )
+    report = run(data, [], {}, annotated_items=[])
+    finding, = [entry for entry in report["findings"] if entry["risk_type"] == "personnel_or_social_security"]
+    assert finding["source_block_ids"] == ["worker"]

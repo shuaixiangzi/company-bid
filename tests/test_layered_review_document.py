@@ -4,6 +4,8 @@ import re
 from zipfile import ZipFile
 
 from docx import Document
+from docx.enum.section import WD_SECTION_START
+from docx.oxml.ns import qn
 import pytest
 
 from company_bid.models import DocumentPackage
@@ -45,6 +47,10 @@ def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attac
     details = "\n".join(cell.text for table in main.tables for row in table.rows for cell in row.cells)
     assert body_ids == set(result["issue_ids"]) == set(re.findall(r"M-\d+", details)) == {"M-001"}
     assert len(appendix.inline_shapes) == 1
+    front_page, detail_page = main.sections
+    assert front_page.top_margin < detail_page.top_margin and front_page.bottom_margin < detail_page.bottom_margin
+    assert front_page.footer_distance == detail_page.footer_distance < front_page.bottom_margin
+    assert detail_page.start_type == WD_SECTION_START.NEW_PAGE
     assert all("合成测试样本" in visible(document) for document in (main, appendix))
     assert "M-002" not in visible(main) and "M-002" not in visible(appendix)
     risk_table = next(table for table in main.tables if table.cell(0, 0).text == "编号及原文位置")
@@ -58,6 +64,14 @@ def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attac
         assert "签章表式待核" in cells[0].text and "盖章位置" in cells[0].text
         assert all(run.font.size.pt == 10.5 for cell in cells for p in cell.paragraphs for run in p.runs)
     assert all(run.font.size.pt == 10.5 for cell in risk_table.rows[1].cells for p in cell.paragraphs for run in p.runs)
+    front_labels = {"编号及原文位置", "办理事项及分工", "格式核对事项"}
+    for table in main.tables:
+        if table.cell(0, 0).text not in front_labels:
+            continue
+        margins = table._tbl.tblPr.find(qn("w:tblCellMar"))
+        assert [margins.find(qn(f"w:{edge}")).get(qn("w:w")) for edge in ("top", "bottom")] == ["2", "2"]
+        assert all(p.paragraph_format.line_spacing.pt == 10.75 for row in table.rows
+                   for cell in row.cells for p in cell.paragraphs)
     assert "此处为摘录尾句" not in visible(main) and "附件粘贴处" not in visible(main)
     appendix_text = visible(appendix)
     risk_entry = appendix_text.split("G-001　", 1)[1].split("F-001　", 1)[0]

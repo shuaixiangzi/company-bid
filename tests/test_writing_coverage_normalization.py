@@ -115,13 +115,57 @@ def test_unlocatable_claims_do_not_fill_missing_must_cover_item(tmp_path, monkey
     assert output["coverage"] == [claim(0, [0])]
 
 
+def test_blank_content_is_removed_and_coverage_uses_original_indices(tmp_path, monkeypatch):
+    candidate = {"paragraphs": ["", BODY["paragraphs"][0], "\u3000\t", *BODY["paragraphs"][1:]],
+                 "steps": ["\n", BODY["steps"][0], " "]}
+    raw = [claim(0, [1, 2, 3]), claim(1, [0, 4], [0, 1, 2])]
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查", "复核"], {**candidate, "coverage": raw})
+
+    assert result["status"] == "succeeded"
+    output = executor.output(run_id)
+    assert_body_and_evidence(output, raw, "normalized_for_review")
+    assert output["coverage"] == [claim(0, [0, 1]), claim(1, [2], [0])]
+    assert output["removed_blank_indices"] == {"paragraphs": [0, 2], "steps": [0, 2]}
+    attempt = result["nodes"][0]["attempts"][0]
+    validated, = [item for item in attempt["captures"] if item["name"].startswith("validation-")]
+    assert executor.store.read_json(validated["ref"])["validated_output"] == output
+
+
+def test_blank_only_claim_degrades_even_when_its_old_index_exists_after_filtering(tmp_path, monkeypatch):
+    candidate = {**BODY, "paragraphs": ["", *BODY["paragraphs"], "\t"]}
+    raw = [claim(0, [1]), claim(1, [0, 4])]
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查", "复核"], {**candidate, "coverage": raw})
+
+    assert result["status"] == "succeeded"
+    output = executor.output(run_id)
+    assert_body_and_evidence(output, raw, "degraded_for_review")
+    assert output["coverage"] == [claim(0, [0])]
+    assert output["removed_blank_indices"] == {"paragraphs": [0, 4]}
+
+
+@pytest.mark.parametrize("steps", [{}, {"steps": []}])
+def test_optional_steps_and_unchanged_validation_capture_keep_the_contract(tmp_path, monkeypatch, steps):
+    raw = [claim(0, [0])]
+    candidate = {"paragraphs": BODY["paragraphs"], "coverage": raw, **steps}
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查"], candidate)
+
+    assert result["status"] == "succeeded"
+    assert executor.output(run_id) == {"paragraphs": BODY["paragraphs"], "steps": [], "coverage": raw,
+                                        "coverage_status": "as_provided_for_review", "raw_coverage": raw}
+
+
 @pytest.mark.parametrize(("candidate", "finish_reason", "raw_content", "error_code"), [
     ({**BODY, "coverage_status": "as_provided_for_review"}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
     ({**BODY, "raw_coverage": []}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "removed_blank_indices": {}}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
     ({**BODY, "facts": ["无来源事实"]}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
     ({**BODY, "paragraphs": []}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
     ({**BODY, "paragraphs": ["   "]}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
     ({**BODY, "paragraphs": "非列表正文"}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "paragraphs": ["", None, "有效正文"]}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "steps": ["\t", "\u3000"]}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ({**BODY, "steps": ["", 0, "有效步骤"]}, "stop", None, "PROVIDER_SCHEMA_INVALID"),
+    ([BODY], "stop", None, "PROVIDER_SCHEMA_INVALID"),
     (BODY, "stop", '{"paragraphs":', "PROVIDER_SCHEMA_INVALID"),
     (BODY, "length", None, "PROVIDER_TRUNCATED_OR_INCOMPLETE"),
 ])

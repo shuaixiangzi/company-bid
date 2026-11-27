@@ -2740,7 +2740,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             from .response_organization import organize_response
             response_organization = organize_response(sections, requirements, details, planned_formats, blocks,
                 issues, attachments, manifest, material_report, preserve_grounded=degrade,
-                unresolved_response_refs=degraded_requirements)
+                unresolved_response_refs=degraded_requirements | pending_response_bodies)
             placements = [{"requirement_id": rid, "section_id": section["section_id"],
                 "response_mode": details[rid]["response_mode"], "render_body": section["render_body"],
                 "document_role": section.get("document_role", "response")}

@@ -43,6 +43,21 @@ _SYMBOLIC_SCORE = re.compile(r"^(?:[A-Z]\s*\d+|[-—/／])$")
 _TOTAL = re.compile(r"^(?:(?:本项|本表|总分值)?(?:总计|小计|合计|总分|满分)|各项(?:小计|合计))\s*[:：]?(?:\s*\d+(?:\.\d+)?\s*(?:分|%)?)?$")
 _PRICE_TOPIC = re.compile(r"^(?:投标|响应|磋商|最终)?(?:报价|价格)(?:分|评分|评审)?$")
 _PRICE_RULE = re.compile(r"(?:报价|价格).{0,20}(?:[=＝]|计算公式)|(?:评标|磋商|评审|价格)基准价")
+_PRICE_FORMULA = re.compile(r"(?:报价|价格)(?:评分|得分|分)\s*[=＝]|"
+                            r"(?:评标|磋商|评审|价格)基准价.{0,45}(?:计算|满分|[=＝])|"
+                            r"(?:报价|价格)(?:评分|得分|分).{0,22}(?:公式(?:为|如下)|根据.{0,16}计算)")
+_AUDIT_SECTION = re.compile(r"^(?:招标公告|采购公告|投标人须知|供应商须知|投标文件格式|响应文件格式|"
+                             r"合同(?:文本|条款|格式|附件)|(?:采购|技术|服务|商务)(?:要求|需求))(?:[：:]|$)")
+_QUAL_TITLE = re.compile(r"^(?:投标文件|响应文件|评标|评审)?(?:资格性?|符合性|响应性|形式|初步)"
+                         r"(?:审查|检查|评审|审核)(?:标准|表|项目|要素)*[：:]?$")
+_QUAL_FACTOR = re.compile(r"^(?:资格|评审|审查|检查|审核)(?:因素|项目|内容|要点|指标)$")
+_QUAL_STANDARD = re.compile(r"^(?:资格|评审|审查|检查|审核)(?:标准|条件|要求|依据)$")
+_QUAL_RULE = re.compile(r"必须|应(?:当|提供|具备|符合|提交|为)|须|具备|提供|符合|满足|不得|不(?:接受|允许|存在)|"
+                        r"[未无]被列入|[未无]有|没有|有效|齐全|按.{0,20}(?:要求|规定)|" + _GATE.pattern)
+_RESPONSE_COLUMN = re.compile(r"^(?:(?:投标人|响应人|供应商|投标|响应|应答)(?:响应|应答|填写|填报|偏离|说明|情况|内容|说明栏)|"
+                              r"(?:正|负|无)?偏离(?:情况|说明|对照|表)|是否(?:响应|偏离)|对应(?:材料|证明)?页码|证明材料所在页码)[：:]?$")
+_RESPONSE_GRID_TITLE = re.compile(r"^(?:(?:资格性?|符合性|响应性|形式|初步)(?:审查|检查|评审)应答|"
+                                  r"(?:技术|商务|合同条款)(?:偏离|响应|对照|应答)|(?:投标人|供应商|响应人)应答)表[：:]?$")
 _PROOF_TERM = re.compile(r"《[^《》\n]{2,25}》|(?:身份证|获奖证书|荣誉证书|合同关键页|证明材料|扫描件|原件备查|格式自拟|年龄|"
                          r"(?:由[低高]到[高低])?排序|一般行政处罚信息|一般违法失信记录|无需提供|讲标|承诺)")
 _SHORT_TOPIC_DETAIL = re.compile(r"(?:同类|类似|相关)(?:项目)?业绩|(?:最终|磋商|评标|响应|投标)?(?:报价|价格)(?:分值|得分)|"
@@ -62,6 +77,19 @@ _SENTENCE = re.compile(r"[^。；;]+[。；;]?")
 _PRICE_NATURE = re.compile(r"最高限价|(?:采购|财政|项目)限额|控制金额|控制价|预算(?:金额|价|上限|[:：])|包干|低于.{0,14}成本")
 _SEAL_NATURE = re.compile(r"投标|响应|文件|递交|提交|盖章|公章|封套|封袋|外包封|封装|密封件")
 _REF_ONLY = re.compile(r"[:：]?(?:详)?见(?:本)?(?:招标文件|磋商文件|采购文件|第二章|投标人须知|供应商须知|前附表).*[。；;]?$")
+_INSURANCE_ACTION = r"(?:缴纳|交纳|购买|办理|参加|缴交|投保)"
+_INSURANCE_DUTY = r"(?:依法|依照.{0,15}(?:法|规定)|按.{0,15}(?:法|规定)|须|应(?:当)?|必须)"
+_INSURANCE_COVERAGE = (r"(?:五险一金|社会保险|社保(?!卡|查询|截图|凭证|证明|政策|记录|资料|险种|系统)|工伤保险|住房公积金|"
+                       r"(?:意外伤害|雇主责任)(?:保险|险))")
+_LABOR_INSURANCE = re.compile(rf"{_INSURANCE_DUTY}.{{0,35}}?{_INSURANCE_ACTION}.{{0,16}}?{_INSURANCE_COVERAGE}|"
+                              rf"{_INSURANCE_COVERAGE}[^，,]{{0,18}}?(?:{_INSURANCE_DUTY}|由).{{0,26}}?{_INSURANCE_ACTION}")
+_INSURANCE_NOT_REQUIRED = re.compile(rf"(?:不必|无需|无须|不需|不须|免于|未|不再|不得|不应)"
+                                     rf"[^，,]{{0,24}}?{_INSURANCE_ACTION}")
+_LABOR_WORKERS = re.compile(r"用工|劳动者|人员|员工|职工|雇员|劳务|派遣|劳动法")
+_LABOR_PAY = re.compile(r"(?:工资|薪酬|薪资|应发(?:工资|待遇|报酬)?|劳动报酬|工资待遇|薪资待遇)")
+_LABOR_FLOOR = re.compile(r"(?:不得低于|不低于|不得少于|不少于|最低(?:限额|标准)?(?:为|[:：])?|至少|≥)"
+                          r".{0,22}(?:[0-9一二两三四五六七八九十百千万]+(?:[.,]\d+)*\s*(?:万)?元|"
+                          r"(?:当地|本地|法定|[市省区县]规定的)?(?:最低)?(?:工资|工资待遇|薪资|劳动报酬)标准)")
 
 
 def _display(text: str) -> str:
@@ -300,49 +328,160 @@ def _score_row(block_id, row_number, row, header, vertical_categories, price_con
     return _candidate("scoring_criterion", spans, metadata, (topic,))
 
 
-def _scoring_rows(blocks, scope, margins):
+def _response_columns(rows):
+    columns = set()
+    for row in rows[:4]:
+        labels = [_normalized(cell) for cell in row]
+        if any(header.fullmatch(label) for label in labels for header in (
+                _TOPIC_HEADER, _SCORE_HEADER, _RULE_HEADER, _QUAL_FACTOR, _QUAL_STANDARD)):
+            columns.update(column for column, label in enumerate(labels) if _RESPONSE_COLUMN.fullmatch(label))
+    return columns
+
+
+def _response_grid(rows):
+    if any(_RESPONSE_GRID_TITLE.fullmatch(_normalized(cell)) for row in rows[:4] for cell in row):
+        return True
+    response_columns = _response_columns(rows)
+    return bool(response_columns) and not any(
+        _QUAL_RULE.search(_normalized(cell)) or _SCORE_RULE.search(_display(cell)) or _PRICE_RULE.search(_display(cell))
+        for row in rows for column, cell in enumerate(row) if column not in response_columns)
+
+
+def _score_layout(block):
+    rows = block["rows"]
+    known_headers = set(block.get("header_rows", []))
+    response_columns = _response_columns(rows)
+    nonempty_rows = [{column: cell for column, cell in enumerate(row) if cell.strip() and column not in response_columns}
+                     for row in rows]
+    headers = [_header(cells, native_header=index in known_headers) if cells else None
+               for index, cells in enumerate(nonempty_rows)]
+    vertical = response_columns | {merge["column"] for merge in block.get("merges", []) if merge.get("row_span", 1) > 1}
+    return nonempty_rows, headers, vertical
+
+
+def _nearby_price_context(block, blocks, ordered, allowed, margins, excluded):
+    spans = []
+    table_page = block.get("page")
+    start = block["ordinal"]
+    for neighbors in (reversed(ordered[max(0, start - 8):start]), ordered[start + 1:start + 9]):
+        for key in neighbors:
+            if key in margins:
+                continue
+            near = blocks[key]
+            page = near.get("page")
+            if (key in excluded or near["source_id"] != block["source_id"] or near["kind"] != "paragraph" or
+                    table_page is not None and page is not None and abs(table_page - page) > 1):
+                break
+            quote = near.get("text", "")
+            if key in allowed and _PRICE_FORMULA.search(_display(quote)):
+                spans.append((near["ordinal"], _selection(key, quote)))
+            elif _HEADING.search(quote) or _AUDIT_SECTION.match(_normalized(quote)):
+                break
+    nearest = sorted(spans, key=lambda entry: abs(entry[0] - start))[:3]
+    return [span for _, span in sorted(nearest)]
+
+
+def _qual_rows(block):
+    rows = block["rows"]
+    if _response_grid(rows):
+        return
+    response_columns = _response_columns(rows)
+    nonempty = [{column: (cell, _normalized(cell)) for column, cell in enumerate(row)
+                 if cell.strip() and column not in response_columns} for row in rows]
+    explicit = any(_QUAL_TITLE.fullmatch(text) for row in nonempty[:4] for _, text in row.values())
+    criteria_columns = {column for row in nonempty[:4] for column, (_, text) in row.items()
+                        if _QUAL_STANDARD.fullmatch(text)}
+    if not explicit and (not criteria_columns or not any(_QUAL_FACTOR.fullmatch(text)
+                        for row in nonempty[:4] for _, text in row.values())):
+        return
+    block_id = block["block_id"]
+    group = ""
+    for row_number, cells in enumerate(nonempty):
+        titles = [text for _, text in cells.values() if _QUAL_TITLE.fullmatch(text)]
+        if titles:
+            group = titles[0]
+        values = {column: (raw, text) for column, (raw, text) in cells.items() if not (
+            _QUAL_TITLE.fullmatch(text) or _QUAL_FACTOR.fullmatch(text) or _QUAL_STANDARD.fullmatch(text) or
+            _TOPIC_HEADER.fullmatch(text) or re.fullmatch(r"\d+(?:\.\d+)*[.、]?|[-—/／…]+", text))}
+        if not values:
+            continue
+        last = next(reversed(values))
+        rule, normalized = values[last]
+        if not _QUAL_RULE.search(normalized) or len(normalized) < 5 or criteria_columns and last not in criteria_columns:
+            continue
+        labels = [raw for column, (raw, _) in values.items() if column != last and len(raw) <= 60]
+        clause = _display(rule).strip("。；; ")
+        criterion = "：".join([*map(_display, labels[-1:]), clause])
+        kind = "disqualification_gate" if _GATE.search(normalized) or "符合性" in group or "响应性" in group else "qualification_requirement"
+        # The standard cell is independently citable. The original row supplies
+        # the label for comparing an entire-table N2 citation with the N3 placement.
+        metadata = {"basis": "qualification_row", "criterion": criterion, "criterion_terms": [*map(_display, labels[-1:]), clause],
+                    "row_anchor": {"block_id": block_id, "row": row_number},
+                    "action": "按该评审行逐项核对本次响应、原件及具体办理要求。"}
+        yield _candidate(kind, [_selection(block_id, rule, row=row_number, column=last)], metadata)
+
+
+def native_evaluation_scope(blocks, excluded=(), *, safe_skips=()):
+    """Find reviewer-authored native grids using the same row rules as the audit."""
+    selected = {}
+    ordered = list(blocks)
+    allowed = blocks.keys() - set(excluded)
+    for block_id, block in blocks.items():
+        if (block_id not in allowed or block["kind"] != "table" or block.get("origin", "native") != "native" or
+                _response_grid(block["rows"])):
+            continue
+        _, headers, vertical = _score_layout(block)
+        explicit_score = any(header and header[0] for header in headers)
+        header = None
+        context = _nearby_price_context(block, blocks, ordered, allowed, safe_skips, excluded)
+        for row_number, (row, found) in enumerate(zip(block["rows"], headers, strict=True)):
+            if found is not None:
+                header = found
+                continue
+            risk = _score_row(block_id, row_number, row, header, vertical, context)
+            if risk and (explicit_score or risk.metadata.get("point_value") and
+                         any(_SCORE_RULE.search(_display(cell)) for cell in row)):
+                selected[block_id] = "evaluation_scoring"
+                selected.update((span["block_id"], "evaluation_scoring") for span in context)
+                break
+        if block_id not in selected and next(_qual_rows(block), None):
+            selected[block_id] = "qualification"
+    return selected
+
+
+def _scoring_rows(blocks, scope, margins, excluded):
     header = None
     pending = None
-    price_context = []
     source_id = None
+    ordered = list(blocks)
     for block_id, block in blocks.items():
         if block_id in margins:
             continue
         if source_id != block["source_id"] or block_id not in scope or block["kind"] not in {"paragraph", "table"}:
             if pending:
                 yield pending
-            header, pending, price_context = None, None, []
+            header, pending = None, None
         source_id = block["source_id"]
         if block_id not in scope:
             continue
         if block["kind"] == "paragraph":
-            text = block.get("text", "")
-            if scope[block_id] == "evaluation_scoring" and _PRICE_RULE.search(_display(text)):
-                price_context = [*price_context[-2:], _selection(block_id, text)]
-            elif price_context and (scope[block_id] != "evaluation_scoring" or
-                                    block["ordinal"] - blocks[price_context[-1]["block_id"]]["ordinal"] > 8):
-                price_context = []
-            if text.strip():
+            if block.get("text", "").strip():
                 if pending:
                     yield pending
                 header, pending = None, None
             continue
         if block["kind"] != "table":
             continue
-        if block.get("origin", "native") != "native":
+        if block.get("origin", "native") != "native" or _response_grid(block["rows"]):
             if pending:
                 yield pending
-            header, pending, price_context = None, None, []
+            header, pending = None, None
             continue
         rows = block["rows"]
         width = max((len(row) for row in rows), default=0)
         inherited = header is not None and header[0] == width
         current = header[1] if inherited else None
-        vertical = {merge["column"] for merge in block.get("merges", []) if merge.get("row_span", 1) > 1}
-        known_headers = set(block.get("header_rows", []))
-        nonempty_rows = [{column: cell for column, cell in enumerate(row) if cell.strip()} for row in rows]
-        headers = [_header(cells, native_header=index in known_headers) if cells else None
-                   for index, cells in enumerate(nonempty_rows)]
+        nonempty_rows, headers, vertical = _score_layout(block)
         has_score_layout = any(header_row and header_row[0] for header_row in headers)
         has_score_language = _SCORE_CUE.search(block.get("text", "")) and any(
             _SCORE_RULE.search(_display(cell)) for row in rows for cell in row
@@ -350,8 +489,9 @@ def _scoring_rows(blocks, scope, margins):
         if not (has_score_layout or has_score_language or inherited):
             if pending:
                 yield pending
-            header, pending, price_context = None, None, []
+            header, pending = None, None
             continue
+        price_context = _nearby_price_context(block, blocks, ordered, scope, margins, excluded)
         for row_number, (row, nonempty, found_header) in enumerate(zip(rows, nonempty_rows, headers, strict=True)):
             if not nonempty:
                 continue
@@ -373,7 +513,6 @@ def _scoring_rows(blocks, scope, margins):
                     yield pending
                 pending = candidate
         header = (width, current) if current is not None else None
-        price_context = []
     if pending:
         yield pending
 
@@ -396,9 +535,32 @@ def _business_kinds(quote):
         yield "disqualification_gate"
     if _HARD_SEAL.search(normalized) and _SEAL_NATURE.search(normalized) and not _NO_SEAL_GATE.search(normalized):
         yield "signing_or_authorization"
+    if _labor_floors(normalized) != (False, False):
+        yield "personnel_or_social_security"
+
+
+def _labor_floors(normalized):
+    insurance = pay = False
+    for sentence in _SENTENCE.finditer(normalized):
+        clause = sentence[0]
+        if not insurance and _LABOR_WORKERS.search(clause):
+            insurance = any((match.start() == 0 or clause[match.start() - 1] not in "不无免") and
+                            not _INSURANCE_NOT_REQUIRED.search(match[0]) for match in _LABOR_INSURANCE.finditer(clause))
+        if not pay:
+            pay = any(_LABOR_FLOOR.search(clause, match.end(), min(len(clause), match.end() + 50))
+                      for match in _LABOR_PAY.finditer(clause))
+    return insurance, pay
 
 
 def _business_action(kind, quote):
+    if kind == "personnel_or_social_security":
+        normalized = _normalized(quote)
+        insurance, pay = _labor_floors(normalized)
+        enrollment = ("核对拟派用工人员的参保对象、险种与公积金要求，落实缴纳安排。"
+                      if "五险一金" in normalized or "住房公积金" in normalized else
+                      "核对拟派用工人员的参保对象、险种及保额，落实投保或缴纳安排。")
+        compensation = "对照原文核算人均应发工资底线及纳入、排除的费用，复核人工成本和报价。"
+        return (enrollment if insurance else "") + (compensation if pay else "")
     if kind == "quotation_or_price_cap":
         if "包干" in quote:
             return "按原文逐项核对包干费用范围及最终报价。"
@@ -496,7 +658,7 @@ def _hard_business(blocks, scope, indexed, landed, allowed, margins):
     # through this path. Technical-spec clauses require authenticated N2 scopes.
     for block_id, role in scope.items():
         block = blocks[block_id]
-        if block_id in margins or block["kind"] != "paragraph" or role in {"evaluation_scoring", "qualification"}:
+        if block_id in margins or block["kind"] != "paragraph":
             continue
         for sentence in _SENTENCE.finditer(block.get("text", "")):
             text = sentence[0].strip()
@@ -505,14 +667,19 @@ def _hard_business(blocks, scope, indexed, landed, allowed, margins):
             left = sentence.start() + len(sentence[0]) - len(sentence[0].lstrip())
             right = left + len(text)
             for kind in _business_kinds(text):
+                if kind != "personnel_or_social_security" and role in {"evaluation_scoring", "qualification"}:
+                    continue
                 if any(start <= left and end >= right for start, end in cited.get((block_id, None, None, kind), [])):
                     continue
                 yield _business_candidate(kind, [_selection(block_id, text)])
 
 
-def scan_high_risk_sources(blocks, scope, indexed, landed, *, hard_business_scope=None, safe_skips=()) -> list[StructuredRisk]:
+def scan_high_risk_sources(blocks, scope, indexed, landed, *, hard_business_scope=None, safe_skips=(),
+                           source_excluded=()) -> list[StructuredRisk]:
     """Return source selections for grounding and placement comparison by N3."""
     margins = set(safe_skips or ())
     allowed = hard_business_scope if hard_business_scope is not None else scope
-    return [*_gate_lists(blocks, scope, margins), *_scoring_rows(blocks, scope, margins),
+    qualification = (item for key in scope if key not in margins and blocks[key]["kind"] == "table"
+                     and blocks[key].get("origin", "native") == "native" for item in _qual_rows(blocks[key]))
+    return [*_gate_lists(blocks, scope, margins), *_scoring_rows(blocks, scope, margins, source_excluded), *qualification,
             *_hard_business(blocks, scope, indexed, landed, allowed, margins)]

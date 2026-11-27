@@ -11,11 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .document_map import DocumentMapV1
 from .grounding import _compact as _compact_with_offsets, match_grounded_span_normalized
+from .high_risk_source_scan import native_evaluation_scope, scan_high_risk_sources
 from .source_item_review import _citation_ranges
 from .storage import digest
 
 
-AUDIT_VERSION = "high-risk-audit-v6"
+AUDIT_VERSION = "high-risk-audit-v7"
 AUDIT_UNIT = "n3-high-risk-audit"
 EXTRACT_TASK = "extract_high_risk_checklist"
 VERIFY_TASK = "verify_high_risk_equivalence"
@@ -154,6 +155,12 @@ def _scope(blocks, document_map, *, safe_skips=None, hard_business_scope=None):
         _require(outline.required_reading_complete, "TENDER_READING_INCOMPLETE")
         ordered = list(blocks)
         illustrated = {image.block_id for image in outline.illustration_blocks}
+        excluded.update(illustrated)
+        excluded.update(entry.toc_block_id for entry in outline.toc_entries)
+        illustration_sections = {section.section_key for section in outline.format_sections
+                                 if section.format_role == "illustration_example"}
+        excluded.update(assignment.block_id for assignment in outline.format_block_assignments
+                        if assignment.section_key in illustration_sections)
         for zone in outline.document_zones:
             _require(not zone.reading_incomplete, "TENDER_READING_INCOMPLETE")
             first, last = blocks.get(zone.start_block_id), blocks.get(zone.end_block_id)
@@ -173,6 +180,9 @@ def _scope(blocks, document_map, *, safe_skips=None, hard_business_scope=None):
     # Template performance terms stay excluded even on a nearby fallback page.
     for block_id in excluded:
         selected.pop(block_id, None)
+    for block_id, role in native_evaluation_scope(blocks, excluded, safe_skips=safe_skips or ()).items():
+        if role == "evaluation_scoring" or selected.get(block_id) not in _RISK_ZONE_ROLES:
+            selected[block_id] = role
     for block_id, role in selected.items():
         coverage_roles[blocks[block_id]["source_id"]].add(role)
     fallback_sources = {block["source_id"] for block in blocks.values() if not _RISK_ZONE_ROLES <= coverage_roles[block["source_id"]]}
@@ -190,7 +200,7 @@ def _scope(blocks, document_map, *, safe_skips=None, hard_business_scope=None):
     if hard_business_scope is not None:
         hard_business_scope.update(selected)
         hard_business_scope.difference_update(excluded)
-    return {block_id: selected[block_id] for block_id in blocks if block_id in selected}, bool(fallback_sources)
+    return {block_id: selected[block_id] for block_id in blocks if block_id in selected}, bool(fallback_sources), excluded
 
 
 def _cell_text(block, row, column):
@@ -690,11 +700,9 @@ def _findings(items):
     return findings
 
 
-def _grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, safe_skips, rejected, warnings):
-    from .high_risk_source_scan import scan_high_risk_sources
-
+def _grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, safe_skips, excluded, rejected, warnings):
     candidates = scan_high_risk_sources(blocks, scope, indexed, landed, hard_business_scope=hard_business_scope,
-                                        safe_skips=safe_skips or ())
+                                        safe_skips=safe_skips or (), source_excluded=excluded)
     for candidate in candidates:
         value = _strict(HighRiskChecklistItem, candidate.item)
         basis = candidate.metadata["basis"]
@@ -751,8 +759,8 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     """Audit frozen tender requirements after deriving an independent source checklist."""
     blocks = _index_source(parsed)
     hard_business_scope = set()
-    scope, scope_fallback = _scope(blocks, document_map, safe_skips=safe_skips,
-                                   hard_business_scope=hard_business_scope)
+    scope, scope_fallback, excluded = _scope(blocks, document_map, safe_skips=safe_skips,
+                                             hard_business_scope=hard_business_scope)
     options = getattr(call_json, "options", {})
     limit = options.get("max_input_chars", _DEFAULT_INPUT_LIMIT)
     _require(type(limit) is int and 0 < limit <= 100000, "HIGH_RISK_AUDIT_INPUT_LIMIT_INVALID")
@@ -762,7 +770,7 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     input_data = {"producer_version": AUDIT_VERSION, "source_sha256": digest(parsed),
                   "map_sha256": digest(document_map), "requirements_sha256": digest(requirements),
                   "plan_sha256": digest(plan), "mode": mode, "verify": bool(verify and call_json),
-                  "scope_sha256": digest([list(scope), sorted(hard_business_scope)]),
+                  "scope_sha256": digest([scope, sorted(hard_business_scope), sorted(excluded), sorted(safe_skips or ())]),
                   "annotation_sha256": digest(annotations.model_dump(mode="json")) if annotations else None,
                   "request_sha256s": [digest(payload) for payload in requests]}
 
@@ -776,7 +784,8 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
             items = _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings)
         else:
             items = _located_items(_fallback_items(blocks, scope), blocks, scope)
-        structured = list(_grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, safe_skips, rejected, warnings))
+        structured = list(_grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, safe_skips,
+                                               excluded, rejected, warnings))
         combined = _merge_source_passes(items, structured)
         ordered = sorted(combined, key=lambda item: (blocks[item["source_block_ids"][0]]["ordinal"],
                          item["locations"][0]["row"] or 0, item["locations"][0]["start_char"], item["risk_type"]))
