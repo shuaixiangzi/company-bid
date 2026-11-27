@@ -397,7 +397,8 @@ def detect_type(incoming: IncomingFile, allowed: frozenset[str]) -> str:
         kind = "png" if magic.startswith(b"\x89PNG") else "jpeg"
         try:
             with Image.open(incoming.temporary) as image:
-                if image.format != kind.upper() or image.width * image.height > 18_000_000 or image.n_frames != 1:
+                if (image.format != kind.upper() or image.width * image.height > 18_000_000
+                        or getattr(image, "n_frames", 1) != 1):
                     raise LibraryProblem("upload_corrupted")
                 image.verify()
         except (OSError, ValueError, Image.DecompressionBombError) as exc:

@@ -469,3 +469,15 @@ def test_upgraded_company_library_api_import_health_preview_and_worker_roles(pg_
         "items": [{"material_id": m1["material_id"], "expected_version": 2}],
         "status": "inactive",
     }).status_code == 404
+
+
+def test_detect_type_accepts_jpeg_without_n_frames(tmp_path):
+    import hashlib
+    from PIL import Image
+    from company_bid.platform.uploads import OTHER_FORMATS, detect_type, verified_copy
+
+    jpg_path = tmp_path / "sample.jpg"
+    Image.new("RGB", (16, 16), color=(12, 34, 56)).save(jpg_path, format="JPEG")
+    sha = hashlib.sha256(jpg_path.read_bytes()).hexdigest()
+    with verified_copy(jpg_path, "sample.jpg", tmp_path / "tmp", max_bytes=1024 * 1024, expected_sha256=sha) as incoming:
+        assert detect_type(incoming, OTHER_FORMATS) == "jpeg"
