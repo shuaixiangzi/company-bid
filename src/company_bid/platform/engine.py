@@ -19,7 +19,7 @@ from ..chain_purpose import DEFAULT_AUTOMATIC_CHAIN
 from ..material_deepseek_ocr import engine_fingerprint
 from ..observability import utc_now
 from ..ocr import DEEPSEEK_OCR_VERSION, renderer_version
-from ..pipeline import build_executor
+from ..pipeline import DEFAULT_STRUCTURED_OUTPUT_TOKENS, build_executor
 from ..project_review import review_form, submit_answers
 from ..provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ProviderFailure
 from ..runtime import CheckpointInvalidError, ConfigurationChangedError, Executor, NodeSpec
@@ -110,17 +110,20 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
     provider = {"endpoint": DEEPSEEK_DIRECT_ENDPOINT, "model": DEEPSEEK_DIRECT_MODEL,
                 "auth_env": "COMPANY_BID_DEEPSEEK_API_KEY", "max_attempts": 1, "max_run_calls": 200,
                 "max_run_usd": 100.0, "max_input_chars": 80000,
-                "max_output_tokens": 8000, "timeout_seconds": 150,
+                "max_output_tokens": 16000, "timeout_seconds": 180,
                 "thinking_mode": "enabled", "reasoning_effort": "low"}
     ocr = _official_ocr_options()
     window_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_WINDOW_CONCURRENCY", 6, maximum=8)
     writing_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_WRITING_CONCURRENCY", 6, maximum=8)
     audit_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_AUDIT_CONCURRENCY", 4, maximum=5)
     recall_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_RECALL_CONCURRENCY", 6, maximum=8)
+    # Keep the structured and material recall requests independent of the writing allowance.
     return {"pipeline": "automatic", "run_purpose": DEFAULT_AUTOMATIC_CHAIN, "debug_capture": True,
             PLATFORM_BACKEND: backend, PRE_WRITING: pause_before_writing,
             "platform_budget": RunBudget.from_environment().as_dict(),
             "provider": {**provider, "mode": "chat_completions"},
+            "structured_provider": {**provider, "mode": "chat_completions",
+                                    "max_output_tokens": DEFAULT_STRUCTURED_OUTPUT_TOKENS, "timeout_seconds": 150},
             "ocr": {**ocr, "expected_renderer_version": renderer_version(),
                     **({"stop_on_new_call_failure": True}
                        if backend == "deepseek" and os.environ.get("COMPANY_BID_PLATFORM_STOP_ON_NEW_OCR_FAILURE") == "1"
@@ -132,7 +135,8 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
                          "semantic_material_recall": {"enabled": True, "read_selected_originals": True,
                                                       "max_queries": 24, "query_concurrency": recall_concurrency,
                                                       "defer_excess_queries": True,
-                                                      "provider": provider, "original_ocr": ocr}},
+                                                      "provider": {**provider, "max_output_tokens": 8000, "timeout_seconds": 150},
+                                                      "original_ocr": ocr}},
             **({"platform_offline_version": OFFLINE_TRANSPORT_VERSION, "platform_ocr_recordings": recordings}
                if backend == "offline" else {})}
 

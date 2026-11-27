@@ -442,7 +442,7 @@ def _validate_files(package):
 
 
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
-                            generated_headings=None):
+                            generated_headings=None, index_tables=None, index_headings=None):
     """Render the same editable content in its declared destination document."""
     style = package.style
     issues = {issue.issue_id: issue for issue in package.issues}
@@ -454,6 +454,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
     for block in section.blocks:
         if isinstance(block, HeadingBlock):
             heading = document.add_paragraph(block.text, f"Heading {block.level}")
+            if index_headings is not None:
+                index_headings.append((section.section_id, heading, ()))
             if generated_headings is not None and block.requirement_refs:
                 generated_headings.append((heading, block.requirement_refs, False))
         elif isinstance(block, ParagraphBlock):
@@ -464,7 +466,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             for index, item in enumerate(block.items, 1):
                 document.add_paragraph(f"（{index}）{item}" if block.ordered else f"• {item}")
         elif isinstance(block, TableBlock):
-            _render_table(document, block.table, issues, style, show_title=block.table.title != section.title)
+            table = _render_table(document, block.table, issues, style, show_title=block.table.title != section.title)
+            if index_tables is not None:
+                index_tables.append((section.section_id, table, block.table))
             if block.table.proposal_note:
                 _plain(document, block.table.proposal_note, style, size=style.table_pt)
         elif isinstance(block, IssueBlock):
@@ -497,6 +501,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                     level = section.level
                 else:
                     caption = document.add_paragraph(attachment.title, f"Heading {level}")
+                    if index_headings is not None:
+                        index_headings.append((section.section_id, caption, ()))
                     if previous is not None and previous.style.name.startswith("Heading"):
                         caption_reserve += caption_height(previous.text, style.heading_pt[section.level - 1])
                 caption.paragraph_format.keep_with_next = True
@@ -603,6 +609,108 @@ def _section_starts_page(section):
     return len(lines) > 1 or sum(len(line) for line in lines) >= 80
 
 
+_INDEX_FACTOR = re.compile(r"(?:评[审标]|评分)(?:因素|项目|标准|内容)(?:名称|及标准)?")
+_INDEX_PAGE = re.compile(r"(?:证明材料|投标文件|响应文件)?(?:所在|对应|索引|响应|应答)?页码(?:范围)?(?:[（(]页[）)])?")
+_INDEX_TOPICS = tuple((re.compile(query), re.compile(destination)) for query, destination in (
+    (r"营业执照|资质|安全生产许可证|基本情况", r"基本情况表?|资格审查资料|资质(?:证书|资料)|营业执照"),
+    (r"财务|审计|资产负债", r"财务(?:状况|情况|审计)|审计报告"),
+    (r"业绩|类似(?:项目|工程)", r"业绩|类似(?:项目|工程)"),
+    (r"项目经理|项目负责人|项目管理机构|人员(?:配置|资格|简历)|组织机构", r"项目管理机构|项目(?:经理|负责人)|人员简历|组织机构"),
+    (r"施工组织设计|施工方案|技术方案|技术响应|技术部分", r"施工组织设计|施工方案|技术方案|实施方案|技术响应"),
+    (r"进度|工期", r"进度|工期"),
+    (r"安全|应急", r"安全(?:生产|保障|措施|管理|与应急)|应急"),
+    (r"质量|检验", r"质量|检验"),
+    (r"机械设备|机具|设备投入|设备配置", r"机械设备|机具|设备投入|设备配置"),
+    (r"投标函|响应函", r"投标函|响应函"),
+    (r"保证金", r"保证金"),
+    (r"报价|清单", r"已标价|工程量清单|报价"),
+    (r"信誉|信用", r"信誉|信用"),
+    (r"其他(?:材料|资料)|承诺|情况说明", r"其他(?:材料|资料)|承诺|情况说明"),
+))
+
+
+def _index_key(text):
+    from .document_map import _bare_title
+
+    return _bare_title(text).strip("：:。 ")
+
+
+def _index_columns(spec):
+    maximum = max(spec.repeat_header_rows, 1 if spec.header_from_columns else 2)
+    offset = int(spec.header_from_columns)
+    rows = ([spec.columns] if offset else []) + [[cell.text for cell in row] for row in spec.rows[:maximum - offset]]
+    factors, criteria, pages = set(), set(), set()
+    for index, row in enumerate(rows, 1):
+        for col, text in enumerate(row):
+            label = _index_key(text)
+            if _INDEX_FACTOR.fullmatch(label):
+                (criteria if label.endswith("标准") else factors).add(col)
+            if _INDEX_PAGE.fullmatch(label):
+                pages.add(col)
+        if index >= spec.repeat_header_rows and (factors or criteria) and len(pages) == 1 and not (factors | criteria) & pages:
+            return index, sorted(factors), sorted(criteria), next(iter(pages))
+    return None
+
+
+def _index_matches(labels, anchors, owner):
+    labels = [_index_key(label) for label in labels if label.strip()]
+    if not labels:
+        return []
+    topics = [(destination, [match.group() for label in labels for match in query.finditer(label)])
+              for query, destination in _INDEX_TOPICS]
+    scores = {}
+    for section_id, bookmark, title, related in anchors:
+        if ((section_id == owner and related) or not title or
+                re.search(r"索引表|评审应答表|补充响应与待核事项", title)):
+            continue
+        for position, target in enumerate((title, *related)):
+            if len(target) < 3:
+                continue
+            exact = any(target == label for label in labels)
+            contained = any(target in label for label in labels)
+            score = 6 if exact else 5 if contained else 0
+            if not score:
+                for destination, hits in topics:
+                    if hits and destination.search(target):
+                        score = max(score, 4 if any(hit in target for hit in hits) else 3)
+            if score:
+                # Prefer a heading located at the material over a parent
+                # whose match comes from an attachment or table further down.
+                scores[bookmark] = max(scores.get(bookmark, 0), 2 * score - bool(position))
+    best = max(scores.values(), default=0)
+    return [name for name, score in scores.items() if score == best]
+
+
+def _link_review_indexes(headings, tables, style):
+    anchors = []
+    for number, (section_id, heading, related) in enumerate(headings, 1):
+        name = f"bid_sec_{number:03d}"
+        start, end = OxmlElement("w:bookmarkStart"), OxmlElement("w:bookmarkEnd")
+        start.set(qn("w:id"), str(number))
+        start.set(qn("w:name"), name)
+        end.set(qn("w:id"), str(number))
+        heading._p.insert(1 if heading._p.pPr is not None else 0, start)
+        heading._p.append(end)
+        anchors.append((section_id, name, _index_key(heading.text), tuple(map(_index_key, related))))
+    for owner, table, spec in tables:
+        columns = _index_columns(spec)
+        if columns is None:
+            continue
+        header_rows, factors, criteria, page = columns
+        offset = int(spec.header_from_columns)
+        merged_rows = {row for merge in spec.merges if merge.column <= page < merge.column + merge.col_span
+                       for row in range(merge.row, merge.row + merge.row_span)}
+        for index, row in enumerate(spec.rows):
+            if index + offset < header_rows or index in merged_rows or row[page].text.strip() or row[page].fact_refs:
+                continue
+            matches = _index_matches([table.cell(index + offset, c).text for c in factors], anchors, owner)
+            if not matches:
+                matches = _index_matches([table.cell(index + offset, c).text for c in criteria], anchors, owner)
+            if len(matches) == 1:
+                paragraph = table.cell(index + offset, page).paragraphs[0]
+                _field(paragraph, f"PAGEREF {matches[0]} \\h", font=style.font_family, size=style.table_pt)
+
+
 def _render_bid(package):
     document = _base_document(package, package.title)
     style = package.style
@@ -622,11 +730,15 @@ def _render_bid(package):
     body_sections_seen = 0
     seen_attachment_groups = set()
     generated_headings = []
+    index_tables, index_headings = [], []
+    attachments = {item.attachment_id: item.title for item in package.attachments}
     native_page = False
     prior_partial = None
     for section in package.sections:
         if section.document_role != "response" or not section.render_body or section.section_id == cover_id:
             continue
+        related = tuple(dict.fromkeys(block.table.title if isinstance(block, TableBlock) else attachments[block.attachment_id]
+                        for block in section.blocks if isinstance(block, (TableBlock, AttachmentBlock))))
         if section.native_format is not None:
             layout = section.native_format
             scopes = getattr(layout, "page_scopes", ())
@@ -638,8 +750,9 @@ def _render_bid(package):
             if body_sections_seen and not append:
                 document.add_section(WD_SECTION_START.NEW_PAGE)
             from .source_format_rendering import render_native_section
-            render_native_section(document, package, section, append=append,
-                                  previous_source_bottom=prior_partial[3] if append else None)
+            heading = render_native_section(document, package, section, append=append,
+                previous_source_bottom=prior_partial[3] if append else None, index_tables=index_tables)
+            index_headings.append((section.section_id, heading, related))
             fixed_count = sum(len(e.fixed_indices) if e.kind == "paragraph" else 1
                               for e in section.native_format.elements)
             remaining = [block for block in section.blocks[fixed_count:] if not isinstance(block, IssueBlock)]
@@ -650,7 +763,8 @@ def _render_bid(package):
                 continuation = section.model_copy(update={"blocks": remaining, "native_format": None})
                 _render_section_content(document, package, continuation,
                                         seen_attachment_groups=seen_attachment_groups,
-                                        generated_headings=generated_headings)
+                                        generated_headings=generated_headings, index_tables=index_tables,
+                                        index_headings=index_headings)
             body_sections_seen += 1
             native_page = not bool(remaining)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -671,8 +785,11 @@ def _render_bid(package):
             # A break-only paragraph can overflow a full preceding page and leave a blank page.
             heading.paragraph_format.page_break_before = True
         generated_headings.append((heading, section.requirement_refs, True))
+        index_headings.append((section.section_id, heading, related))
         _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
-                                generated_headings=generated_headings)
+                                generated_headings=generated_headings, index_tables=index_tables,
+                                index_headings=index_headings)
+    _link_review_indexes(index_headings, index_tables, style)
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 

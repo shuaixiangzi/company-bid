@@ -40,6 +40,7 @@ from .format_review import (CORRUPT_FORMAT_FINDINGS, READABLE_CONTRACT_REVIEW, R
 from .self_authored_form_scope import is_self_authored_commitment_title, prove_self_authored_commitment
 from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
+from .writing_plan import _clean_writing_title
 
 
 PLANNING_VERSION = "bid-plan-v34"
@@ -388,7 +389,7 @@ _TABLE_HEADER = re.compile(
     r"序号|编号|名称|项目|内容|规格|型号|单位|数量|单价|总价|金额|报价|费率|税率|"
     r"日期|时间|工期|地点|年份|要求|响应|偏差|页码|索引|备注|说明|类型|类别|"
     r"等级|分值|评分|标准|参数|指标|岗位|人员|专业|职称|证书|证明|材料|措施|"
-    r"责任|联系人|方式|效果|阶段|周期|频次|比例|合计"
+    r"责任|联系人|方式|效果|阶段|周期|频次|比例|合计|工种"
 )
 _TABLE_DATA = re.compile(
     r"^(?:[（(]?\d+(?:\.\d+)?[）).、．]|(?:合计|小计|续表)(?:$|[：:]))"
@@ -425,12 +426,18 @@ def _infer_table_header_rows(rows, merges, caption):
     if any(len(value) > 28 for value in first):
         return 0
     span = max((merge.get("row_span", 1) for merge in merges if merge["row"] == 0), default=1)
-    if span == 1 and len(rows) > 2 and any(merge["row"] == 0 and merge.get("col_span", 1) > 1 for merge in merges):
-        second = labels(1)
-        if second and all(_TABLE_HEADER.search(value) or _record_field(value) for value in second):
+    composite = False
+    if span == 1 and len(rows) > 2:
+        second = [value for value in labels(1) if value]
+        horizontal = [merge for merge in merges if merge["row"] == 0 and merge.get("col_span", 1) > 1]
+        grouped_labels = any(sum(bool(rows[1][c].strip()) for c in range(
+            merge["column"], merge["column"] + merge["col_span"])) >= 2 for merge in horizontal)
+        if grouped_labels and all(_TABLE_HEADER.search(value) or _record_field(value) for value in second):
             span = 2
+            composite = True
     if span > min(10, len(rows) - 1) or any(
-            any(whole_cell_slot(value) or len(value) > 28 or _TABLE_DATA.search(value) for value in labels(r))
+            any(whole_cell_slot(value) or len(value) > 28 or _TABLE_DATA.search(value)
+                for value in labels(r) if value or not composite)
             for r in range(1, span)):
         return 0
     return span
@@ -453,11 +460,16 @@ _SOURCE_REVIEW_TITLE = re.compile(
 
 
 def _cover_shape(title, content):
-    if not _COVER_TITLE.fullmatch(_title_key(title)) or not content or any(
+    if not content or any(
             block["kind"] != "paragraph" or block.get("read_disposition") for block in content):
         return False
-    text = _normal("\n".join(block["text"] for block in content))
-    return (bool(re.search(r"项目名称|工程名称", text)) and
+    body = "\n".join(block["text"] for block in content)
+    headings = [title, *[line for line in body.splitlines() if line.strip()][:2]]
+    if not any(_COVER_TITLE.fullmatch(_title_key(line)) or
+               re.fullmatch(r"[^。；！？]{1,30}(?:投标|响应)文件(?:封面)?", _title_key(line)) for line in headings):
+        return False
+    text = _normal(title + "\n" + body)
+    return (bool(re.search(r"项目名称|工程名称|标段", text)) and
             bool(re.search(r"投标人|响应人|供应商", text)) and
             bool(re.search(r"法定代表人|授权代表|年月日|日期|盖章|盖单位章", text)))
 
@@ -2488,7 +2500,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     grouping = {"rule": "unique_open_technical_chapter", "format_id": chapter["format_id"],
                                 "permission_citations": evidence}
             if section is None:
-                section = new_section(rid, requirement["text"].strip().replace("\n", " ")[:70], [rid], source_refs=refs)
+                title = requirement["text"].strip().replace("\n", " ")[:70]
+                if requirement["category"] == "technical" and requirement["response_mode"] == "writing":
+                    title = _clean_writing_title(requirement["text"], "技术响应")
+                section = new_section(rid, title, [rid], source_refs=refs)
             else:
                 section["requirement_refs"].append(rid)
                 section["source_refs"] = list(dict.fromkeys([*section["source_refs"], *refs]))
@@ -2636,7 +2651,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     if reference and reference["reference_id"] not in {item["reference_id"] for item in references}:
                         references.append(reference)
                     task = {"unit_id": _id("WRITE-", [section["section_id"], rid]),
-                            "title": detail["text"].strip().replace("\n", " ")[:60],
+                            "title": _clean_writing_title(detail["text"], "技术响应"),
                             "objective": "依据该招标原文编写本项目拟实施方法，明确流程、控制点、记录和交付边界。",
                             "must_cover": [detail["text"]], "requirement_refs": [rid],
                             "reference_refs": [reference["reference_id"]] if reference else [],
@@ -3035,6 +3050,17 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             from .response_organization import organize_response
             formats_by_section = {_id("SEC-", chapter["format_id"]): chapter for chapter in planned_formats}
             requirements_by_id = {requirement["requirement_id"]: requirement for requirement in requirements}
+            rule_zones = [(blocks[zone["start_block_id"]], blocks[zone["end_block_id"]])
+                          for zone in (document_map or {}).get("document_zones", [])
+                          if zone["zone_role"] in {"notice_or_bidder_info", "evaluation_scoring"}]
+            rule_source_refs = set()
+            for rid, detail in details.items():
+                cited = [blocks[key] for citation in detail.get("citations", ())
+                         for key in citation.get("block_ids") or [citation["block_id"]]]
+                if cited and any(all(first["source_id"] == block["source_id"] and
+                                     first["ordinal"] <= block["ordinal"] <= last["ordinal"] for block in cited)
+                                 for first, last in rule_zones):
+                    rule_source_refs.add(rid)
             source_review_placements = []
             for section in sections:
                 if not section["render_body"] or section.get("document_role") == "review" or any(
@@ -3064,7 +3090,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         review_actions.append(base_review_action(requirement))
             response_organization = organize_response(sections, requirements, details, planned_formats, blocks,
                 issues, attachments, manifest, material_report, preserve_grounded=degrade,
-                unresolved_response_refs=degraded_requirements | pending_response_bodies)
+                unresolved_response_refs=degraded_requirements | pending_response_bodies,
+                rule_source_refs=rule_source_refs)
             response_organization["source_review_placements"] = source_review_placements
             placements = [{"requirement_id": rid, "section_id": section["section_id"],
                 "response_mode": details[rid]["response_mode"], "render_body": section["render_body"],

@@ -5,6 +5,10 @@ import copy
 import re
 
 from .storage import digest
+from .slots import has_fill_marker
+from .document_map import _bare_title
+from .material_matching import _CERTIFICATE_KINDS
+from .writing_plan import _clean_writing_title
 
 
 def _identity(prefix, value):
@@ -13,6 +17,76 @@ def _identity(prefix, value):
 
 def _plain(text):
     return re.sub(r"\s+", "", text)
+
+
+_FORMAT_BANNER = re.compile(r"第[一二三四五六七八九十百\d]+章[：:、.．]?(?:投标|响应)文件格式")
+_SELF_DRAFT = re.compile(r"(?:格式\s*(?:自制|自拟)|承诺[书函]|情况说明)")
+_SIGNATURE = re.compile(r"[（(](?:签[字章名署]|盖(?:单位|公)?章)(?:或(?:签[字章名署]|盖(?:单位|公)?章))?[）)]|"
+                        r"(?:签[字章名署]|盖章|用印|项目名称|投标人|响应人)\s*[：:]\s*$|年\s*月\s*日\s*$")
+_PROOF_DESTINATIONS = {
+    "enterprise": (r"(?:投标人|响应人|供应商|企业)?基本情况(?:表)?", r"(?:资质|资格)(?:审查|证明|要求)?(?:资料|材料|表)"),
+    "financial": (r"(?:近.{1,6})?财务(?:状况|情况|审计)(?:表|资料|材料|报告)?",),
+    "performance": (r"(?:近年|近.{1,6}年)?(?:已?完成的?)?类似(?:项目|工程)(?:业绩|情况)?(?:表|资料|材料)?",
+                    r"(?:企业|投标人|响应人)?业绩(?:情况|统计|一览|证明)?(?:表|资料|材料)?"
+                    r"(?:[（(](?:后)?附(?:业绩|证明)材料[）)])?"),
+    "bank": (r"(?:投标|响应)?保证金(?:凭证|证明|资料|材料)?", r"(?:投标人|响应人|供应商|企业)?基本情况(?:表)?"),
+    "personnel": (r"项目管理机构(?:组成|人员)?(?:表|资料|材料)?", r"(?:主要|拟派|拟投入)?(?:人员|项目负责人|项目经理)简历(?:表)?"),
+    "other": (r"其他(?:材料|资料)",),
+}
+
+
+def _format_key(title):
+    title = re.sub(r"(?:\s*[.．·…]{2,}\s*|\t+)\d+\s*$", "", title)
+    title = re.sub(r"^[一二三四五六七八九十百]+\s+", "", title.strip())
+    return _plain(_bare_title(title)).rstrip("：:")
+
+
+def _proof_topic(kind):
+    if ((kind in _CERTIFICATE_KINDS and kind != "bank_account_license") or
+            kind.startswith(("iso_", "corrosion_", "anti_corrosion_"))):
+        return "enterprise"
+    if kind.startswith("performance_") or kind == "historical_performance_package":
+        return "performance"
+    return {"financial_audit_report": "financial", "bank_account_license": "bank",
+            "personnel_proof_package": "personnel"}.get(kind)
+
+
+def _section_has_output(section):
+    return any(section[field] for field in ("table_refs", "attachment_refs", "writing_tasks", "fact_refs"))
+
+
+def _can_review_source(texts):
+    return all(not has_fill_marker(text) and not any(_SIGNATURE.search(line) for line in text.splitlines())
+               for text in texts)
+
+
+def _displayable_format_sections(sections, formats, blocks, covers):
+    """Identify structural banners and heading-only TOC echoes before routing."""
+    formal = [section for section in sections if section["section_id"] in formats and
+              section["section_id"] not in covers and section.get("document_role", "response") == "response"]
+    echoes = set()
+    later = set()
+    for section in reversed(formal):
+        sid = section["section_id"]
+        chapter = formats[sid]
+        key = _format_key(section["title"])
+        source_key = (chapter.get("citation", {}).get("source_id"), key)
+        body = [blocks[bid] for bid in chapter.get("content_block_ids", []) if bid in blocks]
+        texts = [item.get("text", "") for item in section["fixed_content"]]
+        short_echo = all(not text.strip() or text.strip().isdigit() or
+                         (len(text.strip()) <= 70 and _format_key(text) == key) for text in texts)
+        banner = bool(_FORMAT_BANNER.fullmatch(_plain(section["title"])) or key == "目录")
+        toc_entries = [line.strip() for text in texts for line in text.splitlines() if line.strip()]
+        if (not _section_has_output(section) and _can_review_source([section["title"], *texts]) and
+                all(item.get("kind") == "paragraph" for item in body) and
+                ((short_echo and source_key in later) or (banner and all(
+                    len(line) <= 70 and (_format_key(line) in {key, "目录"} or
+                    (source_key[0], _format_key(line)) in later or re.search(r"[.．·…]{2,}\s*\d+$", line))
+                    for line in toc_entries)))):
+            echoes.add(sid)
+        elif _section_has_output(section) or any(text.strip() and _format_key(text) != key for text in texts):
+            later.add(source_key)
+    return [s for s in formal if s["section_id"] not in echoes], echoes
 
 
 def _proof_display_labels(attachment_ids, actual, candidate=None):
@@ -105,7 +179,8 @@ def _relocate_material_preamble(main, subgroups, format_sections, blocks, known,
 
 
 def organize_response(sections, requirements, details, formats, blocks, issues, attachments,
-                      manifest, material_report, *, preserve_grounded=False, unresolved_response_refs=()):
+                      manifest, material_report, *, preserve_grounded=False, unresolved_response_refs=(),
+                      rule_source_refs=()):
     """Change presentation, never eligibility or the original requirement text.
 
     A review-only obligation always receives an explicit response-side pending
@@ -132,8 +207,9 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         section["requirement_refs"] = list(dict.fromkeys([*section["requirement_refs"], *refs]))
         section["source_refs"] = list(dict.fromkeys([*section["source_refs"],
             *(ref for rid in refs for ref in known[rid]["source_refs"])]))
-        if not section["writing_tasks"]:
-            section["nonwriting_requirement_refs"] = list(section["requirement_refs"])
+        written = {ref for task in section["writing_tasks"] for ref in task["requirement_refs"]}
+        section["nonwriting_requirement_refs"] = list(dict.fromkeys([*section["nonwriting_requirement_refs"],
+            *(ref for ref in section["requirement_refs"] if ref not in written)]))
 
     def create(key, title, refs, level=1):
         value = {"section_id": _identity("SEC-", ["response-organization-v1", key]),
@@ -144,19 +220,108 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         add_refs(value, refs);new_sections.append(value)
         return value
 
+    formal, format_echoes = _displayable_format_sections(sections, format_sections, blocks, cover_ids)
+
+    def formal_destination(topic):
+        for pattern in _PROOF_DESTINATIONS.get(topic, ()):
+            matches = [s for s in formal if re.fullmatch(pattern, _format_key(s["title"]))]
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+        return None
+
+    destinations_by_topic = {topic: formal_destination(topic) for topic in _PROOF_DESTINATIONS}
+    other = destinations_by_topic["other"]
+    backbone_ids = {s["section_id"] for s in destinations_by_topic.values() if s is not None}
+    groups = [*material_report.get("proof_groups", []), *material_report.get("assembly_candidates", [])]
+    proof_topics = {}
+    for group in groups:
+        topic = _proof_topic(group.get("proof_kind") or group.get("basis", {}).get("proof_kind") or "")
+        if topic:
+            for aid in group["attachment_ids"]:
+                proof_topics.setdefault(aid, set()).add(topic)
+    section_by_id = {section["section_id"]: section for section in sections}
+    bundles = {}
+    for item in attachments:
+        bundles.setdefault(item.get("bundle_id") or item["attachment_id"], []).append(item)
+    proof_moves, proof_routes = [], {}
+    moved_requirements, cross_references = {}, {}
+    for items in bundles.values():
+        owners = {item["section_id"] for item in items}
+        topics = {topic for item in items for topic in proof_topics.get(item["attachment_id"], ())}
+        if len(owners) != 1 or len(topics) != 1:
+            continue
+        old = section_by_id[owners.pop()]
+        target = destinations_by_topic.get(topics.pop())
+        if target is None or old["section_id"] in format_sections:
+            continue
+        ids = [item["attachment_id"] for item in items]
+        refs = list(dict.fromkeys(rid for item in items for rid in item["requirement_refs"]))
+        add_refs(target, refs)
+        old["attachment_refs"] = [aid for aid in old["attachment_refs"] if aid not in ids]
+        target["attachment_refs"].extend(ids)
+        for item in items:
+            item["section_id"] = target["section_id"]
+            proof_routes[item["attachment_id"]] = target
+            key = ("证明材料见“" + old["title"] + "”章节。", tuple(item["source_refs"]))
+            cross_references.setdefault(key, set()).add(target["title"])
+        for rid in refs:
+            moved_requirements.setdefault((old["section_id"], rid), set()).add(target["section_id"])
+        proof_moves.append({"from_section_id": old["section_id"], "to_section_id": target["section_id"],
+                            "attachment_ids": ids, "requirement_refs": refs})
+    for item in issues:
+        owner = section_by_id.get(item["section_id"], {})
+        if any(owner.get(field) for field in ("table_refs", "writing_tasks", "fact_refs")):
+            continue
+        destinations = [moved_requirements.get((item["section_id"], rid), set()) for rid in item["requirement_refs"]]
+        if destinations and len(destinations[0]) == 1 and all(ids == destinations[0] for ids in destinations):
+            item["section_id"] = next(iter(destinations[0]))
+
+    declarations = []
     for section in sections:
         old_role = section.get("document_role", "response")
+        sid = section["section_id"]
+        chapter = format_sections.get(sid)
+        texts = [item.get("text", "") for item in section["fixed_content"]]
+        for item in section["fixed_content"]:
+            destinations = cross_references.get((item.get("text", ""), tuple(item["source_refs"])), set())
+            if len(destinations) == 1:
+                item["text"] = "证明材料见“" + next(iter(destinations)) + "”章节。"
+        refs = section["requirement_refs"]
+        quotes = [known[rid]["text"] for rid in refs]
+        has_output = _section_has_output(section)
+        declaration = (other is not None and section["render_body"] and
+                       not has_output and sid not in cover_ids and sid not in backbone_ids and
+                       (not chapter or chapter.get("self_authored_scope") or chapter.get("status") == "not_prescribed") and
+                       (_SELF_DRAFT.search(section["title"]) or any(_SELF_DRAFT.search(text) for text in quotes)))
+        rule_only_format = (any(rid in rule_source_refs for rid in refs) and
+                            all(rid.startswith("R-FORM-") or rid in rule_source_refs for rid in refs))
+        review_quote = (not has_output and sid not in cover_ids and sid not in backbone_ids and not declaration and
+                        (not chapter or rule_only_format) and
+                        not any(rid.startswith("R-REVIEW-") for rid in refs) and
+                        _can_review_source([*texts, *quotes]) and
+                        (backbone_ids or any((sid, rid) in moved_requirements or rid in rule_source_refs for rid in refs)))
         keep_original = section["fixed_content"] and any(
             rid in unresolved_response_refs or known[rid]["response_mode"] == "factual_response"
             for rid in section["requirement_refs"])
-        preserve = preserve_grounded and section["render_body"] and (any(section[field] for field in (
-            "fact_refs", "attachment_refs", "table_refs")) or keep_original
+        preserve = (preserve_grounded or backbone_ids) and section["render_body"] and (has_output or keep_original
             or any(rid.startswith("R-REVIEW-") for rid in section["requirement_refs"]))
         if old_role == "review":
             review.append(section)
-        elif section["section_id"] in format_sections or section["writing_tasks"] or preserve:
+        elif sid in format_echoes or review_quote:
+            section["document_role"] = "review"
+            review.append(section)
+        elif declaration:
+            title = re.sub(r"[（(]格式\s*(?:自制|自拟)[）)]", "", section["title"]).strip()
+            if re.search(r"单位负责人", title) and re.search(r"控股|管理关系", title):
+                number = re.match(r"^[（(][一二三四五六七八九十\d]+[）)]", title)
+                title = (number[0] if number else "") + "单位负责人与控股管理关系情况说明"
+            fallback = "情况说明" if "情况说明" in title else "承诺函" if "承诺函" in title else "自拟承诺待补"
+            title = _clean_writing_title(title, fallback)
+            section.update(document_role="response", title=title if len(title) <= 30 else fallback,
+                           level=min(3, other["level"] + 1), start_on_new_page=False)
+            declarations.append(section)
+        elif chapter or section["writing_tasks"] or preserve:
             section["document_role"] = "response"
-            chapter = format_sections.get(section["section_id"])
             if chapter and re.match(r"^\d+\s+\S", chapter["title"]):
                 section["level"] = 1
             main.append(section)
@@ -219,10 +384,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         return "其他"
 
     summary_groups = {}
-    response_ids = {s["section_id"] for s in main}
+    response_ids = {s["section_id"] for s in [*main, *declarations]}
     for section in review:
-        if not section["render_body"]:
-            continue
         for rid in section["requirement_refs"]:
             if known[rid]["response_mode"] == "procedure":
                 continue
@@ -242,7 +405,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
 
     # One response marker per destination; detailed original issues remain
     # separate in the review document and in the immutable plan.
-    review_refs = {rid for s in review if s["render_body"] for rid in s["requirement_refs"]
+    review_refs = {rid for s in review for rid in s["requirement_refs"]
                    if known[rid]["response_mode"] != "procedure"}
     pending_links = []
     for target in [*subgroups.values(), *summary_groups.values()]:
@@ -263,7 +426,11 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         if rid not in known:
             continue
         text = details.get(rid, known[rid])["text"]
-        target = subgroups.get(topic_for(text)) or family
+        relocated = {proof_routes[aid]["section_id"] for aid in candidate["attachment_ids"] if aid in proof_routes}
+        target = (section_by_id[next(iter(relocated))] if len(relocated) == 1 else
+                  subgroups.get(topic_for(text)) or family)
+        if target is None and not any(aid in adopted for aid in candidate["attachment_ids"]):
+            target = destinations_by_topic.get(_proof_topic(candidate.get("basis", {}).get("proof_kind") or ""))
         if target is None:
             targets = [s for s in main if rid in s["requirement_refs"] and s["section_id"] not in cover_ids]
             if len(targets) != 1:
@@ -275,7 +442,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         for aid in candidate["attachment_ids"]:
             original = supplied[aid]
             if aid in adopted and adopted[aid]["section_id"] in response_ids:
-                owner = next(s for s in [*main, *new_sections] if s["section_id"] == adopted[aid]["section_id"])
+                owner = next(s for s in [*main, *new_sections, *declarations] if s["section_id"] == adopted[aid]["section_id"])
                 add_refs(owner, [rid]);adopted[aid]["requirement_refs"] = list(dict.fromkeys([*adopted[aid]["requirement_refs"], rid]))
                 placed.append(aid)
                 continue
@@ -379,9 +546,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         if (section["render_body"] and not any((section["fixed_content"], section["fact_refs"],
                 section["table_refs"], section["attachment_refs"], section["writing_tasks"])) and
                 not any(i["section_id"] == section["section_id"] for i in issues)):
-            marker(section, section["requirement_refs"], "证明材料落点及适用性待核对",
-                "原证明页已转入标书对应资料栏目，原要求及来源在此保留供核对。",
-                "结合正文中的完整证明包逐项核对本条条件；转移附件位置不代表资格通过。", "warning")
+            section["fixed_content"] = [{"kind": "paragraph", "text": known[rid]["text"],
+                                         "source_refs": known[rid]["source_refs"]} for rid in section["requirement_refs"]]
 
     # Keep original fixed table titles and order inside their native parent.
     arranged = []
@@ -402,6 +568,11 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                     if (topic == "业绩" and "业绩统计表" in child["title"]) or (topic == "其他" and "单位负责人为同一人" in child["title"]):
                         child["level"] = 3;arranged.append(child)
             arranged.extend(s for s in family_children if s not in arranged)
+    if declarations:
+        position = arranged.index(other) + 1
+        while position < len(arranged) and arranged[position]["level"] > other["level"]:
+            position += 1
+        arranged[position:position] = declarations
     arranged.extend(summary_groups.values())
     grouped_review = []
     if preserve_grounded:
@@ -432,6 +603,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             "native_preamble_relocations": preamble_relocations,
             **({"native_preamble_pending": preamble_pending} if preamble_pending else {}),
             "proof_assembly": assembly, "section_order": [s["section_id"] for s in sections],
+            "format_echo_section_ids": sorted(format_echoes), "proof_relocations": proof_moves,
+            "declaration_section_ids": [s["section_id"] for s in declarations],
             "appendix_placements": appendix_placements,
             "lookup_issue_reclassifications": lookup_reclassifications,
             "grouped_review_sections": grouped_review,

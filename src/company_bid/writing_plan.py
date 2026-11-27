@@ -107,6 +107,24 @@ _TECHNICAL_CHAPTER = re.compile(r"施工组织设计|技术方案|技术服务�
 _SCORE_WORDS = re.compile(r"评分|得[\d一二三四五六七八九十零]*分|扣[\d一二三四五六七八九十零]*分|给[\d一二三四五六七八九十零]*分|[满总]分|分值|\d+(?:\.\d+)?\s*分")
 _SCORE_NUMBER = re.compile(r"\d+(?:\.\d+)?(?:\s*分)?")
 _ROW_NUMBER = re.compile(r"[（(]?(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[、.)）]?")
+_SCORE_HEADER = re.compile(r"(?:评分|评审)(?:标准|因素|内容|项目)|分值(?:[（(]分[）)])?")
+_TOTAL = re.compile(r"(?:合计|总计|小计)\s*[：:]?")
+
+
+def _clean_writing_title(raw_title, fallback):
+    """Keep a short source heading while leaving the entire quote in the task."""
+    title = re.sub(r"^附表[一二三四五六七八九十百\d]+\s*[：:]\s*", "", raw_title.strip())
+    title = re.split(r"[：:\r\n\t]", title, maxsplit=1)[0]
+    title = re.sub(r"\s+", " ", title).strip().rstrip("。；！？")
+    if (not 2 <= len(title) <= 32 or _TOTAL.fullmatch(title) or _ROW_NUMBER.fullmatch(title)
+            or re.search(r"[。；！？]", title)):
+        number = re.match(r"^(?:[（(]\d+[）)]|\d+[）)、.．])(?=\D)", title)
+        prefix = number[0] if number and len(number[0]) < 16 else ""
+        fallback = re.sub(r"\s+", " ", fallback).strip()
+        if not fallback or _TOTAL.fullmatch(fallback):
+            fallback = "技术响应"
+        return prefix + fallback[:32 - len(prefix)]
+    return title
 
 
 def _score_topic(label):
@@ -122,8 +140,8 @@ def _score_label(row, *, table=False):
         # A native table may lead with a merged category such as 技术部分.
         if len(labels) > 2 and re.fullmatch(r"技术(?:部分|评审|评分|标)(?:[（(]?.*?分[）)]?)?", label):
             label = labels[1]
-        if (2 <= len(label) <= 48 and not _SCORE_NUMBER.fullmatch(label) and
-                (bool(_SCORE_NUMBER.fullmatch(cells[-1])) or _SCORE_WORDS.search(row)) and
+        if (2 <= len(label) <= 48 and not _SCORE_NUMBER.fullmatch(label) and not _TOTAL.fullmatch(label) and
+                (any(_SCORE_NUMBER.fullmatch(cell) for cell in labels[1:]) or _SCORE_WORDS.search(row)) and
                 (numbered or table or _score_topic(label))):
             return label
     elif _SCORE_WORDS.search(row):
@@ -137,32 +155,43 @@ def technical_score_rows(text):
     """Return labeled score spans as exact substrings, including wrapped cells."""
     if "\t" not in text and "\n" in text:
         return []
-    parts = []
-    pending = []
-    confirmed_table = False
-    for row in text.split("\n"):
-        header = any(re.fullmatch(r"评分(?:标准|因素|内容|项目)|评审(?:因素|标准)|分值", _compact(cell)) for cell in row.split("\t"))
-        confirmed_table = confirmed_table or (header and "\t" in row)
-        label = _score_label(row, table=confirmed_table or bool(parts))
-        # A label cell can wrap onto a second line before its criteria/score.
-        if not label and pending and "\t" in row and "\t" in pending[-1]:
-            previous = pending[-1]
-            joined = previous + row
-            label = _score_label(joined, table=confirmed_table or bool(parts))
-            if label and len(previous.split("\t")) <= 2:
-                row = pending.pop() + "\n" + row
-            else:
-                label = None
-        if label and not header:
-            if parts:
-                parts[-1][1].extend(pending)
-            parts.append((label, [row] if parts else [*pending, row]))
-            pending = []
-        else:
-            pending.append(row)
-    if parts:
-        parts[-1][1].extend(pending)
-    return [(label, "\n".join(lines)) for label, lines in parts]
+    lines = text.split("\n")
+    numbered = [i for i, line in enumerate(lines) if "\t" in line and
+                _ROW_NUMBER.fullmatch(line.split("\t", 1)[0].strip())]
+    starts = []
+    if numbered:
+        boundaries = [*numbered, len(lines)]
+        for start, end in zip(boundaries, boundaries[1:]):
+            # Totals and repeated headers may be part of the source span, but
+            # their cells must not be used to identify the preceding row.
+            row = []
+            for line in lines[start:end]:
+                first = next((_compact(cell) for cell in line.split("\t") if cell.strip()), "")
+                if row and (_TOTAL.fullmatch(first) or first == "序号" or line.strip() == "序"):
+                    break
+                row.append(line)
+            label = _score_label("\n".join(row))
+            if label:
+                starts.append((start, label))
+    else:
+        # Native grids can omit the numbering column. Recognize those only
+        # from a header band or the technical topic of a complete row.
+        header = False
+        for index, line in enumerate(lines):
+            if not line.strip() or line.startswith("\t") or _TOTAL.fullmatch(_compact(line.split("\t", 1)[0])):
+                continue
+            cells = [_compact(cell) for cell in line.split("\t")]
+            if any(_SCORE_HEADER.fullmatch(cell) for cell in cells):
+                header = header or "\t" in line
+                continue
+            label = _score_label(line, table=header or bool(starts))
+            if label:
+                starts.append((index, label))
+    spans = []
+    for index, (start, label) in enumerate(starts):
+        end = starts[index + 1][0] if index + 1 < len(starts) else len(lines)
+        spans.append((label, "\n".join(lines[start if index else 0:end])))
+    return spans
 
 
 def _topic(detail, *, generic=False):
@@ -438,7 +467,7 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
                 outputs.append(task)
                 continue
             if len(rows) == 1:
-                label, _ = rows[0]
+                label = _clean_writing_title(rows[0][0], task["title"])
                 outputs.append({**task, "title": label, "completion_criteria": _unique([
                     *task["completion_criteria"], *_CRITERIA.get(_score_topic(label), []),
                     "逐项落实本评分行的实施措施、分值条件及扣分点，并给出可供复核的记录。"] )})
@@ -446,7 +475,8 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
             for index, (label, span) in enumerate(rows):
                 topic = _score_topic(label)
                 unit_id = _identity("WRITE-", [task["unit_id"], index, _sha(span)])
-                outputs.append({**task, "unit_id": unit_id, "title": label,
+                title = _clean_writing_title(label, _TITLES.get(topic, f"技术评分响应 {index + 1}"))
+                outputs.append({**task, "unit_id": unit_id, "title": title,
                                 "must_cover": [span], "completion_criteria": _unique([
                                     *task["completion_criteria"], *_CRITERIA.get(topic, []),
                                     "逐项落实本评分行的实施措施、分值条件及扣分点，并给出可供复核的记录。"] )})

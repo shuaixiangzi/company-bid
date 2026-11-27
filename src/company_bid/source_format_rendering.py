@@ -204,7 +204,8 @@ def _same_baseline(previous, following):
             min(previous.bbox[3], following.bbox[3]) > max(previous.bbox[1], following.bbox[1]))
 
 
-def render_native_section(document, package, section, *, cover=False, append=False, previous_source_bottom=None):
+def render_native_section(document, package, section, *, cover=False, append=False, previous_source_bottom=None,
+                          index_tables=None):
     from .rendering import _font, _geometry, _indent, _issue_text, _page_furniture, _plain, _render_table
     layout = section.native_format
     page = document.sections[-1]
@@ -261,7 +262,9 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
                 spacer.paragraph_format.line_spacing = Pt(gap)
                 _font(spacer.add_run(""), size=1)
             table = section.blocks[element.fixed_index].table
-            _render_table(document, table, issues, package.style, show_title=False, native_layout=element)
+            editable = _render_table(document, table, issues, package.style, show_title=False, native_layout=element)
+            if index_tables is not None:
+                index_tables.append((section.section_id, editable, table))
             cursor = element.bbox[3]
             paragraph = None
         previous = element
@@ -282,6 +285,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
             _font(paragraph.add_run(identity), name=package.style.font_family, size=9, color="A80000")
         _font(paragraph.add_run((" " if pending else "") + "红色 M 编号表示待补，详见待补清单。"),
               name=package.style.font_family, size=9)
+    return heading
 
 # This appendix recovery is deliberately independent of response form filling.
 REVIEW_SOURCE_TABLE_VERSION = "review-source-tables-v6"
