@@ -854,6 +854,31 @@ class Database:
     def _attempts(self, connection, job, state):
         mapping = self._execution_attempt(connection, job, state)
         project_id, run_id = job["project_id"], job["run_id"]
+        existing_artifacts = {
+            row["artifact_id"]: row
+            for row in connection.execute(
+                """SELECT project_id, run_id, kind, artifact_id, path, sha256, size_bytes, media_type
+                   FROM artifacts WHERE run_id = %s""",
+                (run_id,),
+            )
+        }
+        terminal_attempts = {
+            row["attempt_id"]
+            for row in connection.execute(
+                "SELECT attempt_id FROM node_attempts WHERE run_id = %s AND status <> 'running'",
+                (run_id,),
+            )
+        }
+
+        def register_cached(kind, reference):
+            ref = _ref(reference)
+            expected = {**ref, "project_id": project_id, "run_id": run_id, "kind": kind}
+            if existing_artifacts.get(ref["artifact_id"]) == expected:
+                return ref["artifact_id"]
+            aid = self._register(connection, project_id, run_id, kind, reference)
+            existing_artifacts[aid] = expected
+            return aid
+
         for record in state["nodes"]:
             if record.get("reused_from_run_id"):
                 continue
@@ -863,29 +888,48 @@ class Database:
                 node_tokens[attempt["attempt_id"]] = token
                 if token != job["fencing_token"]:
                     continue
-                self._node_attempt(connection, job, token, record, attempt)
+                if attempt["attempt_id"] not in terminal_attempts:
+                    self._node_attempt(connection, job, token, record, attempt)
+                    if attempt["status"] != "running":
+                        terminal_attempts.add(attempt["attempt_id"])
                 for capture in attempt.get("captures", []):
                     if capture.get("ref") is not None:
-                        self._register(connection, project_id, run_id, "capture", capture["ref"])
+                        register_cached("capture", capture["ref"])
             for unit_id, unit in record["units"].items():
                 _match(unit_id, _TOKEN)
-                self._register(connection, project_id, run_id, "unit_input", unit["input_ref"])
+                register_cached("unit_input", unit["input_ref"])
                 if unit["status"] == "succeeded":
-                    self._register(connection, project_id, run_id, "checkpoint", unit["output_ref"])
+                    register_cached("checkpoint", unit["output_ref"])
                 if unit.get("reused_from_run_id") == state.get("parent_run_id") and unit.get("reused_from_run_id"):
                     # A recovery copied the authenticated checkpoint bytes.
                     # Its execution attempt still belongs to the original run.
                     continue
                 for attempt in unit["attempts"]:
                     token = node_tokens[attempt["node_attempt_id"]]
-                    if token == job["fencing_token"]:
+                    if token == job["fencing_token"] and attempt["attempt_id"] not in terminal_attempts:
                         self._node_attempt(connection, job, token, record, attempt, unit=unit_id)
+                        if attempt["status"] != "running":
+                            terminal_attempts.add(attempt["attempt_id"])
 
     @staticmethod
     def _ledger(connection, run_id, state):
         budget = state.get("call_budget", {})
         call_budget_summary(budget)
-        for item in budget.get("reservations", []):
+        reservations = budget.get("reservations", [])
+        if not reservations:
+            return
+        settled = {
+            (row["call_id"], row["call_attempt"])
+            for row in connection.execute(
+                """SELECT call_id, call_attempt FROM provider_call_attempts
+                   WHERE run_id = %s AND settlement_status <> 'reserved_unknown_actual_cost'""",
+                (run_id,),
+            )
+        }
+        for item in reservations:
+            key = (item["call_id"], item["call_attempt"])
+            if key in settled:
+                continue
             usage = item.get("usage", {})
             connection.execute("""INSERT INTO provider_call_attempts (run_id, call_id, call_attempt, node_attempt_id, unit_attempt_id,
                     reserved_at, estimated_upper_usd, settlement_status, known_usage_cost_estimate_usd,
