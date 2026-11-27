@@ -240,3 +240,42 @@ def test_attachment_captions_stay_with_images_on_first_and_continuation_pages(tm
     images = [p for p in document.paragraphs if p._p.xpath(".//w:drawing")]
     assert len(images) == 2
     assert all(p.paragraph_format.space_before.pt == 4 and p.paragraph_format.space_after.pt == 6 for p in images)
+
+
+def test_advisory_semantic_validation_error_degrades_safely_without_adopting_candidate(tmp_path):
+    from company_bid.provider import ProviderFailure
+
+    scope = inventory(tmp_path, [("lic", "business_license", "工商登记原件", "标签：工商登记", ["正本"])])
+    requirement = proof_request("REQ", "请核验其他未列明资质证明。")
+    report = material_candidate_report([requirement], [], **scope)
+
+    class ParaphrasedTransport:
+        config = ChatConfig(endpoint="https://offline.invalid/chat", model="synthetic", max_input_chars=24000)
+
+        def generate_json(self, ctx, payload, *, unit_id, validate, **kwargs):
+            first = payload["catalog"][0]
+            return validate({
+                "query_id": payload["query_id"], "catalog_sha256": payload["catalog_sha256"],
+                "candidates": [{"group_id": first["group_id"], "item_sha256": first["item_sha256"],
+                                "reason": "改写引用测试",
+                                "evidence": [{"evidence_id": "title", "quote": "不在目录里的改写短语"}]}],
+                "unresolved_conditions": [],
+            })
+
+    strict_runner = Executor(tmp_path / "strict", [NodeSpec(
+        "N3", "strict-v1", lambda ctx, data: semantic_probe(ctx, data, ParaphrasedTransport(), matching_report=report)
+    )], {"debug_capture": True})
+    strict_run = strict_runner.create_run({"manifest": scope, "requirements": [requirement]})
+    assert strict_runner.execute(strict_run)["status"] == "failed"
+
+    degraded_runner = Executor(tmp_path / "degraded", [NodeSpec(
+        "N3", "degraded-v1", lambda ctx, data: semantic_probe(
+            ctx, data, ParaphrasedTransport(), matching_report=report, degrade_validation_errors=True
+        )
+    )], {"debug_capture": True})
+    degraded_run = degraded_runner.create_run({"manifest": scope, "requirements": [requirement]})
+    assert degraded_runner.execute(degraded_run)["status"] == "succeeded"
+    out = degraded_runner.output(degraded_run)["queries"][0]
+    assert out["candidates"] == []
+    assert out["degraded_validation_errors"] == ["SEMANTIC_QUOTE_NOT_IN_CATALOG"]
+    assert out["qualification_result"] == "not_determined"

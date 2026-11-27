@@ -11,6 +11,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN
 from .material_reviewed_pages import ReviewedProofPage, reviewed_page_note, social_insurance_action
 from .provider import ChatConfig, ChatProposalProvider, ProviderFailure
 from .semantic_materials import (SEMANTIC_VERSION, check_declared_credential_conditions,
@@ -135,8 +136,11 @@ def integrate_material_recall(ctx, requirements: list, manifest: dict, parsed: d
             provider = ChatProposalProvider(chat_config)
         value = {"manifest": manifest, "parsed": parsed,
                  "requirements": [r for r in requirements if r["requirement_id"] in selected]}
-        result = semantic_probe(ctx, value, provider, matching_report=report, query_limit=options.max_queries,
-                                concurrency=options.query_concurrency)
+        result = semantic_probe(
+            ctx, value, provider, matching_report=report, query_limit=options.max_queries,
+            concurrency=options.query_concurrency,
+            degrade_validation_errors=(ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN),
+        )
         results = {r["requirement_id"]: r for r in result["queries"]}
     queries = {q["requirement_id"]: q for q in report["proof_queries"]}
     rows = []
