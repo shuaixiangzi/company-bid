@@ -196,6 +196,8 @@ export interface RunDetail extends RunSummary {
   l1_summary?: L1Summary;
 }
 
+export type PreWritingPersonFields = Record<string, string | string[]>;
+
 export interface PreWritingQuestion {
   key: string;
   label?: string;
@@ -208,6 +210,13 @@ export interface PreWritingQuestion {
   conditions?: Record<string, unknown>;
   requirement_ids?: string[];
   issue_ids?: string[];
+  source_refs?: string[];
+  evidence_refs?: Array<{ kind: string; source_ref: string; title: string; locator: string }>;
+  answer_fields?: { people: PreWritingPersonFields[] };
+  conditional_answer_fields?: Array<{
+    depends_on: { field: string; value: string };
+    fields: PreWritingPersonFields;
+  }>;
 }
 
 export interface PreWritingQuestionsResponse {

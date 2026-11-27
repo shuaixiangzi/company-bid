@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import re
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from threading import Event, Thread
+from uuid import uuid4
 
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -238,6 +240,8 @@ def process_ingest_once(library, worker_id, lease_seconds, ocr_options, bind_tra
 
                 def recognize(raw_request):
                     with standalone_slot(library.db, "ocr", check=check):
+                        if getattr(executor.store, "ocr_transport", None) is None:
+                            library.db.reserve_standalone_ocr(uuid4().hex, Decimal(config["ocr"]["reserve_usd_per_page"]))
                         return callback(raw_request)
 
                 try:

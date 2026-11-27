@@ -5,6 +5,7 @@ import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
   DeliverableFile,
   NodeKey,
+  PreWritingPersonFields,
   PreWritingQuestion,
   PreWritingQuestionsResponse,
   ProjectInputItem,
@@ -59,6 +60,14 @@ const preWriting = ref<PreWritingQuestionsResponse | null>(null);
 const preWritingLoading = ref(false);
 const preWritingError = ref('');
 const answerDraft = reactive<Record<string, string>>({});
+const personnelDrafts = reactive<Record<string, Record<string, string>[]>>({});
+const employmentLabels: Record<string, string> = {
+  employee: '本单位在职',
+  retired_rehire: '退休返聘',
+  unverified: '用工情形待核',
+};
+const paymentDraft = reactive({ person_name: '', employer: '', paid_on: '' });
+const deadlineDraft = reactive({ submittedBefore: '', sourceRef: '' });
 const imageSupplements = ref<ProjectInputItem[]>([]);
 const selectedPaymentInputId = ref<string>('');
 const uploadingPayment = ref(false);
@@ -78,6 +87,20 @@ const isOwner = computed(
 const isPreWritingPause = computed(
   () => run.value?.status === 'paused_debug' && run.value?.pause_reason === 'pre_writing_review',
 );
+
+const deadlineQuestion = computed(() => preWriting.value?.questions.find(question => question.key === 'deadline'));
+const knownDeadline = computed(() => {
+  const value = deadlineQuestion.value?.value;
+  if (deadlineQuestion.value?.status !== 'known' || !value || typeof value !== 'object') return '';
+  const { submitted_before } = value as Record<string, unknown>;
+  return typeof submitted_before === 'string' ? submitted_before.replace('T', ' ').replace(/\+08:00$/, '') : '';
+});
+const deadlineOriginals = computed(() => {
+  const question = deadlineQuestion.value;
+  return question?.evidence_refs?.filter(source =>
+    source.kind === 'tender' && question.source_refs?.includes(source.source_ref),
+  ) ?? [];
+});
 
 const timelineNodes = computed(() => {
   if (!run.value) return [];
@@ -148,7 +171,9 @@ async function fetchPreWriting() {
       (item) => item.purpose === 'supplement' && ['png', 'jpg', 'jpeg'].includes(item.format.toLowerCase()),
     );
     for (const q of form.questions) {
-      if (!(q.key in answerDraft)) {
+      if (q.answer_fields?.people[0]) {
+        personnelDrafts[q.key] ??= [newPerson(q)];
+      } else if (!(q.key in answerDraft)) {
         answerDraft[q.key] = typeof q.value === 'string' ? q.value : '';
       }
     }
@@ -218,13 +243,22 @@ async function handleCancel() {
 async function handleResume() {
   if (!run.value || !isOwner.value || resuming.value) return;
   const rev = run.value.revision;
-  const key = resumeKeys.forPayload('resume', { runId: runId.value, rev });
+  const pid = projectId.value;
+  const rid = runId.value;
+  const key = resumeKeys.forPayload('resume', { runId: rid, rev });
   resuming.value = true;
   try {
-    await api.resumeRun(projectId.value, runId.value, rev, key);
+    const resumed = await api.resumeRun(pid, rid, rev, key);
     resumeKeys.reset();
-    toast.success('已重新入队续跑', '将自动复用所有已成功节点检查点。');
-    await fetchRun(true);
+    if (resumed.run_id !== rid) {
+      toast.success('已创建续跑子版本', '从已保存的检查点继续，父版本的运行记录保留。');
+      if (projectId.value === pid && runId.value === rid) {
+        await router.push(`/projects/${pid}/runs/${resumed.run_id}`);
+      }
+    } else {
+      toast.success('已重新入队续跑', '将自动复用所有已成功节点检查点。');
+      if (projectId.value === pid && runId.value === rid) await fetchRun(true);
+    }
   } catch (err) {
     toast.error('断点续跑失败', err instanceof ApiError ? err.message : '请刷新重试。');
   } finally {
@@ -283,6 +317,38 @@ function allowedSignerRoles(q: PreWritingQuestion): string[] {
   return ['legal_representative', 'agent'];
 }
 
+function newPerson(question: PreWritingQuestion) {
+  const initialFields = { ...question.answer_fields?.people[0] };
+  for (const conditional of question.conditional_answer_fields ?? []) {
+    Object.assign(initialFields, conditional.fields);
+  }
+  return Object.fromEntries(Object.keys(initialFields).map(field => [field, ''] as const));
+}
+
+function activePersonFields(question: PreWritingQuestion, person: Record<string, string>) {
+  const fields: PreWritingPersonFields = { ...question.answer_fields?.people[0] };
+  if (person.employment_status !== 'retired_rehire') {
+    delete fields.retirement_proof_source_ref;
+    delete fields.rehire_contract_source_ref;
+  }
+  for (const { depends_on, fields: conditionalFields } of question.conditional_answer_fields ?? []) {
+    if (person[depends_on.field] === depends_on.value) Object.assign(fields, conditionalFields);
+  }
+  return fields;
+}
+
+function personnelProofs(question: PreWritingQuestion) {
+  const sources = question.evidence_refs ?? [];
+  const registration = new Set(sources.filter(source => source.kind === 'reviewed_registration').map(source => source.source_ref));
+  const attachments = sources.filter(source => source.kind === 'attachment' && !registration.has(source.source_ref));
+  return Array.from(new Map(attachments.map(source => [source.source_ref, source])).values());
+}
+
+function canAddPerson(question: PreWritingQuestion) {
+  const limit = question.conditions?.required_people;
+  return typeof limit !== 'number' || personnelDrafts[question.key].length < limit;
+}
+
 async function handleSubmitPreWriting(skip: boolean) {
   if (!preWriting.value || !isOwner.value || submittingAnswers.value) return;
   preWritingError.value = '';
@@ -305,11 +371,49 @@ async function handleSubmitPreWriting(skip: boolean) {
     const answers: Record<string, unknown> = {};
     for (const q of preWriting.value.questions) {
       if (!questionVisible(q)) continue;
+      if (q.conditions?.source_item_status === 'pending_review') continue;
+      if (q.answer_fields?.people[0]) {
+        const people = personnelDrafts[q.key].map(person => Object.fromEntries(
+          Object.keys(activePersonFields(q, person)).map(field => [field, person[field].trim()] as const).filter(([, value]) => value),
+        )).filter(person => Object.keys(person).length);
+        const names = people.map(person => person.name).filter(Boolean);
+        if (new Set(names).size !== names.length) {
+          preWritingError.value = `${q.label}中有重复姓名，请逐人核对。`;
+          return;
+        }
+        if (people.some(person => person.paid_month && !/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(person.paid_month))) {
+          preWritingError.value = `${q.label}的缴费月份须使用 YYYY-MM。`;
+          return;
+        }
+        if (people.length) answers[q.key] = { people };
+        continue;
+      }
+      if (q.key === 'deadline') {
+        if (q.status !== 'known' && (deadlineDraft.submittedBefore || deadlineDraft.sourceRef)) {
+          if (!deadlineDraft.submittedBefore || !deadlineOriginals.value.some(source => source.source_ref === deadlineDraft.sourceRef)) {
+            preWritingError.value = '请填写原件载明的截止时间并选择对应原件位置。';
+            return;
+          }
+          answers.deadline = {
+            submitted_before: `${deadlineDraft.submittedBefore}+08:00`,
+            source_ref: deadlineDraft.sourceRef,
+          };
+        }
+        continue;
+      }
       if (q.key === 'payment_evidence') {
         if (selectedPaymentInputId.value) {
+          const person = paymentDraft.person_name.trim();
+          const employer = paymentDraft.employer.trim();
+          if (!person || !employer || !paymentDraft.paid_on) {
+            preWritingError.value = '请填写凭证上的缴费人、缴费单位和实际缴费日期。';
+            return;
+          }
           answers.payment_evidence = {
+            person_name: person,
+            employer,
+            paid_on: paymentDraft.paid_on,
             source_ref: 'supplied_payment_proof',
-            note: answerDraft.payment_evidence?.trim() || '本项目写标前补充上传',
           };
         }
         continue;
@@ -355,10 +459,13 @@ watch(
     stopPolling();
     preWriting.value = null;
     selectedPaymentInputId.value = '';
+    Object.assign(deadlineDraft, { submittedBefore: '', sourceRef: '' });
     for (const key of Object.keys(answerDraft)) delete answerDraft[key];
+    for (const key of Object.keys(personnelDrafts)) delete personnelDrafts[key];
     void fetchRun(false);
   },
 );
+watch(selectedPaymentInputId, () => Object.assign(paymentDraft, { person_name: '', employer: '', paid_on: '' }));
 
 onMounted(() => void fetchRun(false));
 onBeforeUnmount(stopPolling);
@@ -577,6 +684,28 @@ onBeforeUnmount(stopPolling);
                     </label>
                   </div>
 
+                  <div v-else-if="q.key === 'deadline'" class="stack-sm">
+                    <div v-if="knownDeadline">{{ knownDeadline }}（北京时间）</div>
+                    <template v-else>
+                      <div class="muted">请对照本次正式招标原件。填报的时间会保留待核。</div>
+                      <div v-if="deadlineOriginals.length" class="grid-2">
+                        <label class="field">
+                          <span class="field-label">原件载明的截止时间（北京时间）</span>
+                          <input v-model="deadlineDraft.submittedBefore" class="input" type="datetime-local" :disabled="!isOwner" />
+                        </label>
+                        <label class="field">
+                          <span class="field-label">截止时间的原件位置</span>
+                          <select v-model="deadlineDraft.sourceRef" class="select" :disabled="!isOwner">
+                            <option value="">选择对应原件位置</option>
+                            <option v-for="source in deadlineOriginals" :key="source.source_ref" :value="source.source_ref">
+                              {{ source.title }} · {{ source.locator }}
+                            </option>
+                          </select>
+                        </label>
+                      </div>
+                    </template>
+                  </div>
+
                   <!-- Payment proof upload -->
                   <div v-else-if="q.key === 'payment_evidence'" class="stack-sm">
                     <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
@@ -601,6 +730,63 @@ onBeforeUnmount(stopPolling);
                           @change="handleUploadPaymentProof"
                         />
                       </label>
+                    </div>
+                    <div v-if="selectedPaymentInputId" class="grid-3">
+                      <label class="field">
+                        <span class="field-label">凭证缴费人</span>
+                        <input v-model="paymentDraft.person_name" class="input" maxlength="48" :disabled="!isOwner" />
+                      </label>
+                      <label class="field">
+                        <span class="field-label">凭证缴费单位</span>
+                        <input v-model="paymentDraft.employer" class="input" maxlength="120" :disabled="!isOwner" />
+                      </label>
+                      <label class="field">
+                        <span class="field-label">凭证实际缴费日期</span>
+                        <input v-model="paymentDraft.paid_on" class="input" type="date" :disabled="!isOwner" />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div v-else-if="q.conditions?.source_item_status === 'pending_review'" class="muted">
+                    招标原件中的岗位条件待核，请在待补清单中处理。
+                  </div>
+
+                  <div v-else-if="q.answer_fields?.people[0]" class="stack-sm" :data-personnel-role="q.key">
+                    <div class="muted">可先填写已知信息，拟派人员与凭证仍须核对。</div>
+                    <fieldset v-for="(person, index) in personnelDrafts[q.key]" :key="index" class="question-box stack-sm">
+                      <legend>第 {{ index + 1 }} 人</legend>
+                      <div class="grid-2">
+                        <label v-for="(descriptor, field) in activePersonFields(q, person)" :key="field" class="field">
+                          <span class="field-label">{{ Array.isArray(descriptor) ? '用工情形' : descriptor }}</span>
+                          <select v-if="Array.isArray(descriptor)" v-model="person[field]" class="select" :disabled="!isOwner">
+                            <option value="">待核</option>
+                            <option v-for="option in descriptor" :key="option" :value="option">
+                              {{ employmentLabels[option] || option }}
+                            </option>
+                          </select>
+                          <select v-else-if="field.endsWith('_source_ref')" v-model="person[field]" class="select" :disabled="!isOwner">
+                            <option value="">留待核对</option>
+                            <option v-for="source in personnelProofs(q)" :key="source.source_ref" :value="source.source_ref">
+                              {{ source.title }} · {{ source.locator }}
+                            </option>
+                          </select>
+                          <input
+                            v-else
+                            v-model="person[field]"
+                            class="input"
+                            :type="field === 'paid_month' ? 'month' : 'text'"
+                            :maxlength="field === 'name' ? 48 : 128"
+                            :disabled="!isOwner"
+                          />
+                        </label>
+                      </div>
+                      <button v-if="isOwner && personnelDrafts[q.key].length > 1" type="button" class="btn btn-secondary btn-sm"
+                        @click="personnelDrafts[q.key].splice(index, 1)">移除第 {{ index + 1 }} 人</button>
+                    </fieldset>
+                    <div v-if="isOwner && canAddPerson(q)">
+                      <button type="button" class="btn btn-secondary btn-sm" @click="personnelDrafts[q.key].push(newPerson(q))">
+                        添加人员
+                      </button>
                     </div>
                   </div>
 
@@ -630,7 +816,7 @@ onBeforeUnmount(stopPolling);
                 type="button"
                 class="btn btn-primary"
                 data-testid="prewrite-submit-btn"
-                :disabled="submittingAnswers"
+                :disabled="submittingAnswers || uploadingPayment"
                 @click="handleSubmitPreWriting(false)"
               >
                 <span v-if="submittingAnswers" class="spinner" />

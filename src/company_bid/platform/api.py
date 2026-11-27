@@ -73,7 +73,10 @@ class EditProject(NewProject):
 class StartRun(RequestBody):
     fixture_id: OpaqueID | None = None
     tender_input_id: OpaqueID | None = None
-    supplement_input_ids: list[OpaqueID] = Field(default_factory=list, max_length=32)
+    supplement_input_ids: list[OpaqueID] = Field(
+        default_factory=list, max_length=32,
+        description="Freeze exactly these project supplements. An empty or omitted list selects none.",
+    )
     pause_before_writing: bool = False
     stop_after_node: NodeKey | None = None
 
@@ -83,8 +86,8 @@ class StartRun(RequestBody):
             raise ValueError("需要且仅允许一种招标输入")
         if self.fixture_id and (self.pause_before_writing or self.supplement_input_ids):
             raise ValueError("模拟任务不支持项目补充资料或写标前核对")
-        if self.tender_input_id and self.stop_after_node is not None:
-            raise ValueError("正式任务使用写标前核对接口")
+        if self.pause_before_writing and self.stop_after_node is not None:
+            raise ValueError("写标前核对与指定节点暂停只能选择一项")
         if len(self.supplement_input_ids) != len(set(self.supplement_input_ids)):
             raise ValueError("项目补充资料不得重复")
         return self
@@ -417,7 +420,8 @@ def create_app(
 
             return _run_result(request, db.create_run(
                 actor["user_id"], project_id, key, request_hash, stage_factory=stage_factory,
-                pause_after="N3" if body.pause_before_writing else None, trace_id=trace_id, span_id=span_id,
+                pause_after="N3" if body.pause_before_writing else body.stop_after_node,
+                trace_id=trace_id, span_id=span_id,
             ))
         initial_input = _read_fixture(staging_root, actor["user_id"], body.fixture_id)
         staged = engine.stage_new(initial_input, fixture=True)
@@ -448,6 +452,12 @@ def create_app(
         request: Request, project_id: OpaqueID, run_id: OpaqueID, body: RunCommand, key: CommandKey,
         actor: dict = Depends(current_user),
     ):
+        parent = db.get_run(actor["user_id"], project_id, run_id)
+        if (parent["status"] == "failed" and parent["error_code"] == "RUN_BUDGET_EXECUTION_SECONDS"
+                and parent["cursor"] >= 4):
+            return fork_command(
+                request, project_id, run_id, body, key, actor, "resume", lambda: engine.stage_execution_recovery(run_id)
+            )
         request_hash = _command_fingerprint("resume", body, run_id)
         return _run_result(request, db.resume(
             actor["user_id"], project_id, run_id, key, request_hash, expected_revision=body.expected_revision,

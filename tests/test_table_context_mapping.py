@@ -102,6 +102,23 @@ def test_current_project_quote_field_remains_eligible(tmp_path):
     assert kept == fills and len(kept) == 2 and not report["blocked"]
 
 
+def test_correct_literal_from_a_nonadjacent_label_cannot_fill_the_slot(tmp_path):
+    manifest, _ = fixture(tmp_path)
+    rows = [["投标人名称", "注册地址", "", ""]]
+    block = {"block_id": "GRID", "kind": "table", "rows": rows, "merges": [], "column_widths": [1, 1, 2, 2]}
+
+    def map_fields(ctx, task_type, unit_id, payload, validate):
+        fact = next(fact for fact in payload["allowed_facts"] if fact["label"] == "投标人名称")
+        assert [0, 2] in payload["allowed_targets"]
+        return validate({"grid_sha256": payload["grid_sha256"], "fills": [{"row": 0, "column": 2,
+            "fact_id": fact["fact_id"], "label": rows[0][0], "label_row": 0, "label_column": 0}]})
+
+    fills, report = _table_mapping(Context(), block, _fact_index(manifest), {}, {}, map_fields, {})
+    assert not fills
+    assert report["mapping_units"][0]["pending_targets"] == [[0, 2], [0, 3]]
+    assert report["mapping_units"][0]["error_code"] == "TABLE_MAPPING_LABEL_INVALID"
+
+
 @pytest.mark.parametrize("label", ["（乙方名称）", "（甲方名称）", "联系人"])
 def test_known_company_contract_name_is_pending_entry_not_missing_fact_or_guessed_other_fields(tmp_path, label):
     manifest, parsed = fixture(tmp_path)

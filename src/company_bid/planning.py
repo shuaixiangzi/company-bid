@@ -14,6 +14,7 @@ from pydantic import Field
 
 from .models import (PreparedBid, SourceRef, SourceContextProof, RequirementSourceContext,
                      context_digest, source_context_operator)
+from .provider import ProviderFailure
 from .slots import has_fill_marker, whole_cell_slot
 from .source_clauses import build_clause_catalog
 from .contract_clause_packing import POLICY_KEY as CONTRACT_PACKING
@@ -339,10 +340,32 @@ def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: d
             return result
 
         unit_id = _id("form-map-", [block["block_id"], grid_hash])
-        result = ctx.run_unit(unit_id, payload, lambda: validate(call_json(ctx, "map_form_fields", unit_id, payload, validate)))
+
+        def map_fields():
+            store = getattr(getattr(ctx, "executor", None), "store", None)
+            replay = getattr(store, "replay_form_mapping", None)
+            try:
+                if callable(replay):
+                    recorded = replay(ctx, call_json, unit_id, payload, validate)
+                    if recorded is not None:
+                        return recorded
+                return validate(call_json(ctx, "map_form_fields", unit_id, payload, validate))
+            except (PlanningError, ProviderFailure) as exc:
+                code = exc.code if isinstance(exc, PlanningError) else exc.error_code
+                if code != "TABLE_MAPPING_LABEL_INVALID":
+                    raise
+                # A rejected suggestion provides no source authority for any
+                # ambiguous slot. The original grid and deterministic fills survive.
+                return {"grid_sha256": grid_hash, "fills": [], "validation_error_code": code}
+
+        result = ctx.run_unit(unit_id, payload, map_fields)
         for fill in result["fills"]:
             fills[(fill["row"], fill["column"])] = fill["fact_id"]
-        reasons.append({"unit_id": unit_id, "mapped_cell_count": len(result["fills"])})
+        decision = {"unit_id": unit_id, "mapped_cell_count": len(result["fills"])}
+        if result.get("validation_error_code"):
+            decision.update(status="pending_manual", error_code=result["validation_error_code"],
+                            pending_targets=[list(target) for target in candidate_targets])
+        reasons.append(decision)
     return fills, {"block_id": block["block_id"], "grid_sha256": grid_hash,
                    "blank_anchor_count": len(blank), "filled_count": len(fills), "mapping_units": reasons}
 
@@ -2182,6 +2205,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     report.update(filled_count=len(fills), context_guard=guard)
                     table_reports.append(report)
                     blocked = {(item["row"], item["column"]): item for item in guard["blocked"]}
+                    mapping_pending = {tuple(target) for decision in report["mapping_units"]
+                                       for target in decision.get("pending_targets", [])}
                     table_id = _id("TABLE-", [block["source_id"], block_id])
                     cells = [[{"text": text, "fact_refs": [], "issue_refs": []} for text in row] for row in rows]
                     for r, row in enumerate(rows):
@@ -2195,8 +2220,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                 deferred_table_issues.append({"table_id": table_id, "row": r, "column": c,
                                     "requirement_refs": refs, "guard": blocked[(r, c)]})
                             elif whole_cell_slot(text) or has_fill_marker(text):
+                                reason = ("原表字段与空白格的对应建议未通过原文标签校验。" if (r, c) in mapping_pending
+                                          else "原表空白格无唯一、允许使用的明确事实值。")
                                 marker_id = issue(section, refs, f"{chapter['title']}原表第{r + 1}行第{c + 1}列待填写",
-                                                  "原表空白格无唯一、允许使用的明确事实值。", "补充本项目明确输入；保持原表标签、单位和行列结构。")
+                                                  reason, "补充本项目明确输入；保持原表标签、单位和行列结构。")
                                 cells[r][c] = {"text": text, "fact_refs": [], "issue_refs": [marker_id]}
                     header_rows = block.get("header_rows", [])
                     _fail(any(type(i) is not int or i < 0 or i >= len(rows) for i in header_rows), "SOURCE_TABLE_HEADER_INVALID")

@@ -7,6 +7,7 @@ import os
 import sys
 from argparse import ArgumentParser
 from contextlib import contextmanager, nullcontext
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
@@ -192,13 +193,16 @@ def main(argv: list[str] | None = None) -> int:
     if not dsn or not root:
         parser.error("Set COMPANY_BID_M2_DSN and COMPANY_BID_M2_ROOT before starting the Worker.")
     try:
-        db = Database(dsn)
+        platform_limit = os.environ.get("COMPANY_BID_M3_MAX_PLATFORM_ESTIMATED_USD")
+        run_limit = os.environ.get("COMPANY_BID_M3_MAX_ESTIMATED_USD")
+        db = Database(dsn, provider_ceiling=Decimal(platform_limit) if platform_limit is not None else None,
+                      run_transport_ceiling=Decimal(run_limit) if run_limit is not None else None)
         worker = Worker(db, Engine.from_environment(db, Path(root)), args.id)
         if args.once:
             worker.run_once()
         else:
             worker.run_forever()
-    except (ValueError, OSError, psycopg.Error):
+    except (InvalidOperation, ValueError, OSError, psycopg.Error):
         _process_event("worker.start_failed", "WORKER_START_FAILED")
         return 1
     except KeyboardInterrupt:

@@ -274,3 +274,45 @@ def test_execution_cutoff_preserves_previous_checkpoint(database, tmp_path):
     row = _view(database, run["run_id"])
     assert (row["status"], row["error_code"], row["cursor"]) == ("failed", "RUN_BUDGET_EXECUTION_SECONDS", 1)
     assert row["execution_seconds"] >= 5
+
+
+def test_live_dispatch_uses_current_run_ceiling_and_shared_ledger(database, tmp_path):
+    from company_bid.platform.engine import Engine, M2_CONFIG, simulation_nodes
+    from company_bid.platform.quotas import RunBudget, RunBudgetExceeded, work_slot
+    from company_bid.platform.worker import Worker
+
+    db, _, _ = database
+    db.run_transport_ceiling = Decimal("0.015")
+    db.provider_ceiling = Decimal("0.025")
+    db.reserve_standalone_ocr(uuid4().hex, Decimal("0.005"))
+    dispatched = []
+
+    def read(ctx, data):
+        for call_id in ("first", "second"):
+            with work_slot("model", ctx=ctx) as slot:
+                ctx.reserve_call(call_id, 1, "0.01", 10, 10)
+                slot.transport(call_id, 1, dispatched.append, (ctx.run_id, call_id))
+        return data
+
+    nodes = simulation_nodes()
+    nodes[1] = replace(nodes[1], handler=read)
+    config = {**M2_CONFIG, "platform_budget": RunBudget().as_dict()}
+    engine = Engine(db, tmp_path, nodes=nodes, execution_config=config)
+    worker = Worker(db, engine, "budget-worker")
+
+    first = _stage(database, engine)
+    assert worker.run_once()
+    assert _view(database, first["run_id"])["error_code"] == "RUN_BUDGET_ESTIMATED_USD"
+    assert dispatched == [(first["run_id"], "first")]
+
+    db.run_transport_ceiling = None
+    second = _stage(database, engine)
+    assert worker.run_once()
+    assert _view(database, second["run_id"])["error_code"] == "RUN_BUDGET_PLATFORM_ESTIMATED_USD"
+    assert dispatched == [(first["run_id"], "first"), (second["run_id"], "first")]
+    with pytest.raises(RunBudgetExceeded, match="RUN_BUDGET_PLATFORM_ESTIMATED_USD"):
+        db.reserve_standalone_ocr(uuid4().hex, Decimal("0.001"))
+    with db.connect() as connection:
+        assert connection.execute("SELECT count(*) AS n FROM standalone_ocr_dispatches").fetchone()["n"] == 1
+        assert connection.execute("""SELECT count(*) AS n FROM provider_call_attempts
+            WHERE transport_started_at IS NOT NULL AND simulated IS FALSE""").fetchone()["n"] == 2

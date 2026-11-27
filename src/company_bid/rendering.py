@@ -617,15 +617,19 @@ def _render_bid(package):
             prior_partial = (layout.source_sha256, partial.physical_page, last.ordinal, partial.scope_bbox[3]) if partial and not remaining else None
             continue
         prior_partial = None
+        heading_starts_page = (
+            not native_page and body_sections_seen > 0 and (section.level == 1 or section.start_on_new_page)
+        )
         if native_page:
             page = document.add_section(WD_SECTION_START.NEW_PAGE)
             _geometry(page, style)
             _page_furniture(page, style, numbered=True)
             native_page = False
-        elif body_sections_seen and (section.level == 1 or section.start_on_new_page):
-            document.add_page_break()
         body_sections_seen += 1
         heading = document.add_paragraph(section.title, f"Heading {section.level}")
+        if heading_starts_page:
+            # A break-only paragraph can overflow a full preceding page and leave a blank page.
+            heading.paragraph_format.page_break_before = True
         generated_headings.append((heading, section.requirement_refs, True))
         _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
                                 generated_headings=generated_headings)

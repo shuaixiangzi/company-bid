@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+from decimal import Decimal
 from functools import partial
 from io import BytesIO
 import json
@@ -21,9 +22,9 @@ from ..ocr import DEEPSEEK_OCR_VERSION, renderer_version
 from ..pipeline import build_executor
 from ..project_review import review_form, submit_answers
 from ..provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ProviderFailure
-from ..runtime import CheckpointInvalidError, Executor, NodeSpec
+from ..runtime import CheckpointInvalidError, ConfigurationChangedError, Executor, NodeSpec
 from ..storage import ArtifactIntegrityError, LocalStore, digest
-from .db import Claim, Database
+from .db import Claim, Conflict, Database
 from .offline import OFFLINE_TRANSPORT_VERSION, model_transport, ocr_transport, validate_recordings
 from .store import DOCX_MEDIA_TYPE, FencedStore, LeaseGuard, StagedRun, StagingStore
 
@@ -135,6 +136,13 @@ class _PlatformClaimStore(FencedStore):
 
         return authenticate_platform_tender_ocr(ctx, image=image, preparation=preparation, purpose=purpose)
 
+    def replay_form_mapping(self, ctx, gateway, unit_id, payload, validate):
+        from .form_mapping_replay import replay_form_mapping
+
+        self.guard.check()
+        calls = self.db.form_mapping_calls(self.claim, unit_id)
+        return replay_form_mapping(ctx, gateway, unit_id, payload, validate, calls)
+
     def resolve(self, relative: str) -> Path:
         if relative.startswith("ocr-purchases/"):
             if getattr(self, "ocr_transport", None) is not None:
@@ -151,7 +159,8 @@ class _PlatformClaimStore(FencedStore):
 class Engine:
     def __init__(self, db: Database, root: Path, *, nodes: list[NodeSpec] | None = None,
                  execution_config: dict | None = None, backend: str | None = None,
-                 ocr_recordings: dict | None = None):
+                 ocr_recordings: dict | None = None,
+                 compatible_manifests: dict | list[dict] | None = None):
         self.db = db
         self.store = LocalStore(root)
         self.nodes = tuple(simulation_nodes() if nodes is None else nodes)
@@ -160,6 +169,22 @@ class Engine:
         if self.backend not in {"offline", "deepseek"}:
             raise ValueError("Invalid platform generation backend.")
         self.ocr_recordings = deepcopy(validate_recordings(ocr_recordings if ocr_recordings is not None else {}))
+        pairs = [compatible_manifests] if isinstance(compatible_manifests, dict) else compatible_manifests
+        if pairs is None:
+            pairs = []
+        if not isinstance(pairs, list) or len(pairs) > 8:
+            raise ValueError("Invalid equivalent checkpoint manifests.")
+        for pair in pairs:
+            if (not isinstance(pair, dict) or pair.keys() != {"previous", "current"}
+                    or any(not isinstance(manifest, list) or not manifest
+                           or any(not isinstance(node, dict) or node.keys() != {"key", "version", "config_keys"}
+                                  or not isinstance(node["version"], str)
+                                  or re.fullmatch(r"[0-9a-f]{64}", node["version"]) is None
+                                  for node in manifest) for manifest in pair.values())
+                    or [{k: v for k, v in node.items() if k != "version"} for node in pair["previous"]]
+                    != [{k: v for k, v in node.items() if k != "version"} for node in pair["current"]]):
+                raise ValueError("Invalid equivalent checkpoint manifests.")
+        self.compatible_manifests = deepcopy(pairs)
 
     @classmethod
     def from_environment(cls, db: Database, root: Path) -> Engine:
@@ -170,7 +195,17 @@ class Engine:
             if len(raw) > 16 * 1024 * 1024:
                 raise ValueError("Offline OCR recordings are too large.")
             recordings = json.loads(raw)
-        return cls(db, root, backend=os.environ.get("COMPANY_BID_PLATFORM_BACKEND"), ocr_recordings=recordings)
+        compatible = None
+        if path := os.environ.get("COMPANY_BID_PLATFORM_CHECKPOINT_COMPATIBILITY"):
+            with Path(path).open("rb") as source:
+                raw = source.read(16385)
+            if len(raw) > 16384:
+                raise ValueError("Checkpoint compatibility configuration is too large.")
+            compatible = json.loads(raw)
+            if compatible is None:
+                raise ValueError("Checkpoint compatibility configuration is empty.")
+        return cls(db, root, backend=os.environ.get("COMPANY_BID_PLATFORM_BACKEND"),
+                   ocr_recordings=recordings, compatible_manifests=compatible)
 
     @staticmethod
     def ocr_options() -> dict:
@@ -189,7 +224,7 @@ class Engine:
             store.model_transport = model_transport
             store.ocr_transport = partial(ocr_transport, recordings)
 
-    def _executor(self, store: LocalStore, config: dict, *, execute=False) -> Executor:
+    def _executor(self, store: LocalStore, config: dict, *, execute=False, frozen_manifest=None) -> Executor:
         if config.get("pipeline") != "automatic":
             executor = Executor(store.root, self.nodes, config)
         else:
@@ -215,6 +250,16 @@ class Engine:
                             "external_model_verified": False}
 
                 executor.nodes[4] = replace(draft, handler=offline_draft)
+            current_manifest = executor._manifest() if frozen_manifest is not None and self.compatible_manifests else None
+            if current_manifest is not None and any(
+                frozen_manifest == pair["previous"] and current_manifest == pair["current"]
+                for pair in self.compatible_manifests
+            ):
+                # Only an explicitly audited code-only change may retain the
+                # original producer identities. Inputs and checkpoints still
+                # pass the Executor's normal hash and manifest checks.
+                executor.nodes = [replace(spec, version=prior["version"])
+                                  for spec, prior in zip(executor.nodes, frozen_manifest, strict=True)]
         executor.store = store
         return executor
 
@@ -230,16 +275,79 @@ class Engine:
 
     def _for_parent(self, parent_run_id):
         store = StagingStore(self.store.root, self.db, parent_run_id=parent_run_id)
-        return self._executor(store, store.read_state(parent_run_id)["execution_config"]), store
+        state = store.read_state(parent_run_id)
+        return self._executor(store, state["execution_config"], frozen_manifest=state["node_manifest"]), store
 
     def stage_fork(self, parent_run_id: str, from_node: str, *, fresh_budget=False) -> StagedRun:
         executor, store = self._for_parent(parent_run_id)
         config = executor.execution_config
+        if from_node == "N6" and config.get("pipeline") == "automatic":
+            from .quotas import RunBudget
+
+            parent = store.read_state(parent_run_id)
+            budget = replace(RunBudget.from_dict(config["platform_budget"]),
+                             max_model_calls=0, max_ocr_pages=0, max_estimated_usd=Decimal("0"))
+            executor = self._render_reissue_executor(store, config, parent["node_manifest"])
+            child_id = executor.fork(parent_run_id, from_node, execution_config={**config, "platform_budget": budget.as_dict()})
+            child = store.read_state(child_id)
+            child["fork_reason"] = "render_reissue"
+            store.write_state(child)
+            return store.publish(child_id)
         if fresh_budget and config.get("pipeline") == "automatic":
             from .quotas import RunBudget
 
             config = {**config, "platform_budget": RunBudget.from_environment().as_dict()}
         return store.publish(executor.fork(parent_run_id, from_node, execution_config=config))
+
+    def _render_reissue_executor(self, store, config, frozen_manifest, *, execute=False):
+        executor = self._executor(store, config, execute=execute)
+        current = executor._manifest()
+        frozen_prefix, current_prefix = frozen_manifest[:-1], current[:-1]
+        if frozen_prefix != current_prefix and not any(
+            frozen_prefix == pair["previous"][:-1] and current_prefix == pair["current"][:-1]
+            for pair in self.compatible_manifests
+        ):
+            raise ConfigurationChangedError("The render reissue cannot reuse the preparation checkpoint versions.")
+        # Preserve reused producer identities and stamp the new render with the current renderer.
+        executor.nodes[:-1] = [replace(spec, version=prior["version"])
+                               for spec, prior in zip(executor.nodes[:-1], frozen_prefix, strict=True)]
+        return executor
+
+    def stage_execution_recovery(self, parent_run_id: str) -> StagedRun:
+        """Finish after a time cutoff using the exact completed writing units."""
+        from .quotas import RunBudget
+
+        executor, store = self._for_parent(parent_run_id)
+        parent = store.read_state(parent_run_id)
+        cursor = parent["cursor"]
+        config = executor.execution_config
+        if config.get("pipeline") != "automatic" or not 4 <= cursor <= 6:
+            raise Conflict("The time limit stopped this run before deterministic completion was available.")
+        record = parent["nodes"][cursor]
+        complete = {key: unit for key, unit in record["units"].items() if unit["status"] == "succeeded"}
+        executor._check_config(parent)
+        executor._validate(parent)
+        if record["key"] == "N4":
+            planned = executor._checkpoint_data(parent["nodes"][3])["prepared"]["sections"]
+            required = {section["section_id"] for section in planned}
+            required.update(task["unit_id"] for section in planned for task in section.get("writing_tasks", []))
+            if not required <= complete.keys():
+                raise Conflict("The run has unfinished writing units and cannot continue without new provider requests.")
+        budget = replace(RunBudget.from_dict(config["platform_budget"]),
+                         max_model_calls=0, max_ocr_pages=0, max_estimated_usd=Decimal("0"))
+        child_id = executor.fork(parent_run_id, record["key"], execution_config={**config, "platform_budget": budget.as_dict()})
+        child = store.read_state(child_id)
+        child["fork_reason"] = "execution_budget_recovery"
+        for unit_id, original in complete.items():
+            unit = deepcopy(original)
+            unit["reused_from_run_id"] = parent_run_id
+            unit["reused_from_artifact_id"] = original["output_ref"]["artifact_id"]
+            for kind, role in (("input_ref", "unit-input.json"), ("output_ref", "unit-checkpoint.json")):
+                source = original[kind]
+                unit[kind] = store.put_bytes(child_id, role, store.read_bytes(source), source["media_type"])
+            child["nodes"][cursor]["units"][unit_id] = unit
+        store.write_state(child)
+        return store.publish(child_id)
 
     def stage_repair(self, parent_run_id: str) -> StagedRun:
         executor, store = self._for_parent(parent_run_id)
@@ -259,7 +367,10 @@ class Engine:
 
     def for_claim(self, claim: Claim, guard: LeaseGuard) -> tuple[Executor, FencedStore]:
         store = _PlatformClaimStore(self.store.root, self.db, claim, guard)
-        return self._executor(store, store.read_state(claim.run_id)["execution_config"], execute=True), store
+        state = store.read_state(claim.run_id)
+        if state.get("fork_reason") == "render_reissue":
+            return self._render_reissue_executor(store, state["execution_config"], state["node_manifest"], execute=True), store
+        return self._executor(store, state["execution_config"], execute=True, frozen_manifest=state["node_manifest"]), store
 
     @staticmethod
     def execute_claim(executor: Executor, store: FencedStore) -> dict:

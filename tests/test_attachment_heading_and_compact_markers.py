@@ -95,10 +95,10 @@ def test_main_level_one_chapters_start_new_pages_and_lower_levels_remain_continu
     data["sections"][1]["level"] = 2
     output = render_package(DocumentPackage.model_validate(data), tmp_path / "output")
     doc = Document(output["bid_docx"]["path"])
-    for section in data["sections"][1:]:
+    for index, section in enumerate(data["sections"]):
         heading = next(p for p in doc.paragraphs if p.text == section["title"])
-        breaks = heading._p.getprevious().xpath('.//w:br[@w:type="page"]')
-        assert bool(breaks) == (section["level"] == 1)
+        assert bool(heading.paragraph_format.page_break_before) == (index > 0 and section["level"] == 1)
+    assert not doc.element.body.xpath('./w:p/w:r/w:br[@w:type="page"]')
 
 
 def test_table_marker_is_short_but_full_issue_remains_in_companion(tmp_path):

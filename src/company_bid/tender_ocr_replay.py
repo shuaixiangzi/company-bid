@@ -18,7 +18,8 @@ from .storage import digest
 
 VERSION = "tender-ocr-recorded.v1"
 REVIEWABLE_FAILURE = "OCR_IMAGE_REGION_REVIEW_REQUIRED"
-_PLATFORM_REVIEWABLE_FAILURES = ("OCR_MARKUP_INVALID",)
+_STRICT_MARKUP_FAILURE = "OCR_NEW_CALL_MARKUP_INVALID"
+_PLATFORM_REVIEWABLE_FAILURES = ("OCR_MARKUP_INVALID", _STRICT_MARKUP_FAILURE)
 _CALL_EVENTS = {"call.started", "call.completed", "call.failed"}
 
 
@@ -174,7 +175,12 @@ def _authenticate(origin, binding, image, preparation, purpose, *, allowed_failu
     unit_id, call_id = binding["unit_id"], binding["call_id"]
     node, inputs, output, attempt, expected_failed = origin.target(unit_id, allowed_failures)
     provider_error = attempt.get("error_code") if expected_failed else None
-    if provider_error in {"OCR_OUTPUT_INCOMPLETE", "OCR_MARKUP_INVALID"}:
+    if provider_error == _STRICT_MARKUP_FAILURE:
+        # The strict reader wraps the unit outcome after the transport has
+        # already recorded and captured the original provider failure.
+        _require(origin.config.stop_on_new_call_failure, "SOURCE_UNIT_INVALID")
+        provider_error = "MATERIAL_OCR_MARKUP_INVALID"
+    elif provider_error in {"OCR_OUTPUT_INCOMPLETE", "OCR_MARKUP_INVALID"}:
         provider_error = "MATERIAL_" + provider_error
     _require(unit_id == "tender-ocr-" + digest(identity) and
              _same(inputs, {"identity": identity, "renderer": raster, "options": origin.options,
@@ -296,6 +302,10 @@ def _snapshot_replay(ctx, origin, binding, image, preparation, purpose, *, allow
         "historical_reservation": reservation, "historical_billing": billing, "evidence_hashes": evidence,
         "raw_response_ref": raw_ref, "request_body_ref": body_ref, "actual_external_call": False,
         "response_reused": True, "new_fee_reservations": 0}
+    if prior_error == "MATERIAL_OCR_MARKUP_INVALID":
+        unit = origin.node("N1")["units"][binding["unit_id"]]
+        if unit["attempts"][0]["error_code"] == _STRICT_MARKUP_FAILURE:
+            provenance["historical_unit_error_code"] = _STRICT_MARKUP_FAILURE
     origin.unchanged()
     return payload, provenance
 

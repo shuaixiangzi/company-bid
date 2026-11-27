@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import replace
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +12,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from company_bid.platform.api import create_app
+from company_bid.platform.engine import Engine, _automatic_config
+from company_bid.platform.form_mapping_replay import replay_form_mapping
+from company_bid.platform.store import SnapshotStore
 from company_bid.platform.web import resolve_web_dist
+from company_bid.provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ChatConfig, ProviderFailure, build_json_request
+from company_bid.runtime import ConfigurationChangedError
+from company_bid.storage import LocalStore, digest
+from company_bid.structured import SYSTEM_PROMPT
 
 
 class _StubDB:
@@ -95,3 +105,105 @@ def test_m4_built_frontend_dist_is_discoverable():
     assert (dist / "index.html").is_file()
     assets = list((dist / "assets").glob("*.js"))
     assert assets, "Built Vite JS bundle missing from frontend/dist/assets"
+
+
+def test_equivalent_checkpoint_manifests_keep_existing_producer_identity(tmp_path):
+    config = _automatic_config("offline", pause_before_writing=False, recordings={})
+    default = Engine(_StubDB(), tmp_path)
+    current = default._executor(default.store, config)._manifest()
+    previous = deepcopy(current)
+    previous[0]["version"] = "a" * 64
+    compatible = Engine(_StubDB(), tmp_path, compatible_manifests={"previous": previous, "current": current})
+    original = compatible._executor(compatible.store, config, frozen_manifest=previous)
+    original_state = original.store.read_state(original.create_run({"fixture": True}))
+
+    with pytest.raises(ConfigurationChangedError):
+        default._executor(default.store, config)._check_config(original_state)
+    resumed = compatible._executor(compatible.store, config, frozen_manifest=original_state["node_manifest"])
+    resumed._check_config(original_state)
+    resumed._validate(original_state)
+    assert compatible._executor(compatible.store, config)._manifest() == current
+
+    unapproved = deepcopy(previous)
+    unapproved[0]["version"] = "b" * 64
+    assert compatible._executor(compatible.store, config, frozen_manifest=unapproved)._manifest() == current
+
+
+def test_replay_paid_form_candidate_binds_wire_response_and_failed_unit(tmp_path):
+    store = LocalStore(tmp_path)
+    run_id, call_id, node_attempt, unit_attempt = (character * 32 for character in "abcd")
+    unit_id = "form-map-example"
+    payload = {"grid_sha256": "e" * 64}
+    options = {"endpoint": DEEPSEEK_DIRECT_ENDPOINT, "model": DEEPSEEK_DIRECT_MODEL, "max_attempts": 1}
+    gateway = SimpleNamespace(options={**options, "mode": "chat_completions"})
+    request = build_json_request(ChatConfig(**options), {**payload, "task_type": "map_form_fields"}, SYSTEM_PROMPT)
+    candidate = {**payload, "fills": []}
+    response = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(candidate)}}]}
+    failure = {"status": "failed", "error_code": "TABLE_MAPPING_LABEL_INVALID", "call_id": call_id,
+               "call_attempt": 1, "unit_id": unit_id}
+    captures = [{"name": f"{kind}-{call_id}-1", "status": "captured", "unit_id": unit_id,
+                 "unit_attempt_id": unit_attempt, "node_attempt_id": node_attempt,
+                 "ref": store.put_json(run_id, "capture", body)}
+                for kind, body in (("request", request), ("response", response), ("failure", failure))]
+    replay_evidence = []
+
+    def capture(name, metadata):
+        replay_evidence.append((name, metadata))
+        return {"status": "captured"}
+
+    ctx = SimpleNamespace(run_id=run_id, executor=SimpleNamespace(store=store), capture=capture,
+                          node_record_snapshot=lambda: {"attempts": [{"attempt_id": node_attempt, "captures": captures}]},
+                          call_event=lambda *args: None)
+    row = {"call_id": call_id, "call_attempt": 1, "node_attempt_id": node_attempt, "unit_attempt_id": unit_attempt,
+           "unit_status": "failed", "unit_error": "TABLE_MAPPING_LABEL_INVALID", "response_sha256": digest(response),
+           "transport_status": "response_received", "settlement_status": "known_usage_cost_estimate"}
+
+    assert replay_form_mapping(ctx, gateway, unit_id, payload, lambda raw: raw, [row]) == candidate
+    assert replay_evidence[0][1]["new_external_calls"] == 0
+    assert replay_form_mapping(ctx, gateway, unit_id, payload, lambda raw: raw, []) is None
+    with pytest.raises(ProviderFailure, match="FORM_MAPPING_REPLAY_INTEGRITY_FAILED"):
+        replay_form_mapping(ctx, gateway, unit_id, {**payload, "changed": True}, lambda raw: raw, [row])
+    with pytest.raises(ProviderFailure, match="FORM_MAPPING_REPLAY_INTEGRITY_FAILED"):
+        replay_form_mapping(ctx, gateway, unit_id, payload, lambda raw: raw, [{**row, "response_sha256": "0" * 64}])
+    with pytest.raises(ProviderFailure, match="FORM_MAPPING_REPLAY_UNAVAILABLE"):
+        replay_form_mapping(ctx, gateway, unit_id, payload, lambda raw: raw, [{**row, "transport_status": "transport_failed"}])
+    assert len(replay_evidence) == 1
+
+
+def test_render_reissue_keeps_approved_prefix_and_uses_current_n6(tmp_path):
+    config = _automatic_config("offline", pause_before_writing=False, recordings={})
+    db = _StubDB()
+    current = Engine(db, tmp_path)._executor(LocalStore(tmp_path), config)
+    before_render_fix = current._manifest()
+    before_render_fix[-1]["version"] = "b" * 64
+    previous = deepcopy(before_render_fix)
+    previous[0]["version"] = "a" * 64
+    engine = Engine(db, tmp_path, compatible_manifests={"previous": previous, "current": before_render_fix})
+
+    original = engine._executor(engine.store, config)
+    original.nodes = [replace(spec, version=old["version"], handler=lambda ctx, value: value)
+                      for spec, old in zip(original.nodes, previous, strict=True)]
+    parent_id = original.create_run({"fixture": True})
+    parent = original.execute(parent_id)
+    assert parent["status"] == "succeeded"
+    snapshot = SnapshotStore(tmp_path, db)._publish_snapshot(parent)
+    db.state_ref = lambda run_id: snapshot
+
+    child = engine.stage_fork(parent_id, "N6").state
+    assert child["node_manifest"] == [*previous[:-1], current._manifest()[-1]]
+    assert child["cursor"] == 6 and child["fork_reason"] == "render_reissue"
+    assert child["execution_config"]["platform_budget"] == {
+        **config["platform_budget"], "max_model_calls": 0, "max_ocr_pages": 0, "max_estimated_usd": "0",
+    }
+    assert [node["output_ref"] for node in child["nodes"][:-1]] == [
+        node["output_ref"] for node in parent["nodes"][:-1]
+    ]
+    assert original.store.read_state(parent_id) == parent
+    worker = engine._render_reissue_executor(engine.store, child["execution_config"], child["node_manifest"])
+    worker._check_config(child)
+    worker._validate(child)
+
+    unapproved = deepcopy(previous)
+    unapproved[0]["version"] = "c" * 64
+    with pytest.raises(ConfigurationChangedError):
+        engine._render_reissue_executor(engine.store, config, unapproved)

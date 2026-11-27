@@ -68,6 +68,11 @@ const selectedProject = computed(
 const isProjectOwner = computed(
   () => selectedProject.value !== null && selectedProject.value.owner_user_id === user.value?.user_id,
 );
+const needsPreWritingReview = computed(() => primaryRun.value?.pause_reason === 'pre_writing_review');
+const canContinueRun = computed(() => {
+  const status = primaryRun.value?.status;
+  return !needsPreWritingReview.value && (status === 'failed' || status === 'paused_debug');
+});
 
 const sortedRuns = computed(() =>
   [...projectRuns.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
@@ -341,7 +346,11 @@ async function runDebugCommand(action: 'step' | 'resume' | 'rerun' | 'repair' | 
       toast.success('已触发单步执行', `将在 ${targetNode.value} 完成后自动暂停。`);
     } else if (action === 'resume') {
       result = await api.resumeRun(pid, rid, rev, key);
-      toast.success('已触发续跑');
+      if (result.run_id === rid) {
+        toast.success('已触发续跑');
+      } else {
+        toast.success('已创建续跑子版本', '从已保存的检查点继续，父版本的运行记录保留。');
+      }
     } else if (action === 'rerun') {
       result = await api.rerunFrom(pid, rid, rev, targetNode.value, key);
       toast.success('已派生调试子版本', `从 ${targetNode.value} 重跑，父版本保持不可变。`);
@@ -533,6 +542,13 @@ onMounted(loadProjects);
 
           <!-- Owner-only Debug Command Row -->
           <div v-if="isProjectOwner" class="debug-toolbar">
+            <RouterLink
+              v-if="needsPreWritingReview"
+              :to="`/projects/${selectedProjectId}/runs/${selectedRunId}`"
+              class="btn btn-secondary btn-sm"
+            >
+              前往写标前核对
+            </RouterLink>
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <span class="field-label">目标节点：</span>
               <select v-model="targetNode" class="select" style="width: 170px">
@@ -543,7 +559,7 @@ onMounted(loadProjects);
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
-                :disabled="commandBusy || !['failed', 'paused_debug'].includes(primaryRun.status)"
+                :disabled="commandBusy || !canContinueRun"
                 @click="runDebugCommand('step')"
               >
                 单步运行至 {{ targetNode }}
@@ -551,7 +567,7 @@ onMounted(loadProjects);
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
-                :disabled="commandBusy || !['failed', 'paused_debug'].includes(primaryRun.status)"
+                :disabled="commandBusy || !canContinueRun"
                 @click="runDebugCommand('resume')"
               >
                 断点续跑

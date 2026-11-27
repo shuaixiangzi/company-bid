@@ -11,7 +11,7 @@ from company_bid.ocr import DEEPSEEK_OCR_VERSION, create_ocr
 from company_bid.platform.store import SnapshotStore
 from company_bid.reading import read_documents
 from company_bid.runtime import Executor, NodeSpec
-from company_bid.storage import json_bytes
+from company_bid.storage import digest, json_bytes
 from company_bid.tender_ocr_replay import authenticate_platform_tender_ocr
 from test_ocr import pdf, source
 from test_tender_deepseek_ocr import KEY, options, payload, region, stub, target
@@ -200,21 +200,29 @@ def test_truncated_origin_cannot_receive_review_approval(monkeypatch, tmp_path):
     ("ok", False, None),
     ("ok", True, "OCR_PURCHASE_ALREADY_RESERVED"),
     ("malformed", False, "OCR_MARKUP_INVALID"),
+    ("strict_malformed", False, "OCR_MARKUP_INVALID"),
+    ("strict_missing_policy", False, "OCR_REPLAY_SOURCE_UNIT_INVALID"),
     ("tampered", False, "OCR_REPLAY_SOURCE_INVALID"),
 ])
 def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp_path, previous, denied, expected):
     path = pdf(tmp_path / "scan.pdf")
-    response_text = "<｜ref｜>" if previous == "malformed" else region("冻结文字")
+    strict = previous.startswith("strict_")
+    malformed = strict or previous == "malformed"
+    response_text = "<｜ref｜>" if malformed else region("冻结文字")
     calls = stub(monkeypatch, json_bytes(payload(response_text)))
-    live = chain(tmp_path / "store", path, options(), diagnostic=False, platform=True)
+    live = chain(tmp_path / "store", path, options(stop_on_new_call_failure=strict), diagnostic=False, platform=True)
     old, state = execute(live)
     assert len(calls) == 1
-    assert state.get("error_code") == ("OCR_MARKUP_INVALID" if previous == "malformed" else None)
+    origin_error = "OCR_NEW_CALL_MARKUP_INVALID" if strict else "OCR_MARKUP_INVALID" if malformed else None
+    assert state.get("error_code") == origin_error
     root = live.store.run_dir(old)
     journal = root / "attempts" / "1"
     journal.mkdir(parents=True)
     for name in ("events.jsonl", "spans.jsonl"):
         (journal / name).write_bytes((root / name).read_bytes())
+    if previous == "strict_missing_policy":
+        state["execution_config"]["ocr"]["stop_on_new_call_failure"] = False
+        state["config_hash"] = digest(state["execution_config"])
     sealed = live.store.put_json(old, "executor-state", state)
     binding = recorded_targets(live, old)[0]["origin"]
     if previous == "tampered":
@@ -249,6 +257,13 @@ def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp
     assert result.get("artifact_scope", "standard") == "standard"
     if expected is None:
         assert replay.output(new)["documents"][0]["units"][0]["blocks"][0]["text"] == "冻结文字"
+    if previous == "strict_malformed":
+        captures = result["nodes"][1]["attempts"][0]["captures"]
+        provenance = next(replay.store.read_json(item["ref"]) for item in captures
+                          if item["name"] == "tender-ocr-replay-source")
+        assert provenance["historical_unit_error_code"] == origin_error
+        assert provenance["historical_error_code"] == "MATERIAL_OCR_MARKUP_INVALID"
+        assert provenance["new_fee_reservations"] == 0
 
 
 def test_platform_first_fresh_local_ocr_failure_stops_later_dispatch(monkeypatch, tmp_path):

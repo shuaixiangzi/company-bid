@@ -102,7 +102,7 @@ def test_explicit_heading_levels_and_page_breaks_follow_plan(tmp_path):
     doc = Document(result["bid_docx"]["path"])
     target = next(p for p in doc.paragraphs if p.text == data["sections"][1]["title"])
     assert target.style.name == "Heading 2"
-    assert target._p.getprevious().xpath('.//w:br[@w:type="page"]')
+    assert target.paragraph_format.page_break_before is True
     assert next(p for p in doc.paragraphs if p.text == "2.1.1 现场许可").style.name == "Heading 3"
     assert all("2.1.1 2.1.1" not in p.text for p in doc.paragraphs)
 

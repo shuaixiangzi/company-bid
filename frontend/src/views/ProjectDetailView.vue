@@ -2,13 +2,14 @@
 import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
-import type { InputPurpose, ProjectInputItem, ProjectSummary, RunSummary } from '@/api/types';
+import type { InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunSummary } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import {
   formatBytes,
   formatSeconds,
   formatTime,
+  NODE_META,
   runStatusLabel,
   runStatusTone,
   shortHash,
@@ -31,11 +32,14 @@ const loadError = ref('');
 const uploadingPurpose = ref<InputPurpose | null>(null);
 const draggingPurpose = ref<InputPurpose | null>(null);
 const uploadError = ref('');
+const deletingInput = ref(false);
 
 // Start run selection
 const selectedTenderId = ref<string>('');
 const selectedSupplementIds = ref<string[]>([]);
 const pauseBeforeWriting = ref(false);
+const stopAfterNode = ref<NodeKey | ''>('');
+const pauseNodes: NodeKey[] = ['N0', 'N1', 'N2', 'N3', 'N4', 'N5'];
 const startingRun = ref(false);
 const startKeyTracker = new IdempotentKeyTracker();
 
@@ -45,6 +49,19 @@ const isOwner = computed(
 
 const tenderInputs = computed(() => inputs.value.filter((item) => item.purpose === 'tender'));
 const supplementInputs = computed(() => inputs.value.filter((item) => item.purpose === 'supplement'));
+const includedSupplementIds = computed(() =>
+  supplementInputs.value
+    .filter((item) => selectedSupplementIds.value.includes(item.input_id))
+    .map((item) => item.input_id)
+    .sort(),
+);
+const inputActionsDisabled = computed(
+  () => loading.value || uploadingPurpose.value !== null || deletingInput.value || startingRun.value,
+);
+const canStartRun = computed(
+  () => isOwner.value && !inputActionsDisabled.value &&
+    tenderInputs.value.some((item) => item.input_id === selectedTenderId.value),
+);
 const sortedRuns = computed(() =>
   [...runs.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
 );
@@ -62,11 +79,11 @@ async function loadWorkspace() {
     ]);
     runs.value = runList;
     inputs.value = inputList;
-    if (!selectedTenderId.value && inputList.some((i) => i.purpose === 'tender')) {
-      const latestTender = [...inputList]
-        .filter((i) => i.purpose === 'tender')
+    selectedSupplementIds.value = includedSupplementIds.value;
+    if (!tenderInputs.value.some((item) => item.input_id === selectedTenderId.value)) {
+      const latestTender = [...tenderInputs.value]
         .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-      selectedTenderId.value = latestTender.input_id;
+      selectedTenderId.value = latestTender?.input_id ?? '';
     }
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载项目工作区失败。';
@@ -76,7 +93,7 @@ async function loadWorkspace() {
 }
 
 async function uploadFiles(files: FileList | null, purpose: InputPurpose) {
-  if (!files || !files.length || !isOwner.value) return;
+  if (!files?.length || !isOwner.value || inputActionsDisabled.value) return;
   uploadError.value = '';
   uploadingPurpose.value = purpose;
   try {
@@ -88,16 +105,14 @@ async function uploadFiles(files: FileList | null, purpose: InputPurpose) {
       );
       if (purpose === 'tender') {
         selectedTenderId.value = saved.input_id;
-      } else if (!selectedSupplementIds.value.includes(saved.input_id)) {
-        selectedSupplementIds.value = [...selectedSupplementIds.value, saved.input_id];
       }
     }
-    await loadWorkspace();
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '上传失败，请检查文件格式。';
     uploadError.value = msg;
     toast.error('文件未通过上传安全检查', msg);
   } finally {
+    await loadWorkspace();
     uploadingPurpose.value = null;
     draggingPurpose.value = null;
   }
@@ -114,15 +129,9 @@ function onDrop(event: DragEvent, purpose: InputPurpose) {
   void uploadFiles(event.dataTransfer?.files || null, purpose);
 }
 
-function toggleSupplement(inputId: string) {
-  if (selectedSupplementIds.value.includes(inputId)) {
-    selectedSupplementIds.value = selectedSupplementIds.value.filter((id) => id !== inputId);
-  } else {
-    selectedSupplementIds.value = [...selectedSupplementIds.value, inputId];
-  }
-}
-
 async function handleDeleteInput(item: ProjectInputItem) {
+  if (!isOwner.value || inputActionsDisabled.value) return;
+  deletingInput.value = true;
   try {
     await api.deleteProjectInput(projectId.value, item.input_id);
     if (selectedTenderId.value === item.input_id) selectedTenderId.value = '';
@@ -131,15 +140,18 @@ async function handleDeleteInput(item: ProjectInputItem) {
     await loadWorkspace();
   } catch (err) {
     toast.error('无法删除该文件', err instanceof ApiError ? err.message : '该文件已被历史版本冻结。');
+  } finally {
+    deletingInput.value = false;
   }
 }
 
 async function handleStartRun() {
-  if (!selectedTenderId.value || !isOwner.value || startingRun.value) return;
+  if (!canStartRun.value) return;
   const payload = {
     tender_input_id: selectedTenderId.value,
-    supplement_input_ids: [...selectedSupplementIds.value].sort(),
+    supplement_input_ids: includedSupplementIds.value,
     pause_before_writing: pauseBeforeWriting.value,
+    ...(isSuperadmin.value && stopAfterNode.value ? { stop_after_node: stopAfterNode.value } : {}),
   };
   const key = startKeyTracker.forPayload('start', { projectId: projectId.value, ...payload });
   startingRun.value = true;
@@ -148,9 +160,11 @@ async function handleStartRun() {
     startKeyTracker.reset();
     toast.success(
       '标书制作任务已入队',
-      pauseBeforeWriting.value
+      payload.pause_before_writing
         ? '将在 N3 完成后暂停并提示填写项目核对信息。'
-        : '后台独立 Worker 将自动完成 N0～N6 并发布三份 Word。',
+        : payload.stop_after_node
+          ? `将在 ${payload.stop_after_node} 完成后暂停，可在进度页断点续跑。`
+          : '后台独立 Worker 将自动完成 N0～N6 并发布三份 Word。',
     );
     await router.push(`/projects/${projectId.value}/runs/${created.run_id}`);
   } catch (err) {
@@ -178,7 +192,7 @@ onMounted(loadWorkspace);
         </p>
       </div>
       <div class="header-actions">
-        <button type="button" class="btn btn-secondary" @click="loadWorkspace" :disabled="loading">
+        <button type="button" class="btn btn-secondary" @click="loadWorkspace" :disabled="inputActionsDisabled">
           <Icon name="refresh" :size="15" />
           <span>刷新</span>
         </button>
@@ -236,6 +250,7 @@ onMounted(loadWorkspace);
                   ref="tenderInput"
                   type="file"
                   accept=".pdf,.docx"
+                  :disabled="inputActionsDisabled"
                   style="display: none"
                   @change="onFileChange($event, 'tender')"
                 />
@@ -260,6 +275,7 @@ onMounted(loadWorkspace);
                     type="radio"
                     name="selected-tender"
                     :value="item.input_id"
+                    :disabled="inputActionsDisabled"
                   />
                   <div class="file-row-info">
                     <div class="file-row-name">{{ item.filename }}</div>
@@ -271,6 +287,7 @@ onMounted(loadWorkspace);
                     type="button"
                     class="btn btn-ghost btn-sm"
                     title="移除未使用的原件"
+                    :disabled="inputActionsDisabled"
                     @click.prevent="handleDeleteInput(item)"
                   >
                     <Icon name="trash" :size="14" />
@@ -301,6 +318,7 @@ onMounted(loadWorkspace);
                   type="file"
                   accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg"
                   multiple
+                  :disabled="inputActionsDisabled"
                   style="display: none"
                   @change="onFileChange($event, 'supplement')"
                 />
@@ -321,9 +339,11 @@ onMounted(loadWorkspace);
                   :class="{ selected: selectedSupplementIds.includes(item.input_id) }"
                 >
                   <input
+                    v-model="selectedSupplementIds"
                     type="checkbox"
-                    :checked="selectedSupplementIds.includes(item.input_id)"
-                    @change="toggleSupplement(item.input_id)"
+                    name="selected-supplements"
+                    :value="item.input_id"
+                    :disabled="inputActionsDisabled"
                   />
                   <div class="file-row-info">
                     <div class="file-row-name">{{ item.filename }}</div>
@@ -335,6 +355,7 @@ onMounted(loadWorkspace);
                     type="button"
                     class="btn btn-ghost btn-sm"
                     title="移除未使用的补充资料"
+                    :disabled="inputActionsDisabled"
                     @click.prevent="handleDeleteInput(item)"
                   >
                     <Icon name="trash" :size="14" />
@@ -354,18 +375,33 @@ onMounted(loadWorkspace);
               <div class="muted" style="font-size: 13px">
                 发起后自动冻结当前公司档案及已启用公共资料快照；后台异步执行，关闭页面不影响生成。
               </div>
+              <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
+                本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方勾选。
+              </div>
               <label class="checkbox-line">
-                <input v-model="pauseBeforeWriting" type="checkbox" />
+                <input v-model="pauseBeforeWriting" type="checkbox" :disabled="inputActionsDisabled || !!stopAfterNode" />
                 <span>
                   <strong>写标前核对项目信息</strong>（可选：在 N3 规划完成后暂停，补充拟派负责人/签署身份/社保凭证后再生成正文）
                 </span>
+              </label>
+              <label v-if="isSuperadmin" class="checkbox-line">
+                <span>指定节点完成后暂停</span>
+                <select
+                  v-model="stopAfterNode"
+                  class="select"
+                  data-testid="stop-after-node"
+                  :disabled="inputActionsDisabled || pauseBeforeWriting"
+                >
+                  <option value="">默认执行全链</option>
+                  <option v-for="node in pauseNodes" :key="node" :value="node">{{ NODE_META[node].label }}</option>
+                </select>
               </label>
             </div>
             <button
               type="button"
               class="btn btn-primary btn-lg"
               data-testid="start-run-btn"
-              :disabled="!selectedTenderId || startingRun"
+              :disabled="!canStartRun"
               @click="handleStartRun"
             >
               <span v-if="startingRun" class="spinner" />

@@ -1,11 +1,13 @@
 """Synthetic contract tests: no network, document generation or company data."""
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 
 from company_bid.models import PreparedBid
 from company_bid.planning import PlanningError, extract_requirements, plan_bid
+from company_bid.provider import ProviderFailure
 
 
 class Context:
@@ -229,6 +231,56 @@ def test_narrow_mapping_gets_no_values_and_cannot_overwrite_or_use_wrong_label(t
     with pytest.raises(PlanningError, match="TABLE_MAPPING_TARGET_INVALID"):
         plan_bid(ctx, extracted, parsed, manifest, invalid, {})
     assert "plan-assemble" not in ctx.units
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_rejected_mapping_label_leaves_original_cells_pending_and_does_not_repeat(tmp_path, recorded):
+    manifest, parsed, source_table, make = formatted_fixture(tmp_path, two_targets=True)
+    original = copy.deepcopy(source_table)
+    calls = []
+
+    def invalid_candidate(payload, validate):
+        fact = next(fact for fact in payload["allowed_facts"] if fact["label"] == "投标人名称")
+        # A synonym can identify a fact but cannot replace the verbatim source cell.
+        return validate({"grid_sha256": payload["grid_sha256"], "fills": [{"row": 1, "column": 1,
+            "fact_id": fact["fact_id"], "label": "供应商名称", "label_row": 1, "label_column": 0}]})
+
+    def gateway(ctx, task_type, unit_id, payload, validate):
+        assert task_type == "map_form_fields"
+        calls.append(unit_id)
+        try:
+            return invalid_candidate(payload, validate)
+        except PlanningError as exc:
+            raise ProviderFailure(exc.code) from exc
+
+    def replay(ctx, call_json, unit_id, payload, validate):
+        assert call_json is no_call
+        calls.append(unit_id)
+        return invalid_candidate(payload, validate)
+
+    ctx = Context()
+    if recorded:
+        ctx.executor = SimpleNamespace(store=SimpleNamespace(replay_form_mapping=replay))
+    extracted = extract(ctx, parsed, manifest, make)
+    result = plan_bid(ctx, extracted, parsed, manifest, no_call if recorded else gateway, {})
+    del ctx.units["plan-assemble"]
+    assert plan_bid(ctx, extracted, parsed, manifest, no_call, {}) == result
+    assert len(calls) == 1
+
+    assert source_table == original
+    table = result["tables"][0]
+    assert table["merges"] == source_table["merges"] and table["column_widths"] == source_table["column_widths"]
+    assert [cell["text"] for cell in table["rows"][1]] == source_table["rows"][1]
+    assert table["rows"][2][1]["fact_refs"] == ["F-ADDRESS"]
+    issues = {item["issue_id"]: item for item in result["issues"]}
+    for cell in table["rows"][1][1:]:
+        issue_id, = cell["issue_refs"]
+        assert cell["fact_refs"] == [] and "原文标签校验" in issues[issue_id]["reason"]
+    assert ctx.units[calls[0]][1]["validation_error_code"] == "TABLE_MAPPING_LABEL_INVALID"
+    assert ctx.captures["n3-planning-report"]["tables"][0]["mapping_units"] == [{
+        "unit_id": calls[0], "status": "pending_manual", "mapped_cell_count": 0,
+        "error_code": "TABLE_MAPPING_LABEL_INVALID", "pending_targets": [[1, 1], [1, 2]],
+    }]
 
 
 def test_unread_format_and_prescribed_but_unlocated_format_never_free_write(tmp_path):

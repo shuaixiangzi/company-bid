@@ -314,6 +314,37 @@ def test_m3_library_snapshot_native_and_security(m3_http, sources):
                for secret in (_PRIVATE_NOTE, _OFFLINE_KEY))
 
 
+def test_m3_run_freezes_only_selected_supplements(m3_http, sources):
+    from company_bid.storage import LocalStore
+
+    db, root, (_, member, _), _, _ = m3_http
+    project = _project(member)
+    tender = _ready(_upload(member, project, "tender.pdf", sources[0]), 201)["input_id"]
+    first = _ready(_upload(member, project, "first.pdf", _pdf(marker="甲"), "supplement"), 201)["input_id"]
+    second = _ready(_upload(member, project, "second.pdf", _pdf(marker="乙"), "supplement"), 201)["input_id"]
+    route = f"/projects/{project}/runs"
+    store = LocalStore(root / "store")
+
+    for label, selection_fields, expected in (
+        ("explicit empty", {"supplement_input_ids": []}, set()),
+        ("omitted", {}, set()),
+        ("one selected", {"supplement_input_ids": [first]}, {first}),
+    ):
+        created = _post(member, route, {"tender_input_id": tender, **selection_fields})
+        run_id = created["run_id"]
+        _post(member, f"{route}/{run_id}/cancel", {"expected_revision": created["revision"]}, status=200)
+        bindings = _sql(db, "SELECT input_id FROM run_project_inputs WHERE run_id = %s", (run_id,))
+        assert {row["input_id"] for row in bindings} == {tender, *expected}, label
+        state = store.read_json(db.state_ref(run_id))
+        initial_input = store.read_json(state["initial_input_ref"])
+        roles = initial_input["manifest"]["source_roles"]
+        supplement_roles = {source_id: role for source_id, role in roles.items()
+                            if source_id.startswith("project-supplement-")}
+        assert supplement_roles == {f"project-supplement-{key}": "project_supplement" for key in expected}, label
+
+    assert {item["input_id"] for item in _ready(member.get(f"/projects/{project}/inputs"))} == {tender, first, second}
+
+
 def test_m3_actual_mixed_ocr_success_and_failure(m3_http, sources):
     db, _, (_, member, _), worker, _ = m3_http
     project = _project(member)
@@ -332,6 +363,103 @@ def test_m3_actual_mixed_ocr_success_and_failure(m3_http, sources):
     assert {row["run_id"]: row["transport_status"] for row in ledger} == {
         good["run_id"]: "response_received", bad["run_id"]: "transport_failed",
     }
+
+
+def test_m3_admin_can_pause_automatic_run_after_reading(m3_http, sources):
+    db, _, (admin, member, _), worker, _ = m3_http
+    member_project = _project(member)
+    tender = _ready(_upload(member, member_project, "native.pdf", sources[0]), 201)["input_id"]
+    _post(member, f"/projects/{member_project}/runs",
+          {"tender_input_id": tender, "stop_after_node": "N1"}, status=404)
+
+    project = _project(admin)
+    tender = _ready(_upload(admin, project, "native.pdf", sources[0]), 201)["input_id"]
+    runs = f"/projects/{project}/runs"
+    payload = {"tender_input_id": tender, "stop_after_node": "N1"}
+    _post(admin, runs, {**payload, "pause_before_writing": True}, status=422)
+    run = _post(admin, runs, payload)
+    assert run["pause_after"] == "N1"
+    worker()
+
+    route = f"{runs}/{run['run_id']}"
+    paused, _ = _delivered(admin, route, status="paused_debug")
+    assert paused["current_node"] == "N2" and paused["pause_reason"] is None
+    assert [row["status"] for row in paused["node_timeline"]] == ["succeeded", "succeeded"] + ["pending"] * 5
+    assert _sql(db, "SELECT node_key FROM node_checkpoints WHERE run_id = %s ORDER BY node_index",
+                (run["run_id"],)) == [{"node_key": "N0"}, {"node_key": "N1"}]
+    assert _sql(db, "SELECT call_id FROM provider_call_attempts WHERE run_id = %s", (run["run_id"],)) == []
+    assert _ready(admin.get(route + "/artifacts")) == []
+
+
+def test_m3_execution_cutoff_recovers_completed_n4_without_provider_calls(m3_http, sources, monkeypatch):
+    from company_bid.platform.engine import Engine
+    from company_bid.platform.quotas import RunBudgetExceeded
+    from company_bid.platform.worker import Worker
+    from company_bid.storage import LocalStore
+
+    db, root, (_, member, _), worker, _ = m3_http
+    project = _project(member)
+    _, run, route = _run(member, project, "native.pdf", sources[0])
+    run_id = run["run_id"]
+    store = LocalStore(root / "store")
+    persist = db._persist
+    rejected_commits = []
+
+    def cutoff(connection, job, state_ref, state, status):
+        if job["run_id"] == run_id and job["cursor"] == 4 and state["cursor"] == 5:
+            assert state["nodes"][4]["status"] == "succeeded"
+            rejected_commits.append(state["cursor"])
+            raise RunBudgetExceeded("RUN_BUDGET_EXECUTION_SECONDS")
+        return persist(connection, job, state_ref, state, status)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_persist", cutoff)
+        assert Worker(db, Engine(db, root / "store", backend="offline"), "n4-cutoff-test").run_once()
+    assert rejected_commits == [5]
+    failed, _ = _delivered(member, route, status="failed")
+    assert failed["current_node"] == "N4" and failed["error_code"] == "RUN_BUDGET_EXECUTION_SECONDS"
+    old_ref = db.state_ref(run_id)
+    old_state = store.read_json(old_ref)
+    old_units = old_state["nodes"][4]["units"]
+    assert old_units and all(unit["status"] == "succeeded" for unit in old_units.values())
+    old_calls = _sql(db, """SELECT p.call_id, p.call_kind, p.simulated, na.node_key
+                          FROM provider_call_attempts p JOIN node_attempts na
+                          ON (na.run_id, na.attempt_id) = (p.run_id, p.node_attempt_id)
+                          WHERE p.run_id = %s ORDER BY p.call_id""", (run_id,))
+    assert old_calls and all(row["simulated"] is True for row in old_calls)
+    assert any(row["node_key"] == "N4" and row["call_kind"] == "model" for row in old_calls)
+    assert _ready(member.get(route + "/artifacts")) == []
+
+    payload = {"expected_revision": failed["revision"]}
+    key = uuid4().hex
+    resumed = _post(member, route + "/resume", payload, status=200, key=key)
+    child_id = resumed["run_id"]
+    assert child_id != run_id
+    assert (resumed["status"], resumed["parent_run_id"], resumed["fork_from_node"]) == ("queued", run_id, "N4")
+    assert resumed["platform_budget"] == {**failed["platform_budget"], "max_model_calls": 0, "max_ocr_pages": 0,
+                                          "max_estimated_usd": "0"}
+
+    worker()
+    child, files = _delivered(member, f"/projects/{project}/runs/{child_id}")
+    assert all(item["reused"] for item in child["nodes"][:4])
+    assert len(files) == 3
+    child_state = store.read_json(db.state_ref(child_id))
+    assert child_state["fork_reason"] == "execution_budget_recovery"
+    new_units = child_state["nodes"][4]["units"]
+    assert set(new_units) == set(old_units)
+    for unit_id, old_unit in old_units.items():
+        new_unit = new_units[unit_id]
+        assert new_unit["reused_from_run_id"] == run_id
+        assert new_unit["reused_from_artifact_id"] == old_unit["output_ref"]["artifact_id"]
+        assert new_unit["output_hash"] == old_unit["output_hash"]
+        assert store.read_bytes(new_unit["output_ref"]) == store.read_bytes(old_unit["output_ref"])
+    assert _sql(db, "SELECT call_id FROM provider_call_attempts WHERE run_id = %s", (child_id,)) == []
+    assert _sql(db, "SELECT unit_id FROM node_attempts WHERE run_id = %s AND node_key = 'N4' AND unit_id IS NOT NULL",
+                (child_id,)) == []
+    assert db.state_ref(run_id) == old_ref
+    assert _ready(member.get(route))["status"] == "failed"
+    assert _ready(member.get(route + "/artifacts")) == []
+    assert _post(member, route + "/resume", payload, status=200, key=key)["run_id"] == child_id
 
 
 def test_m3_docx_pause_answer_and_skip(m3_http, sources):

@@ -187,7 +187,8 @@ def _name(value):
 
 
 class Database:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, provider_ceiling: Decimal | None = None,
+                 run_transport_ceiling: Decimal | None = None):
         if not isinstance(dsn, str):
             raise ValueError("An explicit independent PostgreSQL database is required.")
         try:
@@ -202,6 +203,11 @@ class Database:
             raise ValueError("An explicit independent PostgreSQL database is required.")
         self._dsn = dsn
         self.database_name = database
+        for limit in (provider_ceiling, run_transport_ceiling):
+            if limit is not None and (not isinstance(limit, Decimal) or not limit.is_finite() or limit < 0):
+                raise ValueError("Invalid provider transport ceiling.")
+        self.provider_ceiling = provider_ceiling
+        self.run_transport_ceiling = run_transport_ceiling
 
     def connect(self):
         connection = psycopg.connect(self._dsn, dbname=self.database_name, row_factory=dict_row, autocommit=True)
@@ -447,6 +453,18 @@ class Database:
                 _revision(parent["revision"], expected_revision)
                 if cursor >= len(manifest) or cursor > parent["cursor"] or manifest[cursor]["key"] != fork_at:
                     raise Conflict("The selected fork prefix is unavailable.")
+                reason = state.get("fork_reason")
+                if reason in {"execution_budget_recovery", "render_reissue"}:
+                    cutoff = RunBudget.from_dict(config["platform_budget"])
+                    if cutoff.max_model_calls or cutoff.max_ocr_pages or cutoff.max_estimated_usd:
+                        raise Conflict("This child requires a zero-dispatch budget.")
+                if reason == "render_reissue" and (fork_at != "N6" or cursor != 6):
+                    raise Conflict("The render reissue must reuse all six preceding checkpoints.")
+                if reason == "execution_budget_recovery":
+                    if (parent["status"] != "failed" or parent["error_code"] != "RUN_BUDGET_EXECUTION_SECONDS"
+                            or parent["cursor"] != cursor or fork_at not in {"N4", "N5", "N6"}):
+                        raise Conflict("The parent is no longer eligible for execution recovery.")
+                    self._verify_recovery_units(connection, project_id, parent_id, state["nodes"][cursor])
             if require_pre_writing:
                 if (parent_id is None or parent["status"] != "paused_debug" or parent["pause_after"] != "N3" or
                         parent["cursor"] != cursor or fork_at != "N4" or not self._run(connection, project_id, parent_id)["platform_pre_writing"]):
@@ -484,6 +502,21 @@ class Database:
             self._audit(connection, "run.forked" if parent_id else "run.queued", actor_id=actor_id, project_id=project_id, run_id=run_id)
             return self._run(connection, project_id, run_id)
 
+    @staticmethod
+    def _verify_recovery_units(connection, project_id, parent_id, record):
+        for unit_id, unit in record["units"].items():
+            origin = _match(unit["reused_from_artifact_id"], _IDENTITY)
+            source = connection.execute("""SELECT a.sha256, a.size_bytes, a.media_type, n.input_hash, n.output_hash
+                FROM artifacts a JOIN node_attempts n ON n.run_id = a.run_id
+                WHERE a.project_id = %s AND a.run_id = %s AND a.artifact_id = %s AND a.kind = 'checkpoint'
+                  AND n.node_key = %s AND n.unit_id = %s AND n.attempt_id = %s AND n.status = 'succeeded'""",
+                (project_id, parent_id, origin, record["key"], unit_id, unit["attempts"][-1]["attempt_id"])).fetchone()
+            ref = _ref(unit["output_ref"])
+            if (unit["status"] != "succeeded" or unit["reused_from_run_id"] != parent_id
+                    or source != {**{field: ref[field] for field in ("sha256", "size_bytes", "media_type")},
+                                  "input_hash": unit["input_hash"], "output_hash": unit["output_hash"]}):
+                raise Conflict("A recovered unit does not match the parent's completed checkpoint.")
+
     def resume(self, actor_id, project_id, run_id, idempotency_key, request_hash, *, expected_revision, pause_after=None):
         with self._transaction() as connection:
             self._project(connection, actor_id, project_id, write=True, admin=pause_after is not None)
@@ -494,6 +527,8 @@ class Database:
             _revision(job["revision"], expected_revision)
             if job["status"] not in {"failed", "paused_debug", "retry_wait"}:
                 raise Conflict("This run cannot be resumed in its current state.")
+            if job["error_code"] == "RUN_BUDGET_PLATFORM_ESTIMATED_USD":
+                raise Conflict("The shared provider budget has been exhausted.")
             if (job["error_code"] or "").startswith("RUN_BUDGET_"):
                 raise Conflict("The frozen run budget is exhausted. Fork from the failed node to use a new budget.")
             run = self._run(connection, project_id, run_id)
@@ -663,6 +698,8 @@ class Database:
         with self._transaction() as connection:
             job = self._fence(connection, claim)
             self._remaining_execution(connection, job, self._run_budget(connection, claim.run_id))
+            if not simulated and self.provider_ceiling is not None:
+                connection.execute("SELECT pg_advisory_xact_lock(1974162531, 3)")
             row = connection.execute("""UPDATE provider_call_attempts p
                 SET transport_started_at = clock_timestamp(), simulated = %s
                 FROM node_attempts n
@@ -672,6 +709,47 @@ class Database:
                                      (simulated, claim.run_id, call_id, attempt, claim.fencing_token)).fetchone()
             if row is None:
                 raise Conflict("Provider dispatch requires one unstarted reservation under the current lease.")
+            if not simulated and self.run_transport_ceiling is not None:
+                used = connection.execute("""SELECT COALESCE(sum(
+                    COALESCE(known_usage_cost_estimate_usd, estimated_upper_usd)), 0) AS usd
+                    FROM provider_call_attempts WHERE run_id = %s AND simulated IS FALSE
+                    AND transport_started_at IS NOT NULL""", (claim.run_id,)).fetchone()["usd"]
+                if used > self.run_transport_ceiling:
+                    raise RunBudgetExceeded("RUN_BUDGET_ESTIMATED_USD")
+            if not simulated and self.provider_ceiling is not None:
+                self._check_provider_ceiling(connection)
+
+    def _check_provider_ceiling(self, connection):
+        used = connection.execute("""SELECT
+            (SELECT COALESCE(sum(COALESCE(known_usage_cost_estimate_usd, estimated_upper_usd)), 0)
+             FROM provider_call_attempts WHERE simulated IS FALSE AND transport_started_at IS NOT NULL)
+            + (SELECT COALESCE(sum(estimated_upper_usd), 0) FROM standalone_ocr_dispatches) AS usd
+            """).fetchone()["usd"]
+        if used > self.provider_ceiling:
+            raise RunBudgetExceeded("RUN_BUDGET_PLATFORM_ESTIMATED_USD")
+
+    def reserve_standalone_ocr(self, call_id: str, amount: Decimal):
+        # Standalone ingestion uses a separate executor and has no generation run.
+        # Hold the conservative page reserve even if the transport later fails.
+        with self._transaction() as connection:
+            if self.provider_ceiling is not None:
+                connection.execute("SELECT pg_advisory_xact_lock(1974162531, 3)")
+            connection.execute("""INSERT INTO standalone_ocr_dispatches (call_id, estimated_upper_usd)
+                                  VALUES (%s, %s)""", (_match(call_id, _IDENTITY), amount))
+            if self.provider_ceiling is not None:
+                self._check_provider_ceiling(connection)
+
+    def form_mapping_calls(self, claim, unit_id):
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            return connection.execute("""SELECT p.call_id, p.call_attempt, p.node_attempt_id, p.unit_attempt_id,
+                    p.transport_status, p.settlement_status, p.response_sha256,
+                    u.status AS unit_status, u.error_code AS unit_error
+                FROM provider_call_attempts p JOIN node_attempts u
+                ON (u.run_id, u.attempt_id) = (p.run_id, p.unit_attempt_id)
+                WHERE p.run_id = %s AND u.node_key = 'N3' AND u.unit_id = %s
+                  AND p.call_kind = 'model' AND p.simulated IS FALSE AND p.transport_started_at IS NOT NULL
+                ORDER BY p.transport_started_at LIMIT 2""", (claim.run_id, unit_id)).fetchall()
 
     def finish_provider_transport(self, claim, call_id, attempt, status):
         with self._transaction() as connection:
@@ -794,6 +872,10 @@ class Database:
                 self._register(connection, project_id, run_id, "unit_input", unit["input_ref"])
                 if unit["status"] == "succeeded":
                     self._register(connection, project_id, run_id, "checkpoint", unit["output_ref"])
+                if unit.get("reused_from_run_id") == state.get("parent_run_id") and unit.get("reused_from_run_id"):
+                    # A recovery copied the authenticated checkpoint bytes.
+                    # Its execution attempt still belongs to the original run.
+                    continue
                 for attempt in unit["attempts"]:
                     token = node_tokens[attempt["node_attempt_id"]]
                     if token == job["fencing_token"]:

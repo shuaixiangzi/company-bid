@@ -262,8 +262,9 @@ export const api = {
     projectId: string,
     payload: {
       tender_input_id: string;
-      supplement_input_ids?: string[];
+      supplement_input_ids: string[];
       pause_before_writing?: boolean;
+      stop_after_node?: NodeKey;
     },
     idempotencyKey: string,
   ): Promise<RunSummary> {

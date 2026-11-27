@@ -254,7 +254,7 @@ def test_prescribed_cover_first_once_original_order_and_same_id_checklist(tmp_pa
     assert package.model_dump(mode="json") == frozen
     with ZipFile(output["bid_docx"]["path"]) as archive:
         root = etree.fromstring(archive.read("word/document.xml"))
-        assert not root.xpath("//w:br[@w:type='page']", namespaces=NS)  # no blank page before the first body section
+        assert not root.xpath("//w:pageBreakBefore | //w:br[@w:type='page']", namespaces=NS)
         assert len(root.xpath("//w:sectPr", namespaces=NS)) == 3
         assert 'TOC \\o "1-3"' in archive.read("word/document.xml").decode()
 
@@ -267,6 +267,5 @@ def test_body_section_order_and_page_breaks_remain_after_cover_skip(tmp_path):
     output = render_package(DocumentPackage.model_validate(data), tmp_path / "ordered-output")
     bid = Document(output["bid_docx"]["path"])
     assert [p.text for p in bid.paragraphs if p.style.name.startswith("Heading")] == ["正文标题", "第二正文标题"]
-    with ZipFile(output["bid_docx"]["path"]) as archive:
-        root = etree.fromstring(archive.read("word/document.xml"))
-        assert len(root.xpath("//w:br[@w:type='page']", namespaces=NS)) == 1
+    headings = [paragraph for paragraph in bid.paragraphs if paragraph.style.name.startswith("Heading")]
+    assert [paragraph.paragraph_format.page_break_before for paragraph in headings] == [None, True]
