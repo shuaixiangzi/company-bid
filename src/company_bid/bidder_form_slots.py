@@ -10,21 +10,45 @@ _BIDDER = r"(?:投标人|响应人|供应商)(?:名称|全称)?|单位名称|公
 _REPRESENTATIVE = r"(?:法定代表人|法人代表)(?:姓名)?"
 _OWN_ADDRESS = r"(?:投标人|响应人|供应商|单位|公司)(?:联系|注册)?地址"
 _OTHER_OWNER = re.compile(r"^(?:招标人|采购人|发包人|业主|委托代理人|授权代理人|被授权人|项目经理|项目负责人)(?:名称|姓名)?[：:]|"
-                          r"^[（(](?:招标人|采购人|发包人)(?:名称)?[）)]")
+                          r"^[（(](?:招标人|采购人|发包人)(?:名称)?[）)]|^(?:受托人|代理人姓名)[：:]")
 _FORM_LINE = re.compile(r"(?P<label>[^：:，,；;。！？\n\t_＿]{1,30})[：:](?P<blank>[ \t_＿\u3000]*)"
                         r"(?P<sign>[（(](?:加)?盖(?:单位|公)?章[）)]|[（(]签(?:字|名|章)[）)])?")
 _COMPANY_FORM = re.compile(r"(?:投标函|响应函)(?:及(?:投标函|响应函)附录)?|"
                            r"法定代表人(?:[（(]单位负责人[）)])?身份证明(?:书)?|授权委托书")
 _IDENTITY_NAME_LINE = re.compile(r"\s*姓\s*名[：:](?P<blank>[ \t_＿\u3000]*)(?=性\s*别[：:])")
 _PENDING_LABEL = re.compile(r"(?:招标人|采购人|发包人)(?:名称)?|[（(](?:招标人|采购人|发包人)(?:名称)?[）)]|"
-                            r"(?:委托|授权)代理人(?:姓名)?|被授权人(?:姓名)?|标段(?:名称|编号)?|(?:投标|响应)?(?:总)?报价|"
-                            r"金额|(?:投标|签署)?日期|(?:法定代表人)?签[字名章]|盖章|地址|注册地址|注册住所|"
+                            r"(?:委托|授权)代理人(?:姓名)?|(?:被授权人|受托人|代理人)(?:姓名)?|标段(?:名称|编号)?|(?:投标|响应)?(?:总)?报价|"
+                            r"金额|工期|(?:投标|签署)?日期|(?:法定代表人)?签[字名章]|盖章|地址|注册地址|注册住所|"
                             r"姓名|(?:联系人|项目经理|项目负责人)(?:姓名)?")
 _PROFILE_ALIASES = {
     "company_name": ("公司名称", "投标人名称", "响应人名称", "供应商名称", "单位名称", "company_name"),
     "legal_representative": ("法定代表人", "法定代表人姓名", "法人代表", "legal_representative"),
     "address": ("注册地址", "注册住所", "企业地址", "公司地址", "投标人地址", "地址", "registered_address", "address"),
+    "established_date": ("成立日期", "成立时间", "设立日期", "established_date"),
+    "registered_capital": ("注册资本", "注册资金", "registered_capital"),
+    "unified_social_credit_code": ("统一社会信用代码", "unified_social_credit_code"),
+    "bank_name": ("开户银行", "开户行", "开户银行名称", "银行名称", "bank_name"),
+    "bank_account": ("银行账号", "开户账号", "银行账户", "bank_account"),
 }
+_BLANK = r"[ \t　_＿]*[_＿][ \t　_＿]*"
+_BUYER = r"(?:招标人|采购人)"
+_COMPANY_INLINE = rf"(?:{_BLANK})?[（(](?:{_BIDDER})[）)]|{_BLANK}"
+_REP_INLINE = rf"(?:{_BLANK})?[（(](?:姓名|{_REPRESENTATIVE})[）)]|{_BLANK}"
+_IDENTITY_CLAUSE = re.compile(
+    rf"(?:(?P<self>本人|我)\s*(?P<person>{_REP_INLINE})\s*)?"
+    rf"系\s*(?P<company>{_COMPANY_INLINE})\s*的法定代表人")
+_PENDING_INLINE = re.compile(
+    rf"(?P<label>[（(](?:(?:委托|授权)代理人(?:姓名)?|受托人(?:姓名)?|代理人姓名|被授权人(?:姓名)?|"
+    rf"标段(?:名称|编号)?|(?:投标|响应)?(?:总)?报价|金额|工期|签[字名章]|盖章|(?:签署)?日期)[）)])|"
+    rf"(?:委托|授权|受托人|(?:委托|授权)?代理人(?:姓名)?|被授权人|工期|[大小]写|报价|金额)"
+    rf"\s*[：:]?\s*(?P<blank>{_BLANK}(?:[（(](?:代理人姓名|受托人姓名)[）)])?)")
+_INLINE_FIELDS = {alias: field for field, aliases in _PROFILE_ALIASES.items()
+                  for alias in aliases if alias not in {"地址", "法人代表"} and alias.isascii() is False}
+_INLINE_LABEL = "|".join(sorted(_INLINE_FIELDS, key=len, reverse=True))
+_INLINE_PROFILE = re.compile(
+    rf"(?:^|(?<=[，,；;。\s]))\s*(?:(?P<label>{_INLINE_LABEL})\s*(?:为|[：:])\s*(?P<blank>{_BLANK})|"
+    rf"(?P<caption>(?:{_BLANK})?[（(](?P<caption_label>{_INLINE_LABEL})[）)]))"
+    rf"(?=\s*(?:[，,；;。\n]|$))")
 
 
 def bidder_form(title, *, cover=False, parent_title=""):
@@ -37,7 +61,7 @@ def bidder_form(title, *, cover=False, parent_title=""):
                  re.match(r"^\s*\d+[.．、)）]", title) and re.search(r"本(?:投标函|响应函)", title)))
 
 
-def bidder_form_slot(text, address_owned=None, *, identity_form=False):
+def bidder_form_slot(text, address_owned=None, *, identity_form=False, letter=False):
     """Return one isolated labelled blank and its optional bidder fact key."""
     match = _FORM_LINE.fullmatch(text.strip("\r\n"))
     if not match:
@@ -47,16 +71,82 @@ def bidder_form_slot(text, address_owned=None, *, identity_form=False):
         return None
     label = re.sub(r"\s+", "", match["label"])
     field = None
-    if re.fullmatch(_BIDDER, label):
+    if re.fullmatch(_BUYER, label) and letter:
+        field = "purchaser_name"
+    elif re.fullmatch(_BIDDER, label):
         field = "company_name"
     elif re.fullmatch(_REPRESENTATIVE, label) and not match["sign"] and address_owned is not False:
         field = "legal_representative"
     elif re.fullmatch(_OWN_ADDRESS, label) or label in {"地址", "注册地址", "注册住所"} and address_owned:
         field = "address"
+    elif address_owned is not False:
+        field = next((key for key, aliases in _PROFILE_ALIASES.items()
+                      if key not in {"address", "company_name", "legal_representative"} and label in aliases), None)
     if not (field or match["sign"] or _PENDING_LABEL.fullmatch(label) or
             re.fullmatch(_REPRESENTATIVE, label)):
         return None
     return *match.span("blank"), field, bool(match["sign"])
+
+
+def bidder_form_slots(text, address_owned=None, *, identity_form=False, authorization=False,
+                      letter=False, cover=False):
+    """Locate nonoverlapping source slots, preserving printed text around each fill."""
+    if letter:
+        buyer = re.fullmatch(rf"\s*(?P<slot>(?:{_BLANK})?[（(]{_BUYER}(?:名称)?[）)])\s*[：:]\s*", text)
+        if buyer:
+            return [(*buyer.span("slot"), "purchaser_name", False)]
+    if cover:
+        project = re.match(rf"\s*(?P<slot>(?:{_BLANK})?[（(]项目名称[）)])", text)
+        if project:
+            slots = [(*project.span("slot"), "project_name", False)]
+            lot = re.search(r"[（(]标段(?:名称|编号)?[）)]|[_＿]+(?=\s*标段)", text[project.end():])
+            if lot:
+                slots.append((project.end() + lot.start(), project.end() + lot.end(), None, False))
+            elif re.match(r"\s+标段", text[project.end():]):
+                # A bare lot label on the title line denotes a second slot.
+                slots.append((project.end(), project.end(), "unselected_lot", False))
+            return slots
+    single = bidder_form_slot(text, address_owned, identity_form=identity_form, letter=letter)
+    if single is not None:
+        return [single]
+    slots = []
+    if identity_form or authorization or letter:
+        for match in _IDENTITY_CLAUSE.finditer(text):
+            before = text[:match.start()].rstrip()
+            if match["self"] and re.search(r"(?:非|该|对方|受托人|委托代理人)[：:]?$", before):
+                continue
+            if match["person"]:
+                slots.append((*match.span("person"), "legal_representative", False))
+            # An unlabeled blank may belong to another subject. Require a
+            # self-identification clause unless the bidder is named explicitly.
+            if match["self"] or re.search(rf"[（(](?:{_BIDDER})[）)]", match["company"]):
+                slots.append((*match.span("company"), "company_name", False))
+        if address_owned is not False:
+            for match in _INLINE_PROFILE.finditer(text):
+                left, right = match.span("blank" if match["label"] else "caption")
+                prior = re.split(r"[。；;]", text[:left])[-1]
+                if re.search(r"委托代理人|代理人姓名|受托人|被授权人|招标人|采购人|历史业绩|项目简历", prior):
+                    continue
+                if not any(start < right and left < end for start, end, *_ in slots):
+                    slots.append((left, right, _INLINE_FIELDS[match["label"] or match["caption_label"]], False))
+    for match in _PENDING_INLINE.finditer(text):
+        left, right = match.span("label" if match["label"] else "blank")
+        if not any(start < right and left < end for start, end, *_ in slots):
+            slots.append((left, right, None, False))
+    return sorted(slots)
+
+
+def form_replacements(text, slots, values):
+    fills = []
+    for start, end, field, signing in slots:
+        if field in values:
+            fills.append((start, end, values[field] + (" " if signing else "")))
+        elif field == "unselected_lot":
+            if "project_name" in values:
+                fills.append((start, end, " 【待补】"))
+        elif not signing or text[start:end].strip():
+            fills.append((start, end, "【待补】"))
+    return fills
 
 
 def bidder_address_context(text, previous):
@@ -72,8 +162,19 @@ def frozen_bidder_values(facts, sources, company_name):
     for field, aliases in _PROFILE_ALIASES.items():
         matches = {f["value"] for f in facts if f["label"] in aliases and f["value"].strip() and
                    not has_fill_marker(f["value"]) and not re.search(r"待补|待核|[\r\n\t]", f["value"]) and
-                   all(ref in sources and sources[ref]["kind"] in {"company_material", "manual_input"} and
+                   f["source_refs"] and all(ref in sources and sources[ref]["kind"] in {"company_material", "manual_input"} and
                        sources[ref].get("provenance") != "derived_from_bid" for ref in f["source_refs"])}
         if len(matches) == 1 and (field != "company_name" or company_name in matches):
             values[field] = matches.pop()
+    return values
+
+
+def frozen_tender_form_values(facts, sources):
+    values = {}
+    for label in ("project_name", "purchaser_name"):
+        matches = {fact["value"] for fact in facts if fact["label"] == label
+                   and fact["source_refs"] and all(sources.get(ref, {}).get("kind") == "tender"
+                       and sources[ref].get("provenance") in {"original", "synthetic"} for ref in fact["source_refs"])}
+        if len(matches) == 1:
+            values[label] = matches.pop()
     return values

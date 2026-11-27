@@ -37,6 +37,65 @@ _TECHNICAL_CHAPTER = re.compile(r"(?:(?:项目管理及)?技术(?:方案|标(?:�
 _QUALIFICATION_CHAPTER = re.compile(r"(?:资格审查|资格证明|资格)(?:资料|材料|文件)")
 _QUALIFICATION_PREFACE = re.compile(r"(?:投标人|响应人|供应商)?资格(?:条件|要求)")
 _REVIEW_INDEX = re.compile(r"(?:(?:初步|详细|初审|详审)?评审(?:应答|索引)|评标索引)表")
+_TECHNICAL_APPENDIX = re.compile(r"^附表[一二三四五六七八九十百零〇\d]+(?:[：:.．、\s]*.*)$")
+_COMMITMENT_STUB = re.compile(r"自拟承诺待补(?:[（(]原件第(?P<page>\d+)页[，,]\s*第\d+项[）)])?$")
+
+
+def _consolidate_commitments(arranged, details, blocks, issues):
+    """Fold adjacent small follow-up stubs from one source page into one H2."""
+    output, moves = [], []
+    pending = []
+    chapter = None
+
+    def flush():
+        if len(pending) < 3:
+            output.extend(section for _, section in pending)
+        else:
+            owner = pending[0][1]
+            group = [section for _, section in pending]
+            owner["title"] = "承诺函（自拟格式）"
+            owner["start_on_new_page"] = False
+            for key in ("requirement_refs", "source_refs", "nonwriting_requirement_refs"):
+                owner[key] = list(dict.fromkeys(value for item in group for value in item[key]))
+            combined = []
+            for number, item in enumerate(group, 1):
+                originals = item["fixed_content"] or [
+                    {"kind": "paragraph", "text": details[rid]["text"], "source_refs": item["source_refs"]}
+                    for rid in dict.fromkeys(item["requirement_refs"])]
+                combined.extend({**original, "text": f"（{number}）{original['text']}" if index == 0 else original["text"]}
+                                for index, original in enumerate(originals))
+            owner["fixed_content"] = combined
+            for _, section in pending[1:]:
+                for issue in issues:
+                    if issue["section_id"] == section["section_id"]:
+                        issue["section_id"] = owner["section_id"]
+                moves.append({"from_section_id": section["section_id"], "to_section_id": owner["section_id"]})
+            output.append(owner)
+        pending.clear()
+
+    for section in arranged:
+        if section["level"] == 1:
+            chapter = section["section_id"]
+        match = _COMMITMENT_STUB.search(section["title"])
+        content = section["fixed_content"]
+        if (chapter and match and section["level"] == 2 and section["render_body"] and
+                not _section_has_output(section) and all(item["kind"] == "paragraph" for item in content)
+                and len(content) <= 2 and sum(len(item["text"]) for item in content) < 120):
+            locations = {(block["source_id"], found[1]) for rid in section["requirement_refs"]
+                         for cite in details[rid].get("citations", ()) for key in cite.get("block_ids") or [cite["block_id"]]
+                         if (block := blocks.get(key)) and (found := re.match(r"pdf/page\[(\d+)\]", block["locator"]))}
+            if not locations and match["page"] and len(section["source_refs"]) == 1:
+                locations = {(section["source_refs"][0], match["page"])}
+            if len(locations) == 1:
+                key = (chapter, *next(iter(locations)))
+                if pending and pending[-1][0] != key:
+                    flush()
+                pending.append((key, section))
+                continue
+        flush()
+        output.append(section)
+    flush()
+    return output, moves
 
 
 def _proof_topic(kind):
@@ -420,6 +479,11 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
     formal_ids = {s["section_id"] for s in formal}
     technical = [s for s in main if s["section_id"] in formal_ids and s["level"] == 1 and
                  _TECHNICAL_CHAPTER.fullmatch(chapter_topic(s["title"]))]
+    if not technical:
+        technical = [s for s in main if s["level"] == 1 and _TECHNICAL_CHAPTER.fullmatch(chapter_topic(s["title"]))]
+    if not technical:
+        technical = [s for s in main if s["section_id"] in formal_ids and s["level"] == 2 and
+                     _TECHNICAL_CHAPTER.fullmatch(chapter_topic(s["title"]))]
     qualification = [s for s in main if s["section_id"] in formal_ids and s["level"] == 1 and
                      _QUALIFICATION_CHAPTER.fullmatch(chapter_topic(s["title"]))]
     trailing = []
@@ -427,14 +491,24 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
 
     def nest(section, parent):
         main.remove(section)
-        section.update(level=2, start_on_new_page=False)
+        section.update(level=min(3, parent["level"] + 1), start_on_new_page=False)
         children.setdefault(parent["section_id"], []).append(section)
         outline_moves.append({"section_id": section["section_id"], "parent_section_id": parent["section_id"]})
 
-    if len(technical) == 1:
+    if technical:
+        latest_technical = None
+        current_chapter = None
         for section in main[:]:
             tasks = section["writing_tasks"]
-            if (section["section_id"] not in formal_ids and tasks and all(
+            if _TECHNICAL_APPENDIX.match(format_key(section["title"])):
+                if current_chapter not in technical or section["level"] == 1:
+                    nest(section, latest_technical or technical[0])
+                continue
+            if section["level"] == 1:
+                current_chapter = section
+                if section in technical:
+                    latest_technical = section
+            if (len(technical) == 1 and section["section_id"] not in formal_ids and tasks and all(
                     known[rid]["category"] == "technical" for task in tasks for rid in task["requirement_refs"])):
                 nest(section, technical[0])
 
@@ -697,6 +771,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                 grouped_review.append({"from_section_id": section["section_id"], "to_section_id": owner["section_id"],
                                        "requirement_refs": section["requirement_refs"]})
         review = saved_review
+    arranged, grouped_commitments = _consolidate_commitments(arranged, details, blocks, issues)
     sections[:] = [*arranged, *review]
     return {"rule": "explicit_response_review_organization_v1", "role_changes": changes,
             "native_heading_relocations": relocations, "response_pending_links": pending_links,
@@ -705,6 +780,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             "proof_assembly": assembly, "section_order": [s["section_id"] for s in sections],
             "format_echo_section_ids": sorted(format_echoes), "proof_relocations": proof_moves,
             "outline_moves": outline_moves,
+            "grouped_commitment_sections": grouped_commitments,
             "declaration_section_ids": [s["section_id"] for s in declarations],
             "appendix_placements": appendix_placements,
             "lookup_issue_reclassifications": lookup_reclassifications,

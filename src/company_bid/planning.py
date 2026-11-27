@@ -191,6 +191,82 @@ def _attachment_candidates(detail: dict, attachments: list, material_report: dic
     return [by_id[aid] for aid in allowed if aid in by_id], policy
 
 
+def _mount_supplemental_certificates(sections, requirements, inventory, material_report, attachments, issue):
+    """Keep supporting certificates in the qualification chapter, even for writing requirements."""
+    from .material_matching import _STANDARD_TERMS, _SUPPLEMENTAL_CERTIFICATES
+    from .response_outline import chapter_topic
+
+    controlled_types = {*_STANDARD_TERMS.values(), *_SUPPLEMENTAL_CERTIFICATES.values(),
+                        "corrosion_control_design_qualification"}
+    registered = {group["group_id"] for group in material_report.get("proof_groups", [])
+                  if group.get("registered_category") == "qualification_certificate" and
+                  ({group["proof_kind"], *group.get("secondary_kinds", [])} & controlled_types)}
+    candidates = [row for row in material_report["assembly_candidates"]
+                  if row["basis"]["rule"] == "supplemental_certificate_compilation" or row["group_id"] in registered]
+    if not candidates:
+        return []
+    destination = None
+    for label in (r"(?:资格审查|资格证明|资质)(?:资料|材料|文件)", r"其他(?:资料|材料)"):
+        found = [s for s in sections if s["level"] == 1 and s["render_body"] and
+                 s.get("document_role", "response") == "response" and re.fullmatch(label, chapter_topic(s["title"]))]
+        if len(found) == 1:
+            destination = found[0]
+            break
+    if destination is None:
+        return []
+    mounted = {item["attachment_id"]: item for item in attachments}
+    assets = {item["attachment_id"]: item for item in inventory}
+    known = {item["requirement_id"]: item for item in requirements}
+    by_section = {item["section_id"]: item for item in sections}
+    family = {destination["section_id"]}
+    for child in sections[sections.index(destination) + 1:]:
+        if child["level"] <= destination["level"] or child.get("document_role") == "review":
+            break
+        family.add(child["section_id"])
+    moves, new_refs = [], []
+    for row in candidates:
+        rid = row["requirement_id"]
+        if rid not in known or not all(aid in assets for aid in row["attachment_ids"]):
+            continue
+        changed = False
+        for aid in row["attachment_ids"]:
+            if aid in mounted:
+                item = mounted[aid]
+                owner = by_section[item["section_id"]]
+                if owner["section_id"] in family:
+                    if rid not in item["requirement_refs"]:
+                        item["requirement_refs"].append(rid)
+                        if rid not in owner["requirement_refs"]:
+                            owner["requirement_refs"].append(rid)
+                            owner["source_refs"] = list(dict.fromkeys([*owner["source_refs"], *known[rid]["source_refs"]]))
+                            if owner["writing_tasks"]:
+                                owner["nonwriting_requirement_refs"].append(rid)
+                    continue
+                owner["attachment_refs"].remove(aid)
+                item["section_id"] = destination["section_id"]
+            else:
+                item = mounted[aid] = {**assets[aid], "section_id": destination["section_id"], "requirement_refs": []}
+                attachments.append(item)
+            changed = True
+            if aid not in destination["attachment_refs"]:
+                destination["attachment_refs"].append(aid)
+            item["requirement_refs"] = list(dict.fromkeys([*item["requirement_refs"], rid]))
+            for ref in item["requirement_refs"]:
+                if ref not in destination["requirement_refs"]:
+                    new_refs.append(ref)
+                    destination["requirement_refs"].append(ref)
+                    destination["source_refs"] = list(dict.fromkeys([*destination["source_refs"], *known[ref]["source_refs"]]))
+                    if destination["writing_tasks"]:
+                        destination["nonwriting_requirement_refs"].append(ref)
+        if changed:
+            moves.append({"group_id": row["group_id"], "requirement_id": rid, "section_id": destination["section_id"]})
+    if moves:
+        refs = list(dict.fromkeys([*new_refs, *(row["requirement_id"] for row in moves)]))
+        issue(destination, refs, "补充证书适用性待核对", "已装配冻结资料中的相关证书原件页。",
+              "逐份核对证书编号、标准、有效期及本项目适用性。")
+    return moves
+
+
 def _writing_space(detail: dict, chapter: dict, blocks: dict, *, safe_skips=None) -> list:
     # A named technical chapter is not permission to rewrite a fixed letter.
     if ((not chapter.get("document_map_allows_writing") and not re.search(r"技术|方案|施工|实施|设计|方法", chapter["title"])) or
@@ -2134,7 +2210,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         sources = copy.deepcopy(manifest["sources"])
         source_map = {item["source_id"]: item for item in sources}
         facts = _fact_index(manifest, limited_tender_scope=bool(parsed.get("coverage", {}).get("diagnostic_pdf_range")))
-        from .bidder_form_slots import bidder_address_context, bidder_form, bidder_form_slot, frozen_bidder_values
+        from .bidder_form_slots import bidder_address_context, bidder_form, bidder_form_slots, frozen_bidder_values
         polish_forms = config.get("organize_response", degrade)
         bidder_values = frozen_bidder_values(facts, source_map, manifest["company"]["name"]) if polish_forms else {}
         fact_map = {fact["fact_id"]: fact for fact in facts}
@@ -2170,6 +2246,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 source_map[source_id] = item
                 sources.append(item)
             return source_id
+
+        tender_identity_facts = []
+        if polish_forms:
+            from .project_identity import derive_tender_form_identity
+            tender_identity_facts, tender_identity_report = derive_tender_form_identity(parsed, manifest, scoped_source)
+            bidder_values.update({fact["label"]: fact["value"] for fact in tender_identity_facts})
+            _capture(ctx, "n3-tender-form-identity", tender_identity_report)
 
         context_derivations, source_context_proofs = {}, {}
         for row in format_ledger:
@@ -2365,7 +2448,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             if chapter.get("source_role") == "prescribed_cover":
                 _fail(prescribed_cover_section_id is not None, "MULTIPLE_PRESCRIBED_COVERS")
                 prescribed_cover_section_id = section["section_id"]
-                if polish_forms and has_fill_marker(chapter["title"]):
+                title_slots = bidder_form_slots(chapter["title"], cover=True) if polish_forms else []
+                if polish_forms and (has_fill_marker(chapter["title"]) or any(
+                        field not in bidder_values for _, _, field, _ in title_slots)):
                     issue(section, refs, "封面标题字段待填写", "保留原件标题及填空位置。",
                           "逐项核对本次项目和标段，按指定格式填写已确认的信息。")
             section_formats[section["section_id"]] = chapter["status"]
@@ -2436,10 +2521,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                             "satisfaction_status": "not_determined"})
                         continue
                     section["fixed_content"].append({"kind": "paragraph", "text": block["text"], "source_refs": [source_ref]})
-                    slot = None
+                    slots = []
                     if company_form:
                         bidder_address = bidder_address_context(block["text"], bidder_address)
-                        slot = bidder_form_slot(block["text"], bidder_address, identity_form="身份证明" in chapter["title"])
+                        slots = bidder_form_slots(block["text"], bidder_address,
+                            identity_form="身份证明" in chapter["title"], authorization="授权委托书" in chapter["title"],
+                            letter=bool(re.search(r"投标函|响应函", chapter["title"])),
+                            cover=section["section_id"] == prescribed_cover_section_id)
                     cover_blank = (chapter.get("source_role") == "prescribed_cover" and (
                         re.fullmatch(r"[^：:\n]{1,60}[：:]\s*", block["text"]) or
                         re.fullmatch(r"\s*年\s*月\s*日\s*", block["text"]) or "盖单位章" in block["text"]))
@@ -2453,8 +2541,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         issue(section, refs, "指定文字格式仍有待填写或签章字段",
                               "原文格式已保留，空白、日期和签章状态待核。",
                               "按原格式填写明确输入，核对签章适用范围后办理。")
-                    elif (has_fill_marker(block["text"]) or cover_blank or slot) and not (
-                            slot and slot[2] in bidder_values and not slot[3]):
+                    elif (has_fill_marker(block["text"]) or cover_blank or slots) and not (
+                            slots and all(field in bidder_values and not signing for _, _, field, signing in slots)):
                         issue(section, refs, "指定文字格式待填写", "招标指定文字格式已保留，填报内容待核。",
                               "按原格式填写已核实的信息，并确认所填内容的真实性。")
                 elif block["kind"] == "table":
@@ -3142,6 +3230,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 issues, attachments, manifest, material_report, preserve_grounded=degrade,
                 unresolved_response_refs=degraded_requirements | pending_response_bodies,
                 rule_source_refs=rule_source_refs, preserved_format_headings=preserved_format_headings)
+            response_organization["supplemental_certificate_routes"] = _mount_supplemental_certificates(
+                sections, requirements, manifest.get("attachments", []), material_report, attachments, issue)
             response_organization["source_review_placements"] = source_review_placements
             placements = [{"requirement_id": rid, "section_id": section["section_id"],
                 "response_mode": details[rid]["response_mode"], "render_body": section["render_body"],
@@ -3166,6 +3256,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             "n2_candidate_mutation": False, "mapping_requests_unchanged": True,
             "historical_tuple_adoption": "not_supported_by_generic_fact_label_mapping"})
         native_formats = {}
+        facts.extend(tender_identity_facts)
         if config.get("native_response_formats", False):
             # Paragraph identity fills are separate from the already-frozen
             # table mapping requests. Do not expand unrelated model inputs.

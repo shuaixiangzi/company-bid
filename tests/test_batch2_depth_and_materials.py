@@ -87,7 +87,7 @@ def test_classification_assembly_provenance_and_reusable_index(tmp_path):
     assert queries["staff"]["candidate_group_ids"] == ["staff-a"]
     assert queries["credit"]["assemblable_group_ids"] == ["credit"]
     history = queries["history"]
-    assert history["assemblable_group_ids"][0] == "project-8" and len(history["assemblable_group_ids"]) == 5
+    assert history["assemblable_group_ids"][0] == "project-8" and len(history["assemblable_group_ids"]) == 6
     assert "project-1" not in history["candidate_group_ids"]
     assert any("评分扣重" in check for check in history["pending_checks"])
     assert all(row["qualification_result"] == "not_determined" and row["project_assignment"] == "not_made"

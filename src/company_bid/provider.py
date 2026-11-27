@@ -105,6 +105,7 @@ class ChatConfig:
     thinking_mode: str | None = None
     reasoning_effort: str | None = None
     service: str = "generic"
+    max_json_syntax_retries: int = 0
 
     def __post_init__(self):
         url = urlsplit(self.endpoint)
@@ -124,6 +125,8 @@ class ChatConfig:
         if type(self.max_output_tokens) is not int or not 1 <= self.max_output_tokens <= output_limit or not 1 <= self.max_input_chars <= 100000:
             raise ProviderFailure("PROVIDER_BUDGET_INVALID")
         if not 1 <= self.max_run_calls <= 200 or self.thinking_mode not in (None, "enabled", "disabled"):
+            raise ProviderFailure("PROVIDER_CONFIG_INVALID")
+        if type(self.max_json_syntax_retries) is not int or not 0 <= self.max_json_syntax_retries <= 1:
             raise ProviderFailure("PROVIDER_CONFIG_INVALID")
         if (self.reasoning_effort not in (None, "low", "high", "max") or
                 self.reasoning_effort is not None and self.thinking_mode != "enabled"):
@@ -312,7 +315,8 @@ class ChatProposalProvider:
             headers = {"User-Agent": OPENCODE_GO_USER_AGENT, "x-opencode-session": session}
         call_id = uuid.uuid4().hex
         from .unit_concurrency import model_request_slot
-        for attempt in range(1, self.config.max_attempts + 1):
+        syntax_retries = self.config.max_json_syntax_retries if task_type == "writing" else 0
+        for attempt in range(1, self.config.max_attempts + syntax_retries + 1):
             with model_request_slot(ctx) as release_slot, work_slot("model", ctx=ctx) as slot:
                 metadata = {"call_id": call_id, "call_attempt": attempt,
                             "provider": "opencode_go" if headers is not None else "chat_completions",
@@ -336,6 +340,7 @@ class ChatProposalProvider:
                                  unit_id=unit_id, input_hash=metadata["input_hash"])
                 started = time.monotonic()
                 retryable = False
+                syntax_retry = False
                 with ctx.call_span(metadata) as span:
                     metadata.update(trace_id=format(span.get_span_context().trace_id, "032x"),
                                     span_id=format(span.get_span_context().span_id, "016x"))
@@ -420,7 +425,13 @@ class ChatProposalProvider:
                         choices = clean.get("choices") or []
                         if not choices or choices[0].get("finish_reason") != "stop":
                             raise ProviderFailure("PROVIDER_TRUNCATED_OR_INCOMPLETE")
-                        candidate = json.loads(choices[0]["message"]["content"])
+                        try:
+                            candidate = json.loads(choices[0]["message"]["content"])
+                        except json.JSONDecodeError:
+                            if not self.config.max_json_syntax_retries or task_type != "writing":
+                                raise ProviderFailure("PROVIDER_SCHEMA_INVALID") from None
+                            syntax_retry = bool(syntax_retries)
+                            raise ProviderFailure("PROVIDER_JSON_SYNTAX_INVALID") from None
                         if not isinstance(candidate, dict):
                             raise ProviderFailure("PROVIDER_SCHEMA_INVALID")
                         try:
@@ -498,7 +509,9 @@ class ChatProposalProvider:
                     from opentelemetry.trace import Status, StatusCode
                     span.set_status(Status(StatusCode.ERROR, code))
                     ctx.call_event("call.failed", metadata)
-                if not retryable or attempt == self.config.max_attempts:
+                if syntax_retry:
+                    syntax_retries -= 1
+                elif not retryable or attempt >= self.config.max_attempts:
                     raise ProviderFailure(code)
                 ctx.call_event("call.retry_scheduled", {**metadata, "retry_reason": code})
                 self.sleep(min(2 ** (attempt - 1), 4))

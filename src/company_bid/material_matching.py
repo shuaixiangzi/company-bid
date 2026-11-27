@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import PureWindowsPath
 
 
-MATERIAL_MATCHING_VERSION = "material-matching.v5"
+MATERIAL_MATCHING_VERSION = "material-matching.v6"
 
 _CAPTIONS = {
     "营业执照": "business_license", "企业营业执照": "business_license",
@@ -34,6 +34,7 @@ _CAPTIONS = {
     "现金流量表": "financial_audit_report", "近年财务状况表": "financial_audit_report",
     "企业资质证书": "enterprise_qualification", "行业资质证书": "enterprise_qualification",
     "中国腐蚀控制安全证书": "enterprise_qualification",
+    "腐蚀控制安全证书": "corrosion_control_safety_certificate",
     "信用查询截图": "credit_query_screenshot", "信誉查询截图": "credit_query_screenshot",
 }
 # Equivalence is deliberately narrower than semantic relevance. ISO 9001 is
@@ -47,6 +48,15 @@ _ALIASES = {
 _TERMS = {**_CAPTIONS, **_ALIASES}
 _STANDARD_TERMS = {"ISO9001": "quality_management_certificate", "ISO14001": "environment_management_certificate",
                    "ISO45001": "occupational_health_safety_certificate"}
+_SUPPLEMENTAL_CERTIFICATES = {
+    "质量管理体系": "quality_management_certificate",
+    "环境管理体系": "environment_management_certificate",
+    "职业健康安全": "occupational_health_safety_certificate",
+    "HSE": "occupational_health_safety_certificate",
+    "防腐蚀施工": "anti_corrosion_construction_qualification",
+    "腐蚀控制": "corrosion_control_qualification",
+    "安全证书": "corrosion_control_safety_certificate",
+}
 # Recognize explicit variants in tender wording, including bounded repetition
 # of the certificate suffix. Maintained labels and read evidence retain their
 # separate type and role checks.
@@ -65,7 +75,7 @@ _CREDIT_SITES = re.compile(r"信用中国|国家企业信用信息公示系统|�
 _LIBRARY_KINDS = {"business_license": "business_license", "financial_audit": "financial_audit_report",
                   "performance_contract": "performance_contract", "personnel_social_security": "personnel_proof_package",
                   "qualification_certificate": "enterprise_qualification"}
-_PREFILL_PERFORMANCE_LIMIT = 5
+_PREFILL_PERFORMANCE_LIMIT = 6
 _SINCE_YEAR = re.compile(r"((?:19|20)\d{2})年(?:\d{1,2}月\d{1,2}日)?(?:以来|起|之后|以后|及以后)")
 _PERFORMANCE_TYPES = {
     "项目合同": "performance_contract", "合同主要页": "performance_contract",
@@ -214,6 +224,8 @@ def _caption_kind(title: str, notes: list[str], category: str | None) -> str:
     clean = re.sub(r"[（）()\s-]", "", caption).upper()
     certificate_names = [value for note in notes for value in re.findall(r"证书名称：([^|]+)", note)]
     if category == "qualification_certificate":
+        if "腐蚀控制" in title and "安全证书" in title:
+            return "corrosion_control_safety_certificate"
         for label in [*certificate_names, title]:
             hits = {hit["proof_kind"] for hit in _term_hits(label, request_text=True)} & (_CERTIFICATE_KINDS - {"enterprise_qualification"})
             if len(hits) == 1:
@@ -465,6 +477,9 @@ def _proof_groups(attachments: list[dict], records: list[dict], sources: list[di
                        "本次agent视觉查看不是用户核验；父文档页范围仍为未核实的登记关系。"]
         registered_text = " ".join([title, *maintained_notes])
         secondary_kinds = []
+        if category == "qualification_certificate" and proof_kind == "enterprise_qualification" and (
+                "腐蚀控制" in registered_text and "安全证书" in registered_text):
+            secondary_kinds.append("corrosion_control_safety_certificate")
         if proof_kind == "performance_contract" and category == "performance_contract" and (
                 re.search(r"含验收报告[：:]是|页面/文件角色[：:][^|]*(?:验收|交工)|(?:附|含|及|与)(?:竣工|交工)?验收(?:报告|单|文件)|交工(?:证明|报告)", registered_text)):
             secondary_kinds.append("performance_acceptance")
@@ -657,7 +672,10 @@ def _proof_request(requirement: dict) -> dict:
             and requirement.get("response_mode") == "procedure"):
         result["rule"] = "contract_performance_evidence_for_counterparty"
         return result
+    supplemental = _supplemental_certificate_request(requirement, search_text)
     if not broad_heading and requirement.get("response_mode") not in {"attachment", "factual_response", "table"}:
+        if supplemental:
+            return {**result, **supplemental}
         result["rule"] = "unsupported_response_mode_for_proof_search"
         return result
     if any(re.search(r"^(?:由)?(?:采购人|招标人|采购方|招标方|发包人|业主)(?:负责)?(?:必须|应当|须|应|需|将)?(?:提供|提交|出具)|由(?:采购人|招标人|采购方|招标方|发包人|业主)(?:负责)?(?:提供|提交|出具)", clause)
@@ -736,6 +754,8 @@ def _proof_request(requirement: dict) -> dict:
             result["kinds"] = ["current_signed_commitment"]
         elif not hits:
             result["rule"] = "unsupported_proof_expression_not_searched"
+            if supplemental:
+                return {**result, **supplemental}
     operators = (_proof_type_operators(search_text, result["query_terms"]) if result["query_terms"] and
                  all("proof_kind" in hit for hit in result["query_terms"]) else result["conditions"]["boolean_tokens"])
     result["conditions"]["proof_boolean_tokens"] = operators
@@ -745,6 +765,29 @@ def _proof_request(requirement: dict) -> dict:
     if not result["alternatives"] and len(result["kinds"]) > 1:
         result["alternatives"] = [{"proof_kind": kind} for kind in result["kinds"]]
     return result
+
+
+def _supplemental_certificate_request(requirement, text):
+    if requirement.get("category") not in {"technical", "qualification", "scoring"} or re.search(
+            r"由(?:招标人|采购人|发包人|业主)(?:负责)?(?:提供|提交|出具)|不适用|无需|无须|不得提供", text):
+        return None
+    # Recognize topics as supplemental evidence, leaving applicability open.
+    # A specific domain subtype suppresses the shorter parent keyword.
+    hits = []
+    for clause in re.split(r"[；;，,]", text.upper()):
+        domain_type = re.search(r"腐蚀控制[^；;]{0,8}(?:安全证书|设计资格)|防腐蚀施工", clause)
+        for term, kind in {**_SUPPLEMENTAL_CERTIFICATES, **_STANDARD_TERMS}.items():
+            if term == "腐蚀控制" and domain_type:
+                continue
+            if re.search((r"(?<![A-Z0-9])" if term == "HSE" else "") + re.escape(term) + r"(?![A-Z0-9])", clause):
+                hits.append({"term": term, "proof_kind": kind, "relation": "supplemental_certificate_topic"})
+        if re.search(r"腐蚀控制[^；;]{0,8}设计资格", clause):
+            hits.append({"term": "腐蚀控制设计资格", "proof_kind": "corrosion_control_design_qualification",
+                         "relation": "supplemental_certificate_topic"})
+    if hits:
+        return {"rule": "supplemental_certificate_compilation", "query_terms": hits,
+                "kinds": list(dict.fromkeys(hit["proof_kind"] for hit in hits))}
+    return None
 
 
 def _reading_scope(parsed: dict | None) -> dict:
@@ -798,7 +841,7 @@ def _person_identity_exclusion(group: dict, request: dict, records: list[dict]) 
 def _assembly_selection(request: dict, selected: list[dict], potential: list[dict]) -> tuple[set[str], dict]:
     """Choose distinct requested types; uncertain alternatives remain explicit."""
     kinds = request["kinds"]
-    broad = request["rule"] in _BROAD_ASSEMBLY_RULES
+    broad = request["rule"] in _BROAD_ASSEMBLY_RULES or request["rule"] == "supplemental_certificate_compilation"
     potential_ids = {group["group_id"] for group in potential}
     rows = []
     for kind in kinds:
@@ -831,8 +874,12 @@ def _assembly_selection(request: dict, selected: list[dict], potential: list[dic
         if len(all_candidates) > 1 and not performance_alternatives:
             ambiguous = [row["proof_kind"] for row in rows if row["candidate_group_ids"]]
     elif len(kinds) > 1 and operator in {"mixed", "not_determined"}:
-        chosen = set()
-        ambiguous = list(dict.fromkeys([*ambiguous, *[row["proof_kind"] for row in rows if row["candidate_group_ids"]]]))
+        if request.get("performance_compilation") and all(kind.startswith("performance_") for kind in kinds):
+            chosen = {gid for row in rows if row["selection_status"] == "candidate_assembly_pending_checks"
+                      for gid in row["assemblable_group_ids"]}
+        else:
+            chosen = set()
+            ambiguous = list(dict.fromkeys([*ambiguous, *[row["proof_kind"] for row in rows if row["candidate_group_ids"]]]))
     else:
         chosen = {gid for row in rows if row["selection_status"] == "candidate_assembly_pending_checks"
                   for gid in row["assemblable_group_ids"]}
@@ -914,7 +961,7 @@ def _rank_assemblies(groups, request, requirement, relevance_context):
         terms = set(re.findall(r"(?=([\u4e00-\u9fff]{3}))", query))
         def relevance(group):
             text = _normal(" ".join([group["title"], *group.get("maintained_notes", [])]))
-            return (-sum(term in text for term in terms), -_group_year(group, "签订年份"), group["group_id"])
+            return (-sum(term in text for term in terms), group["group_id"])
         performance = sorted(performance, key=relevance)[:_PREFILL_PERFORMANCE_LIMIT]
     audits = sorted((group for group in groups if group["proof_kind"] == "financial_audit_report"),
                     key=lambda group: (_group_year(group, "审计年度"), group["group_id"]))
@@ -1010,6 +1057,8 @@ def material_candidate_report(requirements: list[dict], records: list[dict], *,
                                 "qualification_result": "not_determined", "project_assignment": "not_made"})
         type_matched_ids = {item["group_id"] for item in evaluations if item["matches_requested_type"]}
         potential_assembly = [group for group in selected if group["can_assemble"] and group["group_id"] in type_matched_ids and
+                        (request["rule"] != "supplemental_certificate_compilation" or
+                         group.get("registered_category") == "qualification_certificate") and
                         (not group["proof_kind"].startswith("performance_") or _registered_performance(group, request)) and
                         (group["proof_kind"] != "historical_performance_package" or
                          request["rule"] == "explicit_historical_performance_compilation")]
@@ -1026,7 +1075,7 @@ def material_candidate_report(requirements: list[dict], records: list[dict], *,
         if "financial_audit_report" in request["kinds"]:
             pending.append("核对财务报告年度范围及审计意见、报表和附注是否齐全。")
         if count := sum(_registered_performance(item, request) for item in can_assemble):
-            pending.append(f"已按专业相关性和签订年份预挂前 {count} 组业绩候选，请核对合同金额、验收页和评分扣重规则。")
+            pending.append(f"已按专业相关性预挂前 {count} 组业绩候选，请核对合同金额、验收页和评分扣重规则。")
         pending.append("核对本条与/或、否定、有效期、等级和范围条件；不能由候选命中推定满足。")
         scope_incomplete = bool(reading["unread_unit_count"] or any(
             group["read_scope_status"] in {"unread_or_incomplete", "not_supplied", "unbound"} for group in groups))

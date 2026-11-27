@@ -9,7 +9,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
 
-from .bidder_form_slots import bidder_address_context, bidder_form, bidder_form_slot, frozen_bidder_values
+from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, form_replacements,
+                                frozen_bidder_values, frozen_tender_form_values)
 
 
 def source_form_fills(package, section, *, cover=False, parent_title=""):
@@ -17,28 +18,37 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     if not bidder_form(section.title, cover=cover, parent_title=parent_title):
         return {}
     sources = {item.source_id: item.model_dump() for item in package.sources}
-    values = frozen_bidder_values((item.model_dump() for item in package.facts), sources, package.company.name)
+    facts = [item.model_dump() for item in package.facts]
+    values = frozen_bidder_values(facts, sources, package.company.name) | frozen_tender_form_values(facts, sources)
     fills, address_owned = {}, True if cover else None
+    options = {"identity_form": "身份证明" in section.title, "authorization": "授权委托书" in section.title,
+               "letter": bool(re.search(r"投标函|响应函", section.title)), "cover": cover}
+    if cover:
+        slots = bidder_form_slots(section.title, address_owned, **options)
+        if "project_name" in values:
+            fills[-1] = form_replacements(section.title, slots, values)
     for index, block in enumerate(section.blocks):
         if block.kind != "paragraph" or block.content_role != "neutral" or not any(
                 sources[ref]["kind"] == "tender" and sources[ref]["provenance"] in {"original", "synthetic"}
                 for ref in block.source_refs):
             continue
         address_owned = bidder_address_context(block.text, address_owned)
-        slot = bidder_form_slot(block.text, address_owned, identity_form="身份证明" in section.title)
-        if slot is None:
-            continue
-        start, end, field, signing = slot
-        if field in values:
-            fills[index] = start, end, values[field] + (" " if signing else "")
-        elif not signing or block.text[start:end].strip():
-            fills[index] = start, end, "【待补】"
+        slots = bidder_form_slots(block.text, address_owned, **options)
+        replacements = form_replacements(block.text, slots, values)
+        if replacements:
+            fills[index] = replacements
     return fills
 
 
 def filled_form_text(text, fill):
     start, end, value = fill
     return text[:start] + value + text[end:]
+
+
+def filled_form_line(text, fills):
+    for fill in reversed(fills):
+        text = filled_form_text(text, fill)
+    return text
 
 
 def _form_fill_spans(text, spans, fill):
@@ -232,7 +242,8 @@ def _native_paragraph(document, section, element, gap, *, paragraph=None, packag
                      (left + delta, right + delta, points) if left >= end else (left, right, points)
                      for left, right, points in spans]
         if form_fill and not agent:
-            text, spans = _form_fill_spans(text, spans, form_fill)
+            for fill in reversed(form_fill):
+                text, spans = _form_fill_spans(text, spans, fill)
         cursor = 0
         positioned_blanks = _positioned_source_blanks(paragraph, element, text, spans, index)
         if ink and member:
@@ -261,7 +272,8 @@ def _same_baseline(previous, following):
 
 def render_native_section(document, package, section, *, cover=False, append=False, previous_source_bottom=None,
                           index_tables=None, parent_title=""):
-    from .rendering import _font, _geometry, _indent, _issue_text, _page_furniture, _plain, _render_table
+    from .rendering import (_continuation_header, _font, _geometry, _indent, _issue_text, _page_furniture,
+                            _plain, _prepend_continuation_header, _render_table)
     layout = section.native_format
     page = document.sections[-1]
     page.page_width, page.page_height = Pt(layout.page_width_pt), Pt(layout.page_height_pt)
@@ -273,7 +285,9 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
     page.bottom_margin = Pt(36)
     if not append:
         _page_furniture(page, package.style, numbered=not cover)
-    heading = document.add_paragraph(layout.heading_text, "Title" if cover else f"Heading {section.level}")
+    form_fills = source_form_fills(package, section, cover=cover, parent_title=parent_title)
+    heading = document.add_paragraph(filled_form_line(layout.heading_text, form_fills.get(-1, ())),
+                                     "Title" if cover else f"Heading {section.level}")
     heading.alignment = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER,
                          "right": WD_ALIGN_PARAGRAPH.RIGHT}[layout.heading_alignment]
     pf = heading.paragraph_format
@@ -290,8 +304,9 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
               bold=layout.heading_bold)
     cursor = layout.heading_bbox[1] + layout.heading_font_size_pt * 1.25
     issues = {i.issue_id: i for i in package.issues}
-    form_fills = source_form_fills(package, section, cover=cover, parent_title=parent_title)
     previous, paragraph = None, None
+    sources = {item.source_id: item for item in package.sources}
+    prior_table = None
     physical_page = layout.physical_page
     for element in layout.elements:
         element_page = getattr(element, "physical_page", layout.physical_page)
@@ -307,6 +322,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
             physical_page, cursor, previous, paragraph = element_page, scope.scope_bbox[1], None, None
         gap = max(0., element.bbox[1] - cursor)
         if element.kind == "paragraph":
+            prior_table = None
             inline = _same_baseline(previous, element)
             paragraph = _native_paragraph(document, section, element, gap, paragraph=paragraph if inline else None,
                                           package=package, form_fills=form_fills)
@@ -321,6 +337,8 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
             editable = _render_table(document, table, issues, package.style, show_title=False, native_layout=element)
             if index_tables is not None:
                 index_tables.append((section.section_id, editable, table))
+            inherited = _continuation_header(prior_table, table, sources)
+            prior_table = _prepend_continuation_header(editable, table, inherited)
             cursor = element.bbox[3]
             paragraph = None
         previous = element
