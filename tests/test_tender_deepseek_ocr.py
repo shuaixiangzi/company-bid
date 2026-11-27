@@ -236,3 +236,27 @@ def test_duplicate_json_keys_fail(monkeypatch, tmp_path):
     ex = executor(tmp_path, path, options())
     state = ex.execute(ex.create_run({}))
     assert state["status"] == "failed" and state["error_code"] == "OCR_RESPONSE_NOT_JSON" and len(calls) == 1
+
+
+def test_full_bleed_pdf_region_shares_full_page_purchase_key(monkeypatch, tmp_path):
+    from company_bid.tender_deepseek_ocr import _purchase_key
+    from test_ocr import _pdf_with_images
+
+    path = _pdf_with_images(tmp_path / "bleed.pdf", [(302, 222, 0, 0)])
+    calls = stub(monkeypatch, json_bytes(payload(region("封面标题"))))
+    ex = executor(tmp_path, path, options())
+    state = ex.execute(ex.create_run({}))
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    region_req = _Request.model_validate(request(
+        path, page=1, locator="pdf/page[1]/image[0]", object_kind="pdf_region",
+        bbox=[0.0, -2.0, 302.0, 220.0], ocr_version=DEEPSEEK_OCR_VERSION,
+    ))
+    page_req = _Request.model_validate(request(
+        path, page=1, locator="pdf/page[1]", object_kind="pdf_page", ocr_version=DEEPSEEK_OCR_VERSION,
+    ))
+    raw = path.read_bytes()
+    _, region_raster = _prepare_image(region_req, raw, RasterOptions())
+    _, page_raster = _prepare_image(page_req, raw, RasterOptions())
+    assert region_raster["region"]["clipped_bbox"] == [0.0, 0.0, 300.0, 220.0]
+    assert _purchase_key(region_req, region_raster) == _purchase_key(page_req, page_raster)

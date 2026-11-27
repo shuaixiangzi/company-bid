@@ -191,9 +191,13 @@ def _pdf_image(request: _Request, data: bytes, options: RasterOptions):
                     any(abs(a - b) > 0.01 for a, b in zip(box, actual))):
                 _fail("OCR_REGION_IDENTITY_INVALID")
             bounds = tuple(float(value) for value in page.bbox)
-            if bounds[:2] != (0.0, 0.0) or not (0 <= box[0] < box[2] <= page.width and 0 <= box[1] < box[3] <= page.height):
+            page_width, page_height = float(page.width), float(page.height)
+            clipped = [max(0.0, box[0]), max(0.0, box[1]), min(page_width, box[2]), min(page_height, box[3])]
+            if bounds[:2] != (0.0, 0.0) or not (clipped[0] < clipped[2] and clipped[1] < clipped[3]):
                 _fail("OCR_REGION_GEOMETRY_UNSUPPORTED")
-            region = {"bbox": list(box), "page_size": [float(page.width), float(page.height)], "image_index": index}
+            region = {"bbox": list(box), "page_size": [page_width, page_height], "image_index": index}
+            if clipped != list(box):
+                region["clipped_bbox"] = clipped
     with pypdfium2.PdfDocument(data) as document:
         if len(document) != page_count or request.page > len(document):
             _fail("OCR_PAGE_IDENTITY_INVALID")
@@ -215,9 +219,13 @@ def _pdf_image(request: _Request, data: bytes, options: RasterOptions):
             page.close()
     full_size = list(image.size)
     if region:
-        x0, y0, x1, y1 = region["bbox"]
-        crop = (math.floor(x0 / width * image.width), math.floor(y0 / height * image.height),
-                math.ceil(x1 / width * image.width), math.ceil(y1 / height * image.height))
+        x0, y0, x1, y1 = region.get("clipped_bbox", region["bbox"])
+        crop = (max(0, math.floor(x0 / width * image.width)),
+                max(0, math.floor(y0 / height * image.height)),
+                min(image.width, math.ceil(x1 / width * image.width)),
+                min(image.height, math.ceil(y1 / height * image.height)))
+        if not (crop[0] < crop[2] and crop[1] < crop[3]):
+            _fail("OCR_REGION_GEOMETRY_UNSUPPORTED")
         image = image.crop(crop)
         region["pixel_crop"] = list(crop)
     return image, {"object_kind": request.object_kind, "physical_page": request.page,

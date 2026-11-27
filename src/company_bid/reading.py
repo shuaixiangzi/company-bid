@@ -757,6 +757,18 @@ def _map_pdf_glyphs(source, page, number, config, coverage):
             char["text"] = "".join(result)
 
 
+def _overlapping_visible_boxes(boxes: list[list[float]], width: float, height: float) -> bool:
+    visible = []
+    for x0, y0, x1, y1 in boxes:
+        clipped = (max(0.0, x0), max(0.0, y0), min(width, x1), min(height, y1))
+        if clipped[0] < clipped[2] and clipped[1] < clipped[3]:
+            for other in visible:
+                if max(clipped[0], other[0]) < min(clipped[2], other[2]) and max(clipped[1], other[1]) < min(clipped[3], other[3]):
+                    return True
+            visible.append(clipped)
+    return False
+
+
 def _read_pdf_page(source, page, number, config, ocr, reviews=None):
     locator = f"pdf/page[{number}]"
     unit = ReadingUnit(unit_id=_unit_id(source, f"pdf-p{number:05d}"), source_id=source.source_id,
@@ -795,6 +807,17 @@ def _read_pdf_page(source, page, number, config, ocr, reviews=None):
         # detected table can be a diagram and are not silently discarded.
         curves = [curve for curve in page.curves if not any(_inside(box, (curve["x0"] + curve["x1"]) / 2,
                                                                  (curve["top"] + curve["bottom"]) / 2) for box in table_boxes)]
+        # A composite raster page with zero native text/tables and overlapping
+        # image layers is rendered flat; one whole-page OCR avoids duplicate
+        # reads and unreadable decorative sub-layers.
+        active_image_boxes = [req["bbox"] for image_locator, req in requests
+                              if req.get("object_kind") == "pdf_region"
+                              and (source.sha256 + "::" + source.source_id + "::" + image_locator) not in config.ignored_objects]
+        page_width, page_height = getattr(page, "width", None), getattr(page, "height", None)
+        if (not native and not tables and not reviews and len(active_image_boxes) > 1
+                and page_width is not None and page_height is not None
+                and _overlapping_visible_boxes(active_image_boxes, float(page_width), float(page_height))):
+            requests.append((locator, {"object_kind": "pdf_page"}))
         if curves or (not native and not tables and (page.lines or page.rects) and not requests):
             requests.append((locator + "/vector-content", {"object_kind": "pdf_page"}))
         if unit.coverage.unmapped_glyphs:

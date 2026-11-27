@@ -345,3 +345,76 @@ def test_corrupt_pdf_fails_locally_without_transport(tmp_path, monkeypatch):
     calls = []; patch_transport(monkeypatch, calls)
     _, _, state = execute_callback(tmp_path, request(path))
     assert state["error_code"] == "OCR_LOCAL_CONVERSION_FAILED" and not calls
+
+
+def _pdf_with_images(path, placements):
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=220)
+    content = DecodedStreamObject()
+    content.set_data(bytes([30, 140, 200]) * 16 * 16)
+    content.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                    NameObject("/Width"): NumberObject(16), NameObject("/Height"): NumberObject(16),
+                    NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): writer._add_object(content)})})
+    commands = "\n".join(f"q {w} 0 0 {h} {x} {y} cm /Im1 Do Q" for w, h, x, y in placements).encode("ascii")
+    stream = DecodedStreamObject(); stream.set_data(commands)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    writer.write(path)
+    return path
+
+
+def test_reader_full_bleed_image_clips_to_visible_page_bounds(tmp_path, monkeypatch):
+    # Image bleeds 2pt past right and top of 300x220 page (PDF y=0 is bottom).
+    path = _pdf_with_images(tmp_path / "bleed.pdf", [(302, 222, 0, 0)])
+    calls = []; patch_transport(monkeypatch, calls)
+    def run(ctx, value):
+        return read_documents(ctx, [source(path)], {"ocr_version": OCR_VERSION}, create_ocr(ctx, {"provider": provider_options()}))
+    executor = Executor(tmp_path / "runtime", [NodeSpec("N1", "bleed-ocr-test", run)], {"debug_capture": True})
+    rid = executor.create_run({})
+    state = executor.execute(rid)
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    region = calls[0]["request"]["renderer"]["region"]
+    assert region["bbox"] == [0.0, -2.0, 302.0, 220.0]
+    assert region["clipped_bbox"] == [0.0, 0.0, 300.0, 220.0]
+    assert region["pixel_crop"] == [0, 0, *calls[0]["request"]["renderer"]["full_page_pixels"]]
+
+
+def test_completely_offpage_pdf_image_still_fails_geometry(tmp_path, monkeypatch):
+    path = _pdf_with_images(tmp_path / "offpage.pdf", [(40, 40, 320, 20)])
+    calls = []; patch_transport(monkeypatch, calls)
+    def run(ctx, value):
+        return read_documents(ctx, [source(path)], {"ocr_version": OCR_VERSION}, create_ocr(ctx, {"provider": provider_options()}))
+    executor = Executor(tmp_path / "runtime", [NodeSpec("N1", "offpage-ocr-test", run)], {"debug_capture": True})
+    rid = executor.create_run({})
+    state = executor.execute(rid)
+    assert state["status"] == "failed" and state["error_code"] == "OCR_REGION_GEOMETRY_UNSUPPORTED"
+    assert not calls
+
+
+def test_composite_overlapping_raster_page_collapses_to_single_full_page_ocr(tmp_path, monkeypatch):
+    # Full-bleed background plus nested tiny decorative fragment, zero native text.
+    path = _pdf_with_images(tmp_path / "composite.pdf", [(302, 222, 0, 0), (12, 8, 50, 60)])
+    calls = []; patch_transport(monkeypatch, calls)
+    def run(ctx, value):
+        return read_documents(ctx, [source(path)], {"ocr_version": OCR_VERSION}, create_ocr(ctx, {"provider": provider_options()}))
+    executor = Executor(tmp_path / "runtime", [NodeSpec("N1", "composite-ocr-test", run)], {"debug_capture": True})
+    rid = executor.create_run({})
+    state = executor.execute(rid)
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    assert calls[0]["request"]["object_kind"] == "pdf_page"
+    assert calls[0]["request"]["identity"]["locator"] == "pdf/page[1]"
+
+
+def test_non_overlapping_images_on_blank_page_remain_separate_regions(tmp_path, monkeypatch):
+    path = _pdf_with_images(tmp_path / "two-figures.pdf", [(80, 80, 20, 20), (80, 80, 150, 20)])
+    calls = []; patch_transport(monkeypatch, calls)
+    def run(ctx, value):
+        return read_documents(ctx, [source(path)], {"ocr_version": OCR_VERSION}, create_ocr(ctx, {"provider": provider_options()}))
+    executor = Executor(tmp_path / "runtime", [NodeSpec("N1", "separate-ocr-test", run)], {"debug_capture": True})
+    rid = executor.create_run({})
+    state = executor.execute(rid)
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 2
+    assert [c["request"]["object_kind"] for c in calls] == ["pdf_region", "pdf_region"]

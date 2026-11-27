@@ -59,7 +59,7 @@ class _LiveTarget(_Strict):
                 return self
             box = self.bbox
             if (self.object_kind == "pdf_region" and box and len(box) == 4 and all(map(math.isfinite, box))
-                    and 0 <= box[0] < box[2] and 0 <= box[1] < box[3]
+                    and box[0] < box[2] and box[1] < box[3]
                     and re.fullmatch(prefix + r"/image\[\d+\]", self.locator)):
                 return self
         raise ValueError("Invalid tender OCR target.")
@@ -136,8 +136,10 @@ def _purchase_key(request: _Request, raster: dict) -> str:
     else:
         region = raster["region"]
         crop = None
-        if region is not None and region["bbox"] != [0.0, 0.0, *region["page_size"]]:
-            crop = [round(coord, 6) or 0 for coord in region["bbox"]]
+        if region is not None:
+            visible = region.get("clipped_bbox", region["bbox"])
+            if visible != [0.0, 0.0, *region["page_size"]]:
+                crop = [round(coord, 6) or 0 for coord in visible]
         location = {"page": request.page, "crop": crop}
     return digest({"source_sha256": request.sha256, "location": location})
 
