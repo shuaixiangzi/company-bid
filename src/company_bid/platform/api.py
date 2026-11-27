@@ -1,0 +1,497 @@
+"""FastAPI entry points for the M2 PostgreSQL service."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from time import monotonic
+from typing import Annotated, Literal
+from urllib.parse import quote
+from uuid import UUID, uuid4
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from ..observability import redact_payload
+from ..runtime import CheckpointInvalidError, ConfigurationChangedError, RuntimeContractError
+from .auth import SESSION_COOKIE, SESSION_DURATION, LoginGate, PasswordVerifier, SessionSigner, canonical_username
+from .db import Conflict, Database, NotFound
+from .observe import PlatformObserver, span_identity
+from .store import StagedRun
+
+
+def _normalized_id(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid identifier")
+    return UUID(value).hex
+
+
+OpaqueID = Annotated[str, BeforeValidator(_normalized_id)]
+NodeKey = Literal["N0", "N1", "N2", "N3", "N4", "N5", "N6"]
+Revision = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+CommandKey = Annotated[
+    str, Header(alias="Idempotency-Key", min_length=8, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$")
+]
+_MAX_REQUEST_SIZE = 16 * 1024
+_MAX_FIXTURE_SIZE = 1024 * 1024
+_DELIVERY_NAMES = {
+    "bid_docx": "投标文件.docx",
+    "issues_docx": "待补清单.docx",
+    "review_appendix_docx": "办理与诊断附录.docx",
+}
+_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+class RequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Login(RequestBody):
+    username: str = Field(min_length=1, max_length=80)
+    password: SecretStr = Field(min_length=1, max_length=128)
+
+
+class NewProject(RequestBody):
+    name: ProjectName
+
+
+class EditProject(NewProject):
+    expected_revision: Revision
+
+
+class StartRun(RequestBody):
+    fixture_id: OpaqueID
+    stop_after_node: NodeKey | None = None
+
+
+class RunCommand(RequestBody):
+    expected_revision: Revision
+
+
+class StepRun(RunCommand):
+    stop_after_node: NodeKey
+
+
+class Rerun(RunCommand):
+    from_node: NodeKey
+
+
+_ERRORS = {
+    400: "invalid_request",
+    401: "authentication_required",
+    403: "origin_rejected",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "request_too_large",
+    422: "invalid_request",
+    429: "login_rate_limited",
+    500: "service_error",
+}
+
+
+def _problem(status: int, detail: str | None = None) -> JSONResponse:
+    headers = {"Retry-After": "60"} if status == 429 else None
+    return JSONResponse({"detail": detail or _ERRORS[status]}, status_code=status, headers=headers)
+
+
+def _public_fields(row: dict, *fields: str) -> dict:
+    return {key: row[key] for key in fields if key in row}
+
+
+def _project_view(row: dict) -> dict:
+    return _public_fields(row, "project_id", "owner_user_id", "name", "status", "revision", "created_at", "updated_at")
+
+
+def _run_view(row: dict) -> dict:
+    view = _public_fields(
+        row, "project_id", "run_id", "job_id", "parent_run_id", "fork_from_node", "status", "revision",
+        "cursor", "pause_after", "cancel_requested_at", "error_code", "created_at", "updated_at",
+    )
+    keys = [node["key"] for node in row["node_manifest"]]
+    cursor = row["cursor"]
+    fork_node = row["fork_from_node"]
+    reused_count = keys.index(fork_node) if fork_node in keys else 0
+    view["current_node"] = keys[cursor] if cursor < len(keys) else None
+    view["nodes"] = [
+        {
+            "node_key": key,
+            "status": "succeeded" if index < cursor else row["status"] if index == cursor else "pending",
+            "reused": index < reused_count,
+        }
+        for index, key in enumerate(keys)
+    ]
+    return view
+
+
+def _artifact_view(row: dict) -> dict:
+    return _public_fields(row, "artifact_id", "role", "media_type", "sha256", "size_bytes")
+
+
+def _run_result(request: Request, row: dict) -> dict:
+    request.state.run = row
+    return _run_view(row)
+
+
+def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = None) -> str:
+    fingerprint = json.dumps(
+        {"action": action, "run_id": run_id, "body": body.model_dump(mode="json")},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(fingerprint).hexdigest()
+
+
+def _read_fixture(staging_root: Path, owner: str, fixture_id: str) -> dict:
+    source = staging_root / owner / f"{fixture_id}.json"
+    try:
+        if source.resolve(strict=True) != source or not source.is_file():
+            raise NotFound()
+        with source.open("rb") as handle:
+            raw = handle.read(_MAX_FIXTURE_SIZE + 1)
+    except (OSError, RuntimeError):
+        raise NotFound() from None
+    if len(raw) > _MAX_FIXTURE_SIZE:
+        raise HTTPException(422)
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError()
+        json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (UnicodeError, ValueError, RecursionError):
+        raise HTTPException(422) from None
+    return {"fixture_id": fixture_id, "fixture_sha256": hashlib.sha256(raw).hexdigest(), "fixture": redact_payload(payload)}
+
+
+def _origin_allowed(request: Request) -> bool:
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return True
+    fetch_site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    known_origin = f"{request.url.scheme}://{request.url.netloc}"
+    return fetch_site != "cross-site" and (origin is None or origin == known_origin)
+
+
+class _BoundedRequestBody:
+    def __init__(self, app) -> None:
+        self._app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        size = 0
+
+        async def bounded_receive():
+            nonlocal size
+            message = await receive()
+            size += len(message.get("body", b""))
+            if size > _MAX_REQUEST_SIZE:
+                raise HTTPException(413)
+            return message
+
+        await self._app(scope, bounded_receive, send)
+
+
+def create_app(
+    db: Database,
+    engine,
+    *,
+    staging_root: Path,
+    session_secret: bytes | str,
+    secure_cookies: bool = True,
+    observer: PlatformObserver | None = None,
+) -> FastAPI:
+    staging_root = Path(staging_root).resolve()
+    signer = SessionSigner(session_secret.encode("utf-8") if isinstance(session_secret, str) else session_secret)
+    cookie_name = f"__Host-{SESSION_COOKIE}" if secure_cookies else SESSION_COOKIE
+    verifier = PasswordVerifier()
+    login_gate = LoginGate()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        if observer is not None:
+            await run_in_threadpool(observer.close)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app.add_middleware(_BoundedRequestBody)
+
+    @app.middleware("http")
+    async def observe_request(request: Request, call_next):
+        request_id = uuid4()
+        request.state.run = {}
+        started = monotonic()
+
+        async def handle() -> Response:
+            try:
+                if not _origin_allowed(request):
+                    return _problem(403)
+                return await call_next(request)
+            except Exception:
+                return _problem(500)
+
+        if observer is None:
+            response = await handle()
+        else:
+            with observer.api_span(request_id) as span:
+                request.state.trace_ids = span_identity(span)
+                response = await handle()
+                route = request.scope.get("route")
+                await run_in_threadpool(
+                    observer.record_request,
+                    span=span,
+                    request_id=request_id,
+                    route=getattr(route, "name", "unmatched"),
+                    status=response.status_code,
+                    elapsed_ms=int((monotonic() - started) * 1000),
+                    run=request.state.run,
+                )
+        response.headers["X-Request-ID"] = str(request_id)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.exception_handler(NotFound)
+    async def missing(_request: Request, _error: NotFound):
+        return _problem(404)
+
+    @app.exception_handler(Conflict)
+    async def conflict(_request: Request, _error: Conflict):
+        return _problem(409)
+
+    @app.exception_handler(CheckpointInvalidError)
+    async def invalid_checkpoint(_request: Request, _error: CheckpointInvalidError):
+        return _problem(409, "checkpoint_invalid")
+
+    @app.exception_handler(ConfigurationChangedError)
+    async def invalid_fork(_request: Request, _error: ConfigurationChangedError):
+        return _problem(409, "fork_prefix_unavailable")
+
+    @app.exception_handler(RequestValidationError)
+    async def rejected_input(_request: Request, error: RequestValidationError):
+        invalid_path = any(entry["loc"][:1] == ("path",) for entry in error.errors())
+        return _problem(404 if invalid_path else 422)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_request: Request, error: StarletteHTTPException):
+        if error.status_code == 401 and error.detail == "invalid_credentials":
+            return _problem(401, "invalid_credentials")
+        return _problem(error.status_code if error.status_code in _ERRORS else 500)
+
+    def current_user(request: Request) -> dict:
+        user_id = signer.identify(request.cookies.get(cookie_name))
+        user = db.get_user(user_id.hex) if user_id is not None else None
+        if user is None or not user["active"]:
+            raise HTTPException(401)
+        return user
+
+    def administrator(actor: dict = Depends(current_user)) -> dict:
+        if actor["role"] != "superadmin":
+            raise NotFound()
+        return actor
+
+    def owned_project(project_id: str, actor: dict) -> dict:
+        row = db.get_project(actor["user_id"], project_id)
+        if row["owner_user_id"] != actor["user_id"]:
+            raise NotFound()
+        return row
+
+    @app.post("/auth/login")
+    def login(request: Request, body: Login, response: Response):
+        peer = request.client.host if request.client is not None else ""
+        with login_gate.attempt(peer) as permitted:
+            if not permitted:
+                raise HTTPException(429)
+            try:
+                username = canonical_username(body.username)
+            except ValueError:
+                username = None
+            user = db.find_user(username) if username is not None else None
+            password_hash = user["password_hash"] if user is not None and user["active"] else None
+            if not verifier.verify(body.password.get_secret_value(), password_hash):
+                raise HTTPException(401, "invalid_credentials")
+        response.set_cookie(
+            cookie_name, signer.issue(UUID(str(user["user_id"]))), max_age=SESSION_DURATION, path="/",
+            secure=secure_cookies, httponly=True, samesite="strict",
+        )
+        return _public_fields(user, "user_id", "username", "role")
+
+    @app.get("/auth/me")
+    def me(actor: dict = Depends(current_user)):
+        return _public_fields(actor, "user_id", "username", "role")
+
+    @app.post("/auth/logout", status_code=204)
+    def logout():
+        response = Response(status_code=204)
+        response.delete_cookie(cookie_name, path="/", secure=secure_cookies, httponly=True, samesite="strict")
+        return response
+
+    @app.post("/projects", status_code=201)
+    def new_project(body: NewProject, actor: dict = Depends(current_user)):
+        return _project_view(db.create_project(actor["user_id"], body.name))
+
+    @app.get("/projects")
+    def projects(actor: dict = Depends(current_user)):
+        return [_project_view(row) for row in db.list_projects(actor["user_id"])]
+
+    @app.get("/projects/{project_id}")
+    def project(project_id: OpaqueID, actor: dict = Depends(current_user)):
+        return _project_view(db.get_project(actor["user_id"], project_id))
+
+    @app.patch("/projects/{project_id}")
+    def edit_project(project_id: OpaqueID, body: EditProject, actor: dict = Depends(current_user)):
+        return _project_view(
+            db.update_project(actor["user_id"], project_id, name=body.name, expected_revision=body.expected_revision)
+        )
+
+    @app.delete("/projects/{project_id}", status_code=204)
+    def delete_project(
+        project_id: OpaqueID, expected_revision: Annotated[int, Query(ge=0, le=2**63 - 1)],
+        actor: dict = Depends(current_user),
+    ):
+        db.delete_project(actor["user_id"], project_id, expected_revision=expected_revision)
+        return Response(status_code=204)
+
+    @app.get("/projects/{project_id}/runs")
+    def runs(project_id: OpaqueID, actor: dict = Depends(current_user)):
+        return [_run_view(row) for row in db.list_runs(actor["user_id"], project_id)]
+
+    @app.post("/projects/{project_id}/runs", status_code=201)
+    def start(request: Request, project_id: OpaqueID, body: StartRun, key: CommandKey, actor: dict = Depends(current_user)):
+        owned_project(project_id, actor)
+        if body.stop_after_node is not None and actor["role"] != "superadmin":
+            raise NotFound()
+        request_hash = _command_fingerprint("start", body)
+        previous = db.command_replay(actor["user_id"], project_id, key, request_hash)
+        if previous is not None:
+            return _run_result(request, previous)
+        initial_input = _read_fixture(staging_root, actor["user_id"], body.fixture_id)
+        staged = engine.stage_new(initial_input)
+        trace_id, span_id = getattr(request.state, "trace_ids", (None, None))
+        return _run_result(request, db.create_run(
+            actor["user_id"], project_id, key, request_hash, state_ref=staged.state_ref,
+            state=staged.state, pause_after=body.stop_after_node, trace_id=trace_id, span_id=span_id,
+        ))
+
+    @app.get("/projects/{project_id}/runs/{run_id}")
+    def run(request: Request, project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(current_user)):
+        return _run_result(request, db.get_run(actor["user_id"], project_id, run_id))
+
+    @app.post("/projects/{project_id}/runs/{run_id}/cancel")
+    def cancel(
+        request: Request, project_id: OpaqueID, run_id: OpaqueID, body: RunCommand, key: CommandKey,
+        actor: dict = Depends(current_user),
+    ):
+        request_hash = _command_fingerprint("cancel", body, run_id)
+        return _run_result(request, db.cancel(
+            actor["user_id"], project_id, run_id, key, request_hash, expected_revision=body.expected_revision,
+        ))
+
+    @app.post("/projects/{project_id}/runs/{run_id}/resume")
+    def resume(
+        request: Request, project_id: OpaqueID, run_id: OpaqueID, body: RunCommand, key: CommandKey,
+        actor: dict = Depends(current_user),
+    ):
+        request_hash = _command_fingerprint("resume", body, run_id)
+        return _run_result(request, db.resume(
+            actor["user_id"], project_id, run_id, key, request_hash, expected_revision=body.expected_revision,
+        ))
+
+    @app.post("/projects/{project_id}/runs/{run_id}/step")
+    def step(
+        request: Request, project_id: OpaqueID, run_id: OpaqueID, body: StepRun, key: CommandKey,
+        actor: dict = Depends(administrator),
+    ):
+        request_hash = _command_fingerprint("step", body, run_id)
+        return _run_result(request, db.resume(
+            actor["user_id"], project_id, run_id, key, request_hash,
+            expected_revision=body.expected_revision, pause_after=body.stop_after_node,
+        ))
+
+    def fork_command(
+        request: Request, project_id: str, run_id: str, body: RunCommand, key: str, actor: dict,
+        action: str, stage: Callable[[], StagedRun],
+    ) -> dict:
+        owned_project(project_id, actor)
+        parent = db.get_run(actor["user_id"], project_id, run_id)
+        request_hash = _command_fingerprint(action, body, run_id)
+        previous = db.command_replay(actor["user_id"], project_id, key, request_hash)
+        if previous is not None:
+            return _run_result(request, previous)
+        if parent["revision"] != body.expected_revision:
+            raise Conflict()
+        staged = stage()
+        trace_id, span_id = getattr(request.state, "trace_ids", (None, None))
+        return _run_result(request, db.create_run(
+            actor["user_id"], project_id, key, request_hash, state_ref=staged.state_ref,
+            state=staged.state, expected_revision=body.expected_revision, trace_id=trace_id, span_id=span_id,
+        ))
+
+    @app.post("/projects/{project_id}/runs/{run_id}/rerun", status_code=201)
+    def rerun(
+        request: Request, project_id: OpaqueID, run_id: OpaqueID, body: Rerun, key: CommandKey,
+        actor: dict = Depends(current_user),
+    ):
+        return fork_command(
+            request, project_id, run_id, body, key, actor, "rerun", lambda: engine.stage_fork(run_id, body.from_node)
+        )
+
+    @app.post("/projects/{project_id}/runs/{run_id}/repair", status_code=201)
+    def repair(
+        request: Request, project_id: OpaqueID, run_id: OpaqueID, body: RunCommand, key: CommandKey,
+        actor: dict = Depends(current_user),
+    ):
+        try:
+            return fork_command(
+                request, project_id, run_id, body, key, actor, "repair", lambda: engine.stage_repair(run_id)
+            )
+        except RuntimeContractError:
+            return _problem(409, "repair_unavailable")
+
+    @app.get("/projects/{project_id}/runs/{run_id}/artifacts")
+    def artifacts(project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(current_user)):
+        rows = db.list_artifacts(actor["user_id"], project_id, run_id)
+        return [_artifact_view(row) for row in rows if row["role"] in _DELIVERY_NAMES]
+
+    @app.get("/projects/{project_id}/runs/{run_id}/artifacts/{artifact_id}")
+    def download(project_id: OpaqueID, run_id: OpaqueID, artifact_id: OpaqueID, actor: dict = Depends(current_user)):
+        row = db.get_artifact(actor["user_id"], project_id, run_id, artifact_id)
+        name = _DELIVERY_NAMES.get(row["role"])
+        if name is None:
+            raise NotFound()
+        filename = quote(name, safe="")
+        return Response(
+            engine.store.read_bytes(row), media_type=_DOCX,
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        )
+
+    @app.get("/projects/{project_id}/runs/{run_id}/diagnostics")
+    def diagnostics(project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(administrator)):
+        report = db.get_diagnostics(actor["user_id"], project_id, run_id)
+        report["observability"] = observer.health() if observer is not None else {"events": "disabled", "spans": "disabled"}
+        report["artifacts"] = [
+            _artifact_view(row) for row in db.list_artifacts(actor["user_id"], project_id, run_id, diagnostic=True)
+        ]
+        return jsonable_encoder(report)
+
+    @app.get("/projects/{project_id}/runs/{run_id}/diagnostics/artifacts/{artifact_id}")
+    def download_diagnostic(
+        project_id: OpaqueID, run_id: OpaqueID, artifact_id: OpaqueID, actor: dict = Depends(administrator),
+    ):
+        row = db.get_artifact(actor["user_id"], project_id, run_id, artifact_id, diagnostic=True)
+        return Response(
+            engine.store.read_bytes(row), media_type="application/octet-stream",
+            headers={"Content-Disposition": 'attachment; filename="diagnostic"'},
+        )
+
+    return app

@@ -1,0 +1,783 @@
+"""PostgreSQL authority for queued runs and immutable artifact references."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from hashlib import sha256
+from importlib.resources import files
+import math
+import re
+from uuid import uuid4
+
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from ..runtime import call_budget_summary
+from ..storage import digest, json_bytes
+
+
+SCHEMA = "company_bid_platform"
+_IDENTITY = r"[0-9a-f]{32}"
+_HASH = r"[0-9a-f]{64}"
+_TOKEN = r"[A-Za-z0-9_.:-]{1,100}"
+_RESULT_ROLES = {"bid_docx", "issues_docx", "review_appendix_docx"}
+_DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_MAX_AUTO_RETRIES = 2
+_PROJECT = """
+    SELECT p.*, CASE WHEN EXISTS (SELECT 1 FROM generation_runs r WHERE r.project_id = p.project_id)
+                    THEN 'with_runs' ELSE 'without_runs' END AS status
+    FROM projects p
+"""
+_RUN = """
+    SELECT r.run_id, r.project_id, r.parent_run_id, r.fork_from_node, r.config_hash,
+           r.initial_input_hash, r.node_manifest, r.trace_id, r.span_id, r.created_at,
+           j.job_id, j.status, j.revision, j.cursor, j.pause_after, j.fencing_token,
+           j.lease_expires_at, j.cancel_requested_at, j.error_code, j.updated_at,
+           jsonb_build_object('artifact_id', a.artifact_id, 'path', a.path, 'sha256', a.sha256,
+                              'size_bytes', a.size_bytes, 'media_type', a.media_type) AS state_ref
+    FROM generation_runs r
+    JOIN jobs j USING (project_id, run_id)
+    JOIN artifacts a ON a.artifact_id = j.state_artifact_id
+"""
+
+
+class NotFound(RuntimeError):
+    pass
+
+
+class Conflict(RuntimeError):
+    pass
+
+
+class LeaseLost(RuntimeError):
+    pass
+
+
+class CancelRequested(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Claim:
+    job_id: str
+    run_id: str
+    project_id: str
+    fencing_token: int
+    pause_after: str | None
+    state_ref: dict
+    trace_id: str | None = None
+    span_id: str | None = None
+
+
+def _match(value, pattern):
+    if not isinstance(value, str) or re.fullmatch(pattern, value) is None:
+        raise Conflict("Invalid platform metadata.")
+    return value
+
+
+def _optional(value, pattern):
+    return None if value is None else _match(value, pattern)
+
+
+def _number(value, minimum=0, maximum=2**63 - 1):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise Conflict("Invalid platform metadata number.")
+    return value
+
+
+def _interval(value):
+    if type(value) not in (int, float) or not 0 <= value <= 3600:
+        raise ValueError("Invalid queue interval.")
+    return value
+
+
+def _timestamp(value):
+    if not isinstance(value, str):
+        raise Conflict("Invalid attempt timestamp.")
+    try:
+        result = datetime.fromisoformat(value)
+    except ValueError:
+        raise Conflict("Invalid attempt timestamp.") from None
+    if result.utcoffset() is None:
+        raise Conflict("Attempt timestamps require a time zone.")
+    return result
+
+
+def _ref(reference):
+    if not isinstance(reference, dict):
+        raise Conflict("Invalid artifact reference.")
+    artifact_id = _match(reference.get("artifact_id"), _IDENTITY)
+    path = _match(reference.get("path"), rf"runs/{_IDENTITY}/artifacts/{artifact_id}-[A-Za-z0-9_.-]{{1,64}}")
+    return {"artifact_id": artifact_id, "path": path, "sha256": _match(reference.get("sha256"), _HASH),
+            "size_bytes": _number(reference.get("size_bytes")),
+            "media_type": _match(reference.get("media_type"), r"[A-Za-z0-9.+-]{1,32}/[A-Za-z0-9.+-]{1,90}")}
+
+
+def _state_ref(reference, state):
+    ref = _ref(reference)
+    body = json_bytes(state)
+    if (ref["path"] != f"runs/{state['run_id']}/artifacts/{ref['artifact_id']}-executor-state.json" or
+            ref["media_type"] != "application/json" or ref["size_bytes"] != len(body) or ref["sha256"] != sha256(body).hexdigest()):
+        raise Conflict("The immutable executor snapshot does not match its reference.")
+    return ref
+
+
+def _manifest(state):
+    source = state["node_manifest"]
+    if not isinstance(source, list) or not source:
+        raise Conflict("A frozen node manifest is required.")
+    manifest = []
+    for item in source:
+        keys = item.get("config_keys")
+        if keys is not None and not isinstance(keys, list):
+            raise Conflict("Invalid frozen node configuration keys.")
+        manifest.append({"key": _match(item["key"], _TOKEN), "version": _match(item["version"], _TOKEN),
+                         "config_keys": None if keys is None else [_match(key, _TOKEN) for key in keys]})
+    if len({item["key"] for item in manifest}) != len(manifest):
+        raise Conflict("Frozen node keys must be unique.")
+    return manifest
+
+
+def _cursor(state, manifest):
+    records = state["nodes"]
+    if not isinstance(records, list) or len(records) != len(manifest):
+        raise Conflict("Node state and the frozen manifest differ.")
+    cursor = _number(state["cursor"], maximum=len(manifest))
+    for index, (record, spec) in enumerate(zip(records, manifest, strict=True)):
+        if (record["key"] != spec["key"] or record["version"] != spec["version"]
+                or (record["status"] == "succeeded") != (index < cursor)):
+            raise Conflict("The successful checkpoint prefix is inconsistent.")
+    return cursor
+
+
+def _pause_node(pause_after, manifest, cursor):
+    if pause_after is not None and pause_after not in {item["key"] for item in manifest[cursor:]}:
+        raise Conflict("The pause node must be a pending node.")
+
+
+def _revision(actual, expected):
+    if actual != _number(expected):
+        raise Conflict("The revision has changed.")
+
+
+def _name(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 200 or "\x00" in value:
+        raise Conflict("Invalid project name.")
+    return value.strip()
+
+
+class Database:
+    def __init__(self, dsn: str):
+        if not isinstance(dsn, str):
+            raise ValueError("An explicit independent PostgreSQL database is required.")
+        try:
+            options = conninfo_to_dict(dsn)
+        except psycopg.ProgrammingError:
+            raise ValueError("Invalid PostgreSQL connection settings.") from None
+        # Require a literal database name before any connection. A nested URI,
+        # service override or libpq's implicit database fallback is ambiguous.
+        database = options.get("dbname", "")
+        if (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,62}", database) is None
+                or database.lower() == "ai_bid" or "service" in options):
+            raise ValueError("An explicit independent PostgreSQL database is required.")
+        self._dsn = dsn
+        self.database_name = database
+
+    def connect(self):
+        connection = psycopg.connect(self._dsn, dbname=self.database_name, row_factory=dict_row, autocommit=True)
+        try:
+            connection.execute("SET search_path TO company_bid_platform, pg_catalog")
+            connection.autocommit = False
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    @contextmanager
+    def _transaction(self):
+        with self.connect() as connection:
+            yield connection
+
+    def migrate(self):
+        directory = files(__package__).joinpath("migrations")
+        migrations = sorted((path for path in directory.iterdir() if re.fullmatch(r"\d{3}_[a-z_]+\.sql", path.name)),
+                            key=lambda path: path.name)
+        if not migrations:
+            raise RuntimeError("The platform migrations are unavailable.")
+        with self._transaction() as connection:
+            connection.execute("SELECT pg_advisory_xact_lock(1974162531, 2)")
+            connection.execute("CREATE SCHEMA IF NOT EXISTS company_bid_platform")
+            connection.execute("SET LOCAL search_path TO company_bid_platform, pg_catalog")
+            connection.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
+                version text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())""")
+            applied = {row["version"]: row["sha256"] for row in connection.execute("SELECT version, sha256 FROM schema_migrations")}
+            if not set(applied) <= {path.name for path in migrations}:
+                raise Conflict("An applied platform migration is unavailable in this build.")
+            for path in migrations:
+                source = path.read_bytes()
+                fingerprint = sha256(source).hexdigest()
+                if path.name in applied:
+                    if applied[path.name] != fingerprint:
+                        raise Conflict("An applied platform migration has changed.")
+                    continue
+                connection.execute(source.decode("utf-8"), prepare=False)
+                connection.execute("INSERT INTO schema_migrations (version, sha256) VALUES (%s, %s)", (path.name, fingerprint))
+
+    def create_user(self, username, password_hash, role="member"):
+        with self._transaction() as connection:
+            row = connection.execute("""INSERT INTO users (user_id, username, password_hash, role) VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (username) DO NOTHING RETURNING *""", (uuid4().hex, username, password_hash, role)).fetchone()
+            if row is None:
+                raise Conflict("The account name is unavailable.")
+            return row
+
+    def find_user(self, username):
+        with self._transaction() as connection:
+            return connection.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()
+
+    def get_user(self, user_id):
+        with self._transaction() as connection:
+            return connection.execute("SELECT * FROM users WHERE user_id = %s", (user_id,)).fetchone()
+
+    @staticmethod
+    def _actor(connection, actor_id, *, lock=False):
+        suffix = " FOR SHARE" if lock else ""
+        actor = connection.execute("SELECT user_id, role FROM users WHERE user_id = %s AND active" + suffix, (actor_id,)).fetchone()
+        if actor is None:
+            raise NotFound("Resource unavailable.")
+        return actor
+
+    def _project(self, connection, actor_id, project_id, *, write=False, admin=False):
+        actor = self._actor(connection, actor_id, lock=write or admin)
+        superadmin = actor["role"] == "superadmin"
+        if admin and not superadmin:
+            raise NotFound("Resource unavailable.")
+        # Serialize project commands without blocking the key-share locks that
+        # Worker transactions acquire when inserting project-scoped artifacts.
+        suffix = " FOR NO KEY UPDATE OF p" if write else ""
+        query = "SELECT p.* FROM projects p" if write else _PROJECT
+        row = connection.execute(query + " WHERE p.project_id = %s AND (p.owner_user_id = %s OR %s)" + suffix,
+                                 (project_id, actor_id, superadmin and not write)).fetchone()
+        if row is None:
+            raise NotFound("Resource unavailable.")
+        return row
+
+    @staticmethod
+    def _audit(connection, action, *, actor_id=None, project_id=None, run_id=None, token=None):
+        connection.execute("""INSERT INTO audit_events (action, actor_id, project_id, run_id, fencing_token)
+                              VALUES (%s, %s, %s, %s, %s)""", (action, actor_id, project_id, run_id, token))
+
+    def create_project(self, actor_id, name):
+        with self._transaction() as connection:
+            self._actor(connection, actor_id, lock=True)
+            row = connection.execute("INSERT INTO projects (project_id, owner_user_id, name) VALUES (%s, %s, %s) RETURNING *",
+                                     (uuid4().hex, actor_id, _name(name))).fetchone()
+            self._audit(connection, "project.created", actor_id=actor_id, project_id=row["project_id"])
+            return {**row, "status": "without_runs"}
+
+    def list_projects(self, actor_id):
+        with self._transaction() as connection:
+            actor = self._actor(connection, actor_id)
+            return connection.execute(_PROJECT + " WHERE (p.owner_user_id = %s OR %s) ORDER BY p.created_at, p.project_id",
+                                      (actor_id, actor["role"] == "superadmin")).fetchall()
+
+    def get_project(self, actor_id, project_id):
+        with self._transaction() as connection:
+            return self._project(connection, actor_id, project_id)
+
+    def update_project(self, actor_id, project_id, name, expected_revision):
+        with self._transaction() as connection:
+            project = self._project(connection, actor_id, project_id, write=True)
+            _revision(project["revision"], expected_revision)
+            connection.execute("""UPDATE projects SET name = %s, revision = revision + 1, updated_at = clock_timestamp()
+                                  WHERE project_id = %s""", (_name(name), project_id))
+            self._audit(connection, "project.updated", actor_id=actor_id, project_id=project_id)
+            return connection.execute(_PROJECT + " WHERE p.project_id = %s", (project_id,)).fetchone()
+
+    def delete_project(self, actor_id, project_id, expected_revision):
+        with self._transaction() as connection:
+            project = self._project(connection, actor_id, project_id, write=True)
+            _revision(project["revision"], expected_revision)
+            row = connection.execute("""DELETE FROM projects p WHERE project_id = %s
+                AND NOT EXISTS (SELECT 1 FROM generation_runs r WHERE r.project_id = p.project_id)
+                AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.project_id = p.project_id) RETURNING project_id""",
+                                     (project_id,)).fetchone()
+            if row is None:
+                raise Conflict("The project has retained inputs or run history.")
+            self._audit(connection, "project.deleted", actor_id=actor_id, project_id=project_id)
+
+    @staticmethod
+    def _run(connection, project_id, run_id):
+        row = connection.execute(_RUN + " WHERE r.project_id = %s AND r.run_id = %s", (project_id, run_id)).fetchone()
+        if row is None:
+            raise NotFound("Resource unavailable.")
+        return row
+
+    def list_runs(self, actor_id, project_id):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id)
+            return connection.execute(_RUN + " WHERE r.project_id = %s ORDER BY r.created_at, r.run_id", (project_id,)).fetchall()
+
+    def get_run(self, actor_id, project_id, run_id):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id)
+            return self._run(connection, project_id, run_id)
+
+    def state_ref(self, run_id):
+        with self._transaction() as connection:
+            row = connection.execute(_RUN + " WHERE r.run_id = %s", (run_id,)).fetchone()
+            if row is None:
+                raise NotFound("Resource unavailable.")
+            return row["state_ref"]
+
+    @staticmethod
+    def _replay(connection, actor_id, project_id, idempotency_key, request_hash):
+        if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200:
+            raise Conflict("An idempotency key is required.")
+        key_hash = sha256(idempotency_key.encode()).hexdigest()
+        _match(request_hash, _HASH)
+        row = connection.execute("""SELECT result_run_id, request_hash FROM command_keys
+                                    WHERE actor_id = %s AND project_id = %s AND key_hash = %s""",
+                                 (actor_id, project_id, key_hash)).fetchone()
+        if row and row["request_hash"] != request_hash:
+            raise Conflict("The idempotency key belongs to a different command.")
+        return key_hash, row["result_run_id"] if row else None
+
+    def command_replay(self, actor_id, project_id, idempotency_key, request_hash):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id, write=True)
+            _, replay = self._replay(connection, actor_id, project_id, idempotency_key, request_hash)
+            return self._run(connection, project_id, replay) if replay else None
+
+    @staticmethod
+    def _record_command(connection, actor_id, project_id, key_hash, request_hash, run_id):
+        connection.execute("""INSERT INTO command_keys (actor_id, project_id, key_hash, request_hash, result_run_id)
+                              VALUES (%s, %s, %s, %s, %s)""", (actor_id, project_id, key_hash, request_hash, run_id))
+
+    @staticmethod
+    def _locked_job(connection, project_id, run_id):
+        row = connection.execute("SELECT * FROM jobs WHERE project_id = %s AND run_id = %s FOR UPDATE", (project_id, run_id)).fetchone()
+        if row is None:
+            raise NotFound("Resource unavailable.")
+        return row
+
+    @staticmethod
+    def _register(connection, project_id, run_id, kind, reference):
+        ref = _ref(reference)
+        if ref["path"].split("/")[1] != run_id:
+            raise Conflict("The artifact has a different owning run.")
+        connection.execute("""INSERT INTO artifacts (artifact_id, project_id, run_id, kind, path, sha256, size_bytes, media_type)
+                              VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (artifact_id) DO NOTHING""",
+                           (ref["artifact_id"], project_id, run_id, kind, ref["path"], ref["sha256"], ref["size_bytes"], ref["media_type"]))
+        row = connection.execute("""SELECT project_id, run_id, kind, artifact_id, path, sha256, size_bytes, media_type
+                                     FROM artifacts WHERE artifact_id = %s""", (ref["artifact_id"],)).fetchone()
+        if row != {**ref, "project_id": project_id, "run_id": run_id, "kind": kind}:
+            raise Conflict("An immutable artifact reference has changed.")
+        return ref["artifact_id"]
+
+    def create_run(self, actor_id, project_id, idempotency_key, request_hash, *, state_ref, state,
+                   pause_after=None, expected_revision=None, trace_id=None, span_id=None):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id, write=True, admin=pause_after is not None)
+            key_hash, replay = self._replay(connection, actor_id, project_id, idempotency_key, request_hash)
+            if replay:
+                return self._run(connection, project_id, replay)
+            run_id = _match(state["run_id"], _IDENTITY)
+            manifest = _manifest(state)
+            cursor = _cursor(state, manifest)
+            parent_id = _optional(state.get("parent_run_id"), _IDENTITY)
+            fork_at = _optional(state.get("fork_from_node"), _TOKEN)
+            if (state["status"] != "queued" or state["execution_attempts"] or
+                    (parent_id is None and (cursor != 0 or expected_revision is not None or fork_at is not None))):
+                raise Conflict("A new run must start queued with a valid checkpoint prefix.")
+            if parent_id is not None:
+                parent = self._locked_job(connection, project_id, parent_id)
+                _revision(parent["revision"], expected_revision)
+                if cursor >= len(manifest) or cursor > parent["cursor"] or manifest[cursor]["key"] != fork_at:
+                    raise Conflict("The selected fork prefix is unavailable.")
+            _pause_node(pause_after, manifest, cursor)
+            initial = _ref(state["initial_input_ref"])
+            if initial["sha256"] != _match(state["initial_input_hash"], _HASH):
+                raise Conflict("The frozen input identity is inconsistent.")
+            self._register(connection, project_id, run_id, "initial_input", initial)
+            state_id = self._register(connection, project_id, run_id, "executor_state", _state_ref(state_ref, state))
+            config_hash = _match(state["config_hash"], _HASH)
+            if digest(state["execution_config"]) != config_hash:
+                raise Conflict("The frozen execution configuration identity is inconsistent.")
+            connection.execute("""INSERT INTO generation_runs (run_id, project_id, parent_run_id, fork_from_node, initial_input_artifact_id,
+                                  initial_input_hash, config_hash, node_manifest, trace_id, span_id)
+                                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                               (run_id, project_id, parent_id, fork_at, initial["artifact_id"], initial["sha256"],
+                                config_hash, Jsonb(manifest), _optional(trace_id, _IDENTITY),
+                                _optional(span_id, r"[0-9a-f]{16}")))
+            connection.execute("""INSERT INTO jobs (job_id, project_id, run_id, status, cursor, state_revision, state_artifact_id, pause_after)
+                                  VALUES (%s, %s, %s, 'queued', %s, %s, %s, %s)""",
+                               (uuid4().hex, project_id, run_id, cursor, _number(state["revision"]), state_id, pause_after))
+            self._checkpoints(connection, project_id, run_id, state, parent_id)
+            self._record_command(connection, actor_id, project_id, key_hash, request_hash, run_id)
+            self._audit(connection, "run.forked" if parent_id else "run.queued", actor_id=actor_id, project_id=project_id, run_id=run_id)
+            return self._run(connection, project_id, run_id)
+
+    def resume(self, actor_id, project_id, run_id, idempotency_key, request_hash, *, expected_revision, pause_after=None):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id, write=True, admin=pause_after is not None)
+            key_hash, replay = self._replay(connection, actor_id, project_id, idempotency_key, request_hash)
+            if replay:
+                return self._run(connection, project_id, replay)
+            job = self._locked_job(connection, project_id, run_id)
+            _revision(job["revision"], expected_revision)
+            if job["status"] not in {"failed", "paused_debug", "retry_wait"}:
+                raise Conflict("This run cannot be resumed in its current state.")
+            run = self._run(connection, project_id, run_id)
+            _pause_node(pause_after, run["node_manifest"], job["cursor"])
+            connection.execute("""UPDATE jobs SET status = 'queued', pause_after = %s, auto_retry_count = 0,
+                                  available_at = clock_timestamp(), error_code = NULL, revision = revision + 1,
+                                  updated_at = clock_timestamp() WHERE job_id = %s""", (pause_after, job["job_id"]))
+            self._record_command(connection, actor_id, project_id, key_hash, request_hash, run_id)
+            self._audit(connection, "run.resumed", actor_id=actor_id, project_id=project_id, run_id=run_id)
+            return self._run(connection, project_id, run_id)
+
+    def cancel(self, actor_id, project_id, run_id, idempotency_key, request_hash, *, expected_revision):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id, write=True)
+            key_hash, replay = self._replay(connection, actor_id, project_id, idempotency_key, request_hash)
+            if replay:
+                return self._run(connection, project_id, replay)
+            job = self._locked_job(connection, project_id, run_id)
+            if job["status"] not in {"succeeded", "cancelled"} and job["cancel_requested_at"] is None:
+                _revision(job["revision"], expected_revision)
+                connection.execute("""UPDATE jobs SET status = %s, cancel_requested_at = clock_timestamp(),
+                                      revision = revision + 1, updated_at = clock_timestamp() WHERE job_id = %s""",
+                                   ("running" if job["status"] == "running" else "cancelled", job["job_id"]))
+                self._audit(connection, "run.cancel_requested", actor_id=actor_id, project_id=project_id, run_id=run_id)
+            self._record_command(connection, actor_id, project_id, key_hash, request_hash, run_id)
+            return self._run(connection, project_id, run_id)
+
+    @staticmethod
+    def _close_attempt(connection, job, status, error_code=None):
+        identity = (job["run_id"], job["fencing_token"])
+        connection.execute("""UPDATE job_attempts SET status = %s, error_code = %s, ended_at = clock_timestamp()
+                              WHERE run_id = %s AND fencing_token = %s AND status = 'running'""",
+                           (status, error_code, *identity))
+        connection.execute("""UPDATE node_attempts SET status = 'interrupted', error_code = %s, ended_at = clock_timestamp()
+                              WHERE run_id = %s AND fencing_token = %s AND status = 'running'""",
+                           (error_code or "ATTEMPT_CLOSED", *identity))
+
+    def _release(self, connection, job, status, *, error_code=None, delay=0):
+        connection.execute("""UPDATE jobs SET status = %s, error_code = %s, worker_id = NULL, lease_expires_at = NULL,
+                              revision = revision + 1, updated_at = clock_timestamp(),
+                              available_at = clock_timestamp() + make_interval(secs => %s),
+                              auto_retry_count = auto_retry_count + %s WHERE job_id = %s""",
+                           (status, error_code, delay, int(status == "retry_wait"), job["job_id"]))
+        self._close_attempt(connection, job, status, error_code)
+        self._audit(connection, "run." + status, project_id=job["project_id"], run_id=job["run_id"], token=job["fencing_token"])
+
+    def claim(self, worker_id, lease_seconds):
+        _match(worker_id, _TOKEN)
+        lease_seconds = self._lease_duration(lease_seconds)
+        # Finish a bounded number of abandoned cancellations before returning.
+        # Each iteration releases its row lock before selecting another job.
+        for _ in range(8):
+            with self._transaction() as connection:
+                job = connection.execute("""SELECT j.* FROM jobs j
+                    WHERE (status IN ('queued', 'retry_wait') AND available_at <= clock_timestamp())
+                       OR (status = 'running' AND lease_expires_at <= clock_timestamp())
+                    ORDER BY CASE WHEN status = 'running' THEN lease_expires_at ELSE available_at END, created_at, job_id
+                    FOR UPDATE OF j SKIP LOCKED LIMIT 1""").fetchone()
+                if job is None:
+                    return None
+                if job["cancel_requested_at"] is not None:
+                    self._release(connection, job, "cancelled", error_code="CANCEL_REQUESTED")
+                    continue
+                if job["status"] == "running":
+                    self._close_attempt(connection, job, "lease_expired", "LEASE_EXPIRED")
+                    self._audit(connection, "run.lease_expired", project_id=job["project_id"],
+                                run_id=job["run_id"], token=job["fencing_token"])
+                token = job["fencing_token"] + 1
+                connection.execute("""UPDATE jobs SET status = 'running', worker_id = %s, fencing_token = %s,
+                                      lease_expires_at = clock_timestamp() + make_interval(secs => %s),
+                                      error_code = NULL, revision = revision + 1, updated_at = clock_timestamp()
+                                      WHERE job_id = %s""", (worker_id, token, lease_seconds, job["job_id"]))
+                connection.execute("""INSERT INTO job_attempts (run_id, fencing_token, worker_id, status)
+                                      VALUES (%s, %s, %s, 'running')""", (job["run_id"], token, worker_id))
+                self._audit(connection, "run.claimed", project_id=job["project_id"], run_id=job["run_id"], token=token)
+                run = self._run(connection, job["project_id"], job["run_id"])
+                return Claim(job["job_id"], job["run_id"], job["project_id"], token, job["pause_after"],
+                             run["state_ref"], run["trace_id"], run["span_id"])
+        return None
+
+    @staticmethod
+    def _lease_duration(seconds):
+        if not _interval(seconds):
+            raise ValueError("Invalid lease duration.")
+        return seconds
+
+    @staticmethod
+    def _fence(connection, claim, *, cancelling=False):
+        job = connection.execute("""SELECT * FROM jobs WHERE job_id = %s AND run_id = %s AND project_id = %s
+                                  FOR UPDATE""", (claim.job_id, claim.run_id, claim.project_id)).fetchone()
+        now = connection.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+        if (job is None or job["status"] != "running" or job["fencing_token"] != claim.fencing_token
+                or job["lease_expires_at"] <= now):
+            raise LeaseLost("The worker no longer holds the job lease.")
+        if job["cancel_requested_at"] is not None and not cancelling:
+            raise CancelRequested("Cancellation was requested.")
+        return job
+
+    def heartbeat(self, claim, lease_seconds):
+        seconds = self._lease_duration(lease_seconds)
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            connection.execute("UPDATE jobs SET lease_expires_at = clock_timestamp() + make_interval(secs => %s) WHERE job_id = %s",
+                               (seconds, claim.job_id))
+
+    def relinquish_cancelled(self, claim):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim, cancelling=True)
+            if job["cancel_requested_at"] is None:
+                raise Conflict("Cancellation has not been requested.")
+            self._release(connection, job, "cancelled", error_code="CANCEL_REQUESTED")
+
+    def _checkpoints(self, connection, project_id, run_id, state, parent_id):
+        expected = state["initial_input_hash"]
+        for index, record in enumerate(state["nodes"][:state["cursor"]]):
+            input_hash = _match(record["input_hash"], _HASH)
+            output_hash = _match(record["output_hash"], _HASH)
+            ref = _ref(record["output_ref"])
+            origin = ref["path"].split("/")[1]
+            reused = record.get("reused_from_run_id")
+            key, version = record["key"], record["version"]
+            if input_hash != expected:
+                raise Conflict("The checkpoint does not bind the prior output.")
+            expected = output_hash
+            if reused is None:
+                self._register(connection, project_id, run_id, "checkpoint", ref)
+                trace = record["attempts"][-1]
+            else:
+                source = connection.execute("""SELECT c.node_index, c.node_version, c.input_hash, c.output_hash,
+                        c.artifact_id, c.artifact_run_id, c.trace_id, c.span_id, a.path, a.sha256, a.size_bytes, a.media_type
+                    FROM node_checkpoints c JOIN artifacts a ON a.artifact_id = c.artifact_id
+                    WHERE c.run_id = %s AND c.project_id = %s AND c.node_key = %s""", (parent_id, project_id, key)).fetchone()
+                if (parent_id != reused or source is None or record.get("reused_from_artifact_id") != ref["artifact_id"] or
+                        source != {**ref, "artifact_run_id": origin, "node_index": index, "node_version": version,
+                                   "input_hash": input_hash, "output_hash": output_hash,
+                                   "trace_id": record["reused_trace"].get("trace_id"), "span_id": record["reused_trace"].get("span_id")}):
+                    raise Conflict("The fork does not reuse the parent's exact checkpoint.")
+                trace = source
+            trace_id = _optional(trace.get("trace_id"), _IDENTITY)
+            span_id = _optional(trace.get("span_id"), r"[0-9a-f]{16}")
+            fields = (index, version, input_hash, output_hash, origin, ref["artifact_id"], reused, trace_id, span_id)
+            row = connection.execute("""SELECT node_index, node_version, input_hash, output_hash, artifact_run_id,
+                                         artifact_id, reused_from_run_id, trace_id, span_id
+                                         FROM node_checkpoints WHERE run_id = %s AND node_key = %s""", (run_id, key)).fetchone()
+            if row is None:
+                connection.execute("""INSERT INTO node_checkpoints (project_id, run_id, node_key, node_index, node_version,
+                                      input_hash, output_hash, artifact_run_id, artifact_id, reused_from_run_id, trace_id, span_id)
+                                      VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                   (project_id, run_id, key, *fields))
+            elif tuple(row.values()) != fields:
+                raise Conflict("A successful node checkpoint is immutable.")
+
+    @staticmethod
+    def _execution_attempt(connection, job, state):
+        attempts = state["execution_attempts"]
+        mappings = {row["executor_attempt_id"]: row["fencing_token"] for row in connection.execute(
+            "SELECT executor_attempt_id, fencing_token FROM job_attempts WHERE run_id = %s AND executor_attempt_id IS NOT NULL",
+            (job["run_id"],))}
+        if not attempts:
+            return mappings
+        attempt = attempts[-1]
+        executor_id = _match(attempt["attempt_id"], _IDENTITY)
+        token = mappings.get(executor_id)
+        if token is None:
+            token = job["fencing_token"]
+            mappings[executor_id] = token
+        # A recovery can reconcile an already-written terminal checkpoint
+        # without a new local execution. Never rebind its previous attempt.
+        if token == job["fencing_token"]:
+            row = connection.execute("""UPDATE job_attempts SET executor_attempt_id = %s, trace_id = %s, span_id = %s,
+                                          trace_status = %s WHERE run_id = %s AND fencing_token = %s
+                                          AND (executor_attempt_id IS NULL OR executor_attempt_id = %s) RETURNING run_id""",
+                                       (executor_id, _optional(attempt.get("trace_id"), _IDENTITY),
+                                        _optional(attempt.get("span_id"), r"[0-9a-f]{16}"), attempt.get("trace_status"),
+                                        job["run_id"], token, executor_id)).fetchone()
+            if row is None:
+                raise Conflict("An executor attempt cannot change its lease identity.")
+        return mappings
+
+    @staticmethod
+    def _node_attempt(connection, job, token, record, attempt, *, unit=None):
+        attempt_id = _match(attempt["attempt_id"], _IDENTITY)
+        duration = attempt.get("duration_ms")
+        if duration is not None and (type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0):
+            raise Conflict("Invalid node attempt duration.")
+        row = connection.execute("""INSERT INTO node_attempts (run_id, attempt_id, fencing_token, node_key, node_version,
+                parent_node_attempt_id, unit_id, status, started_at, ended_at, duration_ms, input_hash, output_hash, trace_id, span_id, error_code)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (run_id, attempt_id) DO UPDATE SET status = EXCLUDED.status, ended_at = EXCLUDED.ended_at,
+                duration_ms = EXCLUDED.duration_ms, output_hash = EXCLUDED.output_hash, trace_id = EXCLUDED.trace_id,
+                span_id = EXCLUDED.span_id, error_code = EXCLUDED.error_code
+            WHERE node_attempts.status = 'running' AND node_attempts.fencing_token = EXCLUDED.fencing_token
+                  AND node_attempts.input_hash = EXCLUDED.input_hash RETURNING attempt_id""",
+            (job["run_id"], attempt_id, token, record["key"], record["version"],
+             _match(attempt["node_attempt_id"], _IDENTITY) if unit is not None else None, unit,
+             attempt["status"], _timestamp(attempt["started_at"]), _timestamp(attempt["ended_at"]) if attempt.get("ended_at") else None,
+             duration, _match(attempt["input_hash"], _HASH), _optional(attempt.get("output_hash"), _HASH),
+             _optional(attempt.get("trace_id"), _IDENTITY), _optional(attempt.get("span_id"), r"[0-9a-f]{16}"),
+             _optional(attempt.get("error_code"), r"[A-Z0-9_]{1,80}"))).fetchone()
+        return row is not None
+
+    def _attempts(self, connection, job, state):
+        mapping = self._execution_attempt(connection, job, state)
+        project_id, run_id = job["project_id"], job["run_id"]
+        for record in state["nodes"]:
+            if record.get("reused_from_run_id"):
+                continue
+            node_tokens = {}
+            for attempt in record["attempts"]:
+                token = mapping[attempt["job_attempt_id"]]
+                node_tokens[attempt["attempt_id"]] = token
+                if token != job["fencing_token"]:
+                    continue
+                self._node_attempt(connection, job, token, record, attempt)
+                for capture in attempt.get("captures", []):
+                    if capture.get("ref") is not None:
+                        self._register(connection, project_id, run_id, "capture", capture["ref"])
+            for unit_id, unit in record["units"].items():
+                _match(unit_id, _TOKEN)
+                self._register(connection, project_id, run_id, "unit_input", unit["input_ref"])
+                if unit["status"] == "succeeded":
+                    self._register(connection, project_id, run_id, "checkpoint", unit["output_ref"])
+                for attempt in unit["attempts"]:
+                    token = node_tokens[attempt["node_attempt_id"]]
+                    if token == job["fencing_token"]:
+                        self._node_attempt(connection, job, token, record, attempt, unit=unit_id)
+
+    @staticmethod
+    def _ledger(connection, run_id, state):
+        budget = state.get("call_budget", {})
+        call_budget_summary(budget)
+        for item in budget.get("reservations", []):
+            usage = item.get("usage", {})
+            connection.execute("""INSERT INTO provider_call_attempts (run_id, call_id, call_attempt, node_attempt_id, unit_attempt_id,
+                    reserved_at, estimated_upper_usd, settlement_status, known_usage_cost_estimate_usd,
+                    input_tokens, output_tokens, total_tokens, response_sha256)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (run_id, call_id, call_attempt) DO UPDATE SET settlement_status = EXCLUDED.settlement_status,
+                    known_usage_cost_estimate_usd = EXCLUDED.known_usage_cost_estimate_usd, input_tokens = EXCLUDED.input_tokens,
+                    output_tokens = EXCLUDED.output_tokens, total_tokens = EXCLUDED.total_tokens, response_sha256 = EXCLUDED.response_sha256
+                WHERE provider_call_attempts.settlement_status = 'reserved_unknown_actual_cost'
+                    AND provider_call_attempts.node_attempt_id = EXCLUDED.node_attempt_id
+                    AND provider_call_attempts.estimated_upper_usd = EXCLUDED.estimated_upper_usd""",
+                (run_id, item["call_id"], item["call_attempt"], item["node_attempt_id"], item.get("unit_attempt_id"),
+                 _timestamp(item["reserved_at"]), Decimal(item["estimated_upper_usd"]),
+                 item.get("settlement_status", "reserved_unknown_actual_cost"), item.get("known_usage_cost_estimate_usd"),
+                 usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens"), item.get("response_sha256")))
+
+    def _persist(self, connection, job, state_ref, state, status):
+        run = self._run(connection, job["project_id"], job["run_id"])
+        if (state["status"] != status or state["run_id"] != job["run_id"] or
+                state["config_hash"] != run["config_hash"] or state["initial_input_hash"] != run["initial_input_hash"] or
+                digest(state["execution_config"]) != run["config_hash"] or
+                state.get("parent_run_id") != run["parent_run_id"] or state.get("fork_from_node") != run["fork_from_node"] or
+                _manifest(state) != run["node_manifest"]):
+            raise Conflict("Executor state does not match the frozen run.")
+        cursor = _cursor(state, run["node_manifest"])
+        revision = _number(state["revision"])
+        if revision <= job["state_revision"] or cursor < job["cursor"]:
+            raise Conflict("Executor progress cannot rewind or replace a snapshot.")
+        if status == "succeeded" and cursor != len(run["node_manifest"]):
+            raise Conflict("All frozen nodes must succeed before publication.")
+        if status == "paused_debug" and (cursor == 0 or run["node_manifest"][cursor - 1]["key"] != job["pause_after"]):
+            raise Conflict("The pause does not match the requested checkpoint.")
+        state_id = self._register(connection, job["project_id"], job["run_id"], "executor_state", _state_ref(state_ref, state))
+        self._attempts(connection, job, state)
+        self._checkpoints(connection, job["project_id"], job["run_id"], state, run["parent_run_id"])
+        self._ledger(connection, job["run_id"], state)
+        connection.execute("""UPDATE jobs SET state_artifact_id = %s, state_revision = %s, cursor = %s,
+                              revision = revision + 1, updated_at = clock_timestamp() WHERE job_id = %s""",
+                           (state_id, revision, cursor, job["job_id"]))
+
+    def checkpoint(self, claim, state_ref, state):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim)
+            self._persist(connection, job, state_ref, state, "running")
+
+    def pause(self, claim, state_ref, state):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim)
+            self._persist(connection, job, state_ref, state, "paused_debug")
+            self._release(connection, job, "paused_debug")
+
+    def finish(self, claim, state_ref, state, results):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim)
+            if not isinstance(results, dict) or set(results) != _RESULT_ROLES or state.get("artifact_scope", "standard") != "standard":
+                raise Conflict("Publication requires a complete standard result package.")
+            refs = {role: _ref(reference) for role, reference in results.items()}
+            if (len({ref["artifact_id"] for ref in refs.values()}) != len(_RESULT_ROLES) or
+                    any(ref["media_type"] != _DOCX_MEDIA_TYPE or ref["size_bytes"] == 0 for ref in refs.values())):
+                raise Conflict("The result package contains an invalid Word reference.")
+            self._persist(connection, job, state_ref, state, "succeeded")
+            for role, reference in sorted(refs.items()):
+                artifact_id = self._register(connection, claim.project_id, claim.run_id, "result", reference)
+                connection.execute("INSERT INTO run_results (project_id, run_id, role, artifact_id) VALUES (%s, %s, %s, %s)",
+                                   (claim.project_id, claim.run_id, role, artifact_id))
+            self._release(connection, job, "succeeded")
+
+    def fail(self, claim, error_code, *, state_ref=None, state=None, retry_delay_seconds=None):
+        with self._transaction() as connection:
+            job = self._fence(connection, claim)
+            _match(error_code, r"[A-Z0-9_]{1,80}")
+            if (state_ref is None) != (state is None):
+                raise Conflict("A failed snapshot must include its artifact reference.")
+            if state is not None:
+                self._persist(connection, job, state_ref, state, "failed")
+            retry = retry_delay_seconds is not None and job["auto_retry_count"] < _MAX_AUTO_RETRIES
+            delay = _interval(retry_delay_seconds) if retry_delay_seconds is not None else 0
+            self._release(connection, job, "retry_wait" if retry else "failed", error_code=error_code, delay=delay)
+
+    _RESULT_SELECT = """SELECT a.artifact_id, a.path, a.sha256, a.size_bytes, a.media_type, x.role
+                        FROM run_results x JOIN artifacts a USING (artifact_id)
+                        JOIN jobs j ON j.project_id = x.project_id AND j.run_id = x.run_id
+                        WHERE j.status = 'succeeded' AND x.project_id = %s AND x.run_id = %s"""
+    _DIAGNOSTIC_SELECT = """SELECT a.artifact_id, a.path, a.sha256, a.size_bytes, a.media_type, a.kind AS role
+                            FROM artifacts a WHERE a.project_id = %s AND a.run_id = %s
+                            AND a.kind IN ('capture', 'checkpoint', 'initial_input', 'unit_input')"""
+
+    def list_artifacts(self, actor_id, project_id, run_id, *, diagnostic=False):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id, admin=diagnostic)
+            self._run(connection, project_id, run_id)
+            query = self._DIAGNOSTIC_SELECT if diagnostic else self._RESULT_SELECT
+            rows = connection.execute(query + " ORDER BY role, a.artifact_id", (project_id, run_id)).fetchall()
+            if diagnostic:
+                self._audit(connection, "diagnostics.listed", actor_id=actor_id, project_id=project_id, run_id=run_id)
+            return rows
+
+    def get_artifact(self, actor_id, project_id, run_id, artifact_id, *, diagnostic=False):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id, admin=diagnostic)
+            query = self._DIAGNOSTIC_SELECT if diagnostic else self._RESULT_SELECT
+            row = connection.execute(query + " AND a.artifact_id = %s", (project_id, run_id, artifact_id)).fetchone()
+            if row is None:
+                raise NotFound("Resource unavailable.")
+            if diagnostic:
+                self._audit(connection, "diagnostics.downloaded", actor_id=actor_id, project_id=project_id, run_id=run_id)
+            return row
+
+    def get_diagnostics(self, actor_id, project_id, run_id):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id, admin=True)
+            self._run(connection, project_id, run_id)
+            tables = {"job_attempts": "fencing_token", "node_attempts": "started_at, attempt_id",
+                      "node_checkpoints": "node_index", "provider_call_attempts": "reserved_at, call_id, call_attempt"}
+            result = {table: connection.execute(f"SELECT * FROM {table} WHERE run_id = %s ORDER BY {order}", (run_id,)).fetchall()
+                      for table, order in tables.items()}
+            self._audit(connection, "diagnostics.viewed", actor_id=actor_id, project_id=project_id, run_id=run_id)
+            return result

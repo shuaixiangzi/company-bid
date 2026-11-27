@@ -1,6 +1,6 @@
 # M2～M5 平台化交付路线图
 
-适用阶段：在 [12 号总计划](12-generalization-and-m15-exit-plan.md) 的 Phase C 盲测达标、M1.5 核心流水线冻结后立即启动。
+用户批准 M1.5 在 `809038d` 带条件毕业后启动本路线。历史盲测结果和尾项见 [架构复核决定](09-full-chain-migration.md#架构复核后的带条件毕业决定)。M2 的启动与验证见 [运行底座](16-m2-runtime.md)。
 设计基线严格沿用 [02-product-scope.md](02-product-scope.md)、[04-architecture.md](04-architecture.md)、[05-observability-and-debugging.md](05-observability-and-debugging.md) 与 [06-delivery-plan.md](06-delivery-plan.md) 已确认的产品边界：
 - **固定单公司**，2～3 名同事各自操作自己的项目和标书，超管可查看全部与调试诊断；
 - **不做**多公司/公司主体核验、在线 Word/目录编辑、逐章人工审批、多轮通用 Agent 平台、Redis/Celery/独立向量库集群；

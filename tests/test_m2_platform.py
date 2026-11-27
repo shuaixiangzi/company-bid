@@ -1,0 +1,531 @@
+"""Acceptance tests against the isolated PostgreSQL database supplied by the caller."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
+from io import BytesIO
+from multiprocessing import get_context
+import json
+import os
+import re
+import threading
+import time
+from uuid import uuid4
+from zipfile import ZipFile
+
+import pytest
+
+from company_bid.storage import LocalStore
+
+
+@pytest.fixture
+def platform(tmp_path, monkeypatch):
+    dsn = os.environ.get("COMPANY_BID_M2_TEST_DSN")
+    if not dsn:
+        pytest.skip("Set COMPANY_BID_M2_TEST_DSN to an isolated M2 test database")
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+    from company_bid.platform.db import Database
+    from company_bid.platform.engine import Engine
+
+    base = Database(dsn)
+    assert base.database_name.startswith("company_bid_m2_test")
+    database = "company_bid_m2_test_" + uuid4().hex
+    name = sql.Identifier(database)
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute(sql.SQL("CREATE DATABASE {}").format(name))
+    try:
+        isolated_dsn = make_conninfo(dsn, dbname=database)
+        monkeypatch.setenv("COMPANY_BID_M2_TEST_DSN", isolated_dsn)
+        db = Database(isolated_dsn)
+        db.migrate()
+        engine = Engine(db, tmp_path / "store")
+        yield db, engine, tmp_path
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            connection.execute(sql.SQL("DROP DATABASE {}").format(name))
+
+
+def _command(client, route, payload, key=None):
+    return client.post(route, json=payload, headers={"Idempotency-Key": key or uuid4().hex})
+
+
+def _login(app, db, role="member"):
+    from fastapi.testclient import TestClient
+    from argon2 import PasswordHasher
+
+    name = "fixture_" + uuid4().hex
+    password = uuid4().hex
+    user = db.create_user(name, PasswordHasher().hash(password), role)
+    client = TestClient(app, base_url="https://testserver", headers={"Origin": "https://testserver"})
+    login = client.post("/auth/login", json={"username": name, "password": password})
+    assert login.status_code == 200
+    assert "HttpOnly" in login.headers["set-cookie"] and "Secure" in login.headers["set-cookie"]
+    return user, client
+
+
+def _project(client):
+    response = client.post("/projects", json={"name": "Deterministic source fixture"})
+    assert response.status_code in (200, 201), response.text
+    return response.json()["project_id"]
+
+
+def _fixture(staging, owner, body=None):
+    token = uuid4().hex
+    path = staging / str(owner) / f"{token}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(body if body is not None else {"source": "synthetic"}, ensure_ascii=False),
+                    encoding="utf-8")
+    return token
+
+
+def _request_run(client, project, fixture, idem=None):
+    response = _command(client, f"/projects/{project}/runs", {"fixture_id": fixture}, idem)
+    assert response.status_code in (200, 201, 202), response.text
+    return response.json()
+
+
+def _run_route(project, run_id):
+    return f"/projects/{project}/runs/{run_id}"
+
+
+def _view(client, route):
+    response = client.get(route)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _items(data):
+    return data["items"] if isinstance(data, dict) else data
+
+
+def _worker(db, engine, worker_id="fixture-worker", **kwargs):
+    from company_bid.platform.worker import Worker
+
+    return Worker(db, engine, worker_id, **kwargs)
+
+
+@contextmanager
+def _schema(db):
+    with db.connect() as connection:
+        connection.execute("SET LOCAL search_path TO company_bid_platform, pg_catalog")
+        yield connection
+
+
+@pytest.fixture
+def web(platform):
+    from company_bid.platform.api import create_app
+    from company_bid.platform.observe import PlatformObserver
+
+    db, engine, path = platform
+    staging = path / "staging"
+    observer = PlatformObserver(path / "observability" / "api")
+    app = create_app(db, engine, staging_root=staging, session_secret=uuid4().hex + uuid4().hex,
+                     observer=observer)
+    try:
+        yield db, engine, path, staging, app
+    finally:
+        observer.close()
+
+
+def _replace_handler(engine, node_key, transform):
+    nodes = list(engine.nodes)
+    index = next(i for i, node in enumerate(nodes) if node.key == node_key)
+    nodes[index] = replace(nodes[index], handler=transform(nodes[index].handler))
+    return nodes
+
+
+def _crash_or_recover_n3(handler, *, crash):
+    def wrapper(context, value):
+        def compute():
+            if not crash:
+                raise AssertionError("A committed N3 unit must not be executed twice")
+            return {"checkpoint": "before_process_exit"}
+
+        assert context.run_unit("acceptance-n3-prefix", {"input": value}, compute) == {
+            "checkpoint": "before_process_exit"
+        }
+        if crash:
+            os._exit(73)
+        return handler(context, value)
+    return wrapper
+
+
+def _crash_worker_process(dsn, root):
+    from company_bid.platform.db import Database
+    from company_bid.platform.engine import Engine
+
+    database = Database(dsn)
+    base = Engine(database, root)
+    nodes = _replace_handler(base, "N3", lambda handler: _crash_or_recover_n3(handler, crash=True))
+    _worker(database, Engine(database, root, nodes=nodes), "crashed-worker",
+            lease_seconds=2, heartbeat_seconds=0.25).run_once()
+
+
+def _poll_claim(worker, timeout=12):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if worker.run_once():
+            return
+        time.sleep(0.1)
+    pytest.fail("A replacement worker did not claim the expired job")
+
+
+def test_postgresql_migrations_and_connection_guard(platform):
+    from company_bid.platform.db import Database
+
+    db, _, _ = platform
+    with pytest.raises(ValueError):
+        Database("host=127.0.0.1 port=1 dbname=ai_bid")
+    db.migrate()
+    with _schema(db) as connection:
+        schema = connection.execute("SELECT current_schema() AS name").fetchone()["name"]
+        tables = {row["table_name"] for row in connection.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = %s", (schema,)
+        )}
+        assert {"users", "projects", "generation_runs", "jobs", "job_attempts", "node_attempts",
+                "artifacts", "audit_events"} <= tables
+        assert connection.execute("SHOW server_version").fetchone()["server_version"]
+
+
+def test_process_crash_recovers_n3_and_reuses_committed_unit(web):
+    from company_bid.platform.engine import Engine
+
+    db, engine, path, stage, app = web
+    user, client = _login(app, db)
+    project = _project(client)
+    created = _request_run(client, project, _fixture(stage, user["user_id"]))
+    run_id = created["run_id"]
+    root = path / "store"
+    process = get_context("spawn").Process(
+        target=_crash_worker_process, args=(os.environ["COMPANY_BID_M2_TEST_DSN"], root)
+    )
+    process.start()
+    try:
+        process.join(18)
+        assert process.exitcode == 73
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+
+    before = _view(client, _run_route(project, run_id))
+    assert before["status"] == "running"
+    nodes = _replace_handler(engine, "N3", lambda handler: _crash_or_recover_n3(handler, crash=False))
+    replacement = _worker(db, Engine(db, root, nodes=nodes), "replacement-worker")
+    _poll_claim(replacement)
+    assert _view(client, _run_route(project, run_id))["status"] == "succeeded"
+    with _schema(db) as connection:
+        attempts = list(connection.execute(
+            "SELECT node_key, unit_id, status, input_hash, output_hash FROM node_attempts WHERE run_id = %s",
+            (run_id,),
+        ))
+        for node in ("N0", "N1", "N2"):
+            assert sum(a["node_key"] == node and not a["unit_id"] and a["status"] == "succeeded"
+                       for a in attempts) == 1
+        unit = [a for a in attempts if a["node_key"] == "N3" and a["unit_id"] == "acceptance-n3-prefix"]
+        assert len(unit) == 1 and unit[0]["status"] == "succeeded" and unit[0]["output_hash"]
+        assert any(a["node_key"] == "N3" and a["status"] == "interrupted" for a in attempts)
+
+
+def test_expired_worker_cannot_checkpoint_or_publish(web):
+    from company_bid.platform.db import LeaseLost
+
+    db, engine, path, stage, app = web
+    user, client = _login(app, db)
+    project = _project(client)
+    run_id = _request_run(client, project, _fixture(stage, user["user_id"]))["run_id"]
+    old = db.claim("old-worker", 1)
+    assert old.run_id == run_id
+    state = LocalStore(path / "store").read_json(old.state_ref)
+    timeout = time.monotonic() + 8
+    fresh = None
+    while fresh is None and time.monotonic() < timeout:
+        fresh = db.claim("replacement-worker", 30)
+        if fresh is None:
+            time.sleep(0.1)
+    assert fresh and fresh.run_id == run_id and fresh.fencing_token == old.fencing_token + 1
+    with pytest.raises(LeaseLost):
+        db.checkpoint(old, old.state_ref, state)
+    with pytest.raises(LeaseLost):
+        db.finish(old, old.state_ref, state, {})
+    with _schema(db) as connection:
+        count = connection.execute(
+            "SELECT count(*) AS n FROM run_results WHERE run_id = %s",
+            (run_id,),
+        ).fetchone()["n"]
+    assert count == 0
+    route = _run_route(project, run_id)
+    cancelled = _command(client, route + "/cancel", {"expected_revision": _view(client, route)["revision"]})
+    assert cancelled.status_code in (200, 202)
+    db.relinquish_cancelled(fresh)
+    assert _view(client, route)["status"] == "cancelled"
+
+
+def test_retry_wait_is_not_claimed_early(web):
+    db, engine, _, stage, app = web
+    user, client = _login(app, db)
+    project = _project(client)
+    run = _request_run(client, project, _fixture(stage, user["user_id"]))["run_id"]
+    first = db.claim("first-worker", 30)
+    assert first is not None and first.run_id == run
+    db.fail(first, "SIMULATED_RETRY_WAIT", retry_delay_seconds=1.5)
+    route = _run_route(project, run)
+    state = _view(client, route)
+    assert state["status"] == "retry_wait" and state["error_code"] == "SIMULATED_RETRY_WAIT"
+    replacement = _worker(db, engine, "retry-worker")
+    assert not replacement.run_once()
+    _poll_claim(replacement)
+    assert _view(client, route)["status"] == "succeeded"
+    with _schema(db) as connection:
+        attempts = list(connection.execute(
+            "SELECT fencing_token, status FROM job_attempts WHERE run_id = %s ORDER BY fencing_token", (run,)
+        ))
+    assert attempts == [{"fencing_token": first.fencing_token, "status": "retry_wait"},
+                        {"fencing_token": first.fencing_token + 1, "status": "succeeded"}]
+
+
+@pytest.mark.parametrize("cancel_first", [True, False, None], ids=["cancel-wins", "publish-wins", "simultaneous"])
+def test_cancel_and_atomic_publish_with_concurrent_transactions(web, cancel_first):
+    from company_bid.platform.engine import Engine
+
+    db, engine, path, stage, app = web
+    user, client = _login(app, db)
+    project = _project(client)
+    run_id = _request_run(client, project, _fixture(stage, user["user_id"]))["run_id"]
+    route = _run_route(project, run_id)
+    ready = threading.Event()
+    release = threading.Event()
+
+    def block_after_render(handler):
+        def wrapped(context, value):
+            result = handler(context, value)
+            ready.set()
+            if not release.wait(12):
+                raise AssertionError("Test did not release the final render checkpoint")
+            return result
+        return wrapped
+
+    nodes = _replace_handler(engine, "N6", block_after_render)
+    worker = _worker(db, Engine(db, path / "store", nodes=nodes))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future = executor.submit(worker.run_once)
+        try:
+            assert ready.wait(12)
+            if cancel_first is True:
+                cancellation = executor.submit(_command, client, route + "/cancel",
+                                               {"expected_revision": _view(client, route)["revision"]})
+                assert cancellation.result(10).status_code in (200, 202)
+                release.set()
+            elif cancel_first is None:
+                payload = {"expected_revision": _view(client, route)["revision"]}
+                join = threading.Barrier(2)
+
+                def simultaneous_cancel():
+                    join.wait(5)
+                    return _command(client, route + "/cancel", payload)
+
+                cancellation = executor.submit(simultaneous_cancel)
+                join.wait(5)
+                release.set()
+                assert cancellation.result(10).status_code in (200, 202, 409)
+            else:
+                release.set()
+            assert future.result(15)
+            if cancel_first is False:
+                cancellation = _command(client, route + "/cancel", {"expected_revision": _view(client, route)["revision"]})
+                assert cancellation.status_code in (200, 409)
+        finally:
+            release.set()
+
+    status = _view(client, route)["status"]
+    outputs = _items(_view(client, route + "/artifacts"))
+    if cancel_first is not None:
+        assert status == ("cancelled" if cancel_first else "succeeded")
+    assert status in {"cancelled", "succeeded"}
+    assert len(outputs) == (0 if status == "cancelled" else 3)
+    with _schema(db) as connection:
+        published = connection.execute(
+            "SELECT count(*) AS n FROM run_results WHERE run_id = %s",
+            (run_id,),
+        ).fetchone()["n"]
+    assert published == len(outputs)
+
+
+def test_idempotent_create_cancel_resume_and_immutable_child(web):
+    from company_bid.platform.engine import Engine
+
+    db, engine, path, stage, app = web
+    user, client = _login(app, db)
+    project = _project(client)
+    fixture = _fixture(stage, user["user_id"])
+    key = uuid4().hex
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(_request_run, client, project, fixture, key) for _ in range(2)]
+        first, second = [future.result(20) for future in futures]
+    run = first["run_id"]
+    assert run == second["run_id"]
+    route = _run_route(project, run)
+
+    def fail(_):
+        def handler(context, value):
+            raise RuntimeError("simulated controlled N3 failure")
+        return handler
+
+    failing = Engine(db, path / "store", nodes=_replace_handler(engine, "N3", fail))
+    assert _worker(db, failing).run_once()
+    state = _view(client, route)
+    assert state["status"] == "failed"
+    payload = {"expected_revision": state["revision"]}
+    resume_key = uuid4().hex
+    a = _command(client, route + "/resume", payload, resume_key)
+    b = _command(client, route + "/resume", payload, resume_key)
+    assert a.status_code in (200, 202) and a.json() == b.json()
+    assert _worker(db, engine).run_once()
+    state = _view(client, route)
+    assert state["status"] == "succeeded"
+    files = _items(_view(client, route + "/artifacts"))
+    target = route + "/artifacts/" + files[0]["artifact_id"]
+    before = client.get(target)
+    assert before.status_code == 200
+
+    fork = _command(client, route + "/rerun", {"from_node": "N3", "expected_revision": state["revision"]})
+    assert fork.status_code in (200, 201, 202), fork.text
+    child = fork.json()["run_id"]
+    assert child != run
+    assert _worker(db, engine).run_once()
+    assert _view(client, _run_route(project, child))["status"] == "succeeded"
+    assert client.get(target).content == before.content
+    with _schema(db) as connection:
+        count = connection.execute("SELECT count(*) AS n FROM jobs WHERE run_id = %s", (run,)).fetchone()["n"]
+        reused = list(connection.execute(
+            "SELECT node_key, reused_from_run_id FROM node_checkpoints WHERE run_id = %s ORDER BY node_index",
+            (child,),
+        ))
+    assert count == 1
+    assert [row["node_key"] for row in reused] == [f"N{i}" for i in range(7)]
+    assert [row["reused_from_run_id"] for row in reused] == [run] * 3 + [None] * 4
+
+    to_cancel = _request_run(client, project, fixture)["run_id"]
+    cancel_route = _run_route(project, to_cancel)
+    payload = {"expected_revision": _view(client, cancel_route)["revision"]}
+    cancel_key = uuid4().hex
+    a = _command(client, cancel_route + "/cancel", payload, cancel_key)
+    b = _command(client, cancel_route + "/cancel", payload, cancel_key)
+    assert a.status_code in (200, 202) and a.json() == b.json()
+    assert _view(client, cancel_route)["status"] == "cancelled"
+
+
+def test_owner_isolation_and_admin_read_only_access(web):
+    db, engine, _, stage, app = web
+    _, client = _login(app, db)
+    bob, other = _login(app, db)
+    _, admin = _login(app, db, "superadmin")
+    own = _project(client)
+    foreign = _project(other)
+    token = _fixture(stage, bob["user_id"])
+    created = _request_run(other, foreign, token)
+    run = created["run_id"]
+    route = _run_route(foreign, run)
+    assert _worker(db, engine).run_once()
+    artifact = _items(_view(other, route + "/artifacts"))[0]["artifact_id"]
+    revision = _view(other, route)["revision"]
+    projects = _items(_view(client, "/projects"))
+    assert own in {p["project_id"] for p in projects} and foreign not in {p["project_id"] for p in projects}
+    absent = client.get(f"/projects/{uuid4().hex}")
+    assert absent.status_code == 404
+    for forbidden in (f"/projects/{foreign}", f"/projects/{foreign}/runs", route, route + "/artifacts",
+                      route + "/artifacts/" + artifact, _run_route(own, run), route + "/diagnostics"):
+        response = client.get(forbidden)
+        assert response.status_code == 404 and response.json() == absent.json()
+    for action, body in (("cancel", {"expected_revision": revision}),
+                         ("resume", {"expected_revision": revision}),
+                         ("rerun", {"expected_revision": revision, "from_node": "N2"})):
+        response = _command(client, route + "/" + action, body)
+        assert response.status_code == 404 and response.json() == absent.json()
+        assert _command(admin, route + "/" + action, body).status_code == 404
+    assert _command(client, f"/projects/{own}/runs", {"fixture_id": token}).status_code == 404
+    assert other.get(route + "/diagnostics").status_code == 404
+    assert _view(admin, route)["status"] == "succeeded"
+    assert admin.get(route + "/diagnostics").status_code == 200
+
+
+def test_superadmin_pause_resume_and_project_crud(web):
+    db, engine, _, stage, app = web
+    user, admin = _login(app, db, "superadmin")
+    project = _project(admin)
+    url = f"/projects/{project}"
+    detail = _view(admin, url)
+    assert detail["status"] == "without_runs"
+    edited = admin.patch(url, json={"name": "Updated fixture project", "expected_revision": detail["revision"]})
+    assert edited.status_code == 200 and edited.json()["name"] == "Updated fixture project"
+    temporary = _project(admin)
+    temp_url = f"/projects/{temporary}"
+    removed = admin.delete(temp_url, params={"expected_revision": _view(admin, temp_url)["revision"]})
+    assert removed.status_code in (200, 204) and admin.get(temp_url).status_code == 404
+    fixture = _fixture(stage, user["user_id"])
+    created = _command(admin, url + "/runs", {"fixture_id": fixture, "stop_after_node": "N3"})
+    assert created.status_code in (200, 201, 202), created.text
+    run = created.json()["run_id"]
+    assert _view(admin, url)["status"] == "with_runs"
+    run_url = _run_route(project, run)
+    assert _worker(db, engine).run_once()
+    paused = _view(admin, run_url)
+    assert paused["status"] == "paused_debug" and paused["cursor"] == 4
+    assert not _items(_view(admin, run_url + "/artifacts"))
+    step = _command(admin, run_url + "/step",
+                    {"expected_revision": paused["revision"], "stop_after_node": "N4"})
+    assert step.status_code in (200, 202)
+    assert _worker(db, engine).run_once()
+    paused = _view(admin, run_url)
+    assert paused["status"] == "paused_debug" and paused["cursor"] == 5
+    continued = _command(admin, run_url + "/resume", {"expected_revision": paused["revision"]})
+    assert continued.status_code in (200, 202)
+    assert _worker(db, engine).run_once()
+    assert _view(admin, run_url)["status"] == "succeeded"
+    assert len(_items(_view(admin, run_url + "/artifacts"))) == 3
+
+
+def test_canaries_remain_in_controlled_artifacts_only(web, capsys, caplog):
+    db, engine, path, stage, app = web
+    user, client = _login(app, db)
+    project = _project(client)
+    kinds = ("tender", "company_material", "prompt", "response", "api_key")
+    markers = {kind: "m2_canary_" + kind + "_" + uuid4().hex for kind in kinds}
+    fixture = _fixture(stage, user["user_id"], markers)
+    run_id = _request_run(client, project, fixture)["run_id"]
+    route = _run_route(project, run_id)
+    assert _worker(db, engine).run_once()
+    responses = [client.get(route), client.get(route + "/artifacts"), client.get(route + "/diagnostics"),
+                 _command(client, f"/projects/{project}/runs",
+                          {"fixture_id": fixture, "api_key": markers["api_key"]})]
+    assert [response.status_code for response in responses] == [200, 200, 404, 422]
+    assert client.get("/auth/me").status_code == 200
+    for item in _items(responses[1].json()):
+        download = client.get(route + "/artifacts/" + item["artifact_id"])
+        assert download.status_code == 200
+        with ZipFile(BytesIO(download.content)) as docx:
+            assert docx.testzip() is None
+            assert all(marker.encode() not in docx.read(entry)
+                       for entry in docx.namelist() for marker in markers.values())
+    output = capsys.readouterr()
+    ordinary = [output.out, output.err, caplog.text, *(response.text for response in responses)]
+    ordinary_files = [p for p in path.rglob("*") if p.is_file() and p.suffix in (".log", ".jsonl")]
+    for file in ordinary_files:
+        ordinary.append(file.read_text(encoding="utf-8"))
+    assert any(p.name == "spans.jsonl" for p in ordinary_files)
+    assert any(p.name == "events.jsonl" for p in ordinary_files)
+    assert all(marker not in text for text in ordinary for marker in markers.values())
+    immutable = [p.read_bytes() for p in (path / "store").glob(f"runs/{run_id}/artifacts/*.json")]
+    for kind in kinds[:-1]:
+        assert any(markers[kind].encode() in file for file in immutable)
+    assert all(markers["api_key"].encode() not in file for file in immutable)
+    with _schema(db) as connection:
+        tables = connection.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+        )
+        table_names = [row["table_name"] for row in tables]
+        for name in table_names:
+            assert re.fullmatch("[a-z_]+", name)
+            values = "\n".join(str(row) for row in connection.execute(f'SELECT * FROM "{name}"'))
+            assert all(marker not in values for marker in markers.values())

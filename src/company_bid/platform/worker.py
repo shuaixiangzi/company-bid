@@ -1,0 +1,181 @@
+"""Independent M2 Worker for PostgreSQL-fenced Executor runs."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from argparse import ArgumentParser
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from threading import Event, Thread
+from uuid import uuid4
+
+import psycopg
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
+
+from ..observability import ObservabilityWriteError, utc_now
+from ..runtime import _safe_error
+from .db import CancelRequested, Claim, Database, LeaseLost
+from .engine import Engine
+from .store import AttemptStopped, FencedStore, LeaseGuard
+
+
+def _process_event(event: str, code: str) -> None:
+    print(json.dumps({"time": utc_now(), "event": event, "error_code": code}), file=sys.stderr, flush=True)
+
+
+def _enqueue_trace(claim: Claim):
+    if not claim.trace_id or not claim.span_id:
+        return nullcontext()
+    context = SpanContext(int(claim.trace_id, 16), int(claim.span_id, 16), is_remote=True,
+                          trace_flags=TraceFlags(TraceFlags.SAMPLED))
+    return use_span(NonRecordingSpan(context), end_on_exit=False)
+
+
+class Worker:
+    def __init__(self, db: Database, engine: Engine, worker_id: str, *,
+                 lease_seconds: float = 30, heartbeat_seconds: float | None = None):
+        interval = lease_seconds / 3 if heartbeat_seconds is None else heartbeat_seconds
+        if not 0 < interval < lease_seconds:
+            raise ValueError("The heartbeat interval must be shorter than the positive lease duration.")
+        self.db, self.engine, self.worker_id = db, engine, worker_id
+        self.lease_seconds, self.heartbeat_seconds = lease_seconds, interval
+
+    @contextmanager
+    def _heartbeat(self, claim: Claim, guard: LeaseGuard):
+        done = Event()
+
+        def renew():
+            while not done.wait(self.heartbeat_seconds):
+                try:
+                    self.db.heartbeat(claim, self.lease_seconds)
+                except Exception as exc:
+                    guard.stop(exc)
+                    return
+
+        heart = Thread(target=renew, name="company-bid-lease-heartbeat", daemon=True)
+        heart.start()
+        try:
+            yield
+        finally:
+            done.set()
+            heart.join(timeout=self.heartbeat_seconds)
+
+    @staticmethod
+    def _event(store: FencedStore, name: str, metadata: dict | None = None) -> None:
+        try:
+            store.event(name, metadata)
+        except ObservabilityWriteError:
+            _process_event("worker.event_write_failed", "OBSERVABILITY_WRITE_FAILED")
+
+    def _aborted(self, store: FencedStore, exc: BaseException | None) -> None:
+        if isinstance(exc, CancelRequested):
+            try:
+                self.db.relinquish_cancelled(store.claim)
+            except LeaseLost:
+                self._event(store, "job.lease_lost", {"error_code": "LEASE_LOST"})
+            except psycopg.Error:
+                self._event(store, "job.persistence_uncertain", {"error_code": "DATABASE_UNAVAILABLE"})
+            else:
+                self._event(store, "job.cancelled", {"status": "cancelled"})
+        elif isinstance(exc, LeaseLost):
+            self._event(store, "job.lease_lost", {"error_code": "LEASE_LOST"})
+        elif isinstance(exc, psycopg.Error) or exc is None:
+            self._event(store, "job.persistence_uncertain", {"error_code": "DATABASE_UNAVAILABLE"})
+        else:
+            self._fail(store, _safe_error(exc)["error_code"])
+
+    def _fail(self, store: FencedStore, code: str) -> None:
+        try:
+            self.db.fail(store.claim, code)
+        except (CancelRequested, LeaseLost, psycopg.Error) as exc:
+            self._aborted(store, exc)
+        else:
+            self._event(store, "job.failed", {"error_code": code, "status": "failed"})
+
+    def _terminal_events(self, store: FencedStore, state: dict) -> None:
+        status = store.terminal_status
+        if status == "failed":
+            self._event(store, "job.failed", {"error_code": state["error_code"], "status": "failed"})
+            return
+        node = state["nodes"][state["cursor"] - 1]
+        attempt = node["attempts"][-1] if node["attempts"] else node.get("reused_trace", {})
+        metadata = {"node_key": node["key"], "node_version": node["version"],
+                    "node_attempt_id": attempt.get("attempt_id"), "job_attempt_id": attempt.get("job_attempt_id"),
+                    "trace_id": attempt.get("trace_id"), "span_id": attempt.get("span_id"),
+                    "input_hash": node["input_hash"], "output_hash": node["output_hash"],
+                    "artifact_id": node["output_ref"]["artifact_id"], "duration_ms": attempt.get("duration_ms"),
+                    "status": status}
+        self._event(store, "node.checkpointed", metadata)
+        self._event(store, "artifact.published" if status == "succeeded" else "node.paused", metadata)
+
+    def run_once(self) -> bool:
+        claim = self.db.claim(self.worker_id, self.lease_seconds)
+        if claim is None:
+            return False
+
+        guard = LeaseGuard()
+        executor, store = self.engine.for_claim(claim, guard)
+        self._event(store, "worker.claimed", {"status": "running", "trace_id": claim.trace_id, "span_id": claim.span_id})
+        with self._heartbeat(claim, guard), _enqueue_trace(claim):
+            try:
+                state = self.engine.execute_claim(executor, store)
+            except AttemptStopped as exc:
+                self._aborted(store, exc.__cause__)
+            except (CancelRequested, LeaseLost, psycopg.Error) as exc:
+                self._aborted(store, exc)
+            except Exception as exc:
+                if store.terminal_status is None:
+                    if guard.stopped.is_set():
+                        self._aborted(store, guard.reason)
+                    else:
+                        self._fail(store, _safe_error(exc)["error_code"])
+                elif store.terminal_status == "failed":
+                    self._event(store, "job.failed", {**_safe_error(exc), "status": "failed"})
+                else:
+                    self._event(store, "worker.executor_stopped", _safe_error(exc))
+            else:
+                if store.terminal_status is None:
+                    self._fail(store, "EXECUTOR_INCOMPLETE")
+                else:
+                    self._terminal_events(store, state)
+        return True
+
+    def run_forever(self, *, idle_seconds: float = 0.5) -> None:
+        idle = Event()
+        while True:
+            try:
+                if self.run_once():
+                    continue
+            except psycopg.Error:
+                _process_event("worker.poll_failed", "DATABASE_UNAVAILABLE")
+            idle.wait(idle_seconds)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = ArgumentParser(description="Run the offline company-bid M2 Worker.")
+    parser.add_argument("--once", action="store_true", help="Process one available job and exit.")
+    parser.add_argument("--id", default=uuid4().hex)
+    args = parser.parse_args(argv)
+    dsn = os.environ.get("COMPANY_BID_M2_DSN")
+    root = os.environ.get("COMPANY_BID_M2_ROOT")
+    if not dsn or not root:
+        parser.error("Set COMPANY_BID_M2_DSN and COMPANY_BID_M2_ROOT before starting the Worker.")
+    try:
+        db = Database(dsn)
+        worker = Worker(db, Engine(db, Path(root)), args.id)
+        if args.once:
+            worker.run_once()
+        else:
+            worker.run_forever()
+    except (ValueError, OSError, psycopg.Error):
+        _process_event("worker.start_failed", "WORKER_START_FAILED")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
