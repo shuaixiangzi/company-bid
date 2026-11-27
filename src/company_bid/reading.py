@@ -733,8 +733,53 @@ def _pdf_table(source, page, table, locator, *, assignment=None, transformations
                   column_widths=[xs[i + 1] - xs[i] for i in range(len(xs) - 1)], bbox=list(table.bbox))
 
 
+_SYMBOL_FONT_RE = re.compile(r"^(?:[A-Z]{6}\+)?Symbol(?:MT)?(?:,(?:Bold|Italic|BoldItalic))?$")
+# Official Adobe Symbol Encoding mapped into Microsoft Symbol PUA (U+F020..U+F0FE).
+# Restricted strictly to Symbol/SymbolMT fonts; Wingdings and unknown fonts still fail closed.
+_STANDARD_SYMBOL_PUA: dict[int, str] = {
+    0xF020: " ", 0xF021: "!", 0xF022: "\u2200", 0xF023: "#", 0xF024: "\u2203", 0xF025: "%",
+    0xF026: "&", 0xF027: "\u220d", 0xF028: "(", 0xF029: ")", 0xF02A: "\u2217", 0xF02B: "+",
+    0xF02C: ",", 0xF02D: "\u2212", 0xF02E: ".", 0xF02F: "/",
+    **{0xF030 + i: str(i) for i in range(10)},
+    0xF03A: ":", 0xF03B: ";", 0xF03C: "<", 0xF03D: "=", 0xF03E: ">", 0xF03F: "?",
+    0xF040: "\u2245",
+    0xF041: "\u0391", 0xF042: "\u0392", 0xF043: "\u03a7", 0xF044: "\u0394", 0xF045: "\u0395",
+    0xF046: "\u03a6", 0xF047: "\u0393", 0xF048: "\u0397", 0xF049: "\u0399", 0xF04A: "\u03d1",
+    0xF04B: "\u039a", 0xF04C: "\u039b", 0xF04D: "\u039c", 0xF04E: "\u039d", 0xF04F: "\u039f",
+    0xF050: "\u03a0", 0xF051: "\u0398", 0xF052: "\u03a1", 0xF053: "\u03a3", 0xF054: "\u03a4",
+    0xF055: "\u03a5", 0xF056: "\u03c2", 0xF057: "\u03a9", 0xF058: "\u039e", 0xF059: "\u03a8",
+    0xF05A: "\u0396",
+    0xF05B: "[", 0xF05C: "\u2234", 0xF05D: "]", 0xF05E: "\u22a5", 0xF05F: "_",
+    0xF061: "\u03b1", 0xF062: "\u03b2", 0xF063: "\u03c7", 0xF064: "\u03b4", 0xF065: "\u03b5",
+    0xF066: "\u03c6", 0xF067: "\u03b3", 0xF068: "\u03b7", 0xF069: "\u03b9", 0xF06A: "\u03d5",
+    0xF06B: "\u03ba", 0xF06C: "\u03bb", 0xF06D: "\u03bc", 0xF06E: "\u03bd", 0xF06F: "\u03bf",
+    0xF070: "\u03c0", 0xF071: "\u03b8", 0xF072: "\u03c1", 0xF073: "\u03c3", 0xF074: "\u03c4",
+    0xF075: "\u03c5", 0xF076: "\u03d6", 0xF077: "\u03c9", 0xF078: "\u03be", 0xF079: "\u03c8",
+    0xF07A: "\u03b6",
+    0xF07B: "{", 0xF07C: "|", 0xF07D: "}", 0xF07E: "\u223c",
+    0xF0A0: "\u20ac", 0xF0A1: "\u03d2", 0xF0A2: "\u2032", 0xF0A3: "\u2264", 0xF0A4: "\u2044",
+    0xF0A5: "\u221e", 0xF0A6: "\u0192", 0xF0AB: "\u2194", 0xF0AC: "\u2190", 0xF0AD: "\u2191",
+    0xF0AE: "\u2192", 0xF0AF: "\u2193",
+    0xF0B0: "\u00b0", 0xF0B1: "\u00b1", 0xF0B2: "\u2033", 0xF0B3: "\u2265", 0xF0B4: "\u00d7",
+    0xF0B5: "\u221d", 0xF0B6: "\u2202", 0xF0B7: "\u2022", 0xF0B8: "\u00f7", 0xF0B9: "\u2260",
+    0xF0BA: "\u2261", 0xF0BB: "\u2248", 0xF0BC: "\u2026",
+    0xF0C5: "\u2297", 0xF0C6: "\u2295", 0xF0C7: "\u2205", 0xF0C8: "\u2229", 0xF0C9: "\u222a",
+    0xF0CA: "\u2283", 0xF0CB: "\u2287", 0xF0CC: "\u2284", 0xF0CD: "\u2282", 0xF0CE: "\u2286",
+    0xF0CF: "\u2208", 0xF0D0: "\u2209", 0xF0D1: "\u2220", 0xF0D2: "\u2207", 0xF0D5: "\u220f",
+    0xF0D6: "\u221a", 0xF0D7: "\u22c5", 0xF0D8: "\u00ac", 0xF0D9: "\u2227", 0xF0DA: "\u2228",
+    0xF0DB: "\u21d4", 0xF0DC: "\u21d0", 0xF0DD: "\u21d1", 0xF0DE: "\u21d2", 0xF0DF: "\u21d3",
+    0xF0E1: "\u27e8", 0xF0E5: "\u2211", 0xF0F1: "\u27e9", 0xF0F2: "\u222b",
+}
+
+
+def _standard_symbol_replacement(font: str, symbol: str) -> str | None:
+    if _SYMBOL_FONT_RE.fullmatch(font):
+        return _STANDARD_SYMBOL_PUA.get(ord(symbol))
+    return None
+
+
 def _map_pdf_glyphs(source, page, number, config, coverage):
-    """Interpret only explicitly scoped glyphs in memory; original bytes stay unchanged."""
+    """Interpret only explicitly scoped glyphs or standard SymbolMT PUA in memory; original bytes stay unchanged."""
     for char in page.chars:
         text = str(char.get("text", ""))
         font = str(char.get("fontname", ""))
@@ -749,6 +794,11 @@ def _map_pdf_glyphs(source, page, number, config, coverage):
                 result.append(rule.replacement)
                 coverage.transformations.append({"kind": "glyph_map", "source_sha256": source.sha256,
                     **location, "original_symbol": symbol, "replacement": rule.replacement, "reason": rule.reason})
+            elif (mapped := _standard_symbol_replacement(font, symbol)) is not None:
+                result.append(mapped)
+                coverage.transformations.append({"kind": "standard_symbol_font_map", "source_sha256": source.sha256,
+                    **location, "original_symbol": symbol, "replacement": mapped,
+                    "reason": "Adobe Symbol Encoding PUA in Symbol/SymbolMT font"})
             else:
                 result.append(symbol)
                 if unicodedata.category(symbol) == "Co":

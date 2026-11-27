@@ -313,6 +313,18 @@ def test_full_page_ocr_replaces_native_text_instead_of_double_counting(tmp_path)
     assert unit.coverage.origin == "ocr"
 
 
+def test_standard_symbol_mt_pua_decodes_natively_while_wingdings_still_requires_ocr(tmp_path):
+    path = pdf(tmp_path / "symbol.pdf", [text("Native")]);document = SourceDocument.model_validate(source(path))
+    unit = _read_pdf_page(document, GlyphPage(symbol="\uf03d", font="TZCMBP+SymbolMT"), 1, ReadingConfig(), None)
+    assert unit.coverage.status == "read"
+    assert unit.coverage.unmapped_glyphs == []
+    assert unit.blocks[0].text == "="
+    assert unit.coverage.transformations[0]["kind"] == "standard_symbol_font_map"
+    assert unit.coverage.transformations[0]["codepoint"] == "U+F03D"
+    with pytest.raises(ReadingFailure, match="OCR_REQUIRED"):
+        _read_pdf_page(document, GlyphPage(symbol="\uf03d", font="FAAAFE+Wingdings2"), 1, ReadingConfig(), None)
+
+
 def test_ignore_cannot_carry_over_to_changed_bytes_same_source_id(tmp_path):
     old = pdf(tmp_path / "old.pdf", ["IMAGE"]);new = pdf(tmp_path / "new.pdf", ["IMAGE", ""])
     config = {"ignored_objects": {source(old)["sha256"] + "::SRC-1::pdf/page[1]/image[0]": "Decorative in old source only"}}
