@@ -389,3 +389,63 @@ def test_default_ocr_timeout_budget_and_missing_credentials_stop_at_n1(tmp_path,
     if scenario == "timeout":
         resumed = executor.resume(run_id)
         assert resumed["error_code"] == "OCR_PURCHASE_ALREADY_RESERVED" and len(calls) == 1
+
+
+def test_native_pdf_vector_diagram_page_image_only_ocr_degrades_for_human_check(tmp_path, monkeypatch):
+    # A native PDF page with page-number/caption text plus a vector-annotated screenshot
+    # triggers full-page OCR (`pdf/page[1]/vector-content`). When official OCR confirms
+    # only non-text image regions, automatic runs degrade with an explicit human check
+    # rather than aborting the whole tender, while 0-text raster pages stay hard-stop.
+    from company_bid.format_review import ocr_review_findings
+
+    baseline = native_pdf(tmp_path / "vector-diagram.pdf", ["IMAGE"])
+    writer = PdfWriter(clone_from=baseline)
+    page = writer.pages[0]
+    commands = (
+        text("44", 145, 20)
+        + " q 220 0 0 150 40 45 cm /Im1 Do Q"
+        + " 1 0 0 RG 2 w 50 100 m 80 120 180 120 220 100 c S"
+    )
+    page["/Contents"].set_data(commands.encode("ascii"))
+    path = tmp_path / "vector-diagram-native.pdf"
+    writer.write(path)
+    raw = json_bytes(payload(region("", "image")))
+    calls = stub(monkeypatch, raw)
+
+    executor, run_id, state = run_n1(tmp_path, path)
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    unit, = units(executor, run_id)
+    assert unit["coverage"]["status"] == "read"
+    assert not unit["coverage"]["unread_objects"]
+    assert unit["coverage"]["error_code"] is None
+    assert "PAGE_OCR_NON_TEXT_UNCONFIRMED:pdf/page[1]/vector-content:OCR_IMAGE_ONLY_UNCONFIRMED" in unit["coverage"]["warnings"]
+    assert any(
+        t.get("kind") == "ocr_page_non_text_degraded"
+        and t.get("locator") == "pdf/page[1]/vector-content"
+        and t.get("disposition") == "needs_human_source_check"
+        for t in unit["coverage"]["transformations"]
+    )
+    findings = ocr_review_findings(executor.output(run_id)["documents"], offset=0)
+    assert len(findings) == 1
+    assert findings[0]["ocr_review"]["page"] == 1
+    assert findings[0]["ocr_review"]["non_text_page_count"] == 1
+
+
+def test_native_pdf_large_screenshot_region_image_only_ocr_degrades_for_human_check(tmp_path, monkeypatch):
+    baseline = native_pdf(tmp_path / "large-shot.pdf", ["IMAGE"])
+    writer = PdfWriter(clone_from=baseline)
+    page = writer.pages[0]
+    commands = text("44", 145, 20) + " q 240 0 0 170 30 35 cm /Im1 Do Q"
+    page["/Contents"].set_data(commands.encode("ascii"))
+    path = tmp_path / "large-shot-native.pdf"
+    writer.write(path)
+    calls = stub(monkeypatch, json_bytes(payload(region("", "image"))))
+
+    executor, run_id, state = run_n1(tmp_path, path)
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    unit, = units(executor, run_id)
+    assert unit["coverage"]["status"] == "read"
+    assert not unit["coverage"]["unread_objects"]
+    assert "LOCAL_IMAGE_OCR_UNCONFIRMED:pdf/page[1]/image[0]:OCR_IMAGE_ONLY_UNCONFIRMED" in unit["coverage"]["warnings"]

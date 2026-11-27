@@ -577,9 +577,19 @@ def _resolve_unread(source, unit, config, ocr, requests, reviews=None, *,
                 unit.coverage.transformations.append({"kind": "pdf_renderer_confirmed_blank", "locator": locator})
                 unit.coverage.unread_objects.clear()
                 continue
+            if (allow_local_ocr_degradation and kind == "pdf_page"
+                    and exc.code == "OCR_IMAGE_ONLY_UNCONFIRMED"
+                    and (unit.coverage.native_text_chars > 0 or unit.coverage.table_count > 0)
+                    and not unit.coverage.unmapped_glyphs):
+                unit.coverage.transformations.append({"kind": "ocr_page_non_text_degraded", "locator": locator,
+                                                      "error_code": exc.code, "disposition": "needs_human_source_check"})
+                unit.coverage.warnings.append(f"PAGE_OCR_NON_TEXT_UNCONFIRMED:{locator}:{exc.code}")
+                unit.coverage.unread_objects.clear()
+                continue
             if allow_local_ocr_degradation and kind == "pdf_region" and exc.code in _DEGRADABLE_LOCAL_IMAGE_OCR_ERRORS and (
                     (unit.coverage.native_text_chars > 0 or unit.coverage.table_count > 0)
-                    and _is_local_pdf_region(request.get("bbox"), page_bounds)):
+                    and (_is_local_pdf_region(request.get("bbox"), page_bounds)
+                         or (exc.code == "OCR_IMAGE_ONLY_UNCONFIRMED" and not unit.coverage.unmapped_glyphs))):
                 unit.coverage.transformations.append({"kind": "ocr_local_image_degraded", "locator": locator,
                                                       "error_code": exc.code, "disposition": "needs_human_source_check"})
                 unit.coverage.warnings.append(f"LOCAL_IMAGE_OCR_UNCONFIRMED:{locator}:{exc.code}")
