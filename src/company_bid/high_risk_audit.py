@@ -418,9 +418,8 @@ def _located_items(values, blocks, scope, allowed_parts=None, *, batch=None, rej
     return items
 
 
-def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings):
-    items = []
-    for payload in requests:
+def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings, *, concurrency: int = 1):
+    def prepare_batch(payload):
         batch = payload["batch"]
         unit_id = f"{AUDIT_UNIT}-extract-{batch:02d}"
         selected = {(row[0], row[3], row[4]) for row in payload["sources"]}
@@ -430,8 +429,22 @@ def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings)
             _located_items(candidate.items, blocks, scope, selected, rejected=[])
             return candidate.model_dump(mode="json")
 
-        checkpoint = ctx.run_unit(unit_id, {"producer_version": AUDIT_VERSION, "request_sha256": digest(payload)},
-                                  lambda: validate(call_json(ctx, EXTRACT_TASK, unit_id, payload, validate)))
+        def run(node_ctx):
+            return node_ctx.run_unit(
+                unit_id,
+                {"producer_version": AUDIT_VERSION, "request_sha256": digest(payload)},
+                lambda: validate(call_json(node_ctx, EXTRACT_TASK, unit_id, payload, validate)),
+            )
+
+        return batch, unit_id, selected, run
+
+    prepared = [prepare_batch(payload) for payload in requests]
+    if concurrency >= 2 and len(prepared) >= 2 and callable(getattr(ctx, "run_parallel_units", None)):
+        checkpoints = ctx.run_parallel_units([(unit_id, run) for _, unit_id, _, run in prepared], concurrency)
+    else:
+        checkpoints = [run(ctx) for _, _, _, run in prepared]
+    items = []
+    for (batch, _, selected, _), checkpoint in zip(prepared, checkpoints, strict=True):
         items.extend(_located_items(_strict(_Checklist, checkpoint).items, blocks, scope, selected,
                                     batch=batch, rejected=rejected, warnings=warnings))
     return items
@@ -759,8 +772,9 @@ def _merge_source_passes(items, structured):
 
 
 def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_json=None, annotated_items=None, verify=False,
-                        safe_skips=None) -> dict:
+                        safe_skips=None, concurrency: int = 1) -> dict:
     """Audit frozen tender requirements after deriving an independent source checklist."""
+    _require(type(concurrency) is int and 1 <= concurrency <= MAX_EXTRACT_CALLS, "HIGH_RISK_AUDIT_CONCURRENCY_INVALID")
     blocks = _index_source(parsed)
     hard_business_scope = set()
     scope, scope_fallback, excluded = _scope(blocks, document_map, safe_skips=safe_skips,
@@ -785,7 +799,7 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
         if annotations is not None:
             items = _located_items(annotations.items, blocks, scope, rejected=rejected, warnings=warnings)
         elif call_json is not None:
-            items = _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings)
+            items = _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings, concurrency=concurrency)
         else:
             items = _located_items(_fallback_items(blocks, scope), blocks, scope)
         structured = list(_grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, safe_skips,

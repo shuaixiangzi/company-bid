@@ -84,7 +84,7 @@ def verify_material_files(manifest: dict) -> str:
     return digest(inventory)
 
 
-def build_catalog(report: dict, *, max_groups: int = 80) -> dict:
+def build_catalog(report: dict, *, max_groups: int = 200) -> dict:
     groups = report["proof_groups"]
     _require(len(groups) <= max_groups, "SEMANTIC_CATALOG_LIMIT_EXCEEDED")
     records = {r["record_id"]: r for r in report.get("record_candidates", [])}
@@ -92,6 +92,11 @@ def build_catalog(report: dict, *, max_groups: int = 80) -> dict:
     for group in groups:
         evidence = [{"evidence_id": "title", "quote": group["title"]}]
         roles = {"title": "maintained_label"}
+        for idx, note in enumerate(group.get("maintained_notes") or ()):
+            if isinstance(note, str) and note.strip() and len(note) <= 1200:
+                evidence_id = f"note:{idx}"
+                evidence.append({"evidence_id": evidence_id, "quote": note})
+                roles[evidence_id] = "maintained_declaration_not_independent_proof"
         # Exact record-to-proof links were established by the deterministic
         # matcher. Nearby bid paragraphs and unlinked records are not evidence.
         for link in group["record_links"]:
@@ -226,10 +231,14 @@ def assess_candidates(response: dict, report: dict, query: dict) -> list[dict]:
     return output
 
 
-def semantic_probe(ctx, value: dict, provider, *, matching_report=None, query_limit=12) -> dict:
+def semantic_probe(ctx, value: dict, provider, *, matching_report=None, query_limit=12, concurrency: int = 1) -> dict:
+    from .unit_concurrency import MAX_WINDOW_CONCURRENCY
+
     manifest, requirements = value["manifest"], value["requirements"]
     _require(1 <= query_limit <= 32 and len(requirements) <= query_limit and len({r["requirement_id"] for r in requirements}) == len(requirements),
              "SEMANTIC_QUERY_LIMIT_INVALID")
+    _require(type(concurrency) is int and 1 <= concurrency <= MAX_WINDOW_CONCURRENCY,
+             "SEMANTIC_QUERY_CONCURRENCY_INVALID")
     source_hash = verify_material_files(manifest)
     report = matching_report if matching_report is not None else material_candidate_report(requirements, manifest.get("material_records", []),
         attachments=manifest.get("attachments", []), sources=manifest["sources"], parsed=value.get("parsed"),
@@ -242,7 +251,7 @@ def semantic_probe(ctx, value: dict, provider, *, matching_report=None, query_li
     _require(catalog == rebuilt_catalog, "SEMANTIC_CATALOG_CHECKPOINT_CHANGED")
     catalog = rebuilt_catalog
     queries = {q["requirement_id"]: q for q in report["proof_queries"]}
-    rows = []
+    jobs = []
     for requirement in requirements:
         query = queries[requirement["requirement_id"]]
         route = recall_route(requirement, query)
@@ -250,44 +259,58 @@ def semantic_probe(ctx, value: dict, provider, *, matching_report=None, query_li
         payload = {"task_type": "material_candidate_recall", "query_id": requirement["requirement_id"],
                    "requirement": requirement["text"], "catalog_sha256": catalog["catalog_sha256"],
                    "catalog": catalog["items"], "candidate_limit": 3}
-        def execute(requirement=requirement, query=query, route=route, payload=payload, unit_id=unit_id):
-            if route != "semantic_recall_needed":
-                not_required = query["request"]["rule"] == "negative_proof_instruction_not_searched"
-                return {"requirement_id": requirement["requirement_id"], "route": route,
-                        "model_called": False, "candidates": [], "deterministic_group_ids": query["assemblable_group_ids"],
-                        "pending_checks": [] if not_required else query["pending_checks"], "qualification_result": "not_determined",
-                        "response_instruction_status": "not_required" if not_required else "pending_review",
-                        "project_assignment": "not_made", "absence_conclusion": "not_established",
-                        "required_conditions": copy.deepcopy(query["request"]["conditions"]),
-                        "deterministic_exclusions": query["negative_reasons"],
-                        "condition_findings": [] if not_required else check_declared_credential_conditions(query, query["assemblable_group_ids"], report)}
-            def validate(value):
-                try:
-                    return validate_response(value, payload)
-                except SemanticSchemaFailure as error:
-                    captured = ctx.capture("semantic-schema-errors-" + unit_id, {"issues": error.issues,
-                        "query_id": payload["query_id"], "catalog_sha256": payload["catalog_sha256"]}, partial=True)
-                    _require(captured["status"] != "write_failed", "DIAGNOSTICS_CAPTURE_FAILED")
-                    raise
-            response = provider.generate_json(ctx, payload, unit_id=unit_id, prompt_version=PROMPT_VERSION,
-                system_prompt=SYSTEM_PROMPT, task_type="material_semantic_recall",
-                validate=validate)
-            _require(verify_material_files(manifest) == source_hash, "SEMANTIC_SOURCE_FILE_CHANGED")
-            assessed = assess_candidates(response, report, query)
-            result = {"requirement_id": requirement["requirement_id"], "route": route,
-                      "model_called": not getattr(provider, "is_recorded_replay", False),
-                      "historical_response_reused": bool(getattr(provider, "is_recorded_replay", False)),
-                      "candidates": assessed, "model_unresolved_conditions": response["unresolved_conditions"],
-                      "qualification_result": "not_determined", "absence_conclusion": "not_established",
-                      "required_conditions": copy.deepcopy(query["request"]["conditions"]),
-                      "condition_findings": check_declared_credential_conditions(query,
-                          [row["group_id"] for row in assessed if row["decision"] != "blocked_candidate"], report),
-                      "assembly_candidates_added": 0, "response_sha256": digest(response)}
-            captured = ctx.capture("semantic-validation-" + unit_id, result)
-            _require(captured["status"] != "write_failed", "DIAGNOSTICS_CAPTURE_FAILED")
-            return result
-        rows.append(ctx.run_unit(unit_id, {"route": route, "payload": payload, "source_files_sha256": source_hash,
-            "deterministic_query_sha256": digest(query), "prompt_version": PROMPT_VERSION}, execute))
+        unit_input = {"route": route, "payload": payload, "source_files_sha256": source_hash,
+                      "deterministic_query_sha256": digest(query), "prompt_version": PROMPT_VERSION}
+
+        def run_query(node_ctx, requirement=requirement, query=query, route=route,
+                      payload=payload, unit_id=unit_id, unit_input=unit_input):
+            def execute():
+                if route != "semantic_recall_needed":
+                    not_required = query["request"]["rule"] == "negative_proof_instruction_not_searched"
+                    return {"requirement_id": requirement["requirement_id"], "route": route,
+                            "model_called": False, "candidates": [], "deterministic_group_ids": query["assemblable_group_ids"],
+                            "pending_checks": [] if not_required else query["pending_checks"], "qualification_result": "not_determined",
+                            "response_instruction_status": "not_required" if not_required else "pending_review",
+                            "project_assignment": "not_made", "absence_conclusion": "not_established",
+                            "required_conditions": copy.deepcopy(query["request"]["conditions"]),
+                            "deterministic_exclusions": query["negative_reasons"],
+                            "condition_findings": [] if not_required else check_declared_credential_conditions(query, query["assemblable_group_ids"], report)}
+
+                def validate(value):
+                    try:
+                        return validate_response(value, payload)
+                    except SemanticSchemaFailure as error:
+                        captured = node_ctx.capture("semantic-schema-errors-" + unit_id, {"issues": error.issues,
+                            "query_id": payload["query_id"], "catalog_sha256": payload["catalog_sha256"]}, partial=True)
+                        _require(captured["status"] != "write_failed", "DIAGNOSTICS_CAPTURE_FAILED")
+                        raise
+
+                response = provider.generate_json(node_ctx, payload, unit_id=unit_id, prompt_version=PROMPT_VERSION,
+                    system_prompt=SYSTEM_PROMPT, task_type="material_semantic_recall",
+                    validate=validate)
+                _require(verify_material_files(manifest) == source_hash, "SEMANTIC_SOURCE_FILE_CHANGED")
+                assessed = assess_candidates(response, report, query)
+                result = {"requirement_id": requirement["requirement_id"], "route": route,
+                          "model_called": not getattr(provider, "is_recorded_replay", False),
+                          "historical_response_reused": bool(getattr(provider, "is_recorded_replay", False)),
+                          "candidates": assessed, "model_unresolved_conditions": response["unresolved_conditions"],
+                          "qualification_result": "not_determined", "absence_conclusion": "not_established",
+                          "required_conditions": copy.deepcopy(query["request"]["conditions"]),
+                          "condition_findings": check_declared_credential_conditions(query,
+                              [row["group_id"] for row in assessed if row["decision"] != "blocked_candidate"], report),
+                          "assembly_candidates_added": 0, "response_sha256": digest(response)}
+                captured = node_ctx.capture("semantic-validation-" + unit_id, result)
+                _require(captured["status"] != "write_failed", "DIAGNOSTICS_CAPTURE_FAILED")
+                return result
+
+            return node_ctx.run_unit(unit_id, unit_input, execute)
+
+        jobs.append((unit_id, run_query))
+
+    if concurrency >= 2 and len(jobs) >= 2 and callable(getattr(ctx, "run_parallel_units", None)):
+        rows = ctx.run_parallel_units(jobs, concurrency)
+    else:
+        rows = [run_query(ctx) for _, run_query in jobs]
     _require(verify_material_files(manifest) == source_hash, "SEMANTIC_SOURCE_FILE_CHANGED")
     return {"artifact_scope": "diagnostic", "version": SEMANTIC_VERSION, "catalog": catalog,
             "queries": rows, "deterministic_report": report, "assembly_candidates_added": 0,

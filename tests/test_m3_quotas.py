@@ -82,6 +82,14 @@ def test_active_run_cap_serializes_concurrent_claimers(database, tmp_path):
     assert db.claim("next-worker", 30).run_id == queued["run_id"]
 
 
+def test_default_quota_capacities_after_migration(database):
+    db, _, _ = database
+    with db._transaction() as conn:
+        rows = {row["kind"]: row["capacity"]
+                for row in conn.execute("SELECT kind, capacity FROM platform_quota_limits")}
+    assert rows == {"active_run": 3, "model": 12, "ocr": 4, "render": 1}
+
+
 @pytest.mark.parametrize(("kind", "capacity"), [("model", 2), ("ocr", 1), ("render", 1)])
 def test_slot_waiting_and_release(database, tmp_path, kind, capacity):
     from company_bid.platform.engine import Engine
@@ -89,6 +97,8 @@ def test_slot_waiting_and_release(database, tmp_path, kind, capacity):
     from company_bid.platform.store import LeaseGuard
 
     db, _, _ = database
+    with db._transaction() as conn:
+        conn.execute("UPDATE platform_quota_limits SET capacity = %s WHERE kind = %s", (capacity, kind))
     engine = Engine(db, tmp_path)
     claims = []
     for i in range(capacity + 1):
@@ -187,6 +197,8 @@ def test_expiry_keeps_in_flight_ocr_slot_and_cancellation_removes_waiter(databas
     from company_bid.platform.store import LeaseGuard
 
     db, actor, project = database
+    with db._transaction() as conn:
+        conn.execute("UPDATE platform_quota_limits SET capacity = 1 WHERE kind = 'ocr'")
     engine = Engine(db, tmp_path)
     _stage(database, engine)
     first = db.claim("original", 1.2)

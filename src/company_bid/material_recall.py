@@ -27,6 +27,7 @@ class RecallOptions(BaseModel):
     read_selected_originals: bool = False
     original_ocr: dict | None = None
     max_queries: int = Field(default=12, ge=1, le=32)
+    query_concurrency: int = Field(default=1, ge=1, le=8)
     defer_excess_queries: bool = False
     requirement_ids: list[str] | None = None
     provider: dict = Field(default_factory=dict)
@@ -134,7 +135,8 @@ def integrate_material_recall(ctx, requirements: list, manifest: dict, parsed: d
             provider = ChatProposalProvider(chat_config)
         value = {"manifest": manifest, "parsed": parsed,
                  "requirements": [r for r in requirements if r["requirement_id"] in selected]}
-        result = semantic_probe(ctx, value, provider, matching_report=report, query_limit=options.max_queries)
+        result = semantic_probe(ctx, value, provider, matching_report=report, query_limit=options.max_queries,
+                                concurrency=options.query_concurrency)
         results = {r["requirement_id"]: r for r in result["queries"]}
     queries = {q["requirement_id"]: q for q in report["proof_queries"]}
     rows = []

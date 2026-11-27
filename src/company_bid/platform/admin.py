@@ -76,6 +76,10 @@ def main() -> None:
     snapshots.add_argument("manifest", type=Path)
     snapshots.add_argument("--source-root", type=Path, required=True)
     snapshots.add_argument("--actor-id", required=True)
+    grouped = actions.add_parser("import-company-materials")
+    grouped.add_argument("manifest", type=Path)
+    grouped.add_argument("--source-root", type=Path, required=True)
+    grouped.add_argument("--actor-id", required=True)
     serve = actions.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -91,14 +95,16 @@ def main() -> None:
         if args.action == "create-user":
             _create_user(db, args.username, args.role)
             return
-        if args.action == "import-company-snapshot":
+        if args.action in {"import-company-snapshot", "import-company-materials"}:
             from uuid import UUID
+            from .library_import import import_grouped_materials
             from .library_m3 import Library, import_company_snapshot
             from .uploads import LibraryProblem
 
             library = Library(db, Path(_required("COMPANY_BID_M2_ROOT")))
+            importer = import_company_snapshot if args.action == "import-company-snapshot" else import_grouped_materials
             try:
-                result = import_company_snapshot(library, UUID(args.actor_id).hex, args.manifest, args.source_root)
+                result = importer(library, UUID(args.actor_id).hex, args.manifest, args.source_root)
             except LibraryProblem as problem:
                 parser.exit(1, json.dumps({"error": problem.code, "message": problem.message}, ensure_ascii=False) + "\n")
             print(json.dumps(result, sort_keys=True))

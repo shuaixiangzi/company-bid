@@ -91,6 +91,19 @@ def _official_ocr_options() -> dict:
     return {**options, "expected_engine_fingerprint": engine_fingerprint(options)}
 
 
+def _bounded_concurrency(env_name: str, default: int, *, maximum: int) -> int:
+    raw = os.environ.get(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid concurrency setting for {env_name}.") from exc
+    if not 1 <= value <= maximum:
+        raise ValueError(f"Concurrency setting {env_name} must be between 1 and {maximum}.")
+    return value
+
+
 def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
     from .quotas import RunBudget
 
@@ -98,6 +111,10 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
                 "auth_env": "COMPANY_BID_DEEPSEEK_API_KEY", "max_attempts": 1, "max_run_calls": 200,
                 "max_run_usd": 100.0, "thinking_mode": "enabled", "reasoning_effort": "low"}
     ocr = _official_ocr_options()
+    window_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_WINDOW_CONCURRENCY", 6, maximum=8)
+    writing_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_WRITING_CONCURRENCY", 6, maximum=8)
+    audit_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_AUDIT_CONCURRENCY", 4, maximum=5)
+    recall_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_RECALL_CONCURRENCY", 6, maximum=8)
     return {"pipeline": "automatic", "run_purpose": DEFAULT_AUTOMATIC_CHAIN, "debug_capture": True,
             PLATFORM_BACKEND: backend, PRE_WRITING: pause_before_writing,
             "platform_budget": RunBudget.from_environment().as_dict(),
@@ -107,9 +124,13 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
                        if backend == "deepseek" and os.environ.get("COMPANY_BID_PLATFORM_STOP_ON_NEW_OCR_FAILURE") == "1"
                        else {})},
             "reading": {"ocr_version": DEEPSEEK_OCR_VERSION},
-            "planning": {"semantic_material_recall": {"enabled": True, "read_selected_originals": True,
-                                                        "max_queries": 24, "defer_excess_queries": True,
-                                                        "provider": provider, "original_ocr": ocr}},
+            "extraction": {"window_concurrency": window_concurrency},
+            "writing": {"unit_concurrency": writing_concurrency},
+            "planning": {"audit_concurrency": audit_concurrency,
+                         "semantic_material_recall": {"enabled": True, "read_selected_originals": True,
+                                                      "max_queries": 24, "query_concurrency": recall_concurrency,
+                                                      "defer_excess_queries": True,
+                                                      "provider": provider, "original_ocr": ocr}},
             **({"platform_offline_version": OFFLINE_TRANSPORT_VERSION, "platform_ocr_recordings": recordings}
                if backend == "offline" else {})}
 

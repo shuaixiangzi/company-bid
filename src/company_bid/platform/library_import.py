@@ -135,3 +135,110 @@ def import_company_snapshot(library, actor_id, manifest_path, source_root):
         counts["imported" if created else "already_imported"] += 1
     return {"imported": counts["imported"], "already_imported": counts["already_imported"],
             "skipped_tender_sources": len(catalog["entries"]) - len(prepared)}
+
+
+_GROUPED_IMPORT_SCHEMA = "company.library.import.v2"
+
+
+def import_grouped_materials(library, actor_id, manifest_path, source_root):
+    """Import curated, grouped historical/original company assets into pending_review.
+
+    Every entry is verified against its SHA-256, file type, and schema before
+    any row is committed. Status is strictly forced to ``pending_review`` so
+    AI-assisted extraction never auto-activates company materials without
+    administrator confirmation.
+    """
+    library.require_admin(actor_id)
+    try:
+        root = Path(source_root).resolve(strict=True)
+        document, manifest_sha = _file_json(Path(manifest_path))
+        if (not isinstance(document, dict)
+                or document.get("schema_version") != _GROUPED_IMPORT_SCHEMA
+                or not isinstance(document.get("entries"), list)
+                or len(document["entries"]) > 500):
+            raise LibraryProblem("snapshot_import_invalid")
+        batch_id = document.get("batch_id") or manifest_sha[:24]
+        if not isinstance(batch_id, str) or not 1 <= len(batch_id) <= 120:
+            raise LibraryProblem("snapshot_import_invalid")
+        prepared = []
+        seen_keys = set()
+        for entry in document["entries"]:
+            if not isinstance(entry, dict):
+                raise LibraryProblem("snapshot_import_invalid")
+            if entry.get("status") not in (None, "pending_review"):
+                raise LibraryProblem("snapshot_import_invalid")
+            origin_key = entry.get("origin_key")
+            sha = entry.get("sha256")
+            rel_raw = entry.get("relative_path")
+            size_bytes = entry.get("size_bytes")
+            source_role = entry.get("source_role", "derived_from_bid")
+            provenance = entry.get("source_provenance")
+            if (not isinstance(origin_key, str) or not 1 <= len(origin_key) <= 200 or origin_key in seen_keys
+                    or not isinstance(sha, str) or not _HASH.fullmatch(sha)
+                    or not isinstance(rel_raw, str) or not rel_raw or "\\" in rel_raw
+                    or type(size_bytes) is not int or size_bytes <= 0
+                    or source_role not in {"derived_from_bid", "user_authorized_fact"}
+                    or not isinstance(provenance, dict) or not provenance):
+                raise LibraryProblem("snapshot_import_invalid")
+            seen_keys.add(origin_key)
+            relative = PurePosixPath(rel_raw)
+            if relative.is_absolute() or any(part in ("..", "") or ":" in part for part in relative.parts):
+                raise LibraryProblem("snapshot_import_invalid")
+            source = (root / relative).resolve(strict=True)
+            if not source.is_relative_to(root) or not source.is_file() or source.stat().st_size != size_bytes:
+                raise LibraryProblem("snapshot_import_invalid")
+            filename = safe_filename(entry.get("filename") or relative.name)
+            values = MaterialWrite.model_validate({
+                "name": entry["name"],
+                "category": entry["category"],
+                "tags": entry.get("tags") or [],
+                "status": "pending_review",
+                "valid_from": entry.get("valid_from"),
+                "valid_through": entry.get("valid_through"),
+                "group_key": entry.get("group_key"),
+                "group_title": entry.get("group_title"),
+                "structured_facts": entry.get("structured_facts") or {},
+                "selection": entry.get("selection"),
+                "source_note": entry.get("source_note"),
+            })
+            origin = {
+                "basis": "grouped_library_import_v2",
+                "import_batch_id": batch_id,
+                "origin_key": origin_key,
+                "source_role": source_role,
+                "relative_path": rel_raw,
+                "source_provenance": provenance,
+                **({"note": values.source_note} if values.source_note else {}),
+            }
+            token = digest({"schema": _GROUPED_IMPORT_SCHEMA, "origin_key": origin_key})
+            prepared.append((source, filename, sha, origin, values, token))
+
+        # Pre-validate all files (SHA-256 + magic bytes + selection) before writing.
+        for source, filename, sha, _, values, _ in prepared:
+            with verified_copy(source, filename, library.temporary_root, max_bytes=library.max_upload_bytes,
+                               expected_sha256=sha) as incoming:
+                fmt = detect_type(incoming, OTHER_FORMATS)
+                library._check_selection(incoming.temporary, fmt, values.selection)
+    except LibraryProblem:
+        raise
+    except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
+        raise LibraryProblem("snapshot_import_invalid") from exc
+
+    counts = defaultdict(int)
+    groups = set()
+    categories = defaultdict(int)
+    for source, filename, sha, origin, values, token in prepared:
+        with verified_copy(source, filename, library.temporary_root, max_bytes=library.max_upload_bytes,
+                           expected_sha256=sha) as incoming:
+            _, created = library.add_material(actor_id, incoming, values, source_metadata=origin, import_key=token)
+        counts["imported" if created else "already_imported"] += 1
+        categories[values.category] += 1
+        if values.group_key:
+            groups.add((values.category, values.group_key))
+    return {
+        "batch_id": batch_id,
+        "imported": counts["imported"],
+        "already_imported": counts["already_imported"],
+        "group_count": len(groups),
+        "categories": dict(sorted(categories.items())),
+    }

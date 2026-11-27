@@ -2900,7 +2900,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             from .high_risk_audit import run_high_risk_audit
             audit = run_high_risk_audit(ctx, parsed, document_map, extracted["requirements"], output,
                                         call_json=audit_call, verify=config.get("verify_high_risk_equivalence", True),
-                                        safe_skips=safe_skips if readable_source_review else None)
+                                        safe_skips=safe_skips if readable_source_review else None,
+                                        concurrency=config.get("audit_concurrency", 1))
         report = {"producer_version": PLANNING_VERSION, "parsed_hash": _hash(parsed),
                   "writing_refinement": writing_refinement, "response_organization": response_organization,
                   "native_response_formats": native_formats,

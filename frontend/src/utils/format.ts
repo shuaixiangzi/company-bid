@@ -1,19 +1,136 @@
-import type { MaterialCategory, MaterialStatus, NodeKey, RunStatus } from '@/api/types';
+import type { MaterialCategory, MaterialStatus, NodeKey, RunStatus, StructuredFactValue } from '@/api/types';
 
-export const PROFILE_FIELD_LIST: Array<{ key: string; label: string; placeholder: string }> = [
-  { key: 'company_name', label: '公司名称', placeholder: '营业执照核定全称' },
-  { key: 'unified_social_credit_code', label: '统一社会信用代码', placeholder: '18 位统一社会信用代码' },
-  { key: 'legal_representative', label: '法定代表人', placeholder: '法定代表人姓名' },
-  { key: 'registered_address', label: '注册地址', placeholder: '营业执照注册地址' },
-  { key: 'contact_name', label: '联系人', placeholder: '常用投标联系人' },
-  { key: 'contact_phone', label: '联系电话', placeholder: '固定电话或手机号' },
-  { key: 'contact_email', label: '电子邮箱', placeholder: '业务联系邮箱' },
-  { key: 'bank_name', label: '开户银行', placeholder: '基本户开户银行全称' },
-  { key: 'bank_account', label: '银行账号', placeholder: '基本存款账户账号' },
-  { key: 'bank_address', label: '开户银行地址', placeholder: '开户行所在地址' },
-  { key: 'bank_routing_number', label: '银行联行行号', placeholder: '12 位银行联行号' },
-  { key: 'postal_code', label: '邮政编码', placeholder: '6 位邮编' },
+export interface ProfileFieldSpec {
+  key: string;
+  label: string;
+  placeholder: string;
+  section: 'identity' | 'contact' | 'banking';
+  core?: boolean;
+}
+
+export const PROFILE_FIELD_LIST: ProfileFieldSpec[] = [
+  { key: 'company_name', label: '公司名称', placeholder: '营业执照核定全称', section: 'identity', core: true },
+  { key: 'unified_social_credit_code', label: '统一社会信用代码', placeholder: '18 位统一社会信用代码', section: 'identity', core: true },
+  { key: 'legal_representative', label: '法定代表人', placeholder: '法定代表人姓名', section: 'identity', core: true },
+  { key: 'registered_address', label: '注册地址', placeholder: '营业执照注册地址', section: 'identity', core: true },
+  { key: 'established_date', label: '成立日期', placeholder: '例如：2012-05-18', section: 'identity' },
+  { key: 'registered_capital', label: '注册资本', placeholder: '例如：5000 万元人民币', section: 'identity' },
+  { key: 'enterprise_scale', label: '企业规模', placeholder: '例如：小型企业 / 中型企业', section: 'identity' },
+  { key: 'taxpayer_status', label: '纳税人资格', placeholder: '例如：增值税一般纳税人', section: 'identity' },
+  { key: 'contact_name', label: '联系人', placeholder: '常用投标联系人', section: 'contact', core: true },
+  { key: 'contact_phone', label: '联系电话', placeholder: '固定电话或手机号', section: 'contact', core: true },
+  { key: 'contact_email', label: '电子邮箱', placeholder: '业务联系邮箱', section: 'contact' },
+  { key: 'company_fax', label: '传真号码', placeholder: '选填，例如：0532-xxxxxxxx', section: 'contact' },
+  { key: 'company_website', label: '公司网址', placeholder: '选填，例如：https://...', section: 'contact' },
+  { key: 'postal_code', label: '邮政编码', placeholder: '6 位邮编', section: 'contact' },
+  { key: 'bank_name', label: '开户银行', placeholder: '基本户开户银行全称', section: 'banking', core: true },
+  { key: 'bank_account', label: '银行账号', placeholder: '基本存款账户账号', section: 'banking', core: true },
+  { key: 'bank_address', label: '开户银行地址', placeholder: '开户行所在地址', section: 'banking' },
+  { key: 'bank_routing_number', label: '银行联行行号', placeholder: '12 位银行联行号', section: 'banking' },
 ];
+
+export interface StructuredFactFieldSpec {
+  key: string;
+  label: string;
+  kind: 'text' | 'number' | 'boolean';
+  placeholder?: string;
+}
+
+export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFieldSpec[]> = {
+  performance_contract: [
+    { key: 'client_name', label: '业主 / 采购单位', kind: 'text', placeholder: '例如：国家管网集团酒泉分公司' },
+    { key: 'contract_amount_wan', label: '合同金额（万元）', kind: 'number', placeholder: '例如：320.5' },
+    { key: 'signed_year', label: '签订年份', kind: 'text', placeholder: '例如：2025' },
+    { key: 'service_scope', label: '服务范围 / 专业', kind: 'text', placeholder: '例如：阴保运维、恒电位仪改造' },
+    { key: 'page_role', label: '本件角色', kind: 'text', placeholder: '合同首页 / 金额页 / 签章页 / 中标通知书 / 验收报告' },
+    { key: 'has_award_notice', label: '包含中标通知书', kind: 'boolean' },
+    { key: 'has_acceptance', label: '包含竣工/交工验收', kind: 'boolean' },
+  ],
+  personnel_social_security: [
+    { key: 'person_name', label: '人员姓名', kind: 'text', placeholder: '拟派/在职人员姓名' },
+    { key: 'role_title', label: '岗位 / 角色', kind: 'text', placeholder: '例如：项目负责人 / 技术负责人 / 安全员' },
+    { key: 'certificate_name', label: '证书名称', kind: 'text', placeholder: '例如：一级建造师 / 腐蚀控制工程师' },
+    { key: 'certificate_level', label: '职称 / 等级', kind: 'text', placeholder: '例如：高级工程师 / 一级' },
+    { key: 'certificate_no', label: '证书编号', kind: 'text', placeholder: '选填，原件核对编号' },
+    { key: 'social_security_period', label: '社保覆盖时段', kind: 'text', placeholder: '例如：2026-01 至 2026-06' },
+    { key: 'page_role', label: '本件角色', kind: 'text', placeholder: '身份证 / 学历证 / 职称证 / 执业证 / 社保证明' },
+  ],
+  qualification_certificate: [
+    { key: 'certificate_name', label: '资质 / 体系名称', kind: 'text', placeholder: '例如：防水防腐保温工程专业承包' },
+    { key: 'certificate_level', label: '资质等级', kind: 'text', placeholder: '例如：壹级 / ISO9001' },
+    { key: 'certificate_no', label: '证书编号', kind: 'text', placeholder: '证书唯一编号' },
+    { key: 'issuing_authority', label: '发证机关', kind: 'text', placeholder: '例如：住房和城乡建设厅' },
+    { key: 'scope_summary', label: '适用 / 认证范围', kind: 'text', placeholder: '简述资质覆盖业务范围' },
+    { key: 'page_role', label: '本件角色', kind: 'text', placeholder: '正本 / 副本 / 变更页' },
+  ],
+  business_license: [
+    { key: 'certificate_no', label: '统一社会信用代码', kind: 'text', placeholder: '18 位信用代码' },
+    { key: 'issuing_authority', label: '登记机关', kind: 'text', placeholder: '市场监督管理局' },
+    { key: 'page_role', label: '本件角色', kind: 'text', placeholder: '副本原件 / 正本原件' },
+  ],
+  financial_audit: [
+    { key: 'audit_year', label: '审计年度', kind: 'text', placeholder: '例如：2025' },
+    { key: 'audit_firm', label: '会计师事务所', kind: 'text', placeholder: '出具审计报告的事务所名称' },
+    { key: 'page_role', label: '本件角色', kind: 'text', placeholder: '审计意见 / 资产负债表 / 利润表 / 完整报告' },
+  ],
+  technical_reference: [
+    { key: 'equipment_or_topic', label: '设备 / 工艺主题', kind: 'text', placeholder: '例如：智能恒电位仪 / 智能测试桩施工工艺' },
+    { key: 'project_type', label: '适用工程类型', kind: 'text', placeholder: '例如：长输管道阴保 / 站场防腐蚀' },
+    { key: 'page_role', label: '素材类型', kind: 'text', placeholder: '外观图 / 原理图 / 工艺流程图 / 检测报告 / 专利' },
+  ],
+  other: [
+    { key: 'page_role', label: '资料子类型', kind: 'text', placeholder: '例如：开户许可 / 纳税证明 / 荣誉证书' },
+    { key: 'source_bid_label', label: '原标书来源', kind: 'text', placeholder: '例如：2026 酒泉阴保终版标书' },
+    { key: 'remarks', label: '补充说明', kind: 'text', placeholder: '备注适用范围或限制条件' },
+  ],
+};
+
+export const STRUCTURED_FACT_LABELS: Record<string, string> = {
+  client_name: '业主',
+  contract_amount_wan: '合同额',
+  signed_year: '年份',
+  service_scope: '专业范围',
+  has_award_notice: '含中标通知书',
+  has_acceptance: '含验收报告',
+  person_name: '姓名',
+  role_title: '岗位',
+  certificate_name: '证书',
+  certificate_level: '等级',
+  certificate_no: '证号',
+  issuing_authority: '发证机关',
+  scope_summary: '范围',
+  social_security_period: '社保时段',
+  audit_year: '审计年度',
+  audit_firm: '事务所',
+  equipment_or_topic: '主题',
+  project_type: '工程类型',
+  page_role: '角色',
+  source_bid_label: '来源标书',
+  remarks: '备注',
+};
+
+export function formatStructuredFactPills(
+  facts: Record<string, StructuredFactValue> | undefined | null,
+): Array<{ key: string; text: string }> {
+  if (!facts) return [];
+  const pills: Array<{ key: string; text: string }> = [];
+  for (const [key, value] of Object.entries(facts)) {
+    if (value === null || value === undefined || value === '' || value === false) continue;
+    const label = STRUCTURED_FACT_LABELS[key] || key;
+    if (value === true) {
+      pills.push({ key, text: label });
+    } else if (key === 'contract_amount_wan') {
+      pills.push({ key, text: `${label} ${value} 万元` });
+    } else if (key === 'audit_year' || key === 'signed_year') {
+      pills.push({ key, text: `${value} 年` });
+    } else if (Array.isArray(value)) {
+      if (value.length) pills.push({ key, text: `${label}：${value.join('、')}` });
+    } else {
+      pills.push({ key, text: `${label}：${value}` });
+    }
+  }
+  return pills;
+}
 
 export const MATERIAL_CATEGORIES: Array<{ value: MaterialCategory; label: string }> = [
   { value: 'business_license', label: '营业执照' },

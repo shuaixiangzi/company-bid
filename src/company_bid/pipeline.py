@@ -269,14 +269,20 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                            project_constraints, value["proposals"])
                            for plan in prepared.sections for task in plan.writing_tasks}
             provider.preflight(ctx, PreparedBid.model_validate(frozen_prepared).model_dump(mode="json"), base_inputs)
-        sections = []
-        writing_review = []
+        writing_cfg = ctx.execution_config.get("writing", {})
+        writing_concurrency = writing_cfg.get("unit_concurrency", 1) if isinstance(writing_cfg, dict) else 1
+        from .unit_concurrency import MAX_WINDOW_CONCURRENCY
+        if type(writing_concurrency) is not int or not 1 <= writing_concurrency <= MAX_WINDOW_CONCURRENCY:
+            raise PipelineFailure("WRITING_CONCURRENCY_INVALID")
+        if writing_diagnostic:
+            writing_concurrency = 1
+
+        prepared_sections = []
+        all_task_jobs = []
         for plan in prepared.sections:
             plan_data = plan.model_dump(mode="json")
             requirements = [item.model_dump(mode="json") for item in prepared.requirements if item.requirement_id in plan.requirement_refs]
-            task_outputs = []
-            # Each response unit commits before the section assembly. A later
-            # unit failure does not discard or recall successfully written text.
+            prepared_sections.append((plan, plan_data, requirements))
             for task in plan.writing_tasks:
                 task_requirements = [item for item in requirements if item["requirement_id"] in task.requirement_refs]
                 references = [excerpts[ref].model_dump(mode="json") for ref in task.reference_refs]
@@ -311,61 +317,78 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                 correction_scope = task_input.get("writing_correction", {}).get("source_scope")
                 commitment_base = task_input if "commitment_drafting" in task_input else None
 
-                def write_task(task=task, context=context, task_requirements=task_requirements,
-                               plan=plan, references=references, source_contexts=source_contexts,
-                               context_proof_hashes=context_proof_hashes, project_source_refs=project_source_refs,
-                               correction_scope=correction_scope, commitment_base=commitment_base):
-                    project_constraint_checks = validate_project_constraint_context(task.model_dump(mode="json"), context,
-                                                                                   project_constraints)
-                    proposal = provider.generate(ctx, context, task_requirements)
-                    source_refs = list(dict.fromkeys([*(item["source_id"] for item in references),
-                        *(ref for requirement in task_requirements for ref in requirement["source_refs"]),
-                        *(ref for item in source_contexts for ref in item["source_refs"]), *project_source_refs]))
-                    correction_refs = [item["source_id"] for item in correction_scope["sources"]] if correction_scope else []
-                    source_refs = list(dict.fromkeys([*source_refs, *correction_refs]))
-                    if commitment_base is not None:
-                        from .commitment_drafting import commitment_content_source_refs
-                        source_refs = list(dict.fromkeys([*source_refs, *commitment_content_source_refs(commitment_base)]))
-                    blocks = [HeadingBlock(text=task.title, level=plan.level + 1,
-                                           requirement_refs=task.requirement_refs, source_refs=source_refs)]
-                    for paragraph in proposal.paragraphs:
-                        blocks.append(ParagraphBlock(text=paragraph, content_role="proposal",
-                                                     requirement_refs=task.requirement_refs, source_refs=source_refs))
-                    if proposal.steps:
-                        blocks.append(ListBlock(items=proposal.steps, content_role="proposal",
-                                                requirement_refs=task.requirement_refs, source_refs=source_refs))
-                    for table_id in task.table_refs:
-                        blocks.append(TableBlock(table=tables[table_id], requirement_refs=task.requirement_refs,
-                                                 source_refs=correction_refs))
-                    result = {"blocks": [block.model_dump(mode="json") for block in blocks],
-                            "review": {"unit_id": task.unit_id, "section_id": plan.section_id,
-                                       "document_role": plan.document_role,
-                                       "title": task.title, "operation": task.operation,
-                                       "requirement_refs": task.requirement_refs, "reference_refs": task.reference_refs,
-                                       "must_cover": task.must_cover, "completion_criteria": task.completion_criteria,
-                                       "coverage": [item.model_dump(mode="json") for item in proposal.coverage],
-                                       "source_context_refs": task.source_context_refs,
-                                       "source_context_proof_hashes": context_proof_hashes,
-                                       "project_constraint_bindings": project_constraint_checks,
-                                       "project_constraint_source_refs": project_source_refs,
-                                       "context_review_status": "not_checked" if source_contexts else "not_applicable",
-                                       "semantic_status": "requires_source_review"}}
-                    if isinstance(proposal, WritingProposal):
-                        result["review"].update(coverage_status=proposal.coverage_status, raw_coverage=proposal.raw_coverage)
-                        if proposal.removed_blank_indices:
-                            result["review"]["removed_blank_indices"] = proposal.removed_blank_indices
-                    if correction_scope is not None:
-                        result["review"].update(correction_context_requirement_refs=[item["requirement_id"]
-                            for item in correction_scope["requirements"]],
-                            correction_source_scope_sha256=digest(correction_scope), correction_source_refs=correction_refs)
-                    if commitment_base is not None:
-                        from .commitment_drafting import commitment_review
-                        result["review"]["commitment_drafting"] = commitment_review(commitment_base)
-                    return result
+                def run_writing_task(node_ctx, task=task, task_input=task_input, context=context,
+                                     task_requirements=task_requirements, plan=plan, references=references,
+                                     source_contexts=source_contexts, context_proof_hashes=context_proof_hashes,
+                                     project_source_refs=project_source_refs, correction_scope=correction_scope,
+                                     commitment_base=commitment_base):
+                    def write_task():
+                        project_constraint_checks = validate_project_constraint_context(
+                            task.model_dump(mode="json"), context, project_constraints
+                        )
+                        proposal = provider.generate(node_ctx, context, task_requirements)
+                        source_refs = list(dict.fromkeys([*(item["source_id"] for item in references),
+                            *(ref for requirement in task_requirements for ref in requirement["source_refs"]),
+                            *(ref for item in source_contexts for ref in item["source_refs"]), *project_source_refs]))
+                        correction_refs = [item["source_id"] for item in correction_scope["sources"]] if correction_scope else []
+                        source_refs = list(dict.fromkeys([*source_refs, *correction_refs]))
+                        if commitment_base is not None:
+                            from .commitment_drafting import commitment_content_source_refs
+                            source_refs = list(dict.fromkeys([*source_refs, *commitment_content_source_refs(commitment_base)]))
+                        blocks = [HeadingBlock(text=task.title, level=plan.level + 1,
+                                               requirement_refs=task.requirement_refs, source_refs=source_refs)]
+                        for paragraph in proposal.paragraphs:
+                            blocks.append(ParagraphBlock(text=paragraph, content_role="proposal",
+                                                         requirement_refs=task.requirement_refs, source_refs=source_refs))
+                        if proposal.steps:
+                            blocks.append(ListBlock(items=proposal.steps, content_role="proposal",
+                                                    requirement_refs=task.requirement_refs, source_refs=source_refs))
+                        for table_id in task.table_refs:
+                            blocks.append(TableBlock(table=tables[table_id], requirement_refs=task.requirement_refs,
+                                                     source_refs=correction_refs))
+                        result = {"blocks": [block.model_dump(mode="json") for block in blocks],
+                                "review": {"unit_id": task.unit_id, "section_id": plan.section_id,
+                                           "document_role": plan.document_role,
+                                           "title": task.title, "operation": task.operation,
+                                           "requirement_refs": task.requirement_refs, "reference_refs": task.reference_refs,
+                                           "must_cover": task.must_cover, "completion_criteria": task.completion_criteria,
+                                           "coverage": [item.model_dump(mode="json") for item in proposal.coverage],
+                                           "source_context_refs": task.source_context_refs,
+                                           "source_context_proof_hashes": context_proof_hashes,
+                                           "project_constraint_bindings": project_constraint_checks,
+                                           "project_constraint_source_refs": project_source_refs,
+                                           "context_review_status": "not_checked" if source_contexts else "not_applicable",
+                                           "semantic_status": "requires_source_review"}}
+                        if isinstance(proposal, WritingProposal):
+                            result["review"].update(coverage_status=proposal.coverage_status, raw_coverage=proposal.raw_coverage)
+                            if proposal.removed_blank_indices:
+                                result["review"]["removed_blank_indices"] = proposal.removed_blank_indices
+                        if correction_scope is not None:
+                            result["review"].update(correction_context_requirement_refs=[item["requirement_id"]
+                                for item in correction_scope["requirements"]],
+                                correction_source_scope_sha256=digest(correction_scope), correction_source_refs=correction_refs)
+                        if commitment_base is not None:
+                            from .commitment_drafting import commitment_review
+                            result["review"]["commitment_drafting"] = commitment_review(commitment_base)
+                        return result
 
-                task_output = ctx.run_unit(task.unit_id, task_input, write_task)
-                task_outputs.append(task_output)
-                writing_review.append(task_output["review"])
+                    return node_ctx.run_unit(task.unit_id, task_input, write_task)
+
+                all_task_jobs.append((task.unit_id, run_writing_task))
+
+        # Each response unit commits before section assembly. A later unit
+        # failure does not discard or recall successfully written text.
+        if writing_concurrency >= 2 and len(all_task_jobs) >= 2 and callable(getattr(ctx, "run_parallel_units", None)):
+            completed_list = ctx.run_parallel_units(all_task_jobs, writing_concurrency)
+        else:
+            completed_list = [job(ctx) for _, job in all_task_jobs]
+        completed_tasks = {uid: output for (uid, _), output in zip(all_task_jobs, completed_list, strict=True)}
+
+        sections = []
+        writing_review = []
+        for plan, plan_data, requirements in prepared_sections:
+            task_outputs = [completed_tasks[task.unit_id] for task in plan.writing_tasks]
+            writing_review.extend(task_output["review"] for task_output in task_outputs)
             unit_input = {"plan": plan_data, "requirements": requirements,
                           "prepared_hash": hashlib.sha256(prepared.model_dump_json().encode()).hexdigest(),
                           "provider": provider_options, "proposals": value["proposals"].get(plan.section_id),

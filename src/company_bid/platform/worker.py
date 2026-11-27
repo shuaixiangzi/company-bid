@@ -37,11 +37,14 @@ def _enqueue_trace(claim: Claim):
 
 class Worker:
     def __init__(self, db: Database, engine: Engine, worker_id: str, *,
-                 lease_seconds: float = 30, heartbeat_seconds: float | None = None):
+                 lease_seconds: float = 30, heartbeat_seconds: float | None = None,
+                 role: str = "all"):
         interval = lease_seconds / 3 if heartbeat_seconds is None else heartbeat_seconds
         if not 0 < interval < lease_seconds:
             raise ValueError("The heartbeat interval must be shorter than the positive lease duration.")
-        self.db, self.engine, self.worker_id = db, engine, worker_id
+        if role not in {"all", "generation", "ingest"}:
+            raise ValueError("Worker role must be one of: all, generation, ingest.")
+        self.db, self.engine, self.worker_id, self.role = db, engine, worker_id, role
         self.lease_seconds, self.heartbeat_seconds = lease_seconds, interval
 
     @contextmanager
@@ -113,8 +116,16 @@ class Worker:
         self._event(store, "artifact.published" if status == "succeeded" else "node.paused", metadata)
 
     def run_once(self) -> bool:
+        if self.role == "ingest":
+            from .library_m3 import Library
+
+            return Library(self.db, self.engine.store.root).process_ingest_once(
+                self.worker_id, lease_seconds=self.lease_seconds, ocr_options=self.engine.ocr_options(),
+                bind_transports=self.engine.bind_transports)
         claim = self.db.claim(self.worker_id, self.lease_seconds)
         if claim is None:
+            if self.role == "generation":
+                return False
             from .library_m3 import Library
 
             return Library(self.db, self.engine.store.root).process_ingest_once(
@@ -187,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description="Run the company-bid Worker.")
     parser.add_argument("--once", action="store_true", help="Process one available job and exit.")
     parser.add_argument("--id", default=uuid4().hex)
+    parser.add_argument("--role", choices=["all", "generation", "ingest"], default="all",
+                        help="Queue scope for this Worker process.")
     args = parser.parse_args(argv)
     dsn = os.environ.get("COMPANY_BID_M2_DSN")
     root = os.environ.get("COMPANY_BID_M2_ROOT")
@@ -197,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         run_limit = os.environ.get("COMPANY_BID_M3_MAX_ESTIMATED_USD")
         db = Database(dsn, provider_ceiling=Decimal(platform_limit) if platform_limit is not None else None,
                       run_transport_ceiling=Decimal(run_limit) if run_limit is not None else None)
-        worker = Worker(db, Engine.from_environment(db, Path(root)), args.id)
+        worker = Worker(db, Engine.from_environment(db, Path(root)), args.id, role=args.role)
         if args.once:
             worker.run_once()
         else:

@@ -1,9 +1,12 @@
 import type {
   AuthUser,
+  BatchMaterialStatusResponse,
   CompanyProfile,
   DeliverableFile,
   InputPurpose,
+  LibraryHealth,
   MaterialDetail,
+  MaterialStatus,
   MaterialSummary,
   NodeKey,
   PreWritingQuestionsResponse,
@@ -172,11 +175,31 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  getLibraryHealth(): Promise<LibraryHealth> {
+    return request<LibraryHealth>('/company/library/health');
+  },
   listMaterials(): Promise<MaterialSummary[]> {
     return request<MaterialSummary[]>('/company/materials');
   },
   getMaterial(materialId: string): Promise<MaterialDetail> {
     return request<MaterialDetail>(`/company/materials/${materialId}`);
+  },
+  materialFileUrl(materialId: string, opts?: { version?: number; download?: boolean }): string {
+    const params = new URLSearchParams();
+    if (opts?.version) params.set('version', String(opts.version));
+    if (opts?.download) params.set('download', '1');
+    const query = params.toString();
+    return `/company/materials/${materialId}/file${query ? `?${query}` : ''}`;
+  },
+  batchUpdateMaterialStatus(payload: {
+    items: Array<{ material_id: string; expected_version: number }>;
+    status: MaterialStatus;
+    source_note?: string;
+  }): Promise<BatchMaterialStatusResponse> {
+    return request<BatchMaterialStatusResponse>('/company/materials/batch-status', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
   uploadMaterial(file: File, metadata: Record<string, unknown>): Promise<MaterialSummary> {
     const form = new FormData();

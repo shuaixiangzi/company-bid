@@ -226,23 +226,43 @@ def _historical_derivation(binding: dict, selection: dict | None, title: str, co
 
 
 def _direct_image_origin(group_kind: str, pages: list[dict], refs: list[str], source_map: dict) -> dict | None:
-    """A standalone original image needs no synthetic page-selection record.
+    """A standalone original image or grouped original image bundle needs no synthetic page-selection record.
 
     A cropped/rendered page differs from the original file path or hash and
     cannot use this whole-file binding to borrow its parent document's scope.
     """
-    if group_kind != "single" or len(pages) != 1 or len(refs) != 1:
-        return None
-    page, original = pages[0], source_map.get(refs[0], {})
-    if not (original.get("kind") in {"company_material", "attachment"} and page.get("page_count", 1) == 1 and
-            page.get("page_index", 1) == 1 and page.get("path") and original.get("path") and
-            _sha(page.get("sha256")) and page["sha256"] == original.get("sha256")):
-        return None
-    path, original_path = PureWindowsPath(str(page["path"])), PureWindowsPath(str(original["path"]))
-    if path != original_path or path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}:
-        return None
-    return {"source_id": refs[0], "source_sha256": original["sha256"], "format": "whole_image",
-            "binding": "standalone_complete_original_image_same_path_and_hash", "pages": [1], "package_parts": []}
+    valid_suffixes = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+    if group_kind == "single" and len(pages) == 1 and len(refs) == 1:
+        page, original = pages[0], source_map.get(refs[0], {})
+        if not (original.get("kind") in {"company_material", "attachment"} and page.get("page_count", 1) == 1 and
+                page.get("page_index", 1) == 1 and page.get("path") and original.get("path") and
+                _sha(page.get("sha256")) and page["sha256"] == original.get("sha256")):
+            return None
+        path, original_path = PureWindowsPath(str(page["path"])), PureWindowsPath(str(original["path"]))
+        if path != original_path or path.suffix.lower() not in valid_suffixes:
+            return None
+        return {"source_id": refs[0], "source_sha256": original["sha256"], "format": "whole_image",
+                "binding": "standalone_complete_original_image_same_path_and_hash", "pages": [1], "package_parts": []}
+    if group_kind == "bundle" and len(pages) >= 2:
+        image_sources = []
+        for idx, page in enumerate(pages, 1):
+            page_refs = page.get("source_refs") or []
+            if len(page_refs) != 1 or page.get("page_index") != idx or page.get("page_count") != len(pages):
+                return None
+            ref = page_refs[0]
+            original = source_map.get(ref, {})
+            if not (original.get("kind") in {"company_material", "attachment"} and page.get("path") and original.get("path")
+                    and _sha(page.get("sha256")) and page["sha256"] == original.get("sha256")):
+                return None
+            path, original_path = PureWindowsPath(str(page["path"])), PureWindowsPath(str(original["path"]))
+            if path != original_path or path.suffix.lower() not in valid_suffixes:
+                return None
+            image_sources.append({"source_id": ref, "source_sha256": original["sha256"]})
+        return {"format": "grouped_images",
+                "binding": "grouped_complete_original_images_same_paths_and_hashes",
+                "pages": list(range(1, len(pages) + 1)), "package_parts": [],
+                "image_sources": image_sources}
+    return None
 
 
 def _proof_groups(attachments: list[dict], records: list[dict], sources: list[dict] | None,
@@ -353,7 +373,12 @@ def _proof_groups(attachments: list[dict], records: list[dict], sources: list[di
         if proof_kind == "historical_performance_package":
             pending = [*pending, "本包是人工标书选取的历史证明；未认定合同全文或本次所需主要页逐页完整。",
                        "本次agent视觉查看不是用户核验；父文档页范围仍为未核实的登记关系。"]
-        output.append({"group_id": key, "group_kind": group_kind, "native_group_id": native_key,
+        maintained_notes = list(dict.fromkeys(
+            desc.strip() for page in pages
+            if isinstance((desc := page.get("description")), str)
+            and (" | " in desc or "套包：" in desc or "标签：" in desc)
+        ))
+        group_entry = {"group_id": key, "group_kind": group_kind, "native_group_id": native_key,
                        "title": title, "proof_kind": proof_kind,
                        "attachment_ids": [page["attachment_id"] for page in pages], "page_count": len(pages),
                        "source_refs": refs, "origin": origin, "record_links": linked,
@@ -364,7 +389,10 @@ def _proof_groups(attachments: list[dict], records: list[dict], sources: list[di
                        "derivation_proofs": declared_derivations,
                        "role_exclusions": role_exclusions,
                        "pending_checks": [*problems, *pending], "qualification_result": "not_determined",
-                       "project_assignment": "not_made", "asset_validation": "frozen_manifest_metadata_only"})
+                       "project_assignment": "not_made", "asset_validation": "frozen_manifest_metadata_only"}
+        if maintained_notes:
+            group_entry["maintained_notes"] = maintained_notes[:8]
+        output.append(group_entry)
     return output
 
 

@@ -26,6 +26,8 @@ from .uploads import (CHUNK_BYTES, FILE_TYPES, OTHER_FORMATS, TENDER_FORMATS, In
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200,
                                              pattern=r"^[^\x00-\x1f\x7f]+$")]
+GroupKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80,
+                                          pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")]
 SourceNote = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600,
                                               pattern=r"^[^\x00-\x1f\x7f]+$")]
 MaterialCategory = Literal["business_license", "qualification_certificate", "personnel_social_security",
@@ -36,14 +38,47 @@ PROFILE_LABELS = {
     "unified_social_credit_code": "统一社会信用代码",
     "legal_representative": "法定代表人",
     "registered_address": "注册地址",
+    "established_date": "成立日期",
+    "registered_capital": "注册资本",
+    "enterprise_scale": "企业规模",
+    "taxpayer_status": "纳税人资格",
     "contact_name": "联系人",
     "contact_phone": "联系电话",
     "contact_email": "电子邮箱",
+    "company_fax": "传真号码",
+    "company_website": "公司网址",
     "bank_name": "开户银行",
     "bank_account": "银行账号",
     "bank_address": "开户银行地址",
     "bank_routing_number": "银行联行行号",
     "postal_code": "邮政编码",
+}
+CORE_PROFILE_KEYS = (
+    "company_name", "unified_social_credit_code", "legal_representative",
+    "registered_address", "contact_name", "contact_phone", "bank_name", "bank_account",
+)
+STRUCTURED_FACT_LABELS = {
+    "client_name": "业主/采购单位",
+    "contract_amount_wan": "合同金额（万元）",
+    "signed_year": "签订年份",
+    "service_scope": "服务范围/专业",
+    "has_award_notice": "含中标通知书",
+    "has_acceptance": "含验收报告",
+    "person_name": "人员姓名",
+    "role_title": "岗位/专业角色",
+    "certificate_name": "证书名称",
+    "certificate_level": "资质/职称等级",
+    "certificate_no": "证书编号",
+    "issuing_authority": "发证机关",
+    "scope_summary": "许可/资质范围",
+    "social_security_period": "社保时段",
+    "audit_year": "审计年度",
+    "audit_firm": "会计师事务所",
+    "equipment_or_topic": "设备/技术主题",
+    "project_type": "适用工程类型",
+    "page_role": "页面/文件角色",
+    "source_bid_label": "原标书来源",
+    "remarks": "补充说明",
 }
 _INPUTS = """
 SELECT i.project_id, i.input_id, i.version, i.purpose, i.original_filename AS filename,
@@ -54,6 +89,7 @@ WHERE i.project_id = %s AND i.owner_user_id = %s
 _MATERIALS = """
 SELECT v.material_id, v.version, v.title AS name, v.category, v.tags, v.availability AS status,
        v.valid_from, v.valid_through, v.original_filename AS filename, v.file_format AS format,
+       v.group_key, v.group_title, v.structured_facts,
        v.selection, v.source_metadata, v.created_at, v.created_by, a.artifact_id, a.path, a.sha256,
        a.size_bytes, a.media_type,
        j.status AS ingest_status, j.ingest_id, j.result_artifact_id AS ingest_artifact_id,
@@ -67,6 +103,71 @@ LEFT JOIN LATERAL (
 """
 _EXACT_CATEGORY_CAPTIONS = {"business_license": "营业执照"}
 _COMPANY_TIMEZONE = timezone(timedelta(hours=8))
+
+
+def _clean_structured_facts(raw: dict | None) -> dict[str, str | int | float | bool | list[str]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > 20:
+        raise ValueError("Invalid structured_facts payload.")
+    cleaned: dict[str, str | int | float | bool | list[str]] = {}
+    for key, value in raw.items():
+        if key not in STRUCTURED_FACT_LABELS:
+            raise ValueError(f"Unsupported structured fact key: {key}")
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            cleaned[key] = value
+        elif isinstance(value, (int, float)):
+            if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+                raise ValueError(f"Non-finite structured fact value for {key}")
+            cleaned[key] = value
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text:
+                continue
+            if len(text) > 200 or re.search(r"[\x00-\x1f\x7f]", text):
+                raise ValueError(f"Invalid structured fact text for {key}")
+            cleaned[key] = text
+        elif isinstance(value, list):
+            items = []
+            for item in value:
+                if not isinstance(item, str):
+                    raise ValueError(f"Invalid list entry for {key}")
+                text = item.strip()
+                if not text:
+                    continue
+                if len(text) > 80 or re.search(r"[\x00-\x1f\x7f]", text):
+                    raise ValueError(f"Invalid list text for {key}")
+                items.append(text)
+            if len(items) > 12:
+                raise ValueError(f"Too many list items for {key}")
+            if items:
+                cleaned[key] = list(dict.fromkeys(items))
+        else:
+            raise ValueError(f"Unsupported structured fact value type for {key}")
+    return cleaned
+
+
+def _structured_facts_summary(facts: dict | None, group_title: str | None = None, tags: list[str] | None = None) -> str:
+    parts = []
+    if group_title:
+        parts.append(f"套包：{group_title}")
+    if isinstance(facts, dict):
+        for key, label in STRUCTURED_FACT_LABELS.items():
+            if key not in facts:
+                continue
+            val = facts[key]
+            if isinstance(val, bool):
+                text = "是" if val else "否"
+            elif isinstance(val, list):
+                text = "、".join(str(x) for x in val)
+            else:
+                text = str(val)
+            parts.append(f"{label}：{text}")
+    if tags:
+        parts.append("标签：" + "、".join(tags[:8]))
+    return " | ".join(parts)
 
 
 class ProfileWrite(BaseModel):
@@ -111,6 +212,9 @@ class MaterialWrite(BaseModel):
     status: MaterialStatus = "pending_review"
     valid_from: date | None = None
     valid_through: date | None = None
+    group_key: GroupKey | None = None
+    group_title: ShortText | None = None
+    structured_facts: dict[str, object] = Field(default_factory=dict)
     selection: MaterialSelection | None = None
     source_note: SourceNote | None = None
 
@@ -118,6 +222,9 @@ class MaterialWrite(BaseModel):
     def date_order(self):
         if self.valid_from and self.valid_through and self.valid_from > self.valid_through:
             raise ValueError("Invalid validity period.")
+        if self.group_title and not self.group_key:
+            raise ValueError("group_title requires group_key.")
+        self.structured_facts = _clean_structured_facts(self.structured_facts)
         return self
 
 
@@ -130,15 +237,40 @@ class MaterialPatch(BaseModel):
     status: MaterialStatus | None = None
     valid_from: date | None = None
     valid_through: date | None = None
+    group_key: GroupKey | None = None
+    group_title: ShortText | None = None
+    structured_facts: dict[str, object] | None = None
     selection: MaterialSelection | None = None
     source_note: SourceNote | None = None
 
     @model_validator(mode="after")
     def meaningful(self):
         changes = self.model_fields_set - {"expected_version"}
-        required = {"name", "category", "tags", "status"}
+        required = {"name", "category", "tags", "status", "structured_facts"}
         if not changes or any(getattr(self, key) is None for key in changes & required):
             raise ValueError("Invalid material changes.")
+        if self.structured_facts is not None:
+            self.structured_facts = _clean_structured_facts(self.structured_facts)
+        return self
+
+
+class BatchMaterialStatusItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    material_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+    expected_version: int = Field(ge=1, le=2**31 - 1)
+
+
+class BatchMaterialStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    items: list[BatchMaterialStatusItem] = Field(min_length=1, max_length=100)
+    status: MaterialStatus
+    source_note: SourceNote | None = None
+
+    @model_validator(mode="after")
+    def unique_materials(self):
+        ids = [item.material_id for item in self.items]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate material_id in batch status update.")
         return self
 
 
@@ -195,10 +327,12 @@ def _source(artifact, source_id, title, kind, path, *, locator="原件", provena
 def _material_view(row, *, detail=False):
     excluded = {"path", "artifact_id", "ingest_artifact_id", "source_metadata", "created_by", "ingest_trace_id"}
     result = {key: value for key, value in row.items() if key not in excluded}
+    result["structured_facts"] = dict(row.get("structured_facts") or {})
     if detail:
         provenance = row["source_metadata"]
         result["source_provenance"] = {key: provenance[key] for key in
-                                      ("basis", "note", "catalog_id", "relative_path", "group_ids")
+                                      ("basis", "note", "catalog_id", "import_batch_id",
+                                       "relative_path", "group_ids", "source_provenance")
                                       if key in provenance}
         result["ingest_trace_id"] = row["ingest_trace_id"]
     result["verification_status"] = "pending_review"
@@ -312,9 +446,116 @@ class Library:
             rows = connection.execute(_MATERIALS + """
                 WHERE v.version = (SELECT max(n.version) FROM company_material_versions n
                                    WHERE n.material_id = v.material_id)
-                ORDER BY v.category, v.title, v.material_id
+                ORDER BY v.category, COALESCE(v.group_title, v.title), v.group_key NULLS LAST, v.title, v.material_id
             """).fetchall()
             return [_material_view(row) for row in rows]
+
+    def get_material_file(self, actor_id, material_id, version=None):
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            row = self._material(connection, material_id, version)
+            path = self._checked_path(row)
+            return path, row["media_type"], row["filename"]
+
+    def library_health(self, actor_id):
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            head = self._company(connection)
+            profile, _ = self._profile_from_head(connection, head)
+            rows = connection.execute(_MATERIALS + """
+                WHERE v.version = (SELECT max(n.version) FROM company_material_versions n
+                                   WHERE n.material_id = v.material_id)
+                ORDER BY v.category, COALESCE(v.group_title, v.title), v.title
+            """).fetchall()
+
+        today = datetime.now(_COMPANY_TIMEZONE).date()
+        fields = profile.get("fields") or {}
+        missing_core = [key for key in CORE_PROFILE_KEYS if not fields.get(key)]
+        category_counts: dict[str, dict] = {}
+        active_groups_by_cat: dict[str, set[str]] = {}
+        all_groups: set[tuple[str, str]] = set()
+        expired_active = []
+        expiring_30d = []
+        audit_years: set[int] = set()
+        for row in rows:
+            cat = row["category"]
+            bucket = category_counts.setdefault(cat, {"active": 0, "pending_review": 0, "inactive": 0, "groups": 0})
+            bucket[row["status"]] = bucket.get(row["status"], 0) + 1
+            if row.get("group_key"):
+                all_groups.add((cat, row["group_key"]))
+                if row["status"] == "active":
+                    active_groups_by_cat.setdefault(cat, set()).add(row["group_key"])
+            if row["status"] == "active":
+                valid_through = row.get("valid_through")
+                if valid_through is not None:
+                    delta = (valid_through - today).days
+                    item_ref = {"material_id": row["material_id"], "name": row["name"], "category": cat,
+                                "group_title": row.get("group_title"), "valid_through": valid_through.isoformat(),
+                                "days_remaining": delta}
+                    if delta < 0:
+                        expired_active.append(item_ref)
+                    elif delta <= 30:
+                        expiring_30d.append(item_ref)
+                if cat == "financial_audit":
+                    facts = row.get("structured_facts") or {}
+                    year_raw = facts.get("audit_year")
+                    if isinstance(year_raw, int) and 2000 <= year_raw <= 2100:
+                        audit_years.add(year_raw)
+                    elif isinstance(year_raw, str) and re.fullmatch(r"20\d{2}", year_raw.strip()):
+                        audit_years.add(int(year_raw.strip()))
+                    else:
+                        for m in re.findall(r"(20[12]\d)", " ".join([row["name"], *(row.get("tags") or [])])):
+                            audit_years.add(int(m))
+        for cat, bucket in category_counts.items():
+            bucket["groups"] = len({g for c, g in all_groups if c == cat})
+
+        expected_audit_years = [today.year - 3, today.year - 2, today.year - 1]
+        missing_audit_years = [y for y in expected_audit_years if y not in audit_years]
+        active_by_cat = lambda c: category_counts.get(c, {}).get("active", 0)
+        active_group_count = lambda c: len(active_groups_by_cat.get(c, set()))
+        readiness_checks = [
+            {"key": "profile_core", "label": "公司基础档案",
+             "status": "ok" if not missing_core else ("warn" if len(missing_core) <= 4 else "missing"),
+             "summary": f"已填 {len(fields)}/{len(PROFILE_LABELS)} 项" + (f"（缺 {len(missing_core)} 项核心）" if missing_core else "（核心齐全）")},
+            {"key": "business_license", "label": "营业执照",
+             "status": "ok" if active_by_cat("business_license") >= 1 else "missing",
+             "summary": f"已启用 {active_by_cat('business_license')} 份"},
+            {"key": "qualification_certificate", "label": "资质与体系证书",
+             "status": "ok" if active_by_cat("qualification_certificate") >= 1 else "missing",
+             "summary": f"已启用 {active_by_cat('qualification_certificate')} 份"
+                        + (f"（{active_group_count('qualification_certificate')} 个套包）" if active_group_count("qualification_certificate") else "")},
+            {"key": "financial_audit", "label": "近3年财务审计",
+             "status": "ok" if not missing_audit_years else ("warn" if len(missing_audit_years) < 3 else "missing"),
+             "summary": f"已覆盖 {len(expected_audit_years) - len(missing_audit_years)}/3 年"
+                        + (f"（缺 {'/'.join(str(y) for y in missing_audit_years)}）" if missing_audit_years else "（完整）")},
+            {"key": "performance_contract", "label": "业绩合同与验收",
+             "status": "ok" if active_by_cat("performance_contract") >= 1 else "warn",
+             "summary": f"已启用 {active_by_cat('performance_contract')} 份"
+                        + (f" / {active_group_count('performance_contract')} 个业绩包" if active_group_count("performance_contract") else "")},
+            {"key": "personnel_social_security", "label": "人员与资质档案",
+             "status": "ok" if active_by_cat("personnel_social_security") >= 1 else "warn",
+             "summary": f"已启用 {active_by_cat('personnel_social_security')} 份"
+                        + (f" / {active_group_count('personnel_social_security')} 位人员档" if active_group_count("personnel_social_security") else "")},
+            {"key": "technical_reference", "label": "技术方案与设备素材",
+             "status": "ok" if active_by_cat("technical_reference") >= 1 else "info",
+             "summary": f"已启用 {active_by_cat('technical_reference')} 份"},
+        ]
+        return {
+            "profile": {"revision": profile["revision"], "filled_count": len(fields),
+                        "total_count": len(PROFILE_LABELS), "missing_core_keys": missing_core},
+            "counts": {
+                "total": len(rows),
+                "active": sum(r["status"] == "active" for r in rows),
+                "pending_review": sum(r["status"] == "pending_review" for r in rows),
+                "inactive": sum(r["status"] == "inactive" for r in rows),
+                "groups": len(all_groups),
+                "expired_active": len(expired_active),
+                "expiring_30d_active": len(expiring_30d),
+            },
+            "category_counts": category_counts,
+            "expiring_items": sorted([*expired_active, *expiring_30d], key=lambda item: item["days_remaining"])[:20],
+            "readiness_checks": readiness_checks,
+        }
 
     def material(self, actor_id, material_id):
         with self.db._transaction() as connection:
@@ -346,10 +587,12 @@ class Library:
         connection.execute(
             """INSERT INTO company_material_versions
                (material_id, version, artifact_id, availability, valid_from, valid_through, created_by, title,
-                category, tags, original_filename, file_format, selection, source_metadata)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                category, tags, original_filename, file_format, group_key, group_title, structured_facts,
+                selection, source_metadata)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (material_id, version, artifact_id, values.status, values.valid_from, values.valid_through,
              actor_id, values.name, values.category, list(dict.fromkeys(values.tags)), filename, format,
+             values.group_key, values.group_title, Jsonb(values.structured_facts),
              Jsonb(selection) if selection is not None else None, Jsonb(source_metadata)),
         )
 
@@ -412,7 +655,10 @@ class Library:
             if patch.expected_version is not None and previous["version"] != patch.expected_version:
                 raise Conflict("The material version changed.")
             values = {key: previous[key] for key in MaterialWrite.model_fields if key in previous}
-            values.update(patch.model_dump(exclude_unset=True, exclude={"expected_version"}))
+            updates = patch.model_dump(exclude_unset=True, exclude={"expected_version"})
+            if "group_key" in updates and updates["group_key"] is None and "group_title" not in updates:
+                updates["group_title"] = None
+            values.update(updates)
             values = MaterialWrite.model_validate(values)
             selection = values.selection.model_dump(mode="json") if values.selection else None
             if selection != previous["selection"]:
@@ -435,6 +681,41 @@ class Library:
                 )
             self.db._audit(connection, "company.material_version_changed", actor_id=actor_id)
             return _material_view(self._material(connection, material_id, version), detail=True)
+
+    def batch_update_status(self, actor_id, request: BatchMaterialStatusRequest):
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            updated = []
+            for item in request.items:
+                previous = self._material(connection, item.material_id)
+                if previous["version"] != item.expected_version:
+                    raise Conflict("The material version changed.")
+                if previous["status"] == request.status and request.source_note is None:
+                    updated.append(_material_view(previous))
+                    continue
+                values = {key: previous[key] for key in MaterialWrite.model_fields if key in previous}
+                values["status"] = request.status
+                values = MaterialWrite.model_validate(values)
+                version = previous["version"] + 1
+                provenance = dict(previous["source_metadata"])
+                if request.source_note is not None:
+                    provenance["note"] = request.source_note
+                self._insert_material(connection, actor_id, item.material_id, version, previous["artifact_id"], values,
+                                      previous["filename"], previous["format"], provenance)
+                if previous["ingest_status"] == "succeeded":
+                    connection.execute(
+                        """INSERT INTO material_ingest_jobs
+                           (ingest_id, material_id, material_version, requested_by, status, reader_version, trace_id,
+                            finished_at, reused_from_ingest_id, result_artifact_id)
+                           SELECT %s, material_id, %s, %s, status, reader_version, trace_id,
+                                  clock_timestamp(), ingest_id, result_artifact_id
+                           FROM material_ingest_jobs WHERE ingest_id = %s""",
+                        (uuid4().hex, version, actor_id, previous["ingest_id"]),
+                    )
+                updated.append(_material_view(self._material(connection, item.material_id, version)))
+            self.db._audit(connection, "company.material_batch_status_changed", actor_id=actor_id)
+            return {"updated_count": len(updated), "materials": updated}
 
     def queue_ingest(self, actor_id, material_id, version=None):
         with self.db._transaction() as connection:
@@ -564,6 +845,7 @@ class Library:
             roles[source_id] = ("project_supplement" if supplement["format"] in TENDER_FORMATS else "provenance_only")
         selections, attachments = [], []
         current_date = datetime.now(_COMPANY_TIMEZONE).date()
+        standalone_image_entries = []
         for material in materials:
             identity = f"{material['material_id']}-{material['version']}"
             source_id = "library-" + identity
@@ -585,18 +867,74 @@ class Library:
             # The frozen matcher recognizes exact proof captions. The
             # administrator's specific licence category supplies that caption
             # independently of the display name and machine transcription.
-            proof_title = _EXACT_CATEGORY_CAPTIONS.get(material["category"], material["name"])
+            facts_summary = _structured_facts_summary(
+                material.get("structured_facts"), material.get("group_title"), material.get("tags")
+            )
+            proof_title = _EXACT_CATEGORY_CAPTIONS.get(
+                material["category"], material.get("group_title") or material["name"]
+            )
             if selection and material["format"] in TENDER_FORMATS:
+                reason = "超管在资料版本中选定的原件范围"
+                if facts_summary:
+                    reason = (reason + " · " + facts_summary)[:290]
                 selections.append({"selection_id": "library-proof-" + identity, "source_id": source_id,
                                    "source_sha256": material["sha256"], "title": proof_title,
                                    "format": "pdf_pages" if material["format"] == "pdf" else "docx_images",
-                                   "selection_reason": "超管在资料版本中选定的原件范围", **selection})
+                                   "selection_reason": reason, **selection})
             if material["format"] in {"png", "jpeg"} and not (selection.get("crop_box_normalized")
                                                              or selection.get("rotate_clockwise")):
-                attachments.append({"attachment_id": "library-image-" + identity, "section_id": "unassigned",
-                                    "title": proof_title, "path": str(path), "sha256": material["sha256"],
-                                    "source_refs": [source_id], "requirement_refs": ["unassigned"],
-                                    "description": "固定资料库选用的原件图像。"})
+                standalone_image_entries.append((material, identity, source_id, path, proof_title, facts_summary))
+
+        # Group multi-image company materials that share (category, group_key)
+        # into one ordered proof bundle so N3 keeps full packs together and
+        # stays well within semantic catalog bounds.
+        grouped_images: dict[tuple[str, str], list] = {}
+        single_images = []
+        for entry in standalone_image_entries:
+            material = entry[0]
+            if material.get("group_key"):
+                grouped_images.setdefault((material["category"], material["group_key"]), []).append(entry)
+            else:
+                single_images.append(entry)
+        for (cat, gkey), entries in sorted(grouped_images.items()):
+            if len(entries) == 1:
+                single_images.append(entries[0])
+                continue
+            entries.sort(key=lambda item: (item[0]["name"], item[1]))
+            bundle_id = f"library-group-{cat}-{gkey}"
+            bundle_title = _EXACT_CATEGORY_CAPTIONS.get(
+                cat, entries[0][0].get("group_title") or entries[0][0]["name"]
+            )
+            merged_facts: dict = {}
+            merged_tags: list[str] = []
+            for entry in entries:
+                for fk, fv in (entry[0].get("structured_facts") or {}).items():
+                    merged_facts.setdefault(fk, fv)
+                for tag in entry[0].get("tags") or []:
+                    if tag not in merged_tags:
+                        merged_tags.append(tag)
+            summary = _structured_facts_summary(merged_facts, entries[0][0].get("group_title"), merged_tags)
+            total_pages = len(entries)
+            for page_idx, (material, identity, source_id, path, _, item_summary) in enumerate(entries, 1):
+                desc = f"固定资料库成套原件图像（第{page_idx}/{total_pages}页：{material['name']}）。"
+                detail_text = item_summary or summary
+                if detail_text:
+                    desc = (desc + " " + detail_text)[:360]
+                attachments.append({
+                    "attachment_id": "library-image-" + identity, "section_id": "unassigned",
+                    "title": bundle_title, "path": str(path), "sha256": material["sha256"],
+                    "source_refs": [source_id], "requirement_refs": ["unassigned"],
+                    "description": desc, "bundle_id": bundle_id,
+                    "page_index": page_idx, "page_count": total_pages,
+                })
+        for material, identity, source_id, path, proof_title, facts_summary in single_images:
+            desc = "固定资料库选用的原件图像。"
+            if facts_summary:
+                desc = (desc + " " + facts_summary)[:360]
+            attachments.append({"attachment_id": "library-image-" + identity, "section_id": "unassigned",
+                                "title": proof_title, "path": str(path), "sha256": material["sha256"],
+                                "source_refs": [source_id], "requirement_refs": ["unassigned"],
+                                "description": desc})
         facts = [{"fact_id": "profile-" + key, "label": PROFILE_LABELS[key], "value": value, "source_refs": [profile_id]}
                  for key, value in profile["fields"].items()]
         model = IntakeManifest.model_validate({

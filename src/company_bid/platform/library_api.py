@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from .library_m3 import Library, MaterialPatch, MaterialWrite, ProfileWrite
+from .library_m3 import BatchMaterialStatusRequest, Library, MaterialPatch, MaterialWrite, ProfileWrite
 from .uploads import LibraryProblem, stream_upload
 
 
@@ -58,9 +60,33 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     def revise_company_profile(body: ProfileWrite, actor: dict = Depends(current_user)):
         return library.put_profile(actor["user_id"], body)
 
+    @router.get("/company/library/health")
+    def company_library_health(actor: dict = Depends(current_user)):
+        return library.library_health(actor["user_id"])
+
     @router.get("/company/materials")
     def materials(actor: dict = Depends(current_user)):
         return library.materials(actor["user_id"])
+
+    @router.post("/company/materials/batch-status")
+    def batch_material_status(body: BatchMaterialStatusRequest, actor: dict = Depends(current_user)):
+        return library.batch_update_status(actor["user_id"], body)
+
+    @router.get("/company/materials/{material_id}/file")
+    def material_file(
+        material_id: OpaqueId,
+        version: int | None = Query(default=None, ge=1, le=2**31 - 1),
+        download: bool = Query(default=False),
+        actor: dict = Depends(current_user),
+    ):
+        path, media_type, filename = library.get_material_file(actor["user_id"], material_id, version=version)
+        disposition = "attachment" if download else "inline"
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(filename)}",
+        }
+        return FileResponse(path, media_type=media_type, headers=headers)
 
     async def save_material(request, actor_id, material_id=None):
         await run_in_threadpool(library.require_admin, actor_id)

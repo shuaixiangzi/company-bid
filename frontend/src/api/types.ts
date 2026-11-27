@@ -30,6 +30,8 @@ export interface MaterialSelection {
   rotate_clockwise: 0 | 90 | 180 | 270;
 }
 
+export type StructuredFactValue = string | number | boolean | string[];
+
 export interface MaterialSummary {
   material_id: string;
   version: number;
@@ -39,6 +41,9 @@ export interface MaterialSummary {
   status: MaterialStatus;
   valid_from: string | null;
   valid_through: string | null;
+  group_key: string | null;
+  group_title: string | null;
+  structured_facts: Record<string, StructuredFactValue>;
   filename: string;
   format: string;
   selection: MaterialSelection | null;
@@ -50,6 +55,51 @@ export interface MaterialSummary {
   ingest_id: string | null;
   ingest_error_code: string | null;
   verification_status: string;
+}
+
+export interface LibraryExpiringItem {
+  material_id: string;
+  name: string;
+  category: MaterialCategory;
+  group_title: string | null;
+  valid_through: string;
+  days_remaining: number;
+}
+
+export interface LibraryReadinessCheck {
+  key: string;
+  label: string;
+  status: 'ok' | 'warn' | 'missing' | 'info';
+  summary: string;
+}
+
+export interface LibraryHealth {
+  profile: {
+    revision: number;
+    filled_count: number;
+    total_count: number;
+    missing_core_keys: string[];
+  };
+  counts: {
+    total: number;
+    active: number;
+    pending_review: number;
+    inactive: number;
+    groups: number;
+    expired_active: number;
+    expiring_30d_active: number;
+  };
+  category_counts: Record<
+    string,
+    { active: number; pending_review: number; inactive: number; groups: number }
+  >;
+  expiring_items: LibraryExpiringItem[];
+  readiness_checks: LibraryReadinessCheck[];
+}
+
+export interface BatchMaterialStatusResponse {
+  updated_count: number;
+  materials: MaterialSummary[];
 }
 
 export interface MaterialIngestHistoryItem {
