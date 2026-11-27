@@ -1,0 +1,386 @@
+import type {
+  AuthUser,
+  CompanyProfile,
+  DeliverableFile,
+  InputPurpose,
+  MaterialDetail,
+  MaterialSummary,
+  NodeKey,
+  PreWritingQuestionsResponse,
+  ProjectInputItem,
+  ProjectSummary,
+  RunDetail,
+  RunDiagnostics,
+  RunSummary,
+} from './types';
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const ERROR_MESSAGES: Record<string, string> = {
+  invalid_credentials: '用户名或密码错误，请核对后重试。',
+  authentication_required: '登录状态已失效，请重新登录。',
+  login_rate_limited: '登录尝试过于频繁，请 1 分钟后再试。',
+  origin_rejected: '请求来源校验未通过，请通过工作台同源地址访问。',
+  not_found: '目标资源不存在，或当前账号无权访问。',
+  conflict: '数据已被更新或当前状态不允许此操作，请刷新后重试。',
+  checkpoint_invalid: '检查点完整性校验未通过，请使用修复子运行重新执行。',
+  fork_prefix_unavailable: '所选节点之前的前置检查点不完整，无法从该节点派生重跑。',
+  repair_unavailable: '当前运行状态不支持检查点修复操作。',
+  request_too_large: '请求内容超过大小限制。',
+  invalid_request: '提交的参数格式不符合要求，请检查输入项。',
+  service_error: '服务端处理异常，请稍后重试或联系超级管理员排查。',
+  PROJECT_PAYMENT_UPLOAD_UNBOUND: '社保凭证文件尚未绑定到表单项，请重新选择上传。',
+  PROJECT_PAYMENT_IMAGE_INVALID: '社保凭证仅支持 PNG 或 JPG 图片格式。',
+};
+
+let onUnauthorized: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
+export function generateIdempotencyKey(prefix = 'cmd'): string {
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}_${hex}`;
+}
+
+/**
+ * Keeps one stable Idempotency-Key across rapid double-clicks or retries of the same payload,
+ * resetting automatically once the payload changes or the operation succeeds.
+ */
+export class IdempotentKeyTracker {
+  private signature = '';
+  private key = '';
+
+  forPayload(prefix: string, payload: unknown): string {
+    const nextSig = `${prefix}:${JSON.stringify(payload)}`;
+    if (nextSig !== this.signature || !this.key) {
+      this.signature = nextSig;
+      this.key = generateIdempotencyKey(prefix);
+    }
+    return this.key;
+  }
+
+  reset(): void {
+    this.signature = '';
+    this.key = '';
+  }
+}
+
+async function parseError(response: Response): Promise<ApiError> {
+  let code = 'service_error';
+  let message = '';
+  try {
+    const body = (await response.json()) as {
+      detail?: string;
+      error?: { code?: string; message?: string };
+    };
+    if (body?.error?.code) {
+      code = body.error.code;
+    } else if (typeof body?.detail === 'string') {
+      code = body.detail;
+    }
+    if (body?.error?.message) {
+      message = body.error.message;
+    }
+  } catch {
+    // Fallback to HTTP status code mapping below.
+  }
+  if (!message) {
+    message = ERROR_MESSAGES[code] || `操作失败（HTTP ${response.status}）`;
+  }
+  return new ApiError(response.status, code, message);
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  { suppressAuthRedirect = false } = {},
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const response = await fetch(path, {
+    credentials: 'same-origin',
+    ...options,
+    headers,
+  });
+  if (!response.ok) {
+    const error = await parseError(response);
+    if (response.status === 401 && !suppressAuthRedirect && onUnauthorized) {
+      onUnauthorized();
+    }
+    throw error;
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return (await response.json()) as T;
+  }
+  return (await response.text()) as unknown as T;
+}
+
+export const api = {
+  // Auth
+  me(): Promise<AuthUser> {
+    return request<AuthUser>('/auth/me', { method: 'GET' }, { suppressAuthRedirect: true });
+  },
+  login(username: string, password: string): Promise<AuthUser> {
+    return request<AuthUser>(
+      '/auth/login',
+      { method: 'POST', body: JSON.stringify({ username, password }) },
+      { suppressAuthRedirect: true },
+    );
+  },
+  logout(): Promise<void> {
+    return request<void>('/auth/logout', { method: 'POST' }, { suppressAuthRedirect: true });
+  },
+
+  // Company profile & library
+  getCompanyProfile(): Promise<CompanyProfile> {
+    return request<CompanyProfile>('/company/profile');
+  },
+  updateCompanyProfile(payload: {
+    expected_revision: number;
+    fields: Record<string, string>;
+    sources?: Record<string, string>;
+    source_note?: string;
+  }): Promise<CompanyProfile> {
+    return request<CompanyProfile>('/company/profile', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  listMaterials(): Promise<MaterialSummary[]> {
+    return request<MaterialSummary[]>('/company/materials');
+  },
+  getMaterial(materialId: string): Promise<MaterialDetail> {
+    return request<MaterialDetail>(`/company/materials/${materialId}`);
+  },
+  uploadMaterial(file: File, metadata: Record<string, unknown>): Promise<MaterialSummary> {
+    const form = new FormData();
+    form.append('metadata', JSON.stringify(metadata));
+    form.append('file', file, file.name);
+    return request<MaterialSummary>('/company/materials', { method: 'POST', body: form });
+  },
+  uploadMaterialVersion(
+    materialId: string,
+    file: File,
+    metadata: Record<string, unknown>,
+  ): Promise<MaterialSummary> {
+    const form = new FormData();
+    form.append('metadata', JSON.stringify(metadata));
+    form.append('file', file, file.name);
+    return request<MaterialSummary>(`/company/materials/${materialId}/versions`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+  patchMaterial(materialId: string, payload: Record<string, unknown>): Promise<MaterialSummary> {
+    return request<MaterialSummary>(`/company/materials/${materialId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  queueMaterialIngest(materialId: string, version?: number): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/company/materials/${materialId}/ingest`, {
+      method: 'POST',
+      body: JSON.stringify(version ? { version } : {}),
+    });
+  },
+
+  // Projects & inputs
+  listProjects(): Promise<ProjectSummary[]> {
+    return request<ProjectSummary[]>('/projects');
+  },
+  createProject(name: string): Promise<ProjectSummary> {
+    return request<ProjectSummary>('/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+  getProject(projectId: string): Promise<ProjectSummary> {
+    return request<ProjectSummary>(`/projects/${projectId}`);
+  },
+  updateProject(projectId: string, name: string, expectedRevision: number): Promise<ProjectSummary> {
+    return request<ProjectSummary>(`/projects/${projectId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name, expected_revision: expectedRevision }),
+    });
+  },
+  deleteProject(projectId: string, expectedRevision: number): Promise<void> {
+    return request<void>(`/projects/${projectId}?expected_revision=${expectedRevision}`, {
+      method: 'DELETE',
+    });
+  },
+  listProjectInputs(projectId: string): Promise<ProjectInputItem[]> {
+    return request<ProjectInputItem[]>(`/projects/${projectId}/inputs`);
+  },
+  uploadProjectInput(
+    projectId: string,
+    file: File,
+    purpose: InputPurpose,
+  ): Promise<ProjectInputItem> {
+    const form = new FormData();
+    form.append('purpose', purpose);
+    form.append('file', file, file.name);
+    return request<ProjectInputItem>(`/projects/${projectId}/inputs`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+  deleteProjectInput(projectId: string, inputId: string): Promise<void> {
+    return request<void>(`/projects/${projectId}/inputs/${inputId}`, { method: 'DELETE' });
+  },
+
+  // Runs & commands
+  listRuns(projectId: string): Promise<RunSummary[]> {
+    return request<RunSummary[]>(`/projects/${projectId}/runs`);
+  },
+  startRun(
+    projectId: string,
+    payload: {
+      tender_input_id: string;
+      supplement_input_ids?: string[];
+      pause_before_writing?: boolean;
+    },
+    idempotencyKey: string,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(payload),
+    });
+  },
+  getRun(projectId: string, runId: string): Promise<RunDetail> {
+    return request<RunDetail>(`/projects/${projectId}/runs/${runId}`);
+  },
+  cancelRun(
+    projectId: string,
+    runId: string,
+    expectedRevision: number,
+    idempotencyKey: string,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs/${runId}/cancel`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ expected_revision: expectedRevision }),
+    });
+  },
+  resumeRun(
+    projectId: string,
+    runId: string,
+    expectedRevision: number,
+    idempotencyKey: string,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs/${runId}/resume`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ expected_revision: expectedRevision }),
+    });
+  },
+  stepRun(
+    projectId: string,
+    runId: string,
+    expectedRevision: number,
+    stopAfterNode: NodeKey,
+    idempotencyKey: string,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs/${runId}/step`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({
+        expected_revision: expectedRevision,
+        stop_after_node: stopAfterNode,
+      }),
+    });
+  },
+  rerunFrom(
+    projectId: string,
+    runId: string,
+    expectedRevision: number,
+    fromNode: NodeKey,
+    idempotencyKey: string,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs/${runId}/rerun`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({
+        expected_revision: expectedRevision,
+        from_node: fromNode,
+      }),
+    });
+  },
+  repairRun(
+    projectId: string,
+    runId: string,
+    expectedRevision: number,
+    idempotencyKey: string,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs/${runId}/repair`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ expected_revision: expectedRevision }),
+    });
+  },
+  getPreWritingQuestions(projectId: string, runId: string): Promise<PreWritingQuestionsResponse> {
+    return request<PreWritingQuestionsResponse>(
+      `/projects/${projectId}/runs/${runId}/pre-writing-questions`,
+    );
+  },
+  submitPreWritingAnswers(
+    projectId: string,
+    runId: string,
+    payload: {
+      expected_revision?: number;
+      questions_sha256?: string;
+      skip: boolean;
+      answers?: Record<string, unknown>;
+      payment_proof_input_id?: string | null;
+    },
+    idempotencyKey: string,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs/${runId}/pre-writing-answers`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(payload),
+    });
+  },
+  listRunArtifacts(projectId: string, runId: string): Promise<DeliverableFile[]> {
+    return request<DeliverableFile[]>(`/projects/${projectId}/runs/${runId}/artifacts`);
+  },
+  getRunDiagnostics(projectId: string, runId: string): Promise<RunDiagnostics> {
+    return request<RunDiagnostics>(`/projects/${projectId}/runs/${runId}/diagnostics`);
+  },
+  async fetchDiagnosticText(projectId: string, runId: string, artifactId: string): Promise<string> {
+    const response = await fetch(
+      `/projects/${projectId}/runs/${runId}/diagnostics/artifacts/${artifactId}`,
+      { credentials: 'same-origin' },
+    );
+    if (!response.ok) {
+      throw await parseError(response);
+    }
+    return response.text();
+  },
+};

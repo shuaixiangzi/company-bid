@@ -1,0 +1,1009 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
+import type {
+  DeliverableFile,
+  NodeKey,
+  PreWritingQuestion,
+  PreWritingQuestionsResponse,
+  ProjectInputItem,
+  ProjectSummary,
+  RunDetail,
+} from '@/api/types';
+import { useAuth } from '@/stores/auth';
+import { useToast } from '@/stores/toast';
+import {
+  ARTIFACT_ROLE_META,
+  NODE_META,
+  RISK_TYPE_LABELS,
+  WAIT_REASON_LABELS,
+  formatBytes,
+  formatDurationMs,
+  formatSeconds,
+  formatTime,
+  isActiveRunStatus,
+  runStatusLabel,
+  runStatusTone,
+  shortHash,
+} from '@/utils/format';
+import Icon from '@/components/Icon.vue';
+
+const route = useRoute();
+const router = useRouter();
+const { user, isSuperadmin } = useAuth();
+const toast = useToast();
+
+const projectId = computed(() => String(route.params.projectId || ''));
+const runId = computed(() => String(route.params.runId || ''));
+
+const project = ref<ProjectSummary | null>(null);
+const run = ref<RunDetail | null>(null);
+const fallbackFiles = ref<DeliverableFile[]>([]);
+const loading = ref(true);
+const loadError = ref('');
+
+// Action states with idempotency trackers
+const cancelling = ref(false);
+const resuming = ref(false);
+const rerunning = ref(false);
+const rerunNode = ref<NodeKey>('N4');
+const showRerunModal = ref(false);
+const cancelKeys = new IdempotentKeyTracker();
+const resumeKeys = new IdempotentKeyTracker();
+const rerunKeys = new IdempotentKeyTracker();
+const answerKeys = new IdempotentKeyTracker();
+
+// Pre-writing review state
+const preWriting = ref<PreWritingQuestionsResponse | null>(null);
+const preWritingLoading = ref(false);
+const preWritingError = ref('');
+const answerDraft = reactive<Record<string, string>>({});
+const imageSupplements = ref<ProjectInputItem[]>([]);
+const selectedPaymentInputId = ref<string>('');
+const uploadingPayment = ref(false);
+const submittingAnswers = ref(false);
+
+// L1 filter state
+const l1Search = ref('');
+const activeL1Section = ref<string>('all');
+const showAllIssueIds = ref(false);
+
+let pollTimer: number | null = null;
+
+const isOwner = computed(
+  () => project.value !== null && project.value.owner_user_id === user.value?.user_id,
+);
+
+const isPreWritingPause = computed(
+  () => run.value?.status === 'paused_debug' && run.value?.pause_reason === 'pre_writing_review',
+);
+
+const timelineNodes = computed(() => {
+  if (!run.value) return [];
+  const timelineMap = new Map((run.value.node_timeline || []).map((item) => [item.node_key, item]));
+  return run.value.nodes.map((node) => {
+    const detail = timelineMap.get(node.node_key);
+    return {
+      node_key: node.node_key,
+      status: detail?.status || node.status,
+      reused: detail?.reused ?? node.reused,
+      duration_ms: detail?.duration_ms ?? null,
+      attempt_count: detail?.attempt_count ?? 0,
+      error_code: detail?.error_code ?? null,
+    };
+  });
+});
+
+const deliverableFiles = computed<DeliverableFile[]>(() => {
+  if (run.value?.l1_summary?.files?.length) {
+    return run.value.l1_summary.files;
+  }
+  return fallbackFiles.value;
+});
+
+const filteredL1Sections = computed(() => {
+  const sections = run.value?.l1_summary?.sections || [];
+  const q = l1Search.value.trim().toLowerCase();
+  return sections
+    .filter((sec) => activeL1Section.value === 'all' || sec.key === activeL1Section.value)
+    .map((sec) => {
+      if (!q) return sec;
+      const items = sec.items.filter((item) => JSON.stringify(item).toLowerCase().includes(q));
+      return { ...sec, items };
+    })
+    .filter((sec) => sec.items.length > 0 || !q);
+});
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function schedulePolling() {
+  stopPolling();
+  if (run.value && isActiveRunStatus(run.value.status)) {
+    pollTimer = window.setTimeout(() => {
+      void fetchRun(true);
+    }, 2500);
+  }
+}
+
+async function fetchPreWriting() {
+  if (!isPreWritingPause.value) {
+    preWriting.value = null;
+    return;
+  }
+  preWritingLoading.value = true;
+  preWritingError.value = '';
+  try {
+    const [form, inputs] = await Promise.all([
+      api.getPreWritingQuestions(projectId.value, runId.value),
+      isOwner.value ? api.listProjectInputs(projectId.value) : Promise.resolve([]),
+    ]);
+    preWriting.value = form;
+    imageSupplements.value = inputs.filter(
+      (item) => item.purpose === 'supplement' && ['png', 'jpg', 'jpeg'].includes(item.format.toLowerCase()),
+    );
+    for (const q of form.questions) {
+      if (!(q.key in answerDraft)) {
+        answerDraft[q.key] = typeof q.value === 'string' ? q.value : '';
+      }
+    }
+  } catch (err) {
+    preWritingError.value = err instanceof ApiError ? err.message : '加载写标前核对问题失败。';
+  } finally {
+    preWritingLoading.value = false;
+  }
+}
+
+async function fetchRun(silent = false) {
+  if (!silent) {
+    loading.value = true;
+    loadError.value = '';
+  }
+  try {
+    const [proj, detail] = await Promise.all([
+      project.value && project.value.project_id === projectId.value
+        ? Promise.resolve(project.value)
+        : api.getProject(projectId.value),
+      api.getRun(projectId.value, runId.value),
+    ]);
+    project.value = proj;
+    run.value = detail;
+
+    if (detail.status === 'succeeded' && !detail.l1_summary?.files?.length) {
+      const arts = await api.listRunArtifacts(projectId.value, runId.value);
+      fallbackFiles.value = arts.map((art) => ({
+        ...art,
+        filename: ARTIFACT_ROLE_META[art.role]?.title || `${art.role}.docx`,
+        download_url: `/projects/${projectId.value}/runs/${runId.value}/artifacts/${art.artifact_id}`,
+      }));
+    } else {
+      fallbackFiles.value = [];
+    }
+
+    if (detail.status === 'paused_debug' && detail.pause_reason === 'pre_writing_review' && !preWriting.value) {
+      await fetchPreWriting();
+    }
+    schedulePolling();
+  } catch (err) {
+    if (!silent) {
+      loadError.value = err instanceof ApiError ? err.message : '加载运行详情失败。';
+    }
+  } finally {
+    if (!silent) loading.value = false;
+  }
+}
+
+async function handleCancel() {
+  if (!run.value || !isOwner.value || cancelling.value) return;
+  const rev = run.value.revision;
+  const key = cancelKeys.forPayload('cancel', { runId: runId.value, rev });
+  cancelling.value = true;
+  try {
+    await api.cancelRun(projectId.value, runId.value, rev, key);
+    cancelKeys.reset();
+    toast.info('已提交取消指令', '任务将在当前安全点终止并释放并发槽位。');
+    await fetchRun(true);
+  } catch (err) {
+    toast.error('取消失败', err instanceof ApiError ? err.message : '请刷新状态后重试。');
+  } finally {
+    cancelling.value = false;
+  }
+}
+
+async function handleResume() {
+  if (!run.value || !isOwner.value || resuming.value) return;
+  const rev = run.value.revision;
+  const key = resumeKeys.forPayload('resume', { runId: runId.value, rev });
+  resuming.value = true;
+  try {
+    await api.resumeRun(projectId.value, runId.value, rev, key);
+    resumeKeys.reset();
+    toast.success('已重新入队续跑', '将自动复用所有已成功节点检查点。');
+    await fetchRun(true);
+  } catch (err) {
+    toast.error('断点续跑失败', err instanceof ApiError ? err.message : '请刷新重试。');
+  } finally {
+    resuming.value = false;
+  }
+}
+
+async function handleRerun() {
+  if (!run.value || !isOwner.value || rerunning.value) return;
+  const rev = run.value.revision;
+  const fromNode = rerunNode.value;
+  const key = rerunKeys.forPayload('rerun', { runId: runId.value, rev, fromNode });
+  rerunning.value = true;
+  try {
+    const child = await api.rerunFrom(projectId.value, runId.value, rev, fromNode, key);
+    rerunKeys.reset();
+    showRerunModal.value = false;
+    toast.success('已创建子版本重跑', `复用 ${fromNode} 之前的检查点，父版本产物保持不变。`);
+    await router.push(`/projects/${projectId.value}/runs/${child.run_id}`);
+  } catch (err) {
+    toast.error('派生重跑失败', err instanceof ApiError ? err.message : '请稍后重试。');
+  } finally {
+    rerunning.value = false;
+  }
+}
+
+async function handleUploadPaymentProof(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || !isOwner.value) return;
+  uploadingPayment.value = true;
+  preWritingError.value = '';
+  try {
+    const saved = await api.uploadProjectInput(projectId.value, file, 'supplement');
+    imageSupplements.value = [saved, ...imageSupplements.value.filter((i) => i.input_id !== saved.input_id)];
+    selectedPaymentInputId.value = saved.input_id;
+    toast.success('社保凭证已上传至本项目私有区', saved.filename);
+  } catch (err) {
+    preWritingError.value = err instanceof ApiError ? err.message : '上传凭证失败。';
+  } finally {
+    uploadingPayment.value = false;
+  }
+}
+
+function questionVisible(q: PreWritingQuestion): boolean {
+  if (!q.depends_on) return true;
+  return answerDraft[q.depends_on.key] === q.depends_on.value;
+}
+
+function allowedSignerRoles(q: PreWritingQuestion): string[] {
+  const raw = q.conditions?.allowed_roles;
+  if (Array.isArray(raw) && raw.length) {
+    return raw.map(String);
+  }
+  return ['legal_representative', 'agent'];
+}
+
+async function handleSubmitPreWriting(skip: boolean) {
+  if (!preWriting.value || !isOwner.value || submittingAnswers.value) return;
+  preWritingError.value = '';
+
+  let payload: {
+    expected_revision: number;
+    questions_sha256: string;
+    skip: boolean;
+    answers?: Record<string, unknown>;
+    payment_proof_input_id?: string | null;
+  };
+
+  if (skip) {
+    payload = {
+      expected_revision: preWriting.value.revision,
+      questions_sha256: preWriting.value.questions_sha256,
+      skip: true,
+    };
+  } else {
+    const answers: Record<string, unknown> = {};
+    for (const q of preWriting.value.questions) {
+      if (!questionVisible(q)) continue;
+      if (q.key === 'payment_evidence') {
+        if (selectedPaymentInputId.value) {
+          answers.payment_evidence = {
+            source_ref: 'supplied_payment_proof',
+            note: answerDraft.payment_evidence?.trim() || '本项目写标前补充上传',
+          };
+        }
+        continue;
+      }
+      const value = (answerDraft[q.key] || '').trim();
+      if (value) {
+        answers[q.key] = value;
+      }
+    }
+    if (!Object.keys(answers).length) {
+      preWritingError.value = '请至少填写一项核对信息，或直接点击“跳过核对，直接继续生成”。';
+      return;
+    }
+    payload = {
+      expected_revision: preWriting.value.revision,
+      questions_sha256: preWriting.value.questions_sha256,
+      skip: false,
+      answers,
+      ...(selectedPaymentInputId.value ? { payment_proof_input_id: selectedPaymentInputId.value } : {}),
+    };
+  }
+
+  const key = answerKeys.forPayload('prewrite', { runId: runId.value, ...payload });
+  submittingAnswers.value = true;
+  try {
+    const child = await api.submitPreWritingAnswers(projectId.value, runId.value, payload, key);
+    answerKeys.reset();
+    toast.success(
+      skip ? '已跳过核对并继续生成' : '已冻结核对信息并继续生成',
+      `新版本 ${shortHash(child.run_id, 10)} 自动复用 N0～N3 并继续 N4～N6。`,
+    );
+    await router.push(`/projects/${projectId.value}/runs/${child.run_id}`);
+  } catch (err) {
+    preWritingError.value = err instanceof ApiError ? err.message : '提交写标前核对失败。';
+  } finally {
+    submittingAnswers.value = false;
+  }
+}
+
+watch(
+  () => [route.params.projectId, route.params.runId],
+  () => {
+    stopPolling();
+    preWriting.value = null;
+    selectedPaymentInputId.value = '';
+    for (const key of Object.keys(answerDraft)) delete answerDraft[key];
+    void fetchRun(false);
+  },
+);
+
+onMounted(() => void fetchRun(false));
+onBeforeUnmount(stopPolling);
+</script>
+
+<template>
+  <div class="stack-md">
+    <div class="page-header">
+      <div>
+        <div class="breadcrumb">
+          <RouterLink to="/projects">项目与标书</RouterLink>
+          <span>/</span>
+          <RouterLink :to="`/projects/${projectId}`">{{ project?.name || '项目' }}</RouterLink>
+          <span>/</span>
+          <span class="mono">版本 {{ shortHash(runId, 10) }}</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+          <h1 class="page-title">制作进度与交付结果</h1>
+          <span v-if="run" class="badge" :class="`badge-${runStatusTone(run.status)}`">
+            <span v-if="isActiveRunStatus(run.status)" class="spinner" style="width: 11px; height: 11px" />
+            <span>{{ runStatusLabel(run.status, run.pause_reason) }}</span>
+          </span>
+          <RouterLink
+            v-if="run?.parent_run_id"
+            :to="`/projects/${projectId}/runs/${run.parent_run_id}`"
+            class="badge badge-info"
+          >
+            派生自 {{ shortHash(run.parent_run_id, 8) }} · 自 {{ run.fork_from_node }} 起
+          </RouterLink>
+        </div>
+        <p v-if="run" class="page-subtitle mono">
+          Run {{ run.run_id }} · 修订 r{{ run.revision }} · 创建于 {{ formatTime(run.created_at) }}
+        </p>
+      </div>
+
+      <div class="header-actions" v-if="run">
+        <button type="button" class="btn btn-secondary" @click="fetchRun(false)" :disabled="loading">
+          <Icon name="refresh" :size="15" />
+          <span>刷新</span>
+        </button>
+        <button
+          v-if="isOwner && isActiveRunStatus(run.status)"
+          type="button"
+          class="btn btn-danger-outline"
+          data-testid="cancel-run-btn"
+          :disabled="cancelling || Boolean(run.cancel_requested_at)"
+          @click="handleCancel"
+        >
+          {{ run.cancel_requested_at ? '取消中…' : '取消任务' }}
+        </button>
+        <button
+          v-if="isOwner && run.status === 'failed'"
+          type="button"
+          class="btn btn-primary"
+          data-testid="resume-run-btn"
+          :disabled="resuming"
+          @click="handleResume"
+        >
+          <Icon name="play" :size="15" />
+          <span>断点续跑</span>
+        </button>
+        <button
+          v-if="isOwner && ['succeeded', 'failed', 'cancelled'].includes(run.status)"
+          type="button"
+          class="btn btn-secondary"
+          @click="showRerunModal = true"
+        >
+          <Icon name="refresh" :size="15" />
+          <span>从指定节点重跑</span>
+        </button>
+        <RouterLink
+          v-if="isSuperadmin"
+          :to="`/debug/${projectId}/${runId}`"
+          class="btn btn-secondary"
+        >
+          <Icon name="terminal" :size="15" />
+          <span>超管调试台</span>
+        </RouterLink>
+      </div>
+    </div>
+
+    <div v-if="loadError" class="banner banner-danger">
+      <Icon name="alert" :size="16" />
+      <span>{{ loadError }}</span>
+    </div>
+
+    <div v-else-if="loading && !run" class="card card-body empty-state">
+      <span class="spinner" /> 正在读取制作任务状态…
+    </div>
+
+    <template v-else-if="run">
+      <!-- Live status & wait banners -->
+      <div v-if="run.wait_reason" class="banner banner-warning">
+        <Icon name="clock" :size="16" />
+        <div>
+          <div style="font-weight: 600">后台队列调度中（关闭浏览器不影响执行）</div>
+          <div>{{ WAIT_REASON_LABELS[run.wait_reason] || run.wait_reason }}</div>
+        </div>
+      </div>
+      <div v-else-if="isActiveRunStatus(run.status)" class="banner banner-info">
+        <span class="spinner" />
+        <div>
+          <div style="font-weight: 600">
+            后台独立 Worker 正在执行 {{ run.current_node ? NODE_META[run.current_node]?.label : '' }}
+          </div>
+          <div>页面每 2.5 秒自动同步进度；您可以随时离开或刷新页面，任务状态保存在 PostgreSQL 中不会丢失。</div>
+        </div>
+      </div>
+
+      <div v-if="run.status === 'failed'" class="banner banner-danger">
+        <Icon name="alert" :size="16" />
+        <div>
+          <div style="font-weight: 600">
+            任务在 {{ run.current_node || '执行中' }} 停止（错误码：<span class="mono">{{ run.error_code || 'UNKNOWN' }}</span>）
+          </div>
+          <div>已完成的前置节点检查点已安全保存；处理原因后可点击右上角“断点续跑”继续，避免重复执行已完成步骤。</div>
+        </div>
+      </div>
+
+      <div v-if="run.warnings?.length" class="banner banner-warning">
+        <Icon name="alert" :size="16" />
+        <div>
+          <div style="font-weight: 600">本次执行提示（{{ run.warnings.length }} 条）</div>
+          <div class="mono" style="font-size: 12px; margin-top: 2px">{{ run.warnings.join(' · ') }}</div>
+        </div>
+      </div>
+
+      <!-- 7-Node Stepper -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">流水线执行阶段（N0～N6）</h2>
+          <div class="mono subtle" style="font-size: 12.5px">
+            累计节点耗时：{{ formatDurationMs(run.duration_ms) }} · 运行总时长：{{ formatSeconds(run.execution_seconds) }}
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="stepper">
+            <div v-for="node in timelineNodes" :key="node.node_key" class="step-card" :class="node.status">
+              <div class="step-key">
+                <span class="mono">{{ node.node_key }}</span>
+                <span v-if="node.reused" class="badge badge-info" style="font-size: 10.5px; padding: 0 6px">已复用</span>
+                <Icon v-else-if="node.status === 'succeeded'" name="check" :size="14" style="color: var(--success)" />
+                <Icon v-else-if="node.status === 'failed'" name="alert" :size="14" style="color: var(--danger)" />
+                <Icon v-else-if="node.status === 'paused_debug'" name="pause" :size="14" style="color: var(--warning)" />
+              </div>
+              <div class="step-label">{{ NODE_META[node.node_key]?.short || node.node_key }}</div>
+              <div class="step-meta mono">
+                <template v-if="node.duration_ms != null">{{ formatDurationMs(node.duration_ms) }}</template>
+                <template v-else-if="node.reused">继承检查点</template>
+                <template v-else>{{ node.status === 'pending' ? '等待执行' : node.status }}</template>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pre-writing Review Form -->
+      <div v-if="isPreWritingPause" class="card prewrite-card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">
+              <Icon name="pause" :size="16" style="color: var(--warning)" />
+              <span>写标前项目信息核对（N3 已完成，等待您的决定）</span>
+            </h2>
+            <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
+              以下为本项目需要确认的关键参数；可补充填写并上传项目私有凭证，或一键跳过直接生成初稿与待补清单。
+            </div>
+          </div>
+          <span class="badge badge-warning">不覆写本暂停版本 · 提交将派生子版本</span>
+        </div>
+
+        <div class="card-body stack-md">
+          <div v-if="preWritingError" class="banner banner-danger" role="alert">
+            <Icon name="alert" :size="16" />
+            <span>{{ preWritingError }}</span>
+          </div>
+
+          <div v-if="preWritingLoading" class="empty-state">
+            <span class="spinner" /> 正在读取本项目待核对问题…
+          </div>
+
+          <template v-else-if="preWriting">
+            <div v-if="!preWriting.questions.length" class="banner banner-info">
+              <span>当前项目暂无需要提前补充的特殊字段，可直接点击“跳过核对，直接继续生成”。</span>
+            </div>
+
+            <div v-else class="stack-md">
+              <template v-for="q in preWriting.questions" :key="q.key">
+                <div v-if="questionVisible(q)" class="question-box">
+                  <div class="question-head">
+                    <span style="font-weight: 600">{{ q.label || q.key }}</span>
+                    <span class="badge" :class="q.status === 'known' ? 'badge-success' : 'badge-warning'">
+                      {{ q.status === 'known' ? '已自动识别' : '待确认' }}
+                    </span>
+                  </div>
+                  <div v-if="q.prompt || q.reason" class="muted" style="font-size: 12.5px; margin-bottom: 8px">
+                    {{ q.prompt || q.reason }}
+                  </div>
+
+                  <!-- Signer role selector -->
+                  <div v-if="q.key === 'signer_role'" style="display: flex; gap: 16px; flex-wrap: wrap">
+                    <label
+                      v-for="roleOpt in allowedSignerRoles(q)"
+                      :key="roleOpt"
+                      class="radio-pill"
+                      :class="{ active: answerDraft.signer_role === roleOpt }"
+                    >
+                      <input
+                        v-model="answerDraft.signer_role"
+                        type="radio"
+                        name="signer_role"
+                        :value="roleOpt"
+                        :disabled="!isOwner"
+                      />
+                      <span>{{ roleOpt === 'legal_representative' ? '法定代表人签署' : '授权委托代理人签署' }}</span>
+                    </label>
+                  </div>
+
+                  <!-- Payment proof upload -->
+                  <div v-else-if="q.key === 'payment_evidence'" class="stack-sm">
+                    <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
+                      <select
+                        v-model="selectedPaymentInputId"
+                        class="select"
+                        style="max-width: 340px"
+                        :disabled="!isOwner"
+                      >
+                        <option value="">暂不附社保实缴图片（留待补清单）</option>
+                        <option v-for="img in imageSupplements" :key="img.input_id" :value="img.input_id">
+                          {{ img.filename }}（{{ formatBytes(img.size_bytes) }}）
+                        </option>
+                      </select>
+                      <label v-if="isOwner" class="btn btn-secondary btn-sm">
+                        <Icon name="upload" :size="14" />
+                        <span>{{ uploadingPayment ? '上传中…' : '上传社保图片 (PNG/JPG)' }}</span>
+                        <input
+                          type="file"
+                          accept=".png,.jpg,.jpeg"
+                          style="display: none"
+                          @change="handleUploadPaymentProof"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <!-- Generic text input -->
+                  <input
+                    v-else
+                    v-model="answerDraft[q.key]"
+                    class="input"
+                    :disabled="!isOwner"
+                    :placeholder="`请输入${q.label || q.key}（留空则保留待补）`"
+                  />
+                </div>
+              </template>
+            </div>
+
+            <div v-if="isOwner" style="display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap">
+              <button
+                type="button"
+                class="btn btn-secondary"
+                data-testid="prewrite-skip-btn"
+                :disabled="submittingAnswers"
+                @click="handleSubmitPreWriting(true)"
+              >
+                跳过核对，直接继续生成
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                data-testid="prewrite-submit-btn"
+                :disabled="submittingAnswers"
+                @click="handleSubmitPreWriting(false)"
+              >
+                <span v-if="submittingAnswers" class="spinner" />
+                <span>提交核对并继续生成（派生子版本）</span>
+              </button>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- Deliverables Section -->
+      <div v-if="run.status === 'succeeded'" class="stack-md">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">正式交付件下载（不可变版本）</h2>
+              <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
+                所有 Word 均保留自动目录与可编辑原生表格；请经办人对照《待补清单》首页 L1 逐项核对后线下定稿。
+              </div>
+            </div>
+            <span class="badge badge-success">已完成发布</span>
+          </div>
+          <div class="card-body stack-md">
+            <div class="grid-3">
+              <div v-for="file in deliverableFiles" :key="file.artifact_id" class="deliverable-card">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                  <span class="badge badge-brand">
+                    {{ ARTIFACT_ROLE_META[file.role]?.badge || '交付件' }}
+                  </span>
+                  <span class="mono subtle" style="font-size: 11.5px">{{ formatBytes(file.size_bytes) }}</span>
+                </div>
+                <div class="deliverable-title">{{ file.filename }}</div>
+                <div class="deliverable-sub">
+                  {{ ARTIFACT_ROLE_META[file.role]?.subtitle || '标书生成正式交付文件' }}
+                </div>
+                <div class="mono subtle" style="font-size: 11px; margin-top: auto; padding-top: 8px">
+                  SHA-256: {{ shortHash(file.sha256, 16) }}
+                </div>
+                <a
+                  :href="file.download_url"
+                  :download="file.filename"
+                  class="btn btn-primary"
+                  style="margin-top: 10px; width: 100%"
+                  data-testid="download-artifact-link"
+                >
+                  <Icon name="download" :size="15" />
+                  <span>下载 {{ file.filename }}</span>
+                </a>
+              </div>
+            </div>
+
+            <div class="banner banner-info">
+              <Icon name="shield" :size="16" />
+              <span>
+                说明：本系统仅基于冻结招标原件与公司档案生成初稿及待补清单，绝不代为判定资格满足或代替签署报价，请经办人线下核验后提交。
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- L1 Operator Summary Preview -->
+        <div v-if="run.l1_summary" class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">L1 经办人必办总览预览</h2>
+              <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
+                与《待补清单.docx》首页完全同步，可直接用于团队内部按角色分工补材料。
+              </div>
+            </div>
+            <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+              <input
+                v-model="l1Search"
+                type="search"
+                class="input"
+                style="width: 220px"
+                placeholder="搜索 G/F 编号、关键词…"
+              />
+            </div>
+          </div>
+
+          <div class="card-body stack-md">
+            <div class="grid-4">
+              <div class="kpi-tile">
+                <div class="kpi-label">高危防漏核查项 (G)</div>
+                <div
+                  class="kpi-value mono"
+                  :style="{ color: run.l1_summary.high_risk_count > 0 ? 'var(--danger)' : 'var(--success)' }"
+                >
+                  {{ run.l1_summary.high_risk_count }}
+                </div>
+                <div class="kpi-sub">废标/限价/评分/签章重点复核</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-label">正文待补编号 (M)</div>
+                <div class="kpi-value mono">{{ run.l1_summary.issue_ids.length }}</div>
+                <div class="kpi-sub">与《投标文件》正文双向一致</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-label">高危审计覆盖</div>
+                <div style="font-size: 15px; font-weight: 600; margin-top: 8px">
+                  {{
+                    run.l1_summary.audit_scope_status === 'selected_scope_audited'
+                      ? '选定高危区已审计'
+                      : run.l1_summary.audit_scope_status
+                  }}
+                </div>
+                <div class="kpi-sub">模式：{{ run.generation_mode || 'automatic' }}</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-label">总生成耗时</div>
+                <div class="kpi-value mono">{{ formatDurationMs(run.duration_ms) }}</div>
+                <div class="kpi-sub">已完成全部 N0～N6</div>
+              </div>
+            </div>
+
+            <div class="chip-row">
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: activeL1Section === 'all' }"
+                @click="activeL1Section = 'all'"
+              >
+                全部板块（{{ run.l1_summary.sections.reduce((acc, s) => acc + s.items.length, 0) }}）
+              </button>
+              <button
+                v-for="sec in run.l1_summary.sections"
+                :key="sec.key"
+                type="button"
+                class="chip"
+                :class="{ active: activeL1Section === sec.key }"
+                @click="activeL1Section = sec.key"
+              >
+                {{ sec.title }}（{{ sec.items.length }}）
+              </button>
+            </div>
+
+            <div v-for="sec in filteredL1Sections" :key="sec.key" class="l1-group">
+              <div class="l1-group-head">
+                <strong>{{ sec.title }}</strong>
+                <span class="badge badge-muted">{{ sec.items.length }} 项</span>
+              </div>
+              <div v-if="!sec.items.length" class="subtle" style="padding: 12px 14px; font-size: 12.5px">
+                本板块暂无待办项。
+              </div>
+              <div v-else class="l1-item-list">
+                <div v-for="(item, idx) in sec.items" :key="idx" class="l1-item">
+                  <div class="l1-item-top">
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                      <span
+                        v-if="item.display_id"
+                        class="badge mono"
+                        :class="item.display_id.startsWith('G-') ? 'badge-danger' : 'badge-warning'"
+                      >
+                        {{ item.display_id }}
+                      </span>
+                      <span
+                        v-for="did in (item.display_ids || []).slice(0, 6)"
+                        :key="did"
+                        class="badge badge-muted mono"
+                      >
+                        {{ did }}
+                      </span>
+                      <span v-if="item.risk_type" class="badge badge-brand">
+                        {{ RISK_TYPE_LABELS[item.risk_type] || item.risk_type }}
+                      </span>
+                      <span style="font-weight: 600">{{ item.title || '待核事项' }}</span>
+                    </div>
+                    <span v-if="item.contact" class="badge badge-info">分工：{{ item.contact }}</span>
+                  </div>
+
+                  <div v-if="item.action" class="l1-action">
+                    <strong>办理动作：</strong>{{ item.action }}
+                  </div>
+                  <ul v-if="item.next_steps?.length" class="l1-steps">
+                    <li v-for="(step, sIdx) in item.next_steps" :key="sIdx">{{ step }}</li>
+                  </ul>
+
+                  <div class="l1-meta">
+                    <span v-if="item.destinations?.length">
+                      标书落点：{{ item.destinations.join('、') }}
+                    </span>
+                    <span v-else-if="item.section_titles?.length">
+                      关联章节：{{ item.section_titles.join('、') }}
+                    </span>
+                    <span v-if="item.locations?.length" class="mono">
+                      原文定位：{{ item.locations.slice(0, 3).join('；') }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="run.l1_summary.issue_ids.length" class="card" style="background: var(--bg-subtle)">
+              <div class="card-body">
+                <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px">
+                  <strong style="font-size: 13px">正文双向待补编号索引（共 {{ run.l1_summary.issue_ids.length }} 个）</strong>
+                  <button
+                    v-if="run.l1_summary.issue_ids.length > 24"
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    @click="showAllIssueIds = !showAllIssueIds"
+                  >
+                    {{ showAllIssueIds ? '收起' : '展开全部' }}
+                  </button>
+                </div>
+                <div class="chip-row">
+                  <span
+                    v-for="mid in (showAllIssueIds ? run.l1_summary.issue_ids : run.l1_summary.issue_ids.slice(0, 24))"
+                    :key="mid"
+                    class="badge badge-muted mono"
+                  >
+                    {{ mid }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- Rerun from node modal -->
+    <div v-if="showRerunModal" class="modal-backdrop" @click.self="showRerunModal = false">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="card-title">从指定节点派生新版本重跑</h3>
+          <button type="button" class="btn btn-ghost btn-sm" @click="showRerunModal = false">
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+        <div class="modal-body stack-md">
+          <div class="banner banner-info">
+            <Icon name="shield" :size="16" />
+            <span>将创建一个全新不可变子版本，自动复用所选节点之前的所有已成功检查点；当前父版本和历史 Word 字节保持不变。</span>
+          </div>
+          <div class="field">
+            <label class="field-label">选择重跑起始节点</label>
+            <select v-model="rerunNode" class="select">
+              <option v-for="k in (['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6'] as NodeKey[])" :key="k" :value="k">
+                {{ NODE_META[k].label }}
+              </option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="showRerunModal = false">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="rerunning" @click="handleRerun">
+            <span v-if="rerunning" class="spinner" />
+            <span>创建子版本并入队</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.prewrite-card {
+  border-color: #e6c485;
+  background: linear-gradient(180deg, #fffdf8 0%, #ffffff 100%);
+}
+
+.question-box {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  padding: 13px 15px;
+  background: var(--bg-surface);
+}
+
+.question-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.radio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  background: var(--bg-surface);
+}
+
+.radio-pill.active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.deliverable-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+}
+
+.deliverable-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin-top: 10px;
+}
+
+.deliverable-sub {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  margin-top: 5px;
+  line-height: 1.5;
+}
+
+.l1-group {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.l1-group-head {
+  padding: 10px 14px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.l1-item-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.l1-item {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.l1-item:last-child {
+  border-bottom: none;
+}
+
+.l1-item-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.l1-action {
+  font-size: 13px;
+  margin-top: 6px;
+  color: var(--ink-primary);
+}
+
+.l1-steps {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.l1-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 7px;
+}
+</style>

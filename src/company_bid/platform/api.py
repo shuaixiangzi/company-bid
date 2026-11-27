@@ -235,10 +235,12 @@ def create_app(
     session_secret: bytes | str,
     secure_cookies: bool = True,
     observer: PlatformObserver | None = None,
+    web_dist: Path | None = None,
 ) -> FastAPI:
     from .library_api import install_library_routes
     from .library_m3 import Library
     from .run_api_m3 import register_pre_writing, result_view
+    from .web import install_web_routes
 
     library = Library(db, engine.store.root)
     staging_root = Path(staging_root).resolve()
@@ -540,4 +542,5 @@ def create_app(
 
     install_library_routes(app, library, current_user)
     register_pre_writing(app, db, engine, library, current_user, owned_project)
+    install_web_routes(app, web_dist=web_dist)
     return app
