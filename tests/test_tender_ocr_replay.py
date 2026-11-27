@@ -265,3 +265,89 @@ def test_platform_first_fresh_local_ocr_failure_stops_later_dispatch(monkeypatch
     _, state = execute(ex)
     assert state["status"] == "failed" and state["error_code"] == "OCR_NEW_CALL_MARKUP_INVALID"
     assert len(calls) == len(state["call_budget"]["reservations"]) == 1
+
+
+def test_platform_claim_store_scopes_ocr_purchases_per_project(monkeypatch, tmp_path):
+    from company_bid.platform.engine import _PlatformClaimStore
+    from company_bid.platform.store import LeaseGuard
+    from company_bid.storage import ArtifactIntegrityError
+
+    path = pdf(tmp_path / "scan.pdf")
+    store_root = tmp_path / "store"
+    calls = stub(monkeypatch, json_bytes(payload(region("跨项目冻结文字"))))
+
+    class FakePlatformDB:
+        def __init__(self):
+            self.runs = {}
+            self.projects = {}
+            self.ocr_calls = {}
+
+        def state_ref(self, run_id):
+            return self.runs[run_id]
+
+        def checkpoint(self, claim, ref, state):
+            self.runs[claim.run_id] = ref
+            self.projects[claim.run_id] = claim.project_id
+
+        def finish(self, claim, ref, state, results):
+            self.checkpoint(claim, ref, state)
+            for row in state.get("call_budget", {}).get("reservations", []):
+                if row.get("node_key") == "N1":
+                    self.ocr_calls[(claim.project_id, claim.run_id, row["call_id"])] = (ref, claim.fencing_token)
+
+        def fail(self, claim, error_code, *, state_ref=None, state=None):
+            if state_ref is not None:
+                self.checkpoint(claim, state_ref, state)
+
+        def tender_ocr_origin(self, claim, run_id, call_id):
+            return self.ocr_calls.get((claim.project_id, run_id, call_id))
+
+    db = FakePlatformDB()
+
+    def run_in_project(project_id):
+        ex = chain(store_root, path, options(), diagnostic=False, platform=True)
+        run_id = ex.create_run({})
+        initial = ex.store.read_state(run_id)
+        sealed = ex.store.put_json(run_id, "executor-state", initial)
+        db.runs[run_id] = sealed
+        db.projects[run_id] = project_id
+        claim = SimpleNamespace(project_id=project_id, run_id=run_id, job_id=uuid4().hex,
+                                fencing_token=1, state_ref=sealed)
+        claim_store = _PlatformClaimStore(store_root, db, claim, LeaseGuard())
+        # _results expects 3 DOCX files on finish; override for this N0->N1 test chain.
+        claim_store._results = lambda state: {}
+        ex.store = claim_store
+        state = ex.execute(run_id)
+        return run_id, state, claim_store
+
+    project_a, project_b = uuid4().hex, uuid4().hex
+
+    # Project A run 1 dispatches once and writes strictly under ocr-purchases/<project_a>/.
+    run_a1, state_a1, _ = run_in_project(project_a)
+    assert state_a1["status"] == "succeeded" and len(calls) == 1
+    assert not list((store_root / "ocr-purchases").glob("*.json"))
+    a_pointers = list((store_root / "ocr-purchases" / project_a).glob("*.json"))
+    assert len(a_pointers) == 1
+
+    # Project A run 2 reuses project A's purchase with zero new HTTP calls.
+    run_a2, state_a2, _ = run_in_project(project_a)
+    assert run_a2 != run_a1 and state_a2["status"] == "succeeded" and len(calls) == 1
+    assert not state_a2.get("call_budget")
+
+    # Project B uploading the same PDF must NOT collide with project A's lock.
+    run_b1, state_b1, _ = run_in_project(project_b)
+    assert state_b1["status"] == "succeeded" and len(calls) == 2
+    b_pointers = list((store_root / "ocr-purchases" / project_b).glob("*.json"))
+    assert len(b_pointers) == 1 and b_pointers[0].name == a_pointers[0].name
+
+    # Project B run 2 reuses project B's own purchase with zero new HTTP calls.
+    run_b2, state_b2, _ = run_in_project(project_b)
+    assert run_b2 != run_b1 and state_b2["status"] == "succeeded" and len(calls) == 2
+    assert not state_b2.get("call_budget")
+
+    # Invalid project_id is rejected before touching disk.
+    bad_claim = SimpleNamespace(project_id="../escape", run_id=uuid4().hex, job_id=uuid4().hex,
+                                fencing_token=1, state_ref=None)
+    bad_store = _PlatformClaimStore(store_root, db, bad_claim, LeaseGuard())
+    with pytest.raises(ArtifactIntegrityError):
+        bad_store.resolve("ocr-purchases/" + "a" * 64 + ".json")

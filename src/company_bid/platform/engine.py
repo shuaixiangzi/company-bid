@@ -9,6 +9,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from docx import Document
@@ -135,8 +136,15 @@ class _PlatformClaimStore(FencedStore):
         return authenticate_platform_tender_ocr(ctx, image=image, preparation=preparation, purpose=purpose)
 
     def resolve(self, relative: str) -> Path:
-        if getattr(self, "ocr_transport", None) is not None and relative.startswith("ocr-purchases/"):
-            relative = f"runs/{self.claim.run_id}/offline-{relative}"
+        if relative.startswith("ocr-purchases/"):
+            if getattr(self, "ocr_transport", None) is not None:
+                relative = f"runs/{self.claim.run_id}/offline-{relative}"
+            else:
+                project_id = getattr(self.claim, "project_id", None)
+                if not isinstance(project_id, str) or not re.fullmatch(r"[0-9a-f]{32}", project_id):
+                    raise ArtifactIntegrityError("Invalid project identifier.", reason="invalid_ref")
+                tail = relative.removeprefix("ocr-purchases/")
+                relative = f"ocr-purchases/{project_id}/{tail}"
         return super().resolve(relative)
 
 

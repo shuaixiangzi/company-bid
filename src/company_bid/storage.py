@@ -85,7 +85,7 @@ def _sync_directory(directory: Path) -> None:
 
 def atomic_json(path: Path, value: Any, *, on_replace_retry=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.parent / ("." + path.name + "." + uuid.uuid4().hex + ".tmp")
+    temporary = path.parent / ("." + uuid.uuid4().hex + ".tmp")
     try:
         with temporary.open("xb") as handle:
             handle.write(json_bytes(value))
