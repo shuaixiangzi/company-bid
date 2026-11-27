@@ -43,6 +43,8 @@ class SourceRef(Contract):
     kind: Literal["tender", "manual_input", "company_material", "attachment"]
     provenance: Literal["original", "manual_input", "synthetic", "user_authorized_fact", "derived_from_bid"] = "original"
     synthetic: bool = False
+    library_category: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    library_summary: Text | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Project(Contract):
@@ -252,6 +254,7 @@ class TableSpec(Contract):
     # row. In that mode columns are internal labels; rows hold the entire grid.
     header_from_columns: bool = True
     repeat_header_rows: int = Field(default=1, ge=0, le=10)
+    proposal_note: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def rectangular(self):
@@ -470,12 +473,50 @@ class CoverageClaim(Contract):
         return self
 
 
+class ProposalSubsection(Contract):
+    heading: Text
+    paragraphs: list[Text] = Field(min_length=1, max_length=12)
+    steps: list[Text] = Field(default_factory=list, max_length=20)
+
+
+_PROPOSAL_PLACEHOLDER = "【待本项目确认】"
+_PRIVATE_TABLE_FIELD = re.compile(r"姓名|人名|身份证|统一社会信用代码|银行账号|(?:证书|执照|资质|证照)[^、，。]{0,5}(?:编号|号码)|证号|报价|金额|单价|总价|价格|签[字名章]|盖章|历史业绩|既有认证")
+_UNSUPPORTED_TABLE_VALUE = re.compile(
+    r"[￥¥]\s*\d|(?:人民币|报价|金额|单价|总价|价格)\s*[:：为]?\s*\d|"
+    r"\d[\d,.]*\s*(?:万|千)?元(?=$|[^件器素组])|"
+    r"(?:身份证(?:号码?)?|证号|(?:证书|执照|资质|证照)编号)\s*[:：为]?\s*[A-Z0-9-]{4,}|"
+    r"\b\d{17}[\dXx]\b|(?:已获(?:得)?|已通过|现持有)(?:[^。；，]{0,12})(?:认证|证书)|已签[字章]|已盖章|"
+    r"(?:我公司|本公司|我方)(?:已|现有|既有|持有|拥有)\s*[^。；，]+",
+    re.I,
+)
+
+
+class ProposedTable(Contract):
+    title: Text
+    columns: list[Text] = Field(min_length=1, max_length=10)
+    rows: list[list[Text]] = Field(min_length=1, max_length=40)
+    note: str = Field(default="", max_length=600)
+
+    @model_validator(mode="after")
+    def planned_rows(self):
+        if any(len(row) != len(self.columns) for row in self.rows):
+            raise ValueError("proposed table rows must match the column count")
+        if (any(_UNSUPPORTED_TABLE_VALUE.search(value) for value in
+                (self.title, self.note, *self.columns, *(cell for row in self.rows for cell in row))) or
+                any(_PRIVATE_TABLE_FIELD.search(column) and value != _PROPOSAL_PLACEHOLDER
+                    for row in self.rows for column, value in zip(self.columns, row))):
+            raise ValueError("proposed tables require placeholders for restricted facts")
+        return self
+
+
 class ProposalContent(Contract):
-    """Only proposed methods, never company facts, IDs, tables or attachments."""
+    """Proposed methods and plans. The application supplies all identities and sources."""
 
     paragraphs: list[Text] = Field(min_length=1, max_length=30)
     steps: list[Text] = Field(default_factory=list, max_length=30)
     coverage: list[CoverageClaim] = Field(default_factory=list, max_length=30)
+    subsections: list[ProposalSubsection] = Field(default_factory=list, max_length=12, exclude_if=lambda value: not value)
+    proposed_tables: list[ProposedTable] = Field(default_factory=list, max_length=6, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def valid_coverage_locations(self):

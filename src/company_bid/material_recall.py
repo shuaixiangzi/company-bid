@@ -151,14 +151,17 @@ def integrate_material_recall(ctx, requirements: list, manifest: dict, parsed: d
         if actual:
             row.update(actual)
             accepted = [c for c in actual["candidates"] if c["decision"] != "blocked_candidate"]
-            row["status"] = ("candidates_pending_original_checks" if accepted else
+            row["status"] = ("deferred_input_limit" if actual["route"] == "semantic_recall_deferred_input_limit" else
+                             "candidates_pending_original_checks" if accepted else
                              "all_candidates_blocked" if actual["candidates"] else "no_candidate_in_frozen_catalog")
         elif admitted["admission_route"] not in {"outside_material_recall_scope", "skip_explicit_instruction_guard"}:
             row["condition_findings"] = check_declared_credential_conditions(query, query["candidate_group_ids"], report)
         query["semantic_recall_status"] = row["status"]
         query["semantic_recall"] = copy.deepcopy(row)
         rows.append(row)
-    counts = {**admission["counts"], "completed": len(results),
+    input_deferred = sum(row["status"] == "deferred_input_limit" for row in rows)
+    counts = {**admission["counts"], "deferred": admission["counts"]["deferred"] + input_deferred,
+              "completed": len(results) - input_deferred,
               "candidate_queries": sum(r["status"] == "candidates_pending_original_checks" for r in rows),
               "blocked_candidates": sum(c["decision"] == "blocked_candidate" for r in rows for c in r["candidates"])}
     report["report_scope"] = "deterministic_matching_with_semantic_candidate_recall"
@@ -196,6 +199,7 @@ def _catalog_stage(row: dict, groups: dict) -> str:
             "no_candidate_in_frozen_catalog": "已补查冻结目录，未找到可用候选",
             "all_candidates_blocked": "候选未通过来源、类别或人员检查",
             "deferred_not_searched": "不在本次冻结范围，尚未完成补找",
+            "deferred_input_limit": "要求与目录标识超出单次输入上限，尚未发起补找",
             "disabled_not_searched": "本次未启用，未补查",
             "deterministic_candidate_available": "词典已有候选，未另补查",
             "requires_current_signed_document": "需本次签署文件，未补查历史材料",

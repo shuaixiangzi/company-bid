@@ -121,17 +121,20 @@ def _material_match_report(ctx, requirements: list, manifest: dict, parsed: dict
     only identifiers and hashes.  Even an empty result has a checkpoint so a
     completed search is distinguishable from an interrupted one.
     """
-    from .material_matching import material_candidate_report, MATERIAL_MATCHING_VERSION as MATCHING_VERSION
+    from .material_matching import (material_candidate_report, material_relevance_context,
+                                    MATERIAL_MATCHING_VERSION as MATCHING_VERSION)
 
     records = manifest.get("material_records", [])
     scope = {"attachments": manifest.get("attachments", []), "sources": manifest["sources"],
              "evidence_selections": manifest.get("evidence_selections"),
-             "proof_derivations": manifest.get("proof_derivations", []), "parsed": parsed}
+             "proof_derivations": manifest.get("proof_derivations", []), "parsed": parsed,
+             "relevance_context": material_relevance_context(requirements, manifest.get("project", {}))}
     scope_hash = _hash({"records": records, **scope})
     base = ctx.run_unit("material-index", {"matching_version": MATCHING_VERSION,
         "scope_sha256": scope_hash, "parsed_sha256": _hash(parsed)},
         lambda: material_candidate_report([], records, **scope))
     report = copy.deepcopy(base)
+    inventory_hash = _hash(base)
     query_keys = ("queries", "proof_queries", "assembly_candidates")
     for key in query_keys:
         report[key] = []
@@ -139,10 +142,10 @@ def _material_match_report(ctx, requirements: list, manifest: dict, parsed: dict
     for requirement in requirements:
         unit_id = _id("material-query-", requirement["requirement_id"])
         def evaluate(requirement=requirement):
-            result = material_candidate_report([requirement], records, **scope)
+            result = material_candidate_report([requirement], records, precomputed_groups=base["proof_groups"], **scope)
             return {key: result[key] for key in query_keys}
         result = ctx.run_unit(unit_id, {"matching_version": MATCHING_VERSION,
-            "scope_sha256": scope_hash, "inventory_sha256": _hash(base), "requirement": requirement}, evaluate)
+            "scope_sha256": scope_hash, "inventory_sha256": inventory_hash, "requirement": requirement}, evaluate)
         for key in query_keys:
             report[key].extend(result[key])
         report["checkpoint_units"].append({"unit_id": unit_id, "requirement_id": requirement["requirement_id"],
@@ -177,13 +180,14 @@ def _attachment_candidates(detail: dict, attachments: list, material_report: dic
     """Consume only the shared source-bound matcher's assembly decisions."""
     rid = detail["requirement_id"]
     query = next((row for row in material_report["proof_queries"] if row["requirement_id"] == rid), None)
-    allowed = {aid for row in material_report["assembly_candidates"] if row["requirement_id"] == rid
-               for aid in row["attachment_ids"]}
+    allowed = list(dict.fromkeys(aid for row in material_report["assembly_candidates"] if row["requirement_id"] == rid
+                                 for aid in row["attachment_ids"]))
+    by_id = {item["attachment_id"]: item for item in attachments}
     policy = {"rule": "unified_source_bound_material_match", "matching_version": material_report["matching_version"],
               "query_status": query["status"] if query else "not_searched",
               "request": copy.deepcopy(query["request"]) if query else None,
               "eligibility_status": "not_determined", "query": copy.deepcopy(query)}
-    return [item for item in attachments if item["attachment_id"] in allowed], policy
+    return [by_id[aid] for aid in allowed if aid in by_id], policy
 
 
 def _writing_space(detail: dict, chapter: dict, blocks: dict, *, safe_skips=None) -> list:
@@ -2688,10 +2692,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         # Distinct required proof kinds can each contribute a
                         # complete package. Competing candidates within one
                         # kind have already been withheld by the shared matcher.
-                        selected_pages = sorted(matches, key=lambda item: (proof_group(item), item.get("page_index", 1)))
+                        selected_pages = matches
                         marker = issue(section, [rid], "证明材料适用性待核对",
                             "按维护的证明类别装配了原件页；尚未据此判断证照状态或本次资格已满足。",
-                            "结合原件和本次招标条件核对适用性，不以附件存在代替资格结论。")
+                            "结合原件和本次招标条件核对适用性，不以附件存在代替资格结论。" +
+                            "".join(check for check in query.get("pending_checks", [])
+                                    if check.startswith(("已按专业相关性", "核对财务报告年度"))))
                         next(item for item in issues if item["issue_id"] == marker)["severity"] = "warning"
                         if re.search(r"有效|未过期|等级|级资质|到期|不少于|至少", detail["text"]):
                             issue(section, [rid], "证明适用条件仍需明确资料", "已定位证明，但当前快照没有可核验的有效期、等级或数量条件字段。", "补充条件字段及原件定位；不能仅凭关键词判定满足资格。")
@@ -2880,7 +2886,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         writing_refinement = {}
         if config.get("refine_writing_tasks", degrade):
             from .writing_plan import refine_writing_plan
-            writing_refinement = refine_writing_plan(sections, details, blocks, units, source_map, references)
+            writing_refinement = refine_writing_plan(sections, details, blocks, units, source_map, references, generic=degrade)
             for control in writing_refinement.get("controls", []):
                 section = next(s for s in sections if s["section_id"] == control["section_id"])
                 rid = control["requirement_id"]
@@ -2890,9 +2896,23 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 next(i for i in issues if i["issue_id"] == marker)["severity"] = "warning"
                 control["issue_id"] = marker
             if degrade:
-                from .writing_plan import consolidate_technical_sections
+                from .writing_plan import consolidate_technical_sections, structure_technical_scoring
                 writing_refinement["consolidated_units"] = consolidate_technical_sections(
                     sections, details, blocks, planned_formats, document_map, issues)
+                scoring = structure_technical_scoring(sections, details, blocks, units, source_map, planned_formats, issues)
+                writing_refinement["technical_scoring"] = scoring
+                section_redirects = {old: row["section_id"] for row in writing_refinement["consolidated_units"]
+                                     for old in row["source_section_ids"]}
+                section_redirects.update({row["from_section_id"]: row["section_id"] for row in scoring["moves"]})
+                for record in [*placements, *writing_space_reports]:
+                    while record["section_id"] in section_redirects:
+                        record["section_id"] = section_redirects[record["section_id"]]
+                final_task_ids = {task["unit_id"] for section in sections for task in section["writing_tasks"]}
+                original_spaces = {row["unit_id"]: row for row in writing_space_reports}
+                writing_space_reports[:] = [row for row in writing_space_reports if row["unit_id"] in final_task_ids]
+                for child in scoring["score_rows"]:
+                    if original := original_spaces.get(child["parent_unit_id"]):
+                        writing_space_reports.append({**original, "unit_id": child["unit_id"], "section_id": child["section_id"]})
             _capture(ctx, "n3-writing-refinement", writing_refinement)
         instruction_handling, instruction_errors = _instruction_placements(
             format_ledger, sections, attachments, review_actions, issues)

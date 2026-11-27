@@ -359,6 +359,9 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
                 for issue_id in value.issue_refs:
                     _issue_text(cell.paragraphs[0], issues[issue_id], style, compact=True)
     weights = spec.column_widths or ([1, 2.4] if len(spec.columns) == 2 else [1] * len(spec.columns))
+    if spec.proposal_note is not None and not spec.column_widths:
+        weights = [max(5, min(22, max(len(label), sorted(len(row[index].text) for row in spec.rows)[len(spec.rows) // 2])))
+                   for index, label in enumerate(spec.columns)]
     _format_table(document, table, weights, style, spec.repeat_header_rows, native_layout)
     for merge in spec.merges:
         anchor = table.cell(merge.row + offset, merge.column)
@@ -462,6 +465,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 document.add_paragraph(f"（{index}）{item}" if block.ordered else f"• {item}")
         elif isinstance(block, TableBlock):
             _render_table(document, block.table, issues, style, show_title=block.table.title != section.title)
+            if block.table.proposal_note:
+                _plain(document, block.table.proposal_note, style, size=style.table_pt)
         elif isinstance(block, IssueBlock):
             if block.issue_id not in table_issue_ids:
                 paragraph = _plain(document, "", style)
@@ -474,24 +479,45 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             group = (("bundle", attachment.bundle_id) if attachment.bundle_id else
                      ("single", attachment.attachment_id))
             continuation = group in seen_attachment_groups
+            previous = document.paragraphs[-1] if document.paragraphs else None
+            page = document.sections[-1]
+            max_width = page.page_width.pt - page.left_margin.pt - page.right_margin.pt
+            max_height = page.page_height.pt - page.top_margin.pt - page.bottom_margin.pt
+            caption_reserve = 12 if attachment.synthetic else 22  # Image spacing and paragraph line metrics.
+
+            def caption_height(text, size):
+                per_line = max(1, int(max_width // size))
+                return ((len(text) + per_line - 1) // per_line or 1) * size * style.body_line_spacing + 4
+
             if not continuation:
                 seen_attachment_groups.add(group)
-                if attachment.title != section.title:
-                    document.add_paragraph(attachment.title, f"Heading {min(section.level + 1, 3)}")
+                level = min(section.level + 1, 3)
+                if previous is not None and previous.text == attachment.title and previous.style.name.startswith("Heading"):
+                    caption = previous
+                    level = section.level
+                else:
+                    caption = document.add_paragraph(attachment.title, f"Heading {level}")
+                    if previous is not None and previous.style.name.startswith("Heading"):
+                        caption_reserve += caption_height(previous.text, style.heading_pt[section.level - 1])
+                caption.paragraph_format.keep_with_next = True
+                caption_reserve += caption_height(caption.text, style.heading_pt[level - 1])
             else:
-                _plain(document, f"{attachment.title}（第{attachment.page_index}/{attachment.page_count}页）",
-                       style, bold=True, keep_next=True)
+                caption = _plain(document, f"{attachment.title}（第{attachment.page_index}/{attachment.page_count}页）",
+                                 style, bold=True, keep_next=True)
+                caption_reserve += caption_height(caption.text, style.body_pt)
             if attachment.synthetic:
                 paragraph = _plain(document, "以下图片为合成测试用途，不是实际公司证明或证照。", style, bold=True, keep_next=True)
                 _font(paragraph.runs[0], name=style.font_family, color="A80000")
+                caption_reserve += caption_height(paragraph.text, style.body_pt)
+                caption_reserve = max(caption_reserve, Cm(2 if continuation else 5).pt)
             with Image.open(attachment.path) as image:
                 image_width, image_height = image.size
-            page = document.sections[-1]
-            max_width = page.page_width.cm - 2 * style.margin_cm
-            max_height = page.page_height.cm - 2 * style.margin_cm - (2 if continuation else 5)
-            scale = min(max_width / image_width, max_height / image_height)
+            scale = min(max_width / image_width, max(1, max_height - caption_reserve) / image_height)
             paragraph = _plain(document, "", style, align=WD_ALIGN_PARAGRAPH.CENTER)
-            picture = paragraph.add_run().add_picture(str(attachment.path), width=Cm(image_width * scale), height=Cm(image_height * scale))
+            paragraph.paragraph_format.space_before = Pt(4)
+            paragraph.paragraph_format.space_after = Pt(6)
+            paragraph.paragraph_format.line_spacing = 1.0
+            picture = paragraph.add_run().add_picture(str(attachment.path), width=Pt(image_width * scale), height=Pt(image_height * scale))
             picture._inline.docPr.set("descr", attachment.description)
         for issue_id in block.issue_refs:
             if isinstance(block, IssueBlock) and issue_id == block.issue_id:

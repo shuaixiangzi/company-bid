@@ -2178,6 +2178,10 @@ def _record_readable_rejection(review, error, field, index, original, window):
     original = original if isinstance(original, dict) else {}
     selector = original.get("citation")
     selector = selector if isinstance(selector, dict) else {}
+    parents = selector.get("parent_context_block_ids")
+    if (error.code == "CITATION_SPAN_ID_INVALID" and isinstance(parents, list)
+            and all(isinstance(value, str) for value in parents) and len(parents) != len(set(parents))):
+        raise error
     selected = {selector.get("block_id")} if isinstance(selector.get("block_id"), str) else set()
     fields = [selector.get(key) for key in ("block_ids", "body_block_ids", "parent_context_block_ids")]
     fields.append(original.get("content_block_ids"))

@@ -856,7 +856,14 @@ class Library:
             is_reference = material["category"] == "technical_reference"
             in_period = ((not material["valid_from"] or material["valid_from"] <= current_date)
                          and (not material["valid_through"] or current_date <= material["valid_through"]))
-            sources.append(_source(material, source_id, material["name"], "company_material", path, provenance=provenance))
+            source = _source(material, source_id, material["name"], "company_material", path, provenance=provenance)
+            facts_summary = _structured_facts_summary(
+                material.get("structured_facts"), material.get("group_title"), material.get("tags")
+            )
+            source["library_category"] = material["category"]
+            if facts_summary:
+                source["library_summary"] = facts_summary
+            sources.append(source)
             if not in_period or material["format"] not in TENDER_FORMATS:
                 roles[source_id] = "provenance_only"
             else:
@@ -867,9 +874,6 @@ class Library:
             # The frozen matcher recognizes exact proof captions. The
             # administrator's specific licence category supplies that caption
             # independently of the display name and machine transcription.
-            facts_summary = _structured_facts_summary(
-                material.get("structured_facts"), material.get("group_title"), material.get("tags")
-            )
             proof_title = _EXACT_CATEGORY_CAPTIONS.get(
                 material["category"], material.get("group_title") or material["name"]
             )
@@ -917,7 +921,7 @@ class Library:
             total_pages = len(entries)
             for page_idx, (material, identity, source_id, path, _, item_summary) in enumerate(entries, 1):
                 desc = f"固定资料库成套原件图像（第{page_idx}/{total_pages}页：{material['name']}）。"
-                detail_text = item_summary or summary
+                detail_text = summary or item_summary
                 if detail_text:
                     desc = (desc + " " + detail_text)[:360]
                 attachments.append({

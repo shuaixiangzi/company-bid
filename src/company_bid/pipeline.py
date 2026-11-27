@@ -10,14 +10,15 @@ from pathlib import Path
 from .chain_purpose import (DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES, DIAGNOSTIC_REPLAY,
                             LEGACY_DIAGNOSTIC_REPLAY, historical_extraction_keys)
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock, ListBlock,
-                     ParagraphBlock, PreparedBid, ProposalContent, Section, TableBlock,
+                     ParagraphBlock, PreparedBid, ProposalContent, Section, TableBlock, TableSpec,
                      file_sha256)
 from .provider import (DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ChatConfig, ChatProposalProvider,
                        PreparedProposalProvider, ProviderFailure)
 from .rendering import render_package
 from .runtime import Executor, NodeSpec, diagnostic_artifact
 from .storage import LocalStore, digest
-from .writing_generation import WritingProposal, WritingProposalProvider
+from .writing_generation import (WritingProposal, WritingProposalProvider, tender_context_pool,
+                                 tender_technical_context)
 
 
 class PipelineFailure(RuntimeError):
@@ -119,6 +120,25 @@ def validate_sources(prepared: PreparedBid) -> None:
             raise PipelineFailure("SOURCE_FILE_MISSING")
         if file_sha256(source.path) != source.sha256:
             raise PipelineFailure("SOURCE_HASH_MISMATCH")
+
+
+def _proposal_blocks(proposal, plan, unit_id, requirement_refs, source_refs):
+    refs = {"requirement_refs": requirement_refs, "source_refs": source_refs}
+    blocks = [ParagraphBlock(text=paragraph, content_role="proposal", **refs) for paragraph in proposal.paragraphs]
+    if proposal.steps:
+        blocks.append(ListBlock(items=proposal.steps, **refs))
+    for subsection in proposal.subsections:
+        blocks.append(HeadingBlock(text=subsection.heading, level=min(plan.level + 2, 3), **refs))
+        blocks.extend(ParagraphBlock(text=paragraph, content_role="proposal", **refs) for paragraph in subsection.paragraphs)
+        if subsection.steps:
+            blocks.append(ListBlock(items=subsection.steps, **refs))
+    for index, proposed in enumerate(proposal.proposed_tables):
+        table_id = "PLAN-TBL-" + digest([plan.section_id, unit_id, index])[:24]
+        table = TableSpec(table_id=table_id, section_id=plan.section_id, title=proposed.title,
+                          columns=proposed.columns, rows=[[{"text": cell} for cell in row] for row in proposed.rows],
+                          proposal_note=proposed.note, repeat_header_rows=1, **refs)
+        blocks.append(TableBlock(table=table, **refs))
+    return blocks
 
 
 def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None) -> Executor:
@@ -277,11 +297,20 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         if writing_diagnostic:
             writing_concurrency = 1
 
+        requirement_data = [item.model_dump(mode="json") for item in prepared.requirements]
+        pool = []
+        if not writing_diagnostic and ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN:
+            n1 = next((node for node in ctx._state["nodes"] if node["key"] == "N1"), None)
+            if n1 is not None:
+                pool = tender_context_pool(ctx.executor._checkpoint_data(n1),
+                                           {item.source_id: item for item in prepared.sources}, requirement_data)
+
         prepared_sections = []
         all_task_jobs = []
+        prepared_hash = hashlib.sha256(prepared.model_dump_json().encode()).hexdigest()
         for plan in prepared.sections:
             plan_data = plan.model_dump(mode="json")
-            requirements = [item.model_dump(mode="json") for item in prepared.requirements if item.requirement_id in plan.requirement_refs]
+            requirements = [item for item in requirement_data if item["requirement_id"] in plan.requirement_refs]
             prepared_sections.append((plan, plan_data, requirements))
             for task in plan.writing_tasks:
                 task_requirements = [item for item in requirements if item["requirement_id"] in task.requirement_refs]
@@ -292,6 +321,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                 context = {"section_id": task.unit_id, "title": task.title,
                            "writing_task": task.model_dump(mode="json"), "reference_excerpts": references,
                            "source_contexts": source_contexts}
+                if pool and (background := tender_technical_context(pool, task)):
+                    context["tender_technical_context"] = background
                 if project_constraints is not None:
                     import copy
                     context["project_constraints"] = copy.deepcopy(project_constraints["plan"]["tasks"][task.unit_id])
@@ -299,6 +330,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                 project_source_refs = list(dict.fromkeys(item["source_id"] for item in context.get("project_constraints", [])))
                 source_ids = {ref["source_id"] for ref in references}
                 source_ids.update(project_source_refs)
+                source_ids.update(item["source_id"] for item in context.get("tender_technical_context", []))
                 source_ids.update(ref for requirement in task_requirements for ref in requirement["source_refs"])
                 source_ids.update(ref for item in source_contexts for ref in item["source_refs"])
                 source_ids.update(ref for table_id in task.table_refs for ref in tables[table_id].source_refs)
@@ -329,7 +361,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                         proposal = provider.generate(node_ctx, context, task_requirements)
                         source_refs = list(dict.fromkeys([*(item["source_id"] for item in references),
                             *(ref for requirement in task_requirements for ref in requirement["source_refs"]),
-                            *(ref for item in source_contexts for ref in item["source_refs"]), *project_source_refs]))
+                            *(ref for item in source_contexts for ref in item["source_refs"]), *project_source_refs,
+                            *(item["source_id"] for item in context.get("tender_technical_context", []))]))
                         correction_refs = [item["source_id"] for item in correction_scope["sources"]] if correction_scope else []
                         source_refs = list(dict.fromkeys([*source_refs, *correction_refs]))
                         if commitment_base is not None:
@@ -337,12 +370,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                             source_refs = list(dict.fromkeys([*source_refs, *commitment_content_source_refs(commitment_base)]))
                         blocks = [HeadingBlock(text=task.title, level=plan.level + 1,
                                                requirement_refs=task.requirement_refs, source_refs=source_refs)]
-                        for paragraph in proposal.paragraphs:
-                            blocks.append(ParagraphBlock(text=paragraph, content_role="proposal",
-                                                         requirement_refs=task.requirement_refs, source_refs=source_refs))
-                        if proposal.steps:
-                            blocks.append(ListBlock(items=proposal.steps, content_role="proposal",
-                                                    requirement_refs=task.requirement_refs, source_refs=source_refs))
+                        blocks.extend(_proposal_blocks(proposal, plan, task.unit_id, task.requirement_refs, source_refs))
                         for table_id in task.table_refs:
                             blocks.append(TableBlock(table=tables[table_id], requirement_refs=task.requirement_refs,
                                                      source_refs=correction_refs))
@@ -363,6 +391,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                             result["review"].update(coverage_status=proposal.coverage_status, raw_coverage=proposal.raw_coverage)
                             if proposal.removed_blank_indices:
                                 result["review"]["removed_blank_indices"] = proposal.removed_blank_indices
+                        if background := context.get("tender_technical_context"):
+                            result["review"]["tender_technical_context_sha256"] = digest(background)
+                            result["review"]["tender_technical_source_refs"] = list(dict.fromkeys(item["source_id"] for item in background))
                         if correction_scope is not None:
                             result["review"].update(correction_context_requirement_refs=[item["requirement_id"]
                                 for item in correction_scope["requirements"]],
@@ -390,7 +421,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             task_outputs = [completed_tasks[task.unit_id] for task in plan.writing_tasks]
             writing_review.extend(task_output["review"] for task_output in task_outputs)
             unit_input = {"plan": plan_data, "requirements": requirements,
-                          "prepared_hash": hashlib.sha256(prepared.model_dump_json().encode()).hexdigest(),
+                          "prepared_hash": prepared_hash,
                           "provider": provider_options, "proposals": value["proposals"].get(plan.section_id),
                           "writing_output_hashes": [digest(output) for output in task_outputs]}
 
@@ -413,10 +444,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                 if plan.kind == "technical" and not plan.writing_tasks and not plan.fixed_content and plan.render_body:
                     proposal = provider.generate(ctx, plan_data, requirements)
                     proposal = ProposalContent.model_validate(proposal.model_dump(include=set(ProposalContent.model_fields)))
-                    for paragraph in proposal.paragraphs:
-                        blocks.append(ParagraphBlock(text=paragraph, content_role="proposal", requirement_refs=plan.requirement_refs))
-                    if proposal.steps:
-                        blocks.append(ListBlock(items=proposal.steps, content_role="proposal", requirement_refs=plan.requirement_refs))
+                    proposal_sources = list(dict.fromkeys(ref for item in requirements for ref in item["source_refs"]))
+                    blocks.extend(_proposal_blocks(proposal, plan, plan.section_id, plan.requirement_refs,
+                                                   proposal_sources if proposal.proposed_tables else []))
                 assigned_tables = {ref for task in plan.writing_tasks for ref in task.table_refs}
                 assigned_tables.update(item.table_ref for item in plan.fixed_content if item.kind == "table_ref")
                 for table_id in plan.table_refs:
@@ -439,6 +469,13 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             sections.append(ctx.run_unit(plan.section_id, unit_input, write_section))
         package = DocumentPackage(**prepared.model_dump(exclude={"sections", "tables", "input_kind"}),
                                   title=f"{prepared.project.name} 投标文件", sections=sections)
+        published_tables = dict(tables)
+        for section in package.sections:
+            for block in section.blocks:
+                if isinstance(block, TableBlock) and block.table.proposal_note is not None:
+                    if block.table.table_id in published_tables:
+                        raise PipelineFailure("TABLE_ASSEMBLY_INCOMPLETE")
+                    published_tables[block.table.table_id] = block.table
         diagnostics = dict(value.get("chain_diagnostics", {}))
         if writing_diagnostic:
             diagnostics["commitment_partition" if writing_partition else
@@ -447,11 +484,11 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         return {"package": package.model_dump(mode="json"), "source_artifacts": value["source_artifacts"],
                 "input_kind": prepared.input_kind,
                 "chain_diagnostics": diagnostics,
-                "writing_review": writing_review, "expected_table_ids": list(tables),
+                "writing_review": writing_review, "expected_table_ids": list(published_tables),
                 "expected_section_document_roles": {item.section_id: item.document_role for item in prepared.sections},
                 "expected_project_constraint_bindings": project_constraint_trace_bindings(project_constraints),
                 "expected_table_links": {table_id: {"section_id": table.section_id,
-                    "requirement_refs": list(table.requirement_refs)} for table_id, table in tables.items()},
+                    "requirement_refs": list(table.requirement_refs)} for table_id, table in published_tables.items()},
                 "generation_mode": provider_options["mode"], "external_model_verified": provider_options["mode"] == "chat_completions"}
 
     def check(ctx, value):
@@ -463,15 +500,30 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         from .project_review import SNAPSHOT_KEY, project_review_input
         expected_input = project_review_input(ctx, ctx.executor._checkpoint_data(plan_record))
         frozen_plan = expected_input["prepared"]
+        expected_tables = {item["table_id"]: item for item in frozen_plan["tables"]}
+        planned_table_blocks = [block for section in package.sections for block in section.blocks if isinstance(block, TableBlock)]
+        generated_tables = {block.table.table_id: block.table.model_dump(mode="json") for block in planned_table_blocks
+                            if block.table.proposal_note is not None}
+        if generated_tables:
+            n4 = next(node for node in ctx._state["nodes"] if node["key"] == "N4")
+            checkpoint_tables = {}
+            for section in package.sections:
+                unit = n4["units"].get(section.section_id)
+                if not unit or unit["status"] != "succeeded":
+                    raise PipelineFailure("PROPOSED_TABLE_CHECKPOINT_MISSING")
+                for block in ctx.executor._checkpoint_data(unit)["blocks"]:
+                    if block["kind"] == "table" and block["table"].get("proposal_note") is not None:
+                        checkpoint_tables[block["table"]["table_id"]] = block["table"]
+            if checkpoint_tables != generated_tables or set(generated_tables) & set(expected_tables):
+                raise PipelineFailure("PROPOSED_TABLE_CHECKPOINT_CHANGED")
         if SNAPSHOT_KEY in ctx.execution_config:
             encoded = package.model_dump(mode="json")
             if (any(encoded[key] != frozen_plan[key] for key in
                     ("project", "sources", "requirements", "facts", "attachments", "issues", "review_actions"))
                     or value["source_artifacts"] != expected_input["source_artifacts"]):
                 raise PipelineFailure("PROJECT_REVIEW_ASSEMBLY_MISMATCH")
-            expected_tables = {item["table_id"]: item for item in frozen_plan["tables"]}
             if any(block.table.model_dump(mode="json") != expected_tables.get(block.table.table_id)
-                   for section in package.sections for block in section.blocks if isinstance(block, TableBlock)):
+                   for block in planned_table_blocks if block.table.proposal_note is None):
                 raise PipelineFailure("PROJECT_REVIEW_TABLE_MISMATCH")
             by_section = {section.section_id: section for section in package.sections}
             reviewed_facts = {fact["fact_id"]: fact for fact in frozen_plan["facts"]
@@ -526,7 +578,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             if not source.path.is_file() or file_sha256(source.path) != source.sha256:
                 raise PipelineFailure("SOURCE_HASH_MISMATCH")
         table_ids = [block.table.table_id for section in package.sections for block in section.blocks if isinstance(block, TableBlock)]
-        if len(set(table_ids)) != len(table_ids) or set(table_ids) != set(value.get("expected_table_ids", table_ids)):
+        if (len(set(table_ids)) != len(table_ids) or set(table_ids) != set(value.get("expected_table_ids", table_ids))
+                or set(table_ids) != set(expected_tables) | set(generated_tables)):
             raise PipelineFailure("TABLE_ASSEMBLY_INCOMPLETE")
         # Preserve every N3 table-to-requirement edge, including one requirement
         # answered by two distinct forms. Aggregate table/RID counts miss losing

@@ -86,8 +86,85 @@ class WritingProposal(ProposalContent):
     )
 
 
+_TECHNICAL_CONTEXT_LABELS = re.compile(
+    r"项目概况|工程概况|标段划分|(?:采购|招标|项目|施工|服务|工作|承包|供货|安装)范围|"
+    r"工作量|工程量|(?:施工|供货|服务)?工期|(?:交付|服务|实施|施工|供货|合同)期限|"
+    r"质量(?:标准|目标|要求)|技术(?:规格|参数|要求|标准|规范)|验收(?:依据|标准|要求)|"
+    r"(?:GB(?:/T|/Z)?|JGJ|DL/T|NB/T|JTG|HG/T|SH/T|SY/T|ISO|IEC|ASTM)\s*[-/]?\s*\d{2,}", re.I,
+)
+_TECHNICAL_PARAMETERS = re.compile(r"\d+(?:\.\d+)?\s*(?:台|套|吨|天|日历天|米|平方米|立方米|mm|MPa|kV|kW|℃|%|m[²³])", re.I)
+_COMPANY_DECLARATION = re.compile(r"我公司|本公司|我方已|既有业绩|人员姓名|身份证|证件号码|合同金额|银行账号|开户银行|统一社会信用代码|投标报价")
+
+
+def tender_context_pool(reading: dict, prepared_sources: dict, requirements=()) -> list[dict]:
+    """Index only read, hash-bound technical passages from project inputs."""
+    pool = []
+    roles = reading.get("manifest", {}).get("source_roles", {})
+    parsed_tender_hashes = set()
+    for doc in reading.get("parsed", {}).get("documents", []):
+        source = prepared_sources.get(doc["source_id"])
+        role = roles.get(doc["source_id"])
+        if (role not in {"tender", "project_supplement"} or doc.get("role") != role or
+                source is None or source.sha256 != doc.get("sha256")):
+            continue
+        if role == "tender":
+            parsed_tender_hashes.add(source.sha256)
+        for unit in doc["units"]:
+            if unit.get("coverage", {}).get("status") != "read":
+                continue
+            for block in unit["blocks"]:
+                if block.get("read_disposition") or block.get("source_id") != source.source_id:
+                    continue
+                text = block.get("text", "")
+                # Preserve whole source lines or native table rows where possible.
+                snippets = [text] if len(text) <= 720 else text.splitlines()
+                for quote in snippets:
+                    if (not quote.strip() or len(quote) > 720 or _COMPANY_DECLARATION.search(quote)
+                            or not (_TECHNICAL_CONTEXT_LABELS.search(quote) or _TECHNICAL_PARAMETERS.search(quote))):
+                        continue
+                    pool.append({"source_id": source.source_id, "locator": block["locator"],
+                                 "block_id": block["block_id"], "role": role, "quote": quote})
+    for requirement in requirements:
+        quote = requirement["text"]
+        refs = requirement["source_refs"]
+        if (requirement["category"] not in {"technical", "commercial"} or len(refs) != 1 or len(quote) > 720
+                or not _TECHNICAL_CONTEXT_LABELS.search(quote) or _COMPANY_DECLARATION.search(quote)):
+            continue
+        source = prepared_sources[refs[0]]
+        if source.kind == "tender" and source.sha256 in parsed_tender_hashes:
+            pool.append({"source_id": source.source_id, "locator": source.locator, "role": "tender",
+                         "requirement_id": requirement["requirement_id"], "quote": quote})
+    return pool
+
+
+def tender_technical_context(pool: list[dict], task: WritingTask) -> list[dict]:
+    from .models import context_digest
+    import json
+
+    words = set(re.findall(r"(?=([\u4e00-\u9fff]{3}))", task.title + " ".join(task.must_cover)))
+
+    def relevance(item):
+        quote = item["quote"]
+        return (min(10, sum(word in quote for word in words)), bool(_TECHNICAL_CONTEXT_LABELS.search(quote)))
+
+    # Project-wide scope and period remain visible even for very narrow units.
+    anchors = [item for item in pool if item["role"] == "tender" and re.search(
+        r"项目概况|工程概况|招标范围|采购范围|工程量|工作量|工期|服务期限|质量目标", item["quote"])]
+    ordered = [*anchors[:3], *sorted(pool, key=relevance, reverse=True)]
+    selected, seen = [], set()
+    for item in ordered:
+        identity = context_digest(item["quote"])
+        if identity not in seen and len(json.dumps([*selected, item], ensure_ascii=False)) <= 4000:
+            selected.append(item)
+            seen.add(identity)
+    return selected
+
+
 def writing_payload(section: dict, requirements: list[dict]) -> dict:
-    payload = {"section": section, "requirements": requirements}
+    payload = {"section": {key: value for key, value in section.items() if key != "tender_technical_context"},
+               "requirements": requirements}
+    if context := section.get("tender_technical_context"):
+        payload["tender_technical_context"] = context
     if exemptions := scoring_proof_exemptions(requirements):
         payload["scoring_proof_exemptions"] = exemptions
     if task := section.get("writing_task"):
@@ -129,6 +206,34 @@ def validate_writing_candidate(value: dict, task: WritingTask | None) -> Writing
             ])
         content[field] = [part for _, part in kept]
         removed_blank_indices[field] = [index for index in range(len(parts)) if index not in index_map]
+    if isinstance(content.get("subsections"), list):
+        cleaned_subs = []
+        for sub in content["subsections"]:
+            if not isinstance(sub, dict):
+                cleaned_subs.append(sub)
+                continue
+            item = dict(sub)
+            for subfield in ("paragraphs", "steps"):
+                vals = item.get(subfield)
+                if isinstance(vals, list) and all(isinstance(v, str) for v in vals):
+                    item[subfield] = [v for v in vals if v.strip()]
+            cleaned_subs.append(item)
+        content["subsections"] = cleaned_subs
+    if isinstance(content.get("proposed_tables"), list):
+        cleaned_tables = []
+        for tbl in content["proposed_tables"]:
+            if not isinstance(tbl, dict):
+                cleaned_tables.append(tbl)
+                continue
+            item = dict(tbl)
+            if isinstance(item.get("rows"), list):
+                item["rows"] = [
+                    [str(cell) if isinstance(cell, (int, float)) and not isinstance(cell, bool) else cell for cell in row]
+                    if isinstance(row, list) else row
+                    for row in item["rows"]
+                ]
+            cleaned_tables.append(item)
+        content["proposed_tables"] = cleaned_tables
     body = ProposalContent.model_validate(content, strict=True)
     original = value.get("coverage")
     if task is None:

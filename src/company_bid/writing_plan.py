@@ -12,7 +12,7 @@ import json
 import re
 
 
-WRITING_PLAN_VERSION = "writing-plan-v55-2"
+WRITING_PLAN_VERSION = "writing-plan-v56"
 
 
 def _compact(text):
@@ -94,21 +94,86 @@ def _standards_key(text):
 
 
 _SCORE_TOPICS = {
-    "项目管理机构设置": "management",
-    "工程进度计划与措施": "schedule",
-    "质量管理体系与保证措施": "quality",
-    "技术方案与技术措施": "technical_route",
+    "management": r"组织机构|机构设置|组织管理|岗位职责|人员配置|管理团队|项目班子",
+    "schedule": r"进度|工期|里程碑|进场计划",
+    "quality": r"质量|检验与验收|质量验收",
+    "equipment": r"机具|机械设备|设备投入|设备配置|仪器配置|设备计划",
+    "safety": r"安全|应急|危险源|职业健康",
+    "environment": r"文明施工|环保|环境保护|绿色施工|水土保持",
+    "training": r"售后|培训|运维服务|保修服务",
+    "technical_route": r"施工方案|施工方法|施工组织设计|技术方案|技术措施|实施方案|服务方案|安装方案|调试方案|工艺",
 }
+_TECHNICAL_CHAPTER = re.compile(r"施工组织设计|技术方案|技术服务方案|实施方案|施工方案")
+_SCORE_WORDS = re.compile(r"评分|得[\d一二三四五六七八九十零]*分|扣[\d一二三四五六七八九十零]*分|给[\d一二三四五六七八九十零]*分|[满总]分|分值|\d+(?:\.\d+)?\s*分")
+_SCORE_NUMBER = re.compile(r"\d+(?:\.\d+)?(?:\s*分)?")
+_ROW_NUMBER = re.compile(r"[（(]?(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[、.)）]?")
 
 
-def _topic(detail):
+def _score_topic(label):
+    return next((topic for topic, pattern in _SCORE_TOPICS.items() if re.search(pattern, label)), None)
+
+
+def _score_label(row, *, table=False):
+    cells = [_compact(cell) for cell in row.split("\t") if cell.strip()]
+    if len(cells) >= 2:
+        numbered = bool(_ROW_NUMBER.fullmatch(cells[0]))
+        labels = cells[1:] if numbered else cells
+        label = labels[0]
+        # A native table may lead with a merged category such as 技术部分.
+        if len(labels) > 2 and re.fullmatch(r"技术(?:部分|评审|评分|标)(?:[（(]?.*?分[）)]?)?", label):
+            label = labels[1]
+        if (2 <= len(label) <= 48 and not _SCORE_NUMBER.fullmatch(label) and
+                (bool(_SCORE_NUMBER.fullmatch(cells[-1])) or _SCORE_WORDS.search(row)) and
+                (numbered or table or _score_topic(label))):
+            return label
+    elif _SCORE_WORDS.search(row):
+        label, sep, _ = re.sub(r"^\s*(?:[（(]?\d+[、.)）]|[一二三四五六七八九十]+、)\s*", "", row).partition("：")
+        if sep and 2 <= len(label) <= 48 and _score_topic(label):
+            return label
+    return None
+
+
+def technical_score_rows(text):
+    """Return labeled score spans as exact substrings, including wrapped cells."""
+    if "\t" not in text and "\n" in text:
+        return []
+    parts = []
+    pending = []
+    confirmed_table = False
+    for row in text.split("\n"):
+        header = any(re.fullmatch(r"评分(?:标准|因素|内容|项目)|评审(?:因素|标准)|分值", _compact(cell)) for cell in row.split("\t"))
+        confirmed_table = confirmed_table or (header and "\t" in row)
+        label = _score_label(row, table=confirmed_table or bool(parts))
+        # A label cell can wrap onto a second line before its criteria/score.
+        if not label and pending and "\t" in row and "\t" in pending[-1]:
+            previous = pending[-1]
+            joined = previous + row
+            label = _score_label(joined, table=confirmed_table or bool(parts))
+            if label and len(previous.split("\t")) <= 2:
+                row = pending.pop() + "\n" + row
+            else:
+                label = None
+        if label and not header:
+            if parts:
+                parts[-1][1].extend(pending)
+            parts.append((label, [row] if parts else [*pending, row]))
+            pending = []
+        else:
+            pending.append(row)
+    if parts:
+        parts[-1][1].extend(pending)
+    return [(label, "\n".join(lines)) for label, lines in parts]
+
+
+def _topic(detail, *, generic=False):
     text = _compact(detail["text"])
-    fields = [_compact(field) for field in detail["text"].split("\t") if field.strip()]
-    if (len(fields) == 4 and fields[0].isdigit() and fields[-1].isdigit() and
-            fields[1] in _SCORE_TOPICS and "得" in fields[2] and "分" in fields[2]):
-        return _SCORE_TOPICS[fields[1]]
+    rows = technical_score_rows(detail["text"])
+    if len(rows) == 1:
+        return _score_topic(rows[0][0])
     if _standards_key(detail["text"]):
         return "standards"
+    if generic:
+        return None
     if ("阴极保护系统" in text and "恒电位仪" in text and "牺牲阳极" in text and
             "填写" in text and "巡检内容检查表" in text):
         return "cp_inspection"
@@ -129,16 +194,19 @@ _TITLES = {
     "stray_current": "杂散电流防护效果与排流器测试",
     "standardization": "阴保站标准化建设检查",
     "rectification_review": "历史巡检问题整改复核",
-    "training": "防腐专业巡检培训",
+    "training": "售后服务与培训",
     "management": "项目管理机构与岗位职责",
     "schedule": "工程进度计划与控制措施",
     "quality": "质量管理 风险控制与保证措施",
+    "equipment": "拟投入设备机具及保障",
+    "safety": "安全生产与应急处置",
+    "environment": "文明施工与环境保护",
     "standards": "技术标准与适用依据",
 }
 
 _CRITERIA = {
-    "technical_route": ["说明技术标准与工作对象的对应关系、实施前后依赖，以及原始记录如何进入评价报告和培训交付。",
-                        "报告审核、问题反馈、文件交付和培训目标有实际步骤，不以评分句或全面满足代替方法。"],
+    "technical_route": ["说明技术标准与工作对象的对应关系、各工序前置条件及交接控制，引用可核对的原文参数。",
+                        "给出具体操作、过程记录、异常复核与成果审核，让每个评分点有落位。"],
     "cp_inspection": ["恒电位仪、阳极地床、长效参比、绝缘接头、牺牲阳极逐项有检查或测试动作、记录字段和异常复核。",
                       "说明完好性及运行状态评价、巡检内容检查表填写和结果交付；停送电、拆接线和调参须先取得运行与作业许可。"],
     "stray_current": ["核对任务大表、治理管段和作业区现状，说明防护效果与排流器有效性测试、数据可比性和异常复核。",
@@ -148,15 +216,18 @@ _CRITERIA = {
     "rectification_review": ["关联历史问题与整改凭据，分别核对完成情况、措施有效性、问题反复和长效管控机制，形成可追溯复核记录。",
                             "缺历史台账或整改依据明确待补，未闭合问题按授权上报并纳入要求规定的考核用途，不承诺代为整改至到位。"],
     "training": ["说明培训需求与对象确认、具体课程、演示或案例、考核或反馈、培训记录和资料交付。",
-                 "课程关联实际巡检对象与异常处理；未知时间地点、规模和人员明确待补，不虚构签到或合格成绩。"],
-    "management": ["按拟配置岗位说明组织、专业、职责分工、接口和五项工作及成果审核责任，不能仅列组织口号。",
+                 "课程关联实际作业对象与异常处理；未知时间地点、规模和人员明确待补，不虚构签到或合格成绩。"],
+    "management": ["按拟配置岗位说明组织、职责分工、协调接口、工序交接与成果审核责任，不能仅列组织口号。",
                    "实际人员、数量、证号及资质仅来自明确事实，缺配置或任命保留待补；组织描述不替代人员评分所需证明。"],
-    "schedule": ["依据冻结服务期限安排准备、现场检测、复核、报告和培训的先后依赖及里程碑，缺签署日或工作量不得猜填日期。",
+    "schedule": ["依据冻结期限安排准备、现场实施、复核和验收交接的先后依赖及里程碑，缺签署日或工作量不得猜填日期。",
                  "说明准入协调、天气、仪器故障、数据复测等进度风险的记录、预警、责任与调整方法，不移用参考旧日程。"],
     "quality": ["明确质量职责与程序，将仪器状态、方法适用、原始记录、异常复测、数据报告一致和交付审核落实到本项目对象。",
                 "给出漏项、数据失真、记录不全、方法误用和异常误判等风险的控制与复核记录；保留质量承诺和违约责任评分要素。",
                 "质量及违约承诺以本次招标文件和合同约定为边界，未约定值待核；不引入终身、无条件、额外时限或绝对质量指标。"],
     "standards": ["逐字保留冻结标准名称与编号并说明适用工作对象，不从参考猜补年版、条款号、阈值或合格结论。"],
+    "equipment": ["列出工序与拟投入机具的关联、使用前检查、校验、调配和故障替代方案。"],
+    "safety": ["逐工序列危险源、预防控制、停工条件、应急职责、报告链路和复工确认。"],
+    "environment": ["按现场作业条件给出污染防治、巡查记录、异常响应和场地恢复措施。"],
 }
 
 _OBJECTS = {
@@ -243,6 +314,10 @@ def _merge(tasks, section_id):
     return result
 
 
+def _short_topic(text):
+    return (_score_topic(text) or ("inspection" if re.search(r"检查|检测|测试|测量|巡检", text) else None))
+
+
 def consolidate_technical_sections(sections, details, blocks, planned_formats, document_map, issues):
     """Group short drafting units within one source chapter without removing obligations."""
     protected = {_identity("SEC-", form["format_id"]) for form in planned_formats}
@@ -263,14 +338,19 @@ def consolidate_technical_sections(sections, details, blocks, planned_formats, d
         if task["format_status"] != "not_prescribed" or task["table_refs"] or task.get("source_context_refs"):
             continue
         refs = task["requirement_refs"]
-        if section["requirement_refs"] != refs or any(details[rid]["category"] != "technical" for rid in refs):
+        if (section["requirement_refs"] != refs or len(refs) != 1 or len(task["must_cover"]) != 1
+                or details[refs[0]]["category"] != "technical"):
+            continue
+        text = task["must_cover"][0]
+        topic = _short_topic(text)
+        if not topic or len(text) > 300 or technical_score_rows(text):
             continue
         sources = {(blocks[c["block_id"]]["source_id"], scope_for_block.get(c["block_id"]))
                    for rid in refs for c in details[rid]["citations"]}
         if len(sources) != 1:
             continue
         source, zone = next(iter(sources))
-        by_scope.setdefault((source, zone, task["operation"], tuple(task["reference_refs"])), []).append(section)
+        by_scope.setdefault((source, zone, topic, task["operation"], tuple(task["reference_refs"])), []).append(section)
     replacements, removed, report = {}, {}, []
     issues_by_section = {}
     for issue in issues:
@@ -285,7 +365,7 @@ def consolidate_technical_sections(sections, details, blocks, planned_formats, d
         result = {**group[0], "section_id": identity, "title": zone_title, "requirement_refs": refs,
                   "source_refs": _unique(ref for item in group for ref in item["source_refs"])}
         task = _merge([item["writing_tasks"][0] for item in group], identity)
-        task["title"] = "按源文逐项编制实施方法及控制措施"
+        task["title"] = zone_title
         result["writing_tasks"] = [task]
         replacements[original_ids[0]] = result
         removed.update({original: identity for original in original_ids})
@@ -297,16 +377,14 @@ def consolidate_technical_sections(sections, details, blocks, planned_formats, d
                        "writing_unit_id": task["unit_id"], "requirement_refs": refs,
                        "must_cover_sha256": [_sha(text) for text in task["must_cover"]]})
 
-    zone_titles = {zone["zone_id"]: (zone.get("title") or "") for zone in zones}
-    for (_, zone, _, _), candidates in by_scope.items():
-        title = zone_titles.get(zone, "").strip()
-        title = (title[:45] + "拟实施技术响应") if title else "拟实施技术响应"
+    for (_, _, topic, _, _), candidates in by_scope.items():
+        title = _TITLES.get(topic, "现场检查与记录控制")
         group, requirements, chars = [], 0, 0
         for section in candidates:
             task = section["writing_tasks"][0]
             count = len(task["must_cover"])
             size = sum(len(text) for text in task["must_cover"])
-            if group and (requirements + count > 8 or chars + size > 3200):
+            if group and (requirements + count > 3 or chars + size > 750):
                 combine(group, title)
                 group, requirements, chars = [], 0, 0
             group.append(section)
@@ -316,6 +394,84 @@ def consolidate_technical_sections(sections, details, blocks, planned_formats, d
     sections[:] = [replacements.get(item["section_id"], item) for item in sections
                    if item["section_id"] not in removed or item["section_id"] in replacements]
     return report
+
+
+def structure_technical_scoring(sections, details, blocks, units, sources, planned_formats, issues):
+    """Split source scoring rows and place drafting in the unique open chapter."""
+    formats = {_identity("SEC-", form["format_id"]): form for form in planned_formats}
+    targets = []
+    for section in sections:
+        chapter = formats.get(section["section_id"])
+        if not chapter or section["level"] >= 3 or section.get("document_role", "response") != "response":
+            continue
+        title = re.sub(r"^\s*(?:第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十\d]+(?:[、.．]|\s+))", "", chapter["title"])
+        title = re.sub(r"[（(](?:格式)?自拟(?:格式)?[）)]$", "", _compact(title))
+        open_role = chapter.get("document_map_role") == "self_drafted_technical"
+        prose_only = not section["table_refs"] and not section["attachment_refs"] and all(
+            item["kind"] == "paragraph" and re.search(r"自拟|自行编[制写]", item["text"])
+            and not re.search(r"不得|不可|不能|不允许|禁止|无需|无须", item["text"]) for item in section["fixed_content"])
+        if open_role or (_TECHNICAL_CHAPTER.fullmatch(title) and prose_only):
+            targets.append((section, chapter["citation"]["source_id"]))
+
+    moves, splits = [], []
+    removed = set()
+    original_tasks = [(section, section["writing_tasks"][:]) for section in sections]
+    for section, tasks in original_tasks:
+        if not tasks:
+            continue
+        refs = section["requirement_refs"]
+        source_ids = {citation["source_id"] for rid in refs for citation in details[rid]["citations"]}
+        eligible = [target for target, source_id in targets if source_ids == {source_id}]
+        movable = (section["section_id"] not in formats and len(eligible) == 1 and
+                   all(not section[field] for field in ("fixed_content", "fact_refs", "table_refs", "attachment_refs", "nonwriting_requirement_refs"))
+                   and all(details[rid]["category"] == "technical" and details[rid]["response_mode"] == "writing" for rid in refs))
+        target = eligible[0] if movable else section
+        outputs = []
+        for task in tasks:
+            detail = details[task["requirement_refs"][0]]
+            if (len(task["requirement_refs"]) != 1 or task["must_cover"] != [detail["text"]] or
+                    task["table_refs"] or not _source_checked(detail, blocks, units, sources)):
+                outputs.append(task)
+                continue
+            rows = technical_score_rows(detail["text"])
+            if not rows:
+                outputs.append(task)
+                continue
+            if len(rows) == 1:
+                label, _ = rows[0]
+                outputs.append({**task, "title": label, "completion_criteria": _unique([
+                    *task["completion_criteria"], *_CRITERIA.get(_score_topic(label), []),
+                    "逐项落实本评分行的实施措施、分值条件及扣分点，并给出可供复核的记录。"] )})
+                continue
+            for index, (label, span) in enumerate(rows):
+                topic = _score_topic(label)
+                unit_id = _identity("WRITE-", [task["unit_id"], index, _sha(span)])
+                outputs.append({**task, "unit_id": unit_id, "title": label,
+                                "must_cover": [span], "completion_criteria": _unique([
+                                    *task["completion_criteria"], *_CRITERIA.get(topic, []),
+                                    "逐项落实本评分行的实施措施、分值条件及扣分点，并给出可供复核的记录。"] )})
+                splits.append({"unit_id": unit_id, "parent_unit_id": task["unit_id"], "section_id": target["section_id"],
+                               "requirement_refs": task["requirement_refs"], "score_span_sha256": _sha(span),
+                               "source_citations": copy.deepcopy(detail["citations"])})
+        if movable:
+            target["kind"] = "technical"
+            target["render_body"] = True
+            target["nonwriting_requirement_refs"] = _unique([*target["nonwriting_requirement_refs"],
+                *(rid for rid in target["requirement_refs"] if not any(rid in task["requirement_refs"] for task in target["writing_tasks"]))])
+            target["requirement_refs"] = _unique([*target["requirement_refs"], *refs])
+            target["source_refs"] = _unique([*target["source_refs"], *section["source_refs"]])
+            target["writing_tasks"].extend(outputs)
+            for issue in issues:
+                if issue["section_id"] == section["section_id"]:
+                    issue["section_id"] = target["section_id"]
+            moves.append({"from_section_id": section["section_id"], "section_id": target["section_id"],
+                          "requirement_refs": refs, "writing_unit_ids": [task["unit_id"] for task in outputs]})
+            removed.add(section["section_id"])
+        else:
+            # Retain any tasks already moved here from preceding sections.
+            section["writing_tasks"] = [*outputs, *section["writing_tasks"][len(tasks):]]
+    sections[:] = [section for section in sections if section["section_id"] not in removed]
+    return {"moves": moves, "score_rows": splits}
 
 
 def _schedule_context(task, section, details, blocks, units, sources, report):
@@ -347,7 +503,7 @@ def _schedule_context(task, section, details, blocks, units, sources, report):
             "satisfaction_status": "not_determined"})
 
 
-def refine_writing_plan(sections, details, blocks, units, sources, references):
+def refine_writing_plan(sections, details, blocks, units, sources, references, *, generic=False):
     """Refine dictionaries in place and return an independently inspectable report.
 
     Call after the source-context attachment pass and before instruction
@@ -371,7 +527,7 @@ def refine_writing_plan(sections, details, blocks, units, sources, references):
             checked = bool(detail and detail.get("category") == "technical" and detail.get("response_mode") == "writing" and
                            task.get("must_cover") == [detail.get("text")] and
                            _source_checked(detail, blocks, units, source_map))
-            entries.append({"task": copy.deepcopy(task), "detail": detail, "topic": _topic(detail) if checked else None,
+            entries.append({"task": copy.deepcopy(task), "detail": detail, "topic": _topic(detail, generic=generic) if checked else None,
                             "control": _control(detail["text"]) if checked else None})
         standard_entries = [e for e in entries if e["topic"] == "standards"]
         routes = [e for e in entries if e["topic"] == "technical_route"]

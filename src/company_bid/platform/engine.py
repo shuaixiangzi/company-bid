@@ -109,7 +109,9 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
 
     provider = {"endpoint": DEEPSEEK_DIRECT_ENDPOINT, "model": DEEPSEEK_DIRECT_MODEL,
                 "auth_env": "COMPANY_BID_DEEPSEEK_API_KEY", "max_attempts": 1, "max_run_calls": 200,
-                "max_run_usd": 100.0, "thinking_mode": "enabled", "reasoning_effort": "low"}
+                "max_run_usd": 100.0, "max_input_chars": 80000,
+                "max_output_tokens": 8000, "timeout_seconds": 150,
+                "thinking_mode": "enabled", "reasoning_effort": "low"}
     ocr = _official_ocr_options()
     window_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_WINDOW_CONCURRENCY", 6, maximum=8)
     writing_concurrency = _bounded_concurrency("COMPANY_BID_PLATFORM_WRITING_CONCURRENCY", 6, maximum=8)

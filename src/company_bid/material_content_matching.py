@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 
-from .material_matching import MATERIAL_MATCHING_VERSION, material_candidate_report
+from .material_matching import MATERIAL_MATCHING_VERSION, material_candidate_report, material_relevance_context
 from .semantic_materials import assess_candidates, check_declared_credential_conditions
 from .storage import digest
 
@@ -19,7 +19,8 @@ def integrate_original_content(ctx, requirements, manifest, parsed, catalog_repo
         index = transcribe_selected_index(ctx, manifest, index, ocr_options)
     scope = {"attachments": manifest.get("attachments", []), "sources": manifest["sources"],
              "evidence_selections": manifest.get("evidence_selections"),
-             "proof_derivations": manifest.get("proof_derivations", []), "parsed": index["parsed"]}
+             "proof_derivations": manifest.get("proof_derivations", []), "parsed": index["parsed"],
+             "relevance_context": material_relevance_context(requirements, manifest.get("project", {}))}
     records = manifest.get("material_records", [])
     scope_hash = digest({"records": records, **scope})
     version = {"version": CONTENT_MATCHING_VERSION, "matching_version": MATERIAL_MATCHING_VERSION}
@@ -28,13 +29,14 @@ def integrate_original_content(ctx, requirements, manifest, parsed, catalog_repo
     report = copy.deepcopy(report)
     keys = ("queries", "proof_queries", "assembly_candidates")
     inventory_hash = digest(report)
+    groups = report["proof_groups"]
     for key in keys:
         report[key] = []
     report["checkpoint_units"] = []
     for requirement in requirements:
         unit_id = "material-content-query-" + digest(requirement["requirement_id"])[:20]
         def evaluate(requirement=requirement):
-            value = material_candidate_report([requirement], records, **scope)
+            value = material_candidate_report([requirement], records, precomputed_groups=groups, **scope)
             return {key: value[key] for key in keys}
         value = ctx.run_unit(unit_id, {**version, "scope_sha256": scope_hash,
             "inventory_sha256": inventory_hash, "requirement": requirement}, evaluate)
@@ -46,6 +48,7 @@ def integrate_original_content(ctx, requirements, manifest, parsed, catalog_repo
     # actually sent. Only the program's source checks run against the new index.
     semantic = copy.deepcopy(catalog_report.get("semantic_recall"))
     if semantic is not None:
+        index_hash = digest(index)
         queries = {q["requirement_id"]: q for q in report["proof_queries"]}
         catalog_queries = {q["requirement_id"]: q for q in catalog_report["proof_queries"]}
         for row in semantic["queries"]:
@@ -68,7 +71,7 @@ def integrate_original_content(ctx, requirements, manifest, parsed, catalog_repo
             row["condition_findings"] = list({digest(item): item for item in [
                 *row["condition_findings"], *check_declared_credential_conditions(query,
                     [c["group_id"] for c in checked if c["decision"] != "blocked_candidate"], report)]}.values())
-            row["current_original_index_reassessment_sha256"] = digest({"index": index,
+            row["current_original_index_reassessment_sha256"] = digest({"index_sha256": index_hash,
                                                                                  "query": query, "candidates": checked})
             query["semantic_recall_status"] = row["status"]
             query["semantic_recall"] = copy.deepcopy(row)
