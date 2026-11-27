@@ -4,7 +4,7 @@ import json
 import pytest
 
 from company_bid.document_map import build_document_map
-from company_bid.high_risk_audit import HighRiskAuditError, run_high_risk_audit
+from company_bid.high_risk_audit import MAX_EXTRACT_CALLS, HighRiskAuditError, run_high_risk_audit
 from company_bid.provider import ProviderFailure
 from company_bid.runtime import Executor, NodeSpec
 from test_document_map import paragraph, parsed, source
@@ -277,7 +277,7 @@ def test_model_extraction_is_capped_and_exposes_omitted_source_parts():
 
     gateway.options = {"max_input_chars": 4500}
     result = run(data, [], {}, call_json=gateway)
-    assert len(sent) == result["extraction_call_count"] == 3
+    assert len(sent) == result["extraction_call_count"] == MAX_EXTRACT_CALLS
     assert result["omitted_source_parts"] and result["scope_status"] == "partial_scope"
 
 
@@ -376,3 +376,87 @@ def test_contract_body_and_annex_are_excluded_even_if_map_flags_them(use_fallbac
     data["documents"][0]["units"][-1]["coverage"] = {"status": "needs_ocr"}
     with pytest.raises(HighRiskAuditError, match="TENDER_READING_INCOMPLETE"):
         run_high_risk_audit(ctx, data, outline, [], {}, call_json=gateway)
+
+
+def test_tender_business_falsely_classified_as_contract_is_retained():
+    data = parsed(source("T", [[paragraph("intro", "采购公告"), paragraph("bid", "商务要求"),
+        paragraph("cap", "投标总价采用总价包干，不得低于企业成本。"), paragraph("other", "商务交付"),
+        paragraph("duration", "服务期为12个月。"), paragraph("contract", "合同文本"),
+        paragraph("later", "服务期和报价以合同签章为准。"), paragraph("annex", "合同附件"),
+        paragraph("addendum", "约定低于企业成本的结算处理。")]]))
+    ctx = Context()
+    outline = build_document_map(ctx, data)
+    outline["document_zones"] = [
+        {"zone_id": f"zone-{i}", "zone_role": role, "title": title, "start_block_id": start, "end_block_id": end,
+         "is_high_risk_audit_scope": True, "reading_incomplete": False}
+        for i, (start, end, title, role) in enumerate([
+            ("intro", "intro", "采购公告", "notice_or_bidder_info"),
+            ("bid", "cap", "商务要求", "contract_terms"), ("other", "duration", "商务交付", "contract_terms"),
+            ("contract", "later", "合同文本", "contract_terms"), ("annex", "addendum", "合同附件", "contract_annex"),
+        ])]
+    result = run_high_risk_audit(ctx, data, outline, [], {}, annotated_items=[])
+    assert {"bid", "cap", "other", "duration"} <= set(result["scope_block_ids"])
+    assert not {"contract", "later", "annex", "addendum"} & set(result["scope_block_ids"])
+
+
+def test_appendix_only_review_action_never_counts_as_visible_coverage():
+    text = "响应人报价不得超过最高投标限价。"
+    data = qualification_source(paragraph("price", text))
+    req = requirement(data, "price", "R-price", category="procedure", mode="procedure")
+    plan = plan_for(req, placement="procedure")
+    plan["prepared"]["review_actions"] = [{"action_id": "A", "requirement_refs": ["R-price"],
+                                        "source_requirement": text, "instruction": "复核限价"}]
+    result = run(data, [req], plan, annotated_items=[item("price", text, kind="quotation_or_price_cap")])
+    proof = next(candidate for candidate in result["items"] if candidate["source_block_ids"] == ["price"])
+    assert proof["status"] == "weakly_covered" and not proof["placements"]
+    assert any(finding["audit_item_id"] == proof["audit_item_id"] for finding in result["findings"])
+
+
+@pytest.mark.parametrize(("issue_title", "expected"), [
+    ("按评分标准核对全部材料", "weakly_covered"), ("编制同类业绩及合同材料", "weakly_covered"),
+    ("补交活动荣誉原件", "covered"),
+])
+def test_entire_table_citation_requires_this_rows_specific_placement(issue_title, expected):
+    rows = [["类别", "说明"], ["活动荣誉", "证书核分"], ["同类业绩", "合同核分"], ["设备能力", "清单核分"]]
+    data = qualification_source({"block_id": "wide-grid", "kind": "table", "rows": rows})
+    req = requirement(data, "wide-grid", "R-whole", quote="\n".join("\t".join(row) for row in rows))
+    plan = plan_for(req)
+    plan["prepared"]["issues"][0].update(title=issue_title, source_requirement=req["text"], action="对照原件")
+    result = run(data, [req], plan, annotated_items=[item("wide-grid", "活动荣誉", row=1, column=0,
+                                                          kind="scoring_criterion")])
+    proof = next(candidate for candidate in result["items"] if candidate["source_block_ids"] == ["wide-grid"])
+    assert proof["status"] == expected
+
+
+def test_structured_gate_rows_supplement_and_deduplicate_independent_response():
+    first = "（1）使用同一设备提交不同响应文件。"
+    second = "（2）将不同供应商的报价文件相互混装。"
+    data = qualification_source(paragraph("gate-intro", "出现下列情形之一的，视为无效响应："),
+                                paragraph("gate-first", first), paragraph("gate-second", second))
+
+    def gateway(ctx, task, unit, payload, validate):
+        return validate({"items": [item("gate-first", first)]})
+
+    result = run(data, [], {}, call_json=gateway)
+    gates = [finding for finding in result["findings"]
+             if finding.get("structured_source", {}).get("basis") == "enumerated_gate"]
+    assert result["independent_candidate_count"] == 1 and result["structured_candidate_count"] == 2
+    assert [finding["quote"] for finding in gates] == [first, second]
+    assert gates[0]["structured_source"]["group"] == gates[1]["structured_source"]["group"]
+    assert len(result["findings"]) == len(gates)
+
+
+@pytest.mark.parametrize(("title", "first_status"), [
+    ("指定文字格式或签章待核", "weakly_covered"), ("核查是否使用同一设备提交不同响应文件", "covered"),
+])
+def test_one_generic_issue_cannot_cover_the_whole_numbered_gate_list(title, first_status):
+    first = "（1）使用同一设备提交不同响应文件。"
+    second = "（2）将不同供应商的报价文件相互混装。"
+    text = f"出现下列情形之一的，视为无效响应：\n{first}\n{second}"
+    data = qualification_source(paragraph("gate-list", text))
+    req = requirement(data, "gate-list", "R-list")
+    plan = plan_for(req)
+    plan["prepared"]["issues"][0].update(title=title, source_requirement=text, action="按原格式核对")
+    result = run(data, [req], plan, annotated_items=[])
+    gates = [item for item in result["items"] if item.get("structured_source", {}).get("basis") == "enumerated_gate"]
+    assert [item["status"] for item in gates] == [first_status, "weakly_covered"]

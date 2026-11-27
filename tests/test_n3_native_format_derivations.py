@@ -3,10 +3,10 @@ import copy
 
 import pytest
 
-from company_bid.extraction import PlanningError, _citation, _index, extract_requirements
+from company_bid.extraction import PlanningError, _citation, _index, _pdf_footer_skips, extract_requirements
 from company_bid.models import file_sha256
 from company_bid.planning import (
-    _format_plan, _format_region_instruction, _pdf_footer_skips,
+    _format_plan, _format_region_instruction,
     _source_format_additions, plan_bid,
 )
 from test_joint_deviation_formats import association_items, source_case

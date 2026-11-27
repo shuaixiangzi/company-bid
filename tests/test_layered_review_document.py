@@ -31,7 +31,7 @@ def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attac
             "quote": "盖章处", "action": "对照原件核对表尾及盖章位置。", "source_block_ids": ["SYNTHETIC-FORM"],
             "locations": [{"block_id": "SYNTHETIC-FORM", "page": 19, "locator": "pdf/page[19]/table[0]"}]}
     covered = {**risk, "finding_id": "G-002", "status": "covered", "title": "已明确落位的合成项"}
-    second_form = {**form, "finding_id": "F-002", "quote": "附件粘贴处"}
+    second_form = {**form, "finding_id": "F-002", "quote": "附件粘贴处", "action": "对照原件核对盖章位置及附件页。"}
     result = render_package(package, tmp_path / "layered", review_document_mode="layered",
                             high_risk_findings=[risk, covered], format_findings=[form, second_form])
     legacy = render_package(package, tmp_path / "prior", review_document_mode="task_list")
@@ -47,16 +47,17 @@ def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attac
     assert len(appendix.inline_shapes) == 1
     assert all("合成测试样本" in visible(document) for document in (main, appendix))
     assert "M-002" not in visible(main) and "M-002" not in visible(appendix)
-    finding_tables = [table for table in main.tables if len(table.columns) == 4]
-    assert len(finding_tables) == 2
-    finding_rows = [row.cells for table in finding_tables for row in table.rows[1:]]
-    assert [cells[0].text for cells in finding_rows] == ["□ G-001", "□ F-001", "□ F-002"]
-    for cells, page in zip(finding_rows, (18, 19, 19)):
-        assert f"第{page}页" in cells[1].text
-        assert len(cells[2].text) <= 40
-        assert "附录 " + cells[0].text.removeprefix("□ ") in cells[3].text
+    risk_table = next(table for table in main.tables if table.cell(0, 0).text == "编号及原文位置")
+    assert risk_table.cell(1, 0).text == "□ G-001 高危 第18页"
+    assert "不少于2人" in risk_table.cell(1, 1).text and "G-002" not in visible(main)
+    assert "向人事经办人核对人数及证书" in risk_table.cell(1, 1).text
+    finding_table = next(table for table in main.tables if table.cell(0, 0).text == "格式核对事项")
+    finding_rows = [row.cells for row in finding_table.rows[1:]]
+    assert [cells[1].text for cells in finding_rows] == ["第19页　F-001", "第19页　F-002"]
+    for cells in finding_rows:
+        assert "签章表式待核" in cells[0].text and "盖章位置" in cells[0].text
         assert all(run.font.size.pt == 10.5 for cell in cells for p in cell.paragraphs for run in p.runs)
-    assert "不少于2人" in finding_rows[0][2].text and "G-002" not in visible(main)
+    assert all(run.font.size.pt == 10.5 for cell in risk_table.rows[1].cells for p in cell.paragraphs for run in p.runs)
     assert "此处为摘录尾句" not in visible(main) and "附件粘贴处" not in visible(main)
     appendix_text = visible(appendix)
     risk_entry = appendix_text.split("G-001　", 1)[1].split("F-001　", 1)[0]
@@ -84,17 +85,19 @@ def test_layered_format_ranges_preserve_gaps_and_one_appendix_entry_per_finding(
     findings = []
     for index in range(1, 5):
         key = f"source-{index}"
-        findings.append({"finding_id": f"F-{index:03d}", "reason": "other" if index == 3 else "format_review",
-                         "title": "格式范围待核", "quote": f"第{index}条原文", "action": "对照原件核实归属。",
+        findings.append({"finding_id": f"F-{index:03d}", "reason": f"format_review_{index}",
+                         "title": "格式范围待核", "quote": f"第{index}条原文",
+                         "action": "核对此表签章区域。" if index == 3 else "对照原件核实归属。",
                          "source_block_ids": [key], "locations": [{"block_id": key, "page": index,
                              "locator": f"pdf/page[{index}]/line[0]"}]})
     main, appendix, index = render_layered_review(package, _render_bid(package), format_findings=findings)
     assert index["front_format_groups"] == [["F-001", "F-002", "F-004"], ["F-003"]]
-    table = next(table for table in main.tables if len(table.columns) == 4)
+    table = next(table for table in main.tables if table.cell(0, 0).text == "格式核对事项")
     assert len(table.rows) == 3
-    assert table.cell(1, 0).text == "□ F-001 至 F-002、F-004"
-    assert "3项" in table.cell(1, 2).text and "查附录同号" in table.cell(1, 3).text
-    assert table.cell(2, 0).text == "□ F-003"
+    assert "F-001 至 F-002、F-004" in table.cell(1, 1).text
+    assert "3项" in table.cell(1, 0).text and "对照原件核实归属" in table.cell(1, 0).text
+    assert "F-003" in table.cell(2, 1).text
+    assert [item["reason"] for item in index["findings"]] == [item["reason"] for item in findings]
     appendix_text = visible(appendix)
     assert all(row["finding_id"] + "　" in appendix_text and row["quote"] in appendix_text for row in findings)
 

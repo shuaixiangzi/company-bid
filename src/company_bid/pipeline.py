@@ -699,7 +699,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
              NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", *commitment_versions), check,
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot")),
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
-                                     "operator_summary.py", "review_source_context.py", "material_source_review.py", "material_recall.py"), render,
+                                     "operator_summary.py", "signing_review.py", "review_source_context.py", "material_source_review.py",
+                                     "material_recall.py"), render,
                       config_keys=("document_style", "review_document_mode", "reading", "run_purpose"))]
     if config.get("pipeline", "prepared") == "automatic":
         from .chain import intake_nodes

@@ -7,7 +7,8 @@ from company_bid import pipeline
 from company_bid.diagnostics import inspect_diagnostics
 from company_bid.extraction import PlanningError, extract_requirements
 from company_bid.models import file_sha256
-from company_bid.planning import plan_bid, _index, _citation, _pdf_footer_skips, _format_plan, _joint_response_formats
+from company_bid.extraction import _pdf_footer_skips
+from company_bid.planning import plan_bid, _index, _citation, _format_plan, _joint_response_formats
 from company_bid.provider import ChatProposalProvider, PreparedProposalProvider
 from company_bid.runtime import Executor, NodeSpec
 from test_n3_source_roles import line

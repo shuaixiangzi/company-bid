@@ -29,6 +29,7 @@ from .extraction import (
 )
 from .table_continuations import build_table_continuations, build_table_row_catalog
 from .preparation_rules import preparation_rule, manual_signing_submission, proof_compilation
+from .signing_review import signing_exemption_clauses
 from .plan_component_controls import collect_plan_controls, component_targets
 from .project_constraint_runtime import plan_project_constraints
 from .format_continuation_sources import fixed_letter_items as _fixed_letter_items
@@ -39,7 +40,7 @@ from .contract_pending_plan import contract_pending_plan
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 
 
-PLANNING_VERSION = "bid-plan-v31"
+PLANNING_VERSION = "bid-plan-v32"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -2129,8 +2130,19 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     cover_blank = (chapter.get("source_role") == "prescribed_cover" and (
                         re.fullmatch(r"[^：:\n]{1,60}[：:]\s*", block["text"]) or
                         re.fullmatch(r"\s*年\s*月\s*日\s*", block["text"]) or "盖单位章" in block["text"]))
-                    if has_fill_marker(block["text"]) or re.search(r"签字|盖章", block["text"]) or cover_blank:
-                        issue(section, refs, "指定文字格式仍有待填写或签章字段", "原文格式按原样保留；未推定空白、日期或签章。", "按原格式填写明确输入并依法完成签章。")
+                    if signing_exemption_clauses(block["text"]):
+                        marker_id = issue(section, refs, "指定格式及免签章范围待核",
+                                          "招标原文明示免签章范围，指定文字格式已保留。",
+                                          "按原文核对免签章的适用范围及填写内容的真实性。")
+                        next(item for item in issues if item["issue_id"] == marker_id)["source_requirement"] = block["text"]
+                    elif re.search(r"签字|盖章", block["text"]) or (
+                            cover_blank and "盖单位章" in block["text"]):
+                        issue(section, refs, "指定文字格式仍有待填写或签章字段",
+                              "原文格式已保留，空白、日期和签章状态待核。",
+                              "按原格式填写明确输入，核对签章适用范围后办理。")
+                    elif has_fill_marker(block["text"]) or cover_blank:
+                        issue(section, refs, "指定文字格式待填写", "招标指定文字格式已保留，填报内容待核。",
+                              "按原格式填写已核实的信息，并确认所填内容的真实性。")
                 elif block["kind"] == "table":
                     _fail(block_id in table_owners, "PRESCRIBED_TABLE_MULTIPLE_OWNERS")
                     table_owners[block_id] = section["section_id"]

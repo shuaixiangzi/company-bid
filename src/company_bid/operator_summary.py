@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from .preparation_rules import manual_signing_submission
 from .project_answers import _ROLE_VALUES, _signing_proof_roles
 from .project_questions import build_project_questions
+from .signing_review import signing_exemption_clauses
 
 if TYPE_CHECKING:
     from .models import DocumentPackage
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 _PROOF_SECTIONS = {
     "qualification": re.compile(r"(?:企业|公司|单位)?(?:资质|资格审查|财务(?:要求)?|信誉(?:要求)?|信用)(?:材料|证明|资料|审查|要求)?$"),
     "performance": re.compile(r"(?:往年|类似|项目|(?:响应人|投标人|供应商))?业绩(?:材料|证明|资料|要求|统计表|汇总表|一览表)?(?:\(后附业绩材料\))?$"),
+    "honors": re.compile(r"(?:企业|公司|单位|投标人)?(?:获奖荣誉|获奖|荣誉|奖项)(?:材料|证明|资料|证书|评分|一览表)?$"),
     "personnel": re.compile(r"(?:拟派|项目组|项目)?人员(?:要求材料|材料|配置|配置表|表|证明|资料)(?:核对)?$|拟派负责人及用工资料核对"),
 }
 _PRICE_FORM = re.compile(r"(?:投标|响应|采购|应答)?(?:总)?报价(?:一览|汇总|明细)?表$|(?:分项|分项费用|设备|服务|货物)(?:投标)?(?:报价|价格)(?:明细|汇总)?表$|开标一览表$")
@@ -30,12 +32,13 @@ _SUBMISSION_CONTEXT = re.compile(r"(?:不予退还|提出异议|签订合同|成
 _NO_PROOF = re.compile(r"(?:不要求|无需|无须|不必|不需(?:要)?|免予|免于|不适用|不得|禁止)(?:再|另行|重复)?(?:提供|提交|附上?|列出|填报|填写|出具|核对)?")
 _BID_EVIDENCE = re.compile(r"营业执照|法人证书|资质(?:证书|等级)|许可证|审计报告|财务报表|信用中国|信誉要求|信用信息")
 _PERFORMANCE = re.compile(r"业绩(?:证明|要求|材料|资料)|(?:类似|同类|同等)项目|(?:响应|投标)单位业绩|有效业绩|业绩(?:统计|汇总|一览)表")
+_HONORS = re.compile(r"获奖荣誉|(?:获奖|荣誉)(?:证书|证明|材料|文件|评分)|奖项(?:证书|证明|材料|评分)")
 _PRICE_TERM = re.compile(r"(?:应|须|需|必须)(?:当)?(?:按[^。；]{1,35})?(?:在[^。；]{1,20}中)?(?:填报|填写|提交|提供|注明|报送)(?:[^。；]{0,14})(?:报价|含税价|税率)|(?:报价有效期|报价方式|最高限价).{0,40}(?:为|：|:|一致|低于)|本项目采用(?:采用)?一次报价")
 _PRICE_FIELD = re.compile(r"报价|总价|单价|分项价|价格|税率|税额|标价|金额|费率|合计")
 _CAP = re.compile(r"(?:本项目|本标段)暂估价(?P<amount>[0-9]+(?:\.[0-9]+)?)(?P<unit>万元|元)\((?P<tax>不含税|含税)\)[，,](?:采购人|招标人)只接受小于暂估价的报价[，,]否则视为无效报价")
 _CONTACTS = {"personnel": "本项目人员安排及人事经办人", "signing": "本次签署人及用章经办人",
              "quotation": "负责本次报价的经办人", "qualification": "公司资质及证明材料经办人",
-             "performance": "业绩档案经办人", "submission": "本次递交经办人"}
+             "performance": "业绩档案经办人", "honors": "获奖证明档案经办人", "submission": "本次递交经办人"}
 
 
 def _compact(text):
@@ -117,13 +120,13 @@ class _OperatorSummary:
                               and self.sources[ref].provenance in {"original", "derived_from_bid", "synthetic"})
 
     def add(self, key, title, rids, *, available=(), next_steps=(), sections=(), issue_ids=(),
-            action_ids=(), primary_rids=(), evidence_refs=(), cover=False, fallback=None):
+                action_ids=(), primary_rids=(), evidence_refs=(), cover=False, fallback=None, source_only=False):
         # Mixed issues remain completely navigable even when several requirements
         # share the same original row. No source text moves into the digest.
         selected_issues = [issue for ident, issue in self.issues.items() if ident in issue_ids
                            and set(issue.requirement_refs) <= self.current.keys()]
         selected_actions = [action for ident, action in self.actions.items() if ident in action_ids]
-        if not (selected_issues or selected_actions) or not rids or not next_steps:
+        if not (selected_issues or selected_actions or source_only) or not rids or not next_steps:
             return
         qids = self.catalog["quote_ids"]
         requirement_qids = self.catalog["requirement_quote_ids"]
@@ -254,8 +257,10 @@ def _signing_summary(summary):
         if not section_rids or sid in sections:
             continue
         native = section.native_format
-        if (native and any(_SIGN_BLANK.search(text) and not _NO_SIGN.search(text) for text in _source_texts(native.elements))) or any(
-                _SIGN_BLANK.search(summary.current[rid].text) and not _NO_SIGN.search(summary.current[rid].text)
+        if (native and any(_SIGN_BLANK.search(text) and not (_NO_SIGN.search(text) or signing_exemption_clauses(text))
+                           for text in _source_texts(native.elements))) or any(
+                _SIGN_BLANK.search(summary.current[rid].text) and not (
+                    _NO_SIGN.search(summary.current[rid].text) or signing_exemption_clauses(summary.current[rid].text))
                 and summary.current[rid].response_mode == "fixed_text" for rid in section_rids):
             sections.add(sid)
     available = []
@@ -272,7 +277,7 @@ def _signing_summary(summary):
                    "agent": "代理人签署时附法定代表人（单位负责人）签署的授权委托书"}
     if proof_roles:
         steps.append("，".join(proof_steps[branch] for branch in applicable if branch in proof_roles) + "。")
-    steps.append("按原表逐处核对签署人、日期和招标文件规定的签章方式，再完成签章。")
+    steps.append("核对签署人、日期及适用的签章要求，仅对原文要求签章的位置办理。")
     full_rids, support = _scoped_notes(summary, route_rids, ("signer_role", "agent_name") if "agent" in applicable else ("signer_role",))
     support.update(issue.issue_id for issue in summary.issues.values()
                    if (issue.section_id in sections and re.search(r"签章字段|签署|签章|授权", issue.title))
@@ -282,6 +287,20 @@ def _signing_summary(summary):
     summary.add("signing", "确认签署人并办理签章", full_rids, available=available, next_steps=steps,
                 sections=sections, issue_ids=support, action_ids=summary.action_ids(route_rids), primary_rids=primary,
                 evidence_refs=[*refs, *agent_refs], cover=True)
+
+
+def _signing_exemption_summary(summary):
+    clauses = {rid: matches for rid, requirement in summary.current.items()
+               if (matches := signing_exemption_clauses(requirement.text))}
+    if not clauses:
+        return
+    rids = set(clauses)
+    sections = {sid for sid, section in summary.visible.items() if rids.intersection(section.requirement_refs)}
+    quotes = _unique_values(" ".join(clause.split()) for matches in clauses.values() for clause in matches)
+    summary.add("signing", "按原文核对免签章范围", rids,
+                next_steps=[*("原文“" + clause + "”。" for clause in quotes), "核对适用范围及填报内容的真实性。"],
+                sections=sections, issue_ids=summary.issue_ids(rids), action_ids=summary.action_ids(rids),
+                fallback="招标原文的免签章说明", source_only=True)
 
 
 def _quotation_summary(summary):
@@ -349,12 +368,13 @@ def _quotation_summary(summary):
 def _proof_summary(summary, key):
     sections = summary.sections(_PROOF_SECTIONS[key])
     form_rids = {rid for sid in sections for rid in summary.visible[sid].requirement_refs if rid in summary.current}
-    subject = _PERFORMANCE if key == "performance" else _BID_EVIDENCE
+    subject = {"performance": _PERFORMANCE, "honors": _HONORS, "qualification": _BID_EVIDENCE}[key]
 
     def proof_clause(requirement):
-        if requirement.response_mode not in {"attachment", "factual_response", "table"}:
+        if requirement.response_mode not in {"attachment", "factual_response", "table"} and key != "honors":
             return False
-        scoring = key == "performance" and requirement.response_mode == "attachment" and requirement.category == "commercial"
+        scoring = (key == "performance" and requirement.response_mode == "attachment" and requirement.category == "commercial"
+                   or key == "honors" and requirement.category in {"technical", "commercial"})
         if requirement.category != "qualification" and requirement.requirement_id not in form_rids and not scoring:
             return False
         return any(subject.search(part) and not _NO_PROOF.search(part)
@@ -363,8 +383,15 @@ def _proof_summary(summary, key):
     rids = {rid for rid, req in summary.current.items() if proof_clause(req)}
     if not rids:
         return
+    if key == "performance":
+        # A shared proof chapter can contain a separate award criterion.
+        form_rids = {rid for rid in form_rids if rid in rids or not _HONORS.search(summary.current[rid].text)}
     all_rids = rids | form_rids
-    support = summary.issue_ids(rids, sections)
+    support = summary.issue_ids(rids, sections if key != "honors" else ())
+    if key == "performance":
+        support = {ident for ident in support if rids.intersection(summary.issues[ident].requirement_refs)
+                   or not any(_HONORS.search(summary.current[rid].text)
+                              for rid in summary.issues[ident].requirement_refs if rid in summary.current)}
     active = {summary.issues[i].section_id for i in support}
     sections = sections & active or {sid for sid in active if sid in summary.visible}
     evidence = summary.proof_candidates(all_rids)
@@ -389,6 +416,11 @@ def _proof_summary(summary, key):
             primary.extend([*audit, *credit])
         if not steps:
             steps.append("按原文核对本次资格材料的证明种类和条件，补齐未确认的原件或说明。")
+    elif key == "honors":
+        title = "核对获奖荣誉及评分证明"
+        if evidence:
+            available.append("已定位相关证书候选，计分适用性待核。")
+        steps.append("按该项评分条件核对奖项或荣誉的授予机构、适用时间和证书原件，整理对应证明。")
     else:
         title = "选定本次申报业绩并核对证明"
         if evidence:
@@ -423,7 +455,8 @@ def _proof_summary(summary, key):
         primary.extend([*qualification_paths, *scoring_paths, *eligibility, *scoring])
     stable_primary = _unique_values(primary)
     summary.add(key, title, all_rids, available=available, next_steps=steps, sections=sections, issue_ids=support,
-                action_ids=summary.action_ids(rids), primary_rids=stable_primary, evidence_refs=evidence)
+                action_ids=summary.action_ids(rids), primary_rids=stable_primary, evidence_refs=evidence,
+                source_only=key == "honors")
 
 
 def _submission_summary(summary):
@@ -447,7 +480,7 @@ def _submission_summary(summary):
         steps.append("先核对正式采购公告或最新澄清中的递交截止时点。")
     scope_texts = [_compact(summary.current[rid].text) for rid in rids]
     if any(re.search(r"通过[^。；]{0,30}电子平台(?:递交|提交)|递交至[^。；]{0,40}(?:采购|招标|交易)平台|平台上传的文件为准", text) for text in scope_texts):
-        steps.append("在招标文件指定平台递交最终签章版，核对上传记录。")
+        steps.append("按原文核对最终版的签章范围，在指定平台递交并核对上传记录。")
     else:
         steps.append("按本标规定的方式和地点，在正式截止前递交最终版并确认送达。")
     primary = [rid for rid in summary.current if rid in formal_rids] + [rid for rid in summary.current if rid in rids]
@@ -461,9 +494,11 @@ def build_operator_summary(package: DocumentPackage, catalog: dict) -> dict:
     summary = _OperatorSummary(package, catalog)
     _personnel_summary(summary)
     _signing_summary(summary)
+    _signing_exemption_summary(summary)
     _quotation_summary(summary)
     _proof_summary(summary, "qualification")
     _proof_summary(summary, "performance")
+    _proof_summary(summary, "honors")
     _submission_summary(summary)
     assigned_issues = {ident for item in summary.items for ident in item["issue_ids"]}
     assigned_actions = {ident for item in summary.items for ident in item["action_ids"]}
@@ -492,7 +527,7 @@ _WORK_INSTRUCTIONS = {
     "personnel": ("本项目人员安排及人事经办人", "逐岗核对人选、劳动关系和证明，补齐对应材料。"),
     "qualification": ("公司资质及证明材料经办人", "核对证明原件、有效期和适用条件，补齐缺件或截图。"),
     "quotation": ("负责本次报价的经办人", "按原表确认商务参数，填回相关报价字段。"),
-    "signing": ("本次签署人及用章经办人", "核对授权、签章位置和日期，按原表办理。"),
+    "signing": ("本次签署人及用章经办人", "核对授权、日期及签章适用范围，按原表办理。"),
     "format": ("标书经办人", "按编号回到对应章节及原件，核对原文要求和适用位置。"),
 }
 
@@ -532,10 +567,10 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
     for item in source_summary["items"]:
         if item["key"] == "submission":
             continue
-        key = "qualification" if item["key"] == "performance" else item["key"]
+        key = "qualification" if item["key"] in {"performance", "honors"} else item["key"]
         active = [ident for ident in item["issue_ids"] if not issues[ident].startswith("C-")]
         active_actions = [ident for ident in item["action_ids"] if not action_labels[ident].startswith("C-")]
-        if not (active or active_actions):
+        if not (active or active_actions or not (item["issue_ids"] or item["action_ids"])):
             continue
         seen.update(active)
         groups[key].append({**item, "display_ids": [issues[ident] for ident in active],
