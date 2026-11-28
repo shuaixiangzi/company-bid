@@ -5,7 +5,8 @@ import re
 import unicodedata
 from datetime import datetime
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 
 from .preparation_rules import manual_signing_submission
 from .project_answers import _ROLE_VALUES, _signing_proof_roles
@@ -22,7 +23,7 @@ _PROOF_SECTIONS = {
     "honors": re.compile(r"(?:企业|公司|单位|投标人)?(?:获奖荣誉|获奖|荣誉|奖项)(?:材料|证明|资料|证书|评分|一览表)?$"),
     "personnel": re.compile(r"(?:拟派|项目组|项目)?人员(?:要求材料|材料|配置|配置表|表|证明|资料)(?:核对)?$|拟派负责人及用工资料核对"),
 }
-_PRICE_FORM = re.compile(r"(?:投标|响应|采购|应答)?(?:总)?报价(?:一览|汇总|明细)?表$|(?:分项|分项费用|设备|服务|货物)(?:投标)?(?:报价|价格)(?:明细|汇总)?表$|开标一览表$")
+_PRICE_FORM = re.compile(r"(?:投标|响应|采购|应答)?(?:(?:总)?报价|总价)(?:一览|汇总|明细)?表$|(?:分项|分项费用|设备|服务|货物)(?:投标)?(?:报价|价格)(?:明细|汇总)?表$|开标一览表$")
 _AGENT_FORM = re.compile(r"(?:法定代表人|法人代表|单位负责人)?授权(?:委托)?书$")
 _ID_FORM = re.compile(r"(?:法定代表人|法人代表|单位负责人)身份证明(?:书)?$")
 _SIGN_BLANK = re.compile(r"(?:签字|签署|签名|加盖|签章|盖章|盖单位章|公章)")
@@ -36,7 +37,29 @@ _PERFORMANCE = re.compile(r"业绩(?:证明|要求|材料|资料)|(?:类似|同�
 _HONORS = re.compile(r"获奖荣誉|(?:获奖|荣誉)(?:证书|证明|材料|文件|评分)|奖项(?:证书|证明|材料|评分)")
 _PRICE_TERM = re.compile(r"(?:应|须|需|必须)(?:当)?(?:按[^。；]{1,35})?(?:在[^。；]{1,20}中)?(?:填报|填写|提交|提供|注明|报送)(?:[^。；]{0,14})(?:报价|含税价|税率)|(?:报价有效期|报价方式|最高限价).{0,40}(?:为|：|:|一致|低于)|本项目采用(?:采用)?一次报价")
 _PRICE_FIELD = re.compile(r"报价|总价|单价|分项价|价格|税率|税额|标价|金额|费率|合计")
+_PRICE_AMOUNT = re.compile(r"报价|总价|单价|分项价|价格|标价|金额|合计")
 _CAP = re.compile(r"(?:本项目|本标段)暂估价(?P<amount>[0-9]+(?:\.[0-9]+)?)(?P<unit>万元|元)\((?P<tax>不含税|含税)\)[，,](?:采购人|招标人)只接受小于暂估价的报价[，,]否则视为无效报价")
+_SELECTED_CAP = re.compile(r"☑(?:其他类)?限价[:：](?:严格)?(?:低|小)于(?P<tax>不含税|含税)(?P<amount>[0-9]+(?:\.[0-9]+)?)(?P<unit>万元|元)(?=$|[。；;□☐☑])")
+_TAX_RATE = re.compile(r"(?:须|应|需|必须)[^。；;!?！？\n]{0,35}(?:注明|标明|列明)税率")
+_TAX_BASIS = re.compile(r"(?<!不)(?<!不包)(?<!不计)(?:不?(?:包含|含)(?:增值)?税)")
+_MONEY_UNIT = re.compile(r"(?<![一-鿿])(?:人民币)?(万元|元)(?![一-鿿/])")
+_PRICE_DETAIL = re.compile(r"分项|明细|^(?:设备|服务|货物)(?:投标)?(?:报价|价格)")
+_QUOTE_HASH = re.compile(r"(?:^|;\s*)quote_sha256=([a-f0-9]{64})(?=;|$)")
+_VALIDITY_SUBJECT = r"(?P<subject>响应|投标|应答)(?:文件)?有效期"
+_VALIDITY_EQUAL = (
+    re.compile(rf"报价有效期(?:应当|应|须|必须)?(?:与|同){_VALIDITY_SUBJECT}(?:应|须)?(?:保持|相)?一致"),
+    re.compile(rf"{_VALIDITY_SUBJECT}(?:应当|应|须|必须)?(?:与|同)报价有效期(?:应|须)?(?:保持|相)?一致"),
+)
+_VALIDITY_ORIGIN = re.compile(rf"(?:{_VALIDITY_SUBJECT})(?:为|是|[:：\t]|\s)*$")
+_VALIDITY_START = re.compile(r"(?:(?:自|从|以)\s*(?P<event>[\u4e00-\u9fff]{2,28}?)(?:时\s*)?(?:之)?日(?:期)?\s*(?:起|开始)|"
+                             r"(?:自|从)\s*(?P<time_event>[\u4e00-\u9fff]{2,28}?)(?:时间|时点)\s*起)"
+                             r"\s*(?:计算)?\s*(?:[0-9０-９一二三四五六七八九十百零两]+\s*(?:个?日历日|个工作日|日|天|个月|年)(?:内\s*有效)?)?")
+_VALIDITY_EVENTS = {
+    "截止": re.compile(r"(?:(?:投标|响应|应答|报价)(?:文件)?)?(?:递交|提交|送达|上传|接收)?截止(?:日期)?|截标"),
+    "开标": re.compile(r"(?:公开)?开标"),
+    "评审": re.compile(r"(?:采购|投标|响应|评标委员会)?评审|评标"),
+    "递交": re.compile(r"(?:(?:投标|响应|应答|报价)(?:文件)?)?(?:递交|提交|送达|上传)"),
+}
 _DEVIATION_FORM = r"(?:商务(?:条款)?|合同条款)(?:偏离|偏差)(?:对照)?表"
 _DEVIATION_TABLE = re.compile(_DEVIATION_FORM)
 _DEVIATION_ACTOR = r"(?:响应人|投标人|供应商|应答人)"
@@ -140,7 +163,7 @@ class _OperatorSummary:
 
     def add(self, key, title, rids, *, available=(), next_steps=(), sections=(), issue_ids=(),
                 action_ids=(), primary_rids=(), evidence_refs=(), cover=False, fallback=None, source_only=False,
-                destinations=()):
+                destinations=(), basis_refs=()):
         # Mixed issues remain completely navigable even when several requirements
         # share the same original row. No source text moves into the digest.
         selected_issues = [issue for ident, issue in self.issues.items() if ident in issue_ids
@@ -172,8 +195,9 @@ class _OperatorSummary:
                            "quote_ids": quotes,
                            "source_refs": _unique_values([*self.refs(set(all_rids)), *(ref for action in selected_actions
                                                                                    for ref in action.source_refs),
-                                                          *(context.source_ref for context in contexts)]),
-                           "evidence_source_refs": _unique_values(evidence_refs)})
+                                                          *(context.source_ref for context in contexts), *basis_refs]),
+                           "evidence_source_refs": _unique_values(evidence_refs),
+                           **({"retain_in_l1": True} if source_only and key == "quotation" else {})})
 
 
 def _confirmed_answer(summary, key):
@@ -323,6 +347,142 @@ def _signing_exemption_summary(summary):
                 fallback="招标原文的免签章说明", source_only=True)
 
 
+def _quote_bound_refs(summary, text, refs):
+    hashes = {sha256(value.encode()).hexdigest() for value in {text, text.replace("\r\n", "\n")}}
+    return [ref for ref in refs if summary.is_tender(ref) and hashes.intersection(_QUOTE_HASH.findall(summary.sources[ref].locator))]
+
+
+def _source_identity(summary, ref):
+    source = summary.sources[ref]
+    return source.path, source.sha256
+
+
+def _quote_grid(summary, table):
+    """Accept a frozen grid as-is or with scoped company fills restored to blanks."""
+    if not all(summary.is_tender(ref) for ref in table.source_refs):
+        return None
+    for redact_fills in (False, True):
+        rows = [["" if redact_fills and cell.fact_refs else cell.text for cell in row] for row in table.rows]
+        if table.header_from_columns:
+            rows.insert(0, table.columns)
+        text = "\n".join("\t".join(row) for row in rows)
+        refs = _quote_bound_refs(summary, text, table.source_refs)
+        if refs:
+            return rows, text, refs
+    return None
+
+
+class _PriceFormEvidence(NamedTuple):
+    section_id: str
+    requirement_id: str
+    title: str
+    terms: list[str]
+    grid_refs: list[str]
+    origins: set[tuple[Path, str]]
+    text: str
+
+
+def _price_form_evidence(summary, price_tables, frozen):
+    for sid, tables in price_tables.items():
+        for table in tables:
+            grid = _quote_grid(summary, table)
+            if not grid:
+                continue
+            rows, grid_text, refs = grid
+            title = _form_title(table.title)
+            origins = {_source_identity(summary, ref) for ref in refs}
+            for rid in table.requirement_refs:
+                req = summary.current.get(rid)
+                if not req or req.category != "fixed_table" or rid not in frozen:
+                    continue
+                heading, _, body = req.text.replace("\r\n", "\n").partition("\n")
+                linked_origins = origins & {_source_identity(summary, ref) for ref in frozen[rid]}
+                if _form_title(heading) != title or not linked_origins or f"\n{grid_text}\n" not in f"\n{body}\n":
+                    continue
+                header_count = table.repeat_header_rows + int(table.header_from_columns)
+                yield _PriceFormEvidence(sid, rid, title, _price_form_terms(rows, header_count), refs, linked_origins, body)
+                break
+
+
+def _price_form_terms(rows, header_count):
+    """Keep each tax basis with the units and casing printed in its own field."""
+    fields = [cell for row in rows[:max(1, header_count)] for cell in row if _PRICE_AMOUNT.search(cell)]
+    fields.extend("\n".join(row) for row in rows if len(row) == 2 and _PRICE_AMOUNT.search(row[0]))
+    labels = []
+    for field in fields:
+        text = unicodedata.normalize("NFKC", field)
+        taxes = list(_TAX_BASIS.finditer(text))
+        # A unit on its own may be used when the original field has no tax label.
+        parts = [("", text)] if not taxes else [
+            ("不含税" if match[0].startswith("不") else "含税", text[match.end():next_start])
+            for match, next_start in zip(taxes, [*(item.start() for item in taxes[1:]), len(text)])]
+        for tax, part in parts:
+            units = _unique_values(_MONEY_UNIT.findall(part))
+            formats = "大小写" if "大写" in part and "小写" in part else next(
+                (label for label in ("大写", "小写") if label in part), "")
+            if tax or units:
+                labels.append((tax, "、".join(units), formats))
+    grouped = {}
+    for tax, unit, formats in _unique_values(labels):
+        grouped.setdefault((unit, formats), []).append(tax)
+    return ["、".join(filter(None, taxes)) + (f"（{unit}{'，' if unit and formats else ''}{formats}）" if unit or formats else "")
+            for (unit, formats), taxes in grouped.items()]
+
+
+def _validity_term(clause):
+    start = _VALIDITY_START.search(clause)
+    if not start:
+        return None
+    name = start["event"] or start["time_event"]
+    event = next((key for key, pattern in _VALIDITY_EVENTS.items() if pattern.fullmatch(name)), None)
+    return (event, start) if event else None
+
+
+def _quotation_validity(summary, frozen, forms):
+    alignment, deadlines = {}, {}
+    for rid, req in summary.current.items():
+        if rid not in frozen or req.category not in {"commercial", "procedure"} or req.evaluation_category:
+            continue
+        for clause in re.split(r"[。；;！？\n]", req.text):
+            wording = _form_title(clause.split("\t")[-1])
+            same = next((match for pattern in _VALIDITY_EQUAL if (match := pattern.fullmatch(wording))), None)
+            term = _validity_term(clause)
+            origin = _VALIDITY_ORIGIN.search(clause[:term[1].start()]) if term else None
+            for ref in frozen[rid]:
+                identity = _source_identity(summary, ref)
+                if same:
+                    alignment.setdefault((identity, same["subject"]), rid)
+                if origin:
+                    items = deadlines.setdefault((identity, origin["subject"]), {})
+                    items.setdefault((term[0], term[1][0].strip()), rid)
+    for form in forms:
+        notes = {}
+        for clause in re.split(r"[。；;！？\n]", form.text):
+            term = _validity_term(clause)
+            if term and re.fullmatch(r"(?:注|备注|说明)?[:：]?(?:(?:投标|响应|应答)报价|报价)(?:有效期)?(?:为|[:：])?",
+                                     _compact(clause[:term[1].start()])):
+                notes.setdefault(term[0], clause.strip())
+        related = [(subject, alignment_rid, event, term, deadline_rid)
+                   for (identity, subject), alignment_rid in alignment.items() if identity in form.origins
+                   for (event, term), deadline_rid in deadlines.get((identity, subject), {}).items()]
+        if len(notes) != 1 or len({row[2] for row in related}) != 1:
+            continue
+        form_event, note = next(iter(notes.items()))
+        subject, _, event, term, _ = related[0]
+        if form_event == event:
+            continue
+        rids = _unique_values([*(rid for _, align_rid, _, _, deadline_rid in related for rid in (align_rid, deadline_rid)),
+                               form.requirement_id])
+        note_refs = [ref for block in summary.visible[form.section_id].blocks
+                     if block.kind == "paragraph" and block.text.strip() == note
+                     for ref in _quote_bound_refs(summary, block.text, block.source_refs)
+                     if _source_identity(summary, ref) in form.origins]
+        summary.add("quotation", f"核对报价与{subject}有效期起算点", rids,
+                    next_steps=[f"报价与{subject}有效期应一致。原文“{term}”。", f"指定报价表“{note}”。",
+                                "按有效澄清核对，保留原表。"], sections={form.section_id}, primary_rids=rids,
+                    source_only=True, basis_refs=[*form.grid_refs, *note_refs])
+
+
 def _quotation_summary(summary):
     price_tables = {sid: [block.table for block in section.blocks if block.kind == "table"
                          and _PRICE_FORM.fullmatch(_form_title(block.table.title))]
@@ -332,6 +492,9 @@ def _quotation_summary(summary):
     form_rids = {rid for tables in price_tables.values() for table in tables for rid in table.requirement_refs if rid in summary.current}
     quotes = {rid: _compact(req.text) for rid, req in summary.current.items()
               if req.category == "commercial" and req.response_mode in {"factual_response", "procedure", "table"}}
+    frozen = {rid: refs for rid, req in summary.current.items()
+              if (refs := _quote_bound_refs(summary, req.text, req.source_refs))}
+    forms = list(_price_form_evidence(summary, price_tables, frozen))
     price_rids = {rid for rid, text in quotes.items() if any(
         _CAP.search(part) or (_PRICE_TERM.search(part) and not _NO_PROOF.search(part))
         for part in re.split(r"[。;；]", text))}
@@ -340,24 +503,25 @@ def _quotation_summary(summary):
         for ctx in requirement.source_contexts)}
     tech_rules = {rid for rid, requirement in summary.current.items() if re.fullmatch(
         r"(?:[A-Z][.、])?(?:不带|不含)商务报价的技术部分(?:包括|包含)[:：]", _compact(requirement.text))}
-    rids = price_rids | form_rids | tech_refs | tech_rules
+    caps = {rid: found.groupdict() for rid, text in quotes.items()
+            if rid in frozen and (found := _CAP.fullmatch(text.split("。")[0]))}
+    caps.update((rid, found.groupdict()) for rid, req in summary.current.items()
+                if rid in frozen and req.category in {"commercial", "qualification"}
+                and (found := _SELECTED_CAP.search(_compact(req.text))))
+    rids = price_rids | form_rids | tech_refs | tech_rules | caps.keys()
     if not rids:
         return
-    available = ["现稿保留本次报价原表。"] if form_rids else []
-    caps = {rid: found.groupdict() for rid, text in quotes.items() if (found := _CAP.fullmatch(text.split("。")[0]))}
-    cap_values = {tuple(value.values()) for value in caps.values()}
-    tax_sources = [rid for rid in price_rids if re.search(r"(?:注明|标明|列明)税率", quotes[rid])]
+    available = ["现稿保留本次报价原表。"] if forms else []
+    cap_values = {(value["amount"], value["unit"], value["tax"]) for value in caps.values()}
+    tax_sources = [rid for rid in quotes if rid in price_rids and rid in frozen and _TAX_RATE.search(summary.current[rid].text)]
     tax = "，注明税率" if tax_sources else ""
-    table_has_tax_pair = any(re.search(r"(?<!不)(?<!不包)含(?:增值)?税", text) and re.search(r"不(?:包含|含)(?:增值)?税", text)
-                             for tables in price_tables.values() for table in tables for row in table.rows
-                             for cell in row if (text := _compact(cell.text)))
-    if not (price_rids or form_rids):
-        steps = []
-    elif any(_form_title(table.title).startswith("分项") for tables in price_tables.values() for table in tables):
-        total = "含税及不含税总价" if table_has_tax_pair else "总价"
-        steps = [f"填报本次{total}与分项价{tax}，按原表核对单位和合计。"]
-    else:
-        steps = [f"核对并填写本次报价{tax}，按招标文件核对报价口径和单位。"]
+    fields = _unique_values(("分项价" if _PRICE_DETAIL.search(form.title) else "总价", "、".join(form.terms))
+                            for form in forms if form.terms)
+    steps = [f"{label}按原表填报{terms}。" for label, terms in fields]
+    if steps and tax_sources:
+        steps.append("按报价要求注明税率。")
+    if not steps and (price_rids or form_rids):
+        steps.append(f"核对并填写本次报价{tax}，按招标文件核对报价口径和单位。")
     if len(cap_values) == 1:
         amount, unit, tax_basis = next(iter(cap_values))
         steps.append(f"核对{tax_basis}报价，原文要求严格低于 {amount} {unit}。")
@@ -370,7 +534,7 @@ def _quotation_summary(summary):
     for tables in price_tables.values():
         for table in tables:
             col_labels = table.columns if table.header_from_columns else [cell.text for cell in table.rows[0]]
-            detail_form = _form_title(table.title).startswith("分项")
+            detail_form = _PRICE_DETAIL.search(_form_title(table.title))
             for row in table.rows:
                 row_is_price = len(row) > 1 and bool(_PRICE_FIELD.search(row[0].text))
                 for column, cell in enumerate(row):
@@ -379,10 +543,13 @@ def _quotation_summary(summary):
                             or detail_form and label in {"内容", "项目", "分项", "项目名称"}):
                         support.update(cell.issue_refs)
     support = {ident for ident in support if "签章字段" not in summary.issues[ident].title}
-    primary = [*caps, *sorted(tax_sources), *sorted(tech_rules), *[rid for rid in summary.current if rid in form_rids]]
-    title = "填报并复核本次报价" if price_rids or form_rids else "核对技术文件中的报价隔离"
+    primary = _unique_values([*caps, *tax_sources, *(form.requirement_id for form in forms), *sorted(tech_rules),
+                              *(rid for rid in summary.current if rid in form_rids)])
+    title = "填报并复核本次报价" if price_rids or form_rids or caps else "核对技术文件中的报价隔离"
     summary.add("quotation", title, rids, available=available, next_steps=steps,
-                sections=sections, issue_ids=support, action_ids=summary.action_ids(rids), primary_rids=primary)
+                sections=sections, issue_ids=support, action_ids=summary.action_ids(rids), primary_rids=primary,
+                source_only=bool(fields or caps), basis_refs=[ref for form in forms for ref in form.grid_refs])
+    _quotation_validity(summary, frozen, forms)
 
 
 def _proof_summary(summary, key):
@@ -481,10 +648,7 @@ def _proof_summary(summary, key):
 
 def _frozen_deviation_sources(summary, requirement):
     """Return the tender artifacts that bind the complete rule as a scoped quote."""
-    texts = {requirement.text, requirement.text.replace("\r\n", "\n")}
-    hashes = {sha256(text.encode()).hexdigest() for text in texts}
-    return {summary.sources[ref].sha256 for ref in requirement.source_refs
-            if hashes.intersection(re.findall(r"(?:^|;\s*)quote_sha256=([a-f0-9]{64})(?=;|$)", summary.sources[ref].locator))}
+    return {summary.sources[ref].sha256 for ref in _quote_bound_refs(summary, requirement.text, requirement.source_refs)}
 
 
 def _deviation_instruction(sentences):
@@ -730,7 +894,7 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
                "contract_deviation": "quotation"}.get(item["key"], item["key"])
         active = [ident for ident in item["issue_ids"] if not issues[ident].startswith("C-") and ident not in table_issues]
         active_actions = [ident for ident in item["action_ids"] if not action_labels[ident].startswith("C-")]
-        if not (active or active_actions or not (item["issue_ids"] or item["action_ids"])):
+        if not (active or active_actions or item.get("retain_in_l1") or not (item["issue_ids"] or item["action_ids"])):
             continue
         seen.update(active)
         groups[key].append({**item, "display_ids": [issues[ident] for ident in active],
