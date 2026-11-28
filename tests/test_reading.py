@@ -359,6 +359,149 @@ def test_docx_safe_fields_nested_tables_and_unsafe_fields(tmp_path):
     assert caught.value.result["coverage"]["required_unresolved_units"][0]["error_code"] == "DOCX_OBJECT_UNSUPPORTED"
 
 
+def _docx_field_control(paragraph, field_type):
+    node = OxmlElement("w:fldChar")
+    node.set(qn("w:fldCharType"), field_type)
+    paragraph.add_run()._r.append(node)
+
+
+def _docx_complex_field(paragraph, instruction_parts, cached_parts, *, separate=True, close=True):
+    _docx_field_control(paragraph, "begin")
+    for fragment in instruction_parts:
+        node = OxmlElement("w:instrText")
+        node.text = fragment
+        paragraph.add_run()._r.append(node)
+    if separate:
+        _docx_field_control(paragraph, "separate")
+    for fragment in cached_parts:
+        paragraph.add_run(fragment)
+    if close:
+        _docx_field_control(paragraph, "end")
+
+
+def _docx_simple_field(paragraph, instruction, cached_text):
+    node = OxmlElement("w:fldSimple")
+    node.set(qn("w:instr"), instruction)
+    run = paragraph.add_run(cached_text)
+    node.append(run._r)
+    paragraph._p.append(node)
+    return run
+
+
+def test_docx_platform_input_keeps_source_spans_and_removes_only_proven_values(tmp_path):
+    doc = Document()
+    table = doc.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "项目识别码"
+    first = table.cell(0, 1).paragraphs[0]
+    first.add_run(" 📄 项目标识 input315：")
+    instruction = (" AUTO", 'TEXT "input315" ', r"\* MERGEFORMAT ")
+    _docx_complex_field(first, instruction, ("in", "put315"))
+    first.add_run("／招标人备注")
+    _docx_simple_field(first, r"PAGEREF _Toc1 \h", "12")
+    first.add_run("／补充")
+    _docx_simple_field(first, "AUTOTEXT input987", "input987")
+    first.add_run("（由经办填写） ")
+    second = table.cell(0, 1).add_paragraph()
+    _docx_complex_field(second, ("AUTOTEXT input41",), ("input41",))
+    doc.add_paragraph("原文型号 input41")
+    third = doc.add_paragraph()
+    _docx_simple_field(third, 'autotext "input882"', "input882")
+    path = tmp_path / "project-template.docx"
+    doc.save(path)
+    item = source(path)
+
+    ctx = Context()
+    # Use the same native checkpoint batching as the normal executor.
+    ctx.node_record_snapshot = lambda: {"units": ctx.outputs}
+    result = read_documents(ctx, [item], {})
+    assert read_documents(ctx, [item], {}) == result
+    assert sum(ctx.calls.values()) == 1
+    assert result["coverage"]["counts"] == {"read": 3, "empty": 0, "needs_ocr": 0, "failed": 0, "unsupported": 0}
+    table_unit, text_unit, field_unit = result["documents"][0]["units"]
+    table_block, = table_unit["blocks"]
+    assert table_block["rows"] == [["项目识别码", "📄 项目标识 input315： ／招标人备注／补充 （由经办填写）"]]
+    assert text_unit["blocks"][0]["text"] == "原文型号 input41"
+    assert text_unit["coverage"]["transformations"] == []
+    assert field_unit["blocks"][0]["text"] == ""
+    first_field, next_field, second_field = table_unit["coverage"]["transformations"]
+    third_field, = field_unit["coverage"]["transformations"]
+    assert [(field["slot_key"], field["storage"]) for field in [first_field, next_field, second_field, third_field]] == [
+        ("input315", "complex"), ("input987", "simple"), ("input41", "complex"), ("input882", "simple")]
+    assert first_field["instruction"] == "".join(instruction)
+    assert first_field["raw_paragraph_text"] == next_field["raw_paragraph_text"] == (
+        " 📄 项目标识 input315：input315／招标人备注12／补充input987（由经办填写） ")
+    assert first_field["cached_text_span"][0] == first_field["raw_paragraph_text"].rindex("input315")
+    assert first_field["locator"] == table_block["locator"] + "/row[0]/cell[1]/paragraph[0]/field[0]"
+    assert next_field["locator"] == first_field["paragraph_locator"] + "/field[2]"
+    assert second_field["locator"] == table_block["locator"] + "/row[0]/cell[1]/paragraph[1]/field[0]"
+    assert third_field["locator"] == field_unit["locator"] + "/field[0]"
+    for field in [first_field, next_field, second_field, third_field]:
+        assert field["kind"] == "docx_autotext_platform_input"
+        assert field["version"] == "docx-autotext-platform-input-v1"
+        assert field["disposition"] == "pending_platform_input"
+        assert field["field_type"] == "AUTOTEXT"
+        assert (field["source_id"], field["source_sha256"]) == (item["source_id"], item["sha256"])
+        start, end = field["cached_text_span"]
+        assert field["raw_paragraph_text"][start:end] == field["cached_text"] == field["slot_key"]
+
+
+@pytest.mark.parametrize("scenario,cache", [
+    ("different_display", "已登记企业"),
+    ("ordinary_autotext", "已登记企业"),
+    ("ordinary_simple", "已登记企业"),
+    ("no_cache", ""),
+    ("no_separator", "input725"),
+    ("incomplete", "input725"),
+    ("no_instruction", "input725"),
+    ("unknown_switch", "input725"),
+    ("nested_complex", "input725"),
+    ("nested_simple", "input725"),
+    ("hidden_cache", "input725"),
+    ("unknown_field", "input725"),
+])
+def test_docx_platform_input_keeps_unproved_fields_unread(tmp_path, scenario, cache):
+    doc = Document()
+    paragraph = doc.add_paragraph("材料标识：")
+    options = {}
+    instruction = "AUTOTEXT input725"
+    if scenario == "ordinary_autotext":
+        instruction = "AUTOTEXT 企业名称"
+    if scenario == "no_separator":
+        options["separate"] = False
+    if scenario in {"incomplete", "hidden_cache"}:
+        options["close"] = False
+    if scenario == "unknown_switch":
+        instruction += r" \* CHARFORMAT"
+    if scenario == "nested_complex":
+        _docx_complex_field(paragraph, ("REF template",), (), close=False)
+    if scenario == "unknown_field":
+        instruction = "INCLUDETEXT external.docx"
+    if scenario == "ordinary_simple":
+        _docx_simple_field(paragraph, "AUTOTEXT 企业名称", cache)
+    elif scenario == "nested_simple":
+        core = _docx_simple_field(paragraph, "REF template", "")
+        nested = _docx_simple_field(paragraph, instruction, cache)
+        core._r.getparent().append(nested._r.getparent())
+    else:
+        _docx_complex_field(paragraph, () if scenario == "no_instruction" else (instruction,), (cache,), **options)
+    if scenario == "hidden_cache":
+        paragraph.runs[-1].font.hidden = True
+    if scenario in {"nested_complex", "hidden_cache"}:
+        _docx_field_control(paragraph, "end")
+    path = tmp_path / "unresolved-input.docx"
+    doc.save(path)
+
+    with pytest.raises(ReadingFailure, match="READING_INCOMPLETE") as caught:
+        read_documents(Context(), [source(path)], {})
+    unit, = caught.value.result["documents"][0]["units"]
+    assert unit["coverage"]["status"] == "unsupported"
+    assert unit["coverage"]["error_code"] == "DOCX_OBJECT_UNSUPPORTED"
+    assert unit["coverage"]["unread_objects"] == [unit["locator"] + "/uninterpreted-field"]
+    assert unit["coverage"]["transformations"] == []
+    if scenario in {"different_display", "ordinary_autotext", "ordinary_simple"}:
+        assert unit["blocks"][0]["text"] == "材料标识：" + cache
+
+
 def test_automatic_chain_degrades_small_local_image_ocr_failure_with_warning(tmp_path):
     from pypdf import PdfWriter
     from company_bid.chain_purpose import DEFAULT_AUTOMATIC_CHAIN

@@ -23,6 +23,7 @@ from docx.oxml import parse_xml
 from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from lxml import etree
 import pdfplumber
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -1104,6 +1105,175 @@ _SAFE_DOCX_FIELDS = frozenset({
     "NOTEREF", "SEQ", "STYLEREF", "DATE", "TIME", "CREATEDATE", "SAVEDATE",
     "PRINTDATE", "TITLE", "AUTHOR", "FILENAME", "NUMWORDS", "NUMCHARS",
 })
+_DOCX_FLD_CHAR = qn("w:fldChar")
+_DOCX_FLD_TYPE = qn("w:fldCharType")
+_DOCX_FLD_SIMPLE = qn("w:fldSimple")
+_DOCX_INSTR_TEXT = qn("w:instrText")
+_DOCX_TEXT = qn("w:t")
+_DOCX_RUN = qn("w:r")
+_DOCX_RUN_PROPERTIES = qn("w:rPr")
+_DOCX_FIELD_FLAGS = {qn("w:dirty"), qn("w:fldLock")}
+_DOCX_RUN_TEXT_TAGS = {_DOCX_TEXT, *(qn("w:" + name) for name in ("br", "cr", "noBreakHyphen", "ptab", "tab"))}
+_DOCX_HIDDEN_RUN_PROPERTIES = {qn("w:" + name) for name in ("vanish", "webHidden", "specVanish")}
+_DOCX_AUTOTEXT_INPUT = re.compile(
+    r'\s*AUTOTEXT\s+(?:"(input[0-9]+)"|(input[0-9]+))(?:\s+\\\*\s+MERGEFORMAT)?\s*',
+    re.IGNORECASE | re.ASCII,
+)
+
+
+class _DocxPlatformInput(StrictModel):
+    kind: Literal["docx_autotext_platform_input"] = "docx_autotext_platform_input"
+    version: Literal["docx-autotext-platform-input-v1"] = "docx-autotext-platform-input-v1"
+    disposition: Literal["pending_platform_input"] = "pending_platform_input"
+    field_type: Literal["AUTOTEXT"] = "AUTOTEXT"
+    storage: Literal["complex", "simple"]
+    source_id: str
+    source_sha256: str
+    locator: str
+    paragraph_locator: str
+    slot_key: str
+    instruction: str
+    cached_text: str
+    raw_paragraph_text: str
+    cached_text_span: tuple[int, int]
+
+
+def _docx_outer_field_indexes(paragraph):
+    """Count field openings in source order and index only unnested fields."""
+    indexes = {}
+    ordinal = complex_depth = simple_depth = 0
+    for event, node in etree.iterwalk(paragraph, events=("start", "end"), tag=(_DOCX_FLD_CHAR, _DOCX_FLD_SIMPLE)):
+        simple = node.tag == _DOCX_FLD_SIMPLE
+        if event == "end":
+            simple_depth -= simple
+        elif simple or node.get(_DOCX_FLD_TYPE) == "begin":
+            if not (simple_depth or complex_depth):
+                indexes[node] = ordinal
+            ordinal += 1
+            simple_depth += simple
+            complex_depth += not simple
+        elif node.get(_DOCX_FLD_TYPE) == "end":
+            complex_depth = max(0, complex_depth - 1)
+    return indexes
+
+
+def _docx_complex_input_parts(nodes):
+    # A closed field in one paragraph can carry only instruction text before its
+    # separator and plain text after it. Any other embedded object stays unread.
+    controls = [index for index, node in enumerate(nodes) if node.tag == _DOCX_FLD_CHAR]
+    if (len(controls) != 3 or controls[0] != 0 or controls[-1] != len(nodes) - 1 or
+            [nodes[index].get(_DOCX_FLD_TYPE) for index in controls] != ["begin", "separate", "end"] or
+            any(node.getparent().tag != _DOCX_RUN for node in nodes) or
+            any(len(nodes[index]) or (nodes[index].text or "").strip() or
+                set(nodes[index].attrib) - (_DOCX_FIELD_FLAGS | {_DOCX_FLD_TYPE}) for index in controls)):
+        return None
+    separator = controls[1]
+    instructions, cached = nodes[1:separator], nodes[separator + 1:-1]
+    if not cached or any(node.tag != _DOCX_INSTR_TEXT or len(node) for node in instructions):
+        return None
+    return "".join(node.text or "" for node in instructions), cached
+
+
+def _docx_simple_input_parts(node, paragraph):
+    if (node.getparent() is not paragraph or any(run.tag != _DOCX_RUN for run in node) or
+            set(node.attrib) - (_DOCX_FIELD_FLAGS | {qn("w:instr")})):
+        return None
+    return node.get(qn("w:instr"), ""), [
+        child for run in node for child in run if child.tag != _DOCX_RUN_PROPERTIES
+    ]
+
+
+def _docx_text_cache(nodes):
+    if not nodes or any(node.tag != _DOCX_TEXT or len(node) for node in nodes):
+        return None
+    for node in nodes:
+        properties = node.getparent().find(_DOCX_RUN_PROPERTIES)
+        if properties is not None and any(
+            setting.tag in _DOCX_HIDDEN_RUN_PROPERTIES and
+            setting.get(qn("w:val"), "true") not in {"false", "off", "0"} for setting in properties
+        ):
+            return None
+    return "".join(node.text or "" for node in nodes)
+
+
+def _docx_platform_inputs(source, paragraph, locator):
+    """Return the visible source evidence and a projection that leaves platform slots empty."""
+    if next(paragraph.iter(_DOCX_INSTR_TEXT, _DOCX_FLD_SIMPLE), None) is None:
+        return None, [], set()
+    indexes = _docx_outer_field_indexes(paragraph)
+    tokens = [node for child in paragraph for node in (child if child.tag == _DOCX_RUN else (child,))
+              if node.tag != _DOCX_RUN_PROPERTIES]
+    token_positions = {node: index for index, node in enumerate(tokens)}
+    start = None
+    replacements, simple_caches, unproved_autotext_caches, proved = {}, {}, set(), set()
+    for index, node in enumerate(tokens):
+        if node.tag == _DOCX_FLD_CHAR and node in indexes:
+            start = index
+            continue
+        if node.tag == _DOCX_FLD_CHAR and node.get(_DOCX_FLD_TYPE) == "end" and start is not None:
+            opening, evidence = tokens[start], tokens[start:index + 1]
+            start = None
+            storage, parts = "complex", _docx_complex_input_parts(evidence)
+        elif node.tag == _DOCX_FLD_SIMPLE and node in indexes:
+            opening, evidence = node, [node]
+            storage, parts = "simple", _docx_simple_input_parts(node, paragraph)
+        else:
+            continue
+        if parts is None:
+            continue
+        instruction, cache_nodes = parts
+        cached_text = _docx_text_cache(cache_nodes)
+        if cached_text is None:
+            continue
+        if storage == "simple":
+            simple_caches[index] = cached_text
+            command = instruction.split(maxsplit=1)
+            if command and command[0].upper() == "AUTOTEXT":
+                unproved_autotext_caches.add(index)
+        match = _DOCX_AUTOTEXT_INPUT.fullmatch(instruction)
+        if match is None:
+            continue
+        slot_key = match[1] or match[2]
+        if cached_text != slot_key:
+            continue
+        first, last = (index, index) if storage == "simple" else (
+            token_positions[cache_nodes[0]], token_positions[cache_nodes[-1]])
+        replacements[first] = (last, indexes[opening], storage, instruction, slot_key, cached_text)
+        proved.update(evidence)
+    if not (replacements or unproved_autotext_caches):
+        return None, [], set()
+
+    visible, projected, pending = [], [], []
+    position = next_token = 0
+    for index, node in enumerate(tokens):
+        if index < next_token:
+            continue
+        if index in replacements:
+            last, ordinal, storage, instruction, slot_key, cached_text = replacements[index]
+            next_token = last + 1
+            raw = cached_text
+            projected.append(" ")
+            pending.append(dict(storage=storage, locator=f"{locator}/field[{ordinal}]", paragraph_locator=locator,
+                                slot_key=slot_key, instruction=instruction, cached_text=cached_text,
+                                cached_text_span=(position, position + len(cached_text))))
+        elif index in simple_caches:
+            raw = simple_caches[index]
+            if index in unproved_autotext_caches:
+                projected.append(raw)
+        else:
+            raw = ""
+            if node.tag in _DOCX_RUN_TEXT_TAGS and node.getparent().tag == _DOCX_RUN:
+                raw = str(node)
+            elif node.tag == qn("w:hyperlink") and node.getparent() is paragraph:
+                raw = node.text
+            projected.append(raw)
+        visible.append(raw)
+        position += len(raw)
+    raw_paragraph = "".join(visible)
+    records = [_DocxPlatformInput(source_id=source.source_id, source_sha256=source.sha256,
+                                  raw_paragraph_text=raw_paragraph, **field).model_dump(mode="json")
+               for field in pending]
+    return "".join(projected), records, proved
 
 
 def _docx_textbox_tree(element):
@@ -1161,10 +1331,13 @@ def _docx_equivalent_textbox_branches(alternate):
     return None
 
 
-def _docx_paragraph(source, paragraph, part, locator):
+def _docx_paragraph(source, paragraph, part, locator, *, transformations=None):
     blocks, requests, unsupported = [], [], []
-    text = Paragraph(paragraph, part).text.strip()
-    if text:
+    projected, fields, proved_field_nodes = _docx_platform_inputs(source, paragraph, locator)
+    if transformations is not None:
+        transformations.extend(fields)
+    text = (Paragraph(paragraph, part).text if projected is None else projected).strip()
+    if text or fields:
         blocks.append(_block(source, locator, "paragraph", text=text))
     proved_drawings, alternate_nodes = set(), set()
     for alternate in paragraph.iter(_MC + "AlternateContent"):
@@ -1227,28 +1400,36 @@ def _docx_paragraph(source, paragraph, part, locator):
         if not any(node.tag.endswith("}imagedata") or node.tag == qn("w:txbxContent") for node in pict.iter()):
             unsupported.append(locator + f"/pict[{index}]")
     instructions, field_stack = [], []
+    undocumented_field = False
     for node in native_nodes():
-        if node.tag == qn("w:fldChar"):
-            field_type = node.get(qn("w:fldCharType"))
+        if node in proved_field_nodes:
+            continue
+        if node.tag == _DOCX_FLD_CHAR:
+            field_type = node.get(_DOCX_FLD_TYPE)
             if field_type == "begin":
                 field_stack.append([])
             elif field_type == "end" and field_stack:
-                instructions.append("".join(field_stack.pop()))
-        elif node.tag == qn("w:instrText"):
+                instruction = "".join(field_stack.pop())
+                undocumented_field |= not instruction.strip()
+                instructions.append(instruction)
+        elif node.tag == _DOCX_INSTR_TEXT:
             if field_stack:
                 field_stack[-1].append(node.text or "")
             else:
                 instructions.append(node.text or "")
     instructions.extend("".join(parts) for parts in field_stack)
-    instructions.extend(node.get(qn("w:instr"), "") for node in native_nodes(qn("w:fldSimple")))
-    if any(text.strip().split(" ")[0].upper() not in _SAFE_DOCX_FIELDS for text in instructions if text.strip()):
+    simple_instructions = [node.get(qn("w:instr"), "") for node in native_nodes(_DOCX_FLD_SIMPLE)
+                           if node not in proved_field_nodes]
+    if (undocumented_field or any(not item.strip() for item in simple_instructions) or
+            any(text.strip().split(" ")[0].upper() not in _SAFE_DOCX_FIELDS
+                for text in (*instructions, *simple_instructions) if text.strip())):
         unsupported.append(locator + "/uninterpreted-field")
     if any(unicodedata.category(symbol) == "Co" for block in blocks for symbol in block.text):
         unsupported.append(locator + "/unmapped-glyphs")
     return blocks, requests, unsupported
 
 
-def _docx_table(source, element, part, locator):
+def _docx_table(source, element, part, locator, *, transformations=None):
     table = Table(element, part)
     widths = [float(node.get(qn("w:w"), "0")) for node in element.findall("./" + qn("w:tblGrid") + "/" + qn("w:gridCol"))]
     if not widths or any(width <= 0 for width in widths):
@@ -1283,13 +1464,15 @@ def _docx_table(source, element, part, locator):
                 for ci, child in enumerate(tc):
                     if child.tag == qn("w:p"):
                         content, new_requests, new_unsupported = _docx_paragraph(
-                            source, child, part, cell_locator + f"/paragraph[{paragraph_index}]")
+                            source, child, part, cell_locator + f"/paragraph[{paragraph_index}]",
+                            transformations=transformations)
                         paragraph_index += 1
-                        texts.extend(block.text for block in content if block.kind == "paragraph")
+                        texts.extend(block.text for block in content if block.kind == "paragraph" and block.text)
                         extra_blocks.extend(block for block in content if block.kind != "paragraph")
                     elif child.tag == qn("w:tbl"):
                         content, new_requests, new_unsupported = _docx_table(
-                            source, child, part, cell_locator + f"/nested-table[{nested_index}]")
+                            source, child, part, cell_locator + f"/nested-table[{nested_index}]",
+                            transformations=transformations)
                         nested_index += 1
                         nested_table, *embedded_objects = content
                         for nrow in nested_table.rows:
@@ -1335,9 +1518,11 @@ def _read_docx_unit(source, element, part, locator, suffix, config, ocr, *, allo
                        locator=locator, coverage=UnitCoverage(status="empty"))
     try:
         if element.tag == qn("w:p"):
-            blocks, requests, unsupported = _docx_paragraph(source, element, part, locator)
+            blocks, requests, unsupported = _docx_paragraph(
+                source, element, part, locator, transformations=unit.coverage.transformations)
         elif element.tag == qn("w:tbl"):
-            blocks, requests, unsupported = _docx_table(source, element, part, locator)
+            blocks, requests, unsupported = _docx_table(
+                source, element, part, locator, transformations=unit.coverage.transformations)
         elif element.tag == qn("w:body") and all(_docx_structure_marker(child) for child in element):
             blocks, requests, unsupported = [], [], []
         else:
@@ -1346,7 +1531,8 @@ def _read_docx_unit(source, element, part, locator, suffix, config, ocr, *, allo
         unit.coverage.native_text_chars = sum(len(b.text) + sum(len(c) for r in b.rows for c in r) for b in blocks)
         unit.coverage.table_count = sum(b.kind == "table" for b in blocks)
         unit.coverage.image_count = sum(b.kind == "image" for b in blocks)
-        unit.coverage.status = "read" if unit.coverage.native_text_chars or unit.coverage.table_count else "empty"
+        unit.coverage.status = "read" if (unit.coverage.native_text_chars or unit.coverage.table_count or
+                                          unit.coverage.transformations) else "empty"
         unsupported = [item for item in unsupported if not _ignored(config, source, item, unit.coverage)]
         if unsupported:
             unit.coverage.status, unit.coverage.error_code = "unsupported", "DOCX_OBJECT_UNSUPPORTED"
