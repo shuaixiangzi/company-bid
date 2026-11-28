@@ -1152,8 +1152,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
-                            prescribed_record_names=()):
+                            prescribed_record_names=(), index_proofs=None):
     """Render the same editable content in its declared destination document."""
+    from .commitment_notice_rendering import inline_confirmation_issue
     from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
 
     style = package.style
@@ -1165,6 +1166,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                        for row in block.table.rows for cell in row for ref in cell.issue_refs}
     fills = source_form_fills(package, section, parent_title=parent_title) if section.document_role == "response" else {}
     sources = {item.source_id: item for item in package.sources}
+    commitment_notice = None
+    if not fills.get(0) and (section.section_id, 0) not in (signing_lines or {}):
+        commitment_notice = inline_confirmation_issue(package, section, issues, sources)
     record_samples = _record_sample_tables(section, package.requirements, sources, prescribed_record_names)
     ignored = trailing_source_page_numbers(section, sources)
     performance_notices = {block.issue_id for block in section.blocks if isinstance(block, IssueBlock)
@@ -1215,8 +1219,14 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             # Prescribed source geometry is rendered separately before this path.
             replacements = fills.get(index, ())
             measured_signing = (signing_lines or {}).get((section.section_id, index))
-            if not replacements and measured_signing is not None and blocks[index] is section.blocks[index]:
-                render_signing_line(document, measured_signing)
+            if (measured_signing is not None and blocks[index] is section.blocks[index] and
+                    render_signing_line(document, measured_signing, original=block.text, package=package,
+                                        section_title=section.title, fills=replacements)):
+                continue
+            if index == 0 and commitment_notice is not None:
+                paragraph = document.add_paragraph(block.text + "详见《待补清单》")
+                _font(paragraph.add_run(commitment_notice.issue_id), name=style.font_family, size=style.body_pt, color="A80000")
+                paragraph.add_run("。")
             else:
                 document.add_paragraph(filled_form_line(block.text, replacements))
         elif isinstance(block, ListBlock):
@@ -1264,6 +1274,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                                 "、".join([*sample.requirement_refs, *sample.source_refs]))
                 record_table._tbl.tblPr.append(description)
         elif isinstance(block, IssueBlock):
+            if commitment_notice is not None and block.issue_id == commitment_notice.issue_id:
+                continue
             if block.issue_id in compact_notices:
                 if not notice_printed:
                     summary = _plain(document, "本节业绩证明的适用条件待核对，逐项要求和材料来源见《待补清单》及《办理与诊断附录》（编号：",
@@ -1347,6 +1359,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             paragraph.paragraph_format.line_spacing = 1.0
             picture = paragraph.add_run().add_picture(str(attachment.path), width=Pt(image_width * scale), height=Pt(image_height * scale))
             picture._inline.docPr.set("descr", attachment.description)
+            if index_proofs is not None:
+                index_proofs.append((attachment, paragraph))
         for issue_id in block.issue_refs:
             if issue_id in compact_notices or isinstance(block, IssueBlock) and issue_id == block.issue_id:
                 continue  # The explicit issue block already includes its marker and action.
@@ -1819,13 +1833,16 @@ def _evaluation_label(text):
     return text.strip()
 
 
-def _evaluation_table_factors(lines):
+def _evaluation_table_entries(lines):
     header_column = header_width = None
     pending = None
     wrapped = []
+    detail = []
     for line in lines:
         if "\t" not in line:
-            if pending is not None and re.fullmatch(r"[\u3400-\u9fff]{1,12}", line.strip()):
+            if pending is not None and detail:
+                detail.append(line.strip())
+            elif pending is not None and re.fullmatch(r"[\u3400-\u9fff]{1,12}", line.strip()):
                 wrapped.append(line.strip())
             else:
                 wrapped.clear()
@@ -1833,30 +1850,41 @@ def _evaluation_table_factors(lines):
         cells = [cell.strip() for cell in line.split("\t")]
         column_names = [_index_key(cell) for cell in cells]
         headers = [i for i, key in enumerate(column_names) if _EVALUATION_COLUMN.fullmatch(key)]
+        if re.fullmatch(r"(?:合计|总计|小计)(?:\d+(?:\.\d+)?分?)?", column_names[0]):
+            if pending:
+                yield pending, "\n".join(detail)
+            pending = header_column = header_width = None
+            wrapped.clear()
+            detail.clear()
+            continue
         if len(headers) == 1 and any(key in {"序号", "条款号", "分值", "评审标准", "评分标准", "评分说明"}
                                      for key in column_names):
             if pending:
-                yield pending
+                yield pending, "\n".join(detail)
             header_column, header_width = headers[0], len(cells)
             pending = None
             wrapped.clear()
+            detail.clear()
             continue
         numbered = bool(_EVALUATION_NUMBER.fullmatch(cells[0]))
         aligned = header_column is not None and len(cells) == header_width and (not cells[0] or header_column == 0)
         merged_continuation = header_column is None and len(cells) == 4 and not any(cells[:2]) and bool(cells[3])
         if not (numbered or aligned or merged_continuation):
-            if pending is not None and re.fullmatch(r"[\u3400-\u9fff]{1,12}", cells[0]) and any(cells[1:]):
+            if pending is not None and detail:
+                detail.append("。".join(cell for cell in cells if cell))
+            elif pending is not None and re.fullmatch(r"[\u3400-\u9fff]{1,12}", cells[0]) and any(cells[1:]):
                 # A wrapped factor ends at the next tab, where the points or rule starts.
                 joined = "".join([pending, *wrapped, cells[0]])
                 if label := _evaluation_label(joined):
-                    yield label
-                    pending = None
+                    pending = label
+                    detail.extend(cell for cell in cells[1:] if cell)
             wrapped.clear()
             continue
         if pending:
-            yield pending
+            yield pending, "\n".join(detail)
         pending = None
         wrapped.clear()
+        detail.clear()
         column = header_column if header_column is not None else 1
         if column < len(cells) and (not cells[column] or _EVALUATION_GROUP.fullmatch(_index_key(cells[column]))):
             # A preliminary table may place a vertically merged category before its actual factor.
@@ -1865,19 +1893,17 @@ def _evaluation_table_factors(lines):
         if column >= len(cells) and numbered and header_column == 2 and len(cells) == 2:
             pending = ""  # the category sits on this line, with the factor on the next tabbed line
         elif column < len(cells) and (label := _evaluation_label(cells[column])):
-            if any(cells[column + 1:]):
-                yield label
-            else:
-                pending = label
+            pending = label
+            detail.extend(cell for cell in cells[column + 1:] if cell)
     if pending:
-        yield pending
+        yield pending, "\n".join(detail)
 
 
-def _evaluation_factors(text):
+def _evaluation_entries(text):
     """Read named factors without converting scoring instructions into index rows."""
     lines = [line for line in text.splitlines() if line.strip()]
     if any("\t" in line for line in lines):
-        yield from _evaluation_table_factors(lines)
+        yield from _evaluation_table_entries(lines)
         return
     for index, line in enumerate(lines):
         heading = _EVALUATION_HEADING_NUMBER.sub("", line.strip(), count=1)
@@ -1885,10 +1911,10 @@ def _evaluation_factors(text):
         if not detail and re.search(r"[。；;，,！？!?、]", title):
             continue
         if (index == 0 or heading != line.strip() or detail) and (label := _evaluation_label(title)):
-            yield label
+            yield label, detail[0] if detail else ""
 
 
-def _render_synthesized_review_indexes(document, package, sections, indexed_tables):
+def _render_synthesized_review_indexes(document, package, sections, indexed_tables, proof_rows=None):
     from .models import TableSpec
     from .response_outline import evaluation_category
 
@@ -1909,18 +1935,24 @@ def _render_synthesized_review_indexes(document, package, sections, indexed_tabl
         groups[category][1].append(requirement)
     if not any(items for _, items in groups.values()):
         return
+    sources = {item.source_id: item for item in package.sources}
     rendered = False
     bindings = {}
     for key, (label, requirements) in groups.items():
         entries = {}
+        criteria = {}
         for requirement in requirements:
-            for factor in _evaluation_factors(requirement.text):
+            has_original = any(sources[ref].kind == "tender" and sources[ref].provenance in {"original", "synthetic"}
+                               for ref in requirement.source_refs)
+            for factor, criterion in _evaluation_entries(requirement.text):
                 factor_key = _index_key(factor)
                 if key == "technical" and _EVALUATION_PRICING_METHOD.fullmatch(factor_key):
                     continue
                 _, items = entries.setdefault(factor_key, (factor, []))
                 if requirement not in items:
                     items.append(requirement)
+                if has_original:
+                    criteria.setdefault(factor_key, []).append((requirement.requirement_id, criterion))
         if not entries:
             continue
         if not rendered:
@@ -1936,21 +1968,40 @@ def _render_synthesized_review_indexes(document, package, sections, indexed_tabl
         table = _render_table(document, spec, {}, package.style, show_title=False)
         indexed_tables.append((spec.section_id, table, spec))
         bindings[spec.table_id] = [{item.requirement_id for item in reqs} for _, reqs in rows]
+        if proof_rows is not None:
+            proof_rows[spec.table_id] = [criteria.get(factor_key, []) for factor_key in entries]
     return bindings
 
 
-def _link_review_indexes(headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
-                         bindings, sections):
+def _index_bookmark(paragraph, number, name):
+    start, end = OxmlElement("w:bookmarkStart"), OxmlElement("w:bookmarkEnd")
+    start.set(qn("w:id"), str(number))
+    start.set(qn("w:name"), name)
+    end.set(qn("w:id"), str(number))
+    paragraph._p.insert(1 if paragraph._p.pPr is not None else 0, start)
+    paragraph._p.append(end)
+
+
+def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
+                         bindings, sections, package, proof_rows, mounted_proofs):
+    from .review_proof_navigation import mounted_company_proofs, requires_mounted_company_proof
+
     requirements_by_section = {section.section_id: set(section.requirement_refs) for section in sections}
+    sources = {item.source_id: item for item in package.sources}
+    proof_names = {}
+    next_id = max((int(node.get(qn("w:id"))) for node in document.element.xpath(
+        ".//w:bookmarkStart | .//w:bookmarkEnd")), default=0) + 1
+
+    def mark(paragraph, prefix):
+        nonlocal next_id
+        name = f"{prefix}_{next_id:03d}"
+        _index_bookmark(paragraph, next_id, name)
+        next_id += 1
+        return name
+
     anchors, technical_anchors = [], []
-    for number, (section_id, heading, related) in enumerate(headings, 1):
-        name = f"bid_sec_{number:03d}"
-        start, end = OxmlElement("w:bookmarkStart"), OxmlElement("w:bookmarkEnd")
-        start.set(qn("w:id"), str(number))
-        start.set(qn("w:name"), name)
-        end.set(qn("w:id"), str(number))
-        heading._p.insert(1 if heading._p.pPr is not None else 0, start)
-        heading._p.append(end)
+    for section_id, heading, related in headings:
+        name = mark(heading, "bid_sec")
         title = _index_key(heading.text)
         if section_id in eligible and title not in empty_headings.get(section_id, ()):
             anchors.append((section_id, name, title, tuple(map(_index_key, related))))
@@ -1962,7 +2013,10 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, empt
             continue
         header_rows, factors, criteria, page, response = columns
         row_bindings = (bindings or {}).get(spec.table_id)
+        source_rows = proof_rows.get(spec.table_id)
         synthesized = row_bindings is not None
+        native_original = not synthesized and any(sources[ref].kind == "tender" and
+                     sources[ref].provenance in {"original", "synthetic"} for ref in spec.source_refs)
         preliminary = response is not None and bool(re.search(r"初步评审|初审",
             spec.title + " ".join(title for sid, _, title, _ in anchors if sid == owner)))
         offset = int(spec.header_from_columns)
@@ -1980,17 +2034,53 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, empt
             factor_labels = [table.cell(index + offset, c).text for c in factors]
             criteria_labels = [table.cell(index + offset, c).text for c in criteria]
             subject_labels = [*factor_labels, *criteria_labels]
+            original_factors = [row[c].text for c in factors if not row[c].fact_refs]
+            if synthesized:
+                row_sources = source_rows[index]
+            elif native_original:
+                detail = "；".join(row[c].text for c in criteria if not row[c].fact_refs)
+                row_sources = [(ref, detail) for ref in spec.requirement_refs]
+            else:
+                row_sources = ()
+            direct_proofs = mounted_company_proofs(original_factors, row_sources, mounted_proofs,
+                                                  sources, package.company.name) if row_sources else []
+            if direct_proofs:
+                if is_slot(index, page):
+                    paragraph = table.cell(index + offset, page).paragraphs[0]
+                    paragraph.clear()
+                    for position, image in enumerate(dict.fromkeys(image for _, image in direct_proofs)):
+                        if image not in proof_names:
+                            proof_names[image] = mark(image, "bid_proof")
+                        if position:
+                            _font(paragraph.add_run("、"), name=style.font_family, size=style.table_pt)
+                        _field(paragraph, f"PAGEREF {proof_names[image]} \\h", font=style.font_family, size=style.table_pt)
+                    # The page field indicates a mounted original. Any open business
+                    # issue already associated with the prescribed cell remains open.
+                    if not row[page].issue_refs:
+                        resolved_cells.add((spec.table_id, index, page))
+                if response is not None and (preliminary or synthesized) and is_slot(index, response):
+                    paragraph = table.cell(index + offset, response).paragraphs[0]
+                    names = "、".join(name for name, _ in direct_proofs)
+                    status = (f"已附{names}扫描件（待经办复核）" if not synthesized else
+                              "已定位所附原件，适用条件及其余要求待核（详见待补清单）")
+                    if not row[response].issue_refs:
+                        paragraph.clear()
+                    else:
+                        _font(paragraph.add_run(" "), name=style.font_family, size=style.table_pt)
+                    _font(paragraph.add_run(status), name=style.font_family, size=style.table_pt)
+                continue
             bound_sections = {sid for sid, refs in requirements_by_section.items() if refs & row_bindings[index]} if synthesized else ()
             technical = not preliminary and (not synthesized or owner == "evaluation-index-technical")
             matches = []
-            if technical and not any(_INDEX_PERSON_ROLE.search(label) for label in subject_labels):
-                matches = _technical_index_matches(subject_labels, technical_anchors, owner, bound_sections)
-            if not matches:
-                matches = _index_matches(factor_labels, anchors, owner, proof_sections, subject_labels,
-                                         synthesized=synthesized, bound_sections=bound_sections)
-            if not matches:
-                matches = _index_matches(criteria_labels, anchors, owner, proof_sections, subject_labels,
-                                         synthesized=synthesized, bound_sections=bound_sections)
+            if not requires_mounted_company_proof(original_factors, row_sources):
+                if technical and not any(_INDEX_PERSON_ROLE.search(label) for label in subject_labels):
+                    matches = _technical_index_matches(subject_labels, technical_anchors, owner, bound_sections)
+                if not matches:
+                    matches = _index_matches(factor_labels, anchors, owner, proof_sections, subject_labels,
+                                             synthesized=synthesized, bound_sections=bound_sections)
+                if not matches:
+                    matches = _index_matches(criteria_labels, anchors, owner, proof_sections, subject_labels,
+                                             synthesized=synthesized, bound_sections=bound_sections)
             if len(matches) == 1 and is_slot(index, page):
                 paragraph = table.cell(index + offset, page).paragraphs[0]
                 paragraph.clear()
@@ -2149,6 +2239,7 @@ def _render_bid(package):
     seen_attachment_groups = set()
     generated_headings = []
     index_tables, index_headings = [], []
+    mounted_proofs, proof_rows = [], {}
     attachments = {item.attachment_id: item.title for item in package.attachments}
     native_page = False
     prior_partial = None
@@ -2161,7 +2252,7 @@ def _render_bid(package):
         text = re.sub(r"\s+", "", requirement.text)
         if requirement.response_mode == "table" or _PRESCRIBED_RECORD_FORMAT.search(text):
             prescribed_record_names.update(re.findall(r"《([^《》]+)》", text))
-    index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables)
+    index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables, proof_rows)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
     landscape_tables, paste_areas, signing_lines = prescribed_response_tables(body_sections, sources)
     table_page = None
@@ -2218,7 +2309,7 @@ def _render_bid(package):
                                         index_headings=index_headings, parent_title=parent_title,
                                         diagrams=section_diagrams, performance_cards=card,
                                         performance_summary_groups=summaries.get(section.section_id, ()),
-                                        prescribed_record_names=prescribed_record_names)
+                                        prescribed_record_names=prescribed_record_names, index_proofs=mounted_proofs)
             body_sections_seen += 1
             native_page = not (remaining or section_diagrams)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -2261,11 +2352,12 @@ def _render_bid(package):
                                 performance_summary_groups=summaries.get(section.section_id, ()),
                                 landscape_tables=landscape_tables, table_page=table_page,
                                 paste_areas=paste_areas, signing_lines=signing_lines,
-                                prescribed_record_names=prescribed_record_names)
+                                prescribed_record_names=prescribed_record_names, index_proofs=mounted_proofs)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
-    _link_review_indexes(index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
-                         _index_evidence(package, body_sections), index_bindings, body_sections)
+    _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
+                         _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
+                         mounted_proofs)
     document.part._resolved_review_index_cells = resolved_cells | structural_cells
     document.part._resolved_performance_slots = performance_slots
     _disambiguate_generated_headings(document, package, generated_headings)

@@ -12,7 +12,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
 
-from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, bidder_profile_form, commitment_form,
+from .bidder_form_slots import (bidder_address_context, bidder_authorization_form, bidder_form, bidder_form_slot,
+                                bidder_form_slots, bidder_profile_form, commitment_form,
                                 form_replacements, frozen_bidder_values, frozen_tender_form_values, historical_record_form,
                                 TENDER_FORM_FIELDS)
 
@@ -380,8 +381,21 @@ def render_paste_area(table, page, area, *, preserve_width):
                 _font(run, name=native_font(label.font_family), size=label.font_size_pt, bold=label.bold)
 
 
-def render_signing_line(document, line):
+def render_signing_line(document, line, *, original="", package=None, section_title="", fills=()):
     from .rendering import _font, _indent
+
+    slot = bidder_form_slot(original) if package is not None and bidder_authorization_form(section_title) else None
+    if fills and (slot is None or slot[2:] != ("company_name", True) or len(fills) != 1 or fills[0][:2] != slot[:2]):
+        return False
+    printed_company = ""
+    if slot and slot[2:] == ("company_name", True) and line.line_leader and len(line.words) == 2:
+        sources = {item.source_id: item.model_dump() for item in package.sources}
+        candidate = frozen_bidder_values((item.model_dump() for item in package.facts), sources,
+                                         package.company.name).get("company_name", "")
+        available = line.tabs_pt[0] - line.left_pt - _estimated_width(line.words[0], line.font_size_pt)
+        # Leave a full five-character part of the measured rule for the seal.
+        if _estimated_width(candidate, line.font_size_pt) + 5 * line.font_size_pt <= available:
+            printed_company = candidate
 
     page = document.sections[-1]
     # The source offset is relative to the physical page, not the body column.
@@ -389,7 +403,7 @@ def render_signing_line(document, line):
     end = line.tabs_pt[-1] + shift + page.left_margin.pt + _estimated_width(line.words[-1], line.font_size_pt)
     if line.left_pt + shift + page.left_margin.pt < 0 or end > page.page_width.pt:
         document.add_paragraph(" ".join(line.words))
-        return
+        return True
     paragraph = document.add_paragraph()
     _indent(paragraph._p, 0, line.font_size_pt)
     pf = paragraph.paragraph_format
@@ -405,6 +419,11 @@ def render_signing_line(document, line):
             pf.tab_stops.add_tab_stop(Pt(line.tabs_pt[index - 1] + shift), WD_TAB_ALIGNMENT.LEFT, leader)
             paragraph.add_run("\t")
         _font(paragraph.add_run(word), name=family, size=line.font_size_pt, bold=line.bold)
+        if index == 0 and printed_company:
+            name = paragraph.add_run(printed_company)
+            _font(name, name=family, size=line.font_size_pt, bold=line.bold)
+            name.underline = True
+    return True
 
 
 def source_form_fills(package, section, *, cover=False, parent_title=""):
@@ -418,7 +437,7 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     profile = bidder_profile_form(section.title)
     identity_only = not company_form or commitment_form(section.title)
     fills, address_owned = {}, True if cover or profile else None
-    options = {"identity_form": "身份证明" in section.title, "authorization": "授权委托书" in section.title,
+    options = {"identity_form": "身份证明" in section.title, "authorization": bidder_authorization_form(section.title),
                "letter": bool(re.search(r"投标函|响应函", section.title)), "cover": cover,
                "profile": profile, "prescribed": True}
     if cover:
@@ -446,6 +465,10 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
         slots = bidder_form_slots(block.text, address_owned, **options)
         if identity_only:
             slots = [slot for slot in slots if slot[2] in TENDER_FORM_FIELDS and slot[2] in values]
+        elif options["authorization"] and not bidder_authorization_form(section.title, canonical_only=True):
+            # Legacy canonical authorization forms keep their existing fill
+            # path. Newly recognized titles require measured seal geometry.
+            slots = [slot for slot in slots if not slot[3]]
         replacements = form_replacements(block.text, slots, values)
         if replacements:
             fills[index] = replacements

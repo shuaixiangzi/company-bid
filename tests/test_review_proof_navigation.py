@@ -1,0 +1,127 @@
+from collections import Counter
+
+from docx.oxml.ns import qn
+from PIL import Image
+
+from company_bid import rendering
+from company_bid.models import file_sha256
+from company_bid.rendering import _render_bid
+from test_batch5_parity import _document_package, _section, _table
+from test_planning import fixture
+
+
+def _proof(tmp_path, name, title, **metadata):
+    path = tmp_path / f"{name}.png"
+    Image.new("RGB", (120, 80), "green").save(path)
+    identity = {"path": str(path), "sha256": file_sha256(path)}
+    source = {"source_id": "S-" + name, "title": title, "kind": "company_material", "locator": "原件",
+              "provenance": "derived_from_bid", "library_category": "qualification_certificate",
+              "library_summary": "页面/文件角色：证书原件扫描", **identity, **metadata}
+    attachment = {"attachment_id": name, "section_id": "PROOFS", "title": title, **identity,
+                  "description": name, "requirement_refs": ["R"], "source_refs": [source["source_id"]]}
+    return source, attachment
+
+
+def _package(tmp_path, materials, *, requirements=None, index=None):
+    manifest, _ = fixture(tmp_path)
+    sources = [*manifest["sources"], *(source for source, _ in materials)]
+    attachments = [attachment for _, attachment in materials if attachment is not None]
+    proofs = _section("PROOFS", "所附材料", [{"kind": "attachment", "attachment_id": item["attachment_id"]}
+                                             for item in attachments])
+    options = {"sources": sources, "attachments": attachments, "synthetic": False}
+    if requirements is not None:
+        options["requirements"] = requirements
+        proofs["requirement_refs"] = [item["requirement_id"] for item in requirements]
+    return _document_package(tmp_path, ([index] if index else []) + [proofs], **options)
+
+
+def _page_targets(document, cell):
+    anchors = {node.get(qn("w:name")): node for node in document.element.xpath(".//w:bookmarkStart")}
+    starts = [node.get(qn("w:id")) for node in anchors.values()]
+    assert len(starts) == len(set(starts))
+    assert Counter(starts) == Counter(document.element.xpath(".//w:bookmarkEnd/@w:id"))
+    names = [text.split()[1] for text in cell._tc.xpath(".//w:instrText[contains(., 'PAGEREF')]/text()")]
+    results = []
+    for name in names:
+        start = anchors[name]
+        assert name.startswith("bid_proof_")
+        assert start.get(qn("w:id")) in start.getparent().xpath("./w:bookmarkEnd/@w:id")
+        (picture,) = start.getparent().xpath("./w:r/w:drawing//wp:docPr")
+        results.append(picture.get("descr"))
+    return results
+
+
+def test_synthesized_source_row_references_only_original_pages_named_in_its_rule(tmp_path):
+    requirement = {"requirement_id": "R", "category": "commercial", "evaluation_category": "commercial",
+                   "source_refs": ["tender"], "text":
+                   "序号\t评审项目\t评审标准\n1\t企业管理\n能力\t具有质量管理体系认证证书的得1分，"
+                   "环境管理体\n系认证证书的得1分，提供高新技术企业证书的得1分。\n"
+                   "2\t安全条件\t提供安全生产许可证。\n3\t部门要求\t分包单位提供安全生产许可证。\n"
+                   "4\t无需项\t不要求提供安全生产许可证。\n5\t豁免项\t安全生产许可证可免于提供。\n"
+                   "6\t未取得项\t未取得安全生产许可证不得计分。\n\n合计\t5\t无\n"
+                   "提供营业执照。"}
+    exact = [_proof(tmp_path, "SYSTEM", "ISO 9001 质量管理体系认证证书"),
+             _proof(tmp_path, "ENV", "ISO 14001 环境管理体系认证证书"),
+             _proof(tmp_path, "PERMIT", "安全生产许可证"),
+             _proof(tmp_path, "LICENSE", "营业执照", provenance="user_authorized_fact")]
+    document = _render_bid(_package(tmp_path, exact, requirements=[requirement]))
+    (table,) = document.tables
+    rows = {row.cells[1].text: row.cells[2:] for row in table.rows[1:]}
+    assert _page_targets(document, rows["企业管理能力"][1]) == ["SYSTEM", "ENV"]
+    assert _page_targets(document, rows["安全条件"][1]) == ["PERMIT"]
+    for factor in ("部门要求", "无需项", "豁免项", "未取得项"):
+        status, page = rows[factor]
+        assert page.text == "待定位" and "待核" in status.text
+        assert not _page_targets(document, page)
+    status = rows["企业管理能力"][0].text
+    assert "其余要求待核" in status and "高新技术" not in status and "得分" not in status
+
+
+def test_native_index_uses_the_image_paragraph_and_preserves_populated_cells(tmp_path, monkeypatch):
+    row_values = [["营业执照", "须提供营业执照", "", ""],
+                  ["营业执照", "须提供营业执照", "人工说明", "17"],
+                  ["营业执照", "无需提供", "", ""]]
+    header = ["评审项目", "评审标准", "应答情况", "页码"]
+    index_spec = _table("INDEX", "T-INDEX", "初步评审应答表", header, row_values, column_widths=[6, 5, 4, 1])
+    index = _section("INDEX", "初步评审应答表", [index_spec])
+    license = _proof(tmp_path, "LICENSE", "营业执照", provenance="user_authorized_fact")
+    original_base = rendering._base_document
+
+    def base_with_bookmark(*args):
+        document = original_base(*args)
+        rendering._index_bookmark(document.add_paragraph("已存在的书签"), 1, "original_bookmark")
+        return document
+
+    monkeypatch.setattr(rendering, "_base_document", base_with_bookmark)
+    document = _render_bid(_package(tmp_path, [license], index=index))
+    (table,) = document.tables
+    assert _page_targets(document, table.cell(1, 3)) == ["LICENSE"]
+    assert table.cell(2, 2).text == "人工说明" and table.cell(2, 3).text == "17"
+    assert not _page_targets(document, table.cell(2, 3))
+    assert not _page_targets(document, table.cell(3, 3)) and table.cell(3, 3).text == ""
+    assert document.element.xpath(".//w:bookmarkStart[@w:id='1']/@w:name") == ["original_bookmark"]
+    assert list(table._tbl.xpath("./w:tblGrid/w:gridCol/@w:w")) == [str(column.width.twips) for column in table.columns]
+
+
+def test_conflicting_title_role_holder_unrelated_image_and_unbound_proofs_stay_pending(tmp_path):
+    source, title_conflict = _proof(tmp_path, "TITLE", "安全生产许可证")
+    source["title"] = "营业执照"
+    unrelated, mounted = _proof(tmp_path, "UNRELATED", "安全生产许可证")
+    wrong_page, _ = _proof(tmp_path, "WRONG-PAGE", "安全生产许可证")
+    unrelated.update(title="其他证明", library_summary="页面/文件角色：证明页")
+    mounted["source_refs"] = [unrelated["source_id"], wrong_page["source_id"]]
+    mismatches = [(source, title_conflict), (wrong_page, None), (unrelated, mounted),
+                  _proof(tmp_path, "ROLE", "安全生产许可证", library_summary="页面/文件角色：申请说明"),
+                  _proof(tmp_path, "HOLDER", "安全生产许可证", library_summary=
+                         "页面/文件角色：原件扫描 | 持证单位：虚构测试公司 | 持证单位:另一家公司"),
+                  _proof(tmp_path, "ENTITY", "另一家公司营业执照")]
+    unbound, unbound_attachment = _proof(tmp_path, "UNBOUND", "安全生产许可证")
+    unbound_attachment["requirement_refs"] = ["OTHER"]
+    requirements = [{"requirement_id": "R", "category": "commercial", "evaluation_category": "commercial",
+                     "text": "安全生产许可证：持有有效安全生产许可证方可参评。", "source_refs": ["tender"]},
+                    {"requirement_id": "OTHER", "text": "保留其它材料。", "category": "procedure",
+                     "source_refs": ["tender"]}]
+    document = _render_bid(_package(tmp_path, [*mismatches, (unbound, unbound_attachment)], requirements=requirements))
+    (table,) = document.tables
+    assert table.cell(1, 3).text == "待定位" and not _page_targets(document, table.cell(1, 3))
+    assert "待核" in table.cell(1, 2).text

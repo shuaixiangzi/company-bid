@@ -2278,7 +2278,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         sources = copy.deepcopy(manifest["sources"])
         source_map = {item["source_id"]: item for item in sources}
         facts = _fact_index(manifest, limited_tender_scope=bool(parsed.get("coverage", {}).get("diagnostic_pdf_range")))
-        from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, bidder_profile_form,
+        from .bidder_form_slots import (bidder_address_context, bidder_authorization_form, bidder_form, bidder_form_slots, bidder_profile_form,
                                         bid_term_field, bid_term_pending_issue, bid_term_review_requirements, frozen_bidder_values,
                                         historical_record_form, TENDER_FORM_FIELDS)
         polish_forms = config.get("organize_response", degrade)
@@ -2611,7 +2611,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     if polish_forms and not historical_form:
                         bidder_address = bidder_address_context(block["text"], bidder_address)
                         slots = bidder_form_slots(block["text"], bidder_address,
-                            identity_form="身份证明" in chapter["title"], authorization="授权委托书" in chapter["title"],
+                            identity_form="身份证明" in chapter["title"], authorization=bidder_authorization_form(chapter["title"]),
                             letter=bool(re.search(r"投标函|响应函", chapter["title"])),
                             cover=section["section_id"] == prescribed_cover_section_id,
                             profile=bidder_profile_form(chapter["title"]), prescribed=True)

@@ -15,7 +15,9 @@ _OTHER_OWNER = re.compile(r"^(?:招标人|采购人|发包人|业主|委托代�
 _FORM_LINE = re.compile(r"(?P<label>[^：:，,；;。！？\n\t_＿]{1,30})[：:](?P<blank>[ \t_＿\u3000]*)"
                         r"(?P<sign>[（(](?:加)?盖(?:单位|公)?章[）)]|[（(]签(?:字|名|章)[）)])?")
 _COMPANY_FORM = re.compile(r"(?:投标函|响应函)(?:及(?:投标函|响应函)附录)?|"
-                           r"法定代表人(?:[（(]单位负责人[）)])?身份证明(?:书)?|授权委托书")
+                           r"法定代表人(?:[（(]单位负责人[）)])?身份证明(?:书)?")
+_CANONICAL_AUTHORIZATION = re.compile(r"授权委托书(?:[（(]续[）)])?")
+_AUTHORIZATION_FORM = re.compile(r"(?:法定代表人|法人代表)(?:[（(]单位负责人[）)])?\s*授权(?:委托)?书(?:[（(]续[）)])?")
 _IDENTITY_NAME_LINE = re.compile(r"\s*姓\s*名[：:](?P<blank>[ \t_＿\u3000]*)(?=性\s*别[：:])")
 _PENDING_LABEL = re.compile(r"(?:招标人|采购人|发包人)(?:名称)?|[（(](?:招标人|采购人|发包人)(?:名称)?[）)]|"
                             r"(?:委托|授权)代理人(?:姓名)?|(?:被授权人|受托人|代理人)(?:姓名)?|标段(?:名称|编号)?|(?:投标|响应)?(?:总)?报价|"
@@ -46,6 +48,7 @@ _REP_INLINE = rf"(?:{_BLANK})?[（(](?:姓名|{_REPRESENTATIVE})[）)]|{_BLANK}"
 _IDENTITY_CLAUSE = re.compile(
     rf"(?:(?P<self>本人|我)\s*(?P<person>{_REP_INLINE})\s*)?"
     rf"系\s*(?P<company>{_COMPANY_INLINE})\s*的法定代表人")
+_AUTHORIZATION_AGENT_CAPTION = re.compile(r"[，,]\s*现委托\s*(?P<slot>[（(]姓名[）)])")
 _PENDING_INLINE = re.compile(
     rf"(?P<label>[（(](?:(?:委托|授权)代理人(?:姓名)?|受托人(?:姓名)?|代理人姓名|被授权人(?:姓名)?|"
     rf"标段(?:名称|编号)?|(?:投标|响应)?(?:总)?报价|金额|工期|签[字名章]|盖章|(?:签署)?日期)[）)])|"
@@ -130,10 +133,18 @@ def bidder_form(title, *, cover=False, parent_title=""):
 
     bare = _bare_title(title).rstrip("：:")
     bare = re.sub(r"[（(]续[）)]$", "", bare)
-    return (cover or bool(_COMPANY_FORM.fullmatch(bare) or _PROFILE_FORM.fullmatch(bare) or
+    return (cover or bool(_COMPANY_FORM.fullmatch(bare) or bidder_authorization_form(title) or
+                          _PROFILE_FORM.fullmatch(bare) or
                           _COMMITMENT_FORM.fullmatch(bare)) or
             bool(re.match(r"^(?:投标函|响应函)", _bare_title(parent_title)) and
                  re.match(r"^\s*\d+[.．、)）]", title) and re.search(r"本(?:投标函|响应函)", title)))
+
+
+def bidder_authorization_form(title, *, canonical_only=False):
+    from .document_map import _bare_title
+
+    bare = _bare_title(title).rstrip("：:")
+    return bool(_CANONICAL_AUTHORIZATION.fullmatch(bare) or not canonical_only and _AUTHORIZATION_FORM.fullmatch(bare))
 
 
 def bidder_form_slot(text, address_owned=None, *, identity_form=False, letter=False):
@@ -211,6 +222,8 @@ def bidder_form_slots(text, address_owned=None, *, identity_form=False, authoriz
             # self-identification clause unless the bidder is named explicitly.
             if match["self"] or re.search(rf"[（(](?:{_BIDDER})[）)]", match["company"]):
                 slots.append((*match.span("company"), "company_name", False))
+            if authorization and match["self"] and (agent := _AUTHORIZATION_AGENT_CAPTION.match(text, match.end())):
+                slots.append((*agent.span("slot"), "authorization_agent_caption", False))
         if address_owned is not False:
             for match in _INLINE_PROFILE.finditer(text):
                 left, right = match.span("blank" if match["label"] else "caption")
@@ -232,6 +245,8 @@ def bidder_form_slots(text, address_owned=None, *, identity_form=False, authoriz
 def form_replacements(text, slots, values):
     fills = []
     for start, end, field, signing in slots:
+        if field == "authorization_agent_caption":
+            continue  # Keep the printed label and original blank for the agent's authorized name.
         if field in values:
             fills.append((start, end, values[field] + (" " if signing else "")))
         elif field in {"project_name", "project_number"}:
