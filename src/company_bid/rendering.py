@@ -798,7 +798,8 @@ _PERFORMANCE_SUMMARY_EXCLUDED = re.compile(
     r"报价|工程量清单|施工(?:计划|进度)|进度计划|拟(?:派|投入|实施)|正在施工|在建|新承接|未完成|偏离|评审|无需|免交"
 )
 _PERFORMANCE_SUMMARY_OTHER_FIELDS = {"项目负责人": "leader", "服务地点": "location", "服务日期": "service_date"}
-_PERFORMANCE_SUMMARY_PROOF = re.compile(r"附件(?:索引|页码)?|(?:相关|业绩)?证明(?:材料|文件|页码)?|佐证材料|(?:对应)?页码|索引")
+_PERFORMANCE_ATTACHMENT_INDEX = re.compile(r"(?:(?:对应)?附件|(?:相关|业绩)?证明(?:材料|文件)?|佐证材料)索引")
+_PERFORMANCE_SUMMARY_PROOF = re.compile(r"附件(?:页码)?|(?:相关|业绩)?证明(?:材料|文件|页码)?|佐证材料|(?:对应)?页码|索引")
 _PERFORMANCE_SEQUENCE = re.compile(r"\d+|[一二三四五六七八九十]+")
 _PERFORMANCE_SUMMARY_LIMIT = re.compile(
     r"(?:^|[\n。；;])\s*(?:本表(?:所列|填报)?(?:业绩|项目|行数)?|(?:类似(?:项目|工程))?业绩(?:项目|条目)?(?:数量)?)"
@@ -839,7 +840,7 @@ def _performance_summary_columns(spec):
                 return None
             if label == "序号":
                 field = "sequence"
-            elif _PERFORMANCE_SUMMARY_PROOF.fullmatch(label):
+            elif _PERFORMANCE_ATTACHMENT_INDEX.fullmatch(label) or _PERFORMANCE_SUMMARY_PROOF.fullmatch(label):
                 field = "proof"
             else:
                 field = _performance_summary_field(label)
@@ -853,7 +854,7 @@ def _performance_summary_columns(spec):
     return offset, columns, labels, headers
 
 
-def _performance_summary_rendering(spec, summaries, package, *, allow_extension=False):
+def _performance_summary_rendering(spec, summaries, package, *, allow_extension=False, completed=None):
     from .models import TableCell
 
     plan = summaries.get(spec.table_id) if summaries else None
@@ -898,6 +899,13 @@ def _performance_summary_rendering(spec, summaries, package, *, allow_extension=
         for col, value in values.items():
             if value != row[col].text:
                 fills[row_index, col] = [(0, len(row[col].text), value)]
+                if completed is None or not row[col].issue_refs or not whole_cell_slot(row[col].text):
+                    continue
+                if col == sequence:
+                    completed[row_index, col] = None
+                elif (col == columns.get("proof") and number == row_index - offset + 1 and
+                      _PERFORMANCE_ATTACHMENT_INDEX.fullmatch(labels[col][1])):
+                    completed[row_index, col] = attachment
     return spec, fills, len(groups) - min(len(body), len(scheduled))
 
 
@@ -996,6 +1004,47 @@ def _performance_summary_groups(package, sections, sources):
                 limit = _performance_summary_limit(requirements[ref].text for ref in bound)
                 summaries.setdefault(section.section_id, {})[table.table_id] = eligible, limit
     return summaries
+
+
+def _completed_performance_slots(package, sections, summaries, cards):
+    if not summaries:
+        return {}
+    issues = {item.issue_id: item for item in package.issues}
+    attachments = {item.attachment_id: item for item in package.attachments}
+    resolved = {}
+    for section in sections:
+        section_summaries = summaries.get(section.section_id)
+        if not section_summaries:
+            continue
+        card = cards.get(section.section_id)
+        pages = {}
+        for block in section.blocks:
+            if isinstance(block, AttachmentBlock):
+                page = attachments[block.attachment_id]
+                pages.setdefault(_attachment_group(page), []).append(page.page_index)
+        for block in section.blocks:
+            if not isinstance(block, TableBlock) or (card and block.table.table_id == card[0].table_id):
+                continue
+            spec = block.table
+            if spec.table_id not in section_summaries:
+                continue
+            completed = {}
+            # Any extra rows added during display have no issue references in the frozen table.
+            _performance_summary_rendering(spec, section_summaries, package, completed=completed)
+            for (row, col), proof in completed.items():
+                if proof and pages[_attachment_group(proof)] != list(range(1, proof.page_count + 1)):
+                    continue
+                # The prescribed-table planner gives its individual blank cells this issue contract.
+                # Other issues can cite the same cell while still needing an original or an action.
+                title = f"{spec.title}原表第{row + 1 + int(spec.header_from_columns)}行第{col + 1}列待填写"
+                refs = {issue.issue_id for ref in spec.rows[row][col].issue_refs if
+                        (issue := issues[ref]).title == title and issue.section_id == section.section_id and
+                        issue.severity == "missing" and set(issue.requirement_refs) == set(spec.requirement_refs) and
+                        issue.reason in {"原表空白格无唯一、允许使用的明确事实值。", "原表字段与空白格的对应建议未通过原文标签校验。"} and
+                        issue.action == "补充本项目明确输入；保持原表标签、单位和行列结构。"}
+                if refs:
+                    resolved[spec.table_id, row, col] = refs
+    return resolved
 
 
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
@@ -1871,25 +1920,34 @@ def _index_target_sections(sections):
     return eligible, proofs, empty_headings
 
 
-def _review_after_page_refs(package, resolved_cells):
+def _review_after_page_refs(package, resolved_cells, *, performance_slots=None):
     """Keep a pending issue if any unresolved cell or other block still cites it."""
-    if not resolved_cells:
+    if not resolved_cells and not performance_slots:
         return package
+    performance_slots = performance_slots or {}
+    performance_ids = {ref for refs in performance_slots.values() for ref in refs}
+    performance_issues = {item.issue_id: item for item in package.issues if item.issue_id in performance_ids}
     resolved, retained = set(), set()
     projected = {}
     for section in package.sections:
         for block in section.blocks:
             retained.update(block.issue_refs)
+            if isinstance(block, IssueBlock) and (issue := performance_issues.get(block.issue_id)) and (
+                    section.section_id != issue.section_id or block.source_refs or block.fact_refs or
+                    set(block.requirement_refs) - set(issue.requirement_refs)):
+                retained.add(block.issue_id)
             if isinstance(block, TableBlock):
                 rows = []
                 for row, cells in enumerate(block.table.rows):
                     values = []
                     for column, cell in enumerate(cells):
-                        if cell.issue_refs and (block.table.table_id, row, column) in resolved_cells:
-                            resolved.update(cell.issue_refs)
-                            cell = cell.model_copy(update={"issue_refs": []})
-                        else:
-                            retained.update(cell.issue_refs)
+                        coordinate = (block.table.table_id, row, column)
+                        removable = cell.issue_refs if coordinate in resolved_cells else performance_slots.get(coordinate, ())
+                        remaining = [ref for ref in cell.issue_refs if ref not in removable]
+                        if remaining != cell.issue_refs:
+                            resolved.update(set(cell.issue_refs).difference(remaining))
+                            cell = cell.model_copy(update={"issue_refs": remaining})
+                        retained.update(remaining)
                         values.append(cell)
                     rows.append(values)
                 if rows != block.table.rows:
@@ -1924,9 +1982,16 @@ def _render_bid(package):
                 structural_cells.update((spec.table_id, r - offset, c)
                                         for r, c in structural_total_slots(rows, spec.repeat_header_rows))
     package = _review_after_page_refs(package, structural_cells)
+    cover_id = package.prescribed_cover_section_id
+    body_sections = [section for section in package.sections if section.document_role == "response" and
+                     section.render_body and section.section_id != cover_id]
+    sources = {source.source_id: source for source in package.sources}
+    summaries = _performance_summary_groups(package, body_sections, sources)
+    layouts = _performance_card_layouts(package, body_sections, sources, summaries)
+    performance_slots = _completed_performance_slots(package, body_sections, summaries, layouts)
+    package = _review_after_page_refs(package, set(), performance_slots=performance_slots)
     document = _base_document(package, package.title)
     style = package.style
-    cover_id = package.prescribed_cover_section_id
     if cover_id is None:
         _cover(document, package)
     else:
@@ -1949,10 +2014,7 @@ def _render_bid(package):
     body_sections = [section for section in package.sections if section.document_role == "response" and
                      section.render_body and section.section_id != cover_id]
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables)
-    sources = {source.source_id: source for source in package.sources}
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
-    summaries = _performance_summary_groups(package, body_sections, sources)
-    layouts = _performance_card_layouts(package, body_sections, sources, summaries)
     from .response_outline import REVIEW_ONLY_HEADINGS, technical_appendix_number
 
     outline = []
@@ -2042,6 +2104,7 @@ def _render_bid(package):
     _link_review_indexes(index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
                          _index_evidence(package, body_sections), index_bindings, body_sections)
     document.part._resolved_review_index_cells = resolved_cells | structural_cells
+    document.part._resolved_performance_slots = performance_slots
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
@@ -2266,7 +2329,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         with tempfile.TemporaryDirectory(prefix=".render-", dir=output_dir) as staging:
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package)
-            package = _review_after_page_refs(package, bid.part._resolved_review_index_cells)
+            package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
+                                              performance_slots=bid.part._resolved_performance_slots)
             review_index = None
             documents = {"bid_docx": bid}
             if review_document_mode == "task_list":
