@@ -109,9 +109,12 @@ def layered_review_inputs(ctx):
     planning_unit = _planning_review_unit(ctx)
     report = planning_unit[2] or {}
     audit = report.get("high_risk_audit") or {}
-    return {"material_review_report": _material_review_report(*planning_unit),
+    inputs = {"material_review_report": _material_review_report(*planning_unit),
             "high_risk_findings": audit.get("findings", ()), "audit_scope_status": audit.get("scope_status", "not_run"),
             "format_findings": report.get("format_review_findings", ())}
+    if "platform_form_handoff" in report:
+        inputs["platform_form_handoff"] = report["platform_form_handoff"]
+    return inputs
 
 
 def _numeric_conflict_evidence(unit, failed, sources):
@@ -1270,7 +1273,7 @@ def _executive_business_groups(items):
     return list(groups.values())
 
 
-def write_executive_dashboard(document, package, business, *, risk_groups=(), audit_status="not_run"):
+def write_executive_dashboard(document, package, business, *, risk_groups=(), audit_status="not_run", platform_form_count=0):
     from .rendering import _plain
 
     document.add_paragraph("经办行动总览", "Heading 1")
@@ -1281,6 +1284,7 @@ def write_executive_dashboard(document, package, business, *, risk_groups=(), au
                     for group in risk_groups for row in group)
     others = sum(issue.severity == "missing" and issue.issue_id not in blockers for issue in package.issues)
     warnings = sum(issue.severity == "warning" for issue in package.issues)
+    form_review = f"另有 {platform_form_count} 项原件表式待核。" if platform_form_count else ""
     audit_message = f"独立审计发现 {high_risk} 组高危缺口" if audit_status == "selected_scope_audited" else "独立审计范围见明细"
     table = document.add_table(rows=1, cols=2)
     for cell, label in zip(table.rows[0].cells, ("优先级", "经办动作")):
@@ -1288,7 +1292,7 @@ def write_executive_dashboard(document, package, business, *, risk_groups=(), au
     for priority, action in (
         ("L1 阻断项", f"独立高危事项 {independent} 项（涉及 {slots} 处关联强制要求的表单与正文待补槽）。{audit_message}。"),
         ("L2 经办待填项", f"办理其余 {others} 处待补项；按下方分工补录并核对正文位置。"),
-        ("L3 复核提示", f"复核 {warnings} 处提示及招标原件，具体条件和来源见明细。"),
+        ("L3 复核提示", f"复核 {warnings} 处提示及招标原件，具体条件和来源见明细。{form_review}"),
     ):
         left, right = table.add_row().cells
         left.text, right.text = priority, action
@@ -1360,7 +1364,11 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
                     briefing.add_run("\n" + _brief(_business_wording(steps), 135))
                 paragraph = target.paragraphs[0]
                 if item.get("destinations"):
-                    paragraph.add_run(_brief(_business_wording("、".join(item["destinations"])), 30) + "\n")
+                    destinations = item["destinations"]
+                    if item.get("platform_form_handoff"):
+                        paragraph.add_run(_brief(destinations[0], 35) + "\n" + destinations[1] + "\n")
+                    else:
+                        paragraph.add_run(_brief(_business_wording("、".join(destinations)), 30) + "\n")
                 ids = [*item.get("display_ids", ()), *item.get("action_display_ids", ())]
                 ranges(paragraph, ids or [source_ids[qid] for qid in item.get("primary_quote_ids", ())])
         _compact_front_table(document, table, [3.4, 2.7], table_style)
@@ -1374,10 +1382,14 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
         scope = f"{len(groups)} 组已附业绩" if groups else "业绩凭证选取与补件"
         front_line(f"业绩经办｜{scope}，请查《办理与诊断附录》开头“业绩逐包核验”。")
     risk, *business, form = summary["sections"]
+    platform_forms = [item for item in form["items"] if item.get("platform_form_handoff")]
+    other_forms = [item for item in form["items"] if not item.get("platform_form_handoff")]
     if executive_front:
         write_executive_dashboard(document, package,
-                                  [{**item, "_group_title": group["title"]} for group in [*business, form] for item in group["items"]],
-                                  risk_groups=risk_groups, audit_status=summary["audit_scope_status"])
+                                  [{**item, "_group_title": group["title"]} for group in [*business, {**form, "items": other_forms}]
+                                   for item in group["items"]],
+                                  risk_groups=risk_groups, audit_status=summary["audit_scope_status"],
+                                  platform_form_count=len(platform_forms))
     front_line("经办必办总表", paragraph_style="Heading 1")
     front_line("先核对高危事项，再分工。M 编号跳转明细，其他编号查《办理与诊断附录》。")
     front_line(risk["title"], paragraph_style="Heading 2")
@@ -1404,18 +1416,20 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
     else:
         _front_risk_table(document, risk_groups, table_style)
     business_groups = [(group["title"], group["items"]) for group in business if group["items"]]
-    form_issues = [item for item in form["items"] if not any(ident.startswith("F-") for ident in item["display_ids"])]
+    form_issues = [item for item in other_forms if not any(ident.startswith("F-") for ident in item["display_ids"])]
     if form_issues:
         business_groups.append(("表格与格式办理", form_issues))
     if business_groups and not executive_front:
         front_line("按事项分工办理", paragraph_style="Heading 2")
         business_table(business_groups)
-    if format_groups or not form_issues:
+    if format_groups or platform_forms or not form_issues:
         front_line(form["title"], paragraph_style="Heading 2")
         if format_groups:
             _front_format_table(document, format_groups, table_style)
-        else:
+        elif not platform_forms:
             front_line("本次清单未列出此类事项。")
+        if platform_forms:
+            business_table([("平台填报待核", platform_forms)])
     return bookmarks
 
 
@@ -1822,6 +1836,17 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
     paragraph("本文件保留合同约定、程序办理及完整来源。请按主清单编号回查；附件、判定和适用条件仍需人工核对。")
     if index.get("performance_review"):
         _write_performance_review(document, index["performance_review"], style)
+    if index.get("platform_form_handoff"):
+        document.add_paragraph("原表平台填报与签章", "Heading 1")
+        for form in index["platform_form_handoff"]["forms"]:
+            heading(form["display_id"], form["display_title"])
+            paragraph(form["location"], keep_next=True)
+            paragraph(form["action"])
+            for field in form["fields"]:
+                label = field["label"] or "字段名待对照"
+                signature = f"（原文标明{field['seal_wording']}）" if field["seal_wording"] else ""
+                label_location = f"，标签在{field['label_location']}" if field["label_location"] else ""
+                paragraph(f"{label}{signature}　{field['location']}{label_location}")
     issues = [*index["issues"], *index["appendix_issues"]]
     issue_labels = {row["issue_id"]: row["appendix_id"] for row in issues}
     for title, prefix in (("合同待约定与履约提示", "C-"), ("招标程序与适用条件核对", "P-"),
@@ -1984,8 +2009,68 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
                 paragraph(fragment["text"])
 
 
+def _platform_form_position(locator):
+    position = _locator_position(locator.split("/row[", 1)[0])
+    note = re.match(r"word/(footnotes|endnotes|comments)\.xml/note\[(\d+)\]", locator)
+    if note:
+        part = {"footnotes": "脚注", "endnotes": "尾注", "comments": "批注"}[note[1]]
+        position = f"{part}{note[2]} {position}"
+    tokens = re.findall(r"/(row|cell|nested-table|paragraph|field)\[(\d+)\]", locator)
+    nouns = {"row": "行", "cell": "列", "nested-table": "内表", "paragraph": "段", "field": "填报位"}
+    return position + "".join(f" 第{int(number) + 1}{nouns[token]}" for token, number in tokens)
+
+
+def _platform_label_position(field):
+    label = field["label_locator"]
+    if label is None:
+        return None
+    paragraph = field["locator"].rsplit("/field[", 1)[0]
+    if label == paragraph:
+        return "本段"
+    cell = re.fullmatch(r"(.*/row\[\d+\])/cell\[(\d+)\]", label)
+    if cell and paragraph.startswith(cell[1] + "/cell["):
+        return f"同一行第{int(cell[2]) + 1}列"
+    return _platform_form_position(label)
+
+
+def _platform_form_review(package, report, actions):
+    """Authenticate the N3 handoff against the N5 originals before display."""
+    from .rendering import RenderingError
+
+    if report is None:
+        return None
+    payload = {key: value for key, value in report.items() if key != "report_sha256"}
+    if (payload.get("schema_version") != "platform-form-handoff-v1" or
+            payload.get("status") != "pending_platform_input" or digest(payload) != report.get("report_sha256")):
+        raise RenderingError("PLATFORM_FORM_REPORT_INVALID")
+    sources = {source.source_id: source for source in package.sources}
+    start = sum(item["display_id"].startswith("P-") for item in actions)
+    forms = []
+    for number, form in enumerate(payload["forms"], start + 1):
+        source = sources.get(form["source_id"])
+        if (source is None or source.kind != "tender" or source.provenance != "original" or
+                source.sha256 != form["source_sha256"]):
+            raise RenderingError("PLATFORM_FORM_SOURCE_MISMATCH")
+        fields = [{**field, "location": _platform_form_position(field["locator"]),
+                   "label_location": _platform_label_position(field)}
+                  for field in form["fields"]]
+        labels = list(dict.fromkeys(field["label"] for field in fields if field["label"]))
+        seals = list(dict.fromkeys(field["seal_wording"] for field in fields if field["seal_wording"]))
+        action = "从项目附件打开原表，按投标编制工具或招标原件核对填报。"
+        if seals:
+            action += "按原文核对并办理" + "、".join(seals) + "。"
+        action += "核对该表在本次递交中的适用范围与位置。" if form["title"] else "请核对原件表式及字段归属。"
+        display_title = f"《{form['title']}》" if form["title"] else "原件表式归属待核"
+        position = _platform_form_position(form["heading_locator"]) if form["heading_locator"] else fields[0]["location"]
+        forms.append({**form, "display_id": f"P-{number:03d}", "action": action, "labels": labels, "fields": fields,
+                      "display_title": display_title, "location": _source_title(source) + " " + position})
+    return {"schema_version": "platform-form-handoff-index-v1", "status": payload["status"],
+            "planning_report_sha256": report["report_sha256"], "forms": forms}
+
+
 def render_layered_review(package, bid, *, material_review_report=None, glyph_maps=None, high_risk_findings=(),
-                          audit_scope_status="not_run", format_findings=(), executive_front=False):
+                          audit_scope_status="not_run", format_findings=(), executive_front=False,
+                          platform_form_handoff=None):
     from .operator_summary import build_layered_summary
     from .rendering import _base_document, _geometry, _page_furniture, _typeface
 
@@ -1998,6 +2083,16 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
                 *_layered_findings(format_findings, "format", "F", catalog, sections)]
     format_groups = _front_format_groups(findings, by_action=executive_front)
     summary = build_layered_summary(package, catalog, details, appendix_issues, actions, findings)
+    platform_forms = _platform_form_review(package, platform_form_handoff, actions)
+    if platform_forms:
+        format_section = next(group for group in summary["sections"] if group["key"] == "format")
+        for form in platform_forms["forms"]:
+            fields = "原表字段 " + _brief("、".join(form["labels"]), 48) + "。" if form["labels"] else "字段名称待对照。"
+            title = form["display_title"] + "填报待核" if form["title"] else form["display_title"]
+            format_section["items"].append({"title": title, "display_ids": [form["display_id"]],
+                                            "contact": "标书经办人", "next_steps": [fields, form["action"]],
+                                            "destinations": [form["location"], "《办理与诊断附录》原表平台填报与签章"],
+                                            "platform_form_handoff": True})
     summary["audit_scope_status"] = audit_scope_status
     risk_groups = _front_risk_groups(summary["sections"][0]["items"])
     index = {"mode": "layered", "schema_version": "review-document-index-v2", "operator_summary": summary,
@@ -2011,6 +2106,8 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
              "source_index": [source.model_dump(mode="json") for source in package.sources],
              "source_quotes": catalog["entries"], "review_sections": [], "source_quote_layout": [],
              "material_review_report": report}
+    if platform_forms:
+        index["platform_form_handoff"] = platform_forms
     main = _base_document(package, "投标待补清单")
     appendix = _base_document(package, "办理与诊断附录")
     for document in (main, appendix):

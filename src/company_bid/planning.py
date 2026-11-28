@@ -1943,6 +1943,166 @@ def _original_review_block_ref(block, safe_skips, scoped_source, source_map, sou
     return source_id
 
 
+_PLATFORM_INPUT_KIND = "docx_autotext_platform_input"
+_PLATFORM_INPUT_COMMAND = re.compile(
+    r'\s*AUTOTEXT\s+(?:"(input[0-9]+)"|(input[0-9]+))(?:\s+\\\*\s+MERGEFORMAT)?\s*',
+    re.IGNORECASE | re.ASCII,
+)
+_FORM_UNIT = re.compile(
+    r"word/(?:document\.xml/body|(?:header|footer)\d+\.xml|(?:footnotes|endnotes|comments)\.xml/note\[\d+\])/"
+    r"(?:block\[\d+\]/sdt/)*block\[\d+\]"
+)
+_FORM_CELL = re.compile(r"/row\[(\d+)\]/cell\[(\d+)\]")
+_FORM_CELL_PARAGRAPH = re.compile(
+    r"(?:/row\[\d+\]/cell\[\d+\]/nested-table\[\d+\])*/row\[\d+\]/cell\[\d+\]/paragraph\[\d+\]"
+)
+_FORM_TITLE = re.compile(
+    r"(?:(?:附件|附表)\s*[0-9一二三四五六七八九十]+\s*[:：、.]?\s*)?"
+    r"(?:[^\s：:；;。！？、]{0,32}(?:开标|报价|响应|投标|评审|递交|提交|登记|申报|信息|填报|核对)"
+    r"[^\s：:；;。！？、]{0,12}(?:表|表册|清单)|(?:报价|投标|响应)函|"
+    r"[^\s：:；;。！？、]{2,24}(?:承诺书|授权书|声明书|确认书|说明书))"
+    r"(?:[（(][^（）()]{1,12}[）)])?"
+)
+_FORM_LABEL = (
+    r"(?:采购|招标)?项目(?:名称|编号)|(?:包件|标包|标段|分包)(?:名称|编号|号)|"
+    r"(?:投标|响应)(?:人|单位)(?:名称)?|供应商(?:名称)?|单位名称|"
+    r"(?:(?:投标|报价|签署|递交|填报)日期|日期)|"
+    r"(?:总价|报价|单价|金额|工期|服务期|联系人|联系电话|法定代表人|授权代表)(?:[（(][^（）()]{1,12}[）)])?"
+)
+_FORM_TEXT_LABEL = r"[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9（）()·]{0,23}"
+_FORM_INLINE_LABEL = re.compile(rf"(?:^|[\s；;、])({_FORM_LABEL}|{_FORM_TEXT_LABEL})\s*[:：]\s*$")
+_FORM_CELL_LABEL = re.compile(rf"(?:({_FORM_LABEL})\s*[:：]?|({_FORM_TEXT_LABEL})\s*[:：])")
+_FORM_SEAL = re.compile(r"[（(]\s*(电子签章|电子签名|电子盖章)\s*[）)]")
+
+
+def _platform_field_spans(changes, source, unit, block):
+    """Bind cached placeholders to the certified body unit and its projected text."""
+    paragraphs = {}
+    fields = set()
+    for item in changes:
+        paragraph = item.get("paragraph_locator", "")
+        locator = item.get("locator", "")
+        cache, raw, span = (item.get(key) for key in ("cached_text", "raw_paragraph_text", "cached_text_span"))
+        instruction = item.get("instruction")
+        command = _PLATFORM_INPUT_COMMAND.fullmatch(instruction) if isinstance(instruction, str) else None
+        valid_location = isinstance(paragraph, str) and (
+            paragraph == unit["locator"] if block["kind"] == "paragraph" else
+            paragraph.startswith(unit["locator"]) and
+            _FORM_CELL_PARAGRAPH.fullmatch(paragraph[len(unit["locator"]):]))
+        _fail(not (item.get("version") == "docx-autotext-platform-input-v1" and
+            item.get("disposition") == "pending_platform_input" and item.get("field_type") == "AUTOTEXT" and
+            item.get("storage") in {"complex", "simple"} and item.get("source_id") == source["source_id"] and
+            item.get("source_sha256") == source["sha256"] and valid_location and isinstance(locator, str) and
+            re.fullmatch(re.escape(paragraph) + r"/field\[\d+\]", locator) and locator not in fields and command and
+            (command[1] or command[2]) == item.get("slot_key") == cache and isinstance(raw, str) and
+            isinstance(span, (list, tuple)) and len(span) == 2 and all(type(index) is int for index in span) and
+            0 <= span[0] < span[1] <= len(raw) and raw[span[0]:span[1]] == cache), "PLATFORM_FORM_READING_INVALID")
+        fields.add(locator)
+        paragraphs.setdefault(paragraph, []).append(item)
+    return paragraphs
+
+
+def _platform_form_fields(changes, source, unit, block):
+    rows = block["rows"] if block["kind"] == "table" else None
+    for paragraph, items in _platform_field_spans(changes, source, unit, block).items():
+        row = column = None
+        cells = _FORM_CELL.findall(paragraph)
+        if cells:
+            row, column = map(int, cells[0])
+            _fail(row >= len(rows) or column >= len(rows[row]), "PLATFORM_FORM_READING_INVALID")
+        raw, end = items[0]["raw_paragraph_text"], 0
+        static_parts = []
+        ordered = sorted(items, key=lambda entry: entry["cached_text_span"])
+        for item in ordered:
+            start, stop = item["cached_text_span"]
+            _fail(raw != item["raw_paragraph_text"] or start < end, "PLATFORM_FORM_READING_INVALID")
+            static_parts.append(raw[end:start])
+            end = stop
+        static_parts.append(raw[end:])
+        projected = " ".join(static_parts).strip()
+        # An ordinary Word field in the same paragraph can contribute to the
+        # raw cache while the reader suppresses it from the visible text.
+        projection_matches = projected == block["text"] if rows is None else projected in rows[row][column]
+        # A table cell at the left can label its next usable cell in the same
+        # row. A merged continuation, a separate row and a nested grid cannot.
+        neighbor_label = None
+        if projection_matches and len(cells) == 1 and column and len(items) == 1 and not projected:
+            neighbor = _FORM_CELL_LABEL.fullmatch(rows[row][column - 1].strip())
+            if neighbor:
+                neighbor_label = neighbor[1] or neighbor[2]
+        for item, preceding, following in zip(ordered, static_parts[:-1], static_parts[1:]):
+            local = _FORM_INLINE_LABEL.search(preceding) if projection_matches else None
+            seal = _FORM_SEAL.match(following.lstrip()) if projection_matches else None
+            yield {"unit_id": unit["unit_id"], "block_id": block["block_id"], "locator": item["locator"],
+                   "label": local[1] if local else neighbor_label,
+                   "label_locator": paragraph if local else
+                       f"{unit['locator']}/row[{row}]/cell[{column - 1}]" if neighbor_label else None,
+                   "seal_wording": seal[1] if seal else None, "reading_proof_sha256": _hash(item)}
+
+
+def _platform_form_handoff(documents, manifest):
+    """Record original forms for the operator without changing N2 or writing requests."""
+    forms = []
+    sources = {item["source_id"]: item for item in manifest["sources"]}
+    for document in documents:
+        source = sources[document["source_id"]]
+        if (document["role"] != "tender" or manifest.get("source_roles", {}).get(source["source_id"]) != "tender" or
+                document.get("format") != "docx" or source["kind"] != "tender" or
+                source.get("provenance", "original") != "original"):
+            continue
+        _fail(document.get("sha256") != source["sha256"], "PLATFORM_FORM_READING_INVALID")
+        current = unscoped = None
+        for unit in document["units"]:
+            if not _FORM_UNIT.fullmatch(unit["locator"]):
+                continue
+            coverage = unit["coverage"]
+            if (coverage["status"] not in {"read", "empty"} or
+                    any(coverage.get(key) for key in ("unread_objects", "unmapped_glyphs", "error_code"))):
+                current = None
+                continue
+            native = [block for block in unit["blocks"] if block.get("origin", "native") == "native" and
+                      block["locator"] == unit["locator"] and block["kind"] in {"paragraph", "table"}]
+            changes = [change for change in coverage.get("transformations", []) if change.get("kind") == _PLATFORM_INPUT_KIND]
+            _fail(bool(changes) and (unit["source_id"] != source["source_id"] or
+                  any(block["source_id"] != source["source_id"] for block in native)), "PLATFORM_FORM_READING_INVALID")
+            if not native and not unit["blocks"] and changes:
+                block = {"kind": "paragraph", "block_id": None, "text": ""}
+            elif len(native) == 1:
+                block = native[0]
+            else:
+                _fail(bool(changes), "PLATFORM_FORM_READING_INVALID")
+                continue
+            context = unit["locator"].rsplit("/", 1)[0]
+            if current and context != current["heading_locator"].rsplit("/", 1)[0]:
+                current = None
+            text = block["text"].strip()
+            title = text[1:-1] if text.startswith("《") and text.endswith("》") else text
+            if changes:
+                fields = list(_platform_form_fields(changes, source, unit, block))
+                if current:
+                    current["fields"].extend(fields)
+                else:
+                    if unscoped is None:
+                        unscoped = {"title": None, "source_id": source["source_id"], "source_sha256": source["sha256"],
+                                    "heading_unit_id": None, "heading_block_id": None, "heading_locator": None,
+                                    "heading_text": None, "fields": []}
+                        forms.append(unscoped)
+                    unscoped["fields"].extend(fields)
+            elif (block["kind"] == "paragraph" and unit["locator"].startswith("word/document.xml/body/") and
+                  _FORM_TITLE.fullmatch(title)):
+                current = {"title": title, "source_id": source["source_id"], "source_sha256": source["sha256"],
+                           "heading_unit_id": unit["unit_id"], "heading_block_id": block["block_id"],
+                           "heading_locator": unit["locator"], "heading_text": text, "fields": []}
+                forms.append(current)
+            elif block["kind"] == "paragraph" and text:
+                current = None
+    forms = [form for form in forms if form["fields"]]
+    if forms:
+        report = {"schema_version": "platform-form-handoff-v1", "status": "pending_platform_input", "forms": forms}
+        return {**report, "report_sha256": _hash(report)}
+    return None
+
+
 def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, config: dict, *, certified_extraction=None,
              legacy_sources=None, resolver_call=None, audit_call=None) -> dict:
     """N3: freeze an automatic PreparedBid; never let a model fill values."""
@@ -3573,6 +3733,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                         call_json=audit_call, verify=config.get("verify_high_risk_equivalence", True),
                                         safe_skips=safe_skips if readable_source_review else None,
                                         concurrency=config.get("audit_concurrency", 1))
+        platform_forms = _platform_form_handoff(documents, source_manifest)
         report = {"producer_version": PLANNING_VERSION, "parsed_hash": _hash(parsed),
                   "writing_refinement": writing_refinement, "response_organization": response_organization,
                   "native_response_formats": native_formats,
@@ -3617,8 +3778,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                              "review_actions": len(review_actions), "pending_review": len(review_actions),
                              "commercial_constraints": sum(action["kind"] == "commercial_constraint" for action in review_actions),
                              "procedure_actions": sum(action["kind"] == "procedure" for action in review_actions)},
-                  "coverage": extracted["coverage"], "status": "ok_with_issues" if issues or review_actions or source_findings or
+                  "coverage": extracted["coverage"], "status": "ok_with_issues" if issues or review_actions or source_findings or platform_forms or
                   audit.get("status") == "ok_with_issues" else "ok"}
+        if platform_forms:
+            report["platform_form_handoff"] = platform_forms
         if review is not None:
             report["source_item_review"] = {"status": review["status"], "counts": review["counts"]}
         from .material_matching import material_candidate_report

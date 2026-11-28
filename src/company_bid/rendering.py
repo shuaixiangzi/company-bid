@@ -2561,7 +2561,7 @@ def _mark_diagnostic(document, package):
 
 def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bool = False,
                    review_document_mode: str = "full_trace", material_review_report=None, glyph_maps=None,
-                   high_risk_findings=(), audit_scope_status="not_run", format_findings=()) -> dict:
+                   high_risk_findings=(), audit_scope_status="not_run", format_findings=(), platform_form_handoff=None) -> dict:
     """Assemble the companion files completely and exclusively; never overwrite results.
 
     Pagination uses real Word fields. The caller must visually verify the
@@ -2597,7 +2597,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                 issues, appendix, review_index = render_layered_review(package, bid,
                     material_review_report=material_review_report, glyph_maps=glyph_maps,
                     high_risk_findings=high_risk_findings, audit_scope_status=audit_scope_status,
-                    format_findings=format_findings, executive_front=True)
+                    format_findings=format_findings, executive_front=True, platform_form_handoff=platform_form_handoff)
                 documents["review_appendix_docx"] = appendix
             else:
                 issues = _render_issues(package)
