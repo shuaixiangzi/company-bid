@@ -31,6 +31,7 @@ from .extraction import (
 from .table_continuations import build_table_continuations, build_table_row_catalog
 from .preparation_rules import preparation_rule, manual_signing_submission, proof_compilation
 from .signing_review import signing_exemption_clauses
+from .source_format_contracts import negative_fill_instruction
 from .plan_component_controls import collect_plan_controls, component_targets
 from .project_constraint_runtime import plan_project_constraints
 from .format_continuation_sources import fixed_letter_items as _fixed_letter_items
@@ -80,6 +81,26 @@ _MODEL_DENY = re.compile(r"报价|金额|价格|税|联系人|电话|手机|代�
 
 _VOLATILE = re.compile(r"报价|投标价|响应价|总价|单价|价款|价格|金额|税|费用|费率|成本|万元|人民币|[（(]元[）)]|[￥¥]|(?:人工|材料|机械|服务|交通|管理|运输)费|联系人|项目经理|被授权|签字|盖章|投标日期")
 _CURRENT_ELIGIBILITY_STATUS = re.compile(r"经营异常|失信|信用中国|信用信息公示|信用(?:状态|记录)|信誉")
+
+
+_BIDDER_UNIT_SEAL = re.compile(
+    r"[ \t　]*(?:投标人|响应人|供应商)(?:名称|全称|[（(](?:名称|全称|单位名称)[）)])?[ \t　]*[：:][ \t　]*"
+    r"(?P<printed>[^：:\r\n]{0,100}?)[ \t　]*[（(]\s*(?:加)?盖(?:本?单位章|(?:单位)?(?:电子)?公章)"
+    r"(?:[，,、；;]\s*(?:不得|禁止|严禁)代签(?:字)?)?\s*[）)][ \t　]*"
+)
+_OTHER_SEAL_SUBJECT = re.compile(r"^(?:[（(]\s*)?(?:联合体|采购人|招标人|发包人|制造商|法定代表人|委托代理人)")
+_SEAL_PROHIBITION = re.compile(r"(?:不(?:得|可|允许|应)|禁止|严禁).{0,8}(?:盖(?:本?单位)?(?:电子)?公?章|用印|代签)")
+
+
+def _bidder_unit_seal_name(text: str) -> str | None:
+    """Identify one bidder-owned unit seal line and retain any preprinted name."""
+    line = _BIDDER_UNIT_SEAL.fullmatch(text)
+    if not line or negative_fill_instruction(text):
+        return None
+    printed = line["printed"].strip(" \t　_＿")
+    if _OTHER_SEAL_SUBJECT.match(printed) or _SEAL_PROHIBITION.search(printed):
+        return None
+    return "" if whole_cell_slot(printed) else printed
 
 
 def _normal(label: str) -> str:
@@ -2282,7 +2303,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                         bid_term_field, bid_term_pending_issue, bid_term_review_requirements, frozen_bidder_values,
                                         historical_record_form, TENDER_FORM_FIELDS)
         polish_forms = config.get("organize_response", degrade)
-        bidder_values = frozen_bidder_values(facts, source_map, manifest["company"]["name"]) if polish_forms else {}
+        bidder_values = frozen_bidder_values(facts, source_map, manifest["company"]["name"])
         fact_map = {fact["fact_id"]: fact for fact in facts}
         requirements, details = [], {}
         sections, tables, attachments, issues, references = [], [], [], [], []
@@ -2575,6 +2596,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             company_form = polish_forms and bidder_form(chapter["title"], cover=section["section_id"] == prescribed_cover_section_id,
                                                        parent_title=parent_title)
             historical_form = historical_record_form(chapter["title"])
+            authorization_form = bidder_authorization_form(chapter["title"])
             bidder_address = True if (section["section_id"] == prescribed_cover_section_id or
                                       bidder_profile_form(chapter["title"])) else None
             for block_id in chapter["content_block_ids"]:
@@ -2611,7 +2633,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     if polish_forms and not historical_form:
                         bidder_address = bidder_address_context(block["text"], bidder_address)
                         slots = bidder_form_slots(block["text"], bidder_address,
-                            identity_form="身份证明" in chapter["title"], authorization=bidder_authorization_form(chapter["title"]),
+                            identity_form="身份证明" in chapter["title"], authorization=authorization_form,
                             letter=bool(re.search(r"投标函|响应函", chapter["title"])),
                             cover=section["section_id"] == prescribed_cover_section_id,
                             profile=bidder_profile_form(chapter["title"]), prescribed=True)
@@ -2625,6 +2647,17 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                           "招标原文明示免签章范围，指定文字格式已保留。",
                                           "按原文核对免签章的适用范围及填写内容的真实性。")
                         next(item for item in issues if item["issue_id"] == marker_id)["source_requirement"] = block["text"]
+                    elif (authorization_form and section.get("document_role", "response") == "response" and
+                          (printed_name := _bidder_unit_seal_name(block["text"])) is not None):
+                        known_name = bidder_values.get("company_name")
+                        if known_name and (not printed_name or printed_name == known_name):
+                            reason = "本次投标主体名称已有核定来源，原件此行仍要求加盖单位章。"
+                            action = "按原件在该授权表的投标主体栏加盖本单位章。"
+                        else:
+                            reason = "原件此行要求加盖单位章，本次投标主体名称仍需核对。"
+                            action = "先核对本次投标主体名称及原表已有文字，再按原件在该栏加盖本单位章。"
+                        issue(section, refs, "授权表投标主体单位盖章待办理", reason, action)
+                        issues[-1]["source_requirement"] = block["text"]
                     elif re.search(r"签字|盖章", block["text"]) or (
                             cover_blank and "盖单位章" in block["text"]):
                         issue(section, refs, "指定文字格式仍有待填写或签章字段",

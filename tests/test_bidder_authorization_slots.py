@@ -27,7 +27,11 @@ def test_prescribed_authorization_fills_printed_identity_and_retains_pending_fie
     plan = plan_bid(Context(), extracted, parsed, manifest, no_call, {"organize_response": True})
     section = next(item for item in plan["sections"] if item["title"] == "1 法人代表授权书")
     assert declaration in [block["text"] for block in section["fixed_content"]]
-    assert any(item["section_id"] == section["section_id"] and "待填写" in item["title"] for item in plan["issues"])
+    issues = [item for item in plan["issues"] if item["section_id"] == section["section_id"]]
+    seal, = [item for item in issues if item["title"] == "授权表投标主体单位盖章待办理"]
+    assert seal["source_requirement"] == signing[0]
+    assert seal["action"] == "按原件在该授权表的投标主体栏加盖本单位章。"
+    assert sum(item["title"] == "指定文字格式仍有待填写或签章字段" for item in issues) == 2
 
     package = _package(plan)
     paragraphs = [p.text for p in _render_bid(package).paragraphs]
@@ -57,3 +61,41 @@ def test_prescribed_authorization_fills_printed_identity_and_retains_pending_fie
 def test_other_or_unspecified_company_authorization_is_not_a_bidder_form(title):
     assert not bidder_authorization_form(title)
     assert not bidder_form(title)
+
+
+@pytest.mark.parametrize(("line", "conflicting_fact", "action"), [
+    ("响应人名称：虚构测试公司（盖单位公章）", False, "seal"),
+    ("响应人：____（盖单位章）", True, "check_then_seal"),
+    ("响应人：其他预印公司（盖单位章）", False, "check_then_seal"),
+    ("响应人：虚构测试公司（盖单位章，不得代签）", False, "seal"),
+    ("供应商（单位名称）：虚构测试公司（加盖电子公章）", False, "seal"),
+    ("采购人：____（盖单位章）", False, None),
+    ("联合体成员：____（盖章）", False, None),
+    ("投标人（联合体牵头人）：____（盖章）", False, None),
+    ("投标人：联合体各方（盖单位章）", False, None),
+    ("投标人：联合体（各方） （盖单位章）", False, None),
+    ("法定代表人：____（签字或盖章，不得代签）", False, None),
+    ("投标人：____（不得加盖公章）", False, None),
+    ("投标人：禁止代签（盖单位章）", False, None),
+])
+def test_authorization_unit_seal_tracks_the_bidder_and_exact_source(tmp_path, line, conflicting_fact, action):
+    manifest, parsed = fixture(tmp_path)
+    if conflicting_fact:
+        manifest["facts"].append({"fact_id": "F-OTHER", "label": "响应人名称", "value": "另一测试公司", "source_refs": ["company"]})
+    power = _form_lines(parsed, "PA", ["1 法人代表授权书", "法定代表人授权委托书", line])
+    extracted = extract(Context(), parsed, manifest, lambda payload: response(payload, formats=[_form(power)]))
+    plan = plan_bid(Context(), extracted, parsed, manifest, no_call, {"organize_response": True})
+    section = next(item for item in plan["sections"] if item["title"] == "1 法人代表授权书")
+    paragraph, = [block for block in section["fixed_content"] if block["text"] == line]
+    assert paragraph["source_refs"]
+    seals = [item for item in plan["issues"] if item["title"] == "授权表投标主体单位盖章待办理"]
+    if action is None:
+        assert not seals
+        return
+    seal, = seals
+    assert seal["source_requirement"] == line and seal["section_id"] == section["section_id"]
+    if action == "seal":
+        assert seal["action"] == "按原件在该授权表的投标主体栏加盖本单位章。"
+    else:
+        assert seal["action"].startswith("先核对本次投标主体名称及原表已有文字")
+        assert seal["action"].endswith("加盖本单位章。")
