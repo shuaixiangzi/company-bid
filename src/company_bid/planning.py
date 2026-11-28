@@ -423,20 +423,28 @@ def _tender_form_grid_fills(rows, merges, covered, tender_facts, *, historical=F
     return fills
 
 
-def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: dict, call_json, config: dict) -> tuple[dict, dict]:
+def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: dict,
+                   call_json, config: dict, *, protect_bid_terms: bool = False) -> tuple[dict, dict]:
+    from .bidder_form_slots import bid_term_field
+
     rows, merges, covered = _raw_grid(block)
     blank = {(r, c) for r, row in enumerate(rows) for c, text in enumerate(row) if whole_cell_slot(text) and (r, c) not in covered}
     fills, reasons = {}, []
+    bid_term_targets = set()
     for row, column in sorted(blank):
         labels = _adjacent_labels(rows, row, column)
         if not labels:
             continue
         lr, lc, label = labels[0]
-        matches = _label_facts(label, facts, sources, source_roles)
+        # A tender condition or past contract term is not today's bid promise.
+        bid_term = protect_bid_terms and bid_term_field(label)
+        if bid_term:
+            bid_term_targets.add((row, column))
+        matches = _label_facts(label, facts, sources, source_roles, require_project_input=bool(bid_term))
         # A row label followed by several empty cells has no deterministic
         # destination. The narrow mapping call must resolve that geometry.
         horizontal_blanks = [(r, c) for r, c in blank if r == row and c > lc] if lr == row else [(row, column)]
-        if matches and len(horizontal_blanks) == 1:
+        if matches and len(horizontal_blanks) == 1 and (not bid_term or lr == row):
             fills[(row, column)] = matches[0]["fact_id"]
     allowed = {}
     adopted_labels = set()
@@ -447,7 +455,7 @@ def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: d
                 any(label_key == _normal(group[0]) for group in _LABEL_GROUPS)):
             allowed[matches[0]["fact_id"]] = matches[0]
             adopted_labels.add(label_key)
-    remaining = blank - set(fills)
+    remaining = blank - set(fills) - bid_term_targets
     grid_hash = _hash({"rows": rows, "merges": merges, "column_widths": block.get("column_widths", [])})
     candidate_targets = [(r, c) for r, c in sorted(remaining)
                          if any(not _MODEL_DENY.search(label) and
@@ -2271,7 +2279,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         source_map = {item["source_id"]: item for item in sources}
         facts = _fact_index(manifest, limited_tender_scope=bool(parsed.get("coverage", {}).get("diagnostic_pdf_range")))
         from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, bidder_profile_form,
-                                        frozen_bidder_values, historical_record_form, TENDER_FORM_FIELDS)
+                                        bid_term_field, bid_term_pending_issue, bid_term_review_requirements, frozen_bidder_values,
+                                        historical_record_form, TENDER_FORM_FIELDS)
         polish_forms = config.get("organize_response", degrade)
         bidder_values = frozen_bidder_values(facts, source_map, manifest["company"]["name"]) if polish_forms else {}
         fact_map = {fact["fact_id"]: fact for fact in facts}
@@ -2362,6 +2371,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             details[raw["requirement_id"]] = ({**raw, "format_status": "prescribed"} if any(
                 item["requirement_id"] == raw["requirement_id"] for item in remote_format_resolutions) else raw)
 
+        term_review_refs = bid_term_review_requirements(requirements) if polish_forms else {}
         composition_checks, technical_reference_checks = {}, {}
         for row in format_ledger:
             route = row.get("navigation_route", {})
@@ -2628,7 +2638,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     _fail(block_id in table_owners, "PRESCRIBED_TABLE_MULTIPLE_OWNERS")
                     table_owners[block_id] = section["section_id"]
                     rows, merges, covered = _raw_grid(block)
-                    fills, report = _table_mapping(ctx, block, facts, source_map, manifest.get("source_roles", {}), call_json, config)
+                    protect_bid_terms = polish_forms and not historical_form and section.get("document_role") != "review"
+                    fills, report = _table_mapping(ctx, block, facts, source_map, manifest.get("source_roles", {}),
+                                                   call_json, config, protect_bid_terms=protect_bid_terms)
                     if polish_forms:
                         fills.update(_tender_form_grid_fills(rows, merges, covered, tender_identity_facts,
                                                               historical=historical_form))
@@ -2667,6 +2679,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                           else "原表空白格无唯一、允许使用的明确事实值。")
                                 marker_id = issue(section, refs, f"{chapter['title']}原表第{r + 1}行第{c + 1}列待填写",
                                                   reason, "补充本项目明确输入；保持原表标签、单位和行列结构。")
+                                labels = _adjacent_labels(rows, r, c) if protect_bid_terms else []
+                                if labels and labels[0][0] == r and (field := bid_term_field(labels[0][2])):
+                                    issues[-1].update(bid_term_pending_issue(refs, term_review_refs.get(field, [])))
                                 cells[r][c] = {"text": text, "fact_refs": [], "issue_refs": [marker_id]}
                     tables.append({"table_id": table_id, "section_id": section["section_id"], "title": chapter["title"],
                                    "columns": [f"C{i + 1}" for i in range(len(rows[0]))], "rows": cells,

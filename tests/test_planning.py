@@ -534,6 +534,139 @@ def test_project_price_and_tax_fields_never_inherit_historical_values(tmp_path, 
     assert bool(prepared["tables"][0]["rows"][0][1]["fact_refs"]) is expected
 
 
+@pytest.mark.parametrize("kind,role,provenance,accepted", [
+    ("company_material", "company_material", "user_authorized_fact", False),
+    ("manual_input", "project_supplement", "derived_from_bid", False),
+    ("manual_input", "project_supplement", "manual_input", True),
+])
+def test_quoted_bid_terms_need_current_project_answers(tmp_path, kind, role, provenance, accepted):
+    from company_bid.review_document import task_list_catalog
+
+    manifest, parsed = fixture(tmp_path)
+    manifest["sources"][1].update(kind=kind, provenance=provenance)
+    manifest["source_roles"]["company"] = role
+    candidates = {"服务期限": "合同签订之日起至9月30日", "工期": "45日历天", "执行标准": "《检查标准甲》"}
+    manifest["facts"] = [{"fact_id": "F-TERM-" + str(i), "label": label, "value": value, "source_refs": ["company"]}
+                         for i, (label, value) in enumerate(candidates.items())]
+    clauses = [add_unit(parsed, key, text) for key, text in {
+        "PERIOD": "2、服务期限：合同签订之日起至10月31日。",
+        "LIMIT": "3、最长工期：不得超过60日历天。",
+        "STANDARD": "主要技术要求或技术方案\n须采用《检查标准乙》等现行规定。",
+        "PRICE": "报价上限：20万元。",
+        "VALIDITY": "响应有效期：递交截止后90日。",
+    }.items()]
+    heading = add_unit(parsed, "H", "1 报价表")
+    labels = [*candidates, "总报价", "响应有效期"]
+    table = add_unit(parsed, "T", "", kind="table", rows=[[label, ""] for label in labels],
+                     merges=[], column_widths=[1, 2])
+    ctx = Context()
+    extracted = extract(ctx, parsed, manifest, lambda p: response(p,
+        [requirement(clause, category="commercial", mode="procedure") for clause in clauses],
+        [{"title": heading["text"], "level": 1, "citation": cite(heading), "content_block_ids": [table["block_id"]]}]))
+    prepared = PreparedBid.model_validate(plan_bid(ctx, extracted, parsed, manifest, no_call, {"organize_response": True}))
+    issues = {item.issue_id: item for item in prepared.issues}
+    requirement_ids = {item.text: item.requirement_id for item in prepared.requirements}
+    catalog = task_list_catalog(prepared.model_copy(update={"sections": []}))
+    source_quotes = {item["display_id"]: item for item in catalog["entries"]}
+    for index, (row, clause) in enumerate(zip(prepared.tables[0].rows, clauses)):
+        cell = row[1]
+        if accepted and index < len(candidates):
+            assert cell.text == candidates[labels[index]] and cell.fact_refs and not cell.issue_refs
+        else:
+            assert cell.text == "" and not cell.fact_refs
+            issue = issues[cell.issue_refs[0]]
+            if index < len(candidates):
+                assert issue.source_requirement == clause["text"]
+                assert requirement_ids[clause["text"]] in issue.requirement_refs
+                quote = source_quotes[catalog["quote_ids"][issue.source_requirement]]
+                assert quote["source_refs"] == catalog["requirements"][requirement_ids[clause["text"]]].source_refs
+            else:
+                assert requirement_ids[clause["text"]] not in issue.requirement_refs
+
+
+@pytest.mark.parametrize("invalid_target", [False, True])
+def test_bid_term_blank_is_not_a_model_target_even_below_company_field(tmp_path, invalid_target):
+    manifest, parsed = fixture(tmp_path)
+    heading = add_unit(parsed, "H", "1 响应表")
+    table = add_unit(parsed, "T", "", kind="table", rows=[
+        ["项目", "注册地址", "说明"],
+        ["服务期限", "", "按本次响应填写"],
+        ["注册地址", "", ""],
+    ], merges=[], column_widths=[1, 2, 2])
+    ctx = Context()
+    extracted = extract(ctx, parsed, manifest, lambda p: response(p, formats=[{"title": heading["text"],
+        "level": 1, "citation": cite(heading), "content_block_ids": [table["block_id"]]}]))
+
+    def map_only_company_address(_ctx, task, _unit_id, payload, validate):
+        assert task == "map_form_fields"
+        assert payload["allowed_targets"] == [[2, 1], [2, 2]]
+        return validate({"grid_sha256": payload["grid_sha256"], "fills": [{
+            "row": 1 if invalid_target else 2, "column": 1,
+            "label_row": 0 if invalid_target else 2, "label_column": 1 if invalid_target else 0,
+            "label": "注册地址", "fact_id": "F-ADDRESS",
+        }]})
+
+    def plan():
+        return plan_bid(ctx, extracted, parsed, manifest, map_only_company_address, {"organize_response": True})
+
+    if invalid_target:
+        with pytest.raises(PlanningError, match="TABLE_MAPPING_TARGET_INVALID"):
+            plan()
+        return
+    prepared = PreparedBid.model_validate(plan())
+    rows = prepared.tables[0].rows
+    assert rows[1][1].text == "" and rows[1][1].issue_refs and not rows[1][1].fact_refs
+    assert rows[2][1].fact_refs == ["F-ADDRESS"]
+
+
+@pytest.mark.parametrize("body,has_reference", [
+    ("采用现场巡检方法，按组提交记录。", False),
+    ("采用统一标准工时安排现场巡检，交货期为30日，报价不超过20万元。", False),
+    ("须依据现行国家标准进行检验。", True),
+    ("检验依据包括《设备质量检验规范》等。", True),
+])
+def test_execution_standard_review_requires_normative_content_in_broad_heading(tmp_path, body, has_reference):
+    manifest, parsed = fixture(tmp_path)
+    clause = add_unit(parsed, "C", "主要技术要求或技术方案：" + body)
+    heading = add_unit(parsed, "H", "1 报价表")
+    table = add_unit(parsed, "T", "", kind="table", rows=[["执行标准", ""]], merges=[], column_widths=[1, 2])
+    ctx = Context()
+    extracted = extract(ctx, parsed, manifest, lambda p: response(p, [requirement(clause)], [{"title": heading["text"],
+        "level": 1, "citation": cite(heading), "content_block_ids": [table["block_id"]]}]))
+    prepared = PreparedBid.model_validate(plan_bid(ctx, extracted, parsed, manifest, no_call, {"organize_response": True}))
+    cell = prepared.tables[0].rows[0][1]
+    assert cell.text == "" and cell.issue_refs and not cell.fact_refs
+    issue = next(item for item in prepared.issues if item.issue_id == cell.issue_refs[0])
+    assert (issue.source_requirement == clause["text"]) is has_reference
+
+
+def test_parallel_tender_terms_keep_explicit_lot_scopes_pending(tmp_path):
+    from company_bid.review_document import task_list_catalog
+
+    manifest, parsed = fixture(tmp_path)
+    clauses = [add_unit(parsed, key, text) for key, text in {
+        "A": "第一标段 服务期限：合同签订之日起至10月31日。",
+        "B": "标段二：服务期限：合同签订之日起至11月30日。",
+    }.items()]
+    heading = add_unit(parsed, "H", "1 报价表")
+    table = add_unit(parsed, "T", "", kind="table", rows=[["服务期限", ""]], merges=[], column_widths=[1, 2])
+    ctx = Context()
+    extracted = extract(ctx, parsed, manifest, lambda p: response(p,
+        [requirement(clause, category="commercial", mode="procedure") for clause in clauses],
+        [{"title": heading["text"], "level": 1, "citation": cite(heading), "content_block_ids": [table["block_id"]]}]))
+    prepared = PreparedBid.model_validate(plan_bid(ctx, extracted, parsed, manifest, no_call, {"organize_response": True}))
+    cell = prepared.tables[0].rows[0][1]
+    assert cell.text == "" and cell.issue_refs and not cell.fact_refs
+    issue = next(item for item in prepared.issues if item.issue_id == cell.issue_refs[0])
+    assert "逐条核对" in issue.action and "各自适用的标段" in issue.action
+    assert issue.source_requirement == "；".join(clause["text"] for clause in clauses)
+    catalog = task_list_catalog(prepared.model_copy(update={"sections": []}))
+    quote_id = catalog["quote_ids"][issue.source_requirement]
+    entries = {item["display_id"]: item for item in catalog["entries"]}
+    requirements = {item.text: item for item in prepared.requirements}
+    assert entries[quote_id]["source_refs"] == [ref for clause in clauses for ref in requirements[clause["text"]].source_refs]
+
+
 def test_conflicting_facts_cannot_be_selected_by_mapping_model(tmp_path):
     manifest, parsed, table, make = formatted_fixture(tmp_path, two_targets=True)
     table["rows"][1][0] = "注册地址"

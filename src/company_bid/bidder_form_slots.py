@@ -60,6 +60,71 @@ _INLINE_PROFILE = re.compile(
     rf"(?=\s*(?:[，,；;。\n]|$))|(?P<caption>(?:{_BLANK})?[（(](?P<caption_label>{_INLINE_LABEL})[）)]))")
 
 
+_BID_TERM_LABELS = {
+    "service_period": r"(?:服务|履约|实施)(?:期限|周期)|项目期限",
+    "work_duration": r"(?:总|计划|施工|建设|完工|交货)?工期|交货期(?:限)?",
+    "quality": r"质量(?:要求|标准|目标|等级)|工程质量",
+    "standards": r"(?:执行|适用|服务|技术)(?:的)?标准(?:及要求)?",
+}
+_BID_TERM_SOURCE_LABELS = {
+    **_BID_TERM_LABELS,
+    "work_duration": _BID_TERM_LABELS["work_duration"] + r"|(?:最长|最大|最高)工期|工期上限",
+    "standards": _BID_TERM_LABELS["standards"] + r"|技术标准和要求|主要技术要求或技术方案",
+}
+_BID_TERM_WIDE_HEADINGS = {"技术标准和要求", "技术标准及要求", "主要技术要求或技术方案"}
+_BID_TERM_STANDARD = re.compile(
+    r"(?:符合|满足|执行|遵循|按照|依据|采用)[^。；！？]{0,100}(?:标准|规范|规程)(?:要求|规定)?"
+    r"(?=[\s。，、；！？（(]|$|进行|开展|执行)|"
+    r"《[^》]{0,100}(?:标准|规范|规程)(?!化)[^》]{0,60}》|"
+    r"(?<![A-Za-z0-9])(?:GB(?:/T)?|JGJ(?:/T)?|SY/T|DL/T|ISO)\s*\d{2,}")
+_BID_TERM_LOT = (r"(?:(?:第)?[A-Z0-9一二三四五六七八九十]+(?:标段|包件|标包|采购包|包)|"
+                 r"(?:标段|包件|标包|采购包)\s*[A-Z0-9一二三四五六七八九十]+)")
+
+
+def bid_term_field(label):
+    """Recognize a bidder's proposed schedule or standard, separate from price and validity."""
+    label = re.sub(r"\s+", "", label).rstrip("：:")
+    return next((field for field, pattern in _BID_TERM_LABELS.items() if re.fullmatch(
+        rf"(?:(?:投标|响应|承诺)的?)?(?:{pattern})(?:[（(](?:日历天|工作日|天|日|月|年)[）)])?", label)), None)
+
+
+def bid_term_review_requirements(requirements):
+    """Index exact, bounded N2 requirement quotes for checking unfilled response fields."""
+    matches = {}
+    for requirement in requirements:
+        if requirement["category"] not in {"commercial", "technical"}:
+            continue
+        text = requirement["text"].strip()
+        if len(text) > 300:
+            continue
+        for field, pattern in _BID_TERM_SOURCE_LABELS.items():
+            heading = re.match(rf"(?:\d+(?:\.\d+)*[、.．]?\s*)?(?:{_BID_TERM_LOT}[、.．：:\s]*)?"
+                               rf"(?P<label>{pattern})(?:[ \t]*[：:]|[ \t]*\n)\s*(?=\S)", text)
+            if not heading:
+                continue
+            if heading["label"] in _BID_TERM_WIDE_HEADINGS and not _BID_TERM_STANDARD.search(text[heading.end():]):
+                continue
+            # Keep the entire scoped quote, including limits, conditions and catch-alls.
+            matches.setdefault(field, []).append(requirement)
+            break
+    return matches
+
+
+def bid_term_pending_issue(requirement_refs, candidates):
+    value = {"reason": "该字段须由经办人确认本次拟承诺的内容。",
+             "action": "对照招标要求确认本次承诺后填写原表。",
+             "requirement_refs": requirement_refs}
+    if candidates:
+        quotes = list(dict.fromkeys(item["text"] for item in candidates))
+        scope_pending = len(candidates) > 1 or any(re.search(_BID_TERM_LOT, quote) for quote in quotes)
+        value.update(requirement_refs=list(dict.fromkeys([*requirement_refs,
+                         *(item["requirement_id"] for item in candidates)])),
+                     source_requirement="；".join(quotes),
+                     action="逐条核对附录所列原文及各自适用的标段、包件或条件，确认本次承诺后填写原表。" if scope_pending else
+                            "核对附录所列招标原文和适用条件，确认本次承诺后填写原表。")
+    return value
+
+
 def bidder_form(title, *, cover=False, parent_title=""):
     from .document_map import _bare_title
 

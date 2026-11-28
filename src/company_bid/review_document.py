@@ -456,7 +456,14 @@ def task_list_catalog(package, *, include_source_contexts=False):
         if include_source_contexts:
             for context in r.source_contexts:
                 add(context.text, context.source_refs)
-    for issue in package.issues:add(issue.source_requirement,req_sources(issue.requirement_refs))
+    for issue in package.issues:
+        quote = issue.source_requirement
+        exact = [rid for rid in issue.requirement_refs if requirements[rid].text == quote]
+        if not exact:
+            members = [rid for rid in issue.requirement_refs if requirements[rid].text in quote]
+            if "；".join(dict.fromkeys(requirements[rid].text for rid in members)) == quote:
+                exact = members
+        add(quote, req_sources(exact or issue.requirement_refs))
     for action in package.review_actions:
         add(action.source_requirement,action.source_refs)
         for context in action.source_scope_contexts:add(context.text,[context.source_ref])
