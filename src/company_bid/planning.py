@@ -3402,27 +3402,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     "preparation_note": manifest.get("preparation_note") or "系统依据冻结招标原文及固定公司资料自动编排；缺项按编号保留。"}
         commitment_plan = {"status": "disabled", "tasks": [], "issue_changes": []}
         if degrade and config.get("draft_source_commitments", True):
-            from .commitment_planning import plan_commitment_tasks
+            from .commitment_planning import apply_source_commitment_plan
 
-            drafts = plan_commitment_tasks(output_values, source_drafts=True)
-            commitment_plan["status"] = "planned_pending_company_confirmation" if drafts else "no_matching_source_formats"
-            for section in sections:
-                if (draft := drafts.get(section["section_id"])) is None:
-                    continue
-                section["fixed_content"] = [{"kind": "paragraph", "text": paragraph, "source_refs": draft["source_refs"]}
-                                            for paragraph in draft["paragraphs"]]
-                section["source_refs"] = draft["source_refs"]
-                for item in issues:
-                    if item["section_id"] == section["section_id"] and item["title"] == "本章节完整响应正文待补":
-                        before = copy.deepcopy(item)
-                        item.update(title="拟承诺待公司确认并签章", severity="warning",
-                            reason="本章附依据冻结招标条款生成的待确认草稿。",
-                            action="核对全部适用条款、拟承诺内容和实际履约安排，确认后办理签署。")
-                        commitment_plan["issue_changes"].append({"before": before, "after": copy.deepcopy(item)})
-                commitment_plan["tasks"].append({"section_id": section["section_id"],
-                    "operation": "source_bound_draft", "requirement_refs": draft["requirement_refs"],
-                    "draft_sha256": _hash(draft), "company_confirmation": "pending",
-                    "satisfaction_status": "not_determined"})
+            commitment_plan = apply_source_commitment_plan(output_values, issue)
         elif config.get("draft_source_commitments", False):
             from .commitment_planning import plan_commitment_tasks, commitment_nonwriting_heading_refs
             tasks = plan_commitment_tasks(output_values, source_drafts=False)
