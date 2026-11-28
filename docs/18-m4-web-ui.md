@@ -206,3 +206,11 @@ N1 同项目认证复用两条已购 OCR 原响应，新增预留 0。第 9 页�
 - 外网禁止的核心和 Web 测试共 471 项通过，无跳过。首轮完全禁止套接字，470 项通过，Windows 的 Web TestClient 创建本机自连接时有 1 项失败。复跑仅放行回环，保留外网拦截，完整套件通过。两个回执分别在 `.local/m4-e2e/workbench-core-evening.log` 和 `.local/m4-e2e/workbench-core-loopback-evening.log`。
 - 在独立真实 PostgreSQL、回环 HTTP 和离线 Worker 上运行平台、额度、Web 及恢复整组测试，35 项通过，无跳过。回执在 `.local/m4-e2e/workbench-platform-evening.log`。两组最终日志各有 1 条已存在的 Starlette TestClient 依赖弃用提示。
 - 正式工作台 `http://127.0.0.1:8000/app` 和独立 DeepSeek Worker 在线。登录页返回 HTTP 200，正式任务与资料识别队列均为空。启动回执记录每运行上限 `1.45 USD`、共享平台账本上限 `1.51688452 USD`，采用正常 OCR 配置，`STOP_ON_NEW_OCR_FAILURE` 未设置。副项目保留 N1 成功后的调试暂停状态。
+
+## 2026-11-28 招标附件与历史响应
+
+从本地代码 `31c1942` 起，创建制作版本时可分别选择招标主件、招标人发布的附件及投标人补充资料。多份招标文件按所选顺序冻结，主件提供项目身份，附件作为招标来源逐页读取。如果之前将同一文件归入了项目补充资料，可按招标用途重新登记，并在新版本选择。旧运行保留当时的输入和结果。
+
+`0575560` 增加同项目同主件的历史模型响应选择。工作台冻结所选历史快照。Worker 在 N2 提取、N3 规划或 N4 写作遇到相同请求时，核对原件、实际请求、付费记录、成功单元及 trace，再用现行校验器复验。通过后直接使用并记录来源。发现同一已付费请求的捕获或校验冲突，会留下原因并停在该节点。经办可从运行详情查看阻断位置。原任务的费用、失败和已发布文件保留。
+
+真实隔离 PostgreSQL、回环 HTTP 和独立 Worker 的合成适配器回归通过 48 项，另行验证了从 N3 派生至 N6 的父链复用。可在独立平台测试库运行 `python -m pytest -q tests/test_platform_model_response_reuse.py`。真实资料的审核记录、逐笔调用和 WPS 成品保存在受控目录 `.local/overnight-qa/reviewer-takeover/`。上线、历史发布和局部重演按各运行回执分别核验。
