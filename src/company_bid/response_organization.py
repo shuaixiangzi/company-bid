@@ -530,13 +530,20 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             changes.append({"section_id": section["section_id"], "from": "response", "to": "review",
                             "requirement_refs": section["requirement_refs"]})
 
+    def _excludes_quotation(rid: str) -> bool:
+        return any(ctx.get("operator") == "exclude_commercial_quotation"
+                   for ctx in known[rid].get("source_contexts", ()))
+
     summary_groups = {}
-    if trailing:
-        key = "补充响应与待核事项"
-        refs = list(dict.fromkeys(rid for section in trailing for rid in section["requirement_refs"]))
+    trailing_tech = [s for s in trailing if any(_excludes_quotation(rid) for rid in s["requirement_refs"])]
+    trailing_general = [s for s in trailing if s not in trailing_tech]
+    for key, group_sections in (("技术补充响应与待核事项", trailing_tech), ("补充响应与待核事项", trailing_general)):
+        if not group_sections:
+            continue
+        refs = list(dict.fromkeys(rid for section in group_sections for rid in section["requirement_refs"]))
         parent = summary_groups[key] = create(key, key, refs)
         marker(parent, refs, key, "补充栏目保留已采用资料及原文。", "核对以下各栏目及其来源后完成响应。", "warning")
-        for section in trailing:
+        for section in group_sections:
             section.update(level=2, start_on_new_page=False)
             outline_moves.append({"section_id": section["section_id"], "parent_section_id": parent["section_id"]})
     response_ids = {s["section_id"] for s in [*main, *declarations, *trailing, *(s for group in children.values() for s in group)]}
@@ -556,7 +563,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             target = target or next((s for s in main if s["section_id"] in
                 moved_requirements.get((section["section_id"], rid), ())), None)
             if target is None:
-                key = "合同条款响应待核事项" if contract else "补充响应与待核事项"
+                key = ("技术补充响应与待核事项" if _excludes_quotation(rid)
+                       else "合同条款响应待核事项" if contract else "补充响应与待核事项")
                 if key not in summary_groups:
                     summary_groups[key] = create(key, key, [rid])
                 target = summary_groups[key]
@@ -745,9 +753,10 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             position += 1
         arranged[position:position] = nested
     arranged.extend(summary_groups.values())
-    if trailing:
-        position = arranged.index(summary_groups["补充响应与待核事项"]) + 1
-        arranged[position:position] = trailing
+    for key, group_sections in (("技术补充响应与待核事项", trailing_tech), ("补充响应与待核事项", trailing_general)):
+        if group_sections:
+            position = arranged.index(summary_groups[key]) + 1
+            arranged[position:position] = group_sections
     grouped_review = []
     if preserve_grounded:
         issue_sections = {item["section_id"] for item in issues}

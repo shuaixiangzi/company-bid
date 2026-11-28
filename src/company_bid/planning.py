@@ -2755,13 +2755,20 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     continue
                 if degrade and rid in degraded_requirements and detail["response_mode"] != "attachment":
                     original = next(item for item in requirements if item["requirement_id"] == rid)
-                    parents = list({context["quote_sha256"]: context for cite in detail["citations"]
-                                    if (context := cite.get("parent_context"))}.values())
-                    for parent in parents:
-                        section["fixed_content"].append({"kind": "paragraph", "text": parent["quote"],
-                                                         "source_refs": [scoped_source(parent)]})
-                    section["fixed_content"].append({"kind": "paragraph", "text": detail["text"], "source_refs": original["source_refs"]})
-                    section["nonwriting_requirement_refs"].append(rid)
+                    keep_context_writing = bool(
+                        original.get("source_contexts")
+                        and detail["response_mode"] == "writing"
+                        and detail["category"] == "technical"
+                        and section["level"] < 3
+                    )
+                    if not keep_context_writing:
+                        parents = list({context["quote_sha256"]: context for cite in detail["citations"]
+                                        if (context := cite.get("parent_context"))}.values())
+                        for parent in parents:
+                            section["fixed_content"].append({"kind": "paragraph", "text": parent["quote"],
+                                                             "source_refs": [scoped_source(parent)]})
+                        section["fixed_content"].append({"kind": "paragraph", "text": detail["text"], "source_refs": original["source_refs"]})
+                        section["nonwriting_requirement_refs"].append(rid)
                     if any(row.get("requirement_id") == rid and row["reason"] in READABLE_CONTRACT_REVIEW for row in format_errors):
                         issue(section, [rid], "合同原文范围待核", "合同条款已读取，条款适用范围或待约定字段仍需核对。",
                               "核对招标原件和待约定事项后填写已明确的信息。")
@@ -2769,7 +2776,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         issue(section, [rid], "对应表式或原文范围待核对", "招标要求已读取，对应格式或填写位置仍待核定。",
                               "核对实际表式、章节及签章条件，按招标原件补充对应响应。")
                     issues[-1]["severity"] = "warning"
-                    continue
+                    if not keep_context_writing:
+                        continue
                 if not degrade and section_formats.get(section["section_id"]) in {"unread", "conflict"}:
                     raise PlanningError("REQUIRED_FORMAT_UNRESOLVED")
                 if not degrade and detail.get("format_status") in {"unread", "conflict"}:

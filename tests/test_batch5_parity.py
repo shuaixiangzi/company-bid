@@ -314,3 +314,45 @@ def test_top_six_and_registered_certificate_routing(tmp_path):
     assert len(out) == 4 and len(markers) == 1
     assert {item["section_id"] for item in owners} == {chapter["section_id"]}
     assert chapter["requirement_refs"] == [req["requirement_id"], "R-SYSTEMS"]
+
+
+def test_organize_response_isolates_exclude_commercial_quotation_summary_group():
+    from company_bid.response_organization import organize_response
+
+    req_tech = {
+        "requirement_id": "R-TECH-NOQ", "category": "technical", "response_mode": "fixed_text",
+        "text": "技术偏离表（技术部分不得含商务报价）", "source_refs": ["SRC-1"],
+        "source_contexts": [{"operator": "exclude_commercial_quotation", "context_id": "CTX-1"}],
+    }
+    req_quote = {
+        "requirement_id": "R-QUOTE", "category": "commercial", "response_mode": "table",
+        "text": "报价一览表", "source_refs": ["SRC-2"],
+        "source_contexts": [],
+    }
+    sec_tech = {
+        "section_id": "SEC-TECH-NOQ", "title": "技术偏离表", "kind": "facts", "level": 1,
+        "document_role": "review", "render_body": True,
+        "requirement_refs": ["R-TECH-NOQ"], "nonwriting_requirement_refs": ["R-TECH-NOQ"],
+        "source_refs": ["SRC-1"], "fact_refs": [], "table_refs": [], "attachment_refs": [],
+        "writing_tasks": [], "fixed_content": [{"kind": "paragraph", "text": "技术偏离表", "source_refs": ["SRC-1"]}],
+    }
+    sec_quote = {
+        "section_id": "SEC-QUOTE", "title": "报价一览表", "kind": "facts", "level": 1,
+        "document_role": "review", "render_body": True,
+        "requirement_refs": ["R-QUOTE"], "nonwriting_requirement_refs": ["R-QUOTE"],
+        "source_refs": ["SRC-2"], "fact_refs": [], "table_refs": [], "attachment_refs": [],
+        "writing_tasks": [], "fixed_content": [{"kind": "paragraph", "text": "报价一览表", "source_refs": ["SRC-2"]}],
+    }
+    sections = [sec_tech, sec_quote]
+    requirements = [req_tech, req_quote]
+    details = {r["requirement_id"]: r for r in requirements}
+    issues = []
+    organize_response(sections, requirements, details, [], {}, issues, [], {"attachments": []}, {})
+    by_title = {s["title"]: s for s in sections if s.get("document_role") == "response"}
+    assert "技术补充响应与待核事项" in by_title
+    assert "补充响应与待核事项" in by_title
+    assert "R-TECH-NOQ" in by_title["技术补充响应与待核事项"]["requirement_refs"]
+    assert "R-QUOTE" not in by_title["技术补充响应与待核事项"]["requirement_refs"]
+    assert "R-QUOTE" in by_title["补充响应与待核事项"]["requirement_refs"]
+    assert "R-TECH-NOQ" not in by_title["补充响应与待核事项"]["requirement_refs"]
+
