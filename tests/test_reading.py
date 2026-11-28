@@ -650,3 +650,65 @@ def test_ocr_auth_failure_matches_actual_call_unit_and_node_code(tmp_path, monke
         ordinary = (directory / name).read_text(encoding="utf-8")
         assert "reading-credential-canary" not in ordinary and "PRIVATE-HTTP-BODY" not in ordinary
     assert not any(b"reading-credential-canary" in path.read_bytes() for path in directory.rglob("*") if path.is_file())
+
+
+def test_sparse_unmapped_glyph_blank_ocr_degrades_on_native_text_page_only_when_allowed(tmp_path):
+    class DenseNativeWithCheckboxesPage:
+        def __init__(self, *, dense_chars: int = 80, unmapped_count: int = 2):
+            base = "合同违约条款正文内容明确约定质量保证金和履约保证金扣减条件及通知时限。" * 3
+            text_chars = base[:dense_chars]
+            self.chars = [
+                {"text": ch, "fontname": "SimSun", "x0": 10 + i * 5, "x1": 15 + i * 5, "top": 30, "bottom": 42}
+                for i, ch in enumerate(text_chars)
+            ]
+            for j in range(unmapped_count):
+                self.chars.append({
+                    "text": "\uf0a3", "fontname": "FAAAFE+Wingdings2",
+                    "x0": 10 + (dense_chars + j) * 5, "x1": 15 + (dense_chars + j) * 5, "top": 30, "bottom": 42,
+                })
+            self.images = []; self.curves = []; self.lines = []; self.rects = []
+
+        def find_tables(self, **kwargs):
+            return []
+
+        def extract_words(self, *, return_chars=False):
+            return [{
+                "text": "".join(c["text"] for c in self.chars),
+                "x0": 10, "x1": 500, "top": 30, "bottom": 42,
+                **({"chars": self.chars} if return_chars else {}),
+            }]
+
+    class BlankOcrError(Exception):
+        code = "OCR_BLANK_UNCONFIRMED"
+
+    def blank_ocr(_request):
+        raise BlankOcrError()
+
+    path = pdf(tmp_path / "sparse-glyphs.pdf", [text("Native")])
+    document = SourceDocument.model_validate(source(path))
+    config = ReadingConfig(ocr_version="stub")
+
+    # Degrades cleanly when automatic degradation is enabled and unmapped glyphs are sparse.
+    unit = _read_pdf_page(document, DenseNativeWithCheckboxesPage(), 1, config, blank_ocr,
+                          allow_local_ocr_degradation=True)
+    assert unit.coverage.status == "read"
+    assert unit.coverage.unmapped_glyphs == []
+    assert unit.coverage.unread_objects == []
+    assert any(w.startswith("PAGE_UNMAPPED_GLYPH_OCR_UNCONFIRMED:") for w in unit.coverage.warnings)
+    tr = next(t for t in unit.coverage.transformations if t["kind"] == "ocr_unmapped_glyph_degraded")
+    assert tr["unmapped_glyph_count"] == 2 and tr["replaced_private_use_chars"] == 2
+    assert tr["disposition"] == "needs_human_source_check"
+    assert "[符号待核]" in unit.blocks[0].text and "\uf0a3" not in unit.blocks[0].text
+
+    # Still fails closed when automatic degradation is disabled.
+    with pytest.raises(ReadingFailure, match="OCR_BLANK_UNCONFIRMED"):
+        _read_pdf_page(document, DenseNativeWithCheckboxesPage(), 1, config, blank_ocr,
+                       allow_local_ocr_degradation=False)
+
+    # Still fails closed when native text is too short or unmapped glyphs dominate.
+    with pytest.raises(ReadingFailure, match="OCR_BLANK_UNCONFIRMED"):
+        _read_pdf_page(document, DenseNativeWithCheckboxesPage(dense_chars=20, unmapped_count=2), 1, config,
+                       blank_ocr, allow_local_ocr_degradation=True)
+    with pytest.raises(ReadingFailure, match="OCR_BLANK_UNCONFIRMED"):
+        _read_pdf_page(document, DenseNativeWithCheckboxesPage(dense_chars=60, unmapped_count=15), 1, config,
+                       blank_ocr, allow_local_ocr_degradation=True)

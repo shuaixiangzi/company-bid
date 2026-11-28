@@ -525,6 +525,23 @@ def _is_local_pdf_region(bbox: list[float] | None, page_bounds: tuple[float, ...
     return ((x1 - x0) * (y1 - y0)) / ((right - left) * (bottom - top)) < 0.5
 
 
+def _replace_private_use_chars(blocks: list[ReadingBlock], replacement: str) -> int:
+    replaced = 0
+    for block in blocks:
+        if block.text and any(unicodedata.category(ch) == "Co" for ch in block.text):
+            count = sum(1 for ch in block.text if unicodedata.category(ch) == "Co")
+            block.text = "".join(replacement if unicodedata.category(ch) == "Co" else ch for ch in block.text)
+            replaced += count
+        if block.rows:
+            for row in block.rows:
+                for idx, cell in enumerate(row):
+                    if cell and any(unicodedata.category(ch) == "Co" for ch in cell):
+                        count = sum(1 for ch in cell if unicodedata.category(ch) == "Co")
+                        row[idx] = "".join(replacement if unicodedata.category(ch) == "Co" else ch for ch in cell)
+                        replaced += count
+    return replaced
+
+
 def _is_local_docx_image(locator: str, unit: ReadingUnit, extent: tuple[int, int] | None) -> bool:
     if extent is None:
         return False
@@ -584,6 +601,26 @@ def _resolve_unread(source, unit, config, ocr, requests, reviews=None, *,
                 unit.coverage.transformations.append({"kind": "ocr_page_non_text_degraded", "locator": locator,
                                                       "error_code": exc.code, "disposition": "needs_human_source_check"})
                 unit.coverage.warnings.append(f"PAGE_OCR_NON_TEXT_UNCONFIRMED:{locator}:{exc.code}")
+                unit.coverage.unread_objects.clear()
+                continue
+            if (allow_local_ocr_degradation and kind == "pdf_page"
+                    and locator.endswith("/unmapped-glyphs")
+                    and exc.code in {"OCR_BLANK_UNCONFIRMED", "OCR_IMAGE_ONLY_UNCONFIRMED"}
+                    and unit.coverage.native_text_chars >= 50
+                    and 0 < len(unit.coverage.unmapped_glyphs) <= max(10, int(unit.coverage.native_text_chars * 0.05))):
+                replaced = _replace_private_use_chars(unit.blocks, "[符号待核]")
+                unit.coverage.transformations.append({
+                    "kind": "ocr_unmapped_glyph_degraded",
+                    "locator": locator,
+                    "error_code": exc.code,
+                    "unmapped_glyph_count": len(unit.coverage.unmapped_glyphs),
+                    "unmapped_glyphs": list(unit.coverage.unmapped_glyphs),
+                    "replaced_private_use_chars": replaced,
+                    "replacement": "[符号待核]",
+                    "disposition": "needs_human_source_check",
+                })
+                unit.coverage.warnings.append(f"PAGE_UNMAPPED_GLYPH_OCR_UNCONFIRMED:{locator}:{exc.code}")
+                unit.coverage.unmapped_glyphs.clear()
                 unit.coverage.unread_objects.clear()
                 continue
             if allow_local_ocr_degradation and kind == "pdf_region" and exc.code in _DEGRADABLE_LOCAL_IMAGE_OCR_ERRORS and (
