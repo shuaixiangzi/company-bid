@@ -26,7 +26,7 @@ from docx.shared import Cm, Inches, Pt, RGBColor, Twips
 from PIL import Image
 
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock,
-                     ListBlock, ParagraphBlock, TableBlock, file_sha256)
+                     ListBlock, ParagraphBlock, TableBlock, TableCell, TableSpec, file_sha256)
 from .project_identity import clean_project_name
 from .response_outline import cover_heading, display_response_heading, format_key, heading_or_pending, table_header_heading
 from .slots import whole_cell_slot
@@ -1073,10 +1073,86 @@ def _completed_performance_slots(package, sections, summaries, cards):
     return resolved
 
 
+_RECORD_NAME_COLUMNS = {"记录名称", "表单名称", "记录/交接事项"}
+_RECORD_FIELDS_COLUMNS = {"必填字段", "记录字段", "填写字段", "采集字段"}
+_SOURCE_RECORD_NAME = re.compile(
+    r"(?:^|[，。；：！？,;:])(?:应|须|需|必须)?(?:现场|逐项)?(?:填写|填报|填录|填入|记录于)《([^《》]+)》"
+)
+_PRESCRIBED_RECORD_FORMAT = re.compile(
+    r"(?:按(?:照)?|依(?:据|照)|参照|采用|使用)[^。；;]{0,12}(?:附件|附表)[^。；;]{0,20}(?:格式|表式|样式|模板)"
+    r"|(?:格式|表式|样式|模板)(?:应)?(?:见|详见|按|以)[^。；;]{0,12}(?:附件|附表)"
+)
+
+
+def _record_sample_tables(section, requirements, sources, prescribed_names):
+    """Project free-form, source-named field rosters without changing the frozen package."""
+    if section.document_role != "response":
+        return {}
+    tables = [block.table for block in section.blocks if isinstance(block, TableBlock)]
+    existing_titles = {table.title for table in tables}
+    source_forms = {}
+    for requirement in requirements:
+        if (requirement.requirement_id in section.requirement_refs and requirement.category == "technical" and
+                requirement.response_mode == "writing"):
+            source_text = re.sub(r"\s+", "", requirement.text)
+            if _PRESCRIBED_RECORD_FORMAT.search(source_text):
+                continue
+            names = _SOURCE_RECORD_NAME.findall(source_text)
+            tender_refs = {ref for ref in requirement.source_refs
+                           if sources[ref].kind == "tender" and sources[ref].provenance in {"original", "synthetic"}}
+            if names and tender_refs:
+                source_forms[requirement.requirement_id] = (names, tender_refs)
+
+    candidates = {}
+    for spec in tables:
+        if spec.proposal_note is None or spec.merges or not spec.header_from_columns:
+            continue
+        names = [i for i, label in enumerate(spec.columns) if label.replace("／", "/") in _RECORD_NAME_COLUMNS]
+        fields = [i for i, label in enumerate(spec.columns) if label in _RECORD_FIELDS_COLUMNS]
+        if len(names) != 1 or len(fields) != 1:
+            continue
+        for row_index, row in enumerate(spec.rows, 1):
+            name_cell, fields_cell = row[names[0]], row[fields[0]]
+            name = name_cell.text.strip()
+            name_key = re.sub(r"\s+", "", name)
+            if (not name or name_key in prescribed_names or name in existing_titles or
+                    f"{name}（拟用样表）" in existing_titles or
+                    any(cell.issue_refs or cell.fact_refs for cell in (name_cell, fields_cell))):
+                continue
+            matching = {req: refs.intersection(spec.source_refs) for req, (titles, refs) in source_forms.items()
+                        if req in spec.requirement_refs and name_key in titles}
+            matching = {req: refs for req, refs in matching.items() if refs}
+            if not matching:
+                continue
+            # One named form and an explicit list in the same row are required.
+            # Keep conjunctions as written and leave values, units and signatures blank.
+            columns = [label.strip() for label in re.split(r"[、，,]", fields_cell.text)]
+            valid_columns = (2 <= len(columns) <= 8 and len(set(columns)) == len(columns) and
+                             all(len(label) <= 12 and label.isalpha() for label in columns))
+            candidate = (spec.table_id, TableSpec(
+                table_id=f"{spec.table_id}-RECORD-{row_index}", section_id=section.section_id,
+                title=f"{name}（拟用样表）", columns=columns, rows=[[TableCell() for _ in columns] for _ in range(2)],
+                requirement_refs=list(matching), source_refs=sorted(set().union(*matching.values())),
+                column_widths=[max(5, len(label) + 1) for label in columns],
+            )) if valid_columns else None
+            candidates.setdefault(name_key, []).append(candidate)
+
+    projected = {}
+    for group in candidates.values():
+        if any(item is None for item in group):
+            continue
+        table_id, sample = group[0]
+        if all(item[1].columns == sample.columns and item[1].requirement_refs == sample.requirement_refs and
+               item[1].source_refs == sample.source_refs for item in group):
+            projected.setdefault(table_id, []).append(sample)
+    return projected
+
+
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
-                            landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None):
+                            landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
+                            prescribed_record_names=()):
     """Render the same editable content in its declared destination document."""
     from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
 
@@ -1089,6 +1165,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                        for row in block.table.rows for cell in row for ref in cell.issue_refs}
     fills = source_form_fills(package, section, parent_title=parent_title) if section.document_role == "response" else {}
     sources = {item.source_id: item for item in package.sources}
+    record_samples = _record_sample_tables(section, package.requirements, sources, prescribed_record_names)
     ignored = trailing_source_page_numbers(section, sources)
     performance_notices = {block.issue_id for block in section.blocks if isinstance(block, IssueBlock)
                            and issues[block.issue_id].severity == "warning"
@@ -1178,6 +1255,14 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 _performance_summary_overflow(document, style, overflow)
             if block.table.proposal_note:
                 _plain(document, block.table.proposal_note, style, size=style.table_pt)
+            for sample in record_samples.get(block.table.table_id, ()):
+                record_table = _render_table(document, sample, issues, style)
+                for row in record_table.rows[1:]:
+                    row.height, row.height_rule = Pt(24), WD_ROW_HEIGHT_RULE.AT_LEAST
+                description = OxmlElement("w:tblDescription")
+                description.set(qn("w:val"), "记录名称见原件。表列为本方案拟用字段，见本节指导表。原件依据 " +
+                                "、".join([*sample.requirement_refs, *sample.source_refs]))
+                record_table._tbl.tblPr.append(description)
         elif isinstance(block, IssueBlock):
             if block.issue_id in compact_notices:
                 if not notice_printed:
@@ -2069,6 +2154,13 @@ def _render_bid(package):
     prior_partial = None
     body_sections = [section for section in package.sections if section.document_role == "response" and
                      section.render_body and section.section_id != cover_id]
+    prescribed_record_names = {re.sub(r"\s+", "", block.table.title).strip("《》")
+                               for section in body_sections for block in section.blocks
+                               if isinstance(block, TableBlock) and block.table.proposal_note is None}
+    for requirement in package.requirements:
+        text = re.sub(r"\s+", "", requirement.text)
+        if requirement.response_mode == "table" or _PRESCRIBED_RECORD_FORMAT.search(text):
+            prescribed_record_names.update(re.findall(r"《([^《》]+)》", text))
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
     landscape_tables, paste_areas, signing_lines = prescribed_response_tables(body_sections, sources)
@@ -2125,7 +2217,8 @@ def _render_bid(package):
                                         generated_headings=generated_headings, index_tables=index_tables,
                                         index_headings=index_headings, parent_title=parent_title,
                                         diagrams=section_diagrams, performance_cards=card,
-                                        performance_summary_groups=summaries.get(section.section_id, ()))
+                                        performance_summary_groups=summaries.get(section.section_id, ()),
+                                        prescribed_record_names=prescribed_record_names)
             body_sections_seen += 1
             native_page = not (remaining or section_diagrams)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -2167,7 +2260,8 @@ def _render_bid(package):
                                 performance_cards=layouts.get(section.section_id),
                                 performance_summary_groups=summaries.get(section.section_id, ()),
                                 landscape_tables=landscape_tables, table_page=table_page,
-                                paste_areas=paste_areas, signing_lines=signing_lines)
+                                paste_areas=paste_areas, signing_lines=signing_lines,
+                                prescribed_record_names=prescribed_record_names)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
