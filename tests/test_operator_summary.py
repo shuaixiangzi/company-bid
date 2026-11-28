@@ -4,7 +4,8 @@ import pytest
 
 from company_bid.models import DocumentPackage
 from company_bid.operator_summary import build_operator_summary
-from company_bid.review_document import task_list_catalog
+from company_bid.rendering import _render_bid
+from company_bid.review_document import render_layered_review, task_list_catalog
 
 
 def _package(tmp_path, *rows, tables=None, attachments=None, facts=(), extra_sources=()):
@@ -179,6 +180,11 @@ def test_contract_deviation_uses_proved_bid_form_and_exact_omission_terms(tmp_pa
     assert card["next_steps"][1:] == [omission, later]
     assert "有合同异议时" in card["next_steps"][0] and "随标提交" in card["next_steps"][0]
     assert card["issue_ids"] == [] and card["available"] == []
+    checklist, appendix, _ = render_layered_review(package, _render_bid(package), executive_front=True)
+    cells = [cell.text for table in checklist.tables for row in table.rows for cell in row.cells]
+    front = next(cell for cell in cells if "核对合同异议" in cell)
+    assert all(phrase in front for phrase in ("有合同异议时", omission, later, "5 商务条款偏离表", card["primary_quote_ids"][0]))
+    assert any(text in paragraph.text or omission in paragraph.text for paragraph in appendix.paragraphs)
 
 
 def test_contract_deviation_uses_scope_specific_original_over_other_file_rule(tmp_path):
@@ -202,6 +208,7 @@ def test_contract_deviation_negative_consequences_stay_negative(tmp_path):
 
 @pytest.mark.parametrize("text", (
     "如对合同条款有异议，供应商应填写技术偏离表并随标提交。",
+    "如对合同条款有异议，供应商应在响应文件中填写技术偏离表，办理方式可参考商务条款偏离表。",
     "合同签署时，若对合同条款有异议，供应商应填写商务条款偏离表。",
     "中标后如对合同条款有异议，供应商应填报商务条款偏离表。未提交该表的，由双方签约时决定。",
     "商务评分规则：如对合同条款有异议，投标人须在投标文件填写商务条款偏离表，未填写扣2分。",

@@ -45,14 +45,14 @@ _DEVIATION_RULE = re.compile(
     rf"(?:(?:如果|若|如|当|凡)?{_DEVIATION_ACTOR}?对{_DEVIATION_CONTRACT}|{_DEVIATION_CONTRACT}(?:如果|若|如))"
     r"(?:有|存在|提出)(?:任何)?(?:异议|偏离)(?:的|时)?[,，:]"
     rf"(?:则)?{_DEVIATION_ACTOR}?(?:均)?(?:应当|应|须|必须|需)(?P<action>[^。！？；;]{{1,100}})")
-_DEVIATION_OPERATION = re.compile(r"填写|填报|列明|列入|提交|递交")
+_DEVIATION_OPERATION = re.compile(r"填写|填报|填列|列明|列入|提交|递交")
 _DEVIATION_BID_STAGE = re.compile(r"(?:随(?:标|投标|响应)|(?:投标|响应|应答)(?:文件|时|截止)|(?:招标|询比|采购)文件(?:中|所)?(?:提供|附))")
 _DEVIATION_REVIEW_STAGE = re.compile(r"(?:投标|响应|应答|评审|评价|开标)(?:文件|截止|时|前|阶段)")
 _DEVIATION_CONTRACT_STAGE = re.compile(r"(?:中标|成交|定标)后|(?:合同)?(?:签约|签署|签订)(?:时|前|后|阶段|过程)")
 _DEVIATION_SCORING = re.compile(r"评分(?:标准|规则|细则)|计分规则|[得扣加][0-9一二三四五六七八九十]+(?:\.\d+)?分")
 _DEVIATION_OMISSION = re.compile(rf"(?:未|不)(?:按要求)?(?:提交|递交|报送)(?:该表|本表|{_DEVIATION_FORM})")
 _DEVIATION_EXCEPTION = re.compile(r"无需|无须|不要求|不必|免予|不适用|除外|例外|不得(?:提交|递交|填写)|"
-                                  r"(?:无异议|无偏离).{0,12}(?:仍|也|亦)(?:应|须)")
+                                  r"(?:无异议|无偏离).{0,12}(?:(?:仍|也|亦)?(?:应|须)|填写|填报)")
 _DEVIATION_LOT = re.compile(r"(?:第[一二三四五六七八九十\d]+|[A-Z0-9]+)(?:标段|包件)|(?:标段|包件)[一二三四五六七八九十\dA-Z]+")
 _CONTACTS = {"personnel": "本项目人员安排及人事经办人", "signing": "本次签署人及用章经办人",
              "quotation": "负责本次报价的经办人", "qualification": "公司资质及证明材料经办人",
@@ -500,6 +500,9 @@ def _deviation_instruction(sentences):
         omissions = [value for sentence in sentences[index + 1:] if _DEVIATION_OMISSION.search(value := _compact(sentence))]
         if (not form or not operation or re.search(r"不|免|禁止|避免", action[:operation.start()])
                 or not (_DEVIATION_BID_STAGE.search(clause) or any(_DEVIATION_REVIEW_STAGE.search(value) for value in omissions))):
+            continue
+        between = action[min(form.end(), operation.end()):max(form.start(), operation.start())]
+        if re.search(r"[,，、:：]|另行|详见|参考|表", between):
             continue
         submit = omissions or re.search(r"随(?:标|投标|响应)|(?:在|于)(?:投标|响应)(?:文件|时)|(?:提交|递交)", action)
         return index, form[0], bool(submit)
