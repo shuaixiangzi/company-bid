@@ -16,13 +16,13 @@ from io import BytesIO
 from pathlib import Path
 
 from docx import Document
-from docx.enum.section import WD_SECTION_START
+from docx.enum.section import WD_ORIENT, WD_SECTION_START
 from docx.enum.style import WD_STYLE_TYPE
-from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
+from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Cm, Inches, Pt, RGBColor
+from docx.shared import Cm, Inches, Pt, RGBColor, Twips
 from PIL import Image
 
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock,
@@ -97,6 +97,7 @@ def _field(paragraph, instruction, placeholder="", *, font="宋体", size=12):
 
 
 def _geometry(section, style):
+    section.orientation = WD_ORIENT.PORTRAIT
     if style.page_size == "A4":
         section.page_width, section.page_height = Cm(21), Cm(29.7)
     else:
@@ -105,6 +106,29 @@ def _geometry(section, style):
     section.top_margin = section.bottom_margin = Cm(style.margin_cm)
     section.header_distance = Cm(style.header_cm)
     section.footer_distance = Cm(style.footer_cm)
+
+
+def _switch_table_page(document, style, layout, *, empty_section=False):
+    if empty_section:
+        page = document.sections[-1]
+    else:
+        page = document.add_section(WD_SECTION_START.NEW_PAGE)
+        # A normal-height empty section break can create an otherwise blank
+        # page after a complete table. Keep only the required section marker.
+        separator = document.paragraphs[-1].paragraph_format
+        separator.space_before = separator.space_after = Pt(0)
+        separator.line_spacing = Pt(1)
+        separator.keep_with_next = separator.keep_together = False
+    _geometry(page, style)
+    if layout is not None:
+        page.orientation = WD_ORIENT.LANDSCAPE
+        page.page_width, page.page_height = Pt(layout.width_pt), Pt(layout.height_pt)
+        grid_width = round((layout.width_pt - layout.left_margin_pt - layout.right_margin_pt) * 20)
+        left_margin = round(layout.left_margin_pt * 20)
+        page.left_margin = Twips(left_margin)
+        page.right_margin = Twips(page.page_width.twips - left_margin - grid_width)
+    _page_furniture(page, style, numbered=True)
+    return layout
 
 
 def _page_furniture(section, style, *, numbered, start=None):
@@ -1049,7 +1073,8 @@ def _completed_performance_slots(package, sections, summaries, cards):
 
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
-                            diagrams=(), performance_cards=None, performance_summary_groups=()):
+                            diagrams=(), performance_cards=None, performance_summary_groups=(),
+                            landscape_tables=None, table_page=None):
     """Render the same editable content in its declared destination document."""
     from .source_format_rendering import filled_form_line, source_form_fills
 
@@ -1078,6 +1103,10 @@ def _render_section_content(document, package, section, *, seen_attachment_group
     for index, block in enumerate(blocks):
         if index in ignored:
             continue
+        if table_page is not None and not isinstance(block, TableBlock) and (
+                not isinstance(block, IssueBlock) or block.issue_id not in table_issue_ids and
+                (block.issue_id not in compact_notices or not notice_printed)):
+            table_page = _switch_table_page(document, style, None)
         if not isinstance(block, (TableBlock, IssueBlock)):
             prior_table = None
         if isinstance(block, HeadingBlock):
@@ -1112,6 +1141,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         elif isinstance(block, TableBlock):
             if performance_cards and block.table.table_id == performance_cards[0].table_id:
                 continue
+            layout = landscape_tables.get(block.table.table_id) if landscape_tables else None
+            if table_page != layout:
+                table_page = _switch_table_page(document, style, layout)
             display_table, summary_fills, overflow = _performance_summary_rendering(
                 block.table, performance_summary_groups, package, allow_extension=True)
             continuation = _continuation_header(prior_table, block.table, sources)
@@ -1120,7 +1152,17 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                                   source_grid=bool(block.table.column_widths) and
                                   any(sources[ref].kind == "tender" for ref in block.table.source_refs),
                                   display_fills={**fills.get(index, {}), **summary_fills},
-                                  preserve_source_widths=bool(summary_fills))
+                                  preserve_source_widths=bool(summary_fills) or layout is not None)
+            if layout is not None:
+                table.alignment = WD_TABLE_ALIGNMENT.CENTER
+                for row, height in zip(table.rows, layout.row_heights_pt):
+                    row.height, row.height_rule = Pt(height), WD_ROW_HEIGHT_RULE.AT_LEAST
+                    if layout.line_spacing_pt is not None:
+                        for cell in row.cells:
+                            for paragraph in cell.paragraphs:
+                                pf = paragraph.paragraph_format
+                                pf.line_spacing = Pt(layout.line_spacing_pt)
+                                pf.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
             prior_table = _prepend_continuation_header(table, block.table, continuation)
             if index_tables is not None:
                 index_tables.append((section.section_id, table, block.table))
@@ -1217,9 +1259,14 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 continue  # The explicit issue block already includes its marker and action.
             _issue_text(_plain(document, "", style), issues[issue_id], style)
         if index in diagrams_by_block:
+            if table_page is not None:
+                table_page = _switch_table_page(document, style, None)
             _render_proposal_diagrams(document, style, diagrams_by_block.pop(index))
+    if diagrams_by_block and table_page is not None:
+        table_page = _switch_table_page(document, style, None)
     for remaining in diagrams_by_block.values():
         _render_proposal_diagrams(document, style, remaining)
+    return table_page
 
 
 def _render_proposal_diagrams(document, style, diagrams):
@@ -1965,6 +2012,7 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None):
 
 def _render_bid(package):
     from .proposal_diagrams import select_bid_diagrams
+    from .source_format_rendering import landscape_response_tables
 
     from .slots import structural_total_slots
 
@@ -2015,6 +2063,8 @@ def _render_bid(package):
                      section.render_body and section.section_id != cover_id]
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
+    landscape_tables = landscape_response_tables(body_sections, sources)
+    table_page = None
     from .response_outline import REVIEW_ONLY_HEADINGS, technical_appendix_number
 
     outline = []
@@ -2043,6 +2093,7 @@ def _render_bid(package):
                           prior_partial[2] + 1 == first.ordinal and section.level > 1 and not section.start_on_new_page)
             if body_sections_seen and not append:
                 document.add_section(WD_SECTION_START.NEW_PAGE)
+            table_page = None
             from .source_format_rendering import render_native_section
             heading = render_native_section(document, package, section, append=append,
                 previous_source_bottom=prior_partial[3] if append else None, index_tables=index_tables, parent_title=parent_title,
@@ -2073,10 +2124,18 @@ def _render_bid(package):
             prior_partial = (layout.source_sha256, partial.physical_page, last.ordinal, partial.scope_bbox[3]) if partial and native_page else None
             continue
         prior_partial = None
+        first = section.blocks[0] if section.blocks else None
+        card = layouts.get(section.section_id)
+        initial_table_page = (landscape_tables.get(first.table.table_id) if isinstance(first, TableBlock) and
+                              (not card or first.table.table_id != card[0].table_id) else None)
         heading_starts_page = (
-            not native_page and body_sections_seen > 0 and _section_starts_page(section)
+            not native_page and table_page == initial_table_page and body_sections_seen > 0 and _section_starts_page(section)
         )
-        if native_page:
+        if table_page != initial_table_page:
+            table_page = _switch_table_page(document, style, initial_table_page,
+                                            empty_section=not body_sections_seen and not index_tables)
+            native_page = False
+        elif native_page:
             page = document.add_section(WD_SECTION_START.NEW_PAGE)
             _geometry(page, style)
             _page_furniture(page, style, numbered=True)
@@ -2093,12 +2152,13 @@ def _render_bid(package):
         if heading_style:
             generated_headings.append((heading, section.requirement_refs, True))
             index_headings.append((section.section_id, heading, related))
-        _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
+        table_page = _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
                                 generated_headings=generated_headings, index_tables=index_tables,
                                 index_headings=index_headings, parent_title=parent_title,
                                 diagrams=diagrams.get(section.section_id, ()),
                                 performance_cards=layouts.get(section.section_id),
-                                performance_summary_groups=summaries.get(section.section_id, ()))
+                                performance_summary_groups=summaries.get(section.section_id, ()),
+                                landscape_tables=landscape_tables, table_page=table_page)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,

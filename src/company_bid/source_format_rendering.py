@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass, field
+from statistics import median
 
+from docx.enum.section import WD_ORIENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -12,6 +15,142 @@ from docx.shared import Pt
 from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, bidder_profile_form, commitment_form,
                                 form_replacements, frozen_bidder_values, frozen_tender_form_values, historical_record_form,
                                 TENDER_FORM_FIELDS)
+
+
+_TABLE_QUOTE = re.compile(
+    r"(pdf/page\[([1-9]\d*)\]/table\[(\d+)\]); basis=table_rows_tsv_v1; chars\[0:(\d+)\]; "
+    r"quote_sha256=([0-9a-f]{64}); cells=(r\d+c\d+(?:,r\d+c\d+)*)"
+)
+
+
+@dataclass(frozen=True)
+class PrescribedTablePage:
+    source_sha256: str
+    physical_page: int
+    width_pt: float
+    height_pt: float
+    left_margin_pt: float
+    right_margin_pt: float
+    row_heights_pt: tuple[float, ...] = field(compare=False)
+    line_spacing_pt: float | None = field(compare=False)
+
+
+def _source_table_leading(cell_glyphs):
+    from .pdf_text_lines import horizontal_matrix
+
+    distances = []
+    for chars in cell_glyphs:
+        glyphs = [(round(matrix[5], 2), char["size"]) for char in chars if char["text"].strip()
+                  and (matrix := horizontal_matrix(char)) is not None]
+        baselines = sorted({baseline for baseline, _ in glyphs})
+        if len(baselines) > 1:
+            em = median(size for _, size in glyphs)
+            distances.extend(b - a for a, b in zip(baselines, baselines[1:]) if b - a >= em)
+    return median(distances) if distances else None
+
+
+def _verified_table_page(page, page_box, tables, source, quote_scope, spec):
+    from hashlib import sha256
+
+    locator, page_number, table_index, quote_length, quote_hash, quote_cells = quote_scope.groups()
+    if int(table_index) >= len(tables):
+        return None
+    table = tables[int(table_index)]
+    # Independently reproduce the frozen quote and the grid from the verified
+    # PDF stream. A different table, merge, or width cannot borrow this scope.
+    original = _review_native_table(page, table, source.source_id, locator, measure_rows=True, measure_leading=True)
+    original_rows = original["rows"]
+    original_widths = original["column_widths"]
+    quote = "\n".join("\t".join(row) for row in original_rows)
+    cells = [f"r{r}c{c}" for r, row in enumerate(original_rows) for c, text in enumerate(row) if text]
+    merges = set((m.row, m.column, m.row_span, m.col_span) for m in spec.merges)
+    original_merges = {(m["row"], m["column"], m["row_span"], m["col_span"]) for m in original["merges"]}
+    if (len(quote) != int(quote_length) or sha256(quote.encode()).hexdigest() != quote_hash or
+            quote_cells.split(",") != cells or len(spec.rows) != len(original_rows) or
+            len(spec.column_widths) != len(original_widths) or
+            any(not abs(given - actual) <= .001 for given, actual in zip(spec.column_widths, original_widths, strict=True)) or
+            merges != original_merges):
+        return None
+    if any(text != cell.text and (text or not cell.fact_refs)
+           for original_row, row in zip(original_rows, spec.rows, strict=True)
+           for text, cell in zip(original_row, row, strict=True)):
+        return None
+    x0, y0, x1, y1 = table.bbox
+    left, top, right, bottom = page_box
+    width, height = right - left, bottom - top
+    table_width = sum(original_widths)
+    if not (width > height and top <= y0 < y1 <= bottom and
+            x0 < right and x1 > left and 0 < table_width <= width and abs(table_width - (x1 - x0)) <= .05):
+        return None
+    margin = x0 - left
+    if margin < 0 or margin + table_width > width:
+        # Retain measured columns when the original left offset would crop a
+        # physically fitting grid. Center the whole table in the visible page.
+        margin = (width - table_width) / 2
+    return PrescribedTablePage(source.sha256, int(page_number), width, height, margin, width - table_width - margin,
+                               tuple(original["row_heights_pt"]), original["line_spacing_pt"])
+
+
+def landscape_response_tables(sections, sources):
+    """Locate old or new frozen editable tables whose native page geometry survives."""
+    from collections import defaultdict
+    from hashlib import sha256
+    from io import BytesIO
+
+    from .models import TableBlock
+
+    candidates = defaultdict(lambda: defaultdict(list))
+    for section in sections:
+        if section.native_format is not None:
+            continue
+        for block in section.blocks:
+            if not isinstance(block, TableBlock):
+                continue
+            spec = block.table
+            if spec.header_from_columns or spec.proposal_note or not spec.column_widths:
+                continue
+            scopes = [(source, scope) for ref in dict.fromkeys(spec.source_refs)
+                      if (source := sources[ref]).kind == "tender" and source.provenance == "original" and
+                      (scope := _TABLE_QUOTE.fullmatch(source.locator))]
+            if len(scopes) == 1:
+                source, scope = scopes[0]
+                candidates[(source.path, source.sha256)][int(scope[2])].append((source, scope, spec))
+
+    if not candidates:
+        return {}
+    import pdfplumber
+    from pdfplumber.utils.exceptions import PdfminerException
+
+    from .pdf_table_geometry import discover_pdf_tables, pdf_visible_bounds
+
+    result = {}
+    for (path, digest), selected_pages in candidates.items():
+        try:
+            raw = path.read_bytes()
+            if sha256(raw).hexdigest() != digest or not raw.lstrip().startswith(b"%PDF-"):
+                continue
+            with pdfplumber.open(BytesIO(raw)) as pdf:
+                for number, selected in selected_pages.items():
+                    if number > len(pdf.pages):
+                        continue
+                    page = pdf.pages[number - 1]
+                    try:
+                        page_box = pdf_visible_bounds(page)[0]
+                        left, top, right, bottom = page_box
+                        if (right - left <= bottom - top or page.rotation != 0 or
+                                page.page_obj.attrs.get("UserUnit", 1) != 1):
+                            continue
+                        measured = discover_pdf_tables(page).tables
+                        for source, scope, spec in selected:
+                            if layout := _verified_table_page(page, page_box, measured, source, scope, spec):
+                                result[spec.table_id] = layout
+                    except (ValueError, PdfminerException):
+                        continue
+                    finally:
+                        page.close()
+        except (OSError, ValueError, PdfminerException):
+            continue
+    return result
 
 
 def source_form_fills(package, section, *, cover=False, parent_title=""):
@@ -297,6 +436,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
     layout = section.native_format
     page = document.sections[-1]
     page.page_width, page.page_height = Pt(layout.page_width_pt), Pt(layout.page_height_pt)
+    page.orientation = WD_ORIENT.LANDSCAPE if page.page_width > page.page_height else WD_ORIENT.PORTRAIT
     page.left_margin = page.right_margin = Pt(0)
     scopes = getattr(layout, "page_scopes", ())
     partial = bool(scopes and scopes[0].scope_kind == "partial_page")
@@ -348,6 +488,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
             scope = next(s for s in scopes if s.physical_page == element_page)
             page = document.add_section(WD_SECTION_START.NEW_PAGE)
             page.page_width, page.page_height = Pt(scope.page_width_pt), Pt(scope.page_height_pt)
+            page.orientation = WD_ORIENT.LANDSCAPE if page.page_width > page.page_height else WD_ORIENT.PORTRAIT
             page.left_margin = page.right_margin = Pt(0)
             page.top_margin = Pt(max(0., scope.scope_bbox[1] - 2))
             page.bottom_margin = Pt(36)
@@ -453,7 +594,7 @@ def _review_glyph_rules(configured_rules, source_sha, pages):
     return by_page
 
 
-def _review_native_table(page, table, source_id, locator, *, glyphs=None, measure_rows=False):
+def _review_native_table(page, table, source_id, locator, *, glyphs=None, measure_rows=False, measure_leading=False):
     """Read only native rectangles and glyph centres into an editable grid.
 
     Independent local implementation of this appendix's geometry contract.
@@ -474,7 +615,7 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
     if len(xs) < 2 or len(ys) < 2:
         raise _ReviewNativeGridUnsupported("REVIEW_NATIVE_GRID_EMPTY")
     rows = [["" for _ in xs[:-1]] for _ in ys[:-1]]
-    merges, occupied, transformations, top_aligned = [], set(), [], []
+    merges, occupied, transformations, top_aligned, cell_glyphs = [], set(), [], [], []
     def inside(box, x, y):
         return box[0] <= x < box[2] and box[1] <= y < box[3]
     for box in boxes:
@@ -506,6 +647,8 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
                 if "".join(shown) != original:
                     chars[index] = {**char, "text": "".join(shown)}
         rows[row][col] = (pdfplumber.utils.extract_text(chars) or "").strip() if chars else ""
+        if measure_leading:
+            cell_glyphs.append(chars)
         if measure_rows and rows[row][col]:
             visible = [char for char in chars if char["text"].strip()]
             gap_above = min(char["top"] for char in visible) - top
@@ -527,6 +670,8 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
     if measure_rows:
         result["row_heights_pt"] = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
         result["top_aligned_cells"] = top_aligned
+    if measure_leading:
+        result["line_spacing_pt"] = _source_table_leading(cell_glyphs)
     return result
 
 
