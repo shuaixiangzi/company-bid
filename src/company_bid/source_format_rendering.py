@@ -293,7 +293,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
                           index_tables=None, parent_title="", omit_table_id=None, performance_summary_groups=()):
     from .rendering import (_continuation_header, _font, _geometry, _indent, _issue_text, _page_furniture,
                             _plain, _prepend_continuation_header, _render_table, response_heading_style,
-                            trailing_source_page_numbers, _populate_performance_summary_table)
+                            trailing_source_page_numbers, _performance_summary_overflow, _performance_summary_rendering)
     layout = section.native_format
     page = document.sections[-1]
     page.page_width, page.page_height = Pt(layout.page_width_pt), Pt(layout.page_height_pt)
@@ -330,6 +330,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
     previous, paragraph = None, None
     sources = {item.source_id: item for item in package.sources}
     prior_table = None
+    summary_overflows = []
     physical_page = layout.physical_page
     ignored = trailing_source_page_numbers(section, sources)
     for element in layout.elements:
@@ -366,10 +367,13 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
                 spacer.paragraph_format.line_spacing = Pt(gap)
                 _font(spacer.add_run(""), size=1)
             table = section.blocks[element.fixed_index].table
-            summary = _populate_performance_summary_table(table, performance_summary_groups, package)
-            editable = _render_table(document, summary, issues, package.style, show_title=False,
-                                     source_grid=True, native_layout=element if summary is table else None,
-                                     display_fills=form_fills.get(element.fixed_index))
+            _, summary_fills, overflow = _performance_summary_rendering(table, performance_summary_groups, package)
+            if overflow:
+                summary_overflows.append(overflow)
+            editable = _render_table(document, table, issues, package.style, show_title=False,
+                                     source_grid=True, native_layout=element,
+                                     display_fills={**form_fills.get(element.fixed_index, {}), **summary_fills},
+                                     preserve_source_widths=bool(summary_fills))
             if index_tables is not None:
                 index_tables.append((section.section_id, editable, table))
             inherited = _continuation_header(prior_table, table, sources)
@@ -377,6 +381,8 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
             cursor = element.bbox[3]
             paragraph = None
         previous = element
+    for count in summary_overflows:
+        _performance_summary_overflow(document, package.style, count)
     # Preserve every unknown authorization/signature marker, without allowing
     # the generic long issue/action paragraphs to overwrite the printed form.
     cell_issues = {ref for b in section.blocks if b.kind == "table" for row in b.table.rows for cell in row for ref in cell.issue_refs}

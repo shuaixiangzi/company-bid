@@ -22,16 +22,28 @@ _SITE = re.compile(r"施工总平面图|总平面布置")
 _WORKFLOW = re.compile(r"施工方案|技术(?:服务)?方案|实施方案|技术实施|技术响应|技术部分|检测(?:方案|流程|工序)|施工工艺|实施流程")
 _TECHNICAL = re.compile(r"施工组织设计|技术(?:服务)?方案|实施方案|技术部分|技术响应")
 _SCHEDULE_META = re.compile(r"^(?:计划)?开[、，,]?竣工日期|(?:进度网络图|进度横道图)$|^交付递交$|^偏差与变更控制$")
+_PROGRESS_CONTROL = (r"(?:进度|工期)(?:的)?(?:跟踪|监控|监测|检查|复核|纠偏)|偏差|纠偏|赶工|"
+                     r"(?:日常|定期|例行|每日|每周|每月)(?:巡查|检查|核查|复核)")
+_QUALITY_CONTROL = r"质量(?:检查|核查|复核|控制|管控|保障|保证|管理)"
+_CROSSCUTTING_CONTROL = re.compile(rf"{_PROGRESS_CONTROL}|{_QUALITY_CONTROL}")
+_CROSSCUTTING_LABEL = re.compile(rf"{_PROGRESS_CONTROL}|^(?:施工|工程|过程|现场|全面|阶段性)?{_QUALITY_CONTROL}")
+_SEQUENCE_TITLE = re.compile(
+    r"(?:实施|作业|施工|工作)(?:阶段|流程|步骤|工序)|(?:阶段|工序|里程碑)(?:划分|计划|安排)|"
+    r"(?:检验|验收|检测)(?:阶段|流程|步骤|工序)")
+_PHASE_NUMBER = r"[一二三四五六七八九十\d]+"
+_NUMBERED_ITEM = rf"(?:[（(]?{_PHASE_NUMBER}[）).．、]|(?:第{_PHASE_NUMBER}(?:阶段|步)|(?:阶段|步骤){_PHASE_NUMBER})[：:、])"
+_NUMBERED_LINE = re.compile(rf"^\s*{_NUMBERED_ITEM}\s*([^：:\r\n]+)", re.M)
+_LABEL_PUNCTUATION = re.compile(r"[，,。；;：:\r\n]")
 _PRIVATE_VALUE = re.compile(r"\d{4}\s*[-./年]\s*\d|[¥￥]|\d+\s*(?:元|万元)|姓名|签字|签名|【待")
 _ORG_ROLE = re.compile(r"项目经理部|项目管理部|项目经理|项目负责人|项目管理层|执行层|"
                        r"(?:设备物资|物资设备|技术|质量|安全|物资|设备|进度|资料)(?:管理层|管理组|管理岗|负责人|管理|员)|"
                        r"(?:现场作业|施工|资料执行|应急|安装|检测执行|试运调试|检测|检验)(?:班组|组)")
-_PHASE = re.compile(r"启动|踏勘|勘察|交底|准备|进场|巡检|检测|评价|测试|整改|改造|更新|施工|实施|安装|"
-                    r"调试|联调|复核|检查|检验|验收|移交|交付|收尾|退场")
+_PHASE = re.compile(r"启动|踏勘|勘察|交底|准备|进场|巡检|检测|评价|测试|试验|整改|改造|更新|施工|实施|安装|"
+                    r"调试|联调|复核|检查|检验|验收|移交|交接|交付|收尾|退场")
 _META_ACTION = re.compile(r"核对|绘制|校审|报审|递交|汇总编制|编制计划|计划编制|(?:报告|文件|方案|图表)编制|编制(?:报告|文件|方案|图表)")
 _PHASE_COLUMNS = r"(?:实施|施工|工作|进度|计划|主要)?(?:阶段|工序|里程碑|关键节点|节点)(?:名称)?|工作内容"
 _WORKFLOW_COLUMNS = _PHASE_COLUMNS + r"|(?:实施|作业|检测|施工)?步骤|(?:施工|作业)?工艺(?:流程)?|(?:检测|作业)内容"
-_SCHEDULE_CHILD = re.compile(r"阶段|工序|里程碑|节点|时间|计划|进度|工期|横道|关键路径|开竣工|附表")
+_SCHEDULE_CHILD = re.compile(r"阶段|工序|里程碑|节点|时间|计划|进度|工期|横道|关键路径|开竣工|附表|进场|交接|验收")
 _WORKFLOW_CHILD = re.compile(r"步骤|流程|工序|工艺|方法|作业|实施|检测|验收|质量控制")
 _FACILITY = re.compile(r"作业区|施工区|堆放(?:区|场)?|检验区|办公(?:区|点)?|交底区|消防|"
                        r"应急通道|警示区|围挡|出入口|仓库|通道|道路|料场|配电|排水|临时水电|加工区")
@@ -133,15 +145,17 @@ def render_schedule_gantt_png(phases, *, stated_duration=None, start_anchor=None
     if start_anchor:
         note += "，起算依据：" + start_anchor
     if deadline:
-        note += "，招标截止：" + deadline
+        note += "，履约截止：" + deadline
     image, draw = _canvas("实施进度横道图", note, "Proposed schedule")
     phases = phases[:8]
     left, right = 567, 1694
     height = min(111, 590 // max(1, len(phases)))
     for tick in range(5):
         x = left + (right - left) * tick / 4
-        _text(draw, (x, 228), f"{tick * 25}%" if tick else (start_anchor.split("（")[0] if start_anchor else "0%"), size=30, bold=True)
         draw.line((x, 268, x, 875), fill=_LINE, width=3)
+    _text(draw, (left, 228), start_anchor.split("（")[0] if start_anchor else "实施起点",
+          size=30, bold=True, fallback="Start")
+    _text(draw, (right, 228), "实施完成", size=30, bold=True, anchor="rm", fallback="Finish")
     for index, phase in enumerate(phases):
         y = 278 + index * height
         start = left + (right - left) * index / len(phases)
@@ -151,7 +165,7 @@ def render_schedule_gantt_png(phases, *, stated_duration=None, start_anchor=None
         mid = y + (height - 8) / 2
         draw.rounded_rectangle((start + 5, mid - 13, end, mid + 13), radius=9, fill=_BLUE)
         draw.polygon(((end, mid - 19), (end + 19, mid), (end, mid + 19), (end - 19, mid)), fill=_NAVY)
-    _text(draw, (94, 904), "相对进度刻度仅表示拟定阶段顺序", size=24, anchor="lm", fallback="Relative phase sequence")
+    _text(draw, (94, 904), "横轴仅表示拟定阶段顺序", size=24, anchor="lm", fallback="Relative phase sequence")
     if stated_duration:
         _text(draw, (1694, 904), f"招标原文工期：{stated_duration}", size=24, anchor="rm")
     return _png(image)
@@ -189,11 +203,12 @@ def render_site_layout_png(zones):
 
 
 def render_workflow_diagram_png(steps):
-    """Draw a source-ordered proposed workflow with a quality feedback route."""
-    note = "说明：拟实施流程示意；检验或复核发现偏差时，整改后再复核。"
-    image, draw = _canvas("技术实施与质量控制流程图", note, "Proposed workflow")
+    """Draw the proposed workflow in the order stated in the technical section."""
+    note = "说明：流程按技术正文所列步骤绘制，作业细节见相应章节。"
+    image, draw = _canvas("技术实施流程图", note, "Proposed workflow")
     steps = steps[:8]
-    positions = [(145 + 400 * (i if i < 4 else 7 - i), 250 if i < 4 else 590)
+    first_row = 464 if len(steps) <= 4 else 250
+    positions = [(145 + 400 * (i if i < 4 else 7 - i), first_row if i < 4 else 620)
                  for i in range(len(steps))]
     for index, (x, y) in enumerate(positions):
         box = (x, y, x + 305, y + 150)
@@ -210,58 +225,116 @@ def render_workflow_diagram_png(steps):
             start, end, arrow = (px, y + 75), (x + 315, y + 75), ((18, -13), (18, 13))
         draw.line((*start, *end), fill=_STEEL, width=5)
         draw.polygon((end, *((end[0] + dx, end[1] + dy) for dx, dy in arrow)), fill=_NAVY)
-    draw.rounded_rectangle((350, 805, 1450, 894), radius=12, fill=_PALE, outline=_STEEL, width=3)
-    _text(draw, (900, 849), "质量闭环：检验／复核 → 偏差整改 → 复核确认 → 记录",
-          size=35, bold=True, fallback="Quality check → correction → recheck → record")
     return _png(image)
 
 
-def _diagram_inputs(title, blocks, trigger, columns, terms, *, exact_terms=False):
-    values = []
+def _table_headings(table):
+    if table.header_from_columns:
+        return [table.columns], table.rows
+    start = table.repeat_header_rows
+    return [[cell.text for cell in row] for row in table.rows[:start]], table.rows[start:]
 
-    def add(text):
-        if exact_terms:
-            values.extend(terms.findall(text))
-        else:
-            text = re.sub(r"^\s*(?:[（(]?[一二三四五六七八九十\d]+[）).．、]|阶段[一二三四五六七八九十\d]+[：:])\s*", "", text)
-            if (2 <= len(text) <= 25 and not _PRIVATE_VALUE.search(text) and terms.search(text) and
-                    not trigger.fullmatch(text) and not (trigger in {_SCHEDULE, _WORKFLOW} and
-                    (_SCHEDULE_META.search(text) or re.search(r"\d+\s*(?:台|套|人|次|小时|天|个?月|米|[%％])", text) or _META_ACTION.search(text) and not re.search(
-                        r"^(?:现场)?(?:巡检|检测|测试|施工|安装|验收|复核|整改)", text)))):
-                if not re.search(r"[，,。；;：:\r\n]", text):
-                    values.append(text)
 
+def _figure_label(text, trigger, terms):
+    text = re.sub(rf"^\s*{_NUMBERED_ITEM}\s*", "", text).strip()
+    if (2 <= len(text) <= 25 and terms.search(text) and not trigger.fullmatch(text)
+            and not _PRIVATE_VALUE.search(text) and not _LABEL_PUNCTUATION.search(text)):
+        return text
+    return ""
+
+
+def _phase_label(text, trigger):
+    label = _figure_label(text, trigger, _PHASE)
+    if (not label or _CROSSCUTTING_LABEL.search(label) or _SCHEDULE_META.search(label)
+            or re.search(r"\d+\s*(?:台|套|人|次|小时|天|个?月|米|[%％])", label)
+            or (_META_ACTION.search(label) and not re.match(r"(?:现场)?(?:巡检|检测|测试|施工|安装|验收|复核|整改)", label))):
+        return ""
+    return label
+
+
+def _control_context(text):
+    return _CROSSCUTTING_CONTROL.search(text) and not _SEQUENCE_TITLE.search(text)
+
+
+def _sequence_inputs(title, blocks, trigger, columns, source_map):
+    minimum = 2 if trigger is _SCHEDULE else 4
     selected = bool(trigger.search(title))
-    for block in blocks:
-        if (isinstance(block, TableBlock) and (block.table.proposal_note is not None or trigger in {_SITE, _SCHEDULE, _ORG}) and
-              (selected or trigger.search(block.table.title))):
-            headers = [block.table.columns] if block.table.header_from_columns else [
-                [cell.text for cell in row] for row in block.table.rows[:block.table.repeat_header_rows]]
+    heading = title
+    candidates = []
+    prose = []
+    prose_end = -1
+    for index, block in enumerate(blocks):
+        if isinstance(block, HeadingBlock):
+            heading = block.text
+        if _control_context(heading):
+            continue
+        if isinstance(block, TableBlock):
+            table = block.table
+            if (not (selected or trigger.search(table.title)) or _control_context(table.title)
+                    or table.proposal_note is None and (trigger is _WORKFLOW or source_map is not None
+                        and not all(ref in source_map and source_map[ref].kind == "tender" for ref in table.source_refs))):
+                continue
+            headers, rows = _table_headings(table)
+            for column in range(len(table.columns)):
+                names = [name.strip() for header in headers for name in re.split(r"[/／、|]", header[column])]
+                names = [name for name in names if re.fullmatch(columns, name)]
+                if not names:
+                    continue
+                labels = list(dict.fromkeys(label for row in rows if (label := _phase_label(row[column].text, trigger))))
+                if len(labels) >= minimum:
+                    explicit = any(not name.endswith("内容") for name in names)
+                    candidates.append(((2 if explicit else 1, len(labels)), labels, index))
+        elif selected and isinstance(block, (ListBlock, ParagraphBlock)) and block.content_role == "proposal":
+            if isinstance(block, ListBlock):
+                values = block.items if block.ordered else []
+            else:
+                values = _NUMBERED_LINE.findall(block.text)
+            labels = [label for value in values if (label := _phase_label(value, trigger))]
+            if labels:
+                prose.extend(labels)
+                prose_end = index
+
+    prose = list(dict.fromkeys(prose))
+    if len(prose) >= minimum:
+        candidates.append(((0, len(prose)), prose, prose_end))
+    return max(candidates, key=lambda item: item[0], default=((0, 0), [], -1))
+
+
+def _diagram_inputs(title, blocks, trigger, columns, terms, *, exact_terms=False):
+    labels = []
+    last = -1
+    selected = bool(trigger.search(title))
+    for index, block in enumerate(blocks):
+        values = []
+        if isinstance(block, TableBlock) and (selected or trigger.search(block.table.title)):
+            headers, rows = _table_headings(block.table)
             indexes = {index for header in headers for index, column in enumerate(header)
                        if any(re.fullmatch(columns, name.strip()) for name in re.split(r"[/／、|]", column))}
-            start = 0 if block.table.header_from_columns else block.table.repeat_header_rows
-            for row in block.table.rows[start:]:
-                for index in sorted(indexes):
-                    add(row[index].text)
+            values = [row[column].text for row in rows for column in sorted(indexes)]
         elif selected and exact_terms and isinstance(block, ParagraphBlock) and block.content_role == "proposal":
-            add(block.text)
+            values = [block.text]
         elif selected and isinstance(block, ListBlock) and block.content_role == "proposal":
-            for item in block.items:
-                add(item)
-        elif selected and trigger in {_SCHEDULE, _WORKFLOW} and isinstance(block, ParagraphBlock) and block.content_role == "proposal":
-            for step in re.findall(r"(?:^|\n)\s*[（(]?[一二三四五六七八九十\d]+[）).．、]\s*([^：:\n]+)", block.text):
-                add(step)
-    return list(dict.fromkeys(values))
+            values = block.items
+        found = ([label for value in values for label in terms.findall(value)] if exact_terms else
+                 [label for value in values if (label := _figure_label(value, trigger, terms))])
+        if found:
+            labels.extend(found)
+            last = index
+    return list(dict.fromkeys(labels)), last
 
 
 def _diagram_contexts(section, trigger):
     following = {_SCHEDULE: _SCHEDULE_CHILD, _WORKFLOW: _WORKFLOW_CHILD,
                  _ORG: re.compile(r"职责|岗位|班组|层级|分工|配置"),
                  _SITE: re.compile(r"场地|功能区|布置|临时设施")}[trigger]
+    def belongs(text):
+        return trigger.search(text) or following.search(text) or (
+            trigger is _SCHEDULE and _CROSSCUTTING_CONTROL.search(text))
+
     blocks = section.blocks
     if trigger.search(section.title):
         stop = next((i for i, block in enumerate(blocks) if isinstance(block, HeadingBlock)
-                     and not (trigger.search(block.text) or following.search(block.text))), len(blocks))
+                     and not belongs(block.text)), len(blocks))
         yield section.title, blocks[:stop], stop - 1
     else:
         yield section.title, blocks, len(blocks) - 1
@@ -271,7 +344,7 @@ def _diagram_contexts(section, trigger):
             continue
         end = next((i for i in range(index + 1, len(blocks))
                     if isinstance(blocks[i], HeadingBlock) and blocks[i].level <= block.level
-                    and not (trigger.search(blocks[i].text) or following.search(blocks[i].text))), len(blocks))
+                    and not belongs(blocks[i].text)), len(blocks))
         yield block.text, blocks[index + 1:end], end - 1
 
 
@@ -284,8 +357,9 @@ def _schedule_source_options(texts):
     if contract_start and not opening_order:
         options["start_anchor"] = "T0（合同" + re.search(r"签订|签署|生效", contract_start[0])[0] + "日）"
     elif opening_order and not contract_start:
-        options["start_anchor"] = "D0（书面开工令）" if "书面" in opening_order[0] else (
-            "D0（开工通知）" if "开工通知" in opening_order[0] else "D0（开工令）")
+        instrument = "开工通知" if "开工通知" in opening_order[0] else "开工令"
+        medium = "书面" if "书面" in opening_order[0] else ""
+        options["start_anchor"] = f"D0（{medium}{instrument}）"
     date = r"((?:19|20)\d{2}(?:\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|[-/.]\d{1,2}[-/.]\d{1,2}))"
     dates = list(dict.fromkeys(re.sub(r"\s+", "", value) for value in re.findall(
         rf"(?:服务截止|服务结束|竣工日期|完工日期|交付截止|(?:服务|工期|期限)[^。；\n]{{0,45}}?(?:至|到|截止))\s*(?:日期)?[：:]?\s*{date}",
@@ -314,28 +388,28 @@ def section_diagram_specs(section, source_map=None, *, schedule_sources=()):
         ("site_layout", _SITE, _FACILITY, r"(?:功能|设施|平面)?(?:分区|区域)|功能区(?:名称)?|场地|临时设施",
          "施工总平面布置示意图", render_site_layout_png),
         ("workflow_diagram", _WORKFLOW, _PHASE, _WORKFLOW_COLUMNS,
-         "技术实施与质量控制流程图（拟定示意）", render_workflow_diagram_png),
+         "技术实施流程图（拟定示意）", render_workflow_diagram_png),
     ):
         candidates = []
         for title, blocks, end in _diagram_contexts(section, trigger):
-            labels = _diagram_inputs(title, blocks, trigger, columns, terms, exact_terms=trigger is _ORG)
-            structured = len(labels)
+            if trigger in {_SCHEDULE, _WORKFLOW}:
+                score, labels, last = _sequence_inputs(title, blocks, trigger, columns, source_map)
+            else:
+                labels, last = _diagram_inputs(title, blocks, trigger, columns, terms, exact_terms=trigger is _ORG)
+                score = (bool(labels), len(labels))
             if trigger is _SITE and trigger.search(title):
                 prose = " ".join(block.text for block in blocks if isinstance(block, ParagraphBlock) and (
                     block.content_role == "proposal" or source_map and block.source_refs and
                     all(source_map[ref].kind == "tender" for ref in block.source_refs)))
                 zones = [zone for pattern, zone in _SITE_SCHEMATIC if re.search(pattern, prose)]
                 labels.extend(zone for zone in zones if zone not in labels)
-            if not labels or trigger is _WORKFLOW and len(labels) < 4:
+                score = (score[0], len(labels))
+                if last < 0:
+                    last = len(blocks) - 1
+            if not labels:
                 continue
-            last = max((i for i, block in enumerate(blocks)
-                        if (isinstance(block, TableBlock) and _diagram_inputs(
-                            title, [block], trigger, columns, terms, exact_terms=trigger is _ORG))
-                        or isinstance(block, (ParagraphBlock, ListBlock)) and bool(_diagram_inputs(
-                            title, [block], trigger, columns, terms, exact_terms=trigger is _ORG))),
-                       default=len(blocks) - 1)
             after = end - len(blocks) + 1 + last
-            candidates.append(((bool(structured), len(labels)), labels, after))
+            candidates.append((score, labels, after))
         if not candidates:
             continue
         score, labels, after = max(candidates, key=lambda item: item[0])
