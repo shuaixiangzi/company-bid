@@ -90,6 +90,11 @@ def test_authoritative_paste_rows_labels_and_signing_blanks_stay_editable(tmp_pa
     document = _render_bid(package)
     table, = document.tables
     assert [column.width.pt for column in table.columns] == [150, 168, 138]
+    indent = table._tbl.tblPr.find(qn("w:tblInd"))
+    page = document.sections[-1]
+    physical_grid_left = 55 + (page.page_width.pt - 677) / 2
+    # The table indent refers to the measured 9-point first-cell text inset.
+    assert int(indent.get(qn("w:w"))) == round((physical_grid_left - page.left_margin.pt + 9) * 20)
     assert table.rows[0].height.pt == 176
     assert table.rows[0].height_rule == WD_ROW_HEIGHT_RULE.AT_LEAST
     assert table.rows[0]._tr.xpath("./w:trPr/w:cantSplit")

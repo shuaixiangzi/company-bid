@@ -343,8 +343,13 @@ def render_paste_area(table, page, area, *, preserve_width):
             table.alignment = WD_TABLE_ALIGNMENT.LEFT
             indent = OxmlElement("w:tblInd")
             indent.set(qn("w:type"), "dxa")
-            # Word aligns a left table by the text edge in its margin.
-            inset_twips = int(table._tbl.tblPr.find(qn("w:tblCellMar")).find(qn("w:left")).get(qn("w:w")))
+            # Word positions the first cell's text edge at a left table's indent.
+            first_label = next((label for label in area.labels if label.row == label.column == 0), None)
+            if first_label is not None:
+                inset_twips = round(first_label.inset_left_pt * 20)
+            else:
+                margins = table._tbl.tblPr.find(qn("w:tblCellMar"))
+                inset_twips = int(margins.find(qn("w:left")).get(qn("w:w")))
             indent.set(qn("w:w"), str(round((physical_left - page.left_margin.pt) * 20) + inset_twips))
             table._tbl.tblPr.insert_element_before(indent, "w:tblBorders", "w:tblLayout", "w:tblCellMar")
     for index, height in area.rows:
