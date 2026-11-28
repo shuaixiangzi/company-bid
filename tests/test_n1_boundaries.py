@@ -2,6 +2,7 @@
 
 import io
 import struct
+from types import SimpleNamespace
 
 from docx import Document
 from docx.opc.constants import RELATIONSHIP_TYPE
@@ -18,6 +19,7 @@ import pytest
 from company_bid import material_deepseek_ocr as official
 from company_bid.chain_purpose import DEFAULT_AUTOMATIC_CHAIN
 from company_bid.ocr import DEEPSEEK_OCR_VERSION, create_ocr
+from company_bid.pdf_table_geometry import pdf_visible_bounds
 from company_bid.reading import read_documents
 from company_bid.runtime import Executor, NodeSpec, call_budget_summary
 from company_bid.storage import json_bytes
@@ -76,6 +78,73 @@ def test_asymmetric_crop_and_rotation_render_exact_pdf_image(tmp_path, monkeypat
     image, transcription = units(executor, run_id)[0]["blocks"]
     assert transcription["text"] == "Cropped image" and transcription["bbox"] == image["bbox"]
     assert raster["region"]["bbox"] == image["bbox"]
+
+
+PDF_RECTANGLE_ORDERS = (
+    pytest.param((0, 1, 2, 3), id="lower-left"),
+    pytest.param((0, 3, 2, 1), id="upper-left"),
+    pytest.param((2, 1, 0, 3), id="lower-right"),
+    pytest.param((2, 3, 0, 1), id="upper-right"),
+)
+
+
+@pytest.mark.parametrize("origin", [(40, 65), (-35, -50)])
+@pytest.mark.parametrize("media_order", PDF_RECTANGLE_ORDERS)
+@pytest.mark.parametrize("crop_order", PDF_RECTANGLE_ORDERS)
+@pytest.mark.parametrize(("rotation", "page_pixels", "crop_pixels"), [
+    (0, [255, 145], [0, 10, 140, 130]),
+    (90, [145, 255], [15, 0, 135, 140]),
+    (180, [255, 145], [115, 15, 255, 135]),
+    (270, [145, 255], [10, 115, 130, 255]),
+])
+def test_pdf_diagonal_box_orders_render_the_same_clipped_region(
+        tmp_path, monkeypatch, origin, media_order, crop_order, rotation, page_pixels, crop_pixels):
+    x, y = origin
+    # The crop extends beyond the right of the media. The image crosses the
+    # crop's left edge and leaves space on the other three sides.
+    baseline = _pdf_with_images(tmp_path / "baseline.pdf", [(165, 120, x + 20, y + 30)])
+    writer = PdfWriter(clone_from=baseline)
+    page = writer.pages[0]
+    media = (x, y, x + 300, y + 220)
+    crop = (x + 45, y + 15, x + 320, y + 160)
+    page.mediabox = RectangleObject(tuple(media[index] for index in media_order))
+    page.cropbox = RectangleObject(tuple(crop[index] for index in crop_order))
+    page.rotate(rotation)
+    path = tmp_path / "diagonal-boxes.pdf"
+    writer.write(path)
+    calls = stub(monkeypatch, json_bytes(payload(region("Visible synthetic region"))))
+
+    executor, run_id, state = run_n1(tmp_path, path, options(render_dpi=72))
+    assert state["status"] == "succeeded", state.get("error_code")
+    assert len(calls) == 1
+    assert rendered_image(calls[0]) == (
+        (crop_pixels[2] - crop_pixels[0], crop_pixels[3] - crop_pixels[1]), (30, 140, 200),
+    )
+    prepared, = capture_values(executor, state, "ocr-preparation")
+    raster = prepared["renderer"]
+    assert raster["full_page_pixels"] == page_pixels
+    assert raster["region"]["pixel_crop"] == crop_pixels
+    unit, = units(executor, run_id)
+    assert not unit["coverage"]["unread_objects"]
+    native_image, transcription = unit["blocks"]
+    assert native_image["kind"] == "image" and transcription["text"] == "Visible synthetic region"
+    assert native_image["bbox"] == transcription["bbox"] == raster["region"]["bbox"]
+
+
+@pytest.mark.parametrize(("media", "crop"), [
+    ((float("nan"), 0, 300, 220), (10, 20, 250, 200)),
+    ((0, 0, 300, 220), (float("nan"), 20, 250, 200)),
+    ((0, 0, 300, 220), (10, 20, float("inf"), 200)),
+    ((100, 0, 100, 220), (10, 20, 250, 200)),
+    ((0, 0, 300, 220), (250, 90, 10, 90)),
+    ((0, 0, 300, 220), (350, 200, 320, 20)),
+    ((0, 0, 300, 220), (350, 200, 300, 20)),
+])
+def test_pdf_rejects_invalid_visible_bounds(media, crop):
+    page = SimpleNamespace(page_obj=SimpleNamespace(mediabox=media, cropbox=crop),
+                           rotation=0, mediabox=(0, 0, 300, 220))
+    with pytest.raises(ValueError, match="invalid visible page bounds"):
+        pdf_visible_bounds(page)
 
 
 @pytest.mark.parametrize("rotation", [90, 180, 270])

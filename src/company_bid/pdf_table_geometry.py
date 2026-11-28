@@ -18,29 +18,45 @@ def object_box(obj):
     return tuple(obj[key] for key in ("x0", "top", "x1", "bottom"))
 
 
+def _normalize_pdf_rectangle(box):
+    # ISO 32000-1 §7.9.5 allows either pair of opposite corners in either order.
+    if not all(math.isfinite(value) for value in box):
+        raise ValueError("invalid visible page bounds")
+    x0, y0, x1, y1 = box
+    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+
 def pdf_visible_bounds(page):
     """Return the visible page in native source coordinates and PDF user space."""
-    left, bottom, right, top = page.page_obj.mediabox
-    crop_left, crop_bottom, crop_right, crop_top = page.page_obj.cropbox
+    media = page.page_obj.mediabox
+    left, bottom, right, top = _normalize_pdf_rectangle(media)
+    crop_left, crop_bottom, crop_right, crop_top = _normalize_pdf_rectangle(page.page_obj.cropbox)
     visible = (max(left, crop_left), max(bottom, crop_bottom), min(right, crop_right), min(top, crop_top))
     x0, y0, x1, y1 = visible
-    if not all(math.isfinite(value) for value in visible) or x0 >= x1 or y0 >= y1:
+    if x0 >= x1 or y0 >= y1:
         raise ValueError("invalid visible page bounds")
     width, height = x1 - x0, y1 - y0
+    # pdfminer positions objects using the original MediaBox corners in its
+    # page transform. Preserve that offset in the pdfplumber object space.
+    first_x, first_y, second_x, second_y = media
     if page.rotation == 0:
         x, y = x0 - left, top - y1
+        offset_x, offset_y = left - first_x, first_y - bottom
     elif page.rotation == 90:
         x, y = y0 - bottom, x0 - left
+        offset_x, offset_y = bottom - first_y, right - second_x
         width, height = height, width
     elif page.rotation == 180:
         x, y = right - x1, y0 - bottom
+        offset_x, offset_y = second_x - right, top - second_y
     elif page.rotation == 270:
         x, y = top - y1, right - x1
+        offset_x, offset_y = second_y - top, first_x - left
         width, height = height, width
     else:
         raise ValueError("invalid page rotation")
     media_x, media_y = page.mediabox[:2]
-    x, y = media_x + x, media_y + y
+    x, y = media_x + x + offset_x, media_y + y + offset_y
     return (x, y, x + width, y + height), visible
 
 
