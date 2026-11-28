@@ -701,8 +701,13 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         elif isinstance(block, IssueBlock):
             if block.issue_id in compact_notices:
                 if not notice_printed:
-                    _plain(document, "本节业绩证明的适用条件待核对，逐项要求和材料来源见《待补清单》及《办理与诊断附录》。",
-                           style, size=style.table_pt)
+                    summary = _plain(document, "本节业绩证明的适用条件待核对，逐项要求和材料来源见《待补清单》及《办理与诊断附录》（编号：",
+                                     style, size=style.table_pt)
+                    for idx_notice, notice_id in enumerate(sorted(compact_notices)):
+                        if idx_notice:
+                            _font(summary.add_run("、"), name=style.font_family, size=style.table_pt)
+                        _font(summary.add_run(notice_id), name=style.font_family, size=style.table_pt, color="A80000")
+                    _font(summary.add_run("）。"), name=style.font_family, size=style.table_pt)
                     notice_printed = True
                 continue
             if block.issue_id not in table_issue_ids:
@@ -1193,6 +1198,13 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, reso
                     paragraph.clear()
                     _font(paragraph.add_run(draft or "【待补】"), name=style.font_family,
                           size=style.table_pt, color=None if draft else "A80000")
+                    if draft and evidence[target][-1] and row[response].issue_refs:
+                        _font(paragraph.add_run(" "), name=style.font_family, size=style.table_pt)
+                        for idx_ref, issue_id in enumerate(row[response].issue_refs):
+                            if idx_ref:
+                                _font(paragraph.add_run(" "), name=style.font_family, size=style.table_pt)
+                            _font(paragraph.add_run(f"【待补 {issue_id}】"), name=style.font_family,
+                                  size=style.table_pt, color="A80000")
                 elif "【待补" not in paragraph.text:
                     _font(paragraph.add_run(" 【待补】"), name=style.font_family, size=style.table_pt, color="A80000")
                 if draft and not evidence[target][-1]:
