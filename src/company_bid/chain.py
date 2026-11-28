@@ -180,7 +180,7 @@ def intake_nodes(root: Path, version, settings: dict, *, legacy_sources: bool = 
     planning_source = version(*core, "extraction.py", "source_clauses.py", "table_continuations.py", "planning.py",
                               "preparation_rules.py", "material_matching.py", "slots.py", "provider.py",
                               "structured.py", "native_layout.py", "source_format.py", "source_format_contracts.py",
-                              "document_map.py", "document_map_usage.py", "format_review.py", "grounding.py",
+                              "document_map.py", "document_map_usage.py", "format_review.py", "contract_orphan_routing.py", "grounding.py",
                               "bounded_resolver.py", "high_risk_audit.py", "high_risk_source_scan.py",
                               "signing_review.py", "frozen_source_reuse.py")
     layout_dependencies = [importlib.metadata.version(name) for name in ("pdfplumber", "pypdfium2")]

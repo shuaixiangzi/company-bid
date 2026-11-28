@@ -259,7 +259,7 @@ def _relocate_material_preamble(main, subgroups, format_sections, blocks, known,
 
 def organize_response(sections, requirements, details, formats, blocks, issues, attachments,
                       manifest, material_report, *, preserve_grounded=False, unresolved_response_refs=(),
-                      rule_source_refs=(), preserved_format_headings=None):
+                      rule_source_refs=(), preserved_format_headings=None, preserved_review_sections=()):
     """Change presentation, never eligibility or the original requirement text.
 
     A review-only obligation always receives an explicit response-side pending
@@ -819,8 +819,9 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         issue_sections = {item["section_id"] for item in issues}
         saved_review, groups = [], {}
         for section in review:
-            if section["render_body"] or section["section_id"] in issue_sections or any(
-                    known[rid]["response_mode"] != "procedure" for rid in section["requirement_refs"]):
+            if (section["render_body"] or section["section_id"] in issue_sections or
+                    section["section_id"] in preserved_review_sections or any(
+                    known[rid]["response_mode"] != "procedure" for rid in section["requirement_refs"])):
                 saved_review.append(section)
                 continue
             category = tuple(sorted({known[rid]["category"] for rid in section["requirement_refs"]}))

@@ -119,14 +119,18 @@ def format_review_findings(errors, blocks, requirements, formats, windows, *, sa
     return findings
 
 
-def unowned_format_groups(findings, owned, blocks, *, safe_skips=None):
-    """Keep contiguous orphaned material in source order and within a document."""
-    orphaned = {key for item in findings if item["reason"] in {
+def is_orphan_finding(item):
+    return item["reason"] in {
         "unassigned_format_block", "unextracted_format_heading", "document_map_unmapped_format_block",
         "format_content_outside_structural_boundary", "unread_editable_format_image",
         "self_authored_commitment_scope_unresolved", "format_region_has_no_grounded_chapter",
         "unresolved_source_review", "heading_only_constraint_review", READABLE_COVER_OMISSION,
     } and item.get("input_budget_reason") != "request_input_budget_limit" and not item.get("candidate_source_review_pending")
+
+
+def unowned_format_groups(findings, owned, blocks, *, safe_skips=None):
+    """Keep contiguous orphaned material in source order and within a document."""
+    orphaned = {key for item in findings if is_orphan_finding(item)
         for key in item["source_block_ids"] if key not in owned and key not in (safe_skips or {})}
     groups = []
     for key in sorted(orphaned, key=lambda key: blocks[key]["ordinal"]):
@@ -137,3 +141,16 @@ def unowned_format_groups(findings, owned, blocks, *, safe_skips=None):
             groups.append([])
         groups[-1].append(key)
     return groups
+
+
+def retain_unplaced_findings(findings, placed):
+    """Keep independent findings and the unplaced side of a mixed finding."""
+    for item in findings:
+        if not is_orphan_finding(item) or item["requirement_refs"] or not placed.intersection(item["source_block_ids"]):
+            yield item
+            continue
+        ids = [key for key in item["source_block_ids"] if key not in placed]
+        if ids:
+            locations = [location for location in item["locations"] if location["block_id"] in ids]
+            yield {**item, "source_block_ids": ids, "locations": locations,
+                   "quote": "\n".join(location["text"] for location in locations if location["text"].strip())}

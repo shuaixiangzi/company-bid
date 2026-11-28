@@ -37,14 +37,16 @@ from .project_constraint_runtime import plan_project_constraints
 from .format_continuation_sources import fixed_letter_items as _fixed_letter_items
 from .format_navigation import discover_format_navigation
 from .format_review import (CORRUPT_FORMAT_FINDINGS, READABLE_CONTRACT_REVIEW, READABLE_COVER_OMISSION,
-                            format_review_findings, ocr_review_findings, unowned_format_groups)
+                            format_review_findings, is_orphan_finding, ocr_review_findings,
+                            retain_unplaced_findings, unowned_format_groups)
 from .self_authored_form_scope import is_self_authored_commitment_title, prove_self_authored_commitment
 from .contract_pending_plan import contract_pending_plan
+from .contract_orphan_routing import ContractOrphanRouter, VERSION as CONTRACT_ORPHAN_VERSION, appendix_only
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 from .writing_plan import _clean_writing_title
 
 
-PLANNING_VERSION = "bid-plan-v37"
+PLANNING_VERSION = "bid-plan-v38"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -2194,6 +2196,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                              "errors": format_errors, "status": format_status})
         _fail(bool(fatal_format_errors) and degrade, "REQUIRED_FORMAT_UNREAD_OR_CORRUPTED")
         _fail(bool(format_errors) and not degrade, "REQUIRED_FORMAT_UNRESOLVED")
+        contract_orphans = ContractOrphanRouter(document_map if degrade else None, blocks, units,
+                                                expected_requirements, planned_formats, safe_skips)
         resolver_records = []
         if degrade and document_map is not None:
             from .bounded_resolver import resolve_format_findings
@@ -2204,6 +2208,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             unique_questions = {}
             for row in preliminary:
                 if row.get("candidate_source_review_pending"):
+                    continue
+                if (is_orphan_finding(row) and not row["requirement_refs"] and row["source_block_ids"] and
+                        all(appendix_only(contract_orphans.decision(key)) for key in row["source_block_ids"])):
                     continue
                 if row["reason"] in {*bindable_reasons, "unassigned_format_block", "document_map_unmapped_format_block",
                                      "unresolved_source_review", "contract_scope_not_proven",
@@ -3242,6 +3249,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         _fail(bool(association_errors) and not degrade, "JOINT_FORMAT_ASSOCIATION_INCOMPLETE")
         source_findings = []
         preserved_format_headings = {}
+        contract_review_section_ids = set()
         if degrade:
             source_findings = format_review_findings([*format_errors, *instruction_errors, *(
                 {"reason": "joint_format_placement_unresolved", **row} for row in association_errors)],
@@ -3257,6 +3265,45 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             zones = [(blocks[zone["start_block_id"]], blocks[zone["end_block_id"]], zone["zone_role"])
                      for zone in (document_map or {}).get("document_zones", [])]
             orphaned = unowned_format_groups(source_findings, owners, blocks, safe_skips=safe_skips)
+            contract_routes = {key: decision for group in orphaned for key in group
+                               if (decision := contract_orphans.decision(key))}
+            contract_actions = {}
+            for key, route in contract_routes.items():
+                if appendix_only(route):
+                    contract_actions.setdefault(tuple(route["source_block_ids"]), []).append(key)
+            moved = set()
+            contract_route_report = []
+            for ids, keys in contract_actions.items():
+                route = contract_routes[keys[0]]
+                source_ids = sorted(set(route["parent_block_ids"]) | set(ids), key=lambda key: blocks[key]["ordinal"])
+                source_refs = list(dict.fromkeys(original_block_ref(key) for key in source_ids))
+                quote = "\n".join(blocks[key]["text"] for key in source_ids if blocks[key]["text"].strip())
+                rid = _id("R-CONTRACT-ORPHAN-", [route["zone_id"], ids])
+                layout_pending = route["reason"] == "contract_numeric_layout_pending"
+                title = "合同原文数字的版面位置待核" if layout_pending else "合同原文与签约事项待核"
+                requirement = {"requirement_id": rid, "text": quote, "source_refs": source_refs,
+                               "mandatory": False, "response_mode": "procedure", "category": "procedure"}
+                requirements.append(requirement)
+                details[rid] = requirement
+                section = new_section(["contract-orphan", ids], title, [rid], 2, source_refs=source_refs)
+                section.update(document_role="review", render_body=False)
+                contract_review_section_ids.add(section["section_id"])
+                action = base_review_action(requirement)
+                action["instruction"] = (
+                    "核对原件版面和相邻页序，确认独立数字的作用。保留当前读数及原件位置，等待人工核定。" if layout_pending else
+                    "结合原文的父层条件核对签约待约定项、履约责任及需澄清处。遇空栏或可选项，由约定责任方确认。")
+                review_actions.append(action)
+                placements.append({"requirement_id": rid, "section_id": section["section_id"],
+                                   "response_mode": "procedure", "render_body": False, "document_role": "review"})
+                moved.update(keys)
+                contract_route_report.append({**route, "orphan_block_ids": keys, "requirement_id": rid,
+                                              "action_id": action["action_id"], "section_id": section["section_id"],
+                                              "source_refs": source_refs})
+            contract_route_report.extend({**route, "orphan_block_ids": [key]} for key, route in contract_routes.items() if key not in moved)
+            _capture(ctx, "n3-contract-orphan-routing", {"version": CONTRACT_ORPHAN_VERSION, "routes": contract_route_report,
+                                                       "n2_candidate_mutation": False})
+            source_findings = list(retain_unplaced_findings(source_findings, moved))
+            orphaned = unowned_format_groups(source_findings, {*owners, *moved}, blocks, safe_skips=safe_skips)
             for keys in _split_review_groups(orphaned, blocks):
                 rid = _id("R-REVIEW-", keys)
                 refs_by_block = {key: original_block_ref(key) for key in keys}
@@ -3268,7 +3315,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 zone_role = next((role for first, last, role in zones
                                   if first["source_id"] == anchor["source_id"] and
                                   first["ordinal"] <= anchor["ordinal"] <= last["ordinal"]), None)
-                review_only = (_cover_shape(anchor["text"], group[1:]) or _source_review_excerpt(group, zone_role))
+                contract_conflict = any(key in contract_routes for key in keys)
+                review_only = (not contract_conflict and
+                               (_cover_shape(anchor["text"], group[1:]) or _source_review_excerpt(group, zone_role)))
                 title, level = heading or ("招标原文核对" if review_only else
                                            "补充响应表格" if has_table else "补充响应内容", 2)
                 mode = "procedure" if review_only else "fixed_text"
@@ -3311,6 +3360,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                "对照原件核对该要求及其办理条件。" if review_only else
                                "对照原件核对章节归属及表格填写要求。")
                 issues[-1]["severity"] = "warning"
+                if contract_conflict:
+                    issues[-1].update(title="合同原文与投标落位待核",
+                                      reason="已保留原文及位置，提交范围、阅读证据或角色尚待核。",
+                                      action="核对招标递交要求、指定表式及合同原件，确认本段是否随标填报或签章。")
                 for finding in source_findings:
                     if set(finding["source_block_ids"]) & set(keys):
                         finding.setdefault("issue_refs", []).append(marker)
@@ -3408,7 +3461,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             response_organization = organize_response(sections, requirements, details, planned_formats, blocks,
                 issues, attachments, manifest, material_report, preserve_grounded=degrade,
                 unresolved_response_refs=degraded_requirements | pending_response_bodies,
-                rule_source_refs=rule_source_refs, preserved_format_headings=preserved_format_headings)
+                rule_source_refs=rule_source_refs, preserved_format_headings=preserved_format_headings,
+                preserved_review_sections=contract_review_section_ids)
             response_organization["supplemental_certificate_routes"] = _mount_supplemental_certificates(
                 sections, requirements, manifest.get("attachments", []), material_report, attachments, issue)
             response_organization["source_review_placements"] = source_review_placements

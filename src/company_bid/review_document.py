@@ -1314,7 +1314,8 @@ def write_executive_dashboard(document, package, business, *, risk_groups=(), au
         _compact_front_table(document, table, [2.4, 5.6], table_style)
 
 
-def _layered_front(document, package, summary, risk_groups, format_groups, source_ids, *, executive_front=False):
+def _layered_front(document, package, summary, risk_groups, format_groups, source_ids, *,
+                   executive_front=False, performance_review=None):
     from .rendering import _font, _plain
     from .project_identity import clean_project_name
 
@@ -1368,6 +1369,10 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
     front_line(clean_project_name(package.project.name) or package.project.name, keep_next=True)
     if package.synthetic:
         front_line("合成测试样本，仅用于系统验证。", keep_next=True)
+    if performance_review:
+        groups = performance_review["groups"]
+        scope = f"{len(groups)} 组已附业绩" if groups else "业绩凭证选取与补件"
+        front_line(f"业绩经办｜{scope}，请查《办理与诊断附录》开头“业绩逐包核验”。")
     risk, *business, form = summary["sections"]
     if executive_front:
         write_executive_dashboard(document, package,
@@ -1506,6 +1511,256 @@ def _render_blank_source_grid(document, spec, style, summary, *, show_title=True
                                                    "merges": merges}), {}, style, show_title=show_title)
 
 
+_PERFORMANCE_RULE_TOPIC = re.compile(r"业绩|(?:类似|同类)(?:项目|工程|合同)")
+_PERFORMANCE_PERSON_TOPIC = re.compile(r"(?:项目经理|项目负责人|技术负责人|项目人员|主要人员|拟派人员)(?:的|个人)?(?:业绩|类似)")
+_PERFORMANCE_PROOF_TERMS = {
+    "contract": (r"合同(?:书|扫描件|复印件|主要页|首页|协议书|签(?:订|署)(?:时间|日期)|原件)|"
+                 r"(?:项目|业绩|对应|相应|有效|服务)合同|合同(?=及|和|与|或|[、，。；]|$)", "合同"),
+    "notice": (r"(?:中标|成交|中选)通知书", "通知书"),
+    "acceptance": (r"验收(?:证明|文件|报告|记录|单|意见|检查意见|材料)|(?:竣工|交工)(?:[（(][^）)]*[）)])?验收", "验收材料"),
+    "order": (r"订单", "订单"),
+    "user": (r"用户(?:评价|证明)|业主(?:评价|证明)", "用户／业主证明"),
+    "invoice": (r"(?:增值税)?发票", "发票"),
+}
+_PERFORMANCE_DATE_TERMS = {
+    "contract": (r"合同(?:的)?(签订|签署)(?:的)?(?:时间|日期|之日)", "合同"),
+    "notice": (r"(?:中标|成交|中选)通知书?(?:的)?(签发|出具)(?:的)?(?:时间|日期|之日)", "通知书"),
+    "acceptance": (r"验收(?:文件|报告|证明|记录|单)?(?:的)?(签订|签署)(?:的)?(?:时间|日期|之日)", "验收文件"),
+    "invoice": (r"发票(?:的)?(开具|开票)(?:的)?(?:时间|日期|之日)", "发票"),
+}
+_PERFORMANCE_PAGE_TERMS = {
+    "cover": (r"合同(?:正文)?(?:首|封)页|合同封面", "首页"),
+    "scope": (r"(?:服务|承包|委托|工作|施工)(?:内容|范围)(?:页)?", "范围页"),
+    "signature": (r"(?:合同)?(?:签署|签字|签章|盖章)页", "签署页"),
+}
+_PERFORMANCE_ACCEPTANCE_CHECKS = (
+    (r"(?:参与)?验收的?单位(?:及|和|、)人员", "验收单位及人员"),
+    (r"验收的?内容", "内容"),
+    (r"验收的?结论", "结论"),
+    (r"验收的?(?:时间|日期)", "时间"),
+)
+_PERFORMANCE_PATH_ROLES = {
+    "contract": {"cover", "scope", "signature", "contract"},
+    "notice": {"notice"},
+    "acceptance": {"acceptance"},
+    "order": {"order"},
+    "user": {"user"},
+    "invoice": {"invoice"},
+}
+
+
+def _performance_path_relation(text, paths):
+    if len(paths) < 2:
+        return "single"
+    proof_text = re.split(r"(?:时间|日期)(?:均)?(?:以|按)", text, maxsplit=1)[0]
+    proof_text = re.sub(r"[（(][^（）()]*[）)]", "", proof_text)
+    mentions = sorted((match.start(), match.end()) for kind in paths
+                      if (match := re.search(_PERFORMANCE_PROOF_TERMS[kind][0], proof_text)))
+    contract_details = r"(?:及|和|与|以及)(?:合同)?(?:服务范围|承包范围|首页|签署页|签字页|签章页)"
+    gaps = [re.sub(contract_details, "", proof_text[left[1]:right[0]]) for left, right in zip(mentions, mentions[1:])]
+    alternative = bool(re.search(r"之一|任选一[项种]|任一[项种]|择一", proof_text))
+    alternatives = [bool(re.search(r"或", gap)) for gap in gaps]
+    combinations = [bool(re.search(r"和|及|与|并(?:须|需|提|附)", gap)) for gap in gaps]
+    joint = bool(re.search(r"同时(?:提供|提交|附)|一并(?:提供|提交|附)|(?:均|一并)(?:须|需)|缺一不可", proof_text))
+    if len(mentions) == len(paths):
+        if not joint and not any(combinations) and (alternative or all(alternatives)):
+            return "alternative"
+        if not alternative and not any(alternatives) and (joint or all(combinations)):
+            return "joint"
+    return "unresolved"
+
+
+def _performance_review_rules(package, catalog, source_ids):
+    rules = []
+    for requirement in package.requirements:
+        # An embedded score cell can interrupt a merged criterion continued on the next page.
+        criterion = re.sub(r"\t\d+(?:\.\d+)?(?=\r?\n\t)", "", requirement.text)
+        text = re.sub(r"\s+", "", criterion)
+        topic = _PERFORMANCE_RULE_TOPIC.search(text)
+        scoring = (requirement.evaluation_category in {"commercial", "technical"} or requirement.category == "commercial")
+        if (not topic or _PERFORMANCE_PERSON_TOPIC.search(text[:topic.end()]) or
+                requirement.response_mode in {"procedure", "fixed_text"} or
+                scoring and not re.search(r"(?:得|加|扣)\d*分|[0-9]+分|评分", text) or
+                not scoring and requirement.category != "qualification" or
+                not all(catalog["sources"][ref].kind == "tender" for ref in requirement.source_refs)):
+            continue
+        # A filing heading or a user-evaluation list alone cannot establish qualification.
+        if re.match(r"^(?:[（(]\d+[）)]|\d+[.、])?业绩[（(]包含有效业绩证明文件汇总", text):
+            continue
+        paths = [kind for kind, (pattern, _) in _PERFORMANCE_PROOF_TERMS.items() if any(
+            not re.search(r"(?:不接受|不认可|不得以|不可用|不含|不包括)[^，。；、]{0,10}$", text[:match.start()])
+            for match in re.finditer(pattern, text))]
+        conditions = re.search(r"(?:至少|不少于|不低于|每增加|每有|每项)|(?:[一二两三四五六七八九十\d]+项.*业绩)", text)
+        filing_only = re.search(r"汇总|一览表|统计表", text) and not re.search(r"(?:须|应|需|必须)(?:提供|提交)", text)
+        if not conditions and (not paths or filing_only):
+            continue
+        dates = {kind: f"{label}{match[1]}日" for kind, (pattern, label) in _PERFORMANCE_DATE_TERMS.items()
+                 if (match := re.search(pattern, text))}
+        rules.append({"display_id": f"YQ-{len(rules) + 1:03d}", "kind": "评分" if scoring else "资格",
+                      "requirement_id": requirement.requirement_id,
+                      "appendix_id": source_ids[catalog["requirement_quote_ids"][requirement.requirement_id]],
+                      "source_refs": requirement.source_refs,
+                      "locations": list(dict.fromkeys(_location(catalog["sources"][ref]) for ref in requirement.source_refs)),
+                      "text": requirement.text, "paths": paths, "path_relation": _performance_path_relation(text, paths),
+                      "dates": dates,
+                      "contract_pages": [kind for kind, (pattern, _) in _PERFORMANCE_PAGE_TERMS.items()
+                                         if re.search(pattern, text)],
+                      "acceptance_checks": [label for pattern, label in _PERFORMANCE_ACCEPTANCE_CHECKS
+                                            if re.search(pattern, text)]})
+    return rules
+
+
+def _performance_page_label(attachment, sources):
+    # Use only page-specific labels on a source bound to these very image bytes.
+    direct = [source for source in sources if source.sha256 == attachment.sha256 and source.path == attachment.path]
+    labels = {match.strip() for source in direct for match in re.findall(
+        r"(?:页面/文件角色|page_role)[：:]\s*([^|；;]+)", source.library_summary or "")}
+    if not labels:
+        labels = {source.title[len(attachment.title):].strip(" －—-") for source in direct
+                  if source.title.startswith(attachment.title + "－") or
+                  source.title.startswith(attachment.title + "—") or
+                  source.title.startswith(attachment.title + " - ")}
+    if not labels and not attachment.bundle_id and direct:
+        labels = {source.title for source in direct}
+    if len(labels) != 1:
+        return "页别待核", set()
+    label = labels.pop()
+    if re.search(r"[a-f0-9]{20,}|\.local[/\\]|[A-Za-z]:[/\\]", label, re.IGNORECASE) or len(label) > 64:
+        return "页别待核", set()
+    if re.search(r"未提供|无.{0,4}证明|申请|缺失|说明|示例|模板|目录", label):
+        return label, set()
+    roles = {kind for kind, (pattern, _) in _PERFORMANCE_PAGE_TERMS.items() if re.search(pattern, label)}
+    roles.update(kind for kind, (pattern, _) in _PERFORMANCE_PROOF_TERMS.items() if re.search(pattern, label))
+    if "user" in roles:
+        return label, {"user"}
+    if roles & {"acceptance", "notice", "order", "invoice"}:
+        roles.difference_update(_PERFORMANCE_PATH_ROLES["contract"])
+    if not roles and "合同" in label:
+        roles.add("contract")
+    return label, roles
+
+
+def _performance_page_check(rule, pages):
+    relation = rule["path_relation"]
+    steps = []
+    for kind in rule["paths"]:
+        if kind == "contract":
+            missing = [_PERFORMANCE_PAGE_TERMS[role][1] for role in rule["contract_pages"]
+                       if not any(role in page["roles"] for page in pages)]
+        else:
+            missing = []
+        found = [str(page["page_index"]) for page in pages if set(page["roles"]) & _PERFORMANCE_PATH_ROLES[kind]]
+        label = _PERFORMANCE_PROOF_TERMS[kind][1]
+        if found:
+            step = f"{label}第{'、'.join(found)}页"
+            if missing:
+                step += f"，{'、'.join(missing)}未单列，翻图核实并补缺页"
+            if kind == "acceptance":
+                step += "，核是否为所要求的验收文件"
+                if rule["acceptance_checks"]:
+                    step += "及" + "、".join(rule["acceptance_checks"])
+            if date := rule["dates"].get(kind):
+                step += f"，核{date}"
+        else:
+            action = {"alternative": "如走此路径，翻图核实并补件", "joint": "本条要求并交，翻图核实并补件",
+                      "single": "依本条原文翻图核实并补件", "unresolved": "回原文核联用或择一及补件范围"}[relation]
+            step = f"未定位{label}页，{action}"
+            if kind == "acceptance" and any("user" in page["roles"] for page in pages):
+                step += "，用户证明另列"
+        steps.append(step)
+    if not steps:
+        return "按本条原文核对凭证和条件。"
+    header = {"alternative": "按原文择一路径。", "joint": "按原文并交。", "single": "",
+              "unresolved": "凭证组合回原文核对。"}[relation]
+    return header + "；".join(steps) + "。"
+
+
+def _performance_review(package, bid, catalog, source_ids):
+    from .rendering import _attachment_group, _performance_attachment
+
+    rules = _performance_review_rules(package, catalog, source_ids)
+    candidates = {}
+    for attachment in package.attachments:
+        candidates.setdefault(_attachment_group(attachment), []).append(attachment)
+    candidates = {key: entries for key, entries in candidates.items()
+                  if all(_performance_attachment(page, catalog["sources"]) for page in entries)}
+    embedded = set()
+    if candidates:
+        image_hashes = {}
+        for shape in bid.inline_shapes:
+            drawing = shape._inline
+            for relation in drawing.xpath(".//a:blip/@r:embed"):
+                if relation not in image_hashes:
+                    image_hashes[relation] = hashlib.sha256(bid.part.related_parts[relation].blob).hexdigest()
+                embedded.add((image_hashes[relation], drawing.docPr.get("descr")))
+    located = {}
+    attachments = {page.attachment_id: page for page in package.attachments}
+    for section in package.sections:
+        if section.document_role != "response" or not section.render_body:
+            continue
+        for block in section.blocks:
+            if block.kind != "attachment":
+                continue
+            attachment = attachments[block.attachment_id]
+            key = _attachment_group(attachment)
+            if key in candidates and (attachment.sha256, attachment.description) in embedded:
+                located.setdefault(key, []).append((attachment, section))
+    groups = []
+    for key, entries in located.items():
+        pages, linked, section_titles = [], set(), []
+        for page, section in sorted(entries, key=lambda entry: entry[0].page_index):
+            label, roles = _performance_page_label(page, [catalog["sources"][ref] for ref in page.source_refs])
+            pages.append({"page_index": page.page_index, "label": label, "roles": sorted(roles),
+                          "attachment_id": page.attachment_id, "source_refs": page.source_refs,
+                          "section_id": section.section_id, "section_title": section.title})
+            linked.update(page.requirement_refs)
+            if section.title not in section_titles:
+                section_titles.append(section.title)
+        attachment, _ = entries[0]
+        groups.append({"display_id": f"YJ-{len(groups) + 1:03d}", "group_kind": key[0], "group_id": key[1],
+                       "title": attachment.title, "section_titles": section_titles,
+                       "page_count": attachment.page_count, "pages": pages,
+                       "checks": [{"requirement_id": rule["requirement_id"], "rule_display_id": rule["display_id"],
+                                   "kind": rule["kind"], "associated": rule["requirement_id"] in linked,
+                                   "instruction": _performance_page_check(rule, pages)} for rule in rules]})
+    return {"rules": rules, "groups": groups, "qualification_result": "not_determined"} if rules or groups else None
+
+
+def _write_performance_review(document, section, style):
+    from .rendering import _format_table, _plain
+
+    document.add_paragraph("业绩逐包核验", "Heading 1")
+    _plain(document, "按本标段原文分别核资格与评分。页别为档案定位，须翻原图核对凭证、签署、主体、项目范围和时点，并核是否重复计项。", style)
+    for rule in section["rules"]:
+        locations = "；".join(rule["locations"])
+        _plain(document, f"{rule['kind']} {rule['display_id']}｜{locations}｜原文 {rule['appendix_id']}",
+               style, bold=True, keep_next=True)
+        _plain(document, rule["text"].replace("\t", "　"), style, size=style.table_pt)
+    if not section["groups"]:
+        _plain(document, "本次主稿未定位到已附的业绩证明组。请依原文选择待核原件。", style)
+        return
+    _plain(document, "按《投标文件》所列章节和证明组标题翻查。页码为组内顺序；未关联到本包的条款须先核适用性。", style, keep_next=True)
+    table = document.add_table(rows=1, cols=3)
+    for cell, title in zip(table.rows[0].cells, ("项目／证明组", "已附页（组内顺序）", "逐条待核")):
+        cell.text = title
+    for group in section["groups"]:
+        group_cell, pages, action = table.add_row().cells
+        section_titles = group["section_titles"]
+        group_cell.text = f"{group['display_id']}　{group['title']}\n主稿 {'、'.join(section_titles)}"
+        if len(group["pages"]) != group["page_count"]:
+            group_cell.add_paragraph(f"定位到 {len(group['pages'])}/{group['page_count']} 页，核对其余页。")
+        pages.text = "\n".join(f"{page['page_index']}/{group['page_count']}　{page['label']}" +
+                               (f"（{page['section_title']}）" if len(section_titles) > 1 else "")
+                               for page in group["pages"])
+        for offset, check in enumerate(group["checks"]):
+            paragraph = action.add_paragraph() if offset else action.paragraphs[0]
+            scope = "适用待核" if not check["associated"] else "附件已关联"
+            paragraph.add_run(f"{check['kind']} {check['rule_display_id']}（{scope}）\n{check['instruction']}")
+        if not group["checks"]:
+            action.text = "待定位适用的业绩条款，按原文逐项核凭证与条件。"
+    _format_table(document, table, [2.7, 2.5, 4.5], style)
+
+
 def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, source_ids):
     from .rendering import RenderingError, _plain, _render_section_content, _render_table
     from .source_format_rendering import recover_review_source_tables, render_review_source_table
@@ -1565,6 +1820,8 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
     if package.synthetic:
         paragraph("合成测试样本，仅用于系统验证。", keep_next=True)
     paragraph("本文件保留合同约定、程序办理及完整来源。请按主清单编号回查；附件、判定和适用条件仍需人工核对。")
+    if index.get("performance_review"):
+        _write_performance_review(document, index["performance_review"], style)
     issues = [*index["issues"], *index["appendix_issues"]]
     issue_labels = {row["issue_id"]: row["appendix_id"] for row in issues}
     for title, prefix in (("合同待约定与履约提示", "C-"), ("招标程序与适用条件核对", "P-"),
@@ -1762,11 +2019,14 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
         title.paragraph_format.space_after = Pt(8)
         _page_furniture(document.sections[0], package.style, numbered=True, start=1)
     source_ids = {entry["display_id"]: next_id() for entry in catalog["entries"]}
+    performance_review = _performance_review(package, bid, catalog, source_ids)
+    if performance_review:
+        index["performance_review"] = performance_review
     front = main.sections[0]
     front.top_margin = min(front.top_margin, max(Cm(1.8), front.header_distance + Cm(0.3)))
     front.bottom_margin = min(front.bottom_margin, max(Cm(2.25), front.footer_distance + Cm(0.5)))
     bookmarks = _layered_front(main, package, summary, risk_groups, format_groups, source_ids,
-                               executive_front=executive_front)
+                               executive_front=executive_front, performance_review=performance_review)
     detail_page = main.add_section(WD_SECTION_START.NEW_PAGE)
     separator = main.paragraphs[-1].paragraph_format
     separator.space_before = separator.space_after = Pt(0)
