@@ -58,6 +58,7 @@ _ERRORS = {
     "upload_unsupported_format": (422, "文件格式不受支持。招标原件请转换为 PDF 或 DOCX，补充资料可使用 XLSX、PNG 或 JPEG。"),
     "upload_corrupted": (422, "文件结构损坏或无法读取。请在原应用打开并重新导出后上传。"),
     "project_input_in_use": (409, "该原件已被生成版本冻结，须保留以供回查。"),
+    "tender_attachment_duplicate": (409, "所选招标附件与另一份已选文件内容相同，请取消重复文件的勾选。"),
     "source_integrity_failed": (409, "原件与登记的大小或 SHA-256 不一致。请核对受控存储。"),
     "material_selection_invalid": (422, "选页或裁剪范围不属于原件。请核对物理页码或 DOCX 嵌图。"),
     "snapshot_import_invalid": (422, "归档清单、来源或文件 SHA-256 校验失败。"),

@@ -2,6 +2,7 @@
 // Set BROWSER_BASE, BROWSER_ROOT, BROWSER_USER, BROWSER_PASSWORD, and BROWSER_CANARY.
 // BROWSER_ROOT/inputs holds the synthetic PDFs, DOCX, and PNG named below.
 // Set BROWSER_PLAYWRIGHT for a separate Playwright install or BROWSER_SUITE=review for the review-only check.
+// Set BROWSER_SUITE=tender-attachments for the multi-tender selection and N2 check.
 // Set BROWSER_PERSONNEL_SCHEMA_CHECK=1 to add a mocked personnel questionnaire UI check.
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
@@ -54,7 +55,7 @@ async function project(page, name) {
 }
 
 async function upload(page, route, filename, supplement = false) {
-  const selector = supplement ? 'input[type=file][multiple]' : 'input[type=file]:not([multiple])';
+  const selector = supplement ? 'input[name="supplement-files"]' : 'input[name="tender-files"]';
   const waiting = page.waitForResponse(response => response.request().method() === 'POST' &&
     new URL(response.url()).pathname === route + '/inputs');
   const input = page.locator(selector + ':enabled');
@@ -218,6 +219,41 @@ async function main() {
       await watchPost(page, '/auth/login', () => page.getByRole('button', { name: '登录工作台' }).click(), 200);
       await page.waitForURL('**/app/projects');
       result.checkpoints.push('admin_browser_login');
+
+      if (process.env.BROWSER_SUITE === 'tender-attachments') {
+        const workspace = await project(page, '离线验收·招标附件');
+        const main = await upload(page, workspace, 'tender.pdf');
+        const first = await upload(page, workspace, 'review.pdf');
+        const second = await upload(page, workspace, 'supplement-unselected.docx');
+        const selectedMain = id => page.locator(`input[name="selected-tender"][value="${id}"]`);
+        const selectedAnnex = id => page.locator(`input[name="selected-tender-attachments"][value="${id}"]`);
+        assert.equal(await selectedMain(main).isChecked(), true);
+        assert.equal(await selectedAnnex(main).isDisabled(), true);
+        assert.equal(await selectedAnnex(first).isChecked(), false);
+        assert.equal(await selectedAnnex(second).isChecked(), false);
+        await page.reload();
+        await selectedMain(main).waitFor();
+        assert.equal(await page.locator('input[name="selected-tender"]:checked').count(), 0);
+        assert.equal(await page.getByTestId('start-run-btn').isDisabled(), true);
+        await selectedMain(main).check();
+        await selectedAnnex(first).check();
+        await selectedMain(first).check();
+        assert.equal(await selectedAnnex(first).isChecked(), false);
+        await selectedMain(main).check();
+        await selectedAnnex(second).check();
+        await selectedAnnex(first).check();
+        await page.getByTestId('stop-after-node').selectOption('N2');
+        await screenshot(page, 'tender-attachments-selected');
+        const tender = await start(page, workspace, main);
+        assert.deepEqual(tender.payload.tender_attachment_input_ids, [first, second]);
+        assert.deepEqual(tender.payload.supplement_input_ids, []);
+        const paused = await status(page, tender.runRoute, 'paused_debug');
+        assert.equal(paused.current_node, 'N3');
+        result.tender_attachments = { run: tender.runRoute, main, attachments: [first, second] };
+        result.checkpoints.push('tender_attachments_read_in_selected_order');
+        finishBrowserCheck();
+        return;
+      }
 
       if (!reviewOnly) {
         const auto = await project(page, '离线验收·全自动制作');

@@ -77,18 +77,28 @@ def _buyer_candidate(value, block, following):
     return value, [block]
 
 
-def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=None):
-    """Prefer explicit project-level facts and retain the original member citations."""
+def _tender_identity_documents(parsed, manifest, hash_error):
     from .extraction import PlanningError
 
-    sources = {item["source_id"]: item for item in manifest["sources"]}
-    candidates = {label: {} for label in _IDENTITY_LABELS}
+    sources = {item["source_id"]: item for item in manifest["sources"] if item["kind"] == "tender"}
+    roles = manifest.get("source_roles", {})
+    primary = {source_id for source_id in manifest.get("project", {}).get("source_refs", ())
+               if source_id in sources and roles.get(source_id, "tender") == "tender"}
     for document in parsed["documents"]:
-        source = sources.get(document["source_id"])
-        if document.get("role") != "tender" or not source or source["kind"] != "tender":
+        source_id = document["source_id"]
+        if document.get("role") != "tender" or source_id not in sources:
             continue
-        if document["sha256"] != source["sha256"]:
-            raise PlanningError("PROJECT_IDENTITY_SOURCE_CHANGED")
+        if document["sha256"] != sources[source_id]["sha256"]:
+            raise PlanningError(hash_error)
+        # A unique tender reference on the frozen project identifies its primary original.
+        if len(primary) != 1 or source_id in primary:
+            yield document
+
+
+def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=None):
+    """Prefer explicit project-level facts and retain the original member citations."""
+    candidates = {label: {} for label in _IDENTITY_LABELS}
+    for document in _tender_identity_documents(parsed, manifest, "PROJECT_IDENTITY_SOURCE_CHANGED"):
         ordered = [b["block_id"] for unit in document["units"] for b in unit["blocks"]]
         positions = {block_id: i for i, block_id in enumerate(ordered)}
         zones = {}
@@ -189,14 +199,8 @@ def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=No
 def derive_project_number(parsed, manifest, facts, scoped_source, *, degrade=False):
     from .bidder_form_slots import PROJECT_NUMBER_LABEL
     from .extraction import PlanningError
-    sources = {source["source_id"]: source for source in manifest["sources"]}
     members = []
-    for document in parsed["documents"]:
-        source = sources.get(document["source_id"])
-        if document.get("role") != "tender" or not source or source["kind"] != "tender":
-            continue
-        if document["sha256"] != source["sha256"]:
-            raise PlanningError("PROJECT_NUMBER_SOURCE_CHANGED")
+    for document in _tender_identity_documents(parsed, manifest, "PROJECT_NUMBER_SOURCE_CHANGED"):
         for unit in document["units"]:
             if unit.get("coverage", {}).get("status", "read") != "read":
                 continue
@@ -225,7 +229,7 @@ def derive_project_number(parsed, manifest, facts, scoped_source, *, degrade=Fal
                         continue
                     members.append({"source_id": document["source_id"], "block_id": block["block_id"],
                         "locator": block["locator"], "quote": original, "value": match[1],
-                        "source_sha256": source["sha256"]})
+                        "source_sha256": document["sha256"]})
     values = {member["value"] for member in members}
     report = {"rule": "explicit_native_project_number_v1", "members": members,
               "status": "not_found" if not members else "source_conflict" if len(values) != 1 else "source_proven"}

@@ -73,6 +73,10 @@ class EditProject(NewProject):
 class StartRun(RequestBody):
     fixture_id: OpaqueID | None = None
     tender_input_id: OpaqueID | None = None
+    tender_attachment_input_ids: list[OpaqueID] = Field(
+        default_factory=list, max_length=32,
+        description="Freeze these additional tender originals in the supplied order after the primary tender.",
+    )
     supplement_input_ids: list[OpaqueID] = Field(
         default_factory=list, max_length=32,
         description="Freeze exactly these project supplements. An empty or omitted list selects none.",
@@ -84,12 +88,13 @@ class StartRun(RequestBody):
     def validate_run_mode(self):
         if bool(self.fixture_id) == bool(self.tender_input_id):
             raise ValueError("需要且仅允许一种招标输入")
-        if self.fixture_id and (self.pause_before_writing or self.supplement_input_ids):
-            raise ValueError("模拟任务不支持项目补充资料或写标前核对")
+        if self.fixture_id and (self.pause_before_writing or self.tender_attachment_input_ids or self.supplement_input_ids):
+            raise ValueError("模拟任务不支持招标附件、项目补充资料或写标前核对")
         if self.pause_before_writing and self.stop_after_node is not None:
             raise ValueError("写标前核对与指定节点暂停只能选择一项")
-        if len(self.supplement_input_ids) != len(set(self.supplement_input_ids)):
-            raise ValueError("项目补充资料不得重复")
+        input_ids = [self.tender_input_id, *self.tender_attachment_input_ids, *self.supplement_input_ids]
+        if len(input_ids) != len(set(input_ids)):
+            raise ValueError("招标主件、招标附件和项目补充资料不得重复选择")
         return self
 
 
@@ -164,8 +169,12 @@ def _run_result(request: Request, row: dict) -> dict:
 
 
 def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = None) -> str:
+    payload = body.model_dump(mode="json")
+    if isinstance(body, StartRun) and not body.tender_attachment_input_ids:
+        # Keep the original fingerprint for an existing single-tender command.
+        payload.pop("tender_attachment_input_ids")
     fingerprint = json.dumps(
-        {"action": action, "run_id": run_id, "body": body.model_dump(mode="json")},
+        {"action": action, "run_id": run_id, "body": payload},
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -414,7 +423,8 @@ def create_app(
         if body.tender_input_id:
             def stage_factory(connection):
                 frozen = library.freeze_for_run(connection, actor["user_id"], project_id,
-                                                body.tender_input_id, body.supplement_input_ids)
+                                                body.tender_input_id, body.supplement_input_ids,
+                                                tender_attachment_input_ids=body.tender_attachment_input_ids)
                 staged = engine.stage_new(frozen.initial_input, pause_before_writing=body.pause_before_writing)
                 return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
 

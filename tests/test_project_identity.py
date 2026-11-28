@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 
 from company_bid.extraction import PlanningError
-from company_bid.project_identity import derive_project_number
+from company_bid.project_identity import derive_project_number, derive_tender_form_identity
 
 
 def fixture(lines=("项目编号：TEST-2026-89", "项目编号：TEST-2026-89")):
@@ -68,3 +68,41 @@ def test_conflicts_stop_instead_of_picking_first_number(conflict):
     if conflict == "source_hash": parsed["documents"][0]["sha256"] = "b" * 64
     with pytest.raises(PlanningError, match="PROJECT_NUMBER_"):
         derive_project_number(parsed, manifest, facts, lambda _: pytest.fail("conflict must precede source adoption"))
+
+
+@pytest.mark.parametrize("primary_has_identity", [True, False])
+def test_tender_attachment_cannot_supply_project_identity(primary_has_identity):
+    main_identity = ("项目名称：现场巡检服务采购项目", "采购人：测试甲采购中心", "项目编号：MAIN-2026-314")
+    annex_identity = ("项目名称：附件引用的既有项目", "采购人：测试乙采购中心", "项目编号：ANNEX-2025-999")
+    parsed, manifest = fixture(main_identity if primary_has_identity else ("招标公告",))
+    annex_parsed, annex_manifest = fixture(annex_identity)
+    annex, = annex_parsed["documents"]
+    annex_source, = annex_manifest["sources"]
+    annex.update(source_id="A", sha256="b" * 64)
+    annex_source.update(source_id="A", sha256="b" * 64)
+    parsed["documents"].insert(0, annex)
+    manifest["sources"].insert(0, annex_source)
+    for document in parsed["documents"]:
+        for unit in document["units"]:
+            unit["coverage"] = {"status": "read"}
+            for block in unit["blocks"]:
+                block["source_id"] = document["source_id"]
+                block["block_id"] = document["source_id"] + block["block_id"]
+    manifest["project"] = {"source_refs": ["T"]}
+
+    def scope(cite):
+        return "SCOPE-" + cite["source_id"]
+
+    form, form_report = derive_tender_form_identity(parsed, manifest, scope)
+    number, number_report = derive_project_number(parsed, manifest, [], scope)
+    assert {fact["label"]: fact["value"] for fact in [*form, *number]} == ({
+        "project_name": "现场巡检服务采购项目", "purchaser_name": "测试甲采购中心", "project_number": "MAIN-2026-314",
+    } if primary_has_identity else {})
+    assert all(fact["source_refs"] == ["SCOPE-T"] for fact in [*form, *number])
+    assert all(row["source_id"] == "T" for field in form_report.values() for row in field["citations"])
+    assert all(row["source_id"] == "T" for row in number_report["members"])
+
+    # Historical manifests without a unique primary keep the multi-source check.
+    del manifest["project"]
+    _, legacy_report = derive_project_number(parsed, manifest, [], scope, degrade=True)
+    assert legacy_report["status"] == ("source_conflict" if primary_has_identity else "source_proven")

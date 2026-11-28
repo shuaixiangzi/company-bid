@@ -804,12 +804,21 @@ class Library:
                 # An orphaned file has no API identity or download route.
                 continue
 
-    def freeze_for_run(self, connection, actor_id, project_id, tender_input_id, supplement_input_ids=()):
+    def freeze_for_run(self, connection, actor_id, project_id, tender_input_id, supplement_input_ids=(), *,
+                       tender_attachment_input_ids=()):
         project = self.db._project(connection, actor_id, project_id, write=True)
-        if len(set(supplement_input_ids)) != len(supplement_input_ids):
-            raise Conflict("Repeated project supplement.")
+        input_ids = (tender_input_id, *tender_attachment_input_ids, *supplement_input_ids)
+        if len(set(input_ids)) != len(input_ids):
+            raise Conflict("Repeated project input.")
         tender = self._input(connection, project, tender_input_id, purpose="tender")
+        tender_attachments = [self._input(connection, project, key, purpose="tender")
+                              for key in tender_attachment_input_ids]
         supplements = [self._input(connection, project, key, purpose="supplement") for key in supplement_input_ids]
+        used_hashes = {row["sha256"] for row in (tender, *supplements)}
+        for row in tender_attachments:
+            if row["sha256"] in used_hashes:
+                raise LibraryProblem("tender_attachment_duplicate")
+            used_hashes.add(row["sha256"])
         head = self._company(connection)
         profile, reference = self._profile_from_head(connection, head)
         if reference is None:
@@ -820,24 +829,29 @@ class Library:
               v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
             ORDER BY v.material_id
         """).fetchall()
-        manifest = self._manifest(project, profile, reference, tender, supplements, materials)
+        manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials)
         return FrozenLibrary(
             {"manifest": manifest,
              "platform_library_snapshot": {"profile_revision": head["revision"],
                  "material_versions": [{key: row[key] for key in ("material_id", "version", "sha256", "ingest_status",
                                                                   "ingest_error_code")} for row in materials]}},
-            head["revision"], reference["artifact_id"], tuple(materials), (tender, *supplements),
+            head["revision"], reference["artifact_id"], tuple(materials), (tender, *tender_attachments, *supplements),
         )
 
-    def _manifest(self, project, profile, reference, tender, supplements, materials):
+    def _manifest(self, project, profile, reference, tender, tender_attachments, supplements, materials):
         profile_id = "company-profile-" + str(profile["revision"])
         tender_id = "tender-" + tender["input_id"]
         # Freeze the stored identities under the company lock. N0 hashes every
         # original against these identities outside the creation transaction.
-        sources = [_source(tender, tender_id, tender["filename"], "tender", self.store.resolve(tender["path"])),
-                   _source(reference, profile_id, "公司固定档案", "manual_input", self.store.resolve(reference["path"]),
-                           provenance="manual_input")]
-        roles = {tender_id: "tender", profile_id: "provenance_only"}
+        sources = []
+        roles = {}
+        for original in (tender, *tender_attachments):
+            source_id = "tender-" + original["input_id"]
+            sources.append(_source(original, source_id, original["filename"], "tender", self.store.resolve(original["path"])))
+            roles[source_id] = "tender"
+        sources.append(_source(reference, profile_id, "公司固定档案", "manual_input", self.store.resolve(reference["path"]),
+                               provenance="manual_input"))
+        roles[profile_id] = "provenance_only"
         for supplement in supplements:
             source_id = "project-supplement-" + supplement["input_id"]
             sources.append(_source(supplement, source_id, supplement["filename"], "manual_input",

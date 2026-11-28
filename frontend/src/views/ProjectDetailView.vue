@@ -36,6 +36,7 @@ const deletingInput = ref(false);
 
 // Start run selection
 const selectedTenderId = ref<string>('');
+const selectedTenderAttachmentIds = ref<string[]>([]);
 const selectedSupplementIds = ref<string[]>([]);
 const pauseBeforeWriting = ref(false);
 const stopAfterNode = ref<NodeKey | ''>('');
@@ -49,6 +50,11 @@ const isOwner = computed(
 
 const tenderInputs = computed(() => inputs.value.filter((item) => item.purpose === 'tender'));
 const supplementInputs = computed(() => inputs.value.filter((item) => item.purpose === 'supplement'));
+const includedTenderAttachmentIds = computed(() =>
+  tenderInputs.value
+    .filter((item) => item.input_id !== selectedTenderId.value && selectedTenderAttachmentIds.value.includes(item.input_id))
+    .map((item) => item.input_id),
+);
 const includedSupplementIds = computed(() =>
   supplementInputs.value
     .filter((item) => selectedSupplementIds.value.includes(item.input_id))
@@ -81,15 +87,19 @@ async function loadWorkspace() {
     inputs.value = inputList;
     selectedSupplementIds.value = includedSupplementIds.value;
     if (!tenderInputs.value.some((item) => item.input_id === selectedTenderId.value)) {
-      const latestTender = [...tenderInputs.value]
-        .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-      selectedTenderId.value = latestTender?.input_id ?? '';
+      selectPrimaryTender(tenderInputs.value.length === 1 ? tenderInputs.value[0].input_id : '');
     }
+    selectedTenderAttachmentIds.value = includedTenderAttachmentIds.value;
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载项目工作区失败。';
   } finally {
     loading.value = false;
   }
+}
+
+function selectPrimaryTender(inputId: string) {
+  selectedTenderId.value = inputId;
+  selectedTenderAttachmentIds.value = selectedTenderAttachmentIds.value.filter((id) => id !== inputId);
 }
 
 async function uploadFiles(files: FileList | null, purpose: InputPurpose) {
@@ -103,8 +113,8 @@ async function uploadFiles(files: FileList | null, purpose: InputPurpose) {
         purpose === 'tender' ? '招标原件上传成功' : '项目补充资料上传成功',
         `${saved.filename}（${formatBytes(saved.size_bytes)}）`,
       );
-      if (purpose === 'tender') {
-        selectedTenderId.value = saved.input_id;
+      if (purpose === 'tender' && !selectedTenderId.value && tenderInputs.value.length === 0) {
+        selectPrimaryTender(saved.input_id);
       }
     }
   } catch (err) {
@@ -147,8 +157,10 @@ async function handleDeleteInput(item: ProjectInputItem) {
 
 async function handleStartRun() {
   if (!canStartRun.value) return;
+  const tenderAttachments = includedTenderAttachmentIds.value;
   const payload = {
     tender_input_id: selectedTenderId.value,
+    ...(tenderAttachments.length ? { tender_attachment_input_ids: tenderAttachments } : {}),
     supplement_input_ids: includedSupplementIds.value,
     pause_before_writing: pauseBeforeWriting.value,
     ...(isSuperadmin.value && stopAfterNode.value ? { stop_after_node: stopAfterNode.value } : {}),
@@ -235,7 +247,7 @@ onMounted(loadWorkspace);
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">1. 招标文件原件</h2>
-              <span class="badge badge-brand">必选 · PDF / DOCX</span>
+              <span class="badge badge-brand">主件必选 · PDF / DOCX</span>
             </div>
             <div class="card-body stack-md">
               <div
@@ -249,7 +261,9 @@ onMounted(loadWorkspace);
                 <input
                   ref="tenderInput"
                   type="file"
+                  name="tender-files"
                   accept=".pdf,.docx"
+                  multiple
                   :disabled="inputActionsDisabled"
                   style="display: none"
                   @change="onFileChange($event, 'tender')"
@@ -264,23 +278,44 @@ onMounted(loadWorkspace);
               </div>
 
               <div v-if="tenderInputs.length" class="stack-sm">
-                <label
+                <div class="subtle" style="font-size: 12.5px">
+                  选一份招标主件，可勾选招标人提供的技术规范、澄清等作为招标附件。附件按列表顺序读取。
+                </div>
+                <div
                   v-for="item in tenderInputs"
                   :key="item.input_id"
                   class="file-row"
-                  :class="{ selected: selectedTenderId === item.input_id }"
+                  :class="{ selected: selectedTenderId === item.input_id || selectedTenderAttachmentIds.includes(item.input_id) }"
                 >
-                  <input
-                    v-model="selectedTenderId"
-                    type="radio"
-                    name="selected-tender"
-                    :value="item.input_id"
-                    :disabled="inputActionsDisabled"
-                  />
                   <div class="file-row-info">
                     <div class="file-row-name">{{ item.filename }}</div>
                     <div class="file-row-meta mono">
                       {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }} · SHA {{ shortHash(item.sha256, 8) }}
+                    </div>
+                    <div class="tender-roles">
+                      <label class="checkbox-line">
+                        <input
+                          type="radio"
+                          name="selected-tender"
+                          :aria-label="`将 ${item.filename} 设为招标主件`"
+                          :value="item.input_id"
+                          :checked="selectedTenderId === item.input_id"
+                          :disabled="inputActionsDisabled"
+                          @change="selectPrimaryTender(item.input_id)"
+                        />
+                        <span>主件</span>
+                      </label>
+                      <label class="checkbox-line">
+                        <input
+                          v-model="selectedTenderAttachmentIds"
+                          type="checkbox"
+                          name="selected-tender-attachments"
+                          :aria-label="`将 ${item.filename} 加入招标附件`"
+                          :value="item.input_id"
+                          :disabled="inputActionsDisabled || selectedTenderId === item.input_id"
+                        />
+                        <span>附件</span>
+                      </label>
                     </div>
                   </div>
                   <button
@@ -292,7 +327,7 @@ onMounted(loadWorkspace);
                   >
                     <Icon name="trash" :size="14" />
                   </button>
-                </label>
+                </div>
               </div>
               <div v-else class="subtle" style="font-size: 12.5px">尚未上传招标原件。</div>
             </div>
@@ -316,6 +351,7 @@ onMounted(loadWorkspace);
                 <input
                   ref="suppInput"
                   type="file"
+                  name="supplement-files"
                   accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg"
                   multiple
                   :disabled="inputActionsDisabled"
@@ -496,6 +532,13 @@ onMounted(loadWorkspace);
 </template>
 
 <style scoped>
+.tender-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 6px;
+}
+
 .file-row {
   display: flex;
   align-items: center;

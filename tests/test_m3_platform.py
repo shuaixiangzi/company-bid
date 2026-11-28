@@ -34,7 +34,8 @@ def _png():
     return output.getvalue()
 
 
-def _pdf(*, mixed=False, marker="", license_only=False):
+def _pdf(*, mixed=False, marker="", license_only=False, identity=(),
+         technical="投标人应编制技术方案，说明现场安全管理方法。"):
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
@@ -47,8 +48,8 @@ def _pdf(*, mixed=False, marker="", license_only=False):
     if license_only:
         lines = ("营业执照", "测试安检有限公司", "统一社会信用代码：91610000123456789X")
     else:
-        lines = ("招标公告", "本次招标用于现场安全技术服务采购。" + marker, "资格要求", "投标人须提供营业执照。",
-                 "投标人须提供项目负责人姓名。", "技术要求", "投标人应编制技术方案，说明现场安全管理方法。")
+        lines = ("招标公告", *identity, "本次招标用于现场安全技术服务采购。" + marker, "资格要求", "投标人须提供营业执照。",
+                 "投标人须提供项目负责人姓名。", "技术要求", technical)
     for index, line in enumerate(lines):
         doc.drawString(60, 770 - 28 * index, line)
     if mixed:
@@ -229,7 +230,7 @@ def m3_http(tmp_path_factory, sources):
 
 def _delivered(client, route, *, status="succeeded"):
     detail = _ready(client.get(route))
-    assert detail["status"] == status, detail
+    assert detail["status"] == status, (detail["current_node"], detail["error_code"])
     if status != "succeeded":
         return detail, {}
     assert [item["node_key"] for item in detail["node_timeline"]] == [f"N{i}" for i in range(7)]
@@ -343,6 +344,152 @@ def test_m3_run_freezes_only_selected_supplements(m3_http, sources):
         assert supplement_roles == {f"project-supplement-{key}": "project_supplement" for key in expected}, label
 
     assert {item["input_id"] for item in _ready(member.get(f"/projects/{project}/inputs"))} == {tender, first, second}
+
+
+def test_m3_tender_attachments_freeze_in_order_and_resume(m3_http):
+    from docx import Document
+
+    from company_bid.storage import LocalStore
+
+    db, root, (admin, _, _), worker, _ = m3_http
+    project = _project(admin)
+    main_identity = ("项目名称：现场巡检服务采购项目", "采购人：测试甲采购中心", "项目编号：MAIN-2026-314")
+    annex_identity = ("项目名称：附件引用的既有项目", "采购人：测试乙采购中心", "项目编号：ANNEX-2025-999")
+    docx_requirement = "投标人应在技术方案中明确检查设备校准周期。"
+    pdf_requirement = "投标人应在技术方案中说明现场监测数据复查办法。"
+    doc = Document()
+    doc.add_heading("技术要求", level=1)
+    doc.add_paragraph(docx_requirement)
+    office = BytesIO()
+    doc.save(office)
+    main = _ready(_upload(admin, project, "main.pdf", _pdf(identity=main_identity)), 201)
+    annex_docx = _ready(_upload(admin, project, "calibration.docx", office.getvalue()), 201)
+    annex_pdf = _ready(_upload(admin, project, "monitoring.pdf", _pdf(identity=annex_identity, technical=pdf_requirement)), 201)
+    supplement = _ready(_upload(admin, project, "bidder-proof.pdf", _pdf(license_only=True), "supplement"), 201)
+    ignored = _ready(_upload(admin, project, "unselected.pdf", _pdf(marker="未采用旧版")), 201)
+    selected = (main, annex_pdf, annex_docx, supplement)
+    tender_ids = [f"tender-{row['input_id']}" for row in selected[:3]]
+    supplement_id = f"project-supplement-{supplement['input_id']}"
+    route = f"/projects/{project}/runs"
+    payload = {"tender_input_id": main["input_id"],
+               "tender_attachment_input_ids": [annex_pdf["input_id"], annex_docx["input_id"]],
+               "supplement_input_ids": [supplement["input_id"]], "stop_after_node": "N1"}
+    key = uuid4().hex
+    created = _post(admin, route, payload, key=key)
+    run_id = created["run_id"]
+    assert _post(admin, route, payload, key=key)["run_id"] == run_id
+    _post(admin, route, {**payload, "tender_attachment_input_ids": payload["tender_attachment_input_ids"][::-1]},
+          status=409, key=key)
+    run_route = f"{route}/{run_id}"
+
+    store = LocalStore(root / "store")
+    state = store.read_json(db.state_ref(run_id))
+    initial_manifest = store.read_json(state["initial_input_ref"])["manifest"]
+    assert initial_manifest["project"]["source_refs"] == [tender_ids[0]]
+    roles = initial_manifest["source_roles"]
+    document_sources = [source for source in initial_manifest["sources"]
+                        if roles[source["source_id"]] in {"tender", "project_supplement"}]
+    assert [(source["source_id"], source["sha256"], source["kind"], roles[source["source_id"]])
+            for source in document_sources] == [
+        *[(source_id, row["sha256"], "tender", "tender") for source_id, row in zip(tender_ids, selected[:3], strict=True)],
+        (supplement_id, supplement["sha256"], "manual_input", "project_supplement"),
+    ]
+
+    def check_bindings(bound_run_id):
+        bindings = _sql(db,
+            """SELECT r.input_id, r.input_version, a.sha256 FROM run_project_inputs r
+               JOIN artifacts a ON a.artifact_id = r.artifact_id WHERE r.run_id = %s""", (bound_run_id,))
+        assert {(row["input_id"], row["input_version"], row["sha256"]) for row in bindings} == {
+            (row["input_id"], row["version"], row["sha256"]) for row in selected}
+
+    check_bindings(run_id)
+    for row in (annex_pdf, annex_docx):
+        _ready(admin.delete(f"/projects/{project}/inputs/{row['input_id']}"), 409)
+    _ready(admin.delete(f"/projects/{project}/inputs/{ignored['input_id']}"), 204)
+
+    worker()
+    paused, _ = _delivered(admin, run_route, status="paused_debug")
+    assert paused["current_node"] == "N2"
+    paused_state = store.read_json(db.state_ref(run_id))
+    documents = store.read_json(paused_state["nodes"][1]["output_ref"])["data"]["parsed"]["documents"]
+    assert [(item["source_id"], item["role"]) for item in documents] == [
+        *[(source_id, "tender") for source_id in tender_ids], (supplement_id, "project_supplement")]
+
+    resumed = _post(admin, run_route + "/resume", {"expected_revision": paused["revision"]}, status=200)
+    assert resumed["run_id"] == run_id
+    worker()
+    delivered, docs = _delivered(admin, run_route)
+    assert "现场巡检服务采购项目" in docs["投标文件.docx"]
+    state = store.read_json(db.state_ref(run_id))
+    extraction = store.read_json(state["nodes"][2]["output_ref"])["data"]["extracted"]
+    assert list(dict.fromkeys(row["source_id"] for row in extraction["coverage"]["units"])) == tender_ids
+    requirement_sources = {req["text"]: {cite["source_id"] for cite in req["citations"]} for req in extraction["requirements"]}
+    assert requirement_sources[pdf_requirement] == {tender_ids[1]}
+    assert requirement_sources[docx_requirement] == {tender_ids[2]}
+    assert state["nodes"][1]["output_ref"] == paused_state["nodes"][1]["output_ref"]
+
+    child = _post(admin, run_route + "/rerun", {"expected_revision": delivered["revision"], "from_node": "N2"})
+    check_bindings(child["run_id"])
+    worker()
+    _delivered(admin, f"{route}/{child['run_id']}")
+    child_state = store.read_json(db.state_ref(child["run_id"]))
+    assert child_state["nodes"][1]["output_ref"] == state["nodes"][1]["output_ref"]
+    assert store.read_json(child_state["initial_input_ref"])["manifest"] == initial_manifest
+    assert _sql(db, "SELECT call_id FROM provider_call_attempts WHERE run_id IN (%s,%s) AND NOT simulated",
+                (run_id, child["run_id"])) == []
+
+
+def test_m3_tender_attachment_rejects_bad_selections_and_keeps_old_command_hash(m3_http, sources):
+    db, _, (admin, member, stranger), _, _ = m3_http
+    project, other_project, foreign_project = _project(member), _project(member), _project(stranger)
+    main = _ready(_upload(member, project, "main.pdf", sources[0]), 201)["input_id"]
+    supplement = _ready(_upload(member, project, "bidder.docx", sources[3], "supplement"), 201)["input_id"]
+    annex = _ready(_upload(member, project, "annex.docx", sources[3]), 201)["input_id"]
+    main_copy = _ready(_upload(member, project, "main-copy.pdf", sources[0]), 201)["input_id"]
+    other = _ready(_upload(member, other_project, "annex.pdf", sources[0]), 201)["input_id"]
+    foreign = _ready(_upload(stranger, foreign_project, "annex.pdf", sources[0]), 201)["input_id"]
+    route = f"/projects/{project}/runs"
+    for options, status in (
+        ({"tender_attachment_input_ids": [annex, annex]}, 422),
+        ({"tender_attachment_input_ids": [main]}, 422),
+        ({"tender_attachment_input_ids": [annex], "supplement_input_ids": [annex]}, 422),
+        ({"tender_attachment_input_ids": [supplement]}, 404),
+        ({"tender_attachment_input_ids": [other]}, 404),
+        ({"tender_attachment_input_ids": [foreign]}, 404),
+        ({"tender_attachment_input_ids": [main_copy]}, 409),
+        ({"tender_attachment_input_ids": [annex], "supplement_input_ids": [supplement]}, 409),
+    ):
+        rejection = _post(member, route, {"tender_input_id": main, **options}, status=status)
+        if status == 409:
+            assert rejection["error"]["code"] == "tender_attachment_duplicate"
+    _post(admin, route, {"tender_input_id": main, "tender_attachment_input_ids": [annex]}, status=404)
+    _post(member, route, {"fixture_id": uuid4().hex, "tender_attachment_input_ids": [annex]}, status=422)
+    assert _ready(member.get(route)) == []
+
+    key = uuid4().hex
+    old_payload = {"tender_input_id": main}
+    legacy_body = {**old_payload, "fixture_id": None, "supplement_input_ids": [],
+                   "pause_before_writing": False, "stop_after_node": None}
+    legacy_hash = _sha(json.dumps({"action": "start", "run_id": None, "body": legacy_body},
+                                  sort_keys=True, separators=(",", ":")).encode())
+    run = _post(member, route, old_payload, key=key)
+    assert _sql(db, "SELECT request_hash FROM command_keys WHERE result_run_id = %s", (run["run_id"],)) == [
+        {"request_hash": legacy_hash}]
+    assert _post(member, route, {**old_payload, "tender_attachment_input_ids": []}, key=key)["run_id"] == run["run_id"]
+    _post(member, f"{route}/{run['run_id']}/cancel", {"expected_revision": run["revision"]}, status=200)
+
+
+def test_m3_unread_critical_tender_attachment_stops_n1(m3_http, sources):
+    db, _, (_, member, _), worker, _ = m3_http
+    project = _project(member)
+    annex = _ready(_upload(member, project, "unread-annex.pdf", sources[2]), 201)
+    _, run, route = _run(member, project, "main.pdf", sources[0], tender_attachment_input_ids=[annex["input_id"]])
+    worker()
+    failed, _ = _delivered(member, route, status="failed")
+    assert failed["current_node"] == "N1" and "OCR" in failed["error_code"], failed["error_code"]
+    assert _ready(member.get(route + "/artifacts")) == []
+    assert _sql(db, "SELECT simulated, transport_status, call_kind FROM provider_call_attempts WHERE run_id = %s",
+                (run["run_id"],)) == [{"simulated": True, "transport_status": "transport_failed", "call_kind": "ocr"}]
 
 
 def test_m3_actual_mixed_ocr_success_and_failure(m3_http, sources):
