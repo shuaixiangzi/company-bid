@@ -206,6 +206,7 @@ def validate_writing_candidate(value: dict, task: WritingTask | None) -> Writing
             ])
         content[field] = [part for _, part in kept]
         removed_blank_indices[field] = [index for index in range(len(parts)) if index not in index_map]
+    hoisted_tables: list = []
     if isinstance(content.get("subsections"), list):
         cleaned_subs = []
         for sub in content["subsections"]:
@@ -217,8 +218,17 @@ def validate_writing_candidate(value: dict, task: WritingTask | None) -> Writing
                 vals = item.get(subfield)
                 if isinstance(vals, list) and all(isinstance(v, str) for v in vals):
                     item[subfield] = [v for v in vals if v.strip()]
+            nested_tables = item.get("proposed_tables")
+            if isinstance(nested_tables, list) and all(isinstance(t, dict) for t in nested_tables):
+                hoisted_tables.extend(item.pop("proposed_tables"))
             cleaned_subs.append(item)
         content["subsections"] = cleaned_subs
+    if hoisted_tables:
+        existing_tables = content.get("proposed_tables")
+        if existing_tables is None:
+            content["proposed_tables"] = hoisted_tables[:6]
+        elif isinstance(existing_tables, list):
+            content["proposed_tables"] = [*existing_tables, *hoisted_tables][:6]
     if isinstance(content.get("proposed_tables"), list):
         cleaned_tables = []
         for tbl in content["proposed_tables"]:
@@ -226,6 +236,8 @@ def validate_writing_candidate(value: dict, task: WritingTask | None) -> Writing
                 cleaned_tables.append(tbl)
                 continue
             item = dict(tbl)
+            if item.get("note") is None and "note" in item:
+                item["note"] = ""
             if isinstance(item.get("rows"), list):
                 item["rows"] = [
                     [str(cell) if isinstance(cell, (int, float)) and not isinstance(cell, bool) else cell for cell in row]

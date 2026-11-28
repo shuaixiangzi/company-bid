@@ -176,3 +176,62 @@ def test_true_publication_failures_remain_hard(tmp_path, monkeypatch, candidate,
     assert result["error_code"] == error_code
     assert result["nodes"][0].get("output_ref") is None
 
+
+def test_nested_subsection_proposed_tables_are_hoisted_and_strictly_validated(tmp_path, monkeypatch):
+    nested_candidate = {
+        **BODY,
+        "coverage": [claim(0, [0])],
+        "subsections": [
+            {
+                "heading": "工序控制",
+                "paragraphs": ["按技术规范逐项落实工序检查。"],
+                "steps": ["进场核对"],
+                "proposed_tables": [
+                    {
+                        "title": "质量控制点表",
+                        "columns": ["工序", "检查点"],
+                        "rows": [["到货检验", "核对铭牌与规格"]],
+                        "note": None,
+                    }
+                ],
+            }
+        ],
+    }
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查"], nested_candidate)
+    assert result["status"] == "succeeded"
+    out = executor.output(run_id)
+    assert len(out["proposed_tables"]) == 1
+    assert out["proposed_tables"][0]["title"] == "质量控制点表"
+    assert out["proposed_tables"][0]["note"] == ""
+    assert "proposed_tables" not in out["subsections"][0]
+
+    # Hoisted tables still enforce anti-fabrication rules; unknown subsection keys still fail closed.
+    bad_fact_candidate = {
+        **BODY,
+        "coverage": [claim(0, [0])],
+        "subsections": [
+            {
+                "heading": "人员表",
+                "paragraphs": ["拟设岗位分工。"],
+                "proposed_tables": [
+                    {
+                        "title": "项目成员表",
+                        "columns": ["岗位", "姓名"],
+                        "rows": [["项目经理", "张三"]],
+                    }
+                ],
+            }
+        ],
+    }
+    _, _, bad_res, _ = run_writer(tmp_path / "bad_fact", monkeypatch, ["检查"], bad_fact_candidate)
+    assert bad_res["status"] == "failed" and bad_res["error_code"] == "PROVIDER_SCHEMA_INVALID"
+
+    bad_extra_candidate = {
+        **BODY,
+        "coverage": [claim(0, [0])],
+        "subsections": [{"heading": "子节", "paragraphs": ["正文"], "unexpected": 1}],
+    }
+    _, _, extra_res, _ = run_writer(tmp_path / "bad_extra", monkeypatch, ["检查"], bad_extra_candidate)
+    assert extra_res["status"] == "failed" and extra_res["error_code"] == "PROVIDER_SCHEMA_INVALID"
+
+
