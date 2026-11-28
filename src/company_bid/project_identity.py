@@ -136,7 +136,9 @@ def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=No
                                 value, members = _buyer_candidate(match[1], block, following if match.end() == len(block["text"]) else None)
                                 supplied.append(("招标人", value, members))
                     else:
-                        supplied = [(key, value, [block]) for row in block.get("rows", ())
+                        header_rows = set(block.get("header_rows", ()))
+                        supplied = [(key, value, [block]) for r_idx, row in enumerate(block.get("rows", ()))
+                                    if r_idx not in header_rows
                                     for raw_key, value in zip(row, row[1:])
                                     if re.fullmatch(aliases, key := re.sub(r"\s+", "", raw_key).rstrip("：:"))]
                     for key, item, members in supplied:
@@ -144,6 +146,8 @@ def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=No
                         if (not 2 <= len(value) <= 120 or has_fill_marker(value) or
                                 re.search(r"待补|待核|同上|详见|[：:；;。\r\n\t]|及其|^[_＿（(]|[/／]", value) or
                                 re.search(r"单位名称|联系(?:人|方式)|地址|盖章|签字|联系电话", value) or
+                                re.fullmatch(r"发包人(?:名称)?|建设单位|业主(?:名称)?|招标人(?:名称)?|采购人(?:名称)?|"
+                                             r"项目负责人|服务日期|合同额|施工地点|工程地点|备注", re.sub(r"\s+", "", value)) or
                                 label == "purchaser_name" and (_AGENCY.search(re.sub(r"\s+", "", value)) or
                                                                 re.search(r"[,，]", value))):
                             continue
@@ -182,7 +186,8 @@ def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=No
     return facts, report
 
 
-def derive_project_number(parsed, manifest, facts, scoped_source):
+def derive_project_number(parsed, manifest, facts, scoped_source, *, degrade=False):
+    from .bidder_form_slots import PROJECT_NUMBER_LABEL
     from .extraction import PlanningError
     sources = {source["source_id"]: source for source in manifest["sources"]}
     members = []
@@ -193,32 +198,49 @@ def derive_project_number(parsed, manifest, facts, scoped_source):
         if document["sha256"] != source["sha256"]:
             raise PlanningError("PROJECT_NUMBER_SOURCE_CHANGED")
         for unit in document["units"]:
+            if unit.get("coverage", {}).get("status", "read") != "read":
+                continue
             for block in unit["blocks"]:
-                if (block["kind"] != "paragraph" or block.get("origin") != "native"
-                        or block.get("read_disposition")):
+                if block.get("origin") != "native" or block.get("read_disposition"):
                     continue
-                text = block["text"]
-                if (text.startswith("（") and text.endswith("）")) or (text.startswith("(") and text.endswith(")")):
-                    text = text[1:-1]
-                match = re.fullmatch(r"项目编号[：:]\s*([A-Za-z0-9][A-Za-z0-9._/-]{2,127})", text)
-                if not match or not any(c.isdigit() for c in match[1]):
-                    continue
-                members.append({"source_id": document["source_id"], "block_id": block["block_id"],
-                    "locator": block["locator"], "quote": block["text"], "value": match[1],
-                    "source_sha256": source["sha256"]})
+                original = block["text"]
+                candidates = []
+                if block["kind"] == "paragraph":
+                    candidates.append(original.strip())
+                elif block["kind"] == "table":
+                    spans = {(item["row"], item["column"]): item["col_span"] for item in block.get("merges", ())}
+                    for r, row in enumerate(block.get("rows", ())):
+                        for c, label in enumerate(row):
+                            target = c + spans.get((r, c), 1)
+                            if target < len(row) and re.fullmatch(
+                                    PROJECT_NUMBER_LABEL, re.sub(r"\s+", "", label).rstrip("：:")):
+                                candidates.append(f"{label.rstrip('：:')}：{row[target]}")
+                for text in candidates:
+                    if (text.startswith("（") and text.endswith("）")) or (text.startswith("(") and text.endswith(")")):
+                        text = text[1:-1]
+                    label, separator, value = text.replace(":", "：", 1).partition("：")
+                    text = re.sub(r"\s+", "", label) + separator + value
+                    match = re.fullmatch(rf"{PROJECT_NUMBER_LABEL}\s*[：:]\s*([A-Za-z0-9][A-Za-z0-9._/-]{{2,127}})", text.strip())
+                    if not match or not any(c.isdigit() for c in match[1]):
+                        continue
+                    members.append({"source_id": document["source_id"], "block_id": block["block_id"],
+                        "locator": block["locator"], "quote": original, "value": match[1],
+                        "source_sha256": source["sha256"]})
     values = {member["value"] for member in members}
     report = {"rule": "explicit_native_project_number_v1", "members": members,
               "status": "not_found" if not members else "source_conflict" if len(values) != 1 else "source_proven"}
     if len(values) != 1:
-        if values:
+        if values and not degrade:
             raise PlanningError("PROJECT_NUMBER_SOURCE_CONFLICT")
         return [], report
     value = next(iter(values))
-    existing = [fact for fact in facts if fact["label"] == "项目编号"]
+    existing = [fact for fact in facts if fact["label"] in {"项目编号", "project_number"}]
     if any(fact["value"] != value for fact in existing):
-        raise PlanningError("PROJECT_NUMBER_FACT_CONFLICT")
+        if not degrade:
+            raise PlanningError("PROJECT_NUMBER_FACT_CONFLICT")
+        report["status"] = "fact_conflict"
     citations = [{key: member[key] for key in ("source_id", "block_id", "locator", "quote")} for member in members]
-    fact = {"fact_id": "F-PROJECT-NUMBER-" + digest(members)[:20], "label": "项目编号", "value": value,
+    fact = {"fact_id": "F-TENDER-FORM-" + digest(["project_number", members])[:20], "label": "project_number", "value": value,
             "source_refs": list(dict.fromkeys(scoped_source(citation) for citation in citations))}
     report.update(fact_id=fact["fact_id"], source_refs=fact["source_refs"], value_sha256=digest(value))
     return [fact], report

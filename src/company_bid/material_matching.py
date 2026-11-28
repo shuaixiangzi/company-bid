@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import PureWindowsPath
 
 
-MATERIAL_MATCHING_VERSION = "material-matching.v7"
+MATERIAL_MATCHING_VERSION = "material-matching.v8"
 
 _CAPTIONS = {
     "营业执照": "business_license", "企业营业执照": "business_license",
@@ -77,7 +77,7 @@ _PERSON_QUALIFICATION = re.compile(
     r"建安\s*[ABC]类|建造师|职称|执业资格|考核合格证|社保|社会保险", re.I)
 _PERFORMANCE_TOPIC = re.compile(r"业绩|类似项目|同类项目|类似合同|同类合同|已完成项目|历史项目")
 _NON_PERFORMANCE_LEAD = re.compile(r"^(?:[（(]?[\d一二三四五六七八九十.．]+[）)、.．]?)?"
-    r"(?:(?:投标|响应)保证金|保证金利息|(?:拟派|主要)?(?:项目(?:经理|负责人)|(?:项目)?人员|技术负责人|安全总监)简历)")
+    r"(?:(?:投标|响应)?保证金|利息(?:计算|返还)|(?:拟派|主要)?(?:项目(?:经理|负责人)|(?:项目)?人员|技术负责人|安全总监)简历)")
 _ENTERPRISE_SCORE = re.compile(r"(?:投标人|响应人|供应商|企业)资质")
 _PERFORMANCE_SCORE = re.compile(r"(?:投标人|响应人|供应商|企业)业绩")
 _CREDIT_SITES = re.compile(r"信用中国|国家企业信用信息公示系统|中国执行信息公开网|(?:中国)?裁判文书网")
@@ -471,6 +471,11 @@ def _proof_groups(attachments: list[dict], records: list[dict], sources: list[di
         problems = []
         if declared_derivations and not derivation_valid:
             problems.append("派生资料与历史业绩声明的冻结来源、项目或完整物理页绑定不成立，不可装配。")
+        inactive = (category == "qualification_certificate" or proof_kind in _CERTIFICATE_KINDS) and inactive_certificate(
+            title, *maintained_notes, *(page.get("status") for page in pages),
+            *(source_map[ref].get("library_summary") for ref in refs if ref in source_map))
+        if inactive:
+            problems.append("证书已标为历史参考、过期或停用，不可装配。")
         if not complete:
             problems.append("证明包页码或页数不完整，不可拆页冒充完整证明。")
         if not bound:
@@ -504,7 +509,7 @@ def _proof_groups(attachments: list[dict], records: list[dict], sources: list[di
                        "source_refs": refs, "origin": origin, "record_links": linked,
                        "bundle_complete": complete, "source_bound": bound,
                        "can_assemble": complete and bound and assets_complete and proof_kind != "unclassified_proof" and len(linked) <= 1
-                       and (not declared_derivations or derivation_valid) and not role_exclusions,
+                       and (not declared_derivations or derivation_valid) and not role_exclusions and not inactive,
                        "status": "assemblable" if not problems else "applicability_review",
                        "derivation_proofs": declared_derivations,
                        "role_exclusions": role_exclusions,
@@ -704,6 +709,11 @@ def _proof_request(requirement: dict) -> dict:
         result["rule"] = "contract_performance_evidence_for_counterparty"
         return result
     supplemental = _supplemental_certificate_request(requirement, search_text)
+    if supplemental and supplemental.get("optional_support_only"):
+        return {**result, **supplemental}
+    if _NON_PERFORMANCE_LEAD.match(text) and _PERFORMANCE_TOPIC.search(text) and not performance_text and not supplemental:
+        result["rule"] = "non_performance_document_role_not_searched"
+        return result
     if not broad_heading and requirement.get("response_mode") not in {"attachment", "factual_response", "table"}:
         if supplemental:
             return {**result, **supplemental}
@@ -816,11 +826,24 @@ def _proof_request(requirement: dict) -> dict:
     return result
 
 
+_INACTIVE_CERTIFICATE = re.compile(r"历史参考|仅供历史|已过期|已失效|已停用|(?<!未)过期(?:证照|证书|件)|"
+                                   r"\b(?:expired|inactive|archived|historical_reference)\b", re.I)
+
+
+def inactive_certificate(*labels):
+    return any(isinstance(label, str) and _INACTIVE_CERTIFICATE.search(label) for label in labels)
+
+
 def _supplemental_certificate_request(requirement, text):
     if (_PERSON_QUALIFICATION.search(text) or
             requirement.get("category") not in {"technical", "qualification", "commercial", "scoring"} or re.search(
             r"由(?:招标人|采购人|发包人|业主)(?:负责)?(?:提供|提交|出具)|不适用|无需|无须|不得提供", text)):
         return None
+    if re.search(r"可(?:另行)?(?:附|提供|提交)|允许(?:附|提供|提交)|补充(?:提供|证明|资料|材料)|"
+                 r"(?:其他|相关|有效)企业资质", text) and re.search(
+                 r"企业(?:实力|资质|证照|资格)|(?:公司|企业|投标人|响应人|供应商)基本(?:情况|信息)|开户许可证", text):
+        return {"rule": "supplemental_certificate_compilation", "query_terms": [],
+                "kinds": sorted(_CERTIFICATE_KINDS), "optional_support_only": True}
     if not re.search(r"企业|投标人|响应人|供应商|体系(?:认证|证书)|(?:质量|环境|职业健康安全)管理体系|"
                      r"ISO\s*(?:9001|14001|45001)|防腐蚀施工资质|腐蚀控制.{0,10}(?:资质|证书|资格)",
                      text, re.I):
@@ -1013,7 +1036,7 @@ def _rank_assemblies(groups, request, requirement, relevance_context):
         terms = _performance_terms(request["original_text"], requirement.get("reference_keywords", []), relevance_context)
         performance.sort(key=lambda group: _performance_rank(group, terms))
     audits = sorted((group for group in groups if group["proof_kind"] == "financial_audit_report"),
-                    key=lambda group: (_group_year(group, "审计年度"), group["group_id"]))
+                    key=lambda group: (-_group_year(group, "审计年度"), group["group_id"]))
     return [*audits, *performance, *(group for group in groups if group["proof_kind"] != "financial_audit_report"
                                     and not _registered_performance(group, request))]
 
@@ -1025,12 +1048,12 @@ def _performance_terms(text, keywords, context):
 
 def _performance_rank(group, terms):
     kinds = _group_kinds(group)
-    acceptance = "performance_acceptance" in kinds or any(
-        hit["proof_kind"] == "performance_acceptance" for row in group["read_text_basis"]
-        if not row.get("candidate_only") for hit in row["hits"])
+    verified_acceptance = any(hit["proof_kind"] == "performance_acceptance" for row in group["read_text_basis"]
+                              if not row.get("candidate_only") for hit in row["hits"])
+    acceptance = "performance_acceptance" in kinds or verified_acceptance
     complete = "performance_contract" in kinds and acceptance and group["source_bound"] and group["bundle_complete"]
     text = _normal(" ".join([group["title"], *group.get("maintained_notes", [])]))
-    return (not complete, -sum(term in text for term in terms), group["group_id"])
+    return (-sum(term in text for term in terms), not (complete and verified_acceptance), not complete, group["group_id"])
 
 
 def _cap_performance_assembly(assembly, queries, requirements, groups, relevance_context):

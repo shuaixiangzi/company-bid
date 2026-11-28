@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from .slots import has_fill_marker
+from .source_format_contracts import negative_fill_instruction
 
 
 _BIDDER = r"(?:投标人|响应人|供应商)(?:名称|全称)?|单位名称|公司名称"
@@ -28,14 +29,17 @@ _PROFILE_ALIASES = {
     "registered_capital": ("注册资本", "注册资金", "registered_capital"),
     "unified_social_credit_code": ("统一社会信用代码", "unified_social_credit_code"),
     "bank_name": ("开户银行", "开户行", "开户银行名称", "银行名称", "bank_name"),
-    "bank_account": ("银行账号", "开户账号", "银行账户", "bank_account"),
+    "bank_account": ("银行账号", "银行帐号", "开户账号", "银行账户", "账号", "帐号", "bank_account"),
 }
 _BLANK = r"[ \t　_＿]*[_＿][ \t　_＿]*"
 _BUYER = r"(?:招标人|采购人)(?:名称|全称)?"
 _PROJECT = r"(?:招标|采购)?项目名称"
-_TENDER_INLINE = re.compile(rf"(?:{_BLANK})?[（(](?P<label>{_PROJECT}|{_BUYER})[）)]")
+PROJECT_NUMBER_LABEL = r"(?:项目|招标|采购|询比|文件)编号"
+TENDER_FORM_FIELDS = frozenset({"project_name", "project_number", "purchaser_name"})
+_ESTABLISHED_DATE = re.compile(r"\s*成立(?:时间|日期)[：:](?P<blank>[ \t　_＿]*年[ \t　_＿]*月[ \t　_＿]*日)\s*")
+_TENDER_INLINE = re.compile(rf"(?:{_BLANK})?[（(](?P<label>{_PROJECT}|{PROJECT_NUMBER_LABEL}|{_BUYER})[）)]")
 _ADDRESSEE = re.compile(rf"\s*(?:致\s*)?(?P<slot>(?:{_BLANK})?[（(]{_BUYER}[）)])\s*[：:]")
-_PROFILE_FORM = re.compile(r"(?:投标人|响应人|供应商)(?:基本情况|基本信息|企业概况)(?:表)?")
+_PROFILE_FORM = re.compile(r"(?:投标人|响应人|供应商|公司|企业)(?:基本情况|基本信息|企业概况|概况)(?:表)?")
 _COMMITMENT_FORM = re.compile(r"[^。；！？]{0,24}承诺(?:函|书)(?:[（(](?:格式自拟|自拟格式)[）)])?")
 _COMPANY_INLINE = rf"(?:{_BLANK})?[（(](?:{_BIDDER})[）)]|{_BLANK}"
 _REP_INLINE = rf"(?:{_BLANK})?[（(](?:姓名|{_REPRESENTATIVE})[）)]|{_BLANK}"
@@ -48,7 +52,7 @@ _PENDING_INLINE = re.compile(
     rf"(?:委托|授权|受托人|(?:委托|授权)?代理人(?:姓名)?|被授权人|工期|[大小]写|报价|金额)"
     rf"\s*[：:]?\s*(?P<blank>{_BLANK}(?:[（(](?:代理人姓名|受托人姓名)[）)])?)")
 _INLINE_FIELDS = {alias: field for field, aliases in _PROFILE_ALIASES.items()
-                  for alias in aliases if alias not in {"地址", "法人代表"} and alias.isascii() is False}
+                  for alias in aliases if alias not in {"地址", "法人代表", "账号", "帐号"} and alias.isascii() is False}
 _INLINE_LABEL = "|".join(sorted(_INLINE_FIELDS, key=len, reverse=True))
 _INLINE_PROFILE = re.compile(
     rf"(?:(?:^|(?<=[，,；;。\s])|(?<=本公司)|(?<=本单位)|(?<=本企业)|(?<=我公司)|(?<=投标人))"
@@ -81,6 +85,8 @@ def bidder_form_slot(text, address_owned=None, *, identity_form=False, letter=Fa
         field = "purchaser_name"
     elif re.fullmatch(_PROJECT, label):
         field = "project_name"
+    elif re.fullmatch(PROJECT_NUMBER_LABEL, label):
+        field = "project_number"
     elif re.fullmatch(_BIDDER, label):
         field = "company_name"
     elif re.fullmatch(_REPRESENTATIVE, label) and not match["sign"] and address_owned is not False:
@@ -100,6 +106,8 @@ def bidder_form_slot(text, address_owned=None, *, identity_form=False, letter=Fa
 def bidder_form_slots(text, address_owned=None, *, identity_form=False, authorization=False,
                       letter=False, cover=False, profile=False, prescribed=False):
     """Locate nonoverlapping source slots, preserving printed text around each fill."""
+    if negative_fill_instruction(text):
+        return []
     buyer = _ADDRESSEE.match(text) if letter or prescribed else None
     if buyer and not text[buyer.end():].strip():
         return [(*buyer.span("slot"), "purchaser_name", False)]
@@ -114,6 +122,8 @@ def bidder_form_slots(text, address_owned=None, *, identity_form=False, authoriz
                 # A bare lot label on the title line denotes a second slot.
                 slots.append((project.end(), project.end(), "unselected_lot", False))
             return slots
+    if identity_form and address_owned is not False and (date := _ESTABLISHED_DATE.fullmatch(text)):
+        return [(*date.span("blank"), "established_date", False)]
     single = bidder_form_slot(text, address_owned, identity_form=identity_form, letter=letter or prescribed)
     if single is not None:
         return [single]
@@ -124,7 +134,7 @@ def bidder_form_slots(text, address_owned=None, *, identity_form=False, authoriz
             if buyer and match.end() == buyer.end("slot"):
                 slots.append((*buyer.span("slot"), "purchaser_name", False))
             else:
-                slots.append((*match.span(), "project_name" if re.fullmatch(_PROJECT, label) else "purchaser_name", False))
+                slots.append((*match.span(), tender_form_field(label), False))
     if identity_form or authorization or letter or profile:
         for match in _IDENTITY_CLAUSE.finditer(text):
             before = text[:match.start()].rstrip()
@@ -159,7 +169,7 @@ def form_replacements(text, slots, values):
     for start, end, field, signing in slots:
         if field in values:
             fills.append((start, end, values[field] + (" " if signing else "")))
-        elif field == "project_name":
+        elif field in {"project_name", "project_number"}:
             continue  # Preserve the original line when the tender identity is unresolved.
         elif field == "unselected_lot":
             if "project_name" in values:
@@ -190,8 +200,9 @@ def frozen_bidder_values(facts, sources, company_name):
 
 
 def frozen_tender_form_values(facts, sources):
+    facts = tuple(facts)
     values = {}
-    for label in ("project_name", "purchaser_name"):
+    for label in sorted(TENDER_FORM_FIELDS):
         matches = {fact["value"] for fact in facts if fact["label"] == label
                    and fact["source_refs"] and all(sources.get(ref, {}).get("kind") == "tender"
                        and sources[ref].get("provenance") in {"original", "synthetic"} for ref in fact["source_refs"])}
@@ -214,6 +225,15 @@ def bidder_profile_form(title):
     return bool(_PROFILE_FORM.fullmatch(format_key(title)))
 
 
+def historical_record_form(title):
+    from .response_outline import format_key
+
+    key = format_key(title)
+    return bool(not _COMMITMENT_FORM.fullmatch(key) and re.search(
+        r"历史(?:项目|工程|业绩)|类似(?:项目|工程|业绩)|(?:近年|已完成|在建|新承接).{0,12}(?:项目|工程|业绩)|"
+        r"业绩(?:材料|统计|汇总|一览|证明|情况)|简历", key))
+
+
 def commitment_form(title):
     from .response_outline import format_key
 
@@ -224,6 +244,8 @@ def tender_form_field(label):
     label = re.sub(r"\s+", "", label).rstrip("：:")
     if re.fullmatch(_PROJECT, label):
         return "project_name"
+    if re.fullmatch(PROJECT_NUMBER_LABEL, label):
+        return "project_number"
     if re.fullmatch(_BUYER, label):
         return "purchaser_name"
     return None

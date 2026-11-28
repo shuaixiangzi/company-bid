@@ -8,7 +8,8 @@ from .storage import digest
 from .slots import has_fill_marker
 from .material_matching import _CERTIFICATE_KINDS
 from .response_outline import (bidder_letter_echo, bill_of_quantities_child, chapter_topic, cover_heading,
-                               format_key, format_keys, heading_or_pending, table_header_heading)
+                               format_key, format_keys, heading_or_pending, table_header_heading,
+                               chapter_number, display_response_heading, technical_appendix_number)
 from .writing_plan import _clean_writing_title
 
 
@@ -25,7 +26,7 @@ _SELF_DRAFT = re.compile(r"(?:格式\s*(?:自制|自拟)|承诺[书函]|情况�
 _SIGNATURE = re.compile(r"[（(](?:签[字章名署]|盖(?:单位|公)?章)(?:或(?:签[字章名署]|盖(?:单位|公)?章))?[）)]|"
                         r"(?:签[字章名署]|盖章|用印|项目名称|投标人|响应人)\s*[：:]\s*$|年\s*月\s*日\s*$")
 _PROOF_DESTINATIONS = {
-    "enterprise": (r"(?:投标人|响应人|供应商|企业)?基本情况(?:表)?", r"(?:资质|资格)(?:审查|证明|要求)?(?:资料|材料|表)"),
+    "enterprise": (r"(?:投标人|响应人|供应商|公司|企业)?基本(?:情况|信息)(?:表)?", r"(?:资质|资格)(?:审查|证明|要求)?(?:资料|材料|表)"),
     "financial": (r"(?:近.{1,6})?财务(?:状况|情况|报表)(?:表|资料|材料)?", r"(?:近.{1,6})?财务审计(?:资料|材料|报告)?"),
     "performance": (r"(?:近年|近.{1,6}年)?(?:已?完成的?)?类似(?:项目|工程)(?:业绩|情况)?(?:表|资料|材料)?",
                     r"(?:企业|投标人|响应人)?业绩(?:情况|统计|一览|证明)?(?:表|资料|材料)?"
@@ -38,7 +39,7 @@ _TECHNICAL_CHAPTER = re.compile(r"(?:(?:项目管理及)?技术(?:方案|标(?:�
 _QUALIFICATION_CHAPTER = re.compile(r"(?:资格审查|资格证明|资格)(?:资料|材料|文件)")
 _QUALIFICATION_PREFACE = re.compile(r"(?:投标人|响应人|供应商)?资格(?:条件|要求)")
 _REVIEW_INDEX = re.compile(r"(?:(?:初步|详细|初审|详审)?评审(?:应答|索引)|评标索引)表")
-_TECHNICAL_APPENDIX = re.compile(r"^附表[一二三四五六七八九十百零〇\d]+(?:[：:.．、\s]*.*)$")
+_GUARANTEE_OPTION = re.compile(r"保函|电汇|转账|保证保险|银行汇款|银行保函")
 _COMMITMENT_STUB = re.compile(r"自拟承诺待补(?:[（(]原件第(?P<page>\d+)页[，,]\s*第\d+项[）)])?$")
 
 
@@ -403,7 +404,11 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             for rid in section["requirement_refs"])
         preserve = (preserve_grounded or backbone_ids) and section["render_body"] and (has_output or keep_original
             or any(rid.startswith("R-REVIEW-") for rid in section["requirement_refs"]))
-        if old_role == "review":
+        contract_review = (preserve_grounded and not chapter and not has_output and
+                           "原文与待核事项" in section["title"] and
+                           all(text.startswith(("合同条款", "合同原文")) for text in texts))
+        if old_role == "review" or contract_review:
+            section["document_role"] = "review"
             review.append(section)
         elif sid in format_echoes or is_format_navigation or review_quote or (
                 table_header_heading(section["title"]) and not has_output):
@@ -517,8 +522,14 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
 
     if len(qualification) == 1:
         for section in main[:]:
-            if (section is not qualification[0] and section["level"] == 1 and
-                    re.match(r"财务(?:要求|条件|状况|情况|审计)", format_key(section["title"]))):
+            key = format_key(section["title"])
+            if section is qualification[0]:
+                continue
+            financial_clause = re.match(r"财务(?:要求|条件)[：:]", key)
+            if financial_clause and section["section_id"] not in formal_ids:
+                section["title"] = display_response_heading(section["title"])
+            if financial_clause or re.match(r"关联关系(?:说明|情况)", key) or (
+                    section["level"] == 1 and re.match(r"财务(?:状况|情况|审计)", key)):
                 nest(section, qualification[0])
 
     # Move stray non-format contract subclauses (e.g. "4.4 乙方开户银行...") out of top-level H1s.
@@ -535,19 +546,21 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
 
     if technical:
         latest_technical = None
-        current_chapter = None
+        top_level = None
         for section in main[:]:
             tasks = section["writing_tasks"]
-            if _TECHNICAL_APPENDIX.match(format_key(section["title"])):
-                if current_chapter not in technical or section["level"] == 1:
-                    nest(section, latest_technical or technical[0])
-                else:
-                    section.update(level=min(3, current_chapter["level"] + 1), start_on_new_page=False)
+            if technical_appendix_number(section["title"]):
+                if section["section_id"] not in formal_ids:
+                    section["title"] = display_response_heading(section["title"])
+                target = latest_technical or technical[0]
+                if top_level is not target or section["level"] != 2:
+                    nest(section, target)
+                section.update(level=2, start_on_new_page=False)
                 continue
             if section["level"] == 1:
-                current_chapter = section
-                if section in technical:
-                    latest_technical = section
+                top_level = section
+            if section in technical:
+                latest_technical = section
             if (len(technical) == 1 and section["section_id"] not in formal_ids and tasks and all(
                     known[rid]["category"] == "technical" for task in tasks for rid in task["requirement_refs"])):
                 nest(section, technical[0])
@@ -824,6 +837,31 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                 grouped_review.append({"from_section_id": section["section_id"], "to_section_id": owner["section_id"],
                                        "requirement_refs": section["requirement_refs"]})
         review = saved_review
+    guarantee_groups = {}
+    for section in arranged:
+        title = format_key(section["title"])
+        number = chapter_number(section["title"])
+        if section["level"] == 1 and number and "保证金" in title and _GUARANTEE_OPTION.search(title):
+            guarantee_groups.setdefault(number, []).append(section)
+    for number, options in guarantee_groups.items():
+        methods = {_GUARANTEE_OPTION.search(option["title"])[0] for option in options}
+        if len(methods) < 2:
+            continue
+        parent = create(["guarantee-options", number], f"{number}、投标保证金（适用方式待经办确认）",
+                        [rid for option in options for rid in option["requirement_refs"]])
+        position = arranged.index(options[0])
+        branches = []
+        for option in options:
+            index = arranged.index(option)
+            end = next((i for i in range(index + 1, len(arranged)) if arranged[i]["level"] == 1), len(arranged))
+            branches.extend(arranged[index:end])
+        overlapping = {branch["section_id"] for branch in branches}
+        arranged[:] = [section for section in arranged if section["section_id"] not in overlapping]
+        for branch in branches:
+            branch.update(level=min(3, branch["level"] + 1), start_on_new_page=False)
+        arranged[position:position] = [parent, *branches]
+        marker(parent, parent["requirement_refs"], "投标保证金适用方式待确认",
+               "招标指定格式提供多种保证金方式。", "按实际办理方式保留对应表式并核对凭证、签署和递交条件。")
     arranged, grouped_commitments = _consolidate_commitments(arranged, details, blocks, issues)
     sections[:] = [*arranged, *review]
     return {"rule": "explicit_response_review_organization_v1", "role_changes": changes,

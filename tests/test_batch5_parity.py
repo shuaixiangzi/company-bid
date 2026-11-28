@@ -57,11 +57,11 @@ def test_prescribed_cover_and_both_inline_identity_forms(tmp_path):
     first = next(p for p in doc.paragraphs if "标段施工招标" in p.text)
     assert first.text == "设备维护工程 【待补】 标段施工招标"
     assert first.alignment == WD_ALIGN_PARAGRAPH.CENTER
-    assert {run.font.size.pt for run in first.runs} == {18}
+    assert {run.font.size.pt for run in first.runs} == {16}
     assert any(run.underline for run in first.runs) and all(run.bold for run in first.runs)
-    assert paragraphs["投 标 文 件"].runs[0].font.size.pt == 34
+    assert paragraphs["投 标 文 件"].runs[0].font.size.pt == 26
     bidder = next(p for p in doc.paragraphs if p.text.startswith("投标人：虚构测试公司"))
-    assert any(run.underline and run.font.size.pt == 16 for run in bidder.runs)
+    assert any(run.underline and run.font.size.pt == 14 for run in bidder.runs)
     assert not doc.sections[0]._sectPr.xpath("./w:pgNumType")
     assert "合成设施运营公司：" in paragraphs
     assert "本人合成代表系虚构测试公司的法定代表人。" in paragraphs

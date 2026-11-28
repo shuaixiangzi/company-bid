@@ -53,7 +53,7 @@ def checked_commitment_partition(prepared, config, provenance=None):
              and config["schema_version"] == SCHEMA_VERSION and config["profile"] == PROFILE, "CONFIG_INVALID")
     expected = commitment_allowlist(prepared)
     _require(len(expected) == 2 and config["allowed_units"] == expected, "ALLOWLIST_CHANGED")
-    tasks = plan_commitment_tasks(prepared)
+    tasks = plan_commitment_tasks(prepared, source_drafts=False)
     current = {task.unit_id: (section, task) for section in PreparedBid.model_validate(prepared).sections
                for task in section.writing_tasks}
     for sid, task in tasks.items():

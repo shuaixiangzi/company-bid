@@ -170,7 +170,7 @@ def validate_native_format(spec, fixed, tables, sources, facts, *, title=None, i
     for binding in spec.bindings:
         fact = facts.get(binding.fact_id)
         aliases = ({"公司名称", "投标人名称", "响应人名称", "供应商名称"} if binding.label == "company_name" else
-                   {"项目编号"} if binding.label == "project_number" else {"项目名称"})
+                   {"项目编号", "project_number"} if binding.label == "project_number" else {"项目名称"})
         if (binding.fixed_index not in members or members[binding.fixed_index] != binding.source_block_id or
                 negative_fill_instruction(binding.before_text) or
                 fact is None or fact.label not in aliases or fact.value != binding.replacement or
@@ -178,7 +178,7 @@ def validate_native_format(spec, fixed, tables, sources, facts, *, title=None, i
                 fact.source_refs != binding.fact_source_refs):
             raise ValueError("native fill must retain its exact permitted identity fact")
         if binding.label == "project_number" and (not is_v2 or not fact.value.strip() or
-                len({item.value for item in facts.values() if item.label == "项目编号"}) != 1):
+                len({item.value for item in facts.values() if item.label in {"项目编号", "project_number"}}) != 1):
             raise ValueError("native project number needs one explicit fact value in v2")
         tail = binding.before_text[binding.end:]
         company_slot = (not binding.original.strip(" _＿\t") and

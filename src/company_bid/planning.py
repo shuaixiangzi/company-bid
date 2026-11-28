@@ -43,7 +43,7 @@ from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 from .writing_plan import _clean_writing_title
 
 
-PLANNING_VERSION = "bid-plan-v36"
+PLANNING_VERSION = "bid-plan-v37"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -196,20 +196,24 @@ def _attachment_candidates(detail: dict, attachments: list, material_report: dic
 
 def _mount_supplemental_certificates(sections, requirements, inventory, material_report, attachments, issue):
     """Keep supporting certificates in the qualification chapter, even for writing requirements."""
-    from .material_matching import _STANDARD_TERMS, _SUPPLEMENTAL_CERTIFICATES
+    from .material_matching import _CERTIFICATE_KINDS, _PERSON_QUALIFICATION, inactive_certificate
     from .response_outline import chapter_topic
+    from .bidder_form_slots import bidder_profile_form
 
-    controlled_types = {*_STANDARD_TERMS.values(), *_SUPPLEMENTAL_CERTIFICATES.values(),
-                        "corrosion_control_design_qualification"}
+    controlled_types = _CERTIFICATE_KINDS
     registered = {group["group_id"] for group in material_report.get("proof_groups", [])
-                  if group.get("registered_category") == "qualification_certificate" and
+                  if group.get("can_assemble") and group.get("registered_category") == "qualification_certificate" and
                   ({group["proof_kind"], *group.get("secondary_kinds", [])} & controlled_types)}
     candidates = [row for row in material_report["assembly_candidates"]
                   if row["basis"]["rule"] == "supplemental_certificate_compilation" or row["group_id"] in registered]
     if not candidates:
         return []
     destination = None
-    for label in (r"(?:资格审查|资格证明|资质)(?:资料|材料|文件)", r"其他(?:资料|材料)"):
+    profiles = [section for section in sections if section["render_body"] and
+                section.get("document_role", "response") == "response" and bidder_profile_form(section["title"])]
+    if len(profiles) == 1:
+        destination = profiles[0]
+    for label in (() if destination else (r"(?:资格审查|资格证明|资质)(?:资料|材料|文件)", r"其他(?:资料|材料)")):
         found = [s for s in sections if s["level"] == 1 and s["render_body"] and
                  s.get("document_role", "response") == "response" and re.fullmatch(label, chapter_topic(s["title"]))]
         if len(found) == 1:
@@ -229,7 +233,11 @@ def _mount_supplemental_certificates(sections, requirements, inventory, material
     moves, new_refs = [], []
     for row in candidates:
         rid = row["requirement_id"]
-        if rid not in known or not all(aid in assets for aid in row["attachment_ids"]):
+        if (rid not in known or not all(aid in assets for aid in row["attachment_ids"]) or any(
+                inactive_certificate(assets[aid].get("title"), assets[aid].get("description"), assets[aid].get("status"))
+                for aid in row["attachment_ids"])):
+            continue
+        if _PERSON_QUALIFICATION.search(known[rid]["text"]):
             continue
         changed = False
         for aid in row["attachment_ids"]:
@@ -389,18 +397,20 @@ def _bidder_profile_grid_fills(rows, merges, covered, facts, values, sources):
                     for k in range(c)):
                 field = "legal_representative"
             target = c + widths.get((r, c), 1)
-            if (field in verified and target < len(row) and (r, target) not in covered and
-                    whole_cell_slot(row[target]) and
-                    (target + widths.get((r, target), 1) == len(row) or
-                     not whole_cell_slot(row[target + widths.get((r, target), 1)]))):
+            if (field in verified and (r, c) not in covered and target < len(row) and
+                    (r, target) not in covered and whole_cell_slot(row[target])):
+                if field == "legal_representative" and any(
+                        re.sub(r"\s+", "", value).rstrip("：:") == "姓名" for value in row[target + 1:]):
+                    continue
                 fills[r, target] = verified[field]
     return fills
 
 
-def _tender_form_grid_fills(rows, merges, covered, tender_facts):
+def _tender_form_grid_fills(rows, merges, covered, tender_facts, *, historical=False):
     from .bidder_form_slots import tender_form_field
 
-    verified = {fact["label"]: fact["fact_id"] for fact in tender_facts}
+    verified = {fact["label"]: fact["fact_id"] for fact in tender_facts
+                if not historical or fact["label"] == "project_name"}
     spans = {(item["row"], item["column"]): item["col_span"] for item in merges}
     fills = {}
     for r, row in enumerate(rows):
@@ -408,8 +418,7 @@ def _tender_form_grid_fills(rows, merges, covered, tender_facts):
             target = c + spans.get((r, c), 1)
             if (field := tender_form_field(label)) in verified and target < len(row) and (r, target) not in covered:
                 value = row[target]
-                if whole_cell_slot(value) and (target + spans.get((r, target), 1) == len(row) or
-                        not whole_cell_slot(row[target + spans.get((r, target), 1)])):
+                if (r, c) not in covered and whole_cell_slot(value):
                     fills[r, target] = verified[field]
     return fills
 
@@ -2262,7 +2271,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         source_map = {item["source_id"]: item for item in sources}
         facts = _fact_index(manifest, limited_tender_scope=bool(parsed.get("coverage", {}).get("diagnostic_pdf_range")))
         from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, bidder_profile_form,
-                                        frozen_bidder_values)
+                                        frozen_bidder_values, historical_record_form, TENDER_FORM_FIELDS)
         polish_forms = config.get("organize_response", degrade)
         bidder_values = frozen_bidder_values(facts, source_map, manifest["company"]["name"]) if polish_forms else {}
         fact_map = {fact["fact_id"]: fact for fact in facts}
@@ -2299,13 +2308,21 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 sources.append(item)
             return source_id
 
-        tender_identity_facts = []
-        if polish_forms:
-            from .project_identity import derive_tender_form_identity
-            tender_identity_facts, tender_identity_report = derive_tender_form_identity(parsed, manifest, scoped_source, document_map)
-            bidder_values.update({fact["label"]: fact["value"] for fact in tender_identity_facts})
-            fact_map.update({fact["fact_id"]: fact for fact in tender_identity_facts})
-            _capture(ctx, "n3-tender-form-identity", tender_identity_report)
+        from .project_identity import derive_project_number, derive_tender_form_identity
+
+        tender_identity_facts, tender_identity_report = derive_tender_form_identity(parsed, manifest, scoped_source, document_map)
+        number_facts, identity_report = derive_project_number(parsed, manifest, facts, scoped_source, degrade=True)
+        tender_identity_facts.extend(number_facts)
+        project = manifest["project"]
+        if project_fact := next((fact for fact in tender_identity_facts if fact["label"] == "project_name"), None):
+            project = {**project, "name": project_fact["value"], "source_refs": project_fact["source_refs"]}
+            for fact in facts:
+                if fact["fact_id"].startswith("F-INPUT-") and fact["label"] == "项目名称":
+                    fact.update(value=project["name"], source_refs=project["source_refs"])
+        bidder_values.update({fact["label"]: fact["value"] for fact in tender_identity_facts})
+        fact_map.update({fact["fact_id"]: fact for fact in tender_identity_facts})
+        _capture(ctx, "n3-project-identity", identity_report)
+        _capture(ctx, "n3-tender-form-identity", tender_identity_report)
 
         context_derivations, source_context_proofs = {}, {}
         for row in format_ledger:
@@ -2504,8 +2521,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 title_slots = bidder_form_slots(chapter["title"], cover=True) if polish_forms else []
                 if polish_forms and (has_fill_marker(chapter["title"]) or any(
                         field not in bidder_values for _, _, field, _ in title_slots)):
-                    issue(section, refs, "封面标题字段待填写", "保留原件标题及填空位置。",
-                          "逐项核对本次项目和标段，按指定格式填写已确认的信息。")
+                    if any(field == "project_name" and field in bidder_values for _, _, field, _ in title_slots):
+                        issue(section, refs, "封面标段或签章待确认", "项目名称已由招标原件确认，保留标段与签署位置。",
+                              "选定本次投标标段，核对封面签署人、盖章及日期后按原格式办理。")
+                    else:
+                        issue(section, refs, "封面标题字段待填写", "保留原件标题及填空位置。",
+                              "逐项核对本次项目和标段，按指定格式填写已确认的信息。")
             section_formats[section["section_id"]] = chapter["status"]
             assigned.update(refs)
             self_authored = chapter.get("self_authored_scope")
@@ -2543,6 +2564,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 for block in body_blocks)
             company_form = polish_forms and bidder_form(chapter["title"], cover=section["section_id"] == prescribed_cover_section_id,
                                                        parent_title=parent_title)
+            historical_form = historical_record_form(chapter["title"])
             bidder_address = True if (section["section_id"] == prescribed_cover_section_id or
                                       bidder_profile_form(chapter["title"])) else None
             for block_id in chapter["content_block_ids"]:
@@ -2576,13 +2598,15 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         continue
                     section["fixed_content"].append({"kind": "paragraph", "text": block["text"], "source_refs": [source_ref]})
                     slots = []
-                    if company_form:
+                    if polish_forms and not historical_form:
                         bidder_address = bidder_address_context(block["text"], bidder_address)
                         slots = bidder_form_slots(block["text"], bidder_address,
                             identity_form="身份证明" in chapter["title"], authorization="授权委托书" in chapter["title"],
                             letter=bool(re.search(r"投标函|响应函", chapter["title"])),
                             cover=section["section_id"] == prescribed_cover_section_id,
                             profile=bidder_profile_form(chapter["title"]), prescribed=True)
+                        if not company_form:
+                            slots = [slot for slot in slots if slot[2] in TENDER_FORM_FIELDS]
                     cover_blank = (chapter.get("source_role") == "prescribed_cover" and (
                         re.fullmatch(r"[^：:\n]{1,60}[：:]\s*", block["text"]) or
                         re.fullmatch(r"\s*年\s*月\s*日\s*", block["text"]) or "盖单位章" in block["text"]))
@@ -2605,8 +2629,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     table_owners[block_id] = section["section_id"]
                     rows, merges, covered = _raw_grid(block)
                     fills, report = _table_mapping(ctx, block, facts, source_map, manifest.get("source_roles", {}), call_json, config)
-                    if company_form:
-                        fills.update(_tender_form_grid_fills(rows, merges, covered, tender_identity_facts))
+                    if polish_forms:
+                        fills.update(_tender_form_grid_fills(rows, merges, covered, tender_identity_facts,
+                                                              historical=historical_form))
                     if polish_forms and bidder_profile_form(chapter["title"]):
                         fills.update(_bidder_profile_grid_fills(rows, merges, covered, facts, bidder_values, source_map))
                     fills, guard = _guard_historical_table_fills(block, blocks, fills, fact_map, manifest,
@@ -2617,10 +2642,14 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     mapping_pending = {tuple(target) for decision in report["mapping_units"]
                                        for target in decision.get("pending_targets", [])}
                     table_id = _id("TABLE-", [block["source_id"], block_id])
+                    from .slots import structural_total_slots
+
+                    repeat = _table_header_rows(block, rows, merges, chapter["title"])
+                    structural_blanks = structural_total_slots(rows, repeat)
                     cells = [[{"text": text, "fact_refs": [], "issue_refs": []} for text in row] for row in rows]
                     for r, row in enumerate(rows):
                         for c, text in enumerate(row):
-                            if (r, c) in covered:
+                            if (r, c) in covered or (r, c) in structural_blanks:
                                 continue
                             if (r, c) in fills:
                                 fact = fact_map[fills[(r, c)]]
@@ -2629,9 +2658,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                 deferred_table_issues.append({"table_id": table_id, "row": r, "column": c,
                                     "requirement_refs": refs, "guard": blocked[(r, c)]})
                             elif whole_cell_slot(text) or has_fill_marker(text):
-                                if company_form and text.strip():
+                                if polish_forms and not historical_form and text.strip():
                                     text_slots = bidder_form_slots(text, bidder_address, prescribed=True)
-                                    if text_slots and all(field in {"project_name", "purchaser_name"} and field in bidder_values
+                                    if text_slots and all(field in TENDER_FORM_FIELDS and field in bidder_values
                                                           for _, _, field, _ in text_slots):
                                         continue
                                 reason = ("原表字段与空白格的对应建议未通过原文标签校验。" if (r, c) in mapping_pending
@@ -2639,7 +2668,6 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                 marker_id = issue(section, refs, f"{chapter['title']}原表第{r + 1}行第{c + 1}列待填写",
                                                   reason, "补充本项目明确输入；保持原表标签、单位和行列结构。")
                                 cells[r][c] = {"text": text, "fact_refs": [], "issue_refs": [marker_id]}
-                    repeat = _table_header_rows(block, rows, merges, chapter["title"])
                     tables.append({"table_id": table_id, "section_id": section["section_id"], "title": chapter["title"],
                                    "columns": [f"C{i + 1}" for i in range(len(rows[0]))], "rows": cells,
                                    "source_refs": [source_ref], "requirement_refs": refs, "merges": merges,
@@ -3256,6 +3284,36 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             source_findings.extend(ocr_review_findings(parsed["documents"], offset=len(source_findings)))
             _capture(ctx, "n3-format-review-dispositions", {"status": "ok_with_issues" if source_findings else "ok",
                                                           "findings": source_findings})
+        from .response_outline import evaluation_category
+
+        evaluation_by_block = {}
+        for zone in (document_map or {}).get("document_zones", []):
+            if zone["zone_role"] != "evaluation_scoring":
+                continue
+            first, last = blocks[zone["start_block_id"]], blocks[zone["end_block_id"]]
+            category = None
+            for block in sorted((block for block in blocks.values() if block["source_id"] == first["source_id"]
+                                 and first["ordinal"] <= block["ordinal"] <= last["ordinal"]),
+                                key=lambda block: block["ordinal"]):
+                if block["kind"] == "paragraph":
+                    heading = block["text"].strip()
+                    if len(heading) <= 36:
+                        category = evaluation_category(heading) or category
+                evaluation_by_block[block["block_id"]] = category
+
+        for requirement in requirements:
+            detail = details.get(requirement["requirement_id"], {})
+            cited = [evaluation_by_block[key] for citation in detail.get("citations", ())
+                     for key in citation.get("block_ids") or [citation["block_id"]] if key in evaluation_by_block]
+            groups = set(filter(None, cited))
+            if cited and not groups:
+                category = evaluation_category(requirement["text"])
+                if category is None:
+                    category = {"technical": "technical", "commercial": "commercial",
+                                "qualification": "preliminary"}.get(requirement["category"])
+                groups = {category} if category else set()
+            if len(groups) == 1:
+                requirement["evaluation_category"] = groups.pop()
         response_organization = {}
         if config.get("organize_response", degrade):
             from .response_organization import organize_response
@@ -3331,27 +3389,43 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         native_formats = {}
         facts.extend(tender_identity_facts)
         if config.get("native_response_formats", False):
-            # Paragraph identity fills are separate from the already-frozen
-            # table mapping requests. Do not expand unrelated model inputs.
-            from .project_identity import derive_project_number
-            identity_facts, identity_report = derive_project_number(parsed, manifest, facts, scoped_source)
-            facts.extend(identity_facts)
-            _capture(ctx, "n3-project-identity", identity_report)
             from .source_format import recover_source_formats
             layout_review = {"degrade": True, "issue": issue, "issues": issues, "safe_skips": safe_skips} if degrade else {}
             native_formats = recover_source_formats(ctx, sections, planned_formats, blocks, source_map, tables, facts,
-                                                   manifest, scoped_source, **layout_review)
+                                                   {**manifest, "project": project}, scoped_source, **layout_review)
         output_values = {"input_kind": "automatic", "synthetic": manifest.get("synthetic", False),
-                    "project": manifest["project"], "company": manifest["company"], "sources": sources, "facts": facts,
+                    "project": project, "company": manifest["company"], "sources": sources, "facts": facts,
                     "requirements": requirements, "attachments": attachments, "issues": issues,
                     "source_context_proofs": list(source_context_proofs.values()),
                     "review_actions": review_actions, "prescribed_cover_section_id": prescribed_cover_section_id,
                     "reference_excerpts": references, "style": manifest.get("style", {}), "sections": sections, "tables": tables,
                     "preparation_note": manifest.get("preparation_note") or "系统依据冻结招标原文及固定公司资料自动编排；缺项按编号保留。"}
         commitment_plan = {"status": "disabled", "tasks": [], "issue_changes": []}
-        if config.get("draft_source_commitments", False):
+        if degrade and config.get("draft_source_commitments", True):
+            from .commitment_planning import plan_commitment_tasks
+
+            drafts = plan_commitment_tasks(output_values, source_drafts=True)
+            commitment_plan["status"] = "planned_pending_company_confirmation" if drafts else "no_matching_source_formats"
+            for section in sections:
+                if (draft := drafts.get(section["section_id"])) is None:
+                    continue
+                section["fixed_content"] = [{"kind": "paragraph", "text": paragraph, "source_refs": draft["source_refs"]}
+                                            for paragraph in draft["paragraphs"]]
+                section["source_refs"] = draft["source_refs"]
+                for item in issues:
+                    if item["section_id"] == section["section_id"] and item["title"] == "本章节完整响应正文待补":
+                        before = copy.deepcopy(item)
+                        item.update(title="拟承诺待公司确认并签章", severity="warning",
+                            reason="本章附依据冻结招标条款生成的待确认草稿。",
+                            action="核对全部适用条款、拟承诺内容和实际履约安排，确认后办理签署。")
+                        commitment_plan["issue_changes"].append({"before": before, "after": copy.deepcopy(item)})
+                commitment_plan["tasks"].append({"section_id": section["section_id"],
+                    "operation": "source_bound_draft", "requirement_refs": draft["requirement_refs"],
+                    "draft_sha256": _hash(draft), "company_confirmation": "pending",
+                    "satisfaction_status": "not_determined"})
+        elif config.get("draft_source_commitments", False):
             from .commitment_planning import plan_commitment_tasks, commitment_nonwriting_heading_refs
-            tasks = plan_commitment_tasks(output_values)
+            tasks = plan_commitment_tasks(output_values, source_drafts=False)
             nonwriting_headings = commitment_nonwriting_heading_refs(output_values)
             commitment_plan["status"] = "planned_pending_company_confirmation" if tasks else "no_matching_source_formats"
             for section in sections:
@@ -3377,10 +3451,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         action="核对本章拟承诺与完整招标条款、原合同留空范围及实际履约安排，确认后填写授权人和日期并签章。")
                     commitment_plan["issue_changes"].append({"before": before, "after": copy.deepcopy(item)})
         project_constraints = plan_project_constraints(parsed, planned_requirements, manifest, sections)
-        if config.get("draft_source_commitments", False):
+        if commitment_plan["status"] != "disabled":
             final_tasks = {task["unit_id"]: task for section in sections for task in section["writing_tasks"]}
             for row in commitment_plan["tasks"]:
-                row["task_sha256"] = _hash(final_tasks[row["unit_id"]])
+                if "unit_id" in row:
+                    row["task_sha256"] = _hash(final_tasks[row["unit_id"]])
             _capture(ctx, "n3-commitment-writing-plan", commitment_plan)
         _capture(ctx, "n3-project-constraints", project_constraints)
         _capture(ctx, "n3-outline-grouping", {"producer_version": PLANNING_VERSION,

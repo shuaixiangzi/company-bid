@@ -148,7 +148,8 @@ def test_form_outline_routes_cover_proof_declaration_and_original_rules(tmp_path
     assert not bid.sections[0]._sectPr.xpath("./w:pgNumType")
     assert [p.text for p in bid.paragraphs if p.style.name == "Title"] == [cover["text"]]
     assert sum(p.text == "投标文件" for p in bid.paragraphs) == 1
-    assert [p.text for p in bid.paragraphs if p.style.name == "Heading 1"] == [qualification["text"], other["text"], supplement.title]
+    assert [p.text for p in bid.paragraphs if p.style.name == "Heading 1"] == [qualification["text"], other["text"]]
+    assert any(p.text == supplement.title and p.style.name == "Normal" for p in bid.paragraphs)
     assert rule["text"] not in [p.text for p in bid.paragraphs], [
         (s.title, s.document_role, b.text) for s in package.sections for b in s.blocks
         if b.kind == "paragraph" and rule["text"] in b.text]

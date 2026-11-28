@@ -1,4 +1,4 @@
-"""Pure source-bound planning of two independent proposed commitment letters.
+"""Pure source-bound planning of proposed commitment letters.
 
 No provider construction, runtime, filesystem, or external calls. Existing
 technical tasks and their prompt remain untouched.
@@ -100,7 +100,87 @@ def _readonly_scope_requirements(prepared, section):
     return selected
 
 
-def plan_commitment_tasks(prepared: PreparedBid | dict) -> dict[str, WritingTask]:
+_LETTER_TITLE = re.compile(r"承诺(?:书|函)")
+_FREE_FORMAT = re.compile(r"格式\s*(?:自拟|自制)|自拟\s*格式")
+_SIGNABLE_TEMPLATE = re.compile(r"我(?:方|公司|单位)\s*(?:承诺|保证|声明)|特此承诺|"
+                                r"(?:盖章|签字|签章)\s*[：:]|年\s*月\s*日")
+_COMMITMENT_TOPICS = (
+    (r"质量|质保|验收", r"质量|质保|验收|返工|复检|整改"),
+    (r"售后|服务|质保", r"售后|维护|保修|质保|验收|技术服务"),
+    (r"施工|技术|安全|履约", r"施工|工序|技术|安全|履约|质量|验收|交付"),
+)
+
+
+def _proposed_clause_action(text):
+    if re.search(r"验收|质量|质保|复验", text):
+        return "拟按条款列明的判据核对质量或验收结果，留存检验与复核记录。"
+    if re.search(r"售后|维护|保修|咨询", text):
+        return "拟依据条款的适用范围和触发条件办理，留存处理和反馈记录。"
+    if re.search(r"施工|工序|技术|检测|安全|交付", text):
+        return "拟按条款对应的实施环节核对条件，记录实施过程和交付结果。"
+    return "办理时核对条款的适用条件，记录执行与复核结果。"
+
+
+def _plan_source_commitment_drafts(prepared):
+    from .bidder_form_slots import frozen_tender_form_values
+
+    sources = {source.source_id: source for source in prepared.sources}
+    identity = frozen_tender_form_values((fact.model_dump() for fact in prepared.facts),
+                                         {ref: item.model_dump() for ref, item in sources.items()})
+    frozen = {item.requirement_id: item for item in prepared.requirements
+              if all(sources[ref].kind == "tender" and sources[ref].provenance in {"original", "synthetic"}
+                     for ref in item.source_refs)}
+    result = {}
+    for section in prepared.sections:
+        if not (section.document_role == "response" and section.render_body
+                and _LETTER_TITLE.search(section.title) and not section.writing_tasks
+                and not section.table_refs and section.native_format is None):
+            continue
+        own = [frozen[ref] for ref in section.requirement_refs if ref in frozen]
+        if not own or any(_SIGNABLE_TEMPLATE.search(block.text or "") for block in section.fixed_content):
+            continue
+        texts = [section.title, *(item.text for item in own), *(block.text or "" for block in section.fixed_content)]
+        if not any(_FREE_FORMAT.search(text) for text in texts) and section.fixed_content:
+            continue
+        useful = [item for item in own if item.text.strip() != section.title.strip()
+                  and not (len(item.text) <= 32 and (_FREE_FORMAT.search(item.text) or _LETTER_TITLE.fullmatch(item.text)))]
+        topics = [pattern for title, pattern in _COMMITMENT_TOPICS if re.search(title, section.title)]
+        if topics:
+            useful.extend(item for item in frozen.values() if item.category == "technical"
+                          and re.search("|".join(topics), item.text))
+        selected = []
+        for item in dict.fromkeys(value.requirement_id for value in useful):
+            value = frozen[item]
+            if value.text not in {prior.text for prior in selected} and len(value.text) <= 1000:
+                selected.append(value)
+            if len(selected) == 8:
+                break
+        if not selected:
+            continue
+        addressee = identity.get("purchaser_name")
+        project = identity.get("project_name", prepared.project.name)
+        number = f"（项目编号：{identity['project_number']}）" if "project_number" in identity else ""
+        intro = [PENDING_LABEL]
+        if addressee:
+            intro.append(f"致：{addressee}")
+        intro.append(f"关于{project}{number}，我方拟依据以下招标条款落实适用义务，经公司确认后签署。")
+        clauses = [f"（{index}）拟落实条款：{item.text}\n{_proposed_clause_action(item.text)}"
+                   for index, item in enumerate(selected, 1)]
+        closing = ["投标人（盖章）：________________", "法定代表人或委托代理人（签字）：________________",
+                   "日期：　　年　　月　　日"]
+        identity_refs = [ref for fact in prepared.facts if identity.get(fact.label) == fact.value
+                         for ref in fact.source_refs if sources[ref].kind == "tender"]
+        result[section.section_id] = {
+            "paragraphs": [*intro, *clauses, *closing],
+            "requirement_refs": [item.requirement_id for item in selected],
+            "source_refs": list(dict.fromkeys([*section.source_refs, *prepared.project.source_refs, *identity_refs,
+                *(ref for item in selected for ref in item.source_refs),
+                *(ref for item in selected for context in item.source_contexts for ref in context.source_refs)])),
+        }
+    return result
+
+
+def plan_commitment_tasks(prepared: PreparedBid | dict, *, source_drafts=None) -> dict[str, WritingTask] | dict[str, dict]:
     """Pure N3 helper. Only chapter duties are writing-task requirement refs.
 
     Complete contract clauses are must-cover readonly context. Their existing
@@ -110,6 +190,12 @@ def plan_commitment_tasks(prepared: PreparedBid | dict) -> dict[str, WritingTask
     constraint planner and independently rebuilt by the partition preflight.
     """
     prepared = PreparedBid.model_validate(prepared)
+    if source_drafts is None:
+        historical_pair = {_category(section.title) for section in prepared.sections
+                           if section.document_role == "response" and section.render_body}
+        source_drafts = not {"quality", "after_service"} <= historical_pair
+    if source_drafts:
+        return _plan_source_commitment_drafts(prepared)
     requirements = {item.requirement_id: item for item in prepared.requirements}
     sources = {item.source_id: item for item in prepared.sources}
     nonwriting = commitment_nonwriting_heading_refs(prepared)
@@ -160,7 +246,7 @@ def plan_commitment_tasks(prepared: PreparedBid | dict) -> dict[str, WritingTask
 def commitment_source_scope(prepared, task):
     prepared = PreparedBid.model_validate(prepared)
     sources = {item.source_id: item for item in prepared.sources}
-    sid = next(sid for sid, planned in plan_commitment_tasks(prepared).items() if planned.unit_id == task.unit_id)
+    sid = next(sid for sid, planned in plan_commitment_tasks(prepared, source_drafts=False).items() if planned.unit_id == task.unit_id)
     section = next(section for section in prepared.sections if section.section_id == sid)
     selected = [item.model_dump(mode="json") for item in _readonly_scope_requirements(prepared, section)]
     refs = list(dict.fromkeys(ref for item in selected for ref in [*item["source_refs"],
@@ -182,7 +268,7 @@ def commitment_allowlist(prepared):
                           "task_sha256": digest(actual.get(task.unit_id, task).model_dump(mode="json")),
                           "source_scope_sha256": digest(commitment_source_scope(prepared, task)),
                           "identity_sha256": digest(commitment_identity(prepared))}
-            for sid, task in plan_commitment_tasks(prepared).items()}
+            for sid, task in plan_commitment_tasks(prepared, source_drafts=False).items()}
 
 
 def commitment_identity(prepared):

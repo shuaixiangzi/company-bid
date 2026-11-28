@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 
 from docx.enum.section import WD_SECTION_START
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -737,6 +737,12 @@ _BODY_MARKER = re.compile(r"【待补\s+(M-[0-9]{3,})(?:\s*[:：][^】]*)?】")
 _NATIVE_MARKER = re.compile(r"M-[0-9]{3,}")
 
 
+def compact_issue_ids(ids):
+    ordered = sorted(set(ids), key=lambda value: (value.rsplit("-", 1)[0], int(value.rsplit("-", 1)[-1])))
+    groups = _summary_link_ranges([(value.split("-")[0], value, value) for value in ordered])
+    return [group[0][2] if len(group) == 1 else group[0][2] + "～" + group[-1][2] for group in groups]
+
+
 def _body_issue_ids(document, package):
     """Compare rendered markers with issue ownership before publishing either file."""
     from .rendering import RenderingError
@@ -749,7 +755,10 @@ def _body_issue_ids(document, package):
         printed_brackets.update(_BODY_MARKER.findall("".join(paragraph.xpath("./w:r/w:t/text()"))))
         for run in paragraph.xpath("./w:r[w:rPr/w:color[@w:val='A80000']]"):
             marker = "".join(run.xpath("./w:t/text()")).strip()
-            if _NATIVE_MARKER.fullmatch(marker):
+            span = re.fullmatch(r"M-(\d{3,})～M-(\d{3,})", marker)
+            if span and int(span[1]) <= int(span[2]) and int(span[2]) - int(span[1]) < len(expected):
+                rendered.update(f"M-{value:0{len(span[1])}d}" for value in range(int(span[1]), int(span[2]) + 1))
+            elif _NATIVE_MARKER.fullmatch(marker):
                 rendered.add(marker)
             else:
                 rendered.update(_BODY_MARKER.findall(marker))
@@ -992,13 +1001,15 @@ def _finding_location(item):
     return _page_range_label(pages)
 
 
-def _front_format_groups(findings):
+def _front_format_groups(findings, *, by_action=False):
     groups = {}
     for row in findings:
         if row["bucket"] == "format":
             # A single operator action can cover several diagnostic reasons.
             # The individual facts and locations remain attached to each F ID.
             key = (row["title"], row["action"], row.get("ocr_review", {}).get("source_id"))
+            if by_action and not row.get("ocr_review"):
+                key = ("标书经办人", _COMPACT_FORMAT_ACTIONS.get(row["action"], row["action"]))
             groups.setdefault(key, []).append(row)
     return list(groups.values())
 
@@ -1195,25 +1206,80 @@ def _front_format_table(document, groups, style):
     _compact_front_table(document, table, [3.75, 4.9], style)
 
 
+def _executive_risk_groups(risk_groups):
+    actions = {}
+    for group in risk_groups:
+        for row in group:
+            for item in row.get("related_findings", [row]):
+                role, action = _COMPACT_RISK_ACTIONS.get(item.get("risk_type"), ("高危", item["action"]))
+                if role == "签署授权" and signing_exemption_clauses(item["quote"]):
+                    action = "核免签章范围及填报真实性"
+                actions.setdefault((role, _business_wording(action).strip("。")), []).append(item)
+    return actions
+
+
+def _independent_blockers(package, risk_groups):
+    requirements = {item.requirement_id: item for item in package.requirements}
+    active = {section.section_id for section in package.sections if section.render_body and section.document_role == "response"}
+    blockers = {issue.issue_id: issue for issue in package.issues if issue.section_id in active
+                and issue.severity == "missing" and any(requirements[ref].mandatory for ref in issue.requirement_refs)}
+    independent = set()
+    audited = set()
+    for group in risk_groups:
+        for row in group:
+            findings = [item for item in row.get("related_findings", [row]) if item["status"] == "critical_gap"]
+            if findings:
+                independent.add(("audit", row["display_id"]))
+                audited.update(ref for item in findings for ref in item.get("requirement_refs", ()))
+    referenced = {ref for issue in blockers.values() for ref in issue.requirement_refs if ref not in audited
+                  and requirements[ref].mandatory and not ref.startswith("R-FORM-")}
+    independent.update(("requirement", tuple(sorted(requirements[ref].source_refs)), requirements[ref].text.strip())
+                       for ref in referenced)
+    for issue in blockers.values():
+        if all(ref.startswith("R-FORM-") for ref in issue.requirement_refs):
+            independent.add(("form", issue.section_id))
+    counts = Counter()
+    for section in package.sections:
+        if section.section_id not in active:
+            continue
+        for block in section.blocks:
+            if block.kind == "table":
+                counts.update(ref for row in block.table.rows for cell in row for ref in cell.issue_refs if ref in blockers)
+    return len(independent), sum(max(1, counts[ref]) for ref in blockers), set(blockers)
+
+
+def _executive_business_groups(items):
+    groups = {}
+    for item in items:
+        role = item.get("contact", "标书经办人")
+        steps = item.get("next_steps") or [item["title"]]
+        action = _business_wording(steps[-1] if item.get("slots") else " ".join(steps))
+        key = role, re.sub(r"\s+|[。；;]+$", "", action)
+        row = groups.setdefault(key, {"role": role, "action": action, "group_titles": [], "titles": [], "ids": []})
+        if item.get("_group_title"):
+            row["group_titles"].append(item["_group_title"])
+        row["titles"].append(_business_wording(item["title"]))
+        row["ids"].extend([*item.get("display_ids", ()), *item.get("action_display_ids", ())])
+    return list(groups.values())
+
+
 def write_executive_dashboard(document, package, business, *, risk_groups=(), audit_status="not_run"):
     from .rendering import _plain
 
     document.add_paragraph("经办行动总览", "Heading 1")
     style = package.style
     table_style = style.model_copy(update={"table_pt": 10.5})
-    high_risk = sum(any(member["status"] == "critical_gap" for row in group
-                        for member in row.get("related_findings", [row])) for group in risk_groups)
-    requirements = {requirement.requirement_id: requirement for requirement in package.requirements}
-    blockers = [issue for issue in package.issues if issue.severity == "missing" and
-                any(requirements[rid].mandatory for rid in issue.requirement_refs)]
-    others = sum(issue.severity == "missing" for issue in package.issues) - len(blockers)
+    independent, slots, blockers = _independent_blockers(package, risk_groups)
+    high_risk = sum(any(item["status"] == "critical_gap" for item in row.get("related_findings", [row]))
+                    for group in risk_groups for row in group)
+    others = sum(issue.severity == "missing" and issue.issue_id not in blockers for issue in package.issues)
     warnings = sum(issue.severity == "warning" for issue in package.issues)
     audit_message = f"独立审计发现 {high_risk} 组高危缺口" if audit_status == "selected_scope_audited" else "独立审计范围见明细"
     table = document.add_table(rows=1, cols=2)
     for cell, label in zip(table.rows[0].cells, ("优先级", "经办动作")):
         cell.text = label
     for priority, action in (
-        ("L1 阻断项", f"{audit_message}；优先核实 {len(blockers)} 处关联强制要求的待补项。"),
+        ("L1 阻断项", f"独立高危事项 {independent} 项（涉及 {slots} 处关联强制要求的表单与正文待补槽）。{audit_message}。"),
         ("L2 经办待填项", f"办理其余 {others} 处待补项；按下方分工补录并核对正文位置。"),
         ("L3 复核提示", f"复核 {warnings} 处提示及招标原件，具体条件和来源见明细。"),
     ):
@@ -1221,20 +1287,23 @@ def write_executive_dashboard(document, package, business, *, risk_groups=(), au
         left.text, right.text = priority, action
     _compact_front_table(document, table, [1.6, 6.4], table_style)
 
-    contacts = {}
-    for item in business:
-        contact = item.get("contact", "标书经办人")
-        contacts.setdefault(contact, []).append(_business_wording(item["title"]))
-    if contacts:
+    assignments = _executive_business_groups(business)
+    if assignments:
         _plain(document, "经办分工", style, bold=True, keep_next=True)
         table = document.add_table(rows=1, cols=2)
         for cell, label in zip(table.rows[0].cells, ("责任人", "办理事项")):
             cell.text = label
-        for contact, titles in contacts.items():
+        for row in assignments:
             owner, tasks = table.add_row().cells
-            titles = list(dict.fromkeys(titles))
-            owner.text = _brief(contact, 32)
-            tasks.text = _brief("、".join(titles[:2]), 61) + (f" 等 {len(titles)} 项" if len(titles) > 2 else "")
+            owner.text = _brief(row["role"], 32)
+            categories = list(dict.fromkeys(row.get("group_titles", ())))
+            titles = list(dict.fromkeys(row["titles"]))
+            prefix = f"【{'、'.join(categories[:2])}】" if categories else ""
+            tasks.text = prefix + _brief(row["action"], 95)
+            if titles:
+                tasks.paragraphs[0].add_run("\n" + _brief("、".join(titles[:2]), 56))
+            if row["ids"]:
+                tasks.paragraphs[0].add_run("\n" + "、".join(compact_issue_ids(row["ids"])))
         _compact_front_table(document, table, [2.4, 5.6], table_style)
 
 
@@ -1294,7 +1363,8 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
         front_line("合成测试样本，仅用于系统验证。", keep_next=True)
     risk, *business, form = summary["sections"]
     if executive_front:
-        write_executive_dashboard(document, package, [item for group in [*business, form] for item in group["items"]],
+        write_executive_dashboard(document, package,
+                                  [{**item, "_group_title": group["title"]} for group in [*business, form] for item in group["items"]],
                                   risk_groups=risk_groups, audit_status=summary["audit_scope_status"])
     front_line("经办必办总表", paragraph_style="Heading 1")
     front_line("先核对高危事项，再分工。M 编号跳转明细，其他编号查《办理与诊断附录》。")
@@ -1305,12 +1375,27 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
         front_line(message, keep_next=True)
     elif not risk["items"]:
         front_line("本次清单未列出此类事项。")
-    _front_risk_table(document, risk_groups, table_style)
+    if executive_front and risk_groups:
+        table = document.add_table(rows=1, cols=2)
+        for cell, label in zip(table.rows[0].cells, ("编号及原文位置", "核查分工与动作")):
+            cell.text = label
+        for (role, action), items in _executive_risk_groups(risk_groups).items():
+            left, right = table.add_row().cells
+            ids = "、".join(compact_issue_ids([item["display_id"] for item in items]))
+            _font(left.paragraphs[0].add_run("□ " + ids), name=style.font_family, bold=True, color="A80000")
+            positions = list(dict.fromkeys(filter(None, (_finding_location(item) for item in items))))
+            left.paragraphs[0].add_run(" " + role + (" " + _brief("、".join(positions), 48) if positions else ""))
+            summaries = list(dict.fromkeys(_risk_summary(item) for item in items))
+            summary_text = "；".join(filter(None, (action, _brief("；".join(summaries[:2]), 102))))
+            right.text = summary_text + ("。" if summary_text and not summary_text.endswith(("。", "！", "？", "…")) else "")
+        _compact_front_table(document, table, [3.2, 5.45], table_style)
+    else:
+        _front_risk_table(document, risk_groups, table_style)
     business_groups = [(group["title"], group["items"]) for group in business if group["items"]]
     form_issues = [item for item in form["items"] if not any(ident.startswith("F-") for ident in item["display_ids"])]
     if form_issues:
         business_groups.append(("表格与格式办理", form_issues))
-    if business_groups:
+    if business_groups and not executive_front:
         front_line("按事项分工办理", paragraph_style="Heading 2")
         business_table(business_groups)
     if format_groups or not form_issues:
@@ -1388,6 +1473,30 @@ def _layered_details(document, package, groups, bookmarks, trace):
         for cell in row.cells:
             for paragraph in cell.paragraphs:
                 _indent(paragraph._p, 0, style.table_pt)
+
+
+def _empty_source_table_summary(rows, header_rows):
+    """Summarize a blank data grid while retaining its headings and dimensions."""
+    from .slots import whole_cell_slot
+
+    data = rows[header_rows:]
+    if len(data) <= 4 or not all(whole_cell_slot(text) for row in data for text in row):
+        return None
+    return f"[原表共 {len(data)} 行空填报格，完整可编辑结构见投标主稿对应表格及原件来源]"
+
+
+def _render_blank_source_grid(document, spec, style, summary, *, show_title=True):
+    from .rendering import _render_table
+
+    headers = max(0, spec.repeat_header_rows - int(spec.header_from_columns))
+    summary_row = [{"text": summary}] + [{"text": ""} for _ in spec.columns[1:]]
+    from .models import TableCell, TableMerge
+
+    merges = [merge for merge in spec.merges if merge.row + merge.row_span <= headers]
+    if len(spec.columns) > 1:
+        merges.append(TableMerge(row=headers, column=0, row_span=1, col_span=len(spec.columns)))
+    _render_table(document, spec.model_copy(update={"rows": [*spec.rows[:headers], [TableCell(**cell) for cell in summary_row]],
+                                                   "merges": merges}), {}, style, show_title=show_title)
 
 
 def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, source_ids):
@@ -1522,7 +1631,7 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
         for section in review:
             label = next_id()
             heading(label, _excerpt_heading(section.title, section.requirement_refs, catalog))
-            quotes, refs, tables, attachments = [], [], [], []
+            quotes, refs, tables, attachments, grids = [], [], [], [], []
             for block in section.blocks:
                 refs.extend(block.issue_refs)
                 if block.kind == "paragraph":
@@ -1549,12 +1658,22 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
                             labels = "、".join(issue_labels[ref] for ref in cell.issue_refs)
                             values.append(cell.model_copy(update={"issue_refs": [], "text": " ".join(filter(None, (text, labels)))}))
                         rows.append(values)
-                    _render_table(document, block.table.model_copy(update={"rows": rows}), {}, style)
+                    spec = block.table
+                    original = [[_BODY_MARKER.sub("", cell.text).strip() for cell in row] for row in spec.rows]
+                    if spec.header_from_columns:
+                        original.insert(0, spec.columns)
+                    summary = _empty_source_table_summary(original, max(int(spec.header_from_columns), spec.repeat_header_rows))
+                    grids.append({"table_id": spec.table_id, "row_count": len(original),
+                                  "column_count": len(spec.columns), "compacted_empty_data": bool(summary)})
+                    if summary:
+                        _render_blank_source_grid(document, spec.model_copy(update={"rows": rows}), style, summary)
+                    else:
+                        _render_table(document, spec.model_copy(update={"rows": rows}), {}, style)
             quote_ids = list(dict.fromkeys(quotes))
             ids = list(dict.fromkeys(refs))
             index["review_sections"].append({"display_id": label, "section_id": section.section_id, "title": section.title,
                    "requirement_refs": section.requirement_refs, "quote_ids": quote_ids, "issue_ids": ids,
-                   "appendix_ids": [issue_labels[ident] for ident in ids], "table_ids": tables,
+                   "appendix_ids": [issue_labels[ident] for ident in ids], "table_ids": tables, "original_grids": grids,
                    "attachment_ids": attachments})
             if quote_ids:
                 paragraph("原文索引　" + "、".join(source_ids[ident] for ident in quote_ids))
@@ -1613,7 +1732,7 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     sections = {section.section_id: section for section in package.sections}
     findings = [*_layered_findings(high_risk_findings, "risk", "G", catalog, sections),
                 *_layered_findings(format_findings, "format", "F", catalog, sections)]
-    format_groups = _front_format_groups(findings)
+    format_groups = _front_format_groups(findings, by_action=executive_front)
     summary = build_layered_summary(package, catalog, details, appendix_issues, actions, findings)
     summary["audit_scope_status"] = audit_scope_status
     risk_groups = _front_risk_groups(summary["sections"][0]["items"])

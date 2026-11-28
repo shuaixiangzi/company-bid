@@ -82,7 +82,7 @@ def test_classification_assembly_provenance_and_reusable_index(tmp_path):
     }
     assert by_id["project-8"]["secondary_kinds"] == ["performance_acceptance"]
     queries = {query["requirement_id"]: query for query in baseline["proof_queries"]}
-    assert queries["audit"]["assemblable_group_ids"] == ["audit-old", "audit-new"]
+    assert queries["audit"]["assemblable_group_ids"] == ["audit-new", "audit-old"]
     assert queries["trade"]["assemblable_group_ids"] == ["q1"]
     assert queries["staff"]["candidate_group_ids"] == ["staff-a"]
     assert queries["credit"]["assemblable_group_ids"] == ["credit"]

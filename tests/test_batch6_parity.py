@@ -250,7 +250,7 @@ def test_table_pagination_widths_outline_and_diagnostics(tmp_path):
     assert editable.columns[1].width.twips >= 1600
     assert sum(col.width.twips for col in editable.columns) == int(editable._tbl.tblPr.find(qn("w:tblW")).get(qn("w:w")))
     assert "56" not in [p.text for p in result.paragraphs]
-    assert visible(result).count("本节业绩证明的适用条件待核对") == 1
+    assert "本节业绩证明的适用条件待核对" not in visible(result)
     result.save(tmp_path / "pagination.docx")
     marker = Section(section_id="M", title="补填", level=2, start_on_new_page=True, requirement_refs=["R"],
                      blocks=[_paragraph("待补：" + "按格式核对" * 25)])

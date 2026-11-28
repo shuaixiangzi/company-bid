@@ -28,7 +28,7 @@ from PIL import Image
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock,
                      ListBlock, ParagraphBlock, TableBlock, file_sha256)
 from .project_identity import clean_project_name
-from .response_outline import cover_heading, format_key, heading_or_pending, table_header_heading
+from .response_outline import cover_heading, display_response_heading, format_key, heading_or_pending, table_header_heading
 from .slots import whole_cell_slot
 
 
@@ -230,11 +230,21 @@ def _cover(document, package):
     title.paragraph_format.space_after = Pt(84)
     title.paragraph_format.keep_with_next = False
     _font(title.runs[0], name=style.font_family, size=style.cover_title_pt, bold=True)
-    project = _plain(document, f"项目名称：{package.project.name}", style, size=style.cover_meta_pt, align=WD_ALIGN_PARAGRAPH.CENTER)
-    project.paragraph_format.space_after = Pt(72)
-    _plain(document, f"投标人：{package.company.name}", style, size=style.cover_meta_pt, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
-    sign = _plain(document, "签字盖章按招标文件要求线下办理", style, align=WD_ALIGN_PARAGRAPH.CENTER)
-    sign.paragraph_format.space_before = Pt(12)
+    project = _plain(document, f"项目名称：{package.project.name}", style, size=16, align=WD_ALIGN_PARAGRAPH.CENTER)
+    project.paragraph_format.space_after = Pt(56)
+    from .bidder_form_slots import frozen_tender_form_values
+
+    sources = {item.source_id: item.model_dump() for item in package.sources}
+    identity = frozen_tender_form_values((fact.model_dump() for fact in package.facts), sources)
+    if number := identity.get("project_number"):
+        project.paragraph_format.space_after = Pt(12)
+        _plain(document, f"项目编号：{number}", style, size=14,
+               align=WD_ALIGN_PARAGRAPH.CENTER).paragraph_format.space_after = Pt(44)
+    _plain(document, f"投标人：{package.company.name}", style, size=14, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
+    sign = _plain(document, "签字盖章按招标文件要求线下办理", style, size=14, align=WD_ALIGN_PARAGRAPH.CENTER)
+    sign.paragraph_format.space_before = Pt(28)
+    _plain(document, "日期：　　年　　月　　日", style, size=14,
+           align=WD_ALIGN_PARAGRAPH.CENTER).paragraph_format.space_before = Pt(16)
     if package.issues:
         paragraph = _plain(document, "本文件含待补事项 详见配套待补清单", style, align=WD_ALIGN_PARAGRAPH.CENTER)
         paragraph.paragraph_format.space_before = Pt(24)
@@ -267,19 +277,23 @@ def _prescribed_cover(document, package, section):
     title.paragraph_format.space_after = Pt(46 if split_title else 84)
     title.paragraph_format.keep_with_next = False
     if fills.get(-1):
-        _cover_line_runs(title, section.title, fills[-1], style, 18, bold=True)
+        _cover_line_runs(title, section.title, fills[-1], style, 16, bold=True)
     else:
         _font(title.add_run(section.title), name=style.font_family,
-              size=18 if split_title else style.cover_title_pt, bold=True)
+              size=16 if split_title else style.cover_title_pt, bold=True)
     for index, block in enumerate(section.blocks):
         if isinstance(block, ParagraphBlock):
             main_title = split_title and re.fullmatch(r"(?:投标|响应)文件", re.sub(r"\s+", "", block.text))
             if main_title:
-                paragraph = _plain(document, block.text, style, size=34, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
+                paragraph = _plain(document, block.text, style, size=26, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
             else:
-                paragraph = _plain(document, "", style, size=style.cover_meta_pt, align=WD_ALIGN_PARAGRAPH.CENTER)
-                _cover_line_runs(paragraph, block.text, fills.get(index, ()), style, min(16, style.cover_meta_pt))
+                meta_size = (16 if "项目名称" in block.text else 14) if split_title else style.cover_meta_pt
+                paragraph = _plain(document, "", style, size=meta_size, align=WD_ALIGN_PARAGRAPH.CENTER)
+                _cover_line_runs(paragraph, block.text, fills.get(index, ()), style, meta_size)
             paragraph.paragraph_format.space_after = Pt(56 if main_title else 18)
+        elif isinstance(block, TableBlock):
+            _render_table(document, block.table, {item.issue_id: item for item in package.issues},
+                          style, show_title=False, display_fills=fills.get(index), source_grid=True)
     issues = {issue.issue_id: issue for issue in package.issues}
     issue_ids = list(dict.fromkeys(ref for block in section.blocks
                                   for ref in [*block.issue_refs, *([block.issue_id] if isinstance(block, IssueBlock) else [])]))
@@ -434,8 +448,11 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         for paragraph in merged.paragraphs[paragraph_count:]:
             if not paragraph.text:
                 paragraph._p.getparent().remove(paragraph._p)
+    paste_rows = set()
     for index, row in enumerate(table.rows):
         for cell in row.cells:
+            if re.search(r"粘贴处|复印件粘贴|身份证复印件|证明粘贴", cell.text):
+                paste_rows.add(index)
             if len(cell.text) > 180 or cell.text.count("\n") > 5:
                 props = row._tr.trPr
                 if props is not None and (keep := props.find(qn("w:cantSplit"))) is not None:
@@ -490,7 +507,34 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         spacer = _plain(document, "", style)
         spacer.paragraph_format.space_after = Pt(3)
         spacer.paragraph_format.line_spacing = 0.3
+    for index in paste_rows:
+        row = table.rows[index]
+        row.height = max(row.height or 0, Pt(220))
+        row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
     return table
+
+
+def _clean_body_pagination(document):
+    """Remove table spacers that can overflow immediately before forced paging."""
+    body = document.element.body
+    for paragraph in list(body):
+        if paragraph.tag != qn("w:p"):
+            continue
+        previous, following = paragraph.getprevious(), paragraph.getnext()
+        if following is None:
+            continue
+        section_end = following.tag == qn("w:sectPr") or bool(following.xpath("./w:pPr/w:sectPr"))
+        page_break = following.xpath("./w:pPr/w:pageBreakBefore[not(@w:val='0' or @w:val='false' or @w:val='off')]")
+        if (previous is not None and previous.tag == qn("w:tbl") and (section_end or page_break)
+                and not paragraph.xpath("./w:pPr/w:sectPr | .//w:drawing | .//w:pict | .//w:object | .//w:fldChar | "
+                                       ".//w:instrText | .//w:fldSimple | .//w:bookmarkStart | .//w:bookmarkEnd | .//w:br")
+                and not "".join(paragraph.xpath(".//w:t/text()")).strip()):
+            body.remove(paragraph)
+        elif page_break and re.fullmatch(r"\s*【待补 M-\d+(?:[：:][^】]{0,40})?】\s*",
+                                         "".join(paragraph.xpath(".//w:t/text()"))):
+            paragraph.get_or_add_pPr().get_or_add_pageBreakBefore().val = True
+            paragraph.pPr.get_or_add_keepNext().val = True
+            page_break[0].getparent().remove(page_break[0])
 
 
 def _validate_files(package):
@@ -518,12 +562,14 @@ def _validate_files(package):
 
 
 _PRINTED_PAGE_NUMBER = re.compile(r"\s*(?:第\s*)?\d{1,3}(?:\s*页)?\s*")
-_TECHNICAL_OUTLINE = re.compile(r"施工组织设计|技术(?:服务)?方案|实施方案|技术响应|技术部分|附表[一二三四五六七八九十百\d]+")
 
 
 def response_heading_style(title, level, *parents):
-    if table_header_heading(title) or (format_key(title) == "补充响应内容" and any(
-            _TECHNICAL_OUTLINE.search(format_key(parent)) for parent in parents)):
+    from .response_outline import REVIEW_ONLY_HEADINGS
+
+    key = format_key(title)
+    if (table_header_heading(title) or key in REVIEW_ONLY_HEADINGS or "原文与待核事项" in key or
+            any(format_key(parent) in REVIEW_ONLY_HEADINGS for parent in parents) or key == "补充响应内容"):
         return None
     return f"Heading {level}"
 
@@ -564,6 +610,68 @@ def _attachment_group(attachment):
     return ("bundle", attachment.bundle_id) if attachment.bundle_id else ("single", attachment.attachment_id)
 
 
+_PERFORMANCE_SECTION = re.compile(r"业绩|类似(?:项目|工程)")
+_AUDIT_YEAR = re.compile(r"(?:19|20)\d{2}")
+_AUDIT_PAGES = (
+    (r"审计报告[\s_-]*(?:首页|封面)|报告封面|^封面$|\baudit_(?:cover|first_page)\b", "审计报告封面"),
+    (r"审计意见(?:签署|签字|签章)|报告(?:签署|签字|签章)|注册会计师(?:签字|签章)|\baudit_signature\b", "审计意见签署页"),
+    (r"审计意见|审计报告(?:正文|内页)|^审计报告$|\baudit_(?:opinion|body)\b", "审计意见／正文"),
+    (r"资产负债表|\bbalance_sheet\b", "资产负债表"),
+    (r"利润表|损益表|\bincome_statement\b", "利润表"),
+    (r"现金流量表|\bcash_flow(?:_statement)?\b", "现金流量表"),
+    (r"报表附注|财务附注|^附注$|\bfinancial_notes\b", "报表附注"),
+)
+_AUDIT_ORDER = {"审计报告封面": 0, "审计意见／正文": 1, "审计意见签署页": 2, "资产负债表": 3,
+                "利润表": 4, "现金流量表": 5, "报表附注": 6}
+
+
+def _audit_page(attachment, sources):
+    originals = [sources[ref] for ref in attachment.source_refs]
+    if not (any(source.library_category == "financial_audit" for source in originals) or
+            re.search(r"财务审计|审计报告|财务报表", attachment.title)):
+        return None
+    labels = [part.strip() for source in originals for part in re.findall(
+              r"(?:页面/文件角色|page_role)[：:]\s*([^|；;]+)", source.library_summary or "")]
+    labels.extend(source.title for source in originals)
+    labels.extend(re.findall(r"页[：:]([^）)]+)", attachment.description.split("。")[0]))
+    years = set(_AUDIT_YEAR.findall(" ".join([attachment.title, *labels])))
+    if not years:
+        years = {year for source in originals for year in re.findall(
+            r"审计年度[：:]\s*((?:19|20)\d{2})", source.library_summary or "")}
+    year = int(next(iter(years))) if len(years) == 1 else 0
+    for label in labels:
+        if title := next((title for pattern, title in _AUDIT_PAGES if re.search(pattern, label, re.I)), None):
+            return year, _AUDIT_ORDER[title], title
+    return year, len(_AUDIT_ORDER), "审计资料原件页"
+
+
+def _ordered_audit_attachments(blocks, attachments, sources):
+    details = {}
+    for index, block in enumerate(blocks):
+        if isinstance(block, AttachmentBlock) and (page := _audit_page(attachments[block.attachment_id], sources)):
+            details[index] = page
+    if not details:
+        return blocks
+    groups = {}
+    for index in details:
+        groups.setdefault(_attachment_group(attachments[blocks[index].attachment_id]), []).append(index)
+    by_group = sorted(groups.values(), key=lambda indexes: (-max(details[i][0] for i in indexes), indexes[0]))
+    ordered = [blocks[index] for group in by_group for index in sorted(group, key=lambda i: (details[i][1], i))]
+    result = list(blocks)
+    for index, block in zip(details, ordered, strict=True):
+        result[index] = block
+    return result
+
+
+def _performance_attachment(attachment, sources):
+    categories = {sources[ref].library_category for ref in attachment.source_refs if sources[ref].library_category}
+    return not attachment.synthetic and all(
+        sources[ref].kind in {"company_material", "attachment"} and
+        sources[ref].provenance in {"original", "user_authorized_fact", "derived_from_bid"} for ref in attachment.source_refs
+    ) and (categories == {"performance_contract"} or not categories and bool(
+        re.search(r"类似(?:项目|工程)|工程合同|项目合同|业绩|竣工验收|交工验收|中标通知书", attachment.title)))
+
+
 def _performance_card_layouts(package, sections, sources):
     from .response_outline import format_key
 
@@ -579,11 +687,7 @@ def _performance_card_layouts(package, sections, sources):
             if not isinstance(block, AttachmentBlock):
                 continue
             attachment = attachments[block.attachment_id]
-            categories = {sources[ref].library_category for ref in attachment.source_refs if sources[ref].library_category}
-            if not attachment.synthetic and all(sources[ref].kind in {"company_material", "attachment"} and
-                    sources[ref].provenance in {"original", "user_authorized_fact"} for ref in attachment.source_refs
-                    ) and (categories == {"performance_contract"} or not categories and
-                           re.search(r"类似(?:项目|工程)|工程合同|项目合同|业绩|竣工验收|交工验收|中标通知书", attachment.title)):
+            if _performance_attachment(attachment, sources):
                 group_refs.setdefault(_attachment_group(attachment), set()).update(attachment.source_refs)
         if not group_refs:
             continue
@@ -613,32 +717,155 @@ def _performance_card_layouts(package, sections, sources):
                         fields[r, target] = field
             if not disqualified and "project" in fields.values() and len(set(fields.values())) >= 3:
                 templates.append((table, fields))
+        registered_groups = any(sources[ref].library_category == "performance_contract" or
+                                sources[ref].provenance == "derived_from_bid"
+                                for refs in group_refs.values() for ref in refs)
+        summary_present = any(isinstance(block, TableBlock) and _PERFORMANCE_SECTION.search(block.table.title)
+                              and _performance_summary_columns(block.table) for block in section.blocks)
+        if not templates and registered_groups and (_PERFORMANCE_SECTION.search(section.title) or summary_present):
+            from .models import TableSpec
+
+            labels = ["项目名称", "发包人", "合同金额", "开工日期", "竣工日期", "工程质量", "附件索引"]
+            template = TableSpec(table_id=f"{section.section_id}-performance-card", section_id=section.section_id,
+                title="逐项目业绩核对卡", columns=["核对字段", "资料内容"], header_from_columns=False,
+                repeat_header_rows=0, rows=[[{"text": label}, {"text": ""}] for label in labels],
+                requirement_refs=section.requirement_refs,
+                source_refs=list(dict.fromkeys(ref for refs in group_refs.values() for ref in sorted(refs))))
+            templates.append((template, {(r, 1): _performance_card_field(label) or "attachment" for r, label in enumerate(labels)}))
         if len(templates) == 1:
-            scoped = {group: {ref for ref in refs if source_owners[ref] == {group}} for group, refs in group_refs.items()}
+            scoped = {group: {ref for ref in refs if source_owners[ref] == {group} and
+                              sources[ref].provenance != "derived_from_bid"} for group, refs in group_refs.items()}
             layouts[section.section_id] = (*templates[0], scoped)
     return layouts
 
 
-def _filled_performance_card(layout, group, attachment, package):
-    table, fields, proof_sources = layout
+def _performance_proof_refs(attachment, package):
+    group = _attachment_group(attachment)
+    owned, unrelated = set(), set()
+    for page in package.attachments:
+        destination = owned if _attachment_group(page) == group else unrelated
+        destination.update(page.source_refs)
+    return owned, unrelated
+
+
+def _performance_proof_label(attachment, package, number):
+    refs, _ = _performance_proof_refs(attachment, package)
+    derived = any(source.provenance == "derived_from_bid" and source.source_id in refs for source in package.sources)
+    title = attachment.title + ("【原件待经办核对】" if derived else "")
+    return title, f"详见后附第 {number} 组业绩证明（共 {attachment.page_count} 页）"
+
+
+def _performance_values(package, proof_sources):
     values = {}
     for fact in package.facts:
-        if (field := _performance_card_field(fact.label)) and set(fact.source_refs) <= proof_sources[group]:
+        if (field := _performance_card_field(fact.label)) and set(fact.source_refs) <= proof_sources:
             if not re.search(r"待补|待核|[\r\n\t]", fact.value) and not whole_cell_slot(fact.value):
                 values.setdefault(field, set()).add(fact.value)
+    return {label: next(iter(candidates)) for label, candidates in values.items() if len(candidates) == 1}
+
+
+def _filled_performance_card(layout, group, attachment, package, *, index_number=None):
+    table, fields, proof_sources = layout
+    values = _performance_values(package, proof_sources[group])
     rows = [row[:] for row in table.rows]
+    number = list(proof_sources).index(group) + 1
+    title, index = _performance_proof_label(attachment, package, index_number or number)
     for (r, c), field in fields.items():
-        candidates = values.get(field, set())
-        value = next(iter(candidates)) if len(candidates) == 1 else _CARD_PENDING
-        if field == "project" and not candidates:
-            value = f"{attachment.title} {_CARD_PENDING}"
-        rows[r][c] = rows[r][c].model_copy(update={"text": value, "issue_refs": []})
+        value = values.get(field, _CARD_PENDING)
+        if field == "project":
+            value = title
+            if "原件待经办核对" not in title and field not in values and "attachment" not in fields.values():
+                value += " " + _CARD_PENDING
+        elif field == "attachment":
+            value = index
+        refs = rows[r][c].issue_refs if number == 1 else []
+        rows[r][c] = rows[r][c].model_copy(update={"text": value, "issue_refs": refs})
     return table.model_copy(update={"rows": rows})
+
+
+def _performance_summary_columns(spec):
+    if len(spec.columns) < 3 or not re.search(r"统计表|一览表|汇总表|清单", spec.title):
+        return None
+    header_rows = int(spec.header_from_columns) or max(1, spec.repeat_header_rows)
+    headers = [spec.columns] if spec.header_from_columns else [[cell.text for cell in row] for row in spec.rows[:header_rows]]
+    sequence, project, proof, fields = None, None, None, {}
+    for header in headers:
+        for col, name in enumerate(header):
+            label = re.sub(r"\s+", "", name).rstrip("：:")
+            if label == "序号":
+                sequence = col
+            elif _performance_card_field(label) == "project":
+                project = col
+            elif re.search(r"附件|证明|索引|页码|备注", label):
+                proof = col
+            elif field := _performance_card_field(label):
+                fields[col] = field
+    if sequence is None or project is None:
+        return None
+    return header_rows - int(spec.header_from_columns), sequence, project, proof, fields
+
+
+def _populate_performance_summary_table(spec, groups, package):
+    from .models import TableCell
+
+    layout = _performance_summary_columns(spec)
+    if not layout or not groups:
+        return spec
+    if not _PERFORMANCE_SECTION.search(spec.title):
+        return spec
+    offset, sequence, project, proof, fields = layout
+    body = spec.rows[offset:]
+    if any(merge.row + merge.row_span > offset for merge in spec.merges) or any(
+            (cell.fact_refs or not whole_cell_slot(_PAGE_PENDING.sub("", cell.text))) and not (
+                c == sequence and re.fullmatch(r"\d+|[一二三四五六七八九十]", cell.text.strip()))
+            for row in body for c, cell in enumerate(row)):
+        return spec
+    rows = [row[:] for row in spec.rows[:offset]]
+    for number, attachment in enumerate(groups, 1):
+        title, index = _performance_proof_label(attachment, package, number)
+        values = [_CARD_PENDING] * len(spec.columns)
+        values[sequence], values[project] = str(number), title
+        owned, unrelated = _performance_proof_refs(attachment, package)
+        verified = {source.source_id for source in package.sources if source.source_id in owned - unrelated
+                    and source.provenance in {"original", "user_authorized_fact"}}
+        fields_with_values = _performance_values(package, verified)
+        for column, field in fields.items():
+            values[column] = fields_with_values.get(field, _CARD_PENDING)
+        if proof is None:
+            values[project] += "\n" + index
+        else:
+            values[proof] = index
+        previous = body[number - 1] if number <= len(body) else []
+        rows.append([TableCell(text=value, issue_refs=previous[c].issue_refs if previous else [])
+                     for c, value in enumerate(values)])
+    rows.extend(body[len(groups):])
+    return spec.model_copy(update={"rows": rows})
+
+
+def _performance_summary_groups(package, sections, sources):
+    attachments = {item.attachment_id: item for item in package.attachments}
+    groups_by_parent, positions, parents = {}, {}, []
+    for section in sections:
+        while parents and parents[-1].level >= section.level:
+            parents.pop()
+        parent = next((item for item in reversed(parents)
+                       if re.search(r"资格|业绩|证明材料", item.title)), section)
+        positions[section.section_id] = parent.section_id
+        groups = groups_by_parent.setdefault(parent.section_id, {})
+        for block in section.blocks:
+            if isinstance(block, AttachmentBlock) and _performance_attachment(
+                    attachment := attachments[block.attachment_id], sources):
+                groups.setdefault(_attachment_group(attachment), attachment)
+        parents.append(section)
+    return {section.section_id: list(groups_by_parent[positions[section.section_id]].values())
+            for section in sections if _PERFORMANCE_SECTION.search(section.title) or any(
+                isinstance(block, TableBlock) and _PERFORMANCE_SECTION.search(block.table.title)
+                and _performance_summary_columns(block.table) for block in section.blocks)}
 
 
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
-                            diagrams=(), performance_cards=None):
+                            diagrams=(), performance_cards=None, performance_summary_groups=()):
     """Render the same editable content in its declared destination document."""
     from .source_format_rendering import filled_form_line, source_form_fills
 
@@ -652,16 +879,19 @@ def _render_section_content(document, package, section, *, seen_attachment_group
     fills = source_form_fills(package, section, parent_title=parent_title) if section.document_role == "response" else {}
     sources = {item.source_id: item for item in package.sources}
     ignored = trailing_source_page_numbers(section, sources)
-    compact_notices = set()
-    if section.document_role == "response":
-        notices = {block.issue_id for block in section.blocks if isinstance(block, IssueBlock) and
-                   issues[block.issue_id].severity == "warning" and
-                   re.search(r"业绩候选|历史业绩声明不能代替合同", issues[block.issue_id].action)}
-        if len(notices) > 1:
-            compact_notices = notices - table_issue_ids
+    performance_notices = {block.issue_id for block in section.blocks if isinstance(block, IssueBlock)
+                           and issues[block.issue_id].severity == "warning"
+                           and re.search(r"业绩候选|历史业绩声明不能代替合同", issues[block.issue_id].action)}
+    compact_notices = (performance_notices - table_issue_ids if len(performance_notices) > 1
+                       and section.document_role == "response" and _PERFORMANCE_SECTION.search(section.title) else set())
+    finance_section = bool(re.search(r"财务|审计报告", section.title))
     notice_printed = False
+    diagrams_by_block = {}
+    for diagram in diagrams:
+        diagrams_by_block.setdefault(diagram[3].get("_after_block", len(section.blocks) - 1), []).append(diagram)
     prior_table = None
-    for index, block in enumerate(section.blocks):
+    blocks = _ordered_audit_attachments(section.blocks, attachments, sources)
+    for index, block in enumerate(blocks):
         if index in ignored:
             continue
         if not isinstance(block, (TableBlock, IssueBlock)):
@@ -672,6 +902,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 heading_style = f"Heading {block.level}"
             heading = document.add_paragraph(block.text, heading_style)
             if heading_style is None:
+                for run in heading.runs:
+                    run.bold = True
                 continue
             if index_headings is not None:
                 index_headings.append((section.section_id, heading, ()))
@@ -687,8 +919,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         elif isinstance(block, TableBlock):
             if performance_cards and block.table.table_id == performance_cards[0].table_id:
                 continue
-            continuation = _continuation_header(prior_table, block.table, sources)
-            table = _render_table(document, block.table, issues, style,
+            spec = _populate_performance_summary_table(block.table, performance_summary_groups, package)
+            continuation = _continuation_header(prior_table, spec, sources)
+            table = _render_table(document, spec, issues, style,
                                   show_title=not continuation and block.table.title != section.title,
                                   source_grid=bool(block.table.column_widths) and
                                   any(sources[ref].kind == "tender" for ref in block.table.source_refs),
@@ -703,22 +936,27 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 if not notice_printed:
                     summary = _plain(document, "本节业绩证明的适用条件待核对，逐项要求和材料来源见《待补清单》及《办理与诊断附录》（编号：",
                                      style, size=style.table_pt)
-                    for idx_notice, notice_id in enumerate(sorted(compact_notices)):
+                    from .review_document import compact_issue_ids
+
+                    for idx_notice, label in enumerate(compact_issue_ids(compact_notices)):
                         if idx_notice:
                             _font(summary.add_run("、"), name=style.font_family, size=style.table_pt)
-                        _font(summary.add_run(notice_id), name=style.font_family, size=style.table_pt, color="A80000")
-                    _font(summary.add_run("）。"), name=style.font_family, size=style.table_pt)
+                        _font(summary.add_run(label), name=style.font_family, size=style.table_pt, color="A80000")
+                    _font(summary.add_run(f"，共 {len(compact_notices)} 项）。"), name=style.font_family, size=style.table_pt)
                     notice_printed = True
                 continue
             if block.issue_id not in table_issue_ids:
                 paragraph = _plain(document, "", style)
                 issue = issues[block.issue_id]
-                _issue_text(paragraph, issue, style)
+                compact = finance_section and block.issue_id in performance_notices
+                _issue_text(paragraph, issue, style, compact=compact)
                 destination = "本清单" if section.document_role == "review" else "待补清单"
-                _font(paragraph.add_run(f" {issue.action} 详见{destination}同编号。"), name=style.font_family, size=style.body_pt)
+                action = "核对证明资料的原件及适用范围。" if compact else issue.action
+                _font(paragraph.add_run(f" {action} 详见{destination}同编号。"), name=style.font_family, size=style.body_pt)
         elif isinstance(block, AttachmentBlock):
             attachment = attachments[block.attachment_id]
             group = _attachment_group(attachment)
+            audit_page = _audit_page(attachment, sources)
             continuation = group in seen_attachment_groups
             previous = document.paragraphs[-1] if document.paragraphs else None
             page = document.sections[-1]
@@ -733,20 +971,25 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             if not continuation:
                 seen_attachment_groups.add(group)
                 level = min(section.level + 1, 3)
-                if previous is not None and previous.text == attachment.title and previous.style.name.startswith("Heading"):
+                label = (f"{audit_page[0]}年度审计报告" if audit_page and audit_page[0] else attachment.title)
+                if previous is not None and previous.text == label and previous.style.name.startswith("Heading"):
                     caption = previous
                     level = section.level
                 else:
-                    caption = document.add_paragraph(attachment.title, f"Heading {level}")
+                    caption = document.add_paragraph(label, f"Heading {level}")
                     if index_headings is not None:
                         index_headings.append((section.section_id, caption, ()))
                     if previous is not None and previous.style.name.startswith("Heading"):
                         caption_reserve += caption_height(previous.text, style.heading_pt[section.level - 1])
                 caption.paragraph_format.keep_with_next = True
                 caption_reserve += caption_height(caption.text, style.heading_pt[level - 1])
+                if audit_page:
+                    _plain(document, audit_page[2], style, bold=True, keep_next=True)
+                    caption_reserve += caption_height(audit_page[2], style.body_pt)
             else:
-                caption = _plain(document, f"{attachment.title}（第{attachment.page_index}/{attachment.page_count}页）",
-                                 style, bold=True, keep_next=True)
+                cont_label = (f"{audit_page[2]}（原件第{attachment.page_index}/{attachment.page_count}页）"
+                              if audit_page else f"{attachment.title}（第{attachment.page_index}/{attachment.page_count}页）")
+                caption = _plain(document, cont_label, style, bold=True, keep_next=True)
                 caption_reserve += caption_height(caption.text, style.body_pt)
             if attachment.synthetic:
                 paragraph = _plain(document, "以下图片为合成测试用途，不是实际公司证明或证照。", style, bold=True, keep_next=True)
@@ -754,8 +997,14 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 caption_reserve += caption_height(paragraph.text, style.body_pt)
                 caption_reserve = max(caption_reserve, Cm(2 if continuation else 5).pt)
             if not continuation and performance_cards and group in performance_cards[2]:
-                card = _filled_performance_card(performance_cards, group, attachment, package)
+                index_number = next((i for i, candidate in enumerate(performance_summary_groups, 1)
+                                     if _attachment_group(candidate) == group), None)
+                card = _filled_performance_card(performance_cards, group, attachment, package, index_number=index_number)
                 _render_table(document, card, issues, style, show_title=False, source_grid=bool(card.column_widths))
+                if "attachment" not in performance_cards[1].values():
+                    _, pointer = _performance_proof_label(
+                        attachment, package, index_number or list(performance_cards[2]).index(group) + 1)
+                    _plain(document, pointer, style, size=style.table_pt, keep_next=True)
             with Image.open(attachment.path) as image:
                 image_width, image_height = image.size
             scale = min(max_width / image_width, max(1, max_height - caption_reserve) / image_height)
@@ -769,8 +1018,10 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             if issue_id in compact_notices or isinstance(block, IssueBlock) and issue_id == block.issue_id:
                 continue  # The explicit issue block already includes its marker and action.
             _issue_text(_plain(document, "", style), issues[issue_id], style)
-    if diagrams:
-        _render_proposal_diagrams(document, style, diagrams)
+        if index in diagrams_by_block:
+            _render_proposal_diagrams(document, style, diagrams_by_block.pop(index))
+    for remaining in diagrams_by_block.values():
+        _render_proposal_diagrams(document, style, remaining)
 
 
 def _render_proposal_diagrams(document, style, diagrams):
@@ -779,7 +1030,7 @@ def _render_proposal_diagrams(document, style, diagrams):
     page = document.sections[-1]
     text_width = page.page_width.pt - page.left_margin.pt - page.right_margin.pt
     for caption, renderer, labels, options in diagrams:
-        png = renderer(labels, **options)
+        png = renderer(labels, **{key: value for key, value in options.items() if key != "_after_block"})
         paragraph = _plain(document, "", style, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
         paragraph.paragraph_format.space_before = Pt(6)
         paragraph.paragraph_format.line_spacing = 1.0
@@ -927,12 +1178,16 @@ _INDEX_FACTOR = re.compile(r"(?:评[审标]|评分)(?:因素|项目|标准|内�
 _INDEX_PAGE = re.compile(r"(?:证明材料|投标文件|响应文件)?(?:所在|对应|索引|响应|应答)?页码(?:范围)?(?:[（(]页[）)])?")
 _INDEX_PERSON_ROLE = re.compile(r"项目经理|项目负责人|技术负责人|安全负责人|质量负责人")
 _INDEX_PROOF_TOPICS = (re.compile(r"业绩|类似(?:项目|工程)"), re.compile(r"资质|资格|证书"))
-_INDEX_RESPONSE = re.compile(r"具体应答偏离情况|应答情况|响应情况|偏离情况|响应偏离情况")
+_INDEX_RESPONSE = re.compile(r"具体应答偏离情况|应答情况|响应情况|偏离情况|响应偏离情况|响应状态与核对说明")
 _INDEX_DRAFT_PENDING = re.compile(r"报价唯一|(?:投标|响应)报价|(?:投标函|响应函).*签[字章]|签字盖章|"
                                   r"保证金|人员要求|人员资格|拟派|项目经理|项目负责人")
 _INDEX_CANONICAL = (
     (r"(?:投标人|响应人|供应商)名称", r"(?:投标人|响应人|供应商)基本情况表"),
     (r"(?:投标|响应)文件格式|报价唯一|(?:投标|响应)报价", r"(?:投标函|响应函)及(?:投标函|响应函)附录"),
+    (r"投标有效期|响应有效期", r"(?:(?:投标函|响应函)及)?(?:投标函|响应函)附录"),
+    (r"建设工期|服务期限", r"(?:施工)?进度(?:保障(?:措施)?|计划)|(?:(?:投标函|响应函)及)?(?:投标函|响应函)附录"),
+    (r"工程质量|质量标准", r"(?:工程)?质量(?:保障|保证|控制)(?:措施)?"),
+    (r"投标内容|响应内容", r"投标函|响应函|施工组织设计"),
     (r"工期|质量标准|技术标准和要求|施工组织设计", r"施工组织设计|技术方案|技术服务方案"),
     (r"项目管理机构|人员要求", r"项目管理机构"),
 )
@@ -943,7 +1198,9 @@ _INDEX_TOPICS = tuple((re.compile(query), re.compile(destination)) for query, de
     (r"业绩|类似(?:项目|工程)", r"业绩|类似(?:项目|工程)"),
     (r"项目经理|项目负责人|项目管理机构|人员(?:配置|资格|简历)|组织机构", r"项目管理机构|项目(?:经理|负责人)|人员简历|组织机构"),
     (r"施工组织设计|施工方案|技术方案|技术响应|技术部分", r"施工组织设计|施工方案|技术方案|实施方案|技术响应"),
-    (r"进度|工期", r"进度|工期"),
+    (r"有效期", r"(?:投标函|响应函)附录|投标函|响应函"),
+    (r"投标内容|响应内容", r"投标函|响应函|施工组织设计|技术方案"),
+    (r"进度|工期|服务期限", r"进度|工期|投标函附录|响应函附录"),
     (r"安全|应急", r"安全(?:生产|保障|措施|管理|与应急)|应急"),
     (r"质量|检验", r"质量|检验"),
     (r"机械设备|机具|设备投入|设备配置", r"机械设备|机具|设备投入|设备配置"),
@@ -996,7 +1253,7 @@ def _index_columns(spec):
     for index, row in enumerate(rows, 1):
         for col, text in enumerate(row):
             label = _index_key(text)
-            if _INDEX_FACTOR.fullmatch(label):
+            if _INDEX_FACTOR.fullmatch(label) or label == "评审因素/评分项":
                 (criteria if label.endswith("标准") else factors).add(col)
             if _INDEX_PAGE.fullmatch(label):
                 pages.add(col)
@@ -1086,7 +1343,7 @@ def _index_draft(labels, target, evidence):
     proofs = " ".join(proof_titles)
     if re.search(r"资质|资格", label) and re.search(r"营业执照|资质|资格证书|许可证|体系认证", proofs):
         shown = [title for title in proof_titles if re.search(r"营业执照|资质|资格证书|许可证|体系认证", title)]
-        prefix = "已附" + "、".join(shown[:3]) + "扫描件"
+        prefix = "已附" + "、".join(shown) + "扫描件"
     elif re.search(r"财务|审计", label) and re.search(r"审计|财务报表", proofs):
         prefix = "已附财务审计资料扫描件"
     elif re.search(r"业绩|类似(?:项目|工程)", label) and re.search(r"合同|验收|中标通知|业绩", proofs):
@@ -1142,6 +1399,76 @@ def _index_evidence(package, sections):
     return evidence
 
 
+def _evaluation_factors(text):
+    """Treat independently numbered scoring rows as separate navigation entries."""
+    header = None
+    rows = []
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.split("\t")]
+        labelled = [i for i, cell in enumerate(cells) if _INDEX_FACTOR.fullmatch(cell)
+                    and not cell.endswith("标准")]
+        if labelled:
+            header = labelled[0]
+            continue
+        if len(cells) > 1 and (re.fullmatch(r"\d+(?:\.\d+)*[、.]?", cells[0]) or header is not None):
+            column = header if header is not None else 1
+            if column < len(cells) and (label := cells[column]) and not re.fullmatch(r"合计|总计|小计", label):
+                rows.append(label)
+    if rows:
+        yield from rows
+        return
+    parts = [part.strip() for part in re.split(r"[\t\n]", text)
+             if part.strip() and not re.fullmatch(r"[\d.、．]+", part.strip())]
+    if parts:
+        label = next((part for part in parts if 1 < len(part) <= 48 and
+                      not _INDEX_FACTOR.fullmatch(part) and not re.fullmatch(
+                          r"(?:初步评审|商务(?:部分|详细)?评审|技术(?:部分|详细)?评审)(?:标准|表)?", part)),
+                     parts[-1])
+        if len(label) > 72:
+            label = re.split(r"[：:。；]", label, maxsplit=1)[0][:72]
+        if label and not _INDEX_FACTOR.fullmatch(label):
+            yield label
+
+
+def _render_synthesized_review_indexes(document, package, sections, indexed_tables):
+    from .models import TableSpec
+    from .response_outline import evaluation_category
+
+    if any(isinstance(block, TableBlock) and (_index_columns(block.table) is not None or
+               re.search(r"评[审标].{0,8}(?:索引|应答)表", block.table.title))
+           for section in sections for block in section.blocks):
+        return
+    groups = {"preliminary": ("初步评审", []), "commercial": ("商务详细评审", []),
+              "technical": ("技术详细评审", [])}
+    seen = set()
+    for requirement in package.requirements:
+        category = requirement.evaluation_category
+        if category is None and requirement.response_mode == "procedure":
+            category = evaluation_category(requirement.text[:45])
+        if category not in groups:
+            continue
+        for factor in _evaluation_factors(requirement.text):
+            key = category, _index_key(factor)
+            if not key[1] or key in seen:
+                continue
+            seen.add(key)
+            groups[category][1].append((requirement, factor))
+    if not seen:
+        return
+    _plain(document, "评审响应索引表", package.style, bold=True, keep_next=True)
+    for key, (label, entries) in groups.items():
+        if not entries:
+            continue
+        spec = TableSpec(table_id=f"evaluation-index-{key}", section_id=f"evaluation-index-{key}",
+            title=label, columns=["评审类别", "评审因素/评分项", "响应状态与核对说明", "投标文件页码"],
+            rows=[[{"text": label}, {"text": factor}, {"text": ""}, {"text": ""}] for _, factor in entries],
+            requirement_refs=list(dict.fromkeys(item.requirement_id for item, _ in entries)),
+            source_refs=list(dict.fromkeys(ref for item, _ in entries for ref in item.source_refs)),
+            column_widths=[1.1, 2.7, 3.5, 1.2])
+        table = _render_table(document, spec, {}, package.style, show_title=False)
+        indexed_tables.append((spec.section_id, table, spec))
+
+
 def _link_review_indexes(headings, tables, style, eligible, proof_sections, resolved_cells, evidence):
     anchors, technical_anchors = [], []
     for number, (section_id, heading, related) in enumerate(headings, 1):
@@ -1162,6 +1489,7 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, reso
         if columns is None:
             continue
         header_rows, factors, criteria, page, response = columns
+        synthesized = owner.startswith("evaluation-index-")
         preliminary = response is not None and bool(re.search(r"初步评审|初审",
             spec.title + " ".join(title for sid, _, title, _ in anchors if sid == owner)))
         offset = int(spec.header_from_columns)
@@ -1190,10 +1518,21 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, reso
                 paragraph.clear()
                 _field(paragraph, f"PAGEREF {matches[0]} \\h", font=style.font_family, size=style.table_pt)
                 resolved_cells.add((spec.table_id, index, page))
-            if preliminary and is_slot(index, response):
+            if (preliminary or synthesized) and is_slot(index, response):
                 target = next((sid for sid, name, _, _ in anchors if matches == [name]), None)
                 draft = _index_draft([*factor_labels, *criteria_labels], target, evidence)
                 paragraph = table.cell(index + offset, response).paragraphs[0]
+                if synthesized:
+                    if target is None:
+                        status = "待核（详见待补清单）"
+                        table.cell(index + offset, page).text = "待定位"
+                    else:
+                        status = ("待补/待核（详见待补清单）" if target not in evidence or evidence[target][-1]
+                                  or _INDEX_DRAFT_PENDING.search(" ".join(factor_labels)) else "已定位响应，待经办核对")
+                        if draft:
+                            status = f"{draft}；{status}"
+                    _font(paragraph.add_run(status), name=style.font_family, size=style.table_pt)
+                    continue
                 if draft or not row[response].issue_refs:
                     paragraph.clear()
                     _font(paragraph.add_run(draft or "【待补】"), name=style.font_family,
@@ -1267,6 +1606,22 @@ def _review_after_page_refs(package, resolved_cells):
 def _render_bid(package):
     from .proposal_diagrams import select_bid_diagrams
 
+    from .slots import structural_total_slots
+
+    structural_cells = set()
+    for section in package.sections:
+        if section.document_role != "response":
+            continue
+        for block in section.blocks:
+            if isinstance(block, TableBlock):
+                spec = block.table
+                rows = [[cell.text for cell in row] for row in spec.rows]
+                offset = int(spec.header_from_columns)
+                if offset:
+                    rows.insert(0, spec.columns)
+                structural_cells.update((spec.table_id, r - offset, c)
+                                        for r, c in structural_total_slots(rows, spec.repeat_header_rows))
+    package = _review_after_page_refs(package, structural_cells)
     document = _base_document(package, package.title)
     style = package.style
     cover_id = package.prescribed_cover_section_id
@@ -1291,15 +1646,26 @@ def _render_bid(package):
     prior_partial = None
     body_sections = [section for section in package.sections if section.document_role == "response" and
                      section.render_body and section.section_id != cover_id]
+    _render_synthesized_review_indexes(document, package, body_sections, index_tables)
     sources = {source.source_id: source for source in package.sources}
-    diagrams = select_bid_diagrams(body_sections, sources)
+    diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
     layouts = _performance_card_layouts(package, body_sections, sources)
+    summaries = _performance_summary_groups(package, body_sections, sources)
+    from .response_outline import REVIEW_ONLY_HEADINGS, technical_appendix_number
+
     outline = []
+    appendix_headings = set()
     for section in body_sections:
         while outline and outline[-1].level >= section.level:
             outline.pop()
-        parent_title = outline[-1].title if outline else ""
+        diagnostic_parent = next((parent.title for parent in outline
+                                  if format_key(parent.title) in REVIEW_ONLY_HEADINGS), "")
+        parent_title = diagnostic_parent or (outline[-1].title if outline else "")
         outline.append(section)
+        appendix = technical_appendix_number(section.title)
+        duplicate_appendix = bool(appendix and (outline[0].section_id, appendix) in appendix_headings)
+        if appendix:
+            appendix_headings.add((outline[0].section_id, appendix))
         related = tuple(dict.fromkeys(block.table.title if isinstance(block, TableBlock) else attachments[block.attachment_id]
                         for block in section.blocks if isinstance(block, (TableBlock, AttachmentBlock))))
         if section.native_format is not None:
@@ -1316,7 +1682,10 @@ def _render_bid(package):
             from .source_format_rendering import render_native_section
             heading = render_native_section(document, package, section, append=append,
                 previous_source_bottom=prior_partial[3] if append else None, index_tables=index_tables, parent_title=parent_title,
-                omit_table_id=card[0].table_id if card else None)
+                omit_table_id=card[0].table_id if card else None,
+                performance_summary_groups=summaries.get(section.section_id, ()))
+            if duplicate_appendix:
+                heading.style = "Normal"
             if heading.style.name.startswith("Heading"):
                 index_headings.append((section.section_id, heading, related))
             fixed_count = sum(len(e.fixed_indices) if e.kind == "paragraph" else 1
@@ -1332,7 +1701,8 @@ def _render_bid(package):
                                         seen_attachment_groups=seen_attachment_groups,
                                         generated_headings=generated_headings, index_tables=index_tables,
                                         index_headings=index_headings, parent_title=parent_title,
-                                        diagrams=section_diagrams, performance_cards=card)
+                                        diagrams=section_diagrams, performance_cards=card,
+                                        performance_summary_groups=summaries.get(section.section_id, ()))
             body_sections_seen += 1
             native_page = not (remaining or section_diagrams)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -1348,11 +1718,14 @@ def _render_bid(package):
             _page_furniture(page, style, numbered=True)
             native_page = False
         body_sections_seen += 1
-        heading_style = response_heading_style(section.title, section.level, parent_title)
-        heading = document.add_paragraph(section.title, heading_style)
+        heading_style = None if duplicate_appendix else response_heading_style(section.title, section.level, parent_title)
+        heading = document.add_paragraph(display_response_heading(section.title), heading_style)
         if heading_starts_page:
             # A break-only paragraph can overflow a full preceding page and leave a blank page.
             heading.paragraph_format.page_break_before = True
+        if heading_style is None:
+            for run in heading.runs:
+                run.bold = True
         if heading_style:
             generated_headings.append((heading, section.requirement_refs, True))
             index_headings.append((section.section_id, heading, related))
@@ -1360,12 +1733,13 @@ def _render_bid(package):
                                 generated_headings=generated_headings, index_tables=index_tables,
                                 index_headings=index_headings, parent_title=parent_title,
                                 diagrams=diagrams.get(section.section_id, ()),
-                                performance_cards=layouts.get(section.section_id))
+                                performance_cards=layouts.get(section.section_id),
+                                performance_summary_groups=summaries.get(section.section_id, ()))
     eligible, proofs = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(index_headings, index_tables, style, eligible, proofs, resolved_cells,
                          _index_evidence(package, body_sections))
-    document.part._resolved_review_index_cells = resolved_cells
+    document.part._resolved_review_index_cells = resolved_cells | structural_cells
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
@@ -1610,6 +1984,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             for key, document in documents.items():
                 if diagnostic:
                     _mark_diagnostic(document, package)
+                _clean_body_pagination(document)
                 document.save(staged[key])
             for key, target in targets.items():
                 with target.open("xb") as dest:

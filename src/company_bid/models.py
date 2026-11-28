@@ -163,6 +163,8 @@ class Requirement(Contract):
     source_refs: list[Text] = Field(min_length=1)
     source_contexts: list[RequirementSourceContext] = Field(default_factory=list, max_length=2)
     mandatory: bool = True
+    evaluation_category: Literal["preliminary", "commercial", "technical"] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     response_mode: Literal["writing", "fixed_text", "table", "attachment", "factual_response", "procedure"] = "writing"
 
     @model_validator(mode="after")

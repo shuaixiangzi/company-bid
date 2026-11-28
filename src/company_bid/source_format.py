@@ -92,8 +92,8 @@ def _line_underlines(line, rules, index):
 
 def _identity_fact(facts, label, manifest):
     if label == "project_number":
-        matches = [f for f in facts if f["label"] == "项目编号" and f["value"].strip()]
-        return matches[0] if matches and len({f["value"] for f in matches}) == 1 else None
+        matches = [f for f in facts if f["label"] in {"项目编号", "project_number"} and f["value"].strip()]
+        return next((fact for fact in matches if fact["label"] == "project_number"), matches[0]) if matches and len({f["value"] for f in matches}) == 1 else None
     aliases = ({"公司名称", "投标人名称", "响应人名称", "供应商名称"} if label == "company_name" else {"项目名称"})
     expected = manifest["company" if label == "company_name" else "project"]["name"]
     matches = [f for f in facts if f["label"] in aliases and f["value"] == expected]
