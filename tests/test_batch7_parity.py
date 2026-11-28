@@ -3,7 +3,6 @@
 from io import BytesIO
 
 from docx import Document
-from docx.enum.table import WD_ROW_HEIGHT_RULE
 from docx.oxml import OxmlElement
 from PIL import Image
 import pytest
@@ -98,10 +97,10 @@ def test_specified_guarantee_form_adopts_only_explicit_identity(tmp_path):
     assert "担保人：____" in text and "签章：____" in text
 
 
-def test_paste_area_keeps_minimum_row_height():
+def test_paste_label_without_source_geometry_does_not_invent_a_height():
     spec = _table_spec("身份证明", ["正面", "反面"], [["身份证复印件粘贴处", "复印件粘贴处"]])
     row = _render_table(Document(), spec, {}, DocumentStyle()).rows[1]
-    assert row.height.pt == 220 and row.height_rule == WD_ROW_HEIGHT_RULE.AT_LEAST
+    assert row.height is None and row.height_rule is None
 
 
 def test_empty_spacer_removed_before_break_and_section_end():

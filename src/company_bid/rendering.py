@@ -371,13 +371,15 @@ def _readable_source_widths(widths, table, merges, offset):
     return widths
 
 
-def _format_table(document, table, weights, style, header_rows=1, native_layout=None, *, source_grid=None):
+def _format_table(document, table, weights, style, header_rows=1, native_layout=None, *, source_grid=None,
+                  source_widths_pt=()):
     page = document.sections[-1]
     width_twips = round((page.page_width - page.left_margin - page.right_margin) / 635)
     total = sum(weights)
-    if native_layout is not None:
-        width_twips = round(sum(native_layout.column_widths_pt) * 20)
-        widths = [round(width * 20) for width in native_layout.column_widths_pt]
+    measured_widths = native_layout.column_widths_pt if native_layout is not None else source_widths_pt
+    if measured_widths:
+        width_twips = round(sum(measured_widths) * 20)
+        widths = [round(width * 20) for width in measured_widths]
     else:
         widths = [round(width_twips * weight / total) for weight in weights]
     widths[-1] += width_twips - sum(widths)
@@ -436,8 +438,8 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
 
 
 def _render_table(document, spec, issues, style, *, show_title=True, native_layout=None, source_grid=False,
-                  display_fills=None, preserve_source_widths=False):
-    from .source_format_rendering import filled_form_line
+                  display_fills=None, preserve_source_widths=False, paste_area=None):
+    from .source_format_rendering import filled_form_line, render_paste_area
 
     display_fills = display_fills or {}
     if show_title:
@@ -461,8 +463,13 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
     if spec.proposal_note is not None and not spec.column_widths:
         weights = [max(5, min(22, max(len(label), sorted(len(row[index].text) for row in spec.rows)[len(spec.rows) // 2])))
                    for index, label in enumerate(spec.columns)]
+    source_widths = ()
+    page = document.sections[-1]
+    if paste_area is not None and sum(paste_area.column_widths_pt) <= page.page_width.pt:
+        source_widths = paste_area.column_widths_pt
     _format_table(document, table, weights, style, spec.repeat_header_rows, native_layout,
-                  source_grid=spec if not preserve_source_widths and (source_grid or native_layout is not None) else None)
+                  source_grid=spec if not source_widths and not preserve_source_widths and
+                  (source_grid or native_layout is not None) else None, source_widths_pt=source_widths)
     for merge in spec.merges:
         anchor = table.cell(merge.row + offset, merge.column)
         paragraph_count = len(anchor.paragraphs)
@@ -472,11 +479,8 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         for paragraph in merged.paragraphs[paragraph_count:]:
             if not paragraph.text:
                 paragraph._p.getparent().remove(paragraph._p)
-    paste_rows = set()
     for index, row in enumerate(table.rows):
         for cell in row.cells:
-            if re.search(r"粘贴处|复印件粘贴|身份证复印件|证明粘贴", cell.text):
-                paste_rows.add(index)
             if len(cell.text) > 180 or cell.text.count("\n") > 5:
                 props = row._tr.trPr
                 if props is not None and (keep := props.find(qn("w:cantSplit"))) is not None:
@@ -531,10 +535,8 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         spacer = _plain(document, "", style)
         spacer.paragraph_format.space_after = Pt(3)
         spacer.paragraph_format.line_spacing = 0.3
-    for index in paste_rows:
-        row = table.rows[index]
-        row.height = max(row.height or 0, Pt(220))
-        row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+    if paste_area is not None:
+        render_paste_area(table, page, paste_area, preserve_width=bool(source_widths))
     return table
 
 
@@ -1074,9 +1076,9 @@ def _completed_performance_slots(package, sections, summaries, cards):
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
-                            landscape_tables=None, table_page=None):
+                            landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None):
     """Render the same editable content in its declared destination document."""
-    from .source_format_rendering import filled_form_line, source_form_fills
+    from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
 
     style = package.style
     issues = {issue.issue_id: issue for issue in package.issues}
@@ -1134,7 +1136,12 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         elif isinstance(block, ParagraphBlock):
             # Content provenance does not change the house body indentation.
             # Prescribed source geometry is rendered separately before this path.
-            document.add_paragraph(filled_form_line(block.text, fills.get(index, ())))
+            replacements = fills.get(index, ())
+            measured_signing = (signing_lines or {}).get((section.section_id, index))
+            if not replacements and measured_signing is not None and blocks[index] is section.blocks[index]:
+                render_signing_line(document, measured_signing)
+            else:
+                document.add_paragraph(filled_form_line(block.text, replacements))
         elif isinstance(block, ListBlock):
             for index, item in enumerate(block.items, 1):
                 document.add_paragraph(f"（{index}）{item}" if block.ordered else f"• {item}")
@@ -1152,7 +1159,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                                   source_grid=bool(block.table.column_widths) and
                                   any(sources[ref].kind == "tender" for ref in block.table.source_refs),
                                   display_fills={**fills.get(index, {}), **summary_fills},
-                                  preserve_source_widths=bool(summary_fills) or layout is not None)
+                                  preserve_source_widths=bool(summary_fills) or layout is not None,
+                                  paste_area=(paste_areas or {}).get(block.table.table_id))
             if layout is not None:
                 table.alignment = WD_TABLE_ALIGNMENT.CENTER
                 for row, height in zip(table.rows, layout.row_heights_pt):
@@ -2012,7 +2020,7 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None):
 
 def _render_bid(package):
     from .proposal_diagrams import select_bid_diagrams
-    from .source_format_rendering import landscape_response_tables
+    from .source_format_rendering import prescribed_response_tables
 
     from .slots import structural_total_slots
 
@@ -2063,7 +2071,7 @@ def _render_bid(package):
                      section.render_body and section.section_id != cover_id]
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
-    landscape_tables = landscape_response_tables(body_sections, sources)
+    landscape_tables, paste_areas, signing_lines = prescribed_response_tables(body_sections, sources)
     table_page = None
     from .response_outline import REVIEW_ONLY_HEADINGS, technical_appendix_number
 
@@ -2158,7 +2166,8 @@ def _render_bid(package):
                                 diagrams=diagrams.get(section.section_id, ()),
                                 performance_cards=layouts.get(section.section_id),
                                 performance_summary_groups=summaries.get(section.section_id, ()),
-                                landscape_tables=landscape_tables, table_page=table_page)
+                                landscape_tables=landscape_tables, table_page=table_page,
+                                paste_areas=paste_areas, signing_lines=signing_lines)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,

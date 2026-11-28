@@ -22,6 +22,20 @@ _TABLE_QUOTE = re.compile(
     r"quote_sha256=([0-9a-f]{64}); cells=(r\d+c\d+(?:,r\d+c\d+)*)"
 )
 
+_LINE_QUOTE = re.compile(
+    r"pdf/page\[([1-9]\d*)\]/line\[(\d+)\]; basis=native_block_text_v1; chars\[0:(\d+)\]; "
+    r"quote_sha256=([0-9a-f]{64})"
+)
+_PROOF_LABEL = re.compile(
+    r"(?:附[：:]?)?(?:(?:[^。；，！？：:()（）]{0,24}(?:证明|身份证|证件|照片|图片|截图|影印件|扫描件|复印件|"
+    r"证书|附件)(?:材料|原件|扫描件|复印件)?)(?:正反面|正面|反面|[（(][^()（）]{1,12}[）)])?"
+    r"(?:粘贴[处区栏框位])?"
+    r"|(?:请在此处|在此处|此处)?粘贴[^。；，！？：:()]{0,20}(?:证明|证件|照片|图片|截图|扫描件|"
+    r"复印件|证书|附件)(?:材料)?)(?:[。.]?)"
+)
+_SIGNATURE_LABEL = re.compile(r"(.{1,24}[：:])\s+([（(][^()（）]{0,20}(?:盖(?:单位|公|印)?章|签字|签名|签章)[^()（）]{0,20}[）)])")
+_DATE_LABEL = re.compile(r"([^：:]{1,12}日期[：:]|日期[：:])\s+(年)\s+(月)\s+(日)")
+
 
 @dataclass(frozen=True)
 class PrescribedTablePage:
@@ -33,6 +47,124 @@ class PrescribedTablePage:
     right_margin_pt: float
     row_heights_pt: tuple[float, ...] = field(compare=False)
     line_spacing_pt: float | None = field(compare=False)
+
+
+@dataclass(frozen=True)
+class PasteLabel:
+    row: int
+    column: int
+    row_span: int
+    inset_left_pt: float
+    inset_top_pt: float
+    font_family: str
+    font_size_pt: float
+    bold: bool
+
+
+@dataclass(frozen=True)
+class PrescribedPasteArea:
+    page_width_pt: float
+    left_pt: float
+    column_widths_pt: tuple[float, ...]
+    rows: tuple[tuple[int, float], ...]
+    labels: tuple[PasteLabel, ...]
+
+
+@dataclass(frozen=True)
+class PrescribedSigningLine:
+    source_page_width_pt: float
+    left_pt: float
+    gap_pt: float
+    font_family: str
+    font_size_pt: float
+    bold: bool
+    words: tuple[str, ...]
+    tabs_pt: tuple[float, ...]
+    line_leader: bool
+
+
+def _is_paste_label(text):
+    text = re.sub(r"\s+", "", text)
+    # Some original forms use an attachment caption alone, with the intended
+    # use shown by the large empty rectangle beneath it.
+    return not text.startswith(("须", "应", "需", "必须", "请提供", "提供", "提交", "上传", "不得", "按照")) and (
+            text.startswith(("附：", "附:")) or "粘贴" in text or
+            bool(re.search(r"照片|截图|正反面", text))) and bool(_PROOF_LABEL.fullmatch(text))
+
+
+def _font_measurement(chars):
+    from collections import Counter
+
+    family, size = Counter((char["fontname"], round(char["size"], 2)) for char in chars).most_common(1)[0][0]
+    family = re.sub(r"^[A-Z]{6}\+", "", family)
+    return family.split(",", 1)[0], size, "bold" in family.lower()
+
+
+def _signing_lines_after_table(page, page_box, tables, table, source, blocks, table_index, sources):
+    from hashlib import sha256
+
+    from .pdf_text_lines import horizontal_matrix, pdf_page_text_lines
+
+    previous = table.bbox[3]
+    left, _, right, bottom = page_box
+    native_lines = None
+    for index, block in enumerate(blocks[table_index + 1:], table_index + 1):
+        if block.kind != "paragraph" or block.content_role != "neutral":
+            break
+        signature, date = _SIGNATURE_LABEL.fullmatch(block.text), _DATE_LABEL.fullmatch(block.text)
+        if not signature and not date:
+            break
+        scopes = [scope for ref in dict.fromkeys(block.source_refs)
+                  if (line := sources[ref]).kind == "tender" and line.provenance == "original" and
+                  line.path == source.path and line.sha256 == source.sha256 and
+                  (scope := _LINE_QUOTE.fullmatch(line.locator)) and int(scope[1]) == page.page_number]
+        if len(scopes) != 1:
+            break
+        scope, = scopes
+        if native_lines is None:
+            native_lines = {number: (text, box, chars) for number, text, box, chars, _ in
+                            pdf_page_text_lines(page, [item.bbox for item in tables])}
+        native = native_lines.get(int(scope[2]))
+        if native is None:
+            break
+        text, box, chars = native
+        x0, y0, x1, y1 = box
+        if (text != block.text or len(text) != int(scope[3]) or sha256(text.encode()).hexdigest() != scope[4]
+                or not (left <= x0 < x1 <= right and previous <= y0 < y1 <= bottom)):
+            break
+        # Reuse only immediately adjoining native lines. An intervening note
+        # or another table must keep its own position and page flow.
+        if (any(previous < other[1][1] < y0 for other in native_lines.values()) or
+                any(previous <= other.bbox[1] < y0 for other in tables if other is not table)):
+            break
+        visible = [char for char in chars if char["text"].strip()]
+        baselines = [page.point2coord(matrix[4:])[1] for char in visible
+                     if (matrix := horizontal_matrix(char)) is not None]
+        if not baselines or len(baselines) != len(visible) or max(baselines) - min(baselines) > .15:
+            break
+        family, size, bold = _font_measurement(visible)
+        words = (signature or date).groups()
+        glyph_words = ["".join(word.split()) for word in words]
+        if "".join(glyph_words) != "".join(char["text"] for char in visible):
+            break
+        split_points = [sum(map(len, glyph_words[:i])) for i in range(1, len(glyph_words))]
+        if any(point >= len(visible) for point in split_points):
+            break
+        tabs = tuple(visible[point]["x0"] - left for point in split_points)
+        if signature:
+            prefix_end = visible[split_points[0] - 1]["x1"]
+            suffix_start = visible[split_points[0]]["x0"]
+            rules = [line for line in page.lines if abs(line["bottom"] - line["top"]) <= .15 and
+                     min(abs(line["top"] - y1), abs(line["top"] - baselines[0])) <= size * .2 and
+                     abs(line["x0"] - prefix_end) <= size * .25 and
+                     abs(line["x1"] - suffix_start) <= size * .25 and line["x1"] - line["x0"] >= size]
+            if len(rules) != 1:
+                break
+        elif any(visible[point]["x0"] - visible[point - 1]["x1"] < size * .5 for point in split_points):
+            break
+        yield index, PrescribedSigningLine(right - left, x0 - left, y0 - previous, family, size, bold, words, tabs,
+                                           bool(signature))
+        previous = y1
 
 
 def _source_table_leading(cell_glyphs):
@@ -49,16 +181,17 @@ def _source_table_leading(cell_glyphs):
     return median(distances) if distances else None
 
 
-def _verified_table_page(page, page_box, tables, source, quote_scope, spec):
+def _verified_source_table(page, tables, source, quote_scope, spec, *, measure_paste=False, measure_leading=False):
     from hashlib import sha256
 
-    locator, page_number, table_index, quote_length, quote_hash, quote_cells = quote_scope.groups()
+    locator, _, table_index, quote_length, quote_hash, quote_cells = quote_scope.groups()
     if int(table_index) >= len(tables):
         return None
     table = tables[int(table_index)]
     # Independently reproduce the frozen quote and the grid from the verified
     # PDF stream. A different table, merge, or width cannot borrow this scope.
-    original = _review_native_table(page, table, source.source_id, locator, measure_rows=True, measure_leading=True)
+    original = _review_native_table(page, table, source.source_id, locator, measure_rows=True,
+                                    measure_leading=measure_leading, measure_paste=measure_paste)
     original_rows = original["rows"]
     original_widths = original["column_widths"]
     quote = "\n".join("\t".join(row) for row in original_rows)
@@ -75,10 +208,14 @@ def _verified_table_page(page, page_box, tables, source, quote_scope, spec):
            for original_row, row in zip(original_rows, spec.rows, strict=True)
            for text, cell in zip(original_row, row, strict=True)):
         return None
+    return table, original
+
+
+def _landscape_table_page(page_box, table, original, source, physical_page):
     x0, y0, x1, y1 = table.bbox
     left, top, right, bottom = page_box
     width, height = right - left, bottom - top
-    table_width = sum(original_widths)
+    table_width = sum(original["column_widths"])
     if not (width > height and top <= y0 < y1 <= bottom and
             x0 < right and x1 > left and 0 < table_width <= width and abs(table_width - (x1 - x0)) <= .05):
         return None
@@ -87,12 +224,24 @@ def _verified_table_page(page, page_box, tables, source, quote_scope, spec):
         # Retain measured columns when the original left offset would crop a
         # physically fitting grid. Center the whole table in the visible page.
         margin = (width - table_width) / 2
-    return PrescribedTablePage(source.sha256, int(page_number), width, height, margin, width - table_width - margin,
+    return PrescribedTablePage(source.sha256, physical_page, width, height, margin, width - table_width - margin,
                                tuple(original["row_heights_pt"]), original["line_spacing_pt"])
 
 
-def landscape_response_tables(sections, sources):
-    """Locate old or new frozen editable tables whose native page geometry survives."""
+def _paste_area(page_box, table, original):
+    labels = tuple(original["paste_labels"])
+    if not labels or any(measured < bound for measured, bound in zip(table.bbox[:2], page_box[:2])) or any(
+            measured > bound for measured, bound in zip(table.bbox[2:], page_box[2:])):
+        return None
+    heights = original["row_heights_pt"]
+    reserve_rows = sorted({row for label in labels for row in range(label.row, label.row + label.row_span)})
+    return PrescribedPasteArea(page_box[2] - page_box[0], table.bbox[0] - page_box[0],
+                               tuple(original["column_widths"]),
+                               tuple((row, heights[row]) for row in reserve_rows), labels)
+
+
+def prescribed_response_tables(sections, sources):
+    """Recover independently proved landscape pages, paste areas and adjacent signing blanks."""
     from collections import defaultdict
     from hashlib import sha256
     from io import BytesIO
@@ -103,7 +252,7 @@ def landscape_response_tables(sections, sources):
     for section in sections:
         if section.native_format is not None:
             continue
-        for block in section.blocks:
+        for index, block in enumerate(section.blocks):
             if not isinstance(block, TableBlock):
                 continue
             spec = block.table
@@ -114,16 +263,16 @@ def landscape_response_tables(sections, sources):
                       (scope := _TABLE_QUOTE.fullmatch(source.locator))]
             if len(scopes) == 1:
                 source, scope = scopes[0]
-                candidates[(source.path, source.sha256)][int(scope[2])].append((source, scope, spec))
+                candidates[(source.path, source.sha256)][int(scope[2])].append((source, scope, spec, section, index))
 
+    landscape, paste, signing = {}, {}, {}
     if not candidates:
-        return {}
+        return landscape, paste, signing
     import pdfplumber
     from pdfplumber.utils.exceptions import PdfminerException
 
     from .pdf_table_geometry import discover_pdf_tables, pdf_visible_bounds
 
-    result = {}
     for (path, digest), selected_pages in candidates.items():
         try:
             raw = path.read_bytes()
@@ -137,20 +286,120 @@ def landscape_response_tables(sections, sources):
                     try:
                         page_box = pdf_visible_bounds(page)[0]
                         left, top, right, bottom = page_box
-                        if (right - left <= bottom - top or page.rotation != 0 or
-                                page.page_obj.attrs.get("UserUnit", 1) != 1):
+                        is_landscape = right - left > bottom - top
+                        if page.rotation != 0 or page.page_obj.attrs.get("UserUnit", 1) != 1:
                             continue
-                        measured = discover_pdf_tables(page).tables
-                        for source, scope, spec in selected:
-                            if layout := _verified_table_page(page, page_box, measured, source, scope, spec):
-                                result[spec.table_id] = layout
+                        scoped = [(source, scope, spec, section, index, any(_is_paste_label(cell.text)
+                                   for row in spec.rows for cell in row))
+                                  for source, scope, spec, section, index in selected]
+                        if not is_landscape and not any(item[-1] for item in scoped):
+                            continue
+                        tables = discover_pdf_tables(page).tables
+                        for source, scope, spec, section, index, measure_paste in scoped:
+                            if not is_landscape and not measure_paste:
+                                continue
+                            try:
+                                verified = _verified_source_table(page, tables, source, scope, spec,
+                                                                  measure_paste=measure_paste,
+                                                                  measure_leading=is_landscape)
+                            except _ReviewNativeGridUnsupported:
+                                continue
+                            if verified is None:
+                                continue
+                            table, original = verified
+                            if is_landscape and (layout := _landscape_table_page(page_box, table, original, source, number)):
+                                landscape[spec.table_id] = layout
+                            if measure_paste and (area := _paste_area(page_box, table, original)):
+                                paste[spec.table_id] = area
+                                for position, line in _signing_lines_after_table(
+                                        page, page_box, tables, table, source, section.blocks, index, sources):
+                                    signing[section.section_id, position] = line
                     except (ValueError, PdfminerException):
                         continue
                     finally:
                         page.close()
         except (OSError, ValueError, PdfminerException):
             continue
-    return result
+    return landscape, paste, signing
+
+
+def landscape_response_tables(sections, sources):
+    return prescribed_response_tables(sections, sources)[0]
+
+
+def render_paste_area(table, page, area, *, preserve_width):
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
+
+    from .rendering import _font
+
+    if preserve_width:
+        width = sum(area.column_widths_pt)
+        centered_left = (page.page_width.pt - width) / 2
+        source_left = area.left_pt + (page.page_width.pt - area.page_width_pt) / 2
+        physical_left = min(max(0., source_left), page.page_width.pt - width)
+        if abs(physical_left - centered_left) < .05:
+            table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        else:
+            table.alignment = WD_TABLE_ALIGNMENT.LEFT
+            indent = OxmlElement("w:tblInd")
+            indent.set(qn("w:type"), "dxa")
+            # Word aligns a left table by the text edge in its margin.
+            inset_twips = int(table._tbl.tblPr.find(qn("w:tblCellMar")).find(qn("w:left")).get(qn("w:w")))
+            indent.set(qn("w:w"), str(round((physical_left - page.left_margin.pt) * 20) + inset_twips))
+            table._tbl.tblPr.insert_element_before(indent, "w:tblBorders", "w:tblLayout", "w:tblCellMar")
+    for index, height in area.rows:
+        row = table.rows[index]
+        row.height = max(row.height or Pt(0), Pt(height))
+        row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        if (repeat := row._tr.find("./" + qn("w:trPr") + "/" + qn("w:tblHeader"))) is not None:
+            repeat.getparent().remove(repeat)
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.keep_with_next = False
+    for label in area.labels:
+        cell = table.cell(label.row, label.column)
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+        margins = OxmlElement("w:tcMar")
+        for edge, inset in (("top", 0), ("left", label.inset_left_pt), ("bottom", 0), ("right", 0)):
+            margin = OxmlElement(f"w:{edge}")
+            margin.set(qn("w:w"), str(round(inset * 20)))
+            margin.set(qn("w:type"), "dxa")
+            margins.append(margin)
+        cell._tc.get_or_add_tcPr().insert_element_before(margins, "w:textDirection", "w:tcFitText", "w:vAlign", "w:hideMark")
+        for index, paragraph in enumerate(cell.paragraphs):
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            paragraph.paragraph_format.line_spacing = Pt(label.font_size_pt * 1.15)
+            if index == 0:
+                paragraph.paragraph_format.space_before = Pt(label.inset_top_pt)
+            for run in paragraph.runs:
+                _font(run, name=native_font(label.font_family), size=label.font_size_pt, bold=label.bold)
+
+
+def render_signing_line(document, line):
+    from .rendering import _font, _indent
+
+    page = document.sections[-1]
+    # The source offset is relative to the physical page, not the body column.
+    shift = (page.page_width.pt - line.source_page_width_pt) / 2 - page.left_margin.pt
+    end = line.tabs_pt[-1] + shift + page.left_margin.pt + _estimated_width(line.words[-1], line.font_size_pt)
+    if line.left_pt + shift + page.left_margin.pt < 0 or end > page.page_width.pt:
+        document.add_paragraph(" ".join(line.words))
+        return
+    paragraph = document.add_paragraph()
+    _indent(paragraph._p, 0, line.font_size_pt)
+    pf = paragraph.paragraph_format
+    pf.left_indent = Pt(line.left_pt + shift)
+    pf.right_indent = Pt(0)
+    pf.keep_together = True
+    family = native_font(line.font_family)
+    pf.line_spacing = Pt(line.font_size_pt * 1.25)
+    pf.space_before = Pt(max(0., line.gap_pt - line.font_size_pt * .25))
+    for index, word in enumerate(line.words):
+        if index:
+            leader = WD_TAB_LEADER.LINES if line.line_leader else WD_TAB_LEADER.SPACES
+            pf.tab_stops.add_tab_stop(Pt(line.tabs_pt[index - 1] + shift), WD_TAB_ALIGNMENT.LEFT, leader)
+            paragraph.add_run("\t")
+        _font(paragraph.add_run(word), name=family, size=line.font_size_pt, bold=line.bold)
 
 
 def source_form_fills(package, section, *, cover=False, parent_title=""):
@@ -594,7 +843,34 @@ def _review_glyph_rules(configured_rules, source_sha, pages):
     return by_page
 
 
-def _review_native_table(page, table, source_id, locator, *, glyphs=None, measure_rows=False, measure_leading=False):
+def _measure_paste_label(page, box, text, chars, row, col, row_span):
+    from .pdf_text_lines import horizontal_matrix
+
+    left, top, right, bottom = box
+    visible = [char for char in chars if char["text"].strip()]
+    if not visible or not _is_paste_label(text) or any(horizontal_matrix(char) is None for char in visible):
+        return None
+    # A standalone caption with a genuinely usable blank beneath it; short
+    # labels in normal-height inventory and evaluation grids are not slots.
+    family, size, bold = _font_measurement(visible)
+    ink_top, ink_bottom = min(char["top"] for char in visible), max(char["bottom"] for char in visible)
+    ink_left = min(char["x0"] for char in visible)
+    if (ink_top < top or ink_left < left or ink_bottom - top > (bottom - top) / 3 or
+            bottom - ink_bottom < max(3 * size, 2 * (ink_bottom - ink_top))):
+        return None
+    for mark in [*page.images, *page.curves, *page.rects, *page.lines]:
+        # Ignore only the vector rules delimiting the grid and marks above
+        # the caption. A pre-existing photo, stamp or drawn content is not blank.
+        mark_left, mark_right = mark["x0"], mark["x1"]
+        mark_top, mark_bottom = mark["top"], mark["bottom"]
+        if (mark_left < right - .5 and mark_right > left + .5 and
+                mark_top < bottom - .5 and mark_bottom > ink_bottom + .5):
+            return None
+    return PasteLabel(row, col, row_span, ink_left - left, ink_top - top, family, size, bold)
+
+
+def _review_native_table(page, table, source_id, locator, *, glyphs=None, measure_rows=False, measure_leading=False,
+                         measure_paste=False):
     """Read only native rectangles and glyph centres into an editable grid.
 
     Independent local implementation of this appendix's geometry contract.
@@ -615,7 +891,7 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
     if len(xs) < 2 or len(ys) < 2:
         raise _ReviewNativeGridUnsupported("REVIEW_NATIVE_GRID_EMPTY")
     rows = [["" for _ in xs[:-1]] for _ in ys[:-1]]
-    merges, occupied, transformations, top_aligned, cell_glyphs = [], set(), [], [], []
+    merges, occupied, transformations, top_aligned, cell_glyphs, paste_labels = [], set(), [], [], [], []
     def inside(box, x, y):
         return box[0] <= x < box[2] and box[1] <= y < box[3]
     for box in boxes:
@@ -649,6 +925,9 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
         rows[row][col] = (pdfplumber.utils.extract_text(chars) or "").strip() if chars else ""
         if measure_leading:
             cell_glyphs.append(chars)
+        if measure_paste and (label := _measure_paste_label(
+                page, (left, top, right, bottom), rows[row][col], chars, row, col, row_span)):
+            paste_labels.append(label)
         if measure_rows and rows[row][col]:
             visible = [char for char in chars if char["text"].strip()]
             gap_above = min(char["top"] for char in visible) - top
@@ -672,6 +951,8 @@ def _review_native_table(page, table, source_id, locator, *, glyphs=None, measur
         result["top_aligned_cells"] = top_aligned
     if measure_leading:
         result["line_spacing_pt"] = _source_table_leading(cell_glyphs)
+    if measure_paste:
+        result["paste_labels"] = paste_labels
     return result
 
 
