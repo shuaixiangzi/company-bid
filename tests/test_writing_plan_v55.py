@@ -385,3 +385,44 @@ def test_changed_task_must_cover_is_not_accepted_as_source_control():
     report = refine(data)
     assert not any(c["requirement_id"] == "FORMAT" for c in report["controls"])
     assert next(t for t in data[0][0]["writing_tasks"] if t["unit_id"] == before["unit_id"]) == before
+
+
+def test_structure_technical_scoring_handles_structural_form_requirement_without_citations():
+    from company_bid.writing_plan import _identity, structure_technical_scoring
+
+    data = case()
+    sections, details, blocks, units, sources, _, _ = data
+    form_id = "FMT-OPEN-TECH"
+    tech_sec_id = _identity("SEC-", form_id)
+    structural_id = "R-FORM-STRUCTURAL"
+    details[structural_id] = {
+        "requirement_id": structural_id,
+        "text": "七、技术方案（格式自拟）",
+        "category": "procedure",
+        "mandatory": True,
+        "response_mode": "fixed_text",
+        "source_refs": ["SRC-STRUCTURAL"],
+        "format_status": "prescribed",
+    }
+    tech_section = sections[0]
+    tech_section["section_id"] = tech_sec_id
+    tech_section["level"] = 1
+    tech_section["document_role"] = "response"
+    tech_section["fixed_content"] = [{"kind": "paragraph", "text": "格式自拟"}]
+    tech_section.setdefault("table_refs", [])
+    tech_section.setdefault("attachment_refs", [])
+    tech_section.setdefault("fact_refs", [])
+    tech_section.setdefault("nonwriting_requirement_refs", [])
+    tech_section["requirement_refs"].append(structural_id)
+
+    planned_formats = [{
+        "format_id": form_id,
+        "title": "七、技术方案",
+        "document_map_role": "self_drafted_technical",
+        "citation": {"source_id": "TENDER"},
+    }]
+    issues = []
+    report = structure_technical_scoring(sections, details, blocks, units, sources, planned_formats, issues)
+    assert isinstance(report, dict) and "moves" in report and "score_rows" in report
+    assert structural_id in tech_section["requirement_refs"]
+

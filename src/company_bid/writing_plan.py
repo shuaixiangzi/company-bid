@@ -375,7 +375,7 @@ def consolidate_technical_sections(sections, details, blocks, planned_formats, d
         if not topic or len(text) > 300 or technical_score_rows(text):
             continue
         sources = {(blocks[c["block_id"]]["source_id"], scope_for_block.get(c["block_id"]))
-                   for rid in refs for c in details[rid]["citations"]}
+                   for rid in refs for c in details[rid].get("citations", ())}
         if len(sources) != 1:
             continue
         source, zone = next(iter(sources))
@@ -449,11 +449,12 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
         if not tasks:
             continue
         refs = section["requirement_refs"]
-        source_ids = {citation["source_id"] for rid in refs for citation in details[rid]["citations"]}
+        source_ids = {citation["source_id"] for rid in refs for citation in details[rid].get("citations", ())}
         eligible = [target for target, source_id in targets if source_ids == {source_id}]
         movable = (section["section_id"] not in formats and len(eligible) == 1 and
                    all(not section[field] for field in ("fixed_content", "fact_refs", "table_refs", "attachment_refs", "nonwriting_requirement_refs"))
-                   and all(details[rid]["category"] == "technical" and details[rid]["response_mode"] == "writing" for rid in refs))
+                   and all(details[rid].get("citations") and details[rid]["category"] == "technical"
+                           and details[rid]["response_mode"] == "writing" for rid in refs))
         target = eligible[0] if movable else section
         outputs = []
         for task in tasks:
