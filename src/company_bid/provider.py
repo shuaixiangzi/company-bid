@@ -297,10 +297,18 @@ class ChatProposalProvider:
         store = getattr(getattr(ctx, "executor", None), "store", None)
         adapter = getattr(store, "model_transport", None)
         transport = self.transport if adapter is None else adapter
+        payload = None
+        replay = getattr(store, "replay_model_response", None)
+        if replay is not None and adapter is None and image is None:
+            payload = build_json_request(self.config, user_input, system_prompt)
+            reused = replay(ctx, self.config, unit_id, task_type, prompt_version, payload, validate)
+            if reused is not None:
+                return reused
         secret = os.environ.get(self.config.auth_env, "") if adapter is None else "platform-offline-test-credential"
         if not secret:
             raise ProviderFailure("PROVIDER_CREDENTIAL_MISSING")
-        payload = build_json_request(self.config, user_input, system_prompt, image)
+        if payload is None:
+            payload = build_json_request(self.config, user_input, system_prompt, image)
         # UTF-8 byte count plus generous framing allowance is a conservative
         # request-token bound. Reserve at frozen configured peak prices; unknown
         # outcomes keep the reservation, so restart cannot reset the run budget.

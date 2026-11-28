@@ -38,6 +38,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   conflict: '数据已被更新或当前状态不允许此操作，请刷新后重试。',
   checkpoint_invalid: '检查点完整性校验未通过，请使用修复子运行重新执行。',
   fork_prefix_unavailable: '所选节点之前的前置检查点不完整，无法从该节点派生重跑。',
+  model_response_source_unavailable: '请选择使用同一招标主件的历史真实模型运行。',
   repair_unavailable: '当前运行状态不支持检查点修复操作。',
   request_too_large: '请求内容超过大小限制。',
   invalid_request: '提交的参数格式不符合要求，请检查输入项。',
@@ -287,6 +288,7 @@ export const api = {
       tender_input_id: string;
       tender_attachment_input_ids?: string[];
       supplement_input_ids: string[];
+      reuse_model_responses_from_run_id?: string;
       pause_before_writing?: boolean;
       stop_after_node?: NodeKey;
     },

@@ -168,14 +168,18 @@ def integrate_material_recall(ctx, requirements: list, manifest: dict, parsed: d
               "completed": len(results) - input_deferred,
               "candidate_queries": sum(r["status"] == "candidates_pending_original_checks" for r in rows),
               "blocked_candidates": sum(c["decision"] == "blocked_candidate" for r in rows for c in r["candidates"])}
+    new_queries = sum(bool(row.get("model_called")) for row in rows)
+    replayed_queries = sum(bool(row.get("historical_response_reused")) for row in rows)
+    response_mode = "live_provider"
+    if options.recorded_source is not None or replayed_queries:
+        response_mode = "live_provider_with_authenticated_responses" if new_queries else "authenticated_recorded_responses"
     report["report_scope"] = "deterministic_matching_with_semantic_candidate_recall"
     report["semantic_recall"] = {"version": RECALL_VERSION, "semantic_version": SEMANTIC_VERSION,
         "enabled": options.enabled, "status": "completed_with_deferred_queries" if counts["deferred"] else "completed" if options.enabled else "disabled",
         "counts": counts, "queries": rows, "source_scope": "catalog_labels_and_bound_declarations_only",
         "original_content_verification": "not_established_by_semantic_recall", "assembly_candidates_added": 0,
-        "response_mode": "authenticated_recorded_responses" if options.recorded_source is not None else "live_provider",
-        "new_model_query_count": sum(bool(r.get("model_called")) for r in rows),
-        "reused_response_count": sum(bool(r.get("historical_response_reused")) for r in rows),
+        "response_mode": response_mode,
+        "new_model_query_count": new_queries, "reused_response_count": replayed_queries,
         "qualification_result": "not_determined"}
     return report
 

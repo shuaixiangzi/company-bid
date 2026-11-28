@@ -394,9 +394,20 @@ def semantic_probe(ctx, value: dict, provider, *, matching_report=None, query_li
                                                           for condition in part["unresolved_conditions"]))}
                 _require(verify_material_files(manifest) == source_hash, "SEMANTIC_SOURCE_FILE_CHANGED")
                 assessed = assess_candidates(response, report, query)
+                call_units = {unit_id} if len(payloads) == 1 else {
+                    f"{unit_id}-part-{index}" for index in range(1, len(payloads) + 1)}
+                replayed = call_units.intersection(getattr(node_ctx, "_revalidated_model_units", ()))
+                if len(payloads) > 1 and replayed != call_units and callable(getattr(node_ctx, "node_record_snapshot", None)):
+                    snapshot = node_ctx.node_record_snapshot()
+                    saved = {snapshot["units"][part]["attempts"][-1]["attempt_id"]: part for part in call_units
+                             if snapshot["units"][part]["status"] == "succeeded"}
+                    replayed.update(saved[cap["unit_attempt_id"]] for attempt in snapshot["attempts"]
+                                    for cap in attempt.get("captures", []) if cap["name"] == "model-response-revalidated"
+                                    and cap["status"] == "captured" and cap.get("unit_attempt_id") in saved)
+                diagnostic_replay = bool(getattr(provider, "is_recorded_replay", False))
                 result = {"requirement_id": requirement["requirement_id"], "route": route,
-                          "model_called": not getattr(provider, "is_recorded_replay", False),
-                          "historical_response_reused": bool(getattr(provider, "is_recorded_replay", False)),
+                          "model_called": not diagnostic_replay and replayed != call_units,
+                          "historical_response_reused": diagnostic_replay or bool(replayed),
                           "candidates": assessed, "model_unresolved_conditions": response["unresolved_conditions"],
                           "qualification_result": "not_determined", "absence_conclusion": "not_established",
                           "required_conditions": copy.deepcopy(query["request"]["conditions"]),

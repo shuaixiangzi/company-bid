@@ -581,7 +581,16 @@ onBeforeUnmount(stopPolling);
           <div style="font-weight: 600">
             任务在 {{ run.current_node || '执行中' }} 停止（错误码：<span class="mono">{{ run.error_code || 'UNKNOWN' }}</span>）
           </div>
-          <div>已完成的前置节点检查点已安全保存；处理原因后可点击右上角“断点续跑”继续，避免重复执行已完成步骤。</div>
+          <div v-if="run.error_code === 'MODEL_REUSE_ORIGIN_INVALID'">
+            所选历史版本的快照无法确认。已停止校验该版本的模型响应。
+          </div>
+          <div v-else-if="run.error_code === 'MODEL_REUSE_EVIDENCE_INVALID'">
+            历史请求、响应或来源证据未通过校验。该请求没有再次发送。
+          </div>
+          <div v-else-if="run.error_code === 'MODEL_REUSE_PAID_RESPONSE_UNAVAILABLE' || run.error_code === 'MODEL_REUSE_OPERATION_UNSUPPORTED'">
+            该请求有历史调用记录，当前无法认证可用的成功响应。该请求没有再次发送。
+          </div>
+          <div v-else>已完成的前置节点检查点已安全保存。处理原因后可点击右上角“断点续跑”继续。</div>
         </div>
       </div>
 

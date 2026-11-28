@@ -1,0 +1,211 @@
+"""Exercise the actual platform ledger with a local, synthetic response adapter."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+import pytest
+
+from test_m2_platform import platform  # noqa: F401
+from test_m3_platform import _pdf, _post, _project, _ready, _sql, _upload
+
+
+_WORKER = """
+import json
+import os
+import sys
+
+from company_bid.platform.offline import model_transport
+from company_bid.platform.worker import main
+from company_bid.provider import ChatProposalProvider, ProviderFailure
+
+original = ChatProposalProvider.__init__
+
+def no_provider_network(event, args):
+    if event.startswith("socket.") and event != "socket.__new__":
+        raise AssertionError("Fixture transport must stay offline.")
+
+sys.addaudithook(no_provider_network)
+
+def local_recording(endpoint, wire, secret, timeout, **kwargs):
+    with open(os.environ["REUSE_TEST_CALLS"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({"request": json.loads(wire["messages"][1]["content"]).get("task_type", "writing")}) + "\\n")
+    response = model_transport(endpoint, wire, secret, timeout, **kwargs)
+    response["usage"] = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    return response
+
+def configure(provider, config, **kwargs):
+    original(provider, config, transport=local_recording)
+
+ChatProposalProvider.__init__ = configure
+if os.environ.get("REUSE_TEST_REJECT_WRITING"):
+    generate = ChatProposalProvider.generate_json
+
+    def reject_writing(provider, ctx, user_input, *, validate, task_type, **kwargs):
+        def reject(raw):
+            raise ProviderFailure("TEST_CURRENT_VALIDATOR_REJECTED")
+        return generate(provider, ctx, user_input, validate=reject if task_type == "writing" else validate,
+                        task_type=task_type, **kwargs)
+
+    ChatProposalProvider.generate_json = reject_writing
+raise SystemExit(main(["--once"]))
+"""
+
+
+@pytest.fixture
+def workbench(platform):
+    import httpx
+    from company_bid.platform.auth import new_password_hash
+    from company_bid.platform.store import SnapshotStore
+
+    db, _, root = platform
+    clients = []
+    logfile = root / "local-transport.jsonl"
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("COMPANY_BID_", "DEEPSEEK_", "OTEL_"))}
+    env.update(COMPANY_BID_M2_DSN=os.environ["COMPANY_BID_M2_TEST_DSN"], COMPANY_BID_M2_ROOT=str(root / "store"),
+               COMPANY_BID_M2_SESSION_SECRET=uuid4().hex + uuid4().hex, COMPANY_BID_PLATFORM_BACKEND="deepseek",
+               COMPANY_BID_DEEPSEEK_API_KEY="local-fixture", REUSE_TEST_CALLS=str(logfile), PYTHONUTF8="1")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    api = subprocess.Popen(
+        [sys.executable, "-m", "company_bid.platform.admin", "serve", "--host", "127.0.0.1",
+         "--port", str(port), "--plaintext-http"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", creationflags=flags,
+    )
+    try:
+        for _ in range(2):
+            username, password = f"reuse_{uuid4().hex}", uuid4().hex
+            db.create_user(username, new_password_hash(password), "member")
+            client = httpx.Client(base_url=base, headers={"Origin": base}, trust_env=False, timeout=30)
+            clients.append(client)
+            for _ in range(100):
+                try:
+                    _ready(client.post("/auth/login", json={"username": username, "password": password}))
+                    break
+                except httpx.ConnectError:
+                    if api.poll() is not None:
+                        pytest.fail(api.communicate()[0])
+                    time.sleep(0.1)
+            else:
+                pytest.fail("The HTTP server failed to start.")
+
+        def execute(*, reject_writing=False, no_credential=False):
+            worker_env = {**env, **({"REUSE_TEST_REJECT_WRITING": "1"} if reject_writing else {}),
+                          **({"COMPANY_BID_DEEPSEEK_API_KEY": ""} if no_credential else {})}
+            attempt = subprocess.run([sys.executable, "-c", _WORKER], env=worker_env, capture_output=True,
+                                     text=True, encoding="utf-8", timeout=150, creationflags=flags)
+            assert attempt.returncode == 0, attempt.stdout + attempt.stderr
+
+        yield db, SnapshotStore(root / "store", db), clients, execute
+    finally:
+        for client in clients:
+            client.close()
+        api.terminate()
+        try:
+            api.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            api.kill()
+            api.communicate()
+
+
+def _completed(client, route, run, execute):
+    execute()
+    state = _ready(client.get(f'{route}/{run["run_id"]}'))
+    assert state["status"] == "succeeded", state
+    return state
+
+
+def _origin_captures(store, db, run, node):
+    run_id = run["run_id"]
+    state = store._load_snapshot(run_id, db.state_ref(run_id))
+    record, = (item for item in state["nodes"] if item["key"] == node)
+    return [store.read_json(cap["ref"]) for attempt in record["attempts"] for cap in attempt["captures"]
+            if cap["name"] == "model-response-origin"]
+
+
+def _transports(db, run):
+    return _sql(db, """SELECT p.call_id, p.call_attempt, p.simulated, p.known_usage_cost_estimate_usd, n.node_key
+        FROM provider_call_attempts p JOIN node_attempts n
+        ON (p.run_id, p.node_attempt_id) = (n.run_id, n.attempt_id)
+        WHERE p.run_id = %s ORDER BY p.call_id, p.call_attempt""", (run["run_id"],))
+
+
+def test_explicit_same_project_response_reuse_on_real_http_worker(workbench):
+    db, store, (member, other), execute = workbench
+    project = _project(member)
+    route = f"/projects/{project}/runs"
+    document = _pdf()
+    primary = _ready(_upload(member, project, "主件.pdf", document), 201)["input_id"]
+    first = _completed(member, route, _post(member, route, {"tender_input_id": primary}), execute)
+    first_ledger = _transports(db, first)
+    assert any(row["node_key"] == "N4" and row["known_usage_cost_estimate_usd"] > 0 for row in first_ledger)
+
+    other_project = _project(other)
+    other_primary = _ready(_upload(other, other_project, "主件.pdf", document), 201)["input_id"]
+    chosen = {"reuse_model_responses_from_run_id": first["run_id"]}
+    _post(other, f"/projects/{other_project}/runs", {"tender_input_id": other_primary, **chosen}, status=404)
+    alternate = _ready(_upload(member, project, "不同主件.pdf", _pdf(marker="修订")), 201)["input_id"]
+    assert _post(member, route, {"tender_input_id": alternate, **chosen}, status=409) == {
+        "detail": "model_response_source_unavailable"}
+
+    body = {"tender_input_id": primary, **chosen}
+    command = uuid4().hex
+    new = _post(member, route, body, key=command)
+    assert _post(member, route, body, key=command)["run_id"] == new["run_id"]
+    frozen = store._load_snapshot(new["run_id"], db.state_ref(new["run_id"]))["execution_config"]
+    from company_bid.platform.model_response_reuse import CONFIG_KEY, ORIGIN_SNAPSHOT_KEY, POLICY_KEY, VERSION
+    assert frozen[CONFIG_KEY] == first["run_id"]
+    assert frozen[ORIGIN_SNAPSHOT_KEY] == db.state_ref(first["run_id"])["sha256"]
+    assert frozen[POLICY_KEY] == VERSION
+    new = _completed(member, route, new, lambda: execute(no_credential=True))
+    for node, operations in (("N2", {"extract_requirements", "build_document_map"}),
+                             ("N3", {"extract_high_risk_checklist"}), ("N4", {"writing"})):
+        receipts = _origin_captures(store, db, new, node)
+        assert {item["operation"] for item in receipts} == operations
+        assert all(item["origin_run_id"] == first["run_id"] and item["new_external_calls"] == 0 for item in receipts)
+    assert _transports(db, new) == []
+    assert _transports(db, first) == first_ledger
+
+    forked = _post(member, f'{route}/{first["run_id"]}/rerun', {"expected_revision": first["revision"], "from_node": "N3"})
+    forked = _completed(member, route, forked, lambda: execute(no_credential=True))
+    assert forked["parent_run_id"] == first["run_id"] and forked["fork_from_node"] == "N3"
+    assert [node["node_key"] for node in forked["nodes"] if node["reused"]] == ["N0", "N1", "N2"]
+    assert all(_origin_captures(store, db, forked, node) for node in ("N3", "N4"))
+    assert _transports(db, forked) == []
+
+    rejected = _post(member, route, body)
+    execute(reject_writing=True)
+    failed = _ready(member.get(f'{route}/{rejected["run_id"]}'))
+    assert failed["status"] == "failed" and failed["error_code"] == "TEST_CURRENT_VALIDATOR_REJECTED"
+    assert _origin_captures(store, db, rejected, "N4")
+    assert not any(row["node_key"] == "N4" for row in _transports(db, rejected))
+
+    annex = _ready(_upload(member, project, "技术附件.pdf", _pdf(marker="新附件")), 201)["input_id"]
+    with_attachment = _post(member, route, {**body, "tender_attachment_input_ids": [annex]})
+    snapshot = store._load_snapshot(with_attachment["run_id"], db.state_ref(with_attachment["run_id"]))
+    manifest = store.read_json(snapshot["initial_input_ref"])["manifest"]
+    assert [source["source_id"] for source in manifest["sources"] if source["kind"] == "tender"] == [
+        "tender-" + primary, "tender-" + annex]
+    with_attachment = _completed(member, route, with_attachment, execute)
+    assert any(row["node_key"] == "N2" for row in _transports(db, with_attachment))
+    assert _transports(db, first) == first_ledger
+
+    source = store._load_snapshot(first["run_id"], db.state_ref(first["run_id"]))
+    historical_response = next(cap["ref"] for attempt in source["nodes"][4]["attempts"] for cap in attempt["captures"]
+                               if cap["name"].startswith("response-"))
+    store.resolve(historical_response["path"]).write_bytes(b"{}")
+    tampered = _post(member, route, body)
+    execute()
+    failed = _ready(member.get(f'{route}/{tampered["run_id"]}'))
+    assert failed["status"] == "failed" and failed["error_code"] == "MODEL_REUSE_EVIDENCE_INVALID"
+    assert not any(row["node_key"] == "N4" for row in _transports(db, tampered))

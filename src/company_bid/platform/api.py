@@ -81,6 +81,9 @@ class StartRun(RequestBody):
         default_factory=list, max_length=32,
         description="Freeze exactly these project supplements. An empty or omitted list selects none.",
     )
+    reuse_model_responses_from_run_id: OpaqueID | None = Field(
+        default=None, description="Use authenticated model responses from this same-project run and its ancestors.",
+    )
     pause_before_writing: bool = False
     stop_after_node: NodeKey | None = None
 
@@ -88,7 +91,8 @@ class StartRun(RequestBody):
     def validate_run_mode(self):
         if bool(self.fixture_id) == bool(self.tender_input_id):
             raise ValueError("需要且仅允许一种招标输入")
-        if self.fixture_id and (self.pause_before_writing or self.tender_attachment_input_ids or self.supplement_input_ids):
+        if self.fixture_id and (self.pause_before_writing or self.tender_attachment_input_ids or self.supplement_input_ids
+                                or self.reuse_model_responses_from_run_id):
             raise ValueError("模拟任务不支持招标附件、项目补充资料或写标前核对")
         if self.pause_before_writing and self.stop_after_node is not None:
             raise ValueError("写标前核对与指定节点暂停只能选择一项")
@@ -170,9 +174,12 @@ def _run_result(request: Request, row: dict) -> dict:
 
 def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = None) -> str:
     payload = body.model_dump(mode="json")
-    if isinstance(body, StartRun) and not body.tender_attachment_input_ids:
-        # Keep the original fingerprint for an existing single-tender command.
-        payload.pop("tender_attachment_input_ids")
+    if isinstance(body, StartRun):
+        # Preserve existing command identities when optional inputs are omitted.
+        if not body.tender_attachment_input_ids:
+            payload.pop("tender_attachment_input_ids")
+        if body.reuse_model_responses_from_run_id is None:
+            payload.pop("reuse_model_responses_from_run_id")
     fingerprint = json.dumps(
         {"action": action, "run_id": run_id, "body": payload},
         sort_keys=True,
@@ -309,6 +316,12 @@ def create_app(
     async def missing(_request: Request, _error: NotFound):
         return _problem(404)
 
+    from .model_response_reuse import ModelResponseSourceConflict
+
+    @app.exception_handler(ModelResponseSourceConflict)
+    async def model_response_source_conflict(_request: Request, _error: ModelResponseSourceConflict):
+        return _problem(409, "model_response_source_unavailable")
+
     @app.exception_handler(Conflict)
     async def conflict(_request: Request, _error: Conflict):
         return _problem(409)
@@ -425,7 +438,10 @@ def create_app(
                 frozen = library.freeze_for_run(connection, actor["user_id"], project_id,
                                                 body.tender_input_id, body.supplement_input_ids,
                                                 tender_attachment_input_ids=body.tender_attachment_input_ids)
-                staged = engine.stage_new(frozen.initial_input, pause_before_writing=body.pause_before_writing)
+                origin = (db._run(connection, project_id, body.reuse_model_responses_from_run_id)
+                          if body.reuse_model_responses_from_run_id else None)
+                staged = engine.stage_new(frozen.initial_input, pause_before_writing=body.pause_before_writing,
+                                          model_response_origin=origin)
                 return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
 
             return _run_result(request, db.create_run(

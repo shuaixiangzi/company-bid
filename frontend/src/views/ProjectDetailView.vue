@@ -38,6 +38,7 @@ const deletingInput = ref(false);
 const selectedTenderId = ref<string>('');
 const selectedTenderAttachmentIds = ref<string[]>([]);
 const selectedSupplementIds = ref<string[]>([]);
+const selectedModelResponseOrigin = ref('');
 const pauseBeforeWriting = ref(false);
 const stopAfterNode = ref<NodeKey | ''>('');
 const pauseNodes: NodeKey[] = ['N0', 'N1', 'N2', 'N3', 'N4', 'N5'];
@@ -71,6 +72,9 @@ const canStartRun = computed(
 const sortedRuns = computed(() =>
   [...runs.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
 );
+const modelResponseOrigins = computed(() => sortedRuns.value.filter(
+  (run) => run.platform_budget !== null && run.cursor >= 2 && ['succeeded', 'failed', 'paused_debug'].includes(run.status),
+));
 
 async function loadWorkspace() {
   loading.value = true;
@@ -90,6 +94,9 @@ async function loadWorkspace() {
       selectPrimaryTender(tenderInputs.value.length === 1 ? tenderInputs.value[0].input_id : '');
     }
     selectedTenderAttachmentIds.value = includedTenderAttachmentIds.value;
+    if (!modelResponseOrigins.value.some((run) => run.run_id === selectedModelResponseOrigin.value)) {
+      selectedModelResponseOrigin.value = '';
+    }
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载项目工作区失败。';
   } finally {
@@ -98,6 +105,7 @@ async function loadWorkspace() {
 }
 
 function selectPrimaryTender(inputId: string) {
+  if (inputId !== selectedTenderId.value) selectedModelResponseOrigin.value = '';
   selectedTenderId.value = inputId;
   selectedTenderAttachmentIds.value = selectedTenderAttachmentIds.value.filter((id) => id !== inputId);
 }
@@ -162,6 +170,7 @@ async function handleStartRun() {
     tender_input_id: selectedTenderId.value,
     ...(tenderAttachments.length ? { tender_attachment_input_ids: tenderAttachments } : {}),
     supplement_input_ids: includedSupplementIds.value,
+    ...(selectedModelResponseOrigin.value ? { reuse_model_responses_from_run_id: selectedModelResponseOrigin.value } : {}),
     pause_before_writing: pauseBeforeWriting.value,
     ...(isSuperadmin.value && stopAfterNode.value ? { stop_after_node: stopAfterNode.value } : {}),
   };
@@ -414,6 +423,20 @@ onMounted(loadWorkspace);
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
                 本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方勾选。
               </div>
+              <label v-if="modelResponseOrigins.length" class="checkbox-line">
+                <span>复用同一招标主件的模型响应</span>
+                <select
+                  v-model="selectedModelResponseOrigin"
+                  class="select"
+                  data-testid="model-response-origin"
+                  :disabled="inputActionsDisabled || !selectedTenderId"
+                >
+                  <option value="">不指定历史版本</option>
+                  <option v-for="run in modelResponseOrigins" :key="run.run_id" :value="run.run_id">
+                    {{ formatTime(run.created_at) }} · {{ runStatusLabel(run.status) }} · {{ shortHash(run.run_id, 8) }}
+                  </option>
+                </select>
+              </label>
               <label class="checkbox-line">
                 <input v-model="pauseBeforeWriting" type="checkbox" :disabled="inputActionsDisabled || !!stopAfterNode" />
                 <span>

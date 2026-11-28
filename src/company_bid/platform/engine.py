@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+from threading import Lock
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from docx import Document
@@ -142,6 +143,11 @@ def _automatic_config(backend, *, pause_before_writing, recordings) -> dict:
 
 
 class _PlatformClaimStore(FencedStore):
+    def __init__(self, root, db, claim, guard):
+        super().__init__(root, db, claim, guard)
+        self._model_response_lock = Lock()
+        self._model_response_index = None
+
     def read_state(self, run_id: str) -> dict:
         current = super().read_state(self.claim.run_id)
         visited = {self.claim.run_id}
@@ -169,6 +175,18 @@ class _PlatformClaimStore(FencedStore):
         self.guard.check()
         calls = self.db.form_mapping_calls(self.claim, unit_id)
         return replay_form_mapping(ctx, gateway, unit_id, payload, validate, calls)
+
+    def replay_model_response(self, ctx, config, unit_id, task_type, prompt_version, payload, validate):
+        from .model_response_reuse import ModelResponseIndex, REPLAY_NODES, is_real_generation
+
+        if ctx.node_key not in REPLAY_NODES or not is_real_generation(ctx.execution_config):
+            return None
+        self.guard.check()
+        with self._model_response_lock:
+            if self._model_response_index is None:
+                self._model_response_index = ModelResponseIndex(self, ctx.execution_config)
+            index = self._model_response_index
+        return index.revalidate(ctx, config, unit_id, task_type, prompt_version, payload, validate)
 
     def resolve(self, relative: str) -> Path:
         if relative.startswith("ocr-purchases/"):
@@ -290,7 +308,8 @@ class Engine:
         executor.store = store
         return executor
 
-    def stage_new(self, initial_input: dict, *, fixture=False, pause_before_writing=False) -> StagedRun:
+    def stage_new(self, initial_input: dict, *, fixture=False, pause_before_writing=False,
+                  model_response_origin=None) -> StagedRun:
         store = StagingStore(self.store.root, self.db)
         if fixture:
             config = self.config
@@ -298,6 +317,12 @@ class Engine:
             sources = {source['sha256'] for source in initial_input['manifest']['sources']}
             recordings = {sha: entries for sha, entries in self.ocr_recordings.items() if sha in sources}
             config = _automatic_config(self.backend, pause_before_writing=pause_before_writing, recordings=recordings)
+        if model_response_origin is not None:
+            from .model_response_reuse import CONFIG_KEY, ORIGIN_SNAPSHOT_KEY, POLICY_KEY, VERSION, check_selected_source
+            check_selected_source(store, model_response_origin, config, initial_input)
+            config[CONFIG_KEY] = model_response_origin["run_id"]
+            config[ORIGIN_SNAPSHOT_KEY] = model_response_origin["state_ref"]["sha256"]
+            config[POLICY_KEY] = VERSION
         return store.publish(self._executor(store, config).create_run(initial_input))
 
     def _for_parent(self, parent_run_id):

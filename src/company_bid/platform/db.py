@@ -751,6 +751,45 @@ class Database:
                   AND p.call_kind = 'model' AND p.simulated IS FALSE AND p.transport_started_at IS NOT NULL
                 ORDER BY p.transport_started_at LIMIT 2""", (claim.run_id, unit_id)).fetchall()
 
+    def model_response_origins(self, claim, selected_run_id):
+        """Read the chosen run and its ancestors under the current project's lease."""
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            current = self._run(connection, claim.project_id, claim.run_id)
+            roots = list(dict.fromkeys(_match(run, _IDENTITY) for run in (current["parent_run_id"], selected_run_id)
+                                       if run is not None))
+            if not roots:
+                return [], []
+            lineage = connection.execute("""WITH RECURSIVE lineage AS (
+                    SELECT r.run_id, r.parent_run_id, 0 AS depth, roots.position FROM generation_runs r
+                    JOIN unnest(%s::text[]) WITH ORDINALITY AS roots(run_id, position) ON roots.run_id = r.run_id
+                    WHERE r.project_id = %s
+                    UNION ALL
+                    SELECT r.run_id, r.parent_run_id, l.depth + 1, l.position FROM generation_runs r
+                    JOIN lineage l ON r.run_id = l.parent_run_id
+                    WHERE r.project_id = %s AND l.depth < 63
+                ) SELECT * FROM lineage ORDER BY position, depth""",
+                (roots, claim.project_id, claim.project_id)).fetchall()
+            if ({row["run_id"] for row in lineage if row["depth"] == 0} != set(roots)
+                    or sum(row["parent_run_id"] is None for row in lineage) != len(roots)
+                    or any(row["run_id"] == claim.run_id for row in lineage)):
+                raise Conflict("Invalid model response source lineage.")
+            runs = [self._run(connection, claim.project_id, run_id)
+                    for run_id in dict.fromkeys(row["run_id"] for row in lineage)]
+            calls = connection.execute("""SELECT p.*, n.node_key, n.node_version, n.fencing_token,
+                    n.status AS node_status, n.trace_id AS node_trace_id, n.span_id AS node_span_id,
+                    u.unit_id, u.node_version AS unit_version, u.parent_node_attempt_id,
+                    u.status AS unit_status, u.input_hash AS unit_input_hash, u.output_hash AS unit_output_hash,
+                    u.trace_id AS unit_trace_id, u.span_id AS unit_span_id, j.status AS job_attempt_status,
+                    j.trace_status AS job_trace_status
+                FROM provider_call_attempts p
+                JOIN node_attempts n ON (n.run_id, n.attempt_id) = (p.run_id, p.node_attempt_id)
+                JOIN job_attempts j ON (j.run_id, j.fencing_token) = (n.run_id, n.fencing_token)
+                LEFT JOIN node_attempts u ON (u.run_id, u.attempt_id) = (p.run_id, p.unit_attempt_id)
+                WHERE p.run_id = ANY(%s) AND p.call_kind = 'model' AND n.node_key IN ('N2','N3','N4')""",
+                ([row["run_id"] for row in runs],)).fetchall()
+            return runs, calls
+
     def finish_provider_transport(self, claim, call_id, attempt, status):
         with self._transaction() as connection:
             self._fence(connection, claim, cancelling=True)
