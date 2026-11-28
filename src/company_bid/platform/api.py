@@ -23,6 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..observability import redact_payload
 from ..runtime import CheckpointInvalidError, ConfigurationChangedError, RuntimeContractError
+from ..models import Sha256
 from .auth import SESSION_COOKIE, SESSION_DURATION, LoginGate, PasswordVerifier, SessionSigner, canonical_username
 from .db import Conflict, Database, NotFound
 from .observe import PlatformObserver, span_identity
@@ -70,12 +71,21 @@ class EditProject(NewProject):
     expected_revision: Revision
 
 
+class TenderEmbeddedSelection(RequestBody):
+    parent_input_id: OpaqueID
+    sha256: Sha256
+
+
 class StartRun(RequestBody):
     fixture_id: OpaqueID | None = None
     tender_input_id: OpaqueID | None = None
     tender_attachment_input_ids: list[OpaqueID] = Field(
         default_factory=list, max_length=32,
         description="Freeze these additional tender originals in the supplied order after the primary tender.",
+    )
+    tender_embedded_files: list[TenderEmbeddedSelection] = Field(
+        default_factory=list, max_length=32,
+        description="Select original member bytes by parent tender input and SHA-256 in the supplied order.",
     )
     supplement_input_ids: list[OpaqueID] = Field(
         default_factory=list, max_length=32,
@@ -91,14 +101,18 @@ class StartRun(RequestBody):
     def validate_run_mode(self):
         if bool(self.fixture_id) == bool(self.tender_input_id):
             raise ValueError("需要且仅允许一种招标输入")
-        if self.fixture_id and (self.pause_before_writing or self.tender_attachment_input_ids or self.supplement_input_ids
-                                or self.reuse_model_responses_from_run_id):
+        if self.fixture_id and (self.pause_before_writing or self.tender_attachment_input_ids or self.tender_embedded_files
+                                or self.supplement_input_ids or self.reuse_model_responses_from_run_id):
             raise ValueError("模拟任务不支持招标附件、项目补充资料或写标前核对")
         if self.pause_before_writing and self.stop_after_node is not None:
             raise ValueError("写标前核对与指定节点暂停只能选择一项")
         input_ids = [self.tender_input_id, *self.tender_attachment_input_ids, *self.supplement_input_ids]
         if len(input_ids) != len(set(input_ids)):
             raise ValueError("招标主件、招标附件和项目补充资料不得重复选择")
+        seen = {}
+        for item in self.tender_embedded_files:
+            seen.setdefault((item.parent_input_id, item.sha256), item)
+        self.tender_embedded_files = list(seen.values())
         return self
 
 
@@ -178,6 +192,8 @@ def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = No
         # Preserve existing command identities when optional inputs are omitted.
         if not body.tender_attachment_input_ids:
             payload.pop("tender_attachment_input_ids")
+        if not body.tender_embedded_files:
+            payload.pop("tender_embedded_files")
         if body.reuse_model_responses_from_run_id is None:
             payload.pop("reuse_model_responses_from_run_id")
     fingerprint = json.dumps(
@@ -437,11 +453,13 @@ def create_app(
             def stage_factory(connection):
                 frozen = library.freeze_for_run(connection, actor["user_id"], project_id,
                                                 body.tender_input_id, body.supplement_input_ids,
-                                                tender_attachment_input_ids=body.tender_attachment_input_ids)
+                                                tender_attachment_input_ids=body.tender_attachment_input_ids,
+                                                tender_embedded_files=body.tender_embedded_files)
                 origin = (db._run(connection, project_id, body.reuse_model_responses_from_run_id)
                           if body.reuse_model_responses_from_run_id else None)
                 staged = engine.stage_new(frozen.initial_input, pause_before_writing=body.pause_before_writing,
-                                          model_response_origin=origin)
+                                          model_response_origin=origin,
+                                          tender_embedded_max_bytes=library.max_upload_bytes if body.tender_embedded_files else None)
                 return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
 
             return _run_result(request, db.create_run(

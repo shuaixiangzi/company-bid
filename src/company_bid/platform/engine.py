@@ -20,7 +20,7 @@ from ..chain_purpose import DEFAULT_AUTOMATIC_CHAIN
 from ..material_deepseek_ocr import engine_fingerprint
 from ..observability import utc_now
 from ..ocr import DEEPSEEK_OCR_VERSION, renderer_version
-from ..pipeline import DEFAULT_STRUCTURED_OUTPUT_TOKENS, build_executor
+from ..pipeline import DEFAULT_STRUCTURED_OUTPUT_TOKENS, _version, build_executor
 from ..project_review import review_form, submit_answers
 from ..provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ProviderFailure
 from ..runtime import CheckpointInvalidError, ConfigurationChangedError, Executor, NodeSpec
@@ -275,6 +275,9 @@ class Engine:
         else:
             executor = build_executor(store.root, config)
             store.supports_budgeted_project_review = True
+            from .tender_embedded_intake import add_embedded_intake
+
+            add_embedded_intake(executor, _version)
             if execute:
                 self.bind_transports(store, config)
             from .quotas import work_slot
@@ -309,14 +312,22 @@ class Engine:
         return executor
 
     def stage_new(self, initial_input: dict, *, fixture=False, pause_before_writing=False,
-                  model_response_origin=None) -> StagedRun:
+                  model_response_origin=None, tender_embedded_max_bytes=None) -> StagedRun:
         store = StagingStore(self.store.root, self.db)
         if fixture:
             config = self.config
         else:
+            from .tender_embedded_intake import CONFIG_KEY, ORIGINS_KEY
+
             sources = {source['sha256'] for source in initial_input['manifest']['sources']}
+            origins = initial_input.get(ORIGINS_KEY, [])
+            sources.update(origin["sha256"] for origin in origins)
             recordings = {sha: entries for sha, entries in self.ocr_recordings.items() if sha in sources}
             config = _automatic_config(self.backend, pause_before_writing=pause_before_writing, recordings=recordings)
+            if origins:
+                if tender_embedded_max_bytes is None:
+                    raise ProviderFailure("TENDER_EMBEDDED_LIMIT_INVALID")
+                config[CONFIG_KEY] = tender_embedded_max_bytes
         if model_response_origin is not None:
             from .model_response_reuse import CONFIG_KEY, ORIGIN_SNAPSHOT_KEY, POLICY_KEY, VERSION, check_selected_source
             check_selected_source(store, model_response_origin, config, initial_input)

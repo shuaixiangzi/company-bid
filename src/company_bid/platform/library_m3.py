@@ -20,6 +20,8 @@ from ..intake import IntakeManifest
 from ..reading import READER_VERSION
 from ..storage import ArtifactIntegrityError, LocalStore, _sync_directory, digest
 from .db import Conflict, Database, NotFound
+from .pdf_embedded import embedded_files
+from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
 from .uploads import (CHUNK_BYTES, FILE_TYPES, OTHER_FORMATS, TENDER_FORMATS, IncomingFile, LibraryProblem,
                       detect_type, upload_limit)
 
@@ -783,6 +785,67 @@ class Library:
             return [self._input_view(row) for row in connection.execute(_INPUTS + " ORDER BY i.created_at, i.input_id",
                                                                        (project_id, project["owner_user_id"]))]
 
+    def _embedded_files(self, parent, *, include_content=()):
+        if parent["format"] != "pdf":
+            self._checked_path(parent)
+            return []
+        try:
+            path = self.store.resolve(parent["path"])
+        except ArtifactIntegrityError:
+            raise LibraryProblem("source_integrity_failed") from None
+        return embedded_files(path, parent_sha256=parent["sha256"], expected_size=parent["size_bytes"],
+                              max_bytes=self.max_upload_bytes, temporary_root=self.temporary_root,
+                              include_content=include_content)
+
+    def input_embedded(self, actor_id, project_id, input_id, *, download_sha256=None):
+        with self.db._transaction() as connection:
+            project = self.db._project(connection, actor_id, project_id)
+            row = self._input(connection, project, input_id, purpose="tender")
+            files = self._embedded_files(row, include_content=() if download_sha256 is None else {download_sha256})
+        if download_sha256 is not None:
+            match = next((file for file in files if file.sha256 == download_sha256), None)
+            if match is None:
+                raise NotFound()
+            if match.error_code is not None:
+                raise LibraryProblem(match.error_code)
+            return match
+        return {"parent_input_id": row["input_id"], "parent_input_version": row["version"],
+                "parent_sha256": row["sha256"], "items": [file.view() for file in files]}
+
+    def _embedded_origins(self, parents, supplements, selections):
+        by_id = {row["input_id"]: row for row in parents}
+        by_hash = {row["sha256"]: "tender-" + row["input_id"] for row in parents}
+        supplement_hashes = {row["sha256"] for row in supplements}
+        if any(item.parent_input_id not in by_id for item in selections):
+            raise NotFound()
+        inventories = {}
+        origins = []
+        for selection in selections:
+            parent_id = selection.parent_input_id
+            parent = by_id[parent_id]
+            if parent_id not in inventories:
+                if parent["format"] != "pdf":
+                    raise NotFound()
+                inventories[parent_id] = {file.sha256: file for file in self._embedded_files(parent)}
+            match = inventories[parent_id].get(selection.sha256)
+            if match is None:
+                raise NotFound()
+            if match.error_code is not None:
+                raise LibraryProblem(match.error_code)
+            if match.format not in TENDER_FORMATS:
+                raise LibraryProblem("embedded_tender_format_unsupported")
+            if match.sha256 in supplement_hashes:
+                raise LibraryProblem("embedded_supplement_duplicate")
+            origin = TenderEmbeddedOrigin(
+                parent_input_id=parent_id, parent_input_version=parent["version"],
+                parent_source_id="tender-" + parent_id, parent_sha256=parent["sha256"],
+                child_source_id=by_hash.get(match.sha256, child_source_id(match.sha256)),
+                sha256=match.sha256, filename=match.filename, aliases=list(match.aliases),
+                size_bytes=match.size_bytes, format=match.format,
+            )
+            origins.append(origin.model_dump(mode="json"))
+        return origins
+
     def delete_input(self, actor_id, project_id, input_id):
         with self.db._transaction() as connection:
             project = self.db._project(connection, actor_id, project_id, write=True)
@@ -805,7 +868,7 @@ class Library:
                 continue
 
     def freeze_for_run(self, connection, actor_id, project_id, tender_input_id, supplement_input_ids=(), *,
-                       tender_attachment_input_ids=()):
+                       tender_attachment_input_ids=(), tender_embedded_files=()):
         project = self.db._project(connection, actor_id, project_id, write=True)
         input_ids = (tender_input_id, *tender_attachment_input_ids, *supplement_input_ids)
         if len(set(input_ids)) != len(input_ids):
@@ -819,6 +882,7 @@ class Library:
             if row["sha256"] in used_hashes:
                 raise LibraryProblem("tender_attachment_duplicate")
             used_hashes.add(row["sha256"])
+        origins = self._embedded_origins((tender, *tender_attachments), supplements, tender_embedded_files)
         head = self._company(connection)
         profile, reference = self._profile_from_head(connection, head)
         if reference is None:
@@ -831,7 +895,7 @@ class Library:
         """).fetchall()
         manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials)
         return FrozenLibrary(
-            {"manifest": manifest,
+            {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
              "platform_library_snapshot": {"profile_revision": head["revision"],
                  "material_versions": [{key: row[key] for key in ("material_id", "version", "sha256", "ingest_status",
                                                                   "ingest_error_code")} for row in materials]}},

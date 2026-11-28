@@ -12,8 +12,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from ..models import Sha256
 from .library_m3 import BatchMaterialStatusRequest, Library, MaterialPatch, MaterialWrite, ProfileWrite
-from .uploads import LibraryProblem, stream_upload
+from .uploads import FILE_TYPES, LibraryProblem, stream_upload
 
 
 def _opaque_id(value):
@@ -124,6 +125,19 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     @router.get("/projects/{project_id}/inputs")
     def inputs(project_id: OpaqueId, actor: dict = Depends(current_user)):
         return library.inputs(actor["user_id"], project_id)
+
+    @router.get("/projects/{project_id}/inputs/{input_id}/embedded")
+    def input_embedded(project_id: OpaqueId, input_id: OpaqueId, actor: dict = Depends(current_user)):
+        return library.input_embedded(actor["user_id"], project_id, input_id)
+
+    @router.get("/projects/{project_id}/inputs/{input_id}/embedded/{sha256}/download")
+    def download_embedded(project_id: OpaqueId, input_id: OpaqueId, sha256: Sha256, actor: dict = Depends(current_user)):
+        file = library.input_embedded(actor["user_id"], project_id, input_id, download_sha256=sha256)
+        return Response(file.content, media_type=FILE_TYPES[file.format][1], headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(file.filename)}",
+        })
 
     @router.post("/projects/{project_id}/inputs", status_code=201, openapi_extra=_INPUT_SCHEMA)
     async def upload_input(request: Request, project_id: OpaqueId, actor: dict = Depends(current_user)):
