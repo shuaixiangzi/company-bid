@@ -1,5 +1,7 @@
 from hashlib import sha256
 
+import pytest
+
 from company_bid.models import DocumentPackage
 from company_bid.operator_summary import build_operator_summary
 from company_bid.review_document import task_list_catalog
@@ -12,8 +14,9 @@ def _package(tmp_path, *rows, tables=None, attachments=None, facts=(), extra_sou
         path = tmp_path / f"source-{n}.txt"
         path.write_text(text, encoding="utf-8")
         digest = sha256(path.read_bytes()).hexdigest()
+        quote_digest = sha256(text.encode()).hexdigest()
         sources.append(dict(source_id=source_id, title="采购原件", path=path, sha256=digest, kind="tender",
-                            locator=f"pdf/page[{n}]/line[0]; quote_sha256={digest}", synthetic=True, provenance="synthetic"))
+                            locator=f"pdf/page[{n}]/line[0]; quote_sha256={quote_digest}", synthetic=True, provenance="synthetic"))
         requirements.append(dict(requirement_id=rid, text=text, category=category, response_mode=mode, source_refs=[source_id]))
         if mode == "procedure":
             actions.append(dict(action_id=f"RA-{n}", kind="procedure" if category == "procedure" else "commercial_constraint",
@@ -156,3 +159,66 @@ def test_joint_or_excluded_evidence_does_not_become_alternative(tmp_path):
         ("投标单位业绩评分：每项加1分。验收文件不得替代合同主要页。", "commercial", "attachment", "补充评分"))
     summary, _ = _summary(package)
     assert "或" not in " ".join(summary["performance"]["next_steps"])
+
+
+_CONTRACT_DEVIATION = "若供应商对合同条款有异议，供应商应在响应文件中填写商务条款偏离表。"
+
+
+def test_contract_deviation_uses_proved_bid_form_and_exact_omission_terms(tmp_path):
+    omission = "未递交该表的供应商在评审时视为无偏离。"
+    later = "未提交商务条款偏离表的供应商在签约时不得改变其原有立场。"
+    text = _CONTRACT_DEVIATION + "\n" + omission + later
+    table = dict(table_id="T-DEV", section_id="SEC-2", title="商务条款偏离表", columns=["招标条款", "说明"],
+                 rows=[[{"text": ""}, {"text": ""}]], requirement_refs=["R-2"], source_refs=["SRC-1"])
+    package = _package(tmp_path, (text, "commercial", "procedure", "商务办理"),
+                       ("请保留指定表格。", "fixed_table", "table", "5 商务条款偏离表"), tables=[(2, table, [])])
+    items, _ = _summary(package)
+    card = items["contract_deviation"]
+    assert card["destinations"] == ["5 商务条款偏离表"]
+    assert card["requirement_ids"] == ["R-1"] and card["primary_source_refs"] == ["SRC-1"]
+    assert card["next_steps"][1:] == [omission, later]
+    assert "有合同异议时" in card["next_steps"][0] and "随标提交" in card["next_steps"][0]
+    assert card["issue_ids"] == [] and card["available"] == []
+
+
+def test_contract_deviation_uses_scope_specific_original_over_other_file_rule(tmp_path):
+    scope = "第2标段经本澄清可在平台记录异议，无需随标提交商务条款偏离表。"
+    package = _package(tmp_path, ("第1标段" + _CONTRACT_DEVIATION, "commercial", "procedure", "采购文件"),
+                       (scope, "commercial", "procedure", "补充澄清"))
+    items, _ = _summary(package)
+    card = items["contract_deviation"]
+    assert card["primary_source_refs"] == ["SRC-2", "SRC-1"]
+    assert card["next_steps"][1:] == [scope]
+    assert "按本标段" in card["next_steps"][0] and "随标提交" not in card["next_steps"][0]
+    assert card["destinations"] == ["按原文定位指定商务偏离表"]
+
+
+def test_contract_deviation_negative_consequences_stay_negative(tmp_path):
+    clauses = ["若未提交该表，评审时不视为无偏离。", "未提交商务条款偏离表，采购人不得因此取消成交结果。"]
+    package = _package(tmp_path, (_CONTRACT_DEVIATION + "".join(clauses), "commercial", "procedure", "商务办理"))
+    items, _ = _summary(package)
+    assert items["contract_deviation"]["next_steps"][1:] == clauses
+
+
+@pytest.mark.parametrize("text", (
+    "如对合同条款有异议，供应商应填写技术偏离表并随标提交。",
+    "合同签署时，若对合同条款有异议，供应商应填写商务条款偏离表。",
+    "中标后如对合同条款有异议，供应商应填报商务条款偏离表。未提交该表的，由双方签约时决定。",
+    "商务评分规则：如对合同条款有异议，投标人须在投标文件填写商务条款偏离表，未填写扣2分。",
+    "商务条款偏离表。",
+    "如对合同条款有异议，供应商不应随标填写商务条款偏离表。",
+    "若未递交商务条款偏离表，在评审时视为无偏离。",
+))
+def test_contract_deviation_ignores_rows_without_a_bid_direction(tmp_path, text):
+    package = _package(tmp_path, (text, "commercial", "procedure", "条款"))
+    items, _ = _summary(package)
+    assert "contract_deviation" not in items
+
+
+def test_contract_deviation_rejects_unbound_origin_or_scoring_metadata(tmp_path):
+    package = _package(tmp_path, (_CONTRACT_DEVIATION, "commercial", "procedure", "条款"))
+    for key, update in (("sources", {"locator": "pdf/page[1]/line[0]"}),
+                        ("requirements", {"evaluation_category": "commercial"})):
+        invalid = package.model_copy(update={key: [getattr(package, key)[0].model_copy(update=update)]})
+        items, _ = _summary(invalid)
+        assert "contract_deviation" not in items

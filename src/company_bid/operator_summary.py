@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from datetime import datetime
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from .preparation_rules import manual_signing_submission
@@ -36,9 +37,27 @@ _HONORS = re.compile(r"获奖荣誉|(?:获奖|荣誉)(?:证书|证明|材料|文
 _PRICE_TERM = re.compile(r"(?:应|须|需|必须)(?:当)?(?:按[^。；]{1,35})?(?:在[^。；]{1,20}中)?(?:填报|填写|提交|提供|注明|报送)(?:[^。；]{0,14})(?:报价|含税价|税率)|(?:报价有效期|报价方式|最高限价).{0,40}(?:为|：|:|一致|低于)|本项目采用(?:采用)?一次报价")
 _PRICE_FIELD = re.compile(r"报价|总价|单价|分项价|价格|税率|税额|标价|金额|费率|合计")
 _CAP = re.compile(r"(?:本项目|本标段)暂估价(?P<amount>[0-9]+(?:\.[0-9]+)?)(?P<unit>万元|元)\((?P<tax>不含税|含税)\)[，,](?:采购人|招标人)只接受小于暂估价的报价[，,]否则视为无效报价")
+_DEVIATION_FORM = r"(?:商务(?:条款)?|合同条款)(?:偏离|偏差)(?:对照)?表"
+_DEVIATION_TABLE = re.compile(_DEVIATION_FORM)
+_DEVIATION_ACTOR = r"(?:响应人|投标人|供应商|应答人)"
+_DEVIATION_CONTRACT = r"(?:(?:招标|采购|询比)文件(?:中|所附)的?)?合同(?:条款)?"
+_DEVIATION_RULE = re.compile(
+    rf"(?:(?:如果|若|如|当|凡)?{_DEVIATION_ACTOR}?对{_DEVIATION_CONTRACT}|{_DEVIATION_CONTRACT}(?:如果|若|如))"
+    r"(?:有|存在|提出)(?:任何)?(?:异议|偏离)(?:的|时)?[,，:]"
+    rf"(?:则)?{_DEVIATION_ACTOR}?(?:均)?(?:应当|应|须|必须|需)(?P<action>[^。！？；;]{{1,100}})")
+_DEVIATION_OPERATION = re.compile(r"填写|填报|列明|列入|提交|递交")
+_DEVIATION_BID_STAGE = re.compile(r"(?:随(?:标|投标|响应)|(?:投标|响应|应答)(?:文件|时|截止)|(?:招标|询比|采购)文件(?:中|所)?(?:提供|附))")
+_DEVIATION_REVIEW_STAGE = re.compile(r"(?:投标|响应|应答|评审|评价|开标)(?:文件|截止|时|前|阶段)")
+_DEVIATION_CONTRACT_STAGE = re.compile(r"(?:中标|成交|定标)后|(?:合同)?(?:签约|签署|签订)(?:时|前|后|阶段|过程)")
+_DEVIATION_SCORING = re.compile(r"评分(?:标准|规则|细则)|计分规则|[得扣加][0-9一二三四五六七八九十]+(?:\.\d+)?分")
+_DEVIATION_OMISSION = re.compile(rf"(?:未|不)(?:按要求)?(?:提交|递交|报送)(?:该表|本表|{_DEVIATION_FORM})")
+_DEVIATION_EXCEPTION = re.compile(r"无需|无须|不要求|不必|免予|不适用|除外|例外|不得(?:提交|递交|填写)|"
+                                  r"(?:无异议|无偏离).{0,12}(?:仍|也|亦)(?:应|须)")
+_DEVIATION_LOT = re.compile(r"(?:第[一二三四五六七八九十\d]+|[A-Z0-9]+)(?:标段|包件)|(?:标段|包件)[一二三四五六七八九十\dA-Z]+")
 _CONTACTS = {"personnel": "本项目人员安排及人事经办人", "signing": "本次签署人及用章经办人",
              "quotation": "负责本次报价的经办人", "qualification": "公司资质及证明材料经办人",
-             "performance": "业绩档案经办人", "honors": "获奖证明档案经办人", "submission": "本次递交经办人"}
+             "performance": "业绩档案经办人", "honors": "获奖证明档案经办人", "submission": "本次递交经办人",
+             "contract_deviation": "本项目商务及合同经办人"}
 
 
 def _compact(text):
@@ -120,7 +139,8 @@ class _OperatorSummary:
                               and self.sources[ref].provenance in {"original", "derived_from_bid", "synthetic"})
 
     def add(self, key, title, rids, *, available=(), next_steps=(), sections=(), issue_ids=(),
-                action_ids=(), primary_rids=(), evidence_refs=(), cover=False, fallback=None, source_only=False):
+                action_ids=(), primary_rids=(), evidence_refs=(), cover=False, fallback=None, source_only=False,
+                destinations=()):
         # Mixed issues remain completely navigable even when several requirements
         # share the same original row. No source text moves into the digest.
         selected_issues = [issue for ident, issue in self.issues.items() if ident in issue_ids
@@ -143,7 +163,7 @@ class _OperatorSummary:
         readable_quotes = [qid for qid in direct_quotes if self.quote_sizes[qid] <= 650]
         self.items.append({"key": key, "title": title, "contact": _CONTACTS[key],
                            "available": list(available), "next_steps": list(next_steps),
-                           "destinations": self.destinations(sections, cover=cover) or [fallback or "逐项清单中的对应事项"],
+                           "destinations": list(destinations) or self.destinations(sections, cover=cover) or [fallback or "逐项清单中的对应事项"],
                            "issue_ids": [issue.issue_id for issue in selected_issues],
                            "action_ids": [action.action_id for action in selected_actions], "requirement_ids": all_rids,
                            "primary_quote_ids": (readable_quotes or direct_quotes)[:4],
@@ -459,6 +479,106 @@ def _proof_summary(summary, key):
                 source_only=key == "honors")
 
 
+def _frozen_deviation_sources(summary, requirement):
+    """Return the tender artifacts that bind the complete rule as a scoped quote."""
+    texts = {requirement.text, requirement.text.replace("\r\n", "\n")}
+    hashes = {sha256(text.encode()).hexdigest() for text in texts}
+    return {summary.sources[ref].sha256 for ref in requirement.source_refs
+            if hashes.intersection(re.findall(r"(?:^|;\s*)quote_sha256=([a-f0-9]{64})(?=;|$)", summary.sources[ref].locator))}
+
+
+def _deviation_instruction(sentences):
+    """Require a conditional bid instruction. A form title or evaluation row is insufficient."""
+    for index, clause in enumerate(sentences):
+        clause = _compact(clause)
+        rule = _DEVIATION_RULE.search(clause)
+        if not rule or _DEVIATION_CONTRACT_STAGE.search(clause):
+            continue
+        action = rule["action"]
+        form = _DEVIATION_TABLE.search(action)
+        operation = _DEVIATION_OPERATION.search(action)
+        omissions = [value for sentence in sentences[index + 1:] if _DEVIATION_OMISSION.search(value := _compact(sentence))]
+        if (not form or not operation or re.search(r"不|免|禁止|避免", action[:operation.start()])
+                or not (_DEVIATION_BID_STAGE.search(clause) or any(_DEVIATION_REVIEW_STAGE.search(value) for value in omissions))):
+            continue
+        submit = omissions or re.search(r"随(?:标|投标|响应)|(?:在|于)(?:投标|响应)(?:文件|时)|(?:提交|递交)", action)
+        return index, form[0], bool(submit)
+    return None
+
+
+def _deviation_preview(step, sentences):
+    """Keep complete source sentences within the executive dashboard's action column."""
+    link = "详见原文。"
+    budget = 95 - len(step)
+    if sum(len(sentence) + 1 for sentence in sentences) <= budget:
+        return [step, *sentences]
+    shown = []
+    budget -= len(link) + 1
+    for sentence in sentences:
+        if len(sentence) + 1 > budget:
+            break
+        shown.append(sentence)
+        budget -= len(sentence) + 1
+    return [step, *shown, link]
+
+
+def _deviation_destinations(summary, forms, tender_hashes):
+    labels = {}
+    for section in summary.visible.values():
+        for block in section.blocks:
+            if block.kind != "table" or _form_title(block.table.title) not in forms:
+                continue
+            form = block.table
+            if not form.source_refs or not all(summary.is_tender(ref) and summary.sources[ref].sha256 in tender_hashes
+                                                for ref in form.source_refs):
+                continue
+            section_title = " ".join(section.title.split())
+            labels[form.table_id] = (section_title if _form_title(section.title) == _form_title(form.title)
+                                     else f"{section_title} · 表《{form.title}》")
+    return list(labels.values()) if len(labels) == 1 else []
+
+
+def _contract_deviation_summary(summary):
+    clauses = [(rid, re.split(r"(?<=[。！？；;])", re.sub(r"\s+", "", requirement.text)), sources)
+               for rid, requirement in summary.current.items()
+               if requirement.category in {"commercial", "procedure", "fixed_table"}
+               and requirement.response_mode in {"table", "procedure", "fixed_text"} and not requirement.evaluation_category
+               and _DEVIATION_TABLE.search(_compact(requirement.text))
+               and not _DEVIATION_SCORING.search(_compact(requirement.text))
+               and (sources := _frozen_deviation_sources(summary, requirement))]
+    matches = [(rid, sentences, sources, match) for rid, sentences, sources in clauses
+               if (match := _deviation_instruction(sentences))]
+    if not matches:
+        return
+    forms = {match[1] for _, _, _, match in matches}
+    tender_hashes = {digest for _, _, sources, _ in matches for digest in sources}
+    rids = [rid for rid, _, _, _ in matches]
+    # A separate clarification may narrow the direction. Keep both citations until scope is confirmed.
+    exceptions = [(rid, clause) for rid, sentences, _ in clauses for clause in sentences if _DEVIATION_EXCEPTION.search(clause)
+                  and (any(form in clause for form in forms) or
+                       rid in rids and re.search(r"该表|本表|前款", clause))]
+    targets = _deviation_destinations(summary, forms, tender_hashes)
+    if (exceptions or len({tuple(sentences) for _, sentences, _, _ in matches}) != 1
+            or any(_DEVIATION_LOT.search(clause) for _, sentences, _, _ in matches for clause in sentences)):
+        notes = ([note for _, note in exceptions] or
+                 [sentences[match[0]] for _, sentences, _, match in matches])
+        steps = _deviation_preview("先按本标段核对合同异议、适用文件和填报条件。",
+                                   _unique_values(notes))
+    else:
+        _, sentences, _, (index, _, submit) = matches[0]
+        later = sentences[index + 1:]
+        omission = next((number for number, text in enumerate(later) if _DEVIATION_OMISSION.search(_compact(text))), len(later))
+        # Retain the actual omission language, including negation and applicability, without deriving a consequence.
+        steps = _deviation_preview("有合同异议时填表" + ("并随标提交。" if submit else "。"),
+                                   [sentence for sentence in later[omission:] if sentence])
+    primary = _unique_values([*(rid for rid, _ in exceptions), *rids])
+    quote_ids = _unique_values(summary.catalog["requirement_quote_ids"][rid] for rid in primary)
+    title = f"核对合同异议 · {targets[0]}" if targets and len(targets[0]) <= 26 else "核对合同异议及商务偏离表"
+    summary.add("contract_deviation", title + "（" + "、".join(quote_ids[:3]) + "）", primary, next_steps=steps,
+                primary_rids=primary, source_only=True, destinations=targets,
+                fallback="按原文定位指定商务偏离表")
+
+
 def _submission_summary(summary):
     deadline = summary.questions.get("deadline", {})
     formal_rids = {rid for rid in deadline.get("requirement_ids", ()) if summary.current[rid].category == "procedure"}
@@ -496,6 +616,7 @@ def build_operator_summary(package: DocumentPackage, catalog: dict) -> dict:
     _signing_summary(summary)
     _signing_exemption_summary(summary)
     _quotation_summary(summary)
+    _contract_deviation_summary(summary)
     _proof_summary(summary, "qualification")
     _proof_summary(summary, "performance")
     _proof_summary(summary, "honors")
@@ -602,7 +723,8 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
     for item in source_summary["items"]:
         if item["key"] == "submission":
             continue
-        key = "qualification" if item["key"] in {"performance", "honors"} else item["key"]
+        key = {"performance": "qualification", "honors": "qualification",
+               "contract_deviation": "quotation"}.get(item["key"], item["key"])
         active = [ident for ident in item["issue_ids"] if not issues[ident].startswith("C-") and ident not in table_issues]
         active_actions = [ident for ident in item["action_ids"] if not action_labels[ident].startswith("C-")]
         if not (active or active_actions or not (item["issue_ids"] or item["action_ids"])):
