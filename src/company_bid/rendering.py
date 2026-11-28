@@ -27,7 +27,8 @@ from PIL import Image
 
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock,
                      ListBlock, ParagraphBlock, TableBlock, file_sha256)
-from .response_outline import cover_heading, heading_or_pending
+from .project_identity import clean_project_name
+from .response_outline import cover_heading, format_key, heading_or_pending, table_header_heading
 from .slots import whole_cell_slot
 
 
@@ -309,7 +310,30 @@ def _cover_line_runs(paragraph, text, fills, style, size, *, bold=False):
     _font(paragraph.add_run(text[cursor:]), name=style.font_family, size=size, bold=bold)
 
 
-def _format_table(document, table, weights, style, header_rows=1, native_layout=None):
+def _readable_source_widths(widths, table, merges, offset):
+    # A wide merged cell already has more than one column of writing space.
+    spanning = {(m.row + offset, m.column) for m in merges if m.col_span > 1}
+    lengths = [max((len(row.cells[c].text) for r, row in enumerate(table.rows) if (r, c) not in spanning),
+                   default=0) for c in range(len(widths))]
+    targets = [index for index, width in enumerate(widths) if width < 1200 and lengths[index] > 80]
+    donors = {i: width - 1200 for i, width in enumerate(widths) if width > 1200 and lengths[i] <= 80}
+    for index in targets:
+        needed = 1600 - widths[index]
+        available = sum(donors.values())
+        if available < needed:
+            break
+        remaining = needed
+        for donor, capacity in donors.items():
+            taken = min(capacity, round(remaining * capacity / available)) if available else 0
+            widths[donor] -= taken
+            donors[donor] -= taken
+            remaining -= taken
+            available -= capacity
+        widths[index] += needed - remaining
+    return widths
+
+
+def _format_table(document, table, weights, style, header_rows=1, native_layout=None, *, source_grid=None):
     page = document.sections[-1]
     width_twips = round((page.page_width - page.left_margin - page.right_margin) / 635)
     total = sum(weights)
@@ -319,6 +343,8 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
     else:
         widths = [round(width_twips * weight / total) for weight in weights]
     widths[-1] += width_twips - sum(widths)
+    if source_grid is not None:
+        widths = _readable_source_widths(widths, table, source_grid.merges, int(source_grid.header_from_columns))
     table.autofit = False
     table_pr = table._tbl.tblPr
     table_width = table_pr.find(qn("w:tblW"))
@@ -349,7 +375,8 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
         indent.set(qn("w:w"), str(round(native_layout.bbox[0] * 20)))
         table_pr.append(indent)
     for row_index, row in enumerate(table.rows):
-        row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+        if all(len(cell.text) <= 180 and cell.text.count("\n") <= 5 for cell in row.cells):
+            row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
         if row_index < header_rows:
             repeat = OxmlElement("w:tblHeader")
             repeat.set(qn("w:val"), "true")
@@ -370,7 +397,11 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
                     _font(run, name=style.font_family, size=style.table_pt, bold=True if row_index < header_rows else None)
 
 
-def _render_table(document, spec, issues, style, *, show_title=True, native_layout=None):
+def _render_table(document, spec, issues, style, *, show_title=True, native_layout=None, source_grid=False,
+                  display_fills=None):
+    from .source_format_rendering import filled_form_line
+
+    display_fills = display_fills or {}
     if show_title:
         _plain(document, spec.title, style, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
     offset = int(spec.header_from_columns)
@@ -378,10 +409,10 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
     if spec.header_from_columns:
         for cell, label in zip(table.rows[0].cells, spec.columns):
             cell.text = label
-    for values in spec.rows:
+    for r, values in enumerate(spec.rows):
         row = table.add_row()
-        for cell, value in zip(row.cells, values):
-            text = value.text
+        for c, (cell, value) in enumerate(zip(row.cells, values)):
+            text = filled_form_line(value.text, display_fills.get((r, c), ()))
             for issue_id in value.issue_refs:
                 text = re.sub(r"【待补\s+" + re.escape(issue_id) + r"(?:\s*[:：][^】]*)?】", "", text)
             cell.text = text.strip()
@@ -392,7 +423,8 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
     if spec.proposal_note is not None and not spec.column_widths:
         weights = [max(5, min(22, max(len(label), sorted(len(row[index].text) for row in spec.rows)[len(spec.rows) // 2])))
                    for index, label in enumerate(spec.columns)]
-    _format_table(document, table, weights, style, spec.repeat_header_rows, native_layout)
+    _format_table(document, table, weights, style, spec.repeat_header_rows, native_layout,
+                  source_grid=spec if source_grid or native_layout is not None else None)
     for merge in spec.merges:
         anchor = table.cell(merge.row + offset, merge.column)
         paragraph_count = len(anchor.paragraphs)
@@ -402,10 +434,20 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         for paragraph in merged.paragraphs[paragraph_count:]:
             if not paragraph.text:
                 paragraph._p.getparent().remove(paragraph._p)
+    for index, row in enumerate(table.rows):
+        for cell in row.cells:
+            if len(cell.text) > 180 or cell.text.count("\n") > 5:
+                props = row._tr.trPr
+                if props is not None and (keep := props.find(qn("w:cantSplit"))) is not None:
+                    props.remove(keep)
+            if index < spec.repeat_header_rows:
+                for paragraph in cell.paragraphs:
+                    paragraph.paragraph_format.keep_with_next = True
     if native_layout is not None:
-        from .source_format_rendering import native_font, _underlined_run
+        from .source_format_rendering import native_font, _form_fill_spans, _underlined_run
         for row, height in zip(table.rows, native_layout.row_heights_pt):
-            row.height, row.height_rule = Pt(height), WD_ROW_HEIGHT_RULE.AT_LEAST
+            if row._tr.xpath("./w:trPr/w:cantSplit"):
+                row.height, row.height_rule = Pt(height), WD_ROW_HEIGHT_RULE.AT_LEAST
         for cell_spec in native_layout.cells:
             cell = table.cell(cell_spec.row, cell_spec.column)
             cell.vertical_alignment = {"top": WD_CELL_VERTICAL_ALIGNMENT.TOP,
@@ -415,13 +457,17 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
                 paragraph = cell.paragraphs[0]
                 paragraph.clear()
                 cursor = 0
-                for rule in sorted(cell_spec.underlines, key=lambda r:r.start):
-                    _font(paragraph.add_run(value.text[cursor:rule.start]), name=native_font(cell_spec.font_family),
+                text = value.text
+                spans = [(rule.start, rule.end, rule.width_pt) for rule in cell_spec.underlines]
+                for fill in reversed(display_fills.get((cell_spec.row, cell_spec.column), ())):
+                    text, spans = _form_fill_spans(text, spans, fill)
+                for start, end, width in sorted(spans):
+                    _font(paragraph.add_run(text[cursor:start]), name=native_font(cell_spec.font_family),
                           size=cell_spec.font_size_pt, bold=cell_spec.bold)
-                    _underlined_run(paragraph, value.text[rule.start:rule.end], rule.width_pt,
+                    _underlined_run(paragraph, text[start:end], width,
                                     native_font(cell_spec.font_family), cell_spec.font_size_pt, cell_spec.bold)
-                    cursor = rule.end
-                _font(paragraph.add_run(value.text[cursor:]), name=native_font(cell_spec.font_family),
+                    cursor = end
+                _font(paragraph.add_run(text[cursor:]), name=native_font(cell_spec.font_family),
                       size=cell_spec.font_size_pt, bold=cell_spec.bold)
             for index, paragraph in enumerate(cell.paragraphs):
                 paragraph.alignment = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER,
@@ -471,8 +517,128 @@ def _validate_files(package):
             raise RenderingError(f"attachment unreadable: {attachment.attachment_id}") from exc
 
 
+_PRINTED_PAGE_NUMBER = re.compile(r"\s*(?:第\s*)?\d{1,3}(?:\s*页)?\s*")
+_TECHNICAL_OUTLINE = re.compile(r"施工组织设计|技术(?:服务)?方案|实施方案|技术响应|技术部分|附表[一二三四五六七八九十百\d]+")
+
+
+def response_heading_style(title, level, *parents):
+    if table_header_heading(title) or (format_key(title) == "补充响应内容" and any(
+            _TECHNICAL_OUTLINE.search(format_key(parent)) for parent in parents)):
+        return None
+    return f"Heading {level}"
+
+
+def trailing_source_page_numbers(section, sources):
+    if section.document_role != "response":
+        return set()
+    body = [(i, block) for i, block in enumerate(section.blocks)
+            if not isinstance(block, (IssueBlock, AttachmentBlock))]
+    ignored = set()
+    for i, block in reversed(body[1:]):
+        if (not isinstance(block, ParagraphBlock) or block.content_role != "neutral" or
+                not _PRINTED_PAGE_NUMBER.fullmatch(block.text) or not block.source_refs or
+                any(sources[ref].kind != "tender" for ref in block.source_refs)):
+            break
+        ignored.add(i)
+    return ignored
+
+
+_PERFORMANCE_CARD = re.compile(r"(?:(?:近年|近[一二三四五\d]+年)?(?:已)?完成的?)?类似(?:项目|工程)(?:情况|业绩)表")
+_PERFORMANCE_CARD_FIELDS = {
+    "项目名称": "project", "工程名称": "project", "标的名称": "project",
+    "发包人名称": "owner", "发包人": "owner", "建设单位": "owner", "业主名称": "owner",
+    "合同价格": "price", "合同金额": "price", "合同额": "price",
+    "开工日期": "start", "开工时间": "start", "竣工日期": "finish", "竣工时间": "finish",
+    "完工日期": "finish", "项目所在地": "location", "项目概况": "scope",
+    "合同签订日期": "signed", "合同工期": "duration", "工程质量": "quality",
+}
+_CARD_PENDING = "【待经办核对】"
+
+
+def _performance_card_field(text):
+    label = re.sub(r"\s+", "", text).rstrip("：:")
+    return _PERFORMANCE_CARD_FIELDS.get(re.sub(r"[（(](?:人民币)?(?:万元|元)[）)]$", "", label))
+
+
+def _attachment_group(attachment):
+    return ("bundle", attachment.bundle_id) if attachment.bundle_id else ("single", attachment.attachment_id)
+
+
+def _performance_card_layouts(package, sections, sources):
+    from .response_outline import format_key
+
+    attachments = {item.attachment_id: item for item in package.attachments}
+    source_owners = {}
+    for attachment in attachments.values():
+        for ref in attachment.source_refs:
+            source_owners.setdefault(ref, set()).add(_attachment_group(attachment))
+    layouts = {}
+    for section in sections:
+        group_refs = {}
+        for block in section.blocks:
+            if not isinstance(block, AttachmentBlock):
+                continue
+            attachment = attachments[block.attachment_id]
+            categories = {sources[ref].library_category for ref in attachment.source_refs if sources[ref].library_category}
+            if not attachment.synthetic and all(sources[ref].kind in {"company_material", "attachment"} and
+                    sources[ref].provenance in {"original", "user_authorized_fact"} for ref in attachment.source_refs
+                    ) and (categories == {"performance_contract"} or not categories and
+                           re.search(r"类似(?:项目|工程)|工程合同|项目合同|业绩|竣工验收|交工验收|中标通知书", attachment.title)):
+                group_refs.setdefault(_attachment_group(attachment), set()).update(attachment.source_refs)
+        if not group_refs:
+            continue
+        templates = []
+        for block in section.blocks:
+            if not isinstance(block, TableBlock):
+                continue
+            table = block.table
+            if (table.header_from_columns or not _PERFORMANCE_CARD.fullmatch(format_key(table.title)) or
+                    not any(sources[ref].kind == "tender" for ref in table.source_refs)):
+                continue
+            spans = {(m.row, m.column): m.col_span for m in table.merges}
+            covered = {(r, c) for m in table.merges for r in range(m.row, m.row + m.row_span)
+                       for c in range(m.column, m.column + m.col_span) if (r, c) != (m.row, m.column)}
+            fields = {}
+            disqualified = False
+            for r, row in enumerate(table.rows):
+                for c, cell in enumerate(row):
+                    field = _performance_card_field(cell.text)
+                    target = c + spans.get((r, c), 1)
+                    if not field or target >= len(row) or (r, target) in covered:
+                        continue
+                    value = row[target]
+                    if value.fact_refs or not whole_cell_slot(_PAGE_PENDING.sub("", value.text)):
+                        disqualified = True
+                    else:
+                        fields[r, target] = field
+            if not disqualified and "project" in fields.values() and len(set(fields.values())) >= 3:
+                templates.append((table, fields))
+        if len(templates) == 1:
+            scoped = {group: {ref for ref in refs if source_owners[ref] == {group}} for group, refs in group_refs.items()}
+            layouts[section.section_id] = (*templates[0], scoped)
+    return layouts
+
+
+def _filled_performance_card(layout, group, attachment, package):
+    table, fields, proof_sources = layout
+    values = {}
+    for fact in package.facts:
+        if (field := _performance_card_field(fact.label)) and set(fact.source_refs) <= proof_sources[group]:
+            if not re.search(r"待补|待核|[\r\n\t]", fact.value) and not whole_cell_slot(fact.value):
+                values.setdefault(field, set()).add(fact.value)
+    rows = [row[:] for row in table.rows]
+    for (r, c), field in fields.items():
+        candidates = values.get(field, set())
+        value = next(iter(candidates)) if len(candidates) == 1 else _CARD_PENDING
+        if field == "project" and not candidates:
+            value = f"{attachment.title} {_CARD_PENDING}"
+        rows[r][c] = rows[r][c].model_copy(update={"text": value, "issue_refs": []})
+    return table.model_copy(update={"rows": rows})
+
+
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
-                            generated_headings=None, index_tables=None, index_headings=None, parent_title=""):
+                            generated_headings=None, index_tables=None, index_headings=None, parent_title="",
+                            diagrams=(), performance_cards=None):
     """Render the same editable content in its declared destination document."""
     from .source_format_rendering import filled_form_line, source_form_fills
 
@@ -485,12 +651,28 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                        for row in block.table.rows for cell in row for ref in cell.issue_refs}
     fills = source_form_fills(package, section, parent_title=parent_title) if section.document_role == "response" else {}
     sources = {item.source_id: item for item in package.sources}
+    ignored = trailing_source_page_numbers(section, sources)
+    compact_notices = set()
+    if section.document_role == "response":
+        notices = {block.issue_id for block in section.blocks if isinstance(block, IssueBlock) and
+                   issues[block.issue_id].severity == "warning" and
+                   re.search(r"业绩候选|历史业绩声明不能代替合同", issues[block.issue_id].action)}
+        if len(notices) > 1:
+            compact_notices = notices - table_issue_ids
+    notice_printed = False
     prior_table = None
     for index, block in enumerate(section.blocks):
+        if index in ignored:
+            continue
         if not isinstance(block, (TableBlock, IssueBlock)):
             prior_table = None
         if isinstance(block, HeadingBlock):
-            heading = document.add_paragraph(block.text, f"Heading {block.level}")
+            heading_style = response_heading_style(block.text, block.level, section.title, parent_title)
+            if section.document_role != "response":
+                heading_style = f"Heading {block.level}"
+            heading = document.add_paragraph(block.text, heading_style)
+            if heading_style is None:
+                continue
             if index_headings is not None:
                 index_headings.append((section.section_id, heading, ()))
             if generated_headings is not None and block.requirement_refs:
@@ -503,15 +685,26 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             for index, item in enumerate(block.items, 1):
                 document.add_paragraph(f"（{index}）{item}" if block.ordered else f"• {item}")
         elif isinstance(block, TableBlock):
+            if performance_cards and block.table.table_id == performance_cards[0].table_id:
+                continue
             continuation = _continuation_header(prior_table, block.table, sources)
             table = _render_table(document, block.table, issues, style,
-                                  show_title=not continuation and block.table.title != section.title)
+                                  show_title=not continuation and block.table.title != section.title,
+                                  source_grid=bool(block.table.column_widths) and
+                                  any(sources[ref].kind == "tender" for ref in block.table.source_refs),
+                                  display_fills=fills.get(index))
             prior_table = _prepend_continuation_header(table, block.table, continuation)
             if index_tables is not None:
                 index_tables.append((section.section_id, table, block.table))
             if block.table.proposal_note:
                 _plain(document, block.table.proposal_note, style, size=style.table_pt)
         elif isinstance(block, IssueBlock):
+            if block.issue_id in compact_notices:
+                if not notice_printed:
+                    _plain(document, "本节业绩证明的适用条件待核对，逐项要求和材料来源见《待补清单》及《办理与诊断附录》。",
+                           style, size=style.table_pt)
+                    notice_printed = True
+                continue
             if block.issue_id not in table_issue_ids:
                 paragraph = _plain(document, "", style)
                 issue = issues[block.issue_id]
@@ -520,8 +713,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 _font(paragraph.add_run(f" {issue.action} 详见{destination}同编号。"), name=style.font_family, size=style.body_pt)
         elif isinstance(block, AttachmentBlock):
             attachment = attachments[block.attachment_id]
-            group = (("bundle", attachment.bundle_id) if attachment.bundle_id else
-                     ("single", attachment.attachment_id))
+            group = _attachment_group(attachment)
             continuation = group in seen_attachment_groups
             previous = document.paragraphs[-1] if document.paragraphs else None
             page = document.sections[-1]
@@ -556,6 +748,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 _font(paragraph.runs[0], name=style.font_family, color="A80000")
                 caption_reserve += caption_height(paragraph.text, style.body_pt)
                 caption_reserve = max(caption_reserve, Cm(2 if continuation else 5).pt)
+            if not continuation and performance_cards and group in performance_cards[2]:
+                card = _filled_performance_card(performance_cards, group, attachment, package)
+                _render_table(document, card, issues, style, show_title=False, source_grid=bool(card.column_widths))
             with Image.open(attachment.path) as image:
                 image_width, image_height = image.size
             scale = min(max_width / image_width, max(1, max_height - caption_reserve) / image_height)
@@ -566,19 +761,20 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             picture = paragraph.add_run().add_picture(str(attachment.path), width=Pt(image_width * scale), height=Pt(image_height * scale))
             picture._inline.docPr.set("descr", attachment.description)
         for issue_id in block.issue_refs:
-            if isinstance(block, IssueBlock) and issue_id == block.issue_id:
+            if issue_id in compact_notices or isinstance(block, IssueBlock) and issue_id == block.issue_id:
                 continue  # The explicit issue block already includes its marker and action.
             _issue_text(_plain(document, "", style), issues[issue_id], style)
-    if section.document_role == "response":
-        _render_proposal_diagrams(document, section, style, sources)
+    if diagrams:
+        _render_proposal_diagrams(document, style, diagrams)
 
 
-def _render_proposal_diagrams(document, section, style, sources):
-    from .proposal_diagrams import section_diagrams
+def _render_proposal_diagrams(document, style, diagrams):
+    from .proposal_diagrams import SITE_LAYOUT_NOTE, render_site_layout_png
 
     page = document.sections[-1]
     text_width = page.page_width.pt - page.left_margin.pt - page.right_margin.pt
-    for caption, png in section_diagrams(section, sources):
+    for caption, renderer, labels, options in diagrams:
+        png = renderer(labels, **options)
         paragraph = _plain(document, "", style, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
         paragraph.paragraph_format.space_before = Pt(6)
         paragraph.paragraph_format.line_spacing = 1.0
@@ -586,6 +782,9 @@ def _render_proposal_diagrams(document, section, style, sources):
         picture._inline.docPr.set("descr", caption)
         label = _plain(document, caption, style, size=style.table_pt, align=WD_ALIGN_PARAGRAPH.CENTER)
         label.paragraph_format.keep_together = True
+        if renderer is render_site_layout_png:
+            label.paragraph_format.keep_with_next = True
+            _plain(document, SITE_LAYOUT_NOTE, style, size=style.table_pt, align=WD_ALIGN_PARAGRAPH.CENTER)
 
 
 def _continuation_header(prior, spec, sources):
@@ -621,8 +820,15 @@ def _prepend_continuation_header(table, spec, inherited):
 
     if inherited:
         first = table.rows[0]._tr
+        widths = [column.width for column in table.columns]
         for row in inherited:
-            first.addprevious(deepcopy(row))
+            copy = deepcopy(row)
+            column = 0
+            for cell in copy.tc_lst:
+                end = column + cell.grid_span
+                cell.width = sum(widths[column:end])
+                column = end
+            first.addprevious(copy)
         return spec, inherited
     count = spec.repeat_header_rows
     if count and not spec.header_from_columns and not any(
@@ -704,7 +910,7 @@ def _section_starts_page(section):
         return True
     lines = [line.strip() for block in section.blocks if isinstance(block, ParagraphBlock)
              for line in block.text.splitlines() if line.strip()]
-    if (len(lines) <= 2 and sum(map(len, lines)) < 120 and
+    if (sum(map(len, lines)) < 150 and
             all(re.search(r"待补|待核|待填|待确认|^(?:注|说明)[：:]", line) for line in lines)):
         return False
     if any(isinstance(block, ParagraphBlock) and block.content_role == "proposal" for block in section.blocks):
@@ -725,6 +931,7 @@ _INDEX_CANONICAL = (
     (r"工期|质量标准|技术标准和要求|施工组织设计", r"施工组织设计|技术方案|技术服务方案"),
     (r"项目管理机构|人员要求", r"项目管理机构"),
 )
+_INDEX_QUOTE = re.compile(r"报价唯一|(?:投标|响应)报价")
 _INDEX_TOPICS = tuple((re.compile(query), re.compile(destination)) for query, destination in (
     (r"营业执照|资质|安全生产许可证|基本情况", r"基本情况表?|资格审查资料|资质(?:证书|资料)|营业执照"),
     (r"财务|审计|资产负债", r"财务(?:状况|情况|审计)|审计报告"),
@@ -741,6 +948,33 @@ _INDEX_TOPICS = tuple((re.compile(query), re.compile(destination)) for query, de
     (r"信誉|信用", r"信誉|信用"),
     (r"其他(?:材料|资料)|承诺|情况说明", r"其他(?:材料|资料)|承诺|情况说明"),
 ))
+_TECHNICAL_INDEX_CRITERIA = (
+    re.compile(r"(?:项目)?(?:组织机构|机构设置|组织管理)(?:设置|配置|方案)?"),
+    re.compile(r"(?:主要)?(?:施工|实施|技术|安装|作业)方案"),
+    re.compile(r"(?:施工)?(?:进度|工期)(?:保障措施|保证措施|保障|计划|安排|控制)?"),
+    re.compile(r"(?:机械)?设备(?:投入|配置|计划)|拟投入(?:机械)?机具"),
+    re.compile(r"(?:施工)?安全(?:保障措施|保证措施|保障|措施|与应急|管理)"),
+    re.compile(r"(?:工程)?质量(?:保障措施|保证措施|保障|措施|验收|控制)"),
+)
+
+
+def _technical_index_matches(labels, anchors, owner):
+    """Prefer the actual criterion heading over its technical chapter or prose."""
+    def criterion(text):
+        head = re.split(r"[：:\t\n；;]", _index_key(text), maxsplit=1)[0]
+        return next((number for number, pattern in enumerate(_TECHNICAL_INDEX_CRITERIA)
+                     if pattern.fullmatch(head)), None)
+
+    expected = {name for label in labels if (name := criterion(label)) is not None}
+    if len(expected) != 1:
+        return []
+    matches = [(name, level, title) for sid, name, title, level in anchors if sid != owner and criterion(title) in expected]
+    if not matches:
+        return []
+    best_level = min(level for _, level, _ in matches)
+    matches = [(name, title) for name, level, title in matches if level == best_level]
+    exact = [name for name, title in matches if title in {_index_key(label) for label in labels}]
+    return exact if len(exact) == 1 else [name for name, _ in matches]
 
 
 def _index_key(text):
@@ -777,6 +1011,10 @@ def _index_matches(labels, anchors, owner, proof_sections, subject_labels):
     roles = {role for label in subject_labels for role in _INDEX_PERSON_ROLE.findall(label)}
     personnel_topics = [topic for topic in _INDEX_PROOF_TOPICS if any(topic.search(label) for label in subject_labels)]
     if not roles and not any(re.search(r"人员(?:资格|资质|业绩)", label) for label in subject_labels):
+        if any(_INDEX_QUOTE.fullmatch(label) for label in labels):
+            targets = [bookmark for sid, bookmark, title, _ in anchors if sid != owner and title == "已标价工程量清单"]
+            if len(targets) == 1:
+                return targets
         for query, destination in _INDEX_CANONICAL:
             if any(re.fullmatch(query, label) for label in labels):
                 targets = [bookmark for sid, bookmark, title, _ in anchors
@@ -798,7 +1036,7 @@ def _index_matches(labels, anchors, owner, proof_sections, subject_labels):
                 re.search(r"索引表|评审应答表|补充响应与待核事项", title)):
             continue
         for position, target in enumerate((title, *related)):
-            if len(target) < 3 or (roles and (not all(role in target for role in roles) or
+            if len(target) < 2 or (roles and (not all(role in target for role in roles) or
                                              not all(topic.search(target) for topic in personnel_topics))):
                 continue
             exact = any(target == label for label in labels)
@@ -839,7 +1077,7 @@ def _index_draft(labels, target, evidence):
     label = " ".join(labels)
     if _INDEX_DRAFT_PENDING.search(label) or target is None:
         return None
-    proof_titles, proposed, formatted, bidder_name = evidence.get(target, ((), False, False, False))
+    proof_titles, proposed, formatted, bidder_name, missing = evidence.get(target, ((), False, False, False, False))
     proofs = " ".join(proof_titles)
     if re.search(r"资质|资格", label) and re.search(r"营业执照|资质|资格证书|许可证|体系认证", proofs):
         shown = [title for title in proof_titles if re.search(r"营业执照|资质|资格证书|许可证|体系认证", title)]
@@ -855,15 +1093,21 @@ def _index_draft(labels, target, evidence):
         prefix = "已在技术方案章节编制拟实施响应"
     elif re.search(r"(?:投标人|响应人|供应商)名称", label) and bidder_name:
         prefix = "已按冻结公司资料填写投标人名称"
+    elif missing and formatted:
+        prefix = "已按指定格式编制章节"
     else:
         return None
-    return prefix + "，拟响应无偏离（待经办复核）"
+    if missing:
+        pending = "尚有证明或填报项待补" if proof_titles else "待补齐空白项"
+        return f"{prefix}，{pending}（待补齐后复核）"
+    return prefix + "（待经办复核）"
 
 
 def _index_evidence(package, sections):
     attachments = {item.attachment_id: item for item in package.attachments}
     sources = {item.source_id: item for item in package.sources}
     facts = {item.fact_id: item for item in package.facts}
+    missing_sections = {item.section_id for item in package.issues if item.severity == "missing"}
     evidence, parents = {}, []
     for section in sections:
         while parents and parents[-1].level >= section.level:
@@ -884,15 +1128,17 @@ def _index_evidence(package, sections):
                                    for row in block.table.rows for cell in row)
             formatted |= any(sources[ref].kind == "tender" for ref in block.source_refs)
         for destination in [*parents, section]:
-            old_titles, old_proposed, old_formatted, old_name = evidence.get(destination.section_id, ((), False, False, False))
+            old_titles, old_proposed, old_formatted, old_name, old_missing = evidence.get(
+                destination.section_id, ((), False, False, False, False))
             evidence[destination.section_id] = (tuple(dict.fromkeys([*old_titles, *titles])),
-                                                old_proposed or proposed, old_formatted or formatted, old_name or bidder_name)
+                                                old_proposed or proposed, old_formatted or formatted,
+                                                old_name or bidder_name, old_missing or section.section_id in missing_sections)
         parents.append(section)
     return evidence
 
 
 def _link_review_indexes(headings, tables, style, eligible, proof_sections, resolved_cells, evidence):
-    anchors = []
+    anchors, technical_anchors = [], []
     for number, (section_id, heading, related) in enumerate(headings, 1):
         name = f"bid_sec_{number:03d}"
         start, end = OxmlElement("w:bookmarkStart"), OxmlElement("w:bookmarkEnd")
@@ -902,7 +1148,10 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, reso
         heading._p.insert(1 if heading._p.pPr is not None else 0, start)
         heading._p.append(end)
         if section_id in eligible:
-            anchors.append((section_id, name, _index_key(heading.text), tuple(map(_index_key, related))))
+            title = _index_key(heading.text)
+            anchors.append((section_id, name, title, tuple(map(_index_key, related))))
+            if heading.style.name in {"Heading 2", "Heading 3"} and section_id not in proof_sections:
+                technical_anchors.append((section_id, name, title, int(heading.style.name[-1])))
     for owner, table, spec in tables:
         columns = _index_columns(spec)
         if columns is None:
@@ -925,7 +1174,10 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, reso
             factor_labels = [table.cell(index + offset, c).text for c in factors]
             criteria_labels = [table.cell(index + offset, c).text for c in criteria]
             subject_labels = factor_labels if any(_INDEX_PERSON_ROLE.search(label) for label in factor_labels) else criteria_labels
-            matches = _index_matches(factor_labels, anchors, owner, proof_sections, subject_labels)
+            matches = [] if preliminary or any(_INDEX_PERSON_ROLE.search(label) for label in subject_labels) else (
+                _technical_index_matches([*factor_labels, *criteria_labels], technical_anchors, owner))
+            if not matches:
+                matches = _index_matches(factor_labels, anchors, owner, proof_sections, subject_labels)
             if not matches:
                 matches = _index_matches(criteria_labels, anchors, owner, proof_sections, subject_labels)
             if len(matches) == 1 and is_slot(index, page):
@@ -943,7 +1195,7 @@ def _link_review_indexes(headings, tables, style, eligible, proof_sections, reso
                           size=style.table_pt, color=None if draft else "A80000")
                 elif "【待补" not in paragraph.text:
                     _font(paragraph.add_run(" 【待补】"), name=style.font_family, size=style.table_pt, color="A80000")
-                if draft:
+                if draft and not evidence[target][-1]:
                     resolved_cells.add((spec.table_id, index, response))
 
 
@@ -1001,6 +1253,8 @@ def _review_after_page_refs(package, resolved_cells):
 
 
 def _render_bid(package):
+    from .proposal_diagrams import select_bid_diagrams
+
     document = _base_document(package, package.title)
     style = package.style
     cover_id = package.prescribed_cover_section_id
@@ -1025,6 +1279,9 @@ def _render_bid(package):
     prior_partial = None
     body_sections = [section for section in package.sections if section.document_role == "response" and
                      section.render_body and section.section_id != cover_id]
+    sources = {source.source_id: source for source in package.sources}
+    diagrams = select_bid_diagrams(body_sections, sources)
+    layouts = _performance_card_layouts(package, body_sections, sources)
     outline = []
     for section in body_sections:
         while outline and outline[-1].level >= section.level:
@@ -1035,6 +1292,7 @@ def _render_bid(package):
                         for block in section.blocks if isinstance(block, (TableBlock, AttachmentBlock))))
         if section.native_format is not None:
             layout = section.native_format
+            card = layouts.get(section.section_id)
             scopes = getattr(layout, "page_scopes", ())
             partial = scopes[0] if len(scopes) == 1 and scopes[0].scope_kind == "partial_page" else None
             first = next((m for m in partial.members if m.role == "selected"), None) if partial else None
@@ -1045,12 +1303,15 @@ def _render_bid(package):
                 document.add_section(WD_SECTION_START.NEW_PAGE)
             from .source_format_rendering import render_native_section
             heading = render_native_section(document, package, section, append=append,
-                previous_source_bottom=prior_partial[3] if append else None, index_tables=index_tables, parent_title=parent_title)
-            index_headings.append((section.section_id, heading, related))
+                previous_source_bottom=prior_partial[3] if append else None, index_tables=index_tables, parent_title=parent_title,
+                omit_table_id=card[0].table_id if card else None)
+            if heading.style.name.startswith("Heading"):
+                index_headings.append((section.section_id, heading, related))
             fixed_count = sum(len(e.fixed_indices) if e.kind == "paragraph" else 1
                               for e in section.native_format.elements)
             remaining = [block for block in section.blocks[fixed_count:] if not isinstance(block, IssueBlock)]
-            if remaining:
+            section_diagrams = diagrams.get(section.section_id, ())
+            if remaining or section_diagrams:
                 page = document.add_section(WD_SECTION_START.NEW_PAGE)
                 _geometry(page, style)
                 _page_furniture(page, style, numbered=True)
@@ -1058,11 +1319,12 @@ def _render_bid(package):
                 _render_section_content(document, package, continuation,
                                         seen_attachment_groups=seen_attachment_groups,
                                         generated_headings=generated_headings, index_tables=index_tables,
-                                        index_headings=index_headings, parent_title=parent_title)
+                                        index_headings=index_headings, parent_title=parent_title,
+                                        diagrams=section_diagrams, performance_cards=card)
             body_sections_seen += 1
-            native_page = not bool(remaining)
+            native_page = not (remaining or section_diagrams)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
-            prior_partial = (layout.source_sha256, partial.physical_page, last.ordinal, partial.scope_bbox[3]) if partial and not remaining else None
+            prior_partial = (layout.source_sha256, partial.physical_page, last.ordinal, partial.scope_bbox[3]) if partial and native_page else None
             continue
         prior_partial = None
         heading_starts_page = (
@@ -1074,15 +1336,19 @@ def _render_bid(package):
             _page_furniture(page, style, numbered=True)
             native_page = False
         body_sections_seen += 1
-        heading = document.add_paragraph(section.title, f"Heading {section.level}")
+        heading_style = response_heading_style(section.title, section.level, parent_title)
+        heading = document.add_paragraph(section.title, heading_style)
         if heading_starts_page:
             # A break-only paragraph can overflow a full preceding page and leave a blank page.
             heading.paragraph_format.page_break_before = True
-        generated_headings.append((heading, section.requirement_refs, True))
-        index_headings.append((section.section_id, heading, related))
+        if heading_style:
+            generated_headings.append((heading, section.requirement_refs, True))
+            index_headings.append((section.section_id, heading, related))
         _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
                                 generated_headings=generated_headings, index_tables=index_tables,
-                                index_headings=index_headings, parent_title=parent_title)
+                                index_headings=index_headings, parent_title=parent_title,
+                                diagrams=diagrams.get(section.section_id, ()),
+                                performance_cards=layouts.get(section.section_id))
     eligible, proofs = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(index_headings, index_tables, style, eligible, proofs, resolved_cells,
@@ -1191,7 +1457,8 @@ def _trace_appendix(document, package, source_quote_catalog=None):
 def _render_issues(package):
     from .review_document import mark_summary_target, task_list_catalog, write_operator_summary
     from .operator_summary import build_operator_summary
-    title = f"{package.project.name} 待补清单"
+    name = clean_project_name(package.project.name) or package.project.name
+    title = f"{name} 待补清单"
     document = _base_document(package, title)
     style = package.style
     _page_furniture(document.sections[0], style, numbered=True, start=1)
@@ -1203,7 +1470,7 @@ def _render_issues(package):
     if package.synthetic:
         paragraph = _plain(document, "合成测试样本 仅用于系统验证 不可用于投标", style, bold=True)
         _font(paragraph.runs[0], name=style.font_family, color="A80000")
-    _plain(document, f"项目名称：{package.project.name}", style)
+    _plain(document, f"项目名称：{name}", style)
     _plain(document, f"投标人：{package.company.name}", style)
     if package.issues:
         location_note = ("各待补编号按下列投标正文或配套清单位置查找。" if
@@ -1323,7 +1590,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                 issues, appendix, review_index = render_layered_review(package, bid,
                     material_review_report=material_review_report, glyph_maps=glyph_maps,
                     high_risk_findings=high_risk_findings, audit_scope_status=audit_scope_status,
-                    format_findings=format_findings)
+                    format_findings=format_findings, executive_front=True)
                 documents["review_appendix_docx"] = appendix
             else:
                 issues = _render_issues(package)

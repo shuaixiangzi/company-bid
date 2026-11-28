@@ -538,12 +538,13 @@ def _summary_link_ranges(targets):
 def write_operator_summary(document, package, summary, *, link_quotes):
     """Keep the original detailed list on its own page; bookmarks survive repagination."""
     from .rendering import _font, _plain
+    from .project_identity import clean_project_name
     bookmarks = {}
     if not summary["items"]:
         return bookmarks
     style = package.style
     document.add_paragraph("经办摘要", "Heading 1")
-    _plain(document, package.project.name, style, keep_next=True)
+    _plain(document, clean_project_name(package.project.name) or package.project.name, style, keep_next=True)
     if package.synthetic:
         _plain(document, "合成测试样本，仅用于系统验证。", style, keep_next=True)
     _plain(document, summary["details_note"], style)
@@ -580,6 +581,7 @@ def write_operator_summary(document, package, summary, *, link_quotes):
 
 def render_task_list(package, *, material_review_report=None, glyph_maps=None):
     from .rendering import _base_document, _font, _indent, _page_furniture, _render_table, _render_section_content, RenderingError
+    from .project_identity import clean_project_name
     from .review_source_context import material_stage_display
     from .source_format_rendering import recover_review_source_tables, render_review_source_table
     doc=_base_document(package,"待补与办理清单")
@@ -635,7 +637,7 @@ def render_task_list(package, *, material_review_report=None, glyph_maps=None):
     index["operator_summary"] = build_operator_summary(package, catalog)
     bookmarks = write_operator_summary(doc, package, index["operator_summary"], link_quotes=True)
     doc.add_paragraph("待补与办理清单","Title")
-    paragraph("项目："+package.project.name)
+    paragraph("项目：" + (clean_project_name(package.project.name) or package.project.name))
     paragraph("按编号核对待补资料、待确认事实和办理事项。原文集中列于后面的原文附录；已附材料不代表资格或评分已通过。")
     if index["shared_reason_notes"]:
         paragraph("重复的读取说明集中列在“核对说明”中，事项中的说明编号保留其原对应要求；请结合所在要求核对，不据此认定事实或资格。")
@@ -1012,6 +1014,20 @@ def _front_risk_groups(findings):
         # Whole-table block IDs alone cannot identify a clause or scoring row.
         key = (blocks, quote, coordinates) if blocks and quote else item["display_id"]
         clauses.setdefault(key, []).append(item)
+    copies = {}
+    # A repeated source clause can have different block IDs and offsets.
+    # Numbered gates and scoring rows retain their independent positions.
+    for key, matches in list(clauses.items()):
+        sources = [row.get("structured_source") or {} for row in matches]
+        if (not isinstance(key, tuple) or key[2] or
+                any(source.get("basis") in {"enumerated_gate", "scoring_row"} for source in sources)):
+            continue
+        signature = (key[1], frozenset((row.get("status"), row.get("risk_type"), row["action"],
+                      tuple(row.get("key_constraints", ())), _risk_summary(row)) for row in matches))
+        if signature in copies:
+            clauses[copies[signature]].extend(clauses.pop(key))
+        else:
+            copies[signature] = key
     groups = []
     current_gate_groups = {}
     for matches in clauses.values():
@@ -1094,13 +1110,17 @@ def _front_risk_table(document, groups, style):
             ids = "、".join(row["display_id"] for _, row in members)
             roles = "／".join(dict.fromkeys(role for role, _ in members))
             _font(identification.add_run("□ " + ids), name=style.font_family, bold=True, color="A80000")
-            identification.add_run(f" {roles} {_finding_location(item)}")
+            locations = list(dict.fromkeys(_finding_location(row) for _, row in members))
+            identification.add_run(f" {roles} " + _brief("、".join(filter(None, locations)), 48))
             summaries = list(dict.fromkeys(_risk_summary(row) for _, row in members))
             criterion.add_run("；".join(text for text in summaries if not any(
                 text != other and text in other for other in summaries)))
+            actions = {}
             for role, row in members:
                 status = "疑似漏项" if row["status"] == "critical_gap" else "响应待核"
-                criterion.add_run(f"。{role}（{row['display_id']}，{status}） {_business_wording(row['action']).rstrip('。')}")
+                actions.setdefault((role, status, _business_wording(row["action"]).rstrip("。")), []).append(row["display_id"])
+            for (role, status, action), ids in actions.items():
+                criterion.add_run(f"。{role}（{'、'.join(ids)}，{status}） {action}")
             continue
         if len(group) > 1:
             source = item["structured_source"]
@@ -1175,8 +1195,52 @@ def _front_format_table(document, groups, style):
     _compact_front_table(document, table, [3.75, 4.9], style)
 
 
-def _layered_front(document, package, summary, risk_groups, format_groups, source_ids):
+def write_executive_dashboard(document, package, business, *, risk_groups=(), audit_status="not_run"):
+    from .rendering import _plain
+
+    document.add_paragraph("经办行动总览", "Heading 1")
+    style = package.style
+    table_style = style.model_copy(update={"table_pt": 10.5})
+    high_risk = sum(any(member["status"] == "critical_gap" for row in group
+                        for member in row.get("related_findings", [row])) for group in risk_groups)
+    requirements = {requirement.requirement_id: requirement for requirement in package.requirements}
+    blockers = [issue for issue in package.issues if issue.severity == "missing" and
+                any(requirements[rid].mandatory for rid in issue.requirement_refs)]
+    others = sum(issue.severity == "missing" for issue in package.issues) - len(blockers)
+    warnings = sum(issue.severity == "warning" for issue in package.issues)
+    audit_message = f"独立审计发现 {high_risk} 组高危缺口" if audit_status == "selected_scope_audited" else "独立审计范围见明细"
+    table = document.add_table(rows=1, cols=2)
+    for cell, label in zip(table.rows[0].cells, ("优先级", "经办动作")):
+        cell.text = label
+    for priority, action in (
+        ("L1 阻断项", f"{audit_message}；优先核实 {len(blockers)} 处关联强制要求的待补项。"),
+        ("L2 经办待填项", f"办理其余 {others} 处待补项；按下方分工补录并核对正文位置。"),
+        ("L3 复核提示", f"复核 {warnings} 处提示及招标原件，具体条件和来源见明细。"),
+    ):
+        left, right = table.add_row().cells
+        left.text, right.text = priority, action
+    _compact_front_table(document, table, [1.6, 6.4], table_style)
+
+    contacts = {}
+    for item in business:
+        contact = item.get("contact", "标书经办人")
+        contacts.setdefault(contact, []).append(_business_wording(item["title"]))
+    if contacts:
+        _plain(document, "经办分工", style, bold=True, keep_next=True)
+        table = document.add_table(rows=1, cols=2)
+        for cell, label in zip(table.rows[0].cells, ("责任人", "办理事项")):
+            cell.text = label
+        for contact, titles in contacts.items():
+            owner, tasks = table.add_row().cells
+            titles = list(dict.fromkeys(titles))
+            owner.text = _brief(contact, 32)
+            tasks.text = _brief("、".join(titles[:2]), 61) + (f" 等 {len(titles)} 项" if len(titles) > 2 else "")
+        _compact_front_table(document, table, [2.4, 5.6], table_style)
+
+
+def _layered_front(document, package, summary, risk_groups, format_groups, source_ids, *, executive_front=False):
     from .rendering import _font, _plain
+    from .project_identity import clean_project_name
 
     style = package.style
     table_style = style.model_copy(update={"table_pt": 10.5})
@@ -1225,12 +1289,15 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
         _compact_front_table(document, table, [3.4, 2.7], table_style)
 
     front_line("投标待补清单", paragraph_style="Title").paragraph_format.space_after = Pt(4)
-    front_line(package.project.name, keep_next=True)
+    front_line(clean_project_name(package.project.name) or package.project.name, keep_next=True)
     if package.synthetic:
         front_line("合成测试样本，仅用于系统验证。", keep_next=True)
+    risk, *business, form = summary["sections"]
+    if executive_front:
+        write_executive_dashboard(document, package, [item for group in [*business, form] for item in group["items"]],
+                                  risk_groups=risk_groups, audit_status=summary["audit_scope_status"])
     front_line("经办必办总表", paragraph_style="Heading 1")
     front_line("先核对高危事项，再分工。M 编号跳转明细，其他编号查《办理与诊断附录》。")
-    risk, *business, form = summary["sections"]
     front_line(risk["title"], paragraph_style="Heading 2")
     if summary["audit_scope_status"] != "selected_scope_audited":
         message = ("本次未执行独立高危审计，请对照招标原件逐项核查。" if summary["audit_scope_status"] == "not_run" else
@@ -1326,6 +1393,7 @@ def _layered_details(document, package, groups, bookmarks, trace):
 def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, source_ids):
     from .rendering import RenderingError, _plain, _render_section_content, _render_table
     from .source_format_rendering import recover_review_source_tables, render_review_source_table
+    from .project_identity import clean_project_name
 
     style = package.style
     def paragraph(text, *, bold=False, keep_next=False):
@@ -1377,7 +1445,7 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
         return "、".join(f"第{slot['row']}行第{slot['column']}列" for slot in row["slots"])
 
     document.add_paragraph("办理与诊断附录", "Title")
-    paragraph(package.project.name)
+    paragraph(clean_project_name(package.project.name) or package.project.name)
     if package.synthetic:
         paragraph("合成测试样本，仅用于系统验证。", keep_next=True)
     paragraph("本文件保留合同约定、程序办理及完整来源。请按主清单编号回查；附件、判定和适用条件仍需人工核对。")
@@ -1534,7 +1602,7 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
 
 
 def render_layered_review(package, bid, *, material_review_report=None, glyph_maps=None, high_risk_findings=(),
-                          audit_scope_status="not_run", format_findings=()):
+                          audit_scope_status="not_run", format_findings=(), executive_front=False):
     from .operator_summary import build_layered_summary
     from .rendering import _base_document, _geometry, _page_furniture, _typeface
 
@@ -1571,7 +1639,8 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     front = main.sections[0]
     front.top_margin = min(front.top_margin, max(Cm(1.8), front.header_distance + Cm(0.3)))
     front.bottom_margin = min(front.bottom_margin, max(Cm(2.25), front.footer_distance + Cm(0.5)))
-    bookmarks = _layered_front(main, package, summary, risk_groups, format_groups, source_ids)
+    bookmarks = _layered_front(main, package, summary, risk_groups, format_groups, source_ids,
+                               executive_front=executive_front)
     detail_page = main.add_section(WD_SECTION_START.NEW_PAGE)
     separator = main.paragraphs[-1].paragraph_format
     separator.space_before = separator.space_after = Pt(0)

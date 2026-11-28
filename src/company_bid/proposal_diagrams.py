@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .models import AttachmentBlock, HeadingBlock, ListBlock, ParagraphBlock, TableBlock
+from .models import HeadingBlock, ListBlock, ParagraphBlock, TableBlock
 
 
 _SIZE = (1800, 1050)
@@ -17,15 +17,26 @@ _NAVY, _BLUE, _STEEL, _INK = "#142D49", "#2F6588", "#7199B2", "#203A50"
 _PALE, _LINE = "#EDF4F8", "#B8CEDC"
 _ZONE_COLORS = ("#D7E9F5", "#C9DFEE", "#E1EDF4", "#DBECEB", "#D9E2F0", "#DAE9F1")
 _ORG = re.compile(r"组织机构|项目管理机构")
-_SCHEDULE = re.compile(r"进度计划|施工进度|进度网络图|进度横道图|开[、，,]?竣工日期")
+_SCHEDULE = re.compile(r"进度计划|施工进度|进度保障|工期计划|进度网络图|进度横道图|开[、，,]?竣工日期")
 _SITE = re.compile(r"施工总平面图|总平面布置")
+_TECHNICAL = re.compile(r"施工组织设计|技术(?:服务)?方案|实施方案|技术部分|技术响应")
+_SCHEDULE_META = re.compile(r"^(?:计划)?开[、，,]?竣工日期|(?:进度网络图|进度横道图)$|^交付递交$|^偏差与变更控制$")
 _PRIVATE_VALUE = re.compile(r"\d{4}\s*[-./年]\s*\d|[¥￥]|\d+\s*(?:元|万元)|姓名|签字|签名|【待")
 _ORG_ROLE = re.compile(r"项目经理部|项目管理部|项目经理|项目负责人|项目管理层|执行层|"
                        r"(?:技术|质量|安全|物资|设备|进度|资料)(?:管理层|管理组|管理岗|负责人|员)|"
                        r"(?:现场作业|施工|资料执行|应急|安装|检测|检验)(?:组|班组)")
 _PHASE = re.compile(r"准备|踏勘|勘察|交底|进场|实施|施工|安装|调试|检查|验收|移交|交付|收尾|退场")
 _FACILITY = re.compile(r"作业区|施工区|堆放(?:区|场)?|检验区|办公(?:区|点)?|交底区|消防|"
-                       r"应急通道|警示区|围挡|出入口|仓库|通道|道路|料场|配电|排水")
+                       r"应急通道|警示区|围挡|出入口|仓库|通道|道路|料场|配电|排水|临时水电|加工区")
+_SITE_SCHEMATIC = (
+    (r"堆放|仓储|储存|仓库|料场", "材料设备堆放区"),
+    (r"加工|检验|临时设施", "临时加工检验区"),
+    (r"施工作业|作业面|施工区域|施工场地|现场施工", "施工核心作业区"),
+    (r"办公|交底|临时设施", "现场办公交底区"),
+    (r"消防|应急|道路|通道|安全", "消防与应急通道"),
+    (r"临时设施|临时用电|临时用水|供电|供水|水电|配电", "临时水电接口"),
+)
+SITE_LAYOUT_NOTE = "说明：施工总平面布置示意图，进场后结合现场踏勘实测优化"
 _SOURCE_DURATION = re.compile(r"^\s*(?:招标|要求|计划)?工期[：:]\s*(\d{1,4}\s*(?:个)?(?:日历天|工作日|月|天|日))\s*[。；;]?\s*$",
                               re.M)
 
@@ -136,7 +147,7 @@ def render_schedule_gantt_png(phases, *, stated_duration=None):
 
 def render_site_layout_png(zones):
     """Draw a schematic zoning plan, without asserting surveyed positions."""
-    image, draw = _canvas("施工总平面布置图", "说明：施工总平面布置示意图，进场后结合现场踏勘条件实测优化",
+    image, draw = _canvas("施工总平面布置图", SITE_LAYOUT_NOTE,
                           "Proposed site layout")
     zones = zones[:6]
     draw.rounded_rectangle((80, 205, 1180, 887), radius=18, fill="#F5F9FC", outline=_BLUE, width=5)
@@ -172,39 +183,44 @@ def _diagram_inputs(title, blocks, trigger, columns, terms, *, exact_terms=False
             values.extend(terms.findall(text))
         else:
             text = re.sub(r"^\s*(?:[（(]?[一二三四五六七八九十\d]+[）).．、]|阶段[一二三四五六七八九十\d]+[：:])\s*", "", text)
-            if 2 <= len(text) <= 25 and not _PRIVATE_VALUE.search(text) and terms.search(text) and not trigger.fullmatch(text):
+            if (2 <= len(text) <= 25 and not _PRIVATE_VALUE.search(text) and terms.search(text) and
+                    not trigger.fullmatch(text) and not (trigger is _SCHEDULE and _SCHEDULE_META.search(text))):
                 if not re.search(r"[，,。；;：:\r\n]", text):
                     values.append(text)
 
     selected = bool(trigger.search(title))
     for block in blocks:
-        if isinstance(block, HeadingBlock):
-            if selected:
-                add(block.text)
-        elif (isinstance(block, TableBlock) and block.table.proposal_note is not None and
+        if (isinstance(block, TableBlock) and (block.table.proposal_note is not None or trigger is _SITE) and
               (selected or trigger.search(block.table.title))):
-            for index, column in enumerate(block.table.columns):
-                if re.fullmatch(columns, column.strip()):
-                    for row in block.table.rows:
-                        add(row[index].text)
+            headers = [block.table.columns] if block.table.header_from_columns else [
+                [cell.text for cell in row] for row in block.table.rows[:block.table.repeat_header_rows]]
+            indexes = {index for header in headers for index, column in enumerate(header)
+                       if re.fullmatch(columns, column.strip())}
+            for row in block.table.rows:
+                for index in sorted(indexes):
+                    add(row[index].text)
         elif selected and exact_terms and isinstance(block, ParagraphBlock) and block.content_role == "proposal":
             add(block.text)
         elif selected and isinstance(block, ListBlock) and block.content_role == "proposal":
             for item in block.items:
                 add(item)
+        elif selected and trigger is _SCHEDULE and isinstance(block, ParagraphBlock) and block.content_role == "proposal":
+            for step in re.findall(r"(?:^|\n)\s*[（(]?[一二三四五六七八九十\d]+[）).．、]\s*([^：:\n]+)", block.text):
+                add(step)
     return list(dict.fromkeys(values))
 
 
-def section_diagrams(section, source_map=None):
-    """Yield captions and image bytes only when the section supplies diagram labels."""
-    if any(isinstance(block, AttachmentBlock) for block in section.blocks):
-        return
-    for trigger, terms, columns, caption, renderer in (
-        (_ORG, _ORG_ROLE, r"岗位(?:名称)?|角色|管理岗位|组织层级|班组", "拟设项目管理组织机构图", render_org_chart_png),
-        (_SCHEDULE, _PHASE, r"(?:实施|施工|工作|进度|计划)?阶段(?:名称)?|工序|里程碑|工作内容", "拟定实施进度横道图", render_schedule_gantt_png),
-        (_SITE, _FACILITY, r"(?:功能|设施|平面)?(?:分区|区域)|功能区(?:名称)?|场地|临时设施", "施工总平面布置示意图", render_site_layout_png),
+def section_diagram_specs(section, source_map=None):
+    """Return figure inputs without rendering candidates that will be discarded."""
+    for kind, trigger, terms, columns, caption, renderer in (
+        ("org_chart", _ORG, _ORG_ROLE, r"岗位(?:名称)?|角色|管理岗位|组织层级|班组", "拟设项目管理组织机构图", render_org_chart_png),
+        ("schedule_gantt", _SCHEDULE, _PHASE, r"(?:实施|施工|工作|进度|计划)?阶段(?:名称)?|工序|里程碑|工作内容",
+         "拟定实施进度横道图", render_schedule_gantt_png),
+        ("site_layout", _SITE, _FACILITY, r"(?:功能|设施|平面)?(?:分区|区域)|功能区(?:名称)?|场地|临时设施",
+         "施工总平面布置示意图", render_site_layout_png),
     ):
         labels = _diagram_inputs(section.title, section.blocks, trigger, columns, terms, exact_terms=trigger is _ORG)
+        contexts = [section.blocks] if trigger.search(section.title) else []
         if not trigger.search(section.title):
             for index, block in enumerate(section.blocks):
                 if not isinstance(block, HeadingBlock) or not trigger.search(block.text):
@@ -214,9 +230,17 @@ def section_diagrams(section, source_map=None):
                            len(section.blocks))
                 labels.extend(_diagram_inputs(block.text, section.blocks[index + 1:end], trigger, columns, terms,
                                               exact_terms=trigger is _ORG))
+                contexts.append(section.blocks[index + 1:end])
             labels = list(dict.fromkeys(labels))
+        structured_count = len(labels)
+        if not labels and trigger is _SITE:
+            prose = " ".join(block.text for context in contexts for block in context
+                             if isinstance(block, ParagraphBlock) and (block.content_role == "proposal" or
+                                 source_map and any(source_map[ref].kind == "tender" for ref in block.source_refs)))
+            labels = [zone for pattern, zone in _SITE_SCHEMATIC if re.search(pattern, prose)]
         if not labels:
             continue
+        score = (bool(structured_count), len(labels))
         if trigger is _ORG:
             leaders = [label for label in labels if re.fullmatch(r"项目(?:经理部?|管理部|负责人|管理层)", label)]
             crews = [label for label in labels if label.endswith(("组", "执行层")) and not label.endswith("管理组")]
@@ -231,4 +255,28 @@ def section_diagrams(section, source_map=None):
                          for duration in _SOURCE_DURATION.findall(block.text)}
             if len(durations) == 1:
                 options["stated_duration"] = durations.pop()
+        yield kind, score, caption, renderer, labels, options
+
+
+def section_diagrams(section, source_map=None):
+    """Render diagrams supplied by an individual section."""
+    for _, _, caption, renderer, labels, options in section_diagram_specs(section, source_map):
         yield caption, renderer(labels, **options)
+
+
+def select_bid_diagrams(sections, sources):
+    best = {}
+    outline = []
+    for section in sections:
+        while outline and outline[-1].level >= section.level:
+            outline.pop()
+        outline.append(section)
+        technical = any(_TECHNICAL.search(parent.title) for parent in outline)
+        for kind, score, caption, renderer, labels, options in section_diagram_specs(section, sources):
+            rank = (technical, *score)
+            if kind not in best or rank > best[kind][0]:
+                best[kind] = (rank, section.section_id, caption, renderer, labels, options)
+    selected = {}
+    for _, section_id, caption, renderer, labels, options in best.values():
+        selected.setdefault(section_id, []).append((caption, renderer, labels, options))
+    return selected

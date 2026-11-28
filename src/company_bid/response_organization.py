@@ -7,7 +7,8 @@ import re
 from .storage import digest
 from .slots import has_fill_marker
 from .material_matching import _CERTIFICATE_KINDS
-from .response_outline import chapter_topic, cover_heading, format_key, format_keys, heading_or_pending
+from .response_outline import (bidder_letter_echo, bill_of_quantities_child, chapter_topic, cover_heading,
+                               format_key, format_keys, heading_or_pending, table_header_heading)
 from .writing_plan import _clean_writing_title
 
 
@@ -48,7 +49,7 @@ def _consolidate_commitments(arranged, details, blocks, issues):
     chapter = None
 
     def flush():
-        if len(pending) < 3:
+        if len(pending) < 2:
             output.extend(section for _, section in pending)
         else:
             owner = pending[0][1]
@@ -80,7 +81,7 @@ def _consolidate_commitments(arranged, details, blocks, issues):
         content = section["fixed_content"]
         if (chapter and match and section["level"] == 2 and section["render_body"] and
                 not _section_has_output(section) and all(item["kind"] == "paragraph" for item in content)
-                and len(content) <= 2 and sum(len(item["text"]) for item in content) < 120):
+                and len(content) <= 2 and sum(len(item["text"]) for item in content) < 1200):
             locations = {(block["source_id"], found[1]) for rid in section["requirement_refs"]
                          for cite in details[rid].get("citations", ()) for key in cite.get("block_ids") or [cite["block_id"]]
                          if (block := blocks.get(key)) and (found := re.match(r"pdf/page\[(\d+)\]", block["locator"]))}
@@ -299,6 +300,14 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         return value
 
     formal, format_echoes = _displayable_format_sections(sections, format_sections, blocks, cover_ids)
+    letters = [s for s in formal if re.match(r"(?:投标函|响应函)", chapter_topic(s["title"]))]
+    letter = next((s for s in letters if re.fullmatch(r"投标函|响应函", chapter_topic(s["title"]))), None)
+    if letter is None and letters:
+        letter = letters[0]
+    if letter:
+        format_echoes.update(s["section_id"] for s in sections if s not in letters and not _section_has_output(s)
+            and (bidder_letter_echo(s["title"]) or bidder_letter_echo("\n".join(
+                item.get("text", "") for item in s["fixed_content"]))))
 
     def formal_destination(topic):
         for pattern in _PROOF_DESTINATIONS.get(topic, ()):
@@ -396,7 +405,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             or any(rid.startswith("R-REVIEW-") for rid in section["requirement_refs"]))
         if old_role == "review":
             review.append(section)
-        elif sid in format_echoes or is_format_navigation or review_quote:
+        elif sid in format_echoes or is_format_navigation or review_quote or (
+                table_header_heading(section["title"]) and not has_output):
             section["document_role"] = "review"
             review.append(section)
         elif declaration:
@@ -495,6 +505,34 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         children.setdefault(parent["section_id"], []).append(section)
         outline_moves.append({"section_id": section["section_id"], "parent_section_id": parent["section_id"]})
 
+    boq = None
+    for section in main:
+        if re.fullmatch(r"(?:已标价)?工程量清单", chapter_topic(section["title"])):
+            boq = section
+        elif boq and bill_of_quantities_child(section["title"]):
+            section.update(level=min(3, boq["level"] + 1), start_on_new_page=False)
+            outline_moves.append({"section_id": section["section_id"], "parent_section_id": boq["section_id"]})
+        elif section["level"] == 1:
+            boq = None
+
+    if len(qualification) == 1:
+        for section in main[:]:
+            if (section is not qualification[0] and section["level"] == 1 and
+                    re.match(r"财务(?:要求|条件|状况|情况|审计)", format_key(section["title"]))):
+                nest(section, qualification[0])
+
+    # Move stray non-format contract subclauses (e.g. "4.4 乙方开户银行...") out of top-level H1s.
+    for section in main[:]:
+        if (section["level"] == 1 and section["section_id"] not in formal_ids
+                and section["section_id"] not in cover_ids and not section["writing_tasks"]
+                and not section["attachment_refs"]
+                and re.match(r"^\s*\d+\.\d+\s*(?:甲方|乙方|发包人|承包人|双方)", section["title"])):
+            main.remove(section)
+            section["document_role"] = "review"
+            review.append(section)
+            changes.append({"section_id": section["section_id"], "from": "response", "to": "review",
+                            "requirement_refs": section["requirement_refs"]})
+
     if technical:
         latest_technical = None
         current_chapter = None
@@ -503,6 +541,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             if _TECHNICAL_APPENDIX.match(format_key(section["title"])):
                 if current_chapter not in technical or section["level"] == 1:
                     nest(section, latest_technical or technical[0])
+                else:
+                    section.update(level=min(3, current_chapter["level"] + 1), start_on_new_page=False)
                 continue
             if section["level"] == 1:
                 current_chapter = section
@@ -557,7 +597,9 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                 "\n".join(i.get("text", "")[:60] for i in section["fixed_content"])))
             qualification = known[rid]["category"] == "qualification" and not contract
             topic = topic_for(detail["text"])
-            target = subgroups.get(topic) if qualification else None
+            target = letter if section["section_id"] in format_echoes and bidder_letter_echo(
+                section["title"] + "\n" + "\n".join(item.get("text", "") for item in section["fixed_content"])) else None
+            target = target or (subgroups.get(topic) if qualification else None)
             if target is None and qualification and topic == "财务":
                 target = destinations_by_topic["financial"]
             target = target or next((s for s in main if s["section_id"] in
@@ -579,7 +621,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
     moved_destinations = {sid for ids in moved_requirements.values() for sid in ids}
     proof_destinations = [target for target in main if target["section_id"] in moved_destinations or
                           target is destinations_by_topic["financial"]]
-    for target in [*subgroups.values(), *summary_groups.values(), *proof_destinations]:
+    for target in [*subgroups.values(), *summary_groups.values(), *proof_destinations, *([letter] if letter else [])]:
         refs = [rid for rid in target["requirement_refs"] if rid in review_refs]
         if refs:
             iid = marker(target, refs, target["title"].rstrip("：:") + "待核对及补充",
@@ -598,10 +640,12 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             continue
         text = details.get(rid, known[rid])["text"]
         relocated = {proof_routes[aid]["section_id"] for aid in candidate["attachment_ids"] if aid in proof_routes}
+        proof_topic = _proof_topic(candidate.get("basis", {}).get("proof_kind") or "")
+        subgroup_key = {"enterprise": "资质", "financial": "财务", "performance": "业绩", "personnel": "人员"}.get(proof_topic)
         target = (section_by_id[next(iter(relocated))] if len(relocated) == 1 else
-                  subgroups.get(topic_for(text)) or family)
+                  (subgroups.get(subgroup_key) if subgroup_key else subgroups.get(topic_for(text))) or family)
         if target is None and not any(aid in adopted for aid in candidate["attachment_ids"]):
-            target = destinations_by_topic.get(_proof_topic(candidate.get("basis", {}).get("proof_kind") or ""))
+            target = destinations_by_topic.get(proof_topic)
         if target is None:
             targets = [s for s in main if rid in s["requirement_refs"] and s["section_id"] not in cover_ids]
             if len(targets) != 1:

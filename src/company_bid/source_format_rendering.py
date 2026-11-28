@@ -9,8 +9,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
 
-from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, form_replacements,
-                                frozen_bidder_values, frozen_tender_form_values)
+from .bidder_form_slots import (bidder_address_context, bidder_form, bidder_form_slots, bidder_profile_form, commitment_form,
+                                form_replacements, frozen_bidder_values, frozen_tender_form_values)
 
 
 def source_form_fills(package, section, *, cover=False, parent_title=""):
@@ -20,20 +20,37 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     sources = {item.source_id: item.model_dump() for item in package.sources}
     facts = [item.model_dump() for item in package.facts]
     values = frozen_bidder_values(facts, sources, package.company.name) | frozen_tender_form_values(facts, sources)
-    fills, address_owned = {}, True if cover else None
+    profile = bidder_profile_form(section.title)
+    identity_only = commitment_form(section.title)
+    fills, address_owned = {}, True if cover or profile else None
     options = {"identity_form": "身份证明" in section.title, "authorization": "授权委托书" in section.title,
-               "letter": bool(re.search(r"投标函|响应函", section.title)), "cover": cover}
+               "letter": bool(re.search(r"投标函|响应函", section.title)), "cover": cover,
+               "profile": profile, "prescribed": True}
     if cover:
         slots = bidder_form_slots(section.title, address_owned, **options)
         if "project_name" in values:
             fills[-1] = form_replacements(section.title, slots, values)
     for index, block in enumerate(section.blocks):
+        if block.kind == "table" and all(sources[ref]["kind"] == "tender" and
+                sources[ref]["provenance"] in {"original", "synthetic"} for ref in block.table.source_refs):
+            cell_fills = {}
+            for r, row in enumerate(block.table.rows):
+                for c, cell in enumerate(row):
+                    slots = [slot for slot in bidder_form_slots(cell.text, prescribed=True)
+                             if slot[2] in {"project_name", "purchaser_name"} and slot[2] in values]
+                    if slots:
+                        cell_fills[r, c] = form_replacements(cell.text, slots, values)
+            if cell_fills:
+                fills[index] = cell_fills
+            continue
         if block.kind != "paragraph" or block.content_role != "neutral" or not any(
                 sources[ref]["kind"] == "tender" and sources[ref]["provenance"] in {"original", "synthetic"}
                 for ref in block.source_refs):
             continue
         address_owned = bidder_address_context(block.text, address_owned)
         slots = bidder_form_slots(block.text, address_owned, **options)
+        if identity_only:
+            slots = [slot for slot in slots if slot[2] in {"project_name", "purchaser_name"} and slot[2] in values]
         replacements = form_replacements(block.text, slots, values)
         if replacements:
             fills[index] = replacements
@@ -271,9 +288,10 @@ def _same_baseline(previous, following):
 
 
 def render_native_section(document, package, section, *, cover=False, append=False, previous_source_bottom=None,
-                          index_tables=None, parent_title=""):
+                          index_tables=None, parent_title="", omit_table_id=None):
     from .rendering import (_continuation_header, _font, _geometry, _indent, _issue_text, _page_furniture,
-                            _plain, _prepend_continuation_header, _render_table)
+                            _plain, _prepend_continuation_header, _render_table, response_heading_style,
+                            trailing_source_page_numbers)
     layout = section.native_format
     page = document.sections[-1]
     page.page_width, page.page_height = Pt(layout.page_width_pt), Pt(layout.page_height_pt)
@@ -287,7 +305,7 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
         _page_furniture(page, package.style, numbered=not cover)
     form_fills = source_form_fills(package, section, cover=cover, parent_title=parent_title)
     heading = document.add_paragraph(filled_form_line(layout.heading_text, form_fills.get(-1, ())),
-                                     "Title" if cover else f"Heading {section.level}")
+                                     "Title" if cover else response_heading_style(section.title, section.level, parent_title))
     heading.alignment = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER,
                          "right": WD_ALIGN_PARAGRAPH.RIGHT}[layout.heading_alignment]
     pf = heading.paragraph_format
@@ -308,7 +326,16 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
     sources = {item.source_id: item for item in package.sources}
     prior_table = None
     physical_page = layout.physical_page
+    ignored = trailing_source_page_numbers(section, sources)
     for element in layout.elements:
+        if element.kind == "paragraph":
+            indices = [index for index in element.fixed_indices if index not in ignored]
+            if not indices:
+                continue
+            if len(indices) != len(element.fixed_indices):
+                element = element.model_copy(update={"fixed_indices": indices})
+        elif section.blocks[element.fixed_index].table.table_id == omit_table_id:
+            continue
         element_page = getattr(element, "physical_page", layout.physical_page)
         if element_page != physical_page:
             from docx.enum.section import WD_SECTION_START
@@ -334,7 +361,8 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
                 spacer.paragraph_format.line_spacing = Pt(gap)
                 _font(spacer.add_run(""), size=1)
             table = section.blocks[element.fixed_index].table
-            editable = _render_table(document, table, issues, package.style, show_title=False, native_layout=element)
+            editable = _render_table(document, table, issues, package.style, show_title=False, native_layout=element,
+                                     display_fills=form_fills.get(element.fixed_index))
             if index_tables is not None:
                 index_tables.append((section.section_id, editable, table))
             inherited = _continuation_header(prior_table, table, sources)

@@ -8,6 +8,12 @@ from .document_map import _bare_title
 _ORDINAL = re.compile(r"^(?:第([一二三四五六七八九十百]+)[章节篇]|([一二三四五六七八九十百]+)[、.．\s]|[（(]([一二三四五六七八九十百]+)[）)])")
 _PENDING_ONLY = re.compile(r"(?:【(?:待补|待核)[^】]*】\s*|(?:[（(])?(?:待补(?:充|填)?|待核(?:对|实)?|待填写|请填写|待完善|[_＿]{2,})(?:[）)])?[。；;]?\s*)+")
 _COVER_CHAPTER = re.compile(r"(?:投标|响应)文件(?:封面)?|封面")
+_TABLE_HEADER_HEADING = re.compile(r"序号|条款号|评审因素|评审项目|评分因素|评分标准|评审标准")
+_BOQ_CHILD = re.compile(r"(?:表[一二三四五六七八九十百\d]+(?:[^。；]{0,30})?|"
+                        r"(?:第)?标段[一二三四五六七八九十百\d]+(?:[：:、.．]?[^。；]{0,30})?|"
+                        r"(?:第)?[一二三四五六七八九十百\d]+标段[^。；]{0,30}|[^。；]{0,20}报价表)")
+_LETTER_ECHO = re.compile(r"(?:[（(](?:招标人|采购人)(?:名称)?[）)]|【待补】)[：:]"
+                          r"(?:\d+[.．、])?我方已(?:仔细|认真)?(?:研究|阅读|审阅)")
 
 
 def format_key(title):
@@ -37,3 +43,15 @@ def heading_or_pending(text, title):
 
 def cover_heading(title):
     return bool(_COVER_CHAPTER.fullmatch(format_key(title)))
+
+
+def table_header_heading(title):
+    return bool(_TABLE_HEADER_HEADING.fullmatch(format_key(title)))
+
+
+def bill_of_quantities_child(title):
+    return bool(_BOQ_CHILD.fullmatch(format_key(title)))
+
+
+def bidder_letter_echo(text):
+    return bool(_LETTER_ECHO.match(re.sub(r"\s+", "", text)))

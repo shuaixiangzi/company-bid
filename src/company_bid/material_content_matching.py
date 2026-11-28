@@ -36,7 +36,8 @@ def integrate_original_content(ctx, requirements, manifest, parsed, catalog_repo
     for requirement in requirements:
         unit_id = "material-content-query-" + digest(requirement["requirement_id"])[:20]
         def evaluate(requirement=requirement):
-            value = material_candidate_report([requirement], records, precomputed_groups=groups, **scope)
+            value = material_candidate_report([requirement], records, precomputed_groups=groups,
+                                              cap_performance=False, **scope)
             return {key: value[key] for key in keys}
         value = ctx.run_unit(unit_id, {**version, "scope_sha256": scope_hash,
             "inventory_sha256": inventory_hash, "requirement": requirement}, evaluate)

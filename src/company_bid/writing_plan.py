@@ -12,7 +12,7 @@ import json
 import re
 
 
-WRITING_PLAN_VERSION = "writing-plan-v56"
+WRITING_PLAN_VERSION = "writing-plan-v57"
 
 
 def _compact(text):
@@ -108,6 +108,7 @@ _SCORE_WORDS = re.compile(r"评分|得[\d一二三四五六七八九十零]*分|
 _SCORE_NUMBER = re.compile(r"\d+(?:\.\d+)?(?:\s*分)?")
 _ROW_NUMBER = re.compile(r"[（(]?(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[、.)）]?")
 _SCORE_HEADER = re.compile(r"(?:评分|评审)(?:标准|因素|内容|项目)|分值(?:[（(]分[）)])?")
+_TECHNICAL_SCORE_CONTAINER = re.compile(r"技术(?:部分|标|方案)?(?:评分|评审)(?:标准|办法|细则)")
 _TOTAL = re.compile(r"(?:合计|总计|小计)\s*[：:]?")
 
 
@@ -145,9 +146,9 @@ def _score_label(row, *, table=False):
                 (numbered or table or _score_topic(label))):
             return label
     elif _SCORE_WORDS.search(row):
-        label, sep, _ = re.sub(r"^\s*(?:[（(]?\d+[、.)）]|[一二三四五六七八九十]+、)\s*", "", row).partition("：")
-        if sep and 2 <= len(label) <= 48 and _score_topic(label):
-            return label
+        pieces = re.split(r"[：:]", re.sub(r"^\s*(?:[（(]?\d+[、.)）]|[一二三四五六七八九十]+、)\s*", "", row), maxsplit=1)
+        if len(pieces) == 2 and 2 <= len(pieces[0]) <= 48 and _score_topic(pieces[0]):
+            return pieces[0]
     return None
 
 
@@ -442,7 +443,7 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
         if open_role or (_TECHNICAL_CHAPTER.fullmatch(title) and prose_only):
             targets.append((section, chapter["citation"]["source_id"]))
 
-    moves, splits = [], []
+    moves, splits, canonical = [], [], {}
     removed = set()
     original_tasks = [(section, section["writing_tasks"][:]) for section in sections]
     for section, tasks in original_tasks:
@@ -457,6 +458,7 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
                            and details[rid]["response_mode"] == "writing" for rid in refs))
         target = eligible[0] if movable else section
         outputs = []
+        duplicate_owners = {}
         for task in tasks:
             detail = details[task["requirement_refs"][0]]
             if (len(task["requirement_refs"]) != 1 or task["must_cover"] != [detail["text"]] or
@@ -464,26 +466,54 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
                 outputs.append(task)
                 continue
             rows = technical_score_rows(detail["text"])
+            if (not rows and detail.get("category") == "technical" and _SCORE_WORDS.search(detail["text"]) and
+                    _TECHNICAL_SCORE_CONTAINER.search(detail["text"])):
+                rows = [("技术评分响应", detail["text"])]
             if not rows:
                 outputs.append(task)
                 continue
-            if len(rows) == 1:
-                label = _clean_writing_title(rows[0][0], task["title"])
-                outputs.append({**task, "title": label, "completion_criteria": _unique([
-                    *task["completion_criteria"], *_CRITERIA.get(_score_topic(label), []),
-                    "逐项落实本评分行的实施措施、分值条件及扣分点，并给出可供复核的记录。"] )})
-                continue
             for index, (label, span) in enumerate(rows):
+                span = span if len(rows) > 1 else detail["text"]
+                span_hash = _sha(span)
+                keys = [(source_id, span_hash) for source_id in
+                        dict.fromkeys(c["source_id"] for c in detail["citations"])]
+                duplicate = next((canonical[key] for key in keys if key in canonical), None)
+                if duplicate:
+                    existing, owner, record = duplicate
+                    for field in ("requirement_refs", "must_cover", "source_context_refs", "reference_refs",
+                                  "forbidden_fields", "completion_criteria"):
+                        if field in existing or field in task:
+                            existing[field] = _unique([*existing.get(field, []),
+                                *(task.get(field, []) if field != "must_cover" else [span])])
+                    owner["requirement_refs"] = _unique([*owner["requirement_refs"], *task["requirement_refs"]])
+                    owner["source_refs"] = _unique([*owner["source_refs"], *section["source_refs"]])
+                    record["requirement_refs"] = existing["requirement_refs"]
+                    for citation in detail["citations"]:
+                        if citation not in record["source_citations"]:
+                            record["source_citations"].append(copy.deepcopy(citation))
+                    for ref in task["requirement_refs"]:
+                        duplicate_owners.setdefault(ref, owner)
+                    for key in keys:
+                        canonical.setdefault(key, duplicate)
+                    continue
                 topic = _score_topic(label)
-                unit_id = _identity("WRITE-", [task["unit_id"], index, _sha(span)])
+                unit_id = task["unit_id"] if len(rows) == 1 else _identity("WRITE-", [task["unit_id"], index, span_hash])
                 title = _clean_writing_title(label, _TITLES.get(topic, f"技术评分响应 {index + 1}"))
-                outputs.append({**task, "unit_id": unit_id, "title": title,
+                result = {**task, "unit_id": unit_id, "title": title,
                                 "must_cover": [span], "completion_criteria": _unique([
                                     *task["completion_criteria"], *_CRITERIA.get(topic, []),
-                                    "逐项落实本评分行的实施措施、分值条件及扣分点，并给出可供复核的记录。"] )})
-                splits.append({"unit_id": unit_id, "parent_unit_id": task["unit_id"], "section_id": target["section_id"],
-                               "requirement_refs": task["requirement_refs"], "score_span_sha256": _sha(span),
-                               "source_citations": copy.deepcopy(detail["citations"])})
+                                    "逐项落实本评分行的实施措施、分值条件及扣分点，并给出可供复核的记录。"])}
+                record = {"unit_id": unit_id, "parent_unit_id": task["unit_id"], "section_id": target["section_id"],
+                          "requirement_refs": result["requirement_refs"], "score_span_sha256": span_hash,
+                          "source_citations": copy.deepcopy(detail["citations"])}
+                outputs.append(result)
+                splits.append(record)
+                for key in keys:
+                    canonical[key] = (result, target, record)
+        empty_duplicate = (not outputs and duplicate_owners and section["section_id"] not in formats and
+            len(section["writing_tasks"]) == len(tasks) and all(ref in duplicate_owners for ref in refs) and
+            not any(section[field] for field in ("fixed_content", "fact_refs", "table_refs", "attachment_refs",
+                                                 "nonwriting_requirement_refs")))
         if movable:
             target["kind"] = "technical"
             target["render_body"] = True
@@ -492,15 +522,32 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
             target["requirement_refs"] = _unique([*target["requirement_refs"], *refs])
             target["source_refs"] = _unique([*target["source_refs"], *section["source_refs"]])
             target["writing_tasks"].extend(outputs)
-            for issue in issues:
-                if issue["section_id"] == section["section_id"]:
-                    issue["section_id"] = target["section_id"]
             moves.append({"from_section_id": section["section_id"], "section_id": target["section_id"],
                           "requirement_refs": refs, "writing_unit_ids": [task["unit_id"] for task in outputs]})
-            removed.add(section["section_id"])
         else:
             # Retain any tasks already moved here from preceding sections.
             section["writing_tasks"] = [*outputs, *section["writing_tasks"][len(tasks):]]
+            own_refs = {ref for task in section["writing_tasks"] for ref in task["requirement_refs"]}
+            section["nonwriting_requirement_refs"] = _unique([*section["nonwriting_requirement_refs"],
+                *(ref for ref in duplicate_owners if ref not in own_refs)])
+            if outputs and section["section_id"] not in formats and re.search(r"技术.*(?:评分|评审)标准", section["title"]):
+                section["title"] = "技术评分响应"
+        if movable or empty_duplicate:
+            if not movable:
+                target = next(iter(duplicate_owners.values()))
+                target["requirement_refs"] = _unique([*target["requirement_refs"], *refs])
+                target["source_refs"] = _unique([*target["source_refs"], *section["source_refs"]])
+                written = {rid for task in target["writing_tasks"] for rid in task["requirement_refs"]}
+                target["nonwriting_requirement_refs"] = _unique([*target["nonwriting_requirement_refs"],
+                    *(rid for rid in refs if duplicate_owners[rid] is not target and rid not in written)])
+                moves.append({"from_section_id": section["section_id"], "section_id": target["section_id"],
+                              "requirement_refs": refs, "writing_unit_ids": []})
+            for issue in issues:
+                if issue["section_id"] == section["section_id"]:
+                    owner = next((duplicate_owners[ref] for ref in issue.get("requirement_refs", refs)
+                                  if ref in duplicate_owners), target)
+                    issue["section_id"] = owner["section_id"]
+            removed.add(section["section_id"])
     sections[:] = [section for section in sections if section["section_id"] not in removed]
     return {"moves": moves, "score_rows": splits}
 
