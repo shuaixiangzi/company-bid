@@ -5,7 +5,7 @@ from docx import Document
 from docx.oxml.ns import qn
 
 from company_bid.models import DocumentPackage, file_sha256
-from company_bid.rendering import render_package
+from company_bid.rendering import _record_sample_tables, render_package
 from company_bid.sample import create_synthetic_sample
 from test_rendering import package_for
 
@@ -99,3 +99,105 @@ def test_fixed_form_in_another_response_section_suppresses_sample(tmp_path):
     assert len(bid.tables) == 4
     assert not any("拟用样表" in p.text for p in bid.paragraphs)
     assert [cell.text for cell in bid.tables[1].rows[0].cells] == ["原表批次", "原表对象"]
+
+
+def _auxiliary_roster(tmp_path, rows, *, source_text="现场填写《检查主表》，逐项核对后移交。",
+                      proposal="《检查主表》作为主件，配套测量与复核记录、异常清单和移交记录。",
+                      split_scope=False, scope="记录交接", proposal_role="proposal", proposal_source="S-TENDER"):
+    package = _record_package(tmp_path, source_text, ["记录名称", "填写字段", "记录用途"], rows)
+    data = package.model_dump()
+    section = next(item for item in data["sections"] if item["section_id"] == "S2")
+    proposed_record = {
+        "kind": "paragraph", "text": proposal, "content_role": proposal_role,
+        "source_refs": [proposal_source], "requirement_refs": ["R-002"],
+    }
+    heading = {"kind": "heading", "text": scope, "level": 2, "requirement_refs": ["R-002"]}
+    section["blocks"][-1:-1] = [heading, proposed_record]
+    if split_scope:
+        section["blocks"].insert(-1, {**heading, "text": "其他项目资料"})
+    return data, section
+
+
+def _record_samples(bid):
+    return {table._tbl.getprevious().xpath(".//w:t/text()")[0]: table for table in bid.tables
+            if table._tbl.xpath("./w:tblPr/w:tblDescription")}
+
+
+def test_auxiliary_samples_keep_their_own_fields_and_declared_use(tmp_path):
+    rows = [
+        ["检查主表", "对象、位置", "随服务报告归档"],
+        ["测量与复核记录", "点位、测量值、单位、测量人及日期", "随检查主表归档"],
+        ["异常清单", "原因、初测值、复测值、复核人及日期", "经指定岗位确认后继续跟踪"],
+        ["异常清单", "原因、初测值、复测值、复核人及日期", "经指定岗位确认后继续跟踪"],
+        ["移交记录", "接收人、签收日期", "已归档"],
+    ]
+    data, _ = _auxiliary_roster(tmp_path, rows)
+    package = DocumentPackage.model_validate(data)
+    snapshot = package.model_dump()
+    word_path = render_package(package, tmp_path / "out")["bid_docx"]["path"]
+    bid = Document(word_path)
+    samples = _record_samples(bid)
+
+    assert package.model_dump() == snapshot
+    assert [[cell.text for cell in row.cells] for row in bid.tables[1].rows[1:]] == rows
+    assert list(samples) == ["检查主表（拟用样表）", "测量与复核记录（拟用样表）", "异常清单（拟用样表）"]
+    assert "记录名称见原件" in samples["检查主表（拟用样表）"]._tbl.xpath(
+        "./w:tblPr/w:tblDescription")[0].get(qn("w:val"))
+    assert len([p for p in bid.paragraphs if p.text == "本技术方案拟用辅助记录，供实施时填写。"]) == 2
+    for name, fields, purpose in rows[1:3]:
+        sample = samples[f"{name}（拟用样表）"]
+        assert sample.rows[0]._tr.xpath("./w:trPr/w:tblHeader")
+        assert [cell.text for cell in sample.rows[0].cells] == fields.split("、")
+        assert len(sample.rows) == 3 and all(row.height.pt == 24 for row in sample.rows[1:])
+        assert all(not cell.text for row in sample.rows[1:] for cell in row.cells)
+        description = sample._tbl.xpath("./w:tblPr/w:tblDescription")[0].get(qn("w:val"))
+        assert description == "名称和字段见本节拟用记录指导表。相关原件依据 R-002、S-TENDER"
+        assert sample._tbl.getprevious().getprevious().xpath(".//w:t/text()") == ["本技术方案拟用辅助记录，供实施时填写。"]
+        sample.cell(1, 0).text = purpose
+    assert not bid.settings.element.xpath("./w:documentProtection")
+    edited = tmp_path / "edited.docx"
+    bid.save(edited)
+    reopened = _record_samples(Document(edited))
+    assert reopened["异常清单（拟用样表）"].cell(1, 0).text == rows[2][2]
+
+
+@pytest.mark.parametrize(("rows", "plan_changes"), [
+    ([["测量与复核记录", "", "随检查主表归档"], ["其他记录", "对象、位置", "随检查主表归档"]], {}),
+    ([["测量与复核记录", "测点、单位（mV）", "随检查主表归档"]], {}),
+    ([["测量与复核记录", "测点、位置", "未经授权不得调整运行状态"]], {}),
+    ([["测量与复核记录", "测点、位置", "已填写并归档"]], {}),
+    ([["测量与复核记录", "测点、位置", "归档"], ["测量与复核记录", "测点、接收人", "归档"]], {}),
+    ([["测量与复核记录", "测点、位置", "归档"], ["测量与复核记录", "测点、位置", "办理用途待核"]], {}),
+    ([["复核记录", "对象、位置", "随检查主表归档"]], {"proposal": "《检查主表》作为主件，配套测量与复核记录。"}),
+    ([["测量与复核记录", "测点、位置", "随检查主表归档"]], {"split_scope": True}),
+    ([["测量与复核记录", "测点、位置", "随检查主表归档"]], {"scope": "技术评分"}),
+    ([["测量与复核记录", "测点、位置", "随检查主表归档"]], {"scope": "合同履约事项"}),
+    ([["测量与复核记录", "测点、位置", "随检查主表归档"]], {"proposal_role": "neutral"}),
+    ([["测量与复核记录", "测点、位置", "随检查主表归档"]], {"proposal_source": "S-COMPANY"}),
+    ([["测量与复核记录", "测点、位置", "随检查主表归档"]], {"source_text": "测量与复核记录须采用附件一既定格式。"}),
+    ([["测量与复核记录", "测点、位置", "随检查主表归档"]], {"source_text": "测量与复核记录按附件一填写。"}),
+])
+def test_unverified_auxiliary_routes_leave_the_guidance_as_received(tmp_path, rows, plan_changes):
+    data, _ = _auxiliary_roster(tmp_path, rows, **plan_changes)
+    bid = Document(render_package(DocumentPackage.model_validate(data), tmp_path / "out")["bid_docx"]["path"])
+    assert not _record_samples(bid)
+    assert [[cell.text for cell in row.cells] for row in bid.tables[1].rows[1:]] == rows
+
+
+def test_auxiliary_sample_obeys_document_role_and_fixed_titles_across_sections(tmp_path):
+    data, section = _auxiliary_roster(tmp_path, [["测量与复核记录", "测点、位置", "随检查主表归档"]])
+    package = DocumentPackage.model_validate(data)
+    response = next(item for item in package.sections if item.section_id == section["section_id"])
+    sources = {source.source_id: source for source in package.sources}
+    assert list(_record_sample_tables(response, package.requirements, sources, set(), set(), []))
+    review = response.model_copy(update={"document_role": "review"})
+    assert not list(_record_sample_tables(review, package.requirements, sources, set(), set(), []))
+
+    data["sections"][0]["blocks"].append({"kind": "table", "table": {
+        "table_id": "FIXED-AUXILIARY", "title": "《测量与复核记录》", "section_id": "S1",
+        "columns": ["原表测点", "原表位置"], "rows": [[{}, {}]],
+        "source_refs": ["S-TENDER"], "requirement_refs": ["R-001"],
+    }})
+    bid = Document(render_package(DocumentPackage.model_validate(data), tmp_path / "out")["bid_docx"]["path"])
+    assert not _record_samples(bid)
+    assert any([cell.text for cell in table.rows[0].cells] == ["原表测点", "原表位置"] for table in bid.tables)

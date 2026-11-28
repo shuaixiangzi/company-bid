@@ -28,7 +28,8 @@ from PIL import Image
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock,
                      ListBlock, ParagraphBlock, TableBlock, TableCell, TableSpec, file_sha256)
 from .project_identity import clean_project_name
-from .response_outline import cover_heading, display_response_heading, format_key, heading_or_pending, table_header_heading
+from .response_outline import (cover_heading, display_response_heading, evaluation_category, format_key,
+                               heading_or_pending, table_header_heading)
 from .slots import whole_cell_slot
 
 
@@ -1075,84 +1076,193 @@ def _completed_performance_slots(package, sections, summaries, cards):
 
 _RECORD_NAME_COLUMNS = {"记录名称", "表单名称", "记录/交接事项"}
 _RECORD_FIELDS_COLUMNS = {"必填字段", "记录字段", "填写字段", "采集字段"}
+_RECORD_USE_COLUMNS = {"记录用途", "填写用途", "填写要求", "填报要求", "填写与交接", "交付去向与放行条件"}
+_RECORD_COMPANIONS = re.compile(
+    r"(?:^|[，。；：！？,;:])(?:同时|另外|另|并)?配套(?:使用|编制|填写|填报|设置|建立)?([^，。；：！？,;:\n]+)"
+)
+_RECORD_ACTION = re.compile(
+    r"(?:^|[，。；：！？,;:])(?:逐项|现场|当场|按[^，。；：！？,;:]+)?"
+    r"(?:填写|填报|填录|填入|登记|录入|记录于|记入|移交|签收|归档|继续跟踪|"
+    r"随[^，。；：！？,;:]+(?:归档|移交)|经[^，。；：！？,;:]+(?:确认|复核)后[^，。；：！？,;:]*(?:归档|移交|跟踪))"
+)
+_RECORD_UNRELATED_SCOPE = re.compile(r"评分|评审|评标|履约事项|履约管理|履约待核|合同条款|合同履约|合同附件")
 _SOURCE_RECORD_NAME = re.compile(
     r"(?:^|[，。；：！？,;:])(?:应|须|需|必须)?(?:现场|逐项)?(?:填写|填报|填录|填入|记录于)《([^《》]+)》"
 )
 _PRESCRIBED_RECORD_FORMAT = re.compile(
     r"(?:按(?:照)?|依(?:据|照)|参照|采用|使用)[^。；;]{0,12}(?:附件|附表)[^。；;]{0,20}(?:格式|表式|样式|模板)"
     r"|(?:格式|表式|样式|模板)(?:应)?(?:见|详见|按|以)[^。；;]{0,12}(?:附件|附表)"
+    r"|(?:按(?:照)?|依(?:据|照))[^。；;]{0,12}(?:附件|附表)[^。；;]{0,12}(?:填写|填报|填制)"
 )
 
 
-def _record_sample_tables(section, requirements, sources, prescribed_names):
-    """Project free-form, source-named field rosters without changing the frozen package."""
+def _record_name(text):
+    return re.sub(r"\s+", "", text).removesuffix("（拟用样表）").strip("《》")
+
+
+def _record_scopes(section, parent_titles):
+    """Keep proposal text and guidance tables within their own heading range."""
+    headings = []
+    blocks = []
+    for block in section.blocks:
+        if not isinstance(block, HeadingBlock):
+            blocks.append(block)
+            continue
+        if blocks:
+            yield (*parent_titles, section.title, *(heading.text for heading in headings)), blocks
+        while headings and headings[-1].level >= block.level:
+            headings.pop()
+        headings.append(block)
+        blocks = []
+    if blocks:
+        yield (*parent_titles, section.title, *(heading.text for heading in headings)), blocks
+
+
+def _companion_record_refs(blocks):
+    companions = {}
+    for block in blocks:
+        if not isinstance(block, ParagraphBlock) or block.content_role != "proposal" or block.fact_refs or block.issue_refs:
+            continue
+        for names in _RECORD_COMPANIONS.findall(block.text):
+            for item in re.split(r"、(?![^《]*》)", names):
+                parts = re.split(r"[及和与](?![^《]*》)", item)
+                # An unquoted conjunction can be part of the name. It only
+                # joins entries when each side is itself a complete title.
+                if not all(re.search(r"(?:表|表单|记录|清单|台账|单|报告)$", _record_name(part)) for part in parts):
+                    parts = [item]
+                for part in parts:
+                    companions.setdefault(_record_name(part), []).append(block)
+    return companions
+
+
+def _record_sample_tables(section, requirements, sources, prescribed_names, existing_names, parent_titles):
+    """Project named record rosters without adding facts or modifying the frozen package."""
     if section.document_role != "response":
-        return {}
-    tables = [block.table for block in section.blocks if isinstance(block, TableBlock)]
-    existing_titles = {table.title for table in tables}
+        return
+    existing_titles = {_record_name(block.table.title) for block in section.blocks if isinstance(block, TableBlock)}
     source_forms = {}
+    auxiliary_sources = {}
     for requirement in requirements:
-        if (requirement.requirement_id in section.requirement_refs and requirement.category == "technical" and
-                requirement.response_mode == "writing"):
-            source_text = re.sub(r"\s+", "", requirement.text)
-            if _PRESCRIBED_RECORD_FORMAT.search(source_text):
-                continue
-            names = _SOURCE_RECORD_NAME.findall(source_text)
-            tender_refs = {ref for ref in requirement.source_refs
-                           if sources[ref].kind == "tender" and sources[ref].provenance in {"original", "synthetic"}}
-            if names and tender_refs:
-                source_forms[requirement.requirement_id] = (names, tender_refs)
+        key = requirement.requirement_id
+        if key not in section.requirement_refs or requirement.category != "technical" or requirement.response_mode != "writing":
+            continue
+        text = re.sub(r"\s+", "", requirement.text)
+        tender_refs = {ref for ref in requirement.source_refs
+                       if sources[ref].kind == "tender" and sources[ref].provenance in {"original", "synthetic"}}
+        if not tender_refs:
+            continue
+        prescribed = _PRESCRIBED_RECORD_FORMAT.search(text)
+        names = _SOURCE_RECORD_NAME.findall(text)
+        if names and not prescribed:
+            source_forms[key] = (names, tender_refs)
+        if not prescribed and not requirement.evaluation_category and not evaluation_category(text[:45]):
+            auxiliary_sources[key] = tender_refs
 
     candidates = {}
-    for spec in tables:
-        if spec.proposal_note is None or spec.merges or not spec.header_from_columns:
-            continue
-        names = [i for i, label in enumerate(spec.columns) if label.replace("／", "/") in _RECORD_NAME_COLUMNS]
-        fields = [i for i, label in enumerate(spec.columns) if label in _RECORD_FIELDS_COLUMNS]
-        if len(names) != 1 or len(fields) != 1:
-            continue
-        for row_index, row in enumerate(spec.rows, 1):
-            name_cell, fields_cell = row[names[0]], row[fields[0]]
-            name = name_cell.text.strip()
-            name_key = re.sub(r"\s+", "", name)
-            if (not name or name_key in prescribed_names or name in existing_titles or
-                    f"{name}（拟用样表）" in existing_titles or
-                    any(cell.issue_refs or cell.fact_refs for cell in (name_cell, fields_cell))):
+    for scope_index, (headings, blocks) in enumerate(_record_scopes(section, parent_titles)):
+        companions = {} if any(_RECORD_UNRELATED_SCOPE.search(title) for title in headings) else _companion_record_refs(blocks)
+        for block in blocks:
+            if not isinstance(block, TableBlock):
                 continue
-            matching = {req: refs.intersection(spec.source_refs) for req, (titles, refs) in source_forms.items()
-                        if req in spec.requirement_refs and name_key in titles}
-            matching = {req: refs for req, refs in matching.items() if refs}
-            if not matching:
+            spec = block.table
+            if spec.proposal_note is None or spec.merges or not spec.header_from_columns:
                 continue
-            # One named form and an explicit list in the same row are required.
-            # Keep conjunctions as written and leave values, units and signatures blank.
-            columns = [label.strip() for label in re.split(r"[、，,]", fields_cell.text)]
-            valid_columns = (2 <= len(columns) <= 8 and len(set(columns)) == len(columns) and
-                             all(len(label) <= 12 and label.isalpha() for label in columns))
-            candidate = (spec.table_id, TableSpec(
-                table_id=f"{spec.table_id}-RECORD-{row_index}", section_id=section.section_id,
-                title=f"{name}（拟用样表）", columns=columns, rows=[[TableCell() for _ in columns] for _ in range(2)],
-                requirement_refs=list(matching), source_refs=sorted(set().union(*matching.values())),
-                column_widths=[max(5, len(label) + 1) for label in columns],
-            )) if valid_columns else None
-            candidates.setdefault(name_key, []).append(candidate)
+            labels = [label.replace("／", "/") for label in spec.columns]
+            names = [i for i, label in enumerate(labels) if label in _RECORD_NAME_COLUMNS]
+            fields = [i for i, label in enumerate(labels) if label in _RECORD_FIELDS_COLUMNS]
+            uses = [i for i, label in enumerate(labels) if label in _RECORD_USE_COLUMNS]
+            if len(names) != 1 or len(fields) != 1:
+                continue
+            for row_index, row in enumerate(spec.rows, 1):
+                name_cell, fields_cell = row[names[0]], row[fields[0]]
+                name = name_cell.text.strip()
+                name_key = _record_name(name)
+                if not name_key or name_key in prescribed_names or name_key in existing_titles:
+                    continue
+                matching = {req: refs.intersection(spec.source_refs) for req, (titles, refs) in source_forms.items()
+                            if req in spec.requirement_refs and name_key in titles}
+                matching = {req: refs for req, refs in matching.items() if refs}
+                auxiliary = not matching
+                explicit_use = True
+                if auxiliary:
+                    if (not spec.proposal_note or name_key in existing_names or name_key not in companions or
+                            not set(spec.requirement_refs).issubset(auxiliary_sources) or
+                            any(_RECORD_UNRELATED_SCOPE.search(label) for label in [spec.title, *labels])):
+                        continue
+                    explicit_use = (len(uses) == 1 and not row[uses[0]].issue_refs and not row[uses[0]].fact_refs and
+                                    bool(_RECORD_ACTION.search(row[uses[0]].text)))
+                    for paragraph in companions[name_key]:
+                        for req in spec.requirement_refs:
+                            refs = auxiliary_sources[req].intersection(spec.source_refs, paragraph.source_refs)
+                            if req in paragraph.requirement_refs and refs:
+                                matching.setdefault(req, set()).update(refs)
+                if not matching:
+                    continue
+                columns = [label.strip() for label in re.split(r"[、，,]", fields_cell.text)]
+                valid = (explicit_use and 2 <= len(columns) <= 8 and len(set(columns)) == len(columns) and
+                         all(len(label) <= 12 and label.isalpha() for label in columns) and
+                         all(not cell.fact_refs and not cell.issue_refs for cell in (name_cell, fields_cell)))
+                sample = TableSpec(
+                    table_id=f"{spec.table_id}-RECORD-{row_index}", section_id=section.section_id,
+                    title=f"{name_key if auxiliary else name}（拟用样表）", columns=columns,
+                    rows=[[TableCell() for _ in columns] for _ in range(2)],
+                    requirement_refs=list(matching), source_refs=sorted(set().union(*matching.values())),
+                    column_widths=[max(5, len(label) + 1) for label in columns],
+                ) if valid else None
+                candidates.setdefault(name_key, []).append((scope_index, spec.table_id, sample, auxiliary))
 
-    projected = {}
-    for group in candidates.values():
-        if any(item is None for item in group):
-            continue
-        table_id, sample = group[0]
-        if all(item[1].columns == sample.columns and item[1].requirement_refs == sample.requirement_refs and
-               item[1].source_refs == sample.source_refs for item in group):
-            projected.setdefault(table_id, []).append(sample)
-    return projected
+    for name_key, group in candidates.items():
+        scope, table_id, sample, auxiliary = group[0]
+        if sample is None or any(other is None or extra != auxiliary or (auxiliary and other_scope != scope) or
+               (other.columns, other.requirement_refs, other.source_refs) !=
+               (sample.columns, sample.requirement_refs, sample.source_refs)
+               for other_scope, _, other, extra in group):
+            yield name_key, table_id, None, auxiliary
+        else:
+            yield name_key, table_id, sample, auxiliary
+
+
+def _native_section_remainder(section):
+    count = sum(len(element.fixed_indices) if element.kind == "paragraph" else 1
+                for element in section.native_format.elements)
+    return [block for block in section.blocks[count:] if not isinstance(block, IssueBlock)]
+
+
+def _bid_record_samples(sections, requirements, sources):
+    tables = [block.table for section in sections for block in section.blocks if isinstance(block, TableBlock)]
+    existing_names = {_record_name(table.title) for table in tables}
+    prescribed_names = {_record_name(table.title) for table in tables if table.proposal_note is None}
+    for requirement in requirements:
+        text = re.sub(r"\s+", "", requirement.text)
+        if requirement.response_mode == "table" or _PRESCRIBED_RECORD_FORMAT.search(text):
+            prescribed_names.update(re.findall(r"《([^《》]+)》", text))
+
+    by_name = {}
+    parents = []
+    for section in sections:
+        while parents and parents[-1].level >= section.level:
+            parents.pop()
+        parent_titles = [parent.title for parent in parents]
+        parents.append(section)
+        if section.native_format is not None:
+            section = section.model_copy(update={"blocks": _native_section_remainder(section)})
+        for name, table_id, sample, auxiliary in _record_sample_tables(
+                section, requirements, sources, prescribed_names, existing_names, parent_titles):
+            by_name.setdefault(name, []).append((table_id, sample, auxiliary))
+
+    result = {}
+    for group in by_name.values():
+        for table_id, sample, auxiliary in group:
+            if sample is not None and (not auxiliary or len(group) == 1):
+                result.setdefault(table_id, []).append((sample, auxiliary))
+    return result
 
 
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
-                            prescribed_record_names=(), index_proofs=None):
+                            record_samples=None, index_proofs=None):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
     from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
@@ -1169,7 +1279,6 @@ def _render_section_content(document, package, section, *, seen_attachment_group
     commitment_notice = None
     if not fills.get(0) and (section.section_id, 0) not in (signing_lines or {}):
         commitment_notice = inline_confirmation_issue(package, section, issues, sources)
-    record_samples = _record_sample_tables(section, package.requirements, sources, prescribed_record_names)
     ignored = trailing_source_page_numbers(section, sources)
     performance_notices = {block.issue_id for block in section.blocks if isinstance(block, IssueBlock)
                            and issues[block.issue_id].severity == "warning"
@@ -1265,12 +1374,17 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 _performance_summary_overflow(document, style, overflow)
             if block.table.proposal_note:
                 _plain(document, block.table.proposal_note, style, size=style.table_pt)
-            for sample in record_samples.get(block.table.table_id, ()):
+            samples = (record_samples or {}).get(block.table.table_id, ())
+            for sample, auxiliary in samples:
+                if auxiliary:
+                    _plain(document, "本技术方案拟用辅助记录，供实施时填写。", style, size=style.table_pt, keep_next=True)
                 record_table = _render_table(document, sample, issues, style)
                 for row in record_table.rows[1:]:
                     row.height, row.height_rule = Pt(24), WD_ROW_HEIGHT_RULE.AT_LEAST
                 description = OxmlElement("w:tblDescription")
-                description.set(qn("w:val"), "记录名称见原件。表列为本方案拟用字段，见本节指导表。原件依据 " +
+                basis = ("名称和字段见本节拟用记录指导表。相关原件依据 " if auxiliary else
+                         "记录名称见原件。表列为本方案拟用字段，见本节指导表。原件依据 ")
+                description.set(qn("w:val"), basis +
                                 "、".join([*sample.requirement_refs, *sample.source_refs]))
                 record_table._tbl.tblPr.append(description)
         elif isinstance(block, IssueBlock):
@@ -2245,13 +2359,7 @@ def _render_bid(package):
     prior_partial = None
     body_sections = [section for section in package.sections if section.document_role == "response" and
                      section.render_body and section.section_id != cover_id]
-    prescribed_record_names = {re.sub(r"\s+", "", block.table.title).strip("《》")
-                               for section in body_sections for block in section.blocks
-                               if isinstance(block, TableBlock) and block.table.proposal_note is None}
-    for requirement in package.requirements:
-        text = re.sub(r"\s+", "", requirement.text)
-        if requirement.response_mode == "table" or _PRESCRIBED_RECORD_FORMAT.search(text):
-            prescribed_record_names.update(re.findall(r"《([^《》]+)》", text))
+    record_samples = _bid_record_samples(body_sections, package.requirements, sources)
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables, proof_rows)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
     landscape_tables, paste_areas, signing_lines = prescribed_response_tables(body_sections, sources)
@@ -2294,9 +2402,7 @@ def _render_bid(package):
                 heading.style = "Normal"
             if heading.style.name.startswith("Heading"):
                 index_headings.append((section.section_id, heading, related))
-            fixed_count = sum(len(e.fixed_indices) if e.kind == "paragraph" else 1
-                              for e in section.native_format.elements)
-            remaining = [block for block in section.blocks[fixed_count:] if not isinstance(block, IssueBlock)]
+            remaining = _native_section_remainder(section)
             section_diagrams = diagrams.get(section.section_id, ())
             if remaining or section_diagrams:
                 page = document.add_section(WD_SECTION_START.NEW_PAGE)
@@ -2309,7 +2415,7 @@ def _render_bid(package):
                                         index_headings=index_headings, parent_title=parent_title,
                                         diagrams=section_diagrams, performance_cards=card,
                                         performance_summary_groups=summaries.get(section.section_id, ()),
-                                        prescribed_record_names=prescribed_record_names, index_proofs=mounted_proofs)
+                                        record_samples=record_samples, index_proofs=mounted_proofs)
             body_sections_seen += 1
             native_page = not (remaining or section_diagrams)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -2352,7 +2458,7 @@ def _render_bid(package):
                                 performance_summary_groups=summaries.get(section.section_id, ()),
                                 landscape_tables=landscape_tables, table_page=table_page,
                                 paste_areas=paste_areas, signing_lines=signing_lines,
-                                prescribed_record_names=prescribed_record_names, index_proofs=mounted_proofs)
+                                record_samples=record_samples, index_proofs=mounted_proofs)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
