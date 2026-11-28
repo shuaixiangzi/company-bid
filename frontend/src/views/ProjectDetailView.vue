@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type { InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunSummary } from '@/api/types';
@@ -15,6 +15,7 @@ import {
   shortHash,
 } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
+import TenderEmbeddedFiles from '@/components/TenderEmbeddedFiles.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -37,6 +38,7 @@ const deletingInput = ref(false);
 // Start run selection
 const selectedTenderId = ref<string>('');
 const selectedTenderAttachmentIds = ref<string[]>([]);
+const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
 const selectedModelResponseOrigin = ref('');
 const pauseBeforeWriting = ref(false);
@@ -56,6 +58,28 @@ const includedTenderAttachmentIds = computed(() =>
     .filter((item) => item.input_id !== selectedTenderId.value && selectedTenderAttachmentIds.value.includes(item.input_id))
     .map((item) => item.input_id),
 );
+const activeTenderSources = computed(() => tenderInputs.value.filter((item) =>
+  item.input_id === selectedTenderId.value || includedTenderAttachmentIds.value.includes(item.input_id),
+));
+const activeTenderPdfs = computed(() =>
+  activeTenderSources.value.filter((file) => file.format.toLowerCase() === 'pdf'),
+);
+const activeTenderHashes = computed(() => activeTenderSources.value.map((item) => item.sha256));
+const includedEmbeddedFiles = computed(() => activeTenderPdfs.value.flatMap((parent) =>
+  (selectedEmbeddedByParent.value[parent.input_id] || []).map((sha256) => ({
+    parent_input_id: parent.input_id,
+    sha256,
+  })),
+));
+watch(activeTenderSources, () => {
+  const byParent: Record<string, string[]> = {};
+  for (const parent of activeTenderPdfs.value) {
+    const hashes = (selectedEmbeddedByParent.value[parent.input_id] || [])
+      .filter((sha256) => !activeTenderHashes.value.includes(sha256));
+    if (hashes.length) byParent[parent.input_id] = hashes;
+  }
+  selectedEmbeddedByParent.value = byParent;
+}, { flush: 'sync' });
 const includedSupplementIds = computed(() =>
   supplementInputs.value
     .filter((item) => selectedSupplementIds.value.includes(item.input_id))
@@ -108,6 +132,15 @@ function selectPrimaryTender(inputId: string) {
   if (inputId !== selectedTenderId.value) selectedModelResponseOrigin.value = '';
   selectedTenderId.value = inputId;
   selectedTenderAttachmentIds.value = selectedTenderAttachmentIds.value.filter((id) => id !== inputId);
+}
+
+function alreadySelectedHashes(parentId: string) {
+  return [
+    ...activeTenderHashes.value,
+    ...includedEmbeddedFiles.value
+      .filter((selection) => selection.parent_input_id !== parentId)
+      .map((selection) => selection.sha256),
+  ];
 }
 
 async function uploadFiles(files: FileList | null, purpose: InputPurpose) {
@@ -166,9 +199,11 @@ async function handleDeleteInput(item: ProjectInputItem) {
 async function handleStartRun() {
   if (!canStartRun.value) return;
   const tenderAttachments = includedTenderAttachmentIds.value;
+  const embeddedFiles = includedEmbeddedFiles.value;
   const payload = {
     tender_input_id: selectedTenderId.value,
     ...(tenderAttachments.length ? { tender_attachment_input_ids: tenderAttachments } : {}),
+    ...(embeddedFiles.length ? { tender_embedded_files: embeddedFiles } : {}),
     supplement_input_ids: includedSupplementIds.value,
     ...(selectedModelResponseOrigin.value ? { reuse_model_responses_from_run_id: selectedModelResponseOrigin.value } : {}),
     pause_before_writing: pauseBeforeWriting.value,
@@ -293,7 +328,7 @@ onMounted(loadWorkspace);
                 <div
                   v-for="item in tenderInputs"
                   :key="item.input_id"
-                  class="file-row"
+                  class="file-row tender-file-row"
                   :class="{ selected: selectedTenderId === item.input_id || selectedTenderAttachmentIds.includes(item.input_id) }"
                 >
                   <div class="file-row-info">
@@ -326,6 +361,15 @@ onMounted(loadWorkspace);
                         <span>附件</span>
                       </label>
                     </div>
+                    <TenderEmbeddedFiles
+                      v-if="activeTenderPdfs.includes(item)"
+                      :project-id="projectId"
+                      :parent-input-id="item.input_id"
+                      :selected="selectedEmbeddedByParent[item.input_id] || []"
+                      :already-selected="alreadySelectedHashes(item.input_id)"
+                      :disabled="inputActionsDisabled"
+                      @change="selectedEmbeddedByParent[item.input_id] = $event"
+                    />
                   </div>
                   <button
                     type="button"
@@ -576,6 +620,10 @@ onMounted(loadWorkspace);
 
 .file-row:hover {
   border-color: var(--border-strong);
+}
+
+.tender-file-row {
+  align-items: flex-start;
 }
 
 .file-row.selected {

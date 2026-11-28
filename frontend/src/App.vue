@@ -18,7 +18,7 @@ const isPublicPage = computed(() => Boolean(route.meta.public));
   </div>
   <RouterView v-else-if="isPublicPage" />
   <AppShell v-else>
-    <RouterView />
+    <RouterView :key="route.name === 'project-detail' ? route.path : undefined" />
   </AppShell>
 </template>
 

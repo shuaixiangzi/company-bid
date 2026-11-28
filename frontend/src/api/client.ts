@@ -15,6 +15,8 @@ import type {
   RunDetail,
   RunDiagnostics,
   RunSummary,
+  TenderEmbeddedFile,
+  TenderEmbeddedSelection,
 } from './types';
 
 export class ApiError extends Error {
@@ -261,6 +263,19 @@ export const api = {
   listProjectInputs(projectId: string): Promise<ProjectInputItem[]> {
     return request<ProjectInputItem[]>(`/projects/${projectId}/inputs`);
   },
+  listTenderEmbeddedFiles(
+    projectId: string,
+    inputId: string,
+    signal: AbortSignal,
+  ): Promise<{ items: TenderEmbeddedFile[] }> {
+    return request<{ items: TenderEmbeddedFile[] }>(
+      `/projects/${projectId}/inputs/${inputId}/embedded`,
+      { signal },
+    );
+  },
+  tenderEmbeddedDownloadUrl(projectId: string, inputId: string, sha256: string): string {
+    return `/projects/${projectId}/inputs/${inputId}/embedded/${encodeURIComponent(sha256)}/download`;
+  },
   uploadProjectInput(
     projectId: string,
     file: File,
@@ -287,6 +302,7 @@ export const api = {
     payload: {
       tender_input_id: string;
       tender_attachment_input_ids?: string[];
+      tender_embedded_files?: TenderEmbeddedSelection[];
       supplement_input_ids: string[];
       reuse_model_responses_from_run_id?: string;
       pause_before_writing?: boolean;

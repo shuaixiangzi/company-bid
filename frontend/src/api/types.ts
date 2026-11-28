@@ -147,6 +147,22 @@ export interface ProjectInputItem {
   media_type: string;
 }
 
+export interface TenderEmbeddedFile {
+  sha256: string;
+  filename: string;
+  aliases: string[];
+  size_bytes: number;
+  format: string;
+  selectable: boolean;
+  downloadable: boolean;
+  error_code?: string | null;
+}
+
+export interface TenderEmbeddedSelection {
+  parent_input_id: string;
+  sha256: string;
+}
+
 export type NodeKey = 'N0' | 'N1' | 'N2' | 'N3' | 'N4' | 'N5' | 'N6';
 
 export type RunStatus =
