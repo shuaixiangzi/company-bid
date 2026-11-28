@@ -110,21 +110,107 @@ _ROW_NUMBER = re.compile(r"[（(]?(?:\d+(?:\.\d+)*|[一二三四五六七八九�
 _SCORE_HEADER = re.compile(r"(?:评分|评审)(?:标准|因素|内容|项目)|分值(?:[（(]分[）)])?")
 _TECHNICAL_SCORE_CONTAINER = re.compile(r"技术(?:部分|标|方案)?(?:评分|评审)(?:标准|办法|细则)")
 _TOTAL = re.compile(r"(?:合计|总计|小计)\s*[：:]?")
+_WRITING_ITEM = re.compile(r"^(?:[（(](?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[）)]|"
+                           r"(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[）)、.．](?!\d))")
+_CLAUSE_LEAD = re.compile(r"^(?:按照|依据|根据|参照|对照|针对|对于|对(?=[《〈\d]|本|该|所|各)|"
+                          r"若|如果|如遇|遇到|须|必须|不得|应当|应按|应在|应由|应提供|应包括|逐项|"
+                          r"本[条节章表](?=用于|列出|说明|适用|包括|记载)|"
+                          r"(?:本[条节章表]|投标人|招标人|采购人|供应商)(?=应|须|按|需|负责|可|不得))")
+_CLAUSE_PREDICATE = re.compile(r"应当|必须|不得|须按|应采用|应提供|应满足|应符合")
+_EXPLANATION = re.compile(r"^(?:其中[，,]|具体(?:见|包括)|详见|请)")
+_NUMBER_CONTINUATION = re.compile(r"^(?:至|到|[-—–~～])\s*\d")
+_NOMINAL_TITLE = re.compile(r"的(?:[^的，。；！？]{0,12})(?:方案|计划|标准|规则|规范|要求|说明|报告|清单|表)$")
+_TITLE_PUNCTUATION = re.compile(r"[，,。；;！？!?]")
+_TITLE_PAIRS = dict(zip("《〈（(【[“‘", "》〉）)】]”’"))
+_ACTION = r"检查|复核|复检|核对|验证|测试|监测|验收|评估|校验|检验"
+_ACTION_TITLE = re.compile(rf"(?:(?:开展|实施|{_ACTION}).{{2,}}|对(?!照).{{2,}}进行(?:{_ACTION}))")
+_ACTION_AS_SUBJECT = re.compile(rf"^(?:开展|实施|{_ACTION})(?:结果|报告|记录|数据|方案)"
+                                r"(?:纳入|计入|列入|由|用于|作为|另附|应|须|需|留存|保存|包括)")
+_CONDITIONAL_ACTION = re.compile(r"^(?:若|如果|如(?!下|此)|倘若|遇到|发生|出现|当(?!前)|只有|除|仅|可|未|待|"
+                                 r"必要时|视情况)|[前后时]$|"
+                                 r"(?:情况下|条件下|时方可|否则|或|任选|择一|不得|无须|无需|"
+                                 r"(?:经|获|取得|征得|报经)[^，。；]{0,20}(?:批准|同意|授权))")
+
+
+def _title_separators(text, separators):
+    """Find separators outside bracketed names and references."""
+    closing = []
+    for index, char in enumerate(text):
+        if char in _TITLE_PAIRS:
+            closing.append(_TITLE_PAIRS[char])
+        elif closing and char == closing[-1]:
+            closing.pop()
+        elif not closing and char in separators:
+            yield index
+
+
+def _join_title_lines(lines):
+    # Preserve the space between Latin words, and rejoin Chinese text at a wrap.
+    result = lines[0]
+    for line in lines[1:]:
+        separator = " " if re.search(r"[A-Za-z]$", result) and re.match(r"[A-Za-z]", line) else ""
+        result += separator + line
+    return result
+
+
+def _title_before_body(text):
+    end = next(_title_separators(text, "：:\t"), len(text))
+    lines = [line.strip() for line in text[:end].strip().splitlines()]
+    if len(lines) <= 1:
+        return text[:end]
+    if text[end:end + 1] in ("：", ":") and lines[-1] in ("注", "说明"):
+        lines.pop()
+
+    first = lines[0]
+    heading = [first]
+    for line in lines[1:]:
+        if not line or _WRITING_ITEM.match(line) or _EXPLANATION.match(line) or _CLAUSE_LEAD.match(line):
+            break
+        heading.append(line)
+
+    joined = _join_title_lines(heading)
+    subject = _WRITING_ITEM.sub("", joined, count=1).lstrip()
+    if _CLAUSE_LEAD.match(subject) and not _NOMINAL_TITLE.search(subject):
+        return ""
+    if len(heading) == 1:
+        return first
+    if (re.search(r"\d$", first) and _NUMBER_CONTINUATION.match(heading[1])) or (
+            _CLAUSE_PREDICATE.search(first) and not _NOMINAL_TITLE.search(subject)):
+        return ""
+    if _TITLE_PUNCTUATION.search(joined):
+        return ""
+    return joined
+
+
+def _wrapped_action_title(source):
+    """Use one complete source action only when no conditional reading is evident."""
+    text = _WRITING_ITEM.sub("", source, count=1).strip()
+    flat = _join_title_lines([line.strip() for line in text.splitlines()])
+    boundaries = [-1, *_title_separators(flat, "，,。；;！？!?：:\t"), len(flat)]
+    actions = [flat[start + 1:end].strip() for start, end in zip(boundaries, boundaries[1:])]
+    if any(_CONDITIONAL_ACTION.search(action) for action in actions):
+        return ""
+    candidates = [action for action in actions if _ACTION_TITLE.fullmatch(action) and not _ACTION_AS_SUBJECT.search(action)]
+    return candidates[0] if len(candidates) == 1 else ""
 
 
 def _clean_writing_title(raw_title, fallback):
     """Keep a short source heading while leaving the entire quote in the task."""
-    title = re.sub(r"^附表[一二三四五六七八九十百\d]+\s*[：:]\s*", "", raw_title.strip())
-    title = re.split(r"[：:\r\n\t]", title, maxsplit=1)[0]
+    source = re.sub(r"^附表[一二三四五六七八九十百\d]+\s*[：:]\s*", "", raw_title.strip())
+    title = _title_before_body(source)
+    number = _WRITING_ITEM.match(source)
+    prefix = number[0] if number and len(number[0]) < 16 else ""
+    if not title and "\n" in source:
+        action = _wrapped_action_title(source)
+        if action:
+            title = prefix + action
     title = re.sub(r"\s+", " ", title).strip().rstrip("。；！？")
     if (not 2 <= len(title) <= 32 or _TOTAL.fullmatch(title) or _ROW_NUMBER.fullmatch(title)
             or re.search(r"[。；！？]", title)):
-        number = re.match(r"^(?:[（(]\d+[）)]|\d+[）)、.．])(?=\D)", title)
-        prefix = number[0] if number and len(number[0]) < 16 else ""
         fallback = re.sub(r"\s+", " ", fallback).strip()
-        if not fallback or _TOTAL.fullmatch(fallback):
+        if not fallback or len(prefix + fallback) > 32 or _TOTAL.fullmatch(fallback):
             fallback = "技术响应"
-        return prefix + fallback[:32 - len(prefix)]
+        return prefix + fallback
     return title
 
 
