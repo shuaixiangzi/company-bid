@@ -10,6 +10,7 @@ from threading import Lock
 
 from ..chain_purpose import DEFAULT_AUTOMATIC_CHAIN
 from ..frozen_artifacts import FrozenArtifactBindingError, checkpoint_owner, frozen_artifact_paths, frozen_sources
+from ..observability import redact_payload
 from ..provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ProviderFailure
 from ..runtime import ProviderBudgetLedgerError, call_budget_summary
 from ..storage import ArtifactIntegrityError, digest
@@ -58,6 +59,16 @@ def _require(condition, evidence="source_scope"):
 
 def _matches(record, **fields):
     return isinstance(record, dict) and all(record.get(key) == value for key, value in fields.items())
+
+
+def _request_capture_binding(captured, payload, ledger_hash):
+    _require(digest(payload) == ledger_hash, "request_response_validation")
+    if captured == payload:
+        return "exact"
+    # The historical diagnostic capture normalizes URLs and removes credentials.
+    # The paid reservation and trace still bind the complete original wire.
+    _require(captured == redact_payload(payload), "request_response_validation")
+    return "diagnostic_projection"
 
 
 def _one(items):
@@ -407,8 +418,8 @@ class ModelResponseIndex:
                      "capture_binding")
             captures[kind] = _owned_json(self.store, capture["ref"], run_id)
         response, validation = captures["response"], captures["validation"]
-        _require(digest(captures["request"]) == request_hash and captures["request"] == payload
-                 and digest(response) == call["response_sha256"]
+        request_capture_binding = _request_capture_binding(captures["request"], payload, reservation["input_hash"])
+        _require(digest(response) == call["response_sha256"]
                  and _matches(validation, status="passed", call_id=call["call_id"], call_attempt=call["call_attempt"],
                               unit_id=unit_id) and isinstance(validation.get("validated_output"), dict),
                  "request_response_validation")
@@ -428,6 +439,8 @@ class ModelResponseIndex:
                    "origin_call_attempt": call["call_attempt"], "origin_unit_attempt_id": attempt["attempt_id"],
                    "origin_unit_output_sha256": unit["output_hash"], "origin_node_version": node["version"],
                    "current_node_version": ctx._record["version"], "origin_trace": trace, "request_sha256": request_hash,
+                   "origin_request_capture_binding": request_capture_binding,
+                   "origin_request_capture_sha256": digest(captures["request"]),
                    "response_sha256": call["response_sha256"], "source_sha256": sources, "operation": operation,
                    "prompt_version": prompt_version, "new_external_calls": 0}
         return candidate, receipt

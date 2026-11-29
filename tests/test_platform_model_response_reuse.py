@@ -15,7 +15,8 @@ from uuid import uuid4
 
 import pytest
 
-from company_bid.platform.model_response_reuse import ModelResponseIndex, _EvidenceMismatch, _scope
+from company_bid.observability import redact_payload
+from company_bid.platform.model_response_reuse import ModelResponseIndex, _EvidenceMismatch, _request_capture_binding, _scope
 from company_bid.storage import ArtifactIntegrityError, LocalStore, digest
 from test_m2_platform import platform  # noqa: F401
 from test_m3_platform import _pdf, _post, _project, _ready, _sql, _upload
@@ -97,6 +98,23 @@ def _empty_index(store):
     store.db = SimpleNamespace(model_response_origins=lambda *args: ([], []))
     store.claim = SimpleNamespace()
     return ModelResponseIndex(store, {})
+
+
+def test_request_capture_projection_requires_the_same_original_ledger_hash():
+    def wire(fragment, path="tender"):
+        return {"messages": [{"role": "user", "content": f"原文 https://example.invalid/{path}#{fragment}"}]}
+
+    original = wire("source-one")
+    unrelated = wire("source-two")
+    captured = redact_payload(original)
+    assert captured != original and captured == redact_payload(unrelated)
+    assert _request_capture_binding(original, original, digest(original)) == "exact"
+    assert _request_capture_binding(captured, original, digest(original)) == "diagnostic_projection"
+
+    with pytest.raises(_EvidenceMismatch, match="Inconsistent model response evidence"):
+        _request_capture_binding(captured, unrelated, digest(original))
+    with pytest.raises(_EvidenceMismatch, match="Inconsistent model response evidence"):
+        _request_capture_binding(redact_payload(wire("source-one", "other-source")), original, digest(original))
 
 
 def test_frozen_source_authentication_after_store_relocation(frozen_sources, tmp_path):
