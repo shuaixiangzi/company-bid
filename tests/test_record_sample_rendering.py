@@ -4,9 +4,11 @@ from hashlib import sha256
 import pytest
 from docx import Document
 from docx.oxml.ns import qn
+from docx.shared import Pt
 
-from company_bid.models import DocumentPackage, file_sha256
-from company_bid.rendering import _record_sample_tables, render_package
+from company_bid.models import DocumentPackage, DocumentStyle, TableSpec, file_sha256
+from company_bid.rendering import (_keep_written_record_together, _plain, _record_sample_tables, _render_table,
+                                   render_package)
 from company_bid.sample import create_synthetic_sample
 from test_rendering import package_for
 
@@ -166,6 +168,9 @@ def test_wide_narrative_declaration_yields_one_same_task_field_value_form(tmp_pa
     assert [c.text for row in table.rows[1:] for c in row.cells[::2] if c.text] == expected
     assert all(c.text == "" for row in table.rows[1:] for c in row.cells[1::2])
     assert table.rows[0]._tr.xpath("./w:trPr/w:tblHeader")
+    assert all(row._tr.xpath("./w:trPr/w:cantSplit") for row in table.rows)
+    assert all(p.paragraph_format.keep_with_next for row in table.rows for c in row.cells for p in c.paragraphs)
+    assert table._tbl.getnext().pPr.keepNext.val
     assert "核对《装置使用手册》及是否另有专表" in "\n".join(p.text for p in bid.paragraphs)
     assert files["review_document_index"]["written_record_samples"][0]["fields"] == expected
     assert _record_samples(bid).keys() == {"装置校验记录表（拟用样表）"}
@@ -174,6 +179,21 @@ def test_wide_narrative_declaration_yields_one_same_task_field_value_form(tmp_pa
     path = tmp_path / "edited.docx"
     bid.save(path)
     assert _record_samples(Document(path))["装置校验记录表（拟用样表）"].cell(1, 1).text == "现场填写"
+
+
+def test_tall_writable_record_repeats_header_without_chaining_data_rows():
+    document = Document()
+    document.sections[-1].page_height = Pt(245)
+    style = DocumentStyle()
+    spec = TableSpec(table_id="FORM", section_id="TEST", title="设备核验表（拟用样表）",
+                     columns=["字段", "实际填写"], rows=[[{"text": "设备所在区域"}, {}] for _ in range(8)],
+                     source_refs=["S-REVIEW"], requirement_refs=["R-REVIEW"])
+    table = _render_table(document, spec, {}, style)
+    note = _plain(document, "按现场数据填写。", style)
+    _keep_written_record_together(document, table, spec.title, note, style)
+    assert table.rows[0]._tr.xpath("./w:trPr/w:tblHeader")
+    assert all(row._tr.xpath("./w:trPr/w:cantSplit") for row in table.rows[1:])
+    assert all(not p.paragraph_format.keep_with_next for row in table.rows[1:] for c in row.cells for p in c.paragraphs)
 
 
 @pytest.mark.parametrize("change", ["no_exact_quote", "different_branch", "conflict", "fixed_form"])

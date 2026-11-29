@@ -1377,6 +1377,37 @@ def _written_bid_record_samples(sections, requirements, sources, existing_sample
     return rendered, evidence
 
 
+def _keep_written_record_together(document, table, title, note, style):
+    """Keep a compact editable form and its exact instructions on one page."""
+    from math import ceil
+
+    page = document.sections[-1]
+    width = page.page_width.pt - page.left_margin.pt - page.right_margin.pt
+    height = page.page_height.pt - page.top_margin.pt - page.bottom_margin.pt
+
+    def lines(text, width_pt, size_pt):
+        characters = max(1, int(width_pt / size_pt))
+        return sum(ceil(max(1, len(line)) / characters) for line in text.split("\n"))
+
+    # A whole CJK glyph per character and the physical cell padding make the
+    # estimate conservative. Keep ordinary row breaks when the form is tall.
+    line_height = max(20, style.table_pt * style.body_line_spacing)
+    grid_height = sum(max(row.height.pt if row.height else 0, 10 + line_height * max(
+        lines(cell.text, cell.width.pt - 9, style.table_pt) for cell in row.cells)) for row in table.rows)
+    context_height = 18 + line_height * (
+        lines(title, width, style.body_pt) + lines(note.text, width, style.table_pt))
+    if grid_height + context_height > height:
+        return
+    for row in table.rows:
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.keep_with_next = True
+    # The shared renderer puts a short spacer between the grid and the note.
+    spacer = table._tbl.getnext()
+    spacer.get_or_add_pPr().get_or_add_keepNext().val = True
+    note.paragraph_format.keep_together = True
+
+
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
@@ -1465,7 +1496,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 description.set(qn("w:val"), "记录名称见原件，字段由本节拟用方案明示。原件依据 " +
                                 "、".join([*sample.requirement_refs, *sample.source_refs]))
                 table._tbl.tblPr.append(description)
-                _plain(document, context, style, size=style.table_pt)
+                note = _plain(document, context, style, size=style.table_pt)
+                _keep_written_record_together(document, table, sample.title, note, style)
         elif isinstance(block, ListBlock):
             for index, item in enumerate(block.items, 1):
                 document.add_paragraph(f"（{index}）{item}" if block.ordered else f"• {item}")
