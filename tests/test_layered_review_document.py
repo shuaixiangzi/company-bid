@@ -174,8 +174,8 @@ def test_marker_mismatch_and_unbound_findings_block_publication_as_integrity_err
     package = review_package(tmp_path)
     impl = rendering._render_bid
 
-    def altered(package, *, high_risk_findings=()):
-        bid = impl(package, high_risk_findings=high_risk_findings)
+    def altered(package, **options):
+        bid = impl(package, **options)
         bid.add_paragraph("【待补 M-002】")  # Exists only in the old review-only content.
         return bid
 
