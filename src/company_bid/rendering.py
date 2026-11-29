@@ -2701,7 +2701,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 if draft and not evidence[target][-1]:
                     resolved_cells.add((spec.table_id, index, response))
     for position, (kind, (number, name)) in enumerate(index_bookmarks.items()):
-        write_mounted_proof_index(document, kind, proof_indexes[kind], style,
+        write_mounted_proof_index(document, kind, proof_indexes[kind], style, package=package,
                                   title_bookmark=lambda paragraph: _index_bookmark(paragraph, number, name),
                                   image_bookmark=proof_bookmark,
                                   start_on_new_page=separate_proof_indexes and position == 0)

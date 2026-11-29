@@ -24,6 +24,15 @@ _PERFORMANCE_FACTOR = re.compile(r"(?:(?:投标单位|投标人|响应人|供应
 _AUDIT_FACTOR = re.compile(r"财务(?:要求|状况|能力|报告|审计)|(?:财务)?审计报告")
 _PERFORMANCE_RULE = re.compile(r"业绩|合同|验收|类似项目|中标通知书")
 _AUDIT_RULE = re.compile(r"(?:审计的)?财务(?:会计)?报告|审计报告|资产负债表|现金流量表|利润表")
+_AUDIT_CLAUSE = re.compile(r"^(?:\d+(?:\.\d+)*[.、 ]*|[（(][一二三四五六七八九十\d]+[）)]\s*)?"
+                           r"财务(?:状况|资格|能力)?要求[：:\s]")
+_AUDIT_SUBMISSION = re.compile(r"(?<![无不])(?:须|需|必须|应当?|需要)(?:提供|提交|附)[^。；]{0,120}"
+                               r"(?:审计报告|财务(?:会计)?报告|审计机构审计|财务审计|资产负债表)")
+_AUDIT_NATIVE_QUOTE = re.compile(
+    r"pdf/page\[[1-9]\d*\]/line\[\d+\]; basis=(?P<basis>native_block_text_v1|consecutive_blocks_lf_v1);"
+    r" chars\[(?P<start>\d+):(?P<end>\d+)\]; quote_sha256=[0-9a-f]{64}"
+    r"(?P<range>; through=pdf/page\[[1-9]\d*\]/line\[\d+\]; blocks=b-[0-9a-f]{24}(?:,b-[0-9a-f]{24})*)?"
+)
 _AUDIT_FIRST_PAGE = re.compile(r"审计(?:报告|意见)首页|\baudit_first_page\b", re.I)
 _AUDIT_CONTINUATION = re.compile(r"\(?续(?:页|表)?\)?$|[_ -]continuation$", re.I)
 _PROOF_INDEX_TITLES = {"financial_audit": "财务审计证明页索引", "performance_contract": "业绩证明页索引"}
@@ -222,7 +231,40 @@ def mounted_proof_indexes(mounted, sources):
     return indexes
 
 
-def write_mounted_proof_index(document, kind, groups, style, *, title_bookmark, image_bookmark, start_on_new_page):
+def _financial_clause(package, groups):
+    """Use a uniquely scoped, exact N5 qualification quote common to the mounted groups."""
+    from .review_document import _location
+    from .review_index_targets import quoted_tender_origins
+
+    candidates = [item for item in package.requirements if item.category == "qualification" and item.mandatory
+                  and _AUDIT_CLAUSE.match(item.text)]
+    if len(candidates) != 1:
+        return None
+    clause, = candidates
+    text = "".join(line.strip() for line in clause.text.splitlines())
+    if len(text) > 360 or not _AUDIT_SUBMISSION.search(text) or not all(
+            clause.requirement_id in page.attachment.requirement_refs for pages in groups.values() for page in pages):
+        return None
+    sources = {source.source_id: source for source in package.sources}
+    project_origins = {(source.path, source.sha256) for ref in package.project.source_refs if
+                       (source := sources[ref]).kind == "tender" and source.provenance == "original" and not source.synthetic}
+    locations = {}
+    for ref in clause.source_refs:
+        source = sources[ref]
+        identity = (source.path, source.sha256)
+        scope = _AUDIT_NATIVE_QUOTE.fullmatch(source.locator)
+        if (identity not in project_origins or source.kind != "tender" or source.provenance != "original" or source.synthetic
+                or source.path.suffix.lower() != ".pdf" or not scope or int(scope["end"]) - int(scope["start"]) != len(clause.text)
+                or (scope["basis"] == "consecutive_blocks_lf_v1") != bool(scope["range"])
+                or not quoted_tender_origins(clause.text, [ref], sources)):
+            return None
+        locations[(*identity, source.locator)] = _location(source)
+    if len(locations) != 1:
+        return None
+    return text, next(iter(locations.values()))
+
+
+def write_mounted_proof_index(document, kind, groups, style, *, package, title_bookmark, image_bookmark, start_on_new_page):
     from .rendering import _field, _font, _format_table, _plain
 
     heading = _plain(document, _PROOF_INDEX_TITLES[kind], style, size=style.heading_pt[1], bold=True, keep_next=True)
@@ -232,6 +274,10 @@ def write_mounted_proof_index(document, kind, groups, style, *, title_bookmark, 
     note = ("按资格和评分条款分别核对原图中的项目范围、凭证条件和日期。见《办理与诊断附录》业绩逐包核验。"
             if kind == "performance_contract" else "按招标要求核适用年度、审计意见、签署、财务报表及报告完整性。")
     _plain(document, note, style, size=style.table_pt, keep_next=True)
+    if kind == "financial_audit" and (clause := _financial_clause(package, groups)):
+        text, location = clause
+        _plain(document, f"完整财务要求｜{location}（采购原件物理页）", style, size=style.table_pt, bold=True, keep_next=True)
+        _plain(document, text, style, size=style.table_pt, keep_next=True)
     table = document.add_table(rows=1, cols=2)
     table.cell(0, 0).text, table.cell(0, 1).text = "证明组", "证明页及投标文件页码"
     for pages in groups.values():

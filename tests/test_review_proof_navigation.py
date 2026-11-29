@@ -1,10 +1,12 @@
 from collections import Counter
+from hashlib import sha256
 
 from docx.oxml.ns import qn
 from PIL import Image
+import pytest
 
 from company_bid import rendering
-from company_bid.models import file_sha256
+from company_bid.models import DocumentPackage, file_sha256
 from company_bid.rendering import _render_bid
 from test_batch5_parity import _document_package, _section, _table
 from test_planning import fixture
@@ -203,3 +205,57 @@ def test_financial_index_leaves_unproved_or_conflicting_page_titles_pending(tmp_
     finance = document.tables[-1]
     assert [row.cells[1].text.strip() for row in finance.rows[1:]] == ["页别待核", "页别待核"]
     assert [_page_targets(document, row.cells[1]) for row in finance.rows[1:]] == [["GENERIC"], ["AMBIGUOUS"]]
+
+
+def _financial_rule_package(tmp_path, invalid=None):
+    audit = _audit_proof(tmp_path, "FILING", "审计报告首页", "审计意见首页")
+    package = _audit_index_package(tmp_path, [audit]).model_dump(mode="json")
+    source = package["sources"][0]
+    source.update(title="采购公告.pdf", path=str(tmp_path / "notice.pdf"), provenance="original", synthetic=False)
+    rule = ("3.2 财务资格要求：\n须提交2039年度审计报告，2039年度未出方可提交2038年度审计报告，"
+            "包括资产负债表、利润表和现金流量表。成立不足一年的，应提供银行资信证明。资不抵债的响应将被拒绝。")
+    scope = (f"pdf/page[7]/line[3]; basis=consecutive_blocks_lf_v1; chars[0:{len(rule)}]; "
+             f"quote_sha256={sha256(rule.encode()).hexdigest()}; through=pdf/page[7]/line[4]; "
+             f"blocks=b-{'a' * 24},b-{'b' * 24}")
+    quote = {**source, "source_id": "scope", "locator": scope}
+    requirement = {"requirement_id": "FIN", "category": "qualification", "text": rule,
+                   "source_refs": ["scope"], "response_mode": "attachment"}
+    if invalid == "mismatched_quote":
+        requirement["text"] = rule.replace("2038", "2037")
+    if invalid == "ocr_location":
+        quote["locator"] = scope.replace("/line[3]", "/ocr/block[3]")
+    if invalid == "separate_tender":
+        quote["path"] = str(tmp_path / "other.pdf")
+    package["sources"].append(quote)
+    package["requirements"].append(requirement)
+    package["sections"][0]["requirement_refs"].append("FIN")
+    if invalid == "multiple_scopes":
+        competing = rule.replace("2038", "2037")
+        competing_scope = scope.replace("page[7]", "page[9]").replace(sha256(rule.encode()).hexdigest(),
+                                                                      sha256(competing.encode()).hexdigest())
+        package["sources"].append({**quote, "source_id": "other-scope", "locator": competing_scope})
+        package["requirements"].append({**requirement, "requirement_id": "OTHER-FIN", "text": competing,
+                                       "source_refs": ["other-scope"]})
+        package["sections"][0]["requirement_refs"].append("OTHER-FIN")
+    if invalid != "unbound":
+        package["attachments"][0]["requirement_refs"].append("FIN")
+    return DocumentPackage.model_validate(package), rule
+
+
+def test_financial_index_keeps_exact_project_clause_and_original_page(tmp_path):
+    package, rule = _financial_rule_package(tmp_path)
+    document = _render_bid(package)
+    paragraphs = [p.text for p in document.paragraphs]
+    assert "完整财务要求｜采购公告.pdf 第7页，原文行4（采购原件物理页）" in paragraphs
+    assert "".join(rule.splitlines()) in paragraphs
+    assert _page_targets(document, document.tables[-1].cell(1, 1)) == ["FILING"]
+
+
+@pytest.mark.parametrize("invalid", ["mismatched_quote", "ocr_location", "separate_tender", "multiple_scopes", "unbound"])
+def test_financial_index_falls_back_when_applicability_cannot_be_authenticated(tmp_path, invalid):
+    package, _ = _financial_rule_package(tmp_path, invalid)
+    document = _render_bid(package)
+    paragraphs = [p.text for p in document.paragraphs]
+    assert "按招标要求核适用年度、审计意见、签署、财务报表及报告完整性。" in paragraphs
+    assert not any("完整财务要求" in text or "2039" in text for text in paragraphs)
+    assert _page_targets(document, document.tables[-1].cell(1, 1)) == ["FILING"]
