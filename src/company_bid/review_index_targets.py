@@ -1,0 +1,113 @@
+"""Locate prescribed response fields already mounted in the main document."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from hashlib import sha256
+from typing import NamedTuple
+
+from docx.text.paragraph import Paragraph
+
+from .response_outline import format_key
+from .slots import whole_cell_slot
+
+
+_QUOTE_HASH = re.compile(r"(?:^|;\s*)quote_sha256=([a-f0-9]{64})(?=;|$)")
+_TOTAL_FORM = re.compile(r"(?:投标|响应|应答)?(?:总?报价|总价)(?:一览|汇总)?表")
+_DETAIL_FORM = re.compile(r"(?:分项(?:费用)?|设备|服务|货物)(?:投标|响应)?(?:报价|价格)(?:明细|汇总)?表")
+_TOTAL_FIELD = re.compile(r"(?:(?:投标|响应)?总(?:报价|价)|(?:投标|响应)?报价)(?:[（(][^（）()]+[）)])?")
+_DETAIL_FIELD = re.compile(r"(?:不含税|含税)?(?:分项报价|单价|报价|价格)(?:[（(][^（）()]+[）)])?")
+_BIDDER_FIELD = re.compile(r"(?:投标人|响应人|应答人|供应商)(?:名称|全称)")
+_DETAIL_ITEM = re.compile(r"(?:序号|项目|项目名称|内容|服务内容|货物名称|设备名称)")
+_PERIOD_FIELD = re.compile(r"(?:项目|合同)?服务期(?:限)?")
+_PENDING = re.compile(r"【待补[^】]*】")
+
+
+class PrescribedField(NamedTuple):
+    paragraph: Paragraph
+    pending: bool
+
+
+def _quoted_origins(text, refs, sources):
+    digest = sha256(text.encode()).hexdigest()
+    return {(source.path, source.sha256) for ref in refs if (source := sources[ref]).kind == "tender"
+            and source.provenance in {"original", "synthetic"}
+            and _QUOTE_HASH.findall(source.locator) == [digest]}
+
+
+def _same_line_text(text):
+    return re.sub(r"\s+", "", text).strip("：:")
+
+
+def _original_grid_forms(spec, requirements, sources):
+    if spec.proposal_note:
+        return
+    for restore_fills in (False, True):
+        rows = [["" if restore_fills and cell.fact_refs else cell.text for cell in row] for row in spec.rows]
+        if spec.header_from_columns:
+            rows.insert(0, spec.columns)
+        grid = "\n".join("\t".join(row) for row in rows).replace("\r\n", "\n")
+        origins = _quoted_origins(grid, spec.source_refs, sources)
+        if not origins:
+            continue
+        for rid in spec.requirement_refs:
+            req = requirements[rid]
+            if req.category != "fixed_table":
+                continue
+            heading, _, body = req.text.replace("\r\n", "\n").partition("\n")
+            if format_key(heading) != format_key(spec.title) or f"\n{grid}\n" not in f"\n{body}\n":
+                continue
+            if matching := origins & _quoted_origins(req.text, req.source_refs, sources):
+                yield rows, matching
+                break
+        return
+
+
+def _form_fields(title, rows):
+    labels = [[_same_line_text(cell) for cell in row] for row in rows]
+    if _TOTAL_FORM.fullmatch(title):
+        first = [row[0] for row in labels]
+        if any(_BIDDER_FIELD.fullmatch(label) for label in first):
+            total_rows = [row for row, label in enumerate(first) if _TOTAL_FIELD.fullmatch(label)]
+            if len(total_rows) == 1 and len(labels[total_rows[0]]) == 2:
+                yield "total", total_rows[0], 0
+            for row, label in enumerate(first):
+                if _PERIOD_FIELD.fullmatch(label) and len(labels[row]) == 2:
+                    yield "period", row, 0
+    if _DETAIL_FORM.fullmatch(title) and len(rows) > 1 and any(_DETAIL_ITEM.fullmatch(label) for label in labels[0]):
+        price_columns = [col for col, label in enumerate(labels[0]) if _DETAIL_FIELD.fullmatch(label)]
+        if len(price_columns) == 1:
+            yield "detail", 0, price_columns[0]
+
+
+class PrescribedIndexTargets:
+    def __init__(self, requirements, sources, tables):
+        self.requirements = {req.requirement_id: req for req in requirements}
+        self.sources = sources
+        self.fields = defaultdict(dict)
+        for _, table, spec in tables:
+            title = format_key(spec.title)
+            if not (_TOTAL_FORM.fullmatch(title) or _DETAIL_FORM.fullmatch(title)):
+                continue
+            for rows, origins in _original_grid_forms(spec, self.requirements, sources):
+                for role, row, column in _form_fields(title, rows):
+                    paragraph = table.cell(row, column).paragraphs[0]
+                    if _same_line_text(paragraph.text) == _same_line_text(rows[row][column]):
+                        value = table.cell(row, column + 1).text if role == "period" else ""
+                        pending = role == "period" and whole_cell_slot(_PENDING.sub("", value))
+                        self.fields[role][paragraph._p] = (PrescribedField(paragraph, pending), origins)
+
+    def locate(self, evaluation_rows, roles):
+        origins = set()
+        for requirement_id, _ in evaluation_rows:
+            requirement = self.requirements[requirement_id]
+            origins.update(_quoted_origins(requirement.text, requirement.source_refs, self.sources))
+        targets = []
+        for role in roles:
+            candidates = [field for field, forms in self.fields[role].values() if forms & origins]
+            if len(candidates) == 1:
+                targets.append(candidates[0])
+            elif role == "total":
+                return []
+        return targets

@@ -1,5 +1,9 @@
 """Regression coverage for mixed evaluation sources and honest Word navigation."""
 
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
 from docx import Document
 from docx.oxml.ns import qn
 from PIL import Image
@@ -141,3 +145,84 @@ def test_prescribed_signature_row_points_to_its_named_letter_even_with_other_sig
     table, = doc.tables
     assert _page_field(table.cell(1, 2)) == [f"PAGEREF {bookmark.get(qn('w:name'))} \\h"]
     assert table.cell(1, 1).text == "【待补】"
+
+
+def _scoped_quote(source, sid, text, **overrides):
+    return {**source, "source_id": sid, "locator": f"块; quote_sha256={sha256(text.encode()).hexdigest()}", **overrides}
+
+
+def _prescribed_index_package(tmp_path, alternative=None):
+    manifest, _ = fixture(tmp_path)
+    original = manifest["sources"][0]
+    sources = [*manifest["sources"]]
+    check_text = ("序号\t评审因素\t评审标准\n1\t报价要求\t按规定提交总价及分项价\n"
+                  "2\t服务期限\t完全响应采购要求\n3\t响应文件签字盖章\t全部签署位置须签章\n"
+                  "4\t响应文件内容\t真实完整或予以否决\n5\t人员要求\t附项目负责人实际证书及社保")
+    sources.append(_scoped_quote(original, "REVIEW", check_text))
+    requirements = [{**_requirement("R", check_text, "qualification", evaluation_category="preliminary"),
+                     "source_refs": ["REVIEW"]}]
+    sections = [
+        _section("AUTH", "授权委托书", [_paragraph("授权代表依项目实际委托后签字、盖章。")]),
+        _section("ORG", "项目管理机构设置", [_paragraph("按拟派人员和岗位职责设组织机构。", content_role="proposal")]),
+        _section("TIME", "工程进度计划与控制措施", [_paragraph("安排进场并每日核对进度。", content_role="proposal")]),
+    ]
+
+    def add_form(sid, title, rows, *, other_source=False, generated=False):
+        grid = "\n".join("\t".join(row) for row in rows)
+        text = f"{title}\n{grid}"
+        origin = {"path": Path(original["path"]).with_name("另一份采购原件.pdf")} if other_source else {}
+        sources.extend((_scoped_quote(original, f"{sid}-FORM", text, **origin),
+                        _scoped_quote(original, f"{sid}-GRID", grid, **origin)))
+        requirements.append({"requirement_id": sid, "text": text, "category": "fixed_table",
+                             "response_mode": "table", "source_refs": [f"{sid}-FORM"]})
+        rendered = [[cell for cell in row] for row in rows]
+        if generated:
+            rendered[-1][-1] = "拟于签约后开展工作"
+        table = _table(sid, f"TABLE-{sid}", title, [f"C{i}" for i, _ in enumerate(rows[0])], rendered,
+                       header_from_columns=False, source_refs=[f"{sid}-GRID"], requirement_refs=[sid])
+        sections.append({**_section(sid, title, [table]), "requirement_refs": [sid]})
+
+    total = [["项目名称", ""], ["响应人名称", ""], ["总报价", ""], ["服务期限", ""]]
+    add_form("TOTAL", "3 报价表", total, other_source=alternative == "different_source",
+             generated=alternative == "changed_grid")
+    add_form("DETAIL", "4 分项报价明细表", [["序号", "内容", "不含税报价（元）"], ["1", "", ""]])
+    if alternative == "competing_totals":
+        add_form("EXTRA", "5 响应报价汇总表", total)
+    if alternative == "different_period":
+        add_form("EXTRA", "5 投标报价汇总表", [["响应人名称", ""], ["服务期限", ""]])
+    return _document_package(tmp_path, sections, sources=sources, requirements=requirements)
+
+
+def _rendered_page_targets(doc, cell):
+    labels = {element.get(qn("w:name")): "".join(element.getparent().xpath(".//w:t/text()"))
+              for element in doc.element.xpath(".//w:bookmarkStart")}
+    return [labels[instruction.split()[1]] for instruction in _page_field(cell)]
+
+
+def test_review_index_binds_quote_and_period_to_prescribed_table_fields(tmp_path):
+    doc = _render_bid(_prescribed_index_package(tmp_path))
+    rows = _index_rows(doc.tables[0])
+    assert _rendered_page_targets(doc, rows["报价要求"][1]) == ["总报价", "不含税报价（元）"]
+    assert _rendered_page_targets(doc, rows["服务期限"][1]) == ["服务期限"]
+    assert "原表服务期限栏待填写及复核" in rows["服务期限"][0].text
+    assert doc.tables[1].cell(2, 1).text == doc.tables[1].cell(3, 1).text == ""
+    for factor in ("响应文件签字盖章", "响应文件内容"):
+        assert not _page_field(rows[factor][1]) and rows[factor][1].text == "全文核对"
+    assert not _page_field(rows["人员要求"][1]) and "人员安排及证明待补" in rows["人员要求"][0].text
+
+
+@pytest.mark.parametrize("alternative", ["different_source", "changed_grid", "competing_totals"])
+def test_review_index_requires_unique_current_source_total_form(tmp_path, alternative):
+    doc = _render_bid(_prescribed_index_package(tmp_path, alternative))
+    rows = _index_rows(doc.tables[0])
+    for factor in ("报价要求", "服务期限"):
+        status, page = rows[factor]
+        assert not _page_field(page) and page.text == "待定位"
+        assert "待核" in status.text and "已定位" not in status.text
+
+
+def test_review_index_keeps_ambiguous_period_unresolved_when_quotes_are_unique(tmp_path):
+    doc = _render_bid(_prescribed_index_package(tmp_path, "different_period"))
+    rows = _index_rows(doc.tables[0])
+    assert _rendered_page_targets(doc, rows["报价要求"][1]) == ["总报价", "不含税报价（元）"]
+    assert not _page_field(rows["服务期限"][1]) and rows["服务期限"][1].text == "待定位"

@@ -1663,6 +1663,10 @@ _INDEX_CANONICAL = (
     (r"(?:投标|响应)文件签字[、和及]?盖章", r"投标函|响应函|法人代表授权书|授权委托书"),
 )
 _INDEX_QUOTE = re.compile(r"报价唯一|(?:投标|响应)报价|报价要求")
+_INDEX_SERVICE_PERIOD = re.compile(r"(?:项目)?服务期(?:限)?")
+_INDEX_ALL_SIGNATURES = re.compile(r"(?:投标|响应|应答)文件(?:的)?(?:签字[、和及]?盖章|签章)")
+_INDEX_ALL_CONTENT = re.compile(r"(?:投标|响应|应答)文件内容")
+_INDEX_PERSONNEL_PROOFS = re.compile(r"(?:拟派|项目组|项目)?人员(?:要求|资格|资质|配置(?:情况)?|证明)")
 _INDEX_SPECIFIC_PROOF = re.compile(r"营业执照|安全生产许可证|(?:质量|环境|职业健康安全)(?:管理)?体系认证|"
                                    r"(?:注册|登记)证书|审计报告|财务报表|中标通知书|验收报告|社保证明")
 _INDEX_PROOF_LABEL = re.compile(r"[\u3400-\u9fff]{2,16}(?:许可证|资质证书|资格证书)")
@@ -2099,10 +2103,12 @@ def _index_bookmark(paragraph, number, name):
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
                          bindings, sections, package, proof_rows, mounted_proofs):
     from .review_proof_navigation import mounted_company_proofs, requires_mounted_company_proof
+    from .review_index_targets import PrescribedIndexTargets
 
     requirements_by_section = {section.section_id: set(section.requirement_refs) for section in sections}
     sources = {item.source_id: item for item in package.sources}
-    proof_names = {}
+    form_targets = PrescribedIndexTargets(package.requirements, sources, tables) if bindings else None
+    proof_names, form_names = {}, {}
     next_id = max((int(node.get(qn("w:id"))) for node in document.element.xpath(
         ".//w:bookmarkStart | .//w:bookmarkEnd")), default=0) + 1
 
@@ -2183,6 +2189,41 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                         _font(paragraph.add_run(" "), name=style.font_family, size=style.table_pt)
                     _font(paragraph.add_run(status), name=style.font_family, size=style.table_pt)
                 continue
+            if synthesized and len(original_factors) == 1:
+                label = _index_key(original_factors[0])
+                targets, status, page_hint = [], None, "待定位"
+                if owner != "evaluation-index-technical" and _INDEX_QUOTE.fullmatch(label):
+                    roles = ("total",) if label == "报价唯一" else ("total", "detail")
+                    targets = form_targets.locate(row_sources, roles)
+                    status = ("按原表填报及核对报价" if targets else "报价原表位置待核")
+                elif preliminary and _INDEX_SERVICE_PERIOD.fullmatch(label):
+                    targets = form_targets.locate(row_sources, ("period",))
+                    status = "服务期限响应位置待核"
+                    if targets:
+                        status = "原表服务期限栏待填写及复核" if targets[0].pending else "原表服务期限栏待经办复核"
+                elif preliminary and _INDEX_ALL_SIGNATURES.fullmatch(label):
+                    status, page_hint = "逐处核对整份文件签署与用印", "全文核对"
+                elif preliminary and _INDEX_ALL_CONTENT.fullmatch(label):
+                    status, page_hint = "核对整份文件及商务、技术响应", "全文核对"
+                elif _INDEX_PERSONNEL_PROOFS.fullmatch(label):
+                    status = "人员安排及证明待补/待核"
+                if status:
+                    if is_slot(index, page):
+                        paragraph = table.cell(index + offset, page).paragraphs[0]
+                        if targets:
+                            paragraph.clear()
+                            for position, (field, _) in enumerate(targets):
+                                name = form_names.setdefault(field, f"bid_form_{len(form_names) + 1:03d}")
+                                if position:
+                                    _font(paragraph.add_run("、"), name=style.font_family, size=style.table_pt)
+                                _field(paragraph, f"PAGEREF {name} \\h", font=style.font_family, size=style.table_pt)
+                            resolved_cells.add((spec.table_id, index, page))
+                        else:
+                            _font(paragraph.add_run(page_hint), name=style.font_family, size=style.table_pt)
+                    if response is not None and is_slot(index, response):
+                        paragraph = table.cell(index + offset, response).paragraphs[0]
+                        _font(paragraph.add_run(f"{status}（详见待补清单）"), name=style.font_family, size=style.table_pt)
+                    continue
             bound_sections = {sid for sid, refs in requirements_by_section.items() if refs & row_bindings[index]} if synthesized else ()
             technical = not preliminary and (not synthesized or owner == "evaluation-index-technical")
             matches = []
@@ -2231,6 +2272,9 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     _font(paragraph.add_run(" 【待补】"), name=style.font_family, size=style.table_pt, color="A80000")
                 if draft and not evidence[target][-1]:
                     resolved_cells.add((spec.table_id, index, response))
+    for paragraph, name in form_names.items():
+        _index_bookmark(paragraph, next_id, name)
+        next_id += 1
 
 
 def _index_target_sections(sections):

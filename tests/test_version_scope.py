@@ -128,6 +128,7 @@ def test_review_table_recovery_requires_source_proof_and_prior_cover_replay(tmp_
     ("commitment_planning.py", {"N3", "N6"}),
     ("commitment_notice_rendering.py", {"N6"}),
     ("review_proof_navigation.py", {"N6"}),
+    ("review_index_targets.py", {"N6"}),
     ("reviewed_source_actions.py", {"N3", "N4", "N5", "N6"}),
     ("source_format_contracts.py", {"N0", "N1", "N2", "N3", "N4", "N5", "N6"}),
     ("source_format_rendering.py", {"N6"}),
