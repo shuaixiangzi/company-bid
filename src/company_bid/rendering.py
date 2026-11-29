@@ -1931,7 +1931,7 @@ _EVALUATION_SUMMARY = re.compile(
     r"(?:分值|权重)(?:构成|设置|计算|汇总)(?:(?:及|与)评分标准)?|"
     r"(?:评[审标]|(?:投标|响应)?报价|价格).{0,12}计算(?:方法|说明|规则|公式)?|"
     r"(?:报价|价格)(?:得分|分数)|(?:授标|定标)(?:原则|办法|规则)|"
-    r"(?:说明|备注)|(?:合计|总计|小计|满分)(?:\d+(?:\.\d+)?分?)?"
+    r"(?:说明|备注|计算(?:公式|说明|方法|规则))|(?:合计|总计|小计|满分|总分)(?:\d+(?:\.\d+)?分?)?"
 )
 _EVALUATION_PRICING_METHOD = re.compile(r"(?:报价|价格)(?:方式|分值|评审|评分)(?:标准|办法|说明)?")
 _EVALUATION_RULE = re.compile(
@@ -2032,40 +2032,127 @@ def _evaluation_entries(text):
             yield label, detail[0] if detail else ""
 
 
+_PRICE_EVALUATION_SCOPE = re.compile(
+    r"(?:投标|响应|应答)?(?:报价|价格)(?:部分|项)?(?:详细)?(?:评审|评分)(?:因素及标准|因素|项目|标准)?"
+    r"(?:前附)?表?(?:\(\d+(?:\.\d+)?分\))?"
+)
+_PRICE_CATEGORY = re.compile(r"(?:报价|价格)(?:部分)?|" + _PRICE_EVALUATION_SCOPE.pattern)
+_PRICE_FACTOR = re.compile(
+    r"(?:(?P<total>(?:最终|有效)?(?:投标|响应|应答)?(?:不含税|含税)?(?:总报价|报价总额|报价|总价)|投标价|响应价)|"
+    r"(?P<detail>分项(?:报价|价格|单价))|价格|评审价|评标价|折扣率|报价折扣率|费率|综合单价|"
+    r"(?:材料|人工|服务|货物|设备|安装|施工)(?:报价|总价|单价|费率))(?:\([^()]{1,60}\))?"
+)
+_PRICE_POINTS = re.compile(r"(?P<value>\d+(?:\.\d+)?)分?")
+_PRICE_PROSE_ENTRY = re.compile(r"(?P<factor>.+?)\((?P<value>\d+(?:\.\d+)?)分\)(?:[:：].+)?")
+
+
+def _price_key(text):
+    return _index_key(text).replace("（", "(").replace("）", ")")
+
+
+def _price_table_rows(lines, scoped):
+    for index, line in enumerate(lines):
+        header = [_index_key(cell) for cell in line.split("\t")]
+        factors = [i for i, label in enumerate(header) if _EVALUATION_COLUMN.fullmatch(label)]
+        points = [i for i, label in enumerate(header) if label in {"分值", "标准分", "满分", "最高分", "评分分值"}]
+        categories = [i for i, label in enumerate(header) if label in {"评审类别", "评分类别", "评审分类", "评审部分"}]
+        rules = [i for i, label in enumerate(header) if label in {"评审标准", "评分标准", "评分说明", "评分规则"}]
+        if len(factors) == len(points) == len(rules) == 1 and (scoped or len(categories) == 1):
+            break
+    else:
+        return
+
+    def row(cells):
+        if len(cells) != len(header):
+            return None
+        category = _price_key(cells[categories[0]]) if len(categories) == 1 else ""
+        if (category and not _PRICE_CATEGORY.fullmatch(category)) or (not category and not scoped):
+            return None
+        label = "".join(cells[factors[0]].split())
+        score = _PRICE_POINTS.fullmatch(cells[points[0]].strip())
+        if score and cells[rules[0]].strip() and _PRICE_FACTOR.fullmatch(_price_key(label)):
+            return label, cells[rules[0]].strip(), score["value"]
+        return None
+
+    # Original grid citations use tabs between cells and preserve source line wraps within cells.
+    buffered = ""
+    for line in lines[index + 1:]:
+        first = line.partition("\t")[0].strip()
+        if "\t" not in line and (_EVALUATION_GROUP.fullmatch(_index_key(line)) or _PRICE_EVALUATION_SCOPE.fullmatch(_price_key(line))):
+            break
+        complete = buffered.count("\t") == len(header) - 1
+        next_row = "\t" in line and (complete or (header[0] in {"序号", "条款号"} and _EVALUATION_NUMBER.fullmatch(first)))
+        if buffered and (next_row or (complete and points[0] == len(header) - 1)):
+            if result := row(buffered.split("\t")):
+                yield result
+            buffered = ""
+        if buffered or "\t" in line:
+            buffered = f"{buffered}\n{line}" if buffered else line
+    if result := row(buffered.split("\t")):
+        yield result
+
+
+def _price_evaluation_rows(text, scoped):
+    lines = [line for line in text.splitlines() if line.strip()]
+    if any("\t" in line for line in lines):
+        yield from _price_table_rows(lines, scoped)
+    elif scoped:
+        for line in lines[1:]:
+            key = _price_key(_EVALUATION_HEADING_NUMBER.sub("", line.strip(), count=1))
+            if _EVALUATION_GROUP.fullmatch(_index_key(line)) or _PRICE_EVALUATION_SCOPE.fullmatch(key):
+                break
+            if (entry := _PRICE_PROSE_ENTRY.fullmatch(key)) and _PRICE_FACTOR.fullmatch(entry["factor"]):
+                label = re.split(r"[（(]\d+(?:\.\d+)?分[）)]", _EVALUATION_HEADING_NUMBER.sub("", line.strip()), maxsplit=1)[0]
+                yield label.strip(), "", entry["value"]
+
+
 def _render_synthesized_review_indexes(document, package, sections, indexed_tables, proof_rows=None):
-    from .models import TableSpec
-    from .response_outline import evaluation_category
+    from .review_index_targets import quoted_tender_origins
 
     if any(isinstance(block, TableBlock) and (_index_columns(block.table) is not None or
                re.search(r"评[审标].{0,8}(?:索引|应答)表", block.table.title))
            for section in sections for block in section.blocks):
         return
-    groups = {"preliminary": ("初步评审", []), "commercial": ("商务详细评审", []),
+    groups = {"preliminary": ("初步评审", []), "price": ("价格详细评审", []), "commercial": ("商务详细评审", []),
               "technical": ("技术详细评审", [])}
+    sources = {item.source_id: item for item in package.sources}
+    price_rows = {}
     for requirement in package.requirements:
+        heading = requirement.text.lstrip().partition("\n")[0]
+        scoped = bool(_PRICE_EVALUATION_SCOPE.fullmatch(_price_key(heading)))
+        if (rows := list(_price_evaluation_rows(requirement.text, scoped))) and quoted_tender_origins(
+                requirement.text, requirement.source_refs, sources):
+            price_rows[requirement.requirement_id] = rows
+            groups["price"][1].append(requirement)
+        if scoped:
+            continue
         category = requirement.evaluation_category
         if category is None and requirement.response_mode == "procedure":
             category = evaluation_category(requirement.text[:45])
         if category not in groups:
             continue
-        if category == "preliminary" and re.match(r"^\s*价格(?:部分)?(?:详细)?评[审分]表", requirement.text):
-            continue
         groups[category][1].append(requirement)
     if not any(items for _, items in groups.values()):
         return
-    sources = {item.source_id: item for item in package.sources}
     rendered = False
     bindings = {}
     for key, (label, requirements) in groups.items():
         entries = {}
         criteria = {}
+        standard_points = {}
         for requirement in requirements:
             has_original = any(sources[ref].kind == "tender" and sources[ref].provenance in {"original", "synthetic"}
                                for ref in requirement.source_refs)
-            for factor, criterion in _evaluation_entries(requirement.text):
-                factor_key = _index_key(factor)
+            prices = price_rows.get(requirement.requirement_id, [])
+            price_keys = {_price_key(factor) for factor, _, _ in prices}
+            parsed = prices if key == "price" else ((factor, rule, None) for factor, rule in _evaluation_entries(requirement.text)
+                if _price_key(factor) not in price_keys)
+            for factor, criterion, points in parsed:
+                factor_key = _price_key(factor) if key == "price" else _index_key(factor)
                 if key == "technical" and _EVALUATION_PRICING_METHOD.fullmatch(factor_key):
                     continue
+                if points is not None:
+                    standard_points.setdefault(factor_key, set()).add(points)
                 _, items = entries.setdefault(factor_key, (factor, []))
                 if requirement not in items:
                     items.append(requirement)
@@ -2077,9 +2164,18 @@ def _render_synthesized_review_indexes(document, package, sections, indexed_tabl
             _plain(document, "评审响应索引表", package.style, bold=True, keep_next=True)
             rendered = True
         rows = list(entries.values())
+
+        def response(factor_key):
+            if key != "price":
+                return ""
+            points = standard_points[factor_key]
+            score_label = f"标准分{next(iter(points))}分" if len(points) == 1 else "标准分待核"
+            return f"{score_label}，报价待经办复核"
+
         spec = TableSpec(table_id=f"evaluation-index-{key}", section_id=f"evaluation-index-{key}",
             title=label, columns=["评审类别", "评审因素/评分项", "响应状态与核对说明", "投标文件页码"],
-            rows=[[{"text": label}, {"text": factor}, {"text": ""}, {"text": ""}] for factor, _ in rows],
+            rows=[[{"text": label}, {"text": factor}, {"text": response(factor_key)}, {"text": ""}]
+                  for factor_key, (factor, _) in entries.items()],
             requirement_refs=list(dict.fromkeys(item.requirement_id for _, reqs in rows for item in reqs)),
             source_refs=list(dict.fromkeys(ref for _, reqs in rows for item in reqs for ref in item.source_refs)),
             column_widths=[1.1, 2.7, 3.5, 1.2])
@@ -2162,6 +2258,17 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 row_sources = [(ref, detail) for ref in spec.requirement_refs]
             else:
                 row_sources = ()
+            if synthesized and owner == "evaluation-index-price":
+                factor = _PRICE_FACTOR.fullmatch(_price_key(original_factors[0]))
+                targets = form_targets.locate(row_sources, (factor.lastgroup,)) if factor.lastgroup else []
+                paragraph = table.cell(index + offset, page).paragraphs[0]
+                if targets:
+                    field = targets[0].paragraph
+                    name = form_names.setdefault(field, f"bid_form_{len(form_names) + 1:03d}")
+                    _field(paragraph, f"PAGEREF {name} \\h", font=style.font_family, size=style.table_pt)
+                else:
+                    _font(paragraph.add_run("待定位"), name=style.font_family, size=style.table_pt)
+                continue
             direct_proofs = mounted_company_proofs(original_factors, row_sources, mounted_proofs,
                                                   sources, package.company.name) if row_sources else []
             if direct_proofs:

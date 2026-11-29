@@ -8,7 +8,7 @@ from docx import Document
 from docx.oxml.ns import qn
 from PIL import Image
 
-from company_bid.models import file_sha256
+from company_bid.models import DocumentPackage, file_sha256
 from company_bid.rendering import _render_bid, _render_synthesized_review_indexes
 from test_batch5_parity import _document_package, _paragraph, _section, _table
 from test_planning import fixture
@@ -226,3 +226,95 @@ def test_review_index_keeps_ambiguous_period_unresolved_when_quotes_are_unique(t
     rows = _index_rows(doc.tables[0])
     assert _rendered_page_targets(doc, rows["报价要求"][1]) == ["总报价", "不含税报价（元）"]
     assert not _page_field(rows["服务期限"][1]) and rows["服务期限"][1].text == "待定位"
+
+
+def _with_scored_quotes(package, *quotes):
+    data = package.model_dump()
+    original = next(source for source in data["sources"] if source["source_id"] == "tender")
+    for number, (quote, category, certified) in enumerate(quotes, 1):
+        source = f"SCORE-{number}"
+        requirement_id = f"PRICE-{number}"
+        data["sources"].append(_scoped_quote(original, source, quote if certified else "另一条原文"))
+        data["requirements"].append(_requirement(requirement_id, quote, "commercial",
+            evaluation_category=category, response_mode="procedure", source_refs=[source]))
+        data["sections"][0]["requirement_refs"].append(requirement_id)
+    return DocumentPackage.model_validate(data)
+
+
+def _price_tables(doc):
+    return [table for table in doc.tables if table.cell(0, 0).text == "评审类别"
+            and table.cell(1, 0).text == "价格详细评审"]
+
+
+_PRICE_GRID = ("报价详细评分表\n序号\t评审项目\t评分规则\t标准分\n"
+               "1\t总报价（算术\n修正后）\t按招标文件\n的基准价计算。\t18.5\n"
+               "\t合计\t\t18.5")
+
+
+def test_signed_price_grid_adds_distinct_factor_once_and_targets_only_total_form(tmp_path):
+    package = _with_scored_quotes(_prescribed_index_package(tmp_path),
+        (_PRICE_GRID, "preliminary", True),
+        (_PRICE_GRID.replace("（算术\n修正后）", "(算术修正后)"), "commercial", True),
+        ("序号\t评审因素\t评审标准\n1\t报价唯一\t只能提供一个有效报价", "preliminary", True))
+    doc = _render_bid(package)
+    table, = _price_tables(doc)
+    rows = _index_rows(table)
+    assert list(rows) == ["总报价（算术修正后）"] and len(table.rows) == 2
+    status, page = rows["总报价（算术修正后）"]
+    assert status.text == "标准分18.5分，报价待经办复核"
+    assert _rendered_page_targets(doc, page) == ["总报价"]
+    assert "报价唯一" in _index_rows(doc.tables[0])
+
+
+def test_price_entries_distinguish_separately_marked_rows_from_technical_items(tmp_path):
+    mixed = ("详细评审\n序号\t评审类别\t评分因素\t分值\t评分标准\n"
+             "1\t技术评分\t报价方案\t7\t进度方案的合理性\n"
+             "2\t价格评分\t分项报价\t6\t依据分项报价评审\n"
+             "3\t价格评分\t计算公式\t12\t评标价的计算过程\n"
+             "4\t技术评分\t总报价\t2\t报价披露完整性复核")
+    package = _with_scored_quotes(_prescribed_index_package(tmp_path), (mixed, "technical", True),
+                                     ("价格评审（5分）\n报价折扣率（5分）：以折扣率计算。", None, True))
+    doc = _render_bid(package)
+    table, = _price_tables(doc)
+    assert list(_index_rows(table)) == ["分项报价", "报价折扣率"]
+    assert _rendered_page_targets(doc, _index_rows(table)["分项报价"][1]) == ["不含税报价（元）"]
+    assert _index_rows(table)["报价折扣率"][1].text == "待定位"
+    technical, = [table for table in doc.tables if table.cell(0, 0).text == "评审类别"
+                  and table.cell(1, 0).text == "技术详细评审"]
+    assert list(_index_rows(technical)) == ["报价方案", "总报价"]
+
+
+@pytest.mark.parametrize("quote, certified", [
+    (_PRICE_GRID, False),
+    ("价格评分表\n序号\t评审项目\t评分标准\t分值\n1\t报价唯一\t一个有效报价\t12\n"
+     "2\t计算公式\t按采购方法计算\t8\n3\t合计\t\t20", True),
+    ("报价评分\n总分20分。\n投标报价得分（20分）：按公式计算。", True),
+    ("分值构成与评分标准：商务20分，价格30分，技术50分。", True),
+    ("技术评分\n序号\t评审项目\t评分标准\t分值\n1\t总报价\t报价披露完整性\t8", True),
+])
+def test_no_price_group_without_certified_price_factor(tmp_path, quote, certified):
+    package = _with_scored_quotes(_prescribed_index_package(tmp_path), (quote, "preliminary", certified))
+    assert not _price_tables(_render_bid(package))
+
+
+@pytest.mark.parametrize("alternative", ["different_source", "changed_grid", "competing_totals"])
+def test_price_factor_stays_pending_when_original_form_cannot_be_certified(tmp_path, alternative):
+    package = _with_scored_quotes(_prescribed_index_package(tmp_path, alternative), (_PRICE_GRID, None, True))
+    table, = _price_tables(_render_bid(package))
+    status, page = _index_rows(table)["总报价（算术修正后）"]
+    assert "报价待经办" in status.text and not _page_field(page) and page.text == "待定位"
+
+
+def test_same_price_factor_with_conflicting_standard_points_remains_one_row(tmp_path):
+    package = _with_scored_quotes(_prescribed_index_package(tmp_path), (_PRICE_GRID, None, True),
+                                     (_PRICE_GRID.replace("18.5", "17.5"), None, True))
+    table, = _price_tables(_render_bid(package))
+    assert len(table.rows) == 2 and "标准分待核" in table.cell(1, 2).text
+
+
+def test_prescribed_review_index_leaves_original_scope_intact_when_price_grid_is_present(tmp_path):
+    native = _table("INDEX", "NATIVE", "初步评审应答表", ["评审因素", "对应页码"], [["资质要求", ""]])
+    package = _with_scored_quotes(_document_package(tmp_path, [_section("INDEX", "初步评审应答表", [native])]),
+                                     (_PRICE_GRID, None, True))
+    table, = _render_bid(package).tables
+    assert [[cell.text for cell in row.cells] for row in table.rows] == [["评审因素", "对应页码"], ["资质要求", ""]]

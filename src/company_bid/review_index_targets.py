@@ -29,7 +29,7 @@ class PrescribedField(NamedTuple):
     pending: bool
 
 
-def _quoted_origins(text, refs, sources):
+def quoted_tender_origins(text, refs, sources):
     digest = sha256(text.encode()).hexdigest()
     return {(source.path, source.sha256) for ref in refs if (source := sources[ref]).kind == "tender"
             and source.provenance in {"original", "synthetic"}
@@ -48,7 +48,7 @@ def _original_grid_forms(spec, requirements, sources):
         if spec.header_from_columns:
             rows.insert(0, spec.columns)
         grid = "\n".join("\t".join(row) for row in rows).replace("\r\n", "\n")
-        origins = _quoted_origins(grid, spec.source_refs, sources)
+        origins = quoted_tender_origins(grid, spec.source_refs, sources)
         if not origins:
             continue
         for rid in spec.requirement_refs:
@@ -58,7 +58,7 @@ def _original_grid_forms(spec, requirements, sources):
             heading, _, body = req.text.replace("\r\n", "\n").partition("\n")
             if format_key(heading) != format_key(spec.title) or f"\n{grid}\n" not in f"\n{body}\n":
                 continue
-            if matching := origins & _quoted_origins(req.text, req.source_refs, sources):
+            if matching := origins & quoted_tender_origins(req.text, req.source_refs, sources):
                 yield rows, matching
                 break
         return
@@ -102,7 +102,7 @@ class PrescribedIndexTargets:
         origins = set()
         for requirement_id, _ in evaluation_rows:
             requirement = self.requirements[requirement_id]
-            origins.update(_quoted_origins(requirement.text, requirement.source_refs, self.sources))
+            origins.update(quoted_tender_origins(requirement.text, requirement.source_refs, self.sources))
         targets = []
         for role in roles:
             candidates = [field for field, forms in self.fields[role].values() if forms & origins]
