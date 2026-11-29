@@ -274,6 +274,59 @@ def test_unsupported_and_unbounded_source_is_explicitly_uncovered_without_guessi
     assert result["catalog_summary"]["uncovered_clauses"][-1]["reason"] == "source_or_boundary_not_proven"
 
 
+def add_docx_companion(parsed, manifest, heading, *, status="read"):
+    source_id, sha256 = "COMPANION", "b" * 64
+    locator = "word/document.xml/body/block[0]"
+    manifest["sources"].append({"source_id": source_id, "sha256": sha256})
+    manifest["source_roles"][source_id] = "tender"
+    parsed["documents"].append({"source_id": source_id, "sha256": sha256, "role": "tender",
+        "format": "docx", "expected_units": 1, "units": [
+            {"unit_id": "DOCX-0", "source_id": source_id, "locator": locator,
+             "coverage": {"status": status, "origin": "native", "unread_objects": [], "unmapped_glyphs": []},
+             "blocks": [{"source_id": source_id, "block_id": "DOCX-B0", "locator": locator, "origin": "native",
+                         "kind": "paragraph", "text": heading}]}]})
+
+
+def test_readable_docx_response_form_does_not_block_sibling_pdf_contract_slots():
+    parsed, manifest = simple()
+    add_docx_companion(parsed, manifest, "分项报价表")
+    frozen = copy.deepcopy((parsed, manifest))
+    result = contract_pending_plan([], parsed, manifest, readable_source_review=True)
+    assert not result["errors"] and not result["catalog_summary"]["unavailable_sources"]
+    derived, = result["derived_requirements"]
+    pending, = result["bindings"][derived["requirement_id"]]
+    proof = pending["source_proof"]
+    assert proof["source_id"] == "S" and proof["parsed_sha256"] == digest(parsed)
+    assert pending["text"] == "1.1其他：" and pending["values_inferred"] is False
+    assert (parsed, manifest) == frozen
+
+
+@pytest.mark.parametrize(("heading", "status"), [
+    ("分项报价表", "needs_ocr"),
+    ("第七章 合同格式", "read"),
+    ("技术服务合同书", "read"),
+    ("第一条 技术服务内容", "read"),
+])
+def test_unread_or_contractual_docx_keeps_source_gate(heading, status):
+    parsed, manifest = simple()
+    add_docx_companion(parsed, manifest, heading, status=status)
+    result = contract_pending_plan([], parsed, manifest, readable_source_review=True)
+    error, = result["errors"]
+    assert error["reason"] == "source_reading_not_eligible_for_contract_slots" and error["source_id"] == "COMPANION"
+    assert not result["derived_requirements"]
+
+
+def test_docx_form_outside_slot_scope_still_requires_matching_frozen_identity():
+    parsed, manifest = simple()
+    add_docx_companion(parsed, manifest, "分项报价表")
+    parsed["documents"][-1]["sha256"] = "f" * 64
+    result = contract_pending_plan([], parsed, manifest, readable_source_review=True)
+    error, = result["errors"]
+    assert error["reason"] == "frozen_contract_source_unavailable"
+    assert error["source_error_code"] == "PARSED_SOURCE_HASH_MISMATCH"
+    assert not result["derived_requirements"]
+
+
 def test_duplicate_existing_ids_and_deterministic_derived_id_collision_are_errors():
     parsed, manifest = simple()
     item, = catalog(parsed, manifest)

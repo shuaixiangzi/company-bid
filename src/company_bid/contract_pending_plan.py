@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import re
 
-from .contract_review_slots import contract_review_slot_catalog
+from .contract_review_slots import _ARTICLE, _CLAUSE, _CONTRACT, _member, contract_review_slot_catalog
 from .extraction import PlanningError, _citation, _index, _source_safe_skips
 from .storage import digest
 
@@ -18,6 +18,8 @@ RULE = "contract_pending_plan_v1"
 _WIRE_FIELDS = ("source_id", "block_id", "locator", "block_ids", "quote")
 _IDENTITY_FIELDS = ("unit_id", "page", "start", "end", "end_locator", "pages", "skipped_block_ids", "quote_sha256")
 SOURCE_REVIEW_RULE = "contract_source_review_v1"
+_STANDALONE_CONTRACT = re.compile(
+    r"[^\r\n：:。；;]{0,24}合同(?:书|协议书|文本|草案|范本|样本|附件|格式|条款(?:及格式)?)?")
 
 
 def _error(reason, **context):
@@ -27,6 +29,41 @@ def _error(reason, **context):
 def _citation_ids(citation):
     ids = citation.get("block_ids", [citation.get("block_id")])
     return ids if isinstance(ids, list) and all(isinstance(key, str) for key in ids) else []
+
+
+def _readable_docx_outside_contract_scope(document, blocks):
+    units = document["units"]
+    if (document.get("format") != "docx" or document["sha256"] == "0" * 64 or
+            not re.fullmatch(r"[a-f0-9]{64}", document["sha256"]) or
+            type(document.get("expected_units")) is not int or document["expected_units"] != len(units) or
+            any(unit["coverage"].get("status") not in {"read", "empty"} or
+                any(unit["coverage"].get(key) for key in ("unread_objects", "unmapped_glyphs", "error_code", "ignored_objects"))
+                for unit in units)):
+        return False
+    for block in blocks:
+        if (block["kind"] not in {"paragraph", "table"} or block.get("origin") != "native" or
+                block.get("read_disposition")):
+            return False
+        for text in re.split(r"[\n\t]", block["text"]):
+            line = text.strip()
+            clause = _CLAUSE.fullmatch(line)
+            if (_CONTRACT.fullmatch(line) or _STANDALONE_CONTRACT.fullmatch(line) or _ARTICLE.fullmatch(line) or
+                    (clause and clause[3])):
+                return False
+    return True
+
+
+def _contract_plan_catalog(parsed, manifest, blocks, documents, *, readable_source_review):
+    catalog = contract_review_slot_catalog(parsed, manifest, readable_source_review=readable_source_review)
+    if parsed.get("coverage", {}).get("required_complete") is not True or not catalog["unavailable_sources"]:
+        return catalog
+    # N3 screens each source for applicability to the finite PDF catalogue.
+    # Retain the full validated inventory and reading hash in all PDF proofs.
+    by_source = {document["source_id"]: document for document in documents}
+    catalog["unavailable_sources"] = [row for row in catalog["unavailable_sources"]
+        if not _readable_docx_outside_contract_scope(by_source[row["source_id"]],
+            (block for block in blocks.values() if block["source_id"] == row["source_id"]))]
+    return catalog
 
 
 def _checked_citation(citation, requirement, blocks, skips, *, readable_source_review=False):
@@ -82,14 +119,12 @@ def contract_source_review_plan(requirements: list[dict], parsed: dict, manifest
     The finite native catalogue proves scope and full clause boundaries; the
     actual citation and all source identities are independently reconstructed.
     """
-    from .contract_review_slots import _ARTICLE, _CLAUSE, _CONTRACT, _member
-
     result = {"rule": SOURCE_REVIEW_RULE, "items": [], "bindings": {}, "derived_requirements": [],
               "derivations": {}, "errors": [], "exhaustive": False, "n2_candidate_mutation": False,
               "satisfaction": "not_determined", "values_inferred": False}
     try:
-        catalog = contract_review_slot_catalog(parsed, manifest, readable_source_review=readable_source_review)
         blocks, units, documents = _index(parsed, manifest)
+        catalog = _contract_plan_catalog(parsed, manifest, blocks, documents, readable_source_review=readable_source_review)
     except (PlanningError, KeyError, TypeError, ValueError, AttributeError) as exc:
         result["errors"].append(_error("contract_review_source_unavailable", source_error_code=getattr(exc, "code", "SOURCE_STRUCTURE_INVALID")))
         return result
@@ -225,8 +260,8 @@ def contract_pending_plan(requirements: list[dict], parsed: dict, manifest: dict
         return result
     result["n2_requirements_sha256"] = digest(requirements)
     try:
-        catalog = contract_review_slot_catalog(parsed, manifest, readable_source_review=readable_source_review)
         blocks, _, documents = _index(parsed, manifest)
+        catalog = _contract_plan_catalog(parsed, manifest, blocks, documents, readable_source_review=readable_source_review)
     except (PlanningError, KeyError, TypeError, ValueError, AttributeError) as exc:
         result["errors"].append(_error("frozen_contract_source_unavailable", source_error_code=getattr(exc, "code", "SOURCE_STRUCTURE_INVALID")))
         return result
