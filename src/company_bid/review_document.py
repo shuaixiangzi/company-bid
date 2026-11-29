@@ -880,11 +880,13 @@ def _layered_rows(package, catalog, body_ids, report):
 
 
 def _layered_findings(items, bucket, prefix, catalog, sections):
+    from .high_risk_audit import SOURCE_REVIEW_PENDING
     from .rendering import RenderingError
 
     result = []
     for item in items:
-        if bucket == "risk" and item.get("status") not in {"critical_gap", "weakly_covered"}:
+        manual_risk = bucket == "risk" and item.get("status") == SOURCE_REVIEW_PENDING
+        if bucket == "risk" and not manual_risk and item.get("status") not in {"critical_gap", "weakly_covered"}:
             continue
         requirements = item.get("requirement_refs", ())
         reported_refs = item.get("source_refs", ())
@@ -917,13 +919,26 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
                            "source_title": source_title})
             continue
         reported_locations = [*item.get("source_locations", ()), *(value for value in frozen_positions if isinstance(value, str))]
+        if manual_risk:
+            if len(refs) != 1 or refs != list(reported_refs) or not frozen_positions or any(
+                    not isinstance(pos, dict) or pos.get("source_id") != refs[0] or not pos.get("locator")
+                    or pos.get("source_sha256") != catalog["sources"][refs[0]].sha256 for pos in frozen_positions):
+                raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+            source_title = _source_title(catalog["sources"][refs[0]])
+        else:
+            source_title = "招标文件"
         for position in frozen_positions:
             if isinstance(position, dict):
                 label = _locator_position(position.get("locator", ""), page=position.get("page"),
                                           row=position.get("row"), column=position.get("column"))
+                if manual_risk:
+                    line = re.search(r"/line\[(\d+)\]$", position["locator"])
+                    if line:
+                        label += f" 原文行{int(line[1]) + 1}"
                 if label:
-                    reported_locations.append("招标文件 " + label)
-        locations = list(dict.fromkeys([*reported_locations, *(_location(catalog["sources"][ref]) for ref in refs)]))
+                    reported_locations.append(f"{source_title} {label.strip()}")
+        locations = list(dict.fromkeys(reported_locations if manual_risk else
+                                       [*reported_locations, *(_location(catalog["sources"][ref]) for ref in refs)]))
         position = item.get("physical_page")
         if position and f"招标文件 第{position}页" not in locations:
             locations.append(f"招标文件 第{position}页")
@@ -939,7 +954,8 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
             *(candidate["title"] for candidate in item.get("candidates", ()))]))
         result.append({**item, "bucket": bucket, "display_id": ident, "title": title, "quote": quote,
                        "action": action, "source_refs": refs, "locations": locations, "source_positions": frozen_positions,
-                       "section_titles": section_titles, "reported_source_refs": reported_refs})
+                       "section_titles": section_titles, "reported_source_refs": reported_refs,
+                       **({"source_title": source_title} if manual_risk else {})})
     return result
 
 
@@ -1026,8 +1042,13 @@ def _front_format_groups(findings, *, by_action=False):
 
 
 def _front_risk_groups(findings):
+    from .high_risk_audit import SOURCE_REVIEW_PENDING
+
     clauses = {}
     for item in findings:
+        if item["status"] == SOURCE_REVIEW_PENDING:
+            clauses[item["display_id"]] = [item]
+            continue
         blocks = frozenset(item.get("source_block_ids", ()))
         quote = re.sub(r"\s+", "", unicodedata.normalize("NFKC", item["quote"]))
         coordinates = frozenset((pos.get("block_id"), pos.get("row"), pos.get("column"))
@@ -1112,6 +1133,7 @@ def _risk_summary(item):
 
 
 def _front_risk_table(document, groups, style):
+    from .high_risk_audit import SOURCE_REVIEW_PENDING
     from .rendering import _font
 
     if not groups:
@@ -1161,10 +1183,14 @@ def _front_risk_table(document, groups, style):
             criterion.add_run("。逐项核查是否触发否决")
             continue
         _font(identification.add_run("□ " + item["display_id"]), name=style.font_family, bold=True, color="A80000")
-        identification.add_run(f" {category} {_finding_location(item)}")
+        if item["status"] == SOURCE_REVIEW_PENDING:
+            identification.add_run(f" {category}待核 {_brief(item['source_title'], 16)} {_finding_location(item)}")
+            action = item["action"]
+        else:
+            identification.add_run(f" {category} {_finding_location(item)}")
         criterion.add_run(_risk_summary(item))
         source = item.get("structured_source") or {}
-        if category == "签署授权" and signing_exemption_clauses(item["quote"]):
+        if item["status"] != SOURCE_REVIEW_PENDING and category == "签署授权" and signing_exemption_clauses(item["quote"]):
             action = "核免签章范围及填报真实性"
         elif source.get("action"):
             action = " ".join(source["action"].split()).rstrip("。")
@@ -1218,15 +1244,21 @@ def _front_format_table(document, groups, style):
 
 
 def _executive_risk_groups(risk_groups):
+    from .high_risk_audit import SOURCE_REVIEW_PENDING
+
     actions = {}
     for group in risk_groups:
         for row in group:
             for item in row.get("related_findings", [row]):
                 role, action = _COMPACT_RISK_ACTIONS.get(item.get("risk_type"), ("高危", item["action"]))
-                if role == "签署授权" and signing_exemption_clauses(item["quote"]):
+                manual = item["status"] == SOURCE_REVIEW_PENDING
+                if manual:
+                    role = f"{role}待核 {_brief(item['source_title'], 19)}"
+                    action = item["action"]
+                elif role == "签署授权" and signing_exemption_clauses(item["quote"]):
                     action = "核免签章范围及填报真实性"
-                actions.setdefault((role, _business_wording(action).strip("。")), []).append(item)
-    return actions
+                actions.setdefault((role, _business_wording(action).strip("。"), item["display_id"] if manual else None), []).append(item)
+    return [(role, action, items) for (role, action, _), items in actions.items()]
 
 
 def _independent_blockers(package, risk_groups):
@@ -1404,7 +1436,7 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
         table = document.add_table(rows=1, cols=2)
         for cell, label in zip(table.rows[0].cells, ("编号及原文位置", "核查分工与动作")):
             cell.text = label
-        for (role, action), items in _executive_risk_groups(risk_groups).items():
+        for role, action, items in _executive_risk_groups(risk_groups):
             left, right = table.add_row().cells
             ids = "、".join(compact_issue_ids([item["display_id"] for item in items]))
             _font(left.paragraphs[0].add_run("□ " + ids), name=style.font_family, bold=True, color="A80000")

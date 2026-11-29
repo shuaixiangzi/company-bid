@@ -1,11 +1,14 @@
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from company_bid.document_map import build_document_map
-from company_bid.high_risk_audit import MAX_EXTRACT_CALLS, HighRiskAuditError, run_high_risk_audit
+from company_bid.high_risk_audit import (MAX_EXTRACT_CALLS, SOURCE_REVIEW_PENDING, HighRiskAuditError,
+                                        run_high_risk_audit)
 from company_bid.provider import ProviderFailure
+from company_bid.review_document import _front_risk_groups, _layered_findings
 from company_bid.runtime import Executor, NodeSpec
 from test_document_map import paragraph, parsed, source
 from test_source_selected_citations import Context
@@ -230,6 +233,121 @@ def test_invalid_first_quote_cannot_hide_a_later_cell_outside_request_scope(monk
         return validate({"items": [candidate]})
 
     with pytest.raises(HighRiskAuditError, match="HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE"):
+        run(data, [], {}, call_json=gateway)
+
+
+def mixed_source_selection():
+    supplement = "供应商须提供本地登记证明2份并加盖公章。"
+    main = qualification_source()["documents"][0]
+    annex = source("A", [[paragraph("annex-scope", "第一章 资格要求"),
+                          {"block_id": "annex", "kind": "table", "rows": [["证明材料", supplement]]}]], docx=True)
+    annex["sha256"] = "b" * 64
+    data = parsed(main, annex)
+    candidate = item("independent", MANDATORY, constraints=["连续6个月", "本地登记证明2份"])
+    candidate["source_block_ids"].append("annex")
+    candidate["source_spans"].extend(item("annex", supplement, row=0, column=1)["source_spans"])
+    return data, candidate, supplement
+
+
+def test_verified_mixed_source_proposal_remains_manual_even_with_an_independently_covered_clause():
+    data, proposal, supplement = mixed_source_selection()
+    req = requirement(data, "independent", "R-A")
+    normal = item("independent", MANDATORY, constraints=["连续6个月"])
+
+    def gateway(ctx, task, unit, payload, validate):
+        assert task == "extract_high_risk_checklist"
+        return validate({"items": [proposal, normal]})
+
+    report = run(data, [req], plan_for(req), call_json=gateway, verify=True)
+    assert report["independent_candidate_count"] == 2 and report["scope_status"] == "partial_scope"
+    assert not report["rejected_candidates"] and not report["equivalence_called"]
+    assert any(row["status"] == "covered" for row in report["items"])
+    review, = report["cross_source_reviews"]
+    assert review["proposal"] == proposal and review["candidate_index"] == 0 and review["batch"] == 1
+    manual = [row for row in report["items"] if row["status"] == SOURCE_REVIEW_PENDING]
+    assert [(row["source_id"], row["locations"][0]["quote"]) for row in manual] == [("T", MANDATORY), ("A", supplement)]
+    assert all(row["proposal_sha256"] == review["proposal_sha256"] and not row["placements"]
+               and not row["requirement_refs"] for row in manual)
+    assert len({row["audit_item_id"] for row in report["items"]}) == len(report["items"])
+    assert "本地登记证明2份" not in manual[0]["key_constraints"] and "连续6个月" not in manual[1]["key_constraints"]
+    warning, = [row for row in report["warnings"] if row["code"] == "HIGH_RISK_AUDIT_MIXED_SOURCE_REVIEW_PENDING"]
+    assert warning["audit_item_ids"] == [row["audit_item_id"] for row in manual]
+
+    sources = {source_id: SimpleNamespace(kind="tender", title=title, sha256=sha, locator="整份")
+               for source_id, title, sha in [("T", "招标主件", "a" * 64), ("A", "填报附件", "b" * 64)]}
+    findings = _layered_findings(report["findings"], "risk", "G", {"sources": sources, "requirements": {}}, {})
+    findings = [row for row in findings if row["status"] == SOURCE_REVIEW_PENDING]
+    assert [row["source_refs"] for row in findings] == [["T"], ["A"]]
+    assert findings[0]["locations"] == ["招标主件 第2页"]
+    assert findings[1]["locations"][0].startswith("填报附件 ") and "第2列" in findings[1]["locations"][0]
+    assert _front_risk_groups(findings) == [[findings[0]], [findings[1]]]
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("outside_batch", "HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE"),
+    ("unknown_block", "HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE"),
+    ("wrong_cell", "HIGH_RISK_AUDIT_CELL_INVALID"),
+    ("extra_id", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("duplicate_position", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("numeric_quote", "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE"),
+    ("ambiguous_quote", "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE"),
+    ("numeric_constraint", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("numeric_summary", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("numeric_summary_wrong_unit", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("amount_constraint_suffix", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("amount_quote_without_unit", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("amount_summary_suffix", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("amount_summary_reversed_range", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("amount_constraint_range_endpoint", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("missing_field", "HIGH_RISK_AUDIT_SCHEMA_INVALID"),
+])
+def test_mixed_source_proposal_with_invalid_evidence_stops(fault, code, monkeypatch):
+    from company_bid.high_risk_audit import _extraction_payloads
+
+    data, proposal, supplement = mixed_source_selection()
+    if fault == "outside_batch":
+        def omit_cell(*args):
+            requests, omitted = _extraction_payloads(*args)
+            for payload in requests:
+                payload["sources"] = [row for row in payload["sources"] if (row[0], row[4]) != ("annex", 1)]
+            return requests, omitted
+
+        monkeypatch.setattr("company_bid.high_risk_audit._extraction_payloads", omit_cell)
+    elif fault == "unknown_block":
+        proposal["source_spans"][1]["block_id"] = "unregistered"
+    elif fault == "wrong_cell":
+        proposal["source_spans"][1]["column"] = 2
+    elif fault == "extra_id":
+        proposal["source_block_ids"].append("other")
+    elif fault == "duplicate_position":
+        proposal["source_spans"].append(proposal["source_spans"][1])
+    elif fault == "numeric_quote":
+        proposal["source_spans"][1]["quote"] = supplement.replace("2份", "3份")
+    elif fault == "ambiguous_quote":
+        block(data, "annex")["rows"][0][1] = supplement * 2
+    elif fault == "numeric_constraint":
+        proposal["key_constraints"][1] = "本地登记证明3份"
+    elif fault == "numeric_summary":
+        proposal["summary"] = "需提交3份证明"
+    elif fault == "numeric_summary_wrong_unit":
+        proposal["summary"] = "需派2人"
+    elif fault.startswith("amount_"):
+        cap = ("投标报价须在5万元至15万元范围内。" if "range" in fault else "投标报价上限为15万元。")
+        block(data, "annex")["rows"][0][1] = cap
+        proposal["source_spans"][1]["quote"] = "15" if fault == "amount_quote_without_unit" else cap
+        proposal["key_constraints"][1] = {"amount_constraint_suffix": "5万元",
+                                          "amount_constraint_range_endpoint": "15万元"}.get(fault, cap)
+        if fault == "amount_summary_suffix":
+            proposal["summary"] = "投标报价上限为5万元"
+        elif fault == "amount_summary_reversed_range":
+            proposal["summary"] = "投标报价须在15万元至5万元范围内"
+    elif fault == "missing_field":
+        del proposal["key_constraints"]
+
+    def gateway(ctx, task, unit, payload, validate):
+        return validate({"items": [proposal]})
+
+    with pytest.raises(HighRiskAuditError, match=code):
         run(data, [], {}, call_json=gateway)
 
 

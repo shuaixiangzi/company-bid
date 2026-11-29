@@ -8,6 +8,7 @@ from docx.enum.section import WD_SECTION_START
 from docx.oxml.ns import qn
 import pytest
 
+from company_bid.high_risk_audit import SOURCE_REVIEW_PENDING
 from company_bid.models import DocumentPackage
 from company_bid.pipeline import build_executor
 from company_bid.rendering import RenderingError, _render_bid, render_package
@@ -94,6 +95,36 @@ def test_layered_checklist_retains_exact_bid_ids_source_actions_and_review_attac
     assert package.model_dump(mode="json") == before
 
 
+@pytest.mark.parametrize("executive", [False, True])
+def test_mixed_source_review_lists_each_original_in_checklist_and_diagnostic_appendix(tmp_path, executive):
+    package = review_package(tmp_path)
+    first, second = [next(source for source in package.sources if source.source_id == key)
+                     for key in ("RULE-SOURCE-INTERNAL", "S-TENDER")]
+    action = "按本原件核对下列引文的适用范围及对应响应。"
+    quote = "附件提交前核对原件。"
+    findings = [{"finding_id": f"G-{index:03d}", "status": SOURCE_REVIEW_PENDING,
+                 "risk_type": "qualification_requirement", "title": "引文待核", "quote": quote, "action": action,
+                 "source_refs": [source.source_id], "source_block_ids": [f"B-{index}"],
+                 "proposal_sha256": "b" * 64,
+                 "locations": [{"source_id": source.source_id, "source_sha256": source.sha256, "block_id": f"B-{index}",
+                                "locator": locator, "page": page}]}
+                for index, (source, locator, page) in enumerate(((first, "pdf/page[12]/line[3]", 12),
+                    (second, "word/document.xml/body/block[7]", None)), 1)]
+    checklist, appendix, index = render_layered_review(package, _render_bid(package), high_risk_findings=findings,
+        audit_scope_status="partial_scope", executive_front=executive)
+    table = next(table for table in checklist.tables if table.cell(0, 0).text == "编号及原文位置")
+    assert len(table.rows) == 3
+    for offset, (source, location) in enumerate(((first, "第12页 原文行4"), (second, "正文块8")), 1):
+        ident = f"G-{offset:03d}"
+        label = table.cell(offset, 0).text
+        assert ident in label and "待核" in label and source.title in label
+        details = visible(appendix).split(ident + "　", 1)[1]
+        assert source.title + " " + location in details and quote in details and action in details
+        proof, = [row for row in index["findings"] if row["display_id"] == ident]
+        assert proof["source_refs"] == [source.source_id] and proof["proposal_sha256"] == "b" * 64
+        assert source.sha256 not in details
+
+
 def test_layered_format_ranges_preserve_gaps_and_one_appendix_entry_per_finding(tmp_path):
     package = review_package(tmp_path)
     findings = []
@@ -143,8 +174,8 @@ def test_marker_mismatch_and_unbound_findings_block_publication_as_integrity_err
     package = review_package(tmp_path)
     impl = rendering._render_bid
 
-    def altered(package):
-        bid = impl(package)
+    def altered(package, *, high_risk_findings=()):
+        bid = impl(package, high_risk_findings=high_risk_findings)
         bid.add_paragraph("【待补 M-002】")  # Exists only in the old review-only content.
         return bid
 
