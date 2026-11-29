@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import date
+from hashlib import sha256
 from statistics import median
 
 from docx.enum.section import WD_ORIENT
@@ -424,6 +426,328 @@ def render_signing_line(document, line, *, original="", package=None, section_ti
             _font(name, name=family, size=line.font_size_pt, bold=line.bold)
             name.underline = True
     return True
+
+
+_TERM_QUOTE = re.compile(
+    r"pdf/page\[([1-9]\d*)\]/line\[(\d+)\]; basis=(?:native_block_text_v1|consecutive_blocks_lf_v1); "
+    r"chars\[0:(\d+)\]; quote_sha256=([a-f0-9]{64}); through=pdf/page\[([1-9]\d*)\]/line\[(\d+)\]; blocks=[a-z0-9,-]+")
+_TERM_HEADING = re.compile(r"^(?:\d+[、.．]\s*|[一二三四五六七八九十]+[、.．]\s*)?(?P<label>[^：:\n]{2,36})[：:\n]\s*(?P<value>.+)$", re.S)
+_TERM_PERIOD = re.compile(r"自?合同(?:签订|签署|生效)(?:之)?日(?:起)?(?:至|到)(\d{4})年(\d{1,2})月(\d{1,2})日[。.]?")
+_TERM_STANDARD_NAME = r"《[^《》；。]{2,100}》(?:（[A-Z][A-Z /0-9.\-]{1,35}）)?"
+_TERM_STANDARDS = re.compile(
+    rf"(?:满足|符合|执行|遵循|按照){_TERM_STANDARD_NAME}(?:(?:[、，]|以及|及|和){_TERM_STANDARD_NAME}){{0,12}}"
+    r"(?:等)?(?:标准|规范|规程)?(?:的)?(?:要求)?(?:，详见技术方案)?[。.]?")
+_TERM_ANNOUNCEMENT = re.compile(r"第[一二三四五六七八九十\d]+[章节](?:公开)?(?:招标|采购|询比采购|询比|询价|磋商)公告")
+_TERM_PROJECT_GROUP = re.compile(r"(?:[一二三四五六七八九十]+[、.．])?(?:本)?(?:项目|采购|招标|服务)"
+                                r"(?:概况(?:与|和|及)?)?(?:范围(?:(?:与|和|及)(?:相关)?要求)?|需求|要求)")
+_TERM_NEXT = re.compile(r"^(?:第[一二三四五六七八九十\d]+[章节]|[一二三四五六七八九十]+[、.．]\s*|\d+[、.．]\s*[^\d])")
+_TERM_SCOPE = re.compile(r"(?:划分|设置|分为)[^。；]{0,16}(?:标段|包件|标包|采购包)|"
+                         r"(?:各|分|第[一二三四五六七八九十\d]+)(?:标段|包件|标包|采购包)|"
+                         r"(?:标段|包件|标包|采购包)\s*[A-Z0-9一二三四五六七八九十]+")
+_TERM_REVISION_OR_LOT = re.compile(
+    r"(?:^|[。；])(?:本(?:招标|采购)?项目|本次(?:招标|采购))?(?:共)?(?:划分为?|设置|分为)[^。；]{0,16}(?:标段|包件|标包|采购包)|"
+    r"^(?:(?:第)?[A-Z0-9一二三四五六七八九十]+(?:标段|包件|标包|采购包)|"
+    r"(?:标段|包件|标包|采购包)[：:]?[A-Z0-9一二三四五六七八九十]+)(?:[：:、.]|$)|"
+    r"^(?:第[一二三四五六七八九十\d]+号)?(?:招标|采购|询比|磋商|询价)?(?:澄清|补遗|更正|变更|答疑)"
+    r"(?:公告|通知|说明|函|文件)(?:[：:].*|[（(].*[）)]|$)|"
+    r"^关于[^。；]{1,100}(?:澄清|补遗|更正|变更|答疑)(?:的)?(?:公告|通知|说明|函)(?:[：:].*|$)|"
+    r"^(?:本项目|本标段)?(?:服务期限|执行标准|适用标准)(?:现)?(?:调整|变更|修改|更正|改)(?:为|如下)")
+_TERM_FORM = re.compile(r"(?:(?:投标|响应|应答|采购)?(?:总)?报价|总价)(?:一览|汇总)?表")
+_EXAMPLE_FORM = re.compile(r"(?:分项|分项费用|设备|服务|货物)(?:投标)?(?:报价|价格)(?:明细|汇总)?表")
+_EXAMPLE_NOTE = re.compile(r"(?:备注：)?(?:本|此)表(?:仅)?(?:为|是)(?:报价)?示例[。；，]?"
+                           r"(?:请|可)?(?:根据|按)(?:本项目)?实际情况(?:适当)?(?:增减|调整)(?:项目|分项)(?:的)?(?:种类|类别|数量)"
+                           r"(?:并进行报价|后报价)?[。.]?")
+
+
+def _term_quote_value(field, text):
+    heading = _TERM_HEADING.fullmatch(text)
+    if not heading:
+        return None
+    value = re.sub(r"[ \t]*\r?\n[ \t]*", "", heading["value"])
+    key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", value))
+    if field == "standards":
+        return (key, value) if _TERM_STANDARDS.fullmatch(value) else None
+    period = _TERM_PERIOD.fullmatch(key)
+    if period:
+        try:
+            date(*map(int, period.groups()))
+            return key.rstrip("。."), value
+        except ValueError:
+            return None
+    return None
+
+
+def _term_native_page(pdf, page_number, cache):
+    from .pdf_table_geometry import discover_pdf_tables
+    from .pdf_text_lines import pdf_page_text_lines
+
+    if page_number not in cache:
+        page = pdf.pages[page_number - 1]
+        tables = discover_pdf_tables(page).tables
+        lines = {line: text for line, text, *_ in pdf_page_text_lines(page, [table.bbox for table in tables])}
+        cache[page_number] = page, tables, lines
+    return cache[page_number]
+
+
+def _matched_term_quote(pdf, requirement, ref, cache):
+    match = _TERM_QUOTE.fullmatch(ref.locator)
+    if not match:
+        return None
+    first, start, length, checksum, last, end = match.groups()
+    first, start, length, last, end = map(int, (first, start, length, last, end))
+    quote = requirement.text
+    if (not first <= last <= min(first + 1, len(pdf.pages)) or len(quote) != length or
+            sha256(quote.encode()).hexdigest() != checksum):
+        return None
+    lines = []
+    following = None
+    for number in range(first, min(last + 1, len(pdf.pages)) + 1):
+        _, _, page_lines = _term_native_page(pdf, number, cache)
+        for line, text in page_lines.items():
+            if re.fullmatch(r"-?\s*\d{1,3}\s*-?", text):
+                continue
+            if (number, line) < (first, start):
+                continue
+            if (number, line) <= (last, end):
+                lines.append(text)
+            else:
+                following = text
+                break
+        if following:
+            break
+    if "\n".join(lines) != quote or following is not None and not _TERM_NEXT.match(following):
+        return None
+    return first, start
+
+
+def _tender_original(sources, refs):
+    originals = [(source.path, source.sha256) for ref in refs if (source := sources[ref]).kind == "tender"
+                 and source.provenance == "original" and not source.synthetic]
+    return originals[0] if originals and len(originals) == len(refs) and len(set(originals)) == 1 else None
+
+
+def _standalone_platform_grid(source, form):
+    """Exception for a pure fill-in template, never for a general supplemental source."""
+    from docx import Document
+    from docx.text.paragraph import Paragraph
+
+    from .reading import _docx_platform_inputs, _docx_specs
+    from .response_outline import format_key
+
+    if source.path.suffix.lower() != ".docx" or not form["title"] or not form["fields"]:
+        return False
+    title = format_key(form["title"])
+    fields = {(field["label"], field["seal_wording"]) for field in form["fields"] if field["label"]}
+    allowed = {title, "序号"}
+    for label, seal in fields:
+        allowed.add(label)
+        if seal:
+            allowed.add(f"{label}：（{seal}）")
+            allowed.add(f"{label}:（{seal}）")
+    source_document = Document(source.path)
+    observed = 0
+    for element, part, locator, _ in _docx_specs(source_document):
+        if element.tag not in {qn("w:p"), qn("w:tbl")} or any(
+                node.tag in {qn("w:drawing"), qn("w:pict"), qn("w:object"), qn("w:delText")} for node in element.iter()):
+            return False
+        for paragraph in element.iter(qn("w:p")):
+            projected, actual_fields, _ = _docx_platform_inputs(source, paragraph, locator)
+            observed += len(actual_fields)
+            text = Paragraph(paragraph, part).text if projected is None else projected
+            if text.strip() and format_key(text) not in allowed:
+                return False
+    return observed == len(form["fields"])
+
+
+def _same_terms_context(sources, primary, companion_forms, raw):
+    from pypdfium2 import PdfDocument
+
+    tender_originals = {(source.path, source.sha256) for source in sources.values() if source.kind == "tender"
+                        and not source.synthetic and source.provenance == "original"}
+    extras = tender_originals - {primary}
+    recognized = set()
+    for form in companion_forms:
+        source = sources[form["source_id"]]
+        identity = (source.path, source.sha256)
+        if identity in extras and _standalone_platform_grid(source, form):
+            recognized.add(identity)
+    if extras != recognized:
+        return False
+    with PdfDocument(raw) as doc:
+        for page in doc:
+            try:
+                text_page = page.get_textpage()
+                try:
+                    if any(_TERM_REVISION_OR_LOT.search(re.sub(r"\s+", "", line))
+                           for line in text_page.get_text_range().splitlines()):
+                        return False
+                finally:
+                    text_page.close()
+            finally:
+                page.close()
+    return True
+
+
+def _matched_quote_form(pdf, section, spec, original, cache):
+    from .pdf_text_lines import pdf_page_text_lines
+    from .response_outline import format_key
+
+    scope = _TABLE_QUOTE.fullmatch(original.locator)
+    if scope is None or not 1 <= int(scope[2]) <= len(pdf.pages):
+        return None
+    number = int(scope[2])
+    page, tables, _ = _term_native_page(pdf, number, cache)
+    verified = _verified_source_table(page, tables, original, scope, spec)
+    if not verified:
+        return None
+    table, data = verified
+    lines = list(pdf_page_text_lines(page, [item.bbox for item in tables]))
+    headings = [text for _, text, box, *_ in lines if box[3] <= table.bbox[1]]
+    if not headings or format_key(headings[-1]) != format_key(section.title):
+        return None
+    stop = min((other.bbox[1] for other in tables if other.bbox[1] > table.bbox[3]), default=page.height)
+    following = [text for _, text, box, *_ in lines if table.bbox[3] <= box[1] and box[3] <= stop]
+    return number, data["rows"], following
+
+
+def issuer_quotation_projection(package, companion_forms=()):
+    """Fill only proved purchaser terms and consolidate markers on an explicit sample grid."""
+    from io import BytesIO
+
+    import pdfplumber
+    from docx.opc.exceptions import PackageNotFoundError
+    from pdfplumber.utils.exceptions import PdfminerException
+    from pypdfium2 import PdfiumError
+    from zipfile import BadZipFile
+
+    from .bidder_form_slots import bid_term_field, bid_term_review_requirements
+    from .models import IssueBlock, ParagraphBlock, TableBlock
+    from .response_outline import format_key
+    from .slots import whole_cell_slot
+
+    sources = {source.source_id: source for source in package.sources}
+    primary = _tender_original(sources, package.project.source_refs)
+    if primary is None or primary[0].suffix.lower() != ".pdf":
+        return {}, {}
+    candidates = [(section, block.table) for section in package.sections if section.document_role == "response"
+                  and section.render_body and section.native_format is None
+                  and (_TERM_FORM.fullmatch(format_key(section.title)) or _EXAMPLE_FORM.fullmatch(format_key(section.title)))
+                  for block in section.blocks if isinstance(block, TableBlock) and not block.table.header_from_columns
+                  and block.table.column_widths and len(block.table.source_refs) == 1
+                  and _tender_original(sources, block.table.source_refs) == primary]
+    if not candidates:
+        return {}, {}
+    issues = {issue.issue_id: issue for issue in package.issues}
+    requirements = {item.requirement_id: item for item in package.requirements}
+    labelled = bid_term_review_requirements(
+        {**item.model_dump(), "text": re.sub(r"^[一二三四五六七八九十]+[、.．]\s*", "", item.text)}
+        for item in package.requirements if item.mandatory)
+    fills, sample_grids, cache = {}, {}, {}
+    try:
+        raw = primary[0].read_bytes()
+        if sha256(raw).hexdigest() != primary[1] or not _same_terms_context(sources, primary, companion_forms, raw):
+            return {}, {}
+        with pdfplumber.open(BytesIO(raw)) as pdf:
+            for section, spec in candidates:
+                original = sources[spec.source_refs[0]]
+                matched = _matched_quote_form(pdf, section, spec, original, cache)
+                if not matched:
+                    continue
+                table_page, rows, following = matched
+                if _EXAMPLE_FORM.fullmatch(format_key(section.title)):
+                    note = "".join(block.text for block in section.blocks if isinstance(block, ParagraphBlock)
+                                   and _tender_original(sources, block.source_refs) == primary)
+                    compact = re.sub(r"\s+", "", note)
+                    native = re.sub(r"\s+", "", "".join(following))
+                    if _EXAMPLE_NOTE.fullmatch(compact) and native.startswith(compact):
+                        markers = {ref for row in spec.rows for cell in row if whole_cell_slot(cell.text)
+                                   for ref in cell.issue_refs}
+                        if markers:
+                            sample_grids[spec.table_id] = markers
+                    continue
+                labels = [format_key(row[0]) for row in rows]
+                if len(spec.columns) != 2 or spec.merges or any(re.match(r"标段|包件|标包|采购包", label) for label in labels) or not (
+                        {"项目名称", "报价"} <= set(labels) and any(
+                            label in {"投标人名称", "响应人名称", "供应商名称"} for label in labels)):
+                    continue
+                for index, row in enumerate(rows):
+                    field = bid_term_field(row[0])
+                    cell = spec.rows[index][1]
+                    if (field not in {"service_period", "standards"} or labels.count(labels[index]) != 1
+                            or not whole_cell_slot(row[1]) or not whole_cell_slot(cell.text) or cell.fact_refs
+                            or len(cell.issue_refs) != 1 or spec.repeat_header_rows > index):
+                        continue
+                    issue = issues[cell.issue_refs[0]]
+                    if (issue.section_id != section.section_id or issue.severity != "missing"
+                            or issue.reason != "该字段须由经办人确认本次拟承诺的内容。"):
+                        continue
+                    matches = []
+                    for quoted in labelled.get(field, ()):
+                        requirement = requirements[quoted["requirement_id"]]
+                        if requirement.source_contexts or len(requirement.source_refs) != 1:
+                            break
+                        source, = (sources[ref] for ref in requirement.source_refs)
+                        value = _term_quote_value(field, requirement.text)
+                        if not value or _tender_original(sources, requirement.source_refs) != primary:
+                            break
+                        if not (position := _matched_term_quote(pdf, requirement, source, cache)) or position[0] >= table_page:
+                            break
+                        matches.append((requirement, source, value, position))
+                    else:
+                        declared = [(req, ref, value, pos) for req, ref, value, pos in matches
+                                    if req.requirement_id in issue.requirement_refs and req.text == issue.source_requirement]
+                        if len(declared) != 1 or len({item[2][0] for item in matches}) != 1:
+                            continue
+                        req, ref, (_, value), (number, line) = declared[0]
+                        lead = [content for n in range(1, number + 1)
+                                for index_on_page, content in _term_native_page(pdf, n, cache)[2].items()
+                                if (n, index_on_page) < (number, line)]
+                        compact = [re.sub(r"\s+", "", content) for content in lead]
+                        headings = [i for i, content in enumerate(compact)
+                                    if re.match(r"^第[一二三四五六七八九十\d]+[章节]", content)]
+                        groups = [content for content in compact[headings[-1] + 1:] if
+                                  re.match(r"^[一二三四五六七八九十]+[、.．]", content) or _TERM_PROJECT_GROUP.fullmatch(content)
+                                  ] if headings else []
+                        if (not headings or not _TERM_ANNOUNCEMENT.fullmatch(compact[headings[-1]])
+                                or not groups or not _TERM_PROJECT_GROUP.fullmatch(groups[-1])
+                                or any(_TERM_SCOPE.search(content) for content in lead)):
+                            continue
+                        fills[spec.table_id, index, 1] = {"field": field, "text": value, "issue_id": issue.issue_id,
+                            "requirement_id": req.requirement_id, "source_ref": ref.source_id,
+                            "source_locator": ref.locator, "source_sha256": ref.sha256,
+                            "table_source_ref": original.source_id}
+    except (OSError, ValueError, IndexError, BadZipFile, PackageNotFoundError, PdfiumError, PdfminerException):
+        return {}, {}
+    return fills, sample_grids
+
+
+def platform_form_display_sections(package, forms):
+    """Tie an editable display copy to one verified platform template and its headings."""
+    from .models import IssueBlock, ParagraphBlock, TableBlock
+    from .response_outline import format_key
+
+    sources = {source.source_id: source for source in package.sources}
+    primary = _tender_original(sources, package.project.source_refs)
+    matches = {}
+    for form in forms:
+        if not form["title"] or not form["heading_locator"] or not form["fields"]:
+            continue
+        source = sources[form["source_id"]]
+        original = source.path, source.sha256
+        if primary is None or original == primary or source.path.suffix.lower() != ".docx":
+            continue
+        title = format_key(form["title"])
+        for section in package.sections:
+            if (section.document_role != "response" or not section.render_body or section.native_format is not None
+                    or format_key(section.title) != title):
+                continue
+            content = [block for block in section.blocks if not isinstance(block, IssueBlock)]
+            if content and all(
+                    isinstance(block, TableBlock) and _tender_original(sources, block.table.source_refs) == original
+                    or isinstance(block, ParagraphBlock) and block.content_role == "neutral"
+                    and _tender_original(sources, block.source_refs) == original for block in content):
+                matches.setdefault(section.section_id, []).append(form)
+    return {section_id: forms[0] for section_id, forms in matches.items() if len(forms) == 1}
 
 
 def source_form_fills(package, section, *, cover=False, parent_title=""):

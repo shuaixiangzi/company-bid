@@ -2089,10 +2089,10 @@ def _platform_form_review(package, report, actions):
                   for field in form["fields"]]
         labels = list(dict.fromkeys(field["label"] for field in fields if field["label"]))
         seals = list(dict.fromkeys(field["seal_wording"] for field in fields if field["seal_wording"]))
-        action = "从项目附件打开原表，按投标编制工具或招标原件核对填报。"
+        action = "取得招标原模板。PDF 内嵌模板可在本项目“招标文件原件”的“PDF 内嵌附件”下载。按本次投标编制工具或招标原件核对并填报。"
         if seals:
             action += "按原文核对并办理" + "、".join(seals) + "。"
-        action += "核对该表在本次递交中的适用范围与位置。" if form["title"] else "请核对原件表式及字段归属。"
+        action += "在编制工具中核对本次适用范围和上传位置。" if form["title"] else "请核对原件表式及字段归属。"
         display_title = f"《{form['title']}》" if form["title"] else "原件表式归属待核"
         position = _platform_form_position(form["heading_locator"]) if form["heading_locator"] else fields[0]["location"]
         forms.append({**form, "display_id": f"P-{number:03d}", "action": action, "labels": labels, "fields": fields,

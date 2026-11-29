@@ -3217,13 +3217,15 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if any(path.exists() for path in targets.values()):
         raise FileExistsError("output already exists; use a new immutable result directory")
     _validate_files(package)
-    quote_fills, quote_samples = issuer_quotation_projection(package)
-    package = _apply_issuer_quotation_fills(package, quote_fills)
+    platform_forms = ()
     platform_copies = {}
     if review_document_mode == "layered" and platform_form_handoff is not None:
         from .review_document import _platform_form_review
 
-        platform_copies = platform_form_display_sections(package, _platform_form_review(package, platform_form_handoff, ())["forms"])
+        platform_forms = _platform_form_review(package, platform_form_handoff, ())["forms"]
+        platform_copies = platform_form_display_sections(package, platform_forms)
+    quote_fills, quote_samples = issuer_quotation_projection(package, platform_forms)
+    package = _apply_issuer_quotation_fills(package, quote_fills)
     output_dir.mkdir(parents=True, exist_ok=True)
     published = []
     try:
