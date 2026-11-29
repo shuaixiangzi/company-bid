@@ -54,6 +54,8 @@ def parser():
     fork.add_argument("--input", type=Path)
     fork.add_argument("--proposals", type=Path)
     fork.add_argument("--recorded-candidates", type=Path)
+    fork.add_argument("--reuse-ancestor-model-responses", action="store_true",
+                      help="bind the standard fork to authenticated paid responses from the same-input lineage")
     for action in ("inspect", "result", "diagnostic-result", "repair", "diagnose"):
         actions.add_parser(action).add_argument("run_id")
     compare = actions.add_parser("diff")
@@ -93,6 +95,11 @@ def main(argv=None):
             frozen = LocalStore(args.root).read_state(args.run_id)["execution_config"]
             if args.config is None:
                 config = dict(frozen)
+            from .local_model_response_reuse import CONFIG_KEY, frozen_policy
+            if args.reuse_ancestor_model_responses:
+                config[CONFIG_KEY] = frozen_policy()
+            if config.get(CONFIG_KEY) and (args.input or args.from_node == "N0"):
+                raise ProviderFailure("LOCAL_MODEL_REUSE_SAME_INPUT_REQUIRED")
             if args.from_node in ("N4", "N5", "N6"):
                 if ("project_answer_snapshot" in config and
                         config["project_answer_snapshot"] != frozen.get("project_answer_snapshot")):
@@ -148,6 +155,8 @@ def main(argv=None):
             run_id = executor.create_run(initial)
             result = executor.inspect(run_id) if args.queue_only else executor.execute(run_id, stop_after=args.stop_after)
         elif args.command in ("resume", "step"):
+            from .local_model_response_reuse import bind_local_model_response_reuse
+            bind_local_model_response_reuse(executor, args.run_id)
             result = executor.resume(args.run_id, stop_after=args.stop_after)
         elif args.command == "rerun":
             initial = None
