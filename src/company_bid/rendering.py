@@ -1548,8 +1548,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             grouped = (quote_samples or {}).get(block.table.table_id, ())
             if platform_copy:
                 display_table = _platform_copy_grid(document, display_table, style)
-            issuer_fills = {(row, col): [(0, len(block.table.rows[row][col].text), value)]
-                            for (row, col), value in (quote_values or {}).get(block.table.table_id, {}).items()}
+            issuer_fills = {(row, col): [(0, len(block.table.rows[row][col].text), proof["text"])]
+                            for (row, col), proof in (quote_values or {}).get(block.table.table_id, {}).items()}
             continuation = _continuation_header(prior_table, block.table, sources)
             table = _render_table(document, display_table, issues, style,
                                   show_title=not continuation and block.table.title != section.title,
@@ -2469,14 +2469,14 @@ def _index_bookmark(paragraph, number, name):
 
 
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
-                         bindings, sections, package, proof_rows, mounted_proofs):
+                         bindings, sections, package, proof_rows, mounted_proofs, quote_values=None):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes, proof_index_kind,
                                          requires_mounted_company_proof, write_mounted_proof_index)
     from .review_index_targets import PrescribedIndexTargets
 
     requirements_by_section = {section.section_id: set(section.requirement_refs) for section in sections}
     sources = {item.source_id: item for item in package.sources}
-    form_targets = PrescribedIndexTargets(package.requirements, sources, tables) if bindings else None
+    form_targets = PrescribedIndexTargets(package.requirements, sources, tables, quote_values) if bindings else None
     proof_names, form_names = {}, {}
     proof_indexes = mounted_proof_indexes(mounted_proofs, sources) if tables else {}
     index_bookmarks = {}
@@ -2597,6 +2597,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
             if synthesized and len(original_factors) == 1:
                 label = _index_key(original_factors[0])
                 targets, status, page_hint = [], None, "待定位"
+                checklist_suffix = "（详见待补清单）"
                 if owner != "evaluation-index-technical" and _INDEX_QUOTE.fullmatch(label):
                     roles = ("total",) if label == "报价唯一" else ("total", "detail")
                     targets = form_targets.locate(row_sources, roles)
@@ -2606,6 +2607,10 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     status = "服务期限响应位置待核"
                     if targets:
                         status = "原表服务期限栏待填写及复核" if targets[0].pending else "原表服务期限栏待经办复核"
+                        if (is_slot(index, page) and not row[response].issue_refs
+                                and form_targets.issuer_filled_period(targets[0], row_sources)):
+                            status = "已按采购原件填入报价表，见对应页"
+                            checklist_suffix = ""
                 elif preliminary and _INDEX_ALL_SIGNATURES.fullmatch(label):
                     status, page_hint = "逐处核对整份文件签署与用印", "全文核对"
                 elif preliminary and _INDEX_ALL_CONTENT.fullmatch(label):
@@ -2627,7 +2632,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                             _font(paragraph.add_run(page_hint), name=style.font_family, size=style.table_pt)
                     if response is not None and is_slot(index, response):
                         paragraph = table.cell(index + offset, response).paragraphs[0]
-                        _font(paragraph.add_run(f"{status}（详见待补清单）"), name=style.font_family, size=style.table_pt)
+                        _font(paragraph.add_run(status + checklist_suffix), name=style.font_family, size=style.table_pt)
                     continue
             bound_sections = {sid for sid, refs in requirements_by_section.items() if refs & row_bindings[index]} if synthesized else ()
             technical = not preliminary and (not synthesized or owner == "evaluation-index-technical")
@@ -2953,7 +2958,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
-                         mounted_proofs)
+                         mounted_proofs, quote_values)
     for _, table, spec in index_tables:
         if heights := score_heights.get(spec.table_id):
             for row, height in zip(table.rows, heights, strict=True):
@@ -3216,7 +3221,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     # to authenticate the original, still-blank prescribed grid.
     quote_values = {}
     for (table_id, row, column), proof in quote_fills.items():
-        quote_values.setdefault(table_id, {})[row, column] = proof["text"]
+        quote_values.setdefault(table_id, {})[row, column] = proof
     package = _review_after_page_refs(package, set(),
         self_check_slots={key: {proof["issue_id"]} for key, proof in quote_fills.items()})
     output_dir.mkdir(parents=True, exist_ok=True)

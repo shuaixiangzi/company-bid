@@ -26,6 +26,9 @@ _DETAIL_FIELD = re.compile(r"(?:不含税|含税)?(?:分项报价|单价|报价|
 _BIDDER_FIELD = re.compile(r"(?:投标人|响应人|应答人|供应商)(?:名称|全称)")
 _DETAIL_ITEM = re.compile(r"(?:序号|项目|项目名称|内容|服务内容|货物名称|设备名称)")
 _PERIOD_FIELD = re.compile(r"(?:项目|合同)?服务期(?:限)?")
+_PERIOD_REVIEW = re.compile(
+    r"(?:服务期(?:限)?)?(?:须|应当?)?(?:完全)?(?:响应|符合|满足)(?:本次|本项目)?"
+    r"(?:招标|采购|询比采购|磋商)(?:文件)?(?:关于服务期(?:限)?的|的)?(?:有关)?(?:规定|要求)[。.]?")
 _PENDING = re.compile(r"【待补[^】]*】")
 
 
@@ -101,10 +104,11 @@ def _form_fields(title, rows):
 
 
 class PrescribedIndexTargets:
-    def __init__(self, requirements, sources, tables):
+    def __init__(self, requirements, sources, tables, quote_values=None):
         self.requirements = {req.requirement_id: req for req in requirements}
         self.sources = sources
         self.fields = defaultdict(dict)
+        self.projected_periods = {}
         for _, table, spec in tables:
             title = format_key(spec.title)
             if not (_TOTAL_FORM.fullmatch(title) or _DETAIL_FORM.fullmatch(title)):
@@ -116,6 +120,29 @@ class PrescribedIndexTargets:
                         value = table.cell(row, column + 1).text if role == "period" else ""
                         pending = role == "period" and whole_cell_slot(_PENDING.sub("", value))
                         self.fields[role][paragraph._p] = (PrescribedField(paragraph, pending), origins)
+                        if role == "period" and not pending and whole_cell_slot(rows[row][column + 1]):
+                            key = (row - int(spec.header_from_columns), column + 1)
+                            proof = (quote_values or {}).get(spec.table_id, {}).get(key)
+                            if (proof and proof["field"] == "service_period" and value == proof["text"]
+                                    and proof["table_source_ref"] in spec.source_refs):
+                                term = self.requirements[proof["requirement_id"]]
+                                ref = self.sources[proof["source_ref"]]
+                                if (term.mandatory and term.category == "commercial" and term.source_refs == [ref.source_id]
+                                        and (ref.locator, ref.sha256) == (proof["source_locator"], proof["source_sha256"])
+                                        and len(origins) == 1 and origins == quoted_tender_origins(
+                                            term.text, term.source_refs, self.sources)):
+                                    self.projected_periods[paragraph._p] = origins
+
+    def issuer_filled_period(self, target, evaluation_rows):
+        """Confirm one original evaluation row points to the authenticated filled period."""
+        evidence = set(evaluation_rows)
+        if len(evidence) != 1 or target.paragraph._p not in self.projected_periods:
+            return False
+        (requirement_id, criterion), = evidence
+        requirement = self.requirements[requirement_id]
+        origins = quoted_tender_origins(requirement.text, requirement.source_refs, self.sources)
+        return (origins == self.projected_periods[target.paragraph._p]
+                and _PERIOD_REVIEW.fullmatch(_same_line_text(criterion)) is not None)
 
     def locate(self, evaluation_rows, roles):
         origins = set()

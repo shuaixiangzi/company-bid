@@ -19,6 +19,7 @@ from test_batch5_parity import _document_package, _paragraph, _section, _table
 from test_planning import fixture
 from test_prescribed_self_check import _grid, _scope
 from test_reading import _docx_simple_field
+from test_review_index_factor_preservation import _index_rows, _rendered_page_targets
 
 
 PERIOD = "合同签订之日起至2028年12月31日。"
@@ -39,7 +40,7 @@ def _term_ref(source, rid, text, category, start, end, broken=False):
     return ref, requirement
 
 
-def _fixture_package(tmp_path, case="default"):
+def _fixture_package(tmp_path, case="default", criterion=None):
     path = tmp_path / "issuer-planned.pdf"
     pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
     canvas = Canvas(str(path), pagesize=(677, 846))
@@ -69,6 +70,9 @@ def _fixture_package(tmp_path, case="default"):
         canvas.drawString(74, 770, "关于服务要求变更的通知" if case == "later_inline_amendment" else "标段二：")
         canvas.drawString(74, 748, "按本通知的修订要求执行。")
         canvas.showPage()
+    if criterion:
+        evaluation = [("序号", "评审因素", "评审标准"), ("1", "服务期限", criterion)]
+        _grid(canvas, "初步评审标准", evaluation, [70, 130, 255, 620])
     canvas.save()
 
     manifest, _ = fixture(tmp_path)
@@ -82,6 +86,9 @@ def _fixture_package(tmp_path, case="default"):
     with pdfplumber.open(path) as pdf:
         quote, sample = [_pdf_table(context, page, discover_pdf_tables(page).tables[0],
                                     f"pdf/page[{number}]/table[0]") for number, page in enumerate(pdf.pages[1:3], 2)]
+        if criterion:
+            page = pdf.pages[-1]
+            eval_grid = _pdf_table(context, page, discover_pdf_tables(page).tables[0], f"pdf/page[{len(pdf.pages)}]/table[0]")
     quote_text, quote_refs = _scope(original, quote, QUOTE_TITLE)
     sample_text, sample_refs = _scope(original, sample, SAMPLE_TITLE)
     period_ref, period_req = _term_ref(original, "PERIOD", period_heading + "\n" + period, "commercial", 2, 3,
@@ -116,6 +123,14 @@ def _fixture_package(tmp_path, case="default"):
                     column_widths=sample.column_widths),
                     _paragraph(SAMPLE_NOTE, source_refs=[sample_note_ref["source_id"]])])]
     sections[0]["requirement_refs"].extend(["PERIOD", "STANDARD"])
+    if criterion:
+        _, eval_sources = _scope(original, eval_grid, "初步评审标准")
+        eval_ref = eval_sources[1]
+        sources.append(eval_ref)
+        sections[0]["requirement_refs"].append("EVAL")
+        requirements.append({"requirement_id": "EVAL", "category": "qualification", "response_mode": "procedure",
+                             "evaluation_category": "preliminary", "source_refs": [eval_ref["source_id"]],
+                             "text": "\n".join("\t".join(row) for row in eval_grid.rows)})
     if case == "conflicting_term":
         position = lines.index("5、服务期限：")
         alternative_ref, alternative_req = _term_ref(original, "OTHER", lines[position] + "\n" + lines[position + 1],
@@ -161,6 +176,20 @@ def test_ambiguous_or_unproven_terms_keep_original_slots(tmp_path, case, expecte
 def test_sample_note_must_be_printed_adjacent_to_grid(tmp_path):
     _, samples = issuer_quotation_projection(_fixture_package(tmp_path, "different_note"))
     assert samples == {}
+
+
+@pytest.mark.parametrize(("case", "criterion", "status"), [
+    ("default", "服务期限完全响应采购文件要求", "已按采购原件填入报价表，见对应页"),
+    ("bad_digest", "服务期限完全响应采购文件要求", "原表服务期限栏待填写及复核（详见待补清单）"),
+    ("default", "服务期限完全响应采购文件要求，另须提交工期承诺书", "原表服务期限栏待经办复核（详见待补清单）"),
+])
+def test_period_index_reports_only_authenticated_prescribed_term(tmp_path, case, criterion, status):
+    package = _fixture_package(tmp_path, case, criterion)
+    output = render_package(package, tmp_path / "output", review_document_mode="layered")
+    doc = Document(output["bid_docx"]["path"])
+    response, page = _index_rows(doc.tables[0])["服务期限"]
+    assert response.text == status
+    assert _rendered_page_targets(doc, page) == ["服务期限"]
 
 
 @pytest.mark.parametrize("amended", [False, True])
