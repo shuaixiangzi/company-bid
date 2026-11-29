@@ -1394,25 +1394,56 @@ def _keep_written_record_together(document, table, title, note, style):
     line_height = max(20, style.table_pt * style.body_line_spacing)
     grid_height = sum(max(row.height.pt if row.height else 0, 10 + line_height * max(
         lines(cell.text, cell.width.pt - 9, style.table_pt) for cell in row.cells)) for row in table.rows)
-    context_height = 18 + line_height * (
-        lines(title, width, style.body_pt) + lines(note.text, width, style.table_pt))
+    context_height = 18 + line_height * lines(title, width, style.body_pt)
+    if note is not None:
+        context_height += line_height * lines(note.text, width, style.table_pt)
     if grid_height + context_height > height:
         return
-    for row in table.rows:
+    for row in table.rows if note is not None else list(table.rows)[:-1]:
         for cell in row.cells:
             for paragraph in cell.paragraphs:
                 paragraph.paragraph_format.keep_with_next = True
-    # The shared renderer puts a short spacer between the grid and the note.
-    spacer = table._tbl.getnext()
-    spacer.get_or_add_pPr().get_or_add_keepNext().val = True
-    note.paragraph_format.keep_together = True
+    if note is not None:
+        # The shared renderer puts a short spacer between the grid and the note.
+        spacer = table._tbl.getnext()
+        spacer.get_or_add_pPr().get_or_add_keepNext().val = True
+        note.paragraph_format.keep_together = True
+
+
+def _render_inspection_records(document, group, issues, style):
+    if flow := group.flow_table():
+        table = _render_table(document, flow, issues, style)
+        for row in table.rows:
+            for i in range(1, len(row.cells), 2):
+                cell = row.cells[i]
+                borders = OxmlElement("w:tcBorders")
+                for edge in ("top", "left", "bottom", "right"):
+                    border = OxmlElement(f"w:{edge}")
+                    border.set(qn("w:val"), "nil")
+                    borders.append(border)
+                cell._tc.get_or_add_tcPr().append(borders)
+    _plain(document, "分对象检查记录（拟用）", style, bold=True,
+           align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+    _plain(document, f"按对象逐项填写后归入《{group.main_record}》。"
+                     "检查条件、判据和使用表式按采购人确认的依据执行。",
+           style, size=style.table_pt, keep_next=True)
+    for spec, evidence in zip(group.records, group.evidence, strict=True):
+        table = _render_table(document, spec, issues, style)
+        for row in list(table.rows)[1:-1]:
+            row.height, row.height_rule = Pt(25), WD_ROW_HEIGHT_RULE.AT_LEAST
+        description = OxmlElement("w:tblDescription")
+        description.set(qn("w:val"), "本节拟用分对象记录。方法、字段、异常去向见 "
+                        f"{evidence['proposal_table_id']} 第 {evidence['proposal_row']} 行。采购依据 "
+                        + "、".join([*spec.requirement_refs, *spec.source_refs]))
+        table._tbl.tblPr.append(description)
+        _keep_written_record_together(document, table, spec.title, None, style)
 
 
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
-                            record_samples=None, written_record_samples=None, index_proofs=None):
+                            record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
     from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
@@ -1547,6 +1578,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 description.set(qn("w:val"), basis +
                                 "、".join([*sample.requirement_refs, *sample.source_refs]))
                 record_table._tbl.tblPr.append(description)
+            if group := (inspection_records or {}).get(block.table.table_id):
+                _render_inspection_records(document, group, issues, style)
         elif isinstance(block, IssueBlock):
             if commitment_notice is not None and block.issue_id == commitment_notice.issue_id:
                 continue
@@ -2740,6 +2773,9 @@ def _render_bid(package, *, high_risk_findings=()):
     record_samples = _bid_record_samples(body_sections, package.requirements, sources)
     written_record_samples, written_record_proofs = _written_bid_record_samples(
         body_sections, package.requirements, sources, record_samples)
+    from .object_inspection_records import object_inspection_records
+
+    inspection_records = object_inspection_records(body_sections, package.requirements, written_record_proofs)
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables, proof_rows)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
     use_editable_progress_table(package, sources, diagrams, high_risk_findings)
@@ -2797,6 +2833,7 @@ def _render_bid(package, *, high_risk_findings=()):
                                         diagrams=section_diagrams, performance_cards=card,
                                         performance_summary_groups=summaries.get(section.section_id, ()),
                                         record_samples=record_samples, written_record_samples=written_record_samples,
+                                        inspection_records=inspection_records,
                                         index_proofs=mounted_proofs)
             body_sections_seen += 1
             native_page = not (remaining or section_diagrams)
@@ -2841,6 +2878,7 @@ def _render_bid(package, *, high_risk_findings=()):
                                 landscape_tables=landscape_tables, table_page=table_page,
                                 paste_areas=paste_areas, signing_lines=signing_lines,
                                 record_samples=record_samples, written_record_samples=written_record_samples,
+                                inspection_records=inspection_records,
                                 index_proofs=mounted_proofs)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
@@ -2875,6 +2913,7 @@ def _render_bid(package, *, high_risk_findings=()):
     document.part._prescribed_self_check_proofs = [fill.evidence() for fill in self_checks.values()]
     document.part._prescribed_score_indexes = score_indexes
     document.part._written_record_sample_proofs = written_record_proofs
+    document.part._inspection_record_proofs = [proof for group in inspection_records.values() for proof in group.evidence]
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
@@ -3144,6 +3183,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if review_index is not None:
         if bid.part._written_record_sample_proofs:
             review_index["written_record_samples"] = bid.part._written_record_sample_proofs
+        if bid.part._inspection_record_proofs:
+            review_index["object_inspection_records"] = bid.part._inspection_record_proofs
         if bid.part._prescribed_self_check_proofs:
             review_index["prescribed_self_check"] = bid.part._prescribed_self_check_proofs
         if bid.part._prescribed_score_indexes:
