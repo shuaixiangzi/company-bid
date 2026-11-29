@@ -402,9 +402,10 @@ def test_operator_grouping_keeps_every_m_g_d_identifier():
              for ident in ("M-001", "M-002", "D-003")]
     row, = _executive_business_groups(items)
     assert row["ids"] == ["M-001", "M-002", "D-003"]
-    risks = [[{"display_id": ident, "risk_type": "quotation_or_price_cap", "action": "核对报价", "quote": ""}]
+    risks = [[{"display_id": ident, "status": "critical_gap", "risk_type": "quotation_or_price_cap",
+               "action": "核对报价", "quote": "核对报价上限。"}]
              for ident in ("G-010", "G-011")]
-    group, = _executive_risk_groups(risks).values()
+    (_, _, group), = _executive_risk_groups(risks)
     assert [item["display_id"] for item in group] == ["G-010", "G-011"]
 
 
