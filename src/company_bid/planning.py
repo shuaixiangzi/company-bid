@@ -42,7 +42,8 @@ from .format_review import (CORRUPT_FORMAT_FINDINGS, READABLE_CONTRACT_REVIEW, R
                             retain_unplaced_findings, unowned_format_groups)
 from .self_authored_form_scope import is_self_authored_commitment_title, prove_self_authored_commitment
 from .contract_pending_plan import contract_pending_plan
-from .contract_orphan_routing import ContractOrphanRouter, VERSION as CONTRACT_ORPHAN_VERSION, appendix_only
+from .contract_orphan_routing import (ContractOrphanRouter, VERSION as CONTRACT_ORPHAN_VERSION, appendix_only,
+                                      appendix_without_resolver)
 from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 from .writing_plan import _clean_writing_title
 
@@ -2479,7 +2480,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 if row.get("candidate_source_review_pending"):
                     continue
                 if (is_orphan_finding(row) and not row["requirement_refs"] and row["source_block_ids"] and
-                        all(appendix_only(contract_orphans.decision(key)) for key in row["source_block_ids"])):
+                        all(appendix_without_resolver(contract_orphans.decision(key)) for key in row["source_block_ids"])):
                     continue
                 if row["reason"] in {*bindable_reasons, "unassigned_format_block", "document_map_unmapped_format_block",
                                      "unresolved_source_review", "contract_scope_not_proven",
@@ -2528,6 +2529,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         confirmed_bindings[rid] = targets
                     continue
                 if disposition != "apply_advisory":
+                    continue
+                if any(appendix_only(contract_orphans.decision(key)) for key in keys):
+                    record["applied"] = "contract_original_retained_for_review"
                     continue
                 if action == "mark_covered_by_existing_requirement" and question["reason"] == "unresolved_source_review":
                     resolved_blocks.update((question["reason"], key) for key in keys)
@@ -3629,22 +3633,28 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             for ids, keys in contract_actions.items():
                 route = contract_routes[keys[0]]
                 source_ids = sorted(set(route["parent_block_ids"]) | set(ids), key=lambda key: blocks[key]["ordinal"])
-                source_refs = list(dict.fromkeys(original_block_ref(key) for key in source_ids))
+                source_refs = list(dict.fromkeys(original_block_ref(key) for key in (*ids, *source_ids)))
                 quote = "\n".join(blocks[key]["text"] for key in source_ids if blocks[key]["text"].strip())
+                quote = quote or "该位置的合同原件待核。"
                 rid = _id("R-CONTRACT-ORPHAN-", [route["zone_id"], ids])
-                layout_pending = route["reason"] == "contract_numeric_layout_pending"
-                title = "合同原文数字的版面位置待核" if layout_pending else "合同原文与签约事项待核"
+                instruction = {
+                    "contract_numeric_layout_pending": "核对原件版面和相邻页序，确认独立数字的作用。保留当前读数及原件位置，等待人工核定。",
+                    "contract_response_scope_pending": "按原件位置核对冲突的章节、指定表式和提交条件，确认本段的投标适用范围。",
+                    "contract_reading_or_scope_pending": "按原件位置核对阅读范围及条款身份，再确定适用范围和是否需随标办理。",
+                    "contract_clause_parent_pending": "核对原件中的条号、父项和相邻条款，确认该段适用的角色及范围。",
+                }.get(route["reason"],
+                    "结合原文的父层条件核对签约待约定项、履约责任及需澄清处。遇空栏或可选项，由约定责任方确认。")
+                if any(blocks[key]["origin"] == "ocr" for key in ids):
+                    instruction += "摘录含 OCR 转录，字符、空栏和选项请以原件为准。"
                 requirement = {"requirement_id": rid, "text": quote, "source_refs": source_refs,
                                "mandatory": False, "response_mode": "procedure", "category": "procedure"}
                 requirements.append(requirement)
                 details[rid] = requirement
-                section = new_section(["contract-orphan", ids], title, [rid], 2, source_refs=source_refs)
+                section = new_section(["contract-orphan", ids], "合同原文与签约事项待核", [rid], 2, source_refs=source_refs)
                 section.update(document_role="review", render_body=False)
                 contract_review_section_ids.add(section["section_id"])
                 action = base_review_action(requirement)
-                action["instruction"] = (
-                    "核对原件版面和相邻页序，确认独立数字的作用。保留当前读数及原件位置，等待人工核定。" if layout_pending else
-                    "结合原文的父层条件核对签约待约定项、履约责任及需澄清处。遇空栏或可选项，由约定责任方确认。")
+                action["instruction"] = instruction
                 review_actions.append(action)
                 placements.append({"requirement_id": rid, "section_id": section["section_id"],
                                    "response_mode": "procedure", "render_body": False, "document_role": "review"})

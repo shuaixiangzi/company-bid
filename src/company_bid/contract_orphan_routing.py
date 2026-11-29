@@ -11,12 +11,21 @@ from .document_map import _ANNEX, _bare_title, _CHAPTER, _ZONE_HEADINGS
 from .pdf_running_chrome import page_number
 
 
-VERSION = "contract-orphan-routing-v1"
+VERSION = "contract-orphan-routing-v2"
 _CONTRACT_ROLES = {"contract_terms", "contract_annex"}
 _DIRECTIVE_ROLES = {"notice_or_bidder_info", "qualification", "evaluation_scoring", "response_format_section"}
+_PROTECTED_BID_USE = {"planned_response_format", "document_map_response_format", "existing_independent_response",
+                      "named_annex_submission", "contract_submission_or_signing", "direct_bid_use_within_contract"}
 _ANNEX_TITLE = re.compile(r"^(?:合同)?附件\s*([〇零一二三四五六七八九十百0-9]+)(?:\s*[:：、.]\s*|\s+)(.+)$")
 _CLAUSE_BREAK = re.compile(r"[。；;!?！？]")
 _BID_PHASE = re.compile(r"(?:投标|响应|应答|报价|申请)(?:文件|时|阶段|截止前|材料|资料)|随(?:标|投标|响应|报价)|递交前")
+_LOCAL_BID_PHASE = re.compile(r"随(?:本次)?(?:标|投标|响应|应答|报价)(?:文件|材料)?"
+                              r"|(?:投标|响应|应答|报价)(?:时|阶段|截止前)"
+                              r"|(?:递交|提交)(?:本次)?(?:投标|响应|应答|报价)文件(?:时|前)"
+                              r"|(?:投标人|响应人|报价人|供应商)(?:均)?(?:应当?|须|必须|需).{0,40}"
+                              r"(?:本次|本项目|本标段)?(?:投标|响应|应答|报价)(?:文件|材料|资料)")
+_PERFORMANCE_PHASE = re.compile(r"(?:中标|成交|签约|合同(?:签订|生效|履行|终止|解除))(?:后|之日起|期间|前)"
+                                r"|(?:履约|履行|结算|验收|执行合同)期间")
 _MANDATORY = re.compile(r"(?<!响)应当?|须|必须|需|请|包括|组成|包含|列入|一并|附送|附上|附具|随(?:标|投标|响应|报价)")
 _DELIVER = re.compile(r"提交|递交|报送|附送|附上|附具|包括|组成|包含|作为|列入|装入|上传|签[字章名署]|盖章|填[写报列]")
 _DEVIATION = re.compile(r"偏离|偏差|异议")
@@ -93,12 +102,16 @@ def _spans(zone, chain_start, body):
             article_start = index
             clause_numbers.clear()
             entries.append((index, "article", (chain_start, scope)))
-        elif clause and int(clause[1]) == article_number and int(clause[2]) > max(clause_numbers, default=0):
-            if not clause_numbers:
-                article_context = tuple(b["block_id"] for b in body[article_start + 1:index]
-                                        if b["kind"] != "paragraph" or page_number(b["text"]) is None)
-            clause_numbers.add(int(clause[2]))
-            entries.append((index, "numbered_clause", (chain_start, scope, article, *article_context)))
+        elif clause:
+            if int(clause[1]) == article_number and int(clause[2]) > max(clause_numbers, default=0):
+                if not clause_numbers:
+                    article_context = tuple(b["block_id"] for b in body[article_start + 1:index]
+                                            if b["kind"] != "paragraph" or page_number(b["text"]) is None)
+                clause_numbers.add(int(clause[2]))
+                entries.append((index, "numbered_clause", (chain_start, scope, article, *article_context)))
+            else:
+                entries.append((index, "clause_parent_unconfirmed", (chain_start, scope)))
+                article = article_number = None
     for (start, role, parents), (end, _, _) in zip(entries, [*entries[1:], (len(body), None, ())]):
         selected = body[start:end]
         if not selected:
@@ -138,6 +151,11 @@ def _directive(text):
     return _BID_PHASE.search(text) and _MANDATORY.search(text) and _DELIVER.search(text)
 
 
+def _local_bid_directive(text):
+    return (_directive(text) and _LOCAL_BID_PHASE.search(text)
+            and not _PERFORMANCE_PHASE.search(text) and not _DEVIATION.search(text))
+
+
 class ContractOrphanRouter:
     """Index positive and conflicting evidence without reclassifying N2 requirements."""
 
@@ -146,6 +164,7 @@ class ContractOrphanRouter:
         self.units = units
         self.spans = {}
         self.unproven = {}
+        self.independent_audit_scope = set()
         self.guards = defaultdict(dict)
         if not document_map or not document_map.get("required_reading_complete"):
             return
@@ -171,13 +190,17 @@ class ContractOrphanRouter:
             previous = proven.pop(src, None)
             if role not in _CONTRACT_ROLES:
                 continue
+            if zone.get("is_high_risk_audit_scope"):
+                self.independent_audit_scope.update(b["block_id"] for b in body)
             title = first["text"].strip()
             explicit = (role == "contract_terms" and _CONTRACT_HEAD.fullmatch(canonical_format_title(title)) or
                         role == "contract_annex" and _ZONE_HEADINGS[role].fullmatch(_bare_title(title)))
             linked = (role == "contract_annex" and previous is not None and _ANNEX.fullmatch(title) and
                       all(b["block_id"] in safe_skips for b in ordered[src][previous[1] + 1:locations[first["block_id"]]]))
-            if (zone.get("reading_incomplete") or zone.get("is_high_risk_audit_scope") or
-                    first["kind"] != "paragraph" or not _readable(first, units) or not (explicit or linked)):
+            # Inclusion in an independent risk audit does not establish the
+            # role of the chapter's individual contract clauses.
+            if (zone.get("reading_incomplete") or first["kind"] != "paragraph" or
+                    not _readable(first, units) or not (explicit or linked)):
                 self.unproven.update((b["block_id"], (zone["zone_id"], first["block_id"])) for b in body)
                 continue
             chain = previous[0] if linked else first["block_id"]
@@ -186,7 +209,7 @@ class ContractOrphanRouter:
 
         def guard(keys, reason, evidence):
             for key in keys:
-                if key in self.spans:
+                if key in self.spans or key in self.unproven:
                     self.guards[key].setdefault(reason, set()).update(evidence)
 
         for row in document_map.get("structural_findings", ()):
@@ -242,20 +265,27 @@ class ContractOrphanRouter:
                     key = block["block_id"]
                     guard(self.spans[key].block_ids, "printed_heading_conflicts_with_contract_role", [key])
             for text, evidence in _source_clauses(members):
-                if _directive(text) and not _DEVIATION.search(text):
+                if len({self.spans[key] for key in evidence}) == 1 and _local_bid_directive(text):
                     guard((key for origin in evidence for key in self.spans[origin].block_ids),
                           "direct_bid_use_within_contract", evidence)
 
     def decision(self, key):
         item = self.spans.get(key)
+        audit_scope = key in self.independent_audit_scope
+        locations = lambda ids: [_position(self.blocks[k]) for k in sorted(ids, key=lambda k: self.blocks[k]["ordinal"])]
         if item is None:
             if found := self.unproven.get(key):
                 zone_id, anchor = found
-                return {"rule": VERSION, "reason": "contract_reading_or_scope_pending", "zone_id": zone_id,
+                evidence = self.guards[key]
+                if _readable(self.blocks[key], self.units) and _local_bid_directive(self.blocks[key]["text"]):
+                    evidence = {**evidence, "direct_bid_use_within_contract": {key}}
+                protected = (_readable(self.blocks[key], self.units) and _PROTECTED_BID_USE.intersection(evidence))
+                return {"rule": VERSION, "reason": ("protected_or_conflicting_response" if protected
+                                                     else "contract_reading_or_scope_pending"), "zone_id": zone_id,
                         "source_role": "unconfirmed", "source_block_ids": [key], "parent_block_ids": [anchor],
-                        "next_boundary_block_id": None,
-                        "locations": [_position(self.blocks[k]) for k in dict.fromkeys((anchor, key))],
-                        "response_evidence": {}}
+                        "independent_audit_scope": audit_scope, "next_boundary_block_id": None, "next_boundary": None,
+                        "locations": locations({anchor, key}),
+                        "response_evidence": {kind: locations(ids) for kind, ids in sorted(evidence.items())}}
             return None
         # A proved submission or an ownership conflict in the clause must
         # preserve its context. Existing standalone requirements remain on
@@ -265,22 +295,34 @@ class ContractOrphanRouter:
             for reason, ids in self.guards[member].items():
                 if reason != "existing_independent_response" or member == key:
                     conflicts[reason].update(ids)
-        locations = lambda ids: [_position(self.blocks[k]) for k in sorted(ids, key=lambda k: self.blocks[k]["ordinal"])]
         reason = "contract_review_only"
-        if conflicts:
-            reason = "protected_or_conflicting_response"
-        elif any(not _readable(self.blocks[member], self.units) for member in (*item.parent_ids, *item.block_ids)):
+        if any(not _readable(self.blocks[member], self.units) for member in (*item.parent_ids, *item.block_ids)):
             reason = "contract_reading_or_scope_pending"
         elif item.role == "numeric_role_unconfirmed":
             reason = "contract_numeric_layout_pending"
+        elif _PROTECTED_BID_USE.intersection(conflicts):
+            reason = "protected_or_conflicting_response"
+        elif conflicts:
+            reason = "contract_response_scope_pending"
+        elif item.role == "clause_parent_unconfirmed":
+            reason = "contract_clause_parent_pending"
         elif item.role == "contract_heading" and len(item.block_ids) == 1:
             reason = "contract_scope_heading_only"
         return {"rule": VERSION, "reason": reason, "zone_id": item.zone_id, "source_role": item.role,
+                "independent_audit_scope": audit_scope,
                 "source_block_ids": list(item.block_ids), "parent_block_ids": list(item.parent_ids),
                 "next_boundary_block_id": item.next_boundary,
+                "next_boundary": _position(self.blocks[item.next_boundary]) if item.next_boundary is not None else None,
                 "locations": locations(set(item.block_ids) | set(item.parent_ids)),
                 "response_evidence": {kind: locations(ids) for kind, ids in sorted(conflicts.items())}}
 
 
 def appendix_only(decision):
-    return decision and decision["reason"] in {"contract_review_only", "contract_numeric_layout_pending", "contract_scope_heading_only"}
+    return decision and decision["reason"] != "protected_or_conflicting_response"
+
+
+def appendix_without_resolver(decision):
+    # Selected audit material and unproved boundaries still take part in the
+    # independent resolver's established question batches. Ownership is final.
+    return (decision and not decision["independent_audit_scope"]
+            and decision["reason"] in {"contract_review_only", "contract_numeric_layout_pending", "contract_scope_heading_only"})

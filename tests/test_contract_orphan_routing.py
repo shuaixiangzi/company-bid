@@ -1,4 +1,4 @@
-from company_bid.contract_orphan_routing import ContractOrphanRouter, appendix_only
+from company_bid.contract_orphan_routing import ContractOrphanRouter, appendix_only, appendix_without_resolver
 from company_bid.extraction import extract_requirements
 from company_bid.format_review import retain_unplaced_findings
 from company_bid.planning import plan_bid
@@ -53,6 +53,46 @@ def test_contract_clause_context_preserves_cross_page_options_and_numeric_role()
     assert router.decision("F")["reason"] == "contract_numeric_layout_pending"
     assert router.decision("AT")["reason"] == "contract_review_only"
     assert router.decision("SIG_FIELD") is None
+
+
+def test_independent_audit_keeps_contract_scope_and_only_protects_current_bid_directive():
+    document, blocks, units = routing_source("响应文件包括投标承诺书。")
+    document["document_zones"][1]["is_high_risk_audit_scope"] = True
+    # The next clause cites a bid document only after contract signing.
+    blocks["C2"]["text"] = "1.2 投标人须随本次响应文件提交加盖印章的保函。"
+    blocks["CO"]["text"] = "1.3 乙方须在合同签订后提交投标文件副本归档。"
+    router = ContractOrphanRouter(document, blocks, units, [], [], {})
+    ordinary = router.decision("C1A")
+    assert ordinary["independent_audit_scope"] and ordinary["source_role"] == "numbered_clause"
+    assert appendix_only(ordinary) and not appendix_without_resolver(ordinary)
+    assert ordinary["parent_block_ids"] == ["C", "CH"] and ordinary["next_boundary"]["block_id"] == "C2"
+    assert router.decision("C2")["response_evidence"]["direct_bid_use_within_contract"][0]["block_id"] == "C2"
+    assert not appendix_only(router.decision("C2"))
+    assert appendix_only(router.decision("CO")) and not router.decision("CO")["response_evidence"]
+
+
+def test_invalid_article_chain_retains_excerpt_without_manufacturing_parent():
+    document, blocks, units = routing_source("响应文件包括投标承诺书。")
+    blocks["C2"]["text"] = "2.1 权属归属方式：由当事人选择。"
+    router = ContractOrphanRouter(document, blocks, units, [], [], {})
+    assert router.decision("C1A")["next_boundary"]["block_id"] == "C2"
+    pending = router.decision("C2")
+    assert pending["reason"] == "contract_clause_parent_pending" and appendix_only(pending)
+    assert pending["parent_block_ids"] == ["C"] and pending["source_block_ids"] == ["C2"]
+    assert "CH" not in router.decision("CO")["parent_block_ids"]
+
+
+def test_structural_conflict_requires_manual_review_unless_prescribed_format_is_proven():
+    document, blocks, units = routing_source("响应文件包括投标承诺书。")
+    document["structural_findings"] = [{"block_ids": ["AT"]}]
+    router = ContractOrphanRouter(document, blocks, units, [], [], {})
+    pending = router.decision("AT")
+    assert pending["reason"] == "contract_response_scope_pending" and appendix_only(pending)
+    assert pending["response_evidence"]["document_map_role_conflict"][0]["locator"] == "page[4]/AT"
+    formats = [{"citation": {"block_id": "A"}, "content_block_ids": ["AT"]}]
+    router = ContractOrphanRouter(document, blocks, units, [], formats, {})
+    protected = router.decision("AT")
+    assert not appendix_only(protected) and "planned_response_format" in protected["response_evidence"]
 
 
 def test_named_annex_and_whole_contract_have_separate_cross_chapter_evidence():
