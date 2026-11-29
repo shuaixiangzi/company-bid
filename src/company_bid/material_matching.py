@@ -107,6 +107,27 @@ _PROOF_LABELS.update({"personnel_proof_package": "人员证明资料", "performa
                       "performance_award_notice": "中标通知书", "performance_acceptance": "项目验收文件",
                       "social_insurance_proof": "社会保险证明"})
 _CERTIFICATE_KINDS = set(_CAPTIONS.values()) - {"financial_audit_report", "credit_query_screenshot"}
+_SYSTEM_CERTIFICATE_TOPICS = {
+    "质量": "quality_management_certificate",
+    "环境": "environment_management_certificate",
+    "职业健康安全": "occupational_health_safety_certificate",
+}
+
+
+def certificate_section_kinds(title: str) -> set[str]:
+    """Return allowed types for an explicitly scoped certificate heading."""
+    from .response_outline import chapter_topic
+
+    topic = chapter_topic(title)
+    kind = _TERMS.get(topic)
+    if kind in _CERTIFICATE_KINDS:
+        return {kind}
+    management_system = re.fullmatch(
+        r"(?P<subject>质量|环境|职业健康安全|企业|公司)?(?:管理)?体系认证(?:证书|证明(?:材料)?|材料)?", topic)
+    if not management_system:
+        return set()
+    subject = _SYSTEM_CERTIFICATE_TOPICS.get(management_system["subject"])
+    return {subject} if subject else set(_SYSTEM_CERTIFICATE_TOPICS.values())
 
 
 @lru_cache(maxsize=4096)
@@ -134,6 +155,12 @@ def _cached_term_hits(value: str, request_text: bool) -> tuple:
 
 def _term_hits(value: str, *, request_text: bool = False) -> list[dict]:
     return [dict(hit) for hit in _cached_term_hits(value, request_text)]
+
+
+def named_certificate_kinds(quote: str) -> set[str]:
+    return {hit["proof_kind"] for hit in _term_hits(quote, request_text=True)
+            if hit["proof_kind"] in _CERTIFICATE_KINDS
+            and hit["relation"] != "related_standard_requires_validation"}
 
 
 def _proof_type_operators(text: str, hits: list[dict]) -> list[str]:

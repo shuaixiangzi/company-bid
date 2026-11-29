@@ -6,6 +6,7 @@ import pytest
 
 from company_bid.planning import _material_match_report, plan_bid
 from company_bid.runtime import Executor, NodeSpec
+from test_batch2_depth_and_materials import inventory
 from test_planning import Context, add_unit, cite, extract, fixture, no_call, requirement, response
 
 
@@ -92,6 +93,64 @@ def test_compound_scoring_reaches_only_matching_selected_images(tmp_path):
     assert env["read_text_hits"] == []
     assert any(rid in issue["requirement_refs"] and issue["title"] == "已附证明的适用条件仍待核对"
                for issue in output["issues"])
+
+
+@pytest.mark.parametrize("organize", [False, True])
+@pytest.mark.parametrize("certificate_clause,expected_names", [
+    ("提供有效的质量管理体系认证证书。", {"质量管理体系认证证书"}),
+    ("适用的管理体系认证按有效证明评分。", set()),
+    ("持有质量管理体系认证证书、环境管理体系认证证书或职业健康安全管理体系认证证书，按相应条件得分。",
+     {"质量管理体系认证证书", "环境管理体系认证证书", "职业健康安全管理体系认证证书"}),
+])
+def test_certificate_chapter_withholds_mixed_score_performance_without_losing_its_proper_route(
+        tmp_path, organize, certificate_clause, expected_names):
+    manifest, parsed = fixture(tmp_path)
+    mixed = add_unit(parsed, "U1", "评分要求\n企业业绩：提供类似项目的合同；\n企业管理体系认证：" + certificate_clause)
+    certificates = add_unit(parsed, "U2", "2.4 企业管理体系认证")
+    certificate_proof = add_unit(parsed, "U3", "须提供有效的质量管理体系认证证书。")
+    performance = add_unit(parsed, "U4", "2.5 同类项目业绩情况一览表")
+    performance_proof = add_unit(parsed, "U5", "业绩材料：提供类似项目合同主要页。")
+    proofs = inventory(tmp_path, [
+        ("SYSTEM", "qualification_certificate", "质量管理体系认证证书", "证书名称：ISO 9001", ["证书"]),
+        ("PAST", "performance_contract", "设备巡检合同", "", ["合同首页", "签署页"]),
+    ])
+    manifest["sources"].extend({**source, "synthetic": True, "provenance": "synthetic"} for source in proofs["sources"])
+    manifest["source_roles"].update({source["source_id"]: "company_material" for source in proofs["sources"]})
+    manifest["attachments"] = [{**item, "synthetic": True} for item in proofs["attachments"]]
+    ctx = Context()
+    extracted = extract(ctx, parsed, manifest, lambda payload: response(payload, [
+        requirement(mixed, category="commercial", mode="attachment", format_status="prescribed", format_title=certificates["text"]),
+        requirement(certificate_proof, category="commercial", mode="attachment", format_status="prescribed", format_title=certificates["text"]),
+        requirement(performance_proof, category="commercial", mode="attachment", format_status="prescribed", format_title=performance["text"])], [
+        {"title": certificates["text"], "level": 1, "citation": cite(certificates),
+         "content_block_ids": [certificate_proof["block_id"]], "requirement_indices": [0, 1]},
+        {"title": performance["text"], "level": 1, "citation": cite(performance),
+         "content_block_ids": [performance_proof["block_id"]], "requirement_indices": [2]}]))
+    output = plan_bid(ctx, extracted, parsed, manifest, no_call, {"organize_response": organize})
+
+    requirement_ids = {record["text"]: record["requirement_id"] for record in output["requirements"]}
+    mixed_id = requirement_ids[mixed["text"]]
+    section_ids = {section["title"]: section["section_id"] for section in output["sections"]}
+    cert_section = section_ids[certificates["text"]]
+    performance_section = section_ids[performance["text"]]
+    assert {item["attachment_id"]: item["section_id"] for item in output["attachments"]} == {
+        "SYSTEM-1": cert_section, "PAST-1": performance_section, "PAST-2": performance_section}
+    assert all(mixed_id not in item["requirement_refs"] for item in output["attachments"])
+    warning, = [item for item in output["issues"] if item["section_id"] == cert_section and item["requirement_refs"] == [mixed_id]
+                and item["severity"] == "warning" and "证明类别与本节不符" in item["title"]]
+    certificate_names = ("质量管理体系认证证书", "环境管理体系认证证书", "职业健康安全管理体系认证证书")
+    assert {label for label in certificate_names if label in warning["reason"]} == expected_names
+    assert {label for label in certificate_names if label in warning["action"]} == expected_names
+    assert "有效期" in warning["action"] and "评分材料按原评分条件" in warning["action"]
+    assert "明确要求递交的证明" in warning["action"]
+    if not expected_names:
+        assert "按招标原文核对体系类别" in warning["action"]
+    report = next(item for item in ctx.captures["n3-planning-report"]["attachments"] if item["requirement_id"] == mixed_id)
+    withheld, = report["matching_policy"]["section_placement_review"]["withheld_groups"]
+    assert report["matching_policy"]["section_placement_review"]["issue_id"] == warning["issue_id"]
+    assert report["status"] == "placement_pending" and report["selected_ids"] == []
+    assert withheld == {"group_id": "PAST", "proof_kind": "performance_contract",
+                        "attachment_ids": ["PAST-1", "PAST-2"], "source_refs": ["source-PAST-1", "source-PAST-2"]}
 
 
 @pytest.mark.parametrize("organize", [False, True])

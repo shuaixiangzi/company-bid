@@ -29,7 +29,8 @@ from .extraction import (
     SCORING_ROW_SOURCE_CONFIG_KEY,
 )
 from .table_continuations import build_table_continuations, build_table_row_catalog
-from .preparation_rules import preparation_rule, manual_signing_submission, proof_compilation
+from .preparation_rules import (preparation_rule, manual_signing_submission, proof_compilation,
+                                bidder_deposit_payment_cell)
 from .signing_review import signing_exemption_clauses
 from .source_format_contracts import negative_fill_instruction
 from .plan_component_controls import collect_plan_controls, component_targets
@@ -138,6 +139,28 @@ def _response_writing_control(requirement: dict, blocks: dict, *, safe_skips=Non
     return rule
 
 
+def _deposit_payment_writing_scope(requirement, blocks):
+    if (requirement["category"] != "technical" or requirement["response_mode"] != "writing"
+            or requirement["format_status"] != "not_prescribed" or requirement.get("format_title")
+            or len(requirement["citations"]) != 1):
+        return None
+    original = requirement["citations"][0]
+    block = blocks[original["block_id"]]
+    if (original["basis"] != "table_rows_tsv_v1" or block.get("origin") != "native"
+            or block.get("read_disposition") or block["kind"] != "table"
+            or original["quote"] != block["text"] or requirement["text"] != block["text"]):
+        return None
+    candidates = [(row, col, cell) for row, cells in enumerate(block["rows"]) for col, cell in enumerate(cells)
+                  if bidder_deposit_payment_cell(cell) and block["text"].count(cell) == 1]
+    if len(candidates) != 1:
+        return None
+    row, col, quote = candidates[0]
+    citation = _citation({**{key: block[key] for key in ("block_id", "source_id", "locator")}, "quote": quote}, blocks)
+    if citation["cell_refs"] != [{"row": row, "column": col}]:
+        return None
+    return citation
+
+
 def _material_match_report(ctx, requirements: list, manifest: dict, parsed: dict, *, recall_settings=None, recall_handled=None) -> dict:
     """Persist one shared inventory and independently resumable query results.
 
@@ -203,18 +226,56 @@ def _material_match_report(ctx, requirements: list, manifest: dict, parsed: dict
     return report
 
 
-def _attachment_candidates(detail: dict, attachments: list, material_report: dict) -> tuple[list, dict]:
+def _attachment_candidates(detail: dict, attachments: list, material_report: dict, *, section_title: str = "") -> tuple[list, dict]:
     """Consume only the shared source-bound matcher's assembly decisions."""
+    from .material_matching import certificate_section_kinds
+
     rid = detail["requirement_id"]
     query = next((row for row in material_report["proof_queries"] if row["requirement_id"] == rid), None)
-    allowed = list(dict.fromkeys(aid for row in material_report["assembly_candidates"] if row["requirement_id"] == rid
-                                 for aid in row["attachment_ids"]))
+    candidates = [row for row in material_report["assembly_candidates"] if row["requirement_id"] == rid]
+    accepted = candidates
+    allowed_kinds = certificate_section_kinds(section_title)
+    withheld = []
+    if allowed_kinds:
+        groups = {group["group_id"]: group for group in material_report["proof_groups"]}
+        accepted = []
+        for row in candidates:
+            group = groups.get(row["group_id"], {})
+            kind = group.get("proof_kind")
+            if kind in allowed_kinds and kind == row["basis"].get("proof_kind"):
+                accepted.append(row)
+            else:
+                withheld.append({"group_id": row["group_id"], "proof_kind": kind,
+                                 "attachment_ids": list(row["attachment_ids"]), "source_refs": list(row["source_refs"])})
+    allowed = list(dict.fromkeys(aid for row in accepted for aid in row["attachment_ids"]))
     by_id = {item["attachment_id"]: item for item in attachments}
     policy = {"rule": "unified_source_bound_material_match", "matching_version": material_report["matching_version"],
               "query_status": query["status"] if query else "not_searched",
               "request": copy.deepcopy(query["request"]) if query else None,
               "eligibility_status": "not_determined", "query": copy.deepcopy(query)}
+    if withheld:
+        policy["section_placement_review"] = {"status": "proof_kind_incompatible_with_certificate_section",
+                                              "allowed_proof_kinds": sorted(allowed_kinds), "withheld_groups": withheld}
     return [by_id[aid] for aid in allowed if aid in by_id], policy
+
+
+def _certificate_placement_names(detail, blocks, allowed_kinds):
+    from .material_matching import _PROOF_LABELS, named_certificate_kinds
+
+    named = set()
+    for citation in detail["citations"]:
+        quoted = citation["quote"]
+        members = [blocks[key] for key in citation.get("block_ids") or [citation["block_id"]]]
+        if any(block["kind"] == "table" for block in members):
+            # Only complete native rows inside the bound quote may supply names.
+            excerpts = ["\t".join(row) for block in members if block["kind"] == "table"
+                        and block.get("origin") == "native" and not block.get("read_disposition")
+                        for row in block["rows"] if "\t".join(row) in quoted]
+        else:
+            excerpts = [quoted]
+        for excerpt in excerpts:
+            named.update(named_certificate_kinds(excerpt) & allowed_kinds)
+    return "、".join(_PROOF_LABELS[kind] for kind in sorted(named))
 
 
 def _mount_supplemental_certificates(sections, requirements, inventory, material_report, attachments, issue):
@@ -2477,6 +2538,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         prescribed_cover_section_id = None
         table_owners, attachment_owners, section_formats = {}, {}, {}
         placements, table_reports, attachment_reports = [], [], []
+        withheld_proof_routes = set()
         deferred_table_issues = []
         writing_space_reports = []
         instruction_omissions = []
@@ -2531,6 +2593,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                           "SOURCE_CONTEXT_DERIVATION_AMBIGUOUS")
                     context_derivations[rid] = derivation
 
+        deposit_routes, deposit_requirements = {}, {}
         for raw in planned_requirements:
             citations = raw.get("citations", [])
             _fail(not citations or any(c["quote"] != raw["text"] for c in citations), "REQUIREMENT_CITATION_MISMATCH")
@@ -2558,6 +2621,19 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             # planning view adopts a separately captured source resolution.
             details[raw["requirement_id"]] = ({**raw, "format_status": "prescribed"} if any(
                 item["requirement_id"] == raw["requirement_id"] for item in remote_format_resolutions) else raw)
+            if (degrade and (payment := _deposit_payment_writing_scope(details[raw["requirement_id"]], blocks))
+                    and source_map[payment["source_id"]]["kind"] == "tender"):
+                payment_ref = scoped_source(payment)
+                payment_id = _id("R-PREP-", ["bidder_deposit_payment", payment_ref])
+                if payment_id not in deposit_requirements:
+                    deposit_requirements[payment_id] = {**requirement, "requirement_id": payment_id,
+                        "text": payment["quote"], "category": "procedure", "response_mode": "procedure",
+                        "source_refs": [payment_ref], "source_contexts": []}
+                    details[payment_id] = {**raw, "requirement_id": payment_id, "text": payment["quote"],
+                        "category": "procedure", "response_mode": "procedure", "citations": [payment],
+                        "required_fact_labels": [], "attachment_keywords": [], "reference_keywords": []}
+                deposit_routes[raw["requirement_id"]] = payment_id
+        requirements.extend(deposit_requirements.values())
 
         term_review_refs = bid_term_review_requirements(requirements) if polish_forms else {}
         composition_checks, technical_reference_checks = {}, {}
@@ -2596,6 +2672,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             if requirement["response_mode"] != "procedure":
                 continue
             review_actions.append(base_review_action(requirement))
+            if requirement["requirement_id"] in deposit_requirements:
+                review_actions[-1]["instruction"] = (
+                    "按招标原件核对保证金金额和可选方式，完成所选方式的办理，"
+                    "将对应凭证编入招标指定位置并复核到账或保函状态。金额、方式及办理结果须由经办人确认。")
             rule = source_rules.get(requirement["requirement_id"])
             if rule:
                 action = review_actions[-1]
@@ -2926,7 +3006,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     contract_sections[key] = section
                 grouping = {"rule": "same_proven_contract_scope", "scope": guarded[0]["scope"],
                             "source_proof_sha256s": sorted({item["source_proof_sha256"] for item in guarded})}
-            elif (not guarded and rid not in writing_controls and rid not in global_control_ids and
+            elif (not guarded and rid not in writing_controls and rid not in deposit_routes and rid not in global_control_ids and
                     requirement["category"] == "technical" and requirement["response_mode"] == "writing" and
                     requirement["format_status"] == "not_prescribed" and not requirement.get("format_title")):
                 candidates = [(chapter, evidence) for chapter in planned_formats
@@ -2953,6 +3033,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             assigned.add(rid)
             if requirement["response_mode"] == "procedure" and not guarded:
                 section["render_body"] = False
+
+        for rid, payment in deposit_requirements.items():
+            section = new_section(rid, "投标保证金办理", [rid], source_refs=payment["source_refs"])
+            section["render_body"] = False
+            section["document_role"] = "review"
 
         for section in sections:
             for rid in section["requirement_refs"]:
@@ -3056,6 +3141,24 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         "rule": writing_controls[rid], "issue_id": marker, "writing_unit_ids": [],
                         "source_refs": original["source_refs"], "satisfaction_status": "not_determined"})
                     continue
+                if rid in deposit_routes:
+                    payment_id = deposit_routes[rid]
+                    original = next(item for item in requirements if item["requirement_id"] == rid)
+                    section["fixed_content"].append({"kind": "paragraph", "text": detail["text"],
+                                                     "source_refs": original["source_refs"]})
+                    section["nonwriting_requirement_refs"].append(rid)
+                    if section["section_id"] == _id("SEC-", rid):
+                        section["title"] = "保证金办理及相邻原文范围待核"
+                        section["document_role"] = "review"
+                    marker = issue(section, [rid], "保证金及相邻原文范围待核",
+                        "保证金办理已单独按原单元格落位。同一引文还包含其他表内内容，适用范围和响应去向待逐项核对。",
+                        "在经办清单核对保证金要求；按原表行逐项核对其余条款的技术响应、资格证明和递交去向。")
+                    next(item for item in issues if item["issue_id"] == marker)["severity"] = "warning"
+                    writing_control_handling.append({"requirement_id": rid, "section_id": section["section_id"],
+                        "rule": "bidder_deposit_payment", "issue_id": marker, "writing_unit_ids": [],
+                        "payment_requirement_id": payment_id, "source_refs": deposit_requirements[payment_id]["source_refs"],
+                        "satisfaction_status": "not_determined"})
+                    continue
                 if rid.startswith("R-FORM-") or detail["response_mode"] == "procedure" or (
                         rid in section["nonwriting_requirement_refs"] and any(chapter.get("document_map_role") == "self_authored_commitment"
                             and _id("SEC-", chapter["format_id"]) == section["section_id"] for chapter in planned_formats)):
@@ -3130,7 +3233,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                                      "source_refs": requirement["source_refs"]})
                     adopt_facts_or_mark_missing(section, rid, detail)
                 elif mode == "attachment":
-                    matches, matching_policy = _attachment_candidates(detail, manifest.get("attachments", []), material_report)
+                    matches, matching_policy = _attachment_candidates(detail, manifest.get("attachments", []),
+                                                                     material_report, section_title=section["title"])
+                    placement_review = matching_policy.get("section_placement_review")
                     def proof_group(item):
                         return ("bundle", item["bundle_id"]) if item.get("bundle_id") else ("single", item["attachment_id"])
                     bundle_keys = {proof_group(item) for item in matches}
@@ -3144,14 +3249,31 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     unavailable = query.get("unavailable_required_details", [])
                     unavailable_reason = "".join("已找到但暂不能装配的候选：" + item["label"] + "。" +
                         "".join(item["reasons"]) for item in unavailable)
-                    attachment_reports.append({"requirement_id": rid, "status": "partial" if matches and (missing_labels or ambiguous_labels or unavailable)
-                                               else "matched" if matches else "ambiguous" if ambiguous_labels else "no_match",
+                    attachment_reports.append({"requirement_id": rid, "status": "partial" if matches and (missing_labels or ambiguous_labels or unavailable or placement_review)
+                                               else "matched" if matches else "placement_pending" if placement_review
+                                               else "ambiguous" if ambiguous_labels else "no_match",
                                                "matching_policy": matching_policy,
                                                "candidate_ids": [item["attachment_id"] for item in related],
                                                "selected_ids": [item["attachment_id"] for item in matches],
                                                "candidate_bundle_ids": [identity for _, identity in sorted(related_groups)],
                                                "candidate_groups": [{"kind": kind, "identity": identity} for kind, identity in sorted(related_groups)],
                                                "scope": "冻结证明附件匹配；不构成额外资格或公司主体核验"})
+                    if placement_review:
+                        from .material_matching import _PROOF_LABELS
+
+                        blocked = placement_review["withheld_groups"]
+                        withheld_proof_routes.update((rid, row["group_id"]) for row in blocked)
+                        labels = "、".join(dict.fromkeys(_PROOF_LABELS.get(row["proof_kind"], "类别待核") for row in blocked))
+                        expected = _certificate_placement_names(detail, blocks, set(placement_review["allowed_proof_kinds"]))
+                        scope = f"本条原文列有{expected}。" if expected else "本节适用的具体证明类别待查招标原文。"
+                        action = (f"核对{expected}的适用条件及有效期。" if expected else
+                                  "按招标原文核对体系类别、适用条件及有效期。")
+                        marker = issue(section, [rid], "证明类别与本节不符，落位待核",
+                            f"{scope}已选资料中有{len(blocked)}组{labels}，未放入本节，原件及来源仍可回查。",
+                            action + "评分材料按原评分条件准备，原文明确要求递交的证明按该要求办理。"
+                            "其他候选经相应要求独立匹配后再放入对应章节。")
+                        next(item for item in issues if item["issue_id"] == marker)["severity"] = "warning"
+                        placement_review.update(section_id=section["section_id"], issue_id=marker)
                     if matches:
                         # Distinct required proof kinds can each contribute a
                         # complete package. Competing candidates within one
@@ -3187,6 +3309,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                             reason += unavailable_reason
                             issue(section, [rid], "本条证明材料尚未配齐", reason,
                                   "补充缺失证明或明确候选；已附部分材料不代表本条全部要求已满足。")
+                    elif placement_review:
+                        continue
                     elif (matching_policy["request"] or {}).get("rule") == "negative_proof_instruction_not_searched":
                         # The source explicitly says no proof is required. It
                         # remains traceable, but is not a missing company file.
@@ -3618,13 +3742,18 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         requirement["response_mode"] = "procedure"
                         details[rid] = {**details[rid], "response_mode": "procedure"}
                         review_actions.append(base_review_action(requirement))
+            # The organizer can mount additional candidates. Do not remount a
+            # rejected requirement/group pair or remove it from the source report.
+            placement_material_report = {**material_report, "assembly_candidates": [
+                row for row in material_report["assembly_candidates"]
+                if (row["requirement_id"], row["group_id"]) not in withheld_proof_routes]}
             response_organization = organize_response(sections, requirements, details, planned_formats, blocks,
-                issues, attachments, manifest, material_report, preserve_grounded=degrade,
+                issues, attachments, manifest, placement_material_report, preserve_grounded=degrade,
                 unresolved_response_refs=degraded_requirements | pending_response_bodies,
                 rule_source_refs=rule_source_refs, preserved_format_headings=preserved_format_headings,
                 preserved_review_sections=contract_review_section_ids)
             response_organization["supplemental_certificate_routes"] = _mount_supplemental_certificates(
-                sections, requirements, manifest.get("attachments", []), material_report, attachments, issue)
+                sections, requirements, manifest.get("attachments", []), placement_material_report, attachments, issue)
             response_organization["source_review_placements"] = source_review_placements
             placements = [{"requirement_id": rid, "section_id": section["section_id"],
                 "response_mode": details[rid]["response_mode"], "render_body": section["render_body"],

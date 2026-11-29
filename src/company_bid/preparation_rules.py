@@ -48,3 +48,13 @@ def proof_compilation(text: str) -> bool:
     performance = (_ITEM + r"\s*(?:项目)?业绩[（(](?:包含|含)(?:有效)?(?:业绩)?证明文件汇总[，,]如"
                    r"[^。；;！？!?\r\n]{1,80}[）)][（(]如有[）)][。.]?")
     return bool(re.fullmatch(plain, value) or re.fullmatch(performance, value))
+
+
+def bidder_deposit_payment_cell(text: str) -> bool:
+    """Recognize an intact pre-submission guarantee procedure in a native cell."""
+    value = re.sub(r"\s+", "", text)
+    return bool(
+        re.match(r"(?:方式[一二三四1-4][:：](?:纸质|电子)?(?:保函|银行转账)|(?:投标|响应|磋商)保证金)", value)
+        and re.search(r"(?:保函办理|保证金缴纳)凭证[^。；]{0,60}(?:投标|响应|资格证明)文件", value)
+        and re.search(r"未按[^。；]{0,25}缴纳(?:投标|响应|磋商)保证金[^。；]{0,25}(?:无效|否决)[。.]?$", value)
+    )

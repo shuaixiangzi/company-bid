@@ -89,6 +89,51 @@ def planned(tmp_path, **options):
     return result, ctx, (manifest, parsed, extracted)
 
 
+@pytest.mark.parametrize("is_deposit", [True, False])
+def test_native_pre_submission_payment_is_a_pending_action_with_adjacent_source_preserved(tmp_path, is_deposit):
+    manifest, parsed = fixture(tmp_path)
+    parsed["documents"][0]["format"] = "pdf"
+    cell = ("方式一：电子保函。将保函办理凭证附入响应文件。保证金金额：3500元。"
+            "未按规定缴纳响应保证金的投标无效。") if is_deposit else (
+            "方式一：单段流水施工。建立材料台账并按实测结果控制工序，"
+            "对检测不合格的工序复测和整改。")
+    technical = "验收需核对地面平整度，并按规定完成扬尘治理。"
+    grid = native_grid(parsed, "GRID", [["", cell], ["10", technical]], page=1)
+
+    def call(ctx, task, unit, payload, validate):
+        return validate({"window_id": payload["window"]["window_id"],
+                         "processing_declaration": "processed_not_semantically_accepted",
+                         "unresolved_block_ids": [], "format_chapters": [], "format_status": "none_verified",
+                         "requirements": [{"citation": selected(grid), "category": "technical",
+                                           "response_mode": "writing", "format_status": "not_prescribed"}]})
+
+    extracted = extract_requirements(Context(), parsed, manifest, call, {})
+    before = copy.deepcopy(extracted)
+    ctx = Context()
+    ctx.execution_config = {"run_purpose": "default_automatic_chain"}
+    result = PreparedBid.model_validate(plan_bid(ctx, extracted, parsed, manifest, no_call, {}))
+    assert extracted == before
+    original, = extracted["requirements"]
+    owners = [section for section in result.sections if original["requirement_id"] in section.requirement_refs]
+    if not is_deposit:
+        assert any(section.writing_tasks for section in owners)
+        assert not result.review_actions
+        return
+
+    assert not any(section.writing_tasks for section in owners)
+    handling, = ctx.captures["n3-outline-grouping"]["writing_controls"]
+    owner, = [section for section in owners if section.section_id == handling["section_id"]]
+    assert owner.document_role == "review"
+    assert owner.fixed_content[0].text == original["text"]
+    action, = result.review_actions
+    assert action.status == "pending_manual"
+    assert action.source_requirement == cell and technical not in action.source_requirement
+    source, = [item for item in result.sources if item.source_id == action.source_refs[0]]
+    assert "cells=r0c1" in source.locator
+    residual, = [item for item in result.issues if item.issue_id == handling["issue_id"]]
+    assert residual.severity == "warning" and technical in residual.source_requirement
+
+
 def test_eight_components_have_visible_individual_pending_handlers_and_immutable_n2(tmp_path):
     manifest, parsed, extracted = source_case(tmp_path, duplicate=True)
     before = copy.deepcopy((manifest, parsed, extracted))
