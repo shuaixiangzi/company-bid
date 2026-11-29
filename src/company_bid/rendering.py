@@ -1496,6 +1496,13 @@ def _render_proposal_diagrams(document, style, diagrams):
     page = document.sections[-1]
     text_width = page.page_width.pt - page.left_margin.pt - page.right_margin.pt
     for caption, renderer, labels, options in diagrams:
+        if progress := options.get("_editable_progress"):
+            table, note = progress
+            _plain(document, note, style, keep_next=True)
+            _plain(document, "T0 为原文约定的起算事件。按日历日填写各阶段起止、历时和并行或衔接，核对招标要求的终点是否在总工期内。",
+                   style, keep_next=True)
+            _render_table(document, table, {}, style)
+            continue
         png = renderer(labels, **{key: value for key, value in options.items() if key != "_after_block"})
         paragraph = _plain(document, "", style, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
         paragraph.paragraph_format.space_before = Pt(6)
@@ -2460,9 +2467,9 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, 
         "issues": [issue for issue in package.issues if issue.issue_id not in cleared]})
 
 
-def _render_bid(package):
+def _render_bid(package, *, high_risk_findings=()):
     from .prescribed_self_check import prescribed_self_checks, self_check_false_slot_issues
-    from .proposal_diagrams import select_bid_diagrams
+    from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
 
     from .slots import structural_total_slots
@@ -2519,6 +2526,7 @@ def _render_bid(package):
     record_samples = _bid_record_samples(body_sections, package.requirements, sources)
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables, proof_rows)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
+    use_editable_progress_table(package, sources, diagrams, high_risk_findings)
     landscape_tables, paste_areas, signing_lines = prescribed_response_tables(body_sections, sources)
     table_page = None
     from .response_outline import REVIEW_ONLY_HEADINGS, technical_appendix_number
@@ -2858,7 +2866,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     try:
         with tempfile.TemporaryDirectory(prefix=".render-", dir=output_dir) as staging:
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
-            bid = _render_bid(package)
+            bid = _render_bid(package, high_risk_findings=high_risk_findings)
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)

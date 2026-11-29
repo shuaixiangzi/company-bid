@@ -1,7 +1,11 @@
 from types import SimpleNamespace
 
-from company_bid.models import HeadingBlock, ListBlock, ParagraphBlock, Section, TableBlock, TableCell, TableSpec
-from company_bid.proposal_diagrams import section_diagram_specs, select_bid_diagrams
+from docx import Document
+import pytest
+
+from company_bid.models import DocumentStyle, HeadingBlock, ListBlock, ParagraphBlock, Section, TableBlock, TableCell, TableSpec
+from company_bid.proposal_diagrams import section_diagram_specs, select_bid_diagrams, use_editable_progress_table
+from company_bid.rendering import _render_proposal_diagrams
 
 
 def _table(table_id, title, columns, rows, *, proposal_note="拟定"):
@@ -77,3 +81,47 @@ def test_schedule_preserves_type_of_written_start_instruction():
     ])
     spec, = section_diagram_specs(section, schedule_sources=["工期自书面开工通知之日起计算。"])
     assert spec[-1] == {"_after_block": 0, "start_anchor": "D0（书面开工通知）"}
+
+
+@pytest.mark.parametrize("condition", ["confirmed", "no_finding", "different_tender", "another_duration",
+                                       "alternative_in_row", "existing_timing_table"])
+def test_use_relative_schedule_only_with_one_tender_deadline_and_draft_phases(condition):
+    scope = {"source_id": "original", "source_sha256": "sha", "locator": "pdf/page[5]/table[0]",
+             "block_id": "TERM", "page": 5, "row": 2}
+    source = SimpleNamespace(kind="tender", provenance="original", synthetic=False, sha256="sha", path="tender.pdf")
+    sources = {"original": source, "source": SimpleNamespace(**source.__dict__, source_id="source",
+               locator=scope["locator"] + "; basis=table_rows_tsv_v1")}
+    values = ["完工期", "合同签订生效后", "45", "日历天", "内完成", "竣工验收"]
+    req = SimpleNamespace(requirement_id="R", text="2\t" + "\t".join(values), source_refs=["source"])
+    finding = {"risk_type": "business_completion_deadline", "requirement_refs": ["R"],
+               "structured_source": {"basis": "hard_business", "row_anchor": {"block_id": "TERM", "row": 2},
+                   "completion_deadline": {"trigger": "合同签订生效后", "duration": "45日历天", "finish": "完成竣工验收"}},
+               "locations": [{**scope, "column": column, "quote": value} for column, value in enumerate(values)]}
+    block = _table("P", "施工进度安排", ["阶段", "控制点"], [
+        ("施工准备", "范围和作业许可"), ("竣工预验收", "完成整改并备齐验收资料")])
+    section = Section(section_id="S", title="施工进度计划", requirement_refs=["R"], blocks=[block])
+    package = SimpleNamespace(project=SimpleNamespace(source_refs=["source"]), requirements=[req], sections=[section])
+    findings = [finding]
+    if condition == "no_finding":
+        findings = []
+    elif condition == "different_tender":
+        sources["source"].path = "another-tender.pdf"
+    elif condition == "another_duration":
+        package.requirements.append(SimpleNamespace(requirement_id="R2", text="计划工期：60日历天", source_refs=["source"]))
+    elif condition == "alternative_in_row":
+        req.text += "；另一个标段的工期为60日历天"
+    elif condition == "existing_timing_table":
+        section.blocks.append(_table("T", "进度计划表", ["阶段", "开始日期", "完成日期"], [("施工准备", "", "")]))
+    diagrams = select_bid_diagrams([section], sources, package.requirements)
+    use_editable_progress_table(package, sources, diagrams, findings)
+    _, _, _, options = diagrams["S"][0]
+    if condition != "confirmed":
+        assert "_editable_progress" not in options
+        return
+    document = Document()
+    _render_proposal_diagrams(document, DocumentStyle(), diagrams["S"])
+    assert len(document.tables) == 1 and len(document.inline_shapes) == 0
+    assert document.paragraphs[0].text == "招标原件第5页完工期：合同签订生效后45日历天内完成竣工验收。"
+    cells = document.tables[0]
+    assert [cell.text for cell in cells.rows[1].cells] == ["施工准备", "范围和作业许可", "待填", "待填", "待填", "待确认"]
+    assert [cell.text for cell in cells.rows[-1].cells] == ["招标要求终点", "完成竣工验收", "待填", "待填", "待填", "待确认"]

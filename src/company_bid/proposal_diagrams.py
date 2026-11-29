@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .models import HeadingBlock, ListBlock, ParagraphBlock, TableBlock
+from .models import HeadingBlock, ListBlock, ParagraphBlock, TableBlock, TableCell, TableSpec
 
 
 _SIZE = (1800, 1050)
@@ -59,6 +59,10 @@ _SITE_SCHEMATIC = (
 SITE_LAYOUT_NOTE = "说明：施工总平面布置示意图，进场后结合现场踏勘实测优化"
 _SOURCE_DURATION = re.compile(r"^\s*(?:招标|要求|计划)?工期[：:]\s*(\d{1,4}\s*(?:个)?(?:日历天|工作日|月|天|日))\s*[。；;]?\s*$",
                               re.M)
+_COMPLETION_REQUIREMENT = re.compile(r"^(?:\d+[.、]?)?(?:计划|项目|施工|合同|招标|要求)?(?:完工期|竣工期|工期|施工期限)(?:要求)?[：:]?(.*)$")
+_COMPLETION_RANGE = re.compile(r"\d+(?:个)?(?:日历[日天]|工作日|日|天|月)")
+_PLAN_START = re.compile(r"开始(?:时间|日期|日)|起始(?:时间|日期|日)|计划开始|相对开始")
+_PLAN_END = re.compile(r"(?:结束|完成|完工)(?:时间|日期|日)|计划完成|相对完成")
 
 
 @lru_cache(maxsize=16)
@@ -457,3 +461,101 @@ def select_bid_diagrams(sections, sources, requirements=()):
     for _, section_id, caption, renderer, labels, options in best.values():
         selected.setdefault(section_id, []).append((caption, renderer, labels, options))
     return selected
+
+
+def _same_tender_completion(package, sources, findings):
+    relevant = [item for item in findings if item.get("risk_type") == "business_completion_deadline"]
+    if len(relevant) != 1:
+        return None
+    finding = relevant[0]
+    evidence = finding.get("structured_source") or {}
+    term = evidence.get("completion_deadline") or {}
+    trigger, duration, finish = (term.get(name, "") for name in ("trigger", "duration", "finish"))
+    if not (trigger and finish and re.fullmatch(r"[1-9]\d{0,3}日历[日天]", duration)):
+        return None
+    positions = finding.get("locations", ())
+    keys = ("source_id", "source_sha256", "locator", "page", "block_id", "row")
+    scope = {tuple(position.get(key) for key in keys) for position in positions}
+    if len(scope) != 1:
+        return None
+    source_id, source_hash, locator, page, block_id, row = scope.pop()
+    source = sources.get(source_id)
+    anchor = evidence.get("row_anchor") or {}
+    project_origins = {(sources[ref].path, sources[ref].sha256) for ref in package.project.source_refs
+                       if sources[ref].kind == "tender" and sources[ref].provenance == "original"}
+    if (evidence.get("basis") != "hard_business" or not source or source.kind != "tender"
+            or source.provenance != "original" or source.synthetic or source.sha256 != source_hash
+            or project_origins != {(source.path, source.sha256)} or not isinstance(page, int) or page < 1
+            or not isinstance(row, int) or anchor.get("block_id") != block_id or anchor.get("row") != row):
+        return None
+
+    def compact(value):
+        return re.sub(r"\s+", "", value).rstrip("。；;")
+
+    columns = [position.get("column") for position in positions]
+    if not all(isinstance(column, int) for column in columns) or len(set(columns)) != len(columns):
+        return None
+    original_row = compact("".join(position.get("quote", "") for position in sorted(positions, key=lambda item: item["column"])))
+    expected = _COMPLETION_REQUIREMENT.fullmatch(original_row)
+    if not expected or not all(value in expected[1] for value in (trigger, duration)) or not expected[1].endswith(finish):
+        return None
+    requirement_refs = set(finding.get("requirement_refs", ()))
+    aligned_source_refs = set()
+    declared_terms = set()
+    for requirement in package.requirements:
+        refs = [sources[ref] for ref in requirement.source_refs]
+        if not refs or any(ref.kind != "tender" or ref.provenance != "original" for ref in refs):
+            continue
+        for line in requirement.text.splitlines():
+            candidate = _COMPLETION_REQUIREMENT.fullmatch(compact(line))
+            if not candidate or not _COMPLETION_RANGE.search(candidate[1]):
+                continue
+            declared_terms.add(candidate[1])
+            if candidate[1] == expected[1] and requirement.requirement_id in requirement_refs:
+                aligned_source_refs.update(ref.source_id for ref in refs if ref.path == source.path and ref.sha256 == source_hash
+                                           and ref.locator.split(";", 1)[0] == locator)
+    if declared_terms != {expected[1]} or not aligned_source_refs:
+        return None
+    return f"招标原件第{page}页完工期：{expected[1]}。", finish, sorted(aligned_source_refs)
+
+
+def use_editable_progress_table(package, sources, diagrams, findings):
+    """Use the selected, source-linked phase table without allocating days."""
+    completion = _same_tender_completion(package, sources, findings)
+    if not completion:
+        return
+    note, finish, completion_refs = completion
+    sections = {section.section_id: section for section in package.sections}
+    for section_id, items in diagrams.items():
+        section = sections[section_id]
+        for _, renderer, labels, options in items:
+            if renderer is not render_schedule_gantt_png or section.native_format is not None:
+                continue
+            if any(isinstance(block, TableBlock) and any(_PLAN_START.search(column) for column in block.table.columns)
+                   and any(_PLAN_END.search(column) for column in block.table.columns) for block in section.blocks):
+                continue
+            anchor = options["_after_block"]
+            block = section.blocks[anchor] if 0 <= anchor < len(section.blocks) else None
+            if not isinstance(block, TableBlock) or not block.table.proposal_note or block.table.merges:
+                continue
+            draft = block.table
+            phases = [i for i, column in enumerate(draft.columns) if any(
+                re.fullmatch(_PHASE_COLUMNS, value.strip()) for value in re.split(r"[/／、|]", column))]
+            controls = [i for i, column in enumerate(draft.columns) if column in {"控制点", "检查对象", "检查或验收判据", "完成条件"}]
+            if len(phases) != 1 or not controls:
+                continue
+            values = {label: row[controls[0]].text for row in draft.rows
+                      if (label := _phase_label(row[phases[0]].text, _SCHEDULE)) in labels}
+            if set(values) != set(labels) or not all(values.values()):
+                continue
+            proposed_rows = [(label, values[label]) for label in labels]
+            if finish not in labels and finish.removeprefix("完成") not in labels:
+                proposed_rows.append(("招标要求终点", finish))
+            table = TableSpec(table_id="N6-RELATIVE-" + draft.table_id, section_id=section_id,
+                title="相对进度安排表（拟定，阶段时间待填）",
+                columns=["阶段或工序", draft.columns[controls[0]], "开始（T0+日）", "完成（T0+日）", "历时（日）", "并行或衔接"],
+                rows=[[TableCell(text=value) for value in (label, control, "待填", "待填", "待填", "待确认")]
+                      for label, control in proposed_rows], column_widths=[1.15, 2.15, 0.85, 0.85, 0.8, 1.05],
+                source_refs=list(dict.fromkeys([*draft.source_refs, *completion_refs])),
+                requirement_refs=draft.requirement_refs, proposal_note="拟定")
+            options["_editable_progress"] = table, note
