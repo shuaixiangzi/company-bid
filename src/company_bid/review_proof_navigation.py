@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass
+
+from docx.text.paragraph import Paragraph
+
+from .models import Attachment
 
 
 _LEGAL_PROOF = re.compile(r"营业执照|事业单位法人证书")
@@ -15,6 +20,18 @@ _NON_PROOF = re.compile(r"样[张表例稿]|示例|模板|目录|(?:申请|续�
 _LEVEL = re.compile(r"(?:特|[一二三四壹贰叁肆甲乙丙丁])级")
 _NEGATED = re.compile(r"无需|无须|不必|不用|可免|豁免|免(?:于|予)?(?:交|附|提交|提供)|可不|不需要|不具有|"
                       r"未(?:取得|获得?|持有|附|提交|提供)|不(?:要求|得)(?:具有|持有|提交|提供|附)")
+_PERFORMANCE_FACTOR = re.compile(r"(?:(?:投标单位|投标人|响应人|供应商|企业|公司|类似项目)的?)?业绩(?:要求|情况|证明|材料|评分)?")
+_AUDIT_FACTOR = re.compile(r"财务(?:要求|状况|能力|报告|审计)|(?:财务)?审计报告")
+_PERFORMANCE_RULE = re.compile(r"业绩|合同|验收|类似项目|中标通知书")
+_AUDIT_RULE = re.compile(r"(?:审计的)?财务(?:会计)?报告|审计报告|资产负债表|现金流量表|利润表")
+_PROOF_INDEX_TITLES = {"financial_audit": "财务审计证明页索引", "performance_contract": "业绩证明页索引"}
+
+
+@dataclass(frozen=True)
+class MountedPage:
+    attachment: Attachment
+    role: str
+    paragraph: Paragraph
 
 
 def _key(text):
@@ -138,3 +155,69 @@ def mounted_company_proofs(factors, row_sources, mounted, sources, company_name)
             matches.setdefault(name, {})[attachment.attachment_id] = paragraph
     # Distinct bundles for the same name require a choice by the reviewer.
     return [(name, next(iter(pages.values()))) for name, pages in matches.items() if len(pages) == 1]
+
+
+def proof_index_kind(factors, row_sources):
+    """Identify an explicit company proof row, independently of any candidate."""
+    factor = _key("".join(factors))
+    criteria = [_key(text) for _, text in row_sources]
+    if _OTHER_ENTITY.search(factor) or any(_OTHER_ENTITY.search(text) or _NEGATED.search(text) for text in criteria):
+        return None
+    if _AUDIT_FACTOR.fullmatch(factor) and any(_AUDIT_RULE.search(text) for text in criteria):
+        return "financial_audit"
+    if _PERFORMANCE_FACTOR.fullmatch(factor) and any(_PERFORMANCE_RULE.search(text) for text in criteria):
+        return "performance_contract"
+    return None
+
+
+def mounted_proof_indexes(mounted, sources):
+    """Inventory audit and contract proof pages actually embedded in the bid."""
+    from .rendering import _audit_page, _attachment_group
+    from .review_document import _performance_page_label
+
+    indexes = {}
+    seen = set()
+    for attachment, paragraph in mounted:
+        if attachment.synthetic or attachment.attachment_id in seen or _NON_PROOF.search(attachment.title):
+            continue
+        direct = {ref: sources[ref] for ref in attachment.source_refs if
+                  sources[ref].sha256 == attachment.sha256 and sources[ref].path == attachment.path}
+        categories = {source.library_category for source in direct.values()}
+        if len(categories) != 1 or any(source.synthetic or source.kind not in {"company_material", "attachment"} or
+                source.provenance not in {"original", "user_authorized_fact", "derived_from_bid"} for source in direct.values()):
+            continue
+        kind = next(iter(categories))
+        if kind not in _PROOF_INDEX_TITLES:
+            continue
+        if kind == "financial_audit":
+            page = _audit_page(attachment.model_copy(update={"source_refs": list(direct)}), direct)
+            role = page[2] if page else "页别待核"
+        else:
+            role, _ = _performance_page_label(attachment, direct.values())
+        indexes.setdefault(kind, {}).setdefault(_attachment_group(attachment), []).append(
+            MountedPage(attachment, role, paragraph))
+        seen.add(attachment.attachment_id)
+    return indexes
+
+
+def write_mounted_proof_index(document, kind, groups, style, *, title_bookmark, image_bookmark):
+    from .rendering import _field, _font, _format_table, _plain
+
+    heading = _plain(document, _PROOF_INDEX_TITLES[kind], style, size=style.heading_pt[1], bold=True, keep_next=True)
+    heading.paragraph_format.page_break_before = True
+    title_bookmark(heading)
+    note = ("按资格和评分条款分别核对原图中的项目范围、凭证条件和日期。见《办理与诊断附录》业绩逐包核验。"
+            if kind == "performance_contract" else "按招标要求核适用年度、审计意见、签署、财务报表及报告完整性。")
+    _plain(document, note, style, size=style.table_pt, keep_next=True)
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text, table.cell(0, 1).text = "证明组", "证明页及投标文件页码"
+    for pages in groups.values():
+        group_cell, page_cell = table.add_row().cells
+        group_cell.text = pages[0].attachment.title
+        for position, item in enumerate(sorted(pages, key=lambda item: item.attachment.page_index)):
+            paragraph = page_cell.add_paragraph() if position else page_cell.paragraphs[0]
+            sheet = item.attachment
+            _font(paragraph.add_run(f"{sheet.page_index}/{sheet.page_count} {item.role}　"),
+                  name=style.font_family, size=style.table_pt)
+            _field(paragraph, f"PAGEREF {image_bookmark(item.paragraph)} \\h", font=style.font_family, size=style.table_pt)
+    _format_table(document, table, [3.5, 5.0], style)

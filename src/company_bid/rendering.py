@@ -439,7 +439,7 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
 
 
 def _render_table(document, spec, issues, style, *, show_title=True, native_layout=None, source_grid=False,
-                  display_fills=None, preserve_source_widths=False, paste_area=None):
+                  display_fills=None, preserve_source_widths=False, paste_area=None, grouped_issue_refs=()):
     from .source_format_rendering import filled_form_line, render_paste_area
 
     display_fills = display_fills or {}
@@ -459,7 +459,8 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
             cell.text = text.strip()
             if native_layout is None:
                 for issue_id in value.issue_refs:
-                    _issue_text(cell.paragraphs[0], issues[issue_id], style, compact=True)
+                    if issue_id not in grouped_issue_refs:
+                        _issue_text(cell.paragraphs[0], issues[issue_id], style, compact=True)
     weights = spec.column_widths or ([1, 2.4] if len(spec.columns) == 2 else [1] * len(spec.columns))
     if spec.proposal_note is not None and not spec.column_widths:
         weights = [max(5, min(22, max(len(label), sorted(len(row[index].text) for row in spec.rows)[len(spec.rows) // 2])))
@@ -1443,7 +1444,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
-                            record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None):
+                            record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None,
+                            quote_samples=None, platform_copy=False):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
     from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
@@ -1540,6 +1542,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 table_page = _switch_table_page(document, style, layout)
             display_table, summary_fills, overflow = _performance_summary_rendering(
                 block.table, performance_summary_groups, package, allow_extension=True)
+            grouped = (quote_samples or {}).get(block.table.table_id, ())
+            if platform_copy:
+                display_table = _platform_copy_grid(document, display_table, style)
             continuation = _continuation_header(prior_table, block.table, sources)
             table = _render_table(document, display_table, issues, style,
                                   show_title=not continuation and block.table.title != section.title,
@@ -1547,7 +1552,17 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                                   any(sources[ref].kind == "tender" for ref in block.table.source_refs),
                                   display_fills={**fills.get(index, {}), **summary_fills},
                                   preserve_source_widths=bool(summary_fills) or layout is not None,
-                                  paste_area=(paste_areas or {}).get(block.table.table_id))
+                                  paste_area=(paste_areas or {}).get(block.table.table_id),
+                                  grouped_issue_refs=grouped)
+            if grouped:
+                from .review_document import compact_issue_ids
+
+                note = _plain(document, "按本表原注填写实际分项和报价，逐项办理见《待补清单》（", style, size=style.table_pt)
+                for position, label in enumerate(compact_issue_ids(grouped)):
+                    if position:
+                        note.add_run("、")
+                    _font(note.add_run(label), name=style.font_family, size=style.table_pt, color="A80000")
+                note.add_run("）。")
             if layout is not None:
                 table.alignment = WD_TABLE_ALIGNMENT.CENTER
                 for row, height in zip(table.rows, layout.row_heights_pt):
@@ -2450,22 +2465,34 @@ def _index_bookmark(paragraph, number, name):
 
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
                          bindings, sections, package, proof_rows, mounted_proofs):
-    from .review_proof_navigation import mounted_company_proofs, requires_mounted_company_proof
+    from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes, proof_index_kind,
+                                         requires_mounted_company_proof, write_mounted_proof_index)
     from .review_index_targets import PrescribedIndexTargets
 
     requirements_by_section = {section.section_id: set(section.requirement_refs) for section in sections}
     sources = {item.source_id: item for item in package.sources}
     form_targets = PrescribedIndexTargets(package.requirements, sources, tables) if bindings else None
     proof_names, form_names = {}, {}
+    proof_indexes = mounted_proof_indexes(mounted_proofs, sources) if tables else {}
+    index_bookmarks = {}
     next_id = max((int(node.get(qn("w:id"))) for node in document.element.xpath(
         ".//w:bookmarkStart | .//w:bookmarkEnd")), default=0) + 1
 
-    def mark(paragraph, prefix):
+    def reserve_bookmark(prefix):
         nonlocal next_id
-        name = f"{prefix}_{next_id:03d}"
-        _index_bookmark(paragraph, next_id, name)
+        number = next_id
         next_id += 1
+        return number, f"{prefix}_{number:03d}"
+
+    def mark(paragraph, prefix):
+        number, name = reserve_bookmark(prefix)
+        _index_bookmark(paragraph, number, name)
         return name
+
+    def proof_bookmark(paragraph):
+        if paragraph not in proof_names:
+            proof_names[paragraph] = mark(paragraph, "bid_proof")
+        return proof_names[paragraph]
 
     anchors, technical_anchors = [], []
     for section_id, heading, related in headings:
@@ -2521,6 +2548,22 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 else:
                     _font(paragraph.add_run("待定位"), name=style.font_family, size=style.table_pt)
                 continue
+            proof_kind = proof_index_kind(original_factors, row_sources)
+            if proof_kind in proof_indexes and is_slot(index, page):
+                if proof_kind not in index_bookmarks:
+                    index_bookmarks[proof_kind] = reserve_bookmark("bid_attachment_index")
+                _, name = index_bookmarks[proof_kind]
+                paragraph = table.cell(index + offset, page).paragraphs[0]
+                paragraph.clear()
+                _field(paragraph, f"PAGEREF {name} \\h", font=style.font_family, size=style.table_pt)
+                if response is not None and (preliminary or synthesized) and is_slot(index, response):
+                    paragraph = table.cell(index + offset, response).paragraphs[0]
+                    if not row[response].issue_refs:
+                        paragraph.clear()
+                    else:
+                        paragraph.add_run(" ")
+                    _font(paragraph.add_run("已附证明页见索引，适用条件待核"), name=style.font_family, size=style.table_pt)
+                continue
             direct_proofs = mounted_company_proofs(original_factors, row_sources, mounted_proofs,
                                                   sources, package.company.name) if row_sources else []
             if direct_proofs:
@@ -2528,11 +2571,9 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     paragraph = table.cell(index + offset, page).paragraphs[0]
                     paragraph.clear()
                     for position, image in enumerate(dict.fromkeys(image for _, image in direct_proofs)):
-                        if image not in proof_names:
-                            proof_names[image] = mark(image, "bid_proof")
                         if position:
                             _font(paragraph.add_run("、"), name=style.font_family, size=style.table_pt)
-                        _field(paragraph, f"PAGEREF {proof_names[image]} \\h", font=style.font_family, size=style.table_pt)
+                        _field(paragraph, f"PAGEREF {proof_bookmark(image)} \\h", font=style.font_family, size=style.table_pt)
                     # The page field indicates a mounted original. Any open business
                     # issue already associated with the prescribed cell remains open.
                     if not row[page].issue_refs:
@@ -2586,7 +2627,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
             bound_sections = {sid for sid, refs in requirements_by_section.items() if refs & row_bindings[index]} if synthesized else ()
             technical = not preliminary and (not synthesized or owner == "evaluation-index-technical")
             matches = []
-            if not requires_mounted_company_proof(original_factors, row_sources):
+            if not proof_kind and not requires_mounted_company_proof(original_factors, row_sources):
                 if technical and not any(_INDEX_PERSON_ROLE.search(label) for label in subject_labels):
                     matches = _technical_index_matches(subject_labels, technical_anchors, owner, bound_sections)
                 if not matches:
@@ -2631,6 +2672,10 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     _font(paragraph.add_run(" 【待补】"), name=style.font_family, size=style.table_pt, color="A80000")
                 if draft and not evidence[target][-1]:
                     resolved_cells.add((spec.table_id, index, response))
+    for kind, (number, name) in index_bookmarks.items():
+        write_mounted_proof_index(document, kind, proof_indexes[kind], style,
+                                  title_bookmark=lambda paragraph: _index_bookmark(paragraph, number, name),
+                                  image_bookmark=proof_bookmark)
     for paragraph, name in form_names.items():
         _index_bookmark(paragraph, next_id, name)
         next_id += 1
@@ -2712,7 +2757,39 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, 
         "issues": [issue for issue in package.issues if issue.issue_id not in cleared]})
 
 
-def _render_bid(package, *, high_risk_findings=()):
+def _platform_copy_grid(document, spec, style):
+    if len(spec.columns) != 2 or spec.header_from_columns or spec.merges or not spec.column_widths:
+        return spec
+    labels = [row[0].text for row in spec.rows]
+    if not all(re.fullmatch(r"[\u3400-\u9fff]{2,8}[：:]", label) for label in labels):
+        return spec
+    page = document.sections[-1]
+    available = page.page_width.pt - page.left_margin.pt - page.right_margin.pt
+    label_width = max(len(label) for label in labels) * style.table_pt + 10
+    label_ratio = min(.4, max(label_width / available, spec.column_widths[0] / sum(spec.column_widths)))
+    return spec.model_copy(update={"column_widths": [label_ratio, 1 - label_ratio]})
+
+
+def _apply_issuer_quotation_fills(package, fills):
+    if not fills:
+        return package
+    slots = {key: {proof["issue_id"]} for key, proof in fills.items()}
+    tables = {table_id for table_id, _, _ in fills}
+    sections = []
+    for section in package.sections:
+        blocks = []
+        for block in section.blocks:
+            if isinstance(block, TableBlock) and block.table.table_id in tables:
+                rows = [[cell.model_copy(update={"text": proof["text"]}) if
+                         (proof := fills.get((block.table.table_id, row, column))) else cell
+                         for column, cell in enumerate(cells)] for row, cells in enumerate(block.table.rows)]
+                block = block.model_copy(update={"table": block.table.model_copy(update={"rows": rows})})
+            blocks.append(block)
+        sections.append(section.model_copy(update={"blocks": blocks}))
+    return _review_after_page_refs(package.model_copy(update={"sections": sections}), set(), self_check_slots=slots)
+
+
+def _render_bid(package, *, high_risk_findings=(), quote_samples=None, platform_copies=None):
     from .prescribed_self_check import prescribed_self_checks, project_prescribed_score_indexes, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
@@ -2859,7 +2936,9 @@ def _render_bid(package, *, high_risk_findings=()):
             native_page = False
         body_sections_seen += 1
         heading_style = None if duplicate_appendix else response_heading_style(section.title, section.level, parent_title)
-        heading = document.add_paragraph(display_response_heading(section.title), heading_style)
+        platform_copy = section.section_id in (platform_copies or {})
+        heading_title = display_response_heading(section.title) + ("（展示副本）" if platform_copy else "")
+        heading = document.add_paragraph(heading_title, heading_style)
         if heading_starts_page:
             # A break-only paragraph can overflow a full preceding page and leave a blank page.
             heading.paragraph_format.page_break_before = True
@@ -2869,6 +2948,9 @@ def _render_bid(package, *, high_risk_findings=()):
         if heading_style:
             generated_headings.append((heading, section.requirement_refs, True))
             index_headings.append((section.section_id, heading, related))
+        if platform_copy:
+            _plain(document, "从招标项目附件取得原表，按本次投标编制工具核对填报、签章及上传位置。",
+                   style, size=style.table_pt, keep_next=True)
         table_page = _render_section_content(document, package, section, seen_attachment_groups=seen_attachment_groups,
                                 generated_headings=generated_headings, index_tables=index_tables,
                                 index_headings=index_headings, parent_title=parent_title,
@@ -2879,7 +2961,7 @@ def _render_bid(package, *, high_risk_findings=()):
                                 paste_areas=paste_areas, signing_lines=signing_lines,
                                 record_samples=record_samples, written_record_samples=written_record_samples,
                                 inspection_records=inspection_records,
-                                index_proofs=mounted_proofs)
+                                index_proofs=mounted_proofs, quote_samples=quote_samples, platform_copy=platform_copy)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
@@ -3122,6 +3204,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     target Word/WPS render. M1 embeds only verified PNG/JPEG attachment bytes.
     """
     from .prescribed_self_check import project_prescribed_score_indexes
+    from .source_format_rendering import issuer_quotation_projection, platform_form_display_sections
 
     package = DocumentPackage.model_validate(package.model_dump())
     if review_document_mode not in {"full_trace", "task_list", "layered"}:
@@ -3134,12 +3217,20 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if any(path.exists() for path in targets.values()):
         raise FileExistsError("output already exists; use a new immutable result directory")
     _validate_files(package)
+    quote_fills, quote_samples = issuer_quotation_projection(package)
+    package = _apply_issuer_quotation_fills(package, quote_fills)
+    platform_copies = {}
+    if review_document_mode == "layered" and platform_form_handoff is not None:
+        from .review_document import _platform_form_review
+
+        platform_copies = platform_form_display_sections(package, _platform_form_review(package, platform_form_handoff, ())["forms"])
     output_dir.mkdir(parents=True, exist_ok=True)
     published = []
     try:
         with tempfile.TemporaryDirectory(prefix=".render-", dir=output_dir) as staging:
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
-            bid = _render_bid(package, high_risk_findings=high_risk_findings)
+            bid = _render_bid(package, high_risk_findings=high_risk_findings, quote_samples=quote_samples,
+                              platform_copies=platform_copies)
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)
@@ -3189,6 +3280,17 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             review_index["prescribed_self_check"] = bid.part._prescribed_self_check_proofs
         if bid.part._prescribed_score_indexes:
             review_index["prescribed_score_indexes"] = [item.evidence for item in bid.part._prescribed_score_indexes]
+        if quote_fills:
+            review_index["issuer_quotation_fills"] = [
+                {"table_id": table_id, "row": row, "column": column, **proof}
+                for (table_id, row, column), proof in quote_fills.items()]
+        if quote_samples:
+            review_index["grouped_quotation_sample_issues"] = [
+                {"table_id": table_id, "issue_ids": sorted(markers)} for table_id, markers in quote_samples.items()]
+        if platform_copies:
+            review_index["platform_form_display_copies"] = [
+                {"section_id": section_id, "source_id": form["source_id"], "source_sha256": form["source_sha256"]}
+                for section_id, form in platform_copies.items()]
         result["review_document_index"] = review_index
         result["warnings"][1] = "按编号核对待补与办理事项；完整来源原文见清单中的原文附录。"
     if review_document_mode == "layered":

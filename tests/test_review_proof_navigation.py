@@ -125,3 +125,37 @@ def test_conflicting_title_role_holder_unrelated_image_and_unbound_proofs_stay_p
     (table,) = document.tables
     assert table.cell(1, 3).text == "待定位" and not _page_targets(document, table.cell(1, 3))
     assert "待核" in table.cell(1, 2).text
+
+
+def test_group_index_links_to_each_mounted_audit_and_performance_page(tmp_path):
+    requirement = {"requirement_id": "R", "category": "qualification", "evaluation_category": "preliminary",
+                   "source_refs": ["tender"], "text":
+                   "序号\t评审项目\t评审标准\n1\t业绩要求\t按采购文件核实类似项目业绩。\n"
+                   "2\t财务要求\t提交经审计的财务报告及资产负债表。\n"
+                   "3\t个人业绩\t核验项目经理业绩。"}
+    audit = _proof(tmp_path, "AUDIT", "2025 年度财务审计报告", library_category="financial_audit",
+                   library_summary="审计年度：2025 | 页面/文件角色：审计意见签署末页")
+    cover = _proof(tmp_path, "COVER", "既有检测项目", library_category="performance_contract",
+                   library_summary="页面/文件角色：合同封面兼首页")
+    accept = _proof(tmp_path, "ACCEPT", "既有检测项目", library_category="performance_contract",
+                    library_summary="页面/文件角色：项目验收证明")
+    for i, (_, attachment) in enumerate((cover, accept), 1):
+        attachment.update(bundle_id="group", page_index=i, page_count=2)
+    fake = _proof(tmp_path, "SYN", "另一项检测合同", library_category="performance_contract", synthetic=True)
+    fake[1].update(synthetic=True)
+    document = _render_bid(_package(tmp_path, [audit, cover, accept, fake], requirements=[requirement]))
+    review, performance, finance = document.tables
+    for index, heading in enumerate(("业绩证明页索引", "财务审计证明页索引"), 1):
+        row = review.rows[index]
+        assert "适用条件待核" in row.cells[2].text
+        ref, = row.cells[3]._tc.xpath(".//w:instrText[contains(., 'PAGEREF')]/text()")
+        name = ref.split()[1]
+        target, = document.element.xpath(f".//w:bookmarkStart[@w:name='{name}']")
+        assert "".join(target.getparent().xpath("./w:r/w:t/text()")) == heading
+    assert review.cell(3, 3).text == "待定位"
+    assert len(performance.rows) == len(finance.rows) == 2
+    assert "1/2 合同封面兼首页" in performance.cell(1, 1).text
+    assert "2/2 项目验收证明" in performance.cell(1, 1).text
+    assert _page_targets(document, performance.cell(1, 1)) == ["COVER", "ACCEPT"]
+    assert "审计意见签署页" in finance.cell(1, 1).text
+    assert _page_targets(document, finance.cell(1, 1)) == ["AUDIT"]
