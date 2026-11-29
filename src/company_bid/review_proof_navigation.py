@@ -35,6 +35,7 @@ _AUDIT_NATIVE_QUOTE = re.compile(
 )
 _AUDIT_FIRST_PAGE = re.compile(r"审计(?:报告|意见)首页|\baudit_first_page\b", re.I)
 _AUDIT_CONTINUATION = re.compile(r"\(?续(?:页|表)?\)?$|[_ -]continuation$", re.I)
+_AUDIT_STATEMENTS = {"资产负债表", "利润表", "现金流量表"}
 _PROOF_INDEX_TITLES = {"financial_audit": "财务审计证明页索引", "performance_contract": "业绩证明页索引"}
 
 
@@ -274,7 +275,8 @@ def write_mounted_proof_index(document, kind, groups, style, *, package, title_b
     note = ("按资格和评分条款分别核对原图中的项目范围、凭证条件和日期。见《办理与诊断附录》业绩逐包核验。"
             if kind == "performance_contract" else "按招标要求核适用年度、审计意见、签署、财务报表及报告完整性。")
     _plain(document, note, style, size=style.table_pt, keep_next=True)
-    if kind == "financial_audit" and (clause := _financial_clause(package, groups)):
+    clause = _financial_clause(package, groups) if kind == "financial_audit" else None
+    if clause:
         text, location = clause
         _plain(document, f"完整财务要求｜{location}（采购原件物理页）", style, size=style.table_pt, bold=True, keep_next=True)
         _plain(document, text, style, size=style.table_pt, keep_next=True)
@@ -286,10 +288,15 @@ def write_mounted_proof_index(document, kind, groups, style, *, package, title_b
         # Audit attachments are collected when the image is emitted, after the
         # renderer has ordered the report and statement pages in the body.
         ordered = pages if kind == "financial_audit" else sorted(pages, key=lambda item: item.attachment.page_index)
+        previous_role = ""
         for position, item in enumerate(ordered):
-            paragraph = page_cell.add_paragraph() if position else page_cell.paragraphs[0]
+            if clause and previous_role in _AUDIT_STATEMENTS and item.role == previous_role + "续页":
+                _font(paragraph.add_run("　｜　"), name=style.font_family, size=style.table_pt)
+            else:
+                paragraph = page_cell.add_paragraph() if position else page_cell.paragraphs[0]
             sheet = item.attachment
             label = item.role if kind == "financial_audit" else f"{sheet.page_index}/{sheet.page_count} {item.role}"
             _font(paragraph.add_run(label + "　"), name=style.font_family, size=style.table_pt)
             _field(paragraph, f"PAGEREF {image_bookmark(item.paragraph)} \\h", font=style.font_family, size=style.table_pt)
+            previous_role = item.role
     _format_table(document, table, [3.5, 5.0], style)

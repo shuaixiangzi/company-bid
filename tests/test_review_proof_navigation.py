@@ -208,8 +208,12 @@ def test_financial_index_leaves_unproved_or_conflicting_page_titles_pending(tmp_
 
 
 def _financial_rule_package(tmp_path, invalid=None):
-    audit = _audit_proof(tmp_path, "FILING", "审计报告首页", "审计意见首页")
-    package = _audit_index_package(tmp_path, [audit]).model_dump(mode="json")
+    pages = [_audit_proof(tmp_path, "FILING", "审计报告首页", "审计意见首页"),
+             _audit_proof(tmp_path, "STATEMENT", "资产负债表", "资产负债表"),
+             _audit_proof(tmp_path, "CONTINUED", "资产负债表续页", "资产负债表")]
+    for position, (_, attachment) in enumerate(pages, 1):
+        attachment.update(bundle_id="report", page_index=position, page_count=len(pages))
+    package = _audit_index_package(tmp_path, pages).model_dump(mode="json")
     source = package["sources"][0]
     source.update(title="采购公告.pdf", path=str(tmp_path / "notice.pdf"), provenance="original", synthetic=False)
     rule = ("3.2 财务资格要求：\n须提交2039年度审计报告，2039年度未出方可提交2038年度审计报告，"
@@ -238,7 +242,8 @@ def _financial_rule_package(tmp_path, invalid=None):
                                        "source_refs": ["other-scope"]})
         package["sections"][0]["requirement_refs"].append("OTHER-FIN")
     if invalid != "unbound":
-        package["attachments"][0]["requirement_refs"].append("FIN")
+        for attachment in package["attachments"]:
+            attachment["requirement_refs"].append("FIN")
     return DocumentPackage.model_validate(package), rule
 
 
@@ -248,7 +253,10 @@ def test_financial_index_keeps_exact_project_clause_and_original_page(tmp_path):
     paragraphs = [p.text for p in document.paragraphs]
     assert "完整财务要求｜采购公告.pdf 第7页，原文行4（采购原件物理页）" in paragraphs
     assert "".join(rule.splitlines()) in paragraphs
-    assert _page_targets(document, document.tables[-1].cell(1, 1)) == ["FILING"]
+    pages = document.tables[-1].cell(1, 1)
+    assert len(pages.paragraphs) == 2
+    assert "资产负债表续页" in pages.paragraphs[1].text
+    assert _page_targets(document, pages) == ["FILING", "STATEMENT", "CONTINUED"]
 
 
 @pytest.mark.parametrize("invalid", ["mismatched_quote", "ocr_location", "separate_tender", "multiple_scopes", "unbound"])
@@ -258,4 +266,4 @@ def test_financial_index_falls_back_when_applicability_cannot_be_authenticated(t
     paragraphs = [p.text for p in document.paragraphs]
     assert "按招标要求核适用年度、审计意见、签署、财务报表及报告完整性。" in paragraphs
     assert not any("完整财务要求" in text or "2039" in text for text in paragraphs)
-    assert _page_targets(document, document.tables[-1].cell(1, 1)) == ["FILING"]
+    assert _page_targets(document, document.tables[-1].cell(1, 1)) == ["FILING", "STATEMENT", "CONTINUED"]
