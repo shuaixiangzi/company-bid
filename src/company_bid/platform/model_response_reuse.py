@@ -36,6 +36,8 @@ _CONTRACTS = {
 REPLAY_NODES = frozenset(node for node, _ in _CONTRACTS)
 _SEALED = {"succeeded", "failed", "paused_debug"}
 _MATERIAL_RECALL = "material_semantic_recall"
+_FORM_MAPPING = "map_form_fields"
+_HIGH_RISK_EXTRACT = "extract_high_risk_checklist"
 _READ_ERRORS = (ArtifactIntegrityError, ProviderBudgetLedgerError, AttributeError, IndexError, KeyError,
                 OSError, TypeError, ValueError)
 
@@ -210,6 +212,9 @@ class ModelResponseIndex:
         self.paid_wires = {}
         self.scopes = {}
         self.semantic_scopes = {}
+        self.planning_scopes = {}
+        self.origin_states = {}
+        self.ocr_pages = {}
         self.journals = {}
         self.verified_sources = set()
         self.lock = Lock()
@@ -227,6 +232,7 @@ class ModelResponseIndex:
                     _require(run_id != selected)
                     continue
                 _initial(store, row, state)
+                self.origin_states[run_id] = state
                 budget = state.get("call_budget", {})
                 call_budget_summary(budget)
                 for reservation in budget.get("reservations", []):
@@ -305,6 +311,76 @@ class ModelResponseIndex:
                 self.semantic_scopes[run_id] = indexed, catalog, inputs
             return self.semantic_scopes[run_id]
 
+    def _planning_inputs(self, state, manifest):
+        from ..planning import verify_extraction_inputs
+
+        with self.lock:
+            run_id = state["run_id"]
+            if run_id not in self.planning_scopes:
+                try:
+                    reading_record = _node(state, "N1")
+                    extract_record = _node(state, "N2")
+                    reading = _checkpoint(self.store, reading_record, checkpoint_owner(reading_record, state), "N1")["data"]
+                    extracted = _checkpoint(self.store, extract_record, checkpoint_owner(extract_record, state), "N2")["data"]
+                except FrozenArtifactBindingError as exc:
+                    raise _EvidenceMismatch("planning_source_checkpoint") from exc
+                plan_unit = _node(state, "N3")["units"]["plan-assemble"]
+                inputs = _owned_json(self.store, plan_unit["input_ref"], run_id)
+                _require(digest(inputs) == plan_unit["input_hash"] and
+                         reading_record["output_hash"] == extract_record["input_hash"] and
+                         reading["parsed"] == extracted["parsed"] and
+                         reading["manifest"] == extracted["manifest"] == manifest and
+                         _matches(inputs, manifest=manifest, parsed_hash=digest(reading["parsed"]),
+                                  extracted=extracted["extracted"], config=state["execution_config"].get("planning", {}))
+                         and "material_manifest" not in inputs and "certified_document_map_sha256" not in inputs,
+                         "planning_source_checkpoint")
+                verified = verify_extraction_inputs(extracted["extracted"], reading["parsed"], manifest, degrade=True)
+                self.planning_scopes[run_id] = extracted, inputs["config"], verified
+            return self.planning_scopes[run_id]
+
+    def _full_page_ocr(self, state, document, unit, block):
+        reading = _node(state, "N1")
+        try:
+            owner = checkpoint_owner(reading, state)
+        except FrozenArtifactBindingError as exc:
+            raise _EvidenceMismatch("high_risk_ocr_extent") from exc
+        historical = state if owner == state["run_id"] else self.origin_states[owner]
+        owner_read = _node(historical, "N1")
+        _require(owner_read["output_ref"] == reading["output_ref"], "high_risk_ocr_extent")
+        locator = block["locator"].split("/ocr/", 1)[0]
+        _require(document["format"] == "pdf" and "/ocr/" in block["locator"]
+                 and unit["coverage"]["origin"] in {"ocr", "mixed"}
+                 and sum(item.get("kind") == "ocr_full_page_replacement" and item.get("locator") == locator
+                         for item in unit["coverage"].get("transformations", [])) == 1, "high_risk_ocr_extent")
+        key = owner, unit["unit_id"], locator
+        with self.lock:
+            if key not in self.ocr_pages:
+                proof = []
+                for unit_id, record in owner_read["units"].items():
+                    if not unit_id.startswith("tender-ocr-") or record["status"] != "succeeded":
+                        continue
+                    inputs = _owned_json(self.store, record["input_ref"], owner)
+                    identity = inputs["identity"]
+                    if not _matches(identity, source_id=document["source_id"], source_sha256=document["sha256"],
+                                    unit_id=unit["unit_id"], locator=locator, page=unit["page"],
+                                    object_kind="pdf_page", bbox=None):
+                        continue
+                    output = _checkpoint(self.store, record, owner, "N1", unit_id)["data"]
+                    _require(digest(inputs) == record["input_hash"] and unit_id == "tender-ocr-" + digest(identity)
+                             and output["identity"] == identity
+                             and output["image"]["sha256"] == identity["image_sha256"]
+                             and output["response_raw_ref"]["sha256"] == output["response_raw_sha256"],
+                             "high_risk_ocr_extent")
+                    for ref in (output["image"], output["response_raw_ref"]):
+                        _require(re.fullmatch(rf"runs/{owner}/artifacts/[^/\\]+", ref["path"]) and
+                                 self.store.resolve(ref["path"]) == self.store.root / ref["path"], "high_risk_ocr_extent")
+                        self.store.read_bytes(ref)
+                    proof.append({"identity": identity, "renderer": inputs["renderer"],
+                                  "raw_response_sha256": output["response_raw_sha256"],
+                                  "reply_sha256": digest(output["reply"])})
+                self.ocr_pages[key] = _one(proof)
+            return self.ocr_pages[key]
+
     def _semantic_sources(self, state, origin, current_unit, origin_unit, body, prompt_version, provider, source_ids):
         from ..semantic_materials import SEMANTIC_VERSION, _catalog_payloads
 
@@ -339,7 +415,7 @@ class ModelResponseIndex:
         source_ids.update(item["source_id"] for item in new["citations"])
         return source_ids
 
-    def _bindings(self, ctx, state, current_unit, origin_unit, payload, operation, prompt_version, provider):
+    def _bindings(self, ctx, state, current_unit, origin_unit, payload, operation, prompt_version, provider, unit_id=None):
         current_scope, current = self._frozen_scope(ctx._state, ctx.node_key)
         origin_scope, old = self._frozen_scope(state, ctx.node_key)
         _require(current_scope == origin_scope and current_scope[0] == self.store.claim.project_id)
@@ -347,19 +423,42 @@ class ModelResponseIndex:
         body = json.loads(payload["messages"][1]["content"])
         universe = old[0].keys() | current[0].keys()
         _source_ids(body, universe, source_ids)
-        semantic_sources = None
+        read_set_sources = None
         if operation == _MATERIAL_RECALL:
             for scope, unit in ((current, current_unit), (old, origin_unit)):
                 _require(unit["source_files_sha256"] == _semantic_inventory_digest(scope[3]), "semantic_inventory")
                 for key, value in scope[3].items():
                     if key not in {"sources", "source_roles"}:
                         _source_ids(value, universe, source_ids)
-            semantic_sources = self._semantic_sources(ctx._state, state, current_unit, origin_unit, body,
+            read_set_sources = self._semantic_sources(ctx._state, state, current_unit, origin_unit, body,
                                                       prompt_version, provider, source_ids)
+        elif operation in {_FORM_MAPPING, _HIGH_RISK_EXTRACT}:
+            from .form_mapping_scope import form_mapping_read_set
+            from .high_risk_reuse_scope import high_risk_extraction_read_set
+
+            expected = {key: value for key, value in body.items() if key != "task_type"}
+            _require(body["task_type"] == operation and current_unit == origin_unit,
+                     "planning_request_unit_binding")
+            read_sets = []
+            for source_state, scope in ((ctx._state, current), (state, old)):
+                frozen, options, verified = self._planning_inputs(source_state, scope[3])
+                if operation == _FORM_MAPPING:
+                    _require(expected == current_unit, "form_mapping_wire_binding")
+                    read_sets.append(form_mapping_read_set(unit_id, body, frozen, options, verified))
+                else:
+                    audit = _node(source_state, "N3")["units"]["n3-high-risk-audit"]
+                    inputs = _owned_json(self.store, audit["input_ref"], source_state["run_id"])
+                    _require(digest(inputs) == audit["input_hash"], "high_risk_batch_inventory")
+                    read_sets.append(high_risk_extraction_read_set(
+                        unit_id, expected, current_unit, inputs, frozen, verified, provider.max_input_chars,
+                        lambda document, unit, block: self._full_page_ocr(source_state, document, unit, block)))
+            _require(read_sets[0] == read_sets[1], "planning_operation_read_set_changed")
+            source_ids.update(read_sets[0]["source_ids"])
+            read_set_sources = source_ids
         if ctx.node_key == "N3" or operation == "build_document_map":
-            self._verify_operation_scope(current, old, operation, semantic_sources)
+            self._verify_operation_scope(current, old, operation, read_set_sources)
             if ctx.node_key == "N3":
-                source_ids.update(key for key, role in current[1].items() if semantic_sources is None or role != "tender")
+                source_ids.update(key for key, role in current[1].items() if read_set_sources is None or role != "tender")
             else:
                 source_ids.update(source_id for source_id, role in current[1].items() if role == "tender")
                 _require(current_unit == origin_unit, "document_map_unit_binding")
@@ -532,7 +631,7 @@ class ModelResponseIndex:
         _require(ctx._active_unit["unit_id"] == unit_id)
         current_inputs = _owned_json(self.store, current_unit["input_ref"], ctx.run_id)
         _require(digest(current_inputs) == current_unit["input_hash"])
-        sources = self._bindings(ctx, state, current_inputs, origin_unit, payload, operation, prompt_version, config)
+        sources = self._bindings(ctx, state, current_inputs, origin_unit, payload, operation, prompt_version, config, unit_id)
         receipt = {"schema_version": VERSION, "origin_run_id": run_id, "origin_call_id": call["call_id"],
                    "origin_call_attempt": call["call_attempt"], "origin_unit_attempt_id": attempt["attempt_id"],
                    "origin_unit_output_sha256": unit["output_hash"], "origin_node_version": node["version"],
