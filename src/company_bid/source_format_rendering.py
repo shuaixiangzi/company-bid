@@ -431,6 +431,7 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     company_form = bidder_form(section.title, cover=cover, parent_title=parent_title)
     sources = {item.source_id: item.model_dump() for item in package.sources}
     facts = [item.model_dump() for item in package.facts]
+    facts_by_id = {fact["fact_id"]: fact for fact in facts}
     values = frozen_bidder_values(facts, sources, package.company.name) | frozen_tender_form_values(facts, sources)
     if historical_record_form(section.title):
         values = {field: value for field, value in values.items() if field not in TENDER_FORM_FIELDS}
@@ -447,13 +448,25 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     for index, block in enumerate(section.blocks):
         if block.kind == "table" and block.table.source_refs and all(sources[ref]["kind"] == "tender" and
                 sources[ref]["provenance"] in {"original", "synthetic"} for ref in block.table.source_refs):
+            native_grid = not block.table.header_from_columns and any(
+                "; basis=table_rows_tsv_v1;" in sources[ref]["locator"] for ref in block.table.source_refs)
             cell_fills = {}
             for r, row in enumerate(block.table.rows):
                 for c, cell in enumerate(row):
                     slots = [slot for slot in bidder_form_slots(cell.text, prescribed=True)
                              if slot[2] in TENDER_FORM_FIELDS and slot[2] in values]
-                    if slots:
-                        cell_fills[r, c] = form_replacements(cell.text, slots, values)
+                    if not slots:
+                        continue
+                    if native_grid and len(slots) == 1 and c + 1 < len(row):
+                        start, end, field, signing = slots[0]
+                        if not signing and start == end == len(cell.text) and cell.text.endswith(("：", ":")):
+                            right = row[c + 1]
+                            if right.text == values[field] and frozen_tender_form_values(
+                                    (facts_by_id[ref] for ref in right.fact_refs if ref in facts_by_id),
+                                    sources).get(field) == right.text:
+                                # The source row pairs a printed label with an independently bound value.
+                                continue
+                    cell_fills[r, c] = form_replacements(cell.text, slots, values)
             if cell_fills:
                 fills[index] = cell_fills
             continue

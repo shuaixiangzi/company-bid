@@ -8,13 +8,16 @@ from pydantic import ValidationError
 from company_bid.models import (
     AttachmentBlock,
     DocumentPackage,
+    Fact,
     ListBlock,
     ParagraphBlock,
     Section,
     TableBlock,
+    TableCell,
+    TableSpec,
     file_sha256,
 )
-from company_bid.rendering import RenderingError, render_package
+from company_bid.rendering import RenderingError, _render_section_content, render_package
 from company_bid.sample import create_synthetic_sample
 
 
@@ -73,6 +76,40 @@ def test_editable_text_tables_actual_image_fields_and_two_way_missing_ids(tmp_pa
         assert "w:documentProtection" not in archive.read("word/settings.xml").decode()
         footers = [name for name in archive.namelist() if name.startswith("word/footer") and name.endswith(".xml")]
         assert any("PAGE" in archive.read(name).decode() for name in footers)
+
+
+@pytest.mark.parametrize(("label", "right_field", "native", "expected_label"), [
+    ("项目名称：", "project_name", True, "项目名称："),
+    ("项目名称：____", "project_name", True, "项目名称：合成项目"),
+    ("项目名称：", "purchaser_name", True, "项目名称：合成项目"),
+    ("项目名称：", "project_name", False, "项目名称：合成项目"),
+])
+def test_source_table_keeps_label_with_a_bound_adjacent_value(tmp_path, label, right_field, native, expected_label):
+    package = package_for(create_synthetic_sample(tmp_path / "input"))
+    tender = next(source for source in package.sources if source.kind == "tender")
+    locator = ("word/document.xml/body/block[2]; basis=table_rows_tsv_v1; chars[0:5]"
+               if native else "generated response table")
+    table_source = tender.model_copy(update={"source_id": "TAB-SOURCE", "locator": locator})
+    project = Fact(fact_id="F-PROJECT-NAME", label="project_name", value="合成项目", source_refs=[tender.source_id])
+    purchaser = Fact(fact_id="F-PURCHASER-NAME", label="purchaser_name", value=project.value, source_refs=[tender.source_id])
+    right_fact = project if right_field == "project_name" else purchaser
+    package = package.model_copy(update={"sources": [*package.sources, table_source],
+                                         "facts": [*package.facts, project, purchaser]})
+    section = package.sections[0]
+    table = TableSpec(table_id="T-LABEL-VALUE", section_id=section.section_id, title="表单",
+                      columns=["字段", "值"], rows=[[TableCell(text=label),
+                                                    TableCell(text=project.value, fact_refs=[right_fact.fact_id])]],
+                      source_refs=[table_source.source_id], requirement_refs=section.requirement_refs,
+                      column_widths=[1, 5], header_from_columns=not native, repeat_header_rows=0)
+    section = section.model_copy(update={"title": "表单", "blocks": [
+        TableBlock(table=table),
+        ParagraphBlock(text="项目名称：", content_role="neutral", source_refs=[tender.source_id]),
+    ]})
+    doc = Document()
+    _render_section_content(doc, package, section)
+    row = doc.tables[0].rows[-1]
+    assert [cell.text for cell in row.cells] == [expected_label, project.value]
+    assert any(paragraph.text == "项目名称：合成项目" for paragraph in doc.paragraphs)
 
 
 def test_existing_result_is_not_overwritten(tmp_path):
