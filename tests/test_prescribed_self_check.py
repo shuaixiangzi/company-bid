@@ -131,8 +131,11 @@ def test_explicit_numbered_self_check_fills_only_original_criteria(tmp_path, mon
     table, = bid.tables
     assert len(table.rows) == 5
     assert table._tbl.tblGrid.xml == original._tbl.tblGrid.xml
-    assert [item.xml for item in table._tbl.xpath(".//w:trPr | .//w:tcPr")] == [
-        item.xml for item in original._tbl.xpath(".//w:trPr | .//w:tcPr")]
+    assert [item.xml for item in table._tbl.xpath(".//w:tcPr")] == [
+        item.xml for item in original._tbl.xpath(".//w:tcPr")]
+    assert [row._tr.trPr.xml for row in table.rows[1:]] == [row._tr.trPr.xml for row in original.rows[1:]]
+    assert table.rows[0]._tr.xpath("./w:trPr/w:tblHeader")
+    assert all(p.paragraph_format.keep_with_next for cell in table.rows[0].cells for p in cell.paragraphs)
     assert [table.cell(i, 1).text for i in (1, 2)] == list(RESULTS)
     assert table.cell(1, 2).text == CHECKS
     assert table.cell(1, 3).text.endswith("【待补 M-002】")

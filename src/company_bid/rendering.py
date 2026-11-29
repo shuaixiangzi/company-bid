@@ -2468,7 +2468,7 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, 
 
 
 def _render_bid(package, *, high_risk_findings=()):
-    from .prescribed_self_check import prescribed_self_checks, self_check_false_slot_issues
+    from .prescribed_self_check import prescribed_self_checks, project_prescribed_score_indexes, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
 
@@ -2499,6 +2499,8 @@ def _render_bid(package, *, high_risk_findings=()):
     self_check_slots = self_check_false_slot_issues(self_checks.values(), body_sections, package.issues)
     package = _review_after_page_refs(package, set(), performance_slots=performance_slots,
                                       self_check_slots=self_check_slots)
+    package, score_indexes = project_prescribed_score_indexes(package)
+    score_heights = {item.spec.table_id: item.heights for item in score_indexes}
     document = _base_document(package, package.title)
     style = package.style
     if cover_id is None:
@@ -2630,8 +2632,20 @@ def _render_bid(package, *, high_risk_findings=()):
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
                          mounted_proofs)
     for _, table, spec in index_tables:
+        if heights := score_heights.get(spec.table_id):
+            for row, height in zip(table.rows, heights, strict=True):
+                row.height = Pt(height)
+                row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
         if fill := self_checks.get(spec.table_id):
             offset = len(table.rows) - len(spec.rows)
+            if not offset:
+                header = table.rows[0]
+                props = header._tr.get_or_add_trPr()
+                if props.find(qn("w:tblHeader")) is None:
+                    props.append(OxmlElement("w:tblHeader"))
+                for cell in header.cells:
+                    for paragraph in cell.paragraphs:
+                        paragraph.paragraph_format.keep_with_next = True
             for row, text in fill.slot_text.items():
                 paragraph = table.cell(row + offset, 1).paragraphs[0]
                 gap = " " if paragraph.text else ""
@@ -2643,6 +2657,7 @@ def _render_bid(package, *, high_risk_findings=()):
     document.part._resolved_performance_slots = performance_slots
     document.part._resolved_self_check_slots = self_check_slots
     document.part._prescribed_self_check_proofs = [fill.evidence() for fill in self_checks.values()]
+    document.part._prescribed_score_indexes = score_indexes
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
@@ -2850,6 +2865,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     Pagination uses real Word fields. The caller must visually verify the
     target Word/WPS render. M1 embeds only verified PNG/JPEG attachment bytes.
     """
+    from .prescribed_self_check import project_prescribed_score_indexes
+
     package = DocumentPackage.model_validate(package.model_dump())
     if review_document_mode not in {"full_trace", "task_list", "layered"}:
         raise ValueError("REVIEW_DOCUMENT_MODE_INVALID")
@@ -2870,6 +2887,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)
+            package, _ = project_prescribed_score_indexes(package, bid.part._prescribed_score_indexes)
             review_index = None
             documents = {"bid_docx": bid}
             if review_document_mode == "task_list":
@@ -2909,6 +2927,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if review_index is not None:
         if bid.part._prescribed_self_check_proofs:
             review_index["prescribed_self_check"] = bid.part._prescribed_self_check_proofs
+        if bid.part._prescribed_score_indexes:
+            review_index["prescribed_score_indexes"] = [item.evidence for item in bid.part._prescribed_score_indexes]
         result["review_document_index"] = review_index
         result["warnings"][1] = "按编号核对待补与办理事项；完整来源原文见清单中的原文附录。"
     if review_document_mode == "layered":
