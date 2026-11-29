@@ -56,6 +56,8 @@ def parser():
     fork.add_argument("--recorded-candidates", type=Path)
     fork.add_argument("--reuse-ancestor-model-responses", action="store_true",
                       help="bind the standard fork to authenticated paid responses from the same-input lineage")
+    fork.add_argument("--allow-deepseek-balance-reissue", metavar="ORIGINAL_CALL_ID",
+                      help="after funding is restored, authorize one reissue of a verified official insufficient-balance refusal")
     for action in ("inspect", "result", "diagnostic-result", "repair", "diagnose"):
         actions.add_parser(action).add_argument("run_id")
     compare = actions.add_parser("diff")
@@ -95,11 +97,15 @@ def main(argv=None):
             frozen = LocalStore(args.root).read_state(args.run_id)["execution_config"]
             if args.config is None:
                 config = dict(frozen)
-            from .local_model_response_reuse import CONFIG_KEY, frozen_policy
-            if args.reuse_ancestor_model_responses:
+            from .local_model_response_reuse import BALANCE_REISSUE_KEY, CONFIG_KEY, balance_reissue_approval, frozen_policy
+            config.pop(BALANCE_REISSUE_KEY, None)
+            if args.reuse_ancestor_model_responses or args.allow_deepseek_balance_reissue:
                 config[CONFIG_KEY] = frozen_policy()
             if config.get(CONFIG_KEY) and (args.input or args.from_node == "N0"):
                 raise ProviderFailure("LOCAL_MODEL_REUSE_SAME_INPUT_REQUIRED")
+            if args.allow_deepseek_balance_reissue:
+                config[BALANCE_REISSUE_KEY] = balance_reissue_approval(
+                    LocalStore(args.root), args.run_id, args.allow_deepseek_balance_reissue, args.from_node)
             if args.from_node in ("N4", "N5", "N6"):
                 if ("project_answer_snapshot" in config and
                         config["project_answer_snapshot"] != frozen.get("project_answer_snapshot")):
