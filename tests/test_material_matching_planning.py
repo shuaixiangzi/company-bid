@@ -154,6 +154,86 @@ def test_certificate_chapter_withholds_mixed_score_performance_without_losing_it
 
 
 @pytest.mark.parametrize("organize", [False, True])
+@pytest.mark.parametrize("case", ["complete", "one_missing", "ambiguous", "changed_image", "joint_only",
+                                   "one_named_only", "other_prescribed_owner"])
+def test_optional_system_certificate_score_binds_candidates_without_mounting_unverified_dates(tmp_path, organize, case):
+    manifest, parsed = fixture(tmp_path)
+    scoring = ("证书处于有效期内的，每一个得 1 分。\n1.质量管理体系认证证书（ISO 9001）。\n"
+               "2.环境管理体系认证证书（ISO 14001）。\n3.职业健康安全管理体系认证证书（ISO 45001）。")
+    if case == "joint_only":
+        scoring = "三证必须同时提交，齐全方可得3分。" + scoring
+    if case == "one_named_only":
+        scoring = "提供有效的质量管理体系认证证书，每一个得1分。"
+    rows = [["评分项目", "评分因素", "评审内容", "分值"], ["商务评分", "企业业绩", "提供类似项目的合同。", "10"],
+            ["", "企业管理体\n系认证（3分）", scoring, "3"]]
+    mixed = add_unit(parsed, "U1", "", kind="table", origin="native", rows=rows,
+                     column_widths=[1, 1, 4, 1], merges=[])
+    if case == "other_prescribed_owner":
+        qualification = add_unit(parsed, "UQ1", "1.7 质量管理体系认证证书")
+        required = add_unit(parsed, "UQ2", "须在本资格证明栏粘贴质量管理体系认证证书。")
+    heading = add_unit(parsed, "U2", "2.4 企业管理体系认证")
+    instructions = add_unit(parsed, "U3", "请按本标评分标准提供对应材料。")
+    entries = [("ISO-Q", "qualification_certificate", "ISO 9001 质量管理体系认证证书", "", ["证书"]),
+               ("ISO-E", "qualification_certificate", "ISO 14001 环境管理体系认证证书", "", ["证书"]),
+               ("ISO-H", "qualification_certificate", "ISO 45001 职业健康安全管理体系认证证书", "", ["证书"]),
+               ("PAST", "performance_contract", "历史设备巡检合同", "", ["合同首页", "签署页"])]
+    if case == "one_missing":
+        entries.pop(1)
+    if case == "ambiguous":
+        entries.append(("ISO-E-2", "qualification_certificate", "环境管理体系认证证书", "", ["证书"]))
+    proofs = inventory(tmp_path, entries)
+    for item in proofs["attachments"]:
+        if item["page_count"] == 1:
+            item.pop("bundle_id")
+    if case == "changed_image":
+        (tmp_path / "ISO-E-1.png").write_bytes(b"changed after freezing")
+    manifest["sources"].extend({**source, "synthetic": True, "provenance": "synthetic"} for source in proofs["sources"])
+    manifest["source_roles"].update({source["source_id"]: "company_material" for source in proofs["sources"]})
+    manifest["attachments"] = [{**item, "synthetic": True} for item in proofs["attachments"]]
+    ctx = Context()
+    requirements = [requirement(mixed, category="commercial", mode="attachment", format_status="prescribed", format_title=heading["text"])]
+    formats = [{"title": heading["text"], "level": 1, "citation": cite(heading),
+                "content_block_ids": [instructions["block_id"]], "requirement_indices": [0]}]
+    if case == "other_prescribed_owner":
+        requirements.append(requirement(required, category="qualification", mode="attachment", format_status="prescribed",
+                                        format_title=qualification["text"]))
+        formats.insert(0, {"title": qualification["text"], "level": 1, "citation": cite(qualification),
+                           "content_block_ids": [required["block_id"]], "requirement_indices": [1]})
+    extracted = extract(ctx, parsed, manifest, lambda payload: response(payload, requirements, formats))
+    output = plan_bid(ctx, extracted, parsed, manifest, no_call, {"organize_response": organize})
+
+    chapter = next(section for section in output["sections"] if section["title"] == heading["text"])
+    policies = [item["matching_policy"] for item in ctx.captures["n3-planning-report"]["attachments"]]
+    if case == "joint_only":
+        assert all("system_certificate_score_review" not in policy for policy in policies)
+        assert chapter["attachment_refs"] == []
+        return
+    assert chapter["attachment_refs"] == []
+    review, = [policy["system_certificate_score_review"] for policy in policies if "system_certificate_score_review" in policy]
+    assert review["source_row"]["row"] == 2 and review["source_row"]["column"] == 2
+    assert review["score_status"] == "not_calculated" and review["eligibility_status"] == "not_determined"
+    assert review["assembly_status"] == "candidate_only"
+    if case == "one_named_only":
+        assert len(review["items"]) == 1
+    else:
+        assert review["items"][1]["status"] == {"complete": "candidate_pending_dates_and_applicability", "one_missing": "not_located",
+            "ambiguous": "ambiguous", "changed_image": "original_binding_pending",
+            "other_prescribed_owner": "candidate_pending_dates_and_applicability"}[case]
+    expected_candidates = {"complete": ["ISO-Q-1", "ISO-E-1", "ISO-H-1"], "one_named_only": ["ISO-Q-1"],
+        "other_prescribed_owner": ["ISO-Q-1", "ISO-E-1", "ISO-H-1"]}.get(case, ["ISO-Q-1", "ISO-H-1"])
+    assert [item["attachment_id"] for item in review["items"] if "attachment_id" in item] == expected_candidates
+    issues = [item for item in output["issues"] if item["section_id"] == chapter["section_id"]]
+    issue = next(item for item in issues if item["issue_id"] == review["issue_id"])
+    assert issue["severity"] == "warning" and "评分按证书分别计算" in issue["reason"]
+    assert all(field in issue["action"] for field in ("截止日", "本版签发日", "有效期"))
+    assert not any(item["severity"] == "missing" for item in issues)
+    if case == "other_prescribed_owner":
+        prior = next(section for section in output["sections"] if section["title"] == qualification["text"])
+        assert prior["attachment_refs"] == ["ISO-Q-1"]
+    assert [item["attachment_id"] for item in output["attachments"]] == (["ISO-Q-1"] if case == "other_prescribed_owner" else [])
+
+
+@pytest.mark.parametrize("organize", [False, True])
 @pytest.mark.parametrize("title,description", [
     ("营业执照办理申请说明", "申请办理流程"),
     ("材料待补说明", "尚未提供营业执照"),

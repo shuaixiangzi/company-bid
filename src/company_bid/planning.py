@@ -226,9 +226,44 @@ def _material_match_report(ctx, requirements: list, manifest: dict, parsed: dict
     return report
 
 
-def _attachment_candidates(detail: dict, attachments: list, material_report: dict, *, section_title: str = "") -> tuple[list, dict]:
+def _system_certificate_score_row(detail, blocks, section_title, allowed_kinds):
+    from .material_matching import certificate_section_kinds, independent_system_score_kinds
+    from .response_outline import chapter_topic
+
+    declared_title = detail.get("format_title")
+    if not allowed_kinds or (declared_title and chapter_topic(declared_title) != chapter_topic(section_title)):
+        return None
+    rows = {}
+    for citation in detail["citations"]:
+        parts = citation.get("block_parts") or [{"block_id": citation["block_id"], "quote_start": 0,
+                                                 "quote_end": len(citation["quote"])}]
+        for part in parts:
+            block = blocks[part["block_id"]]
+            if (block["kind"] != "table" or block.get("origin") != "native" or block.get("read_disposition")
+                    or citation["quote"][part["quote_start"]:part["quote_end"]] != block["text"] or not block["rows"]):
+                continue
+            header = [_normal(cell) for cell in block["rows"][0]]
+            factors = [i for i, cell in enumerate(header) if cell in {"评分因素", "评审因素", "评分项", "评分项目", "评审项目"}]
+            descriptions = [i for i, cell in enumerate(header) if cell in {"评分内容", "评审内容", "评分标准", "评审标准"}]
+            if not factors or len(descriptions) != 1 or not any(cell in {"分值", "分数", "满分"} for cell in header):
+                continue
+            column = descriptions[0]
+            for position, cells in enumerate(block["rows"][1:], 1):
+                if len(cells) != len(header) or not any(certificate_section_kinds(cells[i]) & allowed_kinds for i in factors):
+                    continue
+                kinds = [kind for kind in independent_system_score_kinds(cells[column]) if kind in allowed_kinds]
+                if kinds:
+                    rows[(block["block_id"], position)] = {"block_id": block["block_id"], "row": position,
+                        "column": column, "locator": block["locator"], "source_id": block["source_id"], "kinds": kinds,
+                        "quote_sha256": hashlib.sha256(cells[column].encode("utf-8")).hexdigest(), "row_sha256": _hash(cells)}
+    return next(iter(rows.values())) if len(rows) == 1 else None
+
+
+def _attachment_candidates(detail: dict, attachments: list, material_report: dict, *, section_title: str = "",
+                           blocks: dict | None = None, sources: dict | None = None,
+                           allow_synthetic: bool = False) -> tuple[list, dict]:
     """Consume only the shared source-bound matcher's assembly decisions."""
-    from .material_matching import certificate_section_kinds
+    from .material_matching import certificate_section_kinds, review_system_score_images
 
     rid = detail["requirement_id"]
     query = next((row for row in material_report["proof_queries"] if row["requirement_id"] == rid), None)
@@ -256,6 +291,19 @@ def _attachment_candidates(detail: dict, attachments: list, material_report: dic
     if withheld:
         policy["section_placement_review"] = {"status": "proof_kind_incompatible_with_certificate_section",
                                               "allowed_proof_kinds": sorted(allowed_kinds), "withheld_groups": withheld}
+    if blocks is not None and sources is not None:
+        score_row = _system_certificate_score_row(detail, blocks, section_title, allowed_kinds)
+        if score_row:
+            score_row["source_sha256"] = sources[score_row["source_id"]]["sha256"]
+            evaluations = review_system_score_images(score_row["kinds"], material_report["proof_groups"],
+                                                       by_id, sources, allow_synthetic=allow_synthetic)
+            # Optional scores keep their own per-kind result and do not inherit
+            # missing proofs or alternatives from the neighboring scoring rows.
+            policy["system_certificate_score_review"] = {"source_row": score_row, "items": evaluations,
+                "suppressed_group_ids": [row["group_id"] for row in accepted],
+                "basis": "native_independent_score_row_and_unique_frozen_certificate_image",
+                "eligibility_status": "not_determined", "score_status": "not_calculated", "assembly_status": "candidate_only"}
+            return [], policy
     return [by_id[aid] for aid in allowed if aid in by_id], policy
 
 
@@ -3234,14 +3282,34 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     adopt_facts_or_mark_missing(section, rid, detail)
                 elif mode == "attachment":
                     matches, matching_policy = _attachment_candidates(detail, manifest.get("attachments", []),
-                                                                     material_report, section_title=section["title"])
+                        material_report, section_title=section["title"], sources=source_map,
+                        blocks=blocks if section_formats.get(section["section_id"]) == "prescribed" else None,
+                        allow_synthetic=manifest.get("synthetic", False))
                     placement_review = matching_policy.get("section_placement_review")
+                    score_review = matching_policy.get("system_certificate_score_review")
+                    if score_review:
+                        withheld_proof_routes.update((rid, group) for group in score_review["suppressed_group_ids"])
+                        evaluations = score_review["items"]
+                        reasons = {"candidate_pending_dates_and_applicability": "候选图已绑定，签发日及有效期待核",
+                                   "not_located": "冻结范围未定位对应原图", "ambiguous": "对应原图组不唯一，待选",
+                                   "original_binding_pending": "原图绑定待核"}
+                        names = "、".join(item["label"] for item in evaluations)
+                        marker = issue(section, [rid], "体系认证评分证明待核对",
+                            "评分按证书分别计算。" + "；".join(f"{item.get('catalog_title', item['label'])}：{reasons[item['status']]}"
+                                for item in evaluations) + "。",
+                            "逐证核对招标截止日、本版签发日及有效期，再按原格式选择适用证明。" + names + "。")
+                        issues[-1]["severity"] = "warning"
+                        score_review.update(section_id=section["section_id"], issue_id=marker)
                     def proof_group(item):
                         return ("bundle", item["bundle_id"]) if item.get("bundle_id") else ("single", item["attachment_id"])
                     bundle_keys = {proof_group(item) for item in matches}
-                    query = matching_policy["query"] or {}
+                    query = {} if score_review else matching_policy["query"] or {}
                     related_ids = {aid for group in material_report["proof_groups"]
                                    if group["group_id"] in query.get("candidate_group_ids", []) for aid in group["attachment_ids"]}
+                    if score_review:
+                        candidate_groups = {gid for item in score_review["items"] for gid in item["candidate_group_ids"]}
+                        related_ids.update(aid for group in material_report["proof_groups"]
+                                           if group["group_id"] in candidate_groups for aid in group["attachment_ids"])
                     related = [a for a in manifest.get("attachments", []) if a["attachment_id"] in related_ids]
                     related_groups = {proof_group(item) for item in related}
                     missing_labels = query.get("missing_required_labels", [])
@@ -3250,7 +3318,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     unavailable_reason = "".join("已找到但暂不能装配的候选：" + item["label"] + "。" +
                         "".join(item["reasons"]) for item in unavailable)
                     attachment_reports.append({"requirement_id": rid, "status": "partial" if matches and (missing_labels or ambiguous_labels or unavailable or placement_review)
-                                               else "matched" if matches else "placement_pending" if placement_review
+                                               else "matched" if matches else "score_candidates_pending" if score_review
+                                               else "placement_pending" if placement_review
                                                else "ambiguous" if ambiguous_labels else "no_match",
                                                "matching_policy": matching_policy,
                                                "candidate_ids": [item["attachment_id"] for item in related],
@@ -3309,7 +3378,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                             reason += unavailable_reason
                             issue(section, [rid], "本条证明材料尚未配齐", reason,
                                   "补充缺失证明或明确候选；已附部分材料不代表本条全部要求已满足。")
-                    elif placement_review:
+                    elif placement_review or score_review:
                         continue
                     elif (matching_policy["request"] or {}).get("rule") == "negative_proof_instruction_not_searched":
                         # The source explicitly says no proof is required. It

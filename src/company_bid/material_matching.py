@@ -163,6 +163,70 @@ def named_certificate_kinds(quote: str) -> set[str]:
             and hit["relation"] != "related_standard_requires_validation"}
 
 
+def independent_system_score_kinds(quote: str) -> list[str]:
+    """Recognize named system certificates in a per-certificate scoring cell."""
+    text = _normal(quote)
+    if not re.search(r"每(?:一)?(?:项|个|份|种|张|证|本)(?:证书)?(?:可)?得\d+(?:\.\d+)?分", text):
+        return []
+    if re.search(r"(?:均须提交|必须同时|须同时|全部提供|缺一不可|集齐|齐全方可|不接受|不得提供)", text):
+        return []
+    hits = [hit for hit in _term_hits(quote, request_text=True)
+            if hit["proof_kind"] in _SYSTEM_CERTIFICATE_TOPICS.values()
+            and hit["relation"] != "related_standard_requires_validation"]
+    hits.sort(key=lambda hit: text.find(hit["term"]))
+    return list(dict.fromkeys(hit["proof_kind"] for hit in hits))
+
+
+def review_system_score_images(kinds, groups, attachments, sources, *, allow_synthetic=False):
+    """Bind one maintained image per score kind without inferring certificate dates."""
+    from pathlib import Path
+
+    from .models import file_sha256
+
+    rows = []
+    for kind in kinds:
+        options = [group for group in groups if group["proof_kind"] == kind
+                   and group.get("registered_category") == "qualification_certificate"
+                   and not group.get("role_exclusions") and not inactive_certificate(group.get("title"),
+                       *group.get("maintained_notes", []))]
+        row = {"proof_kind": kind, "label": _PROOF_LABELS[kind],
+               "candidate_group_ids": [group["group_id"] for group in options], "status": "not_located"}
+        rows.append(row)
+        if len(options) != 1:
+            if options:
+                row["status"] = "ambiguous"
+            continue
+        group = options[0]
+        origin = group.get("origin") or {}
+        ids = group["attachment_ids"]
+        row["status"] = "original_binding_pending"
+        if (not group["can_assemble"] or not group["source_bound"] or not group["bundle_complete"] or len(ids) != 1
+                or origin.get("binding") != "standalone_complete_original_image_same_path_and_hash"):
+            continue
+        source_id = origin["source_id"]
+        source = sources.get(source_id, {})
+        asset = attachments.get(ids[0], {})
+        production_source = (source.get("provenance") in {"original", "derived_from_bid"} and
+                             not source.get("synthetic") and not asset.get("synthetic"))
+        synthetic_source = (allow_synthetic and source.get("provenance") == "synthetic" and
+                            source.get("synthetic") and asset.get("synthetic"))
+        if (source.get("kind") != "company_material" or source.get("library_category") != "qualification_certificate"
+                or not (production_source or synthetic_source)
+                or asset.get("source_refs") != [source_id] or asset.get("path") != source.get("path")
+                or asset.get("sha256") != source.get("sha256") or asset.get("sha256") != origin["source_sha256"]):
+            continue
+        try:
+            authentic = file_sha256(Path(asset["path"])) == origin["source_sha256"]
+        except OSError:
+            authentic = False
+        if not authentic:
+            continue
+        row.update(status="candidate_pending_dates_and_applicability", attachment_id=ids[0], group_id=group["group_id"],
+                   source_id=source_id, source_sha256=origin["source_sha256"], source_provenance=source["provenance"],
+                   catalog_title=group["title"])
+    return rows
+
+
 def _proof_type_operators(text: str, hits: list[dict]) -> list[str]:
     """Read connectors between requested proof types, excluding other clauses.
 
