@@ -256,14 +256,24 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         # from the effective plan and must still equal the certified originals.
         project_constraints = load_project_constraints(ctx, PreparedBid.model_validate(frozen_prepared).model_dump(mode="json"))
         provider_options = ctx.execution_config.get("provider", {"mode": "prepared"})
+        writing_cfg = ctx.execution_config.get("writing", {})
+        if not isinstance(writing_cfg, dict):
+            writing_cfg = {}
         if provider_options["mode"] == "prepared":
             provider = PreparedProposalProvider(value["proposals"])
         elif provider_options["mode"] == "chat_completions":
             options = {k: v for k, v in provider_options.items() if k != "mode"}
             provider_class = (WritingProposalProvider if ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
                               else ChatProposalProvider)
-            if provider_class is WritingProposalProvider and getattr(ctx.executor.store, "model_transport", None) is None:
-                options.setdefault("max_json_syntax_retries", 1)
+            if provider_class is WritingProposalProvider:
+                retry_key = "max_json_syntax_retries"
+                if retry_key in writing_cfg:
+                    retry_limit = writing_cfg[retry_key]
+                    if retry_key in options and options[retry_key] != retry_limit:
+                        raise PipelineFailure("WRITING_RETRY_POLICY_CONFLICT")
+                    options[retry_key] = retry_limit
+                elif getattr(ctx.executor.store, "model_transport", None) is None:
+                    options.setdefault(retry_key, 1)
             provider = provider_class(ChatConfig(**options))
         elif provider_options["mode"] == "diagnostic_writing_mixed":
             from .writing_replay import DiagnosticWritingProvider
@@ -297,8 +307,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                            project_constraints, value["proposals"])
                            for plan in prepared.sections for task in plan.writing_tasks}
             provider.preflight(ctx, PreparedBid.model_validate(frozen_prepared).model_dump(mode="json"), base_inputs)
-        writing_cfg = ctx.execution_config.get("writing", {})
-        writing_concurrency = writing_cfg.get("unit_concurrency", 1) if isinstance(writing_cfg, dict) else 1
+        writing_concurrency = writing_cfg.get("unit_concurrency", 1)
         from .unit_concurrency import MAX_WINDOW_CONCURRENCY
         if type(writing_concurrency) is not int or not 1 <= writing_concurrency <= MAX_WINDOW_CONCURRENCY:
             raise PipelineFailure("WRITING_CONCURRENCY_INVALID")
@@ -781,7 +790,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
     review_versions = ("project_review.py", "project_questions.py", "project_answers.py")
     nodes = [NodeSpec("N0", version(*shared), freeze, config_keys=()),
              NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_generation.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", *commitment_versions),
-                      draft, config_keys=("provider", "project_answer_snapshot") + writing_replay_keys),
+                      draft, config_keys=("provider", "project_answer_snapshot", "writing") + writing_replay_keys),
              NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", *commitment_versions), check,
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot")),
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",

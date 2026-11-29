@@ -103,6 +103,35 @@ def test_same_section_failed_unit_resumes_without_recalling_successful_unit(tmp_
     assert sum(item["event"] == "call.started" for item in events) == 3
 
 
+@pytest.mark.parametrize(("override", "provider_limit", "attempts", "error_code"), [
+    (None, None, 3, None),
+    (0, None, 1, "PROVIDER_SCHEMA_INVALID"),
+    (0, 1, 0, "WRITING_RETRY_POLICY_CONFLICT"),
+])
+def test_frozen_writing_retry_policy_controls_actual_attempts(tmp_path, monkeypatch, override, provider_limit, attempts, error_code):
+    settings = config()
+    if override is not None:
+        settings["writing"] = {"max_json_syntax_retries": override}
+    if provider_limit is not None:
+        settings["provider"]["max_json_syntax_retries"] = provider_limit
+    calls = Counter()
+
+    def transport(endpoint, payload, secret, timeout):
+        unit_id = json.loads(payload["messages"][-1]["content"])["section"]["section_id"]
+        calls[unit_id] += 1
+        body = response(proposal())
+        if unit_id == "UNIT-1" and calls[unit_id] == 1:
+            body["choices"][0]["message"]["content"] = '{"paragraphs":'
+        return body
+
+    inject(monkeypatch, transport)
+    runner = pipeline.build_executor(tmp_path / "runtime", settings)
+    result = runner.execute(runner.create_run(input_with_tasks(tmp_path)), stop_after="N4")
+    assert sum(calls.values()) == attempts
+    assert result.get("error_code") == error_code
+    assert result["status"] == ("failed" if error_code else "paused_debug")
+
+
 @pytest.mark.parametrize("format_status", ["prescribed", "unread", "conflict"])
 def test_unknown_or_prescribed_format_never_calls_prose_provider(tmp_path, monkeypatch, format_status):
     initial = input_with_tasks(tmp_path)
