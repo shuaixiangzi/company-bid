@@ -17,6 +17,7 @@ from .storage import digest
 
 
 AUDIT_VERSION = "high-risk-audit-v8"
+_COVERAGE_POLICY = "concrete-issue-evidence-v1"
 AUDIT_UNIT = "n3-high-risk-audit"
 EXTRACT_TASK = "extract_high_risk_checklist"
 VERIFY_TASK = "verify_high_risk_equivalence"
@@ -542,6 +543,10 @@ _ROW_RISKS = {"scoring_criterion", "qualification_requirement", "disqualificatio
 _GENERIC_ROW_TOPIC = re.compile(r"(?:项目|评审|评分|得分|计分|条件|要求|资料|材料|说明|见原文|"
                                 r"商务(?:部分|评分)?|技术(?:部分|评分)?|综合(?:实力|评分)?|"
                                 r"评分(?:标准|细则|内容)|评审(?:标准|内容)|表式(?:待核)?|[\d.％%分]+)")
+_ISSUE_THRESHOLD = re.compile(
+    r"(?:[0-9０-９]+(?:[.．,，][0-9０-９]+)*|[〇零一二两三四五六七八九十百千万]+)"
+    r"(?:个工作日|工作日|日历日|个月|小时|分钟|亿元|万元|年|月|日|天|人|次|份|项|元|级|等|分|[%％‰])"
+)
 
 
 def _topic_text(value):
@@ -568,6 +573,20 @@ def _row_placement_terms(item):
                                and not _GENERIC_ROW_TOPIC.fullmatch(topic)))
 
 
+def _issue_addresses_item(item, evidence, terms):
+    # The issue's source_requirement and diagnostic reason can repeat every
+    # clause in a section. Only its title and instructions are actions.
+    excerpts = [location["clause_quote"] for location in item["locations"]]
+    required = {threshold for quote in excerpts for threshold in _ISSUE_THRESHOLD.findall(_compact(quote))}
+    present = {threshold for value in evidence for threshold in _ISSUE_THRESHOLD.findall(_compact(value))}
+    if not required <= present:
+        return False
+    if not terms:
+        terms = {topic for value in [*excerpts, *item["key_constraints"]] if len(topic := _topic_text(value)) >= 4
+                 and not (_ISSUE_THRESHOLD.fullmatch(_compact(value)) or _GENERIC_ROW_TOPIC.fullmatch(topic))}
+    return any(term in _topic_text(value) for value in evidence for term in terms)
+
+
 def _compatible_placement(item, requirement, placements, *, ranges=None):
     actionable = {"table", "attachment", "issue", "section", "writing_task", "project_question"}
     if requirement.get("category") == "procedure" or requirement.get("response_mode") == "procedure":
@@ -586,14 +605,19 @@ def _compatible_placement(item, requirement, placements, *, ranges=None):
     for placement in placements:
         if placement["kind"] not in actionable:
             continue
+        evidence = placement.get("evidence", ())
         if item["risk_type"] == "disqualification_gate" and not covers_submission(
-            " ".join(location["clause_quote"] for location in item["locations"]), placement.get("evidence"),
+            " ".join(location["clause_quote"] for location in item["locations"]), evidence,
+        ):
+            continue
+        if placement["kind"] == "issue" and not _issue_addresses_item(
+            item, evidence, terms or (_row_placement_terms(item) if wide_citation else ()),
         ):
             continue
         if row_topic or gate_term:
-            evidence = (_topic_text(value) for value in placement.get("evidence", ()))
+            normalized_evidence = (_topic_text(value) for value in evidence)
             if not any(value and (not whole_requirement or whole_requirement not in value) and
-                       any(term in value for term in terms) for value in evidence):
+                       any(term in value for term in terms) for value in normalized_evidence):
                 continue
         verified.append({key: value for key, value in placement.items() if key != "evidence"})
     return verified
@@ -786,7 +810,7 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     mode = "offline_annotations" if annotated_items is not None else "independent_provider" if call_json else "rule_preview"
     requests, omitted = _extraction_payloads(blocks, scope, limit) if mode == "independent_provider" else ([], [])
     annotations = _strict(_Checklist, {"items": annotated_items}) if annotated_items is not None else None
-    input_data = {"producer_version": AUDIT_VERSION, "source_sha256": digest(parsed),
+    input_data = {"producer_version": AUDIT_VERSION, "coverage_policy": _COVERAGE_POLICY, "source_sha256": digest(parsed),
                   "map_sha256": digest(document_map), "requirements_sha256": digest(requirements),
                   "plan_sha256": digest(plan), "mode": mode, "verify": bool(verify and call_json),
                   "scope_sha256": digest([scope, sorted(hard_business_scope), sorted(excluded), sorted(safe_skips or ())]),

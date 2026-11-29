@@ -44,7 +44,8 @@ def plan_for(*requirements, placement="issue"):
         section = {"section_id": f"section-{rid}", "requirement_refs": [rid], "render_body": placement != "procedure"}
         prepared["sections"].append(section)
         if placement == "issue":
-            prepared["issues"].append({"issue_id": f"issue-{rid}", "section_id": section["section_id"], "requirement_refs": [rid]})
+            prepared["issues"].append({"issue_id": f"issue-{rid}", "section_id": section["section_id"],
+                                       "requirement_refs": [rid], "action": f"请落实本条：{req['text']}"})
         if placement == "table":
             prepared["tables"].append({"table_id": f"table-{rid}", "section_id": section["section_id"], "requirement_refs": [rid]})
     return {"prepared": prepared}
@@ -442,6 +443,56 @@ def test_entire_table_citation_requires_this_rows_specific_placement(issue_title
                                                           kind="scoring_criterion")])
     proof = next(candidate for candidate in result["items"] if candidate["source_block_ids"] == ["wide-grid"])
     assert proof["status"] == expected
+
+
+@pytest.mark.parametrize(("action", "expected"), [
+    ("核对全部条件并补齐证件。", "weakly_covered"),
+    ("核对并补交工程检验一级证，不符合时补设备检测许可证。", "weakly_covered"),
+    ("核对并补交工程检验十一级证或设备检测二级许可证。", "weakly_covered"),
+    ("核对一级用工许可及二级计量资质。", "weakly_covered"),
+    ("核对并补交有效的工程检验一级证或设备检测二级许可证。", "covered"),
+])
+def test_certificate_issue_must_carry_same_items_thresholds_and_subject(action, expected):
+    text = "（4）供应商须提交工程检验一级证或设备检测二级许可证，证件须在有效期内。"
+    data = qualification_source(paragraph("license", text))
+    req = requirement(data, "license", "R-license")
+    other = requirement(data, "other", "R-other")
+    plan = plan_for(req, other)
+    issue = plan["prepared"]["issues"][0]
+    issue.update(title="全部资质待核对及补充", action=action, requirement_refs=["R-license", "R-other"],
+                 source_requirement=text, reason=text)
+    annotation = item("license", text, kind="mandatory_certificate_or_screenshot",
+                      constraints=["工程检验一级证", "设备检测二级许可证"])
+    result = run(data, [req, other], plan, annotated_items=[annotation])
+    audited = next(row for row in result["items"] if row["source_block_ids"] == ["license"])
+    assert audited["status"] == expected
+    assert any(finding["audit_item_id"] == audited["audit_item_id"] for finding in result["findings"]) == (expected != "covered")
+
+
+def test_qualification_concrete_attachment_still_covers_explicit_threshold():
+    text = "本项目须具有省级主管部门颁发的设备检测二级许可证。"
+    data = qualification_source(paragraph("license", text))
+    req = requirement(data, "license", "R-license")
+    plan = plan_for(req, placement="attachment")
+    plan["prepared"]["attachments"] = [{"attachment_id": "proof-license", "section_id": "section-R-license",
+                                        "requirement_refs": ["R-license"], "title": "设备检测二级许可证"}]
+    result = run(data, [req], plan, annotated_items=[item("license", text, kind="mandatory_certificate_or_screenshot")])
+    assert result["items"][0]["status"] == "covered"
+    assert [place["placement_id"] for place in result["items"][0]["placements"]] == ["proof-license"]
+
+
+def test_generic_issue_does_not_cover_unnumbered_mandatory_clause_even_with_single_reference():
+    text = "供应商须提交有效的营业执照。"
+    data = qualification_source(paragraph("license", text))
+    req = requirement(data, "license", "R-license")
+    plan = plan_for(req)
+    plan["prepared"]["issues"][0].update(title="资料待核", action="核对全部要求并补齐对应材料。")
+    annotated = item("license", text, kind="mandatory_certificate_or_screenshot")
+    result = run(data, [req], plan, annotated_items=[annotated])
+    assert result["items"][0]["status"] == "weakly_covered"
+    plan["prepared"]["issues"][0]["action"] = "确认营业执照有效且附原件扫描件。"
+    result = run(data, [req], plan, annotated_items=[annotated])
+    assert result["items"][0]["status"] == "covered"
 
 
 def test_structured_gate_rows_supplement_and_deduplicate_independent_response():
