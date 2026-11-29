@@ -10,6 +10,7 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
 from company_bid.pdf_table_geometry import discover_pdf_tables
+from company_bid.pdf_text_lines import pdf_page_text_lines
 from company_bid.reading import _pdf_table
 from company_bid.rendering import render_package
 from company_bid.models import ParagraphBlock, Section
@@ -40,7 +41,7 @@ def _term_ref(source, rid, text, category, start, end, broken=False):
     return ref, requirement
 
 
-def _fixture_package(tmp_path, case="default", criterion=None):
+def _fixture_package(tmp_path, case="default", criterion=None, signing=None):
     path = tmp_path / "issuer-planned.pdf"
     pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
     canvas = Canvas(str(path), pagesize=(677, 846))
@@ -61,7 +62,29 @@ def _fixture_package(tmp_path, case="default", criterion=None):
     canvas.showPage()
     quote_rows = [("项目名称", ""), ("响应人名称", ""), ("报价", "不含税报价（元）：____"),
                   ("服务期限", ""), ("执行标准", ""), ("项目负责人", "")]
-    _grid(canvas, QUOTE_TITLE, quote_rows, [70, 200, 620])
+    if signing:
+        if signing == "joint":
+            quote_rows.append(("联合体成员名称", ""))
+        canvas.setFont("STSong-Light", 10)
+        canvas.drawString(74, 770, QUOTE_TITLE)
+        edges = [70, 200, 620]
+        ys = [733 - 36 * i for i in range(len(quote_rows) + 1)]
+        for y in ys:
+            canvas.line(edges[0], y, edges[-1], y)
+        for x in edges:
+            canvas.line(x, ys[-1], x, ys[0])
+        for i, row in enumerate(quote_rows):
+            for x, cell in zip(edges, row):
+                canvas.drawString(x + 4, ys[i] - 15, cell)
+        owner = "采购人：" if signing == "buyer" else "响应人："
+        note = "（盖章）" if signing == "seal_only" else "（全称、盖章）"
+        for i, (label, instruction) in enumerate(((owner, note), ("法定代表人：", "（签字）"), ("项目负责人：", "（签字）"))):
+            canvas.drawString(74, ys[-1] - 28 - i * 24, label)
+            canvas.drawString(235, ys[-1] - 28 - i * 24, instruction)
+        canvas.drawString(74, ys[-1] - 100, "日期：   年   月   日")
+        canvas.showPage()
+    else:
+        _grid(canvas, QUOTE_TITLE, quote_rows, [70, 200, 620])
     sample_rows = [("序号", "内容", "不含税报价（万元）"), ("1", "", ""), ("2", "", "")]
     note = SAMPLE_NOTE if case != "different_note" else "备注：此表为必填格式。须按给定清单报价。"
     _grid(canvas, SAMPLE_TITLE, sample_rows, [70, 130, 430, 620], note=note)
@@ -89,7 +112,10 @@ def _fixture_package(tmp_path, case="default", criterion=None):
         if criterion:
             page = pdf.pages[-1]
             eval_grid = _pdf_table(context, page, discover_pdf_tables(page).tables[0], f"pdf/page[{len(pdf.pages)}]/table[0]")
-    quote_text, quote_refs = _scope(original, quote, QUOTE_TITLE)
+        sign_lines = [(number, text) for number, text, *_ in pdf_page_text_lines(
+            pdf.pages[1], [table.bbox for table in discover_pdf_tables(pdf.pages[1]).tables]) if number > 0] if signing else []
+    signed_source = "".join("\n" + text for _, text in sign_lines)
+    quote_text, quote_refs = _scope(original, quote, QUOTE_TITLE, suffix=signed_source)
     sample_text, sample_refs = _scope(original, sample, SAMPLE_TITLE)
     period_ref, period_req = _term_ref(original, "PERIOD", period_heading + "\n" + period, "commercial", 2, 3,
                                        broken=case == "bad_digest")
@@ -98,7 +124,7 @@ def _fixture_package(tmp_path, case="default", criterion=None):
                                            "technical", start, start + 1)
     sample_note_ref = {**original, "source_id": "NOTE", "locator": "pdf/page[3]/line[1]"}
     sources = [*manifest["sources"], original, *quote_refs, *sample_refs, period_ref, standard_ref, sample_note_ref]
-    requirements = [{"requirement_id": "R", "text": quote_text, "category": "fixed_table",
+    requirements = [{"requirement_id": "R", "text": quote_text, "category": "fixed_table", "mandatory": signing != "optional",
                      "response_mode": "table", "source_refs": [quote_refs[0]["source_id"]]},
                     period_req, standard_req]
     quote_cells = [[{"text": value} for value in row] for row in quote.rows]
@@ -122,6 +148,29 @@ def _fixture_package(tmp_path, case="default", criterion=None):
                     source_refs=[sample_refs[1]["source_id"]], header_from_columns=False, repeat_header_rows=1,
                     column_widths=sample.column_widths),
                     _paragraph(SAMPLE_NOTE, source_refs=[sample_note_ref["source_id"]])])]
+    facts = []
+    if signing:
+        support = next(source for source in manifest["sources"] if source["source_id"] == "company")
+        company_name = manifest["company"]["name"]
+        quote_cells[1][1].update(text=company_name, fact_refs=["F-NAME"])
+        facts.append({"fact_id": "F-NAME", "label": "公司名称", "value": company_name, "source_refs": [support["source_id"]]})
+        if signing == "conflicting_facts":
+            facts.append({"fact_id": "F-NAME2", "label": "公司名称", "value": "另一公司", "source_refs": [support["source_id"]]})
+        for i, (line, text) in enumerate(sign_lines):
+            ref = f"SIGN-{i}"
+            if i == 0 and signing == "wrong_line":
+                line += 1
+            sources.append({**original, "source_id": ref,
+                "locator": f"pdf/page[2]/line[{line}]; basis=native_block_text_v1; chars[0:{len(text)}]; "
+                           f"quote_sha256={sha256(text.encode()).hexdigest()}"})
+            sections[0]["blocks"].append(_paragraph(text, source_refs=[ref], requirement_refs=["R"]))
+        for i in range(6, 9):
+            issue_id = f"M-{i:03d}"
+            issues.append({"issue_id": issue_id, "section_id": "QUOTE", "requirement_refs": ["R"],
+                "title": "指定文字格式仍有待填写或签章字段", "reason": "原文格式已保留，空白、日期和签章状态待核。",
+                "action": "须单独核对授权。" if signing == "independent_notice" and i == 7 else
+                          "按原格式填写明确输入，核对签章适用范围后办理。", "source_requirement": quote_text})
+            sections[0]["blocks"].append({"kind": "issue", "issue_id": issue_id, "requirement_refs": ["R"]})
     sections[0]["requirement_refs"].extend(["PERIOD", "STANDARD"])
     if criterion:
         _, eval_sources = _scope(original, eval_grid, "初步评审标准")
@@ -139,7 +188,7 @@ def _fixture_package(tmp_path, case="default", criterion=None):
         sources.append(alternative_ref)
         requirements.append(alternative_req)
     return _document_package(tmp_path, sections, project={**manifest["project"], "source_refs": ["ISSUER"]},
-                             synthetic=False, sources=sources, requirements=requirements, issues=issues)
+                             synthetic=False, sources=sources, requirements=requirements, issues=issues, facts=facts)
 
 
 def test_only_original_terms_fill_and_sample_keeps_all_tasks(tmp_path):
@@ -169,12 +218,12 @@ def test_only_original_terms_fill_and_sample_keeps_all_tasks(tmp_path):
     ("later_lot", set()),
 ])
 def test_ambiguous_or_unproven_terms_keep_original_slots(tmp_path, case, expected):
-    fills, _ = issuer_quotation_projection(_fixture_package(tmp_path, case))
+    fills, _, _ = issuer_quotation_projection(_fixture_package(tmp_path, case))
     assert {fill["field"] for fill in fills.values()} == expected
 
 
 def test_sample_note_must_be_printed_adjacent_to_grid(tmp_path):
-    _, samples = issuer_quotation_projection(_fixture_package(tmp_path, "different_note"))
+    _, samples, _ = issuer_quotation_projection(_fixture_package(tmp_path, "different_note"))
     assert samples == {}
 
 
@@ -242,4 +291,32 @@ def test_unknown_addendum_retains_both_business_issues(tmp_path):
     original = next(source for source in package.sources if source.source_id == "ISSUER")
     addendum = original.model_copy(update={"source_id": "ADDENDUM", "path": addendum_path,
                                            "sha256": sha256(addendum_path.read_bytes()).hexdigest()})
-    assert issuer_quotation_projection(package.model_copy(update={"sources": [*package.sources, addendum]})) == ({}, {})
+    assert issuer_quotation_projection(package.model_copy(update={"sources": [*package.sources, addendum]})) == ({}, {}, {})
+
+
+def test_issuer_quote_seal_prints_company_preserves_gap_and_keeps_issues(tmp_path):
+    package = _fixture_package(tmp_path, signing="verified")
+    observation = render_package(package, tmp_path / "seals", review_document_mode="layered")
+    doc = Document(observation["bid_docx"]["path"])
+    proofs = observation["review_document_index"]["issuer_quotation_seals"]
+    proof, = proofs
+    assert proof["company_name"] == package.company.name and proof["reserve_pt"] >= 40
+    assert proof["grouped_issue_ids"] == ["M-006", "M-007", "M-008"]
+    paragraphs = {paragraph.text: paragraph for paragraph in doc.paragraphs}
+    printed = paragraphs[f"响应人：{package.company.name}\t（全称、盖章）"]
+    assert printed.paragraph_format.tab_stops
+    assert "法定代表人： （签字）" in paragraphs and "项目负责人： （签字）" in paragraphs
+    assert "日期： 年 月 日" in paragraphs
+    assert len([line for line in paragraphs if "原表签署及用印" in line and "M-006～M-008" in line]) == 1
+    assert all(f"M-{i:03d}" in observation["review_document_index"]["body_issue_ids"] for i in range(6, 9))
+
+
+@pytest.mark.parametrize("signing", ["buyer", "seal_only", "joint", "optional", "conflicting_facts", "wrong_line"])
+def test_issuer_quote_seal_refuses_unproved_name_slot(tmp_path, signing):
+    _, _, seals = issuer_quotation_projection(_fixture_package(tmp_path, signing=signing))
+    assert seals == {}
+
+
+def test_nonidentical_signing_notices_are_still_individually_pending(tmp_path):
+    _, _, seals = issuer_quotation_projection(_fixture_package(tmp_path, signing="independent_notice"))
+    assert seals["QUOTE"]["grouped_issue_ids"] == []

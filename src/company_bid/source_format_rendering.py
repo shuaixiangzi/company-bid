@@ -457,6 +457,10 @@ _EXAMPLE_FORM = re.compile(r"(?:分项|分项费用|设备|服务|货物)(?:投�
 _EXAMPLE_NOTE = re.compile(r"(?:备注：)?(?:本|此)表(?:仅)?(?:为|是)(?:报价)?示例[。；，]?"
                            r"(?:请|可)?(?:根据|按)(?:本项目)?实际情况(?:适当)?(?:增减|调整)(?:项目|分项)(?:的)?(?:种类|类别|数量)"
                            r"(?:并进行报价|后报价)?[。.]?")
+_QUOTE_COMPANY_SEAL = re.compile(
+    r"(?P<prefix>(?P<owner>响应人|投标人|供应商|应答人)[：:])\s+"
+    r"(?P<note>[（(](?:单位)?全称[、，,](?:加盖(?:单位|公)?章|盖(?:单位|公)?章)[）)])")
+_QUOTE_SEAL_AMBIGUITY = re.compile(r"联合体|牵头(?:人|方|单位)|共同投标|分包单位|并列投标|多个(?:供应商|响应人|投标人)")
 
 
 def _term_quote_value(field, text):
@@ -606,8 +610,121 @@ def _matched_quote_form(pdf, section, spec, original, cache):
     if not headings or format_key(headings[-1]) != format_key(section.title):
         return None
     stop = min((other.bbox[1] for other in tables if other.bbox[1] > table.bbox[3]), default=page.height)
-    following = [text for _, text, box, *_ in lines if table.bbox[3] <= box[1] and box[3] <= stop]
+    following = [(line, text, chars) for line, text, box, chars, _ in lines
+                 if table.bbox[3] <= box[1] and box[3] <= stop]
     return number, data["rows"], following
+
+
+def _quote_signing_issues(section, requirement, sign_lines, date_lines, issues):
+    from .models import IssueBlock
+
+    if not date_lines or not all(line in requirement.text.splitlines() for line in (*sign_lines, *date_lines)):
+        return []
+    members = []
+    for block in section.blocks:
+        if not isinstance(block, IssueBlock):
+            continue
+        issue = issues[block.issue_id]
+        if (issue.section_id == section.section_id and issue.severity == "missing"
+                and issue.title == "指定文字格式仍有待填写或签章字段"
+                and issue.reason == "原文格式已保留，空白、日期和签章状态待核。"
+                and issue.action == "按原格式填写明确输入，核对签章适用范围后办理。"
+                and {requirement.requirement_id} <= set(issue.requirement_refs) == set(block.requirement_refs)
+                and not (block.source_refs or block.fact_refs or block.issue_refs)
+                and all(line in issue.source_requirement for line in (*sign_lines, *date_lines))):
+            members.append(issue.issue_id)
+    return members if len(members) == len(set(members)) == len(sign_lines) else []
+
+
+def _bound_quote_signing_line(block, number, following, original, sources):
+    if (block.fact_refs or block.issue_refs or len(block.source_refs) != 1
+            or _tender_original(sources, block.source_refs) != (original.path, original.sha256)):
+        return None
+    source = sources[block.source_refs[0]]
+    scope = _LINE_QUOTE.fullmatch(source.locator)
+    if (not scope or int(scope[1]) != number or int(scope[3]) != len(block.text)
+            or scope[4] != sha256(block.text.encode()).hexdigest()):
+        return None
+    return next(((source, chars) for line, text, chars in following if line == int(scope[2]) and text == block.text), None)
+
+
+def _issuer_quote_seal(package, section, spec, original, number, rows, following, sources, requirements, issues):
+    from .models import ParagraphBlock
+    from .pdf_text_lines import horizontal_matrix
+    from .review_index_targets import quoted_tender_origins
+    from .slots import whole_cell_slot
+
+    paragraphs = [(i, block) for i, block in enumerate(section.blocks)
+                  if isinstance(block, ParagraphBlock) and block.content_role == "neutral"]
+    identity = (original.path, original.sha256)
+    templates = [req for rid in spec.requirement_refs if (req := requirements[rid]).mandatory and req.category == "fixed_table"
+                 and quoted_tender_origins(req.text, req.source_refs, sources) == {identity}]
+    if (len({req.text for req in templates}) != 1 or any(_QUOTE_SEAL_AMBIGUITY.search(cell) for row in rows for cell in row)
+            or any(_QUOTE_SEAL_AMBIGUITY.search(block.text) for _, block in paragraphs)
+            or any(_QUOTE_SEAL_AMBIGUITY.search(req.text) for req in templates)):
+        return None
+    candidates = [(i, block, match) for i, block in paragraphs if (match := _QUOTE_COMPANY_SEAL.fullmatch(block.text))]
+    if len(candidates) != 1:
+        return None
+    index, block, match = candidates[0]
+    bound = [req for req in templates if req.requirement_id in block.requirement_refs and block.text in req.text.splitlines()]
+    confirmed = _bound_quote_signing_line(block, number, following, original, sources)
+    if not bound or not confirmed:
+        return None
+    scope_source, chars = confirmed
+    company_rows = [r for r, row in enumerate(rows) if re.sub(r"\s+", "", row[0]).rstrip("：:")
+                    in {match["owner"] + "名称", match["owner"] + "全称"}]
+    if len(company_rows) != 1:
+        return None
+    company_row, = company_rows
+    cell = spec.rows[company_row][1]
+    if len(cell.fact_refs) != 1 or cell.issue_refs or not whole_cell_slot(rows[company_row][1]):
+        return None
+    company = package.company.name
+    mapped = {src.source_id: src.model_dump() for src in package.sources}
+    facts = [fact.model_dump() for fact in package.facts]
+    bound_fact = next(fact for fact in facts if fact["fact_id"] == cell.fact_refs[0])
+    if (cell.text != company or frozen_bidder_values(facts, mapped, company).get("company_name") != company
+            or frozen_bidder_values([bound_fact], mapped, company).get("company_name") != company):
+        return None
+    visible = [char for char in chars if char["text"].strip()]
+    prefix, note = match["prefix"], match["note"]
+    if "".join(char["text"] for char in visible) != prefix + note or any(horizontal_matrix(char) is None for char in visible):
+        return None
+    gap = visible[len(prefix)]["x0"] - visible[len(prefix) - 1]["x1"]
+    if gap < 3 * median(char["size"] for char in visible):
+        return None
+    sign_lines = [text for _, text, _ in following if _SIGNATURE_LABEL.fullmatch(text)]
+    date_lines = [text for _, text, _ in following if _DATE_LABEL.fullmatch(text)]
+    contracted = [p.text for _, p in paragraphs if p.text in {*sign_lines, *date_lines}
+                  and _bound_quote_signing_line(p, number, following, original, sources)]
+    # Fixed template requirements often duplicate the same quote. Use any of
+    # those certified requirements carrying the complete identical notices.
+    grouped = (next((ids for req in bound if (ids := _quote_signing_issues(section, req, sign_lines, date_lines, issues))), [])
+               if contracted == [*sign_lines, *date_lines] else [])
+    return {"block_index": index, "original_text": block.text, "prefix": prefix, "note": note, "company_name": company,
+            "reserve_pt": round(gap, 3), "fact_ref": bound_fact["fact_id"], "source_ref": scope_source.source_id,
+            "source_locator": scope_source.locator, "source_sha256": scope_source.sha256,
+            "table_source_ref": original.source_id, "table_id": spec.table_id, "grouped_issue_ids": grouped}
+
+
+def render_issuer_quote_seal(document, proof, style):
+    from .rendering import _font
+
+    page = document.sections[-1]
+    available = page.page_width.pt - page.left_margin.pt - page.right_margin.pt
+    prefix = proof["prefix"] + proof["company_name"]
+    indent = style.body_first_line_chars * style.body_pt
+    tab = indent + _estimated_width(prefix, style.body_pt) + proof["reserve_pt"]
+    if tab + _estimated_width(proof["note"], style.body_pt) > available:
+        return False
+    paragraph = document.add_paragraph()
+    paragraph.paragraph_format.tab_stops.add_tab_stop(Pt(tab), WD_TAB_ALIGNMENT.LEFT)
+    paragraph.paragraph_format.keep_together = True
+    _font(paragraph.add_run(prefix), name=style.font_family, size=style.body_pt)
+    paragraph.add_run("\t")
+    _font(paragraph.add_run(proof["note"]), name=style.font_family, size=style.body_pt)
+    return True
 
 
 def issuer_quotation_projection(package, companion_forms=()):
@@ -628,7 +745,7 @@ def issuer_quotation_projection(package, companion_forms=()):
     sources = {source.source_id: source for source in package.sources}
     primary = _tender_original(sources, package.project.source_refs)
     if primary is None or primary[0].suffix.lower() != ".pdf":
-        return {}, {}
+        return {}, {}, {}
     candidates = [(section, block.table) for section in package.sections if section.document_role == "response"
                   and section.render_body and section.native_format is None
                   and (_TERM_FORM.fullmatch(format_key(section.title)) or _EXAMPLE_FORM.fullmatch(format_key(section.title)))
@@ -636,17 +753,17 @@ def issuer_quotation_projection(package, companion_forms=()):
                   and block.table.column_widths and len(block.table.source_refs) == 1
                   and _tender_original(sources, block.table.source_refs) == primary]
     if not candidates:
-        return {}, {}
+        return {}, {}, {}
     issues = {issue.issue_id: issue for issue in package.issues}
     requirements = {item.requirement_id: item for item in package.requirements}
     labelled = bid_term_review_requirements(
         {**item.model_dump(), "text": re.sub(r"^[一二三四五六七八九十]+[、.．]\s*", "", item.text)}
         for item in package.requirements if item.mandatory)
-    fills, sample_grids, cache = {}, {}, {}
+    fills, sample_grids, seals, cache = {}, {}, {}, {}
     try:
         raw = primary[0].read_bytes()
         if sha256(raw).hexdigest() != primary[1] or not _same_terms_context(sources, primary, companion_forms, raw):
-            return {}, {}
+            return {}, {}, {}
         with pdfplumber.open(BytesIO(raw)) as pdf:
             for section, spec in candidates:
                 original = sources[spec.source_refs[0]]
@@ -658,7 +775,7 @@ def issuer_quotation_projection(package, companion_forms=()):
                     note = "".join(block.text for block in section.blocks if isinstance(block, ParagraphBlock)
                                    and _tender_original(sources, block.source_refs) == primary)
                     compact = re.sub(r"\s+", "", note)
-                    native = re.sub(r"\s+", "", "".join(following))
+                    native = re.sub(r"\s+", "", "".join(text for _, text, _ in following))
                     if _EXAMPLE_NOTE.fullmatch(compact) and native.startswith(compact):
                         markers = {ref for row in spec.rows for cell in row if whole_cell_slot(cell.text)
                                    for ref in cell.issue_refs}
@@ -667,9 +784,13 @@ def issuer_quotation_projection(package, companion_forms=()):
                     continue
                 labels = [format_key(row[0]) for row in rows]
                 if len(spec.columns) != 2 or spec.merges or any(re.match(r"标段|包件|标包|采购包", label) for label in labels) or not (
-                        {"项目名称", "报价"} <= set(labels) and any(
-                            label in {"投标人名称", "响应人名称", "供应商名称"} for label in labels)):
+                        "项目名称" in labels and any(label in {"报价", "总报价", "投标报价", "响应报价", "总价"}
+                                                 for label in labels) and any(
+                            re.fullmatch(r"(?:投标人|响应人|供应商|应答人)(?:名称|全称)", label) for label in labels)):
                     continue
+                if section.section_id not in seals and (seal := _issuer_quote_seal(
+                        package, section, spec, original, table_page, rows, following, sources, requirements, issues)):
+                    seals[section.section_id] = seal
                 for index, row in enumerate(rows):
                     field = bid_term_field(row[0])
                     cell = spec.rows[index][1]
@@ -717,8 +838,8 @@ def issuer_quotation_projection(package, companion_forms=()):
                             "source_locator": ref.locator, "source_sha256": ref.sha256,
                             "table_source_ref": original.source_id}
     except (OSError, ValueError, IndexError, BadZipFile, PackageNotFoundError, PdfiumError, PdfminerException):
-        return {}, {}
-    return fills, sample_grids
+        return {}, {}, {}
+    return fills, sample_grids, seals
 
 
 def platform_form_display_sections(package, forms):

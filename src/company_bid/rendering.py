@@ -1448,10 +1448,10 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
                             record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None,
-                            quote_samples=None, quote_values=None, platform_copy=False):
+                            quote_samples=None, quote_values=None, quote_seal=None, platform_copy=False):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
-    from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
+    from .source_format_rendering import filled_form_line, render_issuer_quote_seal, render_signing_line, source_form_fills
 
     style = package.style
     issues = {issue.issue_id: issue for issue in package.issues}
@@ -1473,6 +1473,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                        and section.document_role == "response" and _PERFORMANCE_SECTION.search(section.title) else set())
     finance_section = bool(re.search(r"财务|审计报告", section.title))
     notice_printed = False
+    grouped_signing_ids = ()
+    signing_notice_printed = False
     diagrams_by_block = {}
     for diagram in diagrams:
         diagrams_by_block.setdefault(diagram[3].get("_after_block", len(section.blocks) - 1), []).append(diagram)
@@ -1518,7 +1520,11 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                     render_signing_line(document, measured_signing, original=block.text, package=package,
                                         section_title=section.title, fills=replacements)):
                 continue
-            if index == 0 and commitment_notice is not None:
+            if (quote_seal is not None and index == quote_seal["block_index"] and blocks[index] is section.blocks[index]
+                    and render_issuer_quote_seal(document, quote_seal, style)):
+                grouped_signing_ids = quote_seal["grouped_issue_ids"]
+                document.part._issuer_quote_seals.append({"section_id": section.section_id, **quote_seal})
+            elif index == 0 and commitment_notice is not None:
                 paragraph = document.add_paragraph(block.text + "详见《待补清单》")
                 _font(paragraph.add_run(commitment_notice.issue_id), name=style.font_family, size=style.body_pt, color="A80000")
                 paragraph.add_run("。")
@@ -1602,6 +1608,18 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 _render_inspection_records(document, group, issues, style)
         elif isinstance(block, IssueBlock):
             if commitment_notice is not None and block.issue_id == commitment_notice.issue_id:
+                continue
+            if block.issue_id in grouped_signing_ids:
+                if not signing_notice_printed:
+                    from .review_document import compact_issue_ids
+
+                    paragraph = _plain(document, "原表签署及用印见《待补清单》（", style, size=style.table_pt)
+                    for position, label in enumerate(compact_issue_ids(grouped_signing_ids)):
+                        if position:
+                            paragraph.add_run("、")
+                        _font(paragraph.add_run(label), name=style.font_family, size=style.table_pt, color="A80000")
+                    paragraph.add_run("）。")
+                    signing_notice_printed = True
                 continue
             if block.issue_id in compact_notices:
                 if not notice_printed:
@@ -2781,7 +2799,7 @@ def _platform_copy_grid(document, spec, style):
     return spec.model_copy(update={"column_widths": [label_ratio, 1 - label_ratio]})
 
 
-def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_values=None, platform_copies=None):
+def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_values=None, quote_seals=None, platform_copies=None):
     from .prescribed_self_check import prescribed_self_checks, project_prescribed_score_indexes, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
@@ -2816,6 +2834,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
     package, score_indexes = project_prescribed_score_indexes(package)
     score_heights = {item.spec.table_id: item.heights for item in score_indexes}
     document = _base_document(package, package.title)
+    document.part._issuer_quote_seals = []
     style = package.style
     if cover_id is None:
         _cover(document, package)
@@ -2960,6 +2979,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
                                 record_samples=record_samples, written_record_samples=written_record_samples,
                                 inspection_records=inspection_records,
                                 index_proofs=mounted_proofs, quote_samples=quote_samples, quote_values=quote_values,
+                                quote_seal=(quote_seals or {}).get(section.section_id),
                                 platform_copy=platform_copy)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
@@ -3223,7 +3243,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
 
         platform_forms = _platform_form_review(package, platform_form_handoff, ())["forms"]
         platform_copies = platform_form_display_sections(package, platform_forms)
-    quote_fills, quote_samples = issuer_quotation_projection(package, platform_forms)
+    quote_fills, quote_samples, quote_seals = issuer_quotation_projection(package, platform_forms)
     # Only Word values are projected. Review links and the checklist continue
     # to authenticate the original, still-blank prescribed grid.
     quote_values = {}
@@ -3237,7 +3257,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         with tempfile.TemporaryDirectory(prefix=".render-", dir=output_dir) as staging:
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package, high_risk_findings=high_risk_findings, quote_samples=quote_samples,
-                              quote_values=quote_values, platform_copies=platform_copies)
+                              quote_values=quote_values, quote_seals=quote_seals, platform_copies=platform_copies)
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)
@@ -3294,6 +3314,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         if quote_samples:
             review_index["grouped_quotation_sample_issues"] = [
                 {"table_id": table_id, "issue_ids": sorted(markers)} for table_id, markers in quote_samples.items()]
+        if bid.part._issuer_quote_seals:
+            review_index["issuer_quotation_seals"] = bid.part._issuer_quote_seals
         if platform_copies:
             review_index["platform_form_display_copies"] = [
                 {"section_id": section_id, "source_id": form["source_id"], "source_sha256": form["source_sha256"]}
