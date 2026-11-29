@@ -2051,19 +2051,50 @@ _PRICE_FACTOR = re.compile(
 )
 _PRICE_POINTS = re.compile(r"(?P<value>\d+(?:\.\d+)?)分?")
 _PRICE_PROSE_ENTRY = re.compile(r"(?P<factor>.+?)\((?P<value>\d+(?:\.\d+)?)分\)(?:[:：].+)?")
+_PRICE_BASIS = re.compile(r"(?:评标|评审)?基准价|基准报价|最低(?:有效)?(?:投标|响应)?报价|"
+                          r"评标价|评审价|(?:价格|报价)(?:差额|差率|偏差)|折扣率")
+_PRICE_SCORING_RELATION = re.compile(
+    rf"(?:报价|价格|投标价|响应价|评标价|评审价|折扣率)(?:得分|评分|计分)(?:[:：=＝]|按|依据|采用|计算)"
+    rf"|(?:按|以|依据)[^。；]{{0,32}}(?:{_PRICE_BASIS.pattern})[^。；]{{0,24}}(?:得分|评分|计分)"
+)
+_OTHER_SCORING_RELATION = re.compile(r"(?:资格|资质|技术|商务|业绩|人员|质量|工期|进度|服务方案|团队)"
+                                     r"(?:部分|项)?(?:得分|评分|计分)")
 
 
 def _price_key(text):
     return _index_key(text).replace("（", "(").replace("）", ")")
 
 
+def _price_table_columns(header):
+    factors = [i for i, label in enumerate(header) if _EVALUATION_COLUMN.fullmatch(label)]
+    points = [i for i, label in enumerate(header) if label in {"分值", "标准分", "满分", "最高分", "评分分值"}]
+    categories = [i for i, label in enumerate(header) if label in {"评审类别", "评分类别", "评审分类", "评审部分"}]
+    rules = [i for i, label in enumerate(header) if label in {"评审标准", "评分标准", "评分说明", "评分规则"}]
+    return factors, points, categories, rules
+
+
+def _price_table_cells(lines, header, score_column):
+    # Original grid citations use tabs between cells and preserve source line wraps within cells.
+    buffered = ""
+    for line in lines:
+        first = line.partition("\t")[0].strip()
+        if "\t" not in line and (_EVALUATION_GROUP.fullmatch(_index_key(line)) or _PRICE_EVALUATION_SCOPE.fullmatch(_price_key(line))):
+            break
+        complete = buffered.count("\t") == len(header) - 1
+        next_row = "\t" in line and (complete or (header[0] in {"序号", "条款号"} and _EVALUATION_NUMBER.fullmatch(first)))
+        if buffered and (next_row or (complete and score_column == len(header) - 1)):
+            yield buffered.split("\t")
+            buffered = ""
+        if buffered or "\t" in line:
+            buffered = f"{buffered}\n{line}" if buffered else line
+    if buffered:
+        yield buffered.split("\t")
+
+
 def _price_table_rows(lines, scoped):
     for index, line in enumerate(lines):
         header = [_index_key(cell) for cell in line.split("\t")]
-        factors = [i for i, label in enumerate(header) if _EVALUATION_COLUMN.fullmatch(label)]
-        points = [i for i, label in enumerate(header) if label in {"分值", "标准分", "满分", "最高分", "评分分值"}]
-        categories = [i for i, label in enumerate(header) if label in {"评审类别", "评分类别", "评审分类", "评审部分"}]
-        rules = [i for i, label in enumerate(header) if label in {"评审标准", "评分标准", "评分说明", "评分规则"}]
+        factors, points, categories, rules = _price_table_columns(header)
         if len(factors) == len(points) == len(rules) == 1 and (scoped or len(categories) == 1):
             break
     else:
@@ -2081,22 +2112,38 @@ def _price_table_rows(lines, scoped):
             return label, cells[rules[0]].strip(), score["value"]
         return None
 
-    # Original grid citations use tabs between cells and preserve source line wraps within cells.
-    buffered = ""
-    for line in lines[index + 1:]:
-        first = line.partition("\t")[0].strip()
-        if "\t" not in line and (_EVALUATION_GROUP.fullmatch(_index_key(line)) or _PRICE_EVALUATION_SCOPE.fullmatch(_price_key(line))):
-            break
-        complete = buffered.count("\t") == len(header) - 1
-        next_row = "\t" in line and (complete or (header[0] in {"序号", "条款号"} and _EVALUATION_NUMBER.fullmatch(first)))
-        if buffered and (next_row or (complete and points[0] == len(header) - 1)):
-            if result := row(buffered.split("\t")):
-                yield result
-            buffered = ""
-        if buffered or "\t" in line:
-            buffered = f"{buffered}\n{line}" if buffered else line
-    if result := row(buffered.split("\t")):
-        yield result
+    for cells in _price_table_cells(lines[index + 1:], header, points[0]):
+        if result := row(cells):
+            yield result
+
+
+def _untitled_native_price_rows(text, cell_inventory):
+    """Recover a pure pricing grid without relying on a heading outside the source table."""
+    lines = text.split("\n")
+    raw_header = lines[0].split("\t")
+    header = [_index_key(cell) for cell in raw_header]
+    factors, points, categories, rules = _price_table_columns(header)
+    if categories or not len(factors) == len(points) == len(rules) == 1:
+        return []
+    rows = list(_price_table_cells(lines[1:], header, points[0]))
+    grid = [raw_header, *rows]
+    if (any(len(row) != len(header) for row in rows) or "\n".join("\t".join(row) for row in grid) != text or
+            tuple((r, c) for r, row in enumerate(grid) for c, cell in enumerate(row) if cell) != cell_inventory):
+        return []
+    results = []
+    for row in rows:
+        factor = "".join(row[factors[0]].split())
+        rule = row[rules[0]].strip()
+        score = _PRICE_POINTS.fullmatch(row[points[0]].strip())
+        if score and not rule and factor in {"合计", "总计", "小计", "满分", "总分"}:
+            continue
+        compact_rule = re.sub(r"\s+", "", rule)
+        if (not score or not _PRICE_FACTOR.fullmatch(_price_key(factor)) or not _PRICE_BASIS.search(compact_rule) or
+                not _PRICE_SCORING_RELATION.search(compact_rule) or _OTHER_SCORING_RELATION.search(compact_rule)):
+            # Without a scope marker, a mixed or ambiguous table stays with its existing categories.
+            return []
+        results.append((factor, rule, score["value"]))
+    return results
 
 
 def _price_evaluation_rows(text, scoped):
@@ -2114,7 +2161,7 @@ def _price_evaluation_rows(text, scoped):
 
 
 def _render_synthesized_review_indexes(document, package, sections, indexed_tables, proof_rows=None):
-    from .review_index_targets import quoted_tender_origins
+    from .review_index_targets import quoted_native_grid_cells, quoted_tender_origins
 
     if any(isinstance(block, TableBlock) and (_index_columns(block.table) is not None or
                re.search(r"评[审标].{0,8}(?:索引|应答)表", block.table.title))
@@ -2131,6 +2178,11 @@ def _render_synthesized_review_indexes(document, package, sections, indexed_tabl
                 requirement.text, requirement.source_refs, sources):
             price_rows[requirement.requirement_id] = rows
             groups["price"][1].append(requirement)
+        elif not scoped and (inventory := quoted_native_grid_cells(requirement.text, requirement.source_refs, sources)):
+            if rows := _untitled_native_price_rows(requirement.text, inventory):
+                price_rows[requirement.requirement_id] = rows
+                groups["price"][1].append(requirement)
+                continue
         if scoped:
             continue
         category = requirement.evaluation_category

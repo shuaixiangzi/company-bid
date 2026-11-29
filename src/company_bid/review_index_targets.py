@@ -14,6 +14,11 @@ from .slots import whole_cell_slot
 
 
 _QUOTE_HASH = re.compile(r"(?:^|;\s*)quote_sha256=([a-f0-9]{64})(?=;|$)")
+_WHOLE_NATIVE_GRID = re.compile(
+    r"(?P<location>pdf/page\[[1-9]\d*\]/table\[\d+\]|word/document\.xml/body/block\[\d+\]);"
+    r" basis=table_rows_tsv_v1; chars\[0:(?P<end>\d+)\]; quote_sha256=[a-f0-9]{64};"
+    r" cells=(?P<cells>r\d+c\d+(?:,r\d+c\d+)*)(?:; through=(?P=location); blocks=[A-Za-z0-9-]+)?"
+)
 _TOTAL_FORM = re.compile(r"(?:投标|响应|应答)?(?:总?报价|总价)(?:一览|汇总)?表")
 _DETAIL_FORM = re.compile(r"(?:分项(?:费用)?|设备|服务|货物)(?:投标|响应)?(?:报价|价格)(?:明细|汇总)?表")
 _TOTAL_FIELD = re.compile(r"(?:(?:投标|响应)?总(?:报价|价)|(?:投标|响应)?报价)(?:[（(][^（）()]+[）)])?")
@@ -34,6 +39,20 @@ def quoted_tender_origins(text, refs, sources):
     return {(source.path, source.sha256) for ref in refs if (source := sources[ref]).kind == "tender"
             and source.provenance in {"original", "synthetic"}
             and _QUOTE_HASH.findall(source.locator) == [digest]}
+
+
+def quoted_native_grid_cells(text, refs, sources):
+    """Return the cell inventory of one fully quoted and uniquely located native table."""
+    matches = set()
+    for ref in refs:
+        source = sources[ref]
+        claim = _WHOLE_NATIVE_GRID.fullmatch(source.locator)
+        if claim and int(claim["end"]) == len(text) and quoted_tender_origins(text, [ref], sources):
+            matches.add((source.path, source.sha256, claim["location"], claim["cells"]))
+    if len(matches) != 1:
+        return ()
+    (_, _, _, cells), = matches
+    return tuple((int(row), int(column)) for row, column in re.findall(r"r(\d+)c(\d+)", cells))
 
 
 def _same_line_text(text):

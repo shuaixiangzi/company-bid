@@ -228,13 +228,19 @@ def test_review_index_keeps_ambiguous_period_unresolved_when_quotes_are_unique(t
     assert not _page_field(rows["服务期限"][1]) and rows["服务期限"][1].text == "待定位"
 
 
-def _with_scored_quotes(package, *quotes):
+def _with_scored_quotes(package, *quotes, native_cells=None, through="pdf/page[7]/table[0]"):
     data = package.model_dump()
     original = next(source for source in data["sources"] if source["source_id"] == "tender")
     for number, (quote, category, certified) in enumerate(quotes, 1):
         source = f"SCORE-{number}"
         requirement_id = f"PRICE-{number}"
-        data["sources"].append(_scoped_quote(original, source, quote if certified else "另一条原文"))
+        signed = quote if certified else "另一条原文"
+        entry = _scoped_quote(original, source, signed)
+        if native_cells:
+            entry["locator"] = (f"pdf/page[7]/table[0]; basis=table_rows_tsv_v1; chars[0:{len(quote)}]; "
+                                f"quote_sha256={sha256(signed.encode()).hexdigest()}; cells={native_cells}; "
+                                f"through={through}; blocks=b-price")
+        data["sources"].append(entry)
         data["requirements"].append(_requirement(requirement_id, quote, "commercial",
             evaluation_category=category, response_mode="procedure", source_refs=[source]))
         data["sections"][0]["requirement_refs"].append(requirement_id)
@@ -264,6 +270,49 @@ def test_signed_price_grid_adds_distinct_factor_once_and_targets_only_total_form
     assert status.text == "标准分18.5分，报价待经办复核"
     assert _rendered_page_targets(doc, page) == ["总报价"]
     assert "报价唯一" in _index_rows(doc.tables[0])
+
+
+_UNTITLED_PRICE_GRID = ("序号\t评审项目\t评审标准\t标准分\n"
+                        "1\t总报价（算术\n修正后）\t评标基准价为有效报价的平均值。\n"
+                        "报价得分：依据报价与评标基准价的偏差计算。\t18.5\n"
+                        "\t合计\t\t18.5")
+_UNTITLED_CELLS = "r0c0,r0c1,r0c2,r0c3,r1c0,r1c1,r1c2,r1c3,r2c1,r2c3"
+
+
+def test_authenticated_untitled_price_grid_uses_whole_factor_and_own_score(tmp_path):
+    package = _with_scored_quotes(_prescribed_index_package(tmp_path),
+        (_UNTITLED_PRICE_GRID, "preliminary", True), native_cells=_UNTITLED_CELLS)
+    doc = _render_bid(package)
+    table, = _price_tables(doc)
+    factor, = _index_rows(table)
+    status, page = _index_rows(table)[factor]
+    assert factor == "总报价（算术修正后）"
+    assert status.text == "标准分18.5分，报价待经办复核"
+    assert _rendered_page_targets(doc, page) == ["总报价"]
+    assert not any(label.startswith("总报价") for label in _index_rows(doc.tables[0]))
+    assert "报价要求" in _index_rows(doc.tables[0])
+
+
+@pytest.mark.parametrize("quote, certified, cell_ids, through", [
+    (_UNTITLED_PRICE_GRID, True, None, "pdf/page[7]/table[0]"),
+    (_UNTITLED_PRICE_GRID, False, _UNTITLED_CELLS, "pdf/page[7]/table[0]"),
+    (_UNTITLED_PRICE_GRID, True, _UNTITLED_CELLS.replace(",r1c3", ""), "pdf/page[7]/table[0]"),
+    (_UNTITLED_PRICE_GRID, True, _UNTITLED_CELLS, "pdf/page[8]/table[0]"),
+    (_UNTITLED_PRICE_GRID.replace("标准分", "报送金额"), True, _UNTITLED_CELLS, "pdf/page[7]/table[0]"),
+    (_UNTITLED_PRICE_GRID.replace("报价得分：依据报价与评标基准价的偏差计算。", "报价须为不含税金额，按资格条件审查。"),
+     True, _UNTITLED_CELLS, "pdf/page[7]/table[0]"),
+    (_UNTITLED_PRICE_GRID.replace("报价得分：依据报价与评标基准价的偏差计算。", "报价得分：见其他表。技术评分依据技术方案。"),
+     True, _UNTITLED_CELLS, "pdf/page[7]/table[0]"),
+    (_UNTITLED_PRICE_GRID.replace("\t合计\t\t18.5", "2\t类似业绩\t提交证明给分。\t9"),
+     True, _UNTITLED_CELLS.replace("r2c1,r2c3", "r2c0,r2c1,r2c2,r2c3"), "pdf/page[7]/table[0]"),
+])
+def test_untitled_price_grid_refuses_unproven_or_mixed_scoring(tmp_path, quote, certified, cell_ids, through):
+    package = _with_scored_quotes(_prescribed_index_package(tmp_path), (quote, "preliminary", certified),
+                                  native_cells=cell_ids, through=through)
+    doc = _render_bid(package)
+    assert not _price_tables(doc)
+    if "类似业绩" in quote:
+        assert "类似业绩" in _index_rows(doc.tables[0])
 
 
 def test_price_entries_distinguish_separately_marked_rows_from_technical_items(tmp_path):
