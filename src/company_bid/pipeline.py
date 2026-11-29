@@ -71,6 +71,7 @@ def _version(*names: str, legacy_sources: bool = False) -> str:
                     "source_format.py": ("source_format_scope.py",),
                     "source_format_rendering.py": ("bidder_form_slots.py", "pdf_table_geometry.py", "pdf_text_lines.py"),
                     "rendering.py": ("response_outline.py", "proposal_diagrams.py", "review_proof_navigation.py", "review_index_targets.py",
+                                     "prescribed_self_check.py",
                                      "commitment_notice_rendering.py", "commitment_planning.py"),
                     "response_organization.py": ("response_outline.py",),
                     "source_response_audit.py": ("extraction.py", "table_continuations.py"),

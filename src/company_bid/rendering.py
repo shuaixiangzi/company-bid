@@ -2415,19 +2415,20 @@ def _index_target_sections(sections):
     return eligible, proofs, empty_headings
 
 
-def _review_after_page_refs(package, resolved_cells, *, performance_slots=None):
+def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, self_check_slots=None):
     """Keep a pending issue if any unresolved cell or other block still cites it."""
-    if not resolved_cells and not performance_slots:
+    if not resolved_cells and not performance_slots and not self_check_slots:
         return package
     performance_slots = performance_slots or {}
-    performance_ids = {ref for refs in performance_slots.values() for ref in refs}
-    performance_issues = {item.issue_id: item for item in package.issues if item.issue_id in performance_ids}
+    self_check_slots = self_check_slots or {}
+    slot_ids = {ref for slots in (performance_slots, self_check_slots) for refs in slots.values() for ref in refs}
+    slot_issues = {item.issue_id: item for item in package.issues if item.issue_id in slot_ids}
     resolved, retained = set(), set()
     projected = {}
     for section in package.sections:
         for block in section.blocks:
             retained.update(block.issue_refs)
-            if isinstance(block, IssueBlock) and (issue := performance_issues.get(block.issue_id)) and (
+            if isinstance(block, IssueBlock) and (issue := slot_issues.get(block.issue_id)) and (
                     section.section_id != issue.section_id or block.source_refs or block.fact_refs or
                     set(block.requirement_refs) - set(issue.requirement_refs)):
                 retained.add(block.issue_id)
@@ -2437,7 +2438,8 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None):
                     values = []
                     for column, cell in enumerate(cells):
                         coordinate = (block.table.table_id, row, column)
-                        removable = cell.issue_refs if coordinate in resolved_cells else performance_slots.get(coordinate, ())
+                        removable = (cell.issue_refs if coordinate in resolved_cells else
+                                     set(performance_slots.get(coordinate, ())) | self_check_slots.get(coordinate, set()))
                         remaining = [ref for ref in cell.issue_refs if ref not in removable]
                         if remaining != cell.issue_refs:
                             resolved.update(set(cell.issue_refs).difference(remaining))
@@ -2459,6 +2461,7 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None):
 
 
 def _render_bid(package):
+    from .prescribed_self_check import prescribed_self_checks, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams
     from .source_format_rendering import prescribed_response_tables
 
@@ -2485,7 +2488,10 @@ def _render_bid(package):
     summaries = _performance_summary_groups(package, body_sections, sources)
     layouts = _performance_card_layouts(package, body_sections, sources, summaries)
     performance_slots = _completed_performance_slots(package, body_sections, summaries, layouts)
-    package = _review_after_page_refs(package, set(), performance_slots=performance_slots)
+    self_checks = {fill.table_id: fill for fill in prescribed_self_checks(package, body_sections, sources)}
+    self_check_slots = self_check_false_slot_issues(self_checks.values(), body_sections, package.issues)
+    package = _review_after_page_refs(package, set(), performance_slots=performance_slots,
+                                      self_check_slots=self_check_slots)
     document = _base_document(package, package.title)
     style = package.style
     if cover_id is None:
@@ -2615,8 +2621,20 @@ def _render_bid(package):
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
                          mounted_proofs)
+    for _, table, spec in index_tables:
+        if fill := self_checks.get(spec.table_id):
+            offset = len(table.rows) - len(spec.rows)
+            for row, text in fill.slot_text.items():
+                paragraph = table.cell(row + offset, 1).paragraphs[0]
+                gap = " " if paragraph.text else ""
+                run = paragraph.add_run(text + gap)
+                _font(run, name=style.font_family, size=style.table_pt)
+                first = paragraph._p.pPr
+                paragraph._p.insert(1 if first is not None else 0, run._r)
     document.part._resolved_review_index_cells = resolved_cells | structural_cells
     document.part._resolved_performance_slots = performance_slots
+    document.part._resolved_self_check_slots = self_check_slots
+    document.part._prescribed_self_check_proofs = [fill.evidence() for fill in self_checks.values()]
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
@@ -2842,7 +2860,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package)
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
-                                              performance_slots=bid.part._resolved_performance_slots)
+                                              performance_slots=bid.part._resolved_performance_slots,
+                                              self_check_slots=bid.part._resolved_self_check_slots)
             review_index = None
             documents = {"bid_docx": bid}
             if review_document_mode == "task_list":
@@ -2880,6 +2899,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     result["attachment_count"] = len(package.attachments)
     result["issue_ids"] = [issue.issue_id for issue in package.issues]
     if review_index is not None:
+        if bid.part._prescribed_self_check_proofs:
+            review_index["prescribed_self_check"] = bid.part._prescribed_self_check_proofs
         result["review_document_index"] = review_index
         result["warnings"][1] = "按编号核对待补与办理事项；完整来源原文见清单中的原文附录。"
     if review_document_mode == "layered":
