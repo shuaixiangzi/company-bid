@@ -24,6 +24,8 @@ _PERFORMANCE_FACTOR = re.compile(r"(?:(?:投标单位|投标人|响应人|供应
 _AUDIT_FACTOR = re.compile(r"财务(?:要求|状况|能力|报告|审计)|(?:财务)?审计报告")
 _PERFORMANCE_RULE = re.compile(r"业绩|合同|验收|类似项目|中标通知书")
 _AUDIT_RULE = re.compile(r"(?:审计的)?财务(?:会计)?报告|审计报告|资产负债表|现金流量表|利润表")
+_AUDIT_FIRST_PAGE = re.compile(r"审计(?:报告|意见)首页|\baudit_first_page\b", re.I)
+_AUDIT_CONTINUATION = re.compile(r"\(?续(?:页|表)?\)?$|[_ -]continuation$", re.I)
 _PROOF_INDEX_TITLES = {"financial_audit": "财务审计证明页索引", "performance_contract": "业绩证明页索引"}
 
 
@@ -170,9 +172,30 @@ def proof_index_kind(factors, row_sources):
     return None
 
 
+def _audit_index_page_label(sources):
+    from .rendering import _AUDIT_PAGES
+
+    labels = set()
+    for source in sources:
+        title = unicodedata.normalize("NFKC", source.title).strip()
+        if _NON_PROOF.search(title) or _NEGATED.search(title):
+            continue
+        continued = _AUDIT_CONTINUATION.search(title)
+        role_title = title[:continued.start()].rstrip() if continued else title
+        if _AUDIT_FIRST_PAGE.search(role_title) and not continued:
+            labels.add("审计报告首页")
+            continue
+        role = next((label for pattern, label in _AUDIT_PAGES if re.search(pattern, role_title, re.I)), "")
+        if role and continued:
+            role = role.removesuffix("页") + "续页"
+        if role:
+            labels.add(role)
+    return next(iter(labels)) if len(labels) == 1 else "页别待核"
+
+
 def mounted_proof_indexes(mounted, sources):
     """Inventory audit and contract proof pages actually embedded in the bid."""
-    from .rendering import _audit_page, _attachment_group
+    from .rendering import _attachment_group
     from .review_document import _performance_page_label
 
     indexes = {}
@@ -190,8 +213,7 @@ def mounted_proof_indexes(mounted, sources):
         if kind not in _PROOF_INDEX_TITLES:
             continue
         if kind == "financial_audit":
-            page = _audit_page(attachment.model_copy(update={"source_refs": list(direct)}), direct)
-            role = page[2] if page else "页别待核"
+            role = _audit_index_page_label(direct.values())
         else:
             role, _ = _performance_page_label(attachment, direct.values())
         indexes.setdefault(kind, {}).setdefault(_attachment_group(attachment), []).append(
@@ -214,10 +236,13 @@ def write_mounted_proof_index(document, kind, groups, style, *, title_bookmark, 
     for pages in groups.values():
         group_cell, page_cell = table.add_row().cells
         group_cell.text = pages[0].attachment.title
-        for position, item in enumerate(sorted(pages, key=lambda item: item.attachment.page_index)):
+        # Audit attachments are collected when the image is emitted, after the
+        # renderer has ordered the report and statement pages in the body.
+        ordered = pages if kind == "financial_audit" else sorted(pages, key=lambda item: item.attachment.page_index)
+        for position, item in enumerate(ordered):
             paragraph = page_cell.add_paragraph() if position else page_cell.paragraphs[0]
             sheet = item.attachment
-            _font(paragraph.add_run(f"{sheet.page_index}/{sheet.page_count} {item.role}　"),
-                  name=style.font_family, size=style.table_pt)
+            label = item.role if kind == "financial_audit" else f"{sheet.page_index}/{sheet.page_count} {item.role}"
+            _font(paragraph.add_run(label + "　"), name=style.font_family, size=style.table_pt)
             _field(paragraph, f"PAGEREF {image_bookmark(item.paragraph)} \\h", font=style.font_family, size=style.table_pt)
     _format_table(document, table, [3.5, 5.0], style)

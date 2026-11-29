@@ -135,6 +135,7 @@ def test_group_index_links_to_each_mounted_audit_and_performance_page(tmp_path):
                    "3\t个人业绩\t核验项目经理业绩。"}
     audit = _proof(tmp_path, "AUDIT", "2025 年度财务审计报告", library_category="financial_audit",
                    library_summary="审计年度：2025 | 页面/文件角色：审计意见签署末页")
+    audit[0]["title"] = "2025 年度审计 · 审计意见签署末页"
     cover = _proof(tmp_path, "COVER", "既有检测项目", library_category="performance_contract",
                    library_summary="页面/文件角色：合同封面兼首页")
     accept = _proof(tmp_path, "ACCEPT", "既有检测项目", library_category="performance_contract",
@@ -159,3 +160,46 @@ def test_group_index_links_to_each_mounted_audit_and_performance_page(tmp_path):
     assert _page_targets(document, performance.cell(1, 1)) == ["COVER", "ACCEPT"]
     assert "审计意见签署页" in finance.cell(1, 1).text
     assert _page_targets(document, finance.cell(1, 1)) == ["AUDIT"]
+
+
+def _audit_index_package(tmp_path, pages):
+    requirement = {"requirement_id": "R", "category": "qualification", "evaluation_category": "preliminary",
+                   "source_refs": ["tender"], "text": "序号\t评审项目\t评审标准\n1\t财务要求\t提交经审计的财务报告。"}
+    return _package(tmp_path, pages, requirements=[requirement])
+
+
+def _audit_proof(tmp_path, identifier, page_title, registered_role):
+    source, attachment = _proof(tmp_path, identifier, "年度财务审计报告", library_category="financial_audit",
+                                library_summary=f"审计年度：2024 | 页面/文件角色：{registered_role}")
+    source["title"] = f"2024 年度审计 · {page_title}"
+    return source, attachment
+
+
+def test_financial_index_uses_emitted_image_order_and_page_titles(tmp_path):
+    pages = [_audit_proof(tmp_path, "PROFIT", "利润表续页", "利润表"),
+             _audit_proof(tmp_path, "SIGN", "审计意见签署续页", "审计意见签署末页"),
+             _audit_proof(tmp_path, "FIRST", "审计意见首页", "审计意见首页"),
+             _audit_proof(tmp_path, "BALANCE", "资产负债表（续）", "资产负债表")]
+    for i, (_, attachment) in enumerate(pages, 1):
+        attachment.update(bundle_id="audit", page_index=i, page_count=len(pages))
+    document = _render_bid(_audit_index_package(tmp_path, pages))
+    finance = document.tables[-1]
+    pages_cell = finance.cell(1, 1)
+    body_images = document.element.xpath(".//wp:docPr/@descr")
+    assert _page_targets(document, pages_cell) == body_images == ["FIRST", "SIGN", "BALANCE", "PROFIT"]
+    assert pages_cell.text.splitlines() == [f"{label}　" for label in (
+        "审计报告首页", "审计意见签署续页", "资产负债表续页", "利润表续页")]
+
+
+def test_financial_index_leaves_unproved_or_conflicting_page_titles_pending(tmp_path):
+    unrelated, _ = _audit_proof(tmp_path, "OTHER", "现金流量表（续）", "现金流量表续页")
+    unlabelled_source, unlabelled_attachment = _audit_proof(tmp_path, "GENERIC", "财务材料", "现金流量表续页")
+    unlabelled_attachment["source_refs"].append(unrelated["source_id"])
+    first, shared_attachment = _audit_proof(tmp_path, "AMBIGUOUS", "资产负债表", "资产负债表")
+    conflicting = {**first, "source_id": "other-title", "title": "现金流量表续页"}
+    shared_attachment["source_refs"].append(conflicting["source_id"])
+    document = _render_bid(_audit_index_package(tmp_path, [
+        (unrelated, None), (unlabelled_source, unlabelled_attachment), (first, shared_attachment), (conflicting, None)]))
+    finance = document.tables[-1]
+    assert [row.cells[1].text.strip() for row in finance.rows[1:]] == ["页别待核", "页别待核"]
+    assert [_page_targets(document, row.cells[1]) for row in finance.rows[1:]] == [["GENERIC"], ["AMBIGUOUS"]]
