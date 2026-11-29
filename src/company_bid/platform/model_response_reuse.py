@@ -235,6 +235,8 @@ class ModelResponseIndex:
         self.scopes = {}
         self.semantic_scopes = {}
         self.planning_scopes = {}
+        self.writing_scopes = {}
+        self.writing_inputs = {}
         self.origin_states = {}
         self.origin_runs = {}
         self.ocr_pages = {}
@@ -511,6 +513,126 @@ class ModelResponseIndex:
                 self.scopes[key] = _scope(self.store, state, node_key)
             return self.scopes[key]
 
+    def _writing_plan(self, state):
+        from .writing_reuse_scope import FrozenWritingPlan
+
+        with self.lock:
+            run_id = state["run_id"]
+            if run_id not in self.writing_scopes:
+                n1, n2, n3 = (_node(state, "N" + str(number)) for number in (1, 2, 3))
+                _require(_node(state, "N0")["output_hash"] == n1["input_hash"]
+                         and n1["output_hash"] == n2["input_hash"] and n2["output_hash"] == n3["input_hash"],
+                         "writing_prefix_binding")
+                ids = [checkpoint_owner(record, state) for record in (n1, n2, n3)]
+                reading, extraction, plan = (_checkpoint(self.store, node, owner, node["key"])["data"]
+                                             for node, owner in zip((n1, n2, n3), ids, strict=True))
+                plan_state = state if ids[2] == run_id else self.origin_states[ids[2]]
+                assembly = _node(plan_state, "N3")["units"]["plan-assemble"]
+                assembled = _checkpoint(self.store, assembly, ids[2], "N3", "plan-assemble")["data"]
+                inputs = _owned_json(self.store, assembly["input_ref"], ids[2])
+                _require(digest(inputs) == assembly["input_hash"] and inputs["extracted"] == extraction["extracted"]
+                         and inputs["parsed_hash"] == digest(reading["parsed"]) == assembled["report"]["parsed_hash"]
+                         and inputs["manifest"] == reading["manifest"] == extraction["manifest"], "writing_plan_binding")
+                refs = {"N1": n1["output_ref"], "N2": n2["output_ref"], "N3_plan_input": assembly["input_ref"],
+                        "N3_plan_output": assembly["output_ref"]}
+                self.writing_scopes[run_id] = FrozenWritingPlan(reading, extraction, plan, assembled,
+                                                              state["execution_config"], refs)
+            return self.writing_scopes[run_id]
+
+    def _writing_paid_input(self, state, unit_id):
+        with self.lock:
+            identity = (state["run_id"], unit_id)
+            if identity not in self.writing_inputs:
+                record = _node(state, "N4")["units"][unit_id]
+                inputs = _owned_json(self.store, record["input_ref"], state["run_id"])
+                _require(digest(inputs) == record["input_hash"], "writing_origin_input")
+                self.writing_inputs[identity] = inputs
+            return self.writing_inputs[identity]
+
+    def _writing_revalidation(self, ctx, config, unit_id, prompt_version, payload, request_hash):
+        from .writing_reuse_scope import WritingScopeChanged, WritingScopeError, _task_seed, writing_scope_equivalence, writing_wire
+
+        if ctx._state["execution_config"].get("project_answer_snapshot") or not any(key[0] == "N4" for key in self.matches):
+            return None
+        current = self._writing_paid_input(ctx._state, unit_id)
+        if "writing_task" not in current.get("context", {}) or "project_constraints" not in current["context"]:
+            return None
+        seed = _task_seed(current)
+        variants = []
+        unavailable = None
+        for (node_key, old_id, _), matches in self.matches.items():
+            if node_key != "N4":
+                continue
+            for evidence in matches:
+                row, state, reservation, call = evidence
+                if state["execution_config"].get("project_answer_snapshot"):
+                    continue
+                try:
+                    old = self._writing_paid_input(state, old_id)
+                    if "writing_task" not in old.get("context", {}) or _task_seed(old) != seed:
+                        continue
+                    offsets, sources, ignored = writing_scope_equivalence(current, old)
+                except WritingScopeError as error:
+                    variants.append((evidence, error.evidence))
+                    continue
+                except _READ_ERRORS as error:
+                    if old_id != unit_id:
+                        continue
+                    self._reject_paid(ctx, evidence, request_hash, getattr(error, "evidence", "writing_input_evidence"))
+                    raise ProviderFailure("MODEL_REUSE_EVIDENCE_INVALID") from error
+                if not _recorded_success(evidence, "N4"):
+                    if unavailable is None:
+                        unavailable = evidence
+                    continue
+                try:
+                    node = _node(state, "N4")
+                    parent = _one(item for item in node["attempts"] if item["attempt_id"] == call["node_attempt_id"])
+                    name = f'request-{reservation["call_id"]}-{reservation["call_attempt"]}'
+                    capture = _one(item for item in parent["captures"] if item["name"] == name)
+                    wire = _owned_json(self.store, capture["ref"], row["run_id"])
+                    writing_wire(current, payload)
+                    writing_wire(old, wire)
+                    candidate, receipt = self._authenticate(ctx, evidence, config, unit_id, "writing", prompt_version,
+                        wire, reservation["input_hash"], writing_adjustment=(old_id, request_hash, offsets, sources, ignored))
+                    return evidence, candidate, receipt
+                except WritingScopeChanged as error:
+                    variants.append((evidence, error.evidence))
+                except _READ_ERRORS as error:
+                    self._reject_paid(ctx, evidence, request_hash, getattr(error, "evidence", "writing_origin_evidence"))
+                    raise ProviderFailure("MODEL_REUSE_EVIDENCE_INVALID") from error
+        if unavailable is not None:
+            self._reject_paid(ctx, unavailable, request_hash, "paid_writing_response_unavailable")
+            raise ProviderFailure("MODEL_REUSE_PAID_RESPONSE_UNAVAILABLE")
+        if variants:
+            evidence, _ = variants[0]
+            row, _, reservation, _ = evidence
+            if ctx.capture("model-response-writing-scope-changed", {"schema_version": VERSION,
+                    "origin_run_id": row["run_id"], "origin_unit_id": reservation["unit_id"],
+                    "origin_request_sha256": reservation["input_hash"], "request_sha256": request_hash,
+                    "evidence": sorted({reason for _, reason in variants})})["status"] != "captured":
+                raise ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")
+        return None
+
+    def _writing_source_binding(self, ctx, state, current, old, sources, ignored):
+        current_primary, current_scope = self._frozen_scope(ctx._state, "N4")
+        old_primary, old_scope = self._frozen_scope(state, "N4")
+        _require(current_primary == old_primary and current_primary[0] == self.store.claim.project_id,
+                 "writing_primary_tender_changed")
+        selected = set(sources) | {current_primary[1]}
+        for scope, unit, unsupported in zip((current_scope, old_scope), (current, old), ignored, strict=True):
+            for binding in unit["sources"]:
+                sid = binding["source_id"]
+                source = scope[0][sid]
+                _require(source["sha256"] == binding["sha256"] and sid in selected | unsupported, "writing_source_inventory")
+                self._verify_source(source, scope)
+        for sid in selected:
+            _require(current_scope[1][sid] == old_scope[1][sid]
+                     and {k: v for k, v in current_scope[0][sid].items() if k != "path"}
+                     == {k: v for k, v in old_scope[0][sid].items() if k != "path"}, "writing_source_identity_changed")
+            self._verify_source(current_scope[0][sid], current_scope)
+            self._verify_source(old_scope[0][sid], old_scope)
+        return {sid: current_scope[0][sid]["sha256"] for sid in sorted(selected)}
+
     def _traces(self, run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id, *, cancelled=False,
                 source_selection_failure=False):
         key = (run_id, call["fencing_token"])
@@ -691,7 +813,7 @@ class ModelResponseIndex:
                 "span_id": done["span_id"]}
 
     def _authenticate(self, ctx, evidence, config, unit_id, operation, prompt_version, payload, request_hash,
-                      *, source_selection_failure=False):
+                      *, source_selection_failure=False, writing_adjustment=None):
         row, state, reservation, call = evidence
         run_id, node_key = row["run_id"], ctx.node_key
         version, config_path = _CONTRACTS[node_key, operation]
@@ -712,7 +834,8 @@ class ModelResponseIndex:
                               auth_env=config.auth_env) and origin_config.get("service", "generic") == "generic",
                  "provider_contract")
         origin_unit_status = "failed" if source_selection_failure else "succeeded"
-        _require(_matches(call, node_key=node_key, unit_id=unit_id, simulated=False, transport_status="response_received",
+        origin_unit_id = writing_adjustment[0] if writing_adjustment else unit_id
+        _require(_matches(call, node_key=node_key, unit_id=origin_unit_id, simulated=False, transport_status="response_received",
                           settlement_status="known_usage_cost_estimate", unit_status=origin_unit_status)
                  and call["transport_started_at"] is not None and call["transport_finished_at"] is not None
                  and call["node_status"] in {"succeeded", "failed", "interrupted"}
@@ -726,14 +849,14 @@ class ModelResponseIndex:
                  and Decimal(reservation["known_usage_cost_estimate_usd"]) == call["known_usage_cost_estimate_usd"],
                  "transport_ledger")
         node = _node(state, node_key)
-        unit = node["units"][unit_id]
+        unit = node["units"][origin_unit_id]
         attempt = unit["attempts"][-1]
         parent = _one(item for item in node["attempts"] if item["attempt_id"] == call["node_attempt_id"])
         manifest = _one(item for item in row["node_manifest"] if item["key"] == node_key)
         parent_bound = (parent["status"] == call["node_status"] and parent.get("ended_at") or
                         cancelled and parent["status"] == "running" and not parent.get("ended_at"))
         _require(node["version"] == unit["version"] == manifest["version"] == call["node_version"] == call["unit_version"]
-                 and _matches(unit, unit_id=unit_id, input_hash=call["unit_input_hash"], output_hash=call["unit_output_hash"])
+                 and _matches(unit, unit_id=origin_unit_id, input_hash=call["unit_input_hash"], output_hash=call["unit_output_hash"])
                  and _matches(attempt, status=origin_unit_status, attempt_id=call["unit_attempt_id"],
                               node_attempt_id=call["parent_node_attempt_id"], trace_id=call["unit_trace_id"],
                               span_id=call["unit_span_id"], input_hash=unit["input_hash"], output_hash=unit.get("output_hash"))
@@ -744,14 +867,14 @@ class ModelResponseIndex:
         origin_unit = _owned_json(self.store, unit["input_ref"], run_id)
         _require(digest(origin_unit) == unit["input_hash"], "unit_artifacts")
         if not source_selection_failure:
-            checkpoint = _checkpoint(self.store, unit, run_id, node_key, unit_id)
+            checkpoint = _checkpoint(self.store, unit, run_id, node_key, origin_unit_id)
             _require(checkpoint["node_attempt_id"] == parent["attempt_id"], "unit_artifacts")
         suffix = f'{call["call_id"]}-{call["call_attempt"]}'
         captures = {}
         status_capture = "failure" if source_selection_failure else "validation"
         for kind in ("request", "response", status_capture):
             capture = _one(item for item in parent["captures"] if item["name"] == f"{kind}-{suffix}")
-            _require(_matches(capture, status="captured", node_attempt_id=parent["attempt_id"], unit_id=unit_id,
+            _require(_matches(capture, status="captured", node_attempt_id=parent["attempt_id"], unit_id=origin_unit_id,
                               unit_attempt_id=attempt["attempt_id"], trace_id=attempt["trace_id"], hash=capture["ref"]["sha256"]),
                      "capture_binding")
             captures[kind] = _owned_json(self.store, capture["ref"], run_id)
@@ -759,7 +882,7 @@ class ModelResponseIndex:
         request_capture_binding = _request_capture_binding(captures["request"], payload, reservation["input_hash"])
         _require(digest(response) == call["response_sha256"]
                  and _matches(validation, status="failed" if source_selection_failure else "passed",
-                              call_id=call["call_id"], call_attempt=call["call_attempt"], unit_id=unit_id),
+                              call_id=call["call_id"], call_attempt=call["call_attempt"], unit_id=origin_unit_id),
                  "request_response_validation")
         if source_selection_failure:
             _require(validation.get("error_code") == _HIGH_RISK_SELECTION_INVALID and "validated_output" not in validation
@@ -773,22 +896,34 @@ class ModelResponseIndex:
         choice = _one(response["choices"]) if source_selection_failure else response["choices"][0]
         candidate = json.loads(choice["message"]["content"])
         _require(choice["finish_reason"] == "stop" and isinstance(candidate, dict), "complete_response")
-        trace = self._traces(run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id,
+        trace = self._traces(run_id, node, call, attempt, request_hash, operation, prompt_version, origin_unit_id,
                             cancelled=cancelled, source_selection_failure=source_selection_failure)
         current_unit = ctx._record["units"][unit_id]
         _require(ctx._active_unit["unit_id"] == unit_id)
         current_inputs = _owned_json(self.store, current_unit["input_ref"], ctx.run_id)
         _require(digest(current_inputs) == current_unit["input_hash"])
-        sources = self._bindings(ctx, state, current_inputs, origin_unit, payload, operation, prompt_version, config, unit_id)
+        if writing_adjustment:
+            from .writing_reuse_scope import prove_writing_equivalence
+
+            _, current_request_hash, offsets, scoped, ignored = writing_adjustment
+            sources = self._writing_source_binding(ctx, state, current_inputs, origin_unit, scoped, ignored)
+            candidate, writing_proof = prove_writing_equivalence(current_inputs, self._writing_plan(ctx._state),
+                origin_unit, self._writing_plan(state), checkpoint["data"], validation["validated_output"], candidate, offsets, ignored)
+        else:
+            current_request_hash = request_hash
+            sources = self._bindings(ctx, state, current_inputs, origin_unit, payload, operation, prompt_version, config, unit_id)
         receipt = {"schema_version": VERSION, "origin_run_id": run_id, "origin_call_id": call["call_id"],
                    "origin_call_attempt": call["call_attempt"], "origin_unit_attempt_id": attempt["attempt_id"],
                    "origin_unit_output_sha256": unit.get("output_hash"), "origin_node_version": node["version"],
-                   "current_node_version": ctx._record["version"], "origin_trace": trace, "request_sha256": request_hash,
+                   "current_node_version": ctx._record["version"], "origin_trace": trace, "request_sha256": current_request_hash,
                    "origin_request_capture_binding": request_capture_binding,
                    "origin_request_capture_sha256": digest(captures["request"]),
                    "origin_job_cancelled_after_unit": cancelled,
                    "response_sha256": call["response_sha256"], "source_sha256": sources, "operation": operation,
                    "prompt_version": prompt_version, "new_external_calls": 0}
+        if writing_adjustment:
+            receipt["writing_scope_revalidation"] = {**writing_proof, "origin_unit_id": origin_unit_id,
+                "origin_request_sha256": request_hash, "ignored_unsupported_constraint_sources": [sorted(items) for items in ignored]}
         if source_selection_failure:
             receipt["origin_failure"] = {"version": _HIGH_RISK_FAILURE_PROOF_VERSION,
                 "error_code": _HIGH_RISK_SELECTION_INVALID, "unit_status": origin_unit_status,
@@ -812,6 +947,12 @@ class ModelResponseIndex:
             if paid is not None:
                 self._reject_paid(ctx, paid, request_hash, "paid_request_unit_changed")
                 raise ProviderFailure("MODEL_REUSE_PAID_UNIT_CHANGED")
+            if ctx.node_key == "N4" and operation == "writing":
+                adjusted = self._writing_revalidation(ctx, config, unit_id, prompt_version, payload, request_hash)
+                if adjusted is not None:
+                    origin, candidate, receipt = adjusted
+                    return self._record_revalidation(ctx, unit_id, operation, prompt_version, request_hash,
+                                                     validate, origin, candidate, receipt)
             return None
         if (ctx.node_key, operation) not in _CONTRACTS:
             raise ProviderFailure("MODEL_REUSE_OPERATION_UNSUPPORTED")
@@ -857,6 +998,11 @@ class ModelResponseIndex:
             self._reject_paid(ctx, origin or found[0], request_hash,
                               getattr(error, "evidence", getattr(error, "code", type(error).__name__)))
             raise ProviderFailure("MODEL_REUSE_EVIDENCE_INVALID") from error
+        return self._record_revalidation(ctx, unit_id, operation, prompt_version, request_hash,
+                                         validate, origin, candidate, receipt, parent_revalidation)
+
+    def _record_revalidation(self, ctx, unit_id, operation, prompt_version, request_hash, validate,
+                             origin, candidate, receipt, parent_revalidation=None):
         if ctx.capture("model-response-origin", receipt)["status"] != "captured":
             raise ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")
         metadata = {"reused_from_run_id": receipt["origin_run_id"], "call_id": receipt["origin_call_id"],

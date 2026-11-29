@@ -280,6 +280,11 @@ class Engine:
             add_embedded_intake(executor, _version)
             if execute:
                 self.bind_transports(store, config)
+            if config.get(PLATFORM_BACKEND) == "deepseek":
+                draft = executor.nodes[4]
+                executor.nodes[4] = replace(draft, version=digest([
+                    draft.version, _version("platform/model_response_reuse.py", "platform/writing_reuse_scope.py"),
+                ]))
             from .quotas import work_slot
 
             render = executor.nodes[-1]

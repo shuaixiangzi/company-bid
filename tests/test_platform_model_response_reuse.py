@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+from io import BytesIO
 import os
 from pathlib import Path
 import shutil
@@ -451,6 +452,21 @@ def test_explicit_same_project_response_reuse_on_real_http_worker(workbench):
     with_attachment = _completed(member, route, with_attachment, execute)
     assert any(row["node_key"] == "N2" for row in _transports(db, with_attachment))
     assert _transports(db, first) == first_ledger
+
+    from docx import Document
+
+    cover_note = Document()
+    cover_note.add_paragraph("本页为印制登记留存页。")
+    docx = BytesIO()
+    cover_note.save(docx)
+    ancillary = _ready(_upload(member, project, "印制登记.docx", docx.getvalue()), 201)["input_id"]
+    with_ancillary = _post(member, route, {**body, "tender_attachment_input_ids": [ancillary]})
+    with_ancillary = _completed(member, route, with_ancillary, execute)
+    receipts = _origin_captures(store, db, with_ancillary, "N4")
+    assert receipts and all(row["writing_scope_revalidation"]["ignored_unsupported_constraint_sources"] ==
+                            [["tender-" + ancillary], []] for row in receipts)
+    assert set(row["origin_run_id"] for row in receipts) == {first["run_id"]}
+    assert not any(row["node_key"] == "N4" for row in _transports(db, with_ancillary))
 
     source = store._load_snapshot(first["run_id"], db.state_ref(first["run_id"]))
     historical_response = next(cap["ref"] for attempt in source["nodes"][4]["attempts"] for cap in attempt["captures"]
