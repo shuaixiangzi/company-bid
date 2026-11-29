@@ -411,27 +411,37 @@ def test_local_pdf_image_warning_preserves_cropped_source_and_native_text(tmp_pa
     assert executor.store.read_bytes(captured["raw_response_ref"]) == raw
 
 
-@pytest.mark.parametrize(("native_text", "width", "local"), [(False, 1, False), (True, 6, False), (True, 1, True)])
-def test_docx_local_small_image_can_warn_but_primary_body_image_cannot(tmp_path, monkeypatch, native_text, width, local):
+@pytest.mark.parametrize("location", ["standalone", "body", "table", "header", "footer"])
+@pytest.mark.parametrize(("provider_response", "expected"), [
+    (payload("<｜ref｜>"), "OCR_MARKUP_INVALID"),
+    (payload(region("", "image")), "OCR_IMAGE_ONLY_UNCONFIRMED"),
+    (payload(region("500 mm"), "length"), "OCR_OUTPUT_INCOMPLETE"),
+])
+def test_small_unreviewed_docx_image_remains_unread(tmp_path, monkeypatch, location, provider_response, expected):
     document = Document()
-    paragraph = document.add_paragraph("Native requirement" if native_text else "")
-    paragraph.add_run().add_picture(io.BytesIO(image_bytes("PNG")), width=Inches(width))
+    if location == "header":
+        paragraph = document.sections[0].header.paragraphs[0]
+    elif location == "footer":
+        paragraph = document.sections[0].footer.paragraphs[0]
+    elif location == "table":
+        paragraph = document.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0]
+        paragraph.add_run("Nearby native table text")
+    else:
+        paragraph = document.add_paragraph("Nearby native requirement" if location == "body" else "")
+    paragraph.add_run().add_picture(io.BytesIO(image_bytes("PNG")), width=Inches(1))
     path = tmp_path / "local-image.docx"
     document.save(path)
-    calls = stub(monkeypatch, json_bytes(payload("<｜ref｜>")))
+    calls = stub(monkeypatch, json_bytes(provider_response))
 
-    executor, run_id, state = run_n1(tmp_path, path)
+    executor, _, state = run_n1(tmp_path, path)
     assert len(calls) == 1
-    if local:
-        assert state["status"] == "succeeded" and executor.output(run_id)["coverage"]["required_complete"]
-        unit, = units(executor, run_id)
-        assert {block["kind"] for block in unit["blocks"]} == {"paragraph", "image"}
-        assert not any(block["origin"] == "ocr" for block in unit["blocks"])
-        assert unit["coverage"]["warnings"] == [
-            "LOCAL_IMAGE_OCR_UNCONFIRMED:word/document.xml/body/block[0]/image[0]:OCR_MARKUP_INVALID",
-        ]
-    else:
-        assert state["status"] == "failed" and state["error_code"] == "OCR_MARKUP_INVALID"
+    assert state["status"] == "failed" and state["error_code"] == expected
+    report, = capture_values(executor, state, "reading-coverage")
+    assert not report["coverage"]["required_complete"]
+    unit, = [row for row in report["documents"][0]["units"] if row["coverage"]["image_count"]]
+    coverage = unit["coverage"]
+    assert coverage["status"] == "failed" and coverage["unread_objects"]
+    assert not any(item["kind"] == "ocr_local_image_degraded" for item in coverage["transformations"])
 
 
 @pytest.mark.parametrize(("scenario", "code", "expected_calls"), [

@@ -18,7 +18,7 @@ from test_ocr import pdf, source
 from test_tender_deepseek_ocr import KEY, options, payload, region, stub, target
 
 
-def chain(root, path, config, *, diagnostic=True, platform=False):
+def chain(root, path, config, *, diagnostic=True, platform=False, reader_config=None):
     def freeze(ctx, initial):
         ref = ctx.store_bytes("original-source" + path.suffix, path.read_bytes())
         doc = {**source(path), "path": str(ctx.executor.store.resolve(ref["path"]))}
@@ -27,7 +27,8 @@ def chain(root, path, config, *, diagnostic=True, platform=False):
         return {"source_artifacts": [ref], "manifest": manifest}
 
     def read(ctx, input_data):
-        return read_documents(ctx, input_data["manifest"]["sources"], {"ocr_version": DEEPSEEK_OCR_VERSION},
+        return read_documents(ctx, input_data["manifest"]["sources"],
+                              {"ocr_version": DEEPSEEK_OCR_VERSION, **(reader_config or {})},
                               create_ocr(ctx, config))
 
     execution = {"pipeline": "automatic", "ocr": config, "debug_capture": True}
@@ -221,33 +222,52 @@ def test_truncated_origin_cannot_receive_review_approval(monkeypatch, tmp_path):
     ("image_only", False, "OCR_IMAGE_ONLY_UNCONFIRMED"),
     ("strict_malformed", False, "OCR_MARKUP_INVALID"),
     ("strict_missing_policy", False, "OCR_REPLAY_SOURCE_UNIT_INVALID"),
+    ("strict_image_only", False, "OCR_NEW_CALL_IMAGE_ONLY_UNCONFIRMED"),
+    ("strict_image_only_docx", False, "OCR_NEW_CALL_IMAGE_ONLY_UNCONFIRMED"),
+    ("strict_image_only_docx_reviewed", False, None),
+    ("strict_image_only_docx_review_wrong_source", False, "OCR_NEW_CALL_IMAGE_ONLY_UNCONFIRMED"),
+    ("strict_image_only_missing_policy", False, "OCR_REPLAY_SOURCE_UNIT_INVALID"),
+    ("strict_image_only_tampered", False, "OCR_REPLAY_SOURCE_INVALID"),
     ("tampered", False, "OCR_REPLAY_SOURCE_INVALID"),
 ])
 def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp_path, previous, denied, expected):
-    path = pdf(tmp_path / "scan.pdf")
+    if "_docx" in previous:
+        image = tmp_path / "small-image.png"
+        Image.new("RGB", (40, 40), "red").save(image)
+        document = Document()
+        paragraph = document.add_paragraph("The nearby native text does not establish the role of this image.")
+        paragraph.add_run().add_picture(str(image))
+        path = tmp_path / "source.docx"
+        document.save(path)
+    else:
+        path = pdf(tmp_path / "scan.pdf")
     project_id = uuid4().hex
     strict = previous.startswith("strict_")
-    malformed = strict or previous == "malformed"
-    image_only = previous == "image_only"
+    image_only = "image_only" in previous
+    malformed = strict and not image_only or previous == "malformed"
     response_text = "<｜ref｜>" if malformed else region("", "image") if image_only else region("冻结文字")
     calls = stub(monkeypatch, json_bytes(payload(response_text)))
     live = chain(tmp_path / "store", path, options(stop_on_new_call_failure=strict), diagnostic=False, platform=True)
     old, state = execute(live, project_id)
     assert len(calls) == 1
-    origin_error = ("OCR_NEW_CALL_MARKUP_INVALID" if strict else "OCR_MARKUP_INVALID" if malformed
-                    else "OCR_IMAGE_ONLY_UNCONFIRMED" if image_only else None)
+    if image_only:
+        origin_error = "OCR_NEW_CALL_IMAGE_ONLY_UNCONFIRMED" if strict else "OCR_IMAGE_ONLY_UNCONFIRMED"
+    elif malformed:
+        origin_error = "OCR_NEW_CALL_MARKUP_INVALID" if strict else "OCR_MARKUP_INVALID"
+    else:
+        origin_error = None
     assert state.get("error_code") == origin_error
     root = live.store.run_dir(old)
     journal = root / "attempts" / "1"
     journal.mkdir(parents=True)
     for name in ("events.jsonl", "spans.jsonl"):
         (journal / name).write_bytes((root / name).read_bytes())
-    if previous == "strict_missing_policy":
+    if previous.endswith("_missing_policy"):
         state["execution_config"]["ocr"]["stop_on_new_call_failure"] = False
         state["config_hash"] = digest(state["execution_config"])
     sealed = live.store.put_json(old, "executor-state", state)
     binding = recorded_targets(live, old)[0]["origin"]
-    if previous == "tampered":
+    if previous.endswith("tampered") and not previous.startswith("relocated"):
         captures = state["nodes"][1]["attempts"][0]["captures"]
         response = next(live.store.read_json(item["ref"]) for item in captures
                         if item["name"] == "response-" + binding["call_id"])
@@ -287,21 +307,38 @@ def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp
             return sealed
 
     pending_http = no_http(monkeypatch)
-    replay = chain(active, path, options(), diagnostic=False, platform=True)
+    reader_config = None
+    if previous in {"strict_image_only_docx_reviewed", "strict_image_only_docx_review_wrong_source"}:
+        src = source(path)
+        locator = "word/document.xml/body/block[0]/image[0]"
+        sha = src["sha256"] if previous.endswith("_reviewed") else "0" * 64
+        reason = "Independently reviewed this exact solid color logo. It contains no writing, stamp or signature."
+        reader_config = {"ignored_objects": {f"{sha}::{src['source_id']}::{locator}": reason}}
+    replay = chain(active, path, options(), diagnostic=False, platform=True, reader_config=reader_config)
     replay.store = ReplayStore(active, OriginLookup())
     new, result = execute(replay, project_id)
     assert new != old and result.get("error_code") == expected
     assert not pending_http and not result.get("call_budget")
     assert result.get("artifact_scope", "standard") == "standard"
-    if expected is None:
+    if previous == "strict_image_only_docx_reviewed":
+        unit, = replay.output(new)["documents"][0]["units"]
+        assert unit["coverage"]["status"] == "read" and not unit["coverage"]["unread_objects"]
+        assert unit["coverage"]["ignored_objects"] == [{"locator": locator, "reason": reason}]
+        assert {block["kind"] for block in unit["blocks"]} == {"paragraph", "image"}
+        assert live.store.read_json(sealed)["error_code"] == origin_error
+    elif expected is None:
         assert replay.output(new)["documents"][0]["units"][0]["blocks"][0]["text"] == "冻结文字"
-    if previous == "strict_malformed":
+    if previous in {"strict_malformed", "strict_image_only", "strict_image_only_docx"}:
         captures = result["nodes"][1]["attempts"][0]["captures"]
         provenance = next(replay.store.read_json(item["ref"]) for item in captures
                           if item["name"] == "tender-ocr-replay-source")
         assert provenance["historical_unit_error_code"] == origin_error
-        assert provenance["historical_error_code"] == "MATERIAL_OCR_MARKUP_INVALID"
+        provider_error = "OCR_IMAGE_ONLY_UNCONFIRMED" if image_only else "MATERIAL_OCR_MARKUP_INVALID"
+        assert provenance["historical_error_code"] == provider_error
         assert provenance["new_fee_reservations"] == 0
+        validation = next(replay.store.read_json(item["ref"]) for item in captures
+                          if item["name"] == "tender-ocr-replay-validation")
+        assert validation["status"] == "failed" and validation["error_code"] == expected
 
 
 def test_platform_first_fresh_local_ocr_failure_stops_later_dispatch(monkeypatch, tmp_path):

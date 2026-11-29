@@ -543,17 +543,6 @@ def _replace_private_use_chars(blocks: list[ReadingBlock], replacement: str) -> 
     return replaced
 
 
-def _is_local_docx_image(locator: str, unit: ReadingUnit, extent: tuple[int, int] | None) -> bool:
-    if extent is None:
-        return False
-    width, height = extent
-    # A DrawingML inline/anchored image has an actual display size in EMU.
-    if not (0 < width <= 3 * 914400 and 0 < height <= 2 * 914400):
-        return False
-    return bool(unit.coverage.native_text_chars or unit.coverage.table_count
-                or re.match(r"word/(?:header|footer)\d+\.xml/", locator))
-
-
 def _resolve_unread(source, unit, config, ocr, requests, reviews=None, *,
                     allow_local_ocr_degradation: bool = False, page_bounds: tuple[float, ...] | None = None):
     reviews = reviews or {}
@@ -584,10 +573,8 @@ def _resolve_unread(source, unit, config, ocr, requests, reviews=None, *,
                 first_content_failure = _source_review_failure(unit, review["error_code"])
             continue
         kind = request.get("object_kind")
-        extent = request.get("_docx_extent")
-        ocr_request = {key: value for key, value in request.items() if key != "_docx_extent"} if extent else request
         try:
-            blocks = _ocr_content(source, unit, locator, config, ocr, ocr_request)
+            blocks = _ocr_content(source, unit, locator, config, ocr, request)
         except _UnitFailure as exc:
             if (allow_local_ocr_degradation and kind in {"pdf_page", "pdf_region"}
                     and exc.code == getattr(ocr, "confirmed_blank_code", None)
@@ -628,15 +615,6 @@ def _resolve_unread(source, unit, config, ocr, requests, reviews=None, *,
                     (unit.coverage.native_text_chars > 0 or unit.coverage.table_count > 0)
                     and (_is_local_pdf_region(request.get("bbox"), page_bounds)
                          or (exc.code == "OCR_IMAGE_ONLY_UNCONFIRMED" and not unit.coverage.unmapped_glyphs))):
-                unit.coverage.transformations.append({"kind": "ocr_local_image_degraded", "locator": locator,
-                                                      "error_code": exc.code, "disposition": "needs_human_source_check"})
-                unit.coverage.warnings.append(f"LOCAL_IMAGE_OCR_UNCONFIRMED:{locator}:{exc.code}")
-                if locator in unit.coverage.unread_objects:
-                    unit.coverage.unread_objects.remove(locator)
-                continue
-            if (allow_local_ocr_degradation and kind == "docx_image"
-                    and exc.code in _DEGRADABLE_LOCAL_IMAGE_OCR_ERRORS
-                    and _is_local_docx_image(locator, unit, extent)):
                 unit.coverage.transformations.append({"kind": "ocr_local_image_degraded", "locator": locator,
                                                       "error_code": exc.code, "disposition": "needs_human_source_check"})
                 unit.coverage.warnings.append(f"LOCAL_IMAGE_OCR_UNCONFIRMED:{locator}:{exc.code}")
@@ -1364,12 +1342,10 @@ def _docx_paragraph(source, paragraph, part, locator, *, transformations=None):
             if node.get(qn("r:link")):
                 unsupported.append(locator + "/external-image")
             if node.get(qn("r:embed")):
-                display = next((parent for parent in node.iterancestors()
-                                if parent.tag in {qn("wp:anchor"), qn("wp:inline")}), None)
-                relationships.append((node.get(qn("r:embed")), display))
+                relationships.append(node.get(qn("r:embed")))
         elif node.tag.endswith("}imagedata") and node.get(qn("r:id")):
-            relationships.append((node.get(qn("r:id")), None))
-    for index, (rid, display) in enumerate(relationships):
+            relationships.append(node.get(qn("r:id")))
+    for index, rid in enumerate(relationships):
         image_locator = locator + f"/image[{index}]"
         try:
             image_part = part.related_parts[rid]
@@ -1381,13 +1357,8 @@ def _docx_paragraph(source, paragraph, part, locator, *, transformations=None):
             blocks.append(_block(source, image_locator, "image", image_ref={"package_part": package_part,
                                   "sha256": image_hash, "content_type": image_part.content_type,
                                   "width_px": width, "height_px": height}))
-            request = {"object_kind": "docx_image", "package_part": package_part, "image_sha256": image_hash}
-            extent = display.find(qn("wp:extent")) if display is not None else None
-            if extent is not None:
-                cx, cy = extent.get("cx", ""), extent.get("cy", "")
-                if re.fullmatch(r"\d{1,10}", cx) and re.fullmatch(r"\d{1,10}", cy):
-                    request["_docx_extent"] = (int(cx), int(cy))
-            requests.append((image_locator, request))
+            requests.append((image_locator, {"object_kind": "docx_image", "package_part": package_part,
+                                             "image_sha256": image_hash}))
         except Exception:
             unsupported.append(image_locator + "/unreadable-image")
     for name in ("object", "altChunk", "ins", "del", "moveFrom", "moveTo"):
@@ -1513,7 +1484,7 @@ def _docx_structure_marker(element):
             set(element.attrib) <= expected)
 
 
-def _read_docx_unit(source, element, part, locator, suffix, config, ocr, *, allow_local_ocr_degradation: bool = False):
+def _read_docx_unit(source, element, part, locator, suffix, config, ocr):
     unit = ReadingUnit(unit_id=_unit_id(source, suffix), source_id=source.source_id,
                        locator=locator, coverage=UnitCoverage(status="empty"))
     try:
@@ -1543,7 +1514,10 @@ def _read_docx_unit(source, element, part, locator, suffix, config, ocr, *, allo
             return unit
         if requests:
             unit.coverage.status = "needs_ocr"
-            _resolve_unread(source, unit, config, ocr, requests, allow_local_ocr_degradation=allow_local_ocr_degradation)
+            # Display size and location do not establish whether the image
+            # carries a signature, stamp, drawing or other required content.
+            # A reviewed exception must be scoped to this source and object.
+            _resolve_unread(source, unit, config, ocr, requests)
         return unit
     except _UnitFailure:
         raise
@@ -1809,7 +1783,6 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
             except Exception:
                 raise ReadingFailure("READING_DOCX_CORRUPTED") from None
             result["expected_units"] = len(specs)
-            docx_options = {"allow_local_ocr_degradation": True} if degrade_local_ocr else {}
             groups = ([spec] for spec in specs)
             if callable(snapshot) and not options.native_ignored_objects and not review_targets:
                 if checkpoint_ids is None:
@@ -1819,7 +1792,7 @@ def read_documents(ctx, documents: list[dict], config: dict, ocr: Callable | Non
                 if len(group) == 1:
                     element, part, locator, suffix = group[0]
                     execute(_unit_id(source, suffix), locator, None,
-                            lambda: _read_docx_unit(source, element, part, locator, suffix, options, ocr, **docx_options))
+                            lambda: _read_docx_unit(source, element, part, locator, suffix, options, ocr))
                     continue
                 members = [{"unit_id": _unit_id(source, suffix), "locator": locator} for _, _, locator, suffix in group]
                 first_id = members[0]["unit_id"]

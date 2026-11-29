@@ -17,6 +17,7 @@ from .ocr import (DEEPSEEK_OCR_VERSION, RasterOptions, _IDENTITY, _Request, _SHA
 from .provider import ProviderFailure
 from .reading import OcrResponse, _bounded_ocr_code
 from .storage import digest
+from .tender_ocr_replay import STRICT_IMAGE_ONLY_FAILURE
 
 
 _PURPOSE = "rich_layout_recognition"
@@ -262,6 +263,11 @@ def _validate_replay(ctx, payload, provenance, preparation, provider, request, *
                 _fail(provenance["historical_error_code"].removeprefix("MATERIAL_"))
         except (official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure, ProviderFailure) as exc:
             code = exc.code if isinstance(exc, ProviderFailure) else _provider_code(exc)
+            # A verified earlier charge can restore the failure evidence. An
+            # image-only response still cannot attest to what the image contains.
+            if (code == "OCR_IMAGE_ONLY_UNCONFIRMED" and
+                    provenance.get("historical_unit_error_code") == STRICT_IMAGE_ONLY_FAILURE):
+                code = STRICT_IMAGE_ONLY_FAILURE
             _capture(ctx, "tender-ocr-replay-validation", {"status": "failed", "error_code": code,
                 "origin": binding, "details": getattr(exc, "details", {})})
             ctx.call_event("tender.ocr_replay.rejected", {**metadata, "error_code": code})
