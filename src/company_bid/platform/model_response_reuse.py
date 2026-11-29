@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 import json
 from pathlib import PurePosixPath
@@ -34,6 +35,7 @@ _CONTRACTS = {
 }
 REPLAY_NODES = frozenset(node for node, _ in _CONTRACTS)
 _SEALED = {"succeeded", "failed", "paused_debug"}
+_MATERIAL_RECALL = "material_semantic_recall"
 _READ_ERRORS = (ArtifactIntegrityError, ProviderBudgetLedgerError, AttributeError, IndexError, KeyError,
                 OSError, TypeError, ValueError)
 
@@ -138,6 +140,16 @@ def _recorded_success(evidence, node_key):
     return "validation-" + suffix in names and "failure-" + suffix not in names
 
 
+def _cancelled_origin(row, state, call):
+    cancelled_at = row.get("cancel_requested_at")
+    return (cancelled_at is not None and row["status"] == "cancelled"
+            and state["status"] in {"running", "cancelled"}
+            and _matches(call, job_attempt_status="cancelled", node_status="interrupted")
+            and call["job_trace_status"] in {"captured", "partial"}
+            and call["fencing_token"] == row["fencing_token"]
+            and call["transport_finished_at"] is not None and call["transport_finished_at"] <= cancelled_at)
+
+
 def _scope(store, state, node_key):
     record = _node(state, "N0")
     try:
@@ -176,6 +188,14 @@ def _source_ids(value, source_ids, result):
         result.add(value)
 
 
+def _semantic_inventory_digest(manifest):
+    # Match the semantic adapter's frozen inventory without resolving the
+    # historical absolute paths. Each path already binds to an N0 artifact.
+    return digest([{"kind": group, "id": item.get("source_id", item.get("attachment_id")),
+                    "path": item["path"], "sha256": item["sha256"]}
+                   for group in ("sources", "attachments") for item in manifest[group]])
+
+
 def _journal(store, run_id, token, filename):
     relative = f"runs/{run_id}/attempts/{token}/{filename}"
     path = store.resolve(relative)
@@ -187,7 +207,9 @@ class ModelResponseIndex:
     def __init__(self, store, config):
         self.store = store
         self.matches = {}
+        self.paid_wires = {}
         self.scopes = {}
+        self.semantic_scopes = {}
         self.journals = {}
         self.verified_sources = set()
         self.lock = Lock()
@@ -216,7 +238,9 @@ class ModelResponseIndex:
                     if call is not None and (call["simulated"] is True or call["transport_started_at"] is None):
                         continue
                     address = (node_key, reservation["unit_id"], reservation["input_hash"])
-                    self.matches.setdefault(address, []).append((row, state, reservation, call))
+                    evidence = (row, state, reservation, call)
+                    self.matches.setdefault(address, []).append(evidence)
+                    self.paid_wires.setdefault((node_key, reservation["input_hash"]), evidence)
             # A real ledger dispatch missing its immutable reservation cannot
             # be assigned to a wire request. It makes the chosen lineage unsafe.
             _require(not any(call["simulated"] is False and call["transport_started_at"] is not None
@@ -236,7 +260,7 @@ class ModelResponseIndex:
                 self.store.read_bytes(ref)
                 self.verified_sources.add(identity)
 
-    def _verify_operation_scope(self, current, old, operation):
+    def _verify_operation_scope(self, current, old, operation, source_ids=None):
         """Opaque map/catalog wire IDs need the complete contributing inventory."""
         if operation == "build_document_map":
             identities = []
@@ -250,25 +274,92 @@ class ModelResponseIndex:
             for scope in (current, old):
                 manifest = scope[3]
                 inputs = {**manifest}
+                if source_ids is not None:
+                    source_set = {key for key, role in scope[1].items() if role != "tender"} | source_ids
+                    inputs["sources"] = [item for item in manifest["sources"] if item["source_id"] in source_set]
+                    inputs["source_roles"] = {key: role for key, role in scope[1].items() if key in source_set}
                 for group in ("sources", "attachments"):
-                    for source in manifest[group]:
+                    for source in inputs[group]:
                         self._verify_source(source, scope)
-                    inputs[group] = [{k: v for k, v in source.items() if k != "path"} for source in manifest[group]]
+                    inputs[group] = [{k: v for k, v in source.items() if k != "path"} for source in inputs[group]]
                 identities.append(inputs)
         if identities[0] != identities[1]:
             raise _SourceScopeChanged()
 
-    def _bindings(self, ctx, state, current_unit, origin_unit, payload, operation):
+    def _semantic_inputs(self, state):
+        with self.lock:
+            run_id = state["run_id"]
+            if run_id not in self.semantic_scopes:
+                extract = _node(state, "N2")
+                try:
+                    owner = checkpoint_owner(extract, state)
+                except FrozenArtifactBindingError as exc:
+                    raise _EvidenceMismatch("semantic_requirement_checkpoint") from exc
+                requirements = _checkpoint(self.store, extract, owner, "N2")["data"]["extracted"]["requirements"]
+                indexed = {item["requirement_id"]: item for item in requirements}
+                _require(len(indexed) == len(requirements), "semantic_requirement_checkpoint")
+                record = _node(state, "N3")["units"]["semantic-catalog"]
+                catalog = _checkpoint(self.store, record, run_id, "N3", "semantic-catalog")["data"]
+                inputs = _owned_json(self.store, record["input_ref"], run_id)
+                _require(digest(inputs) == record["input_hash"], "semantic_catalog_checkpoint")
+                self.semantic_scopes[run_id] = indexed, catalog, inputs
+            return self.semantic_scopes[run_id]
+
+    def _semantic_sources(self, state, origin, current_unit, origin_unit, body, prompt_version, provider, source_ids):
+        from ..semantic_materials import SEMANTIC_VERSION, _catalog_payloads
+
+        current_scope, old_scope = self._semantic_inputs(state), self._semantic_inputs(origin)
+        _require({k: v for k, v in current_unit.items() if k != "source_files_sha256"} ==
+                 {k: v for k, v in origin_unit.items() if k != "source_files_sha256"}, "semantic_query_binding")
+        _require(current_scope[1] == old_scope[1], "semantic_catalog_checkpoint")
+        for (_, catalog, inputs), unit in ((current_scope, current_unit), (old_scope, origin_unit)):
+            _require(_matches(inputs, version=SEMANTIC_VERSION, source_files_sha256=unit["source_files_sha256"])
+                     and re.fullmatch(r"[0-9a-f]{64}", unit["deterministic_query_sha256"])
+                     and re.fullmatch(r"[0-9a-f]{64}", inputs["report_sha256"])
+                     and _matches(catalog, version=SEMANTIC_VERSION, catalog_scope="all_frozen_proof_groups",
+                                  catalog_truncated=False, catalog_sha256=digest(catalog["items"]))
+                     and _matches(unit, route="semantic_recall_needed", prompt_version=prompt_version,
+                                  catalog_sha256=catalog["catalog_sha256"], payload=body),
+                     "semantic_catalog_checkpoint")
+        query_id = body["query_id"]
+        potential = [scope[0].get(query_id) for scope in (current_scope, old_scope)]
+        requirement = {"requirement_id": query_id, "text": body["requirement"]}
+        payloads = _catalog_payloads(requirement, current_scope[1], provider.max_input_chars)
+        _require(body in payloads and current_unit["payload_sha256s"] == [digest(item) for item in payloads],
+                 "semantic_catalog_wire_binding")
+        # N3-derived queries retain the whole-manifest contract. A verified
+        # N2 requirement can use its own immutable citations as the read set.
+        if potential == [None, None]:
+            return None
+        _require(all(item is not None for item in potential), "semantic_requirement_binding")
+        new, old = potential
+        _require(new["text"] == requirement["text"] and new["citations"]
+                 and {k: v for k, v in new.items() if k != "window_ids"} ==
+                     {k: v for k, v in old.items() if k != "window_ids"}, "semantic_requirement_binding")
+        source_ids.update(item["source_id"] for item in new["citations"])
+        return source_ids
+
+    def _bindings(self, ctx, state, current_unit, origin_unit, payload, operation, prompt_version, provider):
         current_scope, current = self._frozen_scope(ctx._state, ctx.node_key)
         origin_scope, old = self._frozen_scope(state, ctx.node_key)
         _require(current_scope == origin_scope and current_scope[0] == self.store.claim.project_id)
         source_ids = {current_scope[1]}
         body = json.loads(payload["messages"][1]["content"])
-        _source_ids(body, old[0].keys() | current[0].keys(), source_ids)
+        universe = old[0].keys() | current[0].keys()
+        _source_ids(body, universe, source_ids)
+        semantic_sources = None
+        if operation == _MATERIAL_RECALL:
+            for scope, unit in ((current, current_unit), (old, origin_unit)):
+                _require(unit["source_files_sha256"] == _semantic_inventory_digest(scope[3]), "semantic_inventory")
+                for key, value in scope[3].items():
+                    if key not in {"sources", "source_roles"}:
+                        _source_ids(value, universe, source_ids)
+            semantic_sources = self._semantic_sources(ctx._state, state, current_unit, origin_unit, body,
+                                                      prompt_version, provider, source_ids)
         if ctx.node_key == "N3" or operation == "build_document_map":
-            self._verify_operation_scope(current, old, operation)
+            self._verify_operation_scope(current, old, operation, semantic_sources)
             if ctx.node_key == "N3":
-                source_ids.update(current[0])
+                source_ids.update(key for key, role in current[1].items() if semantic_sources is None or role != "tender")
             else:
                 source_ids.update(source_id for source_id, role in current[1].items() if role == "tender")
                 _require(current_unit == origin_unit, "document_map_unit_binding")
@@ -297,7 +388,7 @@ class ModelResponseIndex:
                 self.scopes[key] = _scope(self.store, state, node_key)
             return self.scopes[key]
 
-    def _traces(self, run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id):
+    def _traces(self, run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id, *, cancelled=False):
         key = (run_id, call["fencing_token"])
         with self.lock:
             if key not in self.journals:
@@ -330,12 +421,13 @@ class ModelResponseIndex:
         if not node_spans:
             # A later interruption can leave the outer span unfinished even
             # after the successful unit, its transport, and its usage committed.
-            _require(call["node_status"] == "interrupted", "node_trace_ancestry")
+            _require(call["node_status"] == "interrupted" and not cancelled, "node_trace_ancestry")
             _one(event for event in events if _matches(event, **node_identity, event="node.started", run_id=run_id))
         else:
             node_span = _one(node_spans)
             _require(node_span["name"] == "node." + call["node_key"]
-                     and _matches(node_span["attributes"], node_attempt_id=call["node_attempt_id"]), "node_trace_ancestry")
+                     and _matches(node_span["attributes"], node_attempt_id=call["node_attempt_id"])
+                     and (not cancelled or node_span["status"] == "ERROR"), "node_trace_ancestry")
         parents = set()
         parent_id = unit_span["parent_span_id"]
         while parent_id != call["node_span_id"]:
@@ -343,12 +435,13 @@ class ModelResponseIndex:
             parents.add(parent_id)
             outer_id, outer = _one((unit_id, item) for unit_id, unit in node["units"].items()
                                    for item in unit["attempts"] if item.get("span_id") == parent_id)
-            _require(outer["ended_at"] and outer["status"] in {"succeeded", "failed", "interrupted"}
+            unfinished = cancelled and outer["status"] == "running" and not outer.get("ended_at")
+            _require((unfinished or outer.get("ended_at") and outer["status"] in {"succeeded", "failed", "interrupted"})
                      and _matches(outer, trace_id=attempt["trace_id"], node_attempt_id=call["node_attempt_id"]),
                      "unit_trace_ancestry")
             parent_spans = [span for span in spans if _matches(span, trace_id=attempt["trace_id"], span_id=parent_id)]
             if not parent_spans:
-                _require(outer["status"] == "interrupted" and call["node_status"] == "interrupted",
+                _require(outer["status"] == "interrupted" and call["node_status"] == "interrupted" and not cancelled,
                          "unit_trace_ancestry")
                 _one(event for event in events if _matches(event, event="unit.started", run_id=run_id,
                     node_key=call["node_key"], node_attempt_id=call["node_attempt_id"], unit_id=outer_id,
@@ -356,7 +449,8 @@ class ModelResponseIndex:
                 break
             parent = _one(parent_spans)
             _require(parent["name"] == "unit." + call["node_key"] and
-                     _matches(parent["attributes"], unit_attempt_id=outer["attempt_id"]), "unit_trace_ancestry")
+                     _matches(parent["attributes"], unit_attempt_id=outer["attempt_id"]) and
+                     (not unfinished or parent["status"] == "ERROR"), "unit_trace_ancestry")
             parent_id = parent["parent_span_id"]
         return {"trace_id": attempt["trace_id"], "span_id": started["span_id"]}
 
@@ -370,8 +464,9 @@ class ModelResponseIndex:
             origin_config = origin_config.get(field, {})
         if operation == "map_form_fields" and not origin_config:
             origin_config = execution_config["structured_provider"]
-        origin_mode = origin_config.get("mode", "chat_completions" if operation == "material_semantic_recall" else None)
-        _require(call is not None and state["status"] == row["status"] and row["status"] in _SEALED
+        origin_mode = origin_config.get("mode", "chat_completions" if operation == _MATERIAL_RECALL else None)
+        cancelled = _cancelled_origin(row, state, call)
+        _require(call is not None and (cancelled or state["status"] == row["status"] and row["status"] in _SEALED)
                  and state["capture_policy"] is True and state.get("artifact_scope", "standard") == "standard"
                  and prompt_version == version and config.service == "generic"
                  and (config.endpoint, config.model) == (DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL)
@@ -383,7 +478,7 @@ class ModelResponseIndex:
                           settlement_status="known_usage_cost_estimate", unit_status="succeeded")
                  and call["transport_started_at"] is not None and call["transport_finished_at"] is not None
                  and call["node_status"] in {"succeeded", "failed", "interrupted"}
-                 and call["job_attempt_status"] in _SEALED | {"retry_wait", "lease_expired"}
+                 and (cancelled or call["job_attempt_status"] in _SEALED | {"retry_wait", "lease_expired"})
                  and call["job_trace_status"] in ({"captured", "partial"} if call["node_status"] == "interrupted" else {"captured"})
                  and _matches(reservation, call_id=call["call_id"], call_attempt=call["call_attempt"],
                               node_attempt_id=call["node_attempt_id"], unit_attempt_id=call["unit_attempt_id"],
@@ -397,13 +492,16 @@ class ModelResponseIndex:
         attempt = unit["attempts"][-1]
         parent = _one(item for item in node["attempts"] if item["attempt_id"] == call["node_attempt_id"])
         manifest = _one(item for item in row["node_manifest"] if item["key"] == node_key)
+        parent_bound = (parent["status"] == call["node_status"] and parent.get("ended_at") or
+                        cancelled and parent["status"] == "running" and not parent.get("ended_at"))
         _require(node["version"] == unit["version"] == manifest["version"] == call["node_version"] == call["unit_version"]
                  and _matches(unit, unit_id=unit_id, input_hash=call["unit_input_hash"], output_hash=call["unit_output_hash"])
                  and _matches(attempt, status="succeeded", attempt_id=call["unit_attempt_id"],
                               node_attempt_id=call["parent_node_attempt_id"], trace_id=call["unit_trace_id"],
                               span_id=call["unit_span_id"], input_hash=unit["input_hash"], output_hash=unit["output_hash"])
-                 and _matches(parent, status=call["node_status"], trace_id=call["node_trace_id"], span_id=call["node_span_id"])
-                 and attempt["ended_at"] and parent["ended_at"] and attempt["trace_id"] == parent["trace_id"]
+                 and _matches(parent, trace_id=call["node_trace_id"], span_id=call["node_span_id"])
+                 and attempt["ended_at"] and parent_bound and attempt["trace_id"] == parent["trace_id"]
+                 and (not cancelled or datetime.fromisoformat(attempt["ended_at"]) <= row["cancel_requested_at"])
                  and call["parent_node_attempt_id"] == call["node_attempt_id"], "unit_attempt")
         checkpoint = _checkpoint(self.store, unit, run_id, node_key, unit_id)
         origin_unit = _owned_json(self.store, unit["input_ref"], run_id)
@@ -429,26 +527,38 @@ class ModelResponseIndex:
         choice = response["choices"][0]
         candidate = json.loads(choice["message"]["content"])
         _require(choice["finish_reason"] == "stop" and isinstance(candidate, dict), "complete_response")
-        trace = self._traces(run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id)
+        trace = self._traces(run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id, cancelled=cancelled)
         current_unit = ctx._record["units"][unit_id]
         _require(ctx._active_unit["unit_id"] == unit_id)
         current_inputs = _owned_json(self.store, current_unit["input_ref"], ctx.run_id)
         _require(digest(current_inputs) == current_unit["input_hash"])
-        sources = self._bindings(ctx, state, current_inputs, origin_unit, payload, operation)
+        sources = self._bindings(ctx, state, current_inputs, origin_unit, payload, operation, prompt_version, config)
         receipt = {"schema_version": VERSION, "origin_run_id": run_id, "origin_call_id": call["call_id"],
                    "origin_call_attempt": call["call_attempt"], "origin_unit_attempt_id": attempt["attempt_id"],
                    "origin_unit_output_sha256": unit["output_hash"], "origin_node_version": node["version"],
                    "current_node_version": ctx._record["version"], "origin_trace": trace, "request_sha256": request_hash,
                    "origin_request_capture_binding": request_capture_binding,
                    "origin_request_capture_sha256": digest(captures["request"]),
+                   "origin_job_cancelled_after_unit": cancelled,
                    "response_sha256": call["response_sha256"], "source_sha256": sources, "operation": operation,
                    "prompt_version": prompt_version, "new_external_calls": 0}
         return candidate, receipt
+
+    def _reject_paid(self, ctx, evidence, request_hash, reason):
+        row, _, reservation, _ = evidence
+        if ctx.capture("model-response-rejected", {"schema_version": VERSION, "origin_run_id": row["run_id"],
+                "origin_call_id": reservation["call_id"], "origin_call_attempt": reservation["call_attempt"],
+                "request_sha256": request_hash, "evidence": reason, "new_external_calls": 0})["status"] != "captured":
+            raise ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")
 
     def revalidate(self, ctx, config, unit_id, operation, prompt_version, payload, validate):
         request_hash = digest(payload)
         found = self.matches.get((ctx.node_key, unit_id, request_hash))
         if found is None:
+            paid = self.paid_wires.get((ctx.node_key, request_hash))
+            if paid is not None:
+                self._reject_paid(ctx, paid, request_hash, "paid_request_unit_changed")
+                raise ProviderFailure("MODEL_REUSE_PAID_UNIT_CHANGED")
             return None
         if (ctx.node_key, operation) not in _CONTRACTS:
             raise ProviderFailure("MODEL_REUSE_OPERATION_UNSUPPORTED")
@@ -456,19 +566,17 @@ class ModelResponseIndex:
         # authentic success cannot silently fall through to another purchase.
         successful = next((item for item in found if _recorded_success(item, ctx.node_key)), None)
         if successful is None:
+            self._reject_paid(ctx, found[0], request_hash, "paid_response_unavailable")
             raise ProviderFailure("MODEL_REUSE_PAID_RESPONSE_UNAVAILABLE")
         try:
             candidate, receipt = self._authenticate(ctx, successful, config, unit_id, operation, prompt_version, payload, request_hash)
-        except _SourceScopeChanged:
+        except _SourceScopeChanged as error:
+            self._reject_paid(ctx, successful, request_hash, "paid_request_source_scope_changed")
             ctx.call_event("candidate.source_scope_changed", {"operation": operation, "input_hash": request_hash,
                                                              "call_id": successful[2]["call_id"], "status": "source_changed"})
-            return None
+            raise ProviderFailure("MODEL_REUSE_PAID_SOURCE_SCOPE_CHANGED") from error
         except _READ_ERRORS as error:
-            row, _, reservation, _ = successful
-            ctx.capture("model-response-rejected", {"schema_version": VERSION, "origin_run_id": row["run_id"],
-                "origin_call_id": reservation["call_id"], "origin_call_attempt": reservation["call_attempt"],
-                "request_sha256": request_hash, "evidence": getattr(error, "evidence", type(error).__name__),
-                "new_external_calls": 0})
+            self._reject_paid(ctx, successful, request_hash, getattr(error, "evidence", type(error).__name__))
             raise ProviderFailure("MODEL_REUSE_EVIDENCE_INVALID") from error
         if ctx.capture("model-response-origin", receipt)["status"] != "captured":
             raise ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")

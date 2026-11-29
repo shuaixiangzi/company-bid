@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -16,7 +18,10 @@ from uuid import uuid4
 import pytest
 
 from company_bid.observability import redact_payload
+from company_bid.platform import model_response_reuse as reuse
 from company_bid.platform.model_response_reuse import ModelResponseIndex, _EvidenceMismatch, _request_capture_binding, _scope
+from company_bid.provider import ProviderFailure
+from company_bid.semantic_materials import PROMPT_VERSION, SEMANTIC_VERSION, _catalog_payloads
 from company_bid.storage import ArtifactIntegrityError, LocalStore, digest
 from test_m2_platform import platform  # noqa: F401
 from test_m3_platform import _pdf, _post, _project, _ready, _sql, _upload
@@ -98,6 +103,128 @@ def _empty_index(store):
     store.db = SimpleNamespace(model_response_origins=lambda *args: ([], []))
     store.claim = SimpleNamespace()
     return ModelResponseIndex(store, {})
+
+
+@pytest.mark.parametrize("defect", [None, "active_run", "old_fence", "live_transport", "late_transport", "running_job"])
+def test_cancelled_origin_boundary_requires_retired_fence_and_completed_transport(defect):
+    now = datetime.now(timezone.utc)
+    row = {"status": "cancelled", "cancel_requested_at": now, "fencing_token": 3}
+    state = {"status": "running"}
+    call = {"job_attempt_status": "cancelled", "node_status": "interrupted", "job_trace_status": "partial",
+            "fencing_token": 3, "transport_finished_at": now - timedelta(seconds=1)}
+    if defect == "active_run":
+        row["status"] = "running"
+    elif defect == "old_fence":
+        call["fencing_token"] = 2
+    elif defect == "live_transport":
+        call["transport_finished_at"] = None
+    elif defect == "late_transport":
+        call["transport_finished_at"] = now + timedelta(seconds=1)
+    elif defect == "running_job":
+        call["job_attempt_status"] = "running"
+    assert reuse._cancelled_origin(row, state, call) == (defect is None)
+
+
+@pytest.mark.parametrize("defect", [None, "conditions", "candidate_catalog", "citation", "material_source", "inventory"])
+def test_semantic_recall_scope_excludes_only_uncited_tender_inputs(tmp_path, monkeypatch, defect):
+    index = _empty_index(LocalStore(tmp_path))
+    tender = {"source_id": "tender", "path": "tender-path", "sha256": digest("tender")}
+    material = {"source_id": "proof", "path": "proof-path", "sha256": digest("proof")}
+    annex = {"source_id": "annex", "path": "annex-path", "sha256": digest("annex")}
+    old_roles = {"tender": "tender", "proof": "company_material"}
+    old = {"sources": [tender, material], "attachments": [], "source_roles": old_roles}
+    current = {"sources": [tender, annex, material], "attachments": [], "source_roles": {**old_roles, "annex": "tender"}}
+    if defect == "material_source":
+        current["sources"][-1] = {**material, "sha256": digest("different proof")}
+    requirement = {"requirement_id": "request", "text": "要求提供证明",
+                   "citations": [{"source_id": "tender", "block_id": "quoted-block"}], "window_ids": ["old"]}
+    after = {**requirement, "window_ids": ["current"]}
+    if defect == "citation":
+        after["citations"] = [{"source_id": "annex", "block_id": "unrelated"}]
+    items = [{"group_id": "package", "item_sha256": digest("material candidate"), "evidence": []}]
+    catalog = {"version": SEMANTIC_VERSION, "catalog_scope": "all_frozen_proof_groups",
+               "catalog_truncated": False, "items": items, "catalog_sha256": digest(items)}
+    body, = _catalog_payloads(requirement, catalog, 30000)
+    origin_unit = {"route": "semantic_recall_needed", "prompt_version": PROMPT_VERSION, "payload": body,
+                   "deterministic_query_sha256": digest("prior conditions"), "payload_sha256s": [digest(body)],
+                   "catalog_sha256": catalog["catalog_sha256"], "source_files_sha256": reuse._semantic_inventory_digest(old)}
+    current_unit = {**origin_unit, "source_files_sha256": reuse._semantic_inventory_digest(current)}
+    if defect == "conditions":
+        current_unit["deterministic_query_sha256"] = digest("changed conditions")
+    elif defect == "inventory":
+        current_unit["source_files_sha256"] = digest("unregistered material inventory")
+    current_catalog = deepcopy(catalog)
+    if defect == "candidate_catalog":
+        current_catalog["items"][0]["group_id"] = "unrelated candidate"
+
+    manifests = {"old": old, "current": current}
+    query_units = {"old": origin_unit, "current": current_unit}
+    catalogs = {"old": catalog, "current": current_catalog}
+    requirements = {"old": requirement, "current": after}
+
+    def scope(state, node_key):
+        manifest = manifests[state["run_id"]]
+        return ("project", "tender", tender["sha256"]), (
+            {item["source_id"]: item for item in manifest["sources"]}, manifest["source_roles"], {}, manifest)
+
+    def semantic_inputs(state):
+        key = state["run_id"]
+        return {"request": requirements[key]}, catalogs[key], {
+            "version": SEMANTIC_VERSION, "report_sha256": digest(key),
+            "source_files_sha256": query_units[key]["source_files_sha256"]}
+
+    verified = set()
+    index.store.claim = SimpleNamespace(project_id="project")
+    monkeypatch.setattr(index, "_frozen_scope", scope)
+    monkeypatch.setattr(index, "_semantic_inputs", semantic_inputs)
+    monkeypatch.setattr(index, "_verify_source", lambda source, scope: verified.add(source["source_id"]))
+    ctx = SimpleNamespace(node_key="N3", _state={"run_id": "current"})
+    wire = {"messages": [{}, {"content": json.dumps(body)}]}
+    args = (ctx, {"run_id": "old"}, current_unit, origin_unit, wire, "material_semantic_recall",
+            PROMPT_VERSION, SimpleNamespace(max_input_chars=30000))
+    if defect is None:
+        assert index._bindings(*args) == {"tender": tender["sha256"], "proof": material["sha256"]}
+        assert verified == {"tender", "proof"}
+    else:
+        with pytest.raises((_EvidenceMismatch, reuse._SourceScopeChanged)):
+            index._bindings(*args)
+
+
+@pytest.mark.parametrize(("defect", "code", "reason"), [
+    ("scope", "MODEL_REUSE_PAID_SOURCE_SCOPE_CHANGED", "paid_request_source_scope_changed"),
+    ("unit", "MODEL_REUSE_PAID_UNIT_CHANGED", "paid_request_unit_changed"),
+    ("failed", "MODEL_REUSE_PAID_RESPONSE_UNAVAILABLE", "paid_response_unavailable"),
+    ("new_wire", None, None),
+])
+def test_only_uncharged_requests_fall_through_after_paid_reuse_checks(tmp_path, monkeypatch, defect, code, reason):
+    index = _empty_index(LocalStore(tmp_path))
+    wire = {"messages": [{"content": "paid request"}]}
+    request_hash = digest(wire)
+    row = {"run_id": "previous"}
+    reservation = {"call_id": "previous-call", "call_attempt": 1}
+    evidence = (row, {}, reservation, {})
+    index.paid_wires["N3", request_hash] = evidence
+    if defect != "unit":
+        index.matches["N3", "unit", request_hash] = [evidence]
+
+    def scope_changed(*args):
+        raise reuse._SourceScopeChanged()
+
+    captures = []
+    ctx = SimpleNamespace(node_key="N3", call_event=lambda *args: None,
+                          capture=lambda name, data: captures.append((name, data)) or {"status": "captured"})
+    monkeypatch.setattr(reuse, "_recorded_success", lambda *args: defect != "failed")
+    monkeypatch.setattr(index, "_authenticate", scope_changed)
+    args = (ctx, None, "unit", "material_semantic_recall", PROMPT_VERSION,
+            {"messages": [{"content": "new request"}]} if defect == "new_wire" else wire, None)
+    if code is None:
+        assert index.revalidate(*args) is None and not captures
+    else:
+        with pytest.raises(ProviderFailure, match=code):
+            index.revalidate(*args)
+        name, captured = captures[0]
+        assert name == "model-response-rejected" and captured["evidence"] == reason
+        assert captured["request_sha256"] == request_hash and captured["new_external_calls"] == 0
 
 
 def test_request_capture_projection_requires_the_same_original_ledger_hash():
