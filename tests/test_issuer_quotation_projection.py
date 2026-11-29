@@ -138,6 +138,9 @@ def test_only_original_terms_fill_and_sample_keeps_all_tasks(tmp_path):
     assert any("M-004～M-005" in paragraph.text for paragraph in doc.paragraphs)
     index = output["review_document_index"]
     assert set(index["body_issue_ids"]) == {"M-003", "M-004", "M-005"}
+    actions = [item for group in index["operator_summary"]["sections"] for item in group["items"]
+               if item.get("title") == "填报并复核本次报价"]
+    assert any("总价按原表填报不含税（元）" in step for action in actions for step in action["next_steps"])
     assert {(fill["field"], fill["requirement_id"], fill["table_source_ref"]) for fill in index["issuer_quotation_fills"]} == {
         ("service_period", "PERIOD", "pdf/page[2]/table[0]:whole"),
         ("standards", "STANDARD", "pdf/page[2]/table[0]:whole")}

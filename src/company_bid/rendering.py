@@ -284,6 +284,7 @@ def _issue_text(paragraph, issue, style, *, compact=False):
 
 
 def _prescribed_cover(document, package, section):
+    from .prescribed_pdf_cover import render_pdf_cover
     from .source_format_rendering import source_form_fills
 
     if section.native_format is not None:
@@ -291,8 +292,10 @@ def _prescribed_cover(document, package, section):
         render_native_section(document, package, section, cover=True)
         return
     style = package.style
-    _page_furniture(document.sections[0], style, numbered=False)
     fills = source_form_fills(package, section, cover=True)
+    if render_pdf_cover(document, package, section, fills):
+        return
+    _page_furniture(document.sections[0], style, numbered=False)
     split_title = any(isinstance(block, ParagraphBlock) and
                       re.fullmatch(r"(?:投标|响应)文件", re.sub(r"\s+", "", block.text))
                       for block in section.blocks)
@@ -1445,7 +1448,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
                             record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None,
-                            quote_samples=None, platform_copy=False):
+                            quote_samples=None, quote_values=None, platform_copy=False):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
     from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
@@ -1545,12 +1548,14 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             grouped = (quote_samples or {}).get(block.table.table_id, ())
             if platform_copy:
                 display_table = _platform_copy_grid(document, display_table, style)
+            issuer_fills = {(row, col): [(0, len(block.table.rows[row][col].text), value)]
+                            for (row, col), value in (quote_values or {}).get(block.table.table_id, {}).items()}
             continuation = _continuation_header(prior_table, block.table, sources)
             table = _render_table(document, display_table, issues, style,
                                   show_title=not continuation and block.table.title != section.title,
                                   source_grid=bool(block.table.column_widths) and
                                   any(sources[ref].kind == "tender" for ref in block.table.source_refs),
-                                  display_fills={**fills.get(index, {}), **summary_fills},
+                                  display_fills={**fills.get(index, {}), **summary_fills, **issuer_fills},
                                   preserve_source_widths=bool(summary_fills) or layout is not None,
                                   paste_area=(paste_areas or {}).get(block.table.table_id),
                                   grouped_issue_refs=grouped)
@@ -2770,26 +2775,7 @@ def _platform_copy_grid(document, spec, style):
     return spec.model_copy(update={"column_widths": [label_ratio, 1 - label_ratio]})
 
 
-def _apply_issuer_quotation_fills(package, fills):
-    if not fills:
-        return package
-    slots = {key: {proof["issue_id"]} for key, proof in fills.items()}
-    tables = {table_id for table_id, _, _ in fills}
-    sections = []
-    for section in package.sections:
-        blocks = []
-        for block in section.blocks:
-            if isinstance(block, TableBlock) and block.table.table_id in tables:
-                rows = [[cell.model_copy(update={"text": proof["text"]}) if
-                         (proof := fills.get((block.table.table_id, row, column))) else cell
-                         for column, cell in enumerate(cells)] for row, cells in enumerate(block.table.rows)]
-                block = block.model_copy(update={"table": block.table.model_copy(update={"rows": rows})})
-            blocks.append(block)
-        sections.append(section.model_copy(update={"blocks": blocks}))
-    return _review_after_page_refs(package.model_copy(update={"sections": sections}), set(), self_check_slots=slots)
-
-
-def _render_bid(package, *, high_risk_findings=(), quote_samples=None, platform_copies=None):
+def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_values=None, platform_copies=None):
     from .prescribed_self_check import prescribed_self_checks, project_prescribed_score_indexes, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
@@ -2961,7 +2947,8 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, platform_
                                 paste_areas=paste_areas, signing_lines=signing_lines,
                                 record_samples=record_samples, written_record_samples=written_record_samples,
                                 inspection_records=inspection_records,
-                                index_proofs=mounted_proofs, quote_samples=quote_samples, platform_copy=platform_copy)
+                                index_proofs=mounted_proofs, quote_samples=quote_samples, quote_values=quote_values,
+                                platform_copy=platform_copy)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
@@ -3225,14 +3212,20 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         platform_forms = _platform_form_review(package, platform_form_handoff, ())["forms"]
         platform_copies = platform_form_display_sections(package, platform_forms)
     quote_fills, quote_samples = issuer_quotation_projection(package, platform_forms)
-    package = _apply_issuer_quotation_fills(package, quote_fills)
+    # Only Word values are projected. Review links and the checklist continue
+    # to authenticate the original, still-blank prescribed grid.
+    quote_values = {}
+    for (table_id, row, column), proof in quote_fills.items():
+        quote_values.setdefault(table_id, {})[row, column] = proof["text"]
+    package = _review_after_page_refs(package, set(),
+        self_check_slots={key: {proof["issue_id"]} for key, proof in quote_fills.items()})
     output_dir.mkdir(parents=True, exist_ok=True)
     published = []
     try:
         with tempfile.TemporaryDirectory(prefix=".render-", dir=output_dir) as staging:
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package, high_risk_findings=high_risk_findings, quote_samples=quote_samples,
-                              platform_copies=platform_copies)
+                              quote_values=quote_values, platform_copies=platform_copies)
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)
@@ -3296,6 +3289,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         result["review_document_index"] = review_index
         result["warnings"][1] = "按编号核对待补与办理事项；完整来源原文见清单中的原文附录。"
     if review_document_mode == "layered":
-        result["issue_ids"] = review_index["body_issue_ids"]
-        result["warnings"][1] = "按正文编号核对主清单；完整原文和办理来源见《办理与诊断附录》。"
+        cover_ids = review_index.get("cover_issue_ids", ())
+        result["issue_ids"] = [*review_index["body_issue_ids"], *cover_ids]
+        result["warnings"][1] = ("按办理编号核对主清单，完整原文和办理来源见《办理与诊断附录》。" if cover_ids else
+                                 "按正文编号核对主清单；完整原文和办理来源见《办理与诊断附录》。")
     return result

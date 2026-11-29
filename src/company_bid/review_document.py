@@ -760,6 +760,10 @@ def _body_issue_ids(document, package):
     response_sections = {section.section_id for section in package.sections
                          if section.document_role == "response" and section.render_body}
     expected = {issue.issue_id for issue in package.issues if issue.section_id in response_sections}
+    companion = getattr(document.part, "_companion_cover_issue_ids", frozenset())
+    cover_owned = {issue.issue_id for issue in package.issues if issue.section_id == package.prescribed_cover_section_id}
+    if companion - cover_owned:
+        raise RenderingError("REVIEW_BODY_ISSUE_MARKER_MISMATCH")
     rendered, printed_brackets = set(), set()
     for paragraph in document.element.body.xpath(".//w:p"):
         printed_brackets.update(_BODY_MARKER.findall("".join(paragraph.xpath("./w:r/w:t/text()"))))
@@ -772,7 +776,7 @@ def _body_issue_ids(document, package):
                 rendered.add(marker)
             else:
                 rendered.update(_BODY_MARKER.findall(marker))
-    if rendered != expected or printed_brackets - expected:
+    if rendered | companion != expected or printed_brackets - rendered:
         raise RenderingError("REVIEW_BODY_ISSUE_MARKER_MISMATCH")
     return rendered
 
@@ -820,7 +824,7 @@ def _business_wording(text):
     return text
 
 
-def _layered_rows(package, catalog, body_ids, report):
+def _layered_rows(package, catalog, detail_ids, report):
     from .operator_summary import contract_only_issue, contract_review, pending_bucket
     from .review_source_context import material_stage_display
 
@@ -851,10 +855,10 @@ def _layered_rows(package, catalog, body_ids, report):
         refs = list(dict.fromkeys(ref for rid in issue.requirement_refs for ref in requirements[rid].source_refs))
         contexts = [context for rid in issue.requirement_refs for context in requirements[rid].source_contexts]
         slots = slot_indexes[section.section_id].get(issue.issue_id, [])
-        in_body = issue.issue_id in body_ids
+        in_details = issue.issue_id in detail_ids
         contract = contract_only_issue(issue, section) and all(rid in contract_ids for rid in issue.requirement_refs)
-        trace_id = new_id("C" if contract and not in_body else "D")
-        row = {"display_id": issue.issue_id if in_body else trace_id, "appendix_id": trace_id, "issue_id": issue.issue_id,
+        trace_id = new_id("C" if contract and not in_details else "D")
+        row = {"display_id": issue.issue_id if in_details else trace_id, "appendix_id": trace_id, "issue_id": issue.issue_id,
                "title": _business_wording(issue.title), "section_id": section.section_id,
                "section_title": _business_wording(section.title),
                "bucket": pending_bucket(issue, section, requirements), "severity": issue.severity,
@@ -866,7 +870,7 @@ def _layered_rows(package, catalog, body_ids, report):
                                                *(catalog["quote_ids"][context.text] for context in contexts)])),
                "source_contexts": [context.model_dump(mode="json") for context in contexts],
                "original_issue": original, "transformations": source_changes + reason_changes + label_changes + stage_changes + action_changes}
-        (details if in_body else appendix_issues).append(row)
+        (details if in_details else appendix_issues).append(row)
     for action in package.review_actions:
         refs = list(dict.fromkeys([*action.source_refs, *(item.source_ref for item in action.source_scope_contexts)]))
         is_contract = all(rid in contract_ids for rid in action.requirement_refs)
@@ -1466,18 +1470,20 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
     return bookmarks
 
 
-def _layered_details(document, package, groups, bookmarks, trace):
+def _layered_details(document, package, groups, bookmarks, trace, *, cover_issue_ids=()):
     from .operator_summary import pending_table_scope, pending_table_slots
     from .rendering import _font, _format_table, _indent
 
     style = package.style
     document.add_paragraph("按投标文件章节核对待补明细", "Heading 1")
-    document.add_paragraph("按编号定位正文。D 编号对应《办理与诊断附录》中的完整办理原因和招标原文。")
+    detail_note = ("按章节定位待补位置，封面事项按原表办理。" if cover_issue_ids else "按编号定位正文。")
+    document.add_paragraph(detail_note + "D 编号对应《办理与诊断附录》中的完整办理原因和招标原文。")
     if not groups:
         document.add_paragraph("本次投标正文暂无待补编号。")
         return
     table = document.add_table(rows=1, cols=3)
-    for cell, label in zip(table.rows[0].cells, ("正文编号", "章节及待补位置", "办理动作及附录")):
+    for cell, label in zip(table.rows[0].cells,
+                           ("办理编号" if cover_issue_ids else "正文编号", "章节及待补位置", "办理动作及附录")):
         cell.text = label
     section_id = None
     for grouped in groups:
@@ -1488,7 +1494,7 @@ def _layered_details(document, package, groups, bookmarks, trace):
         table_names = list(dict.fromkeys(slot["table_title"] for slot in slots))
         if first["section_id"] != section_id:
             section_id = first["section_id"]
-            location.text = _brief(first["section_title"], 58)
+            location.text = _brief(first["section_title"], 58) + ("（封面）" if first["issue_id"] in cover_issue_ids else "")
         if slots:
             name = "、".join(_brief(title, 30) for title in table_names if title != first["section_title"])
             disposition = "待核" if first["severity"] == "warning" else "待填"
@@ -1903,6 +1909,8 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
                 heading(member["appendix_id"], row["slots"][0]["table_title"] if shared_table else member["title"])
                 provenance(member)
                 position = "位置　" + member["section_title"]
+                if member["issue_id"] in index.get("cover_issue_ids", ()):
+                    position += f"（封面） · {member['display_id']}"
                 if member["slots"] and not shared_table:
                     position += f" · {member['display_id']} {slot_positions(member)}"
                 paragraph(position)
@@ -2108,9 +2116,10 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     from .rendering import _base_document, _geometry, _page_furniture, _typeface
 
     body_ids = _body_issue_ids(bid, package)
+    cover_ids = getattr(bid.part, "_companion_cover_issue_ids", frozenset()) - body_ids
     catalog = task_list_catalog(package, include_source_contexts=True)
     report = material_review_report or {}
-    details, appendix_issues, actions, next_id = _layered_rows(package, catalog, body_ids, report)
+    details, appendix_issues, actions, next_id = _layered_rows(package, catalog, body_ids | cover_ids, report)
     sections = {section.section_id: section for section in package.sections}
     findings = [*_layered_findings(high_risk_findings, "risk", "G", catalog, sections),
                 *_layered_findings(format_findings, "format", "F", catalog, sections)]
@@ -2129,7 +2138,7 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     summary["audit_scope_status"] = audit_scope_status
     risk_groups = _front_risk_groups(summary["sections"][0]["items"])
     index = {"mode": "layered", "schema_version": "review-document-index-v2", "operator_summary": summary,
-             "body_issue_ids": [row["issue_id"] for row in details], "issues": details,
+             "body_issue_ids": [row["issue_id"] for row in details if row["issue_id"] in body_ids], "issues": details,
              "appendix_issues": appendix_issues, "actions": actions, "findings": findings,
              "front_risk_groups": [[member["display_id"] for row in group
                                     for member in row.get("related_findings", [row])] for group in risk_groups],
@@ -2139,6 +2148,8 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
              "source_index": [source.model_dump(mode="json") for source in package.sources],
              "source_quotes": catalog["entries"], "review_sections": [], "source_quote_layout": [],
              "material_review_report": report}
+    if cover_ids:
+        index["cover_issue_ids"] = sorted(cover_ids)
     if platform_forms:
         index["platform_form_handoff"] = platform_forms
     main = _base_document(package, "投标待补清单")
@@ -2163,6 +2174,6 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     separator.line_spacing = Pt(1)
     _geometry(detail_page, package.style)
     _page_furniture(detail_page, package.style, numbered=True)
-    _layered_details(main, package, _detail_groups(details), bookmarks, index["detail_groups"])
+    _layered_details(main, package, _detail_groups(details), bookmarks, index["detail_groups"], cover_issue_ids=cover_ids)
     _layered_appendix(appendix, package, catalog, index, next_id, glyph_maps, source_ids)
     return main, appendix, index
