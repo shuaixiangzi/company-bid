@@ -1425,8 +1425,8 @@ def _render_inspection_records(document, group, issues, style):
                 cell._tc.get_or_add_tcPr().append(borders)
     _plain(document, "分对象检查记录（拟用）", style, bold=True,
            align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
-    _plain(document, f"按对象逐项填写后归入《{group.main_record}》。"
-                     "检查条件、判据和使用表式按采购人确认的依据执行。",
+    _plain(document, f"按采购人确认的表式、检查条件和判据执行，按对象填写后归入《{group.main_record}》。"
+                     "出现异常时按相应对象记录中的条件办理。",
            style, size=style.table_pt, keep_next=True)
     for spec, evidence in zip(group.records, group.evidence, strict=True):
         table = _render_table(document, spec, issues, style)

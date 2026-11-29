@@ -36,7 +36,7 @@ class InspectionRecords:
             if stages:
                 stages.append("→")
                 outputs.append(TableCell())
-                widths.append(0.20)
+                widths.append(len(self.flow) * 0.065)
             stages.append(stage)
             outputs.append(TableCell(text=output))
             widths.append(1)
@@ -88,7 +88,7 @@ def _record_inputs(table):
 
 def _record_table(table, row_number, item, source_refs):
     subject, method, fields, handoff = item
-    rows = [["检查方法", method, "", ""]]
+    rows = [["拟用检查要点", method, "", ""]]
     merges = [TableMerge(row=0, column=1, col_span=3)]
     for index in range(0, len(fields), 2):
         pair = fields[index:index + 2]
@@ -99,7 +99,7 @@ def _record_table(table, row_number, item, source_refs):
     rows.append(["异常与交接", handoff, "", ""])
     return TableSpec(
         table_id=f"{table.table_id}-OBJECT-{row_number}", section_id=table.section_id,
-        title=f"{subject}检查记录", columns=["字段", "填写", "字段", "填写"],
+        title=f"{subject}检查记录（拟用）", columns=["字段", "填写", "字段", "填写"],
         rows=[[TableCell(text=value) for value in row] for row in rows],
         source_refs=source_refs, requirement_refs=table.requirement_refs,
         column_widths=[1, 1.7, 1, 1.7], merges=merges, header_from_columns=False, repeat_header_rows=0,

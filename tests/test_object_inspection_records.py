@@ -73,6 +73,8 @@ def test_object_record_and_flow_use_only_scoped_proposal_fields(tmp_path):
     ]
     assert all(item["source_refs"] == ["S-TENDER"] and item["flow_table_id"] == "FLOW" for item in proofs)
     assert [item["proposal_row"] for item in proofs] == [1, 2]
+    assert first.cell(0, 0).text == "拟用检查要点"
+    assert "气压探头检查记录（拟用）" in [p.text for p in doc.paragraphs]
     assert first.cell(0, 1).text == "核对仪表状态，按作业手册记录读数"
     assert first.cell(3, 1).text == "在原表登记并报设备管理员"
     assert second.cell(0, 1).text == "观察安装状态，记录可辨读数"
