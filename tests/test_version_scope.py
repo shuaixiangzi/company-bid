@@ -114,6 +114,8 @@ def test_review_table_recovery_requires_source_proof_and_prior_cover_replay(tmp_
     ("unit_concurrency.py", {"N0", "N1", "N2", "N3", "N4", "N5", "N6"}),
     ("writing_prompt.py", {"N4"}),
     ("planning.py", {"N3"}),
+    ("high_risk_audit.py", {"N3"}),
+    ("writing_plan.py", {"N3"}),
     ("format_navigation.py", {"N3"}),
     ("self_authored_form_scope.py", {"N3"}),
     ("native_layout.py", {"N3"}),

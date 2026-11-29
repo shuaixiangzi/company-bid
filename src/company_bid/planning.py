@@ -47,7 +47,7 @@ from .contract_review_slots import _CONTRACT as _CONTRACT_SOURCE_HEADING
 from .writing_plan import _clean_writing_title
 
 
-PLANNING_VERSION = "bid-plan-v38"
+PLANNING_VERSION = "bid-plan-v39"
 # Preserve the unchanged, independently checkpointed field-mapping request.
 MAPPING_VERSION = "bid-plan-v24"
 
@@ -3853,6 +3853,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             layout_review = {"degrade": True, "issue": issue, "issues": issues, "safe_skips": safe_skips} if degrade else {}
             native_formats = recover_source_formats(ctx, sections, planned_formats, blocks, source_map, tables, facts,
                                                    {**manifest, "project": project}, scoped_source, **layout_review)
+        native_score_writing = {"routes": [], "pending": [], "n2_candidate_mutation": False}
+        audit_safe_skips = safe_skips if readable_source_review else None
+        if degrade and document_map is not None and config.get("refine_writing_tasks", True):
+            from .writing_plan import land_native_technical_scores
+            native_score_writing = land_native_technical_scores(parsed, document_map, sections, requirements, details,
+                blocks, units, source_map, scoped_source, safe_skips=audit_safe_skips)
+            _capture(ctx, "n3-native-technical-score-writing", native_score_writing)
         output_values = {"input_kind": "automatic", "synthetic": manifest.get("synthetic", False),
                     "project": project, "company": manifest["company"], "sources": sources, "facts": facts,
                     "requirements": requirements, "attachments": attachments, "issues": issues,
@@ -3929,11 +3936,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             from .high_risk_audit import run_high_risk_audit
             audit = run_high_risk_audit(ctx, parsed, document_map, extracted["requirements"], output,
                                         call_json=audit_call, verify=config.get("verify_high_risk_equivalence", True),
-                                        safe_skips=safe_skips if readable_source_review else None,
-                                        concurrency=config.get("audit_concurrency", 1))
+                                        safe_skips=audit_safe_skips, concurrency=config.get("audit_concurrency", 1),
+                                        native_score_routes=native_score_writing["routes"])
         platform_forms = _platform_form_handoff(documents, source_manifest)
         report = {"producer_version": PLANNING_VERSION, "parsed_hash": _hash(parsed),
                   "writing_refinement": writing_refinement, "response_organization": response_organization,
+                  "native_technical_score_writing": native_score_writing,
                   "native_response_formats": native_formats,
                   "commitment_writing_plan": commitment_plan,
                   "reviewed_source_actions": reviewed_source_report,

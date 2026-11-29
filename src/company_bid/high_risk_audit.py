@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import defaultdict
@@ -11,8 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .document_map import DocumentMapV1
 from .grounding import _compact as _compact_with_offsets, match_grounded_span_normalized
-from .high_risk_source_scan import (completion_business_tables, covers_completion_deadline, covers_submission,
-                                    native_evaluation_scope, scan_high_risk_sources)
+from .high_risk_source_scan import (_scoring_rows, completion_business_tables, covers_completion_deadline,
+                                    covers_submission, native_evaluation_scope, scan_high_risk_sources)
 from .source_item_review import _citation_ranges
 from .storage import digest
 
@@ -777,6 +778,58 @@ def _grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, c
         yield {**item, "structured_source": candidate.metadata}
 
 
+def grounded_native_score_rows(parsed, document_map, *, safe_skips=None):
+    """Expose the audit's exact native score selections to technical planning."""
+    blocks = _index_source(parsed)
+    scope, _, excluded = _scope(blocks, document_map, safe_skips=safe_skips)
+    for candidate in _scoring_rows(blocks, scope, set(safe_skips or ()), excluded):
+        try:
+            item, _ = _ground_item(_strict(_SourceChecklistItem, candidate.item), blocks, scope, exact_selection=True)
+        except HighRiskAuditError as exc:
+            if exc.code != "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE":
+                raise
+            continue
+        yield {**item, "structured_source": candidate.metadata}
+
+
+def _link_native_score_writing(results, plan, routes):
+    prepared = plan.get("prepared", plan)
+    sections = {section["section_id"]: section for section in prepared["sections"]}
+    requirements = {requirement["requirement_id"]: requirement for requirement in prepared["requirements"]}
+    sources = {source["source_id"]: source for source in prepared["sources"]}
+    audit_items = {item["audit_item_id"]: item for item in results}
+    for route in routes:
+        item = audit_items.get(route["audit_item_id"])
+        section = sections[route["section_id"]]
+        requirement = requirements[route["requirement_id"]]
+        rule_quotes = route["rule_quotes"]
+        source_ref = route["source_ref"]
+        source = sources[source_ref]
+        citation = route["citation"]
+        _require(item and item.get("structured_source", {}).get("basis") == "scoring_row"
+                 and route["locations"] == item["locations"]
+                 and rule_quotes and all(quote in [loc["quote"] for loc in item["locations"]] for quote in rule_quotes)
+                 and all(loc["block_id"] == citation["block_id"] and loc["source_id"] == citation["source_id"]
+                         and loc["source_sha256"] == source["sha256"] and loc["locator"] == citation["locator"]
+                         for loc in item["locations"])
+                 and source["kind"] == "tender" and source["locator"].startswith(citation["locator"] + ";")
+                 and "quote_sha256=" + hashlib.sha256(citation["quote"].encode()).hexdigest() in source["locator"]
+                 and source_ref in requirement["source_refs"] and source_ref in section["source_refs"]
+                 and section["render_body"] and section["document_role"] == "response",
+                 "HIGH_RISK_AUDIT_SCORE_PLAN_SOURCE_INVALID")
+        task = next((task for task in section["writing_tasks"] if task["unit_id"] == route["unit_id"]), None)
+        _require(task and requirement["requirement_id"] in task["requirement_refs"]
+                 and all(quote in task["must_cover"] for quote in rule_quotes),
+                 "HIGH_RISK_AUDIT_SCORE_PLAN_TASK_INVALID")
+        placement = {"kind": "writing_task", "placement_id": task["unit_id"], "section_id": section["section_id"],
+                     "requirement_id": requirement["requirement_id"]}
+        if placement not in item["placements"]:
+            item["placements"].append(placement)
+        if requirement["requirement_id"] not in item["requirement_refs"]:
+            item["requirement_refs"].append(requirement["requirement_id"])
+        item.update(status="covered", reason="native_score_row_in_technical_writing_plan")
+
+
 def _merge_source_passes(items, structured):
     unique, by_coordinate = {}, defaultdict(list)
     for item in structured:
@@ -813,7 +866,7 @@ def _merge_source_passes(items, structured):
 
 
 def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_json=None, annotated_items=None, verify=False,
-                        safe_skips=None, concurrency: int = 1) -> dict:
+                        safe_skips=None, concurrency: int = 1, native_score_routes=()) -> dict:
     """Audit frozen tender requirements after deriving an independent source checklist."""
     _require(type(concurrency) is int and 1 <= concurrency <= MAX_EXTRACT_CALLS, "HIGH_RISK_AUDIT_CONCURRENCY_INVALID")
     blocks = _index_source(parsed)
@@ -834,6 +887,8 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
                                           sorted(excluded), sorted(safe_skips or ())]),
                   "annotation_sha256": digest(annotations.model_dump(mode="json")) if annotations else None,
                   "request_sha256s": [digest(payload) for payload in requests]}
+    if native_score_routes:
+        input_data["native_score_routes_sha256"] = digest(native_score_routes)
 
     def execute():
         indexed, by_block = _citations_index(requirements, blocks)
@@ -851,6 +906,8 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
         ordered = sorted(combined, key=lambda item: (blocks[item["source_block_ids"][0]]["ordinal"],
                          item["locations"][0]["row"] or 0, item["locations"][0]["start_char"], item["risk_type"]))
         results = _compare(ordered, indexed, by_block, planned, landed)
+        if native_score_routes:
+            _link_native_score_writing(results, plan, native_score_routes)
         verified = bool(verify and call_json and _verify(ctx, call_json, results, indexed, planned, landed, limit))
         findings = _findings(results)
         partial = mode != "independent_provider" or scope_fallback or bool(omitted or rejected) or not scope or not results

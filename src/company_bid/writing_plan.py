@@ -10,9 +10,12 @@ import copy
 import hashlib
 import json
 import re
+import unicodedata
+from collections import defaultdict
 
 
 WRITING_PLAN_VERSION = "writing-plan-v57"
+NATIVE_TECHNICAL_SCORE_VERSION = "native-technical-score-v1"
 
 
 def _compact(text):
@@ -636,6 +639,194 @@ def structure_technical_scoring(sections, details, blocks, units, sources, plann
             removed.add(section["section_id"])
     sections[:] = [section for section in sections if section["section_id"] not in removed]
     return {"moves": moves, "score_rows": splits}
+
+
+_TECHNICAL_SCORE_TITLE = re.compile(r"(?:方案|措施|计划|方法|流程|设计|工艺|组织架构|组织机构|岗位职责)$")
+_NONTECHNICAL_SCORE_BAND = re.compile(r"^(?:商务|价格|报价|资信|资格|业绩)(?:部分|评分|评审|分|\(|$)")
+_FACT_SCORING = re.compile(
+    r"资质|业绩|职称|证书|社保|社会保险|身份证|证照|证明材料|证明文件|原件备查|扫描件|盖章|签字|"
+    r"报价|基准价|姓名|承诺函|承诺书|声明函|法定代表人|(?:须|需|应|必须)(?:已)?(?:具备|拥有|持有)|"
+    r"(?:提供|附上|提交).{0,12}(?:复印件|清单凭证|验收单)"
+)
+_SCORE_SUFFIX = re.compile(r"\(\d+(?:\.\d+)?分\)+$")
+_HEADING_PREFIX = re.compile(r"^\s*(?:第[一二三四五六七八九十百\d]+[章节部分篇]|"
+                             r"[一二三四五六七八九十百]+[、.]|\d+(?:\.\d+)*(?:[、.]?\s+|[、.](?!\d)))\s*")
+
+
+def _score_text(value):
+    return _compact(unicodedata.normalize("NFKC", value))
+
+
+def _score_heading(value):
+    value = unicodedata.normalize("NFKC", value).strip()
+    return _score_text(_HEADING_PREFIX.sub("", value)).rstrip("。；;:：")
+
+
+def _technical_score_rule(item, block):
+    """Accept an intact native factor/score/rule row without borrowing cells."""
+    metadata = item["structured_source"]
+    anchor = metadata["row_anchor"]
+    locations = item["locations"]
+    if (any(loc["block_id"] != anchor["block_id"] or loc["row"] != anchor["row"] or loc["column"] is None
+            for loc in locations) or block.get("origin") != "native" or block.get("read_disposition")
+            or block.get("text_basis") != "table_rows_tsv_v1"):
+        return None
+    row = block["rows"][anchor["row"]]
+    selected = {loc["column"]: loc["quote"] for loc in locations}
+    if not selected or any(row[col] != quote for col, quote in selected.items()):
+        return None
+    left, right = min(selected), max(selected)
+    if set(selected) != {col for col in range(left, len(row)) if row[col].strip()}:
+        return None
+    bands = row[:left] + [block["rows"][merge["row"]][merge["column"]] for merge in block.get("merges", [])
+                          if merge["column"] < left and merge["row"] <= anchor["row"]
+                          < merge["row"] + merge.get("row_span", 1)]
+    if any(_NONTECHNICAL_SCORE_BAND.match(_score_text(value)) for value in bands):
+        return None
+    if any(merge["row"] <= anchor["row"] < merge["row"] + merge.get("row_span", 1)
+           and any(merge["column"] <= col < merge["column"] + merge.get("col_span", 1) for col in selected)
+           and merge.get("row_span", 1) > 1 for merge in block.get("merges", [])):
+        return None
+    topic = _score_text(metadata["criterion_terms"][0])
+    point = _score_text(metadata.get("point_value", "")).removesuffix("分")
+    if not re.fullmatch(r"\d+(?:\.\d+)?", point):
+        return None
+    if (sum(_score_text(quote) == topic for quote in selected.values()) != 1 or
+            sum(_score_text(quote).removesuffix("分") == point for quote in selected.values()) != 1):
+        return None
+    rule_quotes = [quote for quote in selected.values() if _score_text(quote) != topic
+                   and _score_text(quote).removesuffix("分") != point]
+    if not rule_quotes or any(not re.search(r"[。！？；;）)】]$", quote.rstrip()) or
+                              _score_text(quote).count("(") != _score_text(quote).count(")") for quote in rule_quotes):
+        return None
+    quote = "\t".join(row[left:right + 1])
+    start = sum(len("\t".join(prior)) + 1 for prior in block["rows"][:anchor["row"]])
+    start += sum(len(cell) + 1 for cell in row[:left])
+    if block["text"].count(quote) != 1 or block["text"][start:start + len(quote)] != quote:
+        return None
+    return rule_quotes, {key: block[key] for key in ("block_id", "source_id", "locator")} | {"quote": quote}
+
+
+def land_native_technical_scores(parsed, document_map, sections, requirements, details, blocks, units, sources,
+                                 scoped_source, *, safe_skips=None):
+    """Bind unique open response headings to independent, precisely cited score conditions."""
+    from .high_risk_audit import grounded_native_score_rows
+
+    open_sections = {form["section_key"] for form in document_map["format_sections"]
+                     if form["format_role"] == "self_drafted_technical" and form["allows_free_technical_writing"]
+                     and not (form["reading_incomplete"] or form["requires_manual_signing_or_seal"])}
+    headings = defaultdict(set)
+    for assignment in document_map["format_block_assignments"]:
+        if assignment["section_key"] not in open_sections or assignment["status"] != "in_section":
+            continue
+        block = blocks[assignment["block_id"]]
+        if (block["kind"] != "paragraph" or block.get("origin") != "native" or block.get("read_disposition")
+                or block["block_id"] in (safe_skips or ())):
+            continue
+        key = _score_heading(block["text"])
+        if 3 <= len(key) <= 48 and _TECHNICAL_SCORE_TITLE.search(key):
+            headings[(block["source_id"], key)].add(block["block_id"])
+
+    destinations = defaultdict(list)
+    writing_owners = defaultdict(set)
+    prepared = {item["requirement_id"]: item for item in requirements}
+    for section in sections:
+        for task in section["writing_tasks"]:
+            for rid in task["requirement_refs"]:
+                writing_owners[rid].add(section["section_id"])
+        if (section.get("document_role", "response") != "response" or not section["render_body"] or
+                section["level"] >= 3 or section.get("native_format") or any(
+                    section[field] for field in ("fact_refs", "table_refs", "attachment_refs"))):
+            continue
+        title = _score_heading(section["title"])
+        for rid in section["requirement_refs"]:
+            detail = details.get(rid)
+            if detail is None:
+                continue
+            citations = detail.get("citations", [])
+            if (detail["category"] != "technical" or detail["response_mode"] != "writing" or detail.get("ignored")
+                    or detail.get("format_status") != "not_prescribed" or len(citations) != 1):
+                continue
+            citation = citations[0]
+            key = citation["source_id"], title
+            if (citation["block_id"] in headings.get(key, ()) and _score_heading(citation["quote"]) == title
+                    and not prepared[rid].get("source_contexts") and _source_checked(detail, blocks, units, sources)):
+                destinations[key].append((section, rid))
+
+    score_zones = [(blocks[zone["start_block_id"]], blocks[zone["end_block_id"]])
+                   for zone in document_map["document_zones"] if zone["zone_role"] == "evaluation_scoring"]
+    routes, pending = [], []
+    candidates = defaultdict(list)
+    for item in grounded_native_score_rows(parsed, document_map, safe_skips=safe_skips):
+        metadata = item["structured_source"]
+        block = blocks[metadata["row_anchor"]["block_id"]]
+        if not any(block["source_id"] == first["source_id"] and first["ordinal"] <= block["ordinal"] <= last["ordinal"]
+                   for first, last in score_zones):
+            continue
+        topic = _SCORE_SUFFIX.sub("", _score_text(metadata["criterion_terms"][0]))
+        candidates[(block["source_id"], topic)].append((item, block))
+
+    for key, items in candidates.items():
+        for item, block in items:
+            record = {"audit_item_id": item["audit_item_id"], "locations": item["locations"],
+                      "satisfaction_status": "not_determined"}
+            row = _technical_score_rule(item, block)
+            if any(_FACT_SCORING.search(_score_text(loc["quote"])) for loc in item["locations"]):
+                pending.append({**record, "reason": "business_evidence_requires_review"})
+                continue
+            if row is None:
+                pending.append({**record, "reason": "native_rule_row_not_proven_complete"})
+                continue
+            if not _TECHNICAL_SCORE_TITLE.search(key[1]):
+                pending.append({**record, "reason": "not_a_standalone_technical_method"})
+                continue
+            targets = destinations[key]
+            if len(items) != 1 or len(headings.get(key, ())) != 1 or len(targets) != 1:
+                pending.append({**record, "reason": "no_unique_issuer_response_heading"})
+                continue
+            section, rid = targets[0]
+            matching = [task for task in section["writing_tasks"] if rid in task["requirement_refs"]
+                        or _score_heading(task["title"]) == key[1]]
+            if (writing_owners[rid] - {section["section_id"]} or len(matching) > 1 or any(
+                    task["format_status"] != "not_prescribed" or task["table_refs"] or task.get("source_context_refs")
+                    for task in matching)):
+                pending.append({**record, "reason": "no_unique_compatible_writing_unit"})
+                continue
+            rule_quotes, citation = row
+            task = matching[0] if matching else None
+            conditions = _unique([*(task["must_cover"] if task else []), *rule_quotes])
+            if len(conditions) > 30:
+                pending.append({**record, "reason": "writing_coverage_limit"})
+                continue
+            source_ref = scoped_source(citation)
+            requirement = prepared[rid]
+            requirement["source_refs"] = _unique([*requirement["source_refs"], source_ref])
+            section["source_refs"] = _unique([*section["source_refs"], source_ref])
+            section["kind"] = "technical"
+            guards = ["仅写拟实施的方法和安排；没有明确来源的实际人选、数量、设备、金额及签署情况保持待核。",
+                      "不得改变招标原表、指定格式或原条款；计分及扣分说明用来核对方案完整性。"]
+            criterion = "逐项回应所引评分行的具体条件，给出项目拟实施步骤、责任和可核查记录。"
+            if task:
+                task["must_cover"] = conditions
+                task["requirement_refs"] = _unique([*task["requirement_refs"], rid])
+                task["forbidden_fields"] = _unique([*task["forbidden_fields"], *guards])
+                task["completion_criteria"] = _unique([*task["completion_criteria"], criterion])
+            else:
+                task = {"unit_id": _identity("WRITE-", ["native_technical_score", section["section_id"], rid]),
+                        "title": "实施方法与措施", "objective": "按招标原文逐项编写本章节的拟实施方案。",
+                        "must_cover": conditions, "requirement_refs": [rid], "reference_refs": [], "table_refs": [],
+                        "forbidden_fields": guards, "completion_criteria": [criterion],
+                        "operation": "bounded_new_draft", "format_status": "not_prescribed",
+                        "no_reference_reason": "本任务直接依据同源招标评分行及指定响应标题。"}
+                section["writing_tasks"].append(task)
+            written = {ref for task in section["writing_tasks"] for ref in task["requirement_refs"]}
+            section["nonwriting_requirement_refs"] = [ref for ref in section["requirement_refs"] if ref not in written]
+            writing_owners[rid].add(section["section_id"])
+            routes.append({**record, "section_id": section["section_id"], "requirement_id": rid,
+                           "unit_id": task["unit_id"], "source_ref": source_ref, "citation": citation,
+                           "rule_quotes": rule_quotes, "decision": "reused_unit" if matching else "new_unit"})
+    return {"version": NATIVE_TECHNICAL_SCORE_VERSION, "routes": routes, "pending": pending,
+            "n2_candidate_mutation": False}
 
 
 def _schedule_context(task, section, details, blocks, units, sources, report):
