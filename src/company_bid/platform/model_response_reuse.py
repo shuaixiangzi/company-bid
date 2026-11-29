@@ -38,6 +38,8 @@ _SEALED = {"succeeded", "failed", "paused_debug"}
 _MATERIAL_RECALL = "material_semantic_recall"
 _FORM_MAPPING = "map_form_fields"
 _HIGH_RISK_EXTRACT = "extract_high_risk_checklist"
+_HIGH_RISK_SELECTION_INVALID = "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"
+_HIGH_RISK_FAILURE_PROOF_VERSION = "high-risk-source-failure-v1"
 _READ_ERRORS = (ArtifactIntegrityError, ProviderBudgetLedgerError, AttributeError, IndexError, KeyError,
                 OSError, TypeError, ValueError)
 
@@ -142,6 +144,26 @@ def _recorded_success(evidence, node_key):
     return "validation-" + suffix in names and "failure-" + suffix not in names
 
 
+def _recorded_high_risk_source_failure(evidence, origin_run_id, node_key, operation, unit_id):
+    row, state, reservation, call = evidence
+    if (node_key != "N3" or operation != _HIGH_RISK_EXTRACT
+            or origin_run_id != row["run_id"] or row["status"] != "failed" or state["status"] != "failed"
+            or row["error_code"] != _HIGH_RISK_SELECTION_INVALID
+            or not _matches(call, node_key=node_key, unit_id=unit_id, call_attempt=1, unit_status="failed",
+                            node_status="failed", job_attempt_status="failed", job_trace_status="captured",
+                            simulated=False, transport_status="response_received",
+                            settlement_status="known_usage_cost_estimate")):
+        return False
+    record = _node(state, node_key)["units"].get(unit_id, {})
+    attempts = record.get("attempts", [])
+    reservations = [entry for entry in state["call_budget"]["reservations"] if _matches(
+        entry, node_key=node_key, unit_id=unit_id, call_kind="model")]
+    return (record.get("status") == "failed" and len(attempts) == 1 and not record.get("output_ref")
+            and not record.get("output_hash") and reservations == [reservation]
+            and _matches(attempts[0], error_code=_HIGH_RISK_SELECTION_INVALID, error_type="ProviderFailure",
+                         attempt_id=call["unit_attempt_id"], status="failed"))
+
+
 def _cancelled_origin(row, state, call):
     cancelled_at = row.get("cancel_requested_at")
     return (cancelled_at is not None and row["status"] == "cancelled"
@@ -214,6 +236,7 @@ class ModelResponseIndex:
         self.semantic_scopes = {}
         self.planning_scopes = {}
         self.origin_states = {}
+        self.origin_runs = {}
         self.ocr_pages = {}
         self.journals = {}
         self.verified_sources = set()
@@ -233,6 +256,7 @@ class ModelResponseIndex:
                     continue
                 _initial(store, row, state)
                 self.origin_states[run_id] = state
+                self.origin_runs[run_id] = row
                 budget = state.get("call_budget", {})
                 call_budget_summary(budget)
                 for reservation in budget.get("reservations", []):
@@ -487,7 +511,8 @@ class ModelResponseIndex:
                 self.scopes[key] = _scope(self.store, state, node_key)
             return self.scopes[key]
 
-    def _traces(self, run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id, *, cancelled=False):
+    def _traces(self, run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id, *, cancelled=False,
+                source_selection_failure=False):
         key = (run_id, call["fencing_token"])
         with self.lock:
             if key not in self.journals:
@@ -501,19 +526,35 @@ class ModelResponseIndex:
         started, completed = [item for item in events if item.get("event") in {"call.started", "call.completed", "call.failed"}
                               and _matches(item, call_id=call["call_id"], call_attempt=call["call_attempt"])]
         _require(_matches(started, **identity, **wire_identity, event="call.started", run_id=run_id))
-        _require(_matches(completed, **identity, **wire_identity, event="call.completed", run_id=run_id,
-                          validation_status="passed", output_hash=call["response_sha256"],
+        validation_status = "failed" if source_selection_failure else "passed"
+        failure = {"error_code": _HIGH_RISK_SELECTION_INVALID} if source_selection_failure else {}
+        _require(_matches(completed, **identity, **wire_identity, **failure,
+                          event="call.failed" if source_selection_failure else "call.completed", run_id=run_id,
+                          validation_status=validation_status, output_hash=call["response_sha256"],
                           span_id=started["span_id"], usage_status="known"))
         call_span = _one(span for span in spans if _matches(span, trace_id=attempt["trace_id"], span_id=started["span_id"]))
         unit_span = _one(span for span in spans if _matches(span, trace_id=attempt["trace_id"], span_id=attempt["span_id"]))
         _require(_matches(call_span, name="provider.call", parent_span_id=attempt["span_id"])
-                 and call_span["status"] != "ERROR"
-                 and _matches(call_span["attributes"], **identity, **wire_identity, validation_status="passed",
+                 and (call_span["status"] == "ERROR") == source_selection_failure
+                 and _matches(call_span["attributes"], **identity, **wire_identity, **failure, validation_status=validation_status,
                               output_hash=call["response_sha256"]))
         _require(_matches(unit_span, name="unit." + call["node_key"])
-                 and unit_span["status"] != "ERROR"
+                 and (unit_span["status"] == "ERROR") == source_selection_failure
                  and _matches(unit_span["attributes"], **identity, input_hash=call["unit_input_hash"],
                               output_hash=call["unit_output_hash"]))
+        if source_selection_failure:
+            paid = _one(item for item in events if _matches(item, **identity, event="call.usage_recorded",
+                run_id=run_id, span_id=started["span_id"], call_id=call["call_id"], call_attempt=call["call_attempt"],
+                input_hash=request_hash, usage_status="known", output_hash=call["response_sha256"],
+                status=call["settlement_status"], input_tokens=call["input_tokens"], output_tokens=call["output_tokens"],
+                total_tokens=call["total_tokens"]))
+            cost = paid.get("cost")
+            _require(type(cost) in (int, float) and Decimal(str(cost)) == call["known_usage_cost_estimate_usd"],
+                     "historical_usage_trace")
+            _one(item for item in events if _matches(item, **identity, **failure, event="unit.failed", run_id=run_id,
+                input_hash=call["unit_input_hash"], span_id=attempt["span_id"]))
+            _require(not any(item.get("event") == "unit.checkpointed" and _matches(item, **identity) for item in events),
+                     "failed_unit_has_checkpoint")
         node_identity = {"node_key": call["node_key"], "node_attempt_id": call["node_attempt_id"],
                          "trace_id": attempt["trace_id"], "span_id": call["node_span_id"]}
         node_spans = [span for span in spans if _matches(span, trace_id=attempt["trace_id"], span_id=call["node_span_id"])]
@@ -553,7 +594,104 @@ class ModelResponseIndex:
             parent_id = parent["parent_span_id"]
         return {"trace_id": attempt["trace_id"], "span_id": started["span_id"]}
 
-    def _authenticate(self, ctx, evidence, config, unit_id, operation, prompt_version, payload, request_hash):
+    def _prove_old_high_risk_source_failure(self, state, payload, candidate):
+        from ..high_risk_audit import HighRiskAuditError, _Checklist, _cross_source_review, _ground_item, _index_source, _strict
+
+        _, scope = self._frozen_scope(state, "N3")
+        frozen, _, _ = self._planning_inputs(state, scope[3])
+        blocks = _index_source(frozen["parsed"])
+        body = json.loads(payload["messages"][1]["content"])
+        allowed_parts = {(block_id, row, column) for block_id, _, _, row, column, _ in body["sources"]}
+        allowed = {part[0] for part in allowed_parts}
+        failed = []
+        for index, item in enumerate(_strict(_Checklist, candidate).items):
+            try:
+                _ground_item(item, blocks, allowed, allowed_parts)
+            except HighRiskAuditError as exc:
+                if exc.code != _HIGH_RISK_SELECTION_INVALID:
+                    raise
+                reviews = _cross_source_review(item, blocks, allowed, allowed_parts)
+                _require(len(reviews) >= 2, "historical_multi_source_grounding")
+                failed.append({"candidate_index": index, "selection_count": len(item.source_spans),
+                               "source_proofs": [{"source_id": review["source_id"], "locations": len(review["locations"]),
+                                                  "proof_sha256": digest(review)} for review in reviews]})
+        _require(failed, "historical_multi_source_grounding")
+        return failed
+
+    def _parent_failure_revalidation(self, parent_id, unit_id, request_hash):
+        parent = self.origin_states.get(parent_id)
+        if parent is None or parent["status"] not in _SEALED:
+            return None
+        node = _node(parent, "N3")
+        unit = node["units"].get(unit_id)
+        if not unit or unit["status"] != "succeeded":
+            return None
+        attempt = unit["attempts"][-1]
+        outer = _one(item for item in node["attempts"] if item["attempt_id"] == attempt["node_attempt_id"])
+        names = {"model-response-origin", "model-response-revalidated"}
+        proof_captures = [cap for cap in outer["captures"] if cap["name"] in names
+                          and cap.get("unit_attempt_id") == attempt["attempt_id"]]
+        if not proof_captures:
+            return None
+        artifacts = {}
+        for name in sorted(names):
+            cap = _one(cap for cap in proof_captures if cap["name"] == name)
+            _require(_matches(cap, status="captured", unit_id=unit_id, trace_id=attempt["trace_id"],
+                              node_attempt_id=outer["attempt_id"], hash=cap["ref"]["sha256"]),
+                     "parent_revalidation_capture")
+            artifacts[name] = _owned_json(self.store, cap["ref"], parent_id)
+        original = artifacts["model-response-origin"]
+        validated = artifacts["model-response-revalidated"]
+        if not original.get("origin_failure"):
+            return None
+        row = self.origin_runs[parent_id]
+        checkpoint = _checkpoint(self.store, unit, parent_id, "N3", unit_id)
+        inputs = _owned_json(self.store, unit["input_ref"], parent_id)
+        _require(row["status"] == parent["status"] and node["version"] == unit["version"]
+                 and _matches(attempt, status="succeeded", input_hash=unit["input_hash"], output_hash=unit["output_hash"])
+                 and attempt["ended_at"] and outer["ended_at"] and outer["trace_id"] == attempt["trace_id"]
+                 and checkpoint["node_attempt_id"] == outer["attempt_id"] and digest(inputs) == unit["input_hash"]
+                 and _matches(original, operation=_HIGH_RISK_EXTRACT, request_sha256=request_hash,
+                              origin_unit_output_sha256=None, new_external_calls=0, current_node_version=node["version"])
+                 and _matches(original["origin_failure"], version=_HIGH_RISK_FAILURE_PROOF_VERSION,
+                              error_code=_HIGH_RISK_SELECTION_INVALID, unit_status="failed")
+                 and _matches(validated, origin_call_id=original["origin_call_id"], request_sha256=request_hash,
+                              validated_output_sha256=unit["output_hash"])
+                 and not any(_matches(entry, node_key="N3", unit_id=unit_id, call_kind="model")
+                             for entry in parent.get("call_budget", {}).get("reservations", [])),
+                 "parent_revalidation_checkpoint")
+        ancestry = parent_id
+        for _ in range(64):
+            previous = self.origin_runs.get(ancestry, {}).get("parent_run_id")
+            if previous is None or previous == original["origin_run_id"]:
+                break
+            ancestry = previous
+        _require(previous is not None and previous == original["origin_run_id"], "parent_revalidation_lineage")
+        key = parent_id, row["fencing_token"]
+        with self.lock:
+            if key not in self.journals:
+                self.journals[key] = tuple(_journal(self.store, *key, name) for name in ("events.jsonl", "spans.jsonl"))
+            events, spans = self.journals[key]
+        identity = {"node_key": "N3", "node_attempt_id": outer["attempt_id"], "trace_id": attempt["trace_id"],
+                    "unit_id": unit_id, "unit_attempt_id": attempt["attempt_id"]}
+        replay_metadata = {"reused_from_run_id": original["origin_run_id"], "call_id": original["origin_call_id"],
+                           "operation": _HIGH_RISK_EXTRACT, "prompt_version": original["prompt_version"],
+                           "input_hash": request_hash, "output_hash": original["response_sha256"]}
+        done = _one(event for event in events if _matches(event, **identity, **replay_metadata, run_id=parent_id,
+                                                        event="candidate.revalidated", validation_status="passed"))
+        span = _one(span for span in spans if _matches(span, trace_id=attempt["trace_id"], span_id=done["span_id"]))
+        _require(_matches(span, name="provider.revalidate", parent_span_id=attempt["span_id"],
+                          links=[original["origin_trace"]]) and span["status"] != "ERROR"
+                 and _matches(span["attributes"], **identity, **replay_metadata), "parent_revalidation_trace")
+        _one(event for event in events if _matches(event, **identity, run_id=parent_id, event="unit.checkpointed",
+                        input_hash=unit["input_hash"], output_hash=unit["output_hash"], span_id=attempt["span_id"]))
+        return {"receipt": original, "output_sha256": unit["output_hash"], "run_id": parent_id,
+                "unit_attempt_id": attempt["attempt_id"], "input_sha256": unit["input_hash"],
+                "checkpoint_sha256": unit["output_ref"]["sha256"], "trace_id": attempt["trace_id"],
+                "span_id": done["span_id"]}
+
+    def _authenticate(self, ctx, evidence, config, unit_id, operation, prompt_version, payload, request_hash,
+                      *, source_selection_failure=False):
         row, state, reservation, call = evidence
         run_id, node_key = row["run_id"], ctx.node_key
         version, config_path = _CONTRACTS[node_key, operation]
@@ -573,8 +711,9 @@ class ModelResponseIndex:
                  and _matches(origin_config, endpoint=config.endpoint, model=config.model,
                               auth_env=config.auth_env) and origin_config.get("service", "generic") == "generic",
                  "provider_contract")
+        origin_unit_status = "failed" if source_selection_failure else "succeeded"
         _require(_matches(call, node_key=node_key, unit_id=unit_id, simulated=False, transport_status="response_received",
-                          settlement_status="known_usage_cost_estimate", unit_status="succeeded")
+                          settlement_status="known_usage_cost_estimate", unit_status=origin_unit_status)
                  and call["transport_started_at"] is not None and call["transport_finished_at"] is not None
                  and call["node_status"] in {"succeeded", "failed", "interrupted"}
                  and (cancelled or call["job_attempt_status"] in _SEALED | {"retry_wait", "lease_expired"})
@@ -595,38 +734,47 @@ class ModelResponseIndex:
                         cancelled and parent["status"] == "running" and not parent.get("ended_at"))
         _require(node["version"] == unit["version"] == manifest["version"] == call["node_version"] == call["unit_version"]
                  and _matches(unit, unit_id=unit_id, input_hash=call["unit_input_hash"], output_hash=call["unit_output_hash"])
-                 and _matches(attempt, status="succeeded", attempt_id=call["unit_attempt_id"],
+                 and _matches(attempt, status=origin_unit_status, attempt_id=call["unit_attempt_id"],
                               node_attempt_id=call["parent_node_attempt_id"], trace_id=call["unit_trace_id"],
-                              span_id=call["unit_span_id"], input_hash=unit["input_hash"], output_hash=unit["output_hash"])
+                              span_id=call["unit_span_id"], input_hash=unit["input_hash"], output_hash=unit.get("output_hash"))
                  and _matches(parent, trace_id=call["node_trace_id"], span_id=call["node_span_id"])
                  and attempt["ended_at"] and parent_bound and attempt["trace_id"] == parent["trace_id"]
                  and (not cancelled or datetime.fromisoformat(attempt["ended_at"]) <= row["cancel_requested_at"])
                  and call["parent_node_attempt_id"] == call["node_attempt_id"], "unit_attempt")
-        checkpoint = _checkpoint(self.store, unit, run_id, node_key, unit_id)
         origin_unit = _owned_json(self.store, unit["input_ref"], run_id)
-        _require(checkpoint["node_attempt_id"] == parent["attempt_id"] and digest(origin_unit) == unit["input_hash"],
-                 "unit_artifacts")
+        _require(digest(origin_unit) == unit["input_hash"], "unit_artifacts")
+        if not source_selection_failure:
+            checkpoint = _checkpoint(self.store, unit, run_id, node_key, unit_id)
+            _require(checkpoint["node_attempt_id"] == parent["attempt_id"], "unit_artifacts")
         suffix = f'{call["call_id"]}-{call["call_attempt"]}'
         captures = {}
-        for kind in ("request", "response", "validation"):
+        status_capture = "failure" if source_selection_failure else "validation"
+        for kind in ("request", "response", status_capture):
             capture = _one(item for item in parent["captures"] if item["name"] == f"{kind}-{suffix}")
             _require(_matches(capture, status="captured", node_attempt_id=parent["attempt_id"], unit_id=unit_id,
                               unit_attempt_id=attempt["attempt_id"], trace_id=attempt["trace_id"], hash=capture["ref"]["sha256"]),
                      "capture_binding")
             captures[kind] = _owned_json(self.store, capture["ref"], run_id)
-        response, validation = captures["response"], captures["validation"]
+        response, validation = captures["response"], captures[status_capture]
         request_capture_binding = _request_capture_binding(captures["request"], payload, reservation["input_hash"])
         _require(digest(response) == call["response_sha256"]
-                 and _matches(validation, status="passed", call_id=call["call_id"], call_attempt=call["call_attempt"],
-                              unit_id=unit_id) and isinstance(validation.get("validated_output"), dict),
+                 and _matches(validation, status="failed" if source_selection_failure else "passed",
+                              call_id=call["call_id"], call_attempt=call["call_attempt"], unit_id=unit_id),
                  "request_response_validation")
+        if source_selection_failure:
+            _require(validation.get("error_code") == _HIGH_RISK_SELECTION_INVALID and "validated_output" not in validation
+                     and not any(item["name"] == f"validation-{suffix}" for item in parent["captures"]),
+                     "historical_failure_capture")
+        else:
+            _require(isinstance(validation.get("validated_output"), dict), "request_response_validation")
         usage = {"input_tokens": response["usage"]["prompt_tokens"], "output_tokens": response["usage"]["completion_tokens"],
                  "total_tokens": response["usage"]["total_tokens"]}
         _require(reservation["usage"] == usage and _matches(call, **usage), "usage_proof")
-        choice = response["choices"][0]
+        choice = _one(response["choices"]) if source_selection_failure else response["choices"][0]
         candidate = json.loads(choice["message"]["content"])
         _require(choice["finish_reason"] == "stop" and isinstance(candidate, dict), "complete_response")
-        trace = self._traces(run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id, cancelled=cancelled)
+        trace = self._traces(run_id, node, call, attempt, request_hash, operation, prompt_version, unit_id,
+                            cancelled=cancelled, source_selection_failure=source_selection_failure)
         current_unit = ctx._record["units"][unit_id]
         _require(ctx._active_unit["unit_id"] == unit_id)
         current_inputs = _owned_json(self.store, current_unit["input_ref"], ctx.run_id)
@@ -634,13 +782,19 @@ class ModelResponseIndex:
         sources = self._bindings(ctx, state, current_inputs, origin_unit, payload, operation, prompt_version, config, unit_id)
         receipt = {"schema_version": VERSION, "origin_run_id": run_id, "origin_call_id": call["call_id"],
                    "origin_call_attempt": call["call_attempt"], "origin_unit_attempt_id": attempt["attempt_id"],
-                   "origin_unit_output_sha256": unit["output_hash"], "origin_node_version": node["version"],
+                   "origin_unit_output_sha256": unit.get("output_hash"), "origin_node_version": node["version"],
                    "current_node_version": ctx._record["version"], "origin_trace": trace, "request_sha256": request_hash,
                    "origin_request_capture_binding": request_capture_binding,
                    "origin_request_capture_sha256": digest(captures["request"]),
                    "origin_job_cancelled_after_unit": cancelled,
                    "response_sha256": call["response_sha256"], "source_sha256": sources, "operation": operation,
                    "prompt_version": prompt_version, "new_external_calls": 0}
+        if source_selection_failure:
+            receipt["origin_failure"] = {"version": _HIGH_RISK_FAILURE_PROOF_VERSION,
+                "error_code": _HIGH_RISK_SELECTION_INVALID, "unit_status": origin_unit_status,
+                "failure_capture_sha256": digest(validation), "original_reserved_upper_usd": str(call["estimated_upper_usd"]),
+                "original_known_usage_cost_estimate_usd": str(call["known_usage_cost_estimate_usd"]),
+                "grounding_proof": self._prove_old_high_risk_source_failure(state, payload, candidate)}
         return candidate, receipt
 
     def _reject_paid(self, ctx, evidence, request_hash, reason):
@@ -663,19 +817,45 @@ class ModelResponseIndex:
             raise ProviderFailure("MODEL_REUSE_OPERATION_UNSUPPORTED")
         # Prefer the nearest eligible paid success. A paid match with no
         # authentic success cannot silently fall through to another purchase.
-        successful = next((item for item in found if _recorded_success(item, ctx.node_key)), None)
-        if successful is None:
-            self._reject_paid(ctx, found[0], request_hash, "paid_response_unavailable")
-            raise ProviderFailure("MODEL_REUSE_PAID_RESPONSE_UNAVAILABLE")
+        origin = next((item for item in found if _recorded_success(item, ctx.node_key)), None)
+        parent_revalidation = None
         try:
-            candidate, receipt = self._authenticate(ctx, successful, config, unit_id, operation, prompt_version, payload, request_hash)
+            recovering = origin is None and ctx.node_key == "N3" and operation == _HIGH_RISK_EXTRACT
+            if recovering and ctx._state.get("fork_from_node") == "N3":
+                parent_id = ctx._state.get("parent_run_id")
+                if parent_id != ctx._state.get("run_id"):
+                    origin = next((item for item in found if _recorded_high_risk_source_failure(
+                        item, parent_id, ctx.node_key, operation, unit_id)), None)
+                    if origin is None:
+                        parent_revalidation = self._parent_failure_revalidation(parent_id, unit_id, request_hash)
+                    if parent_revalidation is not None:
+                        previous = parent_revalidation["receipt"]
+                        origin = _one(item for item in found if _recorded_high_risk_source_failure(
+                            item, previous["origin_run_id"], ctx.node_key, operation, unit_id)
+                            and _matches(item[2], call_id=previous["origin_call_id"], call_attempt=previous["origin_call_attempt"])
+                            and item[3]["unit_input_hash"] == parent_revalidation["input_sha256"])
+            if origin is None:
+                self._reject_paid(ctx, found[0], request_hash, "paid_response_unavailable")
+                raise ProviderFailure("MODEL_REUSE_PAID_RESPONSE_UNAVAILABLE")
+            if recovering:
+                candidate, receipt = self._authenticate(ctx, origin, config, unit_id, operation, prompt_version,
+                                                        payload, request_hash, source_selection_failure=True)
+                if parent_revalidation is not None:
+                    _require(all(parent_revalidation["receipt"].get(key) == receipt[key] for key in (
+                        "origin_failure", "origin_trace", "origin_request_capture_sha256", "origin_unit_attempt_id",
+                        "response_sha256")), "parent_revalidation_original_response")
+                    receipt["parent_revalidation"] = {key: value for key, value in parent_revalidation.items()
+                                                       if key != "receipt"}
+            else:
+                candidate, receipt = self._authenticate(ctx, origin, config, unit_id, operation, prompt_version, payload, request_hash)
         except _SourceScopeChanged as error:
-            self._reject_paid(ctx, successful, request_hash, "paid_request_source_scope_changed")
+            self._reject_paid(ctx, origin or found[0], request_hash, "paid_request_source_scope_changed")
             ctx.call_event("candidate.source_scope_changed", {"operation": operation, "input_hash": request_hash,
-                                                             "call_id": successful[2]["call_id"], "status": "source_changed"})
+                                                             "call_id": origin[2]["call_id"], "status": "source_changed"})
             raise ProviderFailure("MODEL_REUSE_PAID_SOURCE_SCOPE_CHANGED") from error
         except _READ_ERRORS as error:
-            self._reject_paid(ctx, successful, request_hash, getattr(error, "evidence", type(error).__name__))
+            self._reject_paid(ctx, origin or found[0], request_hash,
+                              getattr(error, "evidence", getattr(error, "code", type(error).__name__)))
             raise ProviderFailure("MODEL_REUSE_EVIDENCE_INVALID") from error
         if ctx.capture("model-response-origin", receipt)["status"] != "captured":
             raise ProviderFailure("DIAGNOSTICS_CAPTURE_FAILED")
@@ -687,6 +867,9 @@ class ModelResponseIndex:
                 proposal = validate(candidate)
                 if not isinstance(proposal, dict):
                     raise ProviderFailure("PROVIDER_VALIDATOR_CONTRACT_INVALID")
+                if parent_revalidation is not None and digest(proposal) != parent_revalidation["output_sha256"]:
+                    self._reject_paid(ctx, origin, request_hash, "parent_revalidation_output_changed")
+                    raise ProviderFailure("MODEL_REUSE_EVIDENCE_INVALID")
             except Exception:
                 ctx.call_event("candidate.revalidation_failed", {**metadata, "validation_status": "failed"})
                 raise
