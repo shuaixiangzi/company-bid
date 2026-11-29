@@ -104,6 +104,7 @@ _REQUEST_BUDGET_PROJECTION = "request_budget_projection"
 _REQUEST_BUDGET_REVIEW = "request_budget_review"
 _REQUEST_INPUT_BUDGET_REASON = "request_input_budget_limit"
 _EMPTY_CANDIDATE_LOCATION = "no model call: empty frozen window"
+_RETAINED_REVIEWED_IMAGES = "retained_reviewed_images"
 _RESPONSE_REVIEW_MERGE_PROJECTION = "response_review_table_merge_projection"
 
 # The live output contract and deterministic guard use the same combinations.
@@ -786,6 +787,49 @@ def _target_window(source_id, blocks):
             "unit_ids": list(dict.fromkeys(block["unit_id"] for block in blocks))}
 
 
+def _native_image_at_unit_locator(block, unit_locator, source_format):
+    match = re.fullmatch(re.escape(unit_locator) + r"/image\[(0|[1-9]\d*)\]", block["locator"])
+    reference = block.get("image_ref")
+    if (block["kind"] != "image" or block.get("origin") != "native" or block.get("text") != "" or
+            any(block.get(key) for key in ("rows", "merges", "column_widths", "header_rows")) or
+            match is None or not isinstance(reference, dict)):
+        return False
+    if source_format == "docx":
+        part, sha = reference.get("package_part"), reference.get("sha256")
+        return (isinstance(part, str) and bool(part.strip()) and isinstance(sha, str) and
+                re.fullmatch(r"[0-9a-f]{64}", sha) is not None)
+    image_index = reference.get("pdf_image_index")
+    return source_format == "pdf" and type(image_index) is int and str(image_index) == match[1]
+
+
+def _extraction_reading_status(document, unit, unit_blocks):
+    coverage = unit.get("coverage", {})
+    status = coverage.get("status")
+    _fail(status not in {"read", "empty"}, "TENDER_READING_INCOMPLETE")
+    _fail(status == "read" and not unit_blocks, "READ_UNIT_HAS_NO_BLOCKS")
+    if status != "empty" or not unit_blocks:
+        return status
+
+    # N1 can retain a visual object while its exact source-bound reader decision
+    # leaves the unit with zero extractable content. Never infer that decision
+    # from dimensions, position, absence of OCR text, or a model result.
+    source_format = document.get("format")
+    ignored = coverage.get("ignored_objects", [])
+    locators = {block["locator"] for block in unit_blocks}
+    allowed_warnings = {"LOW_NATIVE_TEXT_WITH_IMAGES"} if source_format == "pdf" else set()
+    _fail(coverage.get("origin") != "native" or coverage.get("native_text_chars") != 0 or
+          coverage.get("table_count") != 0 or coverage.get("image_count") != len(unit_blocks) or
+          any(coverage.get(key) for key in ("unread_objects", "unmapped_glyphs", "error_code", "transformations")) or
+          any(warning not in allowed_warnings for warning in coverage.get("warnings", [])) or
+          not isinstance(ignored, list) or len(ignored) != len(locators) or len(locators) != len(unit_blocks) or
+          any(not isinstance(row, dict) or set(row) != {"locator", "reason"} or
+              not isinstance(row["locator"], str) or not isinstance(row["reason"], str) or not row["reason"].strip()
+              for row in ignored) or {row["locator"] for row in ignored} != locators or
+          any(not _native_image_at_unit_locator(block, unit["locator"], source_format) for block in unit_blocks),
+          "EMPTY_UNIT_CONTAINS_BLOCKS")
+    return status
+
+
 def _request_input_chars(payload):
     # JsonTaskGateway adds task_type before build_json_request checks this exact serialization.
     return len(json.dumps({**payload, "task_type": _EXTRACTION_TASK}, ensure_ascii=False))
@@ -925,11 +969,8 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                 pending, size = [], 0
 
         for unit in document.get("units", []):
-            status = unit.get("coverage", {}).get("status")
-            _fail(status not in {"read", "empty"}, "TENDER_READING_INCOMPLETE")
             unit_blocks = [blocks[b["block_id"]] for b in unit.get("blocks", [])]
-            _fail(status == "empty" and bool(unit_blocks), "EMPTY_UNIT_CONTAINS_BLOCKS")
-            _fail(status == "read" and not unit_blocks, "READ_UNIT_HAS_NO_BLOCKS")
+            status = _extraction_reading_status(document, unit, unit_blocks)
             ledger.append({"unit_id": unit["unit_id"], "source_id": source_id,
                            "locator": unit["locator"], "page": unit.get("page"), "reading_status": status,
                            "block_ids": [b["block_id"] for b in unit_blocks]})
@@ -938,10 +979,14 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
                     flush()
                 windows.append({"window_id": _id("extract-", [source_id, unit["unit_id"], "empty"]),
                                 "source_id": source_id, "blocks": [], "unit_ids": [unit["unit_id"]]})
-            for block in unit_blocks:
-                # Binary image references and reader-specific metadata are not
-                # business fields and do not belong in a model request.
-                block = {key: value for key, value in block.items() if key not in {"image_ref", "bbox"}}
+                continue
+            target_blocks = [{key: value for key, value in block.items() if key not in {"image_ref", "bbox"}}
+                             for block in unit_blocks]
+            if status == "empty":
+                flush()
+                windows.append({**_target_window(source_id, target_blocks), _RETAINED_REVIEWED_IMAGES: True})
+                continue
+            for block in target_blocks:
                 cost = block_cost(block)
                 _fail(request_cap is None and cost > limit, "SOURCE_BLOCK_EXCEEDS_WINDOW_LIMIT")
                 # Never mix separate native PDF chapters merely to fill capacity.
@@ -1005,6 +1050,10 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
             if not window["blocks"]:
                 window["context_identity"] = {"sha256": _hash([window["window_id"], document["sha256"], "empty_frozen_unit"]),
                                               "basis": "empty_frozen_unit_v1"}
+                return window
+            if window.get(_RETAINED_REVIEWED_IMAGES):
+                window["context_identity"] = {"sha256": _hash([window["window_id"], window["blocks"]]),
+                                              "basis": _RETAINED_REVIEWED_IMAGES}
                 return window
             start, end = positions[window["blocks"][0]["block_id"]], positions[window["blocks"][-1]["block_id"]]
             sides = []
@@ -1070,7 +1119,7 @@ def _windows(documents: list, blocks: dict, config: dict, *, manifest: dict | No
             for window in source_windows:
                 prepare(window)
                 budgeted_windows.extend(_fit_request_windows(window, prepare, config, protected_pairs, source_reservations[document["source_id"]])
-                                        if window["blocks"] else [window])
+                                        if _local_candidate_location(window) is None else [window])
         else:
             for window in source_windows:
                 prepare(window)
@@ -2421,6 +2470,11 @@ def _window_processing_ledger(window: dict, unresolved_block_ids: list[str]) -> 
                        for status in ("supplied", "ignored_by_frozen_reader", "safe_footer")}}
     if any(row["status"] == "safe_header" for row in rows):
         ledger["counts"]["safe_header"] = sum(row["status"] == "safe_header" for row in rows)
+    if window.get(_RETAINED_REVIEWED_IMAGES):
+        _fail(not rows or ledger["counts"]["ignored_by_frozen_reader"] != len(rows) or
+              any(block["kind"] != "image" or block.get("origin") != "native" or block.get("text") != ""
+                  for block in window["blocks"]), "WINDOW_RETAINED_REVIEWED_IMAGES_MISMATCH")
+        ledger["processing_declaration"] = "no_model_call_retained_reviewed_images"
     if budget_review:
         ledger["processing_declaration"] = "no_model_call_request_input_budget"
         ledger["counts"]["request_budget_review"] = sum(row["status"] == "request_budget_review" for row in rows)
@@ -3622,7 +3676,8 @@ def _validate_normalized_window_result(result: dict, window: dict, *, predecesso
           result.get("none_verified_means") != "none_in_this_window", "EXTRACTION_NORMALIZATION_MISMATCH")
     raw, confirmation = result.get("raw_model_candidate"), result.get("live_confirmation")
     budget_review = window.get(_REQUEST_BUDGET_REVIEW)
-    if window["blocks"] and budget_review is None:
+    location = _local_candidate_location(window)
+    if location is None:
         _fail(not isinstance(raw, dict) or not isinstance(confirmation, dict), "EXTRACTION_LIVE_CONFIRMATION_MISSING")
         source_selection = {}
         validated = validate_live_window(raw, window, predecessor_result=predecessor_result, source_selection_out=source_selection)
@@ -3635,7 +3690,7 @@ def _validate_normalized_window_result(result: dict, window: dict, *, predecesso
         validated = _validate_window(_local_window_candidate(window), window)
         source_selection = _normalize_source_selectors({}, window)[1]
         unresolved = budget_review["block_ids"] if budget_review else []
-        expected, location = None, _local_candidate_location(window)
+        expected = None
     _fail(confirmation != expected or result.get("raw_model_candidate_location") != location or
           result.get("processing") != _window_processing_ledger(window, unresolved), "EXTRACTION_PROCESSING_LEDGER_MISMATCH")
     _fail(result.get("candidate") != _wire_candidate(validated) or result.get("validated") != validated,
@@ -4013,7 +4068,9 @@ def _local_window_candidate(window):
 def _local_candidate_location(window):
     if _REQUEST_BUDGET_REVIEW in window:
         return "no model call: request input budget review"
-    return _EMPTY_CANDIDATE_LOCATION
+    if window.get(_RETAINED_REVIEWED_IMAGES):
+        return "no model call: retained reader-reviewed images"
+    return _EMPTY_CANDIDATE_LOCATION if not window["blocks"] else None
 
 
 def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, predecessor_result=None) -> dict:
@@ -4022,6 +4079,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
 
     def execute():
         budget_review = window.get(_REQUEST_BUDGET_REVIEW)
+        local_location = _local_candidate_location(window)
         _fail(bool(budget_review) and (_REQUEST_INPUT_LIMIT not in window_config or not window.get("readable_source_review")),
               "WINDOW_REQUEST_BUDGET_REVIEW_MISMATCH")
         _capture(ctx, "n2-window-partition", {"window_id": window["window_id"],
@@ -4030,7 +4088,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
             "source_window_sha256": _hash(window), "window_config": payload["window_config"],
             "target_block_ids": [block["block_id"] for block in window["blocks"]],
             "scope": "one_window_not_whole_extraction_or_semantic_acceptance"})
-        if window["blocks"] and _REQUEST_INPUT_LIMIT in window_config:
+        if window["blocks"] and not window.get(_RETAINED_REVIEWED_IMAGES) and _REQUEST_INPUT_LIMIT in window_config:
             chars, cap = _request_input_chars(payload), window_config[_REQUEST_INPUT_LIMIT]
             if budget_review:
                 _fail(budget_review != {"reason": _REQUEST_INPUT_BUDGET_REASON, "input_chars": chars,
@@ -4077,7 +4135,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         live_confirmation = None
         raw_model_candidate = None
         normalized_result = None
-        if not window["blocks"] or budget_review:
+        if local_location is not None:
             candidate = _local_window_candidate(window)
         else:
             validated_by_caller = []
@@ -4208,7 +4266,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         if inactive_hints["ignored_fields"]:
             _capture(ctx, "n2-inactive-reference-hints", {"window_id": window["window_id"], **inactive_hints})
         _capture(ctx, "n2-" + window["window_id"], {"candidate": candidate, "candidate_origin": "application_normalized",
-            "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else _local_candidate_location(window),
+            "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else local_location,
             "live_confirmation": live_confirmation,
             "raw_model_candidate": raw_model_candidate,
             "processing": processing, "inactive_reference_hints": inactive_hints,
@@ -4216,7 +4274,7 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         return {"window_id": window["window_id"], "unit_ids": window["unit_ids"],
                 "candidate": candidate, "candidate_origin": "application_normalized",
                 "format_status_scope": "window_target_blocks", "none_verified_means": "none_in_this_window",
-                "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else _local_candidate_location(window),
+                "raw_model_candidate_location": CALLER_CANDIDATE_LOCATION if live_confirmation else local_location,
                 "raw_model_candidate": raw_model_candidate,
                 "live_confirmation": live_confirmation, "processing": processing, "inactive_reference_hints": inactive_hints,
                 "source_selection_normalization": source_selection,
@@ -4291,8 +4349,9 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     source_items = source_item_review.discover_source_items({"documents": documents}, safe_skips=review_skips)
     document_map = None
     if degrade:
-        _fail(any(unit["coverage"]["status"] not in {"read", "empty"} for document in documents for unit in document["units"]),
-              "TENDER_READING_INCOMPLETE")
+        for document in documents:
+            for unit in document["units"]:
+                _extraction_reading_status(document, unit, [blocks[block["block_id"]] for block in unit["blocks"]])
         from .document_map import build_document_map
         document_map = build_document_map(ctx, parsed, footer_block_ids=safe_skips, call_json=document_map_call)
     windows, ledger = _windows(documents, blocks, window_config, manifest=manifest,
