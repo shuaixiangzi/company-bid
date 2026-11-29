@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from company_bid.platform.model_response_reuse import ModelResponseIndex, _EvidenceMismatch, _scope
+from company_bid.storage import ArtifactIntegrityError, LocalStore, digest
 from test_m2_platform import platform  # noqa: F401
 from test_m3_platform import _pdf, _post, _project, _ready, _sql, _upload
 
@@ -56,6 +61,108 @@ if os.environ.get("REUSE_TEST_REJECT_WRITING"):
     ChatProposalProvider.generate_json = reject_writing
 raise SystemExit(main(["--once"]))
 """
+
+
+@pytest.fixture
+def frozen_sources(tmp_path):
+    store = LocalStore(tmp_path / "original")
+    owner = uuid4().hex
+    primary = store.put_bytes(owner, "tender.pdf", b"original tender")
+    proof = store.put_bytes(owner, "proof.png", b"original proof")
+    sources = [{"source_id": "tender", "sha256": primary["sha256"],
+                "path": str(store.root / primary["path"])}]
+    attachments = [{"attachment_id": "proof", "sha256": proof["sha256"],
+                    "path": str(store.root / proof["path"])}]
+    frozen = {
+        "manifest": {"project": {"project_id": uuid4().hex, "source_refs": ["tender"]},
+                     "company": {"company_id": "fixed-company"}, "synthetic": False,
+                     "sources": sources, "source_roles": {"tender": "tender"}, "attachments": attachments},
+        "source_artifacts": [primary, proof],
+    }
+    return store, owner, frozen
+
+
+def _seal_n0(store, owner, frozen):
+    record = {"status": "succeeded", "key": "N0", "version": digest("producer"),
+              "input_hash": digest("input"), "output_hash": digest(frozen)}
+    record["output_ref"] = store.put_json(owner, "checkpoint-N0", {
+        "schema_version": "m1.checkpoint.v1", "run_id": owner, "node_key": "N0", "unit_id": None,
+        "producer_version": record["version"], "input_hash": record["input_hash"],
+        "output_hash": record["output_hash"], "data": frozen,
+    })
+    return {"run_id": owner, "nodes": [record]}
+
+
+def _empty_index(store):
+    store.db = SimpleNamespace(model_response_origins=lambda *args: ([], []))
+    store.claim = SimpleNamespace()
+    return ModelResponseIndex(store, {})
+
+
+def test_frozen_source_authentication_after_store_relocation(frozen_sources, tmp_path):
+    original, owner, frozen = frozen_sources
+    source = frozen["manifest"]["sources"][0]
+    # N0 deduplicates bytes, so distinct manifest identities can refer to one artifact.
+    frozen["manifest"]["sources"].append({**source, "source_id": "other"})
+    frozen["manifest"]["source_roles"]["other"] = "company_material"
+    state = _seal_n0(original, owner, frozen)
+    _, scope = _scope(original, state, "N2")
+    _empty_index(original)._verify_source(source, scope)
+
+    restored = LocalStore(shutil.copytree(original.root, tmp_path / "restored"))
+    Path(source["path"]).unlink()
+    _, restored_scope = _scope(restored, state, "N2")
+    index = _empty_index(restored)
+    index._verify_source(source, restored_scope)
+    index._verify_source(frozen["manifest"]["sources"][1], restored_scope)
+    relative = frozen["source_artifacts"][0]["path"]
+    restored.resolve(relative).write_bytes(b"x" * frozen["source_artifacts"][0]["size_bytes"])
+    with pytest.raises(ArtifactIntegrityError) as error:
+        _empty_index(restored)._verify_source(source, restored_scope)
+    assert error.value.reason == "hash_mismatch"
+
+
+@pytest.mark.parametrize("defect, evidence", [
+    ("wrong_run", "source_artifact_path"),
+    ("wrong_directory", "source_artifact_path"),
+    ("mixed_roots", "source_artifact_inventory"),
+    ("traversal", "source_artifact_path"),
+    ("duplicate_reference", "source_artifact_identity"),
+    ("wrong_owner", "source_artifact_identity"),
+    ("unused_reference", "source_artifact_inventory"),
+    ("wrong_hash", "source_artifact_hash"),
+    ("duplicate_source_id", "source_identity"),
+    ("foreign_checkpoint", "source_checkpoint_owner"),
+])
+def test_ambiguous_or_unbound_frozen_source_is_rejected(frozen_sources, tmp_path, defect, evidence):
+    store, owner, frozen = frozen_sources
+    source = frozen["manifest"]["sources"][0]
+    artifact = frozen["source_artifacts"][0]
+    relative = Path(artifact["path"])
+    if defect == "wrong_run":
+        source["path"] = str(store.root / "runs" / uuid4().hex / "artifacts" / relative.name)
+    elif defect == "wrong_directory":
+        source["path"] = str(store.root / "archive" / owner / "artifacts" / relative.name)
+    elif defect == "mixed_roots":
+        source["path"] = str(tmp_path / "another-store" / relative)
+    elif defect == "traversal":
+        source["path"] = str(store.root / "unknown" / ".." / relative)
+    elif defect == "duplicate_reference":
+        frozen["source_artifacts"].append(dict(artifact))
+    elif defect == "wrong_owner":
+        artifact["path"] = str(Path("runs", uuid4().hex, "artifacts", relative.name).as_posix())
+    elif defect == "unused_reference":
+        frozen["manifest"]["attachments"].clear()
+    elif defect == "wrong_hash":
+        source["sha256"] = "a" * 64
+    elif defect == "duplicate_source_id":
+        frozen["manifest"]["sources"].append(dict(source))
+    state = _seal_n0(store, owner, frozen)
+    if defect == "foreign_checkpoint":
+        state["run_id"] = uuid4().hex
+    with pytest.raises(_EvidenceMismatch) as error:
+        _scope(store, state, "N2")
+    assert error.value.evidence == evidence
 
 
 @pytest.fixture
