@@ -1,4 +1,5 @@
 from pathlib import Path
+from hashlib import sha256
 
 import pytest
 from docx import Document
@@ -121,6 +122,77 @@ def _auxiliary_roster(tmp_path, rows, *, source_text="现场填写《检查主�
 def _record_samples(bid):
     return {table._tbl.getprevious().xpath(".//w:t/text()")[0]: table for table in bid.tables
             if table._tbl.xpath("./w:tblPr/w:tblDescription")}
+
+
+def _written_package(tmp_path, *, proposal=None, change=None):
+    name = "装置校验记录表"
+    source = f"按照《装置使用手册》现场核对，填写《{name}》。"
+    fields = ("工作区域、对象与编号、检查日期、检查项目、实测值及单位、"
+              "运行状态、是否异常、检查人和复核人")
+    package = _record_package(tmp_path, source, ["对象", "记录字段"], [["装置", "日期、仪器"]])
+    data = package.model_dump()
+    source_row = next(row for row in data["sources"] if row["source_id"] == "S-TENDER")
+    digest = sha256(source.encode()).hexdigest()
+    source_row["locator"] = f"paragraph:1; quote_sha256={digest}" if change != "no_exact_quote" else "paragraph:1"
+    section = next(item for item in data["sections"] if item["section_id"] == "S2")
+    section["blocks"].extend([
+        {"kind": "heading", "text": "装置校验", "level": 2, "requirement_refs": ["R-002"]},
+        {"kind": "paragraph", "text": proposal or f"检查结果填入《{name}》，字段至少包括{fields}，数值按现场填写。",
+         "content_role": "proposal", "source_refs": ["S-TENDER"], "requirement_refs": ["R-002"]},
+        {"kind": "heading", "text": "交接复核", "level": 2 if change == "different_branch" else 3,
+         "requirement_refs": ["R-002"]},
+        {"kind": "paragraph", "text": (f"《{name}》现场填写，保持原始记录可追溯。字段包括检查日期、检查项目、检查人。"
+                                      if change != "conflict" else f"填写《{name}》，字段包括设备厂家、开工日期。"),
+         "content_role": "proposal", "source_refs": ["S-TENDER"], "requirement_refs": ["R-002"]},
+    ])
+    if proposal is not None:
+        section["blocks"].pop()
+    if change == "fixed_form":
+        data["sections"][0]["blocks"].append({"kind": "table", "table": {
+            "table_id": "OFFICIAL", "section_id": "S1", "title": f"《{name}》", "columns": ["原表范围", "实际情况"],
+            "rows": [[{}, {}]], "source_refs": ["S-TENDER"], "requirement_refs": ["R-001"],
+        }})
+    return DocumentPackage.model_validate(data)
+
+
+def test_wide_narrative_declaration_yields_one_same_task_field_value_form(tmp_path):
+    package = _written_package(tmp_path)
+    snapshot = package.model_dump()
+    files = render_package(package, tmp_path / "out", review_document_mode="layered")
+    bid = Document(files["bid_docx"]["path"])
+    table, = _record_samples(bid).values()
+    expected = ["工作区域", "对象与编号", "检查日期", "检查项目", "实测值及单位", "运行状态", "是否异常", "检查人", "复核人"]
+    assert len(table.columns) == 4 and len(table.rows) == 6
+    assert [c.text for row in table.rows[1:] for c in row.cells[::2] if c.text] == expected
+    assert all(c.text == "" for row in table.rows[1:] for c in row.cells[1::2])
+    assert table.rows[0]._tr.xpath("./w:trPr/w:tblHeader")
+    assert "核对《装置使用手册》及是否另有专表" in "\n".join(p.text for p in bid.paragraphs)
+    assert files["review_document_index"]["written_record_samples"][0]["fields"] == expected
+    assert _record_samples(bid).keys() == {"装置校验记录表（拟用样表）"}
+    assert package.model_dump() == snapshot
+    table.cell(1, 1).text = "现场填写"
+    path = tmp_path / "edited.docx"
+    bid.save(path)
+    assert _record_samples(Document(path))["装置校验记录表（拟用样表）"].cell(1, 1).text == "现场填写"
+
+
+@pytest.mark.parametrize("change", ["no_exact_quote", "different_branch", "conflict", "fixed_form"])
+def test_narrative_forms_require_one_proven_scope_and_no_official_form(tmp_path, change):
+    bid = Document(render_package(_written_package(tmp_path, change=change), tmp_path / "out")["bid_docx"]["path"])
+    assert not _record_samples(bid)
+
+
+@pytest.mark.parametrize("proposal", [
+    "不需要填写《装置校验记录表》，字段包括时间、日期。",
+    "填入《装置校验记录表》，另建《原始记录》，字段包括日期、单位。",
+    "填入《装置校验记录表》，随后处理异常。字段包括日期、单位。",
+    "填入《装置校验记录表》，字段包括日期、温度（℃）。",
+    "填入《装置校验记录表》，字段包括日期、四十天。",
+    "填写《装置校验记录表》，交付异常清单和复测记录。",
+])
+def test_narrative_form_cannot_borrow_other_fields_or_project_unverified_values(tmp_path, proposal):
+    bid = Document(render_package(_written_package(tmp_path, proposal=proposal), tmp_path / "out")["bid_docx"]["path"])
+    assert not _record_samples(bid)
 
 
 def test_auxiliary_samples_keep_their_own_fields_and_declared_use(tmp_path):

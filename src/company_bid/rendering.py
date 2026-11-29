@@ -1094,6 +1094,12 @@ _PRESCRIBED_RECORD_FORMAT = re.compile(
     r"|(?:格式|表式|样式|模板)(?:应)?(?:见|详见|按|以)[^。；;]{0,12}(?:附件|附表)"
     r"|(?:按(?:照)?|依(?:据|照))[^。；;]{0,12}(?:附件|附表)[^。；;]{0,12}(?:填写|填报|填制)"
 )
+_WRITTEN_RECORD_USE = re.compile(
+    r"(?:填写|填报|填入|登记于|记录于)《([^《》]{2,30})》|《([^《》]{2,30})》(现场|逐项|实施时)?(?:填写|填报|填录)"
+)
+_WRITTEN_RECORD_FIELDS = re.compile(r"(?:^|[。；，:：])(?:该表)?字段(?:至少)?(?:包括|为)[：:]?([^。；，！？,;\n]+)")
+_RECORD_FIELD_BRIDGE = re.compile(r"(?:[，。；](?:保持|确保|不得|应保留)[^《》表、。；，]{1,25}){0,3}")
+_RECORD_GUIDE = re.compile(r"按(?:照)?《([^《》]{2,36}(?:手册|作业指导书|作业规程))》")
 
 
 def _record_name(text):
@@ -1258,11 +1264,124 @@ def _bid_record_samples(sections, requirements, sources):
     return result
 
 
+def _written_record_fields(paragraph):
+    text = re.sub(r"\s+", "", paragraph)
+    matches = set()
+    for mention in _WRITTEN_RECORD_USE.finditer(text):
+        name = mention[1] or mention[2]
+        if not re.fullmatch(r"[\u3400-\u9fff]{2,30}(?:表|表单|记录|清单|台账)", name):
+            continue
+        if re.search(r"(?:无需|不需要?|不必|不要|不得|禁止|暂不)(?:现场|逐项)?$", text[max(0, mention.start() - 8):mention.start()]):
+            continue
+        tail = text[mention.end():mention.end() + 500]
+        fields = _WRITTEN_RECORD_FIELDS.search(tail)
+        if fields is None or not _RECORD_FIELD_BRIDGE.fullmatch(tail[:fields.start()]):
+            continue
+        labels = fields[1].split("、")
+        # A final conjunction closes the enumeration. Internal paired labels
+        # such as measurement/value or equipment name/identity stay intact.
+        if len(labels) > 1 and labels[-1].count("和") == 1:
+            labels[-1:] = labels[-1].split("和")
+        if (2 <= len(labels) <= 20 and len(labels) == len(set(labels))
+                and all(re.fullmatch(r"[\u3400-\u9fff]{2,18}", label) and not re.fullmatch(
+                    r"[零一二三四五六七八九十百千万]+(?:天|次|项|人|秒|度|米|月|号)", label) for label in labels)):
+            matches.add((name, tuple(labels)))
+    return matches
+
+
+def _written_bid_record_samples(sections, requirements, sources, existing_samples):
+    """Use a named native requirement and a same-task narrative field declaration."""
+    from hashlib import sha256
+
+    used_names = {_record_name(block.table.title) for section in sections for block in section.blocks
+                  if isinstance(block, TableBlock)}
+    used_names.update(_record_name(sample.title) for choices in existing_samples.values() for sample, _ in choices)
+    definitions = {}
+    for requirement in requirements:
+        text = re.sub(r"\s+", "", requirement.text)
+        if requirement.response_mode == "table" or _PRESCRIBED_RECORD_FORMAT.search(text):
+            used_names.update(re.findall(r"《([^《》]+)》", text))
+            continue
+        if requirement.category != "technical" or requirement.response_mode != "writing":
+            continue
+        names = _SOURCE_RECORD_NAME.findall(text)
+        digest = sha256(requirement.text.encode()).hexdigest()
+        refs = [ref for ref in requirement.source_refs if (source := sources[ref]).kind == "tender"
+                and source.provenance in {"original", "synthetic"}
+                and re.search(r"(?:^|;\s*)quote_sha256=" + digest + r"(?=;|$)", source.locator)]
+        if names and refs:
+            definitions[requirement.requirement_id] = (names, refs, tuple(dict.fromkeys(_RECORD_GUIDE.findall(text))))
+
+    candidates = {}
+    parents = []
+    for section in sections:
+        while parents and parents[-1].level >= section.level:
+            parents.pop()
+        parents.append(section)
+        if section.document_role != "response" or any(_RECORD_UNRELATED_SCOPE.search(item.title) for item in parents):
+            continue
+        headings = []
+        indices = {id(block): index for index, block in enumerate(section.blocks)}
+        blocks = _native_section_remainder(section) if section.native_format else section.blocks
+        for block in blocks:
+            index = indices[id(block)]
+            if isinstance(block, HeadingBlock):
+                while headings and headings[-1][1].level >= block.level:
+                    headings.pop()
+                headings.append((index, block))
+                continue
+            if (not isinstance(block, ParagraphBlock) or block.content_role != "proposal" or block.fact_refs or block.issue_refs
+                    or len(block.requirement_refs) != 1 or any(_RECORD_UNRELATED_SCOPE.search(b.text) for _, b in headings)):
+                continue
+            rid, = block.requirement_refs
+            if rid not in definitions or rid not in section.requirement_refs:
+                continue
+            names, refs, guides = definitions[rid]
+            matches = [ref for ref in refs if ref in block.source_refs]
+            if not matches:
+                continue
+            # A descendant heading belongs to the same first scoped task. Go
+            # no further than this exact section, heading branch and requirement.
+            branch = next((position for position, h in headings if rid in h.requirement_refs), None)
+            for name, fields in _written_record_fields(block.text):
+                if name in names and name not in used_names:
+                    candidates.setdefault(name, []).append(
+                        (section.section_id, branch, rid, index, block, matches, guides, fields))
+
+    rendered, evidence = {}, []
+    for name, choices in candidates.items():
+        if len({item[:3] for item in choices}) != 1:
+            continue
+        section_id, _, rid, index, block, refs, guides, fields = min(choices, key=lambda item: (-len(item[-1]), item[3]))
+        # Identical and ordered subset restatements cannot drop fields from a
+        # complete declaration. Disagreement retains the existing source text.
+        if any(tuple(field for field in fields if field in other) != other for *_, other in choices):
+            continue
+        rows = [[TableCell(text=field), TableCell()] for field in fields]
+        if len(rows) % 2:
+            rows.append([TableCell(), TableCell()])
+        data_rows = [left + right for left, right in zip(rows[::2], rows[1::2], strict=True)]
+        sample = TableSpec(table_id=f"{section_id}-WRITTEN-RECORD-{index}", section_id=section_id,
+                           title=f"{name}（拟用样表）", columns=["拟定字段", "实际填写"] * 2,
+                           rows=data_rows, requirement_refs=[rid], source_refs=refs,
+                           column_widths=[1, 1.35, 1, 1.35])
+        context = "实施时按采购人确认表式和现场数据填写。"
+        if guides:
+            titles = "、".join(f"《{guide}》" for guide in guides)
+            context = f"实施前向采购人核对{titles}及是否另有专表，必要时索取。" + context
+        rendered.setdefault(id(block), []).append((sample, context))
+        evidence.append({"table_id": sample.table_id, "title": sample.title, "section_id": section_id,
+                         "proposal_block_index": index, "proposal_sha256": sha256(block.text.encode()).hexdigest(),
+                         "source_refs": refs, "requirement_id": rid, "fields": list(fields),
+                         "record_values": "pending_site_input"})
+    return rendered, evidence
+
+
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
-                            record_samples=None, index_proofs=None):
+                            record_samples=None, written_record_samples=None, index_proofs=None):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
     from .source_format_rendering import filled_form_line, render_signing_line, source_form_fills
@@ -1338,6 +1457,15 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 paragraph.add_run("。")
             else:
                 document.add_paragraph(filled_form_line(block.text, replacements))
+            for sample, context in (written_record_samples or {}).get(id(block), ()):
+                table = _render_table(document, sample, issues, style)
+                for row in table.rows[1:]:
+                    row.height, row.height_rule = Pt(27), WD_ROW_HEIGHT_RULE.AT_LEAST
+                description = OxmlElement("w:tblDescription")
+                description.set(qn("w:val"), "记录名称见原件，字段由本节拟用方案明示。原件依据 " +
+                                "、".join([*sample.requirement_refs, *sample.source_refs]))
+                table._tbl.tblPr.append(description)
+                _plain(document, context, style, size=style.table_pt)
         elif isinstance(block, ListBlock):
             for index, item in enumerate(block.items, 1):
                 document.add_paragraph(f"（{index}）{item}" if block.ordered else f"• {item}")
@@ -2578,6 +2706,8 @@ def _render_bid(package, *, high_risk_findings=()):
     body_sections = [section for section in package.sections if section.document_role == "response" and
                      section.render_body and section.section_id != cover_id]
     record_samples = _bid_record_samples(body_sections, package.requirements, sources)
+    written_record_samples, written_record_proofs = _written_bid_record_samples(
+        body_sections, package.requirements, sources, record_samples)
     index_bindings = _render_synthesized_review_indexes(document, package, body_sections, index_tables, proof_rows)
     diagrams = select_bid_diagrams(body_sections, sources, package.requirements)
     use_editable_progress_table(package, sources, diagrams, high_risk_findings)
@@ -2634,7 +2764,8 @@ def _render_bid(package, *, high_risk_findings=()):
                                         index_headings=index_headings, parent_title=parent_title,
                                         diagrams=section_diagrams, performance_cards=card,
                                         performance_summary_groups=summaries.get(section.section_id, ()),
-                                        record_samples=record_samples, index_proofs=mounted_proofs)
+                                        record_samples=record_samples, written_record_samples=written_record_samples,
+                                        index_proofs=mounted_proofs)
             body_sections_seen += 1
             native_page = not (remaining or section_diagrams)
             last = next((m for m in reversed(partial.members) if m.role == "selected"), None) if partial else None
@@ -2677,7 +2808,8 @@ def _render_bid(package, *, high_risk_findings=()):
                                 performance_summary_groups=summaries.get(section.section_id, ()),
                                 landscape_tables=landscape_tables, table_page=table_page,
                                 paste_areas=paste_areas, signing_lines=signing_lines,
-                                record_samples=record_samples, index_proofs=mounted_proofs)
+                                record_samples=record_samples, written_record_samples=written_record_samples,
+                                index_proofs=mounted_proofs)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
@@ -2710,6 +2842,7 @@ def _render_bid(package, *, high_risk_findings=()):
     document.part._resolved_self_check_slots = self_check_slots
     document.part._prescribed_self_check_proofs = [fill.evidence() for fill in self_checks.values()]
     document.part._prescribed_score_indexes = score_indexes
+    document.part._written_record_sample_proofs = written_record_proofs
     _disambiguate_generated_headings(document, package, generated_headings)
     return document
 
@@ -2977,6 +3110,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     result["attachment_count"] = len(package.attachments)
     result["issue_ids"] = [issue.issue_id for issue in package.issues]
     if review_index is not None:
+        if bid.part._written_record_sample_proofs:
+            review_index["written_record_samples"] = bid.part._written_record_sample_proofs
         if bid.part._prescribed_self_check_proofs:
             review_index["prescribed_self_check"] = bid.part._prescribed_self_check_proofs
         if bid.part._prescribed_score_indexes:
