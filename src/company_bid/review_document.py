@@ -954,6 +954,7 @@ def _detail_groups(details):
 
 _COMPACT_RISK_ACTIONS = {
     "disqualification_gate": ("否决", "核否决条件和递交资料"),
+    "business_completion_deadline": ("商务期限", "核工期和验收条件"),
     "qualification_requirement": ("资格", "核资格条件和证明"),
     "scoring_criterion": ("评分", "核分值和对应响应"),
     "quotation_or_price_cap": ("报价", "核计价口径和投标报价"),

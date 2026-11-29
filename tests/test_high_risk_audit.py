@@ -495,6 +495,49 @@ def test_generic_issue_does_not_cover_unnumbered_mandatory_clause_even_with_sing
     assert result["items"][0]["status"] == "covered"
 
 
+def test_business_completion_deadline_from_native_source_needs_visible_complete_placement():
+    rows = [["条款名称", "起算事件", "时长", "验收条件"],
+            ["工期", "合同生效", "18个工作日", "内完成竣工验收。"]]
+    data = qualification_source(paragraph("procurement", "第三部分 采购项目需求"),
+                                paragraph("business", "I 商务要求"),
+                                {"block_id": "duration", "kind": "table", "rows": rows},
+                                paragraph("template", "拟签订的合同文本"),
+                                {"block_id": "template-duration", "kind": "table", "rows": rows})
+    ctx = Context()
+    outline = build_document_map(ctx, data)
+    outline["document_zones"] = [
+        {"zone_id": "supply", "zone_role": "technical_spec", "title": "采购项目需求",
+         "start_block_id": "procurement", "end_block_id": "duration", "is_high_risk_audit_scope": False,
+         "reading_incomplete": False},
+        {"zone_id": "contract", "zone_role": "contract_terms", "title": "拟签订的合同文本",
+         "start_block_id": "template", "end_block_id": "template-duration", "is_high_risk_audit_scope": True,
+         "reading_incomplete": False},
+    ]
+    text = "\t".join(rows[1])
+    req = requirement(data, "duration", "R-deadline", quote=text, table_row=1,
+                      category="commercial", mode="procedure")
+    plan = plan_for(req)
+    plan["prepared"]["review_actions"] = [{"action_id": "P-deadline", "requirement_refs": ["R-deadline"],
+                                             "source_requirement": text, "instruction": "按合同开展。"}]
+    issue, = plan["prepared"]["issues"]
+
+    def finding(requirements, prepared):
+        report = run_high_risk_audit(Context(), data, outline, requirements, prepared, annotated_items=[])
+        selected, = [row for row in report["items"] if row.get("structured_source", {}).get("completion_deadline")]
+        assert selected["source_block_ids"] == ["duration"]
+        assert selected["structured_source"]["completion_deadline"] == {
+            "trigger": "合同生效", "duration": "18个工作日", "finish": "完成竣工验收"}
+        return selected
+
+    assert finding([], {})["status"] == "critical_gap"
+    issue.update(title="工期待核", action="复核18个工作日内完成竣工验收。")
+    assert finding([req], plan)["status"] == "weakly_covered"
+    issue["action"] = "复核合同生效后118个工作日内完成竣工验收。"
+    assert finding([req], plan)["status"] == "weakly_covered"
+    issue["action"] = "复核合同生效后18个工作日内完成竣工验收。"
+    assert finding([req], plan)["status"] == "covered"
+
+
 def test_structured_gate_rows_supplement_and_deduplicate_independent_response():
     first = "（1）使用同一设备提交不同响应文件。"
     second = "（2）将不同供应商的报价文件相互混装。"

@@ -61,6 +61,26 @@ def test_l1_scores_keep_separate_conditions_and_friendly_docx_positions(tmp_path
     assert findings[0]["quote"] in visible(appendix)
 
 
+def test_l1_business_completion_deadline_has_its_own_action_beside_rejection_gates(tmp_path):
+    package = review_package(tmp_path)
+    deadline = "完工期：自开工令发出之日起17个工作日内完成交工验收"
+    findings = [
+        _finding(1, "逾期递交属无效响应", "pdf/page[2]/line[4]"),
+        _finding(2, "提供虚假文件将否决投标", "pdf/page[3]/line[0]"),
+        _finding(3, deadline, "pdf/page[6]/table[0]", row=1, column=2,
+                 risk_type="business_completion_deadline", basis="hard_business"),
+    ]
+    for finding, page in zip(findings, (2, 3, 6), strict=True):
+        finding["locations"][0]["page"] = page
+    main, appendix, _ = render_layered_review(package, _render_bid(package), high_risk_findings=findings,
+                                              executive_front=True)
+    row, = [row for table in main.tables for row in table.rows if "G-003" in row.cells[0].text]
+    assert "商务期限" in row.cells[0].text and "否决" not in row.cells[0].text
+    assert "核工期和验收条件" in row.cells[1].text and deadline in row.cells[1].text
+    assert all(word not in row.cells[1].text for word in ("废标", "证照", "得分", "承诺"))
+    assert findings[2]["quote"] in visible(appendix)
+
+
 def test_exempt_form_preserves_scope_and_honors_get_separate_work(tmp_path):
     exemption = "如采用电子印章，声明函不需要另行纸质签字、盖章。"
     package = _package(tmp_path,

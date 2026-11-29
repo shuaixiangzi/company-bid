@@ -6,6 +6,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from .grounding import _compact as _compact_with_offsets, match_grounded_span_normalized
+
 
 @dataclass(frozen=True)
 class StructuredRisk:
@@ -70,6 +72,28 @@ _HARD_DEADLINE = re.compile(r"截止时间\s*[:：]|截止时间.{0,16}\d{1,2}(?
                             r"(?:进场|开工|签订合同|签署合同|交付).{0,10}(?:[0-9一二两三四五六七八九十]+\s*(?:个)?(?:工作日|天|日|小时|周|月)|期限|截止)|"
                             r"(?:服务期限?|投标有效期|响应有效期|磋商有效期)\s*(?:[:：]|为|自|见|不少于|不得|至少)|"
                             r"(?:服务期限?|投标有效期|响应有效期|磋商有效期).{0,12}[0-9一二两三四五六七八九十]+\s*(?:个)?(?:年|月|天|日)")
+_BUSINESS_SECTION_NUMBER = re.compile(r"^(?:第[一二三四五六七八九十\d]+(?:章|节|部分)|[IVX]+[.、]?|[一二三四五六七八九十]+[.、]|\d+(?:\.\d+)*[.、])")
+_BUSINESS_SECTION = re.compile(r"(?:项目|采购|招标)?商务(?:要求|需求|条款|条件)")
+_BUSINESS_SECTION_END = re.compile(r"(?:技术|施工|质量|服务|工程|采购)(?:要求|需求|方案|条件|条款)|"
+                                   r"(?:拟签订的|采购|施工|工程|服务|供货|建设)?合同(?:范本|样本|模板|文本|格式|协议书|条款|附件)|"
+                                   r"(?:投标|响应)文件格式")
+_COMPLETION_LABEL = re.compile(r"(?:(?:总|计划|施工|建筑|建设|工程|合同|交货)?工期|(?:完工|竣工|履约|合同履行|交付)期(?:限)?)(?:要求)?")
+_COMPLETION_NAME_COLUMN = re.compile(r"条款(?:名称|项目)|项目(?:名称)?|事项(?:名称)?|商务(?:条款|项目|要求|事项)|要求项目")
+_COMPLETION_VALUE_COLUMN = re.compile(r"说明|内容|要求|条款内容|具体(?:要求|内容)|(?:商务|采购)(?:要求|条款)|"
+                                      r"起算(?:时间|点|条件|事件)|起始(?:时间|条件)|时长|期限|工期|(?:完成|验收|交付)(?:条件|要求|标准|事项)")
+_COMPLETION_ALTERNATIVE = re.compile(r"或|二选一|任选|以下任一")
+_COMPLETION_DEADLINE = re.compile(
+    r"(?P<trigger>(?:自|从)?(?:合同(?:签订(?:并)?生效|签署(?:并)?生效|签订|签署|生效)|"
+    r"(?:收到|接到|下达|发出)(?:(?:发包人|采购人|招标人)(?:的)?)?(?:开工令|开工通知书?)|"
+    r"(?:开工令|开工通知书?)(?:下达|发出)|(?:实际|正式)?开工)"
+    r"(?:之日(?:起|后|算起)|当日起|起|后)?(?:开始计算|起算|算起|计算)?)"
+    r"[,:]?(?:(?:总|计划|施工|工程)?(?:工期|履约期限)(?:为|:)?)?(?:不超过|不得超过|最长为|应于|应在|须在|限于)?"
+    r"(?P<duration>(?:\d+(?:\.\d+)?|[〇零一二两三四五六七八九十百千]+)(?:个)?(?:日历日|日历天|工作日|自然日|天|日|周|月))"
+    r"(?:以内|之内|内)?[,:]?(?:应|须|必须|并)?"
+    r"(?P<finish>(?:完成(?:本项目|全部|工程|项目)?(?:竣工验收|交工验收|交付验收|施工|交付|履约|验收|竣工)|"
+    r"(?:全部)?完工|竣工验收(?:合格)?|交工验收(?:合格)?|交付(?:使用)?|竣工)"
+    r"(?:(?:并|且|[,、])(?:完成|通过)?(?:竣工|交工|交付)?验收(?:合格)?)?)"
+)
 _SUBMISSION = re.compile(r"(?:递交|送达|提交)(?:本次)?(?:投标|响应|磋商)(?:文件|材料)|"
                          r"(?:投标|响应|磋商)(?:文件|材料)(?:的)?(?:递交|送达|提交)")
 _SUBMISSION_DETAILS = {
@@ -105,6 +129,105 @@ def _display(text: str) -> str:
 
 def _normalized(text: str) -> str:
     return unicodedata.normalize("NFKC", "".join(text.split()))
+
+
+def completion_business_tables(blocks, block_ids, title):
+    def heading(text):
+        return _BUSINESS_SECTION_NUMBER.sub("", _normalized(text)).rstrip(":")
+
+    active = bool(_BUSINESS_SECTION.fullmatch(heading(title or "")))
+    for block_id in block_ids:
+        block = blocks[block_id]
+        if block["kind"] == "paragraph":
+            label = heading(block.get("text", ""))
+            if _BUSINESS_SECTION.fullmatch(label):
+                active = True
+            elif _BUSINESS_SECTION_END.fullmatch(label):
+                active = False
+        elif active and block["kind"] == "table" and block.get("origin", "native") == "native":
+            yield block_id
+
+
+def _completion_value_parts(row, labels, name_column, header):
+    if header:
+        group = []
+        for i in range(name_column + 1, len(row)):
+            if _COMPLETION_VALUE_COLUMN.fullmatch(header[i]):
+                group.append(i)
+            elif group and not header[i]:
+                group.append(i)  # native fragments under the same heading
+            elif group:
+                yield group
+                group = []
+        if group:
+            yield group
+    elif len([label for label in labels[name_column + 1:] if label]) == 1 and (
+        name_column == 0 or name_column == 1 and labels[0].isdecimal()
+    ):
+        yield [i for i in range(name_column + 1, len(row)) if labels[i]]
+
+
+def _completion_selection(row, indexes):
+    stream, offsets = [], []
+    for column in indexes:
+        compacted, raw_offsets = _compact_with_offsets(row[column])
+        if stream and stream[-1][-1:].isdecimal() and compacted[:1].isdecimal():
+            stream.append(" ")
+            offsets.append((column, raw_offsets[0]))
+        for offset, character in zip(raw_offsets, compacted):
+            normalized = unicodedata.normalize("NFKC", character)
+            stream.append(normalized)
+            offsets.extend([(column, offset)] * len(normalized))
+    text = "".join(stream)
+    matches = list(_COMPLETION_DEADLINE.finditer(text))
+    if len(matches) != 1:
+        return None
+    match, = matches
+    clause = next(sentence[0] for sentence in _SENTENCE.finditer(text) if sentence.start() <= match.start() < sentence.end())
+    if _COMPLETION_ALTERNATIVE.search(clause):
+        return None
+    spans = {}
+    for column, index in offsets[match.start():match.end()]:
+        first, _ = spans.get(column, (index, index))
+        spans[column] = first, index + 1
+    return match.groupdict(), [(column, row[column][start:end]) for column, (start, end) in spans.items()]
+
+
+def _completion_rows(blocks, allowed, margins):
+    for block_id, block in blocks.items():
+        if block_id not in allowed or block_id in margins or block["kind"] != "table" or block.get("origin", "native") != "native":
+            continue
+        header, header_name_column = None, None
+        for row_number, row in enumerate(block["rows"]):
+            labels = [_normalized(cell).rstrip(":") for cell in row]
+            names = [i for i, label in enumerate(labels) if _COMPLETION_NAME_COLUMN.fullmatch(label)
+                     and any(_COMPLETION_VALUE_COLUMN.fullmatch(later) for later in labels[i + 1:])]
+            if len(names) == 1:
+                header, header_name_column = labels, names[0]
+                continue
+            labels_of_scope = [i for i, label in enumerate(labels) if _COMPLETION_LABEL.fullmatch(label)]
+            if len(labels_of_scope) != 1:
+                continue
+            column = labels_of_scope[0]
+            if header and (column != header_name_column or len(header) != len(row)):
+                continue
+            candidates = [match for part in _completion_value_parts(row, labels, column, header)
+                          if (match := _completion_selection(row, part)) is not None]
+            if len(candidates) != 1:
+                continue
+            (deadline, spans), = candidates
+            selections = [_selection(block_id, value, row=row_number, column=col) for col, value in [(column, row[column]), *spans]]
+            original_clause = "".join(value for _, value in spans)
+            yield _candidate("business_completion_deadline", selections,
+                {"basis": "hard_business", "criterion": f"{_display(row[column])}：{_display(original_clause)}",
+                 "criterion_terms": [row[column], deadline["finish"]], "row_anchor": {"block_id": block_id, "row": row_number},
+                 "completion_deadline": deadline,
+                 "action": "按原件核对工期响应和进度安排的起算事件、持续期限及完工或验收条件。"})
+
+
+def covers_completion_deadline(deadline, evidence):
+    return all(any(match_grounded_span_normalized(_normalized(value), boundary) for value in evidence)
+               for boundary in deadline.values())
 
 
 def _selection(block_id, quote, *, row=None, column=None):
@@ -698,12 +821,12 @@ def _hard_business(blocks, scope, indexed, landed, allowed, margins):
                 yield _business_candidate(kind, [_selection(block_id, text)])
 
 
-def scan_high_risk_sources(blocks, scope, indexed, landed, *, hard_business_scope=None, safe_skips=(),
-                           source_excluded=()) -> list[StructuredRisk]:
+def scan_high_risk_sources(blocks, scope, indexed, landed, *, hard_business_scope=None, completion_table_scope=(),
+                           safe_skips=(), source_excluded=()) -> list[StructuredRisk]:
     """Return source selections for grounding and placement comparison by N3."""
     margins = set(safe_skips or ())
     allowed = hard_business_scope if hard_business_scope is not None else scope
     qualification = (item for key in scope if key not in margins and blocks[key]["kind"] == "table"
                      and blocks[key].get("origin", "native") == "native" for item in _qual_rows(blocks[key]))
     return [*_gate_lists(blocks, scope, margins), *_scoring_rows(blocks, scope, margins, source_excluded), *qualification,
-            *_hard_business(blocks, scope, indexed, landed, allowed, margins)]
+            *_completion_rows(blocks, completion_table_scope, margins), *_hard_business(blocks, scope, indexed, landed, allowed, margins)]

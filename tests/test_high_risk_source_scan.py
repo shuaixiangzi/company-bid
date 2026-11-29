@@ -1,5 +1,7 @@
-from company_bid.high_risk_audit import HighRiskChecklistItem, _ground_item
-from company_bid.high_risk_source_scan import scan_high_risk_sources
+import pytest
+
+from company_bid.high_risk_audit import HighRiskChecklistItem, _ground_item, _SourceChecklistItem
+from company_bid.high_risk_source_scan import completion_business_tables, scan_high_risk_sources
 
 
 def _blocks(*parts):
@@ -100,6 +102,72 @@ def test_hard_business_only_uses_frozen_selected_or_l3_cited_source():
         "disqualification_gate", "quotation_or_price_cap", "quotation_or_price_cap", "signing_or_authorization",
         "disqualification_gate", "disqualification_gate",
     ]
+@pytest.mark.parametrize(("rows", "deadline", "columns"), [
+    ([["序号", "条款名称", "说明", "", "", ""],
+      ["3", "完工期", "合同生效后", "17", "日历日内", "完成交工验收。"]],
+     {"trigger": "合同生效后", "duration": "17日历日", "finish": "完成交工验收"}, [1, 2, 3, 4, 5]),
+    ([["项目", "起算条件", "时长", "完成要求"],
+      ["履约期限", "自接到开工通知书之日起", "12个工作日", "内完成全部施工并通过竣工验收。"]],
+     {"trigger": "自接到开工通知书之日起", "duration": "12个工作日", "finish": "完成全部施工并通过竣工验收"}, [0, 1, 2, 3]),
+    ([["工程工期", "自合同签署之日起，工期不得超过四十日历天，完成项目交付。"]],
+     {"trigger": "自合同签署之日起", "duration": "四十日历天", "finish": "完成项目交付"}, [0, 1]),
+])
+def test_tender_business_completion_rows_keep_same_row_trigger_duration_and_finish(rows, deadline, columns):
+    blocks = _blocks(("business", "二、商务条件"), ("timetable", rows))
+    allowed = set(completion_business_tables(blocks, blocks, "采购项目需求"))
+    result = scan_high_risk_sources(blocks, {}, {}, {}, completion_table_scope=allowed)
+    completed, = result
+    assert completed.metadata["completion_deadline"] == deadline
+    assert [span["column"] for span in completed.item["source_spans"]] == columns
+    assert {span["row"] for span in completed.item["source_spans"]} == {len(rows) - 1}
+    assert completed.item["risk_type"] == "business_completion_deadline"
+    grounded, warnings = _ground_item(_SourceChecklistItem.model_validate(completed.item), blocks, allowed,
+                                     exact_selection=True)
+    assert not warnings
+    assert [location["quote"] for location in grounded["locations"]] == [span["quote"] for span in completed.item["source_spans"]]
+
+
+@pytest.mark.parametrize("rows", [
+    [["质保期", "自合同生效后12个月内完成验收。"]],
+    [["工期", "合同解除后14日历日内办理交付。"]],
+    [["工期", "14日历日内完成施工。"]],
+    [["服务地址", "自合同签订之日起14日历日内完成施工。"]],
+    [["项目", "说明", "数量", "备注"], ["工期", "自合同生效后", "17", "日历日内完工。"]],
+    [["项目", "说明", "", "", ""], ["工期", "自合同生效后", "1", "7", "日历日内完工。"]],
+    [["项目", "说明"], ["工期", "自合同生效后14日历日内办理开工许可证。"]],
+    [["工期", "合同生效后17日历日内完工或20日历日内完成验收。"]],
+    [["工期", "自开工或合同生效后17日历日内完工。"]],
+    [["项目", "起算事件", "工期", "备选工期", "完成要求"],
+     ["工期", "合同生效后", "17日历日", "20日历日", "内完工。"]],
+])
+def test_completion_row_rejects_wrong_role_trigger_quantity_and_endpoint(rows):
+    blocks = _blocks(("timetable", rows))
+    assert not scan_high_risk_sources(blocks, {}, {}, {}, completion_table_scope={"timetable"})
+
+
+def test_business_heading_does_not_extend_to_technical_or_contract_sections_or_ocr_rows():
+    row = [["完工期", "自合同生效后14个工作日内完成竣工验收。"]]
+    blocks = _blocks(("unlabelled", row), ("opening", "I 商务需求"), ("business", row), ("ocr-grid", row),
+                     ("technical-heading", "Ⅱ 技术要求"), ("technical", row), ("template-heading", "三、采购合同范本"),
+                     ("template", row))
+    blocks["ocr-grid"]["origin"] = "ocr"
+    allowed = set(completion_business_tables(blocks, blocks, "采购项目需求"))
+    assert allowed == {"business"}
+    candidate, = scan_high_risk_sources(blocks, {}, {}, {}, completion_table_scope=allowed)
+    assert candidate.metadata["row_anchor"] == {"block_id": "business", "row": 0}
+
+
+def test_completion_does_not_suppress_a_separate_explicit_gate_in_the_same_row():
+    details = "合同生效后17日历日内完成竣工验收；逾期递交响应文件的按无效响应处理。"
+    blocks = _blocks(("time", [["工期", details]]))
+    index = {"R": ({"text": details}, {("time", 0, 1): [(0, len(details))]})}
+    findings = scan_high_risk_sources(blocks, {}, index, {"R": [{"kind": "review_action"}]},
+                                      hard_business_scope={"time"}, completion_table_scope={"time"})
+    assert [entry.item["risk_type"] for entry in findings] == ["business_completion_deadline", "disqualification_gate"]
+    assert "无效响应" not in findings[0].metadata["criterion"]
+    assert "无效响应" in findings[1].metadata["criterion"]
+
+
 def test_long_scoring_rule_retains_zero_points_lookup_date_and_no_proof_action():
     notes = "平台供评审人员查看纳入本次评价范围的登记结果。" * 7
     blocks = _blocks(("scores", [["评分项", "分值", "评分标准"], ["登记记录", "4",

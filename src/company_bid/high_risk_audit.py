@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .document_map import DocumentMapV1
 from .grounding import _compact as _compact_with_offsets, match_grounded_span_normalized
-from .high_risk_source_scan import covers_submission, native_evaluation_scope, scan_high_risk_sources
+from .high_risk_source_scan import (completion_business_tables, covers_completion_deadline, covers_submission,
+                                    native_evaluation_scope, scan_high_risk_sources)
 from .source_item_review import _citation_ranges
 from .storage import digest
 
@@ -56,6 +57,10 @@ class HighRiskChecklistItem(_Strict):
     source_block_ids: list[str] = Field(min_length=1, max_length=24)
     source_spans: list[AuditSourceSelection] = Field(min_length=1, max_length=48)
     key_constraints: list[str] = Field(max_length=48)
+
+
+class _SourceChecklistItem(HighRiskChecklistItem):
+    risk_type: RiskType | Literal["business_completion_deadline"]
 
 
 class _Checklist(_Strict):
@@ -149,7 +154,7 @@ def _bid_business_zone(zone, zone_blocks, blocks):
         _BID_BUSINESS_RISK.search(_compact(blocks[key].get("text", ""))) for key in zone_blocks))
 
 
-def _scope(blocks, document_map, *, safe_skips=None, hard_business_scope=None):
+def _scope(blocks, document_map, *, safe_skips=None, hard_business_scope=None, completion_table_scope=None):
     selected, coverage_roles, excluded = {}, defaultdict(set), set(safe_skips or ())
     if document_map is not None:
         outline = _strict(DocumentMapV1, document_map)
@@ -173,6 +178,8 @@ def _scope(blocks, document_map, *, safe_skips=None, hard_business_scope=None):
                 continue
             if hard_business_scope is not None and zone.zone_role == "technical_spec":
                 hard_business_scope.update(block_id for block_id in zone_blocks if block_id not in illustrated)
+            if completion_table_scope is not None and zone.zone_role in {"technical_spec", "notice_or_bidder_info", "contract_terms"}:
+                completion_table_scope.update(completion_business_tables(blocks, zone_blocks, zone.title))
             if not zone.is_high_risk_audit_scope and zone.zone_role not in _RISK_ZONE_ROLES:
                 continue
             for block_id in zone_blocks:
@@ -201,6 +208,10 @@ def _scope(blocks, document_map, *, safe_skips=None, hard_business_scope=None):
     if hard_business_scope is not None:
         hard_business_scope.update(selected)
         hard_business_scope.difference_update(excluded)
+    if completion_table_scope is not None:
+        completion_table_scope.difference_update(excluded)
+        if hard_business_scope is not None:
+            completion_table_scope.intersection_update(hard_business_scope)
     return {block_id: selected[block_id] for block_id in blocks if block_id in selected}, bool(fallback_sources), excluded
 
 
@@ -598,6 +609,7 @@ def _compatible_placement(item, requirement, placements, *, ranges=None):
     wide_citation = bool(table_ids and ranges is not None and _cites_multiple_rows(requirement, ranges, table_ids))
     row_topic = bool(table_ids and item["risk_type"] in _ROW_RISKS and (independent_scoring_row or wide_citation))
     terms = (gate_term,) if gate_term else _row_placement_terms(item) if row_topic else ()
+    completion_deadline = structured.get("completion_deadline")
     whole_requirement = _topic_text(requirement["text"]) if wide_citation or gate_term else ""
     if gate_term and len(whole_requirement) <= len(gate_term) + 8:
         whole_requirement = ""
@@ -609,6 +621,8 @@ def _compatible_placement(item, requirement, placements, *, ranges=None):
         if item["risk_type"] == "disqualification_gate" and not covers_submission(
             " ".join(location["clause_quote"] for location in item["locations"]), evidence,
         ):
+            continue
+        if completion_deadline and not covers_completion_deadline(completion_deadline, evidence):
             continue
         if placement["kind"] == "issue" and not _issue_addresses_item(
             item, evidence, terms or (_row_placement_terms(item) if wide_citation else ()),
@@ -714,6 +728,7 @@ def _verify(ctx, call_json, results, indexed, planned, landed, limit):
 
 _ACTION = {
     "disqualification_gate": "逐项比对原文否决条件与标书及递交资料，确认每个前提均有明确处理。",
+    "business_completion_deadline": "按原件核对工期响应和进度安排的起算事件、持续期限及完工或验收条件。",
     "qualification_requirement": "核对原件资格条件、对应证明和实际适用范围，确认标书中有明确落点。",
     "scoring_criterion": "按原表逐项核对评分条件、分值和响应位置，处理尚未覆盖的条件。",
     "quotation_or_price_cap": "核对原文限价、计价范围与单位，并核对最终报价表。",
@@ -741,11 +756,13 @@ def _findings(items):
     return findings
 
 
-def _grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, safe_skips, excluded, rejected, warnings):
+def _grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, completion_table_scope, safe_skips, excluded,
+                          rejected, warnings):
     candidates = scan_high_risk_sources(blocks, scope, indexed, landed, hard_business_scope=hard_business_scope,
-                                        safe_skips=safe_skips or (), source_excluded=excluded)
+                                        completion_table_scope=completion_table_scope, safe_skips=safe_skips or (),
+                                        source_excluded=excluded)
     for candidate in candidates:
-        value = _strict(HighRiskChecklistItem, candidate.item)
+        value = _strict(_SourceChecklistItem, candidate.item)
         basis = candidate.metadata["basis"]
         allowed = hard_business_scope if basis == "hard_business" else scope
         try:
@@ -800,9 +817,9 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     """Audit frozen tender requirements after deriving an independent source checklist."""
     _require(type(concurrency) is int and 1 <= concurrency <= MAX_EXTRACT_CALLS, "HIGH_RISK_AUDIT_CONCURRENCY_INVALID")
     blocks = _index_source(parsed)
-    hard_business_scope = set()
+    hard_business_scope, completion_table_scope = set(), set()
     scope, scope_fallback, excluded = _scope(blocks, document_map, safe_skips=safe_skips,
-                                             hard_business_scope=hard_business_scope)
+                                             hard_business_scope=hard_business_scope, completion_table_scope=completion_table_scope)
     options = getattr(call_json, "options", {})
     raw_limit = options.get("max_input_chars", _DEFAULT_INPUT_LIMIT)
     _require(type(raw_limit) is int and 0 < raw_limit <= 100000, "HIGH_RISK_AUDIT_INPUT_LIMIT_INVALID")
@@ -813,7 +830,8 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     input_data = {"producer_version": AUDIT_VERSION, "coverage_policy": _COVERAGE_POLICY, "source_sha256": digest(parsed),
                   "map_sha256": digest(document_map), "requirements_sha256": digest(requirements),
                   "plan_sha256": digest(plan), "mode": mode, "verify": bool(verify and call_json),
-                  "scope_sha256": digest([scope, sorted(hard_business_scope), sorted(excluded), sorted(safe_skips or ())]),
+                  "scope_sha256": digest([scope, sorted(hard_business_scope), sorted(completion_table_scope),
+                                          sorted(excluded), sorted(safe_skips or ())]),
                   "annotation_sha256": digest(annotations.model_dump(mode="json")) if annotations else None,
                   "request_sha256s": [digest(payload) for payload in requests]}
 
@@ -827,8 +845,8 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
             items = _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings, concurrency=concurrency)
         else:
             items = _located_items(_fallback_items(blocks, scope), blocks, scope)
-        structured = list(_grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, safe_skips,
-                                               excluded, rejected, warnings))
+        structured = list(_grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, completion_table_scope,
+                                              safe_skips, excluded, rejected, warnings))
         combined = _merge_source_passes(items, structured)
         ordered = sorted(combined, key=lambda item: (blocks[item["source_block_ids"][0]]["ordinal"],
                          item["locations"][0]["row"] or 0, item["locations"][0]["start_char"], item["risk_type"]))
