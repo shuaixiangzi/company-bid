@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from decimal import Decimal
 import json
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import PurePosixPath
 import re
 from threading import Lock
 
 from ..chain_purpose import DEFAULT_AUTOMATIC_CHAIN
+from ..frozen_artifacts import FrozenArtifactBindingError, checkpoint_owner, frozen_artifact_paths, frozen_sources
 from ..provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ProviderFailure
 from ..runtime import ProviderBudgetLedgerError, call_budget_summary
 from ..storage import ArtifactIntegrityError, digest
@@ -126,52 +127,17 @@ def _recorded_success(evidence, node_key):
     return "validation-" + suffix in names and "failure-" + suffix not in names
 
 
-def _frozen_artifacts(frozen, owner):
-    refs = {}
-    artifact_ids = set()
-    for ref in frozen["source_artifacts"]:
-        artifact_id, relative = ref["artifact_id"], ref["path"]
-        _require(re.fullmatch(r"[0-9a-f]{32}", artifact_id)
-                 and re.fullmatch(rf"runs/{owner}/artifacts/{artifact_id}-[A-Za-z0-9_.-]{{1,64}}", relative)
-                 and artifact_id not in artifact_ids, "source_artifact_identity")
-        artifact_ids.add(artifact_id)
-        refs[PurePosixPath(relative).parts] = ref
-
-    # A restored store can have a different root. The N0 checkpoint binds a
-    # complete inventory written under a single root, with exact run-relative
-    # paths. Treat the recorded paths only as data and read via the active store.
-    roots, used, paths = set(), set(), {}
-    manifest = frozen["manifest"]
-    for item in (*manifest["sources"], *manifest["attachments"]):
-        recorded = item["path"]
-        windows_path = PureWindowsPath(recorded)
-        path = windows_path if windows_path.drive else PurePosixPath(recorded)
-        relative = path.parts[-4:]
-        _require(path.is_absolute() and ".." not in path.parts and len(path.parts) > 4
-                 and relative in refs, "source_artifact_path")
-        ref = refs[relative]
-        _require(item["sha256"] == ref["sha256"], "source_artifact_hash")
-        roots.add(str(path.parents[3]))
-        used.add(relative)
-        paths[recorded] = ref
-    _require(len(roots) == 1 and used == refs.keys(), "source_artifact_inventory")
-    return paths
-
-
 def _scope(store, state, node_key):
     record = _node(state, "N0")
-    owner = record["output_ref"]["path"].split("/")[1]
-    inherited = record.get("reused_from_run_id")
-    _require(re.fullmatch(r"[0-9a-f]{32}", owner)
-             and (owner == state["run_id"] if inherited is None else
-                  inherited == state["parent_run_id"]
-                  and record["reused_from_artifact_id"] == record["output_ref"]["artifact_id"]),
-             "source_checkpoint_owner")
-    frozen = _checkpoint(store, record, owner, "N0")["data"]
-    manifest = frozen["manifest"]
-    sources = {source["source_id"]: source for source in manifest["sources"]}
+    try:
+        owner = checkpoint_owner(record, state)
+        frozen = _checkpoint(store, record, owner, "N0")["data"]
+        manifest = frozen["manifest"]
+        sources = frozen_sources(manifest)
+        artifacts = frozen_artifact_paths(frozen, owner)
+    except FrozenArtifactBindingError as exc:
+        raise _EvidenceMismatch(exc.evidence) from exc
     roles = dict(manifest["source_roles"])
-    _require(len(sources) == len(manifest["sources"]) and sources.keys() == roles.keys(), "source_identity")
     if node_key == "N4":
         plan = _node(state, "N3")
         plan_owner = plan["output_ref"]["path"].split("/")[1]
@@ -181,7 +147,7 @@ def _scope(store, state, node_key):
             if source_id not in sources:
                 sources[source_id] = source
                 roles[source_id] = "n3_prepared_scope"
-    return _primary_scope(frozen), (sources, roles, _frozen_artifacts(frozen, owner), manifest)
+    return _primary_scope(frozen), (sources, roles, artifacts, manifest)
 
 
 def _source_ids(value, source_ids, result):

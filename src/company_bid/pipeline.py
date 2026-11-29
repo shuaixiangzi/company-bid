@@ -59,7 +59,7 @@ def _version(*names: str, legacy_sources: bool = False) -> str:
                     "reading.py": ("pdf_table_geometry.py", "pdf_text_lines.py"),
                     "ocr.py": ("tender_deepseek_ocr.py", "reading_source_review.py"),
                     "tender_deepseek_ocr.py": ("material_deepseek_ocr.py", "material_ocr_quality.py", "material_ocr_budget.py", "tender_ocr_replay.py"),
-                    "tender_ocr_replay.py": ("material_ocr_replay.py",),
+                    "tender_ocr_replay.py": ("material_ocr_replay.py", "frozen_artifacts.py"),
                     "reading_source_review.py": ("reading_review_origin.py",),
                     "reading_review_origin.py": ("tender_ocr_replay.py", "material_ocr_quality.py"),
                     "chain.py": ("chain_purpose.py",),

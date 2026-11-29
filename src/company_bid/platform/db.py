@@ -366,7 +366,7 @@ class Database:
             if origin is None:
                 return None
             if origin["status"] not in {"succeeded", "failed", "paused_debug"}:
-                return origin["state_ref"], None
+                return origin["state_ref"], None, None
             transport = connection.execute("""SELECT n.fencing_token
                 FROM provider_call_attempts p JOIN node_attempts n
                 ON n.run_id = p.run_id AND n.attempt_id = p.node_attempt_id
@@ -374,8 +374,18 @@ class Database:
                 AND p.call_kind = 'ocr' AND p.simulated = false AND n.node_key = 'N1'
                 AND p.transport_status = 'response_received'""", (run_id, call_id)).fetchone()
             if transport is None:
-                return origin["state_ref"], None
-            return origin["state_ref"], transport["fencing_token"]
+                return origin["state_ref"], None, None
+            freeze = connection.execute("""SELECT current.artifact_run_id, current.reused_from_run_id,
+                    current.node_version, current.input_hash, current.output_hash,
+                    jsonb_build_object('artifact_id', a.artifact_id, 'path', a.path, 'sha256', a.sha256,
+                                       'size_bytes', a.size_bytes, 'media_type', a.media_type) AS output_ref
+                FROM node_checkpoints current JOIN artifacts a USING (artifact_id, project_id)
+                JOIN node_checkpoints original ON original.project_id = current.project_id
+                     AND original.run_id = current.artifact_run_id AND original.node_key = 'N0'
+                     AND original.artifact_id = current.artifact_id AND original.reused_from_run_id IS NULL
+                WHERE current.project_id = %s AND current.run_id = %s AND current.node_key = 'N0'""",
+                (claim.project_id, run_id)).fetchone()
+            return origin["state_ref"], transport["fencing_token"], (origin, freeze)
 
     @staticmethod
     def _replay(connection, actor_id, project_id, idempotency_key, request_hash):

@@ -5,8 +5,10 @@ from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES
+from .frozen_artifacts import FrozenArtifactBindingError, checkpoint_owner, frozen_artifact_paths, frozen_sources
 from . import material_deepseek_ocr as official
 from .material_ocr_budget import _prior_tender_reservation
 from .material_ocr_replay import _OCROrigin, _request_body
@@ -151,7 +153,7 @@ class _PlatformTenderOrigin(_TenderOrigin):
     def __init__(self, store, pointer, row):
         from .tender_deepseek_ocr import validate_options
 
-        snapshot, token = row
+        snapshot, token, (registration, freeze) = row
         run_id = pointer["run_id"]
         self.store, self.root, self.run_id = store, store.root, run_id
         self.directory = self.root / "runs" / run_id / "attempts" / str(token)
@@ -160,6 +162,7 @@ class _PlatformTenderOrigin(_TenderOrigin):
         self.state = store._load_snapshot(run_id, snapshot)
         self.evidence[snapshot["path"]] = store.read_bytes(snapshot)
         self.snapshot = snapshot
+        self.freeze = freeze
         config = self.state["execution_config"]
         _require(self.state["status"] in {"succeeded", "failed", "paused_debug"}
                  and self.state.get("artifact_scope", "standard") == "standard"
@@ -167,10 +170,62 @@ class _PlatformTenderOrigin(_TenderOrigin):
                  and _same(self.state["observability"], {"trace_status": "captured", "capture_status": "captured"})
                  and _same(config, {"pipeline": "automatic", "run_purpose": DEFAULT_AUTOMATIC_CHAIN,
                                     "platform_model_backend": "deepseek"}), "SOURCE_DIAGNOSTICS_INVALID")
+        _require(_same(registration, {"run_id": run_id, "project_id": store.claim.project_id,
+                                     **{key: self.state[key] for key in ("parent_run_id", "initial_input_hash",
+                                         "node_manifest", "config_hash", "status")}}),
+                 "SOURCE_FREEZE_INVALID")
         self.config, self.options = validate_options(config["ocr"])
         self.fingerprint = official.engine_fingerprint(self.options)
         _require(self.config.recorded_targets is None, "ACTUAL_CALL_REQUIRED")
         self.events, self.spans = self._rows("events.jsonl"), self._rows("spans.jsonl")
+
+    def _owned_path(self, ref, owner):
+        artifact_id = ref["artifact_id"]
+        relative = ref["path"]
+        _require(re.fullmatch(r"[0-9a-f]{32}", artifact_id)
+                 and re.fullmatch(rf"runs/{owner}/artifacts/{artifact_id}-[A-Za-z0-9_.-]{{1,64}}", relative)
+                 and self.store.resolve(relative) == self.root / relative, "SOURCE_REFERENCE_INVALID")
+
+    def artifact(self, ref):
+        owner = self.freeze["artifact_run_id"] if self.freeze is not None and ref == self.freeze["output_ref"] else self.run_id
+        self._owned_path(ref, owner)
+        return super().artifact(ref)
+
+    def binary(self, ref):
+        self._owned_path(ref, self.run_id)
+        return super().binary(ref)
+
+    def source(self, identity, source_path):
+        node = self.node("N0")
+        manifest_node = _one((item for item in self.state["node_manifest"] if item["key"] == "N0"),
+                             "SOURCE_FREEZE_INVALID")
+        try:
+            owner = checkpoint_owner(node, self.state)
+            _require(self.freeze is not None and node["status"] == "succeeded"
+                     and node["input_hash"] == self.state["initial_input_hash"]
+                     and node["version"] == manifest_node["version"]
+                     and _same(self.freeze, {"artifact_run_id": owner, "reused_from_run_id": node.get("reused_from_run_id"),
+                         "node_version": node["version"], "input_hash": node["input_hash"],
+                         "output_hash": node["output_hash"], "output_ref": node["output_ref"]}), "SOURCE_FREEZE_INVALID")
+            checkpoint = self.checkpoint(node, "N0")
+            _require(checkpoint["run_id"] == owner, "SOURCE_FREEZE_INVALID")
+            frozen = checkpoint["data"]
+            manifest = frozen["manifest"]
+            sources = frozen_sources(manifest)
+            refs = frozen_artifact_paths(frozen, owner)
+        except FrozenArtifactBindingError as exc:
+            raise ProviderFailure("OCR_REPLAY_SOURCE_FREEZE_INVALID") from exc
+
+        source = sources.get(identity["source_id"])
+        ref = refs.get(source_path)
+        _require(manifest["project"]["project_id"] == self.store.claim.project_id
+                 and source is not None and ref is not None
+                 and _same(source, {"path": source_path, "sha256": identity["source_sha256"]})
+                 and ref["sha256"] == identity["source_sha256"], "SOURCE_FREEZE_INVALID")
+        self._owned_path(ref, owner)
+        self.store.read_bytes(ref)
+        self.source_refs.append(ref)
+        return ref
 
     def unchanged(self):
         _require(self.store.db.state_ref(self.run_id) == self.snapshot, "SOURCE_CHANGED")

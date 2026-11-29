@@ -1,4 +1,5 @@
 import json
+from shutil import copytree
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -18,10 +19,12 @@ from test_tender_deepseek_ocr import KEY, options, payload, region, stub, target
 
 
 def chain(root, path, config, *, diagnostic=True, platform=False):
-    def freeze(ctx, _):
+    def freeze(ctx, initial):
         ref = ctx.store_bytes("original-source" + path.suffix, path.read_bytes())
         doc = {**source(path), "path": str(ctx.executor.store.resolve(ref["path"]))}
-        return {"source_artifacts": [ref], "manifest": {"sources": [doc]}}
+        manifest = {"sources": [doc], "source_roles": {doc["source_id"]: "tender"}, "attachments": [],
+                    "project": {"project_id": initial.get("project_id")}}
+        return {"source_artifacts": [ref], "manifest": manifest}
 
     def read(ctx, input_data):
         return read_documents(ctx, input_data["manifest"]["sources"], {"ocr_version": DEEPSEEK_OCR_VERSION},
@@ -54,9 +57,19 @@ def recorded_targets(ex, run_id):
     return bindings
 
 
-def execute(ex):
-    run_id = ex.create_run({})
+def execute(ex, project_id=None):
+    run_id = ex.create_run({"project_id": project_id})
     return run_id, ex.execute(run_id)
+
+
+def registered_ocr_origin(ref, token, state, project_id):
+    registration = {"project_id": project_id, **{key: state[key] for key in (
+        "run_id", "parent_run_id", "initial_input_hash", "node_manifest", "config_hash", "status")}}
+    record = state["nodes"][0]
+    freeze = {"artifact_run_id": state["run_id"], "reused_from_run_id": None,
+              "node_version": record["version"], **{key: record[key] for key in (
+                  "input_hash", "output_hash", "output_ref")}}
+    return ref, token, (registration, freeze)
 
 
 def no_http(monkeypatch):
@@ -198,6 +211,11 @@ def test_truncated_origin_cannot_receive_review_approval(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(("previous", "denied", "expected"), [
     ("ok", False, None),
+    ("relocated", False, None),
+    ("relocated_tampered", False, "OCR_REPLAY_SOURCE_INVALID"),
+    ("relocated_wrong_owner", False, "OCR_REPLAY_SOURCE_FREEZE_INVALID"),
+    ("relocated_wrong_project", False, "OCR_REPLAY_SOURCE_FREEZE_INVALID"),
+    ("relocated_wrong_parent", False, "OCR_REPLAY_SOURCE_FREEZE_INVALID"),
     ("ok", True, "OCR_PURCHASE_ALREADY_RESERVED"),
     ("malformed", False, "OCR_MARKUP_INVALID"),
     ("image_only", False, "OCR_IMAGE_ONLY_UNCONFIRMED"),
@@ -207,13 +225,14 @@ def test_truncated_origin_cannot_receive_review_approval(monkeypatch, tmp_path):
 ])
 def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp_path, previous, denied, expected):
     path = pdf(tmp_path / "scan.pdf")
+    project_id = uuid4().hex
     strict = previous.startswith("strict_")
     malformed = strict or previous == "malformed"
     image_only = previous == "image_only"
     response_text = "<｜ref｜>" if malformed else region("", "image") if image_only else region("冻结文字")
     calls = stub(monkeypatch, json_bytes(payload(response_text)))
     live = chain(tmp_path / "store", path, options(stop_on_new_call_failure=strict), diagnostic=False, platform=True)
-    old, state = execute(live)
+    old, state = execute(live, project_id)
     assert len(calls) == 1
     origin_error = ("OCR_NEW_CALL_MARKUP_INVALID" if strict else "OCR_MARKUP_INVALID" if malformed
                     else "OCR_IMAGE_ONLY_UNCONFIRMED" if image_only else None)
@@ -234,9 +253,25 @@ def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp
                         if item["name"] == "response-" + binding["call_id"])
         raw = live.store.resolve(response["raw_response_ref"]["path"])
         raw.write_bytes(raw.read_bytes() + b"x")
+    active = live.store.root
+    if previous.startswith("relocated"):
+        active = copytree(live.store.root, tmp_path / "restored")
+        n0 = live.store.read_json(state["nodes"][0]["output_ref"])["data"]
+        source_ref, = n0["source_artifacts"]
+        live.store.resolve(source_ref["path"]).unlink()
+        if previous == "relocated_tampered":
+            (active / source_ref["path"]).write_bytes(b"x" * source_ref["size_bytes"])
+    lookup = registered_ocr_origin(sealed, 1, state, project_id)
+    registration, freeze = lookup[2]
+    if previous == "relocated_wrong_owner":
+        freeze["artifact_run_id"] = uuid4().hex
+    if previous == "relocated_wrong_project":
+        registration["project_id"] = uuid4().hex
+    if previous == "relocated_wrong_parent":
+        registration["parent_run_id"] = uuid4().hex
 
     class ReplayStore(SnapshotStore):
-        claim = SimpleNamespace(project_id=uuid4().hex)
+        claim = SimpleNamespace(project_id=project_id)
         replay_tender_ocr = staticmethod(authenticate_platform_tender_ocr)
 
         def read_purchase_state(self, run_id):
@@ -245,16 +280,16 @@ def test_platform_reuse_authenticates_purchase_without_dispatch(monkeypatch, tmp
     class OriginLookup:
         def tender_ocr_origin(self, claim, run_id, call_id):
             assert (claim, run_id, call_id) == (ReplayStore.claim, old, binding["call_id"])
-            return None if denied else (sealed, 1)
+            return None if denied else lookup
 
         def state_ref(self, run_id):
             assert run_id == old
             return sealed
 
     pending_http = no_http(monkeypatch)
-    replay = chain(live.store.root, path, options(), diagnostic=False, platform=True)
-    replay.store = ReplayStore(live.store.root, OriginLookup())
-    new, result = execute(replay)
+    replay = chain(active, path, options(), diagnostic=False, platform=True)
+    replay.store = ReplayStore(active, OriginLookup())
+    new, result = execute(replay, project_id)
     assert new != old and result.get("error_code") == expected
     assert not pending_http and not result.get("call_budget")
     assert result.get("artifact_scope", "standard") == "standard"
@@ -311,7 +346,8 @@ def test_platform_claim_store_scopes_ocr_purchases_per_project(monkeypatch, tmp_
             self.checkpoint(claim, ref, state)
             for row in state.get("call_budget", {}).get("reservations", []):
                 if row.get("node_key") == "N1":
-                    self.ocr_calls[(claim.project_id, claim.run_id, row["call_id"])] = (ref, claim.fencing_token)
+                    self.ocr_calls[(claim.project_id, claim.run_id, row["call_id"])] = registered_ocr_origin(
+                        ref, claim.fencing_token, state, claim.project_id)
 
         def fail(self, claim, error_code, *, state_ref=None, state=None):
             if state_ref is not None:
@@ -324,7 +360,7 @@ def test_platform_claim_store_scopes_ocr_purchases_per_project(monkeypatch, tmp_
 
     def run_in_project(project_id):
         ex = chain(store_root, path, options(), diagnostic=False, platform=True)
-        run_id = ex.create_run({})
+        run_id = ex.create_run({"project_id": project_id})
         initial = ex.store.read_state(run_id)
         sealed = ex.store.put_json(run_id, "executor-state", initial)
         db.runs[run_id] = sealed
