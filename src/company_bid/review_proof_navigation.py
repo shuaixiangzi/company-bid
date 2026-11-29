@@ -222,11 +222,12 @@ def mounted_proof_indexes(mounted, sources):
     return indexes
 
 
-def write_mounted_proof_index(document, kind, groups, style, *, title_bookmark, image_bookmark):
+def write_mounted_proof_index(document, kind, groups, style, *, title_bookmark, image_bookmark, start_on_new_page):
     from .rendering import _field, _font, _format_table, _plain
 
     heading = _plain(document, _PROOF_INDEX_TITLES[kind], style, size=style.heading_pt[1], bold=True, keep_next=True)
-    heading.paragraph_format.page_break_before = True
+    if start_on_new_page:
+        heading.paragraph_format.page_break_before = True
     title_bookmark(heading)
     note = ("按资格和评分条款分别核对原图中的项目范围、凭证条件和日期。见《办理与诊断附录》业绩逐包核验。"
             if kind == "performance_contract" else "按招标要求核适用年度、审计意见、签署、财务报表及报告完整性。")

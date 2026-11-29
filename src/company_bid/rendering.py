@@ -2469,7 +2469,7 @@ def _index_bookmark(paragraph, number, name):
 
 
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
-                         bindings, sections, package, proof_rows, mounted_proofs, quote_values=None):
+                         bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes, proof_index_kind,
                                          requires_mounted_company_proof, write_mounted_proof_index)
     from .review_index_targets import PrescribedIndexTargets
@@ -2682,10 +2682,11 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     _font(paragraph.add_run(" 【待补】"), name=style.font_family, size=style.table_pt, color="A80000")
                 if draft and not evidence[target][-1]:
                     resolved_cells.add((spec.table_id, index, response))
-    for kind, (number, name) in index_bookmarks.items():
+    for position, (kind, (number, name)) in enumerate(index_bookmarks.items()):
         write_mounted_proof_index(document, kind, proof_indexes[kind], style,
                                   title_bookmark=lambda paragraph: _index_bookmark(paragraph, number, name),
-                                  image_bookmark=proof_bookmark)
+                                  image_bookmark=proof_bookmark,
+                                  start_on_new_page=separate_proof_indexes and position == 0)
     for paragraph, name in form_names.items():
         _index_bookmark(paragraph, next_id, name)
         next_id += 1
@@ -2838,6 +2839,10 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
     prior_partial = None
     body_sections = [section for section in package.sections if section.document_role == "response" and
                      section.render_body and section.section_id != cover_id]
+    last_section = body_sections[-1] if body_sections else None
+    ends_with_pending_items = (last_section is not None and last_section.native_format is None and
+                              not last_section.start_on_new_page and bool(last_section.blocks) and
+                              all(isinstance(block, IssueBlock) for block in last_section.blocks))
     record_samples = _bid_record_samples(body_sections, package.requirements, sources)
     written_record_samples, written_record_proofs = _written_bid_record_samples(
         body_sections, package.requirements, sources, record_samples)
@@ -2936,6 +2941,8 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
         if heading_style is None:
             for run in heading.runs:
                 run.bold = True
+        if section is last_section and ends_with_pending_items:
+            heading.paragraph_format.keep_with_next = True
         if heading_style:
             generated_headings.append((heading, section.requirement_refs, True))
             index_headings.append((section.section_id, heading, related))
@@ -2958,7 +2965,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
-                         mounted_proofs, quote_values)
+                         mounted_proofs, quote_values, separate_proof_indexes=not ends_with_pending_items)
     for _, table, spec in index_tables:
         if heights := score_heights.get(spec.table_id):
             for row, height in zip(table.rows, heights, strict=True):
