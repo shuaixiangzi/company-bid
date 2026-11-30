@@ -98,3 +98,24 @@ def test_a_normal_blank_form_is_not_treated_as_a_deviation_stance():
                                            [[TableCell(text="", issue_refs=[f"M-{index:03d}"]) for _ in range(4)]
                                             for index in range(4)]})
     assert _deviation_grid(spec, {}) is None
+
+
+def mixed_deviation_spec():
+    rows = [[TableCell(text=text) for text in ("序号", "条目号", "商务条款", "响应条款", "偏离", "说明")]]
+    rows.append([TableCell(text="1"), TableCell(text="3.2"), TableCell(text="交付期限"),
+                 TableCell(text="15 日", issue_refs=["M-901"]), TableCell(text="无偏离"),
+                 TableCell(text="")])
+    for row in range(5):
+        rows.append([TableCell(text="", issue_refs=[f"M-{902 + row * 6 + column:03d}"]) for column in range(6)])
+    return TableSpec(table_id="TABLE-MIX", section_id="S", title="5 商务条款偏离表",
+                     columns=[f"C{i + 1}" for i in range(6)], rows=rows, source_refs=["S-TENDER"],
+                     requirement_refs=["R-1"], header_from_columns=False, repeat_header_rows=1)
+
+
+def test_a_filled_deviation_row_keeps_its_own_pending_and_blank_rows_make_one_decision():
+    grid = _deviation_grid(mixed_deviation_spec(), {})
+    assert "M-901" not in grid["issue_ids"]
+    assert len(grid["issue_ids"]) == 30
+    assert grid["filled_cells"] == [(1, 3)]
+    assert grid["label"] == "商务偏离"
+

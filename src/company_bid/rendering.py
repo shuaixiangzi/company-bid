@@ -4039,14 +4039,50 @@ def _remove_issue_markers(document, issue_ids):
     return removed
 
 
+def _section_source_pairs(package, section):
+    """Frozen (path, sha256) identities behind one section's content."""
+    sources = {source.source_id: source for source in package.sources}
+    refs = {ref for block in section.blocks for ref in getattr(block, "source_refs", ())}
+    return {(sources[ref].path, sources[ref].sha256) for ref in refs
+            if ref in sources and sources[ref].kind == "tender"}
+
+
+def _issue_source_pairs(package, issue):
+    sources = {source.source_id: source for source in package.sources}
+    requirements = {item.requirement_id: item for item in package.requirements}
+    refs = {ref for rid in issue.requirement_refs if rid in requirements
+            for ref in requirements[rid].source_refs}
+    return {(sources[ref].path, sources[ref].sha256) for ref in refs
+            if ref in sources and sources[ref].kind == "tender"}
+
+
+def _fixed_cells(expected, actual):
+    """Compare only fixed cells; allow reflow and filled variable slots."""
+    expected_text = [re.sub(r"\s+", "", value) for value in expected if value and value.strip()]
+    if not expected_text:
+        return None
+    actual_text = {re.sub(r"\s+", "", value) for row in actual for value in row if value and value.strip()}
+    matched = sum(value in actual_text for value in expected_text)
+    return matched if matched == len(expected_text) else None
+
+
+def _table_block_cells(spec):
+    fixed = []
+    for row in spec.rows:
+        for cell in row:
+            if cell.text.strip() and not cell.issue_refs and not cell.fact_refs:
+                fixed.append(cell.text)
+    return fixed
+
+
 def _reconcile_section_content_issues(package, document, path):
     """Close only the section-format issue the saved Word actually answered.
 
-    A section can be projected from the original bidder outline and a sibling
-    continuation can display its heading, so the table is located from the
-    saved document heading, then matched cell-by-cell against the section's
-    own frozen source text.  A same-name table from another source, or a
-    missing table, keeps the issue.
+    Two opposite cases must stay distinguishable: a same-name table from
+    another source (same heading, shape and first column but different fixed
+    values or file hash) keeps the issue, while the target's own native table
+    or tab row paragraph closes it.  The match uses the target requirement's
+    frozen source identity plus its fixed cells, never the title alone.
     """
     candidates = [issue for issue in package.issues
                   if issue.action.startswith("补充该章节原始格式") or issue.title == "指定章节内容待补"]
@@ -4054,6 +4090,7 @@ def _reconcile_section_content_issues(package, document, path):
         return package, []
     tables = _saved_word_tables(path)
     sections = {section.section_id: section for section in package.sections}
+    requirements = {item.requirement_id: item for item in package.requirements}
     resolved, records = set(), []
     for issue in candidates:
         section = sections.get(issue.section_id)
@@ -4064,31 +4101,46 @@ def _reconcile_section_content_issues(package, document, path):
             table["heading"] == heading or heading.startswith(table["heading"]) and len(table["heading"]) >= 6)]
         if not under:
             continue
+        target_pairs = _issue_source_pairs(package, issue)
+        # The requirement itself may be a format citation whose quoted source
+        # differs from the appendix statement; accept the section's own source
+        # only when it is the same file and hash as a cited tender source.
+        section_pairs = _section_source_pairs(package, section)
+        allowed = target_pairs | section_pairs
         for table in under:
-            rows = [[_compact_text(cell) for cell in row] for row in table["rows"]]
+            actual = [[_compact_text(cell) for cell in row] for row in table["rows"]]
             for other in package.sections:
-                expected = _expected_form_rows(other)
-                if len(expected) != len(rows) or not expected:
+                pairs = _section_source_pairs(package, other)
+                if pairs and allowed and not (pairs & allowed):
                     continue
-                if len(expected[0]) != len(rows[0]):
-                    continue
-                labels_match = all(_compact_text(expect[0]) == row[0] for expect, row in zip(expected, rows))
-                if not labels_match:
-                    continue
-                sources = {source.source_id: source for source in package.sources}
-                refs = {ref for block in other.blocks for ref in getattr(block, "source_refs", ())}
-                if not any(sources[ref].kind == "tender" and sources[ref].provenance == "original"
-                           for ref in refs):
+                expected_rows = _expected_form_rows(other)
+                matched = None
+                if expected_rows and len(expected_rows) == len(actual) and all(
+                        len(expect) == len(row) for expect, row in zip(expected_rows, actual)):
+                    fixed = [value for row in expected_rows for index, value in enumerate(row)
+                             if value.strip() and (index == 0 or (index < len(row) and row[index].strip()))]
+                    matched = _fixed_cells(fixed, actual)
+                if matched is None:
+                    for block in other.blocks:
+                        if block.kind != "table":
+                            continue
+                        fixed = _table_block_cells(block.table)
+                        matched = _fixed_cells(fixed, actual) if fixed else None
+                        if matched is not None:
+                            expected_rows = block.table.rows
+                            break
+                if matched is None or matched < 3:
                     continue
                 resolved.add(issue.issue_id)
                 records.append({"issue_id": issue.issue_id, "section_id": section.section_id,
                                 "content_section_id": other.section_id, "heading": table["heading"],
-                                "row_count": len(rows), "column_count": len(rows[0]),
-                                "first_column_labels": [row[0] for row in rows]})
+                                "row_count": len(actual), "column_count": len(actual[0]),
+                                "fixed_cells_checked": matched,
+                                "first_column_labels": [row[0] for row in actual]})
                 record_decision("N6", "section_content_saved_word", issue.issue_id, "resolved",
                                 "same_source_original_table_present", section_id=section.section_id,
-                                content_section_id=other.section_id, row_count=len(rows),
-                                column_count=len(rows[0]), heading=table["heading"])
+                                content_section_id=other.section_id, row_count=len(actual),
+                                column_count=len(actual[0]), fixed_cells_checked=matched, heading=table["heading"])
                 break
             if issue.issue_id in resolved:
                 break
@@ -4100,9 +4152,6 @@ def _reconcile_section_content_issues(package, document, path):
     removed = _remove_issue_markers(document, resolved)
     if removed:
         document.save(path)
-        for ident in resolved:
-            record_decision("N6", "section_content_saved_word", ident, "marker_removed",
-                            "original_format_present_notice_removed")
     return package.model_copy(update={"issues": [issue for issue in package.issues
                                                  if issue.issue_id not in resolved]}), records
 
@@ -4117,13 +4166,21 @@ def _deviation_grid(spec, sources):
     if not any(re.fullmatch(r"\s*(?:偏离|偏差)(?:情况)?\s*", cell) for cell in header):
         return None
     start = min(spec.repeat_header_rows, len(spec.rows) - 1)
-    cells = [(row, column) for row in range(start, len(spec.rows))
-             for column, cell in enumerate(spec.rows[row]) if cell.issue_refs]
-    if len(cells) < 4:
+
+    def blank(text):
+        return not re.sub(r"[\s\u3000]", "", text or "")
+
+    blank_cells, filled_cells = [], []
+    for row in range(start, len(spec.rows)):
+        if all(blank(cell.text) for cell in spec.rows[row]):
+            blank_cells.extend((row, column) for column, cell in enumerate(spec.rows[row]) if cell.issue_refs)
+        else:
+            filled_cells.extend((row, column) for column, cell in enumerate(spec.rows[row]) if cell.issue_refs)
+    if len(blank_cells) < 4:
         return None
     label = "商务偏离" if re.search(r"商务|合同", title) else "技术偏离"
-    return {"label": label, "cells": cells,
-            "issue_ids": list(dict.fromkeys(ref for row, column in cells
+    return {"label": label, "cells": blank_cells, "filled_cells": filled_cells,
+            "issue_ids": list(dict.fromkeys(ref for row, column in blank_cells
                                             for ref in spec.rows[row][column].issue_refs))}
 
 

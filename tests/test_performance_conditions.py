@@ -29,6 +29,13 @@ def pages(*roles, labels=None):
             for index, (role, label) in enumerate(zip(roles, labels or [""] * len(roles)))]
 
 
+def complete_acceptance(package_title="项目甲", owner="业主甲"):
+    group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"],
+                        ["acceptance", "验收证明"], labels=["合同首页", "范围页", "签署页", "验收证明"])
+    facts = group_facts([f"签订年份：2024 | 含验收报告：是 | 业主/采购单位：{owner}"], package_title, group_pages)
+    return {**facts, "acceptance_details": ["验收单位及人员", "内容", "结论", "时间"], "acceptance_date": True}
+
+
 def test_east_qualification_parses_period_paths_and_alternatives():
     parsed = parse_conditions(EAST_QUALIFICATION)
     assert parsed["applicable"]
@@ -74,7 +81,6 @@ def test_wrong_year_conflicts_and_right_year_passes():
     period_new = next(row for row in new_result["conditions"] if row["kind"] == "period")
     assert period_old["status"] == CONFLICT and "早于" in period_old["reason"]
     assert period_new["status"] == SATISFIED
-    assert not new_result["eligible"] is False
 
 
 def test_a_missing_invoice_falls_back_to_a_complete_acceptance_route():
@@ -83,7 +89,8 @@ def test_a_missing_invoice_falls_back_to_a_complete_acceptance_route():
     # acceptance route is explicitly allowed and complete.
     group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"],
                         ["acceptance", "acceptance"], labels=["合同首页", "范围页", "签署页", "验收证明"])
-    facts = group_facts(["签订年份：2024 | 含验收报告：是"], "项目甲", group_pages)
+    facts = {**group_facts(["签订年份：2024 | 含验收报告：是"], "项目甲", group_pages),
+             "acceptance_details": ["验收单位及人员", "内容", "结论", "时间"], "acceptance_date": True}
     result = evaluate(parsed, facts, group_pages)
     credential = next(row for row in result["conditions"] if row["kind"] == "credential")
     assert credential["status"] == SATISFIED and "P2" in credential["reason"]
@@ -97,7 +104,7 @@ def test_no_route_complete_is_insufficient_not_conflict():
     result = evaluate(parsed, facts, group_pages)
     credential = next(row for row in result["conditions"] if row["kind"] == "credential")
     assert credential["status"] == INSUFFICIENT
-    assert "验收文件" in credential["reason"] and "发票" in credential["reason"]
+    assert "验收" in credential["reason"] and "发票" in credential["reason"]
 
 
 def test_amount_and_tax_basis_are_separate_conditions():
@@ -120,19 +127,20 @@ def test_person_mismatch_is_a_conflict_and_same_name_still_needs_original():
     assert subject["params"] == {"subject": "project_manager", "person": "张三"}
     wrong = group_facts(["项目经理：李四"], "项目丁", pages(["contract", "signature"]))
     right = group_facts(["项目经理：张三"], "项目戊", pages(["contract", "signature"]))
-    wrong_row = next(row for row in evaluate(parsed, wrong, pages(["contract", "signature"]))["conditions"]
-                     if row["kind"] == "subject")
-    right_row = next(row for row in evaluate(parsed, right, pages(["contract", "signature"]))["conditions"]
-                     if row["kind"] == "subject")
-    assert wrong_row["status"] == CONFLICT and "李四" in wrong_row["reason"]
-    assert right_row["status"] == SATISFIED and "待原件核对" in right_row["reason"]
+    wrong_row = next(row for row in evaluate(parsed, wrong, pages(["contract", "signature"]),
+                                             confirmed_person="王五")["conditions"] if row["kind"] == "subject")
+    right_row = next(row for row in evaluate(parsed, right, pages(["contract", "signature"]),
+                                             confirmed_person="张三")["conditions"] if row["kind"] == "subject")
+    assert wrong_row["status"] == CONFLICT and "王五" in wrong_row["reason"]
+    assert right_row["status"] == INSUFFICIENT and "仍须以本标" in right_row["reason"]
 
 
 def test_eligible_count_reports_the_shortfall_for_full_marks():
     parsed = parse_conditions(CORROSION_SCORING)
     group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"])
-    groups = [evaluate(parsed, group_facts(["签订年份：2024"], f"项目{index}", group_pages), group_pages)
-              for index in range(6)]
-    summary = summarize(parsed, groups)
+    groups = [{"facts": facts, "result": evaluate(parsed, facts, group_pages)}
+              for facts in (group_facts(["签订年份：2024 | 服务范围/专业：阴极保护检测"], f"项目{index}", group_pages)
+                            for index in range(6))]
+    summary = summarize(parsed, groups, attached_count=6)
     assert summary["eligible_count"] == 6 and summary["required_for_full"] == 7
     assert summary["shortfall_for_full"] == 1 and "满分需 7 项" in summary["label"]

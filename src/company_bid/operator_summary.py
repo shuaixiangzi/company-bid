@@ -945,7 +945,8 @@ def pending_table_scope(slots):
 
 def pending_group_key(row):
     ids = {slot["table_id"] for slot in row["slots"]}
-    if row["slots"] and all(deviation_table(slot["table_title"]) for slot in row["slots"]):
+    if row["slots"] and all(deviation_table(slot["table_title"]) and slot.get("blank")
+                            for slot in row["slots"]):
         return row["section_id"], ("deviation", *sorted(ids)), row["severity"]
     if len(ids) == 1:
         return row["section_id"], next(iter(ids)), row["severity"], row["action"]
@@ -1002,7 +1003,7 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
         contact, _ = _WORK_INSTRUCTIONS[first["bucket"]]
         tables = _unique_values(slot["table_title"] for slot in slots)
         disposition = "待核" if first["severity"] == "warning" else "待填"
-        if tables and all(deviation_table(table) for table in tables):
+        if tables and all(deviation_table(table) for table in tables) and all(slot.get("blank") for slot in slots):
             groups[first["bucket"]].append({
                 "title": f"{deviation_label(tables)}：是否提出偏离待经办人确认",
                 "display_ids": [row["display_id"] for row in rows], "issue_ids": [row["issue_id"] for row in rows],

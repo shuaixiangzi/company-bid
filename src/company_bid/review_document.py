@@ -846,7 +846,8 @@ def _table_slot_index(section):
                                 label = field
                     for issue_id in cell.issue_refs:
                         result[issue_id].append({"table_id": table.table_id, "table_title": table.title,
-                            "row": row_number + int(table.header_from_columns), "column": column_number, "field": label})
+                            "row": row_number + int(table.header_from_columns), "column": column_number, "field": label,
+                            "blank": not re.sub(r"[\s\u3000]", "", cell.text)})
     return result
 
 
@@ -1630,7 +1631,8 @@ def _layered_details(document, package, groups, bookmarks, trace, *, cover_issue
             from .operator_summary import deviation_label, deviation_table
 
             name = "、".join(_brief(title, 30) for title in table_names if title != first["section_title"])
-            if table_names and all(deviation_table(title) for title in table_names):
+            if table_names and all(deviation_table(title) for title in table_names) and all(
+                    slot.get("blank") for slot in slots):
                 content = (f"{name + '　' if name else ''}{deviation_label(table_names)}：是否提出偏离待经办人确认"
                            f"（原表 {len(slots)} 个空白格，未确认前不代填“无偏离”）")
             else:
@@ -1648,7 +1650,7 @@ def _layered_details(document, package, groups, bookmarks, trace, *, cover_issue
         if first["issue_id"] in condition_issue_ids:
             action.text = "待核　" + first["action"]
             location.add_paragraph("来源　" + "；".join(first["locations"]))
-        elif slots and all(deviation_table(slot["table_title"]) for slot in slots):
+        elif slots and all(deviation_table(slot["table_title"]) and slot.get("blank") for slot in slots):
             action.text = ("待补　" + deviation_label(table_names) +
                            "：由经办人确认是否提出偏离；无偏离须经确认后填写并签章，本系统不代填“无偏离”。")
         else:
@@ -1902,6 +1904,34 @@ def _compact_key(value):
     return re.sub(r"[\s_－—\-()（）]+", "", str(value))
 
 
+def _source_subject_hint(source):
+    """Read the frozen parent heading of a clause (DOCX block locator only)."""
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    if source is None or source.path.suffix.lower() != ".docx" or not source.path.exists():
+        return None
+    match = re.match(r"word/document\.xml/body/block\[(\d+)\]", source.locator or "")
+    if not match:
+        return None
+    ordinal = int(match.group(1))
+    document = Document(source.path)
+    body = document.element.body
+    for index in range(min(ordinal, len(body)) - 1, max(-1, ordinal - 18), -1):
+        block = body[index]
+        if block.tag != qn("w:p"):
+            continue
+        text = "".join(node.text or "" for node in block.iter(qn("w:t")))
+        text = re.sub(r"\s+", "", text)
+        if re.match(r"^\d+(?:\.\d+)*[、.]?(?:项目经理|项目负责人)", text):
+            return "project_manager"
+        if re.match(r"^\d+(?:\.\d+)*[、.]?(?:人员要求|人员资格)", text) or "拟派项目经理" in text:
+            return "project_manager"
+        if re.match(r"^\d+(?:\.\d+)*[、.]?(?:业绩要求|资格要求)", text):
+            return "company"
+    return None
+
+
 def performance_condition_report(package, material_review_report=None):
     """Evaluate each performance clause against the same frozen proof groups.
 
@@ -1917,6 +1947,10 @@ def performance_condition_report(package, material_review_report=None):
         if kind.startswith("performance") or kind == "historical_performance_package":
             proof.setdefault(_compact_key(group.get("title", "")), group)
     attachments = _performance_condition_groups(package)
+    sources = {source.source_id: source for source in package.sources}
+    confirmed_person = next((fact.value for fact in package.facts
+                             if "拟派" in fact.label and ("负责人" in fact.label or "项目经理" in fact.label)
+                             and "历史" not in fact.label and "当前" in fact.label), None)
     report = {}
     from .performance_conditions import requirement_rows
 
@@ -1931,7 +1965,9 @@ def performance_condition_report(package, material_review_report=None):
         if (requirement.evaluation_category in {"commercial", "technical"} or requirement.category == "commercial") and not re.search(
                 r"(?:得|加|扣)\d*分|[0-9]+分|评分", requirement.text):
             continue
-        parsed = parse_conditions(requirement.text)
+        hint_source = next((sources[ref] for ref in requirement.source_refs
+                            if ref in sources and sources[ref].kind == "tender"), None)
+        parsed = parse_conditions(requirement.text, subject_hint=_source_subject_hint(hint_source))
         if not parsed["conditions"]:
             continue
         evaluations = []
@@ -1940,13 +1976,14 @@ def performance_condition_report(package, material_review_report=None):
             matched = proof.get(_compact_key(entry["title"]))
             if matched is not None and not facts.get("year"):
                 facts = group_facts(matched.get("maintained_notes", []), entry["title"], entry["pages"])
-            result = evaluate(parsed, facts, entry["pages"])
+            result = evaluate(parsed, facts, entry["pages"], confirmed_person=confirmed_person)
             evaluations.append({"group_key": key, "title": entry["title"], "facts": facts,
                                 "result": result})
         report[requirement.requirement_id] = {
             "requirement_id": requirement.requirement_id, "text": requirement.text,
             "parsed": parsed, "groups": evaluations,
-            "summary": summarize(parsed, [item["result"] for item in evaluations]),
+            "summary": summarize(parsed, [{"facts": item["facts"], "result": item["result"]}
+                                          for item in evaluations], attached_count=len(evaluations)),
         }
     return report
 

@@ -68,7 +68,7 @@ _TAX_INCLUDED = re.compile(r"(?<!不)含税|价税合计|含增值税")
 _TAX_EXCLUDED = re.compile(r"不含税|不含增值税|税前")
 
 _PERSON_SUBJECT = re.compile(
-    r"(?:项目经理|项目负责人|技术负责人|拟派(?:项目)?负责人|项目人员|主要人员)[^。；;]{0,30}?"
+    r"(?:项目经理|项目负责人|技术负责人|拟派(?:项目)?负责人|项目人员|主要人员)[^。；;]{0,45}?"
     r"(?:的|个人)?\s*(?:业绩|类似(?:项目|工程))"
 )
 _COMPANY_SUBJECT = re.compile(r"(?:响应人|投标人|供应商|企业|公司)\s*(?:的)?\s*业绩")
@@ -152,16 +152,20 @@ def requirement_rows(text: str) -> list[tuple[str, str]]:
     return _clause_rows(text)
 
 
-def parse_conditions(text: str) -> dict:
+def parse_conditions(text: str, *, subject_hint: str | None = None,
+                     scope_hint: list[str] | None = None) -> dict:
     """Parse one requirement, keeping independent scoring rows separate.
 
     A single scoring table can carry enterprise performance and project-manager
     performance as different rows with different scores.  Merging them would
     invent a count that no row states, so each row keeps its own conditions.
+    ``subject_hint`` comes from the frozen parent heading of the clause (for
+    example ``3.6.1 项目经理``) and is used only when the clause itself does not
+    name the subject.
     """
     rows = []
     for index, (label, row_text) in enumerate(_clause_rows(text)):
-        parsed = _parse_clause(row_text)
+        parsed = _parse_clause(row_text, subject_hint=subject_hint, scope_hint=scope_hint)
         if not parsed["applicable"] or not parsed["conditions"]:
             continue
         for condition in parsed["conditions"]:
@@ -178,7 +182,8 @@ def parse_conditions(text: str) -> dict:
             "original_text": text, "schema_version": PERFORMANCE_CONDITION_VERSION}
 
 
-def _parse_clause(text: str) -> dict:
+def _parse_clause(text: str, *, subject_hint: str | None = None,
+                  scope_hint: list[str] | None = None) -> dict:
     """Parse the explicit conditions of one performance clause.
 
     The returned mapping is JSON serialisable and stores the exact clause text
@@ -192,13 +197,21 @@ def _parse_clause(text: str) -> dict:
 
     subject_kind, subject_label = "company", "响应人"
     person = _PERSON_SUBJECT.search(compact)
+    topic_at = compact.find("业绩")
+    # A “项目经理” that only appears inside the credential description
+    # (“…由其担任项目经理或副经理的证明”) is not the subject of the clause.
+    person_is_subject = bool(person and (topic_at < 0 or person.start() <= topic_at))
     required_person = None
-    if person:
+    if person_is_subject:
         if match := re.search(r"(?:项目经理|项目负责人|技术负责人)\s*[：:]?\s*([\u4e00-\u9fff]{2,4}?)(?=须|应|需|具有|具备|的|，|、|。|；|负责|提供|$|\s)", compact):
-            required_person = match.group(1)
-    if person and (not _COMPANY_SUBJECT.search(compact) or person.start() < _COMPANY_SUBJECT.search(compact).start()):
+            if "担任" not in compact[max(0, match.start() - 4):match.start()]:
+                required_person = match.group(1)
+    if person_is_subject and (not _COMPANY_SUBJECT.search(compact) or person.start() < _COMPANY_SUBJECT.search(compact).start()):
         subject_kind = "project_manager"
         subject_label = person.group(0).replace(" ", "")[:24]
+    elif subject_hint == "project_manager" and not _COMPANY_SUBJECT.search(compact):
+        subject_kind = "project_manager"
+        subject_label = "拟派项目经理（上位条款）"
     conditions.append({"condition_id": "C-1", "kind": "subject", "label": f"业绩主体：{subject_label}",
                        "params": {"subject": subject_kind, "person": required_person},
                        "source_text": person.group(0) if person else "响应人业绩"})
@@ -234,7 +247,8 @@ def _parse_clause(text: str) -> dict:
     required_for_full = minimum
     score = _SCORE_INCREMENT.search(compact)
     if score and (per := float(score.group(2))) > 0 and (top := float(score.group(3))) > 0:
-        required_for_full = max(minimum, minimum + int(round(top / per)))
+        step = _number(score.group(1)) or 1
+        required_for_full = max(minimum, minimum + int((top + per - 1e-9) // per) * step)
     count_params = {"minimum": minimum, "required_for_full": required_for_full}
     if score:
         count_params.update(score_per_item=float(score.group(2)), max_score=float(score.group(3)))
@@ -255,6 +269,18 @@ def _parse_clause(text: str) -> dict:
                            "params": {"minimum_wan": float(amount.group(1)), "tax_basis": tax},
                            "source_text": amount.group(0)})
 
+    if subject_kind == "project_manager" and re.search(r"担任(?:项目)?经理或副经理|姓名在合同中不能体现", compact):
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "person_identity",
+                           "label": "项目经理身份：合同体现姓名或业主任职证明",
+                           "params": {"accepts": ["contract_shows_name", "owner_role_certificate"]},
+                           "source_text": "如姓名在合同中不能体现，须提供业主出具的其在项目中担任项目经理或副经理的盖章证明文件"})
+
+    scope_terms = _scope_terms(compact, scope_hint)
+    if scope_terms:
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "scope",
+                           "label": "业务范围：" + "或".join(scope_terms),
+                           "params": {"terms": scope_terms}, "source_text": "类似项目/同类项目"})
+
     routes = _credential_options(compact)
     if routes["options"]:
         conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "credential",
@@ -264,6 +290,19 @@ def _parse_clause(text: str) -> dict:
     return {"applicable": True, "conditions": conditions, "credential_options": routes["options"],
             "credential_relation": routes["relation"], "original_text": text,
             "schema_version": PERFORMANCE_CONDITION_VERSION}
+
+
+_SCOPE_TERMS = ("阴极保护", "阴保", "防腐巡检", "防腐层", "杂散电流", "外检测", "腐蚀控制", "管道检测", "检测", "评价", "维修", "保洁")
+
+
+def _scope_terms(text: str, hint: list[str] | None = None) -> list[str]:
+    """Explicit business scope words; a generic “类似项目” has no machine scope."""
+    if hint:
+        return list(dict.fromkeys(hint))
+    found = [term for term in _SCOPE_TERMS if term in text]
+    if any(term != "检测" and term in found for term in ("阴极保护", "阴保", "防腐巡检", "防腐层", "杂散电流", "外检测")):
+        found = [term for term in found if term != "检测"]
+    return list(dict.fromkeys(found))
 
 
 def _option_items(segment: str) -> list[str]:
@@ -281,7 +320,7 @@ def _strip_parenthetical(segment: str) -> str:
     def replace(match):
         value = match.group(0)
         return "" if len(value) > 2 and not re.search(
-            r"首|封|页|范围|签署|盖章|验收|单位|人员|内容|结论|时间", value) else value
+            r"首|封|页|范围|签署|盖章|验收|单位|人员|内容|结论|时间|张|份", value) else value
     return re.sub(r"[（(][^（）()]*[）)]", replace, segment)
 
 
@@ -290,7 +329,15 @@ def _credential_options(text: str) -> dict:
     numbered = re.split(r"(?:[（(]\s*[1-9１-９]\s*[）)]|[①-⑩])", body)
     options: list[dict] = []
     alternative = bool(_ALTERNATIVES.search(body) and re.search(r"之一|任选|择一|任一", body))
-    if len(numbered) > 1:
+    joint_marker = bool(re.search(r"同时(?:提供|提交|附)|一并(?:提供|提交|附)|(?:均|一并)(?:须|需)|缺一不可", body))
+    if len(numbered) > 1 and joint_marker:
+        segments = [_strip_parenthetical(part) for part in numbered[1:] if part.strip()]
+        items = [item for segment in segments for item in _option_items(segment)]
+        if items:
+            options.append(_option(1, list(dict.fromkeys(items)), body))
+        relation = "joint"
+        relation_label = "所需凭证须并交"
+    elif len(numbered) > 1:
         segments = [_strip_parenthetical(part) for part in numbered[1:] if part.strip()]
         for index, segment in enumerate(segments, 1):
             items = _option_items(segment)
@@ -354,10 +401,19 @@ def group_facts(notes: list[str] | tuple[str, ...], title: str, pages: list[dict
     acceptance = bool(fields.get("含验收报告") == "是" or "验收" in labels)
     notice = bool(fields.get("含中标通知书") == "是" or "通知书" in labels)
     invoice = bool(fields.get("含发票") == "是" or "发票" in labels)
+    invoice_count = 0
+    if raw_count := fields.get("发票张数"):
+        if match := re.search(r"\d+", raw_count):
+            invoice_count = int(match.group(0))
+    acceptance_details = [label for label in ("验收单位及人员", "内容", "结论", "时间")
+                          if f"验收{label}" in labels or label == "内容" and "验收内容" in labels]
+    acceptance_date = bool(re.search(r"验收(?:时间|日期)[：:]", labels) or fields.get("验收日期"))
     return {"year": year, "amount_wan": amount, "tax_basis": (
         "included" if _TAX_INCLUDED.search(fields.get("补充说明", "")) or "含税" in str(fields.get("合同金额", "")) else
         "excluded" if _TAX_EXCLUDED.search(fields.get("补充说明", "")) else None),
         "acceptance": acceptance, "notice": notice, "invoice": invoice,
+        "invoice_count": invoice_count, "acceptance_details": acceptance_details,
+        "acceptance_date": acceptance_date,
         "person": fields.get("项目经理") or fields.get("人员姓名") or fields.get("项目负责人"),
         "roles": roles, "labels": labels, "fields": fields, "title": title,
         "scope": fields.get("服务范围/专业", ""), "owner": fields.get("业主/采购单位", "")}
@@ -394,7 +450,8 @@ def _result(condition: dict, status: str, reason: str, evidence: list[dict]) -> 
             "reason": reason, "evidence": evidence}
 
 
-def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: int | None = None) -> dict:
+def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: int | None = None,
+             confirmed_person: str | None = None) -> dict:
     """Evaluate parsed conditions for one source-bound proof group."""
     multi = len(parsed.get("rows", ())) > 1
     results: list[dict] = []
@@ -419,17 +476,29 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
         if kind == "subject":
             required = condition["params"]["subject"]
             required_person = condition["params"].get("person")
-            person = facts.get("person")
             if required == "project_manager":
-                if person and required_person and person != required_person:
-                    status, reason = CONFLICT, f"历史材料载明人员 {person}，本条要求 {required_person} 的个人业绩。"
-                elif person:
-                    status, reason = SATISFIED, f"历史材料载明人员 {person} 与本条要求一致，任职关系待原件核对。"
+                if not confirmed_person:
+                    status, reason = INSUFFICIENT, ("本条属于拟派项目经理的业绩；本标尚未确认拟派人及任职证明。"
+                                                    + (f"条款载明 {required_person}。" if required_person else ""))
+                elif required_person and required_person != confirmed_person:
+                    status, reason = CONFLICT, f"本条要求 {required_person} 的个人业绩；本标拟派人为 {confirmed_person}。"
+                elif facts.get("person") and facts["person"] != confirmed_person:
+                    status, reason = CONFLICT, (f"历史材料载明人员 {facts['person']}；"
+                                                f"本标拟派人为 {confirmed_person}，历史姓名不能替代。")
                 else:
-                    status, reason = (INSUFFICIENT,
-                                      "本条要求项目经理个人业绩；维护字段只证明单位合同，拟派人另行核对。")
+                    status, reason = INSUFFICIENT, ("本标已确认拟派人；历史合同即使出现同一姓名，"
+                                                    "仍须以本标劳动合同、社保和任职文件核对。")
             else:
                 status, reason = SATISFIED, "本组为响应人合同业绩，主体按合同当事人核对。"
+        elif kind == "person_identity":
+            shown = bool(facts.get("person")) or "姓名" in str(facts.get("labels", ""))
+            owner_certificate = bool(re.search(r"任职|担任|副经理|业主证明", str(facts.get("labels", ""))))
+            if shown and owner_certificate:
+                status, reason = SATISFIED, "合同姓名与业主任职证明均有线索，仍待翻图核对签章。"
+            elif shown:
+                status, reason = INSUFFICIENT, "合同可读姓名，但业主任职证明未单独定位；如合同姓名不能体现须补该证明。"
+            else:
+                status, reason = INSUFFICIENT, "合同未体现项目经理姓名，且未定位业主出具的任职证明。"
         elif kind == "period":
             start = condition["params"].get("start")
             basis = condition["params"].get("basis") or ["contract_signature"]
@@ -465,6 +534,16 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
             else:
                 status, reason = SATISFIED, f"维护合同金额 {amount} 万元不低于 {required} 万元" + (
                     "（含税口径）" if tax == "included" else "")
+        elif kind == "scope":
+            terms = condition["params"]["terms"]
+            haystack = " ".join(str(facts.get(key, "")) for key in ("scope", "labels", "title"))
+            matched = [term for term in terms if term in haystack]
+            if matched:
+                status, reason = SATISFIED, "维护业务范围含" + "、".join(matched) + "，项目内容仍待翻图核对。"
+            elif re.search(r"保洁|物业|绿化|家政", haystack) and not re.search(r"阴极保护|阴保|防腐|检测|评价", haystack):
+                status, reason = CONFLICT, f"材料业务范围为保洁类，不属于本条要求的{'、'.join(terms)}。"
+            else:
+                status, reason = INSUFFICIENT, "材料未载明与本条一致的业务范围。"
         elif kind == "credential":
             status, reason, evidence = _credential(condition, facts, pages)
         else:
@@ -491,14 +570,23 @@ def _credential(condition: dict, facts: dict, pages: list[dict]) -> tuple[str, s
                     missing.append({"contract_cover": "合同首页", "contract_scope": "范围页",
                                     "contract_signature": "签署页"}[item])
             elif item == "acceptance":
+                checks = option.get("acceptance_checks") or ["验收单位及人员", "内容", "结论", "时间"]
+                details = list(facts.get("acceptance_details") or ())
                 if not facts.get("acceptance"):
                     missing.append("验收文件")
+                else:
+                    absent = [label for label in checks if label not in details]
+                    if absent:
+                        missing.append("验收内容（" + "、".join(absent) + "）")
+                    if not facts.get("acceptance_date"):
+                        missing.append("验收日期")
             elif item == "notice":
                 if not facts.get("notice"):
                     missing.append("中标通知书")
             elif item == "invoice":
-                if not facts.get("invoice"):
-                    missing.append("发票")
+                need = option.get("minimum_invoice_count") or 1
+                if (facts.get("invoice_count") or (1 if facts.get("invoice") else 0)) < need:
+                    missing.append(f"发票{need}张" if need > 1 else "发票")
             elif item == "order":
                 if not any("order" in page.get("roles", ()) for page in pages):
                     missing.append("订单")
@@ -529,27 +617,51 @@ def _credential(condition: dict, facts: dict, pages: list[dict]) -> tuple[str, s
     return SATISFIED, "所需凭证已齐：" + "、".join(item["option"]["labels"]), item["evidence"]
 
 
-def summarize(parsed: dict, groups: list[dict]) -> dict:
-    """Summarise the eligible independent-project count for each scoring row."""
+def project_identity(facts: dict) -> tuple[str, str]:
+    """Stable project identity used for counting, not a display title."""
+    title = re.sub(r"[（(](?:主稿|副本|扫描件|复印件|电子版)[）)]", "", str(facts.get("title", "")))
+    title = re.sub(r"(主稿|副本|扫描件|复印件|电子版|\s)+", "", title)
+    owner = re.sub(r"(公司|分公司|厂|处|\s)+", "", str(facts.get("owner", "")))
+    return title, owner
+
+
+def deduplicate(groups: list[dict]) -> tuple[list[dict], int]:
+    """One independent project counts once even if split into several packages."""
+    seen, unique = set(), []
+    for group in groups:
+        key = project_identity(group.get("facts", {}))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(group)
+    return unique, len(groups) - len(unique)
+
+
+def summarize(parsed: dict, groups: list[dict], *, attached_count: int | None = None) -> dict:
+    """Count attached packages, countable independent projects and pending ones."""
     counts = [condition for condition in parsed.get("conditions", []) if condition["kind"] == "count"]
+    attached = attached_count if attached_count is not None else len(groups)
+    unique, duplicates = deduplicate(groups)
     if not counts:
-        return {"status": "not_determined", "eligible_count": len(groups), "required": None, "rows": []}
+        return {"status": "not_determined", "attached_count": attached, "eligible_count": 0,
+                "pending_count": len(unique), "duplicates_removed": duplicates, "required": None, "rows": []}
     per_row = []
     for count in counts:
         row_index = count.get("row_index", 0)
-        eligible = [group for group in groups if any(
-            row["row_index"] == row_index and row["eligible"] for row in group.get("rows", ()))] \
-            if groups and "rows" in groups[0] else [group for group in groups if group.get("eligible")]
+        eligible = [group for group in unique if any(
+            row["row_index"] == row_index and row["eligible"] for row in group.get("result", {}).get("rows", ()))]
         required = count["params"]["minimum"]
         full = count["params"].get("required_for_full", required)
         per_row.append({
             "status": "satisfied" if len(eligible) >= required else "insufficient",
-            "eligible_count": len(eligible), "required": required, "required_for_full": full,
+            "attached_count": attached, "eligible_count": len(eligible),
+            "pending_count": len(unique) - len(eligible), "duplicates_removed": duplicates,
+            "required": required, "required_for_full": full,
             "shortfall_for_full": max(0, full - len(eligible)),
             "row": count.get("row", ""), "row_index": row_index, "condition_id": count["condition_id"],
             "label": (f"{count.get('row', '') + '：' if count.get('row') and len(counts) > 1 else ''}"
-                      f"可计入独立项目 {len(eligible)} 项，要求至少 {required} 项" +
-                      (f"，满分需 {full} 项" if full > required else ""))})
+                      f"已附 {attached} 包，可计独立项目 {len(eligible)} 项，待核 {len(unique) - len(eligible)} 项；"
+                      f"要求至少 {required} 项" + (f"，满分需 {full} 项" if full > required else ""))})
     top = per_row[0]
     return {**top, "rows": per_row,
             "label": "；".join(row["label"] for row in per_row) if len(per_row) > 1 else top["label"]}

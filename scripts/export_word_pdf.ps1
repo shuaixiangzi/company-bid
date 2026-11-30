@@ -1,11 +1,14 @@
 param(
     [Parameter(Mandatory = $true)][string]$InputPath,
     [Parameter(Mandatory = $true)][string]$OutputPath,
-    [ValidateSet('Word', 'WPS')][string]$Engine = 'Word'
+    [ValidateSet('Word', 'WPS')][string]$Engine = 'Word',
+    [string]$RefreshCopyPath
 )
 $ErrorActionPreference = 'Stop'
 $sourcePath = (Resolve-Path -LiteralPath $InputPath).Path
 $targetPath = [IO.Path]::GetFullPath($OutputPath)
+$refreshCopyPath = if ($RefreshCopyPath) { [IO.Path]::GetFullPath($RefreshCopyPath) } else { $null }
+if ($refreshCopyPath -and [IO.File]::Exists($refreshCopyPath)) { throw 'Refresh copy already exists' }
 if ([IO.File]::Exists($targetPath)) { throw 'QA output already exists' }
 if ([IO.File]::Exists($targetPath + '.com-safety.json')) { throw 'QA safety evidence already exists' }
 if ([IO.Path]::GetExtension($sourcePath) -ne '.docx') { throw 'DOCX input required' }
@@ -297,6 +300,16 @@ try {
     $openedDocument.Fields.Update() | Out-Null
     $openedDocument.Repaginate()
     foreach ($tocItem in $openedDocument.TablesOfContents) { $tocItem.Update() }
+    if ($refreshCopyPath) {
+        $stage = 'save_refreshed_copy'
+        try { $openedDocument.SaveAs2([ref]$refreshCopyPath) }
+        catch { $openedDocument.SaveAs([ref]$refreshCopyPath) }
+        if (-not [IO.File]::Exists($refreshCopyPath)) { throw 'QA_REFRESH_COPY_NOT_CREATED' }
+        $openedDocument.Fields.Update() | Out-Null
+        $openedDocument.Repaginate()
+        foreach ($tocItem in $openedDocument.TablesOfContents) { $tocItem.Update() }
+    }
+    $stage = 'export_pdf'
     $openedDocument.ExportAsFixedFormat([ref]$targetPath, [ref]$pdfFormat)
     if (-not [IO.File]::Exists($targetPath)) { throw 'QA_PDF_NOT_CREATED' }
     $exportCompleted = $true
