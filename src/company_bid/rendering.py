@@ -40,6 +40,65 @@ class RenderingError(ValueError):
     """Input or assembly failed; no successful manifest is returned."""
 
 
+def _verify_business_action_rows(path, actions):
+    """Read the operator's actual task cells before publishing the staged checklist."""
+    if not actions:
+        return []
+    with ZipFile(path) as archive:
+        body = etree.fromstring(archive.read("word/document.xml")).find(qn("w:body"))
+
+    def cell_text(cell):
+        return "".join(run.text or "" for run in cell.iter(qn("w:t")))
+
+    def compact(text):
+        return re.sub(r"\s+", "", text)
+
+    expected = {action.action_id: action for action in actions}
+    if len(expected) != len(actions):
+        raise RenderingError("商务办理编号重复。")
+    saved = {}
+    for block, table in enumerate(body):
+        if table.tag != qn("w:tbl"):
+            continue
+        caption = table.find(f"{qn('w:tblPr')}/{qn('w:tblCaption')}")
+        if caption is None or caption.get(qn("w:val")) != "business_actions_v1":
+            continue
+        rows = table.findall(qn("w:tr"))
+        for row_index, row in enumerate(rows[1:], 1):
+            cells = [cell_text(cell) for cell in row.findall(qn("w:tc"))]
+            ident = cells[0].strip() if cells else ""
+            if len(cells) != 4 or ident not in expected or ident in saved:
+                raise RenderingError("已保存的商务办理表行数、列或编号与来源清单不符。")
+            action = expected[ident]
+            task, destination, source = map(compact, cells[1:])
+            required_task = [action.contact, action.instruction, *action.fields]
+            task_ok = all(compact(text) and compact(text) in task for text in required_task)
+            destination_ok = bool(action.destinations) and all(
+                compact(text) and compact(text) in destination for text in action.destinations)
+            source_ok = bool(compact(action.source_requirement)) and compact(action.source_requirement) in source
+            contexts_ok = all(compact(text) and compact(text) in source for text, _ in action.source_contexts)
+            locator = f"word/document.xml/body/block[{block}]/tr[{row_index}]"
+            detail = {"artifact_role": "issues_docx", "business_action_id": ident,
+                      "requirement_id": action.requirement_id, "source_refs": list(action.source_refs),
+                      "ooxml_locator": locator, "row_index_basis": "zero_based_table_row",
+                      "task_fields_present": task_ok, "destinations_present": destination_ok,
+                      "source_requirement_present": source_ok, "source_contexts_present": contexts_ok}
+            verified = task_ok and destination_ok and source_ok and contexts_ok
+            record_decision("N6", "business_action_saved_word", ident, "verified" if verified else "unverified",
+                            "saved_task_cells_match" if verified else "saved_task_cells_incomplete", **detail)
+            if not verified:
+                raise RenderingError(f"已保存的商务办理行缺少动作、位置或招标依据（{ident}）。")
+            saved[ident] = detail
+    for ident in expected.keys() - saved.keys():
+        action = expected[ident]
+        record_decision("N6", "business_action_saved_word", ident, "unverified", "saved_task_row_absent",
+                        artifact_role="issues_docx", requirement_id=action.requirement_id,
+                        source_refs=list(action.source_refs))
+    if expected.keys() != saved.keys():
+        raise RenderingError("待补清单遗漏已识别的商务办理行。")
+    return [saved[action.action_id] for action in actions]
+
+
 def _trace_word_position(document, element, rule, subject, *, text=(), bookmarks=(), **details):
     if decisions_active():
         positions = getattr(document.part, "_decision_word_positions", None)
@@ -3361,8 +3420,8 @@ def _trace_appendix(document, package, source_quote_catalog=None):
         trace(f"装配图像 SHA-256：{attachment.sha256}", size=8)
 
 
-def _render_issues(package):
-    from .review_document import mark_summary_target, task_list_catalog, write_operator_summary
+def _render_issues(package, *, business_actions=()):
+    from .review_document import mark_summary_target, task_list_catalog, write_business_actions, write_operator_summary
     from .operator_summary import build_operator_summary
     name = clean_project_name(package.project.name) or package.project.name
     title = f"{name} 待补清单"
@@ -3379,6 +3438,7 @@ def _render_issues(package):
         _font(paragraph.runs[0], name=style.font_family, color="A80000")
     _plain(document, f"项目名称：{name}", style)
     _plain(document, f"投标人：{package.company.name}", style)
+    write_business_actions(document, package, business_actions)
     if package.issues:
         location_note = ("各待补编号按下列投标正文或配套清单位置查找。" if
                          any(section.document_role == "review" for section in package.sections) else
@@ -3468,6 +3528,9 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     Pagination uses real Word fields. The caller must visually verify the
     target Word/WPS render. M1 embeds only verified PNG/JPEG attachment bytes.
     """
+    from dataclasses import asdict
+
+    from .operator_summary import project_business_actions, project_business_issue_display
     from .prescribed_self_check import project_prescribed_score_indexes
     from .source_format_rendering import issuer_quotation_projection, platform_form_display_sections
 
@@ -3482,6 +3545,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if any(path.exists() for path in targets.values()):
         raise FileExistsError("output already exists; use a new immutable result directory")
     _validate_files(package)
+    business_actions = project_business_actions(package)
+    package, historical_business_issues = project_business_issue_display(package, business_actions)
     platform_forms = ()
     platform_copies = {}
     if review_document_mode == "layered" and platform_form_handoff is not None:
@@ -3513,16 +3578,23 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             if review_document_mode == "task_list":
                 from .review_document import render_task_list
                 issues, review_index = render_task_list(package, material_review_report=material_review_report,
-                                                        glyph_maps=glyph_maps)
+                                                        glyph_maps=glyph_maps, business_actions=business_actions)
             elif review_document_mode == "layered":
                 from .review_document import render_layered_review
                 issues, appendix, review_index = render_layered_review(package, bid,
                     material_review_report=material_review_report, glyph_maps=glyph_maps,
                     high_risk_findings=high_risk_findings, audit_scope_status=audit_scope_status,
-                    format_findings=format_findings, executive_front=True, platform_form_handoff=platform_form_handoff)
+                    format_findings=format_findings, executive_front=True, platform_form_handoff=platform_form_handoff,
+                    business_actions=business_actions)
                 documents["review_appendix_docx"] = appendix
             else:
-                issues = _render_issues(package)
+                issues = _render_issues(package, business_actions=business_actions)
+            if business_actions:
+                if review_index is None:
+                    review_index = {"mode": review_document_mode, "schema_version": "review-document-index-v2"}
+                review_index["business_actions"] = [asdict(action) for action in business_actions]
+            if historical_business_issues:
+                review_index["business_issue_display_originals"] = historical_business_issues
             documents["issues_docx"] = issues
             for key, document in documents.items():
                 if diagnostic:
@@ -3530,6 +3602,9 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                 _clean_body_pagination(document)
                 document.save(staged[key])
                 _trace_saved_word(document, staged[key], key)
+            verified_actions = _verify_business_action_rows(staged["issues_docx"], business_actions)
+            if verified_actions and review_index is not None:
+                review_index["business_action_word_rows"] = verified_actions
             for key, target in targets.items():
                 with target.open("xb") as dest:
                     published.append(target)

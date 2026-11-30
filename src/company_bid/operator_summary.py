@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from .decision_trace import decisions_active, record_decision
 from .preparation_rules import manual_signing_submission
@@ -378,8 +379,14 @@ def _signing_exemption_summary(summary):
 
 
 def _quote_bound_refs(summary, text, refs):
+    return _frozen_quote_refs(summary.sources, text, refs)
+
+
+def _frozen_quote_refs(sources, text, refs):
     hashes = {sha256(value.encode()).hexdigest() for value in {text, text.replace("\r\n", "\n")}}
-    return [ref for ref in refs if summary.is_tender(ref) and hashes.intersection(_QUOTE_HASH.findall(summary.sources[ref].locator))]
+    return [ref for ref in refs if sources[ref].kind == "tender"
+            and sources[ref].provenance in {"original", "synthetic"}
+            and len(bindings := _QUOTE_HASH.findall(sources[ref].locator)) == 1 and bindings[0] in hashes]
 
 
 def _source_identity(summary, ref):
@@ -1017,3 +1024,338 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
     return {"schema_version": "operator-summary-v2", "sections": [
         {"key": key, "title": title, "items": groups[key]} for key, title in LAYERED_SECTIONS
     ], "legacy_summary": source_summary}
+
+
+@dataclass(frozen=True)
+class BusinessAction:
+    """An unresolved bid-stage action derived from a complete frozen quotation."""
+
+    action_id: str
+    kind: Literal["submission_file", "quotation_field", "form_field"]
+    requirement_id: str
+    source_refs: tuple[str, ...]
+    section_ids: tuple[str, ...]
+    destinations: tuple[str, ...]
+    fields: tuple[str, ...]
+    contact: str
+    instruction: str
+    source_requirement: str
+    source_contexts: tuple[tuple[str, tuple[str, ...]], ...]
+    issue_ids: tuple[str, ...]
+
+
+_BID_OUTPUT_DOCUMENT = re.compile(
+    r"(?:[已]?(?:标价|报价))?工程量清单(?:的?报价)?|报价清单|计价清单|"
+    r"(?:分项|分部分项)(?:价格|报价|计价)(?:明细|汇总)?表|报价(?:明细|汇总|一览)表|"
+    r"(?:投标|响应|应答|商务|报价)(?:电子文件|文件|书|函)|商务标|经济标"
+)
+_BID_OUTPUT_CARRIER = re.compile(
+    r"(?P<spreadsheet>(?<![A-Z])Excel(?![A-Z])(?:文件|格式|版)?|\.xlsx?(?:文件|格式|版)?|电子表格)|"
+    r"(?P<software>(?:配套|对应的?|计价|报价|造价)?软件(?:导出|生成)?(?:的)?(?:数据)?(?:文件|格式|版|成果))|"
+    r"(?P<pdf>(?<![A-Z])PDF(?![A-Z])(?:文件|格式|版)?)|(?P<word>(?<![A-Z])Word(?![A-Z])(?:文件|格式|版)?|\.docx?(?:格式|版)?)|"
+    r"(?P<copy>电子签章(?:件|版)|扫描(?:件|版)|纸质(?:文件|版|件)|电子(?:文件|版|件)|"
+    r"(?:非)?加密(?:文件|版)|可编辑(?:文件|版)|光盘|U盘)", re.I
+)
+_BID_OUTPUT_DIRECTIVE = re.compile(r"提交|递交|提供|上传|报送|作为.{0,10}附件|随(?:标|投标|响应)")
+_AFTER_AWARD = re.compile(r"(?:中标|成交|定标)后|(?:合同)?(?:签约|签订)(?:后|时)|合同(?:履行|执行|结算)(?:时|期间)?|"
+                          r"履约(?:时|期间|阶段)|竣工(?:后|验收)|交付验收")
+_CONTRACT_TEXT = re.compile(r"^(?:(?:第[一二三四五六七八九十百零\d]+[条章]|\d+(?:\.\d+)+)[\s、.．]*)?(?:本合同|甲乙双方|甲方|乙方)")
+_BID_PROOF = re.compile(r"证明材料|证明文件|资质证书|资质材料|审计报告|营业执照|缴费凭证|业绩证明|检测报告|"
+                        r"身份证(?:明)?|许可证|截图|银行保函|资信证明")
+_BUYER_ACTION = re.compile(r"(?:采购人|招标人|招标代理(?:机构)?|评审组|评标委员会)(?:将|拟|负责|可|"
+                           r"应|须|必须|统一|集中|于[^，,。；;]{0,20})?(?:发布|提供|提交|上传|报送|递交|接收|下载)")
+_BID_TIMING = re.compile(r"(?:投标|响应|应答)(?:文件)?(?:阶段|时|前|截止)|随(?:标|投标|响应)|(?:开标|递交|上传)前")
+_EXEMPT_ACTION = re.compile(
+    r"(?:无需|无须|不须|不必|不要求|不需(?:要)?|免于|免予|可不|不再|不得|禁止|不应)"
+    r"(?:另行|重复|再)?(?:(?:于|在)[^，,。；;]{1,25}?)?(?:提交|递交|提供|上传|报送|列明|注明|填写|填报|单列|计列|附上?|随附)|"
+    r"(?:可|可以)(?:自主|自愿|酌情)?(?:(?:于|在)[^，,。；;]{1,25}?)?(?:提交|递交|提供|上传|报送|填写|填报)|"
+    r"填写(?:与否|可选)|(?:选填|可选)[：:]?"
+)
+_ALTERNATE_CARRIER = re.compile(r"任选(?:一|其一)|选择(?:一|其一)|择一|二选一|任(?:一|意一)种|或者|"
+                                r"或(?=提交|提供|上传|递交|以|采用|PDF|Word|Excel|纸质|电子)|仅需其一", re.I)
+_PRICE_FIELD_DIRECTIVE = re.compile(r"填报|填写|注明|列明|标明|报送|明确|应为|须为|应包括|须包括|应含|须含|分为|包含|单列|单独列出|保留|取至|精确至")
+_FIELD_TAX_BASIS = re.compile(r"不?含(?:增值)?税(?:总价格|总额|金额|单价|总价|价格|报价|合计|价)?")
+_PRICE_HANDOFF_FIELD = re.compile(
+    r"(?:增值税销项税(?:金额|额)|增值税税额|应纳增值税额|增值税额|增值税率|税额|税金|税率|含税价款|"
+    r"(?:投标|响应|报价)?(?:总报价|报价总额|报价总价)|分项(?:报价|价格|单价)|综合单价|"
+    r"安全生产费(?:用)?|暂列金额|规费|措施(?:项目)?费|计量单位|计价单位|计价币种|报价币种|"
+    r"(?:投标|响应|报价)有效期|(?:保留|取至|精确至)(?:小数点后)?[一二两三四五六七八九十\d]+位(?:小数)?|"
+    r"(?:小数点后|小数部分)[一二两三四五六七八九十\d]+位)"
+)
+_CONSEQUENCE_PREFIX = re.compile(r"(?:视为|否则|将被|不予)[^，,。；;]{0,20}$")
+_QUOTE_FORM_TARGET = re.compile(r"开标一览表|响应函(?:附录)?|投标函(?:附录)?|应答函(?:附录)?|"
+                                r"(?:分项|总价|投标|响应)?报价(?:明细|汇总|一览)?表|工程量清单(?:报价表)?|清单报价")
+_CARRIER_LABEL = {"spreadsheet": "Excel 版", "software": "软件版", "pdf": "PDF 版", "word": "Word 版"}
+_ACTOR = r"(?:响应人|投标人|供应商|应答人|报价人|参选人)"
+_OBLIGATION = r"(?:应当|必须|应|须|需)"
+_NAMED_SUBMISSION = re.compile(
+    rf"{_ACTOR}{_OBLIGATION}(?:将|把|按要求将)(?P<items>[^，,。；;：:（）()]{{2,60}}?)"
+    r"(?:以|作为|列为)(?P<target>(?:本次|本项目)?(?:响应|投标|应答|报价)(?:文件|书)?(?:电子|纸质)?附件)"
+    r"(?:一并|同时|随标|随文件)?(?:提交|递交|提供|上传|报送)"
+)
+_NAMED_ENTRY = re.compile(
+    rf"{_ACTOR}{_OBLIGATION}(?:在|于)[《“「]?(?P<form>[\u4e00-\u9fffA-Za-z0-9]{{2,36}}(?:表|清单|函|附录))"
+    r"[》”」]?(?:中|内|上|内的指定栏)?(?:填写|填报|列明|注明|标明)"
+    r"(?P<items>[^，,。；;：:（）()]{2,60})"
+)
+_NOT_NAMED = re.compile(r"^(?:该|这些|相关|所有|上述|必要|所需|有关|对应|以下|本项|其他|附件)|^.{0,3}(?:内容|事项)$")
+
+
+def _bid_sentences(text):
+    # Soft PDF wraps can bisect a word. The original complete quotation is
+    # presented with each action and remains the authority for its conditions.
+    chunks = re.split(r"([□☐▢☑☒■])", _compact(text))
+    yield from re.split(r"[。！？；;]", chunks[0])
+    for mark, part in zip(chunks[1::2], chunks[2::2]):
+        if mark in "☑☒■":
+            yield from re.split(r"[。！？；;]", part)
+
+
+def _bid_clauses(sentence):
+    # Consequence clauses stay in the source cell and never introduce a
+    # deliverable of their own, including after a different target's name.
+    operative = re.sub(r"\([^()]{0,140}(?:视为|否决|无效|不予)[^()]{0,140}\)", "", sentence)
+    operative = re.split(r"否则|视为", operative, maxsplit=1)[0]
+    for clause in re.split(r"[，,]", operative):
+        if not clause or _EXEMPT_ACTION.search(clause) or _AFTER_AWARD.search(clause) or _BUYER_ACTION.search(clause):
+            continue
+        if not _AFTER_AWARD.search(sentence) or _BID_TIMING.search(clause):
+            yield clause
+
+
+def _submission_targets(sentences):
+    targets, paired, supporting = [], [], []
+    for sentence in sentences:
+        documents = list(_BID_OUTPUT_DOCUMENT.finditer(sentence))
+        if not documents or not _BID_OUTPUT_DIRECTIVE.search(sentence):
+            continue
+        previous_target = None
+        for clause in _bid_clauses(sentence):
+            local_directive = _BID_OUTPUT_DIRECTIVE.search(clause)
+            if not (local_directive or _BID_OUTPUT_DOCUMENT.search(clause) or
+                    re.match(r"(?:及|并|和|与|以及|同时|对应|配套|计价|报价|软件)", clause)):
+                continue
+            if not local_directive and re.search(r"(?:按|依据|参照|参见|对照).{0,40}(?:模板|发布|参考|说明)", clause):
+                continue
+            local = list(_BID_OUTPUT_DOCUMENT.finditer(clause))
+            proofs = list(_BID_PROOF.finditer(clause))
+            for match in _BID_OUTPUT_CARRIER.finditer(clause):
+                prefix = clause[:match.start()]
+                if _CONSEQUENCE_PREFIX.search(prefix) or re.search(r"(?:不|未|免)(?:提交|提供|上传|递交|报送)", prefix):
+                    continue
+                if match[0] == "电子表格" and re.match(r"(?:相?对应|配套|一致)", clause[match.end():]):
+                    continue
+                # The closest named object owns the carrier. A business
+                # deliverable can still appear alongside a company proof.
+                def distance(item):
+                    return min(abs(item.end() - match.start()), abs(item.start() - match.end()))
+
+                if proofs and (not local or min(map(distance, proofs)) <= min(map(distance, local))):
+                    continue
+                if local:
+                    document = min(local, key=distance)[0]
+                elif previous_target:
+                    document = previous_target
+                elif len({item[0] for item in documents}) == 1:
+                    document = documents[0][0]
+                else:
+                    continue
+                carrier = _CARRIER_LABEL.get(match.lastgroup, match[0])
+                if match.lastgroup == "spreadsheet" and "电子表格" == match[0]:
+                    carrier = "电子表格"
+                if match.lastgroup == "software" and re.search(r"对应|配套|与.{0,15}一致", sentence):
+                    paired.append((document, "对应的软件版"))
+                else:
+                    targets.append((document, carrier))
+                previous_target = document
+                supporting.append(sentence)
+    return list(dict.fromkeys([*targets, *paired])), list(dict.fromkeys(supporting))
+
+
+def _quotation_fields(sentences):
+    fields, supporting = [], []
+    quotation = re.compile(r"报价|开标一览表|响应函|投标函|计价(?:表|清单)")
+    if not any(quotation.search(sentence) for sentence in sentences):
+        return (), []
+    for sentence in sentences:
+        if not _PRICE_FIELD_DIRECTIVE.search(sentence) and not re.search(r"(?:总|分项)报价(?:为|不?含)", sentence):
+            continue
+        for clause in _bid_clauses(sentence):
+            # A coordinated field can follow the fill instruction after a comma.
+            if not _PRICE_FIELD_DIRECTIVE.search(clause) and not re.match(
+                    r"(?:含|不含|及|并|和|以及|同时|(?:总|分项)报价(?:为|不?含))", clause):
+                continue
+            if not quotation.search(clause) and not re.search(r"税额|销项税|税率|税金", clause) and not quotation.search(sentence):
+                continue
+            tax_bases = list(_FIELD_TAX_BASIS.finditer(clause))
+            for item in sorted([*tax_bases, *_PRICE_HANDOFF_FIELD.finditer(clause)], key=lambda value: value.start()):
+                if _CONSEQUENCE_PREFIX.search(clause[:item.start()]):
+                    continue
+                label = item[0]
+                if label in {"含税", "不含税", "含增值税", "不含增值税"}:
+                    quote_field = re.search(r"总报价|分项报价|综合单价|单价", clause)
+                    if not quote_field:
+                        continue
+                    label = f"{quote_field[0]}（{label}）"
+                elif label in {"总报价", "分项报价", "综合单价", "报价总额", "报价总价"} and tax_bases:
+                    continue
+                elif label.startswith("安全生产费") and "单列" in clause:
+                    label += "（" + ("计入报价并" if "包含" in clause else "") + "单列）"
+                elif re.match(r"保留|取至|精确至|小数点后|小数部分", label):
+                    if not quotation.search(clause) or re.search(r"分值|评分|得分|基准价", clause):
+                        continue
+                    label = "报价" + label
+                fields.append(label)
+                supporting.append(sentence)
+    ordered = tuple(dict.fromkeys(fields))
+    return tuple(field for field in ordered if not any(
+        other.startswith(field + "（") for other in ordered)), list(dict.fromkeys(supporting))
+
+
+def _named_bid_obligations(sentences, pattern, target_key):
+    """Recognize mandatory actor/action/object/destination syntax without a file-name dictionary."""
+    for sentence in sentences:
+        for clause in _bid_clauses(sentence):
+            for match in pattern.finditer(clause):
+                raw_items = match["items"]
+                if _BID_PROOF.search(raw_items) or _AFTER_AWARD.search(raw_items):
+                    continue
+                items = tuple(dict.fromkeys(re.split(r"以及|与|及|和|、", raw_items)))
+                if not all(re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9·/-]{2,30}", item)
+                           and not _NOT_NAMED.search(item) for item in items):
+                    continue
+                yield (match[target_key], items, sentence)
+
+
+def _business_destinations(sections, sentences):
+    forms = list(dict.fromkeys(match[0] for sentence in sentences for match in _QUOTE_FORM_TARGET.finditer(sentence)))
+    targets = []
+    for form in forms:
+        related = [section.title for section in sections if form in _form_title(section.title)
+                   or any(block.kind == "table" and form in _form_title(block.table.title) for block in section.blocks)]
+        targets.extend(related or [form + "（按采购原件核对原表字段及位置）"])
+    if not targets:
+        for section in sections:
+            if _PRICE_FORM.fullmatch(_form_title(section.title)) or "报价" in section.title:
+                targets.append(section.title)
+            targets.extend(block.table.title for block in section.blocks
+                           if block.kind == "table" and _PRICE_FORM.fullmatch(_form_title(block.table.title)))
+    return tuple(dict.fromkeys(targets)) or ("招标原件指定的报价表或报价附件",)
+
+
+def _trace_business_action_projection(requirement, reason, added=()):
+    if decisions_active():
+        record_decision("N6", "business_action_projection", requirement.requirement_id,
+                        "projected" if added else "not_projected", reason,
+                        requirement_id=requirement.requirement_id, mandatory=requirement.mandatory,
+                        category=requirement.category, response_mode=requirement.response_mode,
+                        source_refs=requirement.source_refs,
+                        actions=[{"action_id": item.action_id, "kind": item.kind, "fields": item.fields,
+                                  "destinations": item.destinations, "section_ids": item.section_ids,
+                                  "issue_ids": item.issue_ids} for item in added])
+
+
+def project_business_actions(package: DocumentPackage) -> tuple[BusinessAction, ...]:
+    """Project recognized source-bound handoffs from an unchanged N5 package."""
+    sources = {source.source_id: source for source in package.sources}
+    sections_by_requirement = {}
+    issues_by_requirement = {}
+    for section in package.sections:
+        for rid in section.requirement_refs:
+            sections_by_requirement.setdefault(rid, []).append(section)
+    for issue in package.issues:
+        for rid in issue.requirement_refs:
+            issues_by_requirement.setdefault(rid, []).append(issue.issue_id)
+    actions = []
+    for requirement in package.requirements:
+        rid, text = requirement.requirement_id, requirement.text
+        if not requirement.mandatory:
+            _trace_business_action_projection(requirement, "not_mandatory")
+            continue
+        if requirement.category not in {"commercial", "procedure"}:
+            statement = _compact(text)
+            # A prescribed grid names fields even if it contains no handoff. A
+            # bidder's explicit instruction can also occur in a technical file.
+            if not (re.search(_ACTOR + _OBLIGATION, statement) and
+                    (_BID_OUTPUT_DOCUMENT.search(statement) or _NAMED_SUBMISSION.search(statement)
+                     or _NAMED_ENTRY.search(statement))):
+                _trace_business_action_projection(requirement, "outside_business_action_scope")
+                continue
+        bound = _frozen_quote_refs(sources, text, requirement.source_refs)
+        if not bound or _CONTRACT_TEXT.match(text):
+            _trace_business_action_projection(requirement, "no_exact_tender_source_binding" if not bound else "contract_party_clause")
+            continue
+        sections = sections_by_requirement.get(rid, ())
+        if sections and all(contract_review(section.title) for section in sections) and not _BID_TIMING.search(text):
+            _trace_business_action_projection(requirement, "contract_sections_without_bid_stage_instruction")
+            continue
+        first_action = len(actions)
+        visible = [section for section in sections if section.document_role == "response" and section.render_body]
+        sentences = tuple(_bid_sentences(text))
+        contexts = tuple((context.text, tuple(context.source_refs)) for context in requirement.source_contexts)
+        shared = dict(requirement_id=rid, source_refs=tuple(bound), source_requirement=text, source_contexts=contexts,
+                      section_ids=tuple(section.section_id for section in visible),
+                      issue_ids=tuple(issues_by_requirement.get(rid, ())))
+        files, file_sentences = _submission_targets(sentences)
+        if files:
+            fields = tuple(f"{document}（{carrier}）" for document, carrier in files)
+            delivery = "上传至原文指定位置" if any("上传" in sentence for sentence in file_sentences) else "递交"
+            alternative = any(_ALTERNATE_CARRIER.search(sentence) for sentence in file_sentences)
+            instruction = ("核对原文适用情形及可选方式，制作所选方式要求的文件，按原文规定的时间和方式" if alternative else
+                           "按招标原格式编制以下文件，核对同一报价或响应版本及配套关系，按原文规定的时间和方式") + delivery + "。"
+            destination = "投标文件附件" if any("作为" in sentence and "附件" in sentence for sentence in file_sentences) else "招标原件指定的递交位置"
+            actions.append(BusinessAction(f"B-{len(actions) + 1:03d}", "submission_file",
+                destinations=(destination, *fields), fields=fields, contact=_CONTACTS["submission"], instruction=instruction, **shared))
+        named_files = dict.fromkeys(_named_bid_obligations(sentences, _NAMED_SUBMISSION, "target"))
+        for destination, objects, sentence in named_files:
+            # The format-aware action owns the same clauses' named carriers.
+            # Any other named deliverable remains independently actionable.
+            fields = tuple(item for item in objects if sentence not in file_sentences
+                           or not (_BID_OUTPUT_DOCUMENT.search(item) and _BID_OUTPUT_CARRIER.search(item)))
+            if not fields:
+                continue
+            delivery = "上传" if "上传" in sentence else "递交"
+            instruction = f"按招标原文规定的时间、形式和适用条件准备下列文件并随标{delivery}。"
+            actions.append(BusinessAction(f"B-{len(actions) + 1:03d}", "submission_file",
+                destinations=(destination,), fields=fields, contact=_CONTACTS["submission"], instruction=instruction, **shared))
+        fields, field_sentences = _quotation_fields(sentences)
+        quote_fields = fields
+        if fields:
+            instruction = "按原文逐项填报并复核以下字段，核对各字段的适用表式、口径与单位。由报价经办人填写本次确认值。"
+            actions.append(BusinessAction(f"B-{len(actions) + 1:03d}", "quotation_field", fields=fields,
+                destinations=_business_destinations(visible, field_sentences), contact=_CONTACTS["quotation"], instruction=instruction, **shared))
+        named_entries = dict.fromkeys(_named_bid_obligations(sentences, _NAMED_ENTRY, "form"))
+        for destination, entries, sentence in named_entries:
+            fields = tuple(item for item in entries if sentence not in field_sentences or item not in quote_fields)
+            if not fields:
+                continue
+            instruction = "对照原表逐项办理，核对适用条件并填写经确认的本项信息。"
+            actions.append(BusinessAction(f"B-{len(actions) + 1:03d}", "form_field",
+                destinations=(destination,), fields=fields, contact="本次商务填报经办人", instruction=instruction, **shared))
+        added = actions[first_action:]
+        _trace_business_action_projection(requirement, "source_bound_operator_action" if added else
+                                          "no_eligible_bid_stage_action_recognized", added)
+    return tuple(actions)
+
+
+def project_business_issue_display(package: DocumentPackage, actions: tuple[BusinessAction, ...]):
+    """Correct a historical proof-search label when its entire target is a bid deliverable."""
+    by_requirement = {}
+    for action in actions:
+        if action.kind == "submission_file":
+            by_requirement.setdefault(action.requirement_id, []).append(action)
+    evidence_requirements = {rid for attachment in package.attachments for rid in attachment.requirement_refs}
+    originals, issues = {}, []
+    for issue in package.issues:
+        related = [action for rid in issue.requirement_refs for action in by_requirement.get(rid, ())]
+        if (issue.title == "所需证明附件未能唯一匹配" and related and all(rid in by_requirement for rid in issue.requirement_refs)
+                and not evidence_requirements.intersection(issue.requirement_refs)
+                and not any(_BID_PROOF.search(action.source_requirement) for action in related)):
+            originals[issue.issue_id] = issue.model_dump(mode="json")
+            ids = "、".join(action.action_id for action in related)
+            fields = "、".join(dict.fromkeys(field for action in related for field in action.fields))
+            issue = issue.model_copy(update={"title": "投标递交文件待制作",
+                "reason": f"招标要求随标递交本次制作的文件，待核对成果及递交状态（{ids}）。",
+                "action": f"按清单 {ids} 核对适用条件并制作、递交所需文件（{fields}）。"})
+        issues.append(issue)
+    return (package.model_copy(update={"issues": issues}) if originals else package), originals

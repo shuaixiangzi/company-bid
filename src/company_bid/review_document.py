@@ -590,7 +590,38 @@ def write_operator_summary(document, package, summary, *, link_quotes):
     return bookmarks
 
 
-def render_task_list(package, *, material_review_report=None, glyph_maps=None):
+def write_business_actions(document, package, actions):
+    """Write every source-bound action as a usable row in the primary checklist."""
+    if not actions:
+        return
+    from .rendering import _format_table, _plain
+
+    style = package.style
+    sources = {source.source_id: source for source in package.sources}
+    document.add_paragraph("商务填报与递交事项", "Heading 1")
+    _plain(document, "按编号办理下表事项。适用条件、原表字段和递交要求以随行招标依据为准。", style, keep_next=True)
+    table = document.add_table(rows=1, cols=4)
+    for cell, label in zip(table.rows[0].cells, ("办理编号", "责任人与办理动作", "填写或递交位置", "招标依据与适用条件")):
+        cell.text = label
+    for action in actions:
+        number, task, location, source = table.add_row().cells
+        number.text = action.action_id
+        task.text = "\n".join([action.contact, action.instruction, *("□ " + field for field in action.fields)])
+        location.text = "\n".join(action.destinations)
+        if action.issue_ids:
+            location.add_paragraph("相关待补编号 " + "、".join(action.issue_ids))
+        source.text = "\n".join([*dict.fromkeys(_location(sources[ref]) for ref in action.source_refs),
+                                 action.source_requirement])
+        for quote, refs in action.source_contexts:
+            source.add_paragraph("上级条件  " + "、".join(_location(sources[ref]) for ref in refs))
+            source.add_paragraph(quote)
+    _format_table(document, table, [1.0, 3.1, 1.8, 3.4], style)
+    caption = OxmlElement("w:tblCaption")
+    caption.set(qn("w:val"), "business_actions_v1")
+    table._tbl.tblPr.append(caption)
+
+
+def render_task_list(package, *, material_review_report=None, glyph_maps=None, business_actions=()):
     from .rendering import _base_document, _font, _indent, _page_furniture, _render_table, _render_section_content, RenderingError
     from .project_identity import clean_project_name
     from .review_source_context import material_stage_display
@@ -653,6 +684,7 @@ def render_task_list(package, *, material_review_report=None, glyph_maps=None):
     if index["shared_reason_notes"]:
         paragraph("重复的读取说明集中列在“核对说明”中，事项中的说明编号保留其原对应要求；请结合所在要求核对，不据此认定事实或资格。")
     if package.synthetic:paragraph("合成测试样本，仅用于系统验证。",bold=True)
+    write_business_actions(doc, package, business_actions)
     doc.add_paragraph("待补事项","Heading 1")
     if not package.issues:paragraph("本次未列出待补事项；办理和来源核对仍见下文。")
     groups=OrderedDict()
@@ -1414,7 +1446,7 @@ def write_executive_dashboard(document, package, business, *, risk_groups=(), au
 
 
 def _layered_front(document, package, summary, risk_groups, format_groups, source_ids, *,
-                   executive_front=False, performance_review=None):
+                   executive_front=False, performance_review=None, business_actions=()):
     from .operator_summary import quotation_signals
     from .rendering import _font, _plain, _trace_word_position
     from .project_identity import clean_project_name
@@ -1486,6 +1518,7 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
                                    for item in group["items"]],
                                   risk_groups=risk_groups, audit_status=summary["audit_scope_status"],
                                   platform_form_count=len(platform_forms))
+    write_business_actions(document, package, business_actions)
     front_line("经办必办总表", paragraph_style="Heading 1")
     front_line("先核对高危事项，再分工。M 编号跳转明细，其他编号查《办理与诊断附录》。")
     front_line(risk["title"], paragraph_style="Heading 2")
@@ -2209,7 +2242,7 @@ def _platform_form_review(package, report, actions):
 
 def render_layered_review(package, bid, *, material_review_report=None, glyph_maps=None, high_risk_findings=(),
                           audit_scope_status="not_run", format_findings=(), executive_front=False,
-                          platform_form_handoff=None):
+                          platform_form_handoff=None, business_actions=()):
     from .operator_summary import build_layered_summary
     from .rendering import _base_document, _geometry, _page_furniture, _typeface
 
@@ -2265,7 +2298,8 @@ def render_layered_review(package, bid, *, material_review_report=None, glyph_ma
     front.top_margin = min(front.top_margin, max(Cm(1.8), front.header_distance + Cm(0.3)))
     front.bottom_margin = min(front.bottom_margin, max(Cm(2.25), front.footer_distance + Cm(0.5)))
     bookmarks = _layered_front(main, package, summary, risk_groups, format_groups, source_ids,
-                               executive_front=executive_front, performance_review=performance_review)
+                               executive_front=executive_front, performance_review=performance_review,
+                               business_actions=business_actions)
     detail_page = main.add_section(WD_SECTION_START.NEW_PAGE)
     separator = main.paragraphs[-1].paragraph_format
     separator.space_before = separator.space_after = Pt(0)
