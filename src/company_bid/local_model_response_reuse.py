@@ -13,10 +13,11 @@ from .observability import redact_payload
 from .provider import DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, ProviderFailure
 from .runtime import call_budget_summary
 from .storage import StorageError, digest
+from .writing_reference_reuse import WritingReferenceProofs
 
 
 CONFIG_KEY = "reuse_ancestor_model_responses"
-VERSION = "local-ancestor-model-response.v3"
+VERSION = "local-ancestor-model-response.v4"
 _WRITING_SYNTAX_FAILURE = "PROVIDER_SCHEMA_INVALID"
 
 
@@ -24,9 +25,11 @@ def frozen_policy():
     implementation = Path(__file__)
     balance_path = implementation.with_name("local_payment_rejection.py")
     writing_decoder = implementation.with_name("writing_response_json.py")
+    writing_references = implementation.with_name("writing_reference_reuse.py")
     return {"schema_version": VERSION, "implementation_sha256": sha256(implementation.read_bytes()).hexdigest(),
             "payment_rejection_sha256": sha256(balance_path.read_bytes()).hexdigest(),
-            "writing_decoder_sha256": sha256(writing_decoder.read_bytes()).hexdigest()}
+            "writing_decoder_sha256": sha256(writing_decoder.read_bytes()).hexdigest(),
+            "writing_references_sha256": sha256(writing_references.read_bytes()).hexdigest()}
 
 
 def balance_reissue_approval(store, run_id, call_id, from_node):
@@ -245,6 +248,7 @@ class _AncestorResponses:
         self.by_wire = {}
         self.by_unit = {}
         self.proof_lock = Lock()
+        self.writing_reference_proofs = WritingReferenceProofs()
         state = store.read_state(run_id)
         if not _standard(state) or not state.get("parent_run_id"):
             raise ProviderFailure("LOCAL_MODEL_REUSE_STANDARD_FORK_REQUIRED")
@@ -277,6 +281,7 @@ class _AncestorResponses:
         by_wire = self.by_wire.get(wire, [])
         if not by_wire and key not in self.by_unit:
             return None
+        selected_run_id = None
         try:
             matches = [(origin, row) for origin, row in by_wire if (row["node_key"], row["unit_id"]) == key]
             _require(bool(matches), "LOCAL_PAID_SCOPE_CHANGED")
@@ -297,12 +302,14 @@ class _AncestorResponses:
                 candidates = matches
             _require(bool(candidates), "LOCAL_PAID_RESPONSE_UNAVAILABLE")
             origin, row = candidates[0]
+            selected_run_id = origin.run_id
             with self.proof_lock:
                 candidate, receipt = self.authenticate(ctx, config, unit_id, operation, prompt_version, payload, origin, row,
-                                                       failed_writing=failed_writing)
+                                                       failed_writing=failed_writing, writing_references=self.writing_reference_proofs)
         except (ProviderFailure, StorageError, OSError, ValueError, KeyError, TypeError) as error:
             rejected = {"schema_version": VERSION, "request_sha256": wire,
                         "error_code": getattr(error, "code", "LOCAL_MODEL_REUSE_EVIDENCE_INVALID"),
+                        "unit_id": unit_id, "origin_run_id": selected_run_id,
                         "new_external_calls": 0}
             _capture(ctx, "model-response-rejected", rejected)
             raise ProviderFailure("LOCAL_MODEL_REUSE_PAID_REQUEST_BLOCKED") from error
@@ -349,14 +356,19 @@ class _AncestorResponses:
         _capture(ctx, "model-balance-reissue-authorized", receipt)
 
     @staticmethod
-    def authenticate(ctx, config, unit_id, operation, prompt_version, payload, origin, row, *, failed_writing=False):
+    def authenticate(ctx, config, unit_id, operation, prompt_version, payload, origin, row, *, failed_writing=False,
+                     writing_references=None):
         active = ctx._active_unit
         _require(active is not None and active["unit_id"] == unit_id)
         leaf_status = origin.node(ctx.node_key)["units"][unit_id]["status"] if failed_writing else "succeeded"
         _require(leaf_status in {"failed", "succeeded"})
         node, attempt = walk_unit_trace(origin, ctx.node_key, unit_id, leaf_status=leaf_status)
         unit = node["units"][unit_id]
-        _require(unit["input_hash"] == ctx._record["units"][unit_id]["input_hash"])
+        current_unit = ctx._record["units"][unit_id]
+        rebound = None
+        if unit["input_hash"] != current_unit["input_hash"]:
+            _require(ctx.node_key == "N4" and operation == "writing" and writing_references is not None)
+            rebound = writing_references.prove(ctx, origin, unit, current_unit)
         _require(row["unit_attempt_id"] == attempt["attempt_id"] and row["node_attempt_id"] == attempt["node_attempt_id"])
         _require_direct_provider(config, origin, ctx.node_key, operation)
         if failed_writing:
@@ -380,6 +392,8 @@ class _AncestorResponses:
             "origin_request_capture_sha256": capture_hash,
             "response_sha256": row["response_sha256"], "original_known_usage_cost_estimate_usd": row["known_usage_cost_estimate_usd"],
             "origin_trace": {key: terminal[key] for key in ("trace_id", "span_id")}, "new_external_calls": 0}
+        if rebound is not None:
+            receipt["writing_reference_rebinding"] = rebound
         if failed_writing:
             receipt["origin_failure"] = {"error_code": _WRITING_SYNTAX_FAILURE, "unit_status": unit["status"],
                                          "failure_capture_sha256": call["failure_sha256"]}
