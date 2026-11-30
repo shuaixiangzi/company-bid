@@ -29,12 +29,33 @@ _PERIOD_FIELD = re.compile(r"(?:项目|合同)?服务期(?:限)?")
 _PERIOD_REVIEW = re.compile(
     r"(?:服务期(?:限)?)?(?:须|应当?)?(?:完全)?(?:响应|符合|满足)(?:本次|本项目)?"
     r"(?:招标|采购|询比采购|磋商)(?:文件)?(?:关于服务期(?:限)?的|的)?(?:有关)?(?:规定|要求)[。.]?")
+_LETTER_REVIEW_NOTE = re.compile(
+    r"(?:请)?(?:核查|核对|检查)(?:是否(?:明确)?(?:响应|填写|填报)(?:[,]并(?:能|可)?满足(?:采购文件)?要求)?|"
+    r"(?:填写|填报)是否(?:准确|完整|一致))[。.]?")
 _PENDING = re.compile(r"【待补[^】]*】")
 
 
 class PrescribedField(NamedTuple):
     paragraph: Paragraph
     pending: bool
+
+
+class FilledLetterTerm(NamedTuple):
+    paragraph: Paragraph
+    field: str
+    days: str | None
+    form_source_ref: str
+
+
+def letter_term_index_field(label):
+    from .source_format_rendering import _DURATION_LABEL, _VALIDITY_LABEL
+
+    label = re.sub(r"\s+", "", label).replace("／", "/")
+    if re.fullmatch(_VALIDITY_LABEL, label):
+        return "response_validity"
+    if re.fullmatch(rf"(?:{_DURATION_LABEL})(?:/(?:项目)?服务期(?:限)?)?", label):
+        return "work_duration"
+    return None
 
 
 def quoted_tender_origins(text, refs, sources):
@@ -104,9 +125,10 @@ def _form_fields(title, rows):
 
 
 class PrescribedIndexTargets:
-    def __init__(self, requirements, sources, tables, quote_values=None):
+    def __init__(self, requirements, sources, tables, quote_values=None, letter_terms=()):
         self.requirements = {req.requirement_id: req for req in requirements}
         self.sources = sources
+        self.letter_terms = letter_terms
         self.fields = defaultdict(dict)
         self.projected_periods = {}
         for _, table, spec in tables:
@@ -143,6 +165,35 @@ class PrescribedIndexTargets:
         origins = quoted_tender_origins(requirement.text, requirement.source_refs, self.sources)
         return (origins == self.projected_periods[target.paragraph._p]
                 and _PERIOD_REVIEW.fullmatch(_same_line_text(criterion)) is not None)
+
+    def owns_letter_term(self, field):
+        return any(term.field == field for term in self.letter_terms)
+
+    def locate_letter_term(self, field, evaluation_rows):
+        """Match one saved letter slot to same-source, equivalent evaluation criteria."""
+        from .source_format_rendering import _DURATION_VALUE, _VALIDITY_VALUE, _VALIDITY_VALUE_REVERSED, _form_key
+
+        if not evaluation_rows or not self.letter_terms:
+            return None
+        origins, days = set(), set()
+        patterns = (_DURATION_VALUE,) if field == "work_duration" else (_VALIDITY_VALUE, _VALIDITY_VALUE_REVERSED)
+        for requirement_id, criterion in evaluation_rows:
+            requirement = self.requirements[requirement_id]
+            lines = [_form_key(line) for line in criterion.splitlines() if line.strip()]
+            if not lines or any(not _LETTER_REVIEW_NOTE.fullmatch(line) for line in lines[1:]):
+                return None
+            rule = lines[0]
+            matched = next((match for pattern in patterns if (match := pattern.fullmatch(rule))), None)
+            identity = quoted_tender_origins(requirement.text, requirement.source_refs, self.sources)
+            if matched is None or len(identity) != 1 or "".join(lines) not in _form_key(requirement.text):
+                return None
+            origins.update(identity)
+            days.add(matched["days"])
+        if len(origins) != 1 or len(days) != 1:
+            return None
+        targets = {term.paragraph._p: term.paragraph for term in self.letter_terms if term.field == field and term.days in days
+                   and (self.sources[term.form_source_ref].path, self.sources[term.form_source_ref].sha256) in origins}
+        return PrescribedField(next(iter(targets.values())), False) if len(targets) == 1 else None
 
     def locate(self, evaluation_rows, roles):
         origins = set()

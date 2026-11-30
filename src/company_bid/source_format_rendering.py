@@ -1325,7 +1325,7 @@ def _prefer_source_slots(candidates, owned):
         candidate[:2] == slot[:2] or slot[0] < candidate[1] and candidate[0] < slot[1] for candidate in owned)] + owned)
 
 
-def source_form_fills(package, section, *, cover=False, parent_title=""):
+def source_form_fills(package, section, *, cover=False, parent_title="", letter_terms=None):
     """Project bidder slots onto the editable document without changing source quotes."""
     company_form = bidder_form(section.title, cover=cover, parent_title=parent_title)
     sources = {item.source_id: item.model_dump() for item in package.sources}
@@ -1511,6 +1511,13 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                                             and slot[2] not in values])
         if replacements:
             fills[index] = replacements
+        if letter_terms is not None and owned:
+            # Keep the verified slot even when it remains blank. A filled
+            # target also needs the issuer value in the actual replacement.
+            confirmed = set(replacements)
+            letter_terms[index] = [(field, original_values[field] if field in original_evidence
+                and (start, end, original_values[field]) in confirmed else None, block.source_refs[0])
+                for start, end, field, _ in owned if field in {"work_duration", "response_validity"}]
     return fills
 
 

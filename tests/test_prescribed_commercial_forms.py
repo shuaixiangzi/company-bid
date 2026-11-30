@@ -1,10 +1,13 @@
 from hashlib import sha256
+from shutil import copyfile
 from types import SimpleNamespace
 
 from docx import Document
+from docx.oxml.ns import qn
 import pytest
 
-from company_bid.models import Fact, ParagraphBlock, Section, SourceRef
+from company_bid.models import DocumentPackage, Fact, ParagraphBlock, Section, SourceRef
+from company_bid.rendering import _render_bid
 from company_bid.source_format_rendering import (
     _deviation_line_slots, _docx_original_form_blocks, filled_form_line, source_form_fills,
 )
@@ -12,7 +15,7 @@ from company_bid.source_format_rendering import (
 
 def _issuer_docx(tmp_path, *, duration="2.4 工期：231日。", validity="自递交投标文件截止日起73日历日",
                  clause="3.3.1 除投标人须知前附表另有规定外，投标文件有效期应为73日，从招标文件规定的递交投标文件的截止时间开始计算。",
-                 notice=(), validity_label="投标文件有效期", row_order=None):
+                 notice=(), validity_label="投标文件有效期", row_order=None, review_rows=()):
     doc = Document()
     doc.add_paragraph("采购工程完整版名称")
     doc.add_paragraph("第一章  招标公告")
@@ -28,6 +31,12 @@ def _issuer_docx(tmp_path, *, duration="2.4 工期：231日。", validity="自�
             cell.text = text
     doc.add_paragraph("3.3 投标文件有效期")
     doc.add_paragraph(clause)
+    if review_rows:
+        doc.add_paragraph("第三章 评审办法")
+        review = doc.add_table(rows=len(review_rows), cols=len(review_rows[0]))
+        for row, values in zip(review.rows, review_rows, strict=True):
+            for cell, text in zip(row.cells, values, strict=True):
+                cell.text = text
     doc.add_paragraph("第七章 投标文件格式")
     doc.add_paragraph("×××工程项目")
     doc.add_paragraph("投标文件")
@@ -118,6 +127,63 @@ def test_conflicting_conditional_or_wrong_owned_terms_stay_blank(tmp_path, overr
     package, letter, _, _ = _issuer_docx(tmp_path, **overrides)
     assert {index for index, fills in source_form_fills(package, letter).items()
             if any(value in {"73", "231"} for _, _, value in fills)} == unaffected
+
+
+@pytest.mark.parametrize("case", ["match", "conflicting_rule", "blank_form", "duplicated_form", "different_origin",
+                                  "additional_condition"])
+def test_evaluation_targets_only_the_single_filled_original_letter_field(tmp_path, case):
+    deadline = "自递交投标文件截止日起73日历日。"
+    duration_rule = "231日。\n请核查是否明确响应，并能满足要求。"
+    if case == "additional_condition":
+        duration_rule += "\n冬季停工不计入建设工期。"
+    review_rows = [("序号", "评审因素", "评审标准"), ("1", "投标有效期", deadline + "\n请核查填写是否准确。"),
+                   ("2", "计划工期/服务期限", duration_rule), ("3", "保修期", "231日。")]
+    if case == "conflicting_rule":
+        review_rows.append(("4", "投标有效期", deadline.replace("73", "74")))
+    overrides = {"validity": deadline.replace("73", "74")} if case == "blank_form" else {}
+    base, letter, appendix, _ = _issuer_docx(tmp_path, review_rows=review_rows, **overrides)
+    issuer = base.sources[0]
+    document_path = issuer.path
+    if case == "different_origin":
+        document_path = tmp_path / "another-tender.docx"
+        copyfile(issuer.path, document_path)
+    table_locations = [loc for loc, (element, _, _) in _docx_original_form_blocks(issuer.path).items()
+                       if element.tag == qn("w:tbl")]
+    quote = "\n".join("\t".join(row) for row in review_rows)
+    review = issuer.model_copy(update={"source_id": "evaluation", "path": document_path,
+        "locator": f"{table_locations[1]}; quote_sha256={sha256(quote.encode()).hexdigest()}"})
+    requirements = [{"requirement_id": "R", "text": "原函和原附录。", "category": "fixed_table",
+                     "response_mode": "fixed_text", "source_refs": [issuer.source_id]},
+                    {"requirement_id": "EVAL", "text": quote, "category": "commercial",
+                     "evaluation_category": "preliminary", "response_mode": "fixed_text", "source_refs": [review.source_id]}]
+    sections = [letter.model_copy(update={"requirement_refs": ["R", "EVAL"]}), appendix]
+    if case == "duplicated_form":
+        sections.append(letter.model_copy(update={"section_id": "OTHER-LETTER"}))
+    package = DocumentPackage.model_validate({"title": "投标文件", "preparation_note": "核对导航。",
+        "project": {"project_id": "P", "name": base.project.name, "source_refs": base.project.source_refs},
+        "company": {"company_id": "C", "name": base.company.name, "source_refs": ["company"]},
+        "sources": [*base.sources, review], "facts": base.facts, "sections": sections, "requirements": requirements})
+    rendered = _render_bid(package)
+    table = rendered.tables[0]
+    rows = {row.cells[1].text: row.cells[3] for row in table.rows[1:]}
+    bookmarks = {point.get(qn("w:name")): point.getparent() for point in rendered.element.xpath(".//w:bookmarkStart")}
+
+    def target(label):
+        formulas = rows[label]._tc.xpath(".//w:instrText[contains(., 'PAGEREF')]/text()")
+        if not formulas:
+            assert rows[label].text == "待定位"
+            return ""
+        assert len(formulas) == 1
+        return "".join(bookmarks[formulas[0].split()[1]].xpath("./w:r/w:t/text()"))
+
+    assert target("投标有效期") == ("2．承诺投标有效期为73天内不撤销。"
+                                  if case in {"match", "additional_condition"} else "")
+    duration = target("计划工期/服务期限")
+    if case in {"duplicated_form", "different_origin", "additional_condition"}:
+        assert duration == ""
+    else:
+        assert duration.startswith("1．我方承诺，建设工期为231日历天")
+    assert "bid_form_" not in "".join(rows["保修期"]._tc.xpath(".//w:instrText/text()"))
 
 
 def test_cover_requires_original_range_for_project_placeholder(tmp_path):

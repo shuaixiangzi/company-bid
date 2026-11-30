@@ -1617,9 +1617,10 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
                             record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None,
                             quote_samples=None, quote_values=None, quote_seal=None, platform_copy=False,
-                            inline_outline=None, quiet_outline=False):
+                            inline_outline=None, quiet_outline=False, mounted_letter_terms=None):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
+    from .review_index_targets import FilledLetterTerm
     from .source_format_rendering import filled_form_line, render_issuer_quote_seal, render_signing_line, source_form_fills
 
     style = package.style
@@ -1629,7 +1630,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         seen_attachment_groups = set()
     table_issue_ids = {ref for block in section.blocks if isinstance(block, TableBlock)
                        for row in block.table.rows for cell in row for ref in cell.issue_refs}
-    fills = source_form_fills(package, section, parent_title=parent_title) if section.document_role == "response" else {}
+    letter_terms = {} if mounted_letter_terms is not None else None
+    fills = (source_form_fills(package, section, parent_title=parent_title, letter_terms=letter_terms)
+             if section.document_role == "response" else {})
     sources = {item.source_id: item for item in package.sources}
     commitment_notice = None
     if not fills.get(0) and (section.section_id, 0) not in (signing_lines or {}):
@@ -1710,6 +1713,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 paragraph.add_run("。")
             else:
                 paragraph = document.add_paragraph(filled_form_line(block.text, replacements))
+                if letter_terms:
+                    mounted_letter_terms.extend(FilledLetterTerm(paragraph, *term) for term in letter_terms.get(index, ()))
                 if replacements or block.fact_refs:
                     expected = [value.strip() for _, _, value in replacements] or [block.text.strip()]
                     _trace_word_position(document, paragraph._p, "source_form_saved_word", f"{section.section_id}:b{index}",
@@ -2706,14 +2711,15 @@ def _index_bookmark(paragraph, number, name):
 
 
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
-                         bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes):
+                         bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes,
+                         mounted_letter_terms=()):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes, proof_index_kind,
                                          qualification_bindings, requires_mounted_company_proof, write_mounted_proof_index)
-    from .review_index_targets import PrescribedIndexTargets
+    from .review_index_targets import PrescribedIndexTargets, letter_term_index_field
 
     requirements_by_section = {section.section_id: set(section.requirement_refs) for section in sections}
     sources = {item.source_id: item for item in package.sources}
-    form_targets = PrescribedIndexTargets(package.requirements, sources, tables, quote_values) if bindings else None
+    form_targets = PrescribedIndexTargets(package.requirements, sources, tables, quote_values, mounted_letter_terms) if bindings else None
     proof_names, form_names = {}, {}
     proof_indexes = mounted_proof_indexes(mounted_proofs, sources) if tables else {}
     trace = decisions_active()
@@ -2894,6 +2900,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 continue
             if synthesized and len(original_factors) == 1:
                 label = _index_key(original_factors[0])
+                letter_field = letter_term_index_field(label) if preliminary else None
                 targets, status, page_hint = [], None, "待定位"
                 checklist_suffix = "（详见待补清单）"
                 special = None
@@ -2902,6 +2909,10 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     roles = ("total",) if label == "报价唯一" else ("total", "detail")
                     targets = form_targets.locate(row_sources, roles)
                     status = ("按原表填报及核对报价" if targets else "报价原表位置待核")
+                elif letter_field and (target := form_targets.locate_letter_term(letter_field, row_sources)):
+                    special = "issuer_term_in_prescribed_letter"
+                    targets = [target]
+                    status, checklist_suffix = "已按采购原件填入原函，见对应页", ""
                 elif preliminary and _INDEX_SERVICE_PERIOD.fullmatch(label):
                     special = "period_prescribed_form"
                     targets = form_targets.locate(row_sources, ("period",))
@@ -2913,6 +2924,9 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                             status = "已按采购原件填入报价表，见对应页"
                             checklist_suffix = ""
                             special = "issuer_period_in_prescribed_form"
+                elif letter_field and form_targets.owns_letter_term(letter_field):
+                    special = "prescribed_letter_term_unresolved"
+                    status = "原函对应字段待核"
                 elif preliminary and _INDEX_ALL_SIGNATURES.fullmatch(label):
                     special = "whole_document_signing_review"
                     status, page_hint = "逐处核对整份文件签署与用印", "全文核对"
@@ -3570,7 +3584,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
     seen_attachment_groups = set()
     generated_headings = []
     index_tables, index_headings = [], []
-    mounted_proofs, proof_rows = [], {}
+    mounted_proofs, proof_rows, mounted_letter_terms = [], {}, []
     attachments = {item.attachment_id: item.title for item in package.attachments}
     native_page = False
     prior_partial = None
@@ -3719,12 +3733,13 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
                                 index_proofs=mounted_proofs, quote_samples=quote_samples, quote_values=quote_values,
                                 quote_seal=(quote_seals or {}).get(section.section_id),
                                 platform_copy=platform_copy, inline_outline=bidder_outline.inline if bidder_outline else None,
-                                quiet_outline=section.section_id in quiet_sections)
+                                quiet_outline=section.section_id in quiet_sections, mounted_letter_terms=mounted_letter_terms)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
-                         mounted_proofs, quote_values, separate_proof_indexes=not ends_with_pending_items)
+                         mounted_proofs, quote_values, separate_proof_indexes=not ends_with_pending_items,
+                         mounted_letter_terms=mounted_letter_terms)
     for _, table, spec in index_tables:
         if heights := score_heights.get(spec.table_id):
             for row, height in zip(table.rows, heights, strict=True):
