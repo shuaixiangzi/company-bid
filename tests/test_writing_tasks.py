@@ -9,6 +9,7 @@ from docx import Document
 from pydantic import ValidationError
 
 from company_bid import pipeline
+from company_bid.business_writing import deferred_technical_issues
 from company_bid.models import PreparedBid, ProposalContent, ReferenceExcerpt
 from company_bid.sample import create_synthetic_sample
 from company_bid.writing_generation import WritingProposalProvider
@@ -47,6 +48,24 @@ def input_with_tasks(tmp_path):
 def proposal():
     return {"paragraphs": ["拟按设备编号核对作业许可、测点和检查条件。", "拟记录实测条件，异常先保留原始值并复测，超授权事项报告业主。"],
             "steps": [], "coverage": [{"item_index": 0, "paragraph_indices": [0]}, {"item_index": 1, "paragraph_indices": [1]}]}
+
+
+def test_business_scope_keeps_mixed_units_and_proven_project_constraints(tmp_path):
+    data = input_with_tasks(tmp_path)["prepared"]
+    requirement = next(item for item in data["requirements"] if item["requirement_id"] == "R-002")
+    requirement["text"] = "说明巡检测点编号、异常复测和记录交接方法。"
+    data["requirements"].append({**requirement, "requirement_id": "R-005",
+                                 "text": "设备检测工程量按清单计量，须计入服务报价。"})
+    section = data["sections"][1]
+    section["requirement_refs"].append("R-005")
+    section["writing_tasks"][0]["requirement_refs"].append("R-005")
+    prepared = PreparedBid.model_validate(data)
+
+    unresolved_only = {"plan": {"tasks": {"UNIT-2": [{"constraints": [], "unresolved": [{"operator": "unresolved"}]}]}}}
+    assert list(deferred_technical_issues(prepared, unresolved_only)) == ["UNIT-2"]
+
+    bound = {"plan": {"tasks": {"UNIT-2": [{"constraints": [{"operator": "prohibit_subcontracting"}]}]}}}
+    assert deferred_technical_issues(prepared, bound) == {}
 
 
 def config():

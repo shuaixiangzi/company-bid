@@ -7,6 +7,7 @@ import platform
 from functools import partial
 from pathlib import Path
 
+from .business_writing import BUSINESS_FIRST, DEFERRED, business_writing_review, deferred_technical_issues, writing_scope
 from .chain_purpose import (DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES, DIAGNOSTIC_REPLAY,
                             LEGACY_DIAGNOSTIC_REPLAY, historical_extraction_keys)
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock, ListBlock,
@@ -159,6 +160,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         purpose = DEFAULT_AUTOMATIC_CHAIN
     if not frozen:
         config = _default_output_caps(config)
+    writing_scope(config)
     structured = config.get("structured_provider", config.get("provider", {}))
     legacy_keys = historical_extraction_keys(config)
     legacy_sources = purpose == LEGACY_DIAGNOSTIC_REPLAY or (
@@ -182,6 +184,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             raise PipelineFailure("RUN_PURPOSE_CHANGED_REBUILD_EXECUTOR")
         if explicitly_legacy:
             validate_legacy_extraction(options, PipelineFailure)
+        writing_scope(options)
         return _default_output_caps(options)
 
     extraction = config.get("extraction")
@@ -255,6 +258,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         # N3 constraint provenance is immutable. Per-unit inputs below come
         # from the effective plan and must still equal the certified originals.
         project_constraints = load_project_constraints(ctx, PreparedBid.model_validate(frozen_prepared).model_dump(mode="json"))
+        business_first = writing_scope(ctx.execution_config) == BUSINESS_FIRST
+        deferred = deferred_technical_issues(prepared, project_constraints) if business_first else {}
         provider_options = ctx.execution_config.get("provider", {"mode": "prepared"})
         writing_cfg = ctx.execution_config.get("writing", {})
         if not isinstance(writing_cfg, dict):
@@ -363,6 +368,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                     if writing_partition:
                         task_input = base_inputs[task.unit_id]
                     task_input = provider.unit_input(task.unit_id, task_input)
+                deferred_issue = deferred.get(task.unit_id)
+                if deferred_issue is not None:
+                    task_input["deferred_issue"] = deferred_issue.model_dump(mode="json")
                 correction_scope = task_input.get("writing_correction", {}).get("source_scope")
                 commitment_base = task_input if "commitment_drafting" in task_input else None
 
@@ -370,12 +378,12 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                      task_requirements=task_requirements, plan=plan, references=references,
                                      source_contexts=source_contexts, context_proof_hashes=context_proof_hashes,
                                      project_source_refs=project_source_refs, correction_scope=correction_scope,
-                                     commitment_base=commitment_base):
+                                      commitment_base=commitment_base, deferred_issue=deferred_issue):
                     def write_task():
                         project_constraint_checks = validate_project_constraint_context(
                             task.model_dump(mode="json"), context, project_constraints
                         )
-                        proposal = provider.generate(node_ctx, context, task_requirements)
+                        proposal = None if deferred_issue is not None else provider.generate(node_ctx, context, task_requirements)
                         source_refs = list(dict.fromkeys([*(item["source_id"] for item in references),
                             *(ref for requirement in task_requirements for ref in requirement["source_refs"]),
                             *(ref for item in source_contexts for ref in item["source_refs"]), *project_source_refs,
@@ -387,23 +395,29 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                             source_refs = list(dict.fromkeys([*source_refs, *commitment_content_source_refs(commitment_base)]))
                         blocks = [HeadingBlock(text=task.title, level=plan.level + 1,
                                                requirement_refs=task.requirement_refs, source_refs=source_refs)]
-                        blocks.extend(_proposal_blocks(proposal, plan, task.unit_id, task.requirement_refs, source_refs))
+                        if proposal is not None:
+                            blocks.extend(_proposal_blocks(proposal, plan, task.unit_id, task.requirement_refs, source_refs))
                         for table_id in task.table_refs:
                             blocks.append(TableBlock(table=tables[table_id], requirement_refs=task.requirement_refs,
                                                      source_refs=correction_refs))
+                        if deferred_issue is not None:
+                            blocks.append(IssueBlock(issue_id=deferred_issue.issue_id,
+                                                     requirement_refs=deferred_issue.requirement_refs))
                         result = {"blocks": [block.model_dump(mode="json") for block in blocks],
                                 "review": {"unit_id": task.unit_id, "section_id": plan.section_id,
                                            "document_role": plan.document_role,
                                            "title": task.title, "operation": task.operation,
                                            "requirement_refs": task.requirement_refs, "reference_refs": task.reference_refs,
                                            "must_cover": task.must_cover, "completion_criteria": task.completion_criteria,
-                                           "coverage": [item.model_dump(mode="json") for item in proposal.coverage],
+                                           "coverage": [item.model_dump(mode="json") for item in proposal.coverage] if proposal else [],
                                            "source_context_refs": task.source_context_refs,
                                            "source_context_proof_hashes": context_proof_hashes,
                                            "project_constraint_bindings": project_constraint_checks,
                                            "project_constraint_source_refs": project_source_refs,
                                            "context_review_status": "not_checked" if source_contexts else "not_applicable",
                                            "semantic_status": "requires_source_review"}}
+                        if deferred_issue is not None:
+                            result["review"].update(coverage_status=DEFERRED, issue_id=deferred_issue.issue_id)
                         if isinstance(proposal, WritingProposal):
                             result["review"].update(coverage_status=proposal.coverage_status, raw_coverage=proposal.raw_coverage)
                             if proposal.removed_blank_indices:
@@ -441,8 +455,12 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                           "prepared_hash": prepared_hash,
                           "provider": provider_options, "proposals": value["proposals"].get(plan.section_id),
                           "writing_output_hashes": [digest(output) for output in task_outputs]}
+            deferred_issue = deferred.get(plan.section_id)
+            if deferred_issue is not None:
+                unit_input["deferred_issue"] = deferred_issue.model_dump(mode="json")
 
-            def write_section(plan=plan, plan_data=plan_data, requirements=requirements, task_outputs=task_outputs):
+            def write_section(plan=plan, plan_data=plan_data, requirements=requirements, task_outputs=task_outputs,
+                              deferred_issue=deferred_issue):
                 blocks = []
                 for prescribed in plan.fixed_content:
                     if prescribed.kind == "paragraph":
@@ -458,7 +476,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                                  requirement_refs=plan.requirement_refs))
                 for task_output in task_outputs:
                     blocks.extend(task_output["blocks"])
-                if plan.kind == "technical" and not plan.writing_tasks and not plan.fixed_content and plan.render_body:
+                if deferred_issue is not None:
+                    blocks.append(IssueBlock(issue_id=deferred_issue.issue_id, requirement_refs=deferred_issue.requirement_refs))
+                elif plan.kind == "technical" and not plan.writing_tasks and not plan.fixed_content and plan.render_body:
                     proposal = provider.generate(ctx, plan_data, requirements)
                     proposal = ProposalContent.model_validate(proposal.model_dump(include=set(ProposalContent.model_fields)))
                     proposal_sources = list(dict.fromkeys(ref for item in requirements for ref in item["source_refs"]))
@@ -484,8 +504,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                render_body=plan.render_body, blocks=blocks).model_dump(mode="json")
 
             sections.append(ctx.run_unit(plan.section_id, unit_input, write_section))
-        package = DocumentPackage(**prepared.model_dump(exclude={"sections", "tables", "input_kind"}),
-                                  title=f"{prepared.project.name} 投标文件", sections=sections)
+        package = DocumentPackage(**prepared.model_dump(exclude={"sections", "tables", "input_kind", "issues"}),
+                                  title=f"{prepared.project.name} 投标文件", sections=sections,
+                                  issues=[*prepared.issues, *deferred.values()])
         published_tables = dict(tables)
         for section in package.sections:
             for block in section.blocks:
@@ -494,10 +515,19 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                         raise PipelineFailure("TABLE_ASSEMBLY_INCOMPLETE")
                     published_tables[block.table.table_id] = block.table
         diagnostics = dict(value.get("chain_diagnostics", {}))
+        if business_first:
+            diagnostics["business_writing"] = business_writing_review(prepared, deferred)
         if writing_diagnostic:
             diagnostics["commitment_partition" if writing_partition else
                         "writing_candidate_import" if writing_import else "writing_replay"] = provider.summary()
             diagnostics["publication_status"] = "diagnostic_only"
+        model_used = provider_options["mode"] == "chat_completions"
+        if business_first:
+            model_used = model_used and (
+                any(uid not in deferred for uid, _ in all_task_jobs)
+                or any(plan.kind == "technical" and not plan.writing_tasks and not plan.fixed_content and plan.render_body
+                       and plan.section_id not in deferred for plan, _, _ in prepared_sections)
+            )
         return {"package": package.model_dump(mode="json"), "source_artifacts": value["source_artifacts"],
                 "input_kind": prepared.input_kind,
                 "chain_diagnostics": diagnostics,
@@ -506,7 +536,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                 "expected_project_constraint_bindings": project_constraint_trace_bindings(project_constraints),
                 "expected_table_links": {table_id: {"section_id": table.section_id,
                     "requirement_refs": list(table.requirement_refs)} for table_id, table in published_tables.items()},
-                "generation_mode": provider_options["mode"], "external_model_verified": provider_options["mode"] == "chat_completions"}
+                "generation_mode": provider_options["mode"], "external_model_verified": model_used}
 
     def check(ctx, value):
         package = DocumentPackage.model_validate(value["package"])
@@ -517,6 +547,29 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         from .project_review import SNAPSHOT_KEY, project_review_input
         expected_input = project_review_input(ctx, ctx.executor._checkpoint_data(plan_record))
         frozen_plan = expected_input["prepared"]
+        from .project_constraint_runtime import load_project_constraints, project_constraint_trace_bindings
+        project_constraints = load_project_constraints(ctx)
+        business_review = None
+        expected_issues = frozen_plan["issues"]
+        if writing_scope(ctx.execution_config) == BUSINESS_FIRST:
+            prepared = PreparedBid.model_validate(frozen_plan)
+            deferred = deferred_technical_issues(prepared, project_constraints)
+            business_review = business_writing_review(prepared, deferred)
+            expected_issues = [*expected_issues, *(issue.model_dump(mode="json") for issue in deferred.values())]
+            actual = value.get("chain_diagnostics", {}).get("business_writing")
+            reviews = value.get("writing_review", [])
+            planned_tasks = {task.unit_id for section in prepared.sections for task in section.writing_tasks}
+            expected_deferred_tasks = {uid: issue.issue_id for uid, issue in deferred.items() if uid in planned_tasks}
+            actual_deferred_tasks = {row["unit_id"]: row.get("issue_id") for row in reviews
+                                     if row.get("coverage_status") == DEFERRED and row["coverage"] == []}
+            layout_fields = {"section_id", "title", "requirement_refs", "document_role", "level", "start_on_new_page", "render_body"}
+            planned_layout = [{key: section[key] for key in layout_fields} for section in frozen_plan["sections"]]
+            actual_layout = [section.model_dump(mode="json", include=layout_fields) for section in package.sections]
+            if (actual != business_review or expected_issues != [issue.model_dump(mode="json") for issue in package.issues]
+                    or actual_layout != planned_layout
+                    or actual_deferred_tasks != expected_deferred_tasks
+                    or sum(row.get("coverage_status") == DEFERRED for row in reviews) != len(expected_deferred_tasks)):
+                raise PipelineFailure("BUSINESS_WRITING_ASSEMBLY_MISMATCH")
         expected_tables = {item["table_id"]: item for item in frozen_plan["tables"]}
         planned_table_blocks = [block for section in package.sections for block in section.blocks if isinstance(block, TableBlock)]
         generated_tables = {block.table.table_id: block.table.model_dump(mode="json") for block in planned_table_blocks
@@ -536,7 +589,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         if SNAPSHOT_KEY in ctx.execution_config:
             encoded = package.model_dump(mode="json")
             if (any(encoded[key] != frozen_plan[key] for key in
-                    ("project", "sources", "requirements", "facts", "attachments", "issues", "review_actions"))
+                    ("project", "sources", "requirements", "facts", "attachments", "review_actions"))
+                    or encoded["issues"] != expected_issues
                     or value["source_artifacts"] != expected_input["source_artifacts"]):
                 raise PipelineFailure("PROJECT_REVIEW_ASSEMBLY_MISMATCH")
             if any(block.table.model_dump(mode="json") != expected_tables.get(block.table.table_id)
@@ -579,8 +633,6 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         if ((expected_roles is not None and expected_roles != section_roles) or
                 expected_roles is None and "review" in section_roles.values()):
             raise PipelineFailure("SECTION_DOCUMENT_ROLE_MISMATCH")
-        from .project_constraint_runtime import load_project_constraints, project_constraint_trace_bindings
-        project_constraints = load_project_constraints(ctx)
         expected_project_constraints = project_constraint_trace_bindings(project_constraints)
         if expected_project_constraints is not None:
             reviews = value.get("writing_review", [])
@@ -647,6 +699,10 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                   "requirement_coverage": []}
         if commitment_links is not None:
             checks["commitment_partition"] = commitment_links
+        deferred_issue_ids = set()
+        if business_review is not None:
+            checks["business_writing"] = business_review
+            deferred_issue_ids = set(business_review["deferred_units"].values())
         actions_by_requirement = {ref: action for action in package.review_actions for ref in action.requirement_refs}
         nonbody_requirements = {item.requirement_id for item in package.requirements if item.response_mode == "procedure"}
         if value.get("input_kind") == "automatic" and set(actions_by_requirement) != nonbody_requirements:
@@ -680,6 +736,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                         "issue_ids": issues, "response_issue_ids": response_issues,
                         "response_section_ids": response_sections, "review_section_ids": review_sections,
                         "satisfaction_status": "not_determined"}
+            if deferred_issue_ids.intersection(response_issues):
+                coverage.update(technical_writing_status=DEFERRED)
             if requirement.response_mode == "procedure":
                 action = actions_by_requirement.get(requirement.requirement_id)
                 coverage.update(body_status="not_required", review_status=action.status if action else "not_recorded",
@@ -748,6 +806,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             review_inputs = {**layered_review_inputs(ctx), "glyph_maps": ctx.execution_config.get("reading", {}).get("glyph_maps")}
         rendered = render_package(package, ctx.artifact_dir / "documents", diagnostic=diagnostic,
                                   review_document_mode=review_mode, **review_inputs)
+        business_review = value["validation"].get("business_writing")
+        if business_review is not None:
+            rendered["warnings"].append("本次交付为商务阶段稿。整标递交前须核对技术必交件和全部采购要求。")
         review_index = rendered.pop("review_document_index", None)
         review_capture = review_index_ref = None
         if review_index is not None:
@@ -789,10 +850,10 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         if config.get("provider", {}).get("mode") == "diagnostic_writing_commitment_partition" else ())
     review_versions = ("project_review.py", "project_questions.py", "project_answers.py")
     nodes = [NodeSpec("N0", version(*shared), freeze, config_keys=()),
-             NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_generation.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", *commitment_versions),
+             NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_generation.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "business_writing.py", *commitment_versions),
                       draft, config_keys=("provider", "project_answer_snapshot", "writing") + writing_replay_keys),
-             NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", *commitment_versions), check,
-                      config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot")),
+             NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", "business_writing.py", *commitment_versions), check,
+                      config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot", "writing")),
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
                                      "operator_summary.py", "signing_review.py", "review_source_context.py", "material_source_review.py",
                                      "material_recall.py"), render,

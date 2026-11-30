@@ -19,7 +19,11 @@ def test_default_deepseek_uses_32000_for_map_and_audit_but_keeps_writer_cap(tmp_
     _exercise_automatic_chain(tmp_path, monkeypatch, DEEPSEEK_DIRECT_ENDPOINT, DEEPSEEK_DIRECT_MODEL, 32_000)
 
 
-def _exercise_automatic_chain(tmp_path, monkeypatch, endpoint, model, structured_tokens):
+def test_business_draft_reuses_frozen_plan_and_marks_unwritten_technical_body(tmp_path, monkeypatch):
+    _exercise_automatic_chain(tmp_path, monkeypatch, "https://example.invalid/chat", "test", 2500, business_first=True)
+
+
+def _exercise_automatic_chain(tmp_path, monkeypatch, endpoint, model, structured_tokens, *, business_first=False):
     tender = tmp_path / "tender.docx"
     document = Document()
     document.add_paragraph("一 公司基本情况表", "Heading 1")
@@ -117,16 +121,23 @@ def _exercise_automatic_chain(tmp_path, monkeypatch, endpoint, model, structured
     assert calls[0] == "build_document_map" and calls.count("map_form_fields") == 1
     assert "extract_requirements" in calls
     n3_call_count = len(calls)
+    if business_first:
+        parent = rid
+        config["writing"] = {"response_scope": "business_first"}
+        executor = build_executor(root, config)
+        rid = executor.fork(parent, "N4")
+        assert executor.inspect(rid)["nodes"][3]["output_ref"] == state["nodes"][3]["output_ref"]
     # New executor instance exercises persisted node/unit boundaries.
     executor = build_executor(root, config)
     state = executor.resume(rid)
     assert state["status"] == "succeeded", state.get("error_code")
-    assert calls[n3_call_count:] == ["writing"]
+    assert calls[n3_call_count:] == ([] if business_first else ["writing"])
     assert output_caps["build_document_map"] == {structured_tokens}
     assert output_caps["extract_high_risk_checklist"] == {structured_tokens}
-    assert output_caps["writing"] == {2500}
+    assert output_caps.get("writing") == (None if business_first else {2500})
     report = inspect_diagnostics(root, rid)
-    assert report["evidence_status"] == "available" and report["actual_call_attempts"] == len(calls)
+    assert report["evidence_status"] == "available"
+    assert report["actual_call_attempts"] == (0 if business_first else len(calls))
     assert [n["node_key"] for n in report["nodes"]] == [f"N{i}" for i in range(7)]
     out = executor.output(rid)
     assert out["input_kind"] == "automatic"
@@ -141,9 +152,25 @@ def _exercise_automatic_chain(tmp_path, monkeypatch, endpoint, model, structured
     assert rendered_grid.cell(1, 1).text == "虚构测试路1号"
     assert "M-" in rendered_grid.cell(1, 3).text
     assert "响应文件须在截止时间前上传。" not in "\n".join(p.text for p in output_doc.paragraphs)
+    if business_first:
+        assert out["external_model_verified"] is False
+        validation = out["validation"]
+        stage = validation["business_writing"]
+        assert stage["response_scope"] == "business_first"
+        assert stage["whole_bid_submission_status"] == "mandatory_technical_content_pending"
+        [technical_id] = stage["deferred_mandatory_requirement_refs"]
+        [issue_id] = stage["deferred_units"].values()
+        coverage = next(row for row in validation["requirement_coverage"] if row["requirement_id"] == technical_id)
+        assert coverage["status"] == "pending_manual"
+        assert coverage["technical_writing_status"] == "deferred_for_business_stage"
+        paragraphs = "\n".join(p.text for p in output_doc.paragraphs)
+        assert "技术正文暂缓编写" in paragraphs
+        assert issue_id in paragraphs and "拟按对象编号检查" not in paragraphs
+        checklist = Document(root / out["files"]["issues_docx"]["path"])
+        assert issue_id in "\n".join(node.text or "" for node in checklist.element.xpath(".//w:t"))
     child = executor.fork(rid, "N6")
     assert executor.resume(child)["status"] == "succeeded"
-    assert len(calls) == n3_call_count + 1 and file_sha256(artifact) == original_hash
+    assert len(calls) == n3_call_count + (not business_first) and file_sha256(artifact) == original_hash
     assert inspect_diagnostics(root, child)["actual_call_attempts"] == 0
 
 
