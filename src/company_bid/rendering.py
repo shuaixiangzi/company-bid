@@ -77,8 +77,9 @@ def _trace_saved_word(document, path, role):
         walk(body, saved_body, "word/document.xml/body")
     for element, rule, subject, expected_text, names, details in positions:
         saved, locator = located.get(element, (None, None))
+        observe_text_state = details.pop("observe_text_state", False)
         serialized_text = ""
-        if saved is not None and expected_text:
+        if saved is not None and (expected_text or observe_text_state):
             serialized_text = "\n".join("".join(node.text or "" for node in paragraph.iter(qn("w:t")))
                                         for paragraph in saved.iter(qn("w:p")))
         actual_fields = ([node.text.strip() for node in saved.iter(qn("w:instrText")) if node.text]
@@ -90,6 +91,10 @@ def _trace_saved_word(document, path, role):
                 verified_targets[name] = {"ooxml_locator": position,
                                           "contains_drawing": next(target.iter(qn("w:drawing")), None) is not None}
         normalized = re.sub(r"\s+", "", serialized_text)
+        if observe_text_state:
+            details["saved_text_state"] = "unknown" if saved is None else "nonempty" if normalized else "empty"
+            details["saved_field_present"] = (next(saved.iter(qn("w:instrText")), None) is not None
+                                              if saved is not None else None)
         text_matches = [bool(value.strip()) and re.sub(r"\s+", "", value) in normalized for value in expected_text]
         verified = (saved is not None and all(text_matches) and len(verified_targets) == len(names)
                     and all(any(field.split()[0:2] == ["PAGEREF", name] for field in actual_fields) for name in names))
@@ -398,7 +403,7 @@ def _prescribed_cover(document, package, section):
             paragraph.paragraph_format.space_after = Pt(56 if main_title else 18)
         elif isinstance(block, TableBlock):
             _render_table(document, block.table, {item.issue_id: item for item in package.issues},
-                          style, show_title=False, display_fills=fills.get(index), source_grid=True)
+                          style, show_title=False, display_fills=fills.get(index), source_grid=True, trace_source_grid=True)
     issues = {issue.issue_id: issue for issue in package.issues}
     issue_ids = list(dict.fromkeys(ref for block in section.blocks
                                   for ref in [*block.issue_refs, *([block.issue_id] if isinstance(block, IssueBlock) else [])]))
@@ -519,7 +524,8 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
 
 
 def _render_table(document, spec, issues, style, *, show_title=True, native_layout=None, source_grid=False,
-                  display_fills=None, preserve_source_widths=False, paste_area=None, grouped_issue_refs=()):
+                  display_fills=None, preserve_source_widths=False, paste_area=None, grouped_issue_refs=(),
+                  trace_source_grid=False):
     from .source_format_rendering import filled_form_line, render_paste_area
 
     display_fills = display_fills or {}
@@ -619,14 +625,17 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         spacer.paragraph_format.line_spacing = 0.3
     if paste_area is not None:
         render_paste_area(table, page, paste_area, preserve_width=bool(source_widths))
-    if decisions_active() and (source_grid or native_layout is not None or preserve_source_widths or display_fills):
+    if decisions_active() and (trace_source_grid or source_grid or native_layout is not None or preserve_source_widths or display_fills):
         _trace_word_position(document, table._tbl, "source_grid_saved_word", spec.table_id,
                              section_id=spec.section_id, source_refs=spec.source_refs, requirement_ids=spec.requirement_refs,
                              row_count=len(spec.rows), column_count=len(spec.columns), merge_count=len(spec.merges),
                              native_layout=native_layout is not None, preserve_source_widths=preserve_source_widths,
                              paste_area=paste_area is not None, grouped_issue_count=len(grouped_issue_refs))
-        traced = set(display_fills) | {(r, c) for r, cells in enumerate(spec.rows)
-                                      for c, cell in enumerate(cells) if cell.fact_refs}
+        blank_adjacent_cells = {(r, c) for r, cells in enumerate(spec.rows) for c, cell in enumerate(cells)
+                                if c > 0 and not cell.text.strip() and cells[c - 1].text.strip()
+                                } if trace_source_grid or native_layout is not None else set()
+        traced = set(display_fills) | blank_adjacent_cells | {(r, c) for r, cells in enumerate(spec.rows)
+                                                              for c, cell in enumerate(cells) if cell.fact_refs}
         grid = table._cells if traced else ()
         width = len(spec.columns)
         for row, column in sorted(traced):
@@ -637,7 +646,8 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
             _trace_word_position(document, grid[(row + offset) * width + column]._tc, "source_form_saved_word",
                                  f"{spec.table_id}:r{row}c{column}", text=expected, section_id=spec.section_id,
                                  table_id=spec.table_id, row=row, column=column, prebound_fact_ids=source_cell.fact_refs,
-                                 issue_ids=source_cell.issue_refs, requirement_ids=spec.requirement_refs)
+                                 issue_ids=source_cell.issue_refs, requirement_ids=spec.requirement_refs,
+                                 observe_text_state=True, input_cell_empty=not source_cell.text.strip())
     return table
 
 
@@ -1664,14 +1674,14 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             issuer_fills = {(row, col): [(0, len(block.table.rows[row][col].text), proof["text"])]
                             for (row, col), proof in (quote_values or {}).get(block.table.table_id, {}).items()}
             continuation = _continuation_header(prior_table, block.table, sources)
+            tender_table = any(sources[ref].kind == "tender" for ref in block.table.source_refs)
             table = _render_table(document, display_table, issues, style,
                                   show_title=not continuation and block.table.title != section.title,
-                                  source_grid=bool(block.table.column_widths) and
-                                  any(sources[ref].kind == "tender" for ref in block.table.source_refs),
+                                  source_grid=bool(block.table.column_widths) and tender_table,
                                   display_fills={**fills.get(index, {}), **summary_fills, **issuer_fills},
                                   preserve_source_widths=bool(summary_fills) or layout is not None,
                                   paste_area=(paste_areas or {}).get(block.table.table_id),
-                                  grouped_issue_refs=grouped)
+                                  grouped_issue_refs=grouped, trace_source_grid=tender_table and section.document_role == "response")
             if grouped:
                 from .review_document import compact_issue_ids
 

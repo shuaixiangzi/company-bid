@@ -947,6 +947,28 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                "profile": profile, "prescribed": True}
     requirements = {item.requirement_id: item for item in package.requirements} if cover and evidence is not None else {}
 
+    def scan_row(subject, source_refs, requirement_ids, *, candidate_count=None, **position):
+        if evidence is None:
+            return
+        locators = [sources[ref]["locator"] for ref in source_refs]
+        locations = list(dict.fromkeys(locator.split(";", 1)[0] for locator in locators
+                                      if locator.startswith(("word/", "pdf/"))))
+        block_ids = list(dict.fromkeys(identity for locator in locators
+                                      for group in re.findall(r"(?:^|;\s*)blocks=([A-Za-z0-9_,\-]+)(?=;|$)", locator)
+                                      for identity in group.split(",")))
+        skipped = position.pop("skip_reason", None)
+        outcome = "not_scanned" if skipped else "candidates_found" if candidate_count else "no_candidates"
+        reason = skipped or ("recognizer_returned_candidates" if candidate_count else "recognizer_returned_empty")
+        record_decision("N6", "source_form_scan", subject, outcome, reason, scanner_version="bidder_source_form_scan.v1",
+                        section_id=section.section_id, document_role=section.document_role,
+                        source_refs=source_refs, source_locators=locations, source_block_ids=block_ids,
+                        requirement_ids=requirement_ids, format_requirement_ids=[rid for rid in section.requirement_refs
+                                                                                 if rid.startswith("R-FORM-")],
+                        candidate_count=candidate_count, **position)
+
+    def fields_for(slots):
+        return list(dict.fromkeys(field or "unnamed" for _, _, field, _ in slots))
+
     def trace_slots(subject, candidates, eligible, replacements, refs, reqs, **position):
         if evidence is None:
             return
@@ -977,6 +999,9 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
             fills[-1] = form_replacements(section.title, slots, values)
         if evidence is not None:
             refs = list(dict.fromkeys(ref for rid in section.requirement_refs for ref in requirements[rid].source_refs))
+            scan_row(f"{section.section_id}:title", refs, section.requirement_refs, candidate_count=len(slots),
+                     block_index=-1, scan_path="cover_title", candidate_fields=fields_for(slots),
+                     replacement_count=len(fills.get(-1, ())))
             if not any(slot[2] == "project_name" for slot in slots):
                 record_decision("N6", "source_form_slot", f"{section.section_id}:title", "retained",
                                 "no_recognized_project_name_title_slot", section_id=section.section_id,
@@ -985,21 +1010,35 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
             trace_slots(f"{section.section_id}:title", slots, slots, fills.get(-1, ()), refs, section.requirement_refs,
                         block_index=-1)
     for index, block in enumerate(section.blocks):
-        if block.kind == "table" and block.table.source_refs and all(sources[ref]["kind"] == "tender" and
-                sources[ref]["provenance"] in {"original", "synthetic"} for ref in block.table.source_refs):
-            native_grid = not block.table.header_from_columns and any(
-                "; basis=table_rows_tsv_v1;" in sources[ref]["locator"] for ref in block.table.source_refs)
+        if block.kind == "table":
+            table = block.table
+            if not table.source_refs or not all(sources[ref]["kind"] == "tender" and
+                    sources[ref]["provenance"] in {"original", "synthetic"} for ref in table.source_refs):
+                if evidence is not None and any(sources[ref]["kind"] == "tender" for ref in table.source_refs):
+                    scan_row(table.table_id, table.source_refs, table.requirement_refs, block_index=index,
+                             table_id=table.table_id, scan_path="table", skip_reason="table_source_scope_ineligible")
+                continue
+            native_grid = not table.header_from_columns and any(
+                "; basis=table_rows_tsv_v1;" in sources[ref]["locator"] for ref in table.source_refs)
             cell_fills = {}
-            for r, row in enumerate(block.table.rows):
+            for r, row in enumerate(table.rows):
+                cell_scans = []
                 for c, cell in enumerate(row):
-                    named_slots = [slot for slot in bidder_form_slots(cell.text, prescribed=True)
-                                   if slot[2] in TENDER_FORM_FIELDS]
+                    candidates = bidder_form_slots(cell.text, prescribed=True)
+                    named_slots = [slot for slot in candidates if slot[2] in TENDER_FORM_FIELDS]
                     slots = [slot for slot in named_slots if slot[2] in values]
-                    subject = f"{block.table.table_id}:r{r}c{c}"
-                    position = {"block_index": index, "table_id": block.table.table_id, "row": r, "column": c}
+                    subject = f"{table.table_id}:r{r}c{c}"
+                    position = {"block_index": index, "table_id": table.table_id, "row": r, "column": c}
+                    if evidence is not None:
+                        cell_scan = {"subject": subject, "column": c, "source_is_empty": not cell.text.strip(),
+                                     "left_cell_has_text": c > 0 and bool(row[c - 1].text.strip()),
+                                     "candidate_count": len(candidates), "candidate_fields": fields_for(candidates),
+                                     "tender_field_count": len(named_slots), "eligible_count": len(slots),
+                                     "replacement_count": 0}
+                        cell_scans.append(cell_scan)
                     if not slots:
                         if evidence is not None and named_slots:
-                            trace_slots(subject, named_slots, (), (), block.table.source_refs, block.table.requirement_refs,
+                            trace_slots(subject, named_slots, (), (), table.source_refs, table.requirement_refs,
                                         missing_fact_slots=named_slots, **position)
                         continue
                     if native_grid and len(slots) == 1 and c + 1 < len(row):
@@ -1010,18 +1049,34 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                                     (facts_by_id[ref] for ref in right.fact_refs if ref in facts_by_id),
                                     sources).get(field) == right.text:
                                 # The source row pairs a printed label with an independently bound value.
-                                trace_slots(subject, named_slots, (), (), block.table.source_refs, block.table.requirement_refs,
+                                if evidence is not None:
+                                    cell_scan["eligible_count"] = 0
+                                    cell_scan["existing_adjacent_value"] = True
+                                trace_slots(subject, named_slots, (), (), table.source_refs, table.requirement_refs,
                                             adjacent_bound_value=True, adjacent_fact_refs=right.fact_refs, **position)
                                 continue
                     cell_fills[r, c] = form_replacements(cell.text, slots, values)
-                    trace_slots(subject, named_slots, slots, cell_fills[r, c], block.table.source_refs,
-                                block.table.requirement_refs, **position)
+                    if evidence is not None:
+                        cell_scan["replacement_count"] = len(cell_fills[r, c])
+                    trace_slots(subject, named_slots, slots, cell_fills[r, c], table.source_refs, table.requirement_refs, **position)
+                if evidence is not None:
+                    scan_row(f"{table.table_id}:r{r}", table.source_refs, table.requirement_refs,
+                             candidate_count=sum(scan["candidate_count"] for scan in cell_scans), block_index=index,
+                             table_id=table.table_id, row=r, scan_path="table_cells", cells=cell_scans)
             if cell_fills:
                 fills[index] = cell_fills
             continue
-        if block.kind != "paragraph" or block.content_role != "neutral" or not block.source_refs or not all(
-                sources[ref]["kind"] == "tender" and sources[ref]["provenance"] in {"original", "synthetic"}
-                for ref in block.source_refs):
+        if block.kind != "paragraph":
+            continue
+        valid_sources = block.source_refs and all(sources[ref]["kind"] == "tender" and
+                        sources[ref]["provenance"] in {"original", "synthetic"} for ref in block.source_refs)
+        subject = f"{section.section_id}:b{index}"
+        reqs = block.requirement_refs or section.requirement_refs
+        if block.content_role != "neutral" or not valid_sources:
+            if evidence is not None and any(sources[ref]["kind"] == "tender" for ref in block.source_refs):
+                scan_row(subject, block.source_refs, reqs, scan_path="paragraph", block_index=index,
+                         skip_reason="paragraph_content_role_ineligible" if block.content_role != "neutral" else
+                         "paragraph_source_scope_ineligible")
             continue
         address_owned = bidder_address_context(block.text, address_owned)
         candidates = bidder_form_slots(block.text, address_owned, **options)
@@ -1033,9 +1088,11 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
             # path. Newly recognized titles require measured seal geometry.
             slots = [slot for slot in slots if not slot[3]]
         replacements = form_replacements(block.text, slots, values)
-        if evidence is not None and candidates:
-            trace_slots(f"{section.section_id}:b{index}", candidates, slots, replacements, block.source_refs,
-                        block.requirement_refs or section.requirement_refs, block_index=index,
+        if evidence is not None:
+            scan_row(subject, block.source_refs, reqs, candidate_count=len(candidates), candidate_fields=fields_for(candidates),
+                     eligible_count=len(slots), replacement_count=len(replacements), scan_path="paragraph", block_index=index)
+            trace_slots(subject, candidates, slots, replacements, block.source_refs,
+                        reqs, block_index=index,
                         missing_fact_slots=[slot for slot in candidates if slot[2] in TENDER_FORM_FIELDS and slot[2] not in values])
         if replacements:
             fills[index] = replacements
