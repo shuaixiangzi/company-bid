@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from .decision_trace import decisions_active, record_decision
 from .preparation_rules import manual_signing_submission
 from .project_answers import _ROLE_VALUES, _signing_proof_roles
 from .project_questions import build_project_questions
@@ -82,9 +83,25 @@ _CONTACTS = {"personnel": "本项目人员安排及人事经办人", "signing": 
              "performance": "业绩档案经办人", "honors": "获奖证明档案经办人", "submission": "本次递交经办人",
              "contract_deviation": "本项目商务及合同经办人"}
 
+_QUOTATION_SIGNALS = {
+    "tax_amount": re.compile(r"税额|税金"),
+    "tax_rate": re.compile(r"税率"),
+    "spreadsheet": re.compile(r"excel|xlsx?|电子表格|表格文件", re.I),
+    "software_export": re.compile(r"(?:配套|计价|造价|报价)软件|软件(?:版|文件|格式)"),
+    "price_cap": re.compile(r"限价|暂估价"),
+    "price_validity": re.compile(r"(?:报价|投标|响应|应答)(?:文件)?有效期"),
+    "quote_separation": re.compile(r"(?:不带|不含|不得列入|不要列入)商务报价"),
+}
+
 
 def _compact(text):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+
+
+def quotation_signals(text):
+    """Use observable wording cues to find a lost distinction during review."""
+    text = _compact(text)
+    return [signal for signal, pattern in _QUOTATION_SIGNALS.items() if pattern.search(text)]
 
 
 def _form_title(text):
@@ -170,6 +187,11 @@ class _OperatorSummary:
                            and set(issue.requirement_refs) <= self.current.keys()]
         selected_actions = [action for ident, action in self.actions.items() if ident in action_ids]
         if not (selected_issues or selected_actions or source_only) or not rids or not next_steps:
+            if decisions_active() and rids:
+                record_decision("N6", "operator_summary_item", key, "excluded",
+                                "no_action_steps" if not next_steps else "no_eligible_action_or_issue",
+                                requirement_ids=sorted(rids), candidate_issue_ids=sorted(issue_ids),
+                                candidate_action_ids=sorted(action_ids), source_only=source_only)
             return
         qids = self.catalog["quote_ids"]
         requirement_qids = self.catalog["requirement_quote_ids"]
@@ -198,6 +220,14 @@ class _OperatorSummary:
                                                           *(context.source_ref for context in contexts), *basis_refs]),
                            "evidence_source_refs": _unique_values(evidence_refs),
                            **({"retain_in_l1": True} if source_only and key == "quotation" else {})})
+        if decisions_active():
+            item = self.items[-1]
+            record_decision("N6", "operator_summary_item", key, "selected", "eligible_source_and_steps",
+                            requirement_ids=all_rids, source_refs=item["source_refs"], issue_ids=item["issue_ids"],
+                            action_ids=item["action_ids"], next_step_count=len(next_steps),
+                            action_wording_signals=quotation_signals("".join(next_steps)) if key == "quotation" else (),
+                            quote_ids=item["quote_ids"], primary_quote_ids=item["primary_quote_ids"],
+                            section_ids=sorted(sections), destination_count=len(item["destinations"]))
 
 
 def _confirmed_answer(summary, key):
@@ -387,6 +417,8 @@ def _price_form_evidence(summary, price_tables, frozen):
         for table in tables:
             grid = _quote_grid(summary, table)
             if not grid:
+                record_decision("N6", "quotation_original_grid", table.table_id, "rejected", "scoped_original_grid_unconfirmed",
+                                section_id=sid, requirement_ids=table.requirement_refs, source_refs=table.source_refs)
                 continue
             rows, grid_text, refs = grid
             title = _form_title(table.title)
@@ -400,8 +432,16 @@ def _price_form_evidence(summary, price_tables, frozen):
                 if _form_title(heading) != title or not linked_origins or f"\n{grid_text}\n" not in f"\n{body}\n":
                     continue
                 header_count = table.repeat_header_rows + int(table.header_from_columns)
-                yield _PriceFormEvidence(sid, rid, title, _price_form_terms(rows, header_count), refs, linked_origins, body)
+                terms = _price_form_terms(rows, header_count)
+                record_decision("N6", "quotation_original_grid", table.table_id, "selected", "scoped_original_grid_bound_to_requirement",
+                                section_id=sid, requirement_ids=[rid], source_refs=refs, price_basis_count=len(terms),
+                                wording_signals=quotation_signals(grid_text) if decisions_active() else ())
+                yield _PriceFormEvidence(sid, rid, title, terms, refs, linked_origins, body)
                 break
+            else:
+                record_decision("N6", "quotation_original_grid", table.table_id, "rejected",
+                                "fixed_table_requirement_scope_unconfirmed", section_id=sid,
+                                requirement_ids=table.requirement_refs, source_refs=refs)
 
 
 def _price_form_terms(rows, header_count):
@@ -509,7 +549,35 @@ def _quotation_summary(summary):
                 if rid in frozen and req.category in {"commercial", "qualification"}
                 and (found := _SELECTED_CAP.search(_compact(req.text))))
     rids = price_rids | form_rids | tech_refs | tech_rules | caps.keys()
+    trace = decisions_active()
+
+    def trace_requirements(steps=()):
+        if not trace:
+            return
+        step_signals = quotation_signals("".join(steps))
+        for rid, requirement in summary.current.items():
+            signals = quotation_signals(requirement.text)
+            if rid not in rids and not signals:
+                continue
+            paths = [path for path, selected in (("price_clause", price_rids), ("original_form", form_rids),
+                     ("no_price_in_technical_file", tech_refs | tech_rules), ("price_cap", caps)) if rid in selected]
+            if paths:
+                outcome, reason = "selected", "matched_quotation_scope"
+            elif rid not in quotes:
+                outcome, reason = "excluded", "category_or_response_mode_outside_quotation_rule"
+            else:
+                outcome, reason = "excluded", "no_supported_quotation_clause_match"
+            record_decision("N6", "quotation_requirement_projection", rid, outcome, reason,
+                            requirement_ids=[rid], source_refs=requirement.source_refs,
+                            category=requirement.category, response_mode=requirement.response_mode,
+                            mandatory=requirement.mandatory, quote_scope_authenticated=rid in frozen,
+                            matched_rules=paths, source_wording_signals=signals,
+                            step_wording_signals=[signal for signal in signals if signal in step_signals],
+                            signals_without_step_wording=[signal for signal in signals if signal not in step_signals],
+                            coverage_basis="wording_cues_only")
+
     if not rids:
+        trace_requirements()
         return
     available = ["现稿保留本次报价原表。"] if forms else []
     cap_values = {(value["amount"], value["unit"], value["tax"]) for value in caps.values()}
@@ -529,6 +597,7 @@ def _quotation_summary(summary):
         steps.append("原文有多处限价表述，核对各自适用范围后确定报价口径。")
     if tech_refs or tech_rules:
         steps.append("技术部分不要列入商务报价。")
+    trace_requirements(steps)
     support = summary.issue_ids(price_rids | tech_refs | tech_rules) - {
         ident for tables in price_tables.values() for table in tables for row in table.rows for cell in row for ident in cell.issue_refs}
     for tables in price_tables.values():
@@ -889,16 +958,24 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
     seen = set()
     for item in source_summary["items"]:
         if item["key"] == "submission":
+            record_decision("N6", "layered_operator_item", item["key"], "excluded", "submission_summary_omitted_from_layered_front",
+                            requirement_ids=item["requirement_ids"], issue_ids=item["issue_ids"], action_ids=item["action_ids"])
             continue
         key = {"performance": "qualification", "honors": "qualification",
                "contract_deviation": "quotation"}.get(item["key"], item["key"])
         active = [ident for ident in item["issue_ids"] if not issues[ident].startswith("C-") and ident not in table_issues]
         active_actions = [ident for ident in item["action_ids"] if not action_labels[ident].startswith("C-")]
         if not (active or active_actions or item.get("retain_in_l1") or not (item["issue_ids"] or item["action_ids"])):
+            record_decision("N6", "layered_operator_item", item["key"], "folded", "only_table_slots_or_contract_appendix_remain",
+                            requirement_ids=item["requirement_ids"], issue_ids=item["issue_ids"], action_ids=item["action_ids"])
             continue
         seen.update(active)
         groups[key].append({**item, "display_ids": [issues[ident] for ident in active],
                             "issue_ids": active, "action_display_ids": [action_labels[ident] for ident in active_actions]})
+        record_decision("N6", "layered_operator_item", item["key"], "selected", "eligible_for_business_front",
+                        requirement_ids=item["requirement_ids"], issue_ids=active, action_ids=active_actions,
+                        destination_group=key, issue_display_ids=[issues[ident] for ident in active],
+                        action_display_ids=[action_labels[ident] for ident in active_actions])
     for rows in table_groups.values():
         first = rows[0]
         slots = pending_table_slots(rows)

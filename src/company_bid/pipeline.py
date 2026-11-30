@@ -11,6 +11,7 @@ from .business_writing import (BUSINESS_FIRST, CONDITION_PREFIX, DEFERRED, busin
                                deferred_technical_issues, paid_writing_units, writing_scope)
 from .chain_purpose import (DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES, DIAGNOSTIC_REPLAY,
                             LEGACY_DIAGNOSTIC_REPLAY, historical_extraction_keys)
+from .decision_trace import decisions_active, observed_handler, record_decision
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock, ListBlock,
                      ParagraphBlock, PreparedBid, ProposalContent, Section, TableBlock, TableSpec,
                      file_sha256)
@@ -387,6 +388,12 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                         project_constraint_checks = validate_project_constraint_context(
                             task.model_dump(mode="json"), context, project_constraints
                         )
+                        record_decision("N4", "writing.dispatch", task.unit_id,
+                            "deferred" if deferral is not None else "writer_selected",
+                            "business_scope_technical_deferral" if deferral is not None else "planned_writing_task",
+                            section_id=plan.section_id, requirement_ids=task.requirement_refs,
+                            issue_id=deferral.issue.issue_id if deferral is not None else None,
+                            condition_retained=deferral is not None and deferral.condition_block is not None)
                         proposal = None if deferral is not None else provider.generate(node_ctx, context, task_requirements)
                         source_refs = list(dict.fromkeys([*(item["source_id"] for item in references),
                             *(ref for requirement in task_requirements for ref in requirement["source_refs"]),
@@ -507,6 +514,14 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                         blocks.append(IssueBlock(issue_id=issue.issue_id, requirement_refs=issue.requirement_refs))
                 if not blocks and plan.render_body and plan.native_format is None:
                     raise PipelineFailure("EMPTY_SECTION")
+                if decisions_active():
+                    record_decision("N4", "section.assembly", plan.section_id, "assembled",
+                        "frozen_plan_and_unit_outputs", title=plan.title, document_role=plan.document_role,
+                        render_body=plan.render_body, requirement_ids=plan.requirement_refs,
+                        facts=plan.fact_refs, tables=plan.table_refs, attachments=plan.attachment_refs,
+                        block_kinds=[block["kind"] if isinstance(block, dict) else block.kind for block in blocks],
+                        writing_units=[task.unit_id for task in plan.writing_tasks],
+                        deferred_issue=deferral.issue.issue_id if deferral else None)
                 return Section(section_id=plan.section_id, title=plan.title, requirement_refs=plan.requirement_refs,
                                document_role=plan.document_role,
                                native_format=plan.native_format,
@@ -785,23 +800,41 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                 coverage.update(status="pending_manual", body_status="pending_manual",
                                 review_status="not_checked", review_content_status="retained_for_review")
             checks["requirement_coverage"].append(coverage)
+            if decisions_active():
+                record_decision("N5", "requirement.coverage", requirement.requirement_id, coverage["status"],
+                    "review_content_requires_response_review" if review_sections and requirement.response_mode != "procedure"
+                    else "linked_issues" if issues else "procedure_disposition" if requirement.response_mode == "procedure"
+                    else "assembled_sections_checked", response_mode=requirement.response_mode,
+                    source_refs=requirement.source_refs, **{k: v for k, v in coverage.items() if k not in {"status", "requirement_id"}})
         checks["pending_context_review_count"] = len(checks["source_context_review"])
-        if ctx.execution_config.get("source_response_audit", False):
+        strict_audit = ctx.execution_config.get("source_response_audit", False)
+        decision_audit = ctx.execution_config.get("decision_source_audit", False)
+        if strict_audit or decision_audit:
             if value.get("input_kind") != "automatic":
                 raise PipelineFailure("SOURCE_AUDIT_AUTOMATIC_INPUT_REQUIRED")
             from .source_response_audit import build_source_response_audit
             n1 = next(node for node in ctx._state["nodes"] if node["key"] == "N1")
             frozen_reading = ctx.executor._checkpoint_data(n1)
-            audit = build_source_response_audit(frozen_reading["parsed"], frozen_reading["manifest"],
-                package.model_dump(mode="json"), readable_source_review=(
-                    ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN or
-                    bool(ctx.execution_config.get("extraction", {}).get("readable_source_review"))))
-            capture = ctx.capture("source-response-audit", audit)
-            checks["source_response_audit"] = {
-                key: audit[key] for key in ("version", "status", "semantic_completeness", "source_unit_count",
-                    "quotation_counts", "requirement_count", "without_destination_count", "audit_sha256",
-                    "reading_unit_count", "reading_counts", "reading_denominator_status")}
-            checks["source_response_audit"].update(capture_status=capture["status"], capture_ref=capture.get("ref"))
+            for key, enabled in (("source_response_audit", strict_audit), ("decision_source_audit", decision_audit)):
+                if not enabled:
+                    continue
+                observe = key == "decision_source_audit"
+                audit = build_source_response_audit(frozen_reading["parsed"], frozen_reading["manifest"],
+                    package.model_dump(mode="json"), observe_bindings=observe, readable_source_review=(
+                        ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN or
+                        bool(ctx.execution_config.get("extraction", {}).get("readable_source_review"))))
+                capture = ctx.capture(key.replace("_", "-"), audit)
+                checks[key] = {field: audit[field] for field in ("version", "status", "semantic_completeness",
+                    "source_unit_count", "quotation_counts", "requirement_count", "without_destination_count",
+                    "audit_sha256", "reading_unit_count", "reading_counts", "reading_denominator_status")}
+                checks[key].update(capture_status=capture["status"], capture_ref=capture.get("ref"))
+                if observe:
+                    checks[key].update({field: audit[field] for field in
+                        ("binding_count", "verified_binding_count", "rejected_binding_count", "quotation_basis")})
+                    for issue in audit["binding_errors"]:
+                        record_decision("N5", "source.binding", issue["requirement_id"], "unverified",
+                            issue["error_code"], source_ref=issue["source_ref"], locator=issue["locator"],
+                            role=issue["role"], tested_text_sha256=issue["tested_text_sha256"])
         ctx.capture("validation", checks)
         return {**value, "validation": checks}
 
@@ -823,8 +856,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         elif review_mode == "layered":
             from .review_document import layered_review_inputs
             review_inputs = {**layered_review_inputs(ctx), "glyph_maps": ctx.execution_config.get("reading", {}).get("glyph_maps")}
-        rendered = render_package(package, ctx.artifact_dir / "documents", diagnostic=diagnostic,
-                                  review_document_mode=review_mode, **review_inputs)
+        with ctx._observer.span("document.render", ctx._metadata(operation=review_mode)):
+            rendered = render_package(package, ctx.artifact_dir / "documents", diagnostic=diagnostic,
+                                      review_document_mode=review_mode, **review_inputs)
         business_review = value["validation"].get("business_writing")
         if business_review is not None:
             rendered["warnings"].append("本次交付为商务阶段稿。整标递交前须核对技术必交件和全部采购要求。")
@@ -844,6 +878,10 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             path = Path(rendered[key]["path"])
             files[key] = ctx.store_bytes(("diagnostic-" if diagnostic else "") + key + ".docx", path.read_bytes(),
                                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            ref = files[key]
+            record_decision("N6", "document.stored", key, "stored", "rendered_bytes_persisted",
+                            artifact_id=ref["artifact_id"], sha256=ref["sha256"], size_bytes=ref["size_bytes"],
+                            role=key, scope=ctx.artifact_scope)
         return {**({"diagnostic_files": files, "publication_status": "diagnostic_only", "artifact_scope": "diagnostic"}
                     if diagnostic else {"files": files}), "validation": value["validation"],
                 "generation_mode": value["generation_mode"], "external_model_verified": value["external_model_verified"],
@@ -874,7 +912,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                     "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "business_writing.py", *commitment_versions),
                       draft, config_keys=("provider", "project_answer_snapshot", "writing") + writing_replay_keys),
              NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", "business_writing.py", *commitment_versions), check,
-                      config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot", "writing")),
+                      config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "decision_source_audit", "project_answer_snapshot", "writing")),
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
                                      "business_writing.py", "operator_summary.py", "signing_review.py", "review_source_context.py", "material_source_review.py",
                                      "material_recall.py"), render,
@@ -884,6 +922,11 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         nodes = intake_nodes(root, version, config, legacy_sources=legacy_sources) + nodes[1:]
     elif config.get("pipeline", "prepared") != "prepared":
         raise PipelineFailure("PIPELINE_MODE_INVALID")
+    # Older reading checkpoints and their original OCR evidence stay valid.
+    # The business nodes record actions only when their handlers really execute.
+    recorder_version = version("decision_trace.py")
+    nodes = [NodeSpec(node.key, digest([node.version, recorder_version]), observed_handler(node.handler), node.config_keys)
+             if node.key in {"N2", "N3", "N4", "N5", "N6"} else node for node in nodes]
     if config.get("review_before_writing"):
         from .project_review import ProjectReviewExecutor
         return ProjectReviewExecutor(root, nodes, execution_config=config, prepare_new_config=prepare_new_config)

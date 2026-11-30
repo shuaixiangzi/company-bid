@@ -18,6 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import source_item_review
 from .chain_purpose import DEFAULT_AUTOMATIC_CHAIN, legacy_window_scope, replay_window_inputs, replay_window_policy
+from .decision_trace import decisions_active, record_decision
+from .provider import ProviderFailure
 
 from .extraction_illustrations import (
     CONFIG_KEY as _ILLUSTRATIVE_OCR_REGIONS,
@@ -280,6 +282,12 @@ def _capture(ctx, name: str, value: dict, *, partial: bool = False) -> None:
     # implement just run_unit when testing deterministic planning in isolation.
     if hasattr(ctx, "capture"):
         ctx.capture(name, value, partial=partial)
+
+
+def _decision_citation(citation):
+    return {key: citation[key] for key in ("source_id", "locator", "block_id", "block_ids", "quote_sha256",
+                                           "start", "end", "cell_refs", "table_row_id", "clause_id")
+            if key in citation}
 
 
 def _index(parsed: dict, manifest: dict) -> tuple[dict, dict, list]:
@@ -4284,7 +4292,48 @@ def run_extraction_window(ctx, window: dict, window_config: dict, call_json, *, 
         # Replay preflight computes the expected result from a saved response
         # before opening any durable unit. Runtime executions supply a context.
         return execute()
-    return ctx.run_unit(window["window_id"], payload, execute)
+    try:
+        result = ctx.run_unit(window["window_id"], payload, execute)
+    except (PlanningError, ProviderFailure) as exc:
+        code = exc.code if isinstance(exc, PlanningError) else exc.error_code
+        record_decision("N2", "window_validation", window["window_id"], "failed", code,
+                        source_id=window["source_id"], unit_ids=window["unit_ids"])
+        raise
+    if decisions_active():
+        _record_window_extraction(result)
+    return result
+
+
+def _record_window_extraction(result):
+    window_id = result["window_id"]
+    validated, processing = result["validated"], result["processing"]
+    raw_candidate = result.get("raw_model_candidate")
+    record_decision("N2", "window_validation", window_id, "validated", processing["processing_declaration"],
+                    source_sha256=processing["source_sha256"], unit_ids=result["unit_ids"],
+                    unresolved_block_ids=processing["unresolved_block_ids"], processed_counts=processing["counts"],
+                    excluded_or_deferred_source_blocks=[row for row in
+                        [*processing["blocks"], *processing["deferred_context"]] if row["status"] != "supplied"],
+                    format_status=validated["format_status"], requirement_count=len(validated["requirements"]),
+                    format_count=len(validated["format_chapters"]), raw_candidate_location=result.get("raw_model_candidate_location"),
+                    raw_requirement_count=len(raw_candidate.get("requirements", [])) if raw_candidate is not None else None,
+                    raw_format_count=len(raw_candidate.get("format_chapters", [])) if raw_candidate is not None else None,
+                    semantic_review=processing["semantic_review"])
+    for rule, candidates in (("requirement_candidate", validated["requirements"]),
+                             ("format_candidate", validated["format_chapters"])):
+        for index, candidate in enumerate(candidates):
+            record_decision("N2", rule, window_id, "accepted", "validated_candidate", validated_index=index,
+                            source=_decision_citation(candidate["citation"]),
+                            response_mode=candidate.get("response_mode"), category=candidate.get("category"),
+                            format_status=candidate.get("format_status", candidate.get("status")),
+                            content_block_ids=candidate.get("content_block_ids"))
+    review = validated.get("candidate_source_review", {})
+    for row in review.get("rejected_candidates", []):
+        record_decision("N2", "candidate_validation", window_id, "rejected", row["error_code"],
+                        candidate_type=row["candidate_type"], original_index=row["candidate_index"],
+                        target_block_ids=row["target_block_ids"])
+    for row in review.get("normalization_warnings", []):
+        record_decision("N2", "candidate_normalization", window_id, "review_pending", row["reason"],
+                        original_index=row.get("candidate_index"), original_status=row.get("original_status"))
 
 
 def _parallel_contract_predecessor(ctx, window, predecessor):
@@ -4322,6 +4371,17 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
                          document_map_call=None, request_max_input_chars: int | None = None) -> dict:
     """N2: extract every tender window, then merge only identical assertions."""
     manifest = _json(manifest)
+    if decisions_active():
+        parsed_by_source = {document.get("source_id"): document for document in parsed.get("documents", [])}
+        for item in manifest.get("sources", []):
+            source_id = item["source_id"]
+            document = parsed_by_source.get(source_id)
+            role = manifest.get("source_roles", {}).get(source_id, document.get("role") if document is not None else None)
+            record_decision("N2", "frozen_source_scope", source_id, "present" if document is not None else "absent",
+                            "n1_document_found" if document is not None else "no_n1_document_for_manifest_source",
+                            manifest_role=role, source_kind=item.get("kind"), source_sha256=item.get("sha256"),
+                            parsed_sha256=document.get("sha256") if document is not None else None,
+                            unit_count=len(document.get("units", [])) if document is not None else None)
     blocks, units, documents = _index(parsed, manifest)
     _fail(parsed.get("coverage", {}).get("required_complete") is False, "TENDER_READING_INCOMPLETE")
     degrade = getattr(ctx, "execution_config", {}).get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN
@@ -4354,9 +4414,37 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
                 _extraction_reading_status(document, unit, [blocks[block["block_id"]] for block in unit["blocks"]])
         from .document_map import build_document_map
         document_map = build_document_map(ctx, parsed, footer_block_ids=safe_skips, call_json=document_map_call)
+        if decisions_active():
+            record_decision("N2", "document_map_origin", "tender", "validated", document_map["basis"],
+                            skeleton_sha256=document_map["skeleton_sha256"],
+                            model_segment_count=document_map["model_segment_count"],
+                            rejected_segment_count=document_map["rejected_model_segment_count"])
+            for row in document_map["format_sections"]:
+                record_decision("N2", "document_map_section", row["section_key"], "located", row["format_role"],
+                                parent_section_key=row["parent_section_key"], title_block_id=row["title_block_id"],
+                                start_block_id=row["start_block_id"], end_block_id=row["end_block_id"],
+                                reading_incomplete=row["reading_incomplete"])
+            for row in document_map["structural_findings"]:
+                record_decision("N2", "document_map_candidate", str(row["segment"]), "review_pending", row["code"],
+                                candidate_kind=row["kind"], candidate_number=row["item_number"], block_ids=row["block_ids"])
     windows, ledger = _windows(documents, blocks, window_config, manifest=manifest,
                                contract_clause_indexes=indexes, source_items=source_items, legacy_sources=legacy_sources,
                                document_map=document_map, safe_skips=safe_skips)
+    if decisions_active():
+        window_ids_by_unit = {unit["unit_id"]: [] for unit in ledger}
+        for window in windows:
+            for unit_id in window["unit_ids"]:
+                if unit_id in window_ids_by_unit:
+                    window_ids_by_unit[unit_id].append(window["window_id"])
+            record_decision("N2", "window_source_scope", window["window_id"], "partitioned", "frozen_input_accounting",
+                            source_id=window["source_id"], unit_ids=window["unit_ids"],
+                            blocks=[{key: block.get(key) for key in ("block_id", "locator", "unit_id", "kind", "origin")}
+                                    for block in window["blocks"]], context_identity=window.get("context_identity"),
+                            context_block_ids=[block["block_id"] for block in window.get("adjacent_context", [])])
+        for row in ledger:
+            record_decision("N2", "tender_reading_unit", row["unit_id"], row["reading_status"], "n1_frozen_reading_unit",
+                            source_id=row["source_id"], locator=row["locator"], page=row["page"],
+                            block_count=len(row["block_ids"]), window_ids=window_ids_by_unit[row["unit_id"]])
     concurrency = config.get("window_concurrency", 1)
     from .unit_concurrency import MAX_WINDOW_CONCURRENCY
     _fail(type(concurrency) is not int or not 1 <= concurrency <= MAX_WINDOW_CONCURRENCY, "WINDOW_CONCURRENCY_INVALID")
@@ -4375,6 +4463,8 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
     try:
         deferred_closure = _close_deferred_context(windows, results)
     except PlanningError as exc:
+        record_decision("N2", "deferred_source_context", "tender", "failed", exc.code,
+                        context=exc.diagnostic_context)
         _capture(ctx, "n2-deferred-context-unresolved", {"code": exc.code, "diagnostic_context": exc.diagnostic_context,
                  "status": "not_closed", "semantic_review": "requires_source_review"})
         raise
@@ -4386,6 +4476,44 @@ def extract_requirements(ctx, parsed: dict, manifest: dict, call_json, config: d
         row["window_ids"] = [w["window_id"] for w in windows if row["unit_id"] in w["unit_ids"]]
         _fail(not row["window_ids"], "WINDOW_UNIT_DENOMINATOR_MISMATCH")
     pending = unresolved_source_review(windows, results) if degrade else []
+    if decisions_active():
+        accounted_blocks = {block_id for requirement in requirements for citation in requirement["citations"]
+                            for block_id in (citation.get("block_ids") or [citation["block_id"]])}
+        format_blocks = {block_id for chapter in formats for block_id in (
+            *(chapter["citation"].get("block_ids") or [chapter["citation"]["block_id"]]), *chapter["content_block_ids"])}
+        for result in results:
+            supplied = [row["block_id"] for row in result["processing"]["blocks"] if row["status"] == "supplied"]
+            record_decision("N2", "window_source_usage", result["window_id"], "checked", "final_citation_and_format_membership",
+                            cited_requirement_block_ids=[block_id for block_id in supplied if block_id in accounted_blocks],
+                            format_member_block_ids=[block_id for block_id in supplied if block_id in format_blocks],
+                            unlinked_supplied_block_ids=[block_id for block_id in supplied
+                                                        if block_id not in accounted_blocks and block_id not in format_blocks],
+                            semantic_review="requires_source_review")
+        for row in pending:
+            record_decision("N2", "readable_source_disposition", row["block_id"], "pending", row["reason"],
+                            owner_window_id=row["window_id"], declared_by_window_ids=row["declared_by_window_ids"],
+                            candidate_review_pending=bool(row.get("candidate_source_review_pending")),
+                            input_budget_reason=row.get("input_budget_reason"))
+        for requirement in requirements:
+            record_decision("N2", "merged_requirement", requirement["requirement_id"], "retained", "final_merged_extraction",
+                            category=requirement["category"], response_mode=requirement["response_mode"],
+                            format_status=requirement["format_status"], window_ids=requirement["window_ids"],
+                            mandatory=requirement["mandatory"],
+                            sources=[_decision_citation(citation) for citation in requirement["citations"]])
+        for chapter in formats:
+            record_decision("N2", "merged_format", chapter["format_id"], "retained", "final_merged_extraction",
+                            level=chapter["level"], format_status=chapter["status"],
+                            source=_decision_citation(chapter["citation"]), content_block_ids=chapter["content_block_ids"],
+                            requirement_refs=chapter["requirement_refs"])
+        for item in source_review["items"]:
+            record_decision("N2", "independent_source_item_review", item["item_id"], item["source_status"],
+                            "findings_require_review" if item["findings"] else "no_findings_in_checked_item",
+                            item_kind=item["kind"], findings=item["findings"], sources=item["refs"],
+                            context_status=item["context_status"], role_scope_status=item["role_scope_status"],
+                            requirement_refs=item["requirement_ids"], other_requirement_refs=item["source_links"],
+                            model_candidates=item["model_candidates"])
+        record_decision("N2", "source_item_scope", "tender", source_review["status"], "limited_independent_source_catalog",
+                        scope=source_review["scope"], exhaustive=False, counts=source_review["counts"])
     _fail(not requirements and not formats and not pending, "NO_REQUIREMENTS_FOUND")
     output = {"schema_version": "1.1", "producer_version": EXTRACTION_VERSION,
               source_item_review.REVIEW_KEY: source_review,

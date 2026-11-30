@@ -44,7 +44,7 @@ class PlatformObserver:
 
     def record_request(self, *, span, request_id: UUID, route: str, status: int, elapsed_ms: int, run: dict) -> None:
         attributes = {"route": route, "http_status": status, "elapsed_ms": elapsed_ms}
-        for key in ("project_id", "run_id", "job_id"):
+        for key in ("project_id", "run_id", "job_id", "artifact_id", "artifact_role"):
             if run.get(key) is not None:
                 attributes[key] = str(run[key])
         for key, value in attributes.items():

@@ -138,7 +138,8 @@ def _destinations(package, rid):
     return result
 
 
-def build_source_response_audit(parsed: dict, manifest: dict, package: dict, *, readable_source_review=False) -> dict:
+def build_source_response_audit(parsed: dict, manifest: dict, package: dict, *, readable_source_review=False,
+                                observe_bindings=False) -> dict:
     """Build from authenticated N1 and validated N4; caller captures privately.
 
     The function deliberately reports unmapped source text, not 'missing
@@ -198,6 +199,8 @@ def build_source_response_audit(parsed: dict, manifest: dict, package: dict, *, 
                                          for row in [*proof["independent_requirement_rows"], proof["rows"][-1]])
     mapped, context_mapped = defaultdict(list), defaultdict(list)
     requirement_rows = []
+    binding_errors = []
+    binding_count = 0
     for requirement in package["requirements"]:
         rid = requirement["requirement_id"]
         refs = [(ref, requirement["text"], "requirement") for ref in requirement["source_refs"]]
@@ -207,7 +210,20 @@ def build_source_response_audit(parsed: dict, manifest: dict, package: dict, *, 
             source = sources.get(ref)
             if source is None or source["kind"] != "tender":
                 raise ValueError("SOURCE_AUDIT_SOURCE_INVALID")
-            for key, row, column, start, end in _scope(source, quote, blocks, documents, row_catalog, footers, reviewed_rows):
+            binding_count += 1
+            try:
+                ranges = _scope(source, quote, blocks, documents, row_catalog, footers, reviewed_rows)
+            except ValueError as error:
+                code = str(error)
+                if not observe_bindings or not re.fullmatch(r"SOURCE_AUDIT_[A-Z_]+", code):
+                    raise
+                # A derived planning instruction can reference several different
+                # quotes. Never give it exact-quotation credit for a failed binding.
+                binding_errors.append({"requirement_id": rid, "source_ref": ref, "role": role,
+                    "error_code": code, "tested_text_sha256": _sha(quote), "source_sha256": source["sha256"],
+                    "locator": source["locator"]})
+                continue
+            for key, row, column, start, end in ranges:
                 target = mapped if role == "requirement" else context_mapped
                 target[(key, row, column)].append({"requirement_id": rid, "source_ref": ref,
                                                   "start": start, "end": end})
@@ -275,4 +291,10 @@ def build_source_response_audit(parsed: dict, manifest: dict, package: dict, *, 
               "requirement_count": len(requirement_rows),
               "without_destination_count": sum(r["destination_status"] == "no_substantive_destination" for r in requirement_rows),
               "source_units": result, "requirements": requirement_rows}
+    if observe_bindings:
+        report.update(version="source-response-binding-observation-v1",
+            status="partial_bindings" if binding_errors else "bindings_verified",
+            binding_count=binding_count, verified_binding_count=binding_count - len(binding_errors),
+            rejected_binding_count=len(binding_errors), binding_errors=binding_errors,
+            quotation_basis="verified_bindings_only")
     return {**report, "audit_sha256": digest(report)}

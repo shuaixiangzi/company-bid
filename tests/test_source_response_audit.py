@@ -103,6 +103,20 @@ def test_changed_source_binding_is_rejected(tamper):
         build_source_response_audit(parsed, manifest, package)
 
 
+def test_observation_keeps_failed_bindings_and_never_counts_their_text_as_covered():
+    parsed, manifest, package = fixture()
+    original = package["requirements"][0]
+    package["requirements"].append({**deepcopy(original), "requirement_id": "derived", "text": "复合办理提示"})
+    report = build_source_response_audit(parsed, manifest, package, observe_bindings=True)
+    assert (report["binding_count"], report["verified_binding_count"], report["rejected_binding_count"]) == (2, 1, 1)
+    assert report["status"] == "partial_bindings" and report["quotation_basis"] == "verified_bindings_only"
+    assert report["binding_errors"][0]["requirement_id"] == "derived"
+    assert report["binding_errors"][0]["error_code"] == "SOURCE_AUDIT_QUOTE_HASH_INVALID"
+    assert all(row["requirement_id"] != "derived" for source in report["source_units"] for row in source["requirement_links"])
+    with pytest.raises(ValueError, match="SOURCE_AUDIT_QUOTE_HASH_INVALID"):
+        build_source_response_audit(parsed, manifest, package)
+
+
 def test_ignored_source_is_reported_even_when_quoted():
     parsed, manifest, package = fixture()
     unit = parsed["documents"][0]["units"][0]

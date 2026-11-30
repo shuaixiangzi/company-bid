@@ -266,28 +266,48 @@ def bidder_address_context(text, previous):
     return True if re.match(rf"(?:{_BIDDER})[：:]", label) else previous
 
 
-def frozen_bidder_values(facts, sources, company_name):
+def _fact_field_evidence(candidates, accepted, matches, usable):
+    return {"candidate_fact_ids": [fact["fact_id"] for fact in candidates],
+            "authenticated_fact_ids": [fact["fact_id"] for fact in accepted],
+            "source_refs": list(dict.fromkeys(ref for fact in accepted for ref in fact["source_refs"])),
+            "status": ("unique_authenticated_value" if usable else "conflicting_authenticated_values" if len(matches) > 1 else
+                       "company_identity_mismatch" if matches else "candidate_source_or_value_rejected" if candidates else
+                       "fact_absent")}
+
+
+def frozen_bidder_values(facts, sources, company_name, *, evidence=None):
     facts = tuple(facts)
     values = {}
     for field, aliases in _PROFILE_ALIASES.items():
-        matches = {f["value"] for f in facts if f["label"] in aliases and f["value"].strip() and
-                   not has_fill_marker(f["value"]) and not re.search(r"待补|待核|[\r\n\t]", f["value"]) and
-                   f["source_refs"] and all(ref in sources and sources[ref]["kind"] in {"company_material", "manual_input"} and
-                       sources[ref].get("provenance") != "derived_from_bid" for ref in f["source_refs"])}
-        if len(matches) == 1 and (field != "company_name" or company_name in matches):
-            values[field] = matches.pop()
+        candidates = [fact for fact in facts if fact["label"] in aliases]
+        accepted = [fact for fact in candidates if fact["value"].strip()
+                    and not has_fill_marker(fact["value"]) and not re.search(r"待补|待核|[\r\n\t]", fact["value"])
+                    and fact["source_refs"] and all(
+                        ref in sources and sources[ref]["kind"] in {"company_material", "manual_input"}
+                        and sources[ref].get("provenance") != "derived_from_bid" for ref in fact["source_refs"])]
+        matches = {fact["value"] for fact in accepted}
+        usable = len(matches) == 1 and (field != "company_name" or company_name in matches)
+        if evidence is not None:
+            evidence[field] = _fact_field_evidence(candidates, accepted, matches, usable)
+        if usable:
+            values[field] = next(iter(matches))
     return values
 
 
-def frozen_tender_form_values(facts, sources):
+def frozen_tender_form_values(facts, sources, *, evidence=None):
     facts = tuple(facts)
     values = {}
     for label in sorted(TENDER_FORM_FIELDS):
-        matches = {fact["value"] for fact in facts if fact["label"] == label
-                   and fact["source_refs"] and all(sources.get(ref, {}).get("kind") == "tender"
-                       and sources[ref].get("provenance") in {"original", "synthetic"} for ref in fact["source_refs"])}
-        if len(matches) == 1:
-            values[label] = matches.pop()
+        candidates = [fact for fact in facts if fact["label"] == label]
+        accepted = [fact for fact in candidates if fact["source_refs"] and all(
+            sources.get(ref, {}).get("kind") == "tender"
+            and sources[ref].get("provenance") in {"original", "synthetic"} for ref in fact["source_refs"])]
+        matches = {fact["value"] for fact in accepted}
+        usable = len(matches) == 1
+        if evidence is not None:
+            evidence[label] = _fact_field_evidence(candidates, accepted, matches, usable)
+        if usable:
+            values[label] = next(iter(matches))
     return values
 
 

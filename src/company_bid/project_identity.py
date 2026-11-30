@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from .decision_trace import record_decision
 from .storage import digest
 from .slots import has_fill_marker
 
@@ -77,7 +78,7 @@ def _buyer_candidate(value, block, following):
     return value, [block]
 
 
-def _tender_identity_documents(parsed, manifest, hash_error):
+def _tender_identity_documents(parsed, manifest, hash_error, field_scope):
     from .extraction import PlanningError
 
     sources = {item["source_id"]: item for item in manifest["sources"] if item["kind"] == "tender"}
@@ -89,16 +90,25 @@ def _tender_identity_documents(parsed, manifest, hash_error):
         if document.get("role") != "tender" or source_id not in sources:
             continue
         if document["sha256"] != sources[source_id]["sha256"]:
+            record_decision("N3", "identity_source_scope", source_id, "failed", hash_error,
+                            field_scope=field_scope, manifest_sha256=sources[source_id]["sha256"],
+                            parsed_sha256=document["sha256"])
             raise PlanningError(hash_error)
         # A unique tender reference on the frozen project identifies its primary original.
         if len(primary) != 1 or source_id in primary:
+            record_decision("N3", "identity_source_scope", source_id, "searched",
+                            "unique_primary_tender" if len(primary) == 1 else "no_unique_primary_tender",
+                            field_scope=field_scope, source_sha256=document["sha256"])
             yield document
+        else:
+            record_decision("N3", "identity_source_scope", source_id, "excluded", "different_primary_tender",
+                            field_scope=field_scope, source_sha256=document["sha256"], primary_source_ids=sorted(primary))
 
 
 def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=None):
     """Prefer explicit project-level facts and retain the original member citations."""
     candidates = {label: {} for label in _IDENTITY_LABELS}
-    for document in _tender_identity_documents(parsed, manifest, "PROJECT_IDENTITY_SOURCE_CHANGED"):
+    for document in _tender_identity_documents(parsed, manifest, "PROJECT_IDENTITY_SOURCE_CHANGED", "tender_form"):
         ordered = [b["block_id"] for unit in document["units"] for b in unit["blocks"]]
         positions = {block_id: i for i, block_id in enumerate(ordered)}
         zones = {}
@@ -160,6 +170,11 @@ def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=No
                                              r"项目负责人|服务日期|合同额|施工地点|工程地点|备注", re.sub(r"\s+", "", value)) or
                                 label == "purchaser_name" and (_AGENCY.search(re.sub(r"\s+", "", value)) or
                                                                 re.search(r"[,，]", value))):
+                            record_decision("N3", "tender_identity_candidate", label, "rejected",
+                                            "recognized_source_label_value_failed_admission",
+                                            source_label=key, value_preview=value[:120], zone=zone,
+                                            source_id=block["source_id"], block_ids=[member["block_id"] for member in members],
+                                            locator=block["locator"])
                             continue
                         zone_rank = 2 if key == "工程名称" else 0 if zone in _PROJECT_ZONES or early and zone is None else 1
                         rank = (zone_rank, any(member["origin"] != "native" for member in members))
@@ -171,7 +186,8 @@ def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=No
                                 bucket.append(citation)
     facts, report = [], {}
     for label, ranked in candidates.items():
-        values = dict(ranked[min(ranked)]) if ranked else {}
+        best_rank = min(ranked) if ranked else None
+        values = dict(ranked[best_rank]) if ranked else {}
         if len(values) > 1:
             # Collapse wrapped prefix/suffix fragments into their unambiguous full form.
             longest = max(values, key=len)
@@ -193,6 +209,23 @@ def derive_tender_form_identity(parsed, manifest, scoped_source, document_map=No
             value, citations = next(iter(values.items()))
             facts.append({"fact_id": "F-TENDER-FORM-" + digest([label, citations])[:20], "label": label, "value": value,
                           "source_refs": list(dict.fromkeys(scoped_source(citation) for citation in citations))})
+        for rank, candidates_at_rank in sorted(ranked.items()):
+            for value, citations in candidates_at_rank.items():
+                if rank != best_rank:
+                    outcome, reason = "not_selected", "lower_source_priority"
+                elif len(values) != 1:
+                    outcome, reason = "pending", "conflicting_values_at_same_priority"
+                elif value in values:
+                    outcome, reason = "selected", "unique_value_at_best_source_priority"
+                else:
+                    outcome, reason = "merged", "wrapped_prefix_or_suffix_of_selected_value"
+                record_decision("N3", "tender_identity_candidate", label, outcome, reason, value_preview=value,
+                                rank=list(rank), sources=[{k: cite[k] for k in ("source_id", "block_id", "locator")}
+                                                          for cite in citations])
+        chosen = facts[-1] if len(values) == 1 else {}
+        record_decision("N3", "tender_identity_field", label, report[label]["status"],
+                        "unique_best_value" if chosen else "ambiguous_best_values" if values else "no_admissible_source_value",
+                        fact_id=chosen.get("fact_id"), source_refs=chosen.get("source_refs", []))
     return facts, report
 
 
@@ -200,7 +233,7 @@ def derive_project_number(parsed, manifest, facts, scoped_source, *, degrade=Fal
     from .bidder_form_slots import PROJECT_NUMBER_LABEL
     from .extraction import PlanningError
     members = []
-    for document in _tender_identity_documents(parsed, manifest, "PROJECT_NUMBER_SOURCE_CHANGED"):
+    for document in _tender_identity_documents(parsed, manifest, "PROJECT_NUMBER_SOURCE_CHANGED", "project_number"):
         for unit in document["units"]:
             if unit.get("coverage", {}).get("status", "read") != "read":
                 continue
@@ -226,6 +259,11 @@ def derive_project_number(parsed, manifest, facts, scoped_source, *, degrade=Fal
                     text = re.sub(r"\s+", "", label) + separator + value
                     match = re.fullmatch(rf"{PROJECT_NUMBER_LABEL}\s*[：:]\s*([A-Za-z0-9][A-Za-z0-9._/-]{{2,127}})", text.strip())
                     if not match or not any(c.isdigit() for c in match[1]):
+                        if separator and re.fullmatch(PROJECT_NUMBER_LABEL, text.split("：", 1)[0]):
+                            record_decision("N3", "tender_identity_candidate", "project_number", "rejected",
+                                            "explicit_native_number_value_failed_pattern",
+                                                value_preview=value.strip()[:128], source_id=document["source_id"],
+                                            locator=block["locator"], block_ids=[block["block_id"]])
                         continue
                     members.append({"source_id": document["source_id"], "block_id": block["block_id"],
                         "locator": block["locator"], "quote": original, "value": match[1],
@@ -233,13 +271,27 @@ def derive_project_number(parsed, manifest, facts, scoped_source, *, degrade=Fal
     values = {member["value"] for member in members}
     report = {"rule": "explicit_native_project_number_v1", "members": members,
               "status": "not_found" if not members else "source_conflict" if len(values) != 1 else "source_proven"}
+    for member in members:
+        record_decision("N3", "tender_identity_candidate", "project_number",
+                        "eligible" if len(values) == 1 else "pending",
+                        "explicit_native_project_number" if len(values) == 1 else "conflicting_native_project_numbers",
+                        value_preview=member["value"],
+                        source={key: member[key] for key in ("source_id", "block_id", "locator", "source_sha256")})
     if len(values) != 1:
+        record_decision("N3", "tender_identity_field", "project_number", report["status"],
+                        "conflicting_native_values" if members else "no_admissible_native_value",
+                        source_member_count=len(members))
         if values and not degrade:
             raise PlanningError("PROJECT_NUMBER_SOURCE_CONFLICT")
         return [], report
     value = next(iter(values))
     existing = [fact for fact in facts if fact["label"] in {"项目编号", "project_number"}]
-    if any(fact["value"] != value for fact in existing):
+    conflicts = [fact for fact in existing if fact["value"] != value]
+    for conflict in conflicts:
+        record_decision("N3", "project_number_existing_fact", conflict.get("fact_id") or "project_number", "rejected",
+                        "conflicts_with_unique_tender_number", source_refs=conflict.get("source_refs", []),
+                        input_value_preview=conflict["value"][:128], tender_value_preview=value)
+    if conflicts:
         if not degrade:
             raise PlanningError("PROJECT_NUMBER_FACT_CONFLICT")
         report["status"] = "fact_conflict"
@@ -247,4 +299,8 @@ def derive_project_number(parsed, manifest, facts, scoped_source, *, degrade=Fal
     fact = {"fact_id": "F-TENDER-FORM-" + digest(["project_number", members])[:20], "label": "project_number", "value": value,
             "source_refs": list(dict.fromkeys(scoped_source(citation) for citation in citations))}
     report.update(fact_id=fact["fact_id"], source_refs=fact["source_refs"], value_sha256=digest(value))
+    record_decision("N3", "tender_identity_field", "project_number", "selected",
+                    "unique_native_tender_value_over_conflicting_input" if conflicts else "unique_native_tender_value",
+                    fact_id=fact["fact_id"], source_refs=fact["source_refs"], value_sha256=report["value_sha256"],
+                    conflicting_fact_ids=[item["fact_id"] for item in conflicts if item.get("fact_id")])
     return [fact], report

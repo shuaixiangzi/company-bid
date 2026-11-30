@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import re
 
+from .decision_trace import record_decision
 from .storage import digest
 from .slots import has_fill_marker
 from .material_matching import _CERTIFICATE_KINDS
@@ -344,13 +345,21 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
     for items in bundles.values():
         owners = {item["section_id"] for item in items}
         topics = {topic for item in items for topic in proof_topics.get(item["attachment_id"], ())}
+        bundle_id = items[0].get("bundle_id") or items[0]["attachment_id"]
         if len(owners) != 1 or len(topics) != 1:
+            record_decision("N3", "proof_bundle_relocation", bundle_id, "retained",
+                            "bundle_owner_not_unique" if len(owners) != 1 else "proof_topic_not_unique",
+                            owner_section_ids=sorted(owners), proof_topics=sorted(topics))
             continue
         old = section_by_id[owners.pop()]
         topic = topics.pop()
         target = destinations_by_topic.get(topic)
         if target is old or target is None or (old["section_id"] in format_sections and
                                                topic not in {"financial", "bank"}):
+            record_decision("N3", "proof_bundle_relocation", bundle_id, "retained",
+                            "already_at_designated_owner" if target is old else "no_unique_formal_destination" if target is None
+                            else "existing_prescribed_format_owner_protected", proof_topic=topic,
+                            owner_section_id=old["section_id"], target_section_id=target["section_id"] if target else None)
             continue
         ids = [item["attachment_id"] for item in items]
         refs = list(dict.fromkeys(rid for item in items for rid in item["requirement_refs"]))
@@ -366,13 +375,19 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             moved_requirements.setdefault((old["section_id"], rid), set()).add(target["section_id"])
         proof_moves.append({"from_section_id": old["section_id"], "to_section_id": target["section_id"],
                             "attachment_ids": ids, "requirement_refs": refs})
+        record_decision("N3", "proof_bundle_relocation", bundle_id, "moved", "unique_formal_destination_for_proof_topic",
+                        proof_topic=topic, **proof_moves[-1])
     for item in issues:
         owner = section_by_id.get(item["section_id"], {})
         if any(owner.get(field) for field in ("table_refs", "writing_tasks", "fact_refs")):
             continue
         destinations = [moved_requirements.get((item["section_id"], rid), set()) for rid in item["requirement_refs"]]
         if destinations and len(destinations[0]) == 1 and all(ids == destinations[0] for ids in destinations):
+            former_section_id = item["section_id"]
             item["section_id"] = next(iter(destinations[0]))
+            record_decision("N3", "proof_pending_route", item["issue_id"], "moved", "all_issue_requirements_follow_relocated_proof",
+                            from_section_id=former_section_id, to_section_id=item["section_id"],
+                            requirement_refs=item["requirement_refs"])
 
     declarations = []
     for section in sections:
@@ -410,10 +425,14 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         if old_role == "review" or contract_review:
             section["document_role"] = "review"
             review.append(section)
+            role_basis = "previously_routed_to_review" if old_role == "review" else "contract_source_review_only"
         elif sid in format_echoes or is_format_navigation or review_quote or (
                 table_header_heading(section["title"]) and not has_output):
             section["document_role"] = "review"
             review.append(section)
+            role_basis = ("duplicated_format_heading" if sid in format_echoes else
+                          "source_format_navigation" if is_format_navigation else
+                          "supported_source_quote_for_review" if review_quote else "table_header_without_response_content")
         elif declaration:
             title = re.sub(r"[（(]格式\s*(?:自制|自拟)[）)]", "", section["title"]).strip()
             if re.search(r"单位负责人", title) and re.search(r"控股|管理关系", title):
@@ -427,18 +446,26 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                 marker(section, refs, "自拟响应待补", "已定位招标要求，待核实公司情况及本次适用范围。",
                        "根据真实、可追溯的信息编写并按招标要求签署。")
             declarations.append(section)
+            role_basis = "self_drafted_declaration_in_other_materials"
         elif chapter or section["writing_tasks"] or preserve:
             section["document_role"] = "response"
             if chapter and re.match(r"^\d+\s+\S", chapter["title"]):
                 section["level"] = 1
             main.append(section)
+            role_basis = ("source_format_section" if chapter else "writing_task" if section["writing_tasks"]
+                          else "preserved_grounded_content")
         elif section["render_body"]:
             section["document_role"] = "review"
             review.append(section)
+            role_basis = "visible_section_without_response_route"
         else:
             # Non-visible procedure records remain available to the checklist.
             section["document_role"] = "review"
             review.append(section)
+            role_basis = "non_visible_procedure_record"
+        record_decision("N3", "section_document_role", sid, section["document_role"], role_basis,
+                        previous_role=old_role, render_body=section["render_body"], source_refs=section["source_refs"],
+                        requirement_refs=section["requirement_refs"])
         if section["document_role"] != old_role:
             changes.append({"section_id": section["section_id"], "from": old_role, "to": section["document_role"],
                             "requirement_refs": section["requirement_refs"]})
@@ -504,11 +531,13 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
     trailing = []
     children = {}
 
-    def nest(section, parent):
+    def nest(section, parent, reason):
         main.remove(section)
         section.update(level=min(3, parent["level"] + 1), start_on_new_page=False)
         children.setdefault(parent["section_id"], []).append(section)
         outline_moves.append({"section_id": section["section_id"], "parent_section_id": parent["section_id"]})
+        record_decision("N3", "response_outline_parent", section["section_id"], "nested", reason,
+                        parent_section_id=parent["section_id"], level=section["level"])
 
     boq = None
     for section in main:
@@ -517,6 +546,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         elif boq and bill_of_quantities_child(section["title"]):
             section.update(level=min(3, boq["level"] + 1), start_on_new_page=False)
             outline_moves.append({"section_id": section["section_id"], "parent_section_id": boq["section_id"]})
+            record_decision("N3", "response_outline_parent", section["section_id"], "nested", "bill_of_quantities_child_heading",
+                            parent_section_id=boq["section_id"], level=section["level"])
         elif section["level"] == 1:
             boq = None
 
@@ -530,7 +561,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                 section["title"] = display_response_heading(section["title"])
             if financial_clause or re.match(r"关联关系(?:说明|情况)", key) or (
                     section["level"] == 1 and re.match(r"财务(?:状况|情况|审计)", key)):
-                nest(section, qualification[0])
+                nest(section, qualification[0], "qualification_chapter_financial_or_affiliation_section")
 
     # Move stray non-format contract subclauses (e.g. "4.4 乙方开户银行...") out of top-level H1s.
     for section in main[:]:
@@ -543,6 +574,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             review.append(section)
             changes.append({"section_id": section["section_id"], "from": "response", "to": "review",
                             "requirement_refs": section["requirement_refs"]})
+            record_decision("N3", "section_document_role", section["section_id"], "review", "stray_contract_subclause",
+                            previous_role="response", requirement_refs=section["requirement_refs"])
 
     if technical:
         latest_technical = None
@@ -554,7 +587,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                     section["title"] = display_response_heading(section["title"])
                 target = latest_technical or technical[0]
                 if top_level is not target or section["level"] != 2:
-                    nest(section, target)
+                    nest(section, target, "numbered_technical_appendix")
                 section.update(level=2, start_on_new_page=False)
                 continue
             if section["level"] == 1:
@@ -563,7 +596,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
                 latest_technical = section
             if (len(technical) == 1 and section["section_id"] not in formal_ids and tasks and all(
                     known[rid]["category"] == "technical" for task in tasks for rid in task["requirement_refs"])):
-                nest(section, technical[0])
+                nest(section, technical[0], "unique_technical_parent_for_writing_tasks")
 
     first_chapter = next((i for i, s in enumerate(main) if s["section_id"] in formal_ids and s["level"] == 1), 0)
     for section in main[:first_chapter]:
@@ -572,7 +605,7 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         categories = {known[rid]["category"] for rid in section["requirement_refs"] if not rid.startswith("R-FORM-")}
         if len(qualification) == 1 and (categories == {"qualification"} or
                                        _QUALIFICATION_PREFACE.fullmatch(format_key(section["title"]))):
-            nest(section, qualification[0])
+            nest(section, qualification[0], "qualification_preface_before_first_formal_chapter")
         elif _section_has_output(section):
             main.remove(section)
             trailing.append(section)
@@ -582,6 +615,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             review.append(section)
             changes.append({"section_id": section["section_id"], "from": "response", "to": "review",
                             "requirement_refs": section["requirement_refs"]})
+            record_decision("N3", "section_document_role", section["section_id"], "review", "preface_without_response_output",
+                            previous_role="response", requirement_refs=section["requirement_refs"])
 
     def _excludes_quotation(rid: str) -> bool:
         return any(ctx.get("operator") == "exclude_commercial_quotation"
@@ -599,6 +634,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         for section in group_sections:
             section.update(level=2, start_on_new_page=False)
             outline_moves.append({"section_id": section["section_id"], "parent_section_id": parent["section_id"]})
+            record_decision("N3", "response_outline_parent", section["section_id"], "nested", "supplemental_section_group",
+                            parent_section_id=parent["section_id"], level=section["level"])
     response_ids = {s["section_id"] for s in [*main, *declarations, *trailing, *(s for group in children.values() for s in group)]}
     for section in review:
         for rid in section["requirement_refs"]:
@@ -612,19 +649,28 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             topic = topic_for(detail["text"])
             target = letter if section["section_id"] in format_echoes and bidder_letter_echo(
                 section["title"] + "\n" + "\n".join(item.get("text", "") for item in section["fixed_content"])) else None
-            target = target or (subgroups.get(topic) if qualification else None)
+            destination_rule = "letter_echo"
+            if target is None:
+                target = subgroups.get(topic) if qualification else None
+                destination_rule = "qualification_material_subgroup"
             if target is None and qualification and topic == "财务":
                 target = destinations_by_topic["financial"]
-            target = target or next((s for s in main if s["section_id"] in
-                moved_requirements.get((section["section_id"], rid), ())), None)
+                destination_rule = "formal_financial_destination"
+            if target is None:
+                target = next((s for s in main if s["section_id"] in moved_requirements.get((section["section_id"], rid), ())), None)
+                destination_rule = "relocated_proof_destination"
             if target is None:
                 key = ("技术补充响应与待核事项" if _excludes_quotation(rid)
                        else "合同条款响应待核事项" if contract else "补充响应与待核事项")
                 if key not in summary_groups:
                     summary_groups[key] = create(key, key, [rid])
                 target = summary_groups[key]
+                destination_rule = ("supplemental_technical_review" if _excludes_quotation(rid) else
+                                    "contract_source_review" if contract else "supplemental_response_review")
             add_refs(target, [rid])
             response_ids.add(target["section_id"])
+            record_decision("N3", "response_pending_destination", rid, "routed", destination_rule,
+                            from_section_id=section["section_id"], to_section_id=target["section_id"])
 
     # One response marker per destination; detailed original issues remain
     # separate in the review document and in the immutable plan.
@@ -650,6 +696,8 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
     for candidate in material_report.get("assembly_candidates", []):
         rid = candidate["requirement_id"]
         if rid not in known:
+            record_decision("N3", "proof_response_assembly", rid, "not_placed", "requirement_not_in_response_plan",
+                            group_id=candidate.get("group_id"), source_refs=candidate.get("source_refs", []))
             continue
         text = details.get(rid, known[rid])["text"]
         relocated = {proof_routes[aid]["section_id"] for aid in candidate["attachment_ids"] if aid in proof_routes}
@@ -662,6 +710,11 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
         if target is None:
             targets = [s for s in main if rid in s["requirement_refs"] and s["section_id"] not in cover_ids]
             if len(targets) != 1:
+                record_decision("N3", "proof_response_assembly", rid, "not_placed",
+                                "no_eligible_response_destination" if not targets else "response_destination_not_unique",
+                                group_id=candidate.get("group_id"), attachment_ids=candidate["attachment_ids"],
+                                candidate_section_ids=[section["section_id"] for section in targets],
+                                source_refs=candidate.get("source_refs", []))
                 continue
             target = targets[0]
         add_refs(target, [rid])
@@ -701,6 +754,11 @@ def organize_response(sections, requirements, details, formats, blocks, issues, 
             assembly.append({**candidate, "response_section_id": target["section_id"], "issue_id": iid,
                              "display_labels": labels, "display_label_provenance": label_origins,
                              "qualification_result": "not_determined"})
+            record_decision("N3", "proof_response_assembly", rid, "associated", "source_bound_proof_package",
+                            group_id=candidate.get("group_id"), attachment_ids=placed, destination_section_id=target["section_id"],
+                            actual_owner_section_ids=sorted({adopted[aid]["section_id"] for aid in placed}),
+                            issue_id=iid, source_refs=list(dict.fromkeys(ref for aid in placed for ref in adopted[aid]["source_refs"])),
+                            qualification_result="not_determined")
 
     lookup_reclassifications = []
     assembled_by_requirement = {}

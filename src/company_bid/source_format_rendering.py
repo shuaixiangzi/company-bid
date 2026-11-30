@@ -18,6 +18,7 @@ from .bidder_form_slots import (bidder_address_context, bidder_authorization_for
                                 bidder_form_slots, bidder_profile_form, commitment_form,
                                 form_replacements, frozen_bidder_values, frozen_tender_form_values, historical_record_form,
                                 TENDER_FORM_FIELDS)
+from .decision_trace import decisions_active, record_decision
 
 
 _TABLE_QUOTE = re.compile(
@@ -189,6 +190,9 @@ def _verified_source_table(page, tables, source, quote_scope, spec, *, measure_p
 
     locator, _, table_index, quote_length, quote_hash, quote_cells = quote_scope.groups()
     if int(table_index) >= len(tables):
+        record_decision("N6", "source_table_authentication", spec.table_id, "rejected", "source_table_index_missing",
+                        source_ref=source.source_id, locator=locator, expected_table_index=int(table_index),
+                        discovered_table_count=len(tables))
         return None
     table = tables[int(table_index)]
     # Independently reproduce the frozen quote and the grid from the verified
@@ -201,15 +205,25 @@ def _verified_source_table(page, tables, source, quote_scope, spec, *, measure_p
     cells = [f"r{r}c{c}" for r, row in enumerate(original_rows) for c, text in enumerate(row) if text]
     merges = set((m.row, m.column, m.row_span, m.col_span) for m in spec.merges)
     original_merges = {(m["row"], m["column"], m["row_span"], m["col_span"]) for m in original["merges"]}
-    if (len(quote) != int(quote_length) or sha256(quote.encode()).hexdigest() != quote_hash or
-            quote_cells.split(",") != cells or len(spec.rows) != len(original_rows) or
-            len(spec.column_widths) != len(original_widths) or
-            any(not abs(given - actual) <= .001 for given, actual in zip(spec.column_widths, original_widths, strict=True)) or
-            merges != original_merges):
+    checks = (
+        ("quote_length", len(quote) == int(quote_length)),
+        ("quote_hash", sha256(quote.encode()).hexdigest() == quote_hash),
+        ("cell_inventory", quote_cells.split(",") == cells),
+        ("row_count", len(spec.rows) == len(original_rows)),
+        ("column_widths", len(spec.column_widths) == len(original_widths) and
+         all(abs(given - actual) <= .001 for given, actual in zip(spec.column_widths, original_widths, strict=True))),
+        ("merged_ranges", merges == original_merges),
+    )
+    if not all(ok for _, ok in checks):
+        record_decision("N6", "source_table_authentication", spec.table_id, "rejected", "original_geometry_or_quote_mismatch",
+                        source_ref=source.source_id, locator=locator, failed_checks=[name for name, ok in checks if not ok],
+                        expected_rows=len(spec.rows), original_rows=len(original_rows))
         return None
     if any(text != cell.text and (text or not cell.fact_refs)
            for original_row, row in zip(original_rows, spec.rows, strict=True)
            for text, cell in zip(original_row, row, strict=True)):
+        record_decision("N6", "source_table_authentication", spec.table_id, "rejected", "original_cell_contents_changed",
+                        source_ref=source.source_id, locator=locator)
         return None
     return table, original
 
@@ -260,6 +274,11 @@ def prescribed_response_tables(sections, sources):
                 continue
             spec = block.table
             if spec.header_from_columns or spec.proposal_note or not spec.column_widths:
+                if decisions_active() and any(sources[ref].kind == "tender" for ref in spec.source_refs):
+                    record_decision("N6", "source_table_geometry", spec.table_id, "not_measured",
+                                    "scope_requires_prescribed_grid_with_widths", section_id=section.section_id,
+                                    source_refs=spec.source_refs, separate_header=spec.header_from_columns,
+                                    measured_widths=bool(spec.column_widths), proposal_note=bool(spec.proposal_note))
                 continue
             scopes = [(source, scope) for ref in dict.fromkeys(spec.source_refs)
                       if (source := sources[ref]).kind == "tender" and source.provenance == "original" and
@@ -267,6 +286,9 @@ def prescribed_response_tables(sections, sources):
             if len(scopes) == 1:
                 source, scope = scopes[0]
                 candidates[(source.path, source.sha256)][int(scope[2])].append((source, scope, spec, section, index))
+            elif decisions_active() and any(sources[ref].kind == "tender" for ref in spec.source_refs):
+                record_decision("N6", "source_table_geometry", spec.table_id, "not_measured", "unique_full_pdf_grid_scope_required",
+                                section_id=section.section_id, source_refs=spec.source_refs, matching_scopes=len(scopes))
 
     landscape, paste, signing = {}, {}, {}
     if not candidates:
@@ -280,10 +302,17 @@ def prescribed_response_tables(sections, sources):
         try:
             raw = path.read_bytes()
             if sha256(raw).hexdigest() != digest or not raw.lstrip().startswith(b"%PDF-"):
+                for selected in selected_pages.values():
+                    for source, _, spec, section, _ in selected:
+                        record_decision("N6", "source_table_geometry", spec.table_id, "rejected", "verified_pdf_bytes_required",
+                                        section_id=section.section_id, source_ref=source.source_id)
                 continue
             with pdfplumber.open(BytesIO(raw)) as pdf:
                 for number, selected in selected_pages.items():
                     if number > len(pdf.pages):
+                        for source, _, spec, section, _ in selected:
+                            record_decision("N6", "source_table_geometry", spec.table_id, "rejected", "source_page_missing",
+                                            section_id=section.section_id, source_ref=source.source_id, physical_page=number)
                         continue
                     page = pdf.pages[number - 1]
                     try:
@@ -291,10 +320,19 @@ def prescribed_response_tables(sections, sources):
                         left, top, right, bottom = page_box
                         is_landscape = right - left > bottom - top
                         if page.rotation != 0 or page.page_obj.attrs.get("UserUnit", 1) != 1:
+                            for source, _, spec, section, _ in selected:
+                                record_decision("N6", "source_table_geometry", spec.table_id, "not_measured", "page_transform_unsupported",
+                                                section_id=section.section_id, source_ref=source.source_id, physical_page=number)
                             continue
                         scoped = [(source, scope, spec, section, index, any(_is_paste_label(cell.text)
                                    for row in spec.rows for cell in row))
                                   for source, scope, spec, section, index in selected]
+                        if not is_landscape:
+                            for source, _, spec, section, _, measure_paste in scoped:
+                                if not measure_paste:
+                                    record_decision("N6", "source_table_geometry", spec.table_id, "not_measured",
+                                                    "portrait_without_recognized_paste_area", section_id=section.section_id,
+                                                    source_ref=source.source_id, physical_page=number)
                         if not is_landscape and not any(item[-1] for item in scoped):
                             continue
                         tables = discover_pdf_tables(page).tables
@@ -305,23 +343,42 @@ def prescribed_response_tables(sections, sources):
                                 verified = _verified_source_table(page, tables, source, scope, spec,
                                                                   measure_paste=measure_paste,
                                                                   measure_leading=is_landscape)
-                            except _ReviewNativeGridUnsupported:
+                            except _ReviewNativeGridUnsupported as exc:
+                                record_decision("N6", "source_table_geometry", spec.table_id, "rejected", "unsupported_native_grid",
+                                                section_id=section.section_id, source_ref=source.source_id, physical_page=number,
+                                                error_code=str(exc) if str(exc) in _REVIEW_NATIVE_GEOMETRY_ERRORS else "unknown")
                                 continue
                             if verified is None:
                                 continue
                             table, original = verified
                             if is_landscape and (layout := _landscape_table_page(page_box, table, original, source, number)):
                                 landscape[spec.table_id] = layout
+                            signing_positions = []
                             if measure_paste and (area := _paste_area(page_box, table, original)):
                                 paste[spec.table_id] = area
                                 for position, line in _signing_lines_after_table(
                                         page, page_box, tables, table, source, section.blocks, index, sources):
                                     signing[section.section_id, position] = line
-                    except (ValueError, PdfminerException):
+                                    signing_positions.append(position)
+                            measured = spec.table_id in landscape or spec.table_id in paste
+                            record_decision("N6", "source_table_geometry", spec.table_id, "measured" if measured else "not_measured",
+                                            "authenticated_original_geometry" if measured else "page_or_paste_bounds_rejected",
+                                            section_id=section.section_id, source_ref=source.source_id, physical_page=number,
+                                            landscape_applied=spec.table_id in landscape, paste_area_applied=spec.table_id in paste,
+                                            signing_block_indices=signing_positions)
+                    except (ValueError, PdfminerException) as exc:
+                        for source, _, spec, section, _ in selected:
+                            record_decision("N6", "source_table_geometry", spec.table_id, "rejected", "source_page_measurement_error",
+                                            section_id=section.section_id, source_ref=source.source_id, physical_page=number,
+                                            error_class=type(exc).__name__)
                         continue
                     finally:
                         page.close()
-        except (OSError, ValueError, PdfminerException):
+        except (OSError, ValueError, PdfminerException) as exc:
+            for selected in selected_pages.values():
+                for source, _, spec, section, _ in selected:
+                    record_decision("N6", "source_table_geometry", spec.table_id, "rejected", "source_document_measurement_error",
+                                    section_id=section.section_id, source_ref=source.source_id, error_class=type(exc).__name__)
             continue
     return landscape, paste, signing
 
@@ -877,7 +934,9 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     sources = {item.source_id: item.model_dump() for item in package.sources}
     facts = [item.model_dump() for item in package.facts]
     facts_by_id = {fact["fact_id"]: fact for fact in facts}
-    values = frozen_bidder_values(facts, sources, package.company.name) | frozen_tender_form_values(facts, sources)
+    evidence = {} if decisions_active() else None
+    values = (frozen_bidder_values(facts, sources, package.company.name, evidence=evidence)
+              | frozen_tender_form_values(facts, sources, evidence=evidence))
     if historical_record_form(section.title):
         values = {field: value for field, value in values.items() if field not in TENDER_FORM_FIELDS}
     profile = bidder_profile_form(section.title)
@@ -886,10 +945,45 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     options = {"identity_form": "身份证明" in section.title, "authorization": bidder_authorization_form(section.title),
                "letter": bool(re.search(r"投标函|响应函", section.title)), "cover": cover,
                "profile": profile, "prescribed": True}
+    requirements = {item.requirement_id: item for item in package.requirements} if cover and evidence is not None else {}
+
+    def trace_slots(subject, candidates, eligible, replacements, refs, reqs, **position):
+        if evidence is None:
+            return
+        replacement_ranges = {(start, end) for start, end, _ in replacements}
+        for slot in candidates:
+            start, end, field, signing = slot
+            auth = evidence.get(field, {})
+            if slot not in eligible:
+                outcome = "retained"
+                reason = "existing_adjacent_value" if position.get("adjacent_bound_value") else "form_scope_does_not_allow_fill"
+                if slot in position.get("missing_fact_slots", ()):
+                    reason = auth.get("status", "fact_absent")
+            elif (start, end) in replacement_ranges:
+                outcome = "filled" if field in values else "pending_marker"
+                reason = "unique_authenticated_value" if field in values else "requires_manual_completion"
+            else:
+                outcome = "retained"
+                reason = ("authorized_agent_kept_blank" if field == "authorization_agent_caption" else
+                          auth.get("status", "requires_manual_completion"))
+            record_decision("N6", "source_form_slot", f"{subject}:{start}-{end}", outcome, reason,
+                            section_id=section.section_id, field=field, span=[start, end], signing=signing,
+                            requirement_ids=reqs, source_refs=refs, fact_evidence=auth,
+                            **{key: value for key, value in position.items() if key != "missing_fact_slots"})
+
     if cover:
         slots = bidder_form_slots(section.title, address_owned, **options)
         if "project_name" in values:
             fills[-1] = form_replacements(section.title, slots, values)
+        if evidence is not None:
+            refs = list(dict.fromkeys(ref for rid in section.requirement_refs for ref in requirements[rid].source_refs))
+            if not any(slot[2] == "project_name" for slot in slots):
+                record_decision("N6", "source_form_slot", f"{section.section_id}:title", "retained",
+                                "no_recognized_project_name_title_slot", section_id=section.section_id,
+                                field="project_name", block_index=-1, source_refs=refs,
+                                requirement_ids=section.requirement_refs, fact_evidence=evidence["project_name"])
+            trace_slots(f"{section.section_id}:title", slots, slots, fills.get(-1, ()), refs, section.requirement_refs,
+                        block_index=-1)
     for index, block in enumerate(section.blocks):
         if block.kind == "table" and block.table.source_refs and all(sources[ref]["kind"] == "tender" and
                 sources[ref]["provenance"] in {"original", "synthetic"} for ref in block.table.source_refs):
@@ -898,9 +992,15 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
             cell_fills = {}
             for r, row in enumerate(block.table.rows):
                 for c, cell in enumerate(row):
-                    slots = [slot for slot in bidder_form_slots(cell.text, prescribed=True)
-                             if slot[2] in TENDER_FORM_FIELDS and slot[2] in values]
+                    named_slots = [slot for slot in bidder_form_slots(cell.text, prescribed=True)
+                                   if slot[2] in TENDER_FORM_FIELDS]
+                    slots = [slot for slot in named_slots if slot[2] in values]
+                    subject = f"{block.table.table_id}:r{r}c{c}"
+                    position = {"block_index": index, "table_id": block.table.table_id, "row": r, "column": c}
                     if not slots:
+                        if evidence is not None and named_slots:
+                            trace_slots(subject, named_slots, (), (), block.table.source_refs, block.table.requirement_refs,
+                                        missing_fact_slots=named_slots, **position)
                         continue
                     if native_grid and len(slots) == 1 and c + 1 < len(row):
                         start, end, field, signing = slots[0]
@@ -910,8 +1010,12 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                                     (facts_by_id[ref] for ref in right.fact_refs if ref in facts_by_id),
                                     sources).get(field) == right.text:
                                 # The source row pairs a printed label with an independently bound value.
+                                trace_slots(subject, named_slots, (), (), block.table.source_refs, block.table.requirement_refs,
+                                            adjacent_bound_value=True, adjacent_fact_refs=right.fact_refs, **position)
                                 continue
                     cell_fills[r, c] = form_replacements(cell.text, slots, values)
+                    trace_slots(subject, named_slots, slots, cell_fills[r, c], block.table.source_refs,
+                                block.table.requirement_refs, **position)
             if cell_fills:
                 fills[index] = cell_fills
             continue
@@ -920,7 +1024,8 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                 for ref in block.source_refs):
             continue
         address_owned = bidder_address_context(block.text, address_owned)
-        slots = bidder_form_slots(block.text, address_owned, **options)
+        candidates = bidder_form_slots(block.text, address_owned, **options)
+        slots = candidates
         if identity_only:
             slots = [slot for slot in slots if slot[2] in TENDER_FORM_FIELDS and slot[2] in values]
         elif options["authorization"] and not bidder_authorization_form(section.title, canonical_only=True):
@@ -928,6 +1033,10 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
             # path. Newly recognized titles require measured seal geometry.
             slots = [slot for slot in slots if not slot[3]]
         replacements = form_replacements(block.text, slots, values)
+        if evidence is not None and candidates:
+            trace_slots(f"{section.section_id}:b{index}", candidates, slots, replacements, block.source_refs,
+                        block.requirement_refs or section.requirement_refs, block_index=index,
+                        missing_fact_slots=[slot for slot in candidates if slot[2] in TENDER_FORM_FIELDS and slot[2] not in values])
         if replacements:
             fills[index] = replacements
     return fills
@@ -1037,7 +1146,7 @@ def _positioned_source_blanks(paragraph, element, text, spans, index):
 
 
 def _native_paragraph(document, section, element, gap, *, paragraph=None, package=None, form_fills=None):
-    from .rendering import _font, _indent
+    from .rendering import _font, _indent, _trace_word_position
     ink = getattr(element, "ink_color_rgb", None)
     if paragraph is None:
         paragraph = document.add_paragraph()
@@ -1152,6 +1261,21 @@ def _native_paragraph(document, section, element, gap, *, paragraph=None, packag
                 _underlined_run(paragraph, text[start:end], width, family, element.font_size_pt, element.bold)
             cursor = end
         _font(paragraph.add_run(text[cursor:]), name=family, size=element.font_size_pt, bold=element.bold, color=ink)
+        if decisions_active():
+            block = section.blocks[index]
+            existing = [binding for binding in bindings if binding.fixed_index == index]
+            if existing or form_fill or agent:
+                expected = ([agent] if agent else [value.strip() for _, _, value in form_fill or ()])
+                expected.extend(binding.replacement.strip() for binding in existing)
+                for binding in existing:
+                    record_decision("N6", "source_form_slot", f"{section.section_id}:b{index}:{binding.start}-{binding.end}",
+                                    "prebound", "validated_native_slot_binding",
+                                    section_id=section.section_id, block_index=index, field=binding.label,
+                                    fact_id=binding.fact_id, source_block_id=binding.source_block_id,
+                                    source_refs=binding.fact_source_refs, requirement_ids=block.requirement_refs or section.requirement_refs)
+                _trace_word_position(document, paragraph._p, "source_form_saved_word", f"{section.section_id}:b{index}",
+                                     text=expected, section_id=section.section_id, block_index=index, render_path="native_paragraph",
+                                     source_refs=block.source_refs, prebound_fact_ids=block.fact_refs)
     return paragraph
 
 
@@ -1200,6 +1324,13 @@ def render_native_section(document, package, section, *, cover=False, append=Fal
     for run in heading.runs:
         _font(run, name=native_font(layout.heading_font_family), size=layout.heading_font_size_pt,
               bold=layout.heading_bold)
+    if cover or form_fills.get(-1):
+        from .rendering import _trace_word_position
+
+        _trace_word_position(document, heading._p, "source_form_saved_word", f"{section.section_id}:title",
+                             text=(value.strip() for _, _, value in form_fills.get(-1, ())),
+                             section_id=section.section_id, block_index=-1, render_path="native_heading",
+                             requirement_ids=section.requirement_refs)
     cursor = layout.heading_bbox[1] + layout.heading_font_size_pt * 1.25
     issues = {i.issue_id: i for i in package.issues}
     previous, paragraph = None, None

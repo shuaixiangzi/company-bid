@@ -564,11 +564,14 @@ def create_app(
         return [_artifact_view(row) for row in rows if row["role"] in _DELIVERY_NAMES]
 
     @app.get("/projects/{project_id}/runs/{run_id}/artifacts/{artifact_id}")
-    def download(project_id: OpaqueID, run_id: OpaqueID, artifact_id: OpaqueID, actor: dict = Depends(current_user)):
+    def download(request: Request, project_id: OpaqueID, run_id: OpaqueID, artifact_id: OpaqueID,
+                 actor: dict = Depends(current_user)):
         row = db.get_artifact(actor["user_id"], project_id, run_id, artifact_id)
         name = _DELIVERY_NAMES.get(row["role"])
         if name is None:
             raise NotFound()
+        request.state.run = {"project_id": project_id, "run_id": run_id, "artifact_id": row["artifact_id"],
+                             "artifact_role": row["role"]}
         filename = quote(name, safe="")
         return Response(
             engine.store.read_bytes(row), media_type=_DOCX,
@@ -586,9 +589,12 @@ def create_app(
 
     @app.get("/projects/{project_id}/runs/{run_id}/diagnostics/artifacts/{artifact_id}")
     def download_diagnostic(
-        project_id: OpaqueID, run_id: OpaqueID, artifact_id: OpaqueID, actor: dict = Depends(administrator),
+        request: Request, project_id: OpaqueID, run_id: OpaqueID, artifact_id: OpaqueID,
+        actor: dict = Depends(administrator),
     ):
         row = db.get_artifact(actor["user_id"], project_id, run_id, artifact_id, diagnostic=True)
+        request.state.run = {"project_id": project_id, "run_id": run_id, "artifact_id": row["artifact_id"],
+                             "artifact_role": "diagnostic"}
         return Response(
             engine.store.read_bytes(row), media_type="application/octet-stream",
             headers={"Content-Disposition": 'attachment; filename="diagnostic"'},

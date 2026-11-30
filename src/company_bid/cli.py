@@ -60,6 +60,10 @@ def parser():
                       help="after funding is restored, authorize one reissue of a verified official insufficient-balance refusal")
     for action in ("inspect", "result", "diagnostic-result", "repair", "diagnose"):
         actions.add_parser(action).add_argument("run_id")
+    decisions = actions.add_parser("decisions", help="verify decision evidence and find an exact business ID")
+    decisions.add_argument("run_id")
+    decisions.add_argument("--subject", help="exact requirement, block, section, issue, or bookmark ID")
+    decisions.add_argument("--rule", help="exact decision rule to select")
     compare = actions.add_parser("diff")
     compare.add_argument("old_run")
     compare.add_argument("new_run")
@@ -129,6 +133,13 @@ def main(argv=None):
                               "actual_local_ocr_attempts": report["actual_local_ocr_attempts"],
                               "local_ocr_completed_attempts": report["local_ocr_completed_attempts"],
                               "local_ocr_failed_attempts": report["local_ocr_failed_attempts"]}))
+            return 0
+        if args.command == "decisions":
+            from .decision_inspection import inspect_decisions
+            report = inspect_decisions(LocalStore(args.root), args.run_id, subject=args.subject, rule=args.rule)
+            target = args.root / "diagnostics" / f"{args.run_id}-decisions-{uuid.uuid4().hex}.json"
+            atomic_json(target, report)
+            print(json.dumps({"report": str(target.resolve()), "matched": len(report["rows"])}))
             return 0
         if args.credential_file:
             auth_env = config.get("provider", {}).get("auth_env", "COMPANY_BID_API_KEY")

@@ -12,6 +12,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 
+from .decision_trace import decisions_active, record_decision
 from .signing_review import signing_exemption_clauses
 from .storage import digest
 
@@ -890,6 +891,15 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
 
     selected = [item for item in items if bucket != "risk" or item.get("status") in {
         SOURCE_REVIEW_PENDING, "critical_gap", "weakly_covered"}]
+    if bucket == "risk" and decisions_active():
+        for index, item in enumerate(items, 1):
+            visible = item.get("status") in {SOURCE_REVIEW_PENDING, "critical_gap", "weakly_covered"}
+            identity = item.get("display_id") or item.get("finding_id") or f"audit-input-{index}"
+            record_decision("N6", "high_risk_checklist_selection", identity, "selected" if visible else "excluded",
+                            "open_audit_finding" if visible else "status_outside_review_scope",
+                            audit_status=item.get("status"), risk_type=item.get("risk_type"),
+                            requirement_ids=item.get("requirement_refs", ()), source_refs=item.get("source_refs", ()),
+                            source_block_ids=item.get("source_block_ids", ()))
     numbered = [(item, item.get("display_id") or item.get("finding_id") or f"{prefix}-{index:03d}")
                 for index, item in enumerate(selected, 1)]
     if any(not isinstance(ident, str) or not re.fullmatch(prefix + r"-[0-9]{3,}", ident) for _, ident in numbered):
@@ -1323,6 +1333,7 @@ def _independent_blockers(package, risk_groups):
 
 
 def _executive_business_groups(items):
+    trace = decisions_active()
     groups = {}
     for item in items:
         role = item.get("contact", "标书经办人")
@@ -1334,11 +1345,14 @@ def _executive_business_groups(items):
             row["group_titles"].append(item["_group_title"])
         row["titles"].append(_business_wording(item["title"]))
         row["ids"].extend([*item.get("display_ids", ()), *item.get("action_display_ids", ())])
+        if trace:
+            row.setdefault("trace_items", []).append(item)
     return list(groups.values())
 
 
 def write_executive_dashboard(document, package, business, *, risk_groups=(), audit_status="not_run", platform_form_count=0):
-    from .rendering import _plain
+    from .operator_summary import quotation_signals
+    from .rendering import _plain, _trace_word_position
 
     document.add_paragraph("经办行动总览", "Heading 1")
     style = package.style
@@ -1368,23 +1382,41 @@ def write_executive_dashboard(document, package, business, *, risk_groups=(), au
         table = document.add_table(rows=1, cols=2)
         for cell, label in zip(table.rows[0].cells, ("责任人", "办理事项")):
             cell.text = label
-        for row in assignments:
+        for index, row in enumerate(assignments, 1):
             owner, tasks = table.add_row().cells
             owner.text = _brief(row["role"], 32)
             categories = list(dict.fromkeys(row.get("group_titles", ())))
             titles = list(dict.fromkeys(row["titles"]))
             prefix = f"【{'、'.join(categories[:2])}】" if categories else ""
-            tasks.text = prefix + _brief(row["action"], 95)
+            action_text = _brief(row["action"], 95)
+            tasks.text = prefix + action_text
             if titles:
                 tasks.paragraphs[0].add_run("\n" + _brief("、".join(titles[:2]), 56))
             if row["ids"]:
                 tasks.paragraphs[0].add_run("\n" + "、".join(compact_issue_ids(row["ids"])))
+            if trace_items := row.get("trace_items"):
+                subject = f"business-dashboard:r{index}"
+                shown_signals = quotation_signals(action_text)
+                for item in trace_items:
+                    expected = quotation_signals("".join(item.get("next_steps", ())))
+                    record_decision("N6", "dashboard_business_action", subject,
+                                    "folded" if len(trace_items) > 1 else "shown", "same_handler_and_action_grouped"
+                                    if len(trace_items) > 1 else "executive_assignment",
+                                    summary_key=item.get("key"), requirement_ids=item.get("requirement_ids", ()),
+                                    source_refs=item.get("source_refs", ()), issue_ids=item.get("issue_ids", ()),
+                                    action_ids=item.get("action_ids", ()), display_ids=item.get("display_ids", ()),
+                                    action_truncated=action_text != " ".join(row["action"].split()),
+                                    action_signals_shown=shown_signals,
+                                    signals_without_action_wording=[signal for signal in expected if signal not in shown_signals])
+                _trace_word_position(document, tasks._tc, "dashboard_saved_word", subject, text=(action_text,),
+                                     row=index, column=1, display_ids=list(dict.fromkeys(row["ids"])))
         _compact_front_table(document, table, [2.4, 5.6], table_style)
 
 
 def _layered_front(document, package, summary, risk_groups, format_groups, source_ids, *,
                    executive_front=False, performance_review=None):
-    from .rendering import _font, _plain
+    from .operator_summary import quotation_signals
+    from .rendering import _font, _plain, _trace_word_position
     from .project_identity import clean_project_name
 
     style = package.style
@@ -1467,15 +1499,40 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
         table = document.add_table(rows=1, cols=2)
         for cell, label in zip(table.rows[0].cells, ("编号及原文位置", "核查分工与动作")):
             cell.text = label
-        for role, action, items in _executive_risk_groups(risk_groups):
+        for row_number, (role, action, items) in enumerate(_executive_risk_groups(risk_groups), 1):
             left, right = table.add_row().cells
             ids = "、".join(compact_issue_ids([item["display_id"] for item in items]))
             _font(left.paragraphs[0].add_run("□ " + ids), name=style.font_family, bold=True, color="A80000")
             positions = list(dict.fromkeys(filter(None, (_finding_location(item) for item in items))))
             left.paragraphs[0].add_run(" " + role + (" " + _brief("、".join(positions), 48) if positions else ""))
             summaries = list(dict.fromkeys(_risk_summary(item) for item in items))
-            summary_text = "；".join(filter(None, (action, _brief("；".join(summaries[:2]), 102))))
+            summary_excerpt = _brief("；".join(summaries[:2]), 102)
+            summary_text = "；".join(filter(None, (action, summary_excerpt)))
             right.text = summary_text + ("。" if summary_text and not summary_text.endswith(("。", "！", "？", "…")) else "")
+            if decisions_active():
+                shown_signals = quotation_signals(summary_text)
+                for item in items:
+                    source_signals = quotation_signals(item["quote"] + " " + item["action"])
+                    criterion = " ".join(_risk_summary(item).split())
+                    original_action = _business_wording(item["action"]).strip("。")
+                    before_limit = criterion in " ".join("；".join(summaries[:2]).split())
+                    retained = criterion in summary_excerpt
+                    original_action_shown = original_action in summary_text
+                    reason = ("criterion_and_action_retained" if retained and original_action_shown else
+                              "criterion_count_limit" if not before_limit else "criterion_length_limit" if not retained else
+                              "generic_risk_type_action")
+                    record_decision("N6", "high_risk_front_row", item["display_id"],
+                                    "shown" if retained and original_action_shown else "compressed", reason,
+                                    row=row_number, column=1, group_size=len(items), risk_type=item.get("risk_type"),
+                                    audit_status=item["status"], requirement_ids=item.get("requirement_refs", ()),
+                                    source_refs=item["source_refs"], source_block_ids=item.get("source_block_ids", ()),
+                                    complete_criterion_shown=retained, source_action_text_shown=original_action_shown,
+                                    distinct_criterion_count=len(summaries), criterion_limit=102, criterion_count_limit=2,
+                                    source_wording_signals=source_signals, shown_wording_signals=shown_signals,
+                                    signals_without_row_wording=[signal for signal in source_signals if signal not in shown_signals])
+                    _trace_word_position(document, right._tc, "high_risk_front_saved_word", item["display_id"],
+                                         text=(right.text,), row=row_number, column=1,
+                                         requirement_ids=item.get("requirement_refs", ()))
         _compact_front_table(document, table, [3.2, 5.45], table_style)
     else:
         _front_risk_table(document, risk_groups, table_style)
@@ -1849,7 +1906,7 @@ def _write_performance_review(document, section, style):
 
 
 def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, source_ids):
-    from .rendering import RenderingError, _plain, _render_section_content, _render_table
+    from .rendering import RenderingError, _plain, _render_section_content, _render_table, _trace_word_position
     from .source_format_rendering import recover_review_source_tables, render_review_source_table
     from .project_identity import clean_project_name
 
@@ -1858,7 +1915,7 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
         return _plain(document, text, style, bold=bold, keep_next=keep_next)
 
     def heading(label, title):
-        paragraph(f"{label}　{title}", bold=True, keep_next=True)
+        return paragraph(f"{label}　{title}", bold=True, keep_next=True)
 
     def provenance(row):
         if row.get("requirement_refs"):
@@ -1959,18 +2016,21 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
                         entries.append(f"{labels} {slot_positions(member)}（{indexes}）")
                     paragraph("；".join(entries))
         for row in selected_actions:
-            heading(row["display_id"], "待线下办理" if row["original_action"]["status"] == "pending_manual" else "适用条件待核")
+            label = heading(row["display_id"], "待线下办理" if row["original_action"]["status"] == "pending_manual" else "适用条件待核")
             provenance(row)
             if row["original_action"]["source_scope_status"] != "not_applicable":
                 paragraph("适用范围尚待确认。").paragraph_format.keep_with_next = True
             paragraph(row["original_action"]["instruction"])
+            _trace_word_position(document, label._p, "review_action_appendix_saved_word", row["action_id"],
+                                 text=(row["display_id"],), requirement_ids=row.get("requirement_refs", ()),
+                                 display_id=row["display_id"], appendix_group=prefix)
     if index["findings"]:
         document.add_paragraph("高危事项与格式待核来源", "Heading 1")
         for row in index["findings"]:
             title = row["title"]
             if title.strip().rstrip("。") == row.get("quote", "").strip().rstrip("。"):
                 title = _COMPACT_RISK_ACTIONS.get(row.get("risk_type"), ("招标原文核对", ""))[0]
-            heading(row["display_id"], title)
+            label = heading(row["display_id"], title)
             provenance(row)
             if row.get("ocr_review") or not row["quote"]:
                 paragraph(_ocr_review_summary([row]) if row.get("ocr_review") else "请按位置核对原件图像或空栏。")
@@ -1988,6 +2048,10 @@ def _layered_appendix(document, package, catalog, index, next_id, glyph_maps, so
             if row["section_titles"]:
                 paragraph("相关章节　" + "、".join(row["section_titles"]))
             paragraph(row["action"])
+            if row["bucket"] == "risk":
+                _trace_word_position(document, label._p, "high_risk_appendix_saved_word", row["display_id"],
+                                     text=(row["display_id"],), requirement_ids=row.get("requirement_refs", ()),
+                                     source_quote_anchor=row.get("source_quote_anchor"), source_refs=row["source_refs"])
     review = [section for section in package.sections if section.document_role == "review" and section.render_body]
     if review:
         document.add_paragraph("补充核对内容", "Heading 1")

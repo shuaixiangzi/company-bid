@@ -237,10 +237,13 @@ def _literal_run(paragraph, line, start, end):
 
 def render_pdf_cover(document, package, section, source_fills) -> bool:
     """Lay out normal, editable paragraphs using the independently scoped rows."""
-    from .rendering import _font, _indent, _page_furniture
+    from .decision_trace import record_decision
+    from .rendering import _font, _indent, _page_furniture, _trace_word_position
 
     layout = recover_cover(package, section)
     if layout is None:
+        record_decision("N6", "cover_rendering", section.section_id, "fallback", "native_pdf_cover_geometry_unconfirmed",
+                        requirement_ids=section.requirement_refs)
         return False
     indices = [-1, *(i for i, block in enumerate(section.blocks) if isinstance(block, ParagraphBlock))]
     rows = []
@@ -250,8 +253,10 @@ def render_pdf_cover(document, package, section, source_fills) -> bool:
         grows = sum(_estimated_width(value, line.size) - _estimated_width(line.text[start:end], line.size)
                     for start, end, value in fills)
         if fills and line.bbox[2] - line.bbox[0] + grows + 4 > layout.width - left - right:
+            record_decision("N6", "cover_rendering", section.section_id, "fallback", "filled_line_exceeds_measured_width",
+                            requirement_ids=section.requirement_refs, block_index=index)
             return False
-        rows.append((line, align, left, right, fills))
+        rows.append((index, line, align, left, right, fills))
 
     page = document.sections[0]
     page.orientation = WD_ORIENT.PORTRAIT if layout.width <= layout.height else WD_ORIENT.LANDSCAPE
@@ -261,7 +266,7 @@ def render_pdf_cover(document, package, section, source_fills) -> bool:
     page.top_margin = Pt(previous_bottom)
     page.bottom_margin = Pt(min(page.bottom_margin.pt, layout.height - layout.lines[-1].bbox[3] - 24))
     _page_furniture(page, package.style, numbered=False)
-    for line, align, left, right, fills in rows:
+    for index, line, align, left, right, fills in rows:
         paragraph = document.add_paragraph()
         _indent(paragraph._p, 0, line.size)
         pf = paragraph.paragraph_format
@@ -279,6 +284,11 @@ def render_pdf_cover(document, package, section, source_fills) -> bool:
                 _font(paragraph.add_run(" "), name=line.family, size=line.size, bold=line.bold)
             cursor = end
         _literal_run(paragraph, line, cursor, len(line.text))
+        if index == -1 or fills:
+            subject = f"{section.section_id}:title" if index == -1 else f"{section.section_id}:b{index}"
+            _trace_word_position(document, paragraph._p, "source_form_saved_word", subject,
+                                 text=(value.strip() for _, _, value in fills), section_id=section.section_id,
+                                 block_index=index, render_path="measured_pdf_cover", requirement_ids=section.requirement_refs)
     document.part._companion_cover_issue_ids = frozenset(
         issue.issue_id for issue in package.issues if issue.section_id == section.section_id)
     return True

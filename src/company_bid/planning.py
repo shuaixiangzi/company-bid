@@ -8,10 +8,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 
 from pydantic import Field
 
+from .decision_trace import decisions_active, record_decision
 from .models import (PreparedBid, SourceRef, SourceContextProof, RequirementSourceContext,
                      context_digest, source_context_operator)
 from .provider import ProviderFailure
@@ -21,7 +23,7 @@ from .contract_clause_packing import POLICY_KEY as CONTRACT_PACKING
 from .extraction import (
     EXTRACTION_VERSION, PlanningError, Text, _Strict, _WindowResponse,
     _EXTRACT_INSTRUCTIONS, _json, _hash, _id, _fail, _capture, _index, _windows,
-    _citation, _validate_window, _merge_results, _wire_candidate, _raw_grid, extraction_window_config,
+    _citation, _decision_citation, _validate_window, _merge_results, _wire_candidate, _raw_grid, extraction_window_config,
     _heading_level, extract_requirements, _validate_normalized_window_result, _close_deferred_context,
     _chapter_boundary, _repair_numbered_procedure_spans, build_contract_clause_indexes, CONTRACT_CLAUSE_INDEX_OUTPUT_KEY,
     unresolved_source_review, _source_safe_skips,
@@ -225,6 +227,103 @@ def _material_match_report(ctx, requirements: list, manifest: dict, parsed: dict
         requirements, report["proof_groups"], scope["relevance_context"])
     _capture(ctx, "n3-material-matching", report)
     return report
+
+
+def _record_material_queries(report):
+    groups = {group["group_id"]: group for group in report["proof_groups"]}
+    units = {row["requirement_id"]: row["unit_id"] for row in report["checkpoint_units"]}
+    assembly = defaultdict(list)
+    for candidate in report["assembly_candidates"]:
+        assembly[candidate["requirement_id"]].append(candidate["group_id"])
+    for candidate in report.get("ocr_candidate_assembly_guard", {}).get("withheld_candidates", []):
+        record_decision("N3", "material_candidate", candidate["requirement_id"], "withheld", "new_match_from_machine_text",
+                        group_id=candidate["group_id"], attachment_ids=candidate["attachment_ids"],
+                        source_refs=candidate["source_refs"])
+    for row in report["proof_queries"]:
+        rid, request = row["requirement_id"], row["request"]
+        record_decision("N3", "material_query", rid, row["status"], row["decision"],
+                        query_unit_id=units[rid], request_rule=request["rule"], requested_kinds=request["kinds"],
+                        search_status=row["search_status"], read_scope_status=row["read_scope_status"],
+                        candidate_group_ids=row["candidate_group_ids"], matcher_group_ids=row["assemblable_group_ids"],
+                        assembly_group_ids=assembly[rid],
+                        missing_kinds=row["missing_required_kinds"], unavailable_kinds=row["unavailable_required_kinds"],
+                        ambiguous_kinds=row["ambiguous_candidate_kinds"], semantic_recall_status=row["semantic_recall_status"],
+                        qualification_result=row["qualification_result"])
+        for selection in row["required_kind_groups"]:
+            record_decision("N3", "material_proof_kind_selection", rid, selection["selection_status"],
+                            row["assembly_selection"]["selection_status"], proof_kind=selection["proof_kind"],
+                            alternatives_operator=row["assembly_selection"]["operator"],
+                            candidate_group_ids=selection["candidate_group_ids"],
+                            potential_assembly_group_ids=selection["potential_assemblable_group_ids"],
+                            matcher_group_ids=selection["assemblable_group_ids"])
+        for candidate in row["candidate_evaluations"]:
+            if candidate["relation"] == "unrelated":
+                continue
+            gid = candidate["group_id"]
+            group = groups[gid]
+            record_decision("N3", "material_candidate", rid, candidate["relation"],
+                            "assembly_blockers" if candidate["assembly_blockers"] else "source_catalog_match",
+                            group_id=gid, channels=candidate["channels"], blockers=candidate["assembly_blockers"],
+                            negative_reasons=candidate["negative_reasons"], attachment_ids=group["attachment_ids"],
+                            source_refs=group["source_refs"])
+        semantic = row.get("semantic_recall", {})
+        for candidate in semantic.get("candidates", []):
+            record_decision("N3", "semantic_material_candidate", rid, candidate["decision"],
+                            "deterministic_source_or_condition_guard" if candidate["blockers"] else
+                            "semantic_candidate_requires_independent_source_checks",
+                            group_id=candidate["group_id"], blockers=candidate["blockers"],
+                            source_refs=candidate["source_refs"], attachment_ids=candidate["attachment_ids"])
+
+
+def _record_final_plan(output):
+    by_requirement = defaultdict(lambda: defaultdict(list))
+    for kind, rows, key in (("section_ids", output["sections"], "section_id"),
+                            ("proof_ids", output["attachments"], "attachment_id"),
+                            ("issue_ids", output["issues"], "issue_id"),
+                            ("action_ids", output["review_actions"], "action_id"),
+                            ("table_ids", output["tables"], "table_id")):
+        for row in rows:
+            for rid in row["requirement_refs"]:
+                by_requirement[rid][kind].append(row[key])
+    trees = defaultdict(list)
+    for position, section in enumerate(output["sections"], start=1):
+        role = section["document_role"]
+        stack = trees[role]
+        parent = None
+        if section["render_body"]:
+            while stack and stack[-1]["level"] >= section["level"]:
+                stack.pop()
+            parent = stack[-1]["section_id"] if stack else None
+            stack.append(section)
+        record_decision("N3", "planned_section", section["section_id"], role,
+                        "visible_planned_heading" if section["render_body"] else "non_rendering_plan_entry",
+                        title=section["title"][:120], position=position, level=section["level"], parent_section_id=parent,
+                        source_refs=section["source_refs"], requirement_refs=section["requirement_refs"],
+                        fact_refs=section["fact_refs"], table_refs=section["table_refs"],
+                        attachment_refs=section["attachment_refs"],
+                        writing_unit_ids=[task["unit_id"] for task in section["writing_tasks"]])
+        for task in section["writing_tasks"]:
+            for rid in task["requirement_refs"]:
+                by_requirement[rid]["writing_unit_ids"].append(task["unit_id"])
+    for item in output["issues"]:
+        record_decision("N3", "pending_item", item["issue_id"], item["severity"], "final_plan_pending_record",
+                        title=item["title"][:120], business_reason=item["reason"][:400],
+                        section_id=item["section_id"], requirement_refs=item["requirement_refs"])
+    for item in output["review_actions"]:
+        record_decision("N3", "review_action", item["action_id"], item["status"], item["kind"],
+                        requirement_refs=item["requirement_refs"], source_refs=item["source_refs"])
+    for item in output["attachments"]:
+        record_decision("N3", "planned_proof", item["attachment_id"], "associated", "final_plan_proof_owner",
+                        section_id=item["section_id"], source_refs=item["source_refs"], bundle_id=item.get("bundle_id"),
+                        requirement_refs=item["requirement_refs"])
+    for requirement in output["requirements"]:
+        rid = requirement["requirement_id"]
+        routes = by_requirement[rid]
+        record_decision("N3", "requirement_disposition", rid, "linked" if routes else "unlinked",
+                        "final_plan_links" if routes else "no_final_plan_target_observed",
+                        category=requirement["category"], mandatory=requirement["mandatory"],
+                        response_mode=requirement["response_mode"], source_refs=requirement["source_refs"],
+                        disposition_status="satisfaction_not_determined", **routes)
 
 
 def _system_certificate_score_row(detail, blocks, section_title, allowed_kinds):
@@ -488,14 +587,26 @@ def _fact_index(manifest: dict, *, limited_tender_scope: bool = False) -> list:
     return facts
 
 
-def _label_facts(label: str, facts: list, sources: dict, source_roles: dict, *, require_project_input: bool = False) -> list:
+def _label_facts(label: str, facts: list, sources: dict, source_roles: dict, *, require_project_input: bool = False,
+                 decision_subject=None, **decision_target) -> list:
     candidates = [fact for fact in facts if _canonical(fact["label"]) == _canonical(label)]
+    eligible = candidates
     if require_project_input or _VOLATILE.search(label):
-        candidates = [fact for fact in candidates if all(sources.get(ref, {}).get("kind") == "manual_input" and
-                                                        sources.get(ref, {}).get("provenance") != "derived_from_bid" and
-                                                        source_roles.get(ref) == "project_supplement"
-                                                        for ref in fact["source_refs"])]
-    return candidates if len({fact["value"] for fact in candidates}) <= 1 else []
+        eligible = [fact for fact in candidates if all(sources.get(ref, {}).get("kind") == "manual_input" and
+                                                      sources.get(ref, {}).get("provenance") != "derived_from_bid" and
+                                                      source_roles.get(ref) == "project_supplement"
+                                                      for ref in fact["source_refs"])]
+    matches = eligible if len({fact["value"] for fact in eligible}) <= 1 else []
+    if decision_subject is not None and decisions_active():
+        eligible_ids = {fact["fact_id"] for fact in eligible}
+        record_decision("N3", "fact_source_eligibility", decision_subject, "eligible" if matches else "pending",
+                        "unique_eligible_value" if matches else "conflicting_eligible_values" if eligible else
+                        "explicit_project_input_required" if candidates else "no_matching_fact_label",
+                        field=label[:120], eligible_fact_ids=[fact["fact_id"] for fact in eligible],
+                        candidate_facts=[{"fact_id": fact["fact_id"], "source_refs": fact["source_refs"],
+                                          "eligible_source": fact["fact_id"] in eligible_ids} for fact in candidates],
+                        **decision_target)
+    return matches
 
 
 def _adjacent_labels(rows: list, row: int, column: int) -> list:
@@ -567,18 +678,28 @@ def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: d
     for row, column in sorted(blank):
         labels = _adjacent_labels(rows, row, column)
         if not labels:
+            record_decision("N3", "table_field_mapping", block["block_id"], "pending", "no_adjacent_source_label",
+                            row=row, column=column, locator=block.get("locator"))
             continue
         lr, lc, label = labels[0]
         # A tender condition or past contract term is not today's bid promise.
         bid_term = protect_bid_terms and bid_term_field(label)
         if bid_term:
             bid_term_targets.add((row, column))
-        matches = _label_facts(label, facts, sources, source_roles, require_project_input=bool(bid_term))
+        matches = _label_facts(label, facts, sources, source_roles, require_project_input=bool(bid_term),
+                               decision_subject=block["block_id"], row=row, column=column, label_row=lr, label_column=lc)
         # A row label followed by several empty cells has no deterministic
         # destination. The narrow mapping call must resolve that geometry.
         horizontal_blanks = [(r, c) for r, c in blank if r == row and c > lc] if lr == row else [(row, column)]
         if matches and len(horizontal_blanks) == 1 and (not bid_term or lr == row):
             fills[(row, column)] = matches[0]["fact_id"]
+        if matches:
+            record_decision("N3", "table_field_mapping", block["block_id"],
+                            "mapped" if (row, column) in fills else "pending",
+                            "unique_fact_and_unambiguous_anchor" if (row, column) in fills else
+                            "ambiguous_horizontal_slot" if len(horizontal_blanks) != 1 else "bid_term_requires_same_row_label",
+                            row=row, column=column, locator=block.get("locator"), fact_id=matches[0]["fact_id"],
+                            label_row=lr, label_column=lc, source_refs=matches[0]["source_refs"])
     allowed = {}
     adopted_labels = set()
     for fact in facts:
@@ -641,6 +762,13 @@ def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: d
                 return {"grid_sha256": grid_hash, "fills": [], "validation_error_code": code}
 
         result = ctx.run_unit(unit_id, payload, map_fields)
+        mapped = {(fill["row"], fill["column"]): fill["fact_id"] for fill in result["fills"]}
+        for row, column in candidate_targets:
+            fact_id = mapped.get((row, column))
+            record_decision("N3", "table_field_model_mapping", block["block_id"], "mapped" if fact_id else "pending",
+                            "source_validated_mapping" if fact_id else
+                            result.get("validation_error_code", "no_validated_mapping_suggestion"), row=row, column=column,
+                            mapping_unit_id=unit_id, fact_id=fact_id, grid_sha256=grid_hash)
         for fill in result["fills"]:
             fills[(fill["row"], fill["column"])] = fill["fact_id"]
         decision = {"unit_id": unit_id, "mapped_cell_count": len(result["fills"])}
@@ -648,6 +776,9 @@ def _table_mapping(ctx, block: dict, facts: list, sources: dict, source_roles: d
             decision.update(status="pending_manual", error_code=result["validation_error_code"],
                             pending_targets=[list(target) for target in candidate_targets])
         reasons.append(decision)
+    elif candidate_targets:
+        record_decision("N3", "table_field_model_mapping", block["block_id"], "skipped", "mapping_disabled",
+                        target_cells=[list(target) for target in candidate_targets], grid_sha256=grid_hash)
     return fills, {"block_id": block["block_id"], "grid_sha256": grid_hash,
                    "blank_anchor_count": len(blank), "filled_count": len(fills), "mapping_units": reasons}
 
@@ -2278,6 +2409,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             for f in planned_formats if f.get("source_derivation")]
         _capture(ctx, "n3-source-format-derivations", {"items": source_format_derivations,
             "n2_candidate_mutation": False, "n2_formats_sha256": _hash(extracted["format_chapters"])})
+        for row in format_ledger:
+            record_decision("N3", "format_block_ownership", row["block_id"], row["status"],
+                            (row.get("boundary_basis") or {}).get("reason", row["status"]),
+                            source_id=row.get("source_id"), locator=row.get("locator"), format_id=row.get("format_id"),
+                            source_role=row.get("source_role"), boundary=row.get("boundary_basis"),
+                            source_layout_policy=row.get("source_layout_policy"))
         source_rules = {}
         for row in format_ledger:
             for handler in row.get("instruction_requirements", []):
@@ -2454,6 +2591,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         writing_spaces[(chapter["format_id"], requirement["requirement_id"])] = evidence
         fatal_format_errors = [row for row in format_errors if row["reason"] in CORRUPT_FORMAT_FINDINGS]
         format_status = "failed" if fatal_format_errors or (format_errors and not degrade) else "ok_with_issues" if format_errors else "complete"
+        for row in format_errors:
+            record_decision("N3", "format_source_validation", row.get("requirement_id") or row.get("format_id")
+                            or row.get("block_id") or row.get("window_id") or "tender",
+                            "blocked" if not degrade or row["reason"] in CORRUPT_FORMAT_FINDINGS else "review_pending",
+                            row["reason"], format_id=row.get("format_id"), format_ids=row.get("format_ids"),
+                            block_id=row.get("block_id"), block_ids=row.get("block_ids"),
+                            source=_decision_citation(row["citation"]) if isinstance(row.get("citation"), dict) else None)
         _capture(ctx, "n3-format-associations", {"producer_version": PLANNING_VERSION, "items": format_associations,
             "errors": format_errors, "n2_candidate_mutation": False, "n2_requirements_sha256": _hash(extracted["requirements"]),
             "status": format_status if format_errors else "source_proven" if format_associations else "not_needed"})
@@ -2576,6 +2720,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 recall_handled[rid] = {"route": route, "binding_sha256": _hash(binding)}
         material_report = _material_match_report(ctx, planned_requirements, manifest, parsed,
             recall_settings=config.get("semantic_material_recall"), recall_handled=recall_handled)
+        if decisions_active():
+            _record_material_queries(material_report)
         sources = copy.deepcopy(manifest["sources"])
         source_map = {item["source_id"]: item for item in sources}
         facts = _fact_index(manifest, limited_tender_scope=bool(parsed.get("coverage", {}).get("diagnostic_pdf_range")))
@@ -2630,6 +2776,12 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             for fact in facts:
                 if fact["fact_id"].startswith("F-INPUT-") and fact["label"] == "项目名称":
                     fact.update(value=project["name"], source_refs=project["source_refs"])
+        record_decision("N3", "project_display_name", "project_name", "selected",
+                        "unique_tender_project_name" if project_fact else
+                        "retain_frozen_project_input_without_unique_tender_name", value_preview=project["name"][:120],
+                        source_refs=project["source_refs"], source_fact_id=project_fact["fact_id"] if project_fact else None,
+                        input_source_refs=manifest["project"]["source_refs"],
+                        tender_identity_status=tender_identity_report["project_name"]["status"])
         bidder_values.update({fact["label"]: fact["value"] for fact in tender_identity_facts})
         fact_map.update({fact["fact_id"]: fact for fact in tender_identity_facts})
         _capture(ctx, "n3-project-identity", identity_report)
@@ -2771,11 +2923,15 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 if (_normal(label) == "乙方名称" and re.search(r"[（(]\s*乙方名称\s*[）)]", detail["text"])):
                     decisions.append({"label": label, "candidate_fact_ids": [], "adopted_fact_ids": [],
                         "status": "known_company_pending_manual_entry", "available_company": copy.deepcopy(manifest["company"])})
-                    issue(section, [rid], label + "待补", "原合同字段尚未填写，已有公司名称可供填写。",
-                          "在原合同“（乙方名称）”字段线下填写“" + manifest["company"]["name"] + "”。")
+                    marker = issue(section, [rid], label + "待补", "原合同字段尚未填写，已有公司名称可供填写。",
+                                   "在原合同“（乙方名称）”字段线下填写“" + manifest["company"]["name"] + "”。")
+                    record_decision("N3", "factual_response", rid, "pending", "explicit_contract_company_slot_requires_manual_entry",
+                                    section_id=section["section_id"], field=label, issue_id=marker,
+                                    company_source_refs=manifest["company"]["source_refs"])
                     continue
                 matches = _label_facts(label, facts, source_map, manifest.get("source_roles", {}),
-                                       require_project_input=current_status)
+                                       require_project_input=current_status, decision_subject=rid,
+                                       section_id=section["section_id"])
                 decisions.append({"label": label,
                     "candidate_fact_ids": [fact["fact_id"] for fact in facts if _canonical(fact["label"]) == _canonical(label)],
                     "adopted_fact_ids": [matches[0]["fact_id"]] if matches else [],
@@ -2783,6 +2939,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 if matches:
                     if matches[0]["fact_id"] not in section["fact_refs"]:
                         section["fact_refs"].append(matches[0]["fact_id"])
+                    record_decision("N3", "factual_response", rid, "selected", "unique_eligible_fact",
+                                    section_id=section["section_id"], field=label[:120], fact_id=matches[0]["fact_id"],
+                                    source_refs=matches[0]["source_refs"])
                 else:
                     issue(section, [rid], label + "待补", "冻结资料中无唯一、可采用的明确事实值。", "补充该字段原件或本项目明确输入。")
             if not labels:
@@ -2843,6 +3002,11 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 format_outline.pop()
             parent_title = format_outline[-1][1] if format_outline else ""
             format_outline.append((level, chapter["title"]))
+            record_decision("N3", "source_format_section", section["section_id"], "placed", "grounded_format_heading",
+                            format_id=chapter["format_id"], level=level, source_level=chapter["level"],
+                            source=_decision_citation(structural_citation), chapter_source_role=chapter.get("source_role"),
+                            requirement_refs=refs, title=chapter["title"][:120], parent_title=parent_title[:120],
+                            source_status=chapter["status"])
             if chapter.get("source_role") == "response_navigation":
                 section["document_role"] = "review" if config.get("organize_response", degrade) else "response"
             if chapter.get("source_role") == "prescribed_cover":
@@ -2998,14 +3162,25 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                             if (r, c) in fills:
                                 fact = fact_map[fills[(r, c)]]
                                 cells[r][c] = {"text": fact["value"], "fact_refs": [fact["fact_id"]], "issue_refs": []}
+                                record_decision("N3", "table_cell_disposition", block_id, "filled", "accepted_source_fact",
+                                                row=r, column=c, table_id=table_id, section_id=section["section_id"],
+                                                fact_id=fact["fact_id"], source_refs=fact["source_refs"])
                             elif (r, c) in blocked:
+                                withheld = blocked[(r, c)]
+                                record_decision("N3", "table_cell_disposition", block_id, "withheld", withheld["reason"],
+                                                row=r, column=c, table_id=table_id, section_id=section["section_id"],
+                                                fact_id=withheld["fact"]["fact_id"], source_refs=withheld["fact"]["source_refs"])
                                 deferred_table_issues.append({"table_id": table_id, "row": r, "column": c,
-                                    "requirement_refs": refs, "guard": blocked[(r, c)]})
+                                    "requirement_refs": refs, "guard": withheld})
                             elif whole_cell_slot(text) or has_fill_marker(text):
                                 if polish_forms and not historical_form and text.strip():
                                     text_slots = bidder_form_slots(text, bidder_address, prescribed=True)
                                     if text_slots and all(field in TENDER_FORM_FIELDS and field in bidder_values
                                                           for _, _, field, _ in text_slots):
+                                        record_decision("N3", "table_cell_disposition", block_id, "delegated",
+                                                        "source_format_inline_tender_fields_available", row=r, column=c,
+                                                        table_id=table_id, section_id=section["section_id"],
+                                                        fields=[field for _, _, field, _ in text_slots])
                                         continue
                                 reason = ("原表字段与空白格的对应建议未通过原文标签校验。" if (r, c) in mapping_pending
                                           else "原表空白格无唯一、允许使用的明确事实值。")
@@ -3015,6 +3190,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                 if labels and labels[0][0] == r and (field := bid_term_field(labels[0][2])):
                                     issues[-1].update(bid_term_pending_issue(refs, term_review_refs.get(field, [])))
                                 cells[r][c] = {"text": text, "fact_refs": [], "issue_refs": [marker_id]}
+                                record_decision("N3", "table_cell_disposition", block_id, "pending",
+                                                "mapping_label_not_validated" if (r, c) in mapping_pending else
+                                                "no_adopted_fact_for_source_slot", row=r, column=c, table_id=table_id,
+                                                section_id=section["section_id"], issue_id=marker_id)
                     tables.append({"table_id": table_id, "section_id": section["section_id"], "title": chapter["title"],
                                    "columns": [f"C{i + 1}" for i in range(len(rows[0]))], "rows": cells,
                                    "source_refs": [source_ref], "requirement_refs": refs, "merges": merges,
@@ -3049,6 +3228,7 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
             guarded = contract_bindings.get(rid, []) + contract_review_bindings.get(rid, [])
             scope_keys = {_hash([item["source_proof"]["source_id"], item["scope"]]) for item in guarded}
             section, grouping = None, None
+            candidates = []
             if len(scope_keys) == 1:
                 key = next(iter(scope_keys))
                 section = contract_sections.get(key)
@@ -3082,6 +3262,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 section["source_refs"] = list(dict.fromkeys([*section["source_refs"], *refs]))
                 outline_groups.append({"requirement_id": rid, "section_id": section["section_id"], **grouping,
                     "n2_candidate_mutation": False, "satisfaction_status": "not_determined"})
+            record_decision("N3", "requirement_outline_assignment", rid, "grouped" if grouping else "own_section",
+                            grouping["rule"] if grouping else "conflicting_contract_scopes" if len(scope_keys) > 1 else
+                            "multiple_grounded_technical_destinations" if len(candidates) > 1 else "no_specialized_group_applied",
+                            section_id=section["section_id"], source_refs=refs,
+                            candidate_format_ids=[chapter["format_id"] for chapter, _ in candidates],
+                            source_proof_sha256s=grouping.get("source_proof_sha256s", []) if grouping else [],
+                            response_mode=requirement["response_mode"])
             assigned.add(rid)
             if requirement["response_mode"] == "procedure" and not guarded:
                 section["render_body"] = False
@@ -3097,6 +3284,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 placements.append({"requirement_id": rid, "section_id": section["section_id"],
                                    "response_mode": detail["response_mode"], "render_body": section["render_body"]})
                 if rid in contract_review_bindings:
+                    record_decision("N3", "requirement_route", rid, "pending", "source_bound_contract_review",
+                                    section_id=section["section_id"], source_proof_sha256s=[
+                                        row["source_proof_sha256"] for row in contract_review_bindings[rid]])
                     section["render_body"] = placements[-1]["render_body"] = True
                     section["kind"] = "facts"
                     section["nonwriting_requirement_refs"] = list(dict.fromkeys([*section["nonwriting_requirement_refs"], rid]))
@@ -3119,6 +3309,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         continue
                 if rid in contract_bindings:
                     pending_items = contract_bindings[rid]
+                    record_decision("N3", "requirement_route", rid, "pending", "source_bound_contract_fields",
+                                    section_id=section["section_id"],
+                                    source_proof_sha256s=[row["source_proof_sha256"] for row in pending_items])
                     requirement = next(item for item in requirements if item["requirement_id"] == rid)
                     section["render_body"] = True
                     section["nonwriting_requirement_refs"] = list(dict.fromkeys([*section["nonwriting_requirement_refs"], rid]))
@@ -3161,6 +3354,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         contract_pending_handling.append(row)
                     continue
                 if rid in global_control_ids:
+                    record_decision("N3", "requirement_route", rid, "pending", "global_rule_preserved_for_manual_control",
+                                    section_id=section["section_id"])
                     requirement = next(item for item in requirements if item["requirement_id"] == rid)
                     _fail(bool(requirement.get("source_contexts")), "GLOBAL_CONTROL_CONTEXT_UNRESOLVED")
                     # Preserve the complete original rule as neutral source and
@@ -3180,6 +3375,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         "satisfaction_status": "not_determined"})
                     continue
                 if rid in writing_controls:
+                    record_decision("N3", "requirement_route", rid, "pending", writing_controls[rid],
+                                    section_id=section["section_id"])
                     original = next(item for item in requirements if item["requirement_id"] == rid)
                     section["fixed_content"].append({"kind": "paragraph",
                         "text": "响应编写规则（招标原文，待核对）：\n" + detail["text"],
@@ -3195,6 +3392,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                     continue
                 if rid in deposit_routes:
                     payment_id = deposit_routes[rid]
+                    record_decision("N3", "requirement_route", rid, "split", "deposit_payment_action_extracted_from_cited_cell",
+                                    section_id=section["section_id"], payment_requirement_id=payment_id,
+                                    source_refs=deposit_requirements[payment_id]["source_refs"])
                     original = next(item for item in requirements if item["requirement_id"] == rid)
                     section["fixed_content"].append({"kind": "paragraph", "text": detail["text"],
                                                      "source_refs": original["source_refs"]})
@@ -3214,6 +3414,10 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 if rid.startswith("R-FORM-") or detail["response_mode"] == "procedure" or (
                         rid in section["nonwriting_requirement_refs"] and any(chapter.get("document_map_role") == "self_authored_commitment"
                             and _id("SEC-", chapter["format_id"]) == section["section_id"] for chapter in planned_formats)):
+                    record_decision("N3", "requirement_route", rid, "retained",
+                                    "structural_format_requirement" if rid.startswith("R-FORM-") else
+                                    "procedure_review_action" if detail["response_mode"] == "procedure" else
+                                    "source_bound_self_authored_commitment", section_id=section["section_id"])
                     continue
                 if degrade and rid in degraded_requirements and detail["response_mode"] != "attachment":
                     original = next(item for item in requirements if item["requirement_id"] == rid)
@@ -3223,6 +3427,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         and detail["category"] == "technical"
                         and section["level"] < 3
                     )
+                    record_decision("N3", "requirement_route", rid, "review",
+                                    "source_format_unresolved_continue_grounded_technical_writing" if keep_context_writing
+                                    else "preserve_read_source_with_unresolved_format", section_id=section["section_id"])
                     if not keep_context_writing:
                         parents = list({context["quote_sha256"]: context for cite in detail["citations"]
                                         if (context := cite.get("parent_context"))}.values())
@@ -3250,6 +3457,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 if mode == "writing" and detail["category"] == "technical":
                     if section["level"] >= 3:
                         issue(section, [rid], "技术写作层级待安排", "原格式已到第三级，当前合同不能再生成第四级标题。", "调整目录落点并保持招标格式。")
+                        record_decision("N3", "requirement_route", rid, "pending", "source_outline_at_max_writing_level",
+                                        section_id=section["section_id"], issue_id=issues[-1]["issue_id"])
                         continue
                     reference = _reference(detail, blocks, units, source_map)
                     if reference and reference["reference_id"] not in {item["reference_id"] for item in references}:
@@ -3276,6 +3485,9 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         "section_format_status": detail["format_status"], "task_body_format_status": "not_prescribed",
                         "decision": "grounded_open_body_in_prescribed_section" if evidence else "no_prescribed_body_after_complete_extraction",
                         "source_refs": evidence_refs, "citations": evidence})
+                    record_decision("N3", "requirement_route", rid, "scheduled", task["operation"],
+                                    section_id=section["section_id"], writing_unit_id=task["unit_id"],
+                                    reference_ids=task["reference_refs"], writing_space_source_refs=evidence_refs)
                 elif mode == "factual_response":
                     _fail(detail["category"] not in {"qualification", "commercial"}, "FACTUAL_RESPONSE_CATEGORY_INVALID")
                     # Preserve the complete condition, including time and
@@ -3331,6 +3543,21 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                                "candidate_bundle_ids": [identity for _, identity in sorted(related_groups)],
                                                "candidate_groups": [{"kind": kind, "identity": identity} for kind, identity in sorted(related_groups)],
                                                "scope": "冻结证明附件匹配；不构成额外资格或公司主体核验"})
+                    if (matching_policy.get("request") or {}).get("rule") == "negative_proof_instruction_not_searched" and not (
+                            matches or placement_review or score_review):
+                        proof_status = "not_required"
+                    else:
+                        proof_status = attachment_reports[-1]["status"]
+                    record_decision("N3", "proof_requirement_route", rid, proof_status,
+                                    "section_proof_kind_guard" if placement_review else
+                                    "source_scoring_proofs_need_independent_checks" if score_review else
+                                    (matching_policy.get("request") or {}).get("rule", "no_material_query"),
+                                    section_id=section["section_id"], query_status=matching_policy["query_status"],
+                                    candidate_attachment_ids=attachment_reports[-1]["candidate_ids"],
+                                    selected_attachment_ids=attachment_reports[-1]["selected_ids"],
+                                    withheld_group_ids=[row["group_id"] for row in placement_review["withheld_groups"]]
+                                    if placement_review else [],
+                                    score_candidate_group_ids=sorted(candidate_groups) if score_review else [])
                     if placement_review:
                         from .material_matching import _PROOF_LABELS
 
@@ -3431,9 +3658,13 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                         pending_body_reports.append({"section_id": section["section_id"], "requirement_refs": [rid],
                             "source_refs": requirement["source_refs"], "decision": "read_requirement_full_response_missing",
                             "source_requirement": detail["text"], "issue_id": marker, "satisfaction_status": "not_determined"})
+                        record_decision("N3", "requirement_route", rid, "pending", pending_body_reports[-1]["decision"],
+                                        section_id=section["section_id"], issue_id=marker)
                     elif not section["fixed_content"] and not any(
                             rid in item["requirement_refs"] and item["severity"] == "missing" for item in issues):
-                        issue(section, [rid], "指定响应格式未定位", "要求需要原文格式，但没有通过引用校验的格式内容。", "补充并定位指定格式，不能改为自由写作。")
+                        marker = issue(section, [rid], "指定响应格式未定位", "要求需要原文格式，但没有通过引用校验的格式内容。", "补充并定位指定格式，不能改为自由写作。")
+                        record_decision("N3", "requirement_route", rid, "pending", "required_format_content_not_available",
+                                        section_id=section["section_id"], issue_id=marker)
                 else:
                     adopt_facts_or_mark_missing(section, rid, detail)
             if section["writing_tasks"]:
@@ -3930,6 +4161,14 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                 expected_requirements, verified_results, blocks)
         personnel_items = build_personnel_source_items(personnel_review, blocks, scoped_source, expected_requirements)
         personnel_routes = build_personnel_proof_routes(personnel_items, requirements, material_report, manifest)
+        if decisions_active():
+            for route in personnel_routes:
+                record_decision("N3", "personnel_proof_route", route["item_id"], route["status"], route["kind"],
+                                requirement_refs=route["requirement_ids"], source_refs=route["source_refs"],
+                                certificate_operator=route["certificate_operator"], certificate_options=route["certificate_options"],
+                                personnel_scope_conflicts=route["personnel_scope_conflicts"],
+                                candidate_attachment_ids=route["candidate_attachment_ids"],
+                                qualification_result=route["qualification_result"], scoring_result=route["scoring_result"])
         material_recall_issue_changes = []
         if config.get("semantic_material_recall") is not None:
             from .material_recall import annotate_material_issues
@@ -3941,6 +4180,8 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
         register_personnel_proof_issues([*personnel_routes, *scope_notices], personnel_items, sections, tables,
                                         attachments, issues, issue, create_pending_section=new_section if degrade else None)
         output = PreparedBid.model_validate(output_values).model_dump(mode="json")
+        if decisions_active():
+            _record_final_plan(output)
         audit = {}
         if degrade and document_map is not None:
             from .high_risk_audit import run_high_risk_audit
@@ -3948,6 +4189,21 @@ def plan_bid(ctx, extracted: dict, parsed: dict, manifest: dict, call_json, conf
                                         call_json=audit_call, verify=config.get("verify_high_risk_equivalence", True),
                                         safe_skips=audit_safe_skips, concurrency=config.get("audit_concurrency", 1),
                                         native_score_routes=native_score_writing["routes"])
+            if decisions_active():
+                finding_ids = {finding["audit_item_id"]: finding["finding_id"] for finding in audit["findings"]}
+                record_decision("N3", "high_risk_source_scope", "tender", audit["scope_status"], audit["basis"],
+                                scope_block_ids=audit["scope_block_ids"], candidate_count=len(audit["items"]),
+                                finding_count=len(audit["findings"]), omitted_count=len(audit["omitted_source_parts"]),
+                                semantic_review=audit["semantic_review"])
+                for item in audit["items"]:
+                    record_decision("N3", "high_risk_source_item", item["audit_item_id"], item["status"], item["reason"],
+                                    finding_id=finding_ids.get(item["audit_item_id"]), risk_type=item["risk_type"],
+                                    requirement_refs=item["requirement_refs"],
+                                    sources=[{key: value for key, value in location.items()
+                                              if key in {"source_id", "block_id", "locator", "row", "column",
+                                                         "clause_start_char", "clause_end_char"}}
+                                             for location in item["locations"]],
+                                    section_ids=sorted({place["section_id"] for place in item["placements"] if place.get("section_id")}))
         platform_forms = _platform_form_handoff(documents, source_manifest)
         report = {"producer_version": PLANNING_VERSION, "parsed_hash": _hash(parsed),
                   "writing_refinement": writing_refinement, "response_organization": response_organization,
