@@ -13,6 +13,7 @@ from company_bid.storage import digest
     ("equivalent", None),
     ("changed_data", "LOCAL_MODEL_REUSE_WRITING_PREFIX_DATA_CHANGED"),
     ("borrowed_artifact", "LOCAL_MODEL_REUSE_WRITING_PREFIX_REFERENCE_UNVERIFIED"),
+    ("tampered_artifact", "LOCAL_MODEL_REUSE_WRITING_PREFIX_EVIDENCE_UNAVAILABLE"),
     ("wrong_source", "LOCAL_MODEL_REUSE_WRITING_PREFIX_UPSTREAM_BINDING_CHANGED"),
     ("changed_unit_input", "LOCAL_MODEL_REUSE_WRITING_INPUT_CHANGED"),
 ])
@@ -60,6 +61,8 @@ def test_paid_writing_reuse_binds_only_real_equivalent_prefix_artifacts(tmp_path
             nodes = {node["key"]: node for node in ctx._state["nodes"]}
             unit = nodes["N3"]["units"]["plan-assemble"]
             n2 = old_ref if not historical and variant == "borrowed_artifact" else nodes["N2"]["output_ref"]
+            if not historical and variant == "tampered_artifact":
+                ctx.executor.store.resolve(n2["path"]).write_bytes(b"{}")
             selected = {"N1": nodes["N1"]["output_ref"], "N2": n2, "N3_plan_input": unit["input_ref"],
                         "N3_plan_output": unit["output_ref"]}
             for unit_id in ("write-1", "write-2"):

@@ -128,7 +128,8 @@ class WritingReferenceProofs:
             before, after = [store.read_json(unit["input_ref"]) for unit in (origin_unit, current_unit)]
         except (StorageError, OSError, KeyError, TypeError, ValueError) as error:
             raise ProviderFailure("LOCAL_MODEL_REUSE_WRITING_UNIT_INPUT_UNVERIFIED") from error
-        _require(digest(before) == origin_unit["input_hash"] and digest(after) == current_unit["input_hash"],
+        _require(isinstance(before, dict) and isinstance(after, dict)
+                 and digest(before) == origin_unit["input_hash"] and digest(after) == current_unit["input_hash"],
                  "UNIT_INPUT_UNVERIFIED")
         _require(all(isinstance(value.get(_REFS), dict) and set(value[_REFS]) ==
                      {"N1", "N2", "N3_plan_input", "N3_plan_output"} for value in (before, after)),
