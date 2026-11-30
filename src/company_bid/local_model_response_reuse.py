@@ -1,4 +1,5 @@
 """Authenticate purchased responses when resuming a standard CLI lineage."""
+import json
 import os
 import re
 from hashlib import sha256
@@ -15,14 +16,17 @@ from .storage import StorageError, digest
 
 
 CONFIG_KEY = "reuse_ancestor_model_responses"
-VERSION = "local-ancestor-model-response.v2"
+VERSION = "local-ancestor-model-response.v3"
+_WRITING_SYNTAX_FAILURE = "PROVIDER_SCHEMA_INVALID"
 
 
 def frozen_policy():
     implementation = Path(__file__)
     balance_path = implementation.with_name("local_payment_rejection.py")
+    writing_decoder = implementation.with_name("writing_response_json.py")
     return {"schema_version": VERSION, "implementation_sha256": sha256(implementation.read_bytes()).hexdigest(),
-            "payment_rejection_sha256": sha256(balance_path.read_bytes()).hexdigest()}
+            "payment_rejection_sha256": sha256(balance_path.read_bytes()).hexdigest(),
+            "writing_decoder_sha256": sha256(writing_decoder.read_bytes()).hexdigest()}
 
 
 def balance_reissue_approval(store, run_id, call_id, from_node):
@@ -85,6 +89,81 @@ class _LocalOrigin(_OriginRun):
             return self.call(node, unit_id, attempt, row["call_id"], row["call_attempt"], passed=True), capture_hash
         finally:
             self.request = None
+
+    def failed_writing_call(self, node, unit_id, attempt, row, payload):
+        """Authenticate a settled, complete response rejected by JSON decoding."""
+        call_id, call_attempt = row["call_id"], row["call_attempt"]
+        _require(re.fullmatch(r"[0-9a-f]{32}", call_id) and type(call_attempt) is int and call_attempt == 1)
+        _, capture_hash = self.wire_capture(node, unit_id, attempt, row, payload)
+        suffix = f"{call_id}-{call_attempt}"
+        captures = self.captures(node, unit_id, attempt)
+        related = [capture for capture in captures if call_id in capture["name"]]
+        names = {f"{kind}-{suffix}" for kind in ("request", "response", "failure")}
+        _require(len(related) == len(names) and {item["name"] for item in related} == names
+                 and all(item["ref"]["path"].startswith(f"runs/{self.run_id}/artifacts/") for item in related))
+        response = self.capture(related, f"response-{suffix}")
+        failure = self.capture(related, f"failure-{suffix}")
+        _require(failure == {"status": "failed", "error_code": _WRITING_SYNTAX_FAILURE,
+                             "call_id": call_id, "call_attempt": call_attempt, "unit_id": unit_id})
+
+        node_attempt = _one(item for item in node["attempts"] if item["attempt_id"] == attempt["node_attempt_id"])
+        job = _one(item for item in self.state["execution_attempts"] if item["attempt_id"] == node_attempt["job_attempt_id"])
+        _require(node_attempt["status"] in {"succeeded", "failed"} and job["status"] in {"succeeded", "failed", "paused_debug"}
+                 and node_attempt.get("ended_at") and job.get("ended_at") and job["trace_status"] == "captured"
+                 and job["trace_id"] == node_attempt["trace_id"] == attempt["trace_id"])
+        previous = None
+        if attempt["status"] == "succeeded":
+            recovery = _one(item for item in captures if item["name"] == "writing-syntax-revalidated")
+            _require(recovery["ref"]["path"].startswith(f"runs/{self.run_id}/artifacts/")
+                     and recovery.get("job_attempt_id") == job["attempt_id"] and recovery.get("node_key") == "N4")
+            previous = self.capture([recovery], recovery["name"])
+            expected = {"unit_id": unit_id, "origin_call_id": call_id, "origin_call_attempt": call_attempt,
+                        "origin_response_sha256": row["response_sha256"]}
+            _require(set(previous) == set(expected) | {"recovered_candidate_sha256", "validated_output_sha256"}
+                     and all(previous[key] == value for key, value in expected.items())
+                     and all(re.fullmatch(r"[0-9a-f]{64}", previous[key]) for key in
+                             ("recovered_candidate_sha256", "validated_output_sha256")))
+        else:
+            _require(self.state["status"] == node["status"] == node_attempt["status"] == job["status"] == "failed"
+                     and attempt["error_type"] == "ProviderFailure" and attempt["error_code"] == _WRITING_SYNTAX_FAILURE
+                     and not {"output_hash", "output_ref"}.intersection(node["units"][unit_id]))
+        events = [event for event in self.events if event.get("call_id") == call_id and event["event"].startswith("call.")]
+        _require([event["event"] for event in events] ==
+                 ["call.reserved", "call.started", "call.usage_recorded", "call.failed"])
+        reserved, started, paid, terminal = events
+        identity = {"run_id": self.run_id, "node_key": "N4", "node_attempt_id": node_attempt["attempt_id"],
+                    "job_attempt_id": job["attempt_id"], "unit_id": unit_id, "unit_attempt_id": attempt["attempt_id"],
+                    "trace_id": attempt["trace_id"], "call_id": call_id, "call_attempt": call_attempt}
+        _require(all(all(event.get(key) == value for key, value in identity.items()) for event in events)
+                 and reserved.get("status") == "admitted" and reserved.get("span_id") == attempt["span_id"]
+                 and started["span_id"] == paid["span_id"] == terminal["span_id"] and "http_status" not in terminal)
+        for key in ("input_hash", "model", "operation", "prompt_version", "provider"):
+            _require(started.get(key) == terminal.get(key))
+        span = self.span(terminal["trace_id"], terminal["span_id"])
+        span_keys = (identity.keys() - {"run_id", "trace_id"}) | {"input_hash", "output_hash", "validation_status",
+                                                                 "error_code", "operation", "prompt_version", "model"}
+        _require(span["name"] == "provider.call" and span["status"] == "ERROR"
+                 and span["parent_span_id"] == attempt["span_id"]
+                 and all(span["attributes"].get(key) == terminal.get(key) for key in span_keys))
+        usage = {"input_tokens": response["usage"]["prompt_tokens"], "output_tokens": response["usage"]["completion_tokens"],
+                 "total_tokens": response["usage"]["total_tokens"]}
+        response_hash = digest(response)
+        _require(terminal.get("validation_status") == "failed" and terminal.get("error_code") == _WRITING_SYNTAX_FAILURE
+                 and row["input_hash"] == terminal.get("input_hash") == paid.get("input_hash")
+                 and response_hash == terminal.get("output_hash") == paid.get("output_hash")
+                 and paid.get("status") == "known_usage_cost_estimate" and usage == row["usage"]
+                 and all(paid.get(key) == value for key, value in usage.items()))
+        choice = _one(response["choices"])
+        content = choice["message"]["content"]
+        _require(choice.get("finish_reason") == "stop" and isinstance(content, str))
+        try:
+            json.loads(content)
+        except json.JSONDecodeError:
+            pass
+        else:
+            raise ProviderFailure("LOCAL_MODEL_REUSE_WRITING_SYNTAX_NOT_PROVEN")
+        return {"request": payload, "response": response, "terminal": terminal, "content": content,
+                "failure_sha256": digest(failure), "previous_recovery": previous}, capture_hash
 
     def capture(self, captures, name):
         if self.request is not None and self.request[0] == name:
@@ -211,10 +290,14 @@ class _AncestorResponses:
                 if approval == expected and origin.run_id == ctx._state.get("parent_run_id"):
                     self.authorize_balance_reissue(ctx, config, unit_id, operation, prompt_version, payload, origin, row, approval)
                     return None
+            failed_writing = not candidates and ctx.node_key == "N4" and operation == "writing" and len(matches) == 1
+            if failed_writing:
+                candidates = matches
             _require(bool(candidates), "LOCAL_PAID_RESPONSE_UNAVAILABLE")
             origin, row = candidates[0]
             with self.proof_lock:
-                candidate, receipt = self.authenticate(ctx, config, unit_id, operation, prompt_version, payload, origin, row)
+                candidate, receipt = self.authenticate(ctx, config, unit_id, operation, prompt_version, payload, origin, row,
+                                                       failed_writing=failed_writing)
         except (ProviderFailure, StorageError, OSError, ValueError, KeyError, TypeError) as error:
             rejected = {"schema_version": VERSION, "request_sha256": wire,
                         "error_code": getattr(error, "code", "LOCAL_MODEL_REUSE_EVIDENCE_INVALID"),
@@ -227,9 +310,26 @@ class _AncestorResponses:
                     "prompt_version": prompt_version, "input_hash": wire, "output_hash": row["response_sha256"]}
         with ctx._observer.span("provider.revalidate", ctx._metadata(**metadata), links=[receipt["origin_trace"]]):
             try:
+                if failed_writing:
+                    from .writing_response_json import decode_writing_candidate
+
+                    try:
+                        candidate = decode_writing_candidate(candidate)
+                    except (TypeError, ValueError) as error:
+                        raise ProviderFailure("LOCAL_MODEL_REUSE_WRITING_JSON_UNRESOLVED") from error
+                    if not isinstance(candidate, dict):
+                        raise ProviderFailure("LOCAL_MODEL_REUSE_WRITING_RECOVERY_INVALID")
+                    previous = receipt["origin_failure"].get("previous_recovery")
+                    if previous is not None and digest(candidate) != previous["recovered_candidate_sha256"]:
+                        raise ProviderFailure("LOCAL_MODEL_REUSE_WRITING_RECOVERY_CHANGED")
+                    _capture(ctx, "model-writing-response-recovered", {
+                        "schema_version": VERSION, "origin_call_id": row["call_id"], "origin_response_sha256": row["response_sha256"],
+                        "recovered_candidate_sha256": digest(candidate), "new_external_calls": 0})
                 proposal = validate(candidate)
                 if not isinstance(proposal, dict):
                     raise ProviderFailure("PROVIDER_VALIDATOR_CONTRACT_INVALID")
+                if failed_writing and previous is not None and digest(proposal) != previous["validated_output_sha256"]:
+                    raise ProviderFailure("LOCAL_MODEL_REUSE_WRITING_RECOVERY_CHANGED")
             except Exception:
                 ctx.call_event("candidate.revalidation_failed", {**metadata, "validation_status": "failed"})
                 raise
@@ -247,15 +347,21 @@ class _AncestorResponses:
         _capture(ctx, "model-balance-reissue-authorized", receipt)
 
     @staticmethod
-    def authenticate(ctx, config, unit_id, operation, prompt_version, payload, origin, row):
+    def authenticate(ctx, config, unit_id, operation, prompt_version, payload, origin, row, *, failed_writing=False):
         active = ctx._active_unit
         _require(active is not None and active["unit_id"] == unit_id)
-        node, attempt = walk_unit_trace(origin, ctx.node_key, unit_id)
+        leaf_status = origin.node(ctx.node_key)["units"][unit_id]["status"] if failed_writing else "succeeded"
+        _require(leaf_status in {"failed", "succeeded"})
+        node, attempt = walk_unit_trace(origin, ctx.node_key, unit_id, leaf_status=leaf_status)
         unit = node["units"][unit_id]
         _require(unit["input_hash"] == ctx._record["units"][unit_id]["input_hash"])
         _require(row["unit_attempt_id"] == attempt["attempt_id"] and row["node_attempt_id"] == attempt["node_attempt_id"])
         _require_direct_provider(config, origin, ctx.node_key, operation)
-        call, capture_hash = origin.verified_call(node, unit_id, attempt, row, payload)
+        if failed_writing:
+            _require(config.max_attempts == 1 and config.max_json_syntax_retries == 0)
+            call, capture_hash = origin.failed_writing_call(node, unit_id, attempt, row, payload)
+        else:
+            call, capture_hash = origin.verified_call(node, unit_id, attempt, row, payload)
         terminal = call["terminal"]
         _require(call["request"] == payload and terminal.get("provider") == "chat_completions"
                  and terminal.get("model") == config.model and terminal.get("operation") == operation
@@ -266,12 +372,19 @@ class _AncestorResponses:
                  and not row["exceeds_reserved_upper"] and row["response_sha256"] == terminal["output_hash"]
                  and all(terminal.get(key) == value for key, value in row["usage"].items()))
         origin.unchanged()
-        return call["candidate"], {"schema_version": VERSION, "origin_run_id": origin.run_id,
+        receipt = {"schema_version": VERSION, "origin_run_id": origin.run_id,
             "origin_call_id": row["call_id"], "origin_call_attempt": row["call_attempt"], "origin_unit_id": unit_id,
             "origin_unit_input_sha256": unit["input_hash"], "request_sha256": row["input_hash"],
             "origin_request_capture_sha256": capture_hash,
             "response_sha256": row["response_sha256"], "original_known_usage_cost_estimate_usd": row["known_usage_cost_estimate_usd"],
             "origin_trace": {key: terminal[key] for key in ("trace_id", "span_id")}, "new_external_calls": 0}
+        if failed_writing:
+            receipt["origin_failure"] = {"error_code": _WRITING_SYNTAX_FAILURE, "unit_status": unit["status"],
+                                         "failure_capture_sha256": call["failure_sha256"]}
+            if call["previous_recovery"] is not None:
+                receipt["origin_failure"]["previous_recovery"] = call["previous_recovery"]
+            return call["content"], receipt
+        return call["candidate"], receipt
 
 
 def _capture(ctx, name, payload):

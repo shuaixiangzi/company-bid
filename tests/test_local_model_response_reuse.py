@@ -83,3 +83,81 @@ def test_paid_nested_unit_reuse_has_no_second_transport(tmp_path, monkeypatch, c
     else:
         assert state["status"] == "failed"
         assert state["error_code"] == ("CURRENT_VALIDATOR_REJECTED" if case == "rejected" else "LOCAL_MODEL_REUSE_PAID_REQUEST_BLOCKED")
+
+
+@pytest.mark.parametrize("case", ["sealed_failure", "recovered_leaf", "changed_recovery", "truncated"])
+def test_paid_writing_syntax_failure_replays_only_authenticated_content(tmp_path, monkeypatch, case):
+    from company_bid import writing_response_json
+
+    settings = {"mode": "chat_completions", "endpoint": DEEPSEEK_DIRECT_ENDPOINT, "model": "deepseek-flash",
+                "max_attempts": 1, "max_json_syntax_retries": 0, "max_run_calls": 1, "max_run_usd": 1.0}
+    config = {"pipeline": "automatic", "run_purpose": "default_automatic_chain", "provider": settings, "debug_capture": True}
+    monkeypatch.setenv("COMPANY_BID_API_KEY", "test-key")
+    wire_content = '{"candidate":[42}'
+    normalized = {"candidate": [42]}
+    calls = []
+    decoded = []
+
+    def decode(content):
+        decoded.append(content)
+        assert content == wire_content
+        return normalized
+
+    monkeypatch.setattr(writing_response_json, "decode_writing_candidate", decode)
+
+    def transport(endpoint, payload, key, timeout):
+        calls.append(digest(payload))
+        return {"id": "provider-syntax-error-test", "choices": [
+            {"finish_reason": "length" if case == "truncated" else "stop", "message": {"content": wire_content}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}}
+
+    def writing_node(*, original):
+        provider = ChatProposalProvider(ChatConfig(**{key: value for key, value in settings.items() if key != "mode"}),
+                                        transport=transport)
+
+        def run(ctx, _):
+            def write():
+                try:
+                    return provider.generate_json(ctx, {"data": 1}, unit_id="write-1", prompt_version="writing-test-v1",
+                                                  system_prompt="Write only from supplied evidence.", validate=lambda value: value,
+                                                  task_type="writing")
+                except ProviderFailure:
+                    if not original or case not in {"recovered_leaf", "changed_recovery"}:
+                        raise
+                    [row] = ctx._state["call_budget"]["reservations"]
+                    ctx.capture("writing-syntax-revalidated", {"unit_id": "write-1", "origin_call_id": row["call_id"],
+                        "origin_call_attempt": row["call_attempt"], "origin_response_sha256": row["response_sha256"],
+                        "recovered_candidate_sha256": digest(normalized),
+                        "validated_output_sha256": digest({"candidate": [43]}) if case == "changed_recovery" else digest(normalized)})
+                    return normalized
+            return ctx.run_unit("write-1", {"input": "stable"}, write)
+
+        return NodeSpec("N4", "original" if original else "updated", run, config_keys=("provider",))
+
+    prefix = NodeSpec("N3", "stable", lambda ctx, value: value, config_keys=())
+    old = Executor(tmp_path, [prefix, writing_node(original=True)], config)
+    parent_id = old.create_run({"tender": "frozen"})
+    prior = old.execute(parent_id)
+    assert prior["status"] == ("succeeded" if case in {"recovered_leaf", "changed_recovery"} else "failed")
+    evidence_names = ("state.json", "events.jsonl", "spans.jsonl")
+    evidence = {name: (old.store.run_dir(parent_id) / name).read_bytes() for name in evidence_names}
+
+    child = Executor(tmp_path, [prefix, writing_node(original=False)], {**config, CONFIG_KEY: frozen_policy()})
+    child_id = child.fork(parent_id, "N4")
+    bind_local_model_response_reuse(child, child_id)
+    state = child.resume(child_id)
+    assert len(calls) == 1
+    assert not state.get("call_budget")
+    assert decoded == ([] if case == "truncated" else [wire_content])
+    assert all((old.store.run_dir(parent_id) / name).read_bytes() == content for name, content in evidence.items())
+    if case in {"sealed_failure", "recovered_leaf"}:
+        assert state["status"] == "succeeded"
+        assert child.output(child_id) == normalized
+        captures = state["nodes"][1]["attempts"][-1]["captures"]
+        proof = next(child.store.read_json(cap["ref"]) for cap in captures if cap["name"] == "model-response-origin")
+        assert "failure_capture_sha256" in proof["origin_failure"]
+        assert ("previous_recovery" in proof["origin_failure"]) == (case == "recovered_leaf")
+    else:
+        assert state["status"] == "failed"
+        assert state["error_code"] == ("LOCAL_MODEL_REUSE_PAID_REQUEST_BLOCKED" if case == "truncated"
+                                       else "LOCAL_MODEL_REUSE_WRITING_RECOVERY_CHANGED")
