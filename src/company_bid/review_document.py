@@ -884,23 +884,30 @@ def _layered_rows(package, catalog, detail_ids, report):
 
 
 def _layered_findings(items, bucket, prefix, catalog, sections):
+    from .format_review import OCR_REVIEW
     from .high_risk_audit import SOURCE_REVIEW_PENDING
     from .rendering import RenderingError
 
+    selected = [item for item in items if bucket != "risk" or item.get("status") in {
+        SOURCE_REVIEW_PENDING, "critical_gap", "weakly_covered"}]
+    numbered = [(item, item.get("display_id") or item.get("finding_id") or f"{prefix}-{index:03d}")
+                for index, item in enumerate(selected, 1)]
+    if any(not isinstance(ident, str) or not re.fullmatch(prefix + r"-[0-9]{3,}", ident) for _, ident in numbered):
+        raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+    original_ids = Counter(ident for _, ident in numbered)
+    ordinary_ids = Counter(ident for item, ident in numbered if not item.get("ocr_review"))
+    next_number = max((int(ident[len(prefix) + 1:]) for ident in original_ids), default=0) + 1
     result = []
-    for item in items:
+    published_ids = set()
+    ocr_source_pages = set()
+    for item, ident in numbered:
         manual_risk = bucket == "risk" and item.get("status") == SOURCE_REVIEW_PENDING
-        if bucket == "risk" and not manual_risk and item.get("status") not in {"critical_gap", "weakly_covered"}:
-            continue
         requirements = item.get("requirement_refs", ())
         reported_refs = item.get("source_refs", ())
         package_requirements = [catalog["requirements"][rid] for rid in requirements if rid in catalog["requirements"]]
         refs = list(dict.fromkeys([*(ref for ref in reported_refs if ref in catalog["sources"]),
                                    *(ref for requirement in package_requirements for ref in requirement.source_refs)]))
         frozen_positions = item.get("source_positions", item.get("locations", ()))
-        ident = item.get("display_id") or item.get("finding_id") or f"{prefix}-{len(result)+1:03d}"
-        if not re.fullmatch(prefix + r"-[0-9]{3,}", ident) or any(row["display_id"] == ident for row in result):
-            raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
         ocr_review = item.get("ocr_review")
         if ocr_review:
             source_id = ocr_review["source_id"]
@@ -909,6 +916,23 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
                     position.get("page") != ocr_review["page"] or not position.get("unit_id") or
                     not position.get("locator") for position in frozen_positions)):
                 raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+            page_key = (source_id, ocr_review["page"])
+            location_keys = {(position["locator"], position.get("warning")) for position in frozen_positions}
+            if page_key in ocr_source_pages or len(location_keys) != len(frozen_positions):
+                raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+            ocr_source_pages.add(page_key)
+            if original_ids[ident] > 1:
+                # Older plans could append reader findings using a previous
+                # count of the regular format findings. Keep both original
+                # records and allocate a display-only ID after reserved IDs.
+                if (ordinary_ids[ident] != 1 or original_ids[ident] != 2 or item.get("display_id")
+                        or item.get("reason") != OCR_REVIEW or item.get("status") != "needs_human_confirm"):
+                    raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+                ident = f"{prefix}-{next_number:03d}"
+                next_number += 1
+            if ident in published_ids:
+                raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+            published_ids.add(ident)
             source_title = _source_title(catalog["sources"][source_id])
             locations = []
             for position in frozen_positions:
@@ -922,6 +946,9 @@ def _layered_findings(items, bucket, prefix, catalog, sections):
                            "source_positions": frozen_positions, "section_titles": [], "reported_source_refs": reported_refs,
                            "source_title": source_title})
             continue
+        if ident in published_ids:
+            raise RenderingError("REVIEW_FINDING_SOURCE_UNAVAILABLE")
+        published_ids.add(ident)
         reported_locations = [*item.get("source_locations", ()), *(value for value in frozen_positions if isinstance(value, str))]
         if manual_risk:
             if len(refs) != 1 or refs != list(reported_refs) or not frozen_positions or any(

@@ -9,10 +9,11 @@ from docx.oxml.ns import qn
 import pytest
 
 from company_bid.high_risk_audit import SOURCE_REVIEW_PENDING
+from company_bid.format_review import OCR_REVIEW
 from company_bid.models import DocumentPackage
 from company_bid.pipeline import build_executor
 from company_bid.rendering import RenderingError, _render_bid, render_package
-from company_bid.review_document import render_layered_review
+from company_bid.review_document import _layered_findings, render_layered_review
 from test_review_document import review_package
 from test_review_document_role import PROPOSAL, prepared_data
 
@@ -188,6 +189,35 @@ def test_marker_mismatch_and_unbound_findings_block_publication_as_integrity_err
     with pytest.raises(RenderingError, match="REVIEW_FINDING_SOURCE_UNAVAILABLE"):
         render_package(package, tmp_path / "unbound", review_document_mode="layered", high_risk_findings=[
             {"status": "critical_gap", "title": "无来源的合成高危项", "quote": "人数不少于2人", "action": "复核人数"}])
+
+
+def test_layered_ocr_finding_keeps_original_id_and_reserves_implicit_and_later_explicit_ids(tmp_path):
+    package = review_package(tmp_path)
+    source = next(item for item in package.sources if item.kind == "tender")
+    catalog = {"sources": {source.source_id: source}, "requirements": {}}
+    position = {"source_id": source.source_id, "page": 15, "unit_id": "unit-15",
+                "locator": "pdf/page[15]/image[0]", "warning": "LOCAL_IMAGE_OCR_UNCONFIRMED"}
+    ordinary = {"title": "资格表待核", "quote": "原件表尾", "action": "核对表式",
+                "source_refs": [source.source_id]}
+    ocr = {"finding_id": "F-002", "reason": OCR_REVIEW, "status": "needs_human_confirm",
+           "title": "原件图像内容待核", "action": "请人工对照原件核对。",
+           "source_refs": [source.source_id], "locations": [position],
+           "ocr_review": {"source_id": source.source_id, "page": 15}}
+    inputs = [{**ordinary, "finding_id": "F-004"}, ordinary, ocr,
+              {**ordinary, "display_id": "F-007"}]
+    rows = _layered_findings(inputs, "format", "F", catalog, {})
+    assert [row["display_id"] for row in rows] == ["F-004", "F-002", "F-008", "F-007"]
+    assert rows[2]["finding_id"] == "F-002" and rows[2]["source_positions"] == [position]
+    assert ocr["locations"] == [position]
+
+    for invalid in ({"finding_id": "F-004", **ordinary},
+                    {**ocr, "finding_id": "F-011"},
+                    {**ordinary, "finding_id": "invalid-id"}):
+        with pytest.raises(RenderingError, match="REVIEW_FINDING_SOURCE_UNAVAILABLE"):
+            _layered_findings([*inputs, invalid], "format", "F", catalog, {})
+    with pytest.raises(RenderingError, match="REVIEW_FINDING_SOURCE_UNAVAILABLE"):
+        _layered_findings([ordinary, ordinary, {**ocr, "locations": [{**position, "unit_id": ""}]}],
+                          "format", "F", catalog, {})
 
 
 def test_n6_publishes_three_artifacts_and_indexes_layered_output_without_debug_capture(tmp_path):
