@@ -945,10 +945,23 @@ def pending_table_scope(slots):
 
 def pending_group_key(row):
     ids = {slot["table_id"] for slot in row["slots"]}
+    if row["slots"] and all(deviation_table(slot["table_title"]) for slot in row["slots"]):
+        return row["section_id"], ("deviation", *sorted(ids)), row["severity"]
     if len(ids) == 1:
         return row["section_id"], next(iter(ids)), row["severity"], row["action"]
     target = ("issue", row["issue_id"]) if ids else ("paragraph", row["title"])
     return row["section_id"], target, row["severity"], row["reason"], row["action"]
+
+
+_STANCE_DEVIATION_TABLE = re.compile(r"(?:商务|合同|技术|规格)[^，。；]{0,10}(?:偏离|偏差)表")
+
+
+def deviation_table(title: str) -> bool:
+    return bool(_STANCE_DEVIATION_TABLE.search(title or ""))
+
+
+def deviation_label(titles) -> str:
+    return "商务偏离" if any(re.search(r"商务|合同", title or "") for title in titles) else "技术偏离"
 
 
 def build_layered_summary(package, catalog, details, appendix_issues, actions, findings):
@@ -989,6 +1002,16 @@ def build_layered_summary(package, catalog, details, appendix_issues, actions, f
         contact, _ = _WORK_INSTRUCTIONS[first["bucket"]]
         tables = _unique_values(slot["table_title"] for slot in slots)
         disposition = "待核" if first["severity"] == "warning" else "待填"
+        if tables and all(deviation_table(table) for table in tables):
+            groups[first["bucket"]].append({
+                "title": f"{deviation_label(tables)}：是否提出偏离待经办人确认",
+                "display_ids": [row["display_id"] for row in rows], "issue_ids": [row["issue_id"] for row in rows],
+                "destinations": [first["section_title"]], "contact": contact,
+                "next_steps": [f"原表 {len(slots)} 个空白格保持可编辑；由经办人确认是否提出偏离，"
+                               "未确认前不得代填“无偏离”；签署与日期位置保留。", first["action"]],
+                "slots": slots,
+            })
+            continue
         groups[first["bucket"]].append({
             "title": f"本表共 {len(slots)} 处{disposition} · " + "、".join(tables),
             "display_ids": [row["display_id"] for row in rows], "issue_ids": [row["issue_id"] for row in rows],

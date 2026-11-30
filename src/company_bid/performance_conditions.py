@@ -1,0 +1,555 @@
+"""Per-condition checks for enterprise and project-manager performance proofs.
+
+The tender usually states several independent conditions in one clause: a time
+window with a named date basis, a minimum number of independent projects, an
+amount and tax basis, the subject that owns the experience, and one or more
+proof routes with mandatory or alternative documents.  A proof package that is
+merely "related" cannot answer those questions, and a single readable page does
+not establish the whole clause.
+
+This module parses those conditions deterministically from the frozen tender
+text and evaluates one already source-bound proof group against them.  It never
+decides qualification: each condition returns ``satisfied``/``insufficient``/
+``conflict`` together with the source field or page that supports it.  Declared
+library fields can prove a condition on its face; a contradiction is reported
+even when the only evidence is a machine-read label, because that is exactly
+the case a reviewer must open the original page for.
+
+Only conditions with an explicit textual basis are produced.  Unrecognised
+wording is preserved as a pending human condition instead of being guessed.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date
+
+PERFORMANCE_CONDITION_VERSION = "performance-condition-check-v1"
+
+SATISFIED = "satisfied"
+INSUFFICIENT = "insufficient"
+CONFLICT = "conflict"
+
+_STATUS_LABELS = {SATISFIED: "已证实", INSUFFICIENT: "证据不足", CONFLICT: "与条件冲突"}
+
+# A whole preliminary-review or scoring table can mention "业绩" without being a
+# performance clause.  Such text is not parsed into business conditions.
+_NON_CLAUSE = re.compile(
+    r"初步评审|废标一览|评审因素\s*评审标准|资格审查标准\s*序号|符合性审查|"
+    r"详细评分表\s*序号|评分因素\s*分值\s*评分标准"
+)
+_PERFORMANCE_TOPIC = re.compile(r"业绩|类似(?:项目|工程|合同)|同类(?:项目|工程|合同)|同类业绩|类似业绩")
+_CLAUSE_LIMIT = 700
+
+_PERIOD_SPAN = re.compile(
+    r"((?:19|20)\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*"
+    r"(?:至|到|—|－|-|～|~|起至)\s*"
+    r"(?:本(?:项目|标段|次)?\s*(?:投标|响应|应答|采购|报价)?\s*(?:截止|递交截止)(?:时间|之日|日期)?|"
+    r"投标截止(?:时间|之日)?|响应截止(?:时间|之日)?|采购截止(?:时间|之日)?|递交截止(?:时间|之日)?|至今)"
+)
+_YEAR_WINDOW = re.compile(r"近\s*([一二两三四五\d]+)\s*年")
+_CN_NUMBER = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+              "七": 7, "八": 8, "九": 9, "十": 10}
+
+_CONTRACT_BASIS = re.compile(r"(?:时间|日期)?\s*以\s*(?:项目|业绩|有效)?\s*合同(?:的)?\s*(?:签订|签署)\s*(?:时间|日期)(?:为准)?")
+_ACCEPTANCE_BASIS = re.compile(r"(?:或|和|及)?\s*(?:项目)?\s*(?:竣工|交工)\s*(?:[（(][^）)]*[）)])?\s*验收(?:文件|报告)?\s*(?:的)?\s*(?:签署|签订)\s*(?:时间|日期)(?:为准)?")
+_NOTICE_BASIS = re.compile(r"(?:或)?\s*(?:中标|成交|中选)通知书\s*(?:的)?\s*(?:签发|出具|发出)\s*(?:时间|日期)(?:为准)?")
+
+_AT_LEAST_COUNT = re.compile(r"至少\s*(?:承担|具有|完成|提供|具备)?\s*(?:过|有)?\s*([一二两三四五六七八九十\d]+)\s*项")
+_SCORE_INCREMENT = re.compile(
+    r"每\s*(?:额外)?\s*(?:增加|提供|多)\s*([一二两三四五六七八九十\d]+)\s*项[^。；;]{0,60}?得\s*(\d+(?:\.\d+)?)\s*分"
+    r"[^。；;]{0,40}?(?:最多|最高)\s*(?:得)?\s*(\d+(?:\.\d+)?)\s*分"
+)
+_AMOUNT_MIN = re.compile(
+    r"(?:单项|单个)?\s*(?:合同)?\s*金额\s*(?:不低于|不少于|不得低于|≥|大于等于|超过)\s*"
+    r"([\d]+(?:\.\d+)?)\s*万元"
+)
+_TAX_INCLUDED = re.compile(r"(?<!不)含税|价税合计|含增值税")
+_TAX_EXCLUDED = re.compile(r"不含税|不含增值税|税前")
+
+_PERSON_SUBJECT = re.compile(
+    r"(?:项目经理|项目负责人|技术负责人|拟派(?:项目)?负责人|项目人员|主要人员)[^。；;]{0,30}?"
+    r"(?:的|个人)?\s*(?:业绩|类似(?:项目|工程))"
+)
+_COMPANY_SUBJECT = re.compile(r"(?:响应人|投标人|供应商|企业|公司)\s*(?:的)?\s*业绩")
+
+_ALTERNATIVES = re.compile(r"之一|任选(?:一|其一)|择一|任一(?:项|种)|或")
+_JOINT = re.compile(r"同时(?:提供|提交|附)|一并(?:提供|提交|附)|(?:均|一并)(?:须|需)|缺一不可|以及|及|和")
+
+_ROUTE_ITEMS = (
+    ("contract", re.compile(r"合同(?:书|主要页|扫描件|复印件|首页|协议书|正文|关键页|复印件)?")),
+    ("notice", re.compile(r"(?:中标|成交|中选)通知书")),
+    ("acceptance", re.compile(r"验收(?:证明|文件|报告|记录|单|意见|检查意见|材料)?|(?:竣工|交工)(?:[（(][^）)]*[）)])?验收")),
+    ("invoice", re.compile(r"(?:增值税)?发票")),
+    ("order", re.compile(r"订单")),
+    ("user", re.compile(r"用户(?:评价|证明)|业主(?:评价|证明)")),
+)
+
+_CONTRACT_PAGE_ITEMS = (
+    ("contract_cover", re.compile(r"合同(?:正文)?(?:首|封)页|合同封面")),
+    ("contract_scope", re.compile(r"(?:服务|承包|委托|工作|施工|项目)(?:内容|范围)(?:页)?")),
+    ("contract_signature", re.compile(r"(?:合同)?(?:签署|签字|签章|盖章)页")),
+)
+_ACCEPTANCE_CHECKS = (
+    ("验收单位及人员", re.compile(r"(?:参与)?验收的?单位(?:及|和|、)人员")),
+    ("内容", re.compile(r"验收的?内容")),
+    ("结论", re.compile(r"验收的?结论")),
+    ("时间", re.compile(r"验收的?(?:时间|日期)")),
+)
+
+
+def _number(value: str) -> int | None:
+    value = value.strip()
+    if value.isdigit():
+        return int(value)
+    return _CN_NUMBER.get(value)
+
+
+def _iso(year: str, month: str, day: str) -> str | None:
+    try:
+        return date(int(year), int(month), int(day)).isoformat()
+    except ValueError:
+        return None
+
+
+def performance_clause(text: str) -> bool:
+    """A performance clause, not a whole evaluation table or a contract duty.
+
+    A clause must state an explicit condition: a dated window, a minimum
+    project count, an amount floor, or an explicit performance-proof document.
+    A contract clause that merely mentions the word 业绩 (for example, a
+    replacement-manager duty) is not a performance requirement.
+    """
+    compact = re.sub(r"[\s\u3000]+", "", text or "")
+    if not compact or len(compact) > _CLAUSE_LIMIT or not _PERFORMANCE_TOPIC.search(compact):
+        return False
+    if _NON_CLAUSE.search(compact):
+        return False
+    return bool(_PERIOD_SPAN.search(compact) or _AT_LEAST_COUNT.search(compact) or _AMOUNT_MIN.search(compact)
+                or re.search(r"业绩(?:证明|材料)|类似(?:项目|工程)业绩|同类(?:项目|工程)业绩", compact))
+
+
+def _clause_rows(text: str) -> list[tuple[str, str]]:
+    """Separate independent numbered scoring rows in one requirement."""
+    parts = re.split(r"(?m)(?=^\s*\d+[.、]?\t)", text or "")
+    if len(parts) <= 1:
+        return [("", text or "")]
+    rows = []
+    for part in parts:
+        if not _PERFORMANCE_TOPIC.search(part):
+            continue
+        label = ""
+        if match := re.match(r"\s*\d+[.、]?\t([^\t\n]{2,40})", part):
+            label = match.group(1).strip()
+        elif match := re.match(r"\s*\d+[.、]?\s*([^\t\n]{2,40})", part):
+            label = match.group(1).strip()
+        rows.append((re.sub(r"\s+", "", label) or "业绩行", part))
+    return rows or [("", text or "")]
+
+
+def requirement_rows(text: str) -> list[tuple[str, str]]:
+    """Public helper: independent performance rows inside one requirement."""
+    return _clause_rows(text)
+
+
+def parse_conditions(text: str) -> dict:
+    """Parse one requirement, keeping independent scoring rows separate.
+
+    A single scoring table can carry enterprise performance and project-manager
+    performance as different rows with different scores.  Merging them would
+    invent a count that no row states, so each row keeps its own conditions.
+    """
+    rows = []
+    for index, (label, row_text) in enumerate(_clause_rows(text)):
+        parsed = _parse_clause(row_text)
+        if not parsed["applicable"] or not parsed["conditions"]:
+            continue
+        for condition in parsed["conditions"]:
+            condition["condition_id"] = f"R{index + 1}-{condition['condition_id']}"
+            condition["row"] = label
+            condition["row_index"] = index
+        rows.append({"label": label, "index": index, **parsed})
+    if not rows:
+        return {"applicable": False, "conditions": [], "rows": [], "original_text": text}
+    return {"applicable": True, "rows": rows,
+            "conditions": [condition for row in rows for condition in row["conditions"]],
+            "credential_options": rows[0]["credential_options"],
+            "credential_relation": rows[0]["credential_relation"],
+            "original_text": text, "schema_version": PERFORMANCE_CONDITION_VERSION}
+
+
+def _parse_clause(text: str) -> dict:
+    """Parse the explicit conditions of one performance clause.
+
+    The returned mapping is JSON serialisable and stores the exact clause text
+    used for every condition.  Conditions without a textual basis are omitted;
+    the caller keeps the original requirement for human review.
+    """
+    compact = re.sub(r"[ \t\u3000]+", "", text or "")
+    if not performance_clause(compact):
+        return {"applicable": False, "conditions": [], "original_text": text}
+    conditions: list[dict] = []
+
+    subject_kind, subject_label = "company", "响应人"
+    person = _PERSON_SUBJECT.search(compact)
+    required_person = None
+    if person:
+        if match := re.search(r"(?:项目经理|项目负责人|技术负责人)\s*[：:]?\s*([\u4e00-\u9fff]{2,4}?)(?=须|应|需|具有|具备|的|，|、|。|；|负责|提供|$|\s)", compact):
+            required_person = match.group(1)
+    if person and (not _COMPANY_SUBJECT.search(compact) or person.start() < _COMPANY_SUBJECT.search(compact).start()):
+        subject_kind = "project_manager"
+        subject_label = person.group(0).replace(" ", "")[:24]
+    conditions.append({"condition_id": "C-1", "kind": "subject", "label": f"业绩主体：{subject_label}",
+                       "params": {"subject": subject_kind, "person": required_person},
+                       "source_text": person.group(0) if person else "响应人业绩"})
+
+    period = _PERIOD_SPAN.search(compact)
+    if period:
+        start = _iso(*period.groups()[:3])
+        basis = []
+        if _CONTRACT_BASIS.search(compact[period.end():] if period else compact):
+            basis.append("contract_signature")
+        if _ACCEPTANCE_BASIS.search(compact[period.end():] if period else compact):
+            basis.append("acceptance_signature")
+        if _NOTICE_BASIS.search(compact[period.end():] if period else compact):
+            basis.append("notice_issue")
+        start_text = period.group(0)[:period.group(0).find("至") if "至" in period.group(0) else 12]
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "period",
+                           "label": f"业绩期间：{start} 起" + ("（以" + "、".join(
+                               {"contract_signature": "合同签订", "acceptance_signature": "验收签署",
+                                "notice_issue": "通知书签发"}[item] for item in basis) + "时间为准）" if basis else ""),
+                           "params": {"start": start, "basis": basis or ["contract_signature"]},
+                           "source_text": start_text})
+    else:
+        window = _YEAR_WINDOW.search(compact)
+        if window and (count := _number(window.group(1))):
+            conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "period",
+                               "label": f"业绩期间：近{window.group(1)}年",
+                               "params": {"relative_years": count, "start": None, "basis": ["contract_signature"]},
+                               "source_text": window.group(0)})
+
+    minimum = 1
+    if at_least := _AT_LEAST_COUNT.search(compact):
+        minimum = _number(at_least.group(1)) or 1
+    required_for_full = minimum
+    score = _SCORE_INCREMENT.search(compact)
+    if score and (per := float(score.group(2))) > 0 and (top := float(score.group(3))) > 0:
+        required_for_full = max(minimum, minimum + int(round(top / per)))
+    count_params = {"minimum": minimum, "required_for_full": required_for_full}
+    if score:
+        count_params.update(score_per_item=float(score.group(2)), max_score=float(score.group(3)))
+    conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "count",
+                       "label": f"可计入的独立项目数：至少 {minimum} 项" +
+                                (f"，满分需 {required_for_full} 项" if required_for_full > minimum else ""),
+                       "params": count_params,
+                       "source_text": (score.group(0) if score else at_least.group(0) if at_least else "至少1项")})
+
+    if amount := _AMOUNT_MIN.search(compact):
+        tail = compact[amount.end():amount.end() + 40]
+        head = compact[max(0, amount.start() - 30):amount.start()]
+        tax = ("excluded" if _TAX_EXCLUDED.search(tail) or _TAX_EXCLUDED.search(head) else
+               "included" if _TAX_INCLUDED.search(tail) or _TAX_INCLUDED.search(head) else None)
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "amount",
+                           "label": f"合同金额：不低于 {amount.group(1)} 万元" +
+                                    ("（含税）" if tax == "included" else "（不含税）" if tax == "excluded" else ""),
+                           "params": {"minimum_wan": float(amount.group(1)), "tax_basis": tax},
+                           "source_text": amount.group(0)})
+
+    routes = _credential_options(compact)
+    if routes["options"]:
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "credential",
+                           "label": "证明文件：" + routes["relation_label"],
+                           "params": {"relation": routes["relation"], "options": routes["options"]},
+                           "source_text": routes["source_text"]})
+    return {"applicable": True, "conditions": conditions, "credential_options": routes["options"],
+            "credential_relation": routes["relation"], "original_text": text,
+            "schema_version": PERFORMANCE_CONDITION_VERSION}
+
+
+def _option_items(segment: str) -> list[str]:
+    items = [kind for kind, pattern in _ROUTE_ITEMS if pattern.search(segment)]
+    # A contract route also carries the named contract pages when the clause
+    # lists them; they are part of the same mandatory document.
+    if "contract" in items:
+        pages = [name for name, pattern in _CONTRACT_PAGE_ITEMS if pattern.search(segment)]
+        items.extend(pages)
+    return list(dict.fromkeys(items))
+
+
+def _strip_parenthetical(segment: str) -> str:
+    """Drop explanatory brackets but keep page and acceptance-check lists."""
+    def replace(match):
+        value = match.group(0)
+        return "" if len(value) > 2 and not re.search(
+            r"首|封|页|范围|签署|盖章|验收|单位|人员|内容|结论|时间", value) else value
+    return re.sub(r"[（(][^（）()]*[）)]", replace, segment)
+
+
+def _credential_options(text: str) -> dict:
+    body = re.split(r"(?:时间|日期)(?:均)?(?:以|按)", text, maxsplit=1)[0]
+    numbered = re.split(r"(?:[（(]\s*[1-9１-９]\s*[）)]|[①-⑩])", body)
+    options: list[dict] = []
+    alternative = bool(_ALTERNATIVES.search(body) and re.search(r"之一|任选|择一|任一", body))
+    if len(numbered) > 1:
+        segments = [_strip_parenthetical(part) for part in numbered[1:] if part.strip()]
+        for index, segment in enumerate(segments, 1):
+            items = _option_items(segment)
+            if items:
+                options.append(_option(index, items, segment))
+        relation = "alternative"
+        relation_label = "以下路径择一，路径内凭证须并交"
+    else:
+        cleaned = _strip_parenthetical(body)
+        segments = [part for part in re.split(r"或|或者", cleaned) if _option_items(part)]
+        if len(segments) > 1:
+            for index, segment in enumerate(segments, 1):
+                options.append(_option(index, _option_items(segment), segment))
+            relation = "alternative"
+            relation_label = "以下凭证择一，路径内凭证须并交"
+        else:
+            items = _option_items(cleaned)
+            if items:
+                options.append(_option(1, items, cleaned))
+            joint = bool(re.search(r"同时(?:提供|提交|附)|一并|(?:均|一并)(?:须|需)|缺一不可", cleaned))
+            relation = "joint" if joint else "single"
+            relation_label = ("所需凭证须并交" if joint else "按标明凭证提交")
+    if len(options) > 1 and not alternative and relation == "single":
+        relation, relation_label = "alternative", "以下凭证择一，路径内凭证须并交"
+    for option in options:
+        text = option["source_text"]
+        option["acceptance_checks"] = [label for label, pattern in _ACCEPTANCE_CHECKS if pattern.search(text)]
+        option["joint"] = len(option["required"]) > 1
+    return {"options": options, "relation": relation, "relation_label": relation_label,
+            "source_text": body[:220]}
+
+
+def _option(index: int, items: list[str], segment: str) -> dict:
+    labels = {"contract": "合同", "notice": "中标通知书", "acceptance": "验收文件", "invoice": "发票",
+              "order": "订单", "user": "用户证明", "contract_cover": "合同首页",
+              "contract_scope": "服务或承包范围页", "contract_signature": "合同签署页"}
+    amount = re.search(r"至少\s*([一二两三四五六七八九十\d]+)\s*张", segment)
+    return {"option_id": f"P{index}", "required": list(dict.fromkeys(items)),
+            "labels": [labels[item] for item in dict.fromkeys(items)],
+            "minimum_invoice_count": (int(amount.group(1)) if amount and amount.group(1).isdigit() else
+                                      _CN_NUMBER.get(amount.group(1)) if amount else None),
+            "source_text": segment.strip()[:260]}
+
+
+def group_facts(notes: list[str] | tuple[str, ...], title: str, pages: list[dict]) -> dict:
+    """Read only maintained library fields and page roles already in the group."""
+    text = " | ".join(notes or ())
+    fields = {}
+    for part in text.split(" | "):
+        if "：" in part:
+            key, value = part.split("：", 1)
+            if key.strip() and not key.strip().startswith("标签"):
+                fields[key.strip()] = value.strip()
+    year = int(match[1]) if (match := re.search(r"((?:19|20)\d{2})", fields.get("签订年份", ""))) else None
+    amount = None
+    if raw := fields.get("合同金额（万元）"):
+        if match := re.search(r"[\d]+(?:\.\d+)?", raw):
+            amount = float(match.group(0))
+    roles = {role for page in pages for role in page.get("roles", ())}
+    labels = " ".join(str(page.get("label", "")) for page in pages) + " " + str(fields.get("页面/文件角色", ""))
+    acceptance = bool(fields.get("含验收报告") == "是" or "验收" in labels)
+    notice = bool(fields.get("含中标通知书") == "是" or "通知书" in labels)
+    invoice = bool(fields.get("含发票") == "是" or "发票" in labels)
+    return {"year": year, "amount_wan": amount, "tax_basis": (
+        "included" if _TAX_INCLUDED.search(fields.get("补充说明", "")) or "含税" in str(fields.get("合同金额", "")) else
+        "excluded" if _TAX_EXCLUDED.search(fields.get("补充说明", "")) else None),
+        "acceptance": acceptance, "notice": notice, "invoice": invoice,
+        "person": fields.get("项目经理") or fields.get("人员姓名") or fields.get("项目负责人"),
+        "roles": roles, "labels": labels, "fields": fields, "title": title,
+        "scope": fields.get("服务范围/专业", ""), "owner": fields.get("业主/采购单位", "")}
+
+
+def _page_evidence(pages: list[dict], predicate) -> list[dict]:
+    return [{"source_refs": page.get("source_refs", []), "page_index": page.get("page_index"),
+             "label": page.get("label"), "section_title": page.get("section_title")}
+            for page in pages if predicate(page)]
+
+
+def _condition_evidence(kind: str, condition: dict, pages: list[dict]) -> list[dict]:
+    """Point each condition at the page that can answer it."""
+    if kind == "period":
+        basis = condition["params"].get("basis") or ["contract_signature"]
+        roles = set()
+        if "contract_signature" in basis:
+            roles.add("signature")
+        if "acceptance_signature" in basis:
+            roles.add("acceptance")
+        if "notice_issue" in basis:
+            roles.add("notice")
+        return _page_evidence(pages, lambda page: bool(set(page.get("roles", ())) & roles))
+    if kind == "amount":
+        return _page_evidence(pages, lambda page: bool(
+            re.search(r"金额|价款|价格", str(page.get("label", ""))) or "scope" in page.get("roles", ())))
+    if kind == "subject":
+        return _page_evidence(pages, lambda page: "contract" in page.get("roles", ()))
+    return _page_evidence(pages, lambda page: True)
+
+
+def _result(condition: dict, status: str, reason: str, evidence: list[dict]) -> dict:
+    return {**condition, "status": status, "status_label": _STATUS_LABELS[status],
+            "reason": reason, "evidence": evidence}
+
+
+def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: int | None = None) -> dict:
+    """Evaluate parsed conditions for one source-bound proof group."""
+    multi = len(parsed.get("rows", ())) > 1
+    results: list[dict] = []
+    blocking: list[str] = []
+    row_state: dict[int, dict] = {}
+
+    def emit(condition, status, reason, evidence):
+        display = condition
+        if multi and condition.get("row"):
+            display = {**condition, "label": f"{condition['row']}：{condition['label']}"}
+        row = row_state.setdefault(condition.get("row_index", 0), {
+            "row_index": condition.get("row_index", 0), "label": condition.get("row", ""),
+            "blocking_condition_ids": []})
+        if status != SATISFIED:
+            blocking.append(condition["condition_id"])
+            row["blocking_condition_ids"].append(condition["condition_id"])
+        results.append(_result(display, status, reason, evidence))
+
+    for condition in parsed.get("conditions", []):
+        kind = condition["kind"]
+        evidence = _condition_evidence(kind, condition, pages)
+        if kind == "subject":
+            required = condition["params"]["subject"]
+            required_person = condition["params"].get("person")
+            person = facts.get("person")
+            if required == "project_manager":
+                if person and required_person and person != required_person:
+                    status, reason = CONFLICT, f"历史材料载明人员 {person}，本条要求 {required_person} 的个人业绩。"
+                elif person:
+                    status, reason = SATISFIED, f"历史材料载明人员 {person} 与本条要求一致，任职关系待原件核对。"
+                else:
+                    status, reason = (INSUFFICIENT,
+                                      "本条要求项目经理个人业绩；维护字段只证明单位合同，拟派人另行核对。")
+            else:
+                status, reason = SATISFIED, "本组为响应人合同业绩，主体按合同当事人核对。"
+        elif kind == "period":
+            start = condition["params"].get("start")
+            basis = condition["params"].get("basis") or ["contract_signature"]
+            basis_label = "、".join({"contract_signature": "合同签订", "acceptance_signature": "验收签署",
+                                     "notice_issue": "通知书签发"}.get(item, item) for item in basis)
+            year = facts.get("year")
+            if condition["params"].get("relative_years") and reference_year:
+                start = f"{reference_year - condition['params']['relative_years'] + 1}-01-01"
+            if start and year:
+                if year < int(start[:4]):
+                    status, reason = CONFLICT, f"维护签订年份 {year} 早于要求起点 {start[:4]}（以{basis_label}时间为准）。"
+                elif year > int(start[:4]):
+                    status, reason = SATISFIED, f"维护签订年份 {year} 在要求起点之后（以{basis_label}时间为准），月日待翻图。"
+                else:
+                    status, reason = INSUFFICIENT, f"维护年份 {year} 与起点同年，需翻图核对具体{basis_label}日期。"
+            elif facts.get("acceptance") and "acceptance_signature" in basis and not year:
+                status, reason = INSUFFICIENT, "仅见验收页，未取得可核的验收签署日期。"
+            else:
+                status, reason = INSUFFICIENT, "未取得合同签订或验收签署日期，不能核对期间。"
+        elif kind == "count":
+            minimum = condition["params"]["minimum"]
+            status, reason = (SATISFIED, f"本组可计入 1 个独立项目（至少 {minimum} 项由项目合计核对）。")
+        elif kind == "amount":
+            required = condition["params"]["minimum_wan"]
+            amount = facts.get("amount_wan")
+            tax = condition["params"].get("tax_basis")
+            if amount is None:
+                status, reason = INSUFFICIENT, f"未取得合同金额，要求不低于 {required} 万元。"
+            elif amount < required:
+                status, reason = CONFLICT, f"维护合同金额 {amount} 万元低于 {required} 万元。"
+            elif tax == "excluded" and facts.get("tax_basis") != "excluded":
+                status, reason = INSUFFICIENT, f"金额 {amount} 万元未标明不含税口径，不能按不含税下限认定。"
+            else:
+                status, reason = SATISFIED, f"维护合同金额 {amount} 万元不低于 {required} 万元" + (
+                    "（含税口径）" if tax == "included" else "")
+        elif kind == "credential":
+            status, reason, evidence = _credential(condition, facts, pages)
+        else:
+            status, reason = INSUFFICIENT, "条件类型尚无自动核对规则。"
+        emit(condition, status, reason, evidence)
+    rows = [{**row, "eligible": not row["blocking_condition_ids"]} for row in row_state.values()]
+    return {"conditions": results, "blocking_condition_ids": blocking, "rows": rows, "eligible": not blocking}
+
+
+def _credential(condition: dict, facts: dict, pages: list[dict]) -> tuple[str, str, list[dict]]:
+    options = condition["params"]["options"]
+    relation = condition["params"]["relation"]
+    evaluated = []
+    for option in options:
+        missing, evidence = [], []
+        for item in option["required"]:
+            if item == "contract":
+                if not any(set(page.get("roles", ())) & {"contract"} for page in pages):
+                    missing.append("合同页")
+                evidence.extend(_page_evidence(pages, lambda page: "contract" in page.get("roles", ())))
+            elif item in {"contract_cover", "contract_scope", "contract_signature"}:
+                role = {"contract_cover": "cover", "contract_scope": "scope", "contract_signature": "signature"}[item]
+                if not any(role in page.get("roles", ()) for page in pages):
+                    missing.append({"contract_cover": "合同首页", "contract_scope": "范围页",
+                                    "contract_signature": "签署页"}[item])
+            elif item == "acceptance":
+                if not facts.get("acceptance"):
+                    missing.append("验收文件")
+            elif item == "notice":
+                if not facts.get("notice"):
+                    missing.append("中标通知书")
+            elif item == "invoice":
+                if not facts.get("invoice"):
+                    missing.append("发票")
+            elif item == "order":
+                if not any("order" in page.get("roles", ()) for page in pages):
+                    missing.append("订单")
+            elif item == "user":
+                if not any("user" in page.get("roles", ()) for page in pages):
+                    missing.append("用户证明")
+        evaluated.append({"option": option, "missing": list(dict.fromkeys(missing)), "evidence": evidence})
+    ready = [item for item in evaluated if not item["missing"]]
+    if relation == "alternative":
+        if ready:
+            chosen = ready[0]
+            reason = "已满足路径 " + chosen["option"]["option_id"] + "：" + "、".join(chosen["option"]["labels"])
+            if chosen["option"].get("acceptance_checks"):
+                reason += "；验收单位及人员、内容、结论和时间待翻图核对。"
+            return SATISFIED, reason, chosen["evidence"]
+        detail = "；".join(f"路径 {item['option']['option_id']} 缺{'、'.join(item['missing'])}"
+                          for item in evaluated if item["missing"])
+        evidence = [entry for item in evaluated for entry in item["evidence"]]
+        return INSUFFICIENT, "各择一路径仍缺：" + detail, evidence
+    if relation == "joint" and len(evaluated) == 1:
+        item = evaluated[0]
+        if item["missing"]:
+            return INSUFFICIENT, "并交凭证缺：" + "、".join(item["missing"]), item["evidence"]
+        return SATISFIED, "并交凭证已齐：" + "、".join(item["option"]["labels"]), item["evidence"]
+    item = evaluated[0]
+    if item["missing"]:
+        return INSUFFICIENT, "缺：" + "、".join(item["missing"]), item["evidence"]
+    return SATISFIED, "所需凭证已齐：" + "、".join(item["option"]["labels"]), item["evidence"]
+
+
+def summarize(parsed: dict, groups: list[dict]) -> dict:
+    """Summarise the eligible independent-project count for each scoring row."""
+    counts = [condition for condition in parsed.get("conditions", []) if condition["kind"] == "count"]
+    if not counts:
+        return {"status": "not_determined", "eligible_count": len(groups), "required": None, "rows": []}
+    per_row = []
+    for count in counts:
+        row_index = count.get("row_index", 0)
+        eligible = [group for group in groups if any(
+            row["row_index"] == row_index and row["eligible"] for row in group.get("rows", ()))] \
+            if groups and "rows" in groups[0] else [group for group in groups if group.get("eligible")]
+        required = count["params"]["minimum"]
+        full = count["params"].get("required_for_full", required)
+        per_row.append({
+            "status": "satisfied" if len(eligible) >= required else "insufficient",
+            "eligible_count": len(eligible), "required": required, "required_for_full": full,
+            "shortfall_for_full": max(0, full - len(eligible)),
+            "row": count.get("row", ""), "row_index": row_index, "condition_id": count["condition_id"],
+            "label": (f"{count.get('row', '') + '：' if count.get('row') and len(counts) > 1 else ''}"
+                      f"可计入独立项目 {len(eligible)} 项，要求至少 {required} 项" +
+                      (f"，满分需 {full} 项" if full > required else ""))})
+    top = per_row[0]
+    return {**top, "rows": per_row,
+            "label": "；".join(row["label"] for row in per_row) if len(per_row) > 1 else top["label"]}

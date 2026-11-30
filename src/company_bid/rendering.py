@@ -1743,6 +1743,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             display_table, summary_fills, overflow = _performance_summary_rendering(
                 block.table, performance_summary_groups, package, allow_extension=True)
             grouped = (quote_samples or {}).get(block.table.table_id, ())
+            deviation = _deviation_grid(block.table, sources)
+            if deviation:
+                grouped = (*grouped, *deviation["issue_ids"])
             if platform_copy:
                 display_table = _platform_copy_grid(document, display_table, style)
             issuer_fills = {(row, col): [(0, len(block.table.rows[row][col].text), proof["text"])]
@@ -1756,7 +1759,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                                   preserve_source_widths=bool(summary_fills) or layout is not None,
                                   paste_area=(paste_areas or {}).get(block.table.table_id),
                                   grouped_issue_refs=grouped, trace_source_grid=tender_table and section.document_role == "response")
-            if grouped:
+            if grouped and not deviation:
                 from .review_document import compact_issue_ids
 
                 note = _plain(document, "按本表原注填写实际分项和报价，逐项办理见《待补清单》（", style, size=style.table_pt)
@@ -1765,6 +1768,16 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                         note.add_run("、")
                     _font(note.add_run(label), name=style.font_family, size=style.table_pt, color="A80000")
                 note.add_run("）。")
+            if deviation:
+                from .review_document import compact_issue_ids
+
+                note = _plain(document, f"{deviation['label']}：原表空白行是否提出偏离由经办人确认（", style,
+                              size=style.table_pt, keep_next=False)
+                for position, label in enumerate(compact_issue_ids(deviation["issue_ids"])):
+                    if position:
+                        note.add_run("、")
+                    _font(note.add_run(label), name=style.font_family, size=style.table_pt, color="A80000")
+                note.add_run("）；未确认前不代填“无偏离”，签署与日期位置保留。")
             if layout is not None:
                 table.alignment = WD_TABLE_ALIGNMENT.CENTER
                 for row, height in zip(table.rows, layout.row_heights_pt):
@@ -3969,6 +3982,151 @@ def _mark_diagnostic(document, package):
             _font(paragraph.runs[0], name=package.style.font_family, size=9, bold=True, color="A80000")
 
 
+def _compact_text(value):
+    return re.sub(r"[\s\u3000]+", "", value or "")
+
+
+def _expected_form_rows(section):
+    """Rows a section's own frozen source text says the original form has."""
+    rows = []
+    for block in section.blocks:
+        if block.kind != "paragraph":
+            continue
+        for line in block.text.splitlines():
+            if "\t" not in line:
+                continue
+            cells = [cell.strip() for cell in line.split("\t")]
+            if len(cells) >= 2:
+                rows.append(cells)
+    return rows
+
+
+def _saved_word_tables(path):
+    """Read body-order headings and tables from the serialized document."""
+    document = Document(path)
+    items, heading = [], ""
+    for block in document.element.body:
+        if block.tag == qn("w:p"):
+            paragraph = Paragraph(block, document._body)
+            if paragraph.style is not None and paragraph.style.name.startswith("Heading"):
+                heading = _compact_text(paragraph.text)
+            continue
+        if block.tag == qn("w:tbl"):
+            items.append(("table", heading, block))
+    tables = []
+    for _, heading_text, block in items:
+        rows = []
+        for row in block.findall(qn("w:tr")):
+            cells = []
+            for cell in row.findall(qn("w:tc")):
+                cells.append("".join(node.text or "" for node in cell.iter(qn("w:t"))))
+            rows.append(cells)
+        tables.append({"heading": heading_text, "rows": rows})
+    return tables
+
+
+def _remove_issue_markers(document, issue_ids):
+    """Remove the body notice of an issue the saved Word itself answered."""
+    removed = []
+    body = document.element.body
+    for paragraph in list(body.iter(qn("w:p"))):
+        if paragraph.getparent() is not body:
+            continue
+        text = "".join(node.text or "" for node in paragraph.iter(qn("w:t")))
+        if any(f"【待补 {ident}：" in text or f"【待补 {ident}】" in text for ident in issue_ids):
+            body.remove(paragraph)
+            removed.append(text[:60])
+    return removed
+
+
+def _reconcile_section_content_issues(package, document, path):
+    """Close only the section-format issue the saved Word actually answered.
+
+    A section can be projected from the original bidder outline and a sibling
+    continuation can display its heading, so the table is located from the
+    saved document heading, then matched cell-by-cell against the section's
+    own frozen source text.  A same-name table from another source, or a
+    missing table, keeps the issue.
+    """
+    candidates = [issue for issue in package.issues
+                  if issue.action.startswith("补充该章节原始格式") or issue.title == "指定章节内容待补"]
+    if not candidates:
+        return package, []
+    tables = _saved_word_tables(path)
+    sections = {section.section_id: section for section in package.sections}
+    resolved, records = set(), []
+    for issue in candidates:
+        section = sections.get(issue.section_id)
+        if section is None:
+            continue
+        heading = _compact_text(section.title)
+        under = [table for table in tables if table["heading"] and (
+            table["heading"] == heading or heading.startswith(table["heading"]) and len(table["heading"]) >= 6)]
+        if not under:
+            continue
+        for table in under:
+            rows = [[_compact_text(cell) for cell in row] for row in table["rows"]]
+            for other in package.sections:
+                expected = _expected_form_rows(other)
+                if len(expected) != len(rows) or not expected:
+                    continue
+                if len(expected[0]) != len(rows[0]):
+                    continue
+                labels_match = all(_compact_text(expect[0]) == row[0] for expect, row in zip(expected, rows))
+                if not labels_match:
+                    continue
+                sources = {source.source_id: source for source in package.sources}
+                refs = {ref for block in other.blocks for ref in getattr(block, "source_refs", ())}
+                if not any(sources[ref].kind == "tender" and sources[ref].provenance == "original"
+                           for ref in refs):
+                    continue
+                resolved.add(issue.issue_id)
+                records.append({"issue_id": issue.issue_id, "section_id": section.section_id,
+                                "content_section_id": other.section_id, "heading": table["heading"],
+                                "row_count": len(rows), "column_count": len(rows[0]),
+                                "first_column_labels": [row[0] for row in rows]})
+                record_decision("N6", "section_content_saved_word", issue.issue_id, "resolved",
+                                "same_source_original_table_present", section_id=section.section_id,
+                                content_section_id=other.section_id, row_count=len(rows),
+                                column_count=len(rows[0]), heading=table["heading"])
+                break
+            if issue.issue_id in resolved:
+                break
+        if issue.issue_id not in resolved:
+            record_decision("N6", "section_content_saved_word", issue.issue_id, "retained",
+                            "no_same_source_table_under_heading")
+    if not resolved:
+        return package, records
+    removed = _remove_issue_markers(document, resolved)
+    if removed:
+        document.save(path)
+        for ident in resolved:
+            record_decision("N6", "section_content_saved_word", ident, "marker_removed",
+                            "original_format_present_notice_removed")
+    return package.model_copy(update={"issues": [issue for issue in package.issues
+                                                 if issue.issue_id not in resolved]}), records
+
+
+def _deviation_grid(spec, sources):
+    """A blank deviation/offset form that must be decided as one stance."""
+    title = spec.title or ""
+    header = [cell.text for cell in spec.rows[0]] if spec.rows else []
+    text = title + " " + " ".join(header)
+    if not re.search(r"(?:商务|合同|技术|规格)[^，。；]{0,10}(?:偏离|偏差)表", text):
+        return None
+    if not any(re.fullmatch(r"\s*(?:偏离|偏差)(?:情况)?\s*", cell) for cell in header):
+        return None
+    start = min(spec.repeat_header_rows, len(spec.rows) - 1)
+    cells = [(row, column) for row in range(start, len(spec.rows))
+             for column, cell in enumerate(spec.rows[row]) if cell.issue_refs]
+    if len(cells) < 4:
+        return None
+    label = "商务偏离" if re.search(r"商务|合同", title) else "技术偏离"
+    return {"label": label, "cells": cells,
+            "issue_ids": list(dict.fromkeys(ref for row, column in cells
+                                            for ref in spec.rows[row][column].issue_refs))}
+
+
 def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bool = False,
                    review_document_mode: str = "full_trace", material_review_report=None, glyph_maps=None,
                    high_risk_findings=(), audit_scope_status="not_run", format_findings=(), platform_form_handoff=None) -> dict:
@@ -3998,6 +4156,11 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     package = bidder_outline.package
     business_actions = project_business_actions(package)
     package, historical_business_issues = project_business_issue_display(package, business_actions)
+    if review_document_mode == "layered":
+        from .review_document import apply_performance_condition_issues, performance_condition_report
+
+        package = apply_performance_condition_issues(
+            package, performance_condition_report(package, material_review_report))
     platform_forms = ()
     platform_copies = {}
     if review_document_mode == "layered" and platform_form_handoff is not None:
@@ -4021,6 +4184,10 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             bid = _render_bid(package, high_risk_findings=high_risk_findings, quote_samples=quote_samples,
                               quote_values=quote_values, quote_seals=quote_seals, platform_copies=platform_copies,
                               bidder_outline=bidder_outline)
+            # The checklist must follow the table that was actually saved, not
+            # the plan that predates an export-time outline projection.
+            bid.save(staged["bid_docx"])
+            package, section_content_records = _reconcile_section_content_issues(package, bid, staged["bid_docx"])
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)
@@ -4047,6 +4214,10 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                 review_index["business_actions"] = [asdict(action) for action in business_actions]
             if historical_business_issues:
                 review_index["business_issue_display_originals"] = historical_business_issues
+            if section_content_records:
+                if review_index is None:
+                    review_index = {"mode": review_document_mode, "schema_version": "review-document-index-v2"}
+                review_index["section_content_reconciliation"] = section_content_records
             documents["issues_docx"] = issues
             for key, document in documents.items():
                 if diagnostic:

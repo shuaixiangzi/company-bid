@@ -43,6 +43,7 @@ N2 也会从原生资格章节和人员评分表列出逐项核对清单，保�
 | [M2 运行底座](docs/16-m2-runtime.md) | 独立 PostgreSQL 迁移、FastAPI、Worker、测试矩阵与启动 |
 | [M3 公司资料库与自动全链](docs/17-m3-library-and-automatic-pipeline.md) | 资料入库、流式上传、运行快照、可选写标前核对及接口验收 |
 | [M4 最小可用 Web 界面与超管调试台](docs/18-m4-web-ui.md) | 四个 Vue 页面、同源 `/app` 托管、双版本对比与浏览器端到端验收 |
+| [业绩条件核对与原表销项](docs/20-business-proof-and-saved-word-reconciliation.md) | 业绩逐条件判断、保存后原表回读销项与偏离表集中决定 |
 
 ## 核心流程
 
