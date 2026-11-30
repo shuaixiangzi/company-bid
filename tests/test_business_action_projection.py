@@ -61,6 +61,13 @@ def test_bid_created_files_and_quote_fields_survive_saved_checklist(tmp_path, mo
     bid = Document(output["bid_docx"]["path"])
     assert any("M-001：投标递交文件待制作" in p.text for p in bid.paragraphs)
     assert not any("所需证明附件未能唯一匹配" in p.text for p in bid.paragraphs)
+    checklist = Document(output["issues_docx"]["path"])
+    table, = [t for t in checklist.tables if t._tbl.xpath("./w:tblPr/w:tblCaption[@w:val='business_actions_v1']")]
+    assert "对应待办 M-001" in table.rows[1].cells[2].text
+    assert table.rows[1]._tr.xpath("./w:trPr/w:cantSplit")
+    if mode == "layered":
+        headings = [p.text for p in checklist.paragraphs]
+        assert headings.index("商务填报与递交事项") < headings.index("经办分工")
 
 
 def test_named_outputs_and_form_fields_can_be_projected_without_carrier_vocabulary(tmp_path):

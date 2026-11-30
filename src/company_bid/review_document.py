@@ -594,28 +594,36 @@ def write_business_actions(document, package, actions):
     """Write every source-bound action as a usable row in the primary checklist."""
     if not actions:
         return
-    from .rendering import _format_table, _plain
+    from .rendering import _format_table
 
     style = package.style
     sources = {source.source_id: source for source in package.sources}
+    task_issue_ids = {}
+    for issue in package.issues:
+        for number in re.findall(r"\bB-[0-9]+\b", issue.action):
+            task_issue_ids.setdefault(number, []).append(issue.issue_id)
     document.add_paragraph("商务填报与递交事项", "Heading 1")
-    _plain(document, "按编号办理下表事项。适用条件、原表字段和递交要求以随行招标依据为准。", style, keep_next=True)
     table = document.add_table(rows=1, cols=4)
-    for cell, label in zip(table.rows[0].cells, ("办理编号", "责任人与办理动作", "填写或递交位置", "招标依据与适用条件")):
+    for cell, label in zip(table.rows[0].cells, ("编号", "责任人与办理动作", "填写或递交位置", "招标依据与适用条件")):
         cell.text = label
     for action in actions:
         number, task, location, source = table.add_row().cells
         number.text = action.action_id
         task.text = "\n".join([action.contact, action.instruction, *("□ " + field for field in action.fields)])
         location.text = "\n".join(action.destinations)
-        if action.issue_ids:
-            location.add_paragraph("相关待补编号 " + "、".join(action.issue_ids))
+        # Sharing the source requirement does not make a blank grid cell an
+        # operator handoff. Print only markers with an explicit return reference.
+        if linked := task_issue_ids.get(action.action_id):
+            location.add_paragraph("对应待办 " + "、".join(compact_issue_ids(linked)))
         source.text = "\n".join([*dict.fromkeys(_location(sources[ref]) for ref in action.source_refs),
                                  action.source_requirement])
         for quote, refs in action.source_contexts:
             source.add_paragraph("上级条件  " + "、".join(_location(sources[ref]) for ref in refs))
             source.add_paragraph(quote)
     _format_table(document, table, [1.0, 3.1, 1.8, 3.4], style)
+    for row in table.rows[1:]:
+        if max(len(cell.text) for cell in row.cells) <= 420 and not row._tr.xpath("./w:trPr/w:cantSplit"):
+            row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
     caption = OxmlElement("w:tblCaption")
     caption.set(qn("w:val"), "business_actions_v1")
     table._tbl.tblPr.append(caption)
@@ -1382,7 +1390,8 @@ def _executive_business_groups(items):
     return list(groups.values())
 
 
-def write_executive_dashboard(document, package, business, *, risk_groups=(), audit_status="not_run", platform_form_count=0):
+def write_executive_dashboard(document, package, business, *, risk_groups=(), audit_status="not_run",
+                              platform_form_count=0, business_actions=()):
     from .operator_summary import quotation_signals
     from .rendering import _plain, _trace_word_position
 
@@ -1407,6 +1416,7 @@ def write_executive_dashboard(document, package, business, *, risk_groups=(), au
         left, right = table.add_row().cells
         left.text, right.text = priority, action
     _compact_front_table(document, table, [1.6, 6.4], table_style)
+    write_business_actions(document, package, business_actions)
 
     assignments = _executive_business_groups(business)
     if assignments:
@@ -1517,8 +1527,9 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
                                   [{**item, "_group_title": group["title"]} for group in [*business, {**form, "items": other_forms}]
                                    for item in group["items"]],
                                   risk_groups=risk_groups, audit_status=summary["audit_scope_status"],
-                                  platform_form_count=len(platform_forms))
-    write_business_actions(document, package, business_actions)
+                                  platform_form_count=len(platform_forms), business_actions=business_actions)
+    else:
+        write_business_actions(document, package, business_actions)
     front_line("经办必办总表", paragraph_style="Heading 1")
     front_line("先核对高危事项，再分工。M 编号跳转明细，其他编号查《办理与诊断附录》。")
     front_line(risk["title"], paragraph_style="Heading 2")
