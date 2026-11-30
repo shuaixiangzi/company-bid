@@ -232,7 +232,7 @@ def test_trace_and_preparation_information_are_kept_out_of_bid_body(tmp_path):
 def test_second_document_failure_never_publishes_a_partial_result(tmp_path, monkeypatch):
     import company_bid.rendering as rendering
 
-    def fail(_package):
+    def fail(_package, *, business_actions=()):
         raise OSError("test assembly failure")
 
     monkeypatch.setattr(rendering, "_render_issues", fail)
