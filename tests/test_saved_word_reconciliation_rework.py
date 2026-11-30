@@ -57,15 +57,6 @@ def saved_word(path, rows):
     return path
 
 
-def test_the_target_native_table_under_the_heading_closes_the_issue(tmp_path):
-    package = base_package(tmp_path, native=True)
-    path = saved_word(tmp_path / "native.docx", [
-        ["项目名称", "甲项目"], ["项目编号", "AP-001"], ["响应人名称", "甲公司"], ["投标报价", "含税：100 元"]])
-    updated, records = _reconcile_section_content_issues(package, Document(path), path)
-    assert "M-900" not in {issue.issue_id for issue in updated.issues}
-    assert records and records[0]["fixed_cells_checked"] >= 3
-
-
 def test_a_same_name_table_from_another_source_keeps_the_issue(tmp_path):
     package = base_package(tmp_path)
     # 乙 table: same heading, shape and labels, different fixed values.

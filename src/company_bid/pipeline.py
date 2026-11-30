@@ -846,6 +846,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         diagnostic = ctx.artifact_scope == "diagnostic" or diagnostic_artifact(value)
         default_review_mode = "layered" if ctx.execution_config.get("run_purpose") == DEFAULT_AUTOMATIC_CHAIN else "full_trace"
         review_mode = ctx.execution_config.get("review_document_mode", default_review_mode)
+        material_field_review = ctx.execution_config.get("material_field_review", ())
         review_inputs = {}
         if review_mode == "task_list":
             from .review_document import material_review_report
@@ -858,7 +859,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             review_inputs = {**layered_review_inputs(ctx), "glyph_maps": ctx.execution_config.get("reading", {}).get("glyph_maps")}
         with ctx._observer.span("document.render", ctx._metadata(operation=review_mode)):
             rendered = render_package(package, ctx.artifact_dir / "documents", diagnostic=diagnostic,
-                                      review_document_mode=review_mode, **review_inputs)
+                                      review_document_mode=review_mode,
+                                      material_field_review=material_field_review, **review_inputs)
         business_review = value["validation"].get("business_writing")
         if business_review is not None:
             rendered["warnings"].append("本次交付为商务阶段稿。整标递交前须核对技术必交件和全部采购要求。")
@@ -916,7 +918,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
                                      "business_writing.py", "operator_summary.py", "performance_conditions.py", "signing_review.py", "review_source_context.py", "material_source_review.py",
                                      "material_recall.py"), render,
-                      config_keys=("document_style", "review_document_mode", "reading", "run_purpose"))]
+                      config_keys=("document_style", "review_document_mode", "material_field_review",
+                                   "reading", "run_purpose"))]
     if config.get("pipeline", "prepared") == "automatic":
         from .chain import intake_nodes
         nodes = intake_nodes(root, version, config, legacy_sources=legacy_sources) + nodes[1:]

@@ -481,7 +481,9 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
             row["blocking_condition_ids"].append(condition["condition_id"])
         results.append(_result(display, status, reason, evidence))
 
-    for condition in parsed.get("conditions", []):
+    ordered = [condition for condition in parsed.get("conditions", []) if condition["kind"] != "count"]
+    ordered += [condition for condition in parsed.get("conditions", []) if condition["kind"] == "count"]
+    for condition in ordered:
         kind = condition["kind"]
         evidence = _condition_evidence(kind, condition, pages)
         if kind == "subject":
@@ -496,6 +498,9 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
                 elif facts.get("person") and facts["person"] != confirmed_person:
                     status, reason = CONFLICT, (f"历史材料载明人员 {facts['person']}；"
                                                 f"本标拟派人为 {confirmed_person}，历史姓名不能替代。")
+                elif facts.get("historical_person") and facts["historical_person"] != confirmed_person:
+                    status, reason = CONFLICT, (f"原图载明历史项目经理 {facts['historical_person']}；"
+                                                f"本标拟派人为 {confirmed_person}，历史人员不能替代。")
                 else:
                     status, reason = INSUFFICIENT, ("本标已确认拟派人；历史合同即使出现同一姓名，"
                                                     "仍须以本标劳动合同、社保和任职文件核对。")
@@ -531,7 +536,10 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
                 status, reason = INSUFFICIENT, "未取得合同签订或验收签署日期，不能核对期间。"
         elif kind == "count":
             minimum = condition["params"]["minimum"]
-            status, reason = (SATISFIED, f"本组可计入 1 个独立项目（至少 {minimum} 项由项目合计核对）。")
+            if blocking:
+                status, reason = INSUFFICIENT, "本组尚无完整凭证或期间/金额条件，本次不计入独立项目。"
+            else:
+                status, reason = SATISFIED, f"本组可计入 1 个独立项目（至少 {minimum} 项由项目合计核对）。"
         elif kind == "amount":
             required = condition["params"]["minimum_wan"]
             amount = facts.get("amount_wan")
@@ -556,7 +564,11 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
             else:
                 status, reason = INSUFFICIENT, "材料未载明与本条一致的业务范围。"
         elif kind == "reference":
-            status, reason = SATISFIED, "本条明引公告或资格条款的业绩证明要求，按同一凭证路径核对。"
+            if condition["params"].get("resolved") and condition["params"].get("target_requirement_id"):
+                status, reason = SATISFIED, ("已绑定 " + condition["params"]["target_requirement_id"] +
+                                             " 的业绩条件，按该条的凭证路径核对。")
+            else:
+                status, reason = INSUFFICIENT, "引用的资格或公告业绩条款未在本次冻结要求中定位，不能视为已满足。"
         elif kind == "credential":
             status, reason, evidence = _credential(condition, facts, pages)
         else:

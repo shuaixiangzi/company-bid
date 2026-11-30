@@ -4015,13 +4015,14 @@ def _saved_word_tables(path):
             items.append(("table", heading, block))
     tables = []
     for _, heading_text, block in items:
+        signature = _grid_signature(block)
         rows = []
         for row in block.findall(qn("w:tr")):
             cells = []
             for cell in row.findall(qn("w:tc")):
                 cells.append("".join(node.text or "" for node in cell.iter(qn("w:t"))))
             rows.append(cells)
-        tables.append({"heading": heading_text, "rows": rows})
+        tables.append({"heading": heading_text, "rows": rows, "signature": signature})
     return tables
 
 
@@ -4091,6 +4092,24 @@ def _fixed_rows_match(expected_rows, actual):
     return matched
 
 
+def _grid_signature(table):
+    """Row/column merge shape of a native table, in document order."""
+    signature = []
+    for row in table.findall(qn("w:tr")):
+        for cell in row.findall(qn("w:tc")):
+            properties = cell.find(qn("w:tcPr"))
+            span, merge = 1, None
+            if properties is not None:
+                grid_span = properties.find(qn("w:gridSpan"))
+                if grid_span is not None:
+                    span = int(grid_span.get(qn("w:val"), 1))
+                vertical = properties.find(qn("w:vMerge"))
+                if vertical is not None:
+                    merge = vertical.get(qn("w:val")) or "continue"
+            signature.append((span, merge))
+    return signature
+
+
 def _source_table_rows(package, refs):
     """Read the original table grid from the frozen DOCX block, not the plan."""
     sources = {source.source_id: source for source in package.sources}
@@ -4114,7 +4133,7 @@ def _source_table_rows(package, refs):
                 cells.append("".join(node.text or "" for node in cell.iter(qn("w:t"))))
             rows.append(cells)
         if rows:
-            return rows
+            return {"rows": rows, "signature": _grid_signature(body[ordinal])}
     return None
 
 
@@ -4161,11 +4180,12 @@ def _reconcile_section_content_issues(package, document, path):
                 for block in other.blocks:
                     if block.kind == "table":
                         refs = list(block.table.source_refs)
-                        # Prefer the frozen source grid; when the source is not
-                        # a readable DOCX, the authenticated plan grid remains
-                        # the documented fallback.
-                        expected_rows = _source_table_rows(package, refs) or [
-                            [cell.text for cell in row] for row in block.table.rows]
+                        evidence = _source_table_rows(package, refs)
+                        if evidence is None:
+                            continue
+                        expected_rows = evidence["rows"]
+                        if evidence["signature"] != table["signature"]:
+                            continue
                     else:
                         expected_rows = _expected_form_rows(other)
                         refs = list(block.source_refs)
@@ -4238,7 +4258,8 @@ def _deviation_grid(spec, sources):
 
 
 def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bool = False,
-                   review_document_mode: str = "full_trace", material_review_report=None, glyph_maps=None,
+                   review_document_mode: str = "full_trace", material_review_report=None, material_field_review=(),
+                   glyph_maps=None,
                    high_risk_findings=(), audit_scope_status="not_run", format_findings=(), platform_form_handoff=None) -> dict:
     """Assemble the companion files completely and exclusively; never overwrite results.
 
@@ -4311,7 +4332,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             elif review_document_mode == "layered":
                 from .review_document import render_layered_review
                 issues, appendix, review_index = render_layered_review(package, bid,
-                    material_review_report=material_review_report, glyph_maps=glyph_maps,
+                    material_review_report=material_review_report, material_field_review=material_field_review,
+                    glyph_maps=glyph_maps,
                     high_risk_findings=high_risk_findings, audit_scope_status=audit_scope_status,
                     format_findings=format_findings, executive_front=True, platform_form_handoff=platform_form_handoff,
                     business_actions=business_actions)
