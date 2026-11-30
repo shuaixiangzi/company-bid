@@ -115,6 +115,8 @@ def _scope(source, quote, blocks, documents, row_catalog, footers, reviewed_rows
 
 
 def _destinations(package, rid):
+    from .business_writing import CONDITION_PREFIX
+
     result = []
     for section in package["sections"]:
         for index, block in enumerate(section.get("blocks", [])):
@@ -124,6 +126,8 @@ def _destinations(package, rid):
             # A title alone is not a substantive response destination.
             if kind == "heading":
                 continue
+            if kind == "paragraph" and block["text"].startswith(CONDITION_PREFIX):
+                kind = "pending_source_quote"
             result.append({"kind": kind, "section_id": section["section_id"], "block_index": index,
                            "document_role": section.get("document_role", "response"),
                            "rendered": section.get("render_body", True), "content_sha256": digest(block)})

@@ -1471,6 +1471,7 @@ def _layered_front(document, package, summary, risk_groups, format_groups, sourc
 
 
 def _layered_details(document, package, groups, bookmarks, trace, *, cover_issue_ids=()):
+    from .business_writing import CONDITION_PREFIX
     from .operator_summary import pending_table_scope, pending_table_slots
     from .rendering import _font, _format_table, _indent
 
@@ -1486,6 +1487,8 @@ def _layered_details(document, package, groups, bookmarks, trace, *, cover_issue
                            ("办理编号" if cover_issue_ids else "正文编号", "章节及待补位置", "办理动作及附录")):
         cell.text = label
     section_id = None
+    condition_issue_ids = {ref for section in package.sections for block in section.blocks if block.kind == "paragraph"
+                           and block.text.startswith(CONDITION_PREFIX) for ref in block.issue_refs}
     for grouped in groups:
         first = grouped[0]
         numbers, location, action = table.add_row().cells
@@ -1508,7 +1511,11 @@ def _layered_details(document, package, groups, bookmarks, trace, *, cover_issue
             location.add_paragraph(content)
         else:
             location.text = content
-        action.text = ("待核　" if first["severity"] == "warning" else "待补　") + _brief(first["action"], 64)
+        if first["issue_id"] in condition_issue_ids:
+            action.text = "待核　" + first["action"]
+            location.add_paragraph("来源　" + "；".join(first["locations"]))
+        else:
+            action.text = ("待核　" if first["severity"] == "warning" else "待补　") + _brief(first["action"], 64)
         appendix = [row["appendix_id"] for row in grouped]
         appendix_ranges = _summary_link_ranges([("appendix", ident, ident) for ident in appendix])
         action.add_paragraph("、".join(f"{group[0][2]} 至 {group[-1][2]}" if len(group) > 2 else

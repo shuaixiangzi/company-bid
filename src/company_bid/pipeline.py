@@ -7,7 +7,8 @@ import platform
 from functools import partial
 from pathlib import Path
 
-from .business_writing import BUSINESS_FIRST, DEFERRED, business_writing_review, deferred_technical_issues, writing_scope
+from .business_writing import (BUSINESS_FIRST, CONDITION_PREFIX, DEFERRED, business_writing_review,
+                               deferred_technical_issues, paid_writing_units, writing_scope)
 from .chain_purpose import (DEFAULT_AUTOMATIC_CHAIN, DIAGNOSTIC_PURPOSES, DIAGNOSTIC_REPLAY,
                             LEGACY_DIAGNOSTIC_REPLAY, historical_extraction_keys)
 from .models import (AttachmentBlock, DocumentPackage, HeadingBlock, IssueBlock, ListBlock,
@@ -259,7 +260,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         # from the effective plan and must still equal the certified originals.
         project_constraints = load_project_constraints(ctx, PreparedBid.model_validate(frozen_prepared).model_dump(mode="json"))
         business_first = writing_scope(ctx.execution_config) == BUSINESS_FIRST
-        deferred = deferred_technical_issues(prepared, project_constraints) if business_first else {}
+        paid_units = paid_writing_units(ctx) if business_first else frozenset()
+        deferred = deferred_technical_issues(prepared, project_constraints, paid_unit_ids=paid_units) if business_first else {}
         provider_options = ctx.execution_config.get("provider", {"mode": "prepared"})
         writing_cfg = ctx.execution_config.get("writing", {})
         if not isinstance(writing_cfg, dict):
@@ -368,9 +370,11 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                     if writing_partition:
                         task_input = base_inputs[task.unit_id]
                     task_input = provider.unit_input(task.unit_id, task_input)
-                deferred_issue = deferred.get(task.unit_id)
-                if deferred_issue is not None:
-                    task_input["deferred_issue"] = deferred_issue.model_dump(mode="json")
+                deferral = deferred.get(task.unit_id)
+                if deferral is not None:
+                    task_input["deferred_issue"] = deferral.issue.model_dump(mode="json")
+                    if deferral.condition_block is not None:
+                        task_input["condition_block"] = deferral.condition_block.model_dump(mode="json")
                 correction_scope = task_input.get("writing_correction", {}).get("source_scope")
                 commitment_base = task_input if "commitment_drafting" in task_input else None
 
@@ -378,12 +382,12 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                      task_requirements=task_requirements, plan=plan, references=references,
                                      source_contexts=source_contexts, context_proof_hashes=context_proof_hashes,
                                      project_source_refs=project_source_refs, correction_scope=correction_scope,
-                                      commitment_base=commitment_base, deferred_issue=deferred_issue):
+                                     commitment_base=commitment_base, deferral=deferral):
                     def write_task():
                         project_constraint_checks = validate_project_constraint_context(
                             task.model_dump(mode="json"), context, project_constraints
                         )
-                        proposal = None if deferred_issue is not None else provider.generate(node_ctx, context, task_requirements)
+                        proposal = None if deferral is not None else provider.generate(node_ctx, context, task_requirements)
                         source_refs = list(dict.fromkeys([*(item["source_id"] for item in references),
                             *(ref for requirement in task_requirements for ref in requirement["source_refs"]),
                             *(ref for item in source_contexts for ref in item["source_refs"]), *project_source_refs,
@@ -400,9 +404,11 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                         for table_id in task.table_refs:
                             blocks.append(TableBlock(table=tables[table_id], requirement_refs=task.requirement_refs,
                                                      source_refs=correction_refs))
-                        if deferred_issue is not None:
-                            blocks.append(IssueBlock(issue_id=deferred_issue.issue_id,
-                                                     requirement_refs=deferred_issue.requirement_refs))
+                        if deferral is not None:
+                            if deferral.condition_block is not None:
+                                blocks.append(deferral.condition_block)
+                            blocks.append(IssueBlock(issue_id=deferral.issue.issue_id,
+                                                     requirement_refs=deferral.issue.requirement_refs))
                         result = {"blocks": [block.model_dump(mode="json") for block in blocks],
                                 "review": {"unit_id": task.unit_id, "section_id": plan.section_id,
                                            "document_role": plan.document_role,
@@ -416,8 +422,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                            "project_constraint_source_refs": project_source_refs,
                                            "context_review_status": "not_checked" if source_contexts else "not_applicable",
                                            "semantic_status": "requires_source_review"}}
-                        if deferred_issue is not None:
-                            result["review"].update(coverage_status=DEFERRED, issue_id=deferred_issue.issue_id)
+                        if deferral is not None:
+                            result["review"].update(coverage_status=DEFERRED, issue_id=deferral.issue.issue_id)
                         if isinstance(proposal, WritingProposal):
                             result["review"].update(coverage_status=proposal.coverage_status, raw_coverage=proposal.raw_coverage)
                             if proposal.removed_blank_indices:
@@ -455,12 +461,14 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                           "prepared_hash": prepared_hash,
                           "provider": provider_options, "proposals": value["proposals"].get(plan.section_id),
                           "writing_output_hashes": [digest(output) for output in task_outputs]}
-            deferred_issue = deferred.get(plan.section_id)
-            if deferred_issue is not None:
-                unit_input["deferred_issue"] = deferred_issue.model_dump(mode="json")
+            deferral = deferred.get(plan.section_id)
+            if deferral is not None:
+                unit_input["deferred_issue"] = deferral.issue.model_dump(mode="json")
+                if deferral.condition_block is not None:
+                    unit_input["condition_block"] = deferral.condition_block.model_dump(mode="json")
 
             def write_section(plan=plan, plan_data=plan_data, requirements=requirements, task_outputs=task_outputs,
-                              deferred_issue=deferred_issue):
+                              deferral=deferral):
                 blocks = []
                 for prescribed in plan.fixed_content:
                     if prescribed.kind == "paragraph":
@@ -476,8 +484,10 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                                                  requirement_refs=plan.requirement_refs))
                 for task_output in task_outputs:
                     blocks.extend(task_output["blocks"])
-                if deferred_issue is not None:
-                    blocks.append(IssueBlock(issue_id=deferred_issue.issue_id, requirement_refs=deferred_issue.requirement_refs))
+                if deferral is not None:
+                    if deferral.condition_block is not None:
+                        blocks.append(deferral.condition_block)
+                    blocks.append(IssueBlock(issue_id=deferral.issue.issue_id, requirement_refs=deferral.issue.requirement_refs))
                 elif plan.kind == "technical" and not plan.writing_tasks and not plan.fixed_content and plan.render_body:
                     proposal = provider.generate(ctx, plan_data, requirements)
                     proposal = ProposalContent.model_validate(proposal.model_dump(include=set(ProposalContent.model_fields)))
@@ -506,7 +516,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
             sections.append(ctx.run_unit(plan.section_id, unit_input, write_section))
         package = DocumentPackage(**prepared.model_dump(exclude={"sections", "tables", "input_kind", "issues"}),
                                   title=f"{prepared.project.name} 投标文件", sections=sections,
-                                  issues=[*prepared.issues, *deferred.values()])
+                                  issues=[*prepared.issues, *(item.issue for item in deferred.values())])
         published_tables = dict(tables)
         for section in package.sections:
             for block in section.blocks:
@@ -516,7 +526,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                     published_tables[block.table.table_id] = block.table
         diagnostics = dict(value.get("chain_diagnostics", {}))
         if business_first:
-            diagnostics["business_writing"] = business_writing_review(prepared, deferred)
+            diagnostics["business_writing"] = business_writing_review(prepared, deferred, paid_units, project_constraints)
         if writing_diagnostic:
             diagnostics["commitment_partition" if writing_partition else
                         "writing_candidate_import" if writing_import else "writing_replay"] = provider.summary()
@@ -553,20 +563,25 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         expected_issues = frozen_plan["issues"]
         if writing_scope(ctx.execution_config) == BUSINESS_FIRST:
             prepared = PreparedBid.model_validate(frozen_plan)
-            deferred = deferred_technical_issues(prepared, project_constraints)
-            business_review = business_writing_review(prepared, deferred)
-            expected_issues = [*expected_issues, *(issue.model_dump(mode="json") for issue in deferred.values())]
+            paid_units = paid_writing_units(ctx)
+            deferred = deferred_technical_issues(prepared, project_constraints, paid_unit_ids=paid_units)
+            business_review = business_writing_review(prepared, deferred, paid_units, project_constraints)
+            expected_issues = [*expected_issues, *(item.issue.model_dump(mode="json") for item in deferred.values())]
             actual = value.get("chain_diagnostics", {}).get("business_writing")
             reviews = value.get("writing_review", [])
             planned_tasks = {task.unit_id for section in prepared.sections for task in section.writing_tasks}
-            expected_deferred_tasks = {uid: issue.issue_id for uid, issue in deferred.items() if uid in planned_tasks}
+            expected_deferred_tasks = {uid: item.issue.issue_id for uid, item in deferred.items() if uid in planned_tasks}
             actual_deferred_tasks = {row["unit_id"]: row.get("issue_id") for row in reviews
                                      if row.get("coverage_status") == DEFERRED and row["coverage"] == []}
+            expected_conditions = [(item.issue.section_id, item.condition_block) for item in deferred.values()
+                                   if item.condition_block is not None]
+            actual_conditions = [(section.section_id, block) for section in package.sections for block in section.blocks
+                                 if isinstance(block, ParagraphBlock) and block.text.startswith(CONDITION_PREFIX)]
             layout_fields = {"section_id", "title", "requirement_refs", "document_role", "level", "start_on_new_page", "render_body"}
             planned_layout = [{key: section[key] for key in layout_fields} for section in frozen_plan["sections"]]
             actual_layout = [section.model_dump(mode="json", include=layout_fields) for section in package.sections]
             if (actual != business_review or expected_issues != [issue.model_dump(mode="json") for issue in package.issues]
-                    or actual_layout != planned_layout
+                    or actual_layout != planned_layout or actual_conditions != expected_conditions
                     or actual_deferred_tasks != expected_deferred_tasks
                     or sum(row.get("coverage_status") == DEFERRED for row in reviews) != len(expected_deferred_tasks)):
                 raise PipelineFailure("BUSINESS_WRITING_ASSEMBLY_MISMATCH")
@@ -700,9 +715,11 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         if commitment_links is not None:
             checks["commitment_partition"] = commitment_links
         deferred_issue_ids = set()
+        pending_condition_ids = set()
         if business_review is not None:
             checks["business_writing"] = business_review
             deferred_issue_ids = set(business_review["deferred_units"].values())
+            pending_condition_ids = set(business_review["business_conditions_pending"].values())
         actions_by_requirement = {ref: action for action in package.review_actions for ref in action.requirement_refs}
         nonbody_requirements = {item.requirement_id for item in package.requirements if item.response_mode == "procedure"}
         if value.get("input_kind") == "automatic" and set(actions_by_requirement) != nonbody_requirements:
@@ -738,6 +755,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
                         "satisfaction_status": "not_determined"}
             if deferred_issue_ids.intersection(response_issues):
                 coverage.update(technical_writing_status=DEFERRED)
+            if pending_condition_ids.intersection(response_issues):
+                coverage.update(business_condition_status="pending_review")
             if requirement.response_mode == "procedure":
                 action = actions_by_requirement.get(requirement.requirement_id)
                 coverage.update(body_status="not_required", review_status=action.status if action else "not_recorded",
@@ -857,7 +876,7 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
              NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", "business_writing.py", *commitment_versions), check,
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot", "writing")),
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
-                                     "operator_summary.py", "signing_review.py", "review_source_context.py", "material_source_review.py",
+                                     "business_writing.py", "operator_summary.py", "signing_review.py", "review_source_context.py", "material_source_review.py",
                                      "material_recall.py"), render,
                       config_keys=("document_style", "review_document_mode", "reading", "run_purpose"))]
     if config.get("pipeline", "prepared") == "automatic":

@@ -2122,6 +2122,8 @@ def _index_draft(labels, target, evidence):
 
 
 def _index_evidence(package, sections):
+    from .business_writing import CONDITION_PREFIX
+
     attachments = {item.attachment_id: item for item in package.attachments}
     sources = {item.source_id: item for item in package.sources}
     facts = {item.fact_id: item for item in package.facts}
@@ -2132,6 +2134,8 @@ def _index_evidence(package, sections):
             parents.pop()
         titles, proposed, formatted, bidder_name = [], False, bool(section.native_format), False
         for block in section.blocks:
+            if isinstance(block, ParagraphBlock) and block.text.startswith(CONDITION_PREFIX):
+                continue
             if isinstance(block, AttachmentBlock):
                 attachment = attachments[block.attachment_id]
                 if not attachment.synthetic and any(sources[ref].kind == "company_material" and not sources[ref].synthetic and
@@ -2711,6 +2715,8 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
 
 
 def _index_target_sections(sections):
+    from .business_writing import CONDITION_PREFIX
+
     eligible, proofs, parents = set(), set(), []
     empty_headings = {}
     for section in sections:
@@ -2728,7 +2734,7 @@ def _index_target_sections(sections):
                 active_headings.append(block)
                 inner_headings.add(_index_key(block.text))
             elif (isinstance(block, (AttachmentBlock, ListBlock, TableBlock)) or
-                  isinstance(block, ParagraphBlock) and not heading_or_pending(
+                  isinstance(block, ParagraphBlock) and not block.text.startswith(CONDITION_PREFIX) and not heading_or_pending(
                       block.text, active_headings[-1].text if active_headings else section.title)):
                 substantive = True
                 populated.update(_index_key(heading.text) for heading in active_headings)

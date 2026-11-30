@@ -9,7 +9,7 @@ from docx import Document
 from pydantic import ValidationError
 
 from company_bid import pipeline
-from company_bid.business_writing import deferred_technical_issues
+from company_bid.business_writing import business_writing_review, deferred_technical_issues
 from company_bid.models import PreparedBid, ProposalContent, ReferenceExcerpt
 from company_bid.sample import create_synthetic_sample
 from company_bid.writing_generation import WritingProposalProvider
@@ -55,7 +55,8 @@ def test_business_scope_keeps_mixed_units_and_proven_project_constraints(tmp_pat
     requirement = next(item for item in data["requirements"] if item["requirement_id"] == "R-002")
     requirement["text"] = "说明巡检测点编号、异常复测和记录交接方法。"
     data["requirements"].append({**requirement, "requirement_id": "R-005",
-                                 "text": "设备检测工程量按清单计量，须计入服务报价。"})
+                                 "text": "设备检测工程量按清单计量，须计入服务报价。",
+                                 "evaluation_category": "commercial"})
     section = data["sections"][1]
     section["requirement_refs"].append("R-005")
     section["writing_tasks"][0]["requirement_refs"].append("R-005")
@@ -63,6 +64,11 @@ def test_business_scope_keeps_mixed_units_and_proven_project_constraints(tmp_pat
 
     unresolved_only = {"plan": {"tasks": {"UNIT-2": [{"constraints": [], "unresolved": [{"operator": "unresolved"}]}]}}}
     assert list(deferred_technical_issues(prepared, unresolved_only)) == ["UNIT-2"]
+    assert deferred_technical_issues(prepared, unresolved_only, paid_unit_ids={"UNIT-2"}) == {}
+    original = business_writing_review(prepared, {}, {"UNIT-2"}, unresolved_only)
+    rechecked = business_writing_review(prepared, {}, {"UNIT-1", "UNIT-2"}, unresolved_only)
+    assert original == rechecked
+    assert rechecked["retained_paid_unit_ids"] == ["UNIT-2"]
 
     bound = {"plan": {"tasks": {"UNIT-2": [{"constraints": [{"operator": "prohibit_subcontracting"}]}]}}}
     assert deferred_technical_issues(prepared, bound) == {}

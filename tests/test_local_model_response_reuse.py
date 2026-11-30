@@ -145,6 +145,7 @@ def test_paid_writing_syntax_failure_replays_only_authenticated_content(tmp_path
     child = Executor(tmp_path, [prefix, writing_node(original=False)], {**config, CONFIG_KEY: frozen_policy()})
     child_id = child.fork(parent_id, "N4")
     bind_local_model_response_reuse(child, child_id)
+    assert child.store.ancestor_paid_writing_units == frozenset({"write-1"})
     state = child.resume(child_id)
     assert len(calls) == 1
     assert not state.get("call_budget")

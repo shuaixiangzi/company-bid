@@ -46,7 +46,9 @@ def bind_local_model_response_reuse(executor, run_id):
         return
     if executor.execution_config[CONFIG_KEY] != frozen_policy():
         raise ProviderFailure("LOCAL_MODEL_REUSE_CONFIG_INVALID")
-    executor.store.replay_model_response = _AncestorResponses(executor.store, run_id).revalidate
+    replay = _AncestorResponses(executor.store, run_id)
+    executor.store.replay_model_response = replay.revalidate
+    executor.store.ancestor_paid_writing_units = frozenset(unit_id for node, unit_id in replay.by_unit if node == "N4")
 
 
 def _standard(state):

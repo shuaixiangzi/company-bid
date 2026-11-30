@@ -33,7 +33,8 @@ def _exercise_automatic_chain(tmp_path, monkeypatch, endpoint, model, structured
     table.cell(1, 0).text = "注册地址"
     table.cell(1, 2).text = "邮政编码"
     document.add_paragraph("第二章 技术与递交要求", "Heading 1")
-    document.add_paragraph("应编制检查、异常复测和记录移交方法。")
+    mixed_clause = "应编制检查、异常复测和记录移交方法，作业许可须核对原件。"
+    document.add_paragraph(mixed_clause if business_first else "应编制检查、异常复测和记录移交方法。")
     document.add_paragraph("应提供营业执照复印件。")
     document.add_paragraph("响应文件须在截止时间前上传。")
     document.save(tender)
@@ -158,16 +159,24 @@ def _exercise_automatic_chain(tmp_path, monkeypatch, endpoint, model, structured
         stage = validation["business_writing"]
         assert stage["response_scope"] == "business_first"
         assert stage["whole_bid_submission_status"] == "mandatory_technical_content_pending"
-        [technical_id] = stage["deferred_mandatory_requirement_refs"]
-        [issue_id] = stage["deferred_units"].values()
-        coverage = next(row for row in validation["requirement_coverage"] if row["requirement_id"] == technical_id)
-        assert coverage["status"] == "pending_manual"
-        assert coverage["technical_writing_status"] == "deferred_for_business_stage"
+        assert len(stage["deferred_mandatory_requirement_refs"]) == 1
+        [issue_id] = stage["business_conditions_pending"].values()
+        scoped = [row for row in validation["requirement_coverage"]
+                  if row["requirement_id"] in stage["deferred_mandatory_requirement_refs"]]
+        assert all(row["status"] == "pending_manual" and row["technical_writing_status"] == "deferred_for_business_stage"
+                   for row in scoped)
+        assert any(row["business_condition_status"] == "pending_review" for row in scoped
+                   if "business_condition_status" in row)
         paragraphs = "\n".join(p.text for p in output_doc.paragraphs)
         assert "技术正文暂缓编写" in paragraphs
         assert issue_id in paragraphs and "拟按对象编号检查" not in paragraphs
+        assert f"【采购条款待核 {issue_id}】" in paragraphs and mixed_clause in paragraphs
+        assert "来源定位" in paragraphs and "投标或履约阶段" in paragraphs
         checklist = Document(root / out["files"]["issues_docx"]["path"])
-        assert issue_id in "\n".join(node.text or "" for node in checklist.element.xpath(".//w:t"))
+        checklist_text = "\n".join(node.text or "" for node in checklist.element.xpath(".//w:t"))
+        assert issue_id in checklist_text and "投标或履约阶段" in checklist_text and "来源" in checklist_text
+        appendix = Document(root / out["files"]["review_appendix_docx"]["path"])
+        assert mixed_clause in "".join(node.text or "" for node in appendix.element.xpath(".//w:t"))
     child = executor.fork(rid, "N6")
     assert executor.resume(child)["status"] == "succeeded"
     assert len(calls) == n3_call_count + (not business_first) and file_sha256(artifact) == original_hash
