@@ -834,6 +834,7 @@ def _table_slot_index(section):
             continue
         table = block.table
         for row_number, row in enumerate(table.rows, 1):
+            row_blank = not any(re.sub(r"[\s\u3000]", "", cell.text) for cell in row)
             for column_number, (cell, label) in enumerate(zip(row, table.columns), 1):
                 if cell.issue_refs:
                     if re.fullmatch(r"(?:第\s*\d+\s*列|(?:原列\s*|col|C)\d+)", label, re.I):
@@ -847,7 +848,7 @@ def _table_slot_index(section):
                     for issue_id in cell.issue_refs:
                         result[issue_id].append({"table_id": table.table_id, "table_title": table.title,
                             "row": row_number + int(table.header_from_columns), "column": column_number, "field": label,
-                            "blank": not re.sub(r"[\s\u3000]", "", cell.text)})
+                            "blank": row_blank})
     return result
 
 
@@ -1968,7 +1969,10 @@ def performance_condition_report(package, material_review_report=None):
         hint_source = next((sources[ref] for ref in requirement.source_refs
                             if ref in sources and sources[ref].kind == "tender"), None)
         parsed = parse_conditions(requirement.text, subject_hint=_source_subject_hint(hint_source))
-        if not parsed["conditions"]:
+        # Only a clause with an explicit project-count condition produces a
+        # countable judgment; blank statistics tables and proof compilations
+        # may reference the real clause but never count by themselves.
+        if not any(condition["kind"] == "count" for condition in parsed["conditions"]):
             continue
         evaluations = []
         for key, entry in attachments.items():

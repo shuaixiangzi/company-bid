@@ -4039,50 +4039,97 @@ def _remove_issue_markers(document, issue_ids):
     return removed
 
 
-def _section_source_pairs(package, section):
-    """Frozen (path, sha256) identities behind one section's content."""
+def _locator_ordinal(source):
+    match = re.match(r"word/document\.xml/body/block\[(\d+)\]", source.locator or "")
+    return int(match.group(1)) if match else None
+
+
+def _source_identity(package, refs):
     sources = {source.source_id: source for source in package.sources}
-    refs = {ref for block in section.blocks for ref in getattr(block, "source_refs", ())}
-    return {(sources[ref].path, sources[ref].sha256) for ref in refs
-            if ref in sources and sources[ref].kind == "tender"}
+    return [(sources[ref].path, sources[ref].sha256, _locator_ordinal(sources[ref]))
+            for ref in refs if ref in sources and sources[ref].kind == "tender"]
 
 
-def _issue_source_pairs(package, issue):
-    sources = {source.source_id: source for source in package.sources}
-    requirements = {item.requirement_id: item for item in package.requirements}
-    refs = {ref for rid in issue.requirement_refs if rid in requirements
-            for ref in requirements[rid].source_refs}
-    return {(sources[ref].path, sources[ref].sha256) for ref in refs
-            if ref in sources and sources[ref].kind == "tender"}
+def _heading_chapter(path, ordinal):
+    """If the block is a Heading paragraph, return its chapter block range."""
+    from docx.text.paragraph import Paragraph
 
-
-def _fixed_cells(expected, actual):
-    """Compare only fixed cells; allow reflow and filled variable slots."""
-    expected_text = [re.sub(r"\s+", "", value) for value in expected if value and value.strip()]
-    if not expected_text:
+    if ordinal is None or not Path(path).exists():
         return None
-    actual_text = {re.sub(r"\s+", "", value) for row in actual for value in row if value and value.strip()}
-    matched = sum(value in actual_text for value in expected_text)
-    return matched if matched == len(expected_text) else None
+    document = Document(path)
+    body = document.element.body
+    if ordinal >= len(body) or body[ordinal].tag != qn("w:p"):
+        return None
+    paragraph = Paragraph(body[ordinal], document._body)
+    if paragraph.style is None or not paragraph.style.name.startswith("Heading"):
+        return None
+    stop = len(body)
+    for index in range(ordinal + 1, len(body)):
+        if body[index].tag != qn("w:p"):
+            continue
+        candidate = Paragraph(body[index], document._body)
+        if candidate.style is not None and candidate.style.name.startswith("Heading"):
+            stop = index
+            break
+    return ordinal, stop
 
 
-def _table_block_cells(spec):
-    fixed = []
-    for row in spec.rows:
-        for cell in row:
-            if cell.text.strip() and not cell.issue_refs and not cell.fact_refs:
-                fixed.append(cell.text)
-    return fixed
+def _fixed_rows_match(expected_rows, actual):
+    """Coordinate-wise fixed cells: transposing labels and values must fail."""
+    if len(expected_rows) != len(actual):
+        return None
+    if any(len(expect) != len(row) for expect, row in zip(expected_rows, actual)):
+        return None
+    matched = 0
+    for expect, row in zip(expected_rows, actual):
+        for column, value in enumerate(expect):
+            if not value or not value.strip():
+                continue
+            if _compact_text(value) != row[column]:
+                return None
+            matched += 1
+    return matched
+
+
+def _source_table_rows(package, refs):
+    """Read the original table grid from the frozen DOCX block, not the plan."""
+    sources = {source.source_id: source for source in package.sources}
+    for ref in refs:
+        source = sources.get(ref)
+        if source is None or source.path.suffix.lower() != ".docx" or not source.path.exists():
+            continue
+        if sha256(source.path.read_bytes()).hexdigest() != source.sha256:
+            continue
+        ordinal = _locator_ordinal(source)
+        if ordinal is None:
+            continue
+        document = Document(source.path)
+        body = document.element.body
+        if ordinal >= len(body) or body[ordinal].tag != qn("w:tbl"):
+            continue
+        rows = []
+        for row in body[ordinal].findall(qn("w:tr")):
+            cells = []
+            for cell in row.findall(qn("w:tc")):
+                cells.append("".join(node.text or "" for node in cell.iter(qn("w:t"))))
+            rows.append(cells)
+        if rows:
+            return rows
+    return None
+
+
+def _block_source_refs(block):
+    return list(getattr(block, "source_refs", ())) if block.kind != "table" else list(block.table.source_refs)
 
 
 def _reconcile_section_content_issues(package, document, path):
-    """Close only the section-format issue the saved Word actually answered.
+    """Bind the saved table to the target's source block and fixed cells.
 
-    Two opposite cases must stay distinguishable: a same-name table from
-    another source (same heading, shape and first column but different fixed
-    values or file hash) keeps the issue, while the target's own native table
-    or tab row paragraph closes it.  The match uses the target requirement's
-    frozen source identity plus its fixed cells, never the title alone.
+    The rendered table's own source cannot authorise itself: allowed sources
+    come from the target requirement and the section's non-table content.  When
+    the target source is a heading, the candidate block must lie inside that
+    chapter, which separates another chapter of the same file.  Fixed cells are
+    compared by coordinate so swapped labels and values keep the issue.
     """
     candidates = [issue for issue in package.issues
                   if issue.action.startswith("补充该章节原始格式") or issue.title == "指定章节内容待补"]
@@ -4101,47 +4148,53 @@ def _reconcile_section_content_issues(package, document, path):
             table["heading"] == heading or heading.startswith(table["heading"]) and len(table["heading"]) >= 6)]
         if not under:
             continue
-        target_pairs = _issue_source_pairs(package, issue)
-        # The requirement itself may be a format citation whose quoted source
-        # differs from the appendix statement; accept the section's own source
-        # only when it is the same file and hash as a cited tender source.
-        section_pairs = _section_source_pairs(package, section)
-        allowed = target_pairs | section_pairs
+        target_refs = [ref for rid in issue.requirement_refs if rid in requirements
+                       for ref in requirements[rid].source_refs]
+        target = _source_identity(package, target_refs)
+        section_refs = [ref for block in section.blocks if block.kind != "table"
+                        for ref in getattr(block, "source_refs", ())]
+        allowed = {(entry[0], entry[1]) for entry in [*target, *_source_identity(package, section_refs)]}
+        chapters = [bounds for entry in target if (bounds := _heading_chapter(entry[0], entry[2]))]
         for table in under:
             actual = [[_compact_text(cell) for cell in row] for row in table["rows"]]
             for other in package.sections:
-                pairs = _section_source_pairs(package, other)
-                if pairs and allowed and not (pairs & allowed):
-                    continue
-                expected_rows = _expected_form_rows(other)
-                matched = None
-                if expected_rows and len(expected_rows) == len(actual) and all(
-                        len(expect) == len(row) for expect, row in zip(expected_rows, actual)):
-                    fixed = [value for row in expected_rows for index, value in enumerate(row)
-                             if value.strip() and (index == 0 or (index < len(row) and row[index].strip()))]
-                    matched = _fixed_cells(fixed, actual)
-                if matched is None:
-                    for block in other.blocks:
-                        if block.kind != "table":
+                for block in other.blocks:
+                    if block.kind == "table":
+                        refs = list(block.table.source_refs)
+                        # Prefer the frozen source grid; when the source is not
+                        # a readable DOCX, the authenticated plan grid remains
+                        # the documented fallback.
+                        expected_rows = _source_table_rows(package, refs) or [
+                            [cell.text for cell in row] for row in block.table.rows]
+                    else:
+                        expected_rows = _expected_form_rows(other)
+                        refs = list(block.source_refs)
+                        if not expected_rows or block.kind != "paragraph":
                             continue
-                        fixed = _table_block_cells(block.table)
-                        matched = _fixed_cells(fixed, actual) if fixed else None
-                        if matched is not None:
-                            expected_rows = block.table.rows
-                            break
-                if matched is None or matched < 3:
-                    continue
-                resolved.add(issue.issue_id)
-                records.append({"issue_id": issue.issue_id, "section_id": section.section_id,
-                                "content_section_id": other.section_id, "heading": table["heading"],
-                                "row_count": len(actual), "column_count": len(actual[0]),
-                                "fixed_cells_checked": matched,
-                                "first_column_labels": [row[0] for row in actual]})
-                record_decision("N6", "section_content_saved_word", issue.issue_id, "resolved",
-                                "same_source_original_table_present", section_id=section.section_id,
-                                content_section_id=other.section_id, row_count=len(actual),
-                                column_count=len(actual[0]), fixed_cells_checked=matched, heading=table["heading"])
-                break
+                    identity = _source_identity(package, refs)
+                    if not identity or any((entry[0], entry[1]) not in allowed for entry in identity):
+                        continue
+                    if chapters:
+                        ordinals = {entry[2] for entry in identity if entry[2] is not None}
+                        if not any(bounds[0] <= ordinal < bounds[1] for bounds in chapters for ordinal in ordinals):
+                            continue
+                    matched = _fixed_rows_match(expected_rows, actual)
+                    if matched is None or matched < 3:
+                        continue
+                    resolved.add(issue.issue_id)
+                    records.append({"issue_id": issue.issue_id, "section_id": section.section_id,
+                                    "content_section_id": other.section_id, "heading": table["heading"],
+                                    "row_count": len(actual), "column_count": len(actual[0]),
+                                    "fixed_cells_checked": matched,
+                                    "first_column_labels": [row[0] for row in actual]})
+                    record_decision("N6", "section_content_saved_word", issue.issue_id, "resolved",
+                                    "same_source_original_table_present", section_id=section.section_id,
+                                    content_section_id=other.section_id, row_count=len(actual),
+                                    column_count=len(actual[0]), fixed_cells_checked=matched,
+                                    heading=table["heading"])
+                    break
+                if issue.issue_id in resolved:
+                    break
             if issue.issue_id in resolved:
                 break
         if issue.issue_id not in resolved:

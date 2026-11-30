@@ -35,7 +35,8 @@ _STATUS_LABELS = {SATISFIED: "已证实", INSUFFICIENT: "证据不足", CONFLICT
 # A whole preliminary-review or scoring table can mention "业绩" without being a
 # performance clause.  Such text is not parsed into business conditions.
 _NON_CLAUSE = re.compile(
-    r"初步评审|废标一览|评审因素\s*评审标准|资格审查标准\s*序号|符合性审查|"
+    r"初步评审|废标一览|评审因素\s*评审标准|评审项目\s*评审标准|形式评审标准|资格评审标准|"
+    r"响应性评审标准|资格审查标准\s*序号|符合性审查|"
     r"详细评分表\s*序号|评分因素\s*分值\s*评分标准"
 )
 _PERFORMANCE_TOPIC = re.compile(r"业绩|类似(?:项目|工程|合同)|同类(?:项目|工程|合同)|同类业绩|类似业绩")
@@ -58,7 +59,7 @@ _NOTICE_BASIS = re.compile(r"(?:或)?\s*(?:中标|成交|中选)通知书\s*(?:�
 _AT_LEAST_COUNT = re.compile(r"至少\s*(?:承担|具有|完成|提供|具备)?\s*(?:过|有)?\s*([一二两三四五六七八九十\d]+)\s*项")
 _SCORE_INCREMENT = re.compile(
     r"每\s*(?:额外)?\s*(?:增加|提供|多)\s*([一二两三四五六七八九十\d]+)\s*项[^。；;]{0,60}?得\s*(\d+(?:\.\d+)?)\s*分"
-    r"[^。；;]{0,40}?(?:最多|最高)\s*(?:得)?\s*(\d+(?:\.\d+)?)\s*分"
+    r"[^。；;]{0,40}?(?:最多|最高)\s*(?:得分|得)?\s*(\d+(?:\.\d+)?)\s*分"
 )
 _AMOUNT_MIN = re.compile(
     r"(?:单项|单个)?\s*(?:合同)?\s*金额\s*(?:不低于|不少于|不得低于|≥|大于等于|超过)\s*"
@@ -125,8 +126,13 @@ def performance_clause(text: str) -> bool:
         return False
     if _NON_CLAUSE.search(compact):
         return False
-    return bool(_PERIOD_SPAN.search(compact) or _AT_LEAST_COUNT.search(compact) or _AMOUNT_MIN.search(compact)
-                or re.search(r"业绩(?:证明|材料)|类似(?:项目|工程)业绩|同类(?:项目|工程)业绩", compact))
+    explicit = bool(_PERIOD_SPAN.search(compact) or _AT_LEAST_COUNT.search(compact) or _AMOUNT_MIN.search(compact))
+    if explicit:
+        return True
+    # A blank statistics table can carry the heading “业绩材料” without
+    # stating any condition; it is a form, not a countable requirement.
+    return bool(re.search(r"业绩(?:证明|材料)|类似(?:项目|工程)业绩|同类(?:项目|工程)业绩", compact)
+                and re.search(r"提供|提交|扫描件|复印件|时间以|不予认定|得分|评分", compact))
 
 
 def _clause_rows(text: str) -> list[tuple[str, str]]:
@@ -241,22 +247,22 @@ def _parse_clause(text: str, *, subject_hint: str | None = None,
                                "params": {"relative_years": count, "start": None, "basis": ["contract_signature"]},
                                "source_text": window.group(0)})
 
-    minimum = 1
-    if at_least := _AT_LEAST_COUNT.search(compact):
-        minimum = _number(at_least.group(1)) or 1
-    required_for_full = minimum
+    at_least = _AT_LEAST_COUNT.search(compact)
     score = _SCORE_INCREMENT.search(compact)
-    if score and (per := float(score.group(2))) > 0 and (top := float(score.group(3))) > 0:
-        step = _number(score.group(1)) or 1
-        required_for_full = max(minimum, minimum + int((top + per - 1e-9) // per) * step)
-    count_params = {"minimum": minimum, "required_for_full": required_for_full}
-    if score:
-        count_params.update(score_per_item=float(score.group(2)), max_score=float(score.group(3)))
-    conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "count",
-                       "label": f"可计入的独立项目数：至少 {minimum} 项" +
-                                (f"，满分需 {required_for_full} 项" if required_for_full > minimum else ""),
-                       "params": count_params,
-                       "source_text": (score.group(0) if score else at_least.group(0) if at_least else "至少1项")})
+    if at_least or score:
+        minimum = (_number(at_least.group(1)) if at_least else 1) or 1
+        required_for_full = minimum
+        if score and (per := float(score.group(2))) > 0 and (top := float(score.group(3))) > 0:
+            step = _number(score.group(1)) or 1
+            required_for_full = max(minimum, minimum + int((top + per - 1e-9) // per) * step)
+        count_params = {"minimum": minimum, "required_for_full": required_for_full}
+        if score:
+            count_params.update(score_per_item=float(score.group(2)), max_score=float(score.group(3)))
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "count",
+                           "label": f"可计入的独立项目数：至少 {minimum} 项" +
+                                    (f"，满分需 {required_for_full} 项" if required_for_full > minimum else ""),
+                           "params": count_params,
+                           "source_text": (score.group(0) if score else at_least.group(0))})
 
     if amount := _AMOUNT_MIN.search(compact):
         tail = compact[amount.end():amount.end() + 40]
@@ -280,6 +286,11 @@ def _parse_clause(text: str, *, subject_hint: str | None = None,
         conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "scope",
                            "label": "业务范围：" + "或".join(scope_terms),
                            "params": {"terms": scope_terms}, "source_text": "类似项目/同类项目"})
+
+    if reference := re.search(r"证明材料同[^。；;]{0,60}|详见[^。；;]{0,30}(?:公告|资格|业绩要求)[^。；;]{0,30}", compact):
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "reference",
+                           "label": "交叉引用：公告或资格业绩证明要求",
+                           "params": {"text": reference.group(0)[:80]}, "source_text": reference.group(0)})
 
     routes = _credential_options(compact)
     if routes["options"]:
@@ -544,6 +555,8 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
                 status, reason = CONFLICT, f"材料业务范围为保洁类，不属于本条要求的{'、'.join(terms)}。"
             else:
                 status, reason = INSUFFICIENT, "材料未载明与本条一致的业务范围。"
+        elif kind == "reference":
+            status, reason = SATISFIED, "本条明引公告或资格条款的业绩证明要求，按同一凭证路径核对。"
         elif kind == "credential":
             status, reason, evidence = _credential(condition, facts, pages)
         else:
