@@ -3,15 +3,28 @@ from __future__ import annotations
 
 import json
 import re
+from typing import NamedTuple
 
 
 _JSON_SPACE = r"[ \t\r\n]*"
-_EXTRA_STEPS_BRACE = re.compile(
-    rf'\}}{_JSON_SPACE}\]{_JSON_SPACE}\}}{_JSON_SPACE}\]{_JSON_SPACE},{_JSON_SPACE}"coverage"{_JSON_SPACE}:'
+_ARRAY_AND_SUBSECTION_END = re.compile(rf'{_JSON_SPACE}\]{_JSON_SPACE}\}}')
+_SUBSECTION_SUCCESSOR = re.compile(
+    rf'{_JSON_SPACE}(?:'
+    rf',{_JSON_SPACE}\{{{_JSON_SPACE}(?P<next_subsection>")'
+    rf'|\]{_JSON_SPACE}(?:,{_JSON_SPACE}(?P<next_member>")|\}}{_JSON_SPACE}\Z))'
 )
-_NEXT_SUBSECTION = re.compile(rf'\](,")\}}{_JSON_SPACE},{_JSON_SPACE}\{{{_JSON_SPACE}"\Z')
-_NEXT_TOP_LEVEL = re.compile(rf'\](,")\}}{_JSON_SPACE}\]{_JSON_SPACE},{_JSON_SPACE}"\Z')
+_MEMBER_COLON = re.compile(rf'{_JSON_SPACE}:')
+_DECODER = json.JSONDecoder()
+_SUBSECTION_TEXT_ARRAYS = ("paragraphs", "steps")
 _MAX_REPAIRS = 12  # At most one boundary per allowed proposal subsection.
+
+
+class _Repair(NamedTuple):
+    start: int
+    end: int
+    replacement: str
+    probe_at: int
+    next_subsection: bool
 
 
 def decode_writing_candidate(raw_content: str) -> dict:
@@ -25,39 +38,64 @@ def decode_writing_candidate(raw_content: str) -> dict:
     return candidate
 
 
-def _repair_at_error(text: str, error: json.JSONDecodeError) -> tuple[int, int, int, str] | None:
-    position = error.pos
-    if error.msg == "Expecting ',' delimiter" and _EXTRA_STEPS_BRACE.match(text, position):
-        return position, position + 1, position, "coverage"
-    if error.msg != "Expecting ':' delimiter":
+def _subsection_successor(text: str, position: int) -> tuple[bool, int | None] | None:
+    """Recognize a sibling object, a top-level member or the complete document end."""
+    match = _SUBSECTION_SUCCESSOR.match(text, position)
+    if match is None:
         return None
-    for pattern, following_key in ((_NEXT_SUBSECTION, "heading"), (_NEXT_TOP_LEVEL, "proposed_tables")):
-        if not text.startswith(f'{following_key}"', position):
-            continue
-        if match := pattern.search(text, 0, position):
-            start, end = match.span(1)
-            return start, end, start - 1, following_key
+    if match.lastgroup is None:
+        return False, None
+    quote_at = match.start(match.lastgroup)
+    try:
+        _, key_end = _DECODER.raw_decode(text, quote_at)
+    except json.JSONDecodeError:
+        return None
+    if not _MEMBER_COLON.match(text, key_end):
+        return None
+    return match.lastgroup == "next_subsection", quote_at
+
+
+def _repair_at_error(text: str, error: json.JSONDecodeError) -> _Repair | None:
+    position = error.pos
+    if error.msg == "Expecting ',' delimiter" and text.startswith("}", position):
+        # If the next tokens already close both the array and its subsection,
+        # the initial brace is redundant. Otherwise test that brace as the
+        # real subsection close, with the square bracket missing before it.
+        end = _ARRAY_AND_SUBSECTION_END.match(text, position + 1)
+        if end and (successor := _subsection_successor(text, end.end())) is not None:
+            return _Repair(position, position + 1, "", position, successor[0])
+        if (successor := _subsection_successor(text, position + 1)) is not None:
+            return _Repair(position, position, "]", position, successor[0])
+    if error.msg in {"Expecting ':' delimiter", "Invalid control character at"}:
+        # The stray quote starts a member name that runs into the next key,
+        # or into formatting whitespace between the two members.
+        bracket = text.rfind('],"}', 0, position)
+        if bracket != -1 and (successor := _subsection_successor(text, bracket + 4)) is not None:
+            next_subsection, quote_at = successor
+            if quote_at is not None:
+                reached_key = error.msg == "Expecting ':' delimiter" and quote_at + 1 == position
+                met_whitespace = (error.msg == "Invalid control character at"
+                                  and bracket + 4 <= position < quote_at and text[position] in "\t\r\n")
+                if reached_key or met_whitespace:
+                    return _Repair(bracket + 1, bracket + 3, "", bracket, next_subsection)
     return None
 
 
 def _recover_subsection_boundaries(text: str, original_error: json.JSONDecodeError) -> dict:
     error = original_error
-    boundaries: list[tuple[int, str]] = []
+    boundaries: list[tuple[int, bool]] = []
     while len(boundaries) < _MAX_REPAIRS:
         repair = _repair_at_error(text, error)
-        if repair is None:
+        if repair is None or (boundaries and repair.probe_at <= boundaries[-1][0]):
             break
-        start, end, probe_at, following_key = repair
-        if boundaries and probe_at <= boundaries[-1][0]:
-            break
-        boundaries.append((probe_at, following_key))
-        text = text[:start] + text[end:]
+        boundaries.append((repair.probe_at, repair.next_subsection))
+        text = text[:repair.start] + repair.replacement + text[repair.end:]
         try:
             candidate = json.loads(text)
         except json.JSONDecodeError as next_error:
             error = next_error
             continue
-        if isinstance(candidate, dict) and _proves_steps_boundaries(text, boundaries, candidate):
+        if isinstance(candidate, dict) and _proves_text_array_boundaries(text, boundaries, candidate):
             return candidate
         break
     raise original_error from None
@@ -74,9 +112,9 @@ def _reject_non_json_constant(_value: str) -> None:
     raise ValueError("Non-JSON constant in damaged writing response")
 
 
-def _proves_steps_boundaries(text: str, boundaries: list[tuple[int, str]], candidate: dict) -> bool:
-    # Add a temporary last step exactly at each repaired boundary. Parsing this
-    # second copy proves the edit's location without scanning or changing strings.
+def _proves_text_array_boundaries(text: str, boundaries: list[tuple[int, bool]], candidate: dict) -> bool:
+    # Add a temporary last string at each repaired boundary. Parsing this second copy
+    # proves the path and checks that all original JSON values are unchanged.
     markers = {f"\0writing-boundary-probe-{index}": boundary for index, boundary in enumerate(boundaries)}
     for marker, (position, _) in reversed(markers.items()):
         text = text[:position] + "," + json.dumps(marker) + text[position:]
@@ -89,21 +127,21 @@ def _proves_steps_boundaries(text: str, boundaries: list[tuple[int, str]], candi
         return False
     seen = set()
     for index, subsection in enumerate(subsections):
-        steps = subsection.get("steps") if isinstance(subsection, dict) else None
-        if not isinstance(steps, list) or not steps or not isinstance(steps[-1], str):
+        if not isinstance(subsection, dict):
             continue
-        marker = steps[-1]
-        if marker not in markers:
-            continue
-        _, following_key = markers[marker]
-        if marker in seen or len(steps) < 2 or not all(isinstance(step, str) for step in steps):
-            return False
-        if following_key == "heading":
-            successor = subsections[index + 1] if index + 1 < len(subsections) else None
-            if not isinstance(successor, dict) or not isinstance(successor.get("heading"), str):
+        for field in _SUBSECTION_TEXT_ARRAYS:
+            values = subsection.get(field)
+            if not isinstance(values, list) or not values or not isinstance(values[-1], str):
+                continue
+            marker = values[-1]
+            if marker not in markers:
+                continue
+            _, next_subsection = markers[marker]
+            if marker in seen or len(values) < 2 or not all(isinstance(value, str) for value in values):
                 return False
-        elif index != len(subsections) - 1 or not isinstance(annotated.get(following_key), list):
-            return False
-        seen.add(marker)
-        steps.pop()
+            has_successor = index + 1 < len(subsections)
+            if next_subsection != has_successor or (has_successor and not isinstance(subsections[index + 1], dict)):
+                return False
+            seen.add(marker)
+            values.pop()
     return seen == markers.keys() and annotated == candidate
