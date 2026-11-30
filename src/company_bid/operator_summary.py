@@ -1228,6 +1228,8 @@ def _named_bid_obligations(sentences, pattern, target_key):
 
 
 def _business_destinations(sections, sentences):
+    from .response_outline import format_key
+
     forms = list(dict.fromkeys(match[0] for sentence in sentences for match in _QUOTE_FORM_TARGET.finditer(sentence)))
     targets = []
     for form in forms:
@@ -1240,6 +1242,11 @@ def _business_destinations(sections, sentences):
                 targets.append(section.title)
             targets.extend(block.table.title for block in section.blocks
                            if block.kind == "table" and _PRICE_FORM.fullmatch(_form_title(block.table.title)))
+    # The issuer may name a letter and the frozen bid may place the related
+    # price table in its own section. Preserve both sides of that handoff.
+    for section in sections:
+        if _PRICE_FORM.fullmatch(format_key(section.title)) and section.title not in targets:
+            targets.append(f"本次主稿《{section.title}》")
     return tuple(dict.fromkeys(targets)) or ("招标原件指定的报价表或报价附件",)
 
 

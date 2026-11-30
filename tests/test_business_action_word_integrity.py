@@ -88,3 +88,14 @@ def test_form_labels_and_explicit_cross_document_obligations_have_distinct_decis
     assert [item.fields for item in actions] == [("接口说明", "数据字典")]
     assert [(item["subject"], item["outcome"]) for item in decisions
             if item["rule"] == "business_action_projection"] == [("R-1", "not_projected"), ("R-2", "projected")]
+
+
+def test_quotation_handoff_names_issuer_form_and_related_bid_section(tmp_path):
+    from company_bid.operator_summary import project_business_actions
+    from test_operator_summary import _package
+
+    package = _package(tmp_path,
+        ("投标函的报价应列明含税价格和增值税税额。", "commercial", "table", "五、开标一览表"))
+    action, = project_business_actions(package)
+    assert any("投标函" in label for label in action.destinations)
+    assert "本次主稿《五、开标一览表》" in action.destinations
