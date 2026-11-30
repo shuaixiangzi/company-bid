@@ -850,7 +850,9 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         if config.get("provider", {}).get("mode") == "diagnostic_writing_commitment_partition" else ())
     review_versions = ("project_review.py", "project_questions.py", "project_answers.py")
     nodes = [NodeSpec("N0", version(*shared), freeze, config_keys=()),
-             NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_generation.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "business_writing.py", *commitment_versions),
+             NodeSpec("N4", version(*shared, *review_versions, "provider.py", "writing_prompt.py", "writing_generation.py",
+                                    "writing_response_json.py", "writing_response_capture.py", "writing_replay.py",
+                                    "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "business_writing.py", *commitment_versions),
                       draft, config_keys=("provider", "project_answer_snapshot", "writing") + writing_replay_keys),
              NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", "business_writing.py", *commitment_versions), check,
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "project_answer_snapshot", "writing")),

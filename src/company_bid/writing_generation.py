@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import Field, JsonValue, ValidationError
 
 from .models import ProposalContent, WritingTask
-from .provider import ChatProposalProvider, validate_writing_context
+from .provider import ChatProposalProvider, ProviderFailure, validate_writing_context
 from .writing_prompt import WRITING_COVERAGE_PROMPT, WRITING_COVERAGE_PROMPT_VERSION
 
 
@@ -289,9 +289,18 @@ class WritingProposalProvider(ChatProposalProvider):
         def validate(value):
             return validate_writing_candidate(value, task).model_dump(mode="json")
 
-        result = self.generate_json(ctx, writing_payload(section, requirements),
-                                    unit_id=section.get("section_id"), prompt_version=WRITING_COVERAGE_PROMPT_VERSION,
-                                    system_prompt=WRITING_COVERAGE_PROMPT, validate=validate, task_type="writing")
+        unit_id = section.get("section_id")
+        try:
+            result = self.generate_json(ctx, writing_payload(section, requirements),
+                                        unit_id=unit_id, prompt_version=WRITING_COVERAGE_PROMPT_VERSION,
+                                        system_prompt=WRITING_COVERAGE_PROMPT, validate=validate, task_type="writing")
+        except ProviderFailure as error:
+            if (error.error_code != "PROVIDER_SCHEMA_INVALID" or self.config.max_json_syntax_retries != 0
+                    or self.config.max_attempts != 1 or ctx.node_key != "N4"
+                    or ctx.execution_config.get("writing", {}).get("response_scope") != "business_first"):
+                raise
+            from .writing_response_capture import revalidate_current_writing_response
+            result = revalidate_current_writing_response(ctx, unit_id, validate)
         proposal, revisions = reconcile_scoring_proof(WritingProposal.model_validate(result),
                                                        scoring_proof_exemptions(requirements))
         if revisions:

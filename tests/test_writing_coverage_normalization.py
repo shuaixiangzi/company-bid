@@ -19,7 +19,8 @@ def claim(item_index, paragraphs=None, steps=None):
     return {"item_index": item_index, "paragraph_indices": paragraphs or [], "step_indices": steps or []}
 
 
-def run_writer(tmp_path, monkeypatch, must_cover, candidate, *, finish_reason="stop", raw_content=None):
+def run_writer(tmp_path, monkeypatch, must_cover, candidate, *, finish_reason="stop", raw_content=None,
+               business_first=False):
     monkeypatch.setenv("WRITING_COVERAGE_TEST_KEY", "writing-coverage-test-token")
     request = []
     content = json.dumps(candidate, ensure_ascii=False) if raw_content is None else raw_content
@@ -48,13 +49,43 @@ def run_writer(tmp_path, monkeypatch, must_cover, candidate, *, finish_reason="s
     }
 
     def write(ctx, _):
+        if business_first:
+            return ctx.run_unit(section["section_id"], section,
+                                lambda: provider.generate(ctx, section, []).model_dump(mode="json"))
         return provider.generate(ctx, section, []).model_dump(mode="json")
 
-    executor = Executor(tmp_path, [NodeSpec("N4", "writing-coverage-regression", write)], {"debug_capture": True})
+    config = {"debug_capture": True}
+    if business_first:
+        config["writing"] = {"response_scope": "business_first"}
+    executor = Executor(tmp_path, [NodeSpec("N4", "writing-coverage-regression", write)], config)
     run_id = executor.create_run({})
     result = executor.execute(run_id)
     assert len(request) == 1
     return executor, run_id, result, request[0]
+
+
+@pytest.mark.parametrize("changed,expected", [("extra_closer", "succeeded"), ("truncated", "failed"),
+                                              ("invalid_field", "failed")])
+def test_business_writer_keeps_the_original_call_and_authenticates_syntax_recovery(tmp_path, monkeypatch, changed, expected):
+    entry = {"heading": "检查记录", "paragraphs": ["记录检查范围。"], "steps": ["复核原件。"]}
+    candidate = {**BODY, "subsections": [entry], "coverage": [claim(0, [0])]}
+    raw = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+    if changed == "extra_closer":
+        raw = raw.replace('"复核原件。"]', '"复核原件。"}]')
+    elif changed == "truncated":
+        raw = raw[:-4]
+    else:
+        raw = json.dumps({**candidate, "extra_field": "invalid"})
+    executor, run_id, result, _ = run_writer(tmp_path, monkeypatch, ["检查"], candidate,
+                                              raw_content=raw, business_first=True)
+    assert result["status"] == expected
+    events = [json.loads(line) for line in (executor.store.run_dir(run_id) / "events.jsonl").read_bytes().splitlines()]
+    assert sum(event["event"] == "call.failed" for event in events) == 1
+    assert sum(event["event"] == "candidate.revalidated" for event in events) == (expected == "succeeded")
+    if expected == "succeeded":
+        output = executor.output(run_id, "N4")
+        assert output["subsections"] == [entry]
+        assert output["coverage"] == candidate["coverage"]
 
 
 def assert_body_and_evidence(output, raw_coverage, status):
