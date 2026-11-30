@@ -129,6 +129,44 @@ def test_conflicting_title_role_holder_unrelated_image_and_unbound_proofs_stay_p
     assert "待核" in table.cell(1, 2).text
 
 
+@pytest.mark.parametrize("case", ["matched", "direct", "different_grade", "different_origin", "tampered_quote", "two_scans",
+                                  "other_holder", "other_discipline", "unbound", "negated_clause"])
+def test_qualification_index_bridges_same_tender_clause_to_mounted_scan(tmp_path, case):
+    text = "资质要求：投标人应具备机电检修二级及以上资质。（提供证书扫描件）"
+    clause = "3.4 资质要求：投标人须具有机电检修贰级以上资质（提交原件扫描件）。"
+    if case == "different_grade":
+        clause = clause.replace("贰级", "壹级")
+    elif case == "other_discipline":
+        clause = clause.replace("机电检修", "设备检测")
+    elif case == "negated_clause":
+        clause = clause.replace("须具有", "不要求具有")
+    criteria = {"requirement_id": "R", "category": "commercial", "evaluation_category": "preliminary",
+                "text": text, "source_refs": ["tender"]}
+    evidence = {"requirement_id": "QUAL", "category": "qualification", "response_mode": "attachment",
+                "mandatory": True, "text": clause, "source_refs": ["tender"]}
+    other = {"requirement_id": "OTHER", "category": "procedure", "text": "其它手续按原件办理。", "source_refs": ["tender"]}
+    pages = [_proof(tmp_path, "CERT", "机电检修资质证书"), _proof(tmp_path, "REG", "营业执照")]
+    if case == "two_scans":
+        pages.append(_proof(tmp_path, "SECOND", "机电检修资质证书"))
+    for source, attachment in pages:
+        attachment["requirement_refs"] = [{"unbound": "OTHER", "direct": "R"}.get(case, "QUAL")]
+        if case == "other_holder":
+            source["library_summary"] += " | 持证单位：另一个持证主体"
+    package = _package(tmp_path, pages, requirements=[criteria, evidence, other]).model_dump(mode="json")
+    original = next(s for s in package["sources"] if s["source_id"] == "tender")
+    for index, value in enumerate((text, clause)):
+        path = "other.docx" if index and case == "different_origin" else "purchase.docx"
+        digest = sha256(value.encode()).hexdigest() if not (index and case == "tampered_quote") else "0" * 64
+        ref = f"origin-{index}"
+        package["sources"].append({**original, "source_id": ref, "provenance": "original", "synthetic": False,
+                                   "path": str(tmp_path / path), "locator": f"block[{index}]; quote_sha256={digest}"})
+        package["requirements"][index]["source_refs"] = [ref]
+    document = _render_bid(DocumentPackage.model_validate(package))
+    (table,) = document.tables
+    assert _page_targets(document, table.cell(1, 3)) == (["CERT"] if case in {"matched", "direct"} else [])
+    assert "待核" in table.cell(1, 2).text
+
+
 def test_group_index_links_to_each_mounted_audit_and_performance_page(tmp_path):
     requirement = {"requirement_id": "R", "category": "qualification", "evaluation_category": "preliminary",
                    "source_refs": ["tender"], "text":

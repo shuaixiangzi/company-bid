@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from docx.text.paragraph import Paragraph
 
 from .models import Attachment
+from .review_index_targets import quoted_tender_origins
 
 
 _LEGAL_PROOF = re.compile(r"营业执照|事业单位法人证书")
@@ -18,6 +19,12 @@ _EXACT_FINANCIAL_PROOF = {"财务审计报告", "审计报告", "资产负债表
 _OTHER_ENTITY = re.compile(r"联合体|分包|制造商|生产厂家|供应商之外|项目经理|负责人|法定代表人|从业人员|项目组人员|人员(?:资格|资质|证书|要求)")
 _NON_PROOF = re.compile(r"样[张表例稿]|示例|模板|目录|(?:申请|续期)(?:申报|说明|材料|表)|(?:证书|证照)(?:清单|截图示例)")
 _LEVEL = re.compile(r"(?:特|[一二三四壹贰叁肆甲乙丙丁])级")
+_QUALIFICATION_FACTOR = re.compile(r"(?:(?:企业|投标人|响应人|供应商)(?:的)?)?资质(?:要求|条件|证明)?")
+_QUALIFICATION_CLAUSE = re.compile(
+    r"(?:^|[:：])(?:投标人|响应人|应答人|供应商|企业)(?:必须|应当|应|须|需)?(?:具有|具备|持有)"
+    r"(?:有效的?)?(?P<title>[\u4e00-\u9fffA-Za-z0-9·-]{2,45}?)(?P<grade>特|[一二三四壹贰叁肆甲乙丙丁])级"
+    r"(?P<bound>(?:及|或)?以上|(?:及|或)?以下)?(?:的)?资质(?:证书)?(?=[。(（,，；;]|$)")
+_GRADE_NUMERALS = str.maketrans("壹贰叁肆", "一二三四")
 _NEGATED = re.compile(r"无需|无须|不必|不用|可免|豁免|免(?:于|予)?(?:交|附|提交|提供)|可不|不需要|不具有|"
                       r"未(?:取得|获得?|持有|附|提交|提供)|不(?:要求|得)(?:具有|持有|提交|提供|附)")
 _PERFORMANCE_FACTOR = re.compile(r"(?:(?:投标单位|投标人|响应人|供应商|企业|公司|类似项目)的?)?业绩(?:要求|情况|证明|材料|评分)?")
@@ -59,7 +66,8 @@ def requires_mounted_company_proof(factors, details):
             r"(?:核对|比对|核查)(?:(?:投标人|响应人|供应商)?主体(?:信息|名称)|(?:投标人|响应人|供应商)名称)(?:一致性)?[。.]?",
             _key(detail)) for _, detail in details):
         return False  # the row asks for the company identity entry
-    return bool(_LEGAL_PROOF.fullmatch(factor) or _SYSTEM_PROOF.fullmatch(factor) or
+    return bool((_QUALIFICATION_FACTOR.fullmatch(factor) and any(_qualification_clause(text) for _, text in details))
+                or _LEGAL_PROOF.fullmatch(factor) or _SYSTEM_PROOF.fullmatch(factor) or
                 _CERTIFICATE.fullmatch(factor) or factor in _EXACT_FINANCIAL_PROOF or
                 (_OTHER_ENTITY.search(factor) or _NEGATED.search(factor)) and _LEGAL_PROOF.search(factor))
 
@@ -118,12 +126,48 @@ def _requested(name, factor, criteria, level):
     return bool(re.search(prefix + pattern, criteria))
 
 
-def mounted_company_proofs(factors, row_sources, mounted, sources, company_name):
+def _qualification_clause(text):
+    text = _key(text)
+    if _OTHER_ENTITY.search(text) or _NEGATED.search(text) or len(_LEVEL.findall(text)) != 1:
+        return None
+    match = _QUALIFICATION_CLAUSE.search(text)
+    if not match:
+        return None
+    return (match["title"], match["grade"].translate(_GRADE_NUMERALS),
+            (match["bound"] or "").lstrip("及或"))
+
+
+def qualification_bindings(factors, row_sources, requirements, sources):
+    """Bridge an evaluation row to its independently quoted qualification clause in the same tender."""
+    if not _QUALIFICATION_FACTOR.fullmatch(_key("".join(factors))) or not row_sources:
+        return {}
+    demands = {_qualification_clause(text) for _, text in row_sources}
+    if len(demands) != 1 or not (demand := demands.pop()):
+        return {}
+    origins = set()
+    for rid, _ in row_sources:
+        req = requirements[rid]
+        row_origins = quoted_tender_origins(req.text, req.source_refs, sources)
+        if len(row_origins) != 1:
+            return {}
+        origins.update(row_origins)
+    if len(origins) != 1:
+        return {}
+    bindings = {rid for rid, _ in row_sources}
+    bindings.update(req.requirement_id for req in requirements.values()
+                    if req.mandatory and req.category == "qualification" and req.response_mode == "attachment"
+                    and _qualification_clause(req.text) == demand
+                    and quoted_tender_origins(req.text, req.source_refs, sources) == origins)
+    return dict.fromkeys(bindings, demand[0] + "资质证书")
+
+
+def mounted_company_proofs(factors, row_sources, mounted, sources, company_name, *, qualification_rules=None):
     """Return the mounted pages whose document types and association are established.
 
     The selector gives a location only. Validity, coverage, eligibility and score
     are outside this operation. A historical company-library scan additionally
-    requires a direct binding to the evaluated requirement and a named page role.
+    requires a named page role and a binding to the row or its authenticated
+    qualification clause. The grade stated on a certificate is never scored here.
     """
     factor = _key("".join(factors))
     if _OTHER_ENTITY.search(factor) or re.fullmatch(
@@ -161,7 +205,9 @@ def mounted_company_proofs(factors, row_sources, mounted, sources, company_name)
             level = level if _LEVEL.fullmatch(level) else ""
             applicable = [criteria for req, criteria in texts if req in attachment.requirement_refs or
                           not archived and _LEGAL_PROOF.fullmatch(name)]
-            if not any(_requested(name, factor, criteria, level) for criteria in applicable):
+            qualification_match = qualification_rules and any(
+                qualification_rules.get(rid) == name for rid in attachment.requirement_refs)
+            if not qualification_match and not any(_requested(name, factor, criteria, level) for criteria in applicable):
                 break
         else:
             matches.setdefault(name, {})[attachment.attachment_id] = paragraph

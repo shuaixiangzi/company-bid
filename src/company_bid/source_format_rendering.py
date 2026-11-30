@@ -928,6 +928,403 @@ def platform_form_display_sections(package, forms):
     return {section_id: forms[0] for section_id, forms in matches.items() if len(forms) == 1}
 
 
+_RESPONSE_LETTER = re.compile(r"(?:投标|响应|应答)函(?:及(?:投标|响应|应答)函附录)?")
+_RESPONSE_APPENDIX = re.compile(r"(?:投标|响应|应答)函附录")
+_DEVIATION_FORM = re.compile(r"(?:商务|合同)(?:条款|响应)?(?:偏离|偏差)(?:对照)?表")
+_DURATION_LABEL = r"(?:计划|总|建设|施工|工程)?工期"
+_VALIDITY_LABEL = r"(?:投标|响应|应答)(?:文件)?有效期"
+_DAYS = r"日历[日天]|[日天]"
+_ORDINAL_TERM = r"(?:\d+(?:\.\d+)*[.、]?)?"
+_DURATION_VALUE = re.compile(rf"(?P<days>[1-9]\d{{0,3}})(?:个)?(?:{_DAYS})[。.]?")
+_DURATION_LINE = re.compile(rf"{_ORDINAL_TERM}{_DURATION_LABEL}(?:要求)?(?:应为|为|[:：])(?P<value>.*)")
+_VALIDITY_LINE = re.compile(rf"{_ORDINAL_TERM}(?P<default>除[^,，。]{{2,35}}前附表另有规定外[,，])?"
+                            rf"{_VALIDITY_LABEL}(?:应为|为|[:：])(?P<value>.*)")
+_SUBMISSION_DEADLINE = (r"(?:(?:招标|采购)文件规定的)?(?:递交|提交)?(?:投标|响应|应答)(?:文件)?"
+                        r"(?:的)?(?:递交|提交)?(?:的)?截止(?:日(?:期)?|时间|时点)?")
+_VALIDITY_VALUE = re.compile(rf"(?:自|从){_SUBMISSION_DEADLINE}(?:之)?(?:起|开始计算)[,，]?"
+                             rf"(?P<days>[1-9]\d{{0,3}})(?:个)?(?:{_DAYS})[。.]?")
+_VALIDITY_VALUE_REVERSED = re.compile(rf"(?P<days>[1-9]\d{{0,3}})(?:个)?(?:{_DAYS})[,，]?"
+                                      rf"(?:自|从){_SUBMISSION_DEADLINE}(?:之)?(?:日起|起算|起|开始计算)[。.]?")
+_LETTER_DURATION_SLOT = re.compile(rf"(?:^|[，,；;])\s*{_DURATION_LABEL}(?:为|[：:])?"
+                                   rf"(?P<blank>[ \t　_＿]+)(?P<unit>{_DAYS})(?=[，,。；;.\s]|$)")
+_LETTER_VALIDITY_SLOT = re.compile(rf"(?:^|[，,；;])(?:\d+[.．、]\s*)?(?:我方)?(?:承诺)?(?:在)?"
+                                   rf"{_VALIDITY_LABEL}(?:为|[：:])?\s*?"
+                                   rf"(?P<blank>[ \t　_＿]+)(?P<unit>{_DAYS})(?=内|[，,。；;.\s]|$)")
+_DOCX_FORM_LINE = re.compile(r"(word/document\.xml/body/(?:block\[\d+\]/sdt/)*block\[\d+\]); "
+                             r"basis=native_block_text_v1; chars\[0:(\d+)\]; quote_sha256=([a-f0-9]{64})")
+_DOCX_FORM_GRID = re.compile(r"(word/document\.xml/body/(?:block\[\d+\]/sdt/)*block\[\d+\]); "
+                             r"basis=table_rows_tsv_v1; chars\[0:(\d+)\]; quote_sha256=([a-f0-9]{64}); "
+                             r"cells=(r\d+c\d+(?:,r\d+c\d+)*)")
+_DOCX_FORM_RANGE = re.compile(r"(word/document\.xml/body/block\[\d+\]); basis=consecutive_blocks_lf_v1; "
+                              r"chars\[0:(\d+)\]; quote_sha256=([a-f0-9]{64}); "
+                              r"through=(word/document\.xml/body/block\[\d+\]); blocks=[a-z0-9,-]+")
+_COVER_PLACEHOLDER = re.compile(r"(?:[＊*]{2,}|[xXＸｘ×]{2,}|[＿_]{2,})\s*(?:工程项目|项目|工程)")
+_DOCX_CHAPTER = re.compile(r"^第[一二三四五六七八九十百\d]+[章节](.+)$")
+_FRONT_TABLE_TITLE = re.compile(r"(?:投标人|响应人|供应商|应答人)须知前附表")
+_FRONT_TABLE_HEADINGS = {"条款号", "条目号", "条款编号", "条款名称", "条款内容", "编列内容", "编列内容及要求", "内容"}
+_IDENTITY_SLOT = re.compile(r"(?:^|(?<=[ \t　，,；;]))(?P<label>(?:采购|招标)?项目名称|工程名称|"
+                            r"(?:项目|采购|招标|询比|询价|文件|采购文件|招标文件)编号)\s*[：:]\s*"
+                            r"(?P<blank>[_＿]{2,})(?=\s|[，,；;]|$)")
+_DECLARANT = re.compile(r"^\s*(?P<blank>(?:[_＿]{2,}\s*)?[（(](?:响应人|投标人|供应商|应答人)(?:名称|全称)?[）)])"
+                        r"\s*(?:已|现)?(?:认真|仔细|充分)?(?:阅读|审阅|研读|研究|了解|确认)")
+_TERM_AMENDMENT_SOURCE = re.compile(r"(?:澄清|补遗|更正|变更|答疑)(?:公告|通知|文件|说明|函|纪要)|第[一二三四五六七八九十\d]+号补遗")
+
+
+def _form_key(text):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+
+
+def _quote_identity(text, length, digest):
+    return len(text) == int(length) and sha256(text.encode()).hexdigest() == digest
+
+
+def _original_document(source):
+    from io import BytesIO
+
+    raw = source[0].read_bytes()
+    if sha256(raw).hexdigest() == source[1]:
+        return BytesIO(raw)
+    return None
+
+
+def _docx_original_form_blocks(raw):
+    from docx import Document
+    from docx.text.paragraph import Paragraph
+
+    from .reading import _docx_specs
+
+    document = Document(raw)
+    return {loc: (element, part, Paragraph(element, part).text.strip() if element.tag == qn("w:p") else "")
+            for element, part, loc, _ in _docx_specs(document) if loc.startswith("word/document.xml/body/")}
+
+
+def _docx_original_form_grid(blocks, locator, original):
+    from .reading import SourceDocument, _docx_table
+
+    element, part, _ = blocks[locator]
+    if element.tag != qn("w:tbl"):
+        return None
+    source = SourceDocument(source_id="issuer-form", path=original[0], sha256=original[1], role="tender", title="Issuer form")
+    entries, requests, unread = _docx_table(source, element, part, locator)
+    return entries[0] if len(entries) == 1 and not requests and not unread else None
+
+
+def _docx_issuer_terms(blocks, original, refs):
+    """Use exact values in issuer notices and instructions, with front-table priority checked."""
+    seen = {"work_duration": [], "response_validity": []}
+    chapter, front = "", False
+    front_unread = False
+    form_started = False
+    cover_lines = set()
+    disqualified = False
+    for locator, (node, _, text) in blocks.items():
+        if not text and node.tag != qn("w:tbl"):
+            continue
+        line = _form_key(text)
+        chapter_match = _DOCX_CHAPTER.fullmatch(line) if not re.search(r"\t\s*\d+$", text) else None
+        if chapter_match:
+            chapter, front = chapter_match[1], False
+            if re.fullmatch(r"(?:投标|响应|应答)(?:文件)?格式", chapter):
+                form_started = True
+                break
+            continue
+        if not chapter and text:
+            cover_lines.add(text)
+        notice = bool(re.fullmatch(r"(?:公开)?(?:招标|采购|询比采购|询比|询价|磋商)公告|投标邀请书", chapter))
+        instructions = bool(re.fullmatch(r"(?:投标人|响应人|供应商|应答人)须知", chapter))
+        if (notice or instructions) and _TERM_REVISION_OR_LOT.search(line):
+            disqualified = True
+        if instructions and _FRONT_TABLE_TITLE.fullmatch(line):
+            front = True
+            continue
+        if front and text and re.match(r"^\d+(?:\.\d+)*[.、]?[^\d]", line):
+            front = False
+        if front and node.tag == qn("w:tbl"):
+            grid = _docx_original_form_grid(blocks, locator, original)
+            if grid is None:
+                front_unread = True
+                continue
+            for index, row in enumerate(grid.rows):
+                labels = [_form_key(cell) for cell in row]
+                if len(labels) < 2 or set(labels) & _FRONT_TABLE_HEADINGS:
+                    continue
+                for field, label in (("work_duration", _DURATION_LABEL), ("response_validity", _VALIDITY_LABEL)):
+                    positions = [c for c, name in enumerate(labels[:-1]) if re.fullmatch(label, name.rstrip(":："))]
+                    if len(positions) == 1:
+                        column = positions[0] + 1
+                        seen[field].append((labels[column], f"{locator}/row[{index}]/cell[{column}]", "front"))
+                    elif positions:
+                        seen[field].append(("", f"{locator}/row[{index}]", "front"))
+            continue
+        if notice or instructions:
+            if match := _DURATION_LINE.fullmatch(line):
+                seen["work_duration"].append((match["value"], locator, "rule"))
+            if instructions and (match := _VALIDITY_LINE.fullmatch(line)):
+                seen["response_validity"].append((match["value"], locator, "default" if match["default"] else "rule"))
+
+    values, evidence = {}, {}
+    if disqualified or front_unread or not form_started:
+        return values, evidence, cover_lines
+    for field, rows in seen.items():
+        parse = _DURATION_VALUE.fullmatch if field == "work_duration" else (
+            lambda value: _VALIDITY_VALUE.fullmatch(value) or _VALIDITY_VALUE_REVERSED.fullmatch(value))
+        matches = [parse(value) for value, _, _ in rows]
+        rules = {rule for _, _, rule in rows}
+        if not rows or any(match is None for match in matches) or "default" in rules and "front" not in rules:
+            continue
+        days = {match["days"] for match in matches}
+        if len(days) == 1:
+            values[field] = next(iter(days))
+            evidence[field] = {"status": "unique_authenticated_value", "source_refs": refs,
+                               "source_locators": [loc for _, loc, _ in rows], "source_sha256": original[1],
+                               "basis": "issuer_front_table_and_instructions" if any(rule == "front" for _, _, rule in rows)
+                               else "issuer_announcement_or_instructions"}
+    return values, evidence, cover_lines
+
+
+def _docx_cover_title_slots(package, section, blocks, original, sources):
+    if not _COVER_PLACEHOLDER.fullmatch(section.title):
+        return []
+    locators = list(blocks)
+    for requirement in package.requirements:
+        if (requirement.requirement_id not in section.requirement_refs or not requirement.requirement_id.startswith("R-FORM-")
+                or len(requirement.source_refs) != 1 or _tender_original(sources, requirement.source_refs) != original):
+            continue
+        scope = _DOCX_FORM_RANGE.fullmatch(sources[requirement.source_refs[0]].locator)
+        if not scope or scope[1] not in blocks or scope[4] not in blocks:
+            continue
+        start, end = locators.index(scope[1]), locators.index(scope[4])
+        if not 0 < end - start <= 35:
+            continue
+        chapter = next((match[1] for loc in reversed(locators[:start])
+                        if (match := _DOCX_CHAPTER.fullmatch(_form_key(blocks[loc][2])))), "")
+        if not re.fullmatch(r"(?:投标|响应|应答)(?:文件)?格式", chapter):
+            continue
+        lines = [blocks[loc][2] for loc in locators[start:end + 1] if blocks[loc][2]]
+        if (len(lines) >= 2 and lines[0] == section.title and re.fullmatch(r"(?:投标|响应|应答)文件", _form_key(lines[1]))
+                and "\n".join(lines) == requirement.text and _quote_identity(requirement.text, scope[2], scope[3])):
+            return [(0, len(section.title), "project_name", False)]
+    return []
+
+
+def _docx_letter_or_appendix(package, section, blocks, original, sources, *, cover):
+    from .response_outline import format_key
+    from .slots import whole_cell_slot
+
+    values, evidence, cover_lines = _docx_issuer_terms(blocks, original, package.project.source_refs)
+    if any(item.kind == "tender" and item.provenance == "original" and (item.path, item.sha256) != original
+           and _TERM_AMENDMENT_SOURCE.search(item.title) for item in sources.values()):
+        values.clear()
+        evidence.clear()
+    identity = [fact for fact in package.facts if fact.label in {"project_name", "项目名称"} and
+                _tender_original(sources, fact.source_refs) == original]
+    if {fact.value for fact in identity} == {package.project.name} and package.project.name in cover_lines:
+        values["project_name"] = package.project.name
+        evidence["project_name"] = {"status": "unique_authenticated_value", "basis": "frozen_project_and_issuer_cover",
+            "source_refs": list(dict.fromkeys(ref for fact in identity for ref in fact.source_refs)),
+            "authenticated_fact_ids": [fact.fact_id for fact in identity], "source_sha256": original[1],
+            "source_locators": [loc for loc, (_, _, text) in blocks.items() if text == package.project.name][:1]}
+    if cover:
+        return values, evidence, {-1: _docx_cover_title_slots(package, section, blocks, original, sources)}, {}
+
+    # Heading ownership follows the original document, including an appendix
+    # grid which a prior plan placed under a generic response-table heading.
+    chapter, owner = "", ""
+    original_letters, appendix_grids = set(), set()
+    for locator, (node, _, text) in blocks.items():
+        if match := _DOCX_CHAPTER.fullmatch(_form_key(text)):
+            chapter, owner = match[1], ""
+        if not re.fullmatch(r"(?:投标|响应|应答)(?:文件)?格式", chapter):
+            continue
+        label = format_key(text)
+        if _RESPONSE_APPENDIX.fullmatch(label) or _RESPONSE_LETTER.fullmatch(label):
+            owner = label
+        elif label == "" and node.tag == qn("w:tbl"):
+            if _RESPONSE_APPENDIX.fullmatch(owner):
+                appendix_grids.add(locator)
+            owner = ""
+        elif _RESPONSE_LETTER.fullmatch(owner) and text:
+            if _letter_term_slots(text):
+                original_letters.add(locator)
+        elif text:
+            owner = ""
+
+    paragraphs, tables = {}, {}
+    for index, block in enumerate(section.blocks):
+        if block.kind == "paragraph" and _RESPONSE_LETTER.fullmatch(format_key(section.title)):
+            if _tender_original(sources, block.source_refs) != original or len(block.source_refs) != 1:
+                continue
+            ref = sources[block.source_refs[0]]
+            matched = _DOCX_FORM_LINE.fullmatch(ref.locator)
+            if (matched and matched[1] in original_letters and blocks[matched[1]][2] == block.text and
+                    _quote_identity(block.text, matched[2], matched[3])):
+                paragraphs[index] = _letter_term_slots(block.text)
+        if block.kind != "table" or len(block.table.source_refs) != 1:
+            continue
+        table = block.table
+        ref = sources[table.source_refs[0]]
+        matched = _DOCX_FORM_GRID.fullmatch(ref.locator)
+        if (_tender_original(sources, table.source_refs) != original or not matched or matched[1] not in appendix_grids
+                or table.header_from_columns or table.merges or len(table.columns) != 2):
+            continue
+        rows = [[cell.text for cell in row] for row in table.rows]
+        grid = _docx_original_form_grid(blocks, matched[1], original)
+        quote = "\n".join("\t".join(row) for row in rows)
+        cells = [f"r{r}c{c}" for r, row in enumerate(rows) for c, text in enumerate(row) if text]
+        if (grid is None or grid.rows != rows or grid.merges or grid.column_widths != table.column_widths or
+                not _quote_identity(quote, matched[2], matched[3]) or cells != matched[4].split(",")):
+            continue
+        fields = [_appendix_field(row[0]) for row in rows]
+        fields_in_form = set(fields)
+        if not {"project_name", "project_number"} & fields_in_form or not any("报价" in row[0] for row in rows):
+            continue
+        tables[index] = {(r, 1): (0, len(cell.text), field, False)
+                         for r, field in enumerate(fields) if field and fields.count(field) == 1
+                         and r >= table.repeat_header_rows and not (cell := table.rows[r][1]).fact_refs
+                         and not cell.issue_refs and whole_cell_slot(cell.text)}
+    if not paragraphs and not tables:
+        return {}, {}, paragraphs, tables
+    return values, evidence, paragraphs, tables
+
+
+def _appendix_field(label):
+    label = _form_key(label).rstrip(":：")
+    if re.fullmatch(_DURATION_LABEL, label):
+        return "work_duration"
+    if re.fullmatch(_VALIDITY_LABEL, label):
+        return "response_validity"
+    if re.fullmatch(r"(?:响应人|投标人|供应商|应答人)(?:名称|全称)", label):
+        return "company_name"
+    if label == "工程名称":
+        return "project_name"
+    if re.fullmatch(r"(?:询价|采购文件|招标文件)编号", label):
+        return "project_number"
+    from .bidder_form_slots import tender_form_field
+
+    return tender_form_field(label)
+
+
+def _letter_term_slots(text):
+    from .source_format_contracts import negative_fill_instruction
+
+    if "\n" in text or negative_fill_instruction(text):
+        return []
+    return sorted((*match.span("blank"), field, False)
+                  for field, pattern in (("work_duration", _LETTER_DURATION_SLOT), ("response_validity", _LETTER_VALIDITY_SLOT))
+                  if len(matches := list(pattern.finditer(text))) == 1 for match in matches)
+
+
+def _deviation_line_slots(text, *, metadata):
+    from .source_format_contracts import negative_fill_instruction
+
+    if "\n" in text or negative_fill_instruction(text):
+        return []
+    if metadata:
+        matches = list(_IDENTITY_SLOT.finditer(text))
+        if not matches or re.sub(r"[\s，,；;]", "", _IDENTITY_SLOT.sub("", text)):
+            return []
+        slots = [(*m.span("blank"), "project_name" if m["label"].endswith("名称") else "project_number", False)
+                 for m in matches]
+        return slots if len({slot[2] for slot in slots}) == len(slots) else []
+    if match := _DECLARANT.match(text):
+        return [(*match.span("blank"), "company_name", False)]
+    return []
+
+
+def _pdf_deviation_slots(raw, section, original, sources):
+    import pdfplumber
+
+    from .pdf_text_lines import pdf_page_text_lines
+    from .response_outline import format_key
+
+    candidates = [(block.table, sources[block.table.source_refs[0]]) for block in section.blocks
+                  if block.kind == "table" and len(block.table.source_refs) == 1 and not block.table.header_from_columns
+                  and _tender_original(sources, block.table.source_refs) == original]
+    if len(candidates) != 1:
+        return {}
+    spec, ref = candidates[0]
+    if not (scope := _TABLE_QUOTE.fullmatch(ref.locator)):
+        return {}
+    number = int(scope[2])
+    with pdfplumber.open(raw) as pdf:
+        if not 1 <= number <= len(pdf.pages):
+            return {}
+        page, tables, _ = _term_native_page(pdf, number, {})
+        checked = _verified_source_table(page, tables, ref, scope, spec)
+        if not checked:
+            return {}
+        table, measured = checked
+        header = [_form_key(cell) for cell in measured["rows"][0]]
+        if not any(re.fullmatch(r"偏离|偏差|偏离情况|偏差情况", cell) for cell in header) or not (
+                any(re.search(r"(?:投标|响应|应答)文件", cell) for cell in header) and
+                any(re.search(r"(?:招标|采购|询比|询价)文件", cell) for cell in header)):
+            return {}
+        lines = list(pdf_page_text_lines(page, [item.bbox for item in tables]))
+        headings = [box[3] for _, text, box, *_ in lines
+                    if box[3] <= table.bbox[1] and format_key(text) == format_key(section.title)]
+        lower_end = min((other.bbox[1] for other in tables if other.bbox[1] >= table.bbox[3]), default=page.height)
+        if len(headings) != 1:
+            return {}
+        native = {index: (text, box) for index, text, box, *_ in lines}
+        found = {}
+        for index, block in enumerate(section.blocks):
+            if (block.kind != "paragraph" or len(block.source_refs) != 1 or
+                    _tender_original(sources, block.source_refs) != original):
+                continue
+            source = sources[block.source_refs[0]]
+            scope = _LINE_QUOTE.fullmatch(source.locator)
+            if not scope or int(scope[1]) != number or int(scope[2]) not in native:
+                continue
+            text, box = native[int(scope[2])]
+            if text != block.text or not _quote_identity(text, scope[3], scope[4]):
+                continue
+            if headings[0] <= box[1] and box[3] <= table.bbox[1]:
+                found[index] = _deviation_line_slots(text, metadata=True)
+            elif table.bbox[3] <= box[1] and box[3] <= lower_end:
+                found[index] = _deviation_line_slots(text, metadata=False)
+    return found
+
+
+def _source_response_overlay(package, section, *, cover):
+    from zipfile import BadZipFile
+
+    from docx.opc.exceptions import PackageNotFoundError
+    from pdfplumber.utils.exceptions import PdfminerException
+    from pypdfium2 import PdfiumError
+
+    from .response_outline import format_key
+
+    sources = {item.source_id: item for item in package.sources}
+    primary = _tender_original(sources, package.project.source_refs)
+    empty = {}, {}, {}, {}
+    if not primary:
+        return empty
+    suffix = primary[0].suffix.lower()
+    title = format_key(section.title)
+    try:
+        if suffix == ".pdf" and _DEVIATION_FORM.fullmatch(title):
+            raw = _original_document(primary)
+            return ({}, {}, _pdf_deviation_slots(raw, section, primary, sources), {}) if raw else empty
+        if suffix == ".docx" and (cover or _RESPONSE_LETTER.fullmatch(title) or any(
+                block.kind == "table" and not block.table.header_from_columns and len(block.table.columns) == 2 and
+                block.table.source_refs and _tender_original(sources, block.table.source_refs) == primary and
+                any(_DOCX_FORM_GRID.fullmatch(sources[ref].locator) for ref in block.table.source_refs)
+                and {"project_name", "project_number"} & {
+                    _appendix_field(row[0].text) for row in block.table.rows} for block in section.blocks)):
+            raw = _original_document(primary)
+            if raw:
+                return _docx_letter_or_appendix(package, section, _docx_original_form_blocks(raw), primary,
+                                                sources, cover=cover)
+    except (OSError, ValueError, IndexError, BadZipFile, PackageNotFoundError, PdfiumError, PdfminerException):
+        return empty
+    return empty
+
+
+def _prefer_source_slots(candidates, owned):
+    return sorted([slot for slot in candidates if not any(
+        candidate[:2] == slot[:2] or slot[0] < candidate[1] and candidate[0] < slot[1] for candidate in owned)] + owned)
+
+
 def source_form_fills(package, section, *, cover=False, parent_title=""):
     """Project bidder slots onto the editable document without changing source quotes."""
     company_form = bidder_form(section.title, cover=cover, parent_title=parent_title)
@@ -937,6 +1334,11 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
     evidence = {} if decisions_active() else None
     values = (frozen_bidder_values(facts, sources, package.company.name, evidence=evidence)
               | frozen_tender_form_values(facts, sources, evidence=evidence))
+    original_values, original_evidence, original_paragraph_slots, original_table_slots = _source_response_overlay(
+        package, section, cover=cover)
+    values.update(original_values)
+    if evidence is not None:
+        evidence.update(original_evidence)
     if historical_record_form(section.title):
         values = {field: value for field, value in values.items() if field not in TENDER_FORM_FIELDS}
     profile = bidder_profile_form(section.title)
@@ -959,7 +1361,7 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
         skipped = position.pop("skip_reason", None)
         outcome = "not_scanned" if skipped else "candidates_found" if candidate_count else "no_candidates"
         reason = skipped or ("recognizer_returned_candidates" if candidate_count else "recognizer_returned_empty")
-        record_decision("N6", "source_form_scan", subject, outcome, reason, scanner_version="bidder_source_form_scan.v1",
+        record_decision("N6", "source_form_scan", subject, outcome, reason, scanner_version="bidder_source_form_scan.v2",
                         section_id=section.section_id, document_role=section.document_role,
                         source_refs=source_refs, source_locators=locations, source_block_ids=block_ids,
                         requirement_ids=requirement_ids, format_requirement_ids=[rid for rid in section.requirement_refs
@@ -994,7 +1396,8 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                             **{key: value for key, value in position.items() if key != "missing_fact_slots"})
 
     if cover:
-        slots = bidder_form_slots(section.title, address_owned, **options)
+        slots = _prefer_source_slots(bidder_form_slots(section.title, address_owned, **options),
+                                     original_paragraph_slots.get(-1, []))
         if "project_name" in values:
             fills[-1] = form_replacements(section.title, slots, values)
         if evidence is not None:
@@ -1026,6 +1429,10 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                 for c, cell in enumerate(row):
                     candidates = bidder_form_slots(cell.text, prescribed=True)
                     named_slots = [slot for slot in candidates if slot[2] in TENDER_FORM_FIELDS]
+                    owned = original_table_slots.get(index, {}).get((r, c))
+                    if owned is not None:
+                        candidates = _prefer_source_slots(candidates, [owned])
+                        named_slots = _prefer_source_slots(named_slots, [owned])
                     slots = [slot for slot in named_slots if slot[2] in values]
                     subject = f"{table.table_id}:r{r}c{c}"
                     position = {"block_index": index, "table_id": table.table_id, "row": r, "column": c}
@@ -1055,7 +1462,11 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
                                 trace_slots(subject, named_slots, (), (), table.source_refs, table.requirement_refs,
                                             adjacent_bound_value=True, adjacent_fact_refs=right.fact_refs, **position)
                                 continue
-                    cell_fills[r, c] = form_replacements(cell.text, slots, values)
+                    cell_values = values
+                    if owned and owned[2] in {"work_duration", "response_validity"}:
+                        unit = "日历天" if owned[2] == "work_duration" else "日历日"
+                        cell_values = {**values, owned[2]: values[owned[2]] + unit}
+                    cell_fills[r, c] = form_replacements(cell.text, slots, cell_values)
                     if evidence is not None:
                         cell_scan["replacement_count"] = len(cell_fills[r, c])
                     trace_slots(subject, named_slots, slots, cell_fills[r, c], table.source_refs, table.requirement_refs, **position)
@@ -1080,20 +1491,24 @@ def source_form_fills(package, section, *, cover=False, parent_title=""):
             continue
         address_owned = bidder_address_context(block.text, address_owned)
         candidates = bidder_form_slots(block.text, address_owned, **options)
+        owned = original_paragraph_slots.get(index, [])
+        candidates = _prefer_source_slots(candidates, owned)
         slots = candidates
         if identity_only:
-            slots = [slot for slot in slots if slot[2] in TENDER_FORM_FIELDS and slot[2] in values]
+            slots = [slot for slot in slots if (slot[2] in TENDER_FORM_FIELDS or slot in owned) and slot[2] in values]
         elif options["authorization"] and not bidder_authorization_form(section.title, canonical_only=True):
             # Legacy canonical authorization forms keep their existing fill
             # path. Newly recognized titles require measured seal geometry.
             slots = [slot for slot in slots if not slot[3]]
+        slots = [slot for slot in slots if slot not in owned or slot[2] in values]
         replacements = form_replacements(block.text, slots, values)
         if evidence is not None:
             scan_row(subject, block.source_refs, reqs, candidate_count=len(candidates), candidate_fields=fields_for(candidates),
                      eligible_count=len(slots), replacement_count=len(replacements), scan_path="paragraph", block_index=index)
             trace_slots(subject, candidates, slots, replacements, block.source_refs,
                         reqs, block_index=index,
-                        missing_fact_slots=[slot for slot in candidates if slot[2] in TENDER_FORM_FIELDS and slot[2] not in values])
+                        missing_fact_slots=[slot for slot in candidates if (slot[2] in TENDER_FORM_FIELDS or slot in owned)
+                                            and slot[2] not in values])
         if replacements:
             fills[index] = replacements
     return fills

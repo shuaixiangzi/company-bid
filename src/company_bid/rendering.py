@@ -12,6 +12,8 @@ import re
 import shutil
 import tempfile
 from collections import Counter
+from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -24,6 +26,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Inches, Pt, RGBColor, Twips
+from docx.text.paragraph import Paragraph
 from lxml import etree
 from PIL import Image
 
@@ -1613,7 +1616,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
                             record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None,
-                            quote_samples=None, quote_values=None, quote_seal=None, platform_copy=False):
+                            quote_samples=None, quote_values=None, quote_seal=None, platform_copy=False,
+                            inline_outline=None, quiet_outline=False):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
     from .source_format_rendering import filled_form_line, render_issuer_quote_seal, render_signing_line, source_form_fills
@@ -1655,7 +1659,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         if not isinstance(block, (TableBlock, IssueBlock)):
             prior_table = None
         if isinstance(block, HeadingBlock):
-            heading_style = response_heading_style(block.text, block.level, section.title, parent_title)
+            heading_style = None if quiet_outline else response_heading_style(block.text, block.level, section.title, parent_title)
             heading_text = block.text
             if section.document_role != "response":
                 heading_style = f"Heading {block.level}"
@@ -1679,6 +1683,12 @@ def _render_section_content(document, package, section, *, seen_attachment_group
         elif isinstance(block, ParagraphBlock):
             # Content provenance does not change the house body indentation.
             # Prescribed source geometry is rendered separately before this path.
+            outline_heading = (inline_outline or {}).get((section.section_id, index))
+            if outline_heading is not None:
+                heading = document.add_paragraph(outline_heading.title, f"Heading {outline_heading.level}")
+                if index_headings is not None:
+                    index_headings.append((section.section_id, heading, ()))
+                continue
             replacements = fills.get(index, ())
             measured_signing = (signing_lines or {}).get((section.section_id, index))
             if (measured_signing is not None and blocks[index] is section.blocks[index] and
@@ -2698,7 +2708,7 @@ def _index_bookmark(paragraph, number, name):
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
                          bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes, proof_index_kind,
-                                         requires_mounted_company_proof, write_mounted_proof_index)
+                                         qualification_bindings, requires_mounted_company_proof, write_mounted_proof_index)
     from .review_index_targets import PrescribedIndexTargets
 
     requirements_by_section = {section.section_id: set(section.requirement_refs) for section in sections}
@@ -2707,7 +2717,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
     proof_names, form_names = {}, {}
     proof_indexes = mounted_proof_indexes(mounted_proofs, sources) if tables else {}
     trace = decisions_active()
-    requirements_by_id = {item.requirement_id: item for item in package.requirements} if trace else {}
+    requirements_by_id = {item.requirement_id: item for item in package.requirements}
     issues_by_id = {item.issue_id: item for item in package.issues} if trace else {}
     proof_by_paragraph = {paragraph: item for item, paragraph in mounted_proofs} if trace else {}
     index_bookmarks = {}
@@ -2844,8 +2854,11 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                               response_state="source_proof_applicability_pending" if response is not None
                               and (preliminary or synthesized) and is_slot(index, response) else "not_written")
                 continue
+            qualification_rules = (qualification_bindings(original_factors, row_sources, requirements_by_id, sources)
+                                   if synthesized else {})
             direct_proofs = mounted_company_proofs(original_factors, row_sources, mounted_proofs,
-                                                  sources, package.company.name) if row_sources else []
+                                                  sources, package.company.name,
+                                                  qualification_rules=qualification_rules) if row_sources else []
             if direct_proofs:
                 if is_slot(index, page):
                     paragraph = table.cell(index + offset, page).paragraphs[0]
@@ -2872,6 +2885,8 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     _font(paragraph.add_run(status), name=style.font_family, size=style.table_pt)
                 if trace:
                     trace_row("mounted_company_proof", proof_count=len(direct_proofs),
+                              qualification_requirement_ids=sorted({rid for _, image in direct_proofs
+                                  for rid in proof_by_paragraph[image].requirement_refs if rid in qualification_rules}),
                               attachment_ids=list(dict.fromkeys(proof_by_paragraph[image].attachment_id
                                                                for _, image in direct_proofs if image in proof_by_paragraph)),
                               response_state="source_proof_applicability_pending" if response is not None
@@ -3104,13 +3119,411 @@ def _platform_copy_grid(document, spec, style):
     return spec.model_copy(update={"column_widths": [label_ratio, 1 - label_ratio]})
 
 
-def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_values=None, quote_seals=None, platform_copies=None):
+_DOCX_BODY_ORDINAL = re.compile(r"word/document\.xml/body/block\[(\d+)\](?:/|;|$)")
+_ISSUER_FORMAT_CHAPTER = re.compile(r"第[一二三四五六七八九十\d]+[章篇部分]+(?:投标|响应|应答)文件(?:格式|编制格式|模板)")
+_NUMBERED_CHAPTER = re.compile(r"^(?:第[一二三四五六七八九十\d]+[章篇]|[一二三四五六七八九十\d]+[、.．])\s*\S")
+_NUMBERED_SUBCHAPTER = re.compile(r"^[（(][一二三四五六七八九十\d]+[）)]\s*\S")
+_ISSUER_CONTRACT_HEADING = re.compile(r"第[一二三四五六七八九十\d]+[章篇](?:合同|协议)(?:及主要条款|条款|文本|格式|文件|及其格式|条款及格式)?")
+_ISSUER_CHAPTER = re.compile(r"第[一二三四五六七八九十\d]+[章篇](?:(?:招标|采购|询比)公告|"
+                             r"(?:投标|响应|应答)人须知|评审办法|评分办法|采购人要求|合同(?:及主要条款|条款|文本))$")
+_CHINESE_DIGITS = "零一二三四五六七八九"
+
+
+@dataclass(frozen=True)
+class _BidderHeading:
+    ordinal: int
+    title: str
+    level: int
+
+
+def _docx_heading_level(paragraph):
+    props = paragraph._p.find(qn("w:pPr"))
+    if props is not None and (outline := props.find(qn("w:outlineLvl"))) is not None:
+        return {"0": 1, "1": 2}.get(outline.get(qn("w:val")))
+    return {"Heading1": 1, "Heading2": 2}.get(paragraph.style.style_id)
+
+
+def _docx_list_labels(document):
+    """Read unambiguous single-level list labels in source document order."""
+    from docx.opc.constants import RELATIONSHIP_TYPE
+
+    numbering = document.part.part_related_by(RELATIONSHIP_TYPE.NUMBERING).element if any(
+        rel.reltype == RELATIONSHIP_TYPE.NUMBERING for rel in document.part.rels.values()) else None
+    if numbering is None:
+        return {}
+    value = lambda node, name: node.find(qn("w:" + name))
+    definitions = {}
+    for num in numbering.findall(qn("w:num")):
+        abstract = value(num, "abstractNumId")
+        if abstract is None or value(num, "lvlOverride") is not None:
+            continue
+        levels = numbering.xpath(f'w:abstractNum[@w:abstractNumId="{abstract.val}"]/w:lvl')
+        if len(levels) != 1 or levels[0].get(qn("w:ilvl")) != "0":
+            continue
+        start, form, text = (value(levels[0], key) for key in ("start", "numFmt", "lvlText"))
+        if start is None or form is None or text is None:
+            continue
+        start, form, text = (item.get(qn("w:val")) for item in (start, form, text))
+        if (start and start.isdecimal() and form in {"chineseCounting", "decimal"}
+                and text and re.fullmatch(r"(?:第%1[章篇]|%1[、.．]|[（(]%1[）)])", text)):
+            definitions[num.numId] = (int(start), form, text)
+    result, counts = {}, Counter()
+    # A hidden restart in a table or content control makes the printed label
+    # ambiguous. Count every numbering occurrence from the actual body tree.
+    ordinal_by_element = {child: ordinal for ordinal, child in enumerate(document.element.body)}
+    for paragraph in document.element.body.iter(qn("w:p")):
+        props = value(paragraph, "pPr")
+        numbering_props = value(props, "numPr") if props is not None else None
+        if numbering_props is None or (number_id := value(numbering_props, "numId")) is None:
+            continue
+        key = number_id.val
+        if key not in definitions:
+            continue
+        level = value(numbering_props, "ilvl")
+        if level is not None and level.val != 0:
+            continue
+        start, form, text = definitions[key]
+        ordinal = ordinal_by_element.get(paragraph)
+        number = start + counts[key]
+        counts[key] += 1
+        if ordinal is None or form == "chineseCounting" and not 0 < number < 100:
+            continue
+        numeral = str(number)
+        if form == "chineseCounting":
+            tens, units = divmod(number, 10)
+            numeral = ((_CHINESE_DIGITS[tens] if tens > 1 else "") + "十" if tens else "")
+            numeral += _CHINESE_DIGITS[units] if units else ""
+        result[ordinal] = text.replace("%1", numeral)
+    return result
+
+
+def _verified_bidder_headings(document, cover_ordinal):
+    """Require a prescribed response wrapper and a TOC corroborated by its body."""
+    paragraphs = {i: Paragraph(block, document._body) for i, block in enumerate(document.element.body)
+                  if block.tag == qn("w:p")}
+    lines = [(i, " ".join(p.text.split())) for i, p in paragraphs.items() if p.text.strip()]
+    wrappers = [i for i, text in lines if i < cover_ordinal and _ISSUER_FORMAT_CHAPTER.fullmatch(re.sub(r"\s", "", text))]
+    if len(wrappers) != 1:
+        return (), 0
+    remaining = [(i, text) for i, text in lines if i > cover_ordinal]
+    for start, (_, text) in enumerate(remaining):
+        if re.sub(r"\s", "", text) != "目录":
+            continue
+        entries = []
+        for ordinal, entry in remaining[start + 1:]:
+            if (not _NUMBERED_CHAPTER.match(entry) or _docx_heading_level(paragraphs[ordinal]) == 1
+                    or entry in [title for _, title in entries]):
+                break
+            entries.append((ordinal, entry))
+        if len(entries) < 2:
+            continue
+        entries_titles = {title for _, title in entries}
+        stop = next((i for i, text in remaining if i > entries[-1][0] and text not in entries_titles and
+                     _docx_heading_level(paragraphs[i]) == 1 and _ISSUER_CHAPTER.fullmatch(re.sub(r"\s", "", text))),
+                    len(document.element.body))
+        source = [(i, text) for i, text in remaining if entries[-1][0] < i < stop]
+        body = []
+        for _, title in entries:
+            matches = [i for i, text in source if text == title and _docx_heading_level(paragraphs[i]) == 1]
+            if len(matches) != 1:
+                break
+            body.append(_BidderHeading(matches[0], title, 1))
+        if len(body) != len(entries) or body != sorted(body, key=lambda heading: heading.ordinal):
+            continue
+        labels = _docx_list_labels(document)
+        for i, text in source:
+            if i <= body[0].ordinal or any(heading.ordinal == i for heading in body):
+                continue
+            level = _docx_heading_level(paragraphs[i])
+            if level == 2 and (i in labels or _NUMBERED_SUBCHAPTER.match(text)):
+                body.append(_BidderHeading(i, labels.get(i, "") + text, level))
+            elif (i in labels and level == 1 and i > body[len(entries) - 1].ordinal and
+                  _NUMBERED_CHAPTER.match(labels[i] + text)):
+                body.append(_BidderHeading(i, labels[i] + text, level))
+            elif level == 1 and len(text) <= 45 and re.search(r"(?:承诺|声明|情况说明)(?:书|函)?[：:]?$", text):
+                body.append(_BidderHeading(i, text, 2))
+            elif re.fullmatch(r"(?:主动|专项|诚信|廉洁)?(?:声明|承诺|声明承诺)(?:函|书)?[：:]", text):
+                body.append(_BidderHeading(i, text, 3))
+        return tuple(sorted(body, key=lambda heading: heading.ordinal)), stop
+    return (), 0
+
+
+@dataclass(frozen=True)
+class _BidderOutline:
+    package: DocumentPackage
+    before_sections: dict
+    inline: dict
+    continuation_sections: frozenset
+    quiet_sections: frozenset
+    evidence: dict
+
+
+def _project_bidder_outline(package):
+    """Reconcile only an independently verified bidder outline at export time."""
+    empty = _BidderOutline(package, {}, {}, frozenset(), frozenset(), {})
+    sections = {section.section_id: section for section in package.sections}
+    cover = sections.get(package.prescribed_cover_section_id)
+    if cover is None or cover.native_format is not None:
+        return empty
+    sources = {source.source_id: source for source in package.sources}
+    requirements = {item.requirement_id: item for item in package.requirements}
+
+    def requirement_sources(section):
+        return {ref for identifier in section.requirement_refs for ref in requirements[identifier].source_refs}
+
+    def ordinal(ref):
+        match = _DOCX_BODY_ORDINAL.match(sources[ref].locator)
+        return int(match[1]) if match else None
+
+    def original_tender(ref):
+        return sources[ref].kind == "tender" and sources[ref].provenance == "original"
+
+    cover_refs = sorted(ref for ref in requirement_sources(cover) if original_tender(ref) and ordinal(ref) is not None)
+    if not cover_refs or len({(sources[ref].path, sources[ref].sha256) for ref in cover_refs}) != 1:
+        return empty
+    source = sources[cover_refs[0]]
+    if source.path.suffix.lower() != ".docx":
+        return empty
+    cover_ordinal = min(ordinal(ref) for ref in cover_refs)
+    data = source.path.read_bytes()
+    if sha256(data).hexdigest() != source.sha256:
+        raise RenderingError("BIDDER_OUTLINE_SOURCE_HASH_MISMATCH")
+    source_document = Document(BytesIO(data))
+    headings, scope_end = _verified_bidder_headings(source_document, cover_ordinal)
+    if not headings:
+        return empty
+
+    def local_ordinals(refs):
+        return {ordinal(ref) for ref in refs if original_tender(ref) and sources[ref].path == source.path
+                and sources[ref].sha256 == source.sha256 and ordinal(ref) is not None
+                and ordinal(ref) < len(source_document.element.body)}
+
+    def block_sources(block):
+        return block.table.source_refs if isinstance(block, TableBlock) else block.source_refs
+
+    first = headings[0].ordinal
+    source_lines = {i: Paragraph(block, source_document._body).text for i, block in enumerate(source_document.element.body)
+                    if block.tag == qn("w:p")}
+    if re.sub(r"\s+", "", source_lines.get(cover_ordinal, "")) != re.sub(r"\s+", "", cover.title):
+        return empty
+    issuer_headings = [i for i, text in source_lines.items() if i < cover_ordinal and
+                       re.match(r"^第[一二三四五六七八九十\d]+[章篇]", text.strip()) and
+                       _docx_heading_level(Paragraph(source_document.element.body[i], source_document._body)) == 1]
+    issuer_contract = [(start, stop) for start, stop in zip(issuer_headings, issuer_headings[1:]) if
+                       _ISSUER_CONTRACT_HEADING.fullmatch(re.sub(r"\s", "", source_lines[start]))]
+    technical = [heading for heading in headings if heading.level == 1 and
+                 re.search(r"施工方案|技术(?:部分|文件|方案|响应)", format_key(heading.title))]
+    finance = [heading for heading in headings if re.search(r"财务状况|财务报表|审计报告", format_key(heading.title))]
+    other_material = [heading for heading in headings if heading.level == 1 and
+                      format_key(heading.title) in {"其他材料", "其他资料"}]
+    placements, projected, inline, review_reasons = {}, {}, {}, {}
+
+    def owner(position):
+        return next(heading for heading in reversed(headings) if heading.ordinal <= position)
+
+    def chapter(position):
+        return next(heading for heading in reversed(headings) if heading.ordinal <= position and heading.level == 1)
+
+    def source_content(block):
+        return isinstance(block, TableBlock) or isinstance(block, ParagraphBlock) and block.content_role == "neutral"
+
+    # A restored form can coexist with a flat copy of the same text. Require
+    # each actual source position in the copy's citation span to be represented.
+    coverage = {}
+    for section in package.sections:
+        if section.document_role != "response" or section is cover:
+            continue
+        for block in section.blocks:
+            if source_content(block) and (isinstance(block, TableBlock) or "\n" not in block.text):
+                for position in local_ordinals(block_sources(block)):
+                    if (isinstance(block, TableBlock) and source_document.element.body[position].tag == qn("w:tbl") or
+                            isinstance(block, ParagraphBlock) and re.sub(r"\s+", "", block.text) ==
+                            re.sub(r"\s+", "", source_lines.get(position, ""))):
+                        coverage.setdefault(position, set()).add(section.section_id)
+
+    def copied_source_content(section, anchor):
+        paragraphs = [block for block in section.blocks if isinstance(block, ParagraphBlock)]
+        if not paragraphs or any(not isinstance(block, (ParagraphBlock, IssueBlock)) for block in section.blocks):
+            return False
+        for block in paragraphs:
+            if (block.content_role != "neutral" or len(block.source_refs) != 1 or
+                    not (positions := local_ordinals(block.source_refs))):
+                return False
+            (position,) = positions
+            ref = sources[block.source_refs[0]]
+            through = re.search(r"; through=word/document\.xml/body/block\[(\d+)\](?:;|$)", ref.locator)
+            stop = int(through[1]) if through and "\n" in block.text else position
+            if not first <= position <= stop < scope_end or owner(stop) != anchor:
+                return False
+            required = [i for i in range(position, stop + 1) if i != anchor.ordinal and
+                        (source_lines.get(i, "").strip() or source_document.element.body[i].tag == qn("w:tbl"))]
+            if not required or any(not (coverage.get(i, set()) - {section.section_id}) for i in required):
+                return False
+        return True
+
+    for section in package.sections:
+        if section is cover or section.document_role != "response" or not section.render_body:
+            continue
+        refs = requirement_sources(section)
+        direct = {ref for block in section.blocks if source_content(block) for ref in block_sources(block)}
+        local = local_ordinals(refs | direct)
+        body = {position for position in local if first <= position < scope_end}
+        direct_body = {position for position in local_ordinals(direct) if first <= position < scope_end}
+        exact_titles = {position for position in body if position == owner(position).ordinal and
+                        format_key(section.title) == format_key(owner(position).title)}
+        issue_only = all(isinstance(block, IssueBlock) for block in section.blocks)
+        consistent_issue_scope = (body and issue_only and body == local and
+                                  len({owner(position) for position in body}) == 1)
+        applicant_content = any(isinstance(block, AttachmentBlock) or block.fact_refs or
+                                isinstance(block, (ParagraphBlock, ListBlock)) and block.content_role == "proposal"
+                                for block in section.blocks)
+        all_technical = bool(section.requirement_refs) and all(
+            requirements[rid].category == "technical" and requirements[rid].response_mode == "writing"
+            for rid in section.requirement_refs)
+        technical_support = bool(refs) and not applicant_content and all(original_tender(ref) and
+            sources[ref].path != source.path for ref in refs) and re.fullmatch(
+                r"拟投入(?:的)?(?:人员|物资设备|设备|主要设备|机具|劳动力)", format_key(section.title))
+        free_commitment = not applicant_content and bool(section.requirement_refs) and all(
+            requirements[rid].category == "qualification" and requirements[rid].response_mode == "fixed_text" and
+            re.search(r"格式[\s：:]*(?:自行(?:拟定|编制)|自[拟制定])", requirements[rid].text)
+            for rid in section.requirement_refs)
+        if section.native_format is not None:
+            continue
+        if direct_body or exact_titles or consistent_issue_scope:
+            candidate = exact_titles or direct_body or body
+            position = min(candidate)
+            anchor = owner(position)
+            bound_inline = {}
+            for index, block in enumerate(section.blocks):
+                if isinstance(block, ParagraphBlock) and block.content_role == "neutral":
+                    for heading in headings:
+                        if (heading.ordinal in local_ordinals(block.source_refs) and heading != anchor
+                                and format_key(heading.title) == format_key(block.text)):
+                            bound_inline[index] = heading
+            foreign_owners = {owner(p) for p in direct_body} - {anchor, *bound_inline.values()}
+            if (foreign_owners and (not exact_titles or any(chapter(other.ordinal) != chapter(anchor.ordinal)
+                                                          for other in foreign_owners))) or any(
+                    heading.level == 1 for heading in bound_inline.values()):
+                continue
+            if copied_source_content(section, anchor):
+                projected[section.section_id] = section.model_copy(update={"document_role": "review"})
+                review_reasons[section.section_id] = "source_content_already_at_prescribed_destination"
+                continue
+            placements[section.section_id] = (anchor, position, "prescribed_body")
+            inline.update({(section.section_id, index): heading for index, heading in bound_inline.items()})
+        elif len(technical) == 1 and (all_technical or technical_support):
+            placements[section.section_id] = (technical[0], 10**9, "technical_response")
+        elif len(other_material) == 1 and free_commitment:
+            placements[section.section_id] = (other_material[0], 10**9, "self_authored_commitment")
+        elif (len(finance) == 1 and section.requirement_refs and any(isinstance(block, AttachmentBlock) for block in section.blocks) and
+              all(requirements[rid].response_mode == "attachment" and re.search(r"财务|审计", requirements[rid].text)
+                  for rid in section.requirement_refs)):
+            placements[section.section_id] = (finance[0], 10**9, "financial_proof")
+            projected[section.section_id] = section.model_copy(update={"title": "财务状况证明材料", "level": 3})
+        elif (local and max(local) < first and all(local_ordinals((ref,)) for ref in refs | direct) and
+              (not applicant_content or not any(isinstance(block, (TableBlock, AttachmentBlock)) for block in section.blocks)
+               and any(all(start <= position < stop for position in local) for start, stop in issuer_contract))):
+            projected[section.section_id] = section.model_copy(update={"document_role": "review"})
+            review_reasons[section.section_id] = "issuer_content_before_bidder_body"
+
+    quote_anchors = [head for head in headings if head.level == 2 and
+                     re.fullmatch(r"(?:投标|响应)?报价", format_key(head.title))]
+    if len(quote_anchors) == 1:
+        anchor = quote_anchors[0]
+        quote_notes = [re.sub(r"\s", "", text) for position, text in source_lines.items()
+                       if anchor.ordinal <= position < scope_end and owner(position) == anchor]
+        response = [section for section in package.sections if section.document_role == "response"]
+        for index, section in enumerate(response):
+            title = format_key(section.title)
+            if (not re.fullmatch(r"工程量清单(?:报价表)?|(?:投标|响应|分项|分部分项工程)报价(?:汇总|明细)?表", title)
+                    or not any(re.search(r"(?:格式见|格式详见)(?:所附|附件)?[《“]?" + re.escape(title), text)
+                               for text in quote_notes)):
+                continue
+            root_refs = {ref for block in section.blocks if source_content(block) for ref in block_sources(block)}
+            origin = {(sources[ref].path, sources[ref].sha256) for ref in root_refs
+                      if original_tender(ref) and sources[ref].path != source.path}
+            if len(origin) != 1 or section.section_id in placements:
+                continue
+            (attachment_identity,) = origin
+            group = [section]
+            for child in response[index + 1:]:
+                if child.level <= section.level:
+                    break
+                tables = [block.table for block in child.blocks if isinstance(block, TableBlock)]
+                if (not tables or any(not any(original_tender(ref) and (sources[ref].path, sources[ref].sha256) == attachment_identity
+                                              for ref in table.source_refs) for table in tables)):
+                    break
+                group.append(child)
+            if len(group) == 1:
+                continue
+            for item in group:
+                placements[item.section_id] = (anchor, anchor.ordinal, "referenced_quotation_attachment")
+                projected[item.section_id] = item.model_copy(update={"level": 3})
+
+    by_id = lambda section: projected.get(section.section_id, section)
+    ranks = {section.section_id: number for number, section in enumerate(package.sections)}
+    selected = sorted(placements, key=lambda key: (placements[key][0].ordinal, placements[key][1], ranks[key]))
+    if not selected:
+        return empty
+    before, seen, continuation, quiet, ordered = {}, set(inline.values()), set(), set(), []
+    for identifier in selected:
+        section = by_id(sections[identifier])
+        anchor, _, reason = placements[identifier]
+        parents = [head for head in headings if head.level == 1 and head.ordinal <= anchor.ordinal]
+        targets = list(dict.fromkeys([parents[-1], anchor]))
+        displays_anchor = False
+        for target in targets:
+            if target in seen:
+                continue
+            seen.add(target)
+            if target is anchor and format_key(section.title) == format_key(anchor.title):
+                section = section.model_copy(update={"title": anchor.title, "level": anchor.level})
+                displays_anchor = True
+            else:
+                before.setdefault(identifier, []).append(target)
+        if reason in {"technical_response", "self_authored_commitment"} and not displays_anchor:
+            quiet.add(identifier)
+            section = section.model_copy(update={"level": 2, "start_on_new_page": False})
+        elif not displays_anchor:
+            if reason == "prescribed_body" and (format_key(section.title).startswith("补充响应") or
+                  format_key(section.title) == format_key(anchor.title)):
+                continuation.add(identifier)
+                section = section.model_copy(update={"level": min(anchor.level + 1, 3), "start_on_new_page": False})
+            elif reason == "prescribed_body":
+                section = section.model_copy(update={"level": min(anchor.level + 1, 3)})
+        ordered.append(section)
+    retained = [by_id(section) for section in package.sections if section.section_id not in placements]
+    projected_package = package.model_copy(update={"sections": [*ordered, *retained]})
+    evidence = {"basis": "native_docx_bidder_toc_confirmed_by_body_v1", "source_ref": source.source_id,
+                "source_sha256": source.sha256,
+                "headings": [{"title": item.title, "level": item.level,
+                              "locator": f"word/document.xml/body/block[{item.ordinal}]"} for item in headings],
+                "review_sections": [{"section_id": key, "reason": reason} for key, reason in review_reasons.items()],
+                "placed_sections": [{"section_id": identifier, "heading_locator": f"word/document.xml/body/block[{placements[identifier][0].ordinal}]",
+                                     "reason": placements[identifier][2]} for identifier in selected]}
+    if decisions_active():
+        for item in evidence["review_sections"]:
+            identifier = item["section_id"]
+            record_decision("N6", "bidder_outline.section", identifier, "review", item["reason"],
+                            source_refs=sorted(requirement_sources(sections[identifier])))
+        for item in evidence["placed_sections"]:
+            identifier = item["section_id"]
+            record_decision("N6", "bidder_outline.section", identifier, "placed", item["reason"],
+                            source_ref=source.source_id, locator=item["heading_locator"])
+    return _BidderOutline(projected_package, before, inline, frozenset(continuation), frozenset(quiet), evidence)
+
+
+def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_values=None, quote_seals=None, platform_copies=None,
+                bidder_outline=None):
     from .prescribed_self_check import prescribed_self_checks, project_prescribed_score_indexes, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
 
     from .slots import structural_total_slots
 
+    outline_prefixes = bidder_outline.before_sections if bidder_outline else {}
+    continuation_sections = bidder_outline.continuation_sections if bidder_outline else frozenset()
+    quiet_sections = bidder_outline.quiet_sections if bidder_outline else frozenset()
     structural_cells = set()
     for section in package.sections:
         if section.document_role != "response":
@@ -3183,16 +3596,28 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
     outline = []
     appendix_headings = set()
     for section in body_sections:
-        while outline and outline[-1].level >= section.level:
-            outline.pop()
+        prefixes = outline_prefixes.get(section.section_id, ())
+        visible_top = section.section_id not in continuation_sections
+        for prefix in prefixes:
+            while outline and outline[-1].level >= prefix.level:
+                outline.pop()
+            outline.append(prefix)
+        if visible_top:
+            while outline and outline[-1].level >= section.level:
+                outline.pop()
         diagnostic_parent = next((parent.title for parent in outline
                                   if format_key(parent.title) in REVIEW_ONLY_HEADINGS), "")
         parent_title = diagnostic_parent or (outline[-1].title if outline else "")
-        outline.append(section)
+        if visible_top:
+            outline.append(section)
         appendix = technical_appendix_number(section.title)
-        duplicate_appendix = bool(appendix and (outline[0].section_id, appendix) in appendix_headings)
+        # Page headings use the same in-document chapter instance even if the
+        # chapter begins with a projected source heading.
+        root = outline[0] if outline else section
+        root_key = f"source:{root.ordinal}" if isinstance(root, _BidderHeading) else root.section_id
+        duplicate_appendix = bool(appendix and (root_key, appendix) in appendix_headings)
         if appendix:
-            appendix_headings.add((outline[0].section_id, appendix))
+            appendix_headings.add((root_key, appendix))
         related = tuple(dict.fromkeys(block.table.title if isinstance(block, TableBlock) else attachments[block.attachment_id]
                         for block in section.blocks if isinstance(block, (TableBlock, AttachmentBlock))))
         if section.native_format is not None:
@@ -3258,18 +3683,26 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
         heading_style = None if duplicate_appendix else response_heading_style(section.title, section.level, parent_title)
         platform_copy = section.section_id in (platform_copies or {})
         heading_title = display_response_heading(section.title) + ("（展示副本）" if platform_copy else "")
-        heading = document.add_paragraph(heading_title, heading_style)
-        if heading_starts_page:
-            # A break-only paragraph can overflow a full preceding page and leave a blank page.
-            heading.paragraph_format.page_break_before = True
-        if heading_style is None:
-            for run in heading.runs:
-                run.bold = True
-        if section is last_section and ends_with_pending_items:
-            heading.paragraph_format.keep_with_next = True
-        if heading_style:
-            generated_headings.append((heading, section.requirement_refs, True))
+        for offset, prefix in enumerate(prefixes):
+            heading = document.add_paragraph(prefix.title, f"Heading {prefix.level}")
             index_headings.append((section.section_id, heading, related))
+            if offset == 0 and body_sections_seen > 1 and (heading_starts_page or prefix.level == 1):
+                heading.paragraph_format.page_break_before = True
+        if visible_top:
+            if section.section_id in quiet_sections:
+                heading_style = None
+            heading = document.add_paragraph(heading_title, heading_style)
+            if heading_starts_page and not prefixes:
+                # A break-only paragraph can overflow a full preceding page and leave a blank page.
+                heading.paragraph_format.page_break_before = True
+            if heading_style is None:
+                for run in heading.runs:
+                    run.bold = True
+            if section is last_section and ends_with_pending_items:
+                heading.paragraph_format.keep_with_next = True
+            if heading_style:
+                generated_headings.append((heading, section.requirement_refs, True))
+                index_headings.append((section.section_id, heading, related))
         if platform_copy:
             _plain(document, "从招标项目附件取得原表，按本次投标编制工具核对填报、签章及上传位置。",
                    style, size=style.table_pt, keep_next=True)
@@ -3285,7 +3718,8 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
                                 inspection_records=inspection_records,
                                 index_proofs=mounted_proofs, quote_samples=quote_samples, quote_values=quote_values,
                                 quote_seal=(quote_seals or {}).get(section.section_id),
-                                platform_copy=platform_copy)
+                                platform_copy=platform_copy, inline_outline=bidder_outline.inline if bidder_outline else None,
+                                quiet_outline=section.section_id in quiet_sections)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
@@ -3545,6 +3979,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if any(path.exists() for path in targets.values()):
         raise FileExistsError("output already exists; use a new immutable result directory")
     _validate_files(package)
+    bidder_outline = _project_bidder_outline(package)
+    package = bidder_outline.package
     business_actions = project_business_actions(package)
     package, historical_business_issues = project_business_issue_display(package, business_actions)
     platform_forms = ()
@@ -3568,7 +4004,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         with tempfile.TemporaryDirectory(prefix=".render-", dir=output_dir) as staging:
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package, high_risk_findings=high_risk_findings, quote_samples=quote_samples,
-                              quote_values=quote_values, quote_seals=quote_seals, platform_copies=platform_copies)
+                              quote_values=quote_values, quote_seals=quote_seals, platform_copies=platform_copies,
+                              bidder_outline=bidder_outline)
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)
@@ -3621,6 +4058,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     result["attachment_count"] = len(package.attachments)
     result["issue_ids"] = [issue.issue_id for issue in package.issues]
     if review_index is not None:
+        if bidder_outline.evidence:
+            review_index["bidder_outline"] = bidder_outline.evidence
         if bid.part._written_record_sample_proofs:
             review_index["written_record_samples"] = bid.part._written_record_sample_proofs
         if bid.part._inspection_record_proofs:
