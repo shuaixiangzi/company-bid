@@ -97,7 +97,10 @@ def test_pending_unrelated_and_duplicate_targets_do_not_get_invented_page_refs(t
     rows = {factor: cells for table in doc.tables for factor, cells in _index_rows(table).items()}
     for factor in ("投标报价", "企业技术实力", "安全生产许可证", "雨季施工控制"):
         status, page = rows[factor]
-        assert not _page_field(page) and page.text == "待定位"
+        # No invented page reference. A commercial row whose target is missing is
+        # “待定位”; a technical row with no written measures says “待编” instead
+        # of borrowing a certificate page.
+        assert not _page_field(page) and page.text in {"待定位", "待编"}
         assert "待核" in status.text and "已定位" not in status.text
     heading = next(p for p in doc.paragraphs if p.text.startswith("现场试验记录") and "北区" in p._p.getnext().text)
     bookmark, = heading._p.xpath("./w:bookmarkStart")

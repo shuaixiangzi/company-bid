@@ -630,12 +630,22 @@ def _place_pending_markers(document, spec, pending_cells, issues, style):
     return to the exact cell.  Wide cells keep the inline marker unchanged.
     """
     deferred = []
+    wide = len(spec.columns) >= 8
     for cell, markers, row, column in pending_cells:
         width = cell.width.pt if cell.width is not None else 0
         label = "、".join(f"【待补 {marker}】" for marker in markers)
-        if width >= len(label) * (style.table_pt or 9) * 0.9:
+        # Only a wide grid (a bill of quantities, a priced analysis table) trades
+        # the inline marker for the symbol: those cells are narrower than one
+        # marker and used to wrap it one character per line.  A narrower table
+        # keeps the inline marker, where it wraps at most a couple of lines.
+        lines = len(label) * (style.table_pt or 9) / max(width, 1)
+        if not wide or lines <= 2:
             for marker in markers:
-                _issue_text(cell.paragraphs[0], issues[marker], style, compact=True)
+                # The marker is written after the table geometry pass, so it sets
+                # the table's own size itself instead of the body size.
+                paragraph = cell.paragraphs[0]
+                _font(paragraph.add_run(f"【待补 {marker}】"), name=style.font_family,
+                      size=style.table_pt, bold=True, color="A80000")
             continue
         _font(cell.paragraphs[0].add_run(_PENDING_SYMBOL), name=style.font_family,
               size=style.table_pt, bold=True, color="A80000")
@@ -3210,7 +3220,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 paragraph = table.cell(index + offset, response).paragraphs[0]
                 if synthesized:
                     if target is None:
-                        status = ("技术措施待编（本阶段技术正文留空，不得以证书页代替；详见待补清单）"
+                        status = ("技术措施待编（本阶段技术正文留空，不得以证书页代替）；待核（详见待补清单）"
                                   if technical else "待核（详见待补清单）")
                         placeholder = table.cell(index + offset, page).paragraphs[0]
                         _font(placeholder.add_run("待编" if technical else "待定位"),

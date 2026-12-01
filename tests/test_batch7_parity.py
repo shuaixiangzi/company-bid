@@ -434,7 +434,10 @@ def test_one_frozen_scoring_grid_synthesizes_each_factor(tmp_path):
     table, = _render_bid(package).tables
     assert [row.cells[1].text for row in table.rows[1:]] == ["进度保障措施", "质量保障措施"]
     assert table.cell(1, 3)._tc.xpath(".//w:instrText[contains(., 'PAGEREF')]")
-    assert table.cell(2, 3).text == "待定位"
+    # A technical factor with no measures section is pending authoring, not
+    # “not located”: the bid has no such chapter yet and must not borrow a
+    # company-certificate page to look answered.
+    assert table.cell(2, 3).text == "待编"
 
 
 def test_historical_project_form_does_not_copy_this_tender_number(tmp_path):
