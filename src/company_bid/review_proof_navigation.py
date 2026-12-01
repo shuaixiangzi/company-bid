@@ -27,7 +27,10 @@ _QUALIFICATION_CLAUSE = re.compile(
 _GRADE_NUMERALS = str.maketrans("壹贰叁肆", "一二三四")
 _NEGATED = re.compile(r"无需|无须|不必|不用|可免|豁免|免(?:于|予)?(?:交|附|提交|提供)|可不|不需要|不具有|"
                       r"未(?:取得|获得?|持有|附|提交|提供)|不(?:要求|得)(?:具有|持有|提交|提供|附)")
-_PERFORMANCE_FACTOR = re.compile(r"(?:(?:投标单位|投标人|响应人|供应商|企业|公司|类似项目)的?)?业绩(?:要求|情况|证明|材料|评分)?")
+_PERFORMANCE_FACTOR = re.compile(
+    r"(?:(?:投标单位|投标人|响应人|供应商|企业|公司|类似项目)的?"
+    r"|(?:拟派)?(?:项目经理|项目负责人|技术负责人)(?:\([^)]*\))?的?)?"
+    r"业绩(?:要求|情况|证明|材料|评分)?")
 _AUDIT_FACTOR = re.compile(r"财务(?:要求|状况|能力|报告|审计)|(?:财务)?审计报告")
 _PERFORMANCE_RULE = re.compile(r"业绩|合同|验收|类似项目|中标通知书")
 _AUDIT_RULE = re.compile(r"(?:审计的)?财务(?:会计)?报告|审计报告|资产负债表|现金流量表|利润表")
@@ -267,6 +270,30 @@ def proof_index_kind(factors, row_sources):
     if _PERFORMANCE_FACTOR.fullmatch(factor) and any(_PERFORMANCE_RULE.search(text) for text in criteria):
         return "performance_contract"
     return None
+
+
+_PERSON_PERFORMANCE_FACTOR = re.compile(
+    r"(?:拟派)?(?:项目经理|项目负责人|技术负责人)(?:\([^)]*\))?的?"
+    r"业绩(?:要求|情况|证明|材料|评分)?")
+
+
+def person_performance_index_kind(factors, row_sources):
+    """A manager's personal performance row still needs a filing entry.
+
+    ``proof_index_kind`` deliberately refuses a person row: no company
+    certificate can prove one individual's record.  The attached contract pages
+    are nevertheless the only place the row can be checked, so it points at the
+    same mounted page index and keeps the person-specific evidence pending.
+    """
+    factor = _key("".join(factors))
+    if not _PERSON_PERFORMANCE_FACTOR.fullmatch(factor):
+        return None
+    criteria = [_key(text) for _, text in row_sources]
+    if not criteria or any(_NEGATED.search(text) for text in criteria):
+        return None
+    if not any(_PERFORMANCE_RULE.search(text) for text in criteria):
+        return None
+    return "performance_contract"
 
 
 def _audit_index_page_label(sources):

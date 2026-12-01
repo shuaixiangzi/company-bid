@@ -184,9 +184,20 @@ def section_pages_bound(section: dict, pages, sources) -> bool:
     return True
 
 
-def facts(review: dict, image_hashes) -> dict:
-    """Facts from the scope whose images exactly match the supplied hashes."""
-    section = section_for_images(review, image_hashes)
+def facts(review: dict, image_hashes, *, section: dict | None = None) -> dict:
+    """Facts from the scope whose images exactly match the supplied hashes.
+
+    ``section`` is the exact scope the caller already verified for parent run,
+    N5 checkpoint hash, source hash and page order.  Re-resolving the scope from
+    the image set alone would return the first section showing those images, so
+    an invalid copy ordered before the valid one could still supply its page
+    role and fields.  When the verified section is supplied it is the only one
+    consulted; the image set is used only to cross-check the identity.
+    """
+    if section is None:
+        section = section_for_images(review, image_hashes)
+    elif set(section["images"]) != {digest.lower() for digest in image_hashes}:
+        return {}
     if section is None:
         return {}
     values = {field["kind"]: field["value"] for field in section["fields"]}

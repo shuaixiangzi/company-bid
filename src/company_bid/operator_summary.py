@@ -1274,6 +1274,92 @@ def _business_destinations(sections, sentences):
     return tuple(dict.fromkeys(targets)) or ("招标原件指定的报价表或报价附件",)
 
 
+_QUANTITY_UNIT = r"(?:km|KM|m2|m3|m²|m³|㎡|立方米|平方米|米|千米|公里|m|M|个|处|台|套|根|块|只|支|吨|kg|t)"
+_QUANTITY_LINE = re.compile(
+    rf"^(?:\d+[.、]?\s*)?(?P<item>[\u4e00-\u9fff（）()A-Za-z0-9、,，.·\-]{{2,20}}?)\s+"
+    rf"(?P<unit>{_QUANTITY_UNIT})\s+(?P<qty>\d+(?:\.\d+)?)\b")
+_UNIT_FAMILY = {"m": "length", "M": "length", "米": "length", "km": "length", "KM": "length", "千米": "length",
+                "公里": "length", "m2": "area", "㎡": "area", "平方米": "area", "m3": "volume", "m³": "volume",
+                "立方米": "volume", "个": "count", "处": "count", "台": "count", "套": "count", "根": "count",
+                "块": "count", "只": "count", "支": "count", "吨": "mass", "kg": "mass", "t": "mass"}
+_UNIT_SCALE = {"m": 1, "M": 1, "米": 1, "km": 1000, "KM": 1000, "千米": 1000, "公里": 1000}
+_TECHNICAL_PLAN = re.compile(r"实施方案|技术方案|施工方案|施工组织设计")
+_ITEM_SUFFIX = re.compile(r"(?:敷设|安装|施工|开挖|回填|铺设|检测|制作|拆除)$")
+
+
+def _plan_quantities(package):
+    """Quantity lines a technical plan states for itself, read from the frozen file."""
+    seen, plans = set(), []
+    for source in package.sources:
+        key = (str(source.path), source.sha256)
+        if key in seen or not _TECHNICAL_PLAN.search(source.title or "") or Path(source.path).suffix.lower() != ".pdf":
+            continue
+        seen.add(key)
+        plans.append(source)
+    if not plans:
+        return []
+    import pdfplumber
+
+    statements = []
+    for source in plans:
+        try:
+            with pdfplumber.open(source.path) as pdf:
+                for number, page in enumerate(pdf.pages, 1):
+                    for line in (page.extract_text() or "").splitlines():
+                        match = _QUANTITY_LINE.match(line.strip())
+                        if match and match["item"].strip() not in {"序号", "注", "单项名称"}:
+                            statements.append({"source_id": source.source_id, "title": source.title,
+                                               "page": number, "item": match["item"].strip(),
+                                               "unit": match["unit"], "quantity": match["qty"]})
+        except Exception:
+            continue
+    return statements
+
+
+def quantity_unit_conflicts(package: DocumentPackage) -> tuple[dict, ...]:
+    """Bill lines whose written unit contradicts the technical plan's own summary.
+
+    The issued bill of quantities and the bidder's plan are separate issued
+    files; where both state the same item and the same number with a different
+    unit, the two originals are kept side by side and the difference goes to the
+    operator as a clarification, never silently converted.
+    """
+    statements = _plan_quantities(package)
+    if not statements:
+        return []
+    conflicts = []
+    for section in package.sections:
+        for block in section.blocks:
+            if block.kind != "table":
+                continue
+            for row in block.table.rows:
+                cells = [cell.text.strip() for cell in row]
+                if len(cells) < 5 or not re.fullmatch(r"\d{14}", cells[0]):
+                    continue
+                core = _ITEM_SUFFIX.sub("", re.sub(r"\s+", "", cells[1]))
+                if len(core) < 2:
+                    continue
+                for statement in statements:
+                    item = re.sub(r"\s+", "", statement["item"])
+                    if not (core in item or item in core) or statement["quantity"] != cells[4]:
+                        continue
+                    if (_UNIT_FAMILY.get(cells[3]) == _UNIT_FAMILY.get(statement["unit"])
+                            and _UNIT_SCALE.get(cells[3]) == _UNIT_SCALE.get(statement["unit"])):
+                        continue
+                    conflicts.append({"section_id": section.section_id, "table_title": block.table.title,
+                                      "table_id": block.table.table_id, "source_refs": tuple(block.table.source_refs),
+                                      "code": cells[0], "name": cells[1].replace("\n", " ").strip(),
+                                      "bill_value": f"{cells[4]} {cells[3]}", "plan_value": f"{statement['quantity']} {statement['unit']}",
+                                      "plan_title": statement["title"], "plan_page": statement["page"],
+                                      "plan_item": statement["item"], "plan_source": statement["source_id"]})
+    return tuple(conflicts)
+
+
+def _clarification_requirement(package):
+    return next((requirement for requirement in package.requirements
+                 if re.search(r"2\.2\.3|确认收到采购文件补充文件", requirement.text) and "澄清" in requirement.text), None)
+
+
 def _trace_business_action_projection(requirement, reason, added=()):
     if decisions_active():
         record_decision("N6", "business_action_projection", requirement.requirement_id,
@@ -1366,6 +1452,34 @@ def project_business_actions(package: DocumentPackage) -> tuple[BusinessAction, 
         added = actions[first_action:]
         _trace_business_action_projection(requirement, "source_bound_operator_action" if added else
                                           "no_eligible_bid_stage_action_recognized", added)
+    clarification = _clarification_requirement(package)
+    for conflict in quantity_unit_conflicts(package):
+        if clarification is None:
+            break
+        # Quote only the clarification clauses, not the whole instruction sheet
+        # they happen to sit in.
+        clauses = [line.strip() for line in clarification.text.splitlines()
+                   if re.search(r"2\.2\.[13]|确认收到采购文件补充文件|要求澄清", line)]
+        instruction = ("发行工程量清单与实施方案对同一项给出的计量单位不同："
+                       f"清单 {conflict['bill_value']}，实施方案第{conflict['plan_page']}页 {conflict['plan_value']}。"
+                       "两个原值均按原文保留，澄清前不换算、不合并；按采购澄清条款提交书面澄清并留存答复，"
+                       "确认后按确认口径填报综合单价与合价。")
+        destinations = (f"{conflict['table_title']}「{conflict['name']}」计量单位与工程量栏",
+                        f"实施方案（{conflict['plan_title']}）物理第{conflict['plan_page']}页"
+                        f"「{conflict['plan_item']}」行",
+                        "采购平台澄清与补充文件渠道（按采购条款确认收到并留存回执）")
+        actions.append(BusinessAction(
+            f"B-{len(actions) + 1:03d}", "quotation_field",
+            requirement_id=clarification.requirement_id,
+            source_refs=tuple(dict.fromkeys((*conflict["source_refs"], conflict["plan_source"]))),
+            section_ids=(conflict["section_id"],),
+            destinations=destinations,
+            fields=(f"{conflict['name']} 计量单位与工程量"
+                    f"（清单 {conflict['bill_value']}／实施方案 {conflict['plan_value']}）",),
+            contact=_CONTACTS["quotation"], instruction=instruction,
+            source_requirement="；".join(dict.fromkeys(clauses)) or clarification.text[:400],
+            source_contexts=tuple((context.text, tuple(context.source_refs)) for context in clarification.source_contexts),
+            issue_ids=()))
     return tuple(actions)
 
 

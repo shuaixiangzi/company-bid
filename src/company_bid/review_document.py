@@ -1825,10 +1825,14 @@ def _performance_review_rules(package, catalog, source_ids):
     rules = []
     seen_texts = set()
     for requirement in package.requirements:
-        # An embedded score cell can interrupt a merged criterion continued on
-        # the next page; soft wraps inside one cell are not new conditions.
+        # A scoring table is one requirement carrying several independent rows.
+        # Split the rows from the frozen text before normalising: normalising
+        # first removes the tabs the row split depends on, and an eight-hundred
+        # character table then reads as one over-long clause and is skipped.
+        rows = [(label, row_text) for label, row_text in requirement_rows(requirement.text)
+                if performance_clause(normalize_criterion(row_text))]
         text = normalize_criterion(requirement.text)
-        if not any(performance_clause(row) for _, row in requirement_rows(text)) or text in seen_texts:
+        if not rows or text in seen_texts:
             continue
         topic = _PERFORMANCE_RULE_TOPIC.search(text)
         scoring = (requirement.evaluation_category in {"commercial", "technical"} or requirement.category == "commercial")
@@ -1861,7 +1865,8 @@ def _performance_review_rules(package, catalog, source_ids):
                       "contract_pages": [kind for kind, (pattern, _) in _PERFORMANCE_PAGE_TERMS.items()
                                          if re.search(pattern, text)],
                       "acceptance_checks": [label for pattern, label in _PERFORMANCE_ACCEPTANCE_CHECKS
-                                            if re.search(pattern, text)]})
+                                            if re.search(pattern, text)],
+                      "rows": [label for label, _ in rows] if len(rows) > 1 else []})
     return rules
 
 
@@ -2121,7 +2126,11 @@ def performance_condition_report(package, material_review_report=None, field_rev
                     break
                 if matched_section is None:
                     continue
-                field_review = field_facts(review, page_hashes)
+                # Consume the exact section that passed run identity, source and
+                # page-order checks.  Asking for the facts by image set would
+                # return the first section showing those images, which may be a
+                # rejected copy that happens to precede the valid one.
+                field_review = field_facts(review, page_hashes, section=matched_section)
                 break
             pages = group_pages
             if field_review:
@@ -2193,9 +2202,37 @@ def _bind_performance_references(package, requirement, parsed):
                                          "condition_id": "REF-" + condition["condition_id"]})
 
 
+def _acceptance_checks_text(entry):
+    checks = entry.get("checks") or ()
+    confirmed = entry.get("confirmed_checks") or []
+    pending = [label for label in checks if label not in confirmed]
+    text = "、".join(checks)
+    text += "；" + ("原图已确认" + "、".join(confirmed) if confirmed else "均未在原图单独确认")
+    if pending:
+        text += "；待核" + "、".join(pending)
+    return text
+
+
+def _path_item_text(entry):
+    """One adopted-route item, with the acceptance checks the tender names.
+
+    The tender's acceptance route asks for the participating unit and people,
+    the content, the conclusion and the time.  They are listed here so the
+    checklist carries the same four points as the appendix instead of a bare
+    page number.
+    """
+    text = f"{entry['label']}" + (f"第{'、'.join(str(page) for page in entry['pages'])}页"
+                                  if entry["pages"] else "缺")
+    if entry.get("item") == "acceptance" and entry.get("checks"):
+        text += "（验收四项：" + _acceptance_checks_text(entry) + "）"
+    return text
+
+
 def _condition_path_line(record):
     """The adopted path and its page for each group, or the doubted page role."""
     lines = []
+    adopted = set()
+    acceptance = {}
     for item in record.get("groups", ()):
         for row in item["result"]["conditions"]:
             if row["kind"] != "credential":
@@ -2205,17 +2242,38 @@ def _condition_path_line(record):
                 chosen = next((path for path in detail.get("paths", ())
                                if path["option_id"] in _path_ids(row)), None)
                 if chosen:
-                    items = "；".join(
-                        f"{entry['label']}" + (f"第{'、'.join(str(page) for page in entry['pages'])}页"
-                                               if entry["pages"] else "缺")
-                        for entry in chosen["items"])
+                    adopted.add(chosen["option_id"])
+                    items = "；".join(_path_item_text(entry) for entry in chosen["items"])
                     lines.append(f"采用路径 {chosen['option_id']}：{items}")
             else:
                 pending = detail.get("pending_roles") or {}
                 if pending:
                     lines.append("页角色待核：" + "、".join(
                         f"{label}（第{page}页现附不能直接作该页）" for label, page in pending.items()))
+            # Even when the route is not complete yet, an acceptance route asks
+            # for the same four points; they belong to the operator's checklist,
+            # not only to the appendix.  One line per route, with the most
+            # specific confirmation the reviewed images reached.
+            for path in detail.get("paths", ()):
+                for entry in path.get("items", ()):
+                    if entry.get("item") != "acceptance" or not entry.get("checks"):
+                        continue
+                    previous = acceptance.get(path["option_id"])
+                    if previous is None or len(entry.get("confirmed_checks") or ()) > len(
+                            previous.get("confirmed_checks") or ()):
+                        acceptance[path["option_id"]] = entry
+    for option_id, entry in acceptance.items():
+        if option_id in adopted:
+            continue
+        lines.append(f"路径 {option_id} 验收四项：{_acceptance_checks_text(entry)}")
     return "；".join(dict.fromkeys(lines))
+
+
+# Short condition names for the checklist, so a two-row scoring table does not
+# repeat the whole count sentence once per row.
+_CONDITION_NAMES = {"subject": "业绩主体", "period": "期间", "count": "项目数", "amount": "金额",
+                    "scope": "业务范围", "person_identity": "项目经理身份",
+                    "owner_letter": "建设单位证明", "reference": "交叉引用", "credential": "凭证"}
 
 
 def _condition_line(record):
@@ -2236,19 +2294,50 @@ def _condition_line(record):
     return line
 
 
-def _condition_action(record):
-    summary = record["summary"]
-    text = summary.get("label", "")
-    conflicts = [row for item in record["groups"] for row in item["result"]["conditions"]
-                 if row["status"] == "conflict"]
-    missing = [row for item in record["groups"] for row in item["result"]["conditions"]
-               if row["status"] == "insufficient"]
+def _condition_outs(record):
+    """The unconfirmed conditions, named once per scoring row."""
+    multi = len(record.get("summary", {}).get("rows") or ()) > 1
+    order = {condition["kind"]: position
+             for position, condition in enumerate(record.get("parsed", {}).get("conditions", ()))}
+    found = {}
+    for item in record.get("groups", ()):
+        for row in item["result"]["conditions"]:
+            if row["status"] not in {"conflict", "insufficient"}:
+                continue
+            name = _CONDITION_NAMES.get(row["kind"], row["kind"])
+            if multi and row.get("row"):
+                name = f"{row['row']}：{name}"
+            key = (row.get("row_index", 0), order.get(row["kind"], 99), name)
+            found.setdefault(key, row["status"])
+    return [(status, key[2]) for key, status in sorted(found.items())]
+
+
+def _summary_labels(summary):
+    """One count sentence per scoring row, with the shared package count hoisted.
+
+    The attached-package number is the same for every row of one requirement, so
+    repeating it per row only lengthens the checklist without adding anything.
+    """
+    labels = []
+    for row in summary.get("rows") or [summary]:
+        text = row.get("label") or summary.get("label", "")
+        text = re.sub(r"已附\s*\d+\s*包[，,；;]?\s*", "", text).strip("；; ")
+        if text:
+            labels.append(text)
+    return list(dict.fromkeys(labels))
+
+
+def _condition_action(record, *, include_summary=True):
+    text = record["summary"].get("label", "") if include_summary else ""
+    outs = _condition_outs(record)
+    conflicts = [name for status, name in outs if status == "conflict"]
+    missing = [name for status, name in outs if status == "insufficient"]
     if conflicts:
-        text += "；冲突：" + "、".join(dict.fromkeys(row["label"].split("：")[0] for row in conflicts))[:60]
+        text += ("；" if text else "") + "冲突：" + "、".join(dict.fromkeys(conflicts))[:160]
     elif missing:
-        text += "；待核：" + "、".join(dict.fromkeys(row["label"].split("：")[0] for row in missing))[:60]
+        text += ("；" if text else "") + "待核：" + "、".join(dict.fromkeys(missing))[:160]
     if path_line := _condition_path_line(record):
-        text += "；" + path_line
+        text += ("；" if text else "") + path_line
     return "逐条件核对：" + text + "。"
 
 
@@ -2290,18 +2379,23 @@ def append_performance_condition_summary(document, report, style=None):
         cell.text = text
     for requirement_id, record in report.items():
         summary = record["summary"]
-        labels = [row.get("label") or summary.get("label", "") for row in summary.get("rows") or [summary]]
+        labels = _summary_labels(summary)
         states = []
         for item in record.get("groups", ()):
             review = item.get("field_review") or {}
             for state in review.get("states", ()):
                 states.append(f"{state['label']}：{state['action']}")
-        action = _condition_action(record)
+        # The counts and the row labels are already in the middle column; the
+        # action column lists only what is still unconfirmed, once per row, so a
+        # two-row scoring table does not print the same sentence twice.
+        action = _condition_action(record, include_summary=False)
+        action += "门户：主稿“业绩证明页索引”→《办理与诊断附录》业绩逐包核验。"
         if states:
             action += "原图三态：" + "；".join(dict.fromkeys(states))[:300]
         row = table.add_row().cells
         row[0].text = requirement_id
-        row[1].text = f"已附 {summary.get('attached_count', 0)} 包；" + "；".join(dict.fromkeys(labels))
+        counts = "；".join(dict.fromkeys(labels))
+        row[1].text = counts if counts.startswith("已附") else f"已附 {summary.get('attached_count', 0)} 包；{counts}"
         row[2].text = action
 
 
@@ -2317,6 +2411,12 @@ def _performance_review(package, bid, catalog, source_ids, material_review_repor
         if record:
             rule["condition_summary"] = record["summary"]
             rule["conditions"] = record["parsed"]["conditions"]
+            rows = {}
+            for condition in record["parsed"]["conditions"]:
+                label = condition.get("row") or ""
+                rows.setdefault((condition.get("row_index", 0), label), []).append(condition)
+            rule["condition_rows"] = [{"row": label, "conditions": items}
+                                      for (_, label), items in sorted(rows.items())]
     candidates = {}
     for attachment in package.attachments:
         candidates.setdefault(_attachment_group(attachment), []).append(attachment)
@@ -2398,10 +2498,17 @@ def _write_performance_review(document, section, style):
                style, bold=True, keep_next=True)
         _plain(document, rule["text"].replace("\t", "　"), style, size=style.table_pt)
         if rule.get("condition_summary"):
-            _plain(document, "逐条件核对（共用判断）　" + rule["condition_summary"].get("label", ""), style,
+            _plain(document, "逐条件核对（共用判断）　已附 " +
+                   str(rule["condition_summary"].get("attached_count", 0)) + " 包；" +
+                   "；".join(_summary_labels(rule["condition_summary"])), style,
                    bold=True, keep_next=True)
-            for condition in rule.get("conditions", ()):
-                _plain(document, condition["label"], style, size=style.table_pt)
+            condition_rows = rule.get("condition_rows") or [{"row": "", "conditions": rule.get("conditions", ())}]
+            for entry in condition_rows:
+                if entry["row"]:
+                    _plain(document, f"评分行：{entry['row']}", style, size=style.table_pt, bold=True,
+                           keep_next=True)
+                for condition in entry["conditions"]:
+                    _plain(document, condition["label"], style, size=style.table_pt)
     if not section["groups"]:
         _plain(document, "本次主稿未定位到已附的业绩证明组。请依原文选择待核原件。", style)
         return

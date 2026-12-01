@@ -491,7 +491,7 @@ def _page_evidence(pages, predicate, *, best=None) -> list[dict]:
 def _field_page_evidence(condition: dict, facts: dict, pages: list[dict]) -> list[dict]:
     """The reviewed original page that carries the field used by a condition."""
     review = facts.get("field_review") or {}
-    wanted = {"period": ("contract_date",), "amount": ("contract_amount_or_invoice",),
+    wanted = {"period": ("contract_date", "acceptance_signed_date"), "amount": ("contract_amount_or_invoice",),
               "scope": ("contract_scope",), "person_identity": ("historical_person",)}.get(condition["kind"], ())
     pages_wanted = {item.get("page") for item in review.get("fields", ()) if item.get("kind") in wanted}
     evidence = []
@@ -541,6 +541,36 @@ def _result(condition: dict, status: str, reason: str, evidence: list[dict]) -> 
             "reason": reason, "evidence": evidence}
 
 
+_BASIS_LABELS = {"contract_signature": "合同签订", "acceptance_signature": "验收签署",
+                 "notice_issue": "通知书签发"}
+# Which tender date basis a credential item can carry.  A contract route carries
+# its signing date; an acceptance document carries its own signing date.
+_ITEM_BASIS = {"acceptance": "acceptance_signature", "notice": "notice_issue"}
+
+
+def _route_basis(condition: dict | None, evaluated: tuple | None) -> set[str] | None:
+    """The date bases the proof routes actually presented can support.
+
+    The tender states the date basis and the proof route in one clause: a date
+    may only be read from the document path the package really presents.  When
+    no route is complete, ``None`` keeps the declared basis (the package cannot
+    count anyway, and the period clause stays a diagnostic).
+    """
+    if not condition or not evaluated:
+        return None
+    detail = (evaluated[3] if len(evaluated) > 3 else None) or {}
+    ready = {path["option_id"] for path in detail.get("paths", ()) if not path["missing"]}
+    if not ready:
+        return None
+    basis: set[str] = set()
+    for option in condition["params"].get("options", ()):
+        if option["option_id"] not in ready:
+            continue
+        for item in option.get("required", ()):
+            basis.add(_ITEM_BASIS.get(item, "contract_signature"))
+    return basis
+
+
 def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: int | None = None,
              confirmed_person: str | None = None) -> dict:
     """Evaluate parsed conditions for one source-bound proof group."""
@@ -563,6 +593,12 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
 
     ordered = [condition for condition in parsed.get("conditions", []) if condition["kind"] != "count"]
     ordered += [condition for condition in parsed.get("conditions", []) if condition["kind"] == "count"]
+    # The proof route decides which original date the period clause may use, so
+    # the route is evaluated once before the clause that depends on it.
+    credential = next((condition for condition in parsed.get("conditions", ())
+                       if condition["kind"] == "credential"), None)
+    credential_result = _credential(credential, facts, pages) if credential else None
+    usable_basis = _route_basis(credential, credential_result)
     for condition in ordered:
         kind = condition["kind"]
         evidence = _condition_evidence(kind, condition, pages, facts)
@@ -597,23 +633,46 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
                 status, reason = INSUFFICIENT, "合同未体现项目经理姓名，且未定位业主出具的任职证明。"
         elif kind == "period":
             start = condition["params"].get("start")
-            basis = condition["params"].get("basis") or ["contract_signature"]
-            basis_label = "、".join({"contract_signature": "合同签订", "acceptance_signature": "验收签署",
-                                     "notice_issue": "通知书签发"}.get(item, item) for item in basis)
-            year = facts.get("year")
-            contract_date = facts.get("contract_date")
+            declared = condition["params"].get("basis") or ["contract_signature"]
+            # Only a basis the presented proof path can carry may be read.  With
+            # an acceptance-only path the contract date is not part of what the
+            # package proves, and the other way round.
+            basis = declared if usable_basis is None else [item for item in declared if item in usable_basis]
+            basis_label = "、".join(_BASIS_LABELS.get(item, item) for item in basis)
+            # A maintained signing year is a library field, not an original
+            # reading: it may only stand in when no dated original was read at
+            # all, and never against a contract date the route excluded.
+            year = (facts.get("year") if "contract_signature" in declared and not facts.get("contract_date")
+                    else None)
+            contract_date = facts.get("contract_date") if "contract_signature" in basis else None
+            acceptance_value = facts.get("acceptance_date_value") if "acceptance_signature" in basis else None
             if condition["params"].get("relative_years") and reference_year:
                 start = f"{reference_year - condition['params']['relative_years'] + 1}-01-01"
-            if ("acceptance_signature" in basis and "contract_signature" not in basis
-                    and not facts.get("acceptance_date")):
+            if usable_basis is not None and not basis:
+                status, reason = INSUFFICIENT, (
+                    "本次采用的凭证路径仅支持" + "、".join(_BASIS_LABELS.get(item, item) for item in
+                                                          sorted(usable_basis)) +
+                    "时间，本条要求的日期基准（" + "、".join(_BASIS_LABELS.get(item, item) for item in declared) +
+                    "）须另附对应原件。")
+                emit(condition, status, reason, evidence)
+                continue
+            if basis == ["acceptance_signature"] and not facts.get("acceptance_date"):
                 status, reason = INSUFFICIENT, "验收签署日期未核实，不能以合同签订年份替代。"
                 emit(condition, status, reason, evidence)
                 continue
-            if start and contract_date and "contract_signature" in basis:
-                if contract_date < start:
-                    status, reason = CONFLICT, f"合同签订日 {contract_date} 早于要求起点 {start}。"
+            dated = []
+            if contract_date:
+                dated.append(("合同签订日", contract_date))
+            if acceptance_value:
+                dated.append(("验收签署日", acceptance_value))
+            if start and dated:
+                within = [item for item in dated if item[1] >= start]
+                if within:
+                    label, value = within[0]
+                    status, reason = SATISFIED, f"{label} {value} 不早于要求起点 {start}。"
                 else:
-                    status, reason = SATISFIED, f"合同签订日 {contract_date} 不早于要求起点 {start}。"
+                    label, value = min(dated, key=lambda item: item[1])
+                    status, reason = CONFLICT, f"{label} {value} 早于要求起点 {start}。"
             elif start and year:
                 if year < int(start[:4]):
                     status, reason = CONFLICT, f"维护签订年份 {year} 早于要求起点 {start[:4]}（以{basis_label}时间为准）。"
@@ -622,7 +681,10 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
                 else:
                     status, reason = INSUFFICIENT, f"维护年份 {year} 与起点同年，需翻图核对具体{basis_label}日期。"
             elif facts.get("acceptance") and "acceptance_signature" in basis and not year:
-                status, reason = INSUFFICIENT, "仅见验收页，未取得可核的验收签署日期。"
+                issuer = facts.get("acceptance_issuer_date")
+                status, reason = INSUFFICIENT, (
+                    "仅见验收页" + (f"及出具单位落款日 {issuer}（落款不等同验收文件签署日期）" if issuer else "") +
+                    "，未取得可核的验收签署日期。")
             else:
                 status, reason = INSUFFICIENT, "未取得合同签订或验收签署日期，不能核对期间。"
         elif kind == "count":
@@ -670,7 +732,7 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
             else:
                 status, reason = INSUFFICIENT, "合同未体现业绩主要信息，需建设单位出具相关证明文件。"
         elif kind == "credential":
-            status, reason, evidence, path_detail = _credential(condition, facts, pages)
+            status, reason, evidence, path_detail = credential_result
             condition = {**condition, "path_detail": path_detail}
         else:
             status, reason = INSUFFICIENT, "条件类型尚无自动核对规则。"
@@ -740,6 +802,8 @@ def _credential(condition: dict, facts: dict, pages: list[dict]) -> tuple[str, s
                     items.append({"item": "acceptance", "label": "验收文件",
                                   "status": "satisfied" if not absent and facts.get("acceptance_date") else "partial",
                                   "pages": pages_found, "absent_checks": absent,
+                                  "checks": checks,
+                                  "confirmed_checks": [label for label in checks if label not in absent],
                                   "date_verified": bool(facts.get("acceptance_date"))})
             elif item == "notice":
                 if not facts.get("notice"):

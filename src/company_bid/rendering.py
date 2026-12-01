@@ -283,6 +283,12 @@ def _switch_table_page(document, style, layout, *, empty_section=False):
     if layout is not None:
         page.orientation = WD_ORIENT.LANDSCAPE
         page.page_width, page.page_height = Pt(layout.width_pt), Pt(layout.height_pt)
+        # A measured page reproduces a printed form that already fills its own
+        # page.  The default header/footer bands are wider than the source's, so
+        # they would push the last rows onto a second page; keep only the band
+        # the page number needs.
+        page.header_distance = Pt(14.17)
+        page.footer_distance = Pt(20)
         # The dedicated page keeps the measured source size.  When the measured
         # rows cannot fit inside the normal top/bottom margins, reserve a narrow
         # band instead of squeezing the very table the page was measured for.
@@ -551,7 +557,7 @@ def _readable_source_widths(widths, table, merges, offset):
 
 
 def _format_table(document, table, weights, style, header_rows=1, native_layout=None, *, source_grid=None,
-                  source_widths_pt=()):
+                  source_widths_pt=(), tight_cells=False):
     page = document.sections[-1]
     width_twips = round((page.page_width - page.left_margin - page.right_margin) / 635)
     total = sum(weights)
@@ -584,7 +590,11 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
     margins = OxmlElement("w:tblCellMar")
     for edge in ("top", "left", "bottom", "right"):
         margin = OxmlElement(f"w:{edge}")
-        margin.set(qn("w:w"), "0" if native_layout is not None else "90")
+        # A dedicated page reproduces measured row heights.  Cell margins are
+        # added on top of those heights by the renderer, so a measured form that
+        # fills its printed page exactly grows by a few points per row and spills
+        # onto a second page.  The measured page therefore keeps no extra margin.
+        margin.set(qn("w:w"), "0" if native_layout is not None or tight_cells else "90")
         margin.set(qn("w:type"), "dxa")
         margins.append(margin)
     table_pr.append(margins)
@@ -619,7 +629,7 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
 _PENDING_SYMBOL = "△"
 
 
-def _place_pending_markers(document, spec, pending_cells, issues, style):
+def _place_pending_markers(document, spec, pending_cells, issues, style, *, source_grid=False):
     """Mark a pending cell without letting the marker dictate the table geometry.
 
     A ten-column bill table has cells narrower than one ten-character marker, so
@@ -628,6 +638,10 @@ def _place_pending_markers(document, spec, pending_cells, issues, style):
     plus one red symbol; the table is followed by one compact list mapping every
     symbol back to its checklist id, row and column, so the operator can still
     return to the exact cell.  Wide cells keep the inline marker unchanged.
+
+    A prescribed source grid is measured from the printed page it must reproduce,
+    so a marker that wraps onto a second line there also grows the row past the
+    page break: one line stays inline, anything longer becomes the symbol.
     """
     deferred = []
     wide = len(spec.columns) >= 8
@@ -639,7 +653,8 @@ def _place_pending_markers(document, spec, pending_cells, issues, style):
         # marker and used to wrap it one character per line.  A narrower table
         # keeps the inline marker, where it wraps at most a couple of lines.
         lines = len(label) * (style.table_pt or 9) / max(width, 1)
-        if not wide or lines <= 2:
+        limit = 2 if wide else (1 if source_grid else float("inf"))
+        if lines <= limit:
             for marker in markers:
                 # The marker is written after the table geometry pass, so it sets
                 # the table's own size itself instead of the body size.
@@ -714,7 +729,7 @@ def _keeps_with_following_table(blocks, index):
 
 def _render_table(document, spec, issues, style, *, show_title=True, native_layout=None, source_grid=False,
                   display_fills=None, preserve_source_widths=False, paste_area=None, grouped_issue_refs=(),
-                  trace_source_grid=False):
+                  trace_source_grid=False, tight_cells=False, compact_markers=False, suppressed_issue_refs=()):
     from .source_format_rendering import filled_form_line, render_paste_area
 
     display_fills = display_fills or {}
@@ -734,7 +749,8 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
                 text = re.sub(r"【待补\s+" + re.escape(issue_id) + r"(?:\s*[:：][^】]*)?】", "", text)
             cell.text = text.strip()
             if native_layout is None:
-                markers = [issue_id for issue_id in value.issue_refs if issue_id not in grouped_issue_refs]
+                markers = [issue_id for issue_id in value.issue_refs
+                           if issue_id not in grouped_issue_refs and issue_id not in suppressed_issue_refs]
                 if markers:
                     pending_cells.append((cell, markers, r, c))
     weights = spec.column_widths or ([1, 2.4] if len(spec.columns) == 2 else [1] * len(spec.columns))
@@ -747,8 +763,10 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         source_widths = paste_area.column_widths_pt
     _format_table(document, table, weights, style, spec.repeat_header_rows, native_layout,
                   source_grid=spec if not source_widths and not preserve_source_widths and
-                  (source_grid or native_layout is not None) else None, source_widths_pt=source_widths)
-    deferred_markers = _place_pending_markers(document, spec, pending_cells, issues, style)
+                  (source_grid or native_layout is not None) else None, source_widths_pt=source_widths,
+                  tight_cells=tight_cells)
+    deferred_markers = _place_pending_markers(document, spec, pending_cells, issues, style,
+                                              source_grid=compact_markers)
     for merge in spec.merges:
         anchor = table.cell(merge.row + offset, merge.column)
         paragraph_count = len(anchor.paragraphs)
@@ -900,6 +918,21 @@ def _carry_captions_into_table_section(document):
         element.getparent().remove(element)
         anchor.addnext(element)
         anchor = element
+        # The caption rides on the measured page, so it must not push the grid
+        # past the page bottom the way body spacing would: the printed page has
+        # its own tight title-to-table distance.
+        props = element.find(qn("w:pPr"))
+        if props is None:
+            props = OxmlElement("w:pPr")
+            element.insert(0, props)
+        spacing = props.find(qn("w:spacing"))
+        if spacing is None:
+            spacing = OxmlElement("w:spacing")
+            props.append(spacing)
+        spacing.set(qn("w:before"), "0")
+        spacing.set(qn("w:after"), "0")
+        spacing.set(qn("w:line"), "240")
+        spacing.set(qn("w:lineRule"), "auto")
 
 
 def _clean_body_pagination(document):
@@ -1800,6 +1833,52 @@ def _render_inspection_records(document, group, issues, style):
         _keep_written_record_together(document, table, spec.title, None, style)
 
 
+def _insert_tax_slots(package):
+    """Give the VAT amount an editable place beside a form that only has totals.
+
+    A prescribed quote form may ask for the tax-exclusive and tax-inclusive
+    totals only, while the pricing clause requires the bidder to state the VAT
+    amount as well.  The original grid keeps both of its amount slots untouched;
+    one clearly attributed, editable tax line is added after the grid so the
+    required figure has a place to be written.
+    """
+    wanted = next((requirement for requirement in package.requirements
+                   if re.search(r"增值税税额|增值税额|税额", requirement.text)
+                   and re.search(r"列明|注明|填写|单列|包括", requirement.text)), None)
+    if wanted is None:
+        return package
+    changed = False
+    sections = []
+    for section in package.sections:
+        blocks, insert_at = list(section.blocks), None
+        for index, block in enumerate(blocks):
+            if not isinstance(block, TableBlock):
+                continue
+            title = f"{block.table.title} {section.title}"
+            # The main quote form carries the bidder's headline price; a detail
+            # or summary sheet repeats parts of it and takes no second tax line.
+            if re.search(r"分项|明细|分析|汇总", title) or not re.search(r"报价|价格", title):
+                continue
+            grid = " ".join(cell.text for row in block.table.rows for cell in row)
+            if not (re.search(r"含增值税|含税", grid) and re.search(r"不(?:包含|含)增值税|不含税", grid)):
+                continue
+            if re.search(r"税额|税金", grid):
+                continue
+            insert_at = index + 1
+        if insert_at is not None:
+            line = "增值税税额（按采购报价要求单列）：（大写）＿＿＿＿＿＿＿＿元；（小写）＿＿＿＿＿＿元。"
+            blocks.insert(insert_at, ParagraphBlock(kind="paragraph", text=line,
+                                                    requirement_refs=(wanted.requirement_id,)))
+            changed = True
+        sections.append(section.model_copy(update={"blocks": blocks}))
+    if not changed:
+        return package
+    if decisions_active():
+        record_decision("N6", "tax_slot_insertion", wanted.requirement_id, "inserted", "vat_amount_slot_missing",
+                        requirement_ids=[wanted.requirement_id])
+    return package.model_copy(update={"sections": sections})
+
+
 def _render_section_content(document, package, section, *, seen_attachment_groups=None,
                             generated_headings=None, index_tables=None, index_headings=None, parent_title="",
                             diagrams=(), performance_cards=None, performance_summary_groups=(),
@@ -1815,6 +1894,14 @@ def _render_section_content(document, package, section, *, seen_attachment_group
     style = package.style
     issues = {issue.issue_id: issue for issue in package.issues}
     attachments = {item.attachment_id: item for item in package.attachments}
+    # A section that prints a tender's own fixed form reproduces that page: its
+    # declaration lines keep the printed form's tight spacing and its grid keeps
+    # no extra cell margin, so the whole form stays on the page the tender used.
+    fixed_forms = {requirement.requirement_id for requirement in package.requirements
+                   if requirement.category == "fixed_table"}
+    prescribed_form = any(isinstance(block, TableBlock) and bool(block.table.column_widths) and
+                          any(ref in fixed_forms for ref in block.table.requirement_refs)
+                          for block in section.blocks)
     if seen_attachment_groups is None:
         seen_attachment_groups = set()
     table_issue_ids = {ref for block in section.blocks if isinstance(block, TableBlock)
@@ -1902,6 +1989,10 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 paragraph.add_run("。")
             else:
                 paragraph = document.add_paragraph(filled_form_line(block.text, replacements))
+                if prescribed_form:
+                    # The printed form's own line spacing wins over the house
+                    # 1.5-line default when the tender supplies the layout.
+                    paragraph.paragraph_format.line_spacing = 1.0
                 _keep_signature_cluster(paragraph, block.text)
                 if _keeps_with_following_table(section.blocks, index):
                     paragraph.paragraph_format.keep_with_next = True
@@ -1939,6 +2030,16 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             deviation = _deviation_grid(block.table, sources)
             if deviation:
                 grouped = (*grouped, *deviation["issue_ids"])
+            suppressed = ()
+            if layout is not None:
+                # A spare line of the measured printed page keeps its blank cells
+                # and gets no marker, so the form still ends where its source
+                # page ends.  The issue is dropped from the checklist as well.
+                spare = _spare_row_issues(block.table)
+                if spare:
+                    suppressed = tuple(sorted(spare))
+                    document.part._structural_slot_issues = (
+                        set(getattr(document.part, "_structural_slot_issues", ())) | spare)
             if platform_copy:
                 display_table = _platform_copy_grid(document, display_table, style)
             issuer_fills = {(row, col): [(0, len(block.table.rows[row][col].text), proof["text"])]
@@ -1951,7 +2052,9 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                                   display_fills={**fills.get(index, {}), **summary_fills, **issuer_fills},
                                   preserve_source_widths=bool(summary_fills) or layout is not None,
                                   paste_area=(paste_areas or {}).get(block.table.table_id),
-                                  grouped_issue_refs=grouped, trace_source_grid=tender_table and section.document_role == "response")
+                                  grouped_issue_refs=grouped, trace_source_grid=tender_table and section.document_role == "response",
+                                  suppressed_issue_refs=suppressed, tight_cells=layout is not None or prescribed_form,
+                                  compact_markers=layout is not None)
             if grouped and not deviation:
                 from .review_document import compact_issue_ids
 
@@ -1971,10 +2074,22 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                         note.add_run("、")
                     _font(note.add_run(label), name=style.font_family, size=style.table_pt, color="A80000")
                 note.add_run("）；未确认前不代填“无偏离”，签署与日期位置保留。")
+            if prescribed_form and layout is None:
+                # The form's own blank lines are spaces to fill, not text: keep
+                # them at one compact line so the declaration and the signature
+                # stay on the page the tender printed them on.
+                for row in table.rows[1:]:
+                    if not any(cell.text.strip() for cell in row.cells):
+                        row.height, row.height_rule = Pt(18), WD_ROW_HEIGHT_RULE.EXACTLY
             if layout is not None:
                 table.alignment = WD_TABLE_ALIGNMENT.CENTER
                 for row, height in zip(table.rows, layout.row_heights_pt):
-                    row.height, row.height_rule = Pt(height), WD_ROW_HEIGHT_RULE.AT_LEAST
+                    # A spare row the printed form ends with is blank; it can keep
+                    # the exact height instead of growing the page it must fit.
+                    if not any(cell.text.strip() for cell in row.cells):
+                        row.height, row.height_rule = Pt(min(height, 18)), WD_ROW_HEIGHT_RULE.EXACTLY
+                    else:
+                        row.height, row.height_rule = Pt(height), WD_ROW_HEIGHT_RULE.AT_LEAST
                     if layout.line_spacing_pt is not None:
                         for cell in row.cells:
                             for paragraph in cell.paragraphs:
@@ -2589,7 +2704,7 @@ _EVALUATION_GROUP = re.compile(
     r"(?:商务|技术|报价|价格)(?:部分)?(?:详细)?(?:评审|评分))"
     r"(?:因素|项目|内容|标准|办法|细则)?(?:及标准)?(?:前附)?表?(?:[（(]\d+(?:\.\d+)?分[）)])?"
 )
-_EVALUATION_COLUMN = re.compile(r"(?:评审|评标|评分|打分)(?:因素|项目?|内容|指标)(?:名称)?|因素名称|分项名称")
+_EVALUATION_COLUMN = re.compile(r"(?:评审|评标|评分|打分)(?:因素|项目?|内容|指标)(?:名称)?|因素名称|分项名称|分项")
 _EVALUATION_NUMBER = re.compile(r"\d+(?:[.．]\d+)*[.)）．、]?")
 _EVALUATION_HEADING_NUMBER = re.compile(r"^(?:\d+(?:[.．]\d+)+(?![\d.．])\s*[、.]?|\d+[.．、)）]|"
                                         r"[（(][\d一二三四五六七八九十]+[）)]|[一二三四五六七八九十]+[、.．])\s*")
@@ -2707,6 +2822,14 @@ _PRICE_CATEGORY = re.compile(r"(?:报价|价格)(?:部分)?|" + _PRICE_EVALUATIO
 _PRICE_FACTOR = re.compile(
     r"(?:(?P<total>(?:最终|有效)?(?:投标|响应|应答)?(?:不含税|含税)?(?:总报价|报价总额|报价|总价)|投标价|响应价)|"
     r"(?P<detail>分项(?:报价|价格|单价))|价格|评审价|评标价|折扣率|报价折扣率|费率|综合单价|"
+    r"(?:材料|人工|服务|货物|设备|安装|施工)(?:报价|总价|单价|费率))"
+    r"(?:评分|得分|分值)?(?:\([^()]{1,60}\))?"
+)
+# A prose clause that happens to say “投标报价得分” names the scoring formula,
+# not a scored row; only a scored grid may label its factor with 评分/得分.
+_PRICE_FACTOR_STRICT = re.compile(
+    r"(?:(?P<total>(?:最终|有效)?(?:投标|响应|应答)?(?:不含税|含税)?(?:总报价|报价总额|报价|总价)|投标价|响应价)|"
+    r"(?P<detail>分项(?:报价|价格|单价))|价格|评审价|评标价|折扣率|报价折扣率|费率|综合单价|"
     r"(?:材料|人工|服务|货物|设备|安装|施工)(?:报价|总价|单价|费率))(?:\([^()]{1,60}\))?"
 )
 _PRICE_POINTS = re.compile(r"(?P<value>\d+(?:\.\d+)?)分?")
@@ -2729,7 +2852,7 @@ def _price_table_columns(header):
     factors = [i for i, label in enumerate(header) if _EVALUATION_COLUMN.fullmatch(label)]
     points = [i for i, label in enumerate(header) if label in {"分值", "标准分", "满分", "最高分", "评分分值"}]
     categories = [i for i, label in enumerate(header) if label in {"评审类别", "评分类别", "评审分类", "评审部分"}]
-    rules = [i for i, label in enumerate(header) if label in {"评审标准", "评分标准", "评分说明", "评分规则"}]
+    rules = [i for i, label in enumerate(header) if label in {"评审标准", "评分标准", "评分说明", "评分规则", "标准"}]
     return factors, points, categories, rules
 
 
@@ -2815,7 +2938,7 @@ def _price_evaluation_rows(text, scoped):
             key = _price_key(_EVALUATION_HEADING_NUMBER.sub("", line.strip(), count=1))
             if _EVALUATION_GROUP.fullmatch(_index_key(line)) or _PRICE_EVALUATION_SCOPE.fullmatch(key):
                 break
-            if (entry := _PRICE_PROSE_ENTRY.fullmatch(key)) and _PRICE_FACTOR.fullmatch(entry["factor"]):
+            if (entry := _PRICE_PROSE_ENTRY.fullmatch(key)) and _PRICE_FACTOR_STRICT.fullmatch(entry["factor"]):
                 label = re.split(r"[（(]\d+(?:\.\d+)?分[）)]", _EVALUATION_HEADING_NUMBER.sub("", line.strip()), maxsplit=1)[0]
                 yield label.strip(), "", entry["value"]
 
@@ -2923,8 +3046,9 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                          bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes,
                          mounted_letter_terms=()):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes,
-                                         mounted_system_certificates, proof_index_kind,
-                                         qualification_bindings, requires_mounted_company_proof, write_mounted_proof_index)
+                                         mounted_system_certificates, person_performance_index_kind,
+                                         proof_index_kind, qualification_bindings,
+                                         requires_mounted_company_proof, write_mounted_proof_index)
     from .review_index_targets import PrescribedIndexTargets, letter_term_index_field
 
     requirements_by_section = {section.section_id: set(section.requirement_refs) for section in sections}
@@ -3037,6 +3161,13 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
             if synthesized and owner == "evaluation-index-price":
                 factor = _PRICE_FACTOR.fullmatch(_price_key(original_factors[0]))
                 targets = form_targets.locate(row_sources, (factor.lastgroup,)) if factor.lastgroup else []
+                if not targets and factor.lastgroup == "total":
+                    # The scoring clause and the priced summary sheet are two
+                    # different issued files; the sheet's own “以此进行价格评分”
+                    # row is the base column the operator must fill and check.
+                    base = form_targets.price_scoring_base()
+                    if base is not None:
+                        targets = [base]
                 paragraph = table.cell(index + offset, page).paragraphs[0]
                 if targets:
                     field = targets[0].paragraph
@@ -3052,6 +3183,13 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
             bound_sections = {sid for sid, refs in requirements_by_section.items()
                               if refs & row_bindings[index]} if synthesized else ()
             proof_kind = proof_index_kind(original_factors, row_sources)
+            person_proof = False
+            if proof_kind is None and synthesized:
+                # A manager's personal performance row is not a company-proof
+                # row, but the attached contract pages are still the only place
+                # it can be checked, so it points at the same page index.
+                proof_kind = person_performance_index_kind(original_factors, row_sources)
+                person_proof = proof_kind is not None
             if proof_kind in proof_indexes and is_slot(index, page):
                 if proof_kind not in index_bookmarks:
                     index_bookmarks[proof_kind] = reserve_bookmark("bid_attachment_index")
@@ -3066,7 +3204,9 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                         paragraph.clear()
                     else:
                         paragraph.add_run(" ")
-                    _font(paragraph.add_run("已附证明页见索引，适用条件待核"), name=style.font_family, size=style.table_pt)
+                    _font(paragraph.add_run(
+                        "已附证明页见索引；项目经理个人业绩与任职证明待逐包核对（详见待补清单）" if person_proof
+                        else "已附证明页见索引，适用条件待核"), name=style.font_family, size=style.table_pt)
                 if trace:
                     trace_row("mounted_proof_index", proof_index_kind=proof_kind,
                               response_state="source_proof_applicability_pending" if response is not None
@@ -3382,6 +3522,63 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, 
         for section in package.sections]
     return package.model_copy(update={"sections": sections,
         "issues": [issue for issue in package.issues if issue.issue_id not in cleared]})
+
+
+def _spare_row_issues(table):
+    """待补 issues that only mark a spare, unlabelled line of a printed sheet.
+
+    A prescribed grid often ends with empty lines the bidder may add rows to (the
+    summary sheet, the other-fees sheet).  Those lines are part of the printed
+    form, not company facts: the cells stay editable, but each cell must not
+    become a待补 item, and the markers must not be written into the line because
+    they are what makes a one-page source form spill onto a second page.  The
+    caller applies this only to a page measured from the printed original, where
+    a reserved line is genuinely part of the page rather than a field to fill.
+    """
+    rows = table.rows
+    if len(rows) < 3 or len(table.columns) < 2:
+        return set()
+    header = max(1, int(table.header_from_columns), int(table.repeat_header_rows or 0))
+    dropped, filled = set(), False
+    for index, row in enumerate(rows):
+        empty = not any((cell.text or "").strip() for cell in row)
+        if index < header or not empty:
+            filled = filled or not empty
+            continue
+        if not filled or sum(1 for cell in row if cell.issue_refs) < 2:
+            continue
+        dropped.update(ref for cell in row for ref in cell.issue_refs)
+    return dropped
+
+
+def _drop_slot_issues(package, dropped):
+    """Keep a form's spare lines blank and editable instead of listing them as待補."""
+    if not dropped:
+        return package
+    sections, changed = [], False
+    for section in package.sections:
+        blocks = []
+        for block in section.blocks:
+            if isinstance(block, IssueBlock) and block.issue_id in dropped:
+                changed = True
+                continue
+            if isinstance(block, TableBlock) and any(ref in dropped for row in block.table.rows
+                                                     for cell in row for ref in cell.issue_refs):
+                rows = [[cell.model_copy(update={"issue_refs": [ref for ref in cell.issue_refs
+                                                                if ref not in dropped]})
+                         for cell in row] for row in block.table.rows]
+                block = block.model_copy(update={"table": block.table.model_copy(update={"rows": rows})})
+                changed = True
+            blocks.append(block)
+        sections.append(section.model_copy(update={"blocks": blocks}))
+    if not changed:
+        return package
+    if decisions_active():
+        for ident in sorted(dropped):
+            record_decision("N6", "structural_blank_slot", ident, "removed", "unlabelled_spare_grid_row")
+    return package.model_copy(update={"sections": sections,
+                                      "issues": [issue for issue in package.issues
+                                                 if issue.issue_id not in dropped]})
 
 
 def _platform_copy_grid(document, spec, style):
@@ -4545,6 +4742,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     package = bidder_outline.package
     business_actions = project_business_actions(package)
     package, historical_business_issues = project_business_issue_display(package, business_actions)
+    package = _insert_tax_slots(package)
     if review_document_mode == "layered":
         from .review_document import apply_performance_condition_issues, performance_condition_report
 
@@ -4579,6 +4777,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             # the plan that predates an export-time outline projection.
             bid.save(staged["bid_docx"])
             package, section_content_records = _reconcile_section_content_issues(package, bid, staged["bid_docx"])
+            package = _drop_slot_issues(package, set(getattr(bid.part, "_structural_slot_issues", ())))
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)

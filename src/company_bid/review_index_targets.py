@@ -23,7 +23,10 @@ _TOTAL_FORM = re.compile(r"(?:投标|响应|应答)?(?:总?报价|总价)(?:一�
 # A bill-of-quantities summary is also a quote table: the scored amount is the
 # row the tender marks for price evaluation.
 _SUMMARY_FORM = re.compile(r"(?:工程)?(?:项目)?(?:清单|费用)?(?:汇总)表|报价汇总表")
-_AMOUNT_FIELD = re.compile(r"(?:金额|合价|价款|报价)(?:[（(][^（）()]+[）)])?")
+# A printed form keeps its own label in the title ("表1 工程项目清单汇总表");
+# the label is a document coordinate, not part of the form's name.
+_TABLE_LABEL = re.compile(r"^表[\s0-9一二三四五六七八九十.．\-－—]*")
+_AMOUNT_FIELD = re.compile(r"(?:金额|合价|价款|报价)(?:[：:]?[（(][^（）()]+[）)])?")
 _PRICE_SCORED = re.compile(r"价格评分|评分依据|以此(?:进行)?价格|作为价格评分")
 _DETAIL_FORM = re.compile(r"(?:分项(?:费用)?|设备|服务|货物)(?:投标|响应)?(?:报价|价格)(?:明细|汇总)?表")
 _TOTAL_FIELD = re.compile(r"(?:(?:投标|响应)?总(?:报价|价)|(?:投标|响应)?报价)(?:[（(][^（）()]+[）)])?")
@@ -112,6 +115,11 @@ def _original_grid_forms(spec, requirements, sources):
         return
 
 
+def _form_title(title):
+    """A form's name without its printed table label."""
+    return _TABLE_LABEL.sub("", format_key(title))
+
+
 def _form_fields(title, rows):
     labels = [[_same_line_text(cell) for cell in row] for row in rows]
     if _TOTAL_FORM.fullmatch(title):
@@ -135,6 +143,11 @@ def _form_fields(title, rows):
                 # The amount cell of the priced row is the only place the
                 # tender instructs to calculate the price score from.
                 yield "total", chosen[0], amount[0]
+                if scored and chosen == scored:
+                    # The sheet itself names this row as the price-scoring base,
+                    # so a price-scoring row in another document can point at it
+                    # without sharing the sheet's source identity.
+                    yield "price_base", chosen[0], amount[0]
     if _DETAIL_FORM.fullmatch(title) and len(rows) > 1 and any(_DETAIL_ITEM.fullmatch(label) for label in labels[0]):
         price_columns = [col for col, label in enumerate(labels[0]) if _DETAIL_FIELD.fullmatch(label)]
         if len(price_columns) == 1:
@@ -149,13 +162,16 @@ class PrescribedIndexTargets:
         self.fields = defaultdict(dict)
         self.projected_periods = {}
         for _, table, spec in tables:
-            title = format_key(spec.title)
+            title = _form_title(spec.title)
             if not (_TOTAL_FORM.fullmatch(title) or _DETAIL_FORM.fullmatch(title) or _SUMMARY_FORM.fullmatch(title)):
                 continue
             for rows, origins in _original_grid_forms(spec, self.requirements, sources):
                 for role, row, column in _form_fields(title, rows):
                     paragraph = table.cell(row, column).paragraphs[0]
-                    if _same_line_text(paragraph.text) == _same_line_text(rows[row][column]):
+                    # A still-empty slot keeps only its pending marker or the
+                    # compact symbol; the cell is the right target all the same.
+                    if _same_line_text(_PENDING.sub("", paragraph.text).replace("△", "")) == _same_line_text(
+                            rows[row][column]):
                         value = table.cell(row, column + 1).text if role == "period" else ""
                         pending = role == "period" and whole_cell_slot(_PENDING.sub("", value))
                         self.fields[role][paragraph._p] = (PrescribedField(paragraph, pending), origins)
@@ -185,6 +201,11 @@ class PrescribedIndexTargets:
 
     def owns_letter_term(self, field):
         return any(term.field == field for term in self.letter_terms)
+
+    def price_scoring_base(self):
+        """The one printed row a summary sheet designates for the price score."""
+        candidates = [field for field, _ in self.fields["price_base"].values()]
+        return candidates[0] if len(candidates) == 1 else None
 
     def locate_letter_term(self, field, evaluation_rows):
         """Match one saved letter slot to same-source, equivalent evaluation criteria."""
