@@ -103,7 +103,7 @@
 - **跨页评分表折行**：`strip_score_cells` 去掉“上一行以句末标点结尾”这一条件——折行续行本身（下一行以 Tab 开头且非空）已足以证明该数字是分值列。防腐评分验收路径恢复“参与验收的单位及人员”。
 - **技术行错链**：技术评分的回落匹配只在本标技术标题（`technical_anchors`）中找，不再落进公司证书章节；找不到写“技术措施待编（本阶段技术正文留空，不得以证书页代替）；待核”，页码列写“待编”。
 - **宽表与题注**：≥8 列的宽表（工程量清单、单价分析表）中放不下完整标记的窄格改一个红色△，表后按行列出“M-编号（列名）”；`_body_issue_ids` 仍能看到每个编号（编号以单独红色 run 输出）。题注与“工程名称/第 N 页”段落移进专用表页所属分节，题注与表体同页。
-- **验收**：`check_receipt_scope.py` 21/21（含三个反例）；受影响子集 197 项、`tests/test_material_field_review.py` 与 `tests/test_performance_conditions.py` 全过；全量套件基线 `6115cfb` 已有 12 项失败（承诺起草 4 项、语义重绑 6 项、`test_m1_review` 1 项、`test_project_constraint_runtime` 1 项）与本批无关，未修。
+- **验收**：`check_receipt_scope.py` 21/21（含三个反例）；受影响子集 197 项通过；最终提交 `c3fdfa4` 全量套件 **12 失败／6426 通过／39 跳过**，12 项与基线 `6115cfb` 逐条相同（承诺起草 4、语义重绑 6、`test_m1_review` 1、`test_project_constraint_runtime` 1，属旧夹具问题），39 项跳过为需独立 PostgreSQL 的 M2/M3 用例（未设 DSN），均如实保留。
 - **正式产物**：东黄 CLI 子 run `af58dcabcf844458b0355646da461ce8`、防腐 API＋Worker 子 run `2a4b6c7d46d646408a7b48af84c07982`，生产调用 0。A 56.75／65.25，B 40.25／50.50。东黄主稿 422→420 页；表2-2 表体 10→9 页并附 2 页编号清单；待补清单与附录因恢复评分行与验收条件而增页（57→69、681→690；15→16、292→295）。
 - **WPS 导出**：`scripts/export_word_pdf.ps1` 在本机 WPS 12.1.0.29690 上会先 `GetActiveObject` 粘到后台实例，`ExportAsFixedFormat` 返回 E_FAIL（同一文件此前可导出）。本批改用 `turn14/export_wps.ps1`：新建 `KWPS.Application`，同一会话内刷新域与目录→导出 PDF→另存可编辑副本（大文件先另存后重开会失败）。导出回执落在各标 `*.wps-export.json`。
 - **恢复**：任一标重出用 `release-package` → `release-reissue`（东黄）或 `turn14/platform_reissue_run.py`（防腐，隔离库 127.0.0.1:25577），再逐个跑 `turn14/export_wps.ps1`。完整记录见 `.local/business-outline-forms-20261130/turn14/本批验收报告.md`。
