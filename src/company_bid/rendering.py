@@ -871,6 +871,37 @@ def _keep_table_captions(document):
             previous = previous.getprevious()
 
 
+def _carry_captions_into_table_section(document):
+    """Keep a caption with a table that starts on its own section page.
+
+    A dedicated table page is a new section, and a section break always starts a
+    new page.  The caption and its “工程名称/第 N 页” preamble were emitted
+    before the break, so they stayed on the previous page no matter what
+    keep-with-next said.  Moving them after the break puts them inside the table's
+    own section, immediately above the grid.
+    """
+    body = document.element.body
+    carrier = None
+    for element in reversed(list(body)):
+        if element.tag == qn("w:p") and element.xpath("./w:pPr/w:sectPr"):
+            carrier = element
+            break
+    if carrier is None:
+        return
+    captions, previous = [], carrier.getprevious()
+    while previous is not None and previous.tag == qn("w:p"):
+        text = re.sub(r"\s+", "", "".join(previous.xpath(".//w:t/text()")))
+        if text and not _TABLE_CAPTION.match(text):
+            break
+        captions.append(previous)
+        previous = previous.getprevious()
+    anchor = carrier
+    for element in reversed(captions):
+        element.getparent().remove(element)
+        anchor.addnext(element)
+        anchor = element
+
+
 def _clean_body_pagination(document):
     """Remove table spacers that can overflow immediately before forced paging."""
     body = document.element.body
@@ -1901,6 +1932,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             layout = landscape_tables.get(block.table.table_id) if landscape_tables else None
             if table_page != layout:
                 table_page = _switch_table_page(document, style, layout)
+                _carry_captions_into_table_section(document)
             display_table, summary_fills, overflow = _performance_summary_rendering(
                 block.table, performance_summary_groups, package, allow_extension=True)
             grouped = (quote_samples or {}).get(block.table.table_id, ())
