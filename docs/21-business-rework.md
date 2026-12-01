@@ -91,3 +91,19 @@
 - **验收**：`tests/test_release_reissue.py` 8、`tests/test_review_index_factor_preservation.py` 32、`tests/test_prescribed_landscape.py`＋`tests/test_version_scope.py` 127、关联子集 295 通过；`field-review-audit.py` 12/12；`check_conditions_turn13.py` 四条条款 0 项且两种单因素反例均被拒绝。`tests/test_commitment_drafting.py` 有 4 项在 `085bed9` 与 `14ba0ef` 均失败（与本批无关，未修）。
 - **正式产物**：东黄 CLI 子 run `4bd3bdf4c694430393d0895ffc1e335a`、防腐 API＋Worker 子 run `18029322f40f44d7bc0020761189f985`，N6 版本 `5d1c0bf8…5041`，生产调用 0。两标 A 56.50／65.25，B 40.25／50.50。逐项依据见 `.local/business-outline-forms-20261130/paired-scoring/第六轮商务最终实物复评.md`，交接报告见 `.../reviewer/turn13/主审交接与复评报告.md`。
 - **恢复**：任一标重出只需 `release-package` → `release-reissue`（东黄）或 `platform_reissue_final.py`（防腐，隔离库 127.0.0.1:25577）；发布包绑定提交，代码变更后必须重建，准入会以 `RELEASE_PACKAGE_CODE_CHANGED` 拒绝旧包。
+
+## 11. 第七轮（turn14）：评分行、回执作用域、错链与宽表
+
+代码：`8c450f5`（评分行、回执身份与页序、验收条件、宽表标记）、`a06375b`（标记只用于宽表、技术行措辞）、`c3fdfa4`（题注移入专用表页分节）。正式出稿在 `c3fdfa4`，N6 版本 `e37cdd21…90d8`。
+
+- **一条要求里的多行评分**：`performance_condition_report` 过去先 `normalize_criterion` 再 `requirement_rows`，归一化删掉 Tab 后无法拆行，超过 700 字的整表又被 `performance_clause` 拒绝，东黄 R-8f55bcd7… 整条消失。现在先按冻结原文拆行、再逐行判条件，企业行与项目经理行各保留最低数、满分所需数、单价分与上限。
+- **回执作用域**：回执照旧写“立即重发父 run”，但 N5 检查点由更早祖先产出。`field_review_identity` 现按 `parent_run_id` 回溯，收集持有同一 `artifact_id` 与 `sha256` 的运行，`_receipt_scope` 只接受“产出者”或“继承同一检查点”，并记录 `n5_producer`／`inherited_n5_scope`。单改父 run → `receipt_parent_run_mismatch`，单改 N5 哈希 → `receipt_n5_sha256_mismatch`。
+- **页序绑定**：`material_field_review.section_pages_bound` 要求每张图的哈希出现在该组对应 `page_index` 的源引用上；对调两图页号即 `receipt_page_order_mismatch`，避免把“合同首页”角色挪到另一张图。
+- **回执字段**：仅含合法页角色的回执不再被当作“无事实”丢弃；新增 `acceptance_signed_date`（验收文件签署日期），单独作为期间条件的验收签署基准，出具单位落款日改记 `acceptance_issuer_date`。
+- **跨页评分表折行**：`strip_score_cells` 去掉“上一行以句末标点结尾”这一条件——折行续行本身（下一行以 Tab 开头且非空）已足以证明该数字是分值列。防腐评分验收路径恢复“参与验收的单位及人员”。
+- **技术行错链**：技术评分的回落匹配只在本标技术标题（`technical_anchors`）中找，不再落进公司证书章节；找不到写“技术措施待编（本阶段技术正文留空，不得以证书页代替）；待核”，页码列写“待编”。
+- **宽表与题注**：≥8 列的宽表（工程量清单、单价分析表）中放不下完整标记的窄格改一个红色△，表后按行列出“M-编号（列名）”；`_body_issue_ids` 仍能看到每个编号（编号以单独红色 run 输出）。题注与“工程名称/第 N 页”段落移进专用表页所属分节，题注与表体同页。
+- **验收**：`check_receipt_scope.py` 21/21（含三个反例）；受影响子集 197 项、`tests/test_material_field_review.py` 与 `tests/test_performance_conditions.py` 全过；全量套件基线 `6115cfb` 已有 12 项失败（承诺起草 4 项、语义重绑 6 项、`test_m1_review` 1 项、`test_project_constraint_runtime` 1 项）与本批无关，未修。
+- **正式产物**：东黄 CLI 子 run `af58dcabcf844458b0355646da461ce8`、防腐 API＋Worker 子 run `2a4b6c7d46d646408a7b48af84c07982`，生产调用 0。A 56.75／65.25，B 40.25／50.50。东黄主稿 422→420 页；表2-2 表体 10→9 页并附 2 页编号清单；待补清单与附录因恢复评分行与验收条件而增页（57→69、681→690；15→16、292→295）。
+- **WPS 导出**：`scripts/export_word_pdf.ps1` 在本机 WPS 12.1.0.29690 上会先 `GetActiveObject` 粘到后台实例，`ExportAsFixedFormat` 返回 E_FAIL（同一文件此前可导出）。本批改用 `turn14/export_wps.ps1`：新建 `KWPS.Application`，同一会话内刷新域与目录→导出 PDF→另存可编辑副本（大文件先另存后重开会失败）。导出回执落在各标 `*.wps-export.json`。
+- **恢复**：任一标重出用 `release-package` → `release-reissue`（东黄）或 `turn14/platform_reissue_run.py`（防腐，隔离库 127.0.0.1:25577），再逐个跑 `turn14/export_wps.ps1`。完整记录见 `.local/business-outline-forms-20261130/turn14/本批验收报告.md`。
