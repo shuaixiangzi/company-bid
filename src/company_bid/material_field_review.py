@@ -31,7 +31,7 @@ STATES = ("attached_pending", "absent_in_frozen_package", "operator_decision")
 _STATE_LABELS = {"attached_pending": "已附待核", "absent_in_frozen_package": "本冻结包未附",
                  "operator_decision": "本标需经办决定"}
 _FIELD_KINDS = ("contract_scope", "contract_date", "contract_amount_or_invoice", "acceptance_content",
-                "acceptance_issuer", "historical_person")
+                "acceptance_issuer", "acceptance_signed_date", "historical_person")
 # A page role is a judgement about one frozen image, not a property of the file
 # name.  The tender asks for a “contract cover page”; whether the attached page
 # can serve as that page is exactly the point a reviewer must confirm.
@@ -60,6 +60,11 @@ def _field_kind(label: str) -> str | None:
     text = re.sub(r"\s+", "", label or "")
     if "业务范围" in text or "工作内容" in text:
         return "contract_scope"
+    # The acceptance signing date is the date the tender's period condition can
+    # use as its basis.  It is not the seal date of the issuer's letter and not
+    # the contract signing date, so it stays its own field.
+    if "验收" in text and ("签署" in text or "签字" in text or "签订" in text):
+        return "acceptance_signed_date"
     if "签订日期" in text or "合同日期" in text:
         return "contract_date"
     if "金额" in text or "开票" in text or "发票" in text:
@@ -158,13 +163,41 @@ def section_for_images(review: dict, image_hashes) -> dict | None:
     return None
 
 
+def section_pages_bound(section: dict, pages, sources) -> bool:
+    """Whether every reviewed image sits on the page its hash occupies in the group.
+
+    The reviewer numbers the frozen pages.  Swapping two page numbers in one
+    receipt would otherwise move a page role (for example “contract cover”) onto
+    the other image, so the receipt is bound to the group's actual page order and
+    not only to the set of image hashes.
+    """
+    by_page = {}
+    for page in pages:
+        hashes = {sources[ref].sha256 for ref in page.get("source_refs", ()) if ref in sources}
+        if hashes:
+            by_page.setdefault(page.get("page_index"), set()).update(hashes)
+    if not by_page:
+        return False
+    for digest, image in section["images"].items():
+        if digest not in by_page.get(image["page"], set()):
+            return False
+    return True
+
+
 def facts(review: dict, image_hashes) -> dict:
     """Facts from the scope whose images exactly match the supplied hashes."""
     section = section_for_images(review, image_hashes)
     if section is None:
         return {}
     values = {field["kind"]: field["value"] for field in section["fields"]}
-    if not values:
+    decisions = {}
+    for role in section.get("roles", ()):
+        decisions.setdefault(role["page"], {}).setdefault("roles", {})[role["kind"]] = {
+            "status": role["status"], "label": role["label"], "note": role["note"]}
+    # A reviewer may confirm page roles without reading any field.  That
+    # judgement is still the review's whole content and must reach the
+    # evaluation instead of being dropped as “no facts”.
+    if not values and not decisions and not section.get("states"):
         return {}
     result = {}
     if scope := values.get("contract_scope"):
@@ -177,7 +210,7 @@ def facts(review: dict, image_hashes) -> dict:
                 result["year"] = int(match[1])
             except ValueError:
                 pass
-    if "acceptance_content" in values or "acceptance_issuer" in values:
+    if "acceptance_content" in values or "acceptance_issuer" in values or "acceptance_signed_date" in values:
         details = []
         content = values.get("acceptance_content", "")
         issuer = values.get("acceptance_issuer", "")
@@ -191,19 +224,24 @@ def facts(review: dict, image_hashes) -> dict:
             details.append("出具单位")
         if match := re.search(r"((?:19|20)\d{2})[-年./](\d{1,2})[-月./](\d{1,2})", issuer):
             try:
-                result["acceptance_date_value"] = date(int(match[1]), int(match[2]), int(match[3])).isoformat()
+                result["acceptance_issuer_date"] = date(int(match[1]), int(match[2]), int(match[3])).isoformat()
             except ValueError:
                 pass
         result["acceptance"] = True
         result["acceptance_details"] = list(dict.fromkeys(details))
+    # Only an explicit acceptance-signing date can satisfy the tender's
+    # “acceptance signing time” basis; the issuer's letter date does not.
+    if signed_date := values.get("acceptance_signed_date"):
+        if match := re.search(r"((?:19|20)\d{2})[-年./](\d{1,2})[-月./](\d{1,2})", signed_date):
+            try:
+                result["acceptance_date"] = True
+                result["acceptance_date_value"] = date(int(match[1]), int(match[2]), int(match[3])).isoformat()
+            except ValueError:
+                pass
     if person := values.get("historical_person"):
         match = re.search(r"(?:载|为|姓名[:：]?|人员[:：]?)\s*([\u4e00-\u9fff]{2,4})", person)
         if match:
             result["historical_person"] = match[1]
-    decisions = {}
-    for role in section.get("roles", ()):
-        decisions.setdefault(role["page"], {}).setdefault("roles", {})[role["kind"]] = {
-            "status": role["status"], "label": role["label"], "note": role["note"]}
     result["role_decisions"] = decisions
     result["field_values"] = values
     result["field_review"] = {"fields": section["fields"], "states": section["states"],

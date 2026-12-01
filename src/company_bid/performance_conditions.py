@@ -110,18 +110,18 @@ def strip_score_cells(text: str) -> str:
     A multi-page scoring table is extracted as tab-separated cells.  When the
     criterion continues on the next row, the independent score column can land in
     the middle of a sentence (``…参与验收<TAB>12`` / next line ``<TAB><TAB>的单位…``).
-    A trailing cell that is only a number, followed by a wrapped continuation and
-    not preceded by a sentence terminator, is that score column and not part of
-    the requirement text.
+    A trailing cell that is only a number, followed by a wrapped continuation, is
+    that score column and not part of the requirement text.  The continuation
+    itself is the proof: the next row starts with empty leading cells, so the
+    sentence has not ended even when the previous line ends a sentence of its
+    own (a clause often lists several credential options before the wrap).
     """
     lines = (text or "").replace("\r\n", "\n").split("\n")
     kept = []
     for index, line in enumerate(lines):
         following = lines[index + 1] if index + 1 < len(lines) else ""
         match = re.fullmatch(r"(.*\t)\s*\d+(?:\.\d+)?\s*", line)
-        previous = kept[-1] if kept else ""
-        if (match and following.startswith("\t") and following.strip()
-                and not re.search(r"[。；;：:！？]$", previous.rstrip())):
+        if match and following.startswith("\t") and following.strip():
             kept.append(match.group(1).rstrip("\t"))
             continue
         kept.append(line)

@@ -616,6 +616,92 @@ def _format_table(document, table, weights, style, header_rows=1, native_layout=
                     _font(run, name=style.font_family, size=style.table_pt, bold=True if row_index < header_rows else None)
 
 
+_PENDING_SYMBOL = "△"
+
+
+def _place_pending_markers(document, spec, pending_cells, issues, style):
+    """Mark a pending cell without letting the marker dictate the table geometry.
+
+    A ten-column bill table has cells narrower than one ten-character marker, so
+    the marker wrapped one character per line and made every row as tall as the
+    marker itself.  A cell that cannot hold the marker keeps an editable blank
+    plus one red symbol; the table is followed by one compact list mapping every
+    symbol back to its checklist id, row and column, so the operator can still
+    return to the exact cell.  Wide cells keep the inline marker unchanged.
+    """
+    deferred = []
+    for cell, markers, row, column in pending_cells:
+        width = cell.width.pt if cell.width is not None else 0
+        label = "、".join(f"【待补 {marker}】" for marker in markers)
+        if width >= len(label) * (style.table_pt or 9) * 0.9:
+            for marker in markers:
+                _issue_text(cell.paragraphs[0], issues[marker], style, compact=True)
+            continue
+        _font(cell.paragraphs[0].add_run(_PENDING_SYMBOL), name=style.font_family,
+              size=style.table_pt, bold=True, color="A80000")
+        deferred.append((row, column, markers))
+    return deferred
+
+
+def _deferred_marker_note(document, spec, deferred, style):
+    """One line per table row listing the pending ids behind the red symbols."""
+    header = [cell.text for cell in spec.rows[0]] if spec.rows else list(spec.columns)
+    columns = list(spec.columns) if spec.header_from_columns else header
+    by_row = {}
+    for row, column, markers in deferred:
+        by_row.setdefault(row, []).append((column, markers))
+    lead = _plain(document, "本表红色△为可编辑空格，对应待补清单：", style, size=style.table_pt)
+    lead.paragraph_format.space_before = Pt(3)
+    for position, (row, entries) in enumerate(sorted(by_row.items())):
+        name = ""
+        first = spec.rows[row][0].text.strip() if spec.rows and spec.rows[row] else ""
+        if 0 < len(first) <= 18 and not _PAGE_PENDING.search(first):
+            name = f"「{first}」"
+        paragraph = _plain(document, f"第{row + 1}行{name}：", style, size=style.table_pt)
+        paragraph.paragraph_format.space_before = Pt(0)
+        for index, (column, markers) in enumerate(entries):
+            if index:
+                _font(paragraph.add_run("；"), name=style.font_family, size=style.table_pt)
+            for offset, marker in enumerate(markers):
+                if offset:
+                    _font(paragraph.add_run("、"), name=style.font_family, size=style.table_pt)
+                # Every id stays its own red marker run: the published body check
+                # compares rendered markers with issue ownership, and a symbol in
+                # the cell must not hide the id it stands for.
+                _font(paragraph.add_run(marker), name=style.font_family, size=style.table_pt,
+                      bold=True, color="A80000")
+            column_label = columns[column].strip() if column < len(columns) else f"第{column + 1}列"
+            column_label = _PAGE_PENDING.sub("", column_label)[:12] or f"第{column + 1}列"
+            _font(paragraph.add_run(f"（{column_label}）"), name=style.font_family, size=style.table_pt)
+
+
+_TABLE_CAPTION = re.compile(
+    r"^\s*表\s*[\d一二三四五六七八九十]|^\s*(?:工程名称|项目名称|标段名称|项目编号|金额单位|单位)\s*[：:]")
+
+
+def _keeps_with_following_table(blocks, index):
+    """A caption and its column-header preamble belong to the table below it.
+
+    WPS (and Word before a tall first row) may otherwise leave the caption alone
+    at the bottom of one page and start the table on the next, which is what put
+    the bill-of-quantities caption on a page without its table.  Only a short
+    caption-like paragraph followed by at most two more caption lines and then a
+    table is treated this way, so ordinary prose pagination is unchanged.
+    """
+    text = blocks[index].text.strip()
+    if text and not _TABLE_CAPTION.match(text):
+        return False
+    for block in blocks[index + 1:index + 4]:
+        if isinstance(block, TableBlock):
+            return True
+        if isinstance(block, ParagraphBlock):
+            if block.text.strip() and not _TABLE_CAPTION.match(block.text.strip()):
+                return False
+            continue
+        return False
+    return False
+
+
 def _render_table(document, spec, issues, style, *, show_title=True, native_layout=None, source_grid=False,
                   display_fills=None, preserve_source_widths=False, paste_area=None, grouped_issue_refs=(),
                   trace_source_grid=False):
@@ -629,6 +715,7 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
     if spec.header_from_columns:
         for cell, label in zip(table.rows[0].cells, spec.columns):
             cell.text = label
+    pending_cells = []
     for r, values in enumerate(spec.rows):
         row = table.add_row()
         for c, (cell, value) in enumerate(zip(row.cells, values)):
@@ -637,9 +724,9 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
                 text = re.sub(r"【待补\s+" + re.escape(issue_id) + r"(?:\s*[:：][^】]*)?】", "", text)
             cell.text = text.strip()
             if native_layout is None:
-                for issue_id in value.issue_refs:
-                    if issue_id not in grouped_issue_refs:
-                        _issue_text(cell.paragraphs[0], issues[issue_id], style, compact=True)
+                markers = [issue_id for issue_id in value.issue_refs if issue_id not in grouped_issue_refs]
+                if markers:
+                    pending_cells.append((cell, markers, r, c))
     weights = spec.column_widths or ([1, 2.4] if len(spec.columns) == 2 else [1] * len(spec.columns))
     if spec.proposal_note is not None and not spec.column_widths:
         weights = [max(5, min(22, max(len(label), sorted(len(row[index].text) for row in spec.rows)[len(spec.rows) // 2])))
@@ -651,6 +738,7 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
     _format_table(document, table, weights, style, spec.repeat_header_rows, native_layout,
                   source_grid=spec if not source_widths and not preserve_source_widths and
                   (source_grid or native_layout is not None) else None, source_widths_pt=source_widths)
+    deferred_markers = _place_pending_markers(document, spec, pending_cells, issues, style)
     for merge in spec.merges:
         anchor = table.cell(merge.row + offset, merge.column)
         paragraph_count = len(anchor.paragraphs)
@@ -718,6 +806,8 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
         spacer.paragraph_format.line_spacing = 0.3
     if paste_area is not None:
         render_paste_area(table, page, paste_area, preserve_width=bool(source_widths))
+    if deferred_markers:
+        _deferred_marker_note(document, spec, deferred_markers, style)
     if decisions_active() and (trace_source_grid or source_grid or native_layout is not None or preserve_source_widths or display_fills):
         _trace_word_position(document, table._tbl, "source_grid_saved_word", spec.table_id,
                              section_id=spec.section_id, source_refs=spec.source_refs, requirement_ids=spec.requirement_refs,
@@ -742,6 +832,33 @@ def _render_table(document, spec, issues, style, *, show_title=True, native_layo
                                  issue_ids=source_cell.issue_refs, requirement_ids=spec.requirement_refs,
                                  observe_text_state=True, input_cell_empty=not source_cell.text.strip())
     return table
+
+
+def _keep_table_captions(document):
+    """Chain a table caption and its preamble to the table in the saved body.
+
+    WPS ignores paragraph keep-with-next when the following table's first row is
+    taller than the remaining space unless the chain reaches the table row, and
+    a caption paragraph alone stays behind.  Marking the caption-like paragraphs
+    directly before each table (up to three, allowing blank spacers) keeps the
+    caption, the “工程名称/第 N 页” preamble and the grid on one page.
+    """
+    from docx.text.paragraph import Paragraph
+
+    body = document.element.body
+    for table in body.iter(qn("w:tbl")):
+        previous = table.getprevious()
+        for _ in range(3):
+            if previous is None or previous.tag != qn("w:p"):
+                break
+            text = re.sub(r"\s+", "", "".join(previous.xpath(".//w:t/text()")))
+            if not text:
+                previous = previous.getprevious()
+                continue
+            if not _TABLE_CAPTION.match(text):
+                break
+            Paragraph(previous, document.part).paragraph_format.keep_with_next = True
+            previous = previous.getprevious()
 
 
 def _clean_body_pagination(document):
@@ -1745,6 +1862,8 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             else:
                 paragraph = document.add_paragraph(filled_form_line(block.text, replacements))
                 _keep_signature_cluster(paragraph, block.text)
+                if _keeps_with_following_table(section.blocks, index):
+                    paragraph.paragraph_format.keep_with_next = True
                 if letter_terms:
                     mounted_letter_terms.extend(FilledLetterTerm(paragraph, *term) for term in letter_terms.get(index, ()))
                 if replacements or block.fact_refs:
@@ -3059,11 +3178,17 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     if trace:
                         attempts.append({"input": "technical_criterion", "strategy": "ranked_technical_heading",
                                          "candidate_count": len(matches), "bookmarks": matches[:12]})
+                # A technical row asks for the bidder's own measures.  A section
+                # that only files a company certificate is never that answer, so
+                # the fallback for a technical row searches only real technical
+                # headings instead of every anchored section.
+                pool = ([(sid, name, title, ()) for sid, name, title, _ in technical_anchors]
+                        if technical else anchors)
                 for label_kind, labels in (("factor", factor_labels), ("criterion", criteria_labels)):
                     if matches:
                         break
                     attempt = {"input": label_kind} if trace else None
-                    matches = _index_matches(labels, anchors, owner, proof_sections, subject_labels,
+                    matches = _index_matches(labels, pool, owner, proof_sections, subject_labels,
                                              synthesized=synthesized, bound_sections=bound_sections, decision=attempt)
                     if trace:
                         attempts.append(attempt)
@@ -3085,9 +3210,11 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 paragraph = table.cell(index + offset, response).paragraphs[0]
                 if synthesized:
                     if target is None:
-                        status = "待核（详见待补清单）"
+                        status = ("技术措施待编（本阶段技术正文留空，不得以证书页代替；详见待补清单）"
+                                  if technical else "待核（详见待补清单）")
                         placeholder = table.cell(index + offset, page).paragraphs[0]
-                        _font(placeholder.add_run("待定位"), name=style.font_family, size=style.table_pt)
+                        _font(placeholder.add_run("待编" if technical else "待定位"),
+                              name=style.font_family, size=style.table_pt)
                     else:
                         status = ("待补/待核（详见待补清单）" if target not in evidence or evidence[target][-1]
                                   or _INDEX_DRAFT_PENDING.search(" ".join(factor_labels)) else "已定位响应，待经办核对")
@@ -4449,6 +4576,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                 if diagnostic:
                     _mark_diagnostic(document, package)
                 _clean_body_pagination(document)
+                _keep_table_captions(document)
                 document.save(staged[key])
                 _trace_saved_word(document, staged[key], key)
             verified_actions = _verify_business_action_rows(staged["issues_docx"], business_actions)

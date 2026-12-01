@@ -107,11 +107,15 @@ def _material_review_report(n3, assembly, report):
 
 
 def field_review_identity(ctx):
-    """The actual producer of the frozen N5 package consumed by this render.
+    """The immutable N5 artifact consumed by this render and its scope chain.
 
     A child run keeps the parent's checkpoint reference, so the path names the
     run that produced the package and the reference hash is the checkpoint file
-    hash a field review receipt must name.
+    hash a field review receipt must name.  A receipt may name either that
+    producer or a run between it and this run when that run inherits the very
+    same artifact: the artifact identity is what makes the scope authentic, and
+    every run in the chain is recorded so the consumer can say whose scope was
+    used.
     """
     n5 = next((node for node in ctx._state["nodes"] if node["key"] == "N5"), None)
     if n5 is None or n5.get("status") != "succeeded":
@@ -120,7 +124,32 @@ def field_review_identity(ctx):
     parts = str(reference.get("path", "")).split("/")
     if len(parts) < 2 or parts[0] != "runs" or not re.fullmatch(r"[0-9a-f]{32}", parts[1]):
         return None
-    return {"parent_run": parts[1], "n5_sha256": reference.get("sha256")}
+    identity = {"parent_run": parts[1], "n5_sha256": reference.get("sha256")}
+    chain = _inherited_n5_scopes(ctx, reference)
+    if chain:
+        identity["scope_runs"] = chain
+    return identity
+
+
+def _inherited_n5_scopes(ctx, reference):
+    """Run ids above the producer that hold the same unmodified N5 artifact."""
+    store = getattr(getattr(ctx, "executor", None), "store", None)
+    run_id = ctx._state.get("parent_run_id")
+    seen, chain = set(), []
+    while store is not None and run_id and run_id not in seen:
+        seen.add(run_id)
+        try:
+            ancestor = store.read_state(run_id)
+        except Exception:  # the chain stops when an ancestor's state is unavailable
+            break
+        parent_n5 = next((node for node in ancestor.get("nodes", ()) if node.get("key") == "N5"), None)
+        ancestor_ref = (parent_n5 or {}).get("output_ref") or {}
+        if (ancestor_ref.get("artifact_id") != reference.get("artifact_id")
+                or ancestor_ref.get("sha256") != reference.get("sha256")):
+            break
+        chain.append(run_id)
+        run_id = ancestor.get("parent_run_id")
+    return chain
 
 
 def layered_review_inputs(ctx):
@@ -1963,6 +1992,33 @@ def _source_subject_hint(source):
     return None
 
 
+def _receipt_scope(section, run_identity):
+    """Which verified scope a receipt section belongs to, if any.
+
+    The N5 checkpoint file hash must match exactly.  The named run may be the
+    artifact's producer or a run that inherits that same immutable artifact; a
+    receipt naming any other run is rejected whole.
+    """
+    if section["n5_sha256"] != str(run_identity.get("n5_sha256", "")).lower():
+        return None
+    declared = str(section["parent_run"])
+    if declared == str(run_identity.get("parent_run", "")):
+        return "n5_producer"
+    if declared in set(run_identity.get("scope_runs") or ()):
+        return "inherited_n5_scope"
+    return None
+
+
+def _receipt_rejection(section, run_identity):
+    """Name the identity field that failed, so a receipt can be repaired."""
+    declared = str(section["parent_run"])
+    known = (declared == str(run_identity.get("parent_run", ""))
+             or declared in set(run_identity.get("scope_runs") or ()))
+    if not known:
+        return "receipt_parent_run_mismatch"
+    return "receipt_n5_sha256_mismatch"
+
+
 def performance_condition_report(package, material_review_report=None, field_reviews=(), *, run_identity=None):
     """Evaluate each performance clause against the same frozen proof groups.
 
@@ -1980,7 +2036,8 @@ def performance_condition_report(package, material_review_report=None, field_rev
     """
     from .performance_conditions import (evaluate, group_facts, normalize_criterion, parse_conditions,
                                          performance_clause, summarize)
-    from .material_field_review import apply_page_roles, facts as field_facts, validate as validate_field_review
+    from .material_field_review import (apply_page_roles, facts as field_facts, section_pages_bound,
+                                        validate as validate_field_review)
 
     proof = {}
     for group in (material_review_report or {}).get("proof_groups", ()):
@@ -2004,7 +2061,13 @@ def performance_condition_report(package, material_review_report=None, field_rev
 
     for requirement in package.requirements:
         criterion = normalize_criterion(requirement.text)
-        if not any(performance_clause(row) for _, row in requirement_rows(criterion)):
+        # A scoring table is one requirement carrying several independent rows.
+        # Split the rows from the frozen text before normalising: normalising
+        # first removes the tabs the row split depends on, and a long table once
+        # exceeded the clause limit as a whole, so both scoring rows vanished
+        # from the report instead of being reported as two rows.
+        if not any(performance_clause(normalize_criterion(row))
+                   for _, row in requirement_rows(requirement.text)):
             continue
         if requirement.response_mode in {"procedure", "fixed_text"}:
             continue
@@ -2032,7 +2095,8 @@ def performance_condition_report(package, material_review_report=None, field_rev
                 facts = group_facts(matched.get("maintained_notes", []), entry["title"], entry["pages"])
             page_hashes = {sources[ref].sha256 for page in entry["pages"] for ref in page.get("source_refs", ())
                            if ref in sources}
-            field_review, review_note = None, ""
+            group_pages = entry["pages"]
+            field_review, review_note, review_scope = None, "", ""
             for review in reviews:
                 matched_section = None
                 for section in review["sections"]:
@@ -2041,23 +2105,25 @@ def performance_condition_report(package, material_review_report=None, field_rev
                     if section.get("group_title") and _compact_key(section["group_title"]) != _compact_key(entry["title"]):
                         continue
                     if run_identity is not None:
-                        if section["parent_run"] != str(run_identity.get("parent_run", "")):
-                            review_note = "receipt_parent_run_mismatch"
-                            continue
-                        if section["n5_sha256"] != str(run_identity.get("n5_sha256", "")).lower():
-                            review_note = "receipt_n5_sha256_mismatch"
+                        scope = _receipt_scope(section, run_identity)
+                        if scope is None:
+                            review_note = review_note or _receipt_rejection(section, run_identity)
                             continue
                     if any(sources.get(ref) is None or sources[ref].sha256 != digest
                            for digest, image in section["images"].items() for ref in image["sources"]):
-                        review_note = "receipt_source_hash_mismatch"
+                        review_note = review_note or "receipt_source_hash_mismatch"
+                        continue
+                    if not section_pages_bound(section, group_pages, sources):
+                        review_note = review_note or "receipt_page_order_mismatch"
                         continue
                     matched_section = section
+                    review_scope = scope if run_identity is not None else ""
                     break
                 if matched_section is None:
                     continue
                 field_review = field_facts(review, page_hashes)
                 break
-            pages = entry["pages"]
+            pages = group_pages
             if field_review:
                 facts = {**facts, **field_review}
                 pages = apply_page_roles(pages, field_review.get("role_decisions") or {})
@@ -2065,6 +2131,7 @@ def performance_condition_report(package, material_review_report=None, field_rev
             evaluations.append({"group_key": key, "title": entry["title"], "facts": facts,
                                 "pages": pages,
                                 "field_review": (field_review or {}).get("field_review"),
+                                "field_review_scope": review_scope or None,
                                 "review_status": ("authenticated" if field_review and identity_status == "supplied"
                                                   else "consumed_without_run_identity" if field_review
                                                   else review_note or "not_applied"),

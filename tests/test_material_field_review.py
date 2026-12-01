@@ -1,6 +1,8 @@
 import hashlib
+from types import SimpleNamespace
 
-from company_bid.material_field_review import FieldReviewError, facts, state_lines, validate
+from company_bid.material_field_review import (FieldReviewError, facts, section_pages_bound, state_lines,
+                                               validate)
 
 RUN = "a" * 32
 N5 = "b" * 64
@@ -40,9 +42,32 @@ def test_valid_record_becomes_facts_tied_to_exact_images():
     assert "时间" not in result["acceptance_details"]
     assert "验收单位及人员" not in result["acceptance_details"]
     assert not result.get("acceptance_date")
-    assert result["acceptance_date_value"] == "2025-11-20"
+    # The issuer's letter date is readable but is not the acceptance signing
+    # date the tender's period condition needs.
+    assert result["acceptance_issuer_date"] == "2025-11-20"
+    assert "acceptance_date_value" not in result
     assert result["historical_person"] == "王力志"
     assert len(result["field_review"]["states"]) == 3
+
+
+def test_an_explicit_acceptance_signing_date_is_its_own_basis():
+    record = {**RECORD, "已目视确认": [
+        *RECORD["已目视确认"],
+        {"字段": "验收文件签署日期", "页": 2, "值": "2025-11-20"},
+    ]}
+    result = facts(validate(record), {FIRST, SECOND})
+    assert result["acceptance_date"] is True
+    assert result["acceptance_date_value"] == "2025-11-20"
+    assert result["acceptance_issuer_date"] == "2025-11-20"
+
+
+def test_a_receipt_with_only_confirmed_page_roles_still_reaches_the_report():
+    record = {**RECORD, "已目视确认": [], "来源": {"case": {
+        **RECORD["来源"]["case"],
+        "页面角色": [{"页": 1, "角色": "合同首页", "结论": "可作该页角色", "说明": "印刷第1页"}]}}}
+    result = facts(validate(record), {FIRST, SECOND})
+    assert result["role_decisions"][1]["roles"]["cover"]["status"] == "confirmed"
+    assert result["field_review"]["fields"] == []
 
 
 def test_exact_image_set_is_required():
@@ -83,3 +108,15 @@ def test_state_lines_keep_three_operator_states():
     assert any("已附待核" in line for line in lines)
     assert any("本冻结包未附" in line for line in lines)
     assert any("本标需经办决定" in line for line in lines)
+
+
+def test_page_roles_are_bound_to_the_group_page_order():
+    """Swapping two page numbers must not move a page role onto the other image."""
+    section = validate(RECORD)["sections"][0]
+    sources = {"S-1": SimpleNamespace(sha256=FIRST), "S-2": SimpleNamespace(sha256=SECOND)}
+    pages = [{"page_index": 1, "source_refs": ["S-1"]}, {"page_index": 2, "source_refs": ["S-2"]}]
+    assert section_pages_bound(section, pages, sources)
+    swapped = [{"page_index": 1, "source_refs": ["S-2"]}, {"page_index": 2, "source_refs": ["S-1"]}]
+    assert not section_pages_bound(section, swapped, sources)
+    # a page that the group does not carry at all cannot host a reviewed image
+    assert not section_pages_bound(section, pages[:1], sources)
