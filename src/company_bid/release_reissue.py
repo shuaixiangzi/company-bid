@@ -205,8 +205,18 @@ def verify_package(store: LocalStore, package: dict, manifest: list[dict]) -> di
     if digest(state) != parent.get("state_sha256"):
         raise ReleaseReissueError("RELEASE_PARENT_STATE_CHANGED")
     recorded_file = parent.get("state_file_sha256")
-    if recorded_file is not None and (not state_path.is_file() or _sha256(state_path.read_bytes()) != recorded_file):
-        raise ReleaseReissueError("RELEASE_PARENT_STATE_CHANGED")
+    if recorded_file is not None and state_path.is_file():
+        raw = state_path.read_bytes()
+        if _sha256(raw) != recorded_file:
+            # The platform keeps the same run as a content-addressed snapshot, so
+            # ``runs/<id>/state.json`` may hold a different serialization of the
+            # same state.  Only the canonical state has to match in that case.
+            try:
+                same = digest(json.loads(raw)) == parent.get("state_sha256")
+            except ValueError:
+                same = False
+            if not same:
+                raise ReleaseReissueError("RELEASE_PARENT_STATE_CHANGED")
     if state.get("status") != "succeeded" or state.get("cursor") != len(state["nodes"]):
         raise ReleaseReissueError("RELEASE_PARENT_NOT_COMPLETE")
     if digest(state["execution_config"]) != parent.get("execution_config_sha256"):

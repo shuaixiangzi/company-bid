@@ -232,8 +232,10 @@ def _field(paragraph, instruction, placeholder="", *, font="宋体", size=12):
     _font(paragraph.add_run(), name=font, size=size)._r.append(end)
 
 
-_SIGNATURE_ANCHOR = re.compile(r"(?:响应人|投标人|供应商|应答人)\s*[:：]|法定代表人|委托代理人|授权代表")
-_SIGNATURE_FIELD = re.compile(r"(?:地\s*址|网\s*址|电\s*话|传\s*真|邮政编码)\s*[:：]")
+_SIGNATURE_ANCHOR = re.compile(r"(?:响\s*应\s*人|投\s*标\s*人|供\s*应\s*商|应\s*答\s*人)\s*[:：]|"
+                               r"(?:响\s*应\s*人|投\s*标\s*人)\s*(?:公\s*章|代\s*表\s*签\s*字|签\s*字|盖\s*章)|"
+                               r"法\s*定\s*代\s*表\s*人|委\s*托\s*代\s*理\s*人|授\s*权\s*代\s*表")
+_SIGNATURE_FIELD = re.compile(r"(?:地\s*址|网\s*址|电\s*话|传\s*真|邮\s*政\s*编\s*码|联\s*系\s*方\s*式)\s*[:：]")
 _DATE_ONLY_LINE = re.compile(r"(?:年\s*月\s*日|日\s*期\s*[:：].*|.{0,10}年\s*\d{0,2}\s*月\s*\d{0,2}\s*日)")
 
 
