@@ -916,7 +916,8 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
              NodeSpec("N5", version(*shared, *review_versions, "provider.py", "writing_replay.py", "writing_candidate_import.py", "diagnostic_replay.py", "diagnostics.py", "source_response_audit.py", "business_writing.py", *commitment_versions), check,
                       config_keys=((("provider",) + writing_replay_keys) if writing_replay_keys else ()) + ("source_response_audit", "decision_source_audit", "project_answer_snapshot", "writing")),
              NodeSpec("N6", version(*shared, "rendering.py", "source_format_rendering.py", "project_answers.py", "project_questions.py", "review_document.py",
-                                     "business_writing.py", "operator_summary.py", "performance_conditions.py", "signing_review.py", "review_source_context.py", "material_source_review.py",
+                                     "business_writing.py", "operator_summary.py", "performance_conditions.py", "material_field_review.py",
+                                     "signing_review.py", "review_source_context.py", "material_source_review.py",
                                      "material_recall.py"), render,
                       config_keys=("document_style", "review_document_mode", "material_field_review",
                                    "reading", "run_purpose"))]

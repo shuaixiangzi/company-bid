@@ -4177,7 +4177,13 @@ def _reconcile_section_content_issues(package, document, path):
         for table in under:
             actual = [[_compact_text(cell) for cell in row] for row in table["rows"]]
             for other in package.sections:
+                native = [block for block in other.blocks if block.kind == "table" and any(
+                    (entry[0], entry[1]) in allowed for entry in _source_identity(package, block.table.source_refs))]
                 for block in other.blocks:
+                    if native and block.kind != "table":
+                        # A native table of the same frozen source controls the
+                        # geometry; a tab transcription cannot overrule it.
+                        continue
                     if block.kind == "table":
                         refs = list(block.table.source_refs)
                         evidence = _source_table_rows(package, refs)
@@ -4290,8 +4296,9 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     if review_document_mode == "layered":
         from .review_document import apply_performance_condition_issues, performance_condition_report
 
-        package = apply_performance_condition_issues(
-            package, performance_condition_report(package, material_review_report))
+        condition_report = performance_condition_report(package, material_review_report,
+                                                        material_field_review)
+        package = apply_performance_condition_issues(package, condition_report)
     platform_forms = ()
     platform_copies = {}
     if review_document_mode == "layered" and platform_form_handoff is not None:
@@ -4350,6 +4357,9 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                 if review_index is None:
                     review_index = {"mode": review_document_mode, "schema_version": "review-document-index-v2"}
                 review_index["section_content_reconciliation"] = section_content_records
+            if review_document_mode == "layered":
+                from .review_document import append_performance_condition_summary
+                append_performance_condition_summary(issues, condition_report)
             documents["issues_docx"] = issues
             for key, document in documents.items():
                 if diagnostic:

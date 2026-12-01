@@ -521,9 +521,20 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
             basis_label = "、".join({"contract_signature": "合同签订", "acceptance_signature": "验收签署",
                                      "notice_issue": "通知书签发"}.get(item, item) for item in basis)
             year = facts.get("year")
+            contract_date = facts.get("contract_date")
             if condition["params"].get("relative_years") and reference_year:
                 start = f"{reference_year - condition['params']['relative_years'] + 1}-01-01"
-            if start and year:
+            if ("acceptance_signature" in basis and "contract_signature" not in basis
+                    and not facts.get("acceptance_date")):
+                status, reason = INSUFFICIENT, "验收签署日期未核实，不能以合同签订年份替代。"
+                emit(condition, status, reason, evidence)
+                continue
+            if start and contract_date and "contract_signature" in basis:
+                if contract_date < start:
+                    status, reason = CONFLICT, f"合同签订日 {contract_date} 早于要求起点 {start}。"
+                else:
+                    status, reason = SATISFIED, f"合同签订日 {contract_date} 不早于要求起点 {start}。"
+            elif start and year:
                 if year < int(start[:4]):
                     status, reason = CONFLICT, f"维护签订年份 {year} 早于要求起点 {start[:4]}（以{basis_label}时间为准）。"
                 elif year > int(start[:4]):
@@ -536,10 +547,11 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
                 status, reason = INSUFFICIENT, "未取得合同签订或验收签署日期，不能核对期间。"
         elif kind == "count":
             minimum = condition["params"]["minimum"]
-            if blocking:
-                status, reason = INSUFFICIENT, "本组尚无完整凭证或期间/金额条件，本次不计入独立项目。"
+            row_blocked = row_state.get(condition.get("row_index", 0), {}).get("blocking_condition_ids")
+            if row_blocked:
+                status, reason = INSUFFICIENT, "本行尚无完整凭证或期间/金额条件，本次不计入独立项目。"
             else:
-                status, reason = SATISFIED, f"本组可计入 1 个独立项目（至少 {minimum} 项由项目合计核对）。"
+                status, reason = SATISFIED, f"本行可计入 1 个独立项目（至少 {minimum} 项由项目合计核对）。"
         elif kind == "amount":
             required = condition["params"]["minimum_wan"]
             amount = facts.get("amount_wan")
@@ -556,7 +568,9 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
         elif kind == "scope":
             terms = condition["params"]["terms"]
             haystack = " ".join(str(facts.get(key, "")) for key in ("scope", "labels", "title"))
-            matched = [term for term in terms if term in haystack]
+            aliases = {"阴极保护": ("阴保",), "阴保": ("阴极保护",)}
+            matched = [term for term in terms
+                       if term in haystack or any(alias in haystack for alias in aliases.get(term, ()))]
             if matched:
                 status, reason = SATISFIED, "维护业务范围含" + "、".join(matched) + "，项目内容仍待翻图核对。"
             elif re.search(r"保洁|物业|绿化|家政", haystack) and not re.search(r"阴极保护|阴保|防腐|检测|评价", haystack):

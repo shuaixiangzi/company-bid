@@ -1993,8 +1993,17 @@ def performance_condition_report(package, material_review_report=None, field_rev
                 facts = group_facts(matched.get("maintained_notes", []), entry["title"], entry["pages"])
             page_hashes = {sources[ref].sha256 for page in entry["pages"] for ref in page.get("source_refs", ())
                            if ref in sources}
-            field_review = next((matched for review in reviews
-                                 if (matched := field_facts(review, page_hashes))), None)
+            field_review = None
+            for review in reviews:
+                section = next((item for item in review["sections"]
+                                if set(item["images"]) == page_hashes), None)
+                if section is None:
+                    continue
+                if any(sources.get(ref) is None or sources[ref].sha256 != digest
+                       for digest, image in section["images"].items() for ref in image["sources"]):
+                    continue
+                field_review = field_facts(review, page_hashes)
+                break
             if field_review:
                 facts = {**facts, **field_review}
             result = evaluate(parsed, facts, entry["pages"], confirmed_person=confirmed_person)
@@ -2026,13 +2035,19 @@ def _bind_performance_references(package, requirement, parsed):
             continue
         candidates.append((other, other_parsed))
     for reference in references:
-        wants_manager = bool(re.search(r"项目经理|项目负责人", requirement.text))
-        preferred = [item for item in candidates
-                     if (re.search(r"项目经理|项目负责人", item[0].text) == wants_manager) and
-                     (item[0].category == "qualification" or item[1]["conditions"][0]["params"].get("subject") ==
-                      ("project_manager" if wants_manager else "company"))]
-        target = (preferred or candidates or [(None, None)])[0]
-        if target[0] is None:
+        row_text = str(reference.get("row", "")) or requirement.text
+        wants_manager = bool(re.search(r"项目经理|项目负责人", row_text))
+        pool = [item for item in candidates
+                if bool(re.search(r"项目经理|项目负责人", item[0].text)) == wants_manager]
+        cited = re.search(r"第\s*(\d+(?:\.\d+)*)\s*条", requirement.text)
+        if cited:
+            number = cited.group(1)
+            exact = [item for item in pool
+                     if re.match(rf"\s*{re.escape(number)}(?:\s|、|\.|．|$)", item[0].text)]
+            target = exact[0] if len(exact) == 1 else None
+        else:
+            target = pool[0] if len(pool) == 1 else None
+        if target is None:
             reference["params"].update(resolved=False, target_requirement_id=None)
             continue
         other, other_parsed = target
@@ -2101,9 +2116,35 @@ def apply_performance_condition_issues(package, report):
             action_line += "原图三态：" + "；".join(dict.fromkeys(states))[:300]
         action = issue.action if action_line in issue.action else (issue.action + " " + action_line).strip()
         issues.append(issue.model_copy(update={"reason": reason, "action": action}))
-    if all(issue is not updated for issue, updated in zip(package.issues, issues)):
+    if all(issue is updated for issue, updated in zip(package.issues, issues)):
         return package
     return package.model_copy(update={"issues": issues})
+
+
+def append_performance_condition_summary(document, report, style=None):
+    """Append a requirement-ID-indexed summary to the operator checklist."""
+    if not report:
+        return
+    document.add_paragraph("业绩条件结论（与附录同一判断）", style or "Heading 2")
+    table = document.add_table(rows=1, cols=3)
+    table.style = "Table Grid"
+    for cell, text in zip(table.rows[0].cells, ("要求编号", "材料组、条件与计数", "办理事项")):
+        cell.text = text
+    for requirement_id, record in report.items():
+        summary = record["summary"]
+        labels = [row.get("label") or summary.get("label", "") for row in summary.get("rows") or [summary]]
+        states = []
+        for item in record.get("groups", ()):
+            review = item.get("field_review") or {}
+            for state in review.get("states", ()):
+                states.append(f"{state['label']}：{state['action']}")
+        action = _condition_action(record)
+        if states:
+            action += "原图三态：" + "；".join(dict.fromkeys(states))[:300]
+        row = table.add_row().cells
+        row[0].text = requirement_id
+        row[1].text = f"已附 {summary.get('attached_count', 0)} 包；" + "；".join(dict.fromkeys(labels))
+        row[2].text = action
 
 
 def _performance_review(package, bid, catalog, source_ids, material_review_report=None, condition_report=None,
