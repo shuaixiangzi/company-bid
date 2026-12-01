@@ -78,3 +78,16 @@
 - 同一来源存在原生表时以其几何结论为准，文字转写不能覆盖丢失合并等几何差异。
 - `material_field_review.py` 已纳入 N6 指纹，并有只改该模块改变指纹的测试。
 - 验收：`field-review-audit.py` 12/12、`check_reference_target.py` 7/7、`check_parallel_form_evidence.py` 2/2，仓库 289 项通过；记录见 `.local/business-outline-forms-20261130/paired-scoring/第五轮退回修复记录.md`。
+
+## 10. 第六轮（turn13）：条件页码、回执认证、N6 重发与导航
+
+代码：`f98279b`（条件页码、回执运行身份、发布包）、`4e44fe4`（导航与专用表页）、`14ba0ef`（签署簇）。正式出稿在 `14ba0ef`。
+
+- **逐条件页码**：每个条件只指向能回答它的页；合同首页、范围页、主要内容页、签署页分别核对。复合库签（“合同正文首页及委托范围”）只算候选，未受控确认即为待核，该路径不计入；独立完整路径仍可计入。新增“合同主要内容相关页”与“合同未体现主要信息时的建设单位证明”两个条件。
+- **回执运行身份**：`performance_condition_report` 接受实际父 run 与 N5 检查点文件 SHA-256；单改父 run 或单改 N5 哈希都整份拒绝。回执新增 `页面角色`（可作／待核／不作），与图片哈希和页号绑定。
+- **受支持 N6 重发**：`release_reissue.py` 的发布包记录父状态摘要与文件哈希、配置摘要、N0～N5 生产者版本与配置依赖、检查点哈希、N5 包身份、已购单元、当前清单与提交；准入逐项复核并要求渲染器指纹不变，只允许 N6 重跑。CLI `release-package`／`release-reissue` 与平台 `stage_fork`／`for_claim` 共用同一准入；Worker 用子 run 内的 `release_reissue` 记录重建同一执行器。父 run、历史版本号与失败记录不被覆盖，不替换源码、不改父配置。
+- **导航**：体系认证行落到三张证书原页（东黄 40／41／42）；技术“风险识别”“质量保证体系”落到 41／42；防腐人员行落 101、企业技术实力 10／12／13／14／15、总报价 18。系统自建行只在本行需求绑定的章节内使用相关/包含匹配。
+- **分页**：签署簇（响应人公章／代表签字／日期）串为不可拆段；专用表页保持源页尺寸，仅在测得行高放不进默认边距时收窄上下边距。宽表专用页（表2-2）尚未实现，F3 分数未变。
+- **验收**：`tests/test_release_reissue.py` 8、`tests/test_review_index_factor_preservation.py` 32、`tests/test_prescribed_landscape.py`＋`tests/test_version_scope.py` 127、关联子集 295 通过；`field-review-audit.py` 12/12；`check_conditions_turn13.py` 四条条款 0 项且两种单因素反例均被拒绝。`tests/test_commitment_drafting.py` 有 4 项在 `085bed9` 与 `14ba0ef` 均失败（与本批无关，未修）。
+- **正式产物**：东黄 CLI 子 run `4bd3bdf4c694430393d0895ffc1e335a`、防腐 API＋Worker 子 run `18029322f40f44d7bc0020761189f985`，N6 版本 `5d1c0bf8…5041`，生产调用 0。两标 A 56.50／65.25，B 40.25／50.50。逐项依据见 `.local/business-outline-forms-20261130/paired-scoring/第六轮商务最终实物复评.md`，交接报告见 `.../reviewer/turn13/主审交接与复评报告.md`。
+- **恢复**：任一标重出只需 `release-package` → `release-reissue`（东黄）或 `platform_reissue_final.py`（防腐，隔离库 127.0.0.1:25577）；发布包绑定提交，代码变更后必须重建，准入会以 `RELEASE_PACKAGE_CODE_CHANGED` 拒绝旧包。
