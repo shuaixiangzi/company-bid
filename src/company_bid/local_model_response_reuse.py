@@ -47,6 +47,17 @@ def balance_reissue_approval(store, run_id, call_id, from_node):
 def bind_local_model_response_reuse(executor, run_id):
     if CONFIG_KEY not in executor.execution_config:
         return
+    try:
+        state = executor.store.read_state(run_id)
+        remaining = [node["key"] for node in state["nodes"][state.get("cursor", 0):]
+                     if node.get("status") != "succeeded"]
+    except Exception:  # noqa: BLE001 - an unreadable state is reported by the executor itself
+        remaining = None
+    if remaining is not None and not set(remaining) & {"N0", "N1", "N2", "N3", "N4"}:
+        # Only the renderer is left (for example an admitted N6-only reissue).
+        # No provider request can be issued, so a changed reuse implementation
+        # is not a reason to refuse the remaining deterministic node.
+        return
     if executor.execution_config[CONFIG_KEY] != frozen_policy():
         raise ProviderFailure("LOCAL_MODEL_REUSE_CONFIG_INVALID")
     replay = _AncestorResponses(executor.store, run_id)

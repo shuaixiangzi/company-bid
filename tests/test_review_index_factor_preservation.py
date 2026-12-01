@@ -208,7 +208,12 @@ def test_review_index_binds_quote_and_period_to_prescribed_table_fields(tmp_path
     assert doc.tables[1].cell(2, 1).text == doc.tables[1].cell(3, 1).text == ""
     for factor in ("响应文件签字盖章", "响应文件内容"):
         assert not _page_field(rows[factor][1]) and rows[factor][1].text == "全文核对"
-    assert not _page_field(rows["人员要求"][1]) and "人员安排及证明待补" in rows["人员要求"][0].text
+    # A personnel row may point at the personnel chapter itself, but the status
+    # must still say which proofs are outstanding: a chapter is a location, not
+    # a proof page.
+    assert _rendered_page_targets(doc, rows["人员要求"][1]) == ["项目管理机构设置"]
+    assert "人员安排见本节" in rows["人员要求"][0].text
+    assert "证书、劳动合同、社保待补" in rows["人员要求"][0].text
 
 
 @pytest.mark.parametrize("alternative", ["different_source", "changed_grid", "competing_totals"])

@@ -263,7 +263,8 @@ class Engine:
             raw = Path(path).read_bytes()
             if len(raw) > 1024 * 1024:
                 raise ValueError("Field review receipt is too large.")
-            receipt = validate(json.loads(raw))
+            receipt = json.loads(raw)
+            validate(receipt)  # fail before a run is admitted; the raw record is what the renderer consumes
         return cls(db, root, backend=os.environ.get("COMPANY_BID_PLATFORM_BACKEND"),
                    ocr_recordings=recordings, compatible_manifests=compatible,
                    release_package=release, field_review_receipt=receipt)
@@ -398,7 +399,8 @@ class Engine:
         child_config.pop("release_reissue", None)
         receipt = None
         if self.field_review_receipt is not None:
-            receipt = validate_field_review(self.field_review_receipt)
+            validate_field_review(self.field_review_receipt)
+            receipt = self.field_review_receipt
             child_config["material_field_review"] = [*child_config.get("material_field_review", ()), receipt]
         record = record_for_child(verified, field_review_sha256=(digest(receipt) if receipt else None))
         child_config["release_reissue"] = record

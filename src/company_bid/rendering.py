@@ -232,6 +232,28 @@ def _field(paragraph, instruction, placeholder="", *, font="宋体", size=12):
     _font(paragraph.add_run(), name=font, size=size)._r.append(end)
 
 
+_SIGNATURE_ANCHOR = re.compile(r"(?:响应人|投标人|供应商|应答人)\s*[:：]|法定代表人|委托代理人|授权代表")
+_SIGNATURE_FIELD = re.compile(r"(?:地\s*址|网\s*址|电\s*话|传\s*真|邮政编码)\s*[:：]")
+_DATE_ONLY_LINE = re.compile(r"(?:年\s*月\s*日|日\s*期\s*[:：].*|.{0,10}年\s*\d{0,2}\s*月\s*\d{0,2}\s*日)")
+
+
+def _keep_signature_cluster(paragraph, text):
+    """Keep the issuer identity, signature and date on one page.
+
+    A tender letter ends with the issuer, its representative, contact details
+    and the date.  They are separate paragraphs in the original form, so Word
+    may leave the seal line alone at the bottom of a page.  Chaining them keeps
+    the signing block readable without moving any content.
+    """
+    value = " ".join((text or "").split())
+    if not value:
+        return
+    if _DATE_ONLY_LINE.fullmatch(value):
+        paragraph.paragraph_format.keep_with_next = False
+    elif _SIGNATURE_ANCHOR.search(value) or _SIGNATURE_FIELD.fullmatch(value):
+        paragraph.paragraph_format.keep_with_next = True
+
+
 def _geometry(section, style):
     section.orientation = WD_ORIENT.PORTRAIT
     if style.page_size == "A4":
@@ -259,6 +281,13 @@ def _switch_table_page(document, style, layout, *, empty_section=False):
     if layout is not None:
         page.orientation = WD_ORIENT.LANDSCAPE
         page.page_width, page.page_height = Pt(layout.width_pt), Pt(layout.height_pt)
+        # The dedicated page keeps the measured source size.  When the measured
+        # rows cannot fit inside the normal top/bottom margins, reserve a narrow
+        # band instead of squeezing the very table the page was measured for.
+        heights = tuple(getattr(layout, "row_heights_pt", ()) or ())
+        table_height = sum(heights) if heights else 0
+        if table_height and table_height > layout.height_pt - 2 * style.margin_cm * 28.35:
+            page.top_margin = page.bottom_margin = Pt(14.17)
         grid_width = round((layout.width_pt - layout.left_margin_pt - layout.right_margin_pt) * 20)
         left_margin = round(layout.left_margin_pt * 20)
         page.left_margin = Twips(left_margin)
@@ -1713,6 +1742,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 paragraph.add_run("。")
             else:
                 paragraph = document.add_paragraph(filled_form_line(block.text, replacements))
+                _keep_signature_cluster(paragraph, block.text)
                 if letter_terms:
                     mounted_letter_terms.extend(FilledLetterTerm(paragraph, *term) for term in letter_terms.get(index, ()))
                 if replacements or block.fact_refs:
@@ -2207,8 +2237,8 @@ def _index_matches(labels, anchors, owner, proof_sections, subject_labels, *, sy
     labels = [_index_key(label) for label in labels if label.strip()]
     if not labels:
         return selected("empty_label", [])
-    topics = [] if synthesized else [(destination, [match.group() for label in labels for match in query.finditer(label)])
-                                     for query, destination in _INDEX_TOPICS]
+    topics = [(destination, [match.group() for label in labels for match in query.finditer(label)])
+              for query, destination in _INDEX_TOPICS]
     roles = {role for label in subject_labels for role in _INDEX_PERSON_ROLE.findall(label)}
     personnel_topics = [topic for topic in _INDEX_PROOF_TOPICS if any(topic.search(label) for label in subject_labels)]
     specific_proofs = _index_named_proofs(subject_labels or labels)
@@ -2262,9 +2292,12 @@ def _index_matches(labels, anchors, owner, proof_sections, subject_labels, *, sy
                                              not all(topic.search(target) for topic in personnel_topics))):
                 continue
             exact = any(target == label for label in labels)
-            contained = not synthesized and any(len(target) >= 4 and target in label for label in labels)
+            # A system-built row may use a related or contained heading only
+            # inside the section its own requirement is bound to.
+            local = not synthesized or section_id in bound_sections
+            contained = local and any(len(target) >= 4 and target in label for label in labels)
             chapter_stem = re.sub(r"[（(][^（）()]+[）)]$", "", target)
-            chapter_match = not synthesized and position == 0 and chapter_stem != target and chapter_stem in labels
+            chapter_match = local and position == 0 and chapter_stem != target and chapter_stem in labels
             score = 6 if exact else 5 if contained or chapter_match else 0
             strategy = "exact" if exact else "contained" if contained else "chapter_stem" if chapter_match else None
             if not score and specific_proofs and all(proof in target for proof in specific_proofs):
@@ -2272,7 +2305,7 @@ def _index_matches(labels, anchors, owner, proof_sections, subject_labels, *, sy
                 strategy = "named_proof"
             if not score:
                 for destination, hits in topics:
-                    if hits and destination.search(target):
+                    if local and hits and destination.search(target):
                         score = max(score, 4 if any(hit in target for hit in hits) else 3)
                         strategy = "related_topic"
             if score:
@@ -2726,7 +2759,8 @@ def _index_bookmark(paragraph, number, name):
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
                          bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes,
                          mounted_letter_terms=()):
-    from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes, proof_index_kind,
+    from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes,
+                                         mounted_system_certificates, proof_index_kind,
                                          qualification_bindings, requires_mounted_company_proof, write_mounted_proof_index)
     from .review_index_targets import PrescribedIndexTargets, letter_term_index_field
 
@@ -2852,6 +2886,8 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     trace_row("price_prescribed_form" if targets else "price_prescribed_form_target_missing",
                               form_role=factor.lastgroup)
                 continue
+            bound_sections = {sid for sid, refs in requirements_by_section.items()
+                              if refs & row_bindings[index]} if synthesized else ()
             proof_kind = proof_index_kind(original_factors, row_sources)
             if proof_kind in proof_indexes and is_slot(index, page):
                 if proof_kind not in index_bookmarks:
@@ -2872,6 +2908,29 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     trace_row("mounted_proof_index", proof_index_kind=proof_kind,
                               response_state="source_proof_applicability_pending" if response is not None
                               and (preliminary or synthesized) and is_slot(index, response) else "not_written")
+                continue
+            family_proofs = mounted_system_certificates(original_factors, mounted_proofs, sources) if synthesized else []
+            if family_proofs and is_slot(index, page):
+                paragraph = table.cell(index + offset, page).paragraphs[0]
+                paragraph.clear()
+                for position, (kind, image) in enumerate(family_proofs):
+                    if position:
+                        _font(paragraph.add_run("、"), name=style.font_family, size=style.table_pt)
+                    name = proof_bookmark(image)
+                    _field(paragraph, f"PAGEREF {name} \\h", font=style.font_family, size=style.table_pt)
+                    linked.append(name)
+                resolved_cells.add((spec.table_id, index, page))
+                if response is not None and (preliminary or synthesized) and is_slot(index, response):
+                    response_paragraph = table.cell(index + offset, response).paragraphs[0]
+                    if not row[response].issue_refs:
+                        response_paragraph.clear()
+                    status = ("已附" + "、".join(kind for kind, _ in family_proofs) +
+                              "体系证书原件（见页码列）；有效期、认证范围与发证机构待核（详见待补清单）")
+                    _font(response_paragraph.add_run(status), name=style.font_family, size=style.table_pt)
+                if trace:
+                    trace_row("mounted_system_certificate_family", proof_count=len(family_proofs),
+                              proof_kinds=[kind for kind, _ in family_proofs],
+                              response_state="source_proof_applicability_pending")
                 continue
             qualification_rules = (qualification_bindings(original_factors, row_sources, requirements_by_id, sources)
                                    if synthesized else {})
@@ -2915,6 +2974,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 label = _index_key(original_factors[0])
                 letter_field = letter_term_index_field(label) if preliminary else None
                 targets, status, page_hint = [], None, "待定位"
+                direct_names = []
                 checklist_suffix = "（详见待补清单）"
                 special = None
                 if owner != "evaluation-index-technical" and _INDEX_QUOTE.fullmatch(label):
@@ -2947,12 +3007,30 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     special = "whole_document_content_review"
                     status, page_hint = "核对整份文件及商务、技术响应", "全文核对"
                 elif _INDEX_PERSONNEL_PROOFS.fullmatch(label):
-                    special = "manual_personnel_proof_review"
-                    status = "人员安排及证明待补/待核"
+                    # The personnel chapter exists and is the only place the
+                    # proof is filed; link it and keep the proofs pending.
+                    person_targets = _index_matches(subject_labels, anchors, owner, proof_sections, subject_labels,
+                                                    synthesized=True, bound_sections=bound_sections)
+                    if len(person_targets) == 1:
+                        special = "personnel_section_with_pending_proof"
+                        direct_names = person_targets
+                        status = "人员安排见本节；证书、劳动合同、社保待补（详见待补清单）"
+                        checklist_suffix = ""
+                    else:
+                        special = "manual_personnel_proof_review"
+                        status = "人员安排及证明待补/待核"
                 if status:
                     if is_slot(index, page):
                         paragraph = table.cell(index + offset, page).paragraphs[0]
-                        if targets:
+                        if direct_names:
+                            paragraph.clear()
+                            for position, name in enumerate(direct_names):
+                                if position:
+                                    _font(paragraph.add_run("、"), name=style.font_family, size=style.table_pt)
+                                _field(paragraph, f"PAGEREF {name} \\h", font=style.font_family, size=style.table_pt)
+                                linked.append(name)
+                            resolved_cells.add((spec.table_id, index, page))
+                        elif targets:
                             paragraph.clear()
                             for position, (field, _) in enumerate(targets):
                                 name = form_names.setdefault(field, f"bid_form_{len(form_names) + 1:03d}")
@@ -2970,7 +3048,6 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                         trace_row(special, response_state="review_action" if response is not None and is_slot(index, response)
                                   else "not_written", form_target_count=len(targets), external_page_hint=page_hint == "全文核对")
                     continue
-            bound_sections = {sid for sid, refs in requirements_by_section.items() if refs & row_bindings[index]} if synthesized else ()
             technical = not preliminary and (not synthesized or owner == "evaluation-index-technical")
             matches = []
             mounted_proof_required = bool(proof_kind) or requires_mounted_company_proof(original_factors, row_sources)
@@ -2990,11 +3067,14 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                         attempts.append(attempt)
             strategy = ("mounted_proof_required_without_target" if mounted_proof_required else
                         attempts[-1]["strategy"] if attempts else "index_label_match")
-            if len(matches) == 1 and is_slot(index, page):
+            if (len(matches) == 1 or (synthesized and 1 < len(matches) <= 3)) and is_slot(index, page):
                 paragraph = table.cell(index + offset, page).paragraphs[0]
                 paragraph.clear()
-                _field(paragraph, f"PAGEREF {matches[0]} \\h", font=style.font_family, size=style.table_pt)
-                linked.append(matches[0])
+                for position, name in enumerate(matches[:3]):
+                    if position:
+                        _font(paragraph.add_run("、"), name=style.font_family, size=style.table_pt)
+                    _field(paragraph, f"PAGEREF {name} \\h", font=style.font_family, size=style.table_pt)
+                    linked.append(name)
                 resolved_cells.add((spec.table_id, index, page))
             response_state = "not_written"
             if response is not None and (preliminary or synthesized) and is_slot(index, response):

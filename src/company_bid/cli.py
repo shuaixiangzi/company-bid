@@ -1,4 +1,4 @@
-﻿"""One local entry point for automatic bids, prepared fixtures and library jobs."""
+"""One local entry point for automatic bids, prepared fixtures and library jobs."""
 from __future__ import annotations
 
 import argparse
@@ -62,6 +62,8 @@ def parser():
     release = actions.add_parser("release-package", help="record the facts a later N6-only reissue must re-verify")
     release.add_argument("run_id")
     release.add_argument("--output", type=Path, required=True)
+    release.add_argument("--entry", choices=["cli", "platform"], default="cli",
+                         help="which natural manifest to certify; both bind the same renderer")
     reissue = actions.add_parser("release-reissue", help="re-run only N6 from an admitted release package")
     reissue.add_argument("run_id")
     reissue.add_argument("--package", type=Path, required=True)
@@ -204,8 +206,13 @@ def main(argv=None):
         elif args.command == "release-package":
             from .release_reissue import build_package
             state = LocalStore(args.root).read_state(args.run_id)
-            builder = build_executor(args.root, state["execution_config"])
-            package = build_package(LocalStore(args.root), args.run_id, builder._manifest())
+            if args.entry == "platform":
+                from .platform.engine import Engine
+                manifest = Engine(None, args.root, backend="deepseek")._executor(
+                    LocalStore(args.root), state["execution_config"])._manifest()
+            else:
+                manifest = build_executor(args.root, state["execution_config"])._manifest()
+            package = build_package(LocalStore(args.root), args.run_id, manifest)
             atomic_json(args.output, package)
             print(json.dumps({"package": str(args.output.resolve()), "package_sha256": package["package_sha256"],
                               "parent_run": package["parent"]["run_id"], "parent_state_sha256":
@@ -224,7 +231,8 @@ def main(argv=None):
             receipt = None
             if args.field_review:
                 from .material_field_review import validate as validate_field_review
-                receipt = validate_field_review(read_json(args.field_review))
+                receipt = read_json(args.field_review)
+                validate_field_review(receipt)  # fail before a child exists; the renderer consumes the raw record
                 child_config["material_field_review"] = [*child_config.get("material_field_review", ()), receipt]
             record = record_for_child(verified, field_review_sha256=(digest(receipt) if receipt else None))
             child_config["release_reissue"] = record

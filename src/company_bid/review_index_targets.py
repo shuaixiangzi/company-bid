@@ -20,6 +20,11 @@ _WHOLE_NATIVE_GRID = re.compile(
     r" cells=(?P<cells>r\d+c\d+(?:,r\d+c\d+)*)(?:; through=(?P=location); blocks=[A-Za-z0-9-]+)?"
 )
 _TOTAL_FORM = re.compile(r"(?:投标|响应|应答)?(?:总?报价|总价)(?:一览|汇总)?表")
+# A bill-of-quantities summary is also a quote table: the scored amount is the
+# row the tender marks for price evaluation.
+_SUMMARY_FORM = re.compile(r"(?:工程)?(?:项目)?(?:清单|费用)?(?:汇总)表|报价汇总表")
+_AMOUNT_FIELD = re.compile(r"(?:金额|合价|价款|报价)(?:[（(][^（）()]+[）)])?")
+_PRICE_SCORED = re.compile(r"价格评分|评分依据|以此(?:进行)?价格|作为价格评分")
 _DETAIL_FORM = re.compile(r"(?:分项(?:费用)?|设备|服务|货物)(?:投标|响应)?(?:报价|价格)(?:明细|汇总)?表")
 _TOTAL_FIELD = re.compile(r"(?:(?:投标|响应)?总(?:报价|价)|(?:投标|响应)?报价)(?:[（(][^（）()]+[）)])?")
 _DETAIL_FIELD = re.compile(r"(?:不含税|含税)?(?:分项报价|单价|报价|价格)(?:[（(][^（）()]+[）)])?")
@@ -118,6 +123,18 @@ def _form_fields(title, rows):
             for row, label in enumerate(first):
                 if _PERIOD_FIELD.fullmatch(label) and len(labels[row]) == 2:
                     yield "period", row, 0
+    if _SUMMARY_FORM.fullmatch(title) and len(labels) > 1:
+        amount = [column for column, label in enumerate(labels[0]) if _AMOUNT_FIELD.fullmatch(label)]
+        if len(amount) == 1:
+            scored = [row for row, cells in enumerate(labels[1:], 1)
+                      if any(_PRICE_SCORED.search(cell) for cell in cells)]
+            aggregate = [row for row, cells in enumerate(labels[1:], 1)
+                         if re.fullmatch(r"(?:一|合计|总计|小计)[、.．\s]*", cells[0])]
+            chosen = scored if len(scored) == 1 else aggregate if len(aggregate) == 1 else []
+            if len(chosen) == 1:
+                # The amount cell of the priced row is the only place the
+                # tender instructs to calculate the price score from.
+                yield "total", chosen[0], amount[0]
     if _DETAIL_FORM.fullmatch(title) and len(rows) > 1 and any(_DETAIL_ITEM.fullmatch(label) for label in labels[0]):
         price_columns = [col for col, label in enumerate(labels[0]) if _DETAIL_FIELD.fullmatch(label)]
         if len(price_columns) == 1:
@@ -133,7 +150,7 @@ class PrescribedIndexTargets:
         self.projected_periods = {}
         for _, table, spec in tables:
             title = format_key(spec.title)
-            if not (_TOTAL_FORM.fullmatch(title) or _DETAIL_FORM.fullmatch(title)):
+            if not (_TOTAL_FORM.fullmatch(title) or _DETAIL_FORM.fullmatch(title) or _SUMMARY_FORM.fullmatch(title)):
                 continue
             for rows, origins in _original_grid_forms(spec, self.requirements, sources):
                 for role, row, column in _form_fields(title, rows):

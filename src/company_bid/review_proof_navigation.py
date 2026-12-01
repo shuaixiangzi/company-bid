@@ -43,7 +43,48 @@ _AUDIT_NATIVE_QUOTE = re.compile(
 _AUDIT_FIRST_PAGE = re.compile(r"审计(?:报告|意见)首页|\baudit_first_page\b", re.I)
 _AUDIT_CONTINUATION = re.compile(r"\(?续(?:页|表)?\)?$|[_ -]continuation$", re.I)
 _AUDIT_STATEMENTS = {"资产负债表", "利润表", "现金流量表"}
+_SYSTEM_FAMILY = re.compile(r"体系认证|三体系|管理体系认证|认证证书")
 _PROOF_INDEX_TITLES = {"financial_audit": "财务审计证明页索引", "performance_contract": "业绩证明页索引"}
+_SYSTEM_KINDS = (("质量", re.compile(r"质量(?:管理)?(?:保证)?体系")),
+                 ("环境", re.compile(r"环境(?:管理)?体系")),
+                 ("职业健康安全", re.compile(r"职业健康安全(?:管理)?体系")))
+_SYSTEM_ROLE = re.compile(r"(?:证书|证照)?(?:独立)?(?:原件(?:副本|正本)?|副本|正本)(?:扫描件?)?|(?:证书|证照)扫描件?|证书原件扫描")
+
+
+def mounted_system_certificates(factors, mounted, sources):
+    """Every mounted management-system certificate for a family evaluation row.
+
+    A row named “体系认证” scores several certificates; one attachment per
+    certificate is the page to link, and the certificates are a closed family
+    (quality, environment, occupational health and safety).  Only pages whose
+    registered name, role and holder are already source-bound are returned.
+    """
+    factor = _key("".join(factors))
+    if not _SYSTEM_FAMILY.fullmatch(factor):
+        return []
+    found = {}
+    for attachment, paragraph in mounted:
+        if attachment.synthetic:
+            continue
+        images = [sources[ref] for ref in attachment.source_refs
+                  if sources[ref].sha256 == attachment.sha256 and sources[ref].path == attachment.path]
+        if not images:
+            continue
+        names = {name for source in images for name in _registered_values(source.library_summary or "", "证书名称")}
+        if len(names) != 1:
+            continue
+        name = _key(next(iter(names)))
+        kind = next((label for label, pattern in _SYSTEM_KINDS if pattern.search(name)), None)
+        if kind is None:
+            continue
+        if any(source.kind != "company_material" or source.synthetic or _NON_PROOF.search(source.title)
+               for source in images):
+            continue
+        role = {_registered_value(source.library_summary or "", "页面/文件角色") for source in images}
+        if len(role) != 1 or not _SYSTEM_ROLE.fullmatch(role.pop()):
+            continue
+        found.setdefault(kind, []).append((name, paragraph))
+    return [(kind, entries[0][1]) for kind, entries in found.items() if len(entries) == 1]
 
 
 @dataclass(frozen=True)
@@ -346,3 +387,4 @@ def write_mounted_proof_index(document, kind, groups, style, *, package, title_b
             _field(paragraph, f"PAGEREF {image_bookmark(item.paragraph)} \\h", font=style.font_family, size=style.table_pt)
             previous_role = item.role
     _format_table(document, table, [3.5, 5.0], style)
+

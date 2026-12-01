@@ -1,4 +1,4 @@
-"""Render measured editable response forms; never rasterize or shrink text."""
+﻿"""Render measured editable response forms; never rasterize or shrink text."""
 from __future__ import annotations
 
 import re
@@ -440,6 +440,9 @@ def render_paste_area(table, page, area, *, preserve_width):
                 _font(run, name=native_font(label.font_family), size=label.font_size_pt, bold=label.bold)
 
 
+_DATE_ONLY = re.compile(r"(?:年\s*月\s*日|日\s*期\s*[:：].*|.{0,10}年\s*\d{0,2}\s*月\s*\d{0,2}\s*日)")
+
+
 def render_signing_line(document, line, *, original="", package=None, section_title="", fills=()):
     from .rendering import _font, _indent
 
@@ -469,6 +472,9 @@ def render_signing_line(document, line, *, original="", package=None, section_ti
     pf.left_indent = Pt(line.left_pt + shift)
     pf.right_indent = Pt(0)
     pf.keep_together = True
+    # A signature line must stay with the line that follows it (the other
+    # signature, the date) instead of being left alone at the page bottom.
+    pf.keep_with_next = not _DATE_ONLY.fullmatch(" ".join(line.words))
     family = native_font(line.font_family)
     pf.line_spacing = Pt(line.font_size_pt * 1.25)
     pf.space_before = Pt(max(0., line.gap_pt - line.font_size_pt * .25))
@@ -2533,3 +2539,4 @@ def render_review_source_table(document, fragment, style):
             row.height, row.height_rule = Pt(height), WD_ROW_HEIGHT_RULE.AT_LEAST
         for row, column in fragment["top_aligned_cells"]:
             editable.cell(row, column).vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+

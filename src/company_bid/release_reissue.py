@@ -102,11 +102,24 @@ def _node_identity(node: dict, config_keys) -> dict:
             "units": _unit_counts(node)}
 
 
+def _state_identity(store, run_id: str) -> tuple[dict, str, str | None]:
+    """The parent state, its canonical digest, and its file hash when it has one.
+
+    The local CLI stores a run's state as ``runs/<id>/state.json``; the platform
+    keeps an immutable state snapshot and resolves it through the database.
+    The canonical digest covers the same facts in both layouts, and the file
+    hash is additionally pinned wherever the file exists.
+    """
+    state = store.read_state(run_id)
+    canonical = digest(state)
+    path = store.run_dir(run_id) / "state.json"
+    file_hash = _sha256(path.read_bytes()) if path.is_file() else None
+    return state, canonical, file_hash
+
+
 def build_package(store: LocalStore, parent_run_id: str, manifest: list[dict], *, root: Path | None = None) -> dict:
     """Record everything a later admission must re-verify.  Read-only."""
-    state_path = store.run_dir(parent_run_id) / "state.json"
-    state_bytes = state_path.read_bytes()
-    state = store.read_state(parent_run_id)
+    state, state_digest, state_file = _state_identity(store, parent_run_id)
     nodes = state["nodes"]
     if len(nodes) != len(manifest):
         raise ReleaseReissueError("RELEASE_PACKAGE_NODE_COUNT_MISMATCH")
@@ -135,7 +148,8 @@ def build_package(store: LocalStore, parent_run_id: str, manifest: list[dict], *
         "kind": "n6_reissue",
         "created_at": _utc_now(),
         "code": code,
-        "parent": {"run_id": parent_run_id, "state_sha256": _sha256(state_bytes),
+        "parent": {"run_id": parent_run_id, "state_sha256": state_digest,
+                   "state_file_sha256": state_file,
                    "config_hash": state["config_hash"],
                    "execution_config_sha256": digest(state["execution_config"]),
                    "initial_input_hash": state["initial_input_hash"],
@@ -184,11 +198,15 @@ def verify_package(store: LocalStore, package: dict, manifest: list[dict]) -> di
     if not isinstance(parent_run, str) or not re.fullmatch(r"[0-9a-f]{32}", parent_run):
         raise ReleaseReissueError("RELEASE_PACKAGE_PARENT_INVALID")
     state_path = store.run_dir(parent_run) / "state.json"
-    if not state_path.is_file():
-        raise ReleaseReissueError("RELEASE_PARENT_MISSING")
-    if _sha256(state_path.read_bytes()) != parent.get("state_sha256"):
+    try:
+        state = store.read_state(parent_run)
+    except Exception as error:  # noqa: BLE001 - any unresolved parent rejects the package
+        raise ReleaseReissueError("RELEASE_PARENT_MISSING") from error
+    if digest(state) != parent.get("state_sha256"):
         raise ReleaseReissueError("RELEASE_PARENT_STATE_CHANGED")
-    state = store.read_state(parent_run)
+    recorded_file = parent.get("state_file_sha256")
+    if recorded_file is not None and (not state_path.is_file() or _sha256(state_path.read_bytes()) != recorded_file):
+        raise ReleaseReissueError("RELEASE_PARENT_STATE_CHANGED")
     if state.get("status") != "succeeded" or state.get("cursor") != len(state["nodes"]):
         raise ReleaseReissueError("RELEASE_PARENT_NOT_COMPLETE")
     if digest(state["execution_config"]) != parent.get("execution_config_sha256"):
