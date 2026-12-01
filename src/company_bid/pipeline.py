@@ -153,9 +153,10 @@ def _proposal_blocks(proposal, plan, unit_id, requirement_refs, source_refs):
 def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None) -> Executor:
     root = Path(root).resolve()
     frozen = False
+    frozen_state = None
     if frozen_run_id is not None:
-        state = LocalStore(root).read_state(frozen_run_id)
-        frozen = config == state["execution_config"] and digest(config) == state["config_hash"]
+        frozen_state = LocalStore(root).read_state(frozen_run_id)
+        frozen = config == frozen_state["execution_config"] and digest(config) == frozen_state["config_hash"]
     purpose = config.get("run_purpose")
     if config.get("pipeline") == "automatic" and purpose is None and not frozen:
         config = {**config, "run_purpose": DEFAULT_AUTOMATIC_CHAIN}
@@ -860,7 +861,10 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
         with ctx._observer.span("document.render", ctx._metadata(operation=review_mode)):
             rendered = render_package(package, ctx.artifact_dir / "documents", diagnostic=diagnostic,
                                       review_document_mode=review_mode,
-                                      material_field_review=material_field_review, **review_inputs)
+                                      material_field_review=material_field_review,
+                                      field_review_identity=review_inputs.get("field_review_identity"),
+                                      **{key: value for key, value in review_inputs.items()
+                                         if key != "field_review_identity"})
         business_review = value["validation"].get("business_writing")
         if business_review is not None:
             rendered["warnings"].append("本次交付为商务阶段稿。整标递交前须核对技术必交件和全部采购要求。")
@@ -933,5 +937,14 @@ def build_executor(root: Path, config: dict, *, frozen_run_id: str | None = None
              if node.key in {"N2", "N3", "N4", "N5", "N6"} else node for node in nodes]
     if config.get("review_before_writing"):
         from .project_review import ProjectReviewExecutor
-        return ProjectReviewExecutor(root, nodes, execution_config=config, prepare_new_config=prepare_new_config)
-    return Executor(root, nodes, execution_config=config, prepare_new_config=prepare_new_config)
+        executor = ProjectReviewExecutor(root, nodes, execution_config=config, prepare_new_config=prepare_new_config)
+    else:
+        executor = Executor(root, nodes, execution_config=config, prepare_new_config=prepare_new_config)
+    if frozen_state is not None:
+        # A release-reissue child records the historical producer identities of
+        # the checkpoints it reuses; rebuilding them here keeps resume, step and
+        # publication checks identical to the admission decision.
+        from .release_reissue import inherited_prefix_from_state
+        if prefix := inherited_prefix_from_state(frozen_state):
+            executor.apply_inherited_prefix(prefix)
+    return executor

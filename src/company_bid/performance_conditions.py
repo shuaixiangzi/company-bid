@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from datetime import date
 
-PERFORMANCE_CONDITION_VERSION = "performance-condition-check-v1"
+PERFORMANCE_CONDITION_VERSION = "performance-condition-check-v2"
 
 SATISFIED = "satisfied"
 INSUFFICIENT = "insufficient"
@@ -89,14 +89,53 @@ _ROUTE_ITEMS = (
 _CONTRACT_PAGE_ITEMS = (
     ("contract_cover", re.compile(r"合同(?:正文)?(?:首|封)页|合同封面")),
     ("contract_scope", re.compile(r"(?:服务|承包|委托|工作|施工|项目)(?:内容|范围)(?:页)?")),
-    ("contract_signature", re.compile(r"(?:合同)?(?:签署|签字|签章|盖章)页")),
+    ("contract_main_content", re.compile(r"合同(?:的)?主要内容(?:相关)?页|主要内容相关页|合同(?:的)?主要内容")),
+    ("contract_signature", re.compile(r"(?:合同)?(?:签署|签字|签章|盖章)页|交易双方盖章页")),
 )
+_CONTRACT_PAGE_LABELS = {"contract_cover": "合同首页", "contract_scope": "服务或承包范围页",
+                         "contract_main_content": "合同主要内容相关页", "contract_signature": "合同签署页"}
+_OWNER_LETTER = re.compile(r"合同未体现[^。；;]{0,20}(?:主要)?信息[^。；;]{0,20}需[^。；;]{0,10}(?:建设单位|业主|招标人)"
+                           r"出具[^。；;]{0,20}证明")
 _ACCEPTANCE_CHECKS = (
     ("验收单位及人员", re.compile(r"(?:参与)?验收的?单位(?:及|和|、)人员")),
     ("内容", re.compile(r"验收的?内容")),
     ("结论", re.compile(r"验收的?结论")),
     ("时间", re.compile(r"验收的?(?:时间|日期)")),
 )
+
+
+def strip_score_cells(text: str) -> str:
+    """Remove a standalone score cell that interrupts a wrapped criterion.
+
+    A multi-page scoring table is extracted as tab-separated cells.  When the
+    criterion continues on the next row, the independent score column can land in
+    the middle of a sentence (``…参与验收<TAB>12`` / next line ``<TAB><TAB>的单位…``).
+    A trailing cell that is only a number, followed by a wrapped continuation and
+    not preceded by a sentence terminator, is that score column and not part of
+    the requirement text.
+    """
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    kept = []
+    for index, line in enumerate(lines):
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        match = re.fullmatch(r"(.*\t)\s*\d+(?:\.\d+)?\s*", line)
+        previous = kept[-1] if kept else ""
+        if (match and following.startswith("\t") and following.strip()
+                and not re.search(r"[。；;：:！？]$", previous.rstrip())):
+            kept.append(match.group(1).rstrip("\t"))
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def normalize_criterion(text: str) -> str:
+    """Frozen criterion text without table score cells and soft line wraps.
+
+    Chinese tender tables wrap mid-sentence; a newline inside one criterion is a
+    layout soft break, not a new condition.  Removing it keeps ``参与验收的
+    单位及人员`` matchable without adding any sample-specific pattern.
+    """
+    return re.sub(r"\s+", "", strip_score_cells(text))
 
 
 def _number(value: str) -> int | None:
@@ -196,7 +235,7 @@ def _parse_clause(text: str, *, subject_hint: str | None = None,
     used for every condition.  Conditions without a textual basis are omitted;
     the caller keeps the original requirement for human review.
     """
-    compact = re.sub(r"[ \t\u3000]+", "", text or "")
+    compact = normalize_criterion(text)
     if not performance_clause(compact):
         return {"applicable": False, "conditions": [], "original_text": text}
     conditions: list[dict] = []
@@ -280,6 +319,11 @@ def _parse_clause(text: str, *, subject_hint: str | None = None,
                            "label": "项目经理身份：合同体现姓名或业主任职证明",
                            "params": {"accepts": ["contract_shows_name", "owner_role_certificate"]},
                            "source_text": "如姓名在合同中不能体现，须提供业主出具的其在项目中担任项目经理或副经理的盖章证明文件"})
+    if _OWNER_LETTER.search(compact):
+        conditions.append({"condition_id": f"C-{len(conditions) + 1}", "kind": "owner_letter",
+                           "label": "合同未体现业绩主要信息时：建设单位证明",
+                           "params": {"trigger": "main_information_missing"},
+                           "source_text": _OWNER_LETTER.search(compact).group(0)[:120]})
 
     scope_terms = _scope_terms(compact, scope_hint)
     if scope_terms:
@@ -383,8 +427,7 @@ def _credential_options(text: str) -> dict:
 
 def _option(index: int, items: list[str], segment: str) -> dict:
     labels = {"contract": "合同", "notice": "中标通知书", "acceptance": "验收文件", "invoice": "发票",
-              "order": "订单", "user": "用户证明", "contract_cover": "合同首页",
-              "contract_scope": "服务或承包范围页", "contract_signature": "合同签署页"}
+              "order": "订单", "user": "用户证明", **_CONTRACT_PAGE_LABELS}
     amount = re.search(r"至少\s*([一二两三四五六七八九十\d]+)\s*张", segment)
     return {"option_id": f"P{index}", "required": list(dict.fromkeys(items)),
             "labels": [labels[item] for item in dict.fromkeys(items)],
@@ -430,14 +473,40 @@ def group_facts(notes: list[str] | tuple[str, ...], title: str, pages: list[dict
         "scope": fields.get("服务范围/专业", ""), "owner": fields.get("业主/采购单位", "")}
 
 
-def _page_evidence(pages: list[dict], predicate) -> list[dict]:
-    return [{"source_refs": page.get("source_refs", []), "page_index": page.get("page_index"),
-             "label": page.get("label"), "section_title": page.get("section_title")}
-            for page in pages if predicate(page)]
+def _page_evidence(pages, predicate, *, best=None) -> list[dict]:
+    def entry(page):
+        return {"source_refs": page.get("source_refs", []), "page_index": page.get("page_index"),
+                "label": page.get("label"), "section_title": page.get("section_title")}
+    selected = [page for page in pages if predicate(page)]
+    if best is not None and selected:
+        # One named page is enough for a condition that a single page answers;
+        # roles are ordered so the most specific page wins.
+        for role in best:
+            preferred = [page for page in selected if role in (page.get("roles") or ())]
+            if preferred:
+                return [entry(preferred[0])]
+    return [entry(page) for page in selected]
 
 
-def _condition_evidence(kind: str, condition: dict, pages: list[dict]) -> list[dict]:
-    """Point each condition at the page that can answer it."""
+def _field_page_evidence(condition: dict, facts: dict, pages: list[dict]) -> list[dict]:
+    """The reviewed original page that carries the field used by a condition."""
+    review = facts.get("field_review") or {}
+    wanted = {"period": ("contract_date",), "amount": ("contract_amount_or_invoice",),
+              "scope": ("contract_scope",), "person_identity": ("historical_person",)}.get(condition["kind"], ())
+    pages_wanted = {item.get("page") for item in review.get("fields", ()) if item.get("kind") in wanted}
+    evidence = []
+    for page in pages:
+        if page.get("page_index") in pages_wanted:
+            evidence.append({"source_refs": page.get("source_refs", []), "page_index": page.get("page_index"),
+                             "label": page.get("label"), "section_title": page.get("section_title"),
+                             "field_review": True})
+    return evidence
+
+
+def _condition_evidence(kind: str, condition: dict, pages: list[dict], facts: dict | None = None) -> list[dict]:
+    """Point each condition at the page that can answer it, not at any contract page."""
+    facts = facts or {}
+    reviewed = _field_page_evidence(condition, facts, pages)
     if kind == "period":
         basis = condition["params"].get("basis") or ["contract_signature"]
         roles = set()
@@ -447,12 +516,23 @@ def _condition_evidence(kind: str, condition: dict, pages: list[dict]) -> list[d
             roles.add("acceptance")
         if "notice_issue" in basis:
             roles.add("notice")
-        return _page_evidence(pages, lambda page: bool(set(page.get("roles", ())) & roles))
+        found = _page_evidence(pages, lambda page: bool(set(page.get("roles", ())) & roles), best=["signature", "notice"])
+        return reviewed or found
     if kind == "amount":
-        return _page_evidence(pages, lambda page: bool(
+        return reviewed or _page_evidence(pages, lambda page: bool(
             re.search(r"金额|价款|价格", str(page.get("label", ""))) or "scope" in page.get("roles", ())))
     if kind == "subject":
-        return _page_evidence(pages, lambda page: "contract" in page.get("roles", ()))
+        # The parties appear on the contract cover or its signed page; the
+        # amount page alone never proves who the parties are.
+        return _page_evidence(pages, lambda page: bool(
+            set(page.get("roles", ())) & {"cover", "signature", "contract"}), best=["cover", "signature"])
+    if kind == "scope":
+        return reviewed or _page_evidence(pages, lambda page: "scope" in page.get("roles", ()))
+    if kind == "person_identity":
+        return reviewed or _page_evidence(pages, lambda page: bool(
+            set(page.get("roles", ())) & {"cover", "signature", "contract"}), best=["signature", "cover"])
+    if kind in {"count", "reference", "owner_letter"}:
+        return []
     return _page_evidence(pages, lambda page: True)
 
 
@@ -485,7 +565,7 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
     ordered += [condition for condition in parsed.get("conditions", []) if condition["kind"] == "count"]
     for condition in ordered:
         kind = condition["kind"]
-        evidence = _condition_evidence(kind, condition, pages)
+        evidence = _condition_evidence(kind, condition, pages, facts)
         if kind == "subject":
             required = condition["params"]["subject"]
             required_person = condition["params"].get("person")
@@ -583,8 +663,15 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
                                              " 的业绩条件，按该条的凭证路径核对。")
             else:
                 status, reason = INSUFFICIENT, "引用的资格或公告业绩条款未在本次冻结要求中定位，不能视为已满足。"
+        elif kind == "owner_letter":
+            main_information = bool(facts.get("scope")) and bool(facts.get("contract_date") or facts.get("year"))
+            if main_information:
+                status, reason = SATISFIED, "合同已载明项目范围与签订日期，无需另附建设单位证明；原件仍待翻图核对。"
+            else:
+                status, reason = INSUFFICIENT, "合同未体现业绩主要信息，需建设单位出具相关证明文件。"
         elif kind == "credential":
-            status, reason, evidence = _credential(condition, facts, pages)
+            status, reason, evidence, path_detail = _credential(condition, facts, pages)
+            condition = {**condition, "path_detail": path_detail}
         else:
             status, reason = INSUFFICIENT, "条件类型尚无自动核对规则。"
         emit(condition, status, reason, evidence)
@@ -592,47 +679,98 @@ def evaluate(parsed: dict, facts: dict, pages: list[dict], *, reference_year: in
     return {"conditions": results, "blocking_condition_ids": blocking, "rows": rows, "eligible": not blocking}
 
 
+def _role_pages(pages: list[dict], roles) -> list[int]:
+    return sorted({page["page_index"] for page in pages if set(page.get("roles", ())) & set(roles)})
+
+
+def _pending_roles(pages: list[dict]) -> dict[str, int]:
+    """Named page roles a reviewer marked as still unconfirmed, with their page."""
+    labels = {"cover": "合同首页", "scope": "服务或承包范围页", "signature": "合同签署页",
+              "main_content": "合同主要内容相关页"}
+    result: dict[str, int] = {}
+    for page in pages:
+        for role in (page.get("pending_roles") or ()):
+            result.setdefault(labels.get(role, role), page.get("page_index"))
+    return result
+
+
 def _credential(condition: dict, facts: dict, pages: list[dict]) -> tuple[str, str, list[dict]]:
     options = condition["params"]["options"]
     relation = condition["params"]["relation"]
+    pending = _pending_roles(pages)
     evaluated = []
+    detail = []
     for option in options:
-        missing, evidence = [], []
+        missing, evidence, items = [], [], []
         for item in option["required"]:
             if item == "contract":
                 if not any(set(page.get("roles", ())) & {"contract"} for page in pages):
                     missing.append("合同页")
+                found = _role_pages(pages, {"contract"})
                 evidence.extend(_page_evidence(pages, lambda page: "contract" in page.get("roles", ())))
-            elif item in {"contract_cover", "contract_scope", "contract_signature"}:
-                role = {"contract_cover": "cover", "contract_scope": "scope", "contract_signature": "signature"}[item]
-                if not any(role in page.get("roles", ()) for page in pages):
-                    missing.append({"contract_cover": "合同首页", "contract_scope": "范围页",
-                                    "contract_signature": "签署页"}[item])
+                items.append({"item": "合同", "label": "合同", "status": "satisfied" if found else "missing",
+                              "pages": found})
+            elif item in _CONTRACT_PAGE_LABELS:
+                role = {"contract_cover": "cover", "contract_scope": "scope",
+                        "contract_signature": "signature", "contract_main_content": "main_content"}[item]
+                label = _CONTRACT_PAGE_LABELS[item]
+                found = _role_pages(pages, {role})
+                if not found:
+                    missing.append(label)
+                    status = "pending" if label in pending else "missing"
+                    items.append({"item": item, "label": label, "status": status, "pages": [],
+                                  "pending_page": pending.get(label)})
+                else:
+                    status = "satisfied"
+                    items.append({"item": item, "label": label, "status": status, "pages": found})
+                    evidence.extend(_page_evidence(pages, lambda page: role in page.get("roles", ())))
             elif item == "acceptance":
                 checks = option.get("acceptance_checks") or ["验收单位及人员", "内容", "结论", "时间"]
                 details = list(facts.get("acceptance_details") or ())
+                pages_found = _role_pages(pages, {"acceptance"})
                 if not facts.get("acceptance"):
                     missing.append("验收文件")
+                    items.append({"item": "acceptance", "label": "验收文件", "status": "missing", "pages": []})
                 else:
                     absent = [label for label in checks if label not in details]
                     if absent:
                         missing.append("验收内容（" + "、".join(absent) + "）")
                     if not facts.get("acceptance_date"):
                         missing.append("验收日期")
+                    items.append({"item": "acceptance", "label": "验收文件",
+                                  "status": "satisfied" if not absent and facts.get("acceptance_date") else "partial",
+                                  "pages": pages_found, "absent_checks": absent,
+                                  "date_verified": bool(facts.get("acceptance_date"))})
             elif item == "notice":
                 if not facts.get("notice"):
                     missing.append("中标通知书")
+                items.append({"item": "notice", "label": "中标通知书",
+                              "status": "satisfied" if facts.get("notice") else "missing",
+                              "pages": _role_pages(pages, {"notice"})})
             elif item == "invoice":
                 need = option.get("minimum_invoice_count") or 1
-                if (facts.get("invoice_count") or (1 if facts.get("invoice") else 0)) < need:
+                count = facts.get("invoice_count") or (1 if facts.get("invoice") else 0)
+                if count < need:
                     missing.append(f"发票{need}张" if need > 1 else "发票")
+                items.append({"item": "invoice", "label": "发票", "status": "satisfied" if count >= need else "missing",
+                              "pages": _role_pages(pages, {"invoice"}), "required_count": need,
+                              "found_count": count})
             elif item == "order":
-                if not any("order" in page.get("roles", ()) for page in pages):
+                found = _role_pages(pages, {"order"})
+                if not found:
                     missing.append("订单")
+                items.append({"item": "order", "label": "订单", "status": "satisfied" if found else "missing",
+                              "pages": found})
             elif item == "user":
-                if not any("user" in page.get("roles", ()) for page in pages):
+                found = _role_pages(pages, {"user"})
+                if not found:
                     missing.append("用户证明")
+                items.append({"item": "user", "label": "用户证明", "status": "satisfied" if found else "missing",
+                              "pages": found})
         evaluated.append({"option": option, "missing": list(dict.fromkeys(missing)), "evidence": evidence})
+        detail.append({"option_id": option["option_id"], "labels": option["labels"], "items": items,
+                       "missing": list(dict.fromkeys(missing))})
+    condition_detail = {"relation": relation, "paths": detail, "pending_roles": pending}
     ready = [item for item in evaluated if not item["missing"]]
     if relation == "alternative":
         if ready:
@@ -640,20 +778,20 @@ def _credential(condition: dict, facts: dict, pages: list[dict]) -> tuple[str, s
             reason = "已满足路径 " + chosen["option"]["option_id"] + "：" + "、".join(chosen["option"]["labels"])
             if chosen["option"].get("acceptance_checks"):
                 reason += "；验收单位及人员、内容、结论和时间待翻图核对。"
-            return SATISFIED, reason, chosen["evidence"]
-        detail = "；".join(f"路径 {item['option']['option_id']} 缺{'、'.join(item['missing'])}"
-                          for item in evaluated if item["missing"])
+            return SATISFIED, reason, chosen["evidence"], condition_detail
+        detail_text = "；".join(f"路径 {item['option']['option_id']} 缺{'、'.join(item['missing'])}"
+                                for item in evaluated if item["missing"])
         evidence = [entry for item in evaluated for entry in item["evidence"]]
-        return INSUFFICIENT, "各择一路径仍缺：" + detail, evidence
+        return INSUFFICIENT, "各择一路径仍缺：" + detail_text, evidence, condition_detail
     if relation == "joint" and len(evaluated) == 1:
         item = evaluated[0]
         if item["missing"]:
-            return INSUFFICIENT, "并交凭证缺：" + "、".join(item["missing"]), item["evidence"]
-        return SATISFIED, "并交凭证已齐：" + "、".join(item["option"]["labels"]), item["evidence"]
+            return INSUFFICIENT, "并交凭证缺：" + "、".join(item["missing"]), item["evidence"], condition_detail
+        return SATISFIED, "并交凭证已齐：" + "、".join(item["option"]["labels"]), item["evidence"], condition_detail
     item = evaluated[0]
     if item["missing"]:
-        return INSUFFICIENT, "缺：" + "、".join(item["missing"]), item["evidence"]
-    return SATISFIED, "所需凭证已齐：" + "、".join(item["option"]["labels"]), item["evidence"]
+        return INSUFFICIENT, "缺：" + "、".join(item["missing"]), item["evidence"], condition_detail
+    return SATISFIED, "所需凭证已齐：" + "、".join(item["option"]["labels"]), item["evidence"], condition_detail
 
 
 def project_identity(facts: dict) -> tuple[str, str]:
@@ -704,3 +842,4 @@ def summarize(parsed: dict, groups: list[dict], *, attached_count: int | None = 
     top = per_row[0]
     return {**top, "rows": per_row,
             "label": "；".join(row["label"] for row in per_row) if len(per_row) > 1 else top["label"]}
+

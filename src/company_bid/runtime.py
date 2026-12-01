@@ -17,7 +17,7 @@ import uuid
 import threading
 from functools import wraps
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable
@@ -642,6 +642,30 @@ class Executor:
         return [{"key": node.key, "version": node.version,
                  "config_keys": list(node.config_keys) if node.config_keys is not None else None} for node in self.nodes]
 
+    def apply_inherited_prefix(self, prefix: list[dict]) -> None:
+        """Carry the historical producer identities of the reused prefix.
+
+        Only an admitted release-reissue child calls this.  The handlers stay
+        the current ones; the prefix nodes are already succeeded and are never
+        executed, so this changes the recorded provenance, not the behaviour of
+        the reused checkpoint.  The last node keeps the current natural version.
+        """
+        if not isinstance(prefix, list) or not prefix or len(prefix) != len(self.nodes) - 1:
+            raise RuntimeContractError("The inherited prefix does not cover every reused node.")
+        for index, record in enumerate(prefix):
+            node = self.nodes[index]
+            if record.get("key") != node.key:
+                raise ConfigurationChangedError("The inherited prefix order differs from this pipeline.")
+            version = record.get("version")
+            _identifier(version, "Inherited node version")
+            keys = record.get("config_keys")
+            if keys is not None and (not isinstance(keys, list) or any(not isinstance(key, str) for key in keys)):
+                raise ConfigurationChangedError("The inherited configuration dependencies are invalid.")
+            self.nodes[index] = replace(node, version=version,
+                                        config_keys=tuple(keys) if keys is not None else None)
+        self.inherited_prefix = [{"key": record["key"], "version": record["version"],
+                                  "config_keys": record.get("config_keys")} for record in prefix]
+
     def _artifact_scope(self, state: dict, value: dict | None = None) -> str:
         if (state.get("artifact_scope") == "diagnostic" or
                 state["execution_config"].get("run_purpose") in {"diagnostic_replay", "legacy_diagnostic_replay"} or
@@ -948,8 +972,9 @@ class Executor:
         return self.execute(run_id, stop_after)
 
     def fork(self, run_id: str, from_node: str, initial_input: dict | None = None,
-             execution_config: dict | None = None) -> str:
-        return self._fork(run_id, from_node, initial_input, execution_config, repair=False)
+             execution_config: dict | None = None, prefix_manifest: list[dict] | None = None) -> str:
+        return self._fork(run_id, from_node, initial_input, execution_config, repair=False,
+                          prefix_manifest=prefix_manifest)
 
     def repair(self, run_id: str) -> str:
         """Keep the damaged parent; recompute from the earliest bad checkpoint."""
@@ -961,7 +986,8 @@ class Executor:
         raise RuntimeContractError("This run has no damaged checkpoint to repair.")
 
     def _fork(self, run_id: str, from_node: str, initial_input: dict | None,
-              execution_config: dict | None, repair: bool) -> str:
+              execution_config: dict | None, repair: bool,
+              prefix_manifest: list[dict] | None = None) -> str:
         keys = [node.key for node in self.nodes]
         if from_node not in keys:
             raise RuntimeContractError("Unknown fork node.")
@@ -976,8 +1002,12 @@ class Executor:
                 raise ConfigurationChangedError("Changing frozen input requires a fork from the first node.")
             # A repair may ignore corruption at/after its starting point, but
             # every reused prefix checkpoint is independently verified.
+            if prefix_manifest is not None and parent["node_manifest"][:start] != prefix_manifest[:start]:
+                raise ConfigurationChangedError("The admitted release prefix differs from the parent manifest.")
             for index, record in enumerate(parent["nodes"][:start]):
-                if record["status"] != "succeeded" or record["key"] != keys[index] or record["version"] != self.nodes[index].version:
+                expected_version = (prefix_manifest[index]["version"] if prefix_manifest is not None
+                                    else self.nodes[index].version)
+                if record["status"] != "succeeded" or record["key"] != keys[index] or record["version"] != expected_version:
                     raise ConfigurationChangedError("The requested prefix cannot be reused with these node versions.")
                 try:
                     self._artifact_scope(parent, self._checkpoint_data(record))

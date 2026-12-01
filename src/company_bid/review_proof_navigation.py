@@ -271,7 +271,7 @@ def mounted_proof_indexes(mounted, sources):
         if kind == "financial_audit":
             role = _audit_index_page_label(direct.values())
         else:
-            role, _ = _performance_page_label(attachment, direct.values())
+            role = _performance_page_label(attachment, direct.values())[0]
         indexes.setdefault(kind, {}).setdefault(_attachment_group(attachment), []).append(
             MountedPage(attachment, role, paragraph))
         seen.add(attachment.attachment_id)

@@ -4265,6 +4265,7 @@ def _deviation_grid(spec, sources):
 
 def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bool = False,
                    review_document_mode: str = "full_trace", material_review_report=None, material_field_review=(),
+                   field_review_identity=None,
                    glyph_maps=None,
                    high_risk_findings=(), audit_scope_status="not_run", format_findings=(), platform_form_handoff=None) -> dict:
     """Assemble the companion files completely and exclusively; never overwrite results.
@@ -4297,7 +4298,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
         from .review_document import apply_performance_condition_issues, performance_condition_report
 
         condition_report = performance_condition_report(package, material_review_report,
-                                                        material_field_review)
+                                                        material_field_review,
+                                                        run_identity=field_review_identity)
         package = apply_performance_condition_issues(package, condition_report)
     platform_forms = ()
     platform_copies = {}
@@ -4343,7 +4345,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                     glyph_maps=glyph_maps,
                     high_risk_findings=high_risk_findings, audit_scope_status=audit_scope_status,
                     format_findings=format_findings, executive_front=True, platform_form_handoff=platform_form_handoff,
-                    business_actions=business_actions)
+                    business_actions=business_actions, field_review_identity=field_review_identity)
                 documents["review_appendix_docx"] = appendix
             else:
                 issues = _render_issues(package, business_actions=business_actions)

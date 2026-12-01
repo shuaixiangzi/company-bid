@@ -205,7 +205,9 @@ class Engine:
     def __init__(self, db: Database, root: Path, *, nodes: list[NodeSpec] | None = None,
                  execution_config: dict | None = None, backend: str | None = None,
                  ocr_recordings: dict | None = None,
-                 compatible_manifests: dict | list[dict] | None = None):
+                 compatible_manifests: dict | list[dict] | None = None,
+                 release_package: dict | None = None,
+                 field_review_receipt: dict | None = None):
         self.db = db
         self.store = LocalStore(root)
         self.nodes = tuple(simulation_nodes() if nodes is None else nodes)
@@ -213,6 +215,8 @@ class Engine:
         self.backend = backend or "offline"
         if self.backend not in {"offline", "deepseek"}:
             raise ValueError("Invalid platform generation backend.")
+        self.release_package = deepcopy(release_package)
+        self.field_review_receipt = deepcopy(field_review_receipt)
         self.ocr_recordings = deepcopy(validate_recordings(ocr_recordings if ocr_recordings is not None else {}))
         pairs = [compatible_manifests] if isinstance(compatible_manifests, dict) else compatible_manifests
         if pairs is None:
@@ -249,8 +253,20 @@ class Engine:
             compatible = json.loads(raw)
             if compatible is None:
                 raise ValueError("Checkpoint compatibility configuration is empty.")
+        release = None
+        if path := os.environ.get("COMPANY_BID_PLATFORM_RELEASE_PACKAGE"):
+            from ..release_reissue import load_package
+            release = load_package(Path(path))
+        receipt = None
+        if path := os.environ.get("COMPANY_BID_PLATFORM_FIELD_REVIEW"):
+            from ..material_field_review import validate
+            raw = Path(path).read_bytes()
+            if len(raw) > 1024 * 1024:
+                raise ValueError("Field review receipt is too large.")
+            receipt = validate(json.loads(raw))
         return cls(db, root, backend=os.environ.get("COMPANY_BID_PLATFORM_BACKEND"),
-                   ocr_recordings=recordings, compatible_manifests=compatible)
+                   ocr_recordings=recordings, compatible_manifests=compatible,
+                   release_package=release, field_review_receipt=receipt)
 
     @staticmethod
     def ocr_options() -> dict:
@@ -355,6 +371,8 @@ class Engine:
             parent = store.read_state(parent_run_id)
             budget = replace(RunBudget.from_dict(config["platform_budget"]),
                              max_model_calls=0, max_ocr_pages=0, max_estimated_usd=Decimal("0"))
+            if self.release_package is not None:
+                return self._admit_release_reissue(store, parent, config, budget)
             executor = self._render_reissue_executor(store, config, parent["node_manifest"])
             child_id = executor.fork(parent_run_id, from_node, execution_config={**config, "platform_budget": budget.as_dict()})
             child = store.read_state(child_id)
@@ -366,6 +384,44 @@ class Engine:
 
             config = {**config, "platform_budget": RunBudget.from_environment().as_dict()}
         return store.publish(executor.fork(parent_run_id, from_node, execution_config=config))
+
+    def _admit_release_reissue(self, store, parent, config, budget) -> StagedRun:
+        """Admit an N6-only child through the authenticated release package."""
+        from ..release_reissue import record_for_child, verify_package
+        from ..material_field_review import validate as validate_field_review
+
+        natural = self._executor(store, config)._manifest()
+        verified = verify_package(store, self.release_package, natural)
+        if verified["parent_run"] != parent["run_id"]:
+            raise ConfigurationChangedError("The release package names a different parent run.")
+        child_config = {**config, "platform_budget": budget.as_dict()}
+        child_config.pop("release_reissue", None)
+        receipt = None
+        if self.field_review_receipt is not None:
+            receipt = validate_field_review(self.field_review_receipt)
+            child_config["material_field_review"] = [*child_config.get("material_field_review", ()), receipt]
+        record = record_for_child(verified, field_review_sha256=(digest(receipt) if receipt else None))
+        child_config["release_reissue"] = record
+        executor = self._executor(store, child_config)
+        executor.apply_inherited_prefix(verified["inherited_prefix"])
+        child_id = executor.fork(parent["run_id"], "N6", execution_config=child_config,
+                                 prefix_manifest=parent["node_manifest"])
+        child = store.read_state(child_id)
+        child["fork_reason"] = "release_reissue"
+        child["release_reissue"] = record
+        store.write_state(child)
+        return store.publish(child_id)
+
+    def _release_reissue_executor(self, store, config, execute=False):
+        from ..release_reissue import inherited_prefix_from_state
+
+        executor = self._executor(store, config, execute=execute)
+        prefix = inherited_prefix_from_state({"fork_reason": "release_reissue",
+                                              "release_reissue": config.get("release_reissue")})
+        if not prefix:
+            raise ConfigurationChangedError("The release reissue child has no inherited prefix.")
+        executor.apply_inherited_prefix(prefix)
+        return executor
 
     def _render_reissue_executor(self, store, config, frozen_manifest, *, execute=False):
         executor = self._executor(store, config, execute=execute)
@@ -436,6 +492,11 @@ class Engine:
     def for_claim(self, claim: Claim, guard: LeaseGuard) -> tuple[Executor, FencedStore]:
         store = _PlatformClaimStore(self.store.root, self.db, claim, guard)
         state = store.read_state(claim.run_id)
+        if state.get("fork_reason") == "release_reissue":
+            record = state.get("release_reissue") or {}
+            if record.get("parent_run") != state.get("parent_run_id"):
+                raise ConfigurationChangedError("The claimed child's release record names another parent.")
+            return self._release_reissue_executor(store, state["execution_config"], execute=True), store
         if state.get("fork_reason") == "render_reissue":
             return self._render_reissue_executor(store, state["execution_config"], state["node_manifest"], execute=True), store
         return self._executor(store, state["execution_config"], execute=True, frozen_manifest=state["node_manifest"]), store

@@ -26,12 +26,30 @@ from __future__ import annotations
 import re
 from datetime import date
 
-FIELD_REVIEW_VERSION = "material-field-review-v2"
+FIELD_REVIEW_VERSION = "material-field-review-v3"
 STATES = ("attached_pending", "absent_in_frozen_package", "operator_decision")
 _STATE_LABELS = {"attached_pending": "已附待核", "absent_in_frozen_package": "本冻结包未附",
                  "operator_decision": "本标需经办决定"}
 _FIELD_KINDS = ("contract_scope", "contract_date", "contract_amount_or_invoice", "acceptance_content",
                 "acceptance_issuer", "historical_person")
+# A page role is a judgement about one frozen image, not a property of the file
+# name.  The tender asks for a “contract cover page”; whether the attached page
+# can serve as that page is exactly the point a reviewer must confirm.
+ROLE_CONFIRMED = "confirmed"
+ROLE_PENDING = "pending"
+ROLE_REJECTED = "rejected"
+_ROLE_STATUS = {"可作该页角色": ROLE_CONFIRMED, "可作该页": ROLE_CONFIRMED, "确认": ROLE_CONFIRMED,
+                "待核": ROLE_PENDING, "不作该页角色": ROLE_REJECTED, "不作该页": ROLE_REJECTED,
+                "排除": ROLE_REJECTED}
+_ROLE_LABELS = {
+    "cover": ("合同首页", "合同封面", "合同正文首页"),
+    "scope": ("服务或承包范围页", "服务范围页", "承包范围页", "委托范围页", "范围页"),
+    "main_content": ("合同主要内容相关页", "主要内容相关页", "合同主要内容页"),
+    "signature": ("合同签署页", "签署页", "合同盖章页", "交易双方盖章页"),
+}
+_ROLE_KIND = {label: kind for kind, labels in _ROLE_LABELS.items() for label in labels}
+ROLE_NAMES = {"cover": "合同首页", "scope": "服务或承包范围页", "main_content": "合同主要内容相关页",
+              "signature": "合同签署页"}
 
 
 class FieldReviewError(ValueError):
@@ -99,6 +117,22 @@ def validate(record: dict) -> dict:
                 raise FieldReviewError("reviewed field value is empty")
             fields.append({"kind": kind, "label": str(item_field["字段"]), "page": page,
                            "image_sha256": owners[0], "value": value})
+        roles = []
+        for item_role in item.get("页面角色", ()):
+            page = item_role.get("页")
+            owners = [digest for digest, image in images.items() if image["page"] == page]
+            if len(owners) != 1:
+                raise FieldReviewError(f"page role {page} does not identify one image")
+            label = re.sub(r"\s+", "", str(item_role.get("角色", "")))
+            kind = _ROLE_KIND.get(label)
+            if kind is None:
+                raise FieldReviewError(f"unknown page role: {item_role.get('角色')}")
+            status = _ROLE_STATUS.get(re.sub(r"\s+", "", str(item_role.get("结论", ""))))
+            if status is None:
+                raise FieldReviewError(f"unknown page role conclusion: {item_role.get('结论')}")
+            roles.append({"kind": kind, "label": ROLE_NAMES[kind], "page": page,
+                          "status": status, "image_sha256": owners[0],
+                          "note": str(item_role.get("说明", "")).strip()})
         states = []
         for item_state in record.get("分别办理", ()):
             state = str(item_state.get("状态", ""))
@@ -107,7 +141,8 @@ def validate(record: dict) -> dict:
             states.append({"state": next(key for key, label in _STATE_LABELS.items() if label == state),
                            "label": state, "action": str(item_state.get("事项", "")).strip()})
         sections.append({"scope": str(scope), "parent_run": parent_run, "n5_sha256": n5_sha,
-                         "images": images, "fields": fields, "states": states})
+                         "group_title": str(item.get("材料组", "")).strip(),
+                         "images": images, "fields": fields, "roles": roles, "states": states})
     if not sections:
         raise FieldReviewError("field review has no source scope")
     return {"schema_version": FIELD_REVIEW_VERSION, "sections": sections,
@@ -165,10 +200,50 @@ def facts(review: dict, image_hashes) -> dict:
         match = re.search(r"(?:载|为|姓名[:：]?|人员[:：]?)\s*([\u4e00-\u9fff]{2,4})", person)
         if match:
             result["historical_person"] = match[1]
+    decisions = {}
+    for role in section.get("roles", ()):
+        decisions.setdefault(role["page"], {}).setdefault("roles", {})[role["kind"]] = {
+            "status": role["status"], "label": role["label"], "note": role["note"]}
+    result["role_decisions"] = decisions
     result["field_values"] = values
     result["field_review"] = {"fields": section["fields"], "states": section["states"],
-                              "scope_note": review.get("scope_note", "")}
+                              "roles": section.get("roles", ()), "scope_note": review.get("scope_note", "")}
     return result
+
+
+def apply_page_roles(pages: list[dict], role_decisions: dict) -> list[dict]:
+    """Apply reviewed page-role decisions to the group's page labels.
+
+    A ``pending`` role is not a satisfied page: the attached image may still be
+    usable, but the tender's named page is unconfirmed, so the role is removed
+    and the page keeps the doubt for the operator-facing explanation. A
+    ``rejected`` role is removed silently; a ``confirmed`` role is added.
+    """
+    if not role_decisions:
+        return pages
+    updated = []
+    for page in pages:
+        decided = (role_decisions.get(page.get("page_index")) or {}).get("roles") or {}
+        roles = set(page.get("roles") or ())
+        pending = dict(page.get("pending_roles") or {})
+        for kind, decision in decided.items():
+            if decision["status"] == ROLE_CONFIRMED:
+                roles.add(kind)
+                pending.pop(kind, None)
+            elif decision["status"] == ROLE_PENDING:
+                roles.discard(kind)
+                pending[kind] = decision.get("note", "")
+            else:
+                roles.discard(kind)
+                pending.pop(kind, None)
+        updated.append({**page, "roles": sorted(roles), "pending_roles": pending})
+    return updated
+
+
+def role_note(pages: list[dict], kind: str) -> str:
+    """The reviewer's note for a doubted page role, if any page carries one."""
+    notes = [note for page in pages for role, note in (page.get("pending_roles") or {}).items() if role == kind]
+    return notes[0] if notes else ""
 
 
 def state_lines(review: dict) -> list[str]:

@@ -1,7 +1,8 @@
-"""One local entry point for automatic bids, prepared fixtures and library jobs."""
+﻿"""One local entry point for automatic bids, prepared fixtures and library jobs."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from .pipeline import build_executor
 from .provider import ProviderFailure
-from .storage import LocalStore, atomic_json
+from .storage import LocalStore, atomic_json, digest
 
 
 def read_json(path):
@@ -58,6 +59,15 @@ def parser():
                       help="bind the standard fork to authenticated paid responses from the same-input lineage")
     fork.add_argument("--allow-deepseek-balance-reissue", metavar="ORIGINAL_CALL_ID",
                       help="after funding is restored, authorize one reissue of a verified official insufficient-balance refusal")
+    release = actions.add_parser("release-package", help="record the facts a later N6-only reissue must re-verify")
+    release.add_argument("run_id")
+    release.add_argument("--output", type=Path, required=True)
+    reissue = actions.add_parser("release-reissue", help="re-run only N6 from an admitted release package")
+    reissue.add_argument("run_id")
+    reissue.add_argument("--package", type=Path, required=True)
+    reissue.add_argument("--field-review", type=Path,
+                         help="controlled field-review receipt consumed by this render")
+    reissue.add_argument("--queue-only", action="store_true")
     for action in ("inspect", "result", "diagnostic-result", "repair", "diagnose"):
         actions.add_parser(action).add_argument("run_id")
     decisions = actions.add_parser("decisions", help="verify decision evidence and find an exact business ID")
@@ -191,6 +201,53 @@ def main(argv=None):
         elif args.command == "repair":
             run_id = executor.repair(args.run_id)
             result = executor.inspect(run_id)
+        elif args.command == "release-package":
+            from .release_reissue import build_package
+            state = LocalStore(args.root).read_state(args.run_id)
+            builder = build_executor(args.root, state["execution_config"])
+            package = build_package(LocalStore(args.root), args.run_id, builder._manifest())
+            atomic_json(args.output, package)
+            print(json.dumps({"package": str(args.output.resolve()), "package_sha256": package["package_sha256"],
+                              "parent_run": package["parent"]["run_id"], "parent_state_sha256":
+                              package["parent"]["state_sha256"], "n6_version": package["render"]["current_version"],
+                              "code": package["code"]}, ensure_ascii=False))
+            return 0
+        elif args.command == "release-reissue":
+            from .release_reissue import (external_call_events, load_package, record_for_child, verify_package)
+            store = LocalStore(args.root)
+            parent = store.read_state(args.run_id)
+            package = load_package(args.package)
+            builder = build_executor(args.root, parent["execution_config"])
+            verified = verify_package(store, package, builder._manifest())
+            child_config = dict(parent["execution_config"])
+            child_config.pop("release_reissue", None)
+            receipt = None
+            if args.field_review:
+                from .material_field_review import validate as validate_field_review
+                receipt = validate_field_review(read_json(args.field_review))
+                child_config["material_field_review"] = [*child_config.get("material_field_review", ()), receipt]
+            record = record_for_child(verified, field_review_sha256=(digest(receipt) if receipt else None))
+            child_config["release_reissue"] = record
+            reissue_executor = build_executor(args.root, child_config)
+            reissue_executor.apply_inherited_prefix(verified["inherited_prefix"])
+            child_id = reissue_executor.fork(args.run_id, "N6", execution_config=child_config,
+                                             prefix_manifest=parent["node_manifest"])
+            child = store.read_state(child_id)
+            child["fork_reason"] = "release_reissue"
+            child["release_reissue"] = record
+            store.write_state(child)
+            if args.queue_only:
+                result = reissue_executor.inspect(child_id)
+            else:
+                resumed = build_executor(args.root, child_config, frozen_run_id=child_id)
+                result = resumed.execute(child_id)
+            events = external_call_events(store.run_dir(child_id))
+            print(json.dumps({"parent_run_id": args.run_id, "run_id": child_id,
+                              "fork_from_node": "N6", "status": result.get("status"),
+                              "n6_version": record["render_version"],
+                              "package_sha256": record["package_sha256"],
+                              "external_call_events": events}, ensure_ascii=False))
+            return 1 if result.get("status") == "failed" else 0
         elif args.command == "diff":
             # Detailed diff is controlled content, not ordinary terminal logs.
             report = executor.diff(args.old_run, args.new_run)
@@ -239,3 +296,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

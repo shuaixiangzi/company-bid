@@ -106,11 +106,29 @@ def _material_review_report(n3, assembly, report):
             "validation_failures": failed}
 
 
+def field_review_identity(ctx):
+    """The actual producer of the frozen N5 package consumed by this render.
+
+    A child run keeps the parent's checkpoint reference, so the path names the
+    run that produced the package and the reference hash is the checkpoint file
+    hash a field review receipt must name.
+    """
+    n5 = next((node for node in ctx._state["nodes"] if node["key"] == "N5"), None)
+    if n5 is None or n5.get("status") != "succeeded":
+        return None
+    reference = n5.get("output_ref") or {}
+    parts = str(reference.get("path", "")).split("/")
+    if len(parts) < 2 or parts[0] != "runs" or not re.fullmatch(r"[0-9a-f]{32}", parts[1]):
+        return None
+    return {"parent_run": parts[1], "n5_sha256": reference.get("sha256")}
+
+
 def layered_review_inputs(ctx):
     planning_unit = _planning_review_unit(ctx)
     report = planning_unit[2] or {}
     audit = report.get("high_risk_audit") or {}
     inputs = {"material_review_report": _material_review_report(*planning_unit),
+            "field_review_identity": field_review_identity(ctx),
             "high_risk_findings": audit.get("findings", ()), "audit_scope_status": audit.get("scope_status", "not_run"),
             "format_findings": report.get("format_review_findings", ())}
     if "platform_form_handoff" in report:
@@ -1773,15 +1791,15 @@ def _performance_path_relation(text, paths):
 
 
 def _performance_review_rules(package, catalog, source_ids):
-    from .performance_conditions import performance_clause, requirement_rows
+    from .performance_conditions import normalize_criterion, performance_clause, requirement_rows
 
     rules = []
     seen_texts = set()
     for requirement in package.requirements:
-        # An embedded score cell can interrupt a merged criterion continued on the next page.
-        criterion = re.sub(r"\t\d+(?:\.\d+)?(?=\r?\n\t)", "", requirement.text)
-        text = re.sub(r"\s+", "", criterion)
-        if not any(performance_clause(row) for _, row in requirement_rows(requirement.text)) or text in seen_texts:
+        # An embedded score cell can interrupt a merged criterion continued on
+        # the next page; soft wraps inside one cell are not new conditions.
+        text = normalize_criterion(requirement.text)
+        if not any(performance_clause(row) for _, row in requirement_rows(text)) or text in seen_texts:
             continue
         topic = _PERFORMANCE_RULE_TOPIC.search(text)
         scoring = (requirement.evaluation_category in {"commercial", "technical"} or requirement.category == "commercial")
@@ -1831,21 +1849,31 @@ def _performance_page_label(attachment, sources):
     if not labels and not attachment.bundle_id and direct:
         labels = {source.title for source in direct}
     if len(labels) != 1:
-        return "页别待核", set()
+        return "页别待核", set(), {}
     label = labels.pop()
     if re.search(r"[a-f0-9]{20,}|\.local[/\\]|[A-Za-z]:[/\\]", label, re.IGNORECASE) or len(label) > 64:
-        return "页别待核", set()
+        return "页别待核", set(), {}
     if re.search(r"未提供|无.{0,4}证明|申请|缺失|说明|示例|模板|目录", label):
-        return label, set()
+        return label, set(), {}
     roles = {kind for kind, (pattern, _) in _PERFORMANCE_PAGE_TERMS.items() if re.search(pattern, label)}
     roles.update(kind for kind, (pattern, _) in _PERFORMANCE_PROOF_TERMS.items() if re.search(pattern, label))
+    pending = {}
+    # A library label such as “合同正文首页及委托范围” names two tender pages at
+    # once.  A compound label can point at the page, but it cannot by itself
+    # establish that the attached image is the tender's contract cover page.
+    named = [kind for kind in _PERFORMANCE_PAGE_TERMS if kind in roles]
+    if len(named) > 1:
+        pending = {kind: "库内页签名同时含多个页角色，需受控复核确认" for kind in named}
+        roles.difference_update(named)
+        if not roles:
+            roles.add("contract")
     if "user" in roles:
-        return label, {"user"}
+        return label, {"user"}, pending
     if roles & {"acceptance", "notice", "order", "invoice"}:
         roles.difference_update(_PERFORMANCE_PATH_ROLES["contract"])
     if not roles and "合同" in label:
         roles.add("contract")
-    return label, roles
+    return label, roles, pending
 
 
 def _performance_page_check(rule, pages):
@@ -1895,9 +1923,9 @@ def _performance_condition_groups(package):
         key = _attachment_group(attachment)
         entry = grouped.setdefault(key, {"title": attachment.title, "notes": [], "pages": [],
                                          "page_count": attachment.page_count, "source_refs": set()})
-        label, roles = _performance_page_label(attachment, [sources[ref] for ref in attachment.source_refs])
+        label, roles, pending = _performance_page_label(attachment, [sources[ref] for ref in attachment.source_refs])
         entry["pages"].append({"page_index": attachment.page_index, "label": label, "roles": sorted(roles),
-                               "source_refs": attachment.source_refs})
+                               "pending_roles": pending, "source_refs": attachment.source_refs})
         entry["source_refs"].update(attachment.source_refs)
         entry["notes"].extend(sources[ref].library_summary or "" for ref in attachment.source_refs)
     return grouped
@@ -1935,15 +1963,24 @@ def _source_subject_hint(source):
     return None
 
 
-def performance_condition_report(package, material_review_report=None, field_reviews=()):
+def performance_condition_report(package, material_review_report=None, field_reviews=(), *, run_identity=None):
     """Evaluate each performance clause against the same frozen proof groups.
 
     The report is the single judgment shared by the bid review index, the
     appendix and the operator checklist.  It never changes qualification:
     every condition keeps its own status and evidence.
+
+    ``run_identity`` is the actual producer of the frozen N5 package
+    (``{"parent_run": ..., "n5_sha256": ...}``).  A field review receipt is a
+    controlled input: when an identity is supplied, a receipt whose parent run
+    or N5 checkpoint file hash differs is rejected whole, so a receipt from
+    another run can never lend its readings to this bid.  Without an identity
+    (offline diagnostics) the receipt is consumed but the report records that
+    the run identity was not supplied.
     """
-    from .performance_conditions import evaluate, group_facts, parse_conditions, performance_clause, summarize
-    from .material_field_review import facts as field_facts, validate as validate_field_review
+    from .performance_conditions import (evaluate, group_facts, normalize_criterion, parse_conditions,
+                                         performance_clause, summarize)
+    from .material_field_review import apply_page_roles, facts as field_facts, validate as validate_field_review
 
     proof = {}
     for group in (material_review_report or {}).get("proof_groups", ()):
@@ -1952,12 +1989,13 @@ def performance_condition_report(package, material_review_report=None, field_rev
             proof.setdefault(_compact_key(group.get("title", "")), group)
     attachments = _performance_condition_groups(package)
     sources = {source.source_id: source for source in package.sources}
-    reviews = []
+    reviews, rejected = [], []
     for record in field_reviews or ():
         try:
             reviews.append(validate_field_review(record))
-        except ValueError:
-            continue
+        except ValueError as error:
+            rejected.append({"reason": "invalid_receipt", "detail": str(error)[:160]})
+    identity_status = "not_supplied" if run_identity is None else "supplied"
     confirmed_person = next((fact.value for fact in package.facts
                              if "拟派" in fact.label and ("负责人" in fact.label or "项目经理" in fact.label)
                              and "历史" not in fact.label and "当前" in fact.label), None)
@@ -1965,7 +2003,8 @@ def performance_condition_report(package, material_review_report=None, field_rev
     from .performance_conditions import requirement_rows
 
     for requirement in package.requirements:
-        if not any(performance_clause(row) for _, row in requirement_rows(requirement.text)):
+        criterion = normalize_criterion(requirement.text)
+        if not any(performance_clause(row) for _, row in requirement_rows(criterion)):
             continue
         if requirement.response_mode in {"procedure", "fixed_text"}:
             continue
@@ -1973,7 +2012,7 @@ def performance_condition_report(package, material_review_report=None, field_rev
                 requirement.evaluation_category in {"commercial", "technical"}):
             continue
         if (requirement.evaluation_category in {"commercial", "technical"} or requirement.category == "commercial") and not re.search(
-                r"(?:得|加|扣)\d*分|[0-9]+分|评分", requirement.text):
+                r"(?:得|加|扣)\d*分|[0-9]+分|评分", criterion):
             continue
         hint_source = next((sources[ref] for ref in requirement.source_refs
                             if ref in sources and sources[ref].kind == "tender"), None)
@@ -1981,7 +2020,7 @@ def performance_condition_report(package, material_review_report=None, field_rev
         # Keep every clause that states an explicit condition.  Only a count
         # condition makes a project countable; amount, period and credential
         # clauses still produce their own conclusions.
-        if not any(condition["kind"] in {"count", "period", "amount", "credential"}
+        if not any(condition["kind"] in {"count", "period", "amount", "credential", "person_identity", "owner_letter"}
                    for condition in parsed["conditions"]):
             continue
         _bind_performance_references(package, requirement, parsed)
@@ -1993,26 +2032,49 @@ def performance_condition_report(package, material_review_report=None, field_rev
                 facts = group_facts(matched.get("maintained_notes", []), entry["title"], entry["pages"])
             page_hashes = {sources[ref].sha256 for page in entry["pages"] for ref in page.get("source_refs", ())
                            if ref in sources}
-            field_review = None
+            field_review, review_note = None, ""
             for review in reviews:
-                section = next((item for item in review["sections"]
-                                if set(item["images"]) == page_hashes), None)
-                if section is None:
-                    continue
-                if any(sources.get(ref) is None or sources[ref].sha256 != digest
-                       for digest, image in section["images"].items() for ref in image["sources"]):
+                matched_section = None
+                for section in review["sections"]:
+                    if set(section["images"]) != page_hashes:
+                        continue
+                    if section.get("group_title") and _compact_key(section["group_title"]) != _compact_key(entry["title"]):
+                        continue
+                    if run_identity is not None:
+                        if section["parent_run"] != str(run_identity.get("parent_run", "")):
+                            review_note = "receipt_parent_run_mismatch"
+                            continue
+                        if section["n5_sha256"] != str(run_identity.get("n5_sha256", "")).lower():
+                            review_note = "receipt_n5_sha256_mismatch"
+                            continue
+                    if any(sources.get(ref) is None or sources[ref].sha256 != digest
+                           for digest, image in section["images"].items() for ref in image["sources"]):
+                        review_note = "receipt_source_hash_mismatch"
+                        continue
+                    matched_section = section
+                    break
+                if matched_section is None:
                     continue
                 field_review = field_facts(review, page_hashes)
                 break
+            pages = entry["pages"]
             if field_review:
                 facts = {**facts, **field_review}
-            result = evaluate(parsed, facts, entry["pages"], confirmed_person=confirmed_person)
+                pages = apply_page_roles(pages, field_review.get("role_decisions") or {})
+            result = evaluate(parsed, facts, pages, confirmed_person=confirmed_person)
             evaluations.append({"group_key": key, "title": entry["title"], "facts": facts,
+                                "pages": pages,
                                 "field_review": (field_review or {}).get("field_review"),
+                                "review_status": ("authenticated" if field_review and identity_status == "supplied"
+                                                  else "consumed_without_run_identity" if field_review
+                                                  else review_note or "not_applied"),
                                 "result": result})
         report[requirement.requirement_id] = {
             "requirement_id": requirement.requirement_id, "text": requirement.text,
+            "criterion": criterion,
             "parsed": parsed, "groups": evaluations,
+            "field_review_identity": identity_status,
+            "field_review_rejections": rejected,
             "summary": summarize(parsed, [{"facts": item["facts"], "result": item["result"]}
                                           for item in evaluations], attached_count=len(evaluations)),
         }
@@ -2056,12 +2118,37 @@ def _bind_performance_references(package, requirement, parsed):
         row_index = reference.get("row_index", 0)
         existing = {condition["kind"] + condition["source_text"] for condition in parsed["conditions"]}
         for condition in other_parsed["conditions"]:
-            if condition["kind"] not in {"credential", "period", "amount"}:
+            if condition["kind"] not in {"credential", "period", "amount", "person_identity", "owner_letter"}:
                 continue
             if condition["kind"] + condition["source_text"] in existing:
                 continue
             parsed["conditions"].append({**condition, "row_index": row_index, "row": reference.get("row", ""),
                                          "condition_id": "REF-" + condition["condition_id"]})
+
+
+def _condition_path_line(record):
+    """The adopted path and its page for each group, or the doubted page role."""
+    lines = []
+    for item in record.get("groups", ()):
+        for row in item["result"]["conditions"]:
+            if row["kind"] != "credential":
+                continue
+            detail = row.get("path_detail") or {}
+            if row["status"] == "satisfied":
+                chosen = next((path for path in detail.get("paths", ())
+                               if path["option_id"] in _path_ids(row)), None)
+                if chosen:
+                    items = "；".join(
+                        f"{entry['label']}" + (f"第{'、'.join(str(page) for page in entry['pages'])}页"
+                                               if entry["pages"] else "缺")
+                        for entry in chosen["items"])
+                    lines.append(f"采用路径 {chosen['option_id']}：{items}")
+            else:
+                pending = detail.get("pending_roles") or {}
+                if pending:
+                    lines.append("页角色待核：" + "、".join(
+                        f"{label}（第{page}页现附不能直接作该页）" for label, page in pending.items()))
+    return "；".join(dict.fromkeys(lines))
 
 
 def _condition_line(record):
@@ -2077,6 +2164,8 @@ def _condition_line(record):
     elif missing:
         line += "证据不足：" + "；".join(dict.fromkeys(
             f"{row['label'].split('：')[0]}（{row['reason']}）" for row in missing))[:240] + "。"
+    if path_line := _condition_path_line(record):
+        line += path_line + "。"
     return line
 
 
@@ -2091,6 +2180,8 @@ def _condition_action(record):
         text += "；冲突：" + "、".join(dict.fromkeys(row["label"].split("：")[0] for row in conflicts))[:60]
     elif missing:
         text += "；待核：" + "、".join(dict.fromkeys(row["label"].split("：")[0] for row in missing))[:60]
+    if path_line := _condition_path_line(record):
+        text += "；" + path_line
     return "逐条件核对：" + text + "。"
 
 
@@ -2189,8 +2280,9 @@ def _performance_review(package, bid, catalog, source_ids, material_review_repor
     for key, entries in located.items():
         pages, linked, section_titles = [], set(), []
         for page, section in sorted(entries, key=lambda entry: entry[0].page_index):
-            label, roles = _performance_page_label(page, [catalog["sources"][ref] for ref in page.source_refs])
+            label, roles, pending = _performance_page_label(page, [catalog["sources"][ref] for ref in page.source_refs])
             pages.append({"page_index": page.page_index, "label": label, "roles": sorted(roles),
+                          "pending_roles": pending,
                           "attachment_id": page.attachment_id, "source_refs": page.source_refs,
                           "section_id": section.section_id, "section_title": section.title})
             linked.update(page.requirement_refs)
@@ -2216,6 +2308,16 @@ def _performance_review(package, bid, catalog, source_ids, material_review_repor
                        "page_count": attachment.page_count, "pages": pages,
                        "checks": checks})
     return {"rules": rules, "groups": groups, "qualification_result": "not_determined"} if rules or groups else None
+
+
+def _path_ids(condition):
+    """The path IDs a credential conclusion actually adopted or must decide on."""
+    reason = condition.get("reason", "")
+    ids = set(re.findall(r"路径 (P\d+)", reason))
+    ids.update(re.findall(r"路径 (P\d+)", reason.replace("各择一路径仍缺：", "")))
+    if not ids:
+        ids.update(item["option_id"] for item in (condition.get("path_detail") or {}).get("paths", ()))
+    return ids
 
 
 def _write_performance_review(document, section, style):
@@ -2263,6 +2365,15 @@ def _write_performance_review(document, section, style):
                 status = condition.get("status_label", "")
                 paragraph.add_run(f"\n{condition['label']}　{status}　{condition['reason']}" +
                                   (f"（{evidence}）" if evidence else ""))
+                path_detail = condition.get("path_detail") or {}
+                for path_item in path_detail.get("paths", ()):
+                    if path_item["option_id"] not in _path_ids(condition):
+                        continue
+                    paragraph.add_run("\n　采用路径 " + path_item["option_id"] + "：" + "；".join(
+                        f"{item['label']}" + (f"第{'、'.join(str(page) for page in item['pages'])}页" if item["pages"]
+                                              else ("待核（第%s页现附不能直接作该页）" % item["pending_page"]
+                                                    if item.get("pending_page") else "缺"))
+                        for item in path_item["items"]))
         if not group["checks"]:
             action.text = "待定位适用的业绩条款，按原文逐项核凭证与条件。"
     _format_table(document, table, [2.7, 2.5, 4.5], style)
@@ -2572,7 +2683,7 @@ def _platform_form_review(package, report, actions):
 
 def render_layered_review(package, bid, *, material_review_report=None, material_field_review=(), glyph_maps=None, high_risk_findings=(),
                           audit_scope_status="not_run", format_findings=(), executive_front=False,
-                          platform_form_handoff=None, business_actions=()):
+                          platform_form_handoff=None, business_actions=(), field_review_identity=None):
     from .operator_summary import build_layered_summary
     from .rendering import _base_document, _geometry, _page_furniture, _typeface
 
@@ -2621,9 +2732,16 @@ def render_layered_review(package, bid, *, material_review_report=None, material
         title.paragraph_format.space_after = Pt(8)
         _page_furniture(document.sections[0], package.style, numbered=True, start=1)
     source_ids = {entry["display_id"]: next_id() for entry in catalog["entries"]}
+    condition_report = performance_condition_report(package, report, material_field_review,
+                                                    run_identity=field_review_identity)
     performance_review = _performance_review(package, bid, catalog, source_ids,
                                              material_review_report=report,
+                                             condition_report=condition_report,
                                              field_reviews=material_field_review)
+    index["performance_condition_report"] = {
+        rid: {"summary": record["summary"], "identity": record.get("field_review_identity"),
+              "rejections": record.get("field_review_rejections", [])}
+        for rid, record in condition_report.items()}
     if performance_review:
         index["performance_review"] = performance_review
     front = main.sections[0]
@@ -2641,3 +2759,5 @@ def render_layered_review(package, bid, *, material_review_report=None, material
     _layered_details(main, package, _detail_groups(details), bookmarks, index["detail_groups"], cover_issue_ids=cover_ids)
     _layered_appendix(appendix, package, catalog, index, next_id, glyph_maps, source_ids)
     return main, appendix, index
+
+
