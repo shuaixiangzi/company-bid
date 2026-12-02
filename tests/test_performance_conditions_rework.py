@@ -2,7 +2,7 @@
 
 from company_bid.performance_conditions import (CONFLICT, INSUFFICIENT, SATISFIED, evaluate, group_facts,
                                                 parse_conditions, summarize)
-from test_performance_conditions import CORROSION_SCORING, EAST_QUALIFICATION, complete_acceptance, pages
+from test_performance_conditions import CORROSION_SCORING, DEADLINE, EAST_QUALIFICATION, complete_acceptance, pages
 
 
 def test_subject_hint_makes_a_numbered_clause_a_project_manager_requirement():
@@ -25,7 +25,8 @@ def test_a_company_clause_under_a_qualification_heading_stays_company_scoped():
 def test_the_same_project_split_into_two_packages_counts_once():
     parsed = parse_conditions(EAST_QUALIFICATION)
     facts = complete_acceptance()
-    result = evaluate(parsed, facts, pages(["contract", "cover"], ["contract", "signature"]))
+    result = evaluate(parsed, facts, pages(["contract", "cover"], ["contract", "signature"], ["acceptance"]),
+                      deadline=DEADLINE)
     groups = [{"facts": facts, "result": result},
               {"facts": {**facts, "title": facts["title"] + "（副本）"}, "result": result}]
     summary = summarize(parsed, groups, attached_count=2)
@@ -87,7 +88,7 @@ def test_an_explicit_alternative_with_complete_evidence_still_passes():
     parsed = parse_conditions(EAST_QUALIFICATION)
     facts = complete_acceptance()
     result = evaluate(parsed, facts, pages(["contract", "cover"], ["contract", "signature"],
-                                           ["acceptance", "验收证明"]))
+                                           ["acceptance", "验收证明"]), deadline=DEADLINE)
     assert result["eligible"]
     credential = next(row for row in result["conditions"] if row["kind"] == "credential")
     assert credential["status"] == SATISFIED and "P2" in credential["reason"]
@@ -102,5 +103,6 @@ def test_score_increment_of_two_items_needs_five_projects_for_full_marks():
 def test_corrosion_style_contract_path_still_counts_with_scope_and_signature():
     parsed = parse_conditions(CORROSION_SCORING)
     group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"])
-    facts = group_facts(["签订年份：2024 | 服务范围/专业：阴极保护检测"], "项目戊", group_pages)
-    assert evaluate(parsed, facts, group_pages)["eligible"]
+    facts = {**group_facts(["服务范围/专业：阴极保护检测"], "项目戊", group_pages),
+             "contract_date": "2024-05-14"}
+    assert evaluate(parsed, facts, group_pages, deadline=DEADLINE)["eligible"]

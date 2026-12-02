@@ -7,6 +7,7 @@ date the presented proof route can actually carry.
 
 from company_bid.material_field_review import facts, validate
 from company_bid.performance_conditions import CONFLICT, INSUFFICIENT, SATISFIED, evaluate, parse_conditions
+from test_performance_conditions import DEADLINE
 
 RUN = "a" * 32
 N5 = "b" * 64
@@ -69,14 +70,14 @@ def test_an_acceptance_only_route_reads_the_acceptance_signing_date():
     parsed = parse_conditions(CORROSION_ROUTE)
     group_pages = pages(["contract", "scope"], ["signature"], ["acceptance"])
     passed = evaluate(parsed, acceptance_facts(contract_date="2022-12-31",
-                                               acceptance_date_value="2025-11-20"), group_pages)
+                                               acceptance_date_value="2025-11-20"), group_pages, deadline=DEADLINE)
     period = next(row for row in passed["conditions"] if row["kind"] == "period")
     credential = next(row for row in passed["conditions"] if row["kind"] == "credential")
     assert "已满足路径 P2" in credential["reason"] and period["status"] == SATISFIED
     assert "合同签订" not in period["reason"]
 
     failed = evaluate(parsed, acceptance_facts(contract_date="2024-05-14",
-                                               acceptance_date_value="2022-12-31"), group_pages)
+                                               acceptance_date_value="2022-12-31"), group_pages, deadline=DEADLINE)
     period = next(row for row in failed["conditions"] if row["kind"] == "period")
     assert period["status"] == CONFLICT and "验收签署日" in period["reason"]
 
@@ -94,6 +95,6 @@ def test_an_issuer_seal_date_is_not_an_acceptance_signing_date():
 def test_a_complete_contract_route_still_reads_the_contract_date():
     parsed = parse_conditions(CORROSION_ROUTE)
     group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"])
-    result = evaluate(parsed, acceptance_facts(contract_date="2024-05-14"), group_pages)
+    result = evaluate(parsed, acceptance_facts(contract_date="2024-05-14"), group_pages, deadline=DEADLINE)
     period = next(row for row in result["conditions"] if row["kind"] == "period")
     assert period["status"] == SATISFIED and "合同签订日 2024-05-14" in period["reason"]

@@ -936,7 +936,7 @@ def platform_form_display_sections(package, forms):
 
 _RESPONSE_LETTER = re.compile(r"(?:投标|响应|应答)函(?:及(?:投标|响应|应答)函附录)?")
 _RESPONSE_APPENDIX = re.compile(r"(?:投标|响应|应答)函附录")
-_DEVIATION_FORM = re.compile(r"(?:商务|合同)(?:条款|响应)?(?:偏离|偏差)(?:对照)?表")
+_DEVIATION_FORM = re.compile(r"(?:(?:商务|合同)(?:条款|响应)?|技术(?:规格|条款|响应)?)(?:偏离|偏差)(?:对照)?表")
 _DURATION_LABEL = r"(?:计划|总|建设|施工|工程)?工期"
 _VALIDITY_LABEL = r"(?:投标|响应|应答)(?:文件)?有效期"
 _DAYS = r"日历[日天]|[日天]"
@@ -969,8 +969,8 @@ _DOCX_CHAPTER = re.compile(r"^第[一二三四五六七八九十百\d]+[章节](
 _FRONT_TABLE_TITLE = re.compile(r"(?:投标人|响应人|供应商|应答人)须知前附表")
 _FRONT_TABLE_HEADINGS = {"条款号", "条目号", "条款编号", "条款名称", "条款内容", "编列内容", "编列内容及要求", "内容"}
 _IDENTITY_SLOT = re.compile(r"(?:^|(?<=[ \t　，,；;]))(?P<label>(?:采购|招标)?项目名称|工程名称|"
-                            r"(?:项目|采购|招标|询比|询价|文件|采购文件|招标文件)编号)\s*[：:]\s*"
-                            r"(?P<blank>[_＿]{2,})(?=\s|[，,；;]|$)")
+                            r"(?:项目|采购|招标|询比|询价|文件|采购文件|招标文件)编号)\s*[：:]"
+                            r"(?:\s*(?=[_＿]))?(?P<blank>[_＿]{2,}|)(?=\s|[，,；;]|$)")
 _DECLARANT = re.compile(r"^\s*(?P<blank>(?:[_＿]{2,}\s*)?[（(](?:响应人|投标人|供应商|应答人)(?:名称|全称)?[）)])"
                         r"\s*(?:已|现)?(?:认真|仔细|充分)?(?:阅读|审阅|研读|研究|了解|确认)")
 _TERM_AMENDMENT_SOURCE = re.compile(r"(?:澄清|补遗|更正|变更|答疑)(?:公告|通知|文件|说明|函|纪要)|第[一二三四五六七八九十\d]+号补遗")

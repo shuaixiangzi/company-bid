@@ -961,8 +961,12 @@ def _clean_body_pagination(document):
 def _validate_files(package):
     for source in package.sources:
         if not source.path.is_file():
+            record_decision("N6", "frozen_source_integrity", source.source_id, "rejected", "source_file_missing",
+                            source_ref=source.source_id)
             raise RenderingError(f"source file missing: {source.source_id}")
         if file_sha256(source.path) != source.sha256:
+            record_decision("N6", "frozen_source_integrity", source.source_id, "rejected", "source_hash_mismatch",
+                            source_ref=source.source_id)
             raise RenderingError(f"source hash mismatch: {source.source_id}")
     for attachment in package.attachments:
         if attachment.path.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
@@ -1885,7 +1889,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                             landscape_tables=None, table_page=None, paste_areas=None, signing_lines=None,
                             record_samples=None, written_record_samples=None, inspection_records=None, index_proofs=None,
                             quote_samples=None, quote_values=None, quote_seal=None, platform_copy=False,
-                            inline_outline=None, quiet_outline=False, mounted_letter_terms=None):
+                            inline_outline=None, quiet_outline=False, mounted_letter_terms=None, quotation_worksheets=None):
     """Render the same editable content in its declared destination document."""
     from .commitment_notice_rendering import inline_confirmation_issue
     from .review_index_targets import FilledLetterTerm
@@ -2026,6 +2030,25 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 _carry_captions_into_table_section(document)
             display_table, summary_fills, overflow = _performance_summary_rendering(
                 block.table, performance_summary_groups, package, allow_extension=True)
+            project_caption = ""
+            if quotation_worksheets is not None:
+                from .quotation_forms import quotation_grid_display
+
+                sheet = quotation_worksheets.get(block.table.table_id)
+                display_table, project_caption, quotation_cells = quotation_grid_display(display_table, sheet, sources)
+                if project_caption:
+                    if block.table.title != section.title:
+                        _plain(document, block.table.title, style, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+                    _plain(document, project_caption, style, size=style.table_pt, keep_next=True)
+                if quotation_cells:
+                    document.part._quotation_slot_cells.update((block.table.table_id, row, col) for row, col in quotation_cells)
+                    rows = [[cell.model_copy(update={"issue_refs": []}) if (row, col) in quotation_cells else cell
+                             for col, cell in enumerate(cells)] for row, cells in enumerate(display_table.rows)]
+                    display_table = display_table.model_copy(update={"rows": rows})
+                    record_decision("N6", "quotation_grid_display", block.table.table_id, "projected",
+                                    "issued_workbook_analysis_entry" if project_caption else "bill_separator_and_reserved_rows",
+                                    section_id=section.section_id, quotation_cells=len(quotation_cells),
+                                    source_refs=[sheet.source_ref] if sheet else block.table.source_refs)
             grouped = (quote_samples or {}).get(block.table.table_id, ())
             deviation = _deviation_grid(block.table, sources)
             if deviation:
@@ -2035,7 +2058,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
                 # A spare line of the measured printed page keeps its blank cells
                 # and gets no marker, so the form still ends where its source
                 # page ends.  The issue is dropped from the checklist as well.
-                spare = _spare_row_issues(block.table)
+                spare = _spare_row_issues(display_table)
                 if spare:
                     suppressed = tuple(sorted(spare))
                     document.part._structural_slot_issues = (
@@ -2047,7 +2070,7 @@ def _render_section_content(document, package, section, *, seen_attachment_group
             continuation = _continuation_header(prior_table, block.table, sources)
             tender_table = any(sources[ref].kind == "tender" for ref in block.table.source_refs)
             table = _render_table(document, display_table, issues, style,
-                                  show_title=not continuation and block.table.title != section.title,
+                                  show_title=not project_caption and not continuation and block.table.title != section.title,
                                   source_grid=bool(block.table.column_widths) and tender_table,
                                   display_fills={**fills.get(index, {}), **summary_fills, **issuer_fills},
                                   preserve_source_widths=bool(summary_fills) or layout is not None,
@@ -3044,7 +3067,7 @@ def _index_bookmark(paragraph, number, name):
 
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
                          bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes,
-                         mounted_letter_terms=()):
+                         mounted_letter_terms=(), performance_report=None):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes,
                                          mounted_system_certificates, person_performance_index_kind,
                                          proof_index_kind, qualification_bindings,
@@ -3055,7 +3078,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
     sources = {item.source_id: item for item in package.sources}
     form_targets = PrescribedIndexTargets(package.requirements, sources, tables, quote_values, mounted_letter_terms) if bindings else None
     proof_names, form_names = {}, {}
-    proof_indexes = mounted_proof_indexes(mounted_proofs, sources) if tables else {}
+    proof_indexes = mounted_proof_indexes(mounted_proofs, sources, performance_report=performance_report) if tables else {}
     trace = decisions_active()
     requirements_by_id = {item.requirement_id: item for item in package.requirements}
     issues_by_id = {item.issue_id: item for item in package.issues} if trace else {}
@@ -3989,7 +4012,7 @@ def _project_bidder_outline(package):
 
 
 def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_values=None, quote_seals=None, platform_copies=None,
-                bidder_outline=None):
+                bidder_outline=None, performance_report=None, quotation_worksheets=None):
     from .prescribed_self_check import prescribed_self_checks, project_prescribed_score_indexes, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
@@ -4028,6 +4051,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
     score_heights = {item.spec.table_id: item.heights for item in score_indexes}
     document = _base_document(package, package.title)
     document.part._issuer_quote_seals = []
+    document.part._quotation_slot_cells = set()
     style = package.style
     if cover_id is None:
         _cover(document, package)
@@ -4194,13 +4218,14 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
                                 index_proofs=mounted_proofs, quote_samples=quote_samples, quote_values=quote_values,
                                 quote_seal=(quote_seals or {}).get(section.section_id),
                                 platform_copy=platform_copy, inline_outline=bidder_outline.inline if bidder_outline else None,
-                                quiet_outline=section.section_id in quiet_sections, mounted_letter_terms=mounted_letter_terms)
+                                quiet_outline=section.section_id in quiet_sections, mounted_letter_terms=mounted_letter_terms,
+                                quotation_worksheets=quotation_worksheets)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
     resolved_cells = set()
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
                          mounted_proofs, quote_values, separate_proof_indexes=not ends_with_pending_items,
-                         mounted_letter_terms=mounted_letter_terms)
+                         mounted_letter_terms=mounted_letter_terms, performance_report=performance_report)
     for _, table, spec in index_tables:
         if heights := score_heights.get(spec.table_id):
             for row, height in zip(table.rows, heights, strict=True):
@@ -4725,6 +4750,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
 
     from .operator_summary import project_business_actions, project_business_issue_display
     from .prescribed_self_check import project_prescribed_score_indexes
+    from .quotation_forms import issued_quotation_sheets
     from .source_format_rendering import issuer_quotation_projection, platform_form_display_sections
 
     package = DocumentPackage.model_validate(package.model_dump())
@@ -4740,9 +4766,13 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
     _validate_files(package)
     bidder_outline = _project_bidder_outline(package)
     package = bidder_outline.package
-    business_actions = project_business_actions(package)
+    worksheet_failures = []
+    quotation_worksheets = issued_quotation_sheets(package, failures=worksheet_failures)
+    business_actions = project_business_actions(package, quotation_worksheets=quotation_worksheets,
+                                                quotation_worksheet_failures=worksheet_failures)
     package, historical_business_issues = project_business_issue_display(package, business_actions)
     package = _insert_tax_slots(package)
+    condition_report = None
     if review_document_mode == "layered":
         from .review_document import apply_performance_condition_issues, performance_condition_report
 
@@ -4772,13 +4802,14 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             staged = {key: Path(staging) / path.name for key, path in targets.items()}
             bid = _render_bid(package, high_risk_findings=high_risk_findings, quote_samples=quote_samples,
                               quote_values=quote_values, quote_seals=quote_seals, platform_copies=platform_copies,
-                              bidder_outline=bidder_outline)
+                              bidder_outline=bidder_outline, performance_report=condition_report,
+                              quotation_worksheets=quotation_worksheets)
             # The checklist must follow the table that was actually saved, not
             # the plan that predates an export-time outline projection.
             bid.save(staged["bid_docx"])
             package, section_content_records = _reconcile_section_content_issues(package, bid, staged["bid_docx"])
             package = _drop_slot_issues(package, set(getattr(bid.part, "_structural_slot_issues", ())))
-            package = _review_after_page_refs(package, bid.part._resolved_review_index_cells,
+            package = _review_after_page_refs(package, bid.part._resolved_review_index_cells | bid.part._quotation_slot_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
                                               self_check_slots=bid.part._resolved_self_check_slots)
             package, _ = project_prescribed_score_indexes(package, bid.part._prescribed_score_indexes)
@@ -4795,7 +4826,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                     glyph_maps=glyph_maps,
                     high_risk_findings=high_risk_findings, audit_scope_status=audit_scope_status,
                     format_findings=format_findings, executive_front=True, platform_form_handoff=platform_form_handoff,
-                    business_actions=business_actions, field_review_identity=field_review_identity)
+                    business_actions=business_actions, field_review_identity=field_review_identity,
+                    condition_report=condition_report)
                 documents["review_appendix_docx"] = appendix
             else:
                 issues = _render_issues(package, business_actions=business_actions)
@@ -4811,7 +4843,7 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
                 review_index["section_content_reconciliation"] = section_content_records
             if review_document_mode == "layered":
                 from .review_document import append_performance_condition_summary
-                append_performance_condition_summary(issues, condition_report)
+                append_performance_condition_summary(issues, condition_report, table_style=package.style)
             documents["issues_docx"] = issues
             for key, document in documents.items():
                 if diagnostic:

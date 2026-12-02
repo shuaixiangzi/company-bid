@@ -77,6 +77,10 @@ _DEADLINE_INSTANT = (r"(?P<value>(?:19|20)\d{2}(?:年\d{1,2}月\d{1,2}日|[-/.]\
                      r"(?!\d|:)(?!\s*(?:至|到|或|\(?(?:[-+]\d|UTC|GMT|PST|EST|Z\b|当地时间)))")
 _FORMAL_DEADLINE = re.compile(rf"{_DEADLINE_LABEL}(?:和地点|及地点)?(?:{_DEADLINE_MARKER})"
                               rf"(?:\s|\(北京时间\)|北京时间)*{_DEADLINE_INSTANT}")
+_FORMAL_DEADLINE_DAY = re.compile(
+    rf"{_DEADLINE_LABEL}(?:和地点|及地点)?(?:{_DEADLINE_MARKER})(?:\s|\(北京时间\)|北京时间)*"
+    r"(?P<day>(?:19|20)\d{2}(?:年\d{1,2}月\d{1,2}日|[-/.]\d{1,2}[-/.]\d{1,2}))(?:\(北京时间\))?$"
+)
 _DEADLINE_ACTOR = re.compile(rf"^(?:\d+(?:\.\d+)*[、.\s]*)?(?:{_BIDDER})?(?:应|须|需|必须)(?:当)?(?:在|于)"
                              rf"{_DEADLINE_INSTANT}(?:之)?前(?:完成)?(?:递交|提交|送达|上传){_BID_FILE}")
 _DEADLINE_DOCUMENT = re.compile(rf"^(?:\d+(?:\.\d+)*[、.\s]*)?{_BID_FILE}(?:应|须|需|必须)(?:当)?(?:在|于)"
@@ -480,6 +484,46 @@ def _deadline_value(raw: str) -> str | None:
         return None
 
 
+def _submission_date_part(part: str) -> tuple[bool, str | None]:
+    explicit = _DEADLINE_ACTOR.search(part) or _DEADLINE_DOCUMENT.search(part)
+    related = bool((explicit or _FULL_SOURCE_DEADLINE.search(part) or _RELATIVE_SUBMISSION.search(part))
+                   and not _NON_SUBMISSION_DEADLINE.search(part))
+    match = (explicit or _FORMAL_DEADLINE.search(part)) if related else None
+    return related, _deadline_value(match["value"]) if match else None
+
+
+def frozen_submission_deadline(requirements, sources, *, sections=(), synthetic=False) -> dict | None:
+    """Use the unique formal submission time stated in a frozen tender clause."""
+    values = defaultdict(list)
+    excluded = {ref for section in sections if _CONTRACT_SECTION.search(section.title)
+                for ref in section.requirement_refs}
+    for requirement in requirements:
+        text = _normalize(requirement.text)
+        if requirement.requirement_id in excluded or _SCOPE_EXCLUSION.search(text):
+            continue
+        refs = [ref for ref in requirement.source_refs if _tender_quote(
+            sources[ref].model_dump(include={"kind", "provenance", "locator"}), requirement.text, synthetic)]
+        if not refs:
+            continue
+        for clause in _clauses(text):
+            if _SCOPE_EXCLUSION.search(clause) or _CONDITIONAL.search(clause):
+                continue
+            for part in _applicable_parts(clause):
+                if _CONDITIONAL.search(part) or _SIGN_BRANCH.search(part):
+                    continue
+                related, value = _submission_date_part(part)
+                if related and value is None and (match := _FORMAL_DEADLINE_DAY.fullmatch(part)):
+                    value = _deadline_value(match["day"])
+                    if value:
+                        value = value[:10]
+                if value:
+                    values[value].extend(refs)
+    if len(values) != 1:
+        return None
+    value, refs = next(iter(values.items()))
+    return {"submitted_before": value, "source_refs": list(dict.fromkeys(refs))}
+
+
 def _source_location(source: dict, kind: str) -> dict:
     return {"kind": kind, "source_ref": source["source_id"], "locator": source["locator"], "title": source["title"]}
 
@@ -698,12 +742,10 @@ def build_project_questions(prepared: dict, *, project_source_ids: set[str] | No
                     payment_conditions["window_days"].update(map(int, _PAYMENT_WINDOW.findall(part)))
                     payment_conditions["minimum_payments"].update(int(count) if count.isdigit() else _PAYMENT_NUMBER[count]
                                                                  for count in _PAYMENT_MINIMUM.findall(part))
-                explicit_date = _DEADLINE_ACTOR.search(part) or _DEADLINE_DOCUMENT.search(part)
-                if ((explicit_date or _FULL_SOURCE_DEADLINE.search(part) or _RELATIVE_SUBMISSION.search(part))
-                        and not _NON_SUBMISSION_DEADLINE.search(part)):
+                deadline_related, value = _submission_date_part(part)
+                if deadline_related:
                     clause_needs.add("deadline")
-                    match = explicit_date or _FORMAL_DEADLINE.search(part)
-                    if match and (value := _deadline_value(match["value"])):
+                    if value:
                         deadline_values[value].extend(refs)
             if clause_needs & {"manager_name", "payment_evidence"} and _EMPLOYMENT_FIELD.search(clause):
                 clause_needs.add("employer")

@@ -215,3 +215,12 @@ def test_deviation_metadata_keeps_original_signing_and_declared_status():
     assert _deviation_line_slots("代表签字：______", metadata=False) == []
     assert _deviation_line_slots("投标人：（盖章）", metadata=False) == []
     assert _deviation_line_slots("日 期：______", metadata=False) == []
+
+
+def test_deviation_metadata_with_graphical_blanks_preserves_label_spacing():
+    line = "项目名称： 项目编号："
+    slots = _deviation_line_slots(line, metadata=True)
+    assert [(start, end, field) for start, end, field, _ in slots] == [
+        (5, 5, "project_name"), (11, 11, "project_number")]
+    assert filled_form_line(line, [(5, 5, "工程甲"), (11, 11, "A-9")]) == "项目名称：工程甲 项目编号：A-9"
+    assert _deviation_line_slots("项目名称：工程甲 项目编号：", metadata=True) == []

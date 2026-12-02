@@ -2,6 +2,8 @@ from company_bid.performance_conditions import (CONFLICT, INSUFFICIENT, SATISFIE
                                                 normalize_criterion, parse_conditions, performance_clause,
                                                 requirement_rows, summarize)
 
+DEADLINE = {"submitted_before": "2026-04-20T11:00:00+08:00", "source_refs": ["S-submission"]}
+
 EAST_QUALIFICATION = (
     "3.5 业绩要求：2023年1月1日至采购截止日，至少承担过1项类似项目业绩或同类项目业绩。"
     "注：响应人须提供以下有效业绩证明文件之一：（1）合同主要页原件扫描件（包括但不限于合同首页、"
@@ -34,7 +36,8 @@ def complete_acceptance(package_title="项目甲", owner="业主甲"):
     group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"],
                         ["acceptance", "验收证明"], labels=["合同首页", "范围页", "签署页", "验收证明"])
     facts = group_facts([f"签订年份：2024 | 含验收报告：是 | 业主/采购单位：{owner}"], package_title, group_pages)
-    return {**facts, "acceptance_details": ["验收单位及人员", "内容", "结论", "时间"], "acceptance_date": True}
+    return {**facts, "acceptance_details": ["验收单位及人员", "内容", "结论", "时间"],
+            "acceptance_date": True, "acceptance_date_value": "2025-11-20"}
 
 
 def test_east_qualification_parses_period_paths_and_alternatives():
@@ -70,14 +73,14 @@ def test_a_preliminary_review_table_is_not_a_performance_clause():
     assert parse_conditions(text)["conditions"] == []
 
 
-def test_wrong_year_conflicts_and_right_year_passes():
+def test_wrong_signing_date_conflicts_and_right_signing_date_passes():
     parsed = parse_conditions(EAST_QUALIFICATION)
     group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"],
-                        ["acceptance", "acceptance"], labels=["合同首页", "范围页", "签署页", "验收证明"])
-    older = group_facts(["签订年份：2021 | 含验收报告：是"], "旧项目", group_pages)
-    newer = group_facts(["签订年份：2024 | 含验收报告：是"], "新项目", group_pages)
-    old_result = evaluate(parsed, older, group_pages)
-    new_result = evaluate(parsed, newer, group_pages)
+                        ["invoice"], labels=["合同首页", "范围页", "签署页", "发票"])
+    older = {"contract_date": "2021-08-10"}
+    newer = {"contract_date": "2024-08-10"}
+    old_result = evaluate(parsed, older, group_pages, deadline=DEADLINE)
+    new_result = evaluate(parsed, newer, group_pages, deadline=DEADLINE)
     period_old = next(row for row in old_result["conditions"] if row["kind"] == "period")
     period_new = next(row for row in new_result["conditions"] if row["kind"] == "period")
     assert period_old["status"] == CONFLICT and "早于" in period_old["reason"]
@@ -139,8 +142,9 @@ def test_person_mismatch_is_a_conflict_and_same_name_still_needs_original():
 def test_eligible_count_reports_the_shortfall_for_full_marks():
     parsed = parse_conditions(CORROSION_SCORING)
     group_pages = pages(["contract", "cover"], ["contract", "scope"], ["contract", "signature"])
-    groups = [{"facts": facts, "result": evaluate(parsed, facts, group_pages)}
-              for facts in (group_facts(["签订年份：2024 | 服务范围/专业：阴极保护检测"], f"项目{index}", group_pages)
+    groups = [{"facts": facts, "result": evaluate(parsed, facts, group_pages, deadline=DEADLINE)}
+              for facts in ({**group_facts(["服务范围/专业：阴极保护检测"], f"项目{index}", group_pages),
+                             "contract_date": "2024-08-10"}
                             for index in range(6))]
     summary = summarize(parsed, groups, attached_count=6)
     assert summary["eligible_count"] == 6 and summary["required_for_full"] == 7

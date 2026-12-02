@@ -5,7 +5,9 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -13,6 +15,8 @@ from .decision_trace import decisions_active, record_decision
 from .preparation_rules import manual_signing_submission
 from .project_answers import _ROLE_VALUES, _signing_proof_roles
 from .project_questions import build_project_questions
+from .quotation_forms import (analysis_entry_rows, bill_columns, frozen_quotation_grid, issued_quotation_sheets,
+                              item_code, quotation_key, quotation_table_number, verified_source_bytes)
 from .signing_review import signing_exemption_clauses
 
 if TYPE_CHECKING:
@@ -1066,6 +1070,7 @@ class BusinessAction:
     source_requirement: str
     source_contexts: tuple[tuple[str, tuple[str, ...]], ...]
     issue_ids: tuple[str, ...]
+    quotation_topic: Literal["analysis_form", "scoring_base", "quantity_conflict", "quantity_source"] | None = None
 
 
 _BID_OUTPUT_DOCUMENT = re.compile(
@@ -1279,7 +1284,7 @@ _QUANTITY_LINE = re.compile(
     rf"^(?:\d+[.、]?\s*)?(?P<item>[\u4e00-\u9fff（）()A-Za-z0-9、,，.·\-]{{2,20}}?)\s+"
     rf"(?P<unit>{_QUANTITY_UNIT})\s+(?P<qty>\d+(?:\.\d+)?)\b")
 _UNIT_FAMILY = {"m": "length", "M": "length", "米": "length", "km": "length", "KM": "length", "千米": "length",
-                "公里": "length", "m2": "area", "㎡": "area", "平方米": "area", "m3": "volume", "m³": "volume",
+                "公里": "length", "m2": "area", "m²": "area", "㎡": "area", "平方米": "area", "m3": "volume", "m³": "volume",
                 "立方米": "volume", "个": "count", "处": "count", "台": "count", "套": "count", "根": "count",
                 "块": "count", "只": "count", "支": "count", "吨": "mass", "kg": "mass", "t": "mass"}
 _UNIT_SCALE = {"m": 1, "M": 1, "米": 1, "km": 1000, "KM": 1000, "千米": 1000, "公里": 1000}
@@ -1287,36 +1292,66 @@ _TECHNICAL_PLAN = re.compile(r"实施方案|技术方案|施工方案|施工组�
 _ITEM_SUFFIX = re.compile(r"(?:敷设|安装|施工|开挖|回填|铺设|检测|制作|拆除)$")
 
 
+class QuantityUnitAudit(NamedTuple):
+    conflicts: tuple[dict, ...]
+    failures: tuple[tuple[str, str], ...]
+
+
+class QuantitySourceError(ValueError):
+    def __init__(self, audit):
+        self.audit = audit
+        super().__init__("; ".join(f"{ref}: {reason}" for ref, reason in audit.failures))
+
+
 def _plan_quantities(package):
     """Quantity lines a technical plan states for itself, read from the frozen file."""
-    seen, plans = set(), []
+    plans = {}
     for source in package.sources:
         key = (str(source.path), source.sha256)
-        if key in seen or not _TECHNICAL_PLAN.search(source.title or "") or Path(source.path).suffix.lower() != ".pdf":
+        if (source.kind != "tender" or source.provenance not in {"original", "synthetic"}
+                or not _TECHNICAL_PLAN.search(source.title) or source.path.suffix.lower() != ".pdf"):
             continue
-        seen.add(key)
-        plans.append(source)
+        plans.setdefault(key, []).append(source)
     if not plans:
-        return []
+        return [], []
     import pdfplumber
+    from pdfplumber.utils.exceptions import PdfminerException
 
-    statements = []
-    for source in plans:
+    statements, failures = [], []
+    for work in plans.values():
+        source = work[0]
+        raw, failure = verified_source_bytes(source)
+        if failure:
+            failures.append((source.source_id, failure))
+            continue
+        located_pages = {int(match[1]) for candidate in work
+                         if (match := re.search(r"pdf/page\[(\d+)\]", candidate.locator))}
+        extracted = []
         try:
-            with pdfplumber.open(source.path) as pdf:
+            with pdfplumber.open(BytesIO(raw)) as pdf:
+                if located_pages and (max(located_pages) > len(pdf.pages) or min(located_pages) < 1):
+                    failures.append((source.source_id, "source_page_missing"))
+                    continue
                 for number, page in enumerate(pdf.pages, 1):
+                    page_source = next((candidate for candidate in work
+                                        if candidate.locator.startswith(f"pdf/page[{number}]/")), source)
                     for line in (page.extract_text() or "").splitlines():
                         match = _QUANTITY_LINE.match(line.strip())
                         if match and match["item"].strip() not in {"序号", "注", "单项名称"}:
-                            statements.append({"source_id": source.source_id, "title": source.title,
-                                               "page": number, "item": match["item"].strip(),
-                                               "unit": match["unit"], "quantity": match["qty"]})
-        except Exception:
-            continue
-    return statements
+                            extracted.append({"source_id": page_source.source_id, "title": source.title,
+                                              "page": number, "item": match["item"].strip(),
+                                              "unit": match["unit"], "quantity": match["qty"]})
+        except (OSError, ValueError, IndexError, PdfminerException):
+            failures.append((source.source_id, "source_pdf_unreadable"))
+        else:
+            if extracted:
+                statements.extend(extracted)
+            else:
+                failures.append((source.source_id, "source_quantities_unread"))
+    return statements, failures
 
 
-def quantity_unit_conflicts(package: DocumentPackage) -> tuple[dict, ...]:
+def quantity_unit_audit(package: DocumentPackage, *, worksheets=None, worksheet_failures=()) -> QuantityUnitAudit:
     """Bill lines whose written unit contradicts the technical plan's own summary.
 
     The issued bill of quantities and the bidder's plan are separate issued
@@ -1324,40 +1359,227 @@ def quantity_unit_conflicts(package: DocumentPackage) -> tuple[dict, ...]:
     unit, the two originals are kept side by side and the difference goes to the
     operator as a clarification, never silently converted.
     """
-    statements = _plan_quantities(package)
-    if not statements:
-        return []
+    sources = {source.source_id: source for source in package.sources}
+    bill_tables = [(section.section_id, block.table, columns)
+                   for section in package.sections if section.document_role == "response" and section.render_body
+                   for block in section.blocks if block.kind == "table" and (columns := bill_columns(block.table))
+                   and not block.table.proposal_note and any(sources[ref].kind == "tender" for ref in block.table.source_refs)]
+    if not bill_tables:
+        return QuantityUnitAudit((), ())
+    statements, failures = _plan_quantities(package)
+    failures.extend(worksheet_failures)
+    if worksheets is None:
+        worksheets = issued_quotation_sheets(package, failures=failures)
+    status = {}
     conflicts = []
-    for section in package.sections:
-        for block in section.blocks:
-            if block.kind != "table":
+    for section_id, table, columns in bill_tables:
+        refs = frozen_quotation_grid(table, sources)
+        if not refs:
+            failures.extend((ref, "source_grid_unbound") for ref in table.source_refs if sources[ref].kind == "tender")
+            continue
+        valid = []
+        for ref in refs:
+            source = sources[ref]
+            key = source.path, source.sha256
+            if key not in status:
+                status[key] = verified_source_bytes(source)[1]
+            if status[key]:
+                failures.append((ref, status[key]))
+            else:
+                valid.append(ref)
+        if not valid:
+            continue
+        code, name, unit, quantity, _, _ = columns
+        sheet = worksheets.get(table.table_id)
+        for row_index, row in enumerate(table.rows):
+            cells = [cell.text.strip() for cell in row]
+            if not item_code(cells[code]) or cells[unit] not in _UNIT_FAMILY or not re.fullmatch(r"\d+(?:\.\d+)?", cells[quantity]):
                 continue
-            for row in block.table.rows:
-                cells = [cell.text.strip() for cell in row]
-                if len(cells) < 5 or not re.fullmatch(r"\d{14}", cells[0]):
+            core = _ITEM_SUFFIX.sub("", quotation_key(cells[name]))
+            if len(core) < 2:
+                continue
+            for statement in statements:
+                item = _ITEM_SUFFIX.sub("", quotation_key(statement["item"]))
+                if core != item or Decimal(statement["quantity"]) != Decimal(cells[quantity]):
                     continue
-                core = _ITEM_SUFFIX.sub("", re.sub(r"\s+", "", cells[1]))
-                if len(core) < 2:
+                if (_UNIT_FAMILY[cells[unit]] == _UNIT_FAMILY[statement["unit"]] and
+                        _UNIT_SCALE.get(cells[unit]) == _UNIT_SCALE.get(statement["unit"])):
                     continue
-                for statement in statements:
-                    item = re.sub(r"\s+", "", statement["item"])
-                    if not (core in item or item in core) or statement["quantity"] != cells[4]:
-                        continue
-                    if (_UNIT_FAMILY.get(cells[3]) == _UNIT_FAMILY.get(statement["unit"])
-                            and _UNIT_SCALE.get(cells[3]) == _UNIT_SCALE.get(statement["unit"])):
-                        continue
-                    conflicts.append({"section_id": section.section_id, "table_title": block.table.title,
-                                      "table_id": block.table.table_id, "source_refs": tuple(block.table.source_refs),
-                                      "code": cells[0], "name": cells[1].replace("\n", " ").strip(),
-                                      "bill_value": f"{cells[4]} {cells[3]}", "plan_value": f"{statement['quantity']} {statement['unit']}",
-                                      "plan_title": statement["title"], "plan_page": statement["page"],
-                                      "plan_item": statement["item"], "plan_source": statement["source_id"]})
-    return tuple(conflicts)
+                position = row_index + int(table.header_from_columns)
+                bill_locator = (sheet.cell_range(position, min(unit, quantity), max(unit, quantity)) if sheet else
+                                f"{table.title} 原生表格第{position + 1}行计量单位与工程量栏")
+                conflicts.append({"section_id": section_id, "table_title": table.title, "table_id": table.table_id,
+                                  "requirement_refs": tuple(table.requirement_refs),
+                                  "source_refs": (sheet.source_ref,) if sheet else tuple(valid), "bill_locator": bill_locator,
+                                  "code": cells[code], "name": cells[name].replace("\n", " "),
+                                  "bill_value": f"{cells[quantity]} {cells[unit]}",
+                                  "plan_value": f"{statement['quantity']} {statement['unit']}",
+                                  "plan_title": statement["title"], "plan_page": statement["page"],
+                                  "plan_item": statement["item"], "plan_source": statement["source_id"]})
+    failures = tuple(dict.fromkeys(failures))
+    for ref, reason in failures:
+        record_decision("N6", "quotation_quantity_source", ref, "pending", reason, source_ref=ref)
+    return QuantityUnitAudit(tuple(conflicts), failures)
 
 
-def _clarification_requirement(package):
-    return next((requirement for requirement in package.requirements
-                 if re.search(r"2\.2\.3|确认收到采购文件补充文件", requirement.text) and "澄清" in requirement.text), None)
+def quantity_unit_conflicts(package: DocumentPackage) -> tuple[dict, ...]:
+    audit = quantity_unit_audit(package)
+    if audit.failures:
+        raise QuantitySourceError(audit)
+    return audit.conflicts
+
+
+def _quotation_clause_evidence(package, sources, patterns):
+    matches, verified = {}, {}
+    for requirement in package.requirements:
+        lines = [line.strip() for line in requirement.text.splitlines() if line.strip()]
+        selected = [(role, line) for role, pattern in patterns.items() for line in lines
+                    if role not in matches and pattern.search(_compact(line))]
+        if not selected:
+            continue
+        refs = []
+        for ref in _frozen_quote_refs(sources, requirement.text, requirement.source_refs):
+            source = sources[ref]
+            identity = source.path, source.sha256
+            if identity not in verified:
+                verified[identity] = verified_source_bytes(source)[1]
+            if verified[identity] is None:
+                refs.append(ref)
+        if refs:
+            for role, line in selected:
+                wording = next((cell.strip() for cell in line.split("\t") if patterns[role].search(_compact(cell))), line)
+                matches.setdefault(role, (requirement.requirement_id, wording.replace("\t", "　"), tuple(refs)))
+    return matches
+
+
+_QUOTATION_CLAUSES = {
+    "score": re.compile(r"(?:以|按).{0,20}不含税总(?:价|金额)\(不含安全生产费\).{0,16}(?:价格计算|价格评分|评审)"),
+    "quantity_scope": re.compile(r"^\d+(?:\.\d+)+.*工程量.{0,32}(?:不一致|差异).*以.{0,25}工程量.{0,14}澄清"),
+    "request": re.compile(r"^\d+(?:\.\d+)+.*(?:要求澄清采购文件.{0,12}电子采购平台|书面形式要求采购人.{0,24}澄清)"),
+    "receipt": re.compile(r"^\d+(?:\.\d+)+.*(?:确认收到采购文件补充文件.{0,14}电子采购平台|规定的时间和方式通知采购人.{0,16}确认已收到该补充文件)"),
+    "request_platform": re.compile(r"^\d+(?:\.\d+)+响应人要求澄清采购文件.{0,12}电子采购平台"),
+    "receipt_platform": re.compile(r"^\d+(?:\.\d+)+响应人确认收到采购文件补充文件.{0,14}电子采购平台"),
+    "request_written": re.compile(r"^\d+(?:\.\d+)+.*书面形式要求采购人.{0,24}澄清"),
+    "receipt_written": re.compile(r"^\d+(?:\.\d+)+.*规定的时间和方式通知采购人.{0,16}确认已收到该补充文件"),
+}
+
+
+def _scoring_basis_rows(sheet):
+    if not sheet or not sheet.rows or len(sheet.rows[0]) != 4:
+        return None
+    headers = tuple(map(quotation_key, sheet.rows[0]))
+    if headers[:2] != ("序号", "项目内容") or not headers[2].startswith("金额") or "元" not in headers[2] or headers[3] != "备注":
+        return None
+    rows = [(i, *map(quotation_key, row)) for i, row in enumerate(sheet.rows[1:], 1)]
+
+    def choose(predicate):
+        matches = [row for row in rows if predicate(*row[1:])]
+        return matches[0] if len(matches) == 1 else None
+
+    scored = choose(lambda num, label, value, note: bool(re.search(r"价格评分|评分依据", note)) and "不含安全生产费" in label)
+    exclusion = choose(lambda num, label, value, note: label == "安全生产费")
+    subtotal = choose(lambda num, label, value, note: label in {"合计(不含增值税)", "合计(不含税)"})
+    allowance = choose(lambda num, label, value, note: label.startswith("暂列") and bool(re.fullmatch(r"\d+(?:\.\d+)?", value)))
+    if not all((scored, exclusion, subtotal, allowance)):
+        return None
+    parent = scored[1].rpartition(".")[0]
+    if not parent or exclusion[1].rpartition(".")[0] != parent:
+        return None
+    operands = subtotal[4].split("=")
+    if len(operands) != 2 or operands[0] != subtotal[1] or set(operands[1].split("+")) != {parent, allowance[1]}:
+        return None
+    # The subtotal operand shares the scored row's actual expense label.
+    if not choose(lambda num, label, value, note: num == parent and scored[2].startswith(label + "(")):
+        return None
+    return scored, exclusion, subtotal, allowance
+
+
+def _quotation_sheet_actions(package, worksheets):
+    sources = {source.source_id: source for source in package.sources}
+    clauses = _quotation_clause_evidence(package, sources, {"score": _QUOTATION_CLAUSES["score"]})
+    for section in package.sections:
+        if section.document_role != "response" or not section.render_body:
+            continue
+        for block in section.blocks:
+            if block.kind != "table" or not (sheet := worksheets.get(block.table.table_id)):
+                continue
+            table = block.table
+            shared = {"kind": "quotation_field", "section_ids": (section.section_id,),
+                      "contact": _CONTACTS["quotation"], "issue_ids": ()}
+            if rows := analysis_entry_rows(sheet):
+                start, end = sheet.first_grid_row + rows.start, sheet.first_grid_row + rows.stop - 1
+                yield dict(**shared, quotation_topic="analysis_form", requirement_id=table.requirement_refs[0],
+                           destinations=(f"本次主稿《{table.title}》", f"发行工作簿 {sheet.number} 第{start}–{end}行"),
+                           fields=("序号、定额编号、项目名称、计量单位与工程量", "综合单价、合价、设备或主材单价与合价",
+                                   "定额基价、定额合价及人工费、材料费、机械费，综合税率"),
+                           instruction="按项目所需在整张指定原表逐项填报，复核计量单位、数量、费用组成和税率，与分部分项清单及计价软件汇总对账。",
+                           source_refs=(sheet.source_ref,), source_requirement=f"{sheet.worksheet} 第{start}–{end}行的可填原表。",
+                           source_contexts=())
+            if "score" not in clauses or not (basis := _scoring_basis_rows(sheet)):
+                continue
+            scored, excluded, total, allowance = basis
+            rid, quote, refs = clauses["score"]
+            scored_name = sheet.rows[scored[0]][1]
+            total_name = sheet.rows[total[0]][1]
+            yield dict(**shared, quotation_topic="scoring_base", requirement_id=rid,
+                       destinations=(f"本次主稿《{table.title}》", sheet.cell_range(scored[0], 1, 3),
+                                     f"{sheet.number} 第{allowance[1]}项与第{total[1]}项"),
+                       fields=(f"采购评分条款口径：第{total[1]}项{total_name} − 第{excluded[1]}项安全生产费",
+                               f"发行原表口径：第{scored[1]}项{scored_name}（{scored[4]}）"),
+                       instruction=(f"两种口径并列留待采购人确认。按原表 {total[4]}，第一种比第二种多第{allowance[1]}项"
+                                    f"{allowance[2]} {allowance[3]} 元。书面确认评分口径是否计入该笔暂列款，留存答复后再核价。"),
+                       source_refs=(*refs, sheet.source_ref), source_requirement=(quote + "\n" + f"发行工作簿 {sheet.number}："
+                           f"{scored[1]}〔{scored[4]}〕、{allowance[1]}〔{allowance[2]} {allowance[3]} 元〕、{total[4]}。"),
+                       source_contexts=())
+
+
+_SOURCE_REVIEW_REASONS = {"source_file_missing": "冻结文件缺失", "source_hash_mismatch": "冻结文件 SHA-256 不一致",
+                          "source_unreadable": "冻结文件无法读取", "source_page_missing": "冻结的物理页缺失",
+                          "source_pdf_unreadable": "冻结 PDF 无法解析", "source_quantities_unread": "工程量行尚未读出",
+                          "source_grid_unbound": "工程量表未能绑定冻结网格", "source_workbook_unreadable": "冻结工作簿无法解析"}
+
+
+def _quantity_review_actions(package, sources, worksheets, worksheet_failures):
+    audit = quantity_unit_audit(package, worksheets=worksheets, worksheet_failures=worksheet_failures)
+    if not (audit.conflicts or audit.failures):
+        return
+    clauses = _quotation_clause_evidence(package, sources, {key: value for key, value in _QUOTATION_CLAUSES.items() if key != "score"})
+    for conflict in audit.conflicts:
+        clauses_used = [clauses[key] for key in ("quantity_scope", "request_platform", "receipt_platform", "request_written", "receipt_written")
+                        if key in clauses]
+        for key in ("request", "receipt"):
+            if key in clauses and f"{key}_platform" not in clauses:
+                clauses_used.append(clauses[key])
+        clauses_used = list(dict.fromkeys(clauses_used))
+        refs = tuple(dict.fromkeys((*conflict["source_refs"], conflict["plan_source"],
+                                    *(ref for _, _, refs in clauses_used for ref in refs))))
+        instruction = (f"发行工程量清单 {conflict['bill_value']}，实施方案 {conflict['plan_value']}。"
+                       "保留两个原值，按采购澄清条款书面确认单位和工程量，留存答复后再填综合单价与合价。")
+        if "quantity_scope" in clauses:
+            instruction += "报价范围另规定以该章工程量及招标澄清工程量为准。"
+        if "request_platform" in clauses and "receipt_platform" in clauses:
+            instruction += "按须知前附表的电子采购平台渠道请求澄清、确认收到补充文件并留存回执。"
+        destinations = (f"{conflict['bill_locator']}「{conflict['name']}」",
+                        f"{conflict['plan_title']} 物理第{conflict['plan_page']}页「{conflict['plan_item']}」行")
+        labels = {clauses["quantity_scope"]: "工程量清单报价范围 "} if "quantity_scope" in clauses else {}
+        readings = f"清单 {conflict['bill_value']}，实施方案 {conflict['plan_value']}。"
+        yield dict(kind="quotation_field", quotation_topic="quantity_conflict", contact=_CONTACTS["quotation"],
+                   requirement_id=clauses_used[0][0] if clauses_used else conflict["requirement_refs"][0],
+                   source_refs=refs, section_ids=(conflict["section_id"],), destinations=destinations,
+                   fields=(f"{conflict['name']} 计量单位与工程量（清单 {conflict['bill_value']}／实施方案 {conflict['plan_value']}）",),
+                   instruction=instruction, source_requirement="\n".join([readings, *(labels.get(clause, "响应人须知 ") + clause[1]
+                                                                                       for clause in clauses_used)]),
+                   source_contexts=(), issue_ids=())
+    if audit.failures:
+        requirement = next((item for item in package.requirements if item.requirement_id in {
+            clause[0] for clause in clauses.values()}), None)
+        yield dict(kind="quotation_field", quotation_topic="quantity_source", contact=_CONTACTS["quotation"],
+                   requirement_id=requirement.requirement_id if requirement else package.requirements[0].requirement_id,
+                   source_refs=tuple(dict.fromkeys(ref for ref, _ in audit.failures)), section_ids=(),
+                   destinations=("采购原件与发行报价附件",), fields=("工程量与计量单位的跨文件核对状态待核",),
+                   instruction="恢复匹配冻结身份的原件及页后复核工程量和计量单位，再确认报价口径。",
+                   source_requirement="\n".join(f"{sources[ref].title}：{_SOURCE_REVIEW_REASONS[reason]}" for ref, reason in audit.failures),
+                   source_contexts=(), issue_ids=())
 
 
 def _trace_business_action_projection(requirement, reason, added=()):
@@ -1372,7 +1594,8 @@ def _trace_business_action_projection(requirement, reason, added=()):
                                   "issue_ids": item.issue_ids} for item in added])
 
 
-def project_business_actions(package: DocumentPackage) -> tuple[BusinessAction, ...]:
+def project_business_actions(package: DocumentPackage, *, quotation_worksheets=None,
+                             quotation_worksheet_failures=()) -> tuple[BusinessAction, ...]:
     """Project recognized source-bound handoffs from an unchanged N5 package."""
     sources = {source.source_id: source for source in package.sources}
     sections_by_requirement = {}
@@ -1452,34 +1675,18 @@ def project_business_actions(package: DocumentPackage) -> tuple[BusinessAction, 
         added = actions[first_action:]
         _trace_business_action_projection(requirement, "source_bound_operator_action" if added else
                                           "no_eligible_bid_stage_action_recognized", added)
-    clarification = _clarification_requirement(package)
-    for conflict in quantity_unit_conflicts(package):
-        if clarification is None:
-            break
-        # Quote only the clarification clauses, not the whole instruction sheet
-        # they happen to sit in.
-        clauses = [line.strip() for line in clarification.text.splitlines()
-                   if re.search(r"2\.2\.[13]|确认收到采购文件补充文件|要求澄清", line)]
-        instruction = ("发行工程量清单与实施方案对同一项给出的计量单位不同："
-                       f"清单 {conflict['bill_value']}，实施方案第{conflict['plan_page']}页 {conflict['plan_value']}。"
-                       "两个原值均按原文保留，澄清前不换算、不合并；按采购澄清条款提交书面澄清并留存答复，"
-                       "确认后按确认口径填报综合单价与合价。")
-        destinations = (f"{conflict['table_title']}「{conflict['name']}」计量单位与工程量栏",
-                        f"实施方案（{conflict['plan_title']}）物理第{conflict['plan_page']}页"
-                        f"「{conflict['plan_item']}」行",
-                        "采购平台澄清与补充文件渠道（按采购条款确认收到并留存回执）")
-        actions.append(BusinessAction(
-            f"B-{len(actions) + 1:03d}", "quotation_field",
-            requirement_id=clarification.requirement_id,
-            source_refs=tuple(dict.fromkeys((*conflict["source_refs"], conflict["plan_source"]))),
-            section_ids=(conflict["section_id"],),
-            destinations=destinations,
-            fields=(f"{conflict['name']} 计量单位与工程量"
-                    f"（清单 {conflict['bill_value']}／实施方案 {conflict['plan_value']}）",),
-            contact=_CONTACTS["quotation"], instruction=instruction,
-            source_requirement="；".join(dict.fromkeys(clauses)) or clarification.text[:400],
-            source_contexts=tuple((context.text, tuple(context.source_refs)) for context in clarification.source_contexts),
-            issue_ids=()))
+    if quotation_worksheets is None:
+        quotation_worksheet_failures = list(quotation_worksheet_failures)
+        quotation_worksheets = issued_quotation_sheets(package, failures=quotation_worksheet_failures)
+    # Preserve existing numbering for cross-file conflicts ahead of new sheet handoffs.
+    for group in (_quantity_review_actions(package, sources, quotation_worksheets, quotation_worksheet_failures),
+                  _quotation_sheet_actions(package, quotation_worksheets)):
+        for fields in group:
+            action = BusinessAction(f"B-{len(actions) + 1:03d}", **fields)
+            actions.append(action)
+            record_decision("N6", "quotation_review_action", action.action_id, "pending", action.quotation_topic,
+                            requirement_id=action.requirement_id, section_ids=action.section_ids,
+                            source_refs=action.source_refs)
     return tuple(actions)
 
 

@@ -317,13 +317,14 @@ def _audit_index_page_label(sources):
     return next(iter(labels)) if len(labels) == 1 else "页别待核"
 
 
-def mounted_proof_indexes(mounted, sources):
+def mounted_proof_indexes(mounted, sources, *, performance_report=None):
     """Inventory audit and contract proof pages actually embedded in the bid."""
     from .rendering import _attachment_group
-    from .review_document import _performance_page_label
+    from .review_document import _performance_page_label, _present_performance_page, performance_group_pages
 
     indexes = {}
     seen = set()
+    reviewed = performance_group_pages(performance_report)
     for attachment, paragraph in mounted:
         if attachment.synthetic or attachment.attachment_id in seen or _NON_PROOF.search(attachment.title):
             continue
@@ -336,11 +337,17 @@ def mounted_proof_indexes(mounted, sources):
         kind = next(iter(categories))
         if kind not in _PROOF_INDEX_TITLES:
             continue
+        group = _attachment_group(attachment)
         if kind == "financial_audit":
             role = _audit_index_page_label(direct.values())
         else:
-            role = _performance_page_label(attachment, direct.values())[0]
-        indexes.setdefault(kind, {}).setdefault(_attachment_group(attachment), []).append(
+            page = reviewed.get(group, {}).get(attachment.page_index)
+            if page and page.get("image_sha256") == attachment.sha256:
+                role = page["label"]
+            else:
+                label, roles, pending = _performance_page_label(attachment, direct.values())
+                role = _present_performance_page({"label": label, "roles": roles, "pending_roles": pending})["label"]
+        indexes.setdefault(kind, {}).setdefault(group, []).append(
             MountedPage(attachment, role, paragraph))
         seen.add(attachment.attachment_id)
     return indexes

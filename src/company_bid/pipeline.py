@@ -77,6 +77,7 @@ def _version(*names: str, legacy_sources: bool = False) -> str:
                                      "prescribed_self_check.py", "object_inspection_records.py", "prescribed_pdf_cover.py",
                                      "commitment_notice_rendering.py", "commitment_planning.py"),
                     "prescribed_pdf_cover.py": ("pdf_running_chrome.py", "pdf_text_lines.py", "source_format_rendering.py"),
+                    "operator_summary.py": ("quotation_forms.py",),
                     "response_organization.py": ("response_outline.py",),
                     "source_response_audit.py": ("extraction.py", "table_continuations.py"),
                     "planning.py": ("format_navigation.py", "self_authored_form_scope.py", "plan_component_controls.py", "project_constraint_runtime.py", "format_continuation_sources.py", "contract_pending_plan.py", "contract_review_slots.py", "writing_plan.py", "response_organization.py", "bidder_form_slots.py", "project_identity.py", "commitment_planning.py", "reviewed_source_actions.py", "material_recall.py", "personnel_source_handoff.py", "personnel_proof_routes.py"),
