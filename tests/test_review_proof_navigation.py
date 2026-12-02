@@ -4,10 +4,11 @@ from hashlib import sha256
 from docx.oxml.ns import qn
 from PIL import Image
 import pytest
+from docx import Document
 
 from company_bid import rendering
 from company_bid.models import DocumentPackage, file_sha256
-from company_bid.rendering import _render_bid
+from company_bid.rendering import _render_bid, render_package
 from test_batch5_parity import _document_package, _section, _table
 from test_planning import fixture
 
@@ -24,13 +25,13 @@ def _proof(tmp_path, name, title, **metadata):
     return source, attachment
 
 
-def _package(tmp_path, materials, *, requirements=None, index=None):
+def _package(tmp_path, materials, *, requirements=None, index=None, issues=()):
     manifest, _ = fixture(tmp_path)
     sources = [*manifest["sources"], *(source for source, _ in materials)]
     attachments = [attachment for _, attachment in materials if attachment is not None]
     proofs = _section("PROOFS", "所附材料", [{"kind": "attachment", "attachment_id": item["attachment_id"]}
                                              for item in attachments])
-    options = {"sources": sources, "attachments": attachments, "synthetic": False}
+    options = {"sources": sources, "attachments": attachments, "issues": list(issues), "synthetic": False}
     if requirements is not None:
         options["requirements"] = requirements
         proofs["requirement_refs"] = [item["requirement_id"] for item in requirements]
@@ -200,6 +201,68 @@ def test_group_index_links_to_each_mounted_audit_and_performance_page(tmp_path):
     assert _page_targets(document, performance.cell(1, 1)) == ["COVER", "ACCEPT"]
     assert "审计意见签署页" in finance.cell(1, 1).text
     assert _page_targets(document, finance.cell(1, 1)) == ["AUDIT"]
+
+
+@pytest.mark.parametrize(("factor", "criterion", "kind", "index_heading"), [
+    ("业绩要求", "附类似项目的合同首页和签章页。", "performance_contract", "业绩证明页索引"),
+    ("财务要求", "提交经审计的财务报告。", "financial_audit", "财务审计证明页索引"),
+])
+@pytest.mark.parametrize("case", ["resolved", "other_issue_in_slot", "other_open_reference", "independent_issue_block",
+                                  "wrong_proof", "fixed_value", "duplicate_table_id"])
+def test_published_mounted_group_resolves_only_its_own_page_issue(tmp_path, factor, criterion, kind, index_heading, case):
+    title = "既有采购核对清单"
+    headers = ["评审因素", "评审标准", "对应页码", "应答情况"]
+    page_issues = ["M-001", "M-002"] if case == "other_issue_in_slot" else ["M-001"]
+    response_issues = ["M-001"] if case == "other_open_reference" else []
+    row = [factor, criterion, {"text": "17" if case == "fixed_value" else "", "issue_refs": page_issues},
+           {"issue_refs": response_issues}]
+    index = _section("INDEX", "初步评审资料", [
+        _table("INDEX", "T-INDEX", title, headers, [headers, row], header_from_columns=False),
+        {"kind": "issue", "issue_id": "M-001", "requirement_refs": ["R"]},
+    ])
+    if case == "independent_issue_block":
+        index["blocks"][1]["source_refs"] = ["tender"]
+    if case == "duplicate_table_id":
+        index["blocks"].append(_table("INDEX", "T-INDEX", title, headers,
+            [headers, [factor, "无需提供。", {"issue_refs": ["M-001"]}, ""]], header_from_columns=False))
+    issue = {"issue_id": "M-001", "section_id": "INDEX", "requirement_refs": ["R"],
+             "title": f"{title}原表第2行第3列待填写", "reason": "原表空白格无唯一、允许使用的明确事实值。",
+             "action": "补充本项目明确输入；保持原表标签、单位和行列结构。", "source_requirement": criterion}
+    issues = [issue]
+    if case == "other_issue_in_slot":
+        issues.append({**issue, "issue_id": "M-002", "title": "证明文件适用条件待核", "severity": "warning"})
+    proof_category = "qualification_certificate" if case == "wrong_proof" else kind
+    proof = _proof(tmp_path, "SOURCE", "合同或审计原件", library_category=proof_category)
+    package = _package(tmp_path, [proof], index=index, issues=issues).model_dump(mode="json")
+    for source in package["sources"]:
+        if not (path := tmp_path / source["path"]).is_file():
+            path.write_text("合成测试来源", encoding="utf-8")
+            source["sha256"] = file_sha256(path)
+    outputs = render_package(DocumentPackage.model_validate(package), tmp_path / "output", review_document_mode="layered")
+    assert all(role in outputs for role in ("bid_docx", "issues_docx", "review_appendix_docx"))
+    document = Document(outputs["bid_docx"]["path"])
+    table = document.tables[0]
+    fields = table.cell(1, 2)._tc.xpath(".//w:instrText/text()")
+    expected_issue_ids = {"resolved": [], "other_issue_in_slot": ["M-002"]}.get(case, ["M-001"])
+    assert outputs["issue_ids"] == expected_issue_ids
+    if case in {"wrong_proof", "fixed_value"}:
+        assert not fields and "M-001" in table.cell(1, 2).text
+        if case == "fixed_value":
+            assert table.cell(1, 2).text.startswith("17")
+    else:
+        (field,) = fields
+        name = field.split()[1]
+        (target,) = document.element.xpath(f".//w:bookmarkStart[@w:name='{name}']")
+        assert "".join(target.getparent().xpath("./w:r/w:t/text()")) == index_heading
+        assert "适用条件待核" in table.cell(1, 3).text
+        assert ("M-001" in table.cell(1, 2).text) == (case in {"independent_issue_block", "duplicate_table_id"})
+        if case == "other_open_reference":
+            assert "M-001" in table.cell(1, 3).text
+        if case == "other_issue_in_slot":
+            assert "M-002" in table.cell(1, 2).text
+        if case == "duplicate_table_id":
+            other_page = document.tables[1].cell(1, 2)
+            assert "M-001" in other_page.text and not other_page._tc.xpath(".//w:instrText")
 
 
 def _audit_index_package(tmp_path, pages):

@@ -3096,6 +3096,11 @@ def _prescribed_page_slot_issues(spec, row, column, issues):
             and issue.action == "补充本项目明确输入；保持原表标签、单位和行列结构。"}
 
 
+def _independent_slot_issue_block(block, section_id, issue):
+    return (section_id != issue.section_id or block.source_refs or block.fact_refs or
+            set(block.requirement_refs) - set(issue.requirement_refs))
+
+
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
                          bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, mounted_index_slots,
                          separate_proof_indexes,
@@ -3119,6 +3124,9 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
     index_slot_projections = {}
     table_occurrences = Counter(block.table.table_id for section in package.sections for block in section.blocks
                                 if isinstance(block, TableBlock))
+    independent_issues = {block.issue_id for section in package.sections for block in section.blocks
+                          if isinstance(block, IssueBlock) and (block.issue_id in block.issue_refs or
+                              _independent_slot_issue_block(block, section.section_id, issues_by_id[block.issue_id]))}
     next_id = max((int(node.get(qn("w:id"))) for node in document.element.xpath(
         ".//w:bookmarkStart | .//w:bookmarkEnd")), default=0) + 1
 
@@ -3260,6 +3268,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                     index_bookmarks[proof_kind] = reserve_bookmark("bid_attachment_index")
                 _, name = index_bookmarks[proof_kind]
                 eligible_issues = (_prescribed_page_slot_issues(spec, index, page, issues_by_id)
+                                   - independent_issues
                                    if native_original and owner == spec.section_id and table_occurrences[spec.table_id] == 1
                                    else set())
                 paragraph = page_cell.paragraphs[0]
@@ -3560,9 +3569,8 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, 
     for section in package.sections:
         for block in section.blocks:
             retained.update(block.issue_refs)
-            if isinstance(block, IssueBlock) and (issue := slot_issues.get(block.issue_id)) and (
-                    section.section_id != issue.section_id or block.source_refs or block.fact_refs or
-                    set(block.requirement_refs) - set(issue.requirement_refs)):
+            if (isinstance(block, IssueBlock) and (issue := slot_issues.get(block.issue_id)) and
+                    _independent_slot_issue_block(block, section.section_id, issue)):
                 retained.add(block.issue_id)
             if isinstance(block, TableBlock):
                 rows = []

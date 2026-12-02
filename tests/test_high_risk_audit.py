@@ -283,6 +283,84 @@ def test_verified_mixed_source_proposal_remains_manual_even_with_an_independentl
     assert _front_risk_groups(findings) == [[findings[0]], [findings[1]]]
 
 
+def test_unquoted_declared_blocks_keep_packet_source_and_do_not_count_as_covered():
+    price = "报价总价与各项单价合计冲突时以单价计算为准。"
+    exception = "单价小数点有明显错误时除外。"
+    table = {"kind": "table", "block_id": "price-exception", "rows": [["修正报价", exception]]}
+    data = qualification_source(paragraph("price", price), table)
+    requirement_row = requirement(data, "independent", "R-A")
+    complete = item("independent", MANDATORY)
+    partial = item("price", price, kind="quotation_or_price_cap", constraints=["无原件支持的3万元", exception])
+    partial["source_block_ids"] = ["price-exception", "price"]
+
+    def gateway(ctx, task, unit, payload, validate):
+        assert task == "extract_high_risk_checklist"
+        return validate({"items": [complete, partial]})
+
+    report = run(data, [requirement_row], plan_for(requirement_row), call_json=gateway)
+    assert report["independent_candidate_count"] == 2 and report["scope_status"] == "partial_scope"
+    assert any(row["status"] == "covered" for row in report["items"])
+    assert not report["rejected_candidates"]
+    review, = report["incomplete_source_reviews"]
+    assert review["proposal"] == partial and review["missing_quote_block_ids"] == ["price-exception"]
+    manual, = [row for row in report["items"] if row["status"] == SOURCE_REVIEW_PENDING]
+    assert manual["proposal_sha256"] == review["proposal_sha256"]
+    assert not manual["requirement_refs"] and not manual["placements"] and not manual["key_constraints"]
+    assert [(loc["block_id"], loc["row"], loc["column"], loc["source_basis"]) for loc in manual["locations"]] == [
+        ("price", None, None, "validated_model_quote"), ("price-exception", 0, 0, "unquoted_batch_source"),
+        ("price-exception", 0, 1, "unquoted_batch_source")]
+    origin = SimpleNamespace(kind="tender", title="招标主件", sha256="a" * 64, locator="整份")
+    findings = _layered_findings(report["findings"], "risk", "G", {"sources": {"T": origin}, "requirements": {}}, {})
+    finding, = [row for row in findings if row["status"] == SOURCE_REVIEW_PENDING]
+    assert finding["source_refs"] == ["T"] and exception in finding["quote"] and "3万元" not in finding["quote"]
+    assert "例外" in finding["action"] and "报价表" in finding["action"]
+    assert [finding] in _front_risk_groups(findings)
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("unknown_block", "HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE"),
+    ("outside_batch", "HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE"),
+    ("other_original", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("undeclared_quote", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("duplicate_selection", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+    ("bad_quote", "HIGH_RISK_AUDIT_QUOTE_NOT_UNIQUE"),
+    ("cut_amount", "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"),
+])
+def test_unquoted_declared_blocks_keep_original_and_packet_guards(fault, code, monkeypatch):
+    from company_bid.high_risk_audit import _extraction_payloads
+
+    price = "投标报价上限为15万元。"
+    data = qualification_source(paragraph("price", price))
+    proposal = item("price", price, kind="quotation_or_price_cap")
+    proposal["source_block_ids"].append("other")
+    if fault == "unknown_block":
+        proposal["source_block_ids"][1] = "unknown"
+    elif fault == "outside_batch":
+        def omit_block(*args):
+            requests, omitted = _extraction_payloads(*args)
+            for payload in requests:
+                payload["sources"] = [row for row in payload["sources"] if row[0] != "other"]
+            return requests, omitted
+
+        monkeypatch.setattr("company_bid.high_risk_audit._extraction_payloads", omit_block)
+    elif fault == "other_original":
+        data = parsed(data["documents"][0], source("A", [[paragraph("annex", "第一章 资格要求"),
+            paragraph("foreign", "投标报价上限为21万元。")]]))
+        proposal["source_block_ids"][1] = "foreign"
+    elif fault == "undeclared_quote":
+        proposal["source_block_ids"] = ["other"]
+    elif fault == "duplicate_selection":
+        proposal["source_spans"].append(dict(proposal["source_spans"][0]))
+    elif fault in {"bad_quote", "cut_amount"}:
+        proposal["source_spans"][0]["quote"] = "21万元" if fault == "bad_quote" else "15"
+
+    def gateway(ctx, task, unit, payload, validate):
+        return validate({"items": [proposal]})
+
+    with pytest.raises(HighRiskAuditError, match=code):
+        run(data, [], {}, call_json=gateway)
+
+
 @pytest.mark.parametrize(("fault", "code"), [
     ("outside_batch", "HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE"),
     ("unknown_block", "HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE"),

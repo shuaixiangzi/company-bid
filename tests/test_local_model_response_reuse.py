@@ -162,3 +162,86 @@ def test_paid_writing_syntax_failure_replays_only_authenticated_content(tmp_path
         assert state["status"] == "failed"
         assert state["error_code"] == ("LOCAL_MODEL_REUSE_PAID_REQUEST_BLOCKED" if case == "truncated"
                                        else "LOCAL_MODEL_REUSE_WRITING_RECOVERY_CHANGED")
+
+
+@pytest.mark.parametrize("case", ["same_response", "changed_wire", "current_rejection", "unrelated_partial"])
+def test_paid_high_risk_source_failure_requires_same_wire_and_authentic_interruption(tmp_path, monkeypatch, case):
+    from company_bid.decision_trace import observed_handler, record_decision
+    from company_bid.high_risk_audit import AUDIT_UNIT, AUDIT_VERSION, EXTRACT_TASK
+
+    provider = {"endpoint": DEEPSEEK_DIRECT_ENDPOINT, "model": "deepseek-flash", "max_attempts": 1,
+                "max_run_calls": 1, "max_run_usd": 1.0}
+    settings = {"pipeline": "automatic", "run_purpose": "default_automatic_chain", "debug_capture": True,
+                "provider": {"mode": "chat_completions", **provider}}
+    monkeypatch.setenv("COMPANY_BID_API_KEY", "test-key")
+    failure = "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"
+    unit_id = f"{AUDIT_UNIT}-extract-02"
+    answer = {"items": [{"evidence": "原文"}]}
+    transported, validated = [], []
+
+    def transport(endpoint, payload, key, timeout):
+        transported.append(digest(payload))
+        return {"id": "fixture-n3-failure", "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(answer)}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}}
+
+    def planning_node(*, old):
+        caller = ChatProposalProvider(ChatConfig(**provider), transport=transport)
+
+        @observed_handler
+        def plan(ctx, _):
+            record_decision("N3", "fixture", "source", "read", "frozen")
+            if old and case == "unrelated_partial":
+                ctx.capture("other-evidence", {"unrelated": True}, partial=True)
+            data = {"producer_version": AUDIT_VERSION, "batch": 2,
+                    "sources": [["block", "tender", 1, None, None, "原件"]]}
+            if not old and case == "changed_wire":
+                data["sources"][0][-1] += "变化"
+
+            def check(candidate):
+                if old:
+                    raise ProviderFailure(failure)
+                validated.append(candidate)
+                if case == "current_rejection":
+                    raise ProviderFailure("HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE")
+                return candidate
+
+            def request():
+                return caller.generate_json(ctx, {**data, "task_type": EXTRACT_TASK}, unit_id=unit_id,
+                    prompt_version="test-audit-v1", system_prompt="Select original source.", validate=check, task_type=EXTRACT_TASK)
+
+            return ctx.run_unit(unit_id, {"producer_version": AUDIT_VERSION, "request_sha256": digest(data)}, request)
+
+        return NodeSpec("N3", "old" if old else "updated", plan, config_keys=("provider",))
+
+    n2 = NodeSpec("N2", "frozen", lambda ctx, received: received, config_keys=())
+    parent = Executor(tmp_path, [n2, planning_node(old=True)], settings)
+    parent_id = parent.create_run({"source": "frozen"})
+    assert parent.execute(parent_id)["error_code"] == failure
+    files = ("state.json", "events.jsonl", "spans.jsonl")
+    original = {name: (parent.store.run_dir(parent_id) / name).read_bytes() for name in files}
+    child = Executor(tmp_path, [n2, planning_node(old=False)], {**settings, CONFIG_KEY: frozen_policy()})
+    child_id = child.fork(parent_id, "N3")
+
+    if case == "unrelated_partial":
+        with pytest.raises(ProviderFailure, match="DIAGNOSTIC_REPLAY_SOURCE_DIAGNOSTICS_INCOMPLETE"):
+            bind_local_model_response_reuse(child, child_id)
+    else:
+        bind_local_model_response_reuse(child, child_id)
+        state = child.resume(child_id)
+        assert not state.get("call_budget")
+        if case == "same_response":
+            assert state["status"] == "succeeded" and child.output(child_id) == answer
+            capture, = [row for row in state["nodes"][1]["attempts"][-1]["captures"] if row["name"] == "model-response-origin"]
+            proof = child.store.read_json(capture["ref"])
+            assert proof["origin_failure"]["error_code"] == failure
+            assert proof["origin_failure"]["n2_output_sha256"] == state["nodes"][0]["output_hash"]
+            assert proof["origin_interrupted_decisions"]["status"] == "handler_failed"
+            assert proof["new_external_calls"] == 0
+        else:
+            assert state["status"] == "failed"
+            assert state["error_code"] == ("HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE" if case == "current_rejection"
+                                           else "LOCAL_MODEL_REUSE_PAID_REQUEST_BLOCKED")
+
+    assert len(transported) == 1
+    assert validated == ([answer] if case in {"same_response", "current_rejection"} else [])
+    assert all((parent.store.run_dir(parent_id) / name).read_bytes() == content for name, content in original.items())
