@@ -250,7 +250,8 @@ def section_pages_bound(section: dict, pages, sources) -> bool:
     return True
 
 
-def _reviewed_date(values):
+def reviewed_date(values):
+    """Read the unique valid calendar day from a set of original field readings."""
     days = set()
     for value in values:
         for match in re.finditer(r"(?<!\d)((?:19|20)\d{2})\s*[-年./]\s*(\d{1,2})\s*[-月./]\s*(\d{1,2})(?!\d)", value):
@@ -291,7 +292,7 @@ def facts(review: dict, image_hashes, *, section: dict | None = None) -> dict:
     if scope := values.get("contract_scope"):
         result["scope"] = scope
         result["labels"] = scope
-    if signed := _reviewed_date(field["value"] for field in section["fields"] if field["kind"] == "contract_date"):
+    if signed := reviewed_date(field["value"] for field in section["fields"] if field["kind"] == "contract_date"):
         result["contract_date"] = signed
         result["year"] = int(signed[:4])
     if any(kind.startswith("acceptance_") for kind in values):
@@ -302,7 +303,7 @@ def facts(review: dict, image_hashes, *, section: dict | None = None) -> dict:
             details.append("内容")
         if "acceptance_conclusion" in values or "acceptance_content_and_conclusion" in values:
             details.append("结论")
-        if event := _reviewed_date(field["value"] for field in section["fields"]
+        if event := reviewed_date(field["value"] for field in section["fields"]
                                    if field["kind"] == "acceptance_event_date" or
                                    (field["kind"] == "acceptance_content_and_conclusion" and
                                     re.search(r"时间|日期", field["label"]))):
@@ -310,14 +311,14 @@ def facts(review: dict, image_hashes, *, section: dict | None = None) -> dict:
             details.append("时间")
         if re.search(r"单位|盖章|印章", values.get("acceptance_issuer", "")):
             details.append("出具单位")
-        if issuer := _reviewed_date(field["value"] for field in section["fields"]
+        if issuer := reviewed_date(field["value"] for field in section["fields"]
                                     if field["kind"] == "acceptance_issuer"):
             result["acceptance_issuer_date"] = issuer
         result["acceptance"] = True
         result["acceptance_details"] = details
     # Only an explicit acceptance-signing date can satisfy the tender's
     # “acceptance signing time” basis; the issuer's letter date does not.
-    if signed_date := _reviewed_date(field["value"] for field in section["fields"]
+    if signed_date := reviewed_date(field["value"] for field in section["fields"]
                                      if field["kind"] == "acceptance_signed_date"):
         result["acceptance_date"] = True
         result["acceptance_date_value"] = signed_date

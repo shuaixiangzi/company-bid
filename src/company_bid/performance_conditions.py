@@ -24,6 +24,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from datetime import date
+from .material_field_review import reviewed_date
 
 PERFORMANCE_CONDITION_VERSION = "performance-condition-check-v3"
 
@@ -161,9 +162,7 @@ def _iso(year: str, month: str, day: str) -> str | None:
 
 
 def _date_fact(value) -> str | None:
-    if match := re.search(_DAY, str(value or "")):
-        return _iso(*match.groups())
-    return None
+    return reviewed_date((str(value or ""),))
 
 
 def performance_clause(text: str) -> bool:

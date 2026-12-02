@@ -83,7 +83,10 @@ def test_missing_official_cutoff_incomplete_path_and_maintained_year_remain_pend
     assert year_only["period"]["status"] == INSUFFICIENT and not year_only["period"]["evidence"]
 
 
-def test_acceptance_checks_from_contract_image_do_not_complete_acceptance_path():
+@pytest.mark.parametrize(("event_reading", "signature_reading"), [
+    ("2025-11-19", "2025-11-20"), ("2025 年 11 月 19 日", "2025 年 11 月 20 日"),
+])
+def test_acceptance_checks_from_contract_image_do_not_complete_acceptance_path(event_reading, signature_reading):
     parsed = parse_conditions(CORROSION_ROUTE)
     proof = _proof_pages()
     proof[0]["roles"].remove("cover")
@@ -92,9 +95,10 @@ def test_acceptance_checks_from_contract_image_do_not_complete_acceptance_path()
     checks = [
         {"kind": "acceptance_units_and_people", "label": "参与验收单位及人员", "value": "测试单位及验收人员"},
         {"kind": "acceptance_content_and_conclusion", "label": "验收内容和结论", "value": "测试服务验收合格"},
-        {"kind": "acceptance_event_date", "label": "验收的时间", "value": "2025-11-19"},
+        {"kind": "acceptance_event_date", "label": "验收的时间", "value": event_reading},
     ]
     fields = facts["field_review"]["fields"]
+    next(field for field in fields if field["kind"] == "acceptance_signed_date")["value"] = signature_reading
     for page, expected in ((3, INSUFFICIENT), (4, SATISFIED)):
         facts["field_review"]["fields"] = fields + [{**check, "page": page} for check in checks]
         conditions = _conditions(evaluate(parsed, facts, proof, deadline=DEADLINE))
