@@ -3086,13 +3086,17 @@ def _mounted_index_page_markers(cell, issue_refs):
     return markers
 
 
-def _prescribed_page_slot_issues(spec, row, column, issues):
+_PRESCRIBED_BLANK_SLOT_REASON = "原表空白格无唯一、允许使用的明确事实值。"
+
+
+def _prescribed_page_slot_issues(spec, row, column, issues, material_page_slot_annotations):
     position = row + 1 + int(spec.header_from_columns)
     title = f"{spec.title}原表第{position}行第{column + 1}列待填写"
     return {ref for ref in spec.rows[row][column].issue_refs if (issue := issues[ref]).title == title
             and issue.section_id == spec.section_id and issue.severity == "missing"
             and set(issue.requirement_refs) == set(spec.requirement_refs)
-            and issue.reason == "原表空白格无唯一、允许使用的明确事实值。"
+            and (issue.reason == _PRESCRIBED_BLANK_SLOT_REASON
+                 or issue.model_dump(mode="json") == material_page_slot_annotations.get(ref))
             and issue.action == "补充本项目明确输入；保持原表标签、单位和行列结构。"}
 
 
@@ -3103,7 +3107,7 @@ def _independent_slot_issue_block(block, section_id, issue):
 
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
                          bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, mounted_index_slots,
-                         separate_proof_indexes,
+                         separate_proof_indexes, material_page_slot_annotations,
                          mounted_letter_terms=(), performance_report=None):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes,
                                          mounted_system_certificates, person_performance_index_kind,
@@ -3267,7 +3271,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 if proof_kind not in index_bookmarks:
                     index_bookmarks[proof_kind] = reserve_bookmark("bid_attachment_index")
                 _, name = index_bookmarks[proof_kind]
-                eligible_issues = (_prescribed_page_slot_issues(spec, index, page, issues_by_id)
+                eligible_issues = (_prescribed_page_slot_issues(spec, index, page, issues_by_id, material_page_slot_annotations)
                                    - independent_issues
                                    if native_original and owner == spec.section_id and table_occurrences[spec.table_id] == 1
                                    else set())
@@ -4079,7 +4083,7 @@ def _project_bidder_outline(package):
 
 
 def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_values=None, quote_seals=None, platform_copies=None,
-                bidder_outline=None, performance_report=None, quotation_worksheets=None):
+                bidder_outline=None, performance_report=None, quotation_worksheets=None, material_page_slot_annotations=None):
     from .prescribed_self_check import prescribed_self_checks, project_prescribed_score_indexes, self_check_false_slot_issues
     from .proposal_diagrams import select_bid_diagrams, use_editable_progress_table
     from .source_format_rendering import prescribed_response_tables
@@ -4293,6 +4297,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
                          mounted_proofs, quote_values, mounted_index_slots=mounted_index_slots,
                          separate_proof_indexes=not ends_with_pending_items,
+                         material_page_slot_annotations=material_page_slot_annotations or {},
                          mounted_letter_terms=mounted_letter_terms, performance_report=performance_report)
     for _, table, spec in index_tables:
         if heights := score_heights.get(spec.table_id):
@@ -4807,7 +4812,7 @@ def _deviation_grid(spec, sources):
 
 def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bool = False,
                    review_document_mode: str = "full_trace", material_review_report=None, material_field_review=(),
-                   field_review_identity=None,
+                   field_review_identity=None, material_page_slot_annotations=None,
                    glyph_maps=None,
                    high_risk_findings=(), audit_scope_status="not_run", format_findings=(), platform_form_handoff=None) -> dict:
     """Assemble the companion files completely and exclusively; never overwrite results.
@@ -4872,7 +4877,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             bid = _render_bid(package, high_risk_findings=high_risk_findings, quote_samples=quote_samples,
                               quote_values=quote_values, quote_seals=quote_seals, platform_copies=platform_copies,
                               bidder_outline=bidder_outline, performance_report=condition_report,
-                              quotation_worksheets=quotation_worksheets)
+                              quotation_worksheets=quotation_worksheets,
+                              material_page_slot_annotations=material_page_slot_annotations)
             # The checklist must follow the table that was actually saved, not
             # the plan that predates an export-time outline projection.
             bid.save(staged["bid_docx"])

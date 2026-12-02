@@ -106,6 +106,64 @@ def _material_review_report(n3, assembly, report):
             "validation_failures": failed}
 
 
+_CATALOG_CONTEXT_WITHOUT_PROOF = {
+    "skip_explicit_instruction_guard", "outside_material_recall_scope", "no_candidate_in_frozen_catalog",
+}
+
+
+def _catalog_context_without_proof(context):
+    row = context["semantic_recall"]
+    return (row["status"] in _CATALOG_CONTEXT_WITHOUT_PROOF
+            and row.get("catalog_stage_status", row["status"]) in _CATALOG_CONTEXT_WITHOUT_PROOF
+            and not any(row.get(key) for key in ("candidates", "condition_findings", "deterministic_group_ids",
+                                                "catalog_stage_dictionary_candidate_group_ids"))
+            and not context.get("current_content_matching", {}).get("candidate_group_ids")
+            and not context.get("reviewed_page_candidates") and not context.get("proof_assembly_group_id")
+            and not any(context["ocr_numeric_review"][key] for key in ("selected_unit_count", "pending_unit_count", "finding_count"))
+            and not context["ocr_failure_review"]["failed_unit_count"]
+            and not context["ocr_reading_scope"]["selected_unit_count"])
+
+
+def _material_page_slot_annotations(report):
+    """Authenticate catalog-only notes by replaying the frozen N3 producer."""
+    from copy import deepcopy
+
+    from .material_recall import annotate_material_issues
+    from .rendering import _PRESCRIBED_BLANK_SLOT_REASON
+
+    matching = report.get("material_matching")
+    changes = report.get("material_recall_issue_changes", ())
+    organization = report.get("response_organization") or {}
+    if (not isinstance(matching, dict) or not isinstance(matching.get("proof_groups"), list)
+            or not isinstance(changes, list) or not isinstance(organization, dict)):
+        return {}
+    changes = [item for item in changes if isinstance(item, dict) and isinstance(item.get("issue_id"), str)]
+    counts = Counter(item["issue_id"] for item in changes)
+    candidates = {}
+    for change in changes:
+        ident = change["issue_id"]
+        if (counts[ident] != 1 or
+                change.get("rule") != "append_scoped_stage_context_preserve_missing_conditions_and_provenance"):
+            continue
+        before, after = change.get("before"), change.get("after")
+        if (isinstance(before, dict) and isinstance(after, dict) and before.get("issue_id") == ident
+                and before.get("reason") == _PRESCRIBED_BLANK_SLOT_REASON
+                and isinstance(before.get("requirement_refs"), list) and before["requirement_refs"]
+                and {**before, "reason": after.get("reason")} == after):
+            candidates[ident] = change
+    if not candidates:
+        return {}
+    try:
+        reproduced = annotate_material_issues([deepcopy(change["before"]) for change in candidates.values()], matching,
+            proof_assembly=organization.get("proof_assembly", ()))
+    except (KeyError, TypeError, ValueError):
+        # An older or partial report may be readable without replaying as an annotation receipt.
+        return {}
+    return {change["issue_id"]: change["after"] for change in reproduced
+            if change == candidates[change["issue_id"]]
+            and all(_catalog_context_without_proof(context) for context in change["requirement_contexts"])}
+
+
 def field_review_identity(ctx):
     """The immutable N5 artifact consumed by this render and its scope chain.
 
@@ -157,6 +215,7 @@ def layered_review_inputs(ctx):
     report = planning_unit[2] or {}
     audit = report.get("high_risk_audit") or {}
     inputs = {"material_review_report": _material_review_report(*planning_unit),
+            "material_page_slot_annotations": _material_page_slot_annotations(report),
             "field_review_identity": field_review_identity(ctx),
             "high_risk_findings": audit.get("findings", ()), "audit_scope_status": audit.get("scope_status", "not_run"),
             "format_findings": report.get("format_review_findings", ())}

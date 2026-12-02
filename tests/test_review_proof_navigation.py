@@ -7,8 +7,10 @@ import pytest
 from docx import Document
 
 from company_bid import rendering
+from company_bid.material_recall import annotate_material_issues
 from company_bid.models import DocumentPackage, file_sha256
 from company_bid.rendering import _render_bid, render_package
+from company_bid.review_document import _material_page_slot_annotations
 from test_batch5_parity import _document_package, _section, _table
 from test_planning import fixture
 
@@ -208,7 +210,10 @@ def test_group_index_links_to_each_mounted_audit_and_performance_page(tmp_path):
     ("财务要求", "提交经审计的财务报告。", "financial_audit", "财务审计证明页索引"),
 ])
 @pytest.mark.parametrize("case", ["resolved", "other_issue_in_slot", "other_open_reference", "independent_issue_block",
-                                  "wrong_proof", "fixed_value", "duplicate_table_id"])
+                                  "wrong_proof", "fixed_value", "duplicate_table_id", "catalog_annotation",
+                                  "catalog_unrecorded_reason", "catalog_changed_frozen_annotations",
+                                  "catalog_substantive_finding", "catalog_duplicate_receipt", "catalog_old_receipt",
+                                  "catalog_missing_matching_scope", "catalog_no_receipt"])
 def test_published_mounted_group_resolves_only_its_own_page_issue(tmp_path, factor, criterion, kind, index_heading, case):
     title = "既有采购核对清单"
     headers = ["评审因素", "评审标准", "对应页码", "应答情况"]
@@ -227,10 +232,30 @@ def test_published_mounted_group_resolves_only_its_own_page_issue(tmp_path, fact
             [headers, [factor, "无需提供。", {"issue_refs": ["M-001"]}, ""]], header_from_columns=False))
     issue = {"issue_id": "M-001", "section_id": "INDEX", "requirement_refs": ["R"],
              "title": f"{title}原表第2行第3列待填写", "reason": "原表空白格无唯一、允许使用的明确事实值。",
-             "action": "补充本项目明确输入；保持原表标签、单位和行列结构。", "source_requirement": criterion}
+             "action": "补充本项目明确输入；保持原表标签、单位和行列结构。", "source_requirement": criterion,
+             "severity": "missing"}
     issues = [issue]
     if case == "other_issue_in_slot":
         issues.append({**issue, "issue_id": "M-002", "title": "证明文件适用条件待核", "severity": "warning"})
+    annotations = {}
+    if case.startswith("catalog_"):
+        findings = [{"reason": "所列材料的有效期限仍待核对。"}] if case == "catalog_substantive_finding" else []
+        matching = {"proof_groups": [], "semantic_recall": {"queries": [{"requirement_id": "R",
+            "status": "no_candidate_in_frozen_catalog", "candidates": [], "condition_findings": findings}]}}
+        changes = annotate_material_issues(issues, matching)
+        if case in {"catalog_unrecorded_reason", "catalog_changed_frozen_annotations"}:
+            issue["reason"] += "\n须另核原件证明来源。"
+        if case == "catalog_changed_frozen_annotations":
+            changes[0]["after"] = dict(issue)
+        if case == "catalog_duplicate_receipt":
+            changes.append(changes[0])
+        if case == "catalog_old_receipt":
+            changes[0].pop("requirement_contexts")
+        if case == "catalog_missing_matching_scope":
+            matching["original_content_index"] = {"groups": []}
+        if case == "catalog_no_receipt":
+            changes = []
+        annotations = _material_page_slot_annotations({"material_matching": matching, "material_recall_issue_changes": changes})
     proof_category = "qualification_certificate" if case == "wrong_proof" else kind
     proof = _proof(tmp_path, "SOURCE", "合同或审计原件", library_category=proof_category)
     package = _package(tmp_path, [proof], index=index, issues=issues).model_dump(mode="json")
@@ -238,12 +263,13 @@ def test_published_mounted_group_resolves_only_its_own_page_issue(tmp_path, fact
         if not (path := tmp_path / source["path"]).is_file():
             path.write_text("合成测试来源", encoding="utf-8")
             source["sha256"] = file_sha256(path)
-    outputs = render_package(DocumentPackage.model_validate(package), tmp_path / "output", review_document_mode="layered")
+    outputs = render_package(DocumentPackage.model_validate(package), tmp_path / "output", review_document_mode="layered",
+                             material_page_slot_annotations=annotations)
     assert all(role in outputs for role in ("bid_docx", "issues_docx", "review_appendix_docx"))
     document = Document(outputs["bid_docx"]["path"])
     table = document.tables[0]
     fields = table.cell(1, 2)._tc.xpath(".//w:instrText/text()")
-    expected_issue_ids = {"resolved": [], "other_issue_in_slot": ["M-002"]}.get(case, ["M-001"])
+    expected_issue_ids = {"resolved": [], "catalog_annotation": [], "other_issue_in_slot": ["M-002"]}.get(case, ["M-001"])
     assert outputs["issue_ids"] == expected_issue_ids
     if case in {"wrong_proof", "fixed_value"}:
         assert not fields and "M-001" in table.cell(1, 2).text
@@ -255,7 +281,10 @@ def test_published_mounted_group_resolves_only_its_own_page_issue(tmp_path, fact
         (target,) = document.element.xpath(f".//w:bookmarkStart[@w:name='{name}']")
         assert "".join(target.getparent().xpath("./w:r/w:t/text()")) == index_heading
         assert "适用条件待核" in table.cell(1, 3).text
-        assert ("M-001" in table.cell(1, 2).text) == (case in {"independent_issue_block", "duplicate_table_id"})
+        page_keeps_issue = case in {"independent_issue_block", "duplicate_table_id", "catalog_unrecorded_reason",
+                                    "catalog_changed_frozen_annotations", "catalog_substantive_finding", "catalog_duplicate_receipt",
+                                    "catalog_old_receipt", "catalog_missing_matching_scope", "catalog_no_receipt"}
+        assert ("M-001" in table.cell(1, 2).text) == page_keeps_issue
         if case == "other_open_reference":
             assert "M-001" in table.cell(1, 3).text
         if case == "other_issue_in_slot":
