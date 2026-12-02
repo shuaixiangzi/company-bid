@@ -123,6 +123,7 @@ _MEASURE = (rf"(?:[+＋−－-]?\d+(?:[.．,，]\d+)*(?:{_MEASURE_UNIT})?|"
             rf"[零〇一二两三四五六七八九十百千万亿]+{_MEASURE_UNIT})")
 _SOURCE_NUMBER = re.compile(rf"{_MEASURE}(?:(?:至|到|[~～〜—–－-]){_MEASURE})?")
 SOURCE_REVIEW_PENDING = "source_review_pending"
+_INCOMPLETE_SOURCE_REASON = "declared_source_blocks_without_model_quotes"
 
 
 def _compact(value: str) -> str:
@@ -265,13 +266,7 @@ def _source_parts(item, blocks, allowed, allowed_parts):
     return parts
 
 
-def _ground_item(item: HighRiskChecklistItem, blocks, allowed, allowed_parts=None, *, exact_selection=False):
-    parts = _source_parts(item, blocks, allowed, allowed_parts)
-    reference_ids = list(dict.fromkeys(selection.block_id for selection, _, _, _ in parts))
-    _require(set(reference_ids) == set(item.source_block_ids)
-             and len({block["source_id"] for _, block, _, _ in parts}) == 1,
-             "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
-
+def _locations(parts, *, exact_selection):
     locations_by_position = {}
     for selection, block, text, coordinate_order in parts:
         start, stop = _interval(text, selection.quote)
@@ -283,7 +278,17 @@ def _ground_item(item: HighRiskChecklistItem, blocks, allowed, allowed_parts=Non
                                            "start_char": start, "end_char": stop, "quote": text[start:stop],
                                            "clause_start_char": clause_start, "clause_end_char": clause_stop,
                                            "clause_quote": text[clause_start:clause_stop]}
-    locations = [locations_by_position[position] for position in sorted(locations_by_position)]
+    return [locations_by_position[position] for position in sorted(locations_by_position)]
+
+
+def _ground_item(item: HighRiskChecklistItem, blocks, allowed, allowed_parts=None, *, exact_selection=False):
+    parts = _source_parts(item, blocks, allowed, allowed_parts)
+    reference_ids = list(dict.fromkeys(selection.block_id for selection, _, _, _ in parts))
+    _require(set(reference_ids) == set(item.source_block_ids)
+             and len({block["source_id"] for _, block, _, _ in parts}) == 1,
+             "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID")
+
+    locations = _locations(parts, exact_selection=exact_selection)
     excerpts = [location["clause_quote"] for location in locations]
 
     constraints, warnings = [], []
@@ -319,6 +324,54 @@ def _numeric_spans(text):
 
 def _includes_whole_numbers(spans, start, stop):
     return all(right <= start or left >= stop or (start <= left and right <= stop) for left, right, _ in spans)
+
+
+def _incomplete_source_review(item, blocks, allowed, allowed_parts):
+    """Retain quoted evidence and the unquoted packet context for human review."""
+    parts = _source_parts(item, blocks, allowed, allowed_parts)
+    quoted = {selection.block_id for selection, _, _, _ in parts}
+    declared = set(item.source_block_ids)
+    if not quoted < declared:
+        return None
+
+    missing = declared - quoted
+    packet_blocks = {block_id for block_id, _, _ in allowed_parts}
+    _require(missing <= blocks.keys() and missing <= set(allowed), "HIGH_RISK_AUDIT_BLOCK_OUTSIDE_SCOPE")
+    _require(missing <= packet_blocks, "HIGH_RISK_AUDIT_PART_OUTSIDE_SCOPE")
+    invalid = "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID"
+    _require(len(declared) == len(item.source_block_ids)
+             and len({blocks[block_id]["source_id"] for block_id in declared}) == 1, invalid)
+    locations = _locations(parts, exact_selection=True)
+    _require(len(locations) == len(parts), invalid)
+    for location in locations:
+        raw = _cell_text(blocks[location["block_id"]], location["row"], location["column"])
+        _require(_includes_whole_numbers(_numeric_spans(raw), location["start_char"], location["end_char"]), invalid)
+        location["source_basis"] = "validated_model_quote"
+
+    # The original coordinates are already in the exact batch. Provide their
+    # text as independently located context, without changing the proposal's spans.
+    for block_id, row, column in allowed_parts:
+        if block_id not in missing:
+            continue
+        block = blocks[block_id]
+        raw = _cell_text(block, row, column)
+        _require(bool(raw.strip()), invalid)
+        locations.append({"block_id": block_id, "source_id": block["source_id"],
+                          "source_sha256": block["source_sha256"], "locator": block["locator"],
+                          "page": block["page"], "row": row, "column": column,
+                          "start_char": 0, "end_char": len(raw), "quote": raw,
+                          "clause_start_char": 0, "clause_end_char": len(raw), "clause_quote": raw,
+                          "source_basis": "unquoted_batch_source"})
+    locations.sort(key=lambda row: (blocks[row["block_id"]]["ordinal"], row["row"], row["column"], row["start_char"]))
+    source_ids = list(dict.fromkeys(location["block_id"] for location in locations))
+    proof = [[row[key] for key in ("block_id", "row", "column", "start_char", "end_char", "source_basis")]
+             for row in locations]
+    review = {"audit_item_id": "AUD-" + digest([item.risk_type, proof])[:24], "risk_type": item.risk_type,
+              "summary": " ".join(locations[0]["quote"].split())[:60], "source_id": locations[0]["source_id"],
+              "source_block_ids": source_ids, "locations": locations, "key_constraints": [],
+              "status": SOURCE_REVIEW_PENDING, "reason": _INCOMPLETE_SOURCE_REASON,
+              "requirement_refs": [], "placements": []}
+    return {"missing_quote_block_ids": [block_id for block_id in source_ids if block_id in missing], "items": [review]}
 
 
 def _cross_source_review(item, blocks, allowed, allowed_parts):
@@ -484,13 +537,27 @@ def _extraction_payloads(blocks, scope, limit):
 
 
 def _located_items(values, blocks, scope, allowed_parts=None, *, batch=None, rejected=None, warnings=None,
-                   cross_source_reviews=None):
+                   cross_source_reviews=None, incomplete_source_reviews=None):
     items = []
     for index, value in enumerate(values):
         reference = {"batch": batch, "candidate_index": index, "risk_type": value.risk_type}
         try:
             item, issues = _ground_item(value, blocks, scope, allowed_parts)
         except HighRiskAuditError as exc:
+            if incomplete_source_reviews is not None and exc.code == "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID":
+                review = _incomplete_source_review(value, blocks, scope, allowed_parts)
+                if review:
+                    original = value.model_dump(mode="json")
+                    origin = {**reference, "proposal_sha256": digest(original)}
+                    [row] = review["items"]
+                    row["audit_item_id"] = "AUD-" + digest([SOURCE_REVIEW_PENDING, origin, row["audit_item_id"]])[:24]
+                    row["proposal_sha256"] = origin["proposal_sha256"]
+                    incomplete_source_reviews.append({**origin, **review, "proposal": original})
+                    if warnings is not None:
+                        warnings.append({**origin, "code": "HIGH_RISK_AUDIT_DECLARED_SOURCE_UNQUOTED",
+                                         "audit_item_ids": [row["audit_item_id"]],
+                                         "missing_quote_block_ids": review["missing_quote_block_ids"]})
+                    continue
             if cross_source_reviews is not None and exc.code == "HIGH_RISK_AUDIT_SOURCE_SELECTION_INVALID":
                 review_items = _cross_source_review(value, blocks, scope, allowed_parts)
                 if review_items:
@@ -515,7 +582,8 @@ def _located_items(values, blocks, scope, allowed_parts=None, *, batch=None, rej
     return items
 
 
-def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings, *, cross_source_reviews=None, concurrency: int = 1):
+def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings, *, cross_source_reviews=None,
+                    incomplete_source_reviews=None, concurrency: int = 1):
     def prepare_batch(payload):
         batch = payload["batch"]
         unit_id = f"{AUDIT_UNIT}-extract-{batch:02d}"
@@ -524,7 +592,8 @@ def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings,
         def validate(value):
             candidate = _strict(_Checklist, value)
             _located_items(candidate.items, blocks, scope, selected, rejected=[],
-                           cross_source_reviews=[] if cross_source_reviews is not None else None)
+                           cross_source_reviews=[] if cross_source_reviews is not None else None,
+                           incomplete_source_reviews=[] if incomplete_source_reviews is not None else None)
             return candidate.model_dump(mode="json")
 
         def run(node_ctx):
@@ -545,7 +614,8 @@ def _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings,
     for (batch, _, selected, _), checkpoint in zip(prepared, checkpoints, strict=True):
         items.extend(_located_items(_strict(_Checklist, checkpoint).items, blocks, scope, selected,
                                     batch=batch, rejected=rejected, warnings=warnings,
-                                    cross_source_reviews=cross_source_reviews))
+                                    cross_source_reviews=cross_source_reviews,
+                                    incomplete_source_reviews=incomplete_source_reviews))
     return items
 
 
@@ -832,8 +902,12 @@ def _findings(items):
             continue
         structured = item.get("structured_source", {})
         manual = item["status"] == SOURCE_REVIEW_PENDING
-        action = ("按本原件核对下列引文的适用范围及对应响应。" if manual
-                  else structured.get("action") or _ACTION[item["risk_type"]])
+        if item["reason"] == _INCOMPLETE_SOURCE_REASON:
+            action = "核对原件未被完整引用的条件、例外和处理后果。" + _ACTION[item["risk_type"]]
+        elif manual:
+            action = "按本原件核对下列引文的适用范围及对应响应。"
+        else:
+            action = structured.get("action") or _ACTION[item["risk_type"]]
         findings.append({"finding_id": f"G-{len(findings) + 1:03d}", "audit_item_id": item["audit_item_id"],
                          "status": item["status"], "risk_type": item["risk_type"], "reason": item["reason"],
                          "title": structured.get("criterion") or item["summary"],
@@ -984,12 +1058,13 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
     def execute():
         indexed, by_block = _citations_index(requirements, blocks)
         planned, landed = _placement_index(plan)
-        rejected, warnings, cross_source_reviews = [], [], []
+        rejected, warnings, cross_source_reviews, incomplete_source_reviews = [], [], [], []
         if annotations is not None:
             items = _located_items(annotations.items, blocks, scope, rejected=rejected, warnings=warnings)
         elif call_json is not None:
             items = _run_extraction(ctx, call_json, requests, blocks, scope, rejected, warnings,
-                                    cross_source_reviews=cross_source_reviews, concurrency=concurrency)
+                                    cross_source_reviews=cross_source_reviews,
+                                    incomplete_source_reviews=incomplete_source_reviews, concurrency=concurrency)
         else:
             items = _located_items(_fallback_items(blocks, scope), blocks, scope)
         structured = list(_grounded_source_scan(blocks, scope, indexed, landed, hard_business_scope, completion_table_scope,
@@ -1001,20 +1076,22 @@ def run_high_risk_audit(ctx, parsed, document_map, requirements, plan, *, call_j
         if native_score_routes:
             _link_native_score_writing(results, plan, native_score_routes)
         verified = bool(verify and call_json and _verify(ctx, call_json, results, indexed, planned, landed, limit))
-        results.extend(row for review in cross_source_reviews for row in review["items"])
+        source_reviews = [*cross_source_reviews, *incomplete_source_reviews]
+        results.extend(row for review in source_reviews for row in review["items"])
         findings = _findings(results)
-        partial = (mode != "independent_provider" or scope_fallback or bool(omitted or rejected or cross_source_reviews)
+        partial = (mode != "independent_provider" or scope_fallback or bool(omitted or rejected or source_reviews)
                    or not scope or not results)
         report = {"schema_version": AUDIT_VERSION, "status": "ok_with_issues" if findings or warnings or partial else "ok",
                   "scope_status": "partial_scope" if partial else "selected_scope_audited",
                   "semantic_review": "requires_source_review", "basis": mode, "audit_scope_fallback": scope_fallback,
                   "scope_block_ids": list(scope), "omitted_source_parts": omitted,
-                  "independent_candidate_count": len(items) + len(cross_source_reviews), "structured_candidate_count": len(structured),
+                  "independent_candidate_count": len(items) + len(source_reviews), "structured_candidate_count": len(structured),
                   "extraction_call_count": len(requests), "equivalence_called": verified,
                   "items": results, "findings": findings, "warnings": warnings, "rejected_candidates": rejected}
-        if cross_source_reviews:
-            report["cross_source_reviews"] = [{key: value for key, value in review.items() if key != "items"}
-                                             for review in cross_source_reviews]
+        for name, reviews in (("cross_source_reviews", cross_source_reviews),
+                              ("incomplete_source_reviews", incomplete_source_reviews)):
+            if reviews:
+                report[name] = [{key: value for key, value in review.items() if key != "items"} for review in reviews]
         ctx.capture("n3-high-risk-audit-report", report)
         return report
 

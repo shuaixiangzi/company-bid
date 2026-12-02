@@ -3065,8 +3065,40 @@ def _index_bookmark(paragraph, number, name):
     paragraph._p.append(end)
 
 
+def _mounted_index_page_markers(cell, issue_refs):
+    """Recognize the editable page slot as it was actually rendered."""
+    paragraphs = cell.paragraphs
+    if len(paragraphs) != 1 or cell._tc.xpath(".//w:instrText | .//w:fldSimple | .//w:drawing"):
+        return None
+    paragraph = paragraphs[0]
+    labels = {_PENDING_SYMBOL: None}
+    for ref in issue_refs:
+        labels.update({ref: ref, f"【待补 {ref}】": ref})
+    markers, remaining = [], []
+    for run in paragraph.runs:
+        label = run.text.strip()
+        if label in labels and str(run.font.color.rgb) == "A80000":
+            markers.append((run._r, labels[label]))
+        else:
+            remaining.append(run.text)
+    if not whole_cell_slot("".join(remaining)) or paragraph.hyperlinks:
+        return None
+    return markers
+
+
+def _prescribed_page_slot_issues(spec, row, column, issues):
+    position = row + 1 + int(spec.header_from_columns)
+    title = f"{spec.title}原表第{position}行第{column + 1}列待填写"
+    return {ref for ref in spec.rows[row][column].issue_refs if (issue := issues[ref]).title == title
+            and issue.section_id == spec.section_id and issue.severity == "missing"
+            and set(issue.requirement_refs) == set(spec.requirement_refs)
+            and issue.reason == "原表空白格无唯一、允许使用的明确事实值。"
+            and issue.action == "补充本项目明确输入；保持原表标签、单位和行列结构。"}
+
+
 def _link_review_indexes(document, headings, tables, style, eligible, proof_sections, empty_headings, resolved_cells, evidence,
-                         bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, separate_proof_indexes,
+                         bindings, sections, package, proof_rows, mounted_proofs, quote_values=None, *, mounted_index_slots,
+                         separate_proof_indexes,
                          mounted_letter_terms=(), performance_report=None):
     from .review_proof_navigation import (mounted_company_proofs, mounted_proof_indexes,
                                          mounted_system_certificates, person_performance_index_kind,
@@ -3081,9 +3113,12 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
     proof_indexes = mounted_proof_indexes(mounted_proofs, sources, performance_report=performance_report) if tables else {}
     trace = decisions_active()
     requirements_by_id = {item.requirement_id: item for item in package.requirements}
-    issues_by_id = {item.issue_id: item for item in package.issues} if trace else {}
+    issues_by_id = {item.issue_id: item for item in package.issues}
     proof_by_paragraph = {paragraph: item for item, paragraph in mounted_proofs} if trace else {}
     index_bookmarks = {}
+    index_slot_projections = {}
+    table_occurrences = Counter(block.table.table_id for section in package.sections for block in section.blocks
+                                if isinstance(block, TableBlock))
     next_id = max((int(node.get(qn("w:id"))) for node in document.element.xpath(
         ".//w:bookmarkStart | .//w:bookmarkEnd")), default=0) + 1
 
@@ -3214,13 +3249,31 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                 proof_kind = person_performance_index_kind(original_factors, row_sources)
                 person_proof = proof_kind is not None
             if proof_kind in proof_indexes and is_slot(index, page):
+                page_cell = table.cell(index + offset, page)
+                markers = (_mounted_index_page_markers(page_cell, row[page].issue_refs)
+                           if len(table.rows) == len(spec.rows) + offset else None)
+                if markers is None:
+                    if trace:
+                        trace_row("mounted_proof_index_page_slot_unavailable", proof_index_kind=proof_kind)
+                    continue
                 if proof_kind not in index_bookmarks:
                     index_bookmarks[proof_kind] = reserve_bookmark("bid_attachment_index")
                 _, name = index_bookmarks[proof_kind]
-                paragraph = table.cell(index + offset, page).paragraphs[0]
+                eligible_issues = (_prescribed_page_slot_issues(spec, index, page, issues_by_id)
+                                   if native_original and owner == spec.section_id and table_occurrences[spec.table_id] == 1
+                                   else set())
+                paragraph = page_cell.paragraphs[0]
                 paragraph.clear()
                 _field(paragraph, f"PAGEREF {name} \\h", font=style.font_family, size=style.table_pt)
                 linked.append(name)
+                removed = set()
+                for marker, ref in markers:
+                    if ref in eligible_issues:
+                        removed.add(ref)
+                    else:
+                        paragraph._p.append(marker)
+                if removed:
+                    index_slot_projections.setdefault(proof_kind, {})[spec.table_id, index, page] = removed
                 if response is not None and (preliminary or synthesized) and is_slot(index, response):
                     paragraph = table.cell(index + offset, response).paragraphs[0]
                     if not row[response].issue_refs:
@@ -3452,6 +3505,7 @@ def _link_review_indexes(document, headings, tables, style, eligible, proof_sect
                                   title_bookmark=lambda paragraph: _index_bookmark(paragraph, number, name),
                                   image_bookmark=proof_bookmark,
                                   start_on_new_page=separate_proof_indexes and position == 0)
+        mounted_index_slots.update(index_slot_projections.get(kind, {}))
     for paragraph, name in form_names.items():
         _index_bookmark(paragraph, next_id, name)
         next_id += 1
@@ -3490,13 +3544,16 @@ def _index_target_sections(sections):
     return eligible, proofs, empty_headings
 
 
-def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, self_check_slots=None):
+def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, self_check_slots=None,
+                            mounted_index_slots=None):
     """Keep a pending issue if any unresolved cell or other block still cites it."""
-    if not resolved_cells and not performance_slots and not self_check_slots:
+    if not resolved_cells and not performance_slots and not self_check_slots and not mounted_index_slots:
         return package
     performance_slots = performance_slots or {}
     self_check_slots = self_check_slots or {}
-    slot_ids = {ref for slots in (performance_slots, self_check_slots) for refs in slots.values() for ref in refs}
+    mounted_index_slots = mounted_index_slots or {}
+    slot_ids = {ref for slots in (performance_slots, self_check_slots, mounted_index_slots)
+                for refs in slots.values() for ref in refs}
     slot_issues = {item.issue_id: item for item in package.issues if item.issue_id in slot_ids}
     resolved, retained = set(), set()
     projected = {}
@@ -3514,13 +3571,15 @@ def _review_after_page_refs(package, resolved_cells, *, performance_slots=None, 
                     for column, cell in enumerate(cells):
                         coordinate = (block.table.table_id, row, column)
                         removable = (cell.issue_refs if coordinate in resolved_cells else
-                                     set(performance_slots.get(coordinate, ())) | self_check_slots.get(coordinate, set()))
+                                     set(performance_slots.get(coordinate, ())) | self_check_slots.get(coordinate, set()) |
+                                     mounted_index_slots.get(coordinate, set()))
                         remaining = [ref for ref in cell.issue_refs if ref not in removable]
                         if remaining != cell.issue_refs:
                             resolved.update(set(cell.issue_refs).difference(remaining))
                             if decisions_active():
                                 record_decision("N6", "checklist_slot", f"{block.table.table_id}:r{row}c{column}",
-                                                "references_removed", "resolved_page_index" if coordinate in resolved_cells else
+                                                "references_removed", "resolved_page_index" if coordinate in resolved_cells
+                                                or coordinate in mounted_index_slots else
                                                 "performance_slot_projection" if coordinate in performance_slots else "authenticated_projection",
                                                 table_id=block.table.table_id, section_id=section.section_id, row=row, column=column,
                                                 requirement_ids=block.table.requirement_refs,
@@ -4221,10 +4280,11 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
                                 quiet_outline=section.section_id in quiet_sections, mounted_letter_terms=mounted_letter_terms,
                                 quotation_worksheets=quotation_worksheets)
     eligible, proofs, empty_headings = _index_target_sections(body_sections)
-    resolved_cells = set()
+    resolved_cells, mounted_index_slots = set(), {}
     _link_review_indexes(document, index_headings, index_tables, style, eligible, proofs, empty_headings, resolved_cells,
                          _index_evidence(package, body_sections), index_bindings, body_sections, package, proof_rows,
-                         mounted_proofs, quote_values, separate_proof_indexes=not ends_with_pending_items,
+                         mounted_proofs, quote_values, mounted_index_slots=mounted_index_slots,
+                         separate_proof_indexes=not ends_with_pending_items,
                          mounted_letter_terms=mounted_letter_terms, performance_report=performance_report)
     for _, table, spec in index_tables:
         if heights := score_heights.get(spec.table_id):
@@ -4249,6 +4309,7 @@ def _render_bid(package, *, high_risk_findings=(), quote_samples=None, quote_val
                 first = paragraph._p.pPr
                 paragraph._p.insert(1 if first is not None else 0, run._r)
     document.part._resolved_review_index_cells = resolved_cells | structural_cells
+    document.part._resolved_mounted_index_slots = mounted_index_slots
     document.part._resolved_performance_slots = performance_slots
     document.part._resolved_self_check_slots = self_check_slots
     document.part._prescribed_self_check_proofs = [fill.evidence() for fill in self_checks.values()]
@@ -4811,7 +4872,8 @@ def render_package(package: DocumentPackage, output_dir: Path, *, diagnostic: bo
             package = _drop_slot_issues(package, set(getattr(bid.part, "_structural_slot_issues", ())))
             package = _review_after_page_refs(package, bid.part._resolved_review_index_cells | bid.part._quotation_slot_cells,
                                               performance_slots=bid.part._resolved_performance_slots,
-                                              self_check_slots=bid.part._resolved_self_check_slots)
+                                              self_check_slots=bid.part._resolved_self_check_slots,
+                                              mounted_index_slots=bid.part._resolved_mounted_index_slots)
             package, _ = project_prescribed_score_indexes(package, bid.part._prescribed_score_indexes)
             review_index = None
             documents = {"bid_docx": bid}
