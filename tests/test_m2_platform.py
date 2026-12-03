@@ -450,6 +450,41 @@ def test_owner_isolation_and_admin_read_only_access(web):
     assert admin.get(route + "/diagnostics").status_code == 200
 
 
+def test_project_list_reports_latest_run_separately_from_latest_publication(web):
+    db, engine, _, stage, app = web
+    user, client = _login(app, db)
+    _, admin = _login(app, db, "superadmin")
+    project = _project(client)
+
+    def assert_summary(expected_status, *, latest=None, run_status=None, published=None):
+        expected = {
+            "status": expected_status,
+            "latest_run_id": latest,
+            "latest_run_status": run_status,
+            "latest_run_pipeline": "automatic" if latest else None,
+            "latest_published_run_id": published,
+            "has_published_release": published is not None,
+        }
+        for actor in (client, admin):
+            row = next(row for row in _items(_view(actor, "/projects")) if row["project_id"] == project)
+            detail = _view(actor, f"/projects/{project}")
+            assert {key: row[key] for key in expected} == expected
+            assert {key: detail[key] for key in expected} == expected
+
+    assert_summary("without_runs")
+    first = _request_run(client, project, _fixture(stage, user["user_id"]))
+    assert_summary("with_runs", latest=first["run_id"], run_status="queued")
+    assert _worker(db, engine).run_once()
+    assert_summary("with_runs", latest=first["run_id"], run_status="succeeded", published=first["run_id"])
+
+    second = _request_run(client, project, _fixture(stage, user["user_id"]))
+    assert_summary("with_runs", latest=second["run_id"], run_status="queued", published=first["run_id"])
+    cancel = _command(client, _run_route(project, second["run_id"]) + "/cancel",
+                      {"expected_revision": second["revision"]})
+    assert cancel.status_code in (200, 202)
+    assert_summary("with_runs", latest=second["run_id"], run_status="cancelled", published=first["run_id"])
+
+
 def test_superadmin_pause_resume_and_project_crud(web):
     db, engine, _, stage, app = web
     user, admin = _login(app, db, "superadmin")

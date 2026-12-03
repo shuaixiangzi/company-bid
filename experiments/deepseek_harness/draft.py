@@ -337,16 +337,30 @@ def _cover_text(paragraph, block, style, project_title, *, compact_meta=False):
         _font(run, name=style.font_family, size=size, bold=bool(document_title or project_name))
 
 
+def _landscape_table(block):
+    return block["type"] in TABLE_BLOCKS and block.get("landscape") is True
+
+
+def _short_table_note(block):
+    return (block["type"] == "p" and not block.get("page_break_before")
+            and 0 < len(block["text"]) <= 260 and not REF.search(block["text"]))
+
+
 def _block_wants_landscape(blocks, index):
     block = blocks[index]
     kind = block["type"]
     if kind in TABLE_BLOCKS:
-        return block.get("landscape") is True
+        return _landscape_table(block)
     if kind == "heading":
-        j = index + 1
-        while j < len(blocks) and blocks[j]["type"] == "heading":
-            j += 1
-        return j < len(blocks) and blocks[j]["type"] in TABLE_BLOCKS and blocks[j].get("landscape") is True
+        next_index = index + 1
+        while next_index < len(blocks) and blocks[next_index]["type"] == "heading":
+            next_index += 1
+        if next_index < len(blocks) and _short_table_note(blocks[next_index]):
+            next_index += 1
+        return next_index < len(blocks) and _landscape_table(blocks[next_index])
+    if (kind == "p" and index > 0 and blocks[index - 1]["type"] == "heading"
+            and _short_table_note(block) and index + 1 < len(blocks)):
+        return _landscape_table(blocks[index + 1])
     return False
 
 
@@ -383,8 +397,15 @@ def _render(role,chapters,target,title,names=None):
     index=1
     landscape = False
     previous_break = None
+    previous_cover = False
     for key,blocks in chapters:
+        if not blocks:
+            continue
+        if (previous_cover and previous_break is None and blocks[0]["type"] != "break"
+                and not blocks[0].get("page_break_before")):
+            previous_break = d.add_page_break()
         cover_chapter = key == "cover"
+        previous_cover = cover_chapter
         toc_chapter = key == "toc" or any(b["type"] == "toc" for b in blocks)
         compact_cover_meta = cover_chapter and any(
             b["type"] == "p"
@@ -406,7 +427,7 @@ def _render(role,chapters,target,title,names=None):
                 d.add_page_break()
             p=_block(d,b,style,toc_heading=toc_heading)
             previous_break = p if kind == "break" else None
-            if kind == "heading" and wants_landscape:
+            if kind in {"heading", "p"} and wants_landscape:
                 p.paragraph_format.keep_with_next = True
             if cover_chapter and kind in TEXT_BLOCKS and not toc_heading:
                 _cover_text(p, b, style, title, compact_meta=compact_cover_meta)
@@ -508,11 +529,14 @@ def _review_release(manifest, docs, root, title):
 
 def _release_binding(title, docs, manifest):
     from company_bid import rendering
+    libraries = ("python-docx", "pdfplumber", "pypdf", "Pillow", "pypdfium2")
     if _is_semi_finished():
+        from company_bid.platform import tender_ocr
+
         files = [Path(__file__), Path(__file__).with_name("guardrail.py"),
                  Path(__file__).with_name("package_index.py"),
                  Path(__file__).with_name("knowledge.py"), Path(__file__).with_name("freeze_blind.py"),
-                 Path(rendering.__file__)]
+                 Path(rendering.__file__), Path(tender_ocr.__file__)]
         schema = "bid.semi-finished-release.v1"
     else:
         files = [Path(__file__), Path(__file__).with_name("claim_review.py"),
@@ -522,7 +546,7 @@ def _release_binding(title, docs, manifest):
     return {"schema": schema, "content_sha256": _digest([title, docs]),
             "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
             "code_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
-            "libraries": {name: installed_version(name) for name in ("python-docx", "pdfplumber", "pypdf", "Pillow")}}
+            "libraries": {name: installed_version(name) for name in libraries}}
 
 
 def _review_record(key):

@@ -2,6 +2,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import runpy
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -131,8 +132,9 @@ def test_sdk_tighter_frozen_limit_and_durable_single_intent(tmp_path, monkeypatc
         assert "COMPANY_BID_DEEPSEEK_API_KEY" not in options["env"]
         options["stdout_path"].write_text(json.dumps({
             "reconciled": True, "over_reservation": False, "completed_turn": True,
-            "estimated_cost_usd": 0.015, "provider_calls": 2,
-            "known_usage_calls": 1, "unknown_usage_calls": 1,
+            "estimated_cost_usd": 0.015, "maximum_admission_usd": 0.04, "provider_calls": 2,
+            "known_usage_calls": 2, "unknown_usage_calls": 0,
+            "unstarted_reservations": 0, "budget_stop_reason": None,
         }), encoding="utf-8")
         return 0
 
@@ -158,3 +160,117 @@ def test_sdk_tighter_frozen_limit_and_durable_single_intent(tmp_path, monkeypatc
                            runner.harness_dir(), {}, budget, lambda: None, time.monotonic() + 15)
     assert len(calls) == 2
     assert b"test-local-only" not in (store.run_dir(run_id) / "semi-finished-sdk-intent.private.json").read_bytes()
+
+
+@pytest.mark.parametrize("uncertain", [
+    {"unknown_usage_calls": 1},
+    {"unstarted_reservations": 1},
+    {"budget_stop_reason": "unknown_dispatched_usage"},
+    {"maximum_admission_usd": 0.201},
+])
+def test_sdk_aborts_before_publication_when_settlement_is_uncertain(tmp_path, monkeypatch, uncertain):
+    sdk = {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")}
+    store = LocalStore(tmp_path)
+    run_id = uuid4().hex
+    store.run_dir(run_id).mkdir(parents=True)
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=store), run_id=run_id,
+                          attempt_id="attempt-one", execution_config={"semi_finished_sdk": sdk})
+    work = tmp_path / "sdk-work"
+    work.mkdir()
+
+    def child(_command, **options):
+        if not options.get("gated"):
+            options["stdout_path"].write_text(json.dumps({
+                "reconciled": True, "over_reservation": False, "completed_turn": True,
+                "estimated_cost_usd": 0.015, "maximum_admission_usd": 0.04, "provider_calls": 2, "known_usage_calls": 2,
+                "unknown_usage_calls": 0, "unstarted_reservations": 0, "budget_stop_reason": None,
+                **uncertain,
+            }), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: sdk)
+    monkeypatch.setattr(runner, "run_process", child)
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_SDK_LEDGER_INVALID"):
+        runner._sdk_runner(ctx, work, {"path": "manifest.json"}, work / "draft", runner.harness_dir(),
+                           {}, RunBudget(), lambda: None, time.monotonic() + 15, credential="synthetic-only")
+    assert json.loads((work / "settlement.private.json").read_bytes()).items() >= uncertain.items()
+    assert json.loads((work / "settlement-conservative.private.json").read_bytes())["status"] == "run_ceiling_retained"
+
+
+@pytest.mark.parametrize(("sdk_matches", "max_calls", "error"), [
+    (False, 1, "SEMI_FINISHED_SDK_CONFIGURATION_CHANGED"),
+    (True, 0, "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED"),
+    (True, 1, "SEMI_FINISHED_SDK_CREDENTIAL_UNAVAILABLE"),
+])
+def test_sdk_preflight_stops_before_tender_freeze(tmp_path, monkeypatch, sdk_matches, max_calls, error):
+    sdk = {"node": "synthetic"}
+    config = {"platform_model_backend": "deepseek", "semi_finished_sdk": sdk if sdk_matches else {},
+              "platform_budget": RunBudget(max_model_calls=max_calls).as_dict()}
+    store = LocalStore(tmp_path)
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=store), execution_config=config)
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: sdk)
+    monkeypatch.delenv("COMPANY_BID_DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("COMPANY_BID_SEMI_FINISHED_KEY_FILE", raising=False)
+
+    def unexpected_freeze(*_args, **_kwargs):
+        pytest.fail("SDK preflight should run before any OCR dispatch")
+
+    monkeypatch.setattr(runner, "freeze_inputs", unexpected_freeze)
+    with pytest.raises(ProviderFailure, match=error):
+        runner.run_semi_finished(ctx, {})
+
+
+def test_frozen_sdk_configuration_validates_the_node_version_without_inherited_hooks(tmp_path, monkeypatch):
+    node = tmp_path / "node.exe"
+    node.write_bytes(b"fixture binary")
+    package = tmp_path / "sdk"
+    cli = package / "lib" / "bin.js"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("fixture", encoding="utf-8")
+    (package / "package.json").write_text(json.dumps({"name": "@deepseek-ai/dsh", "version": "0.2.2-rc.5"}),
+                                          encoding="utf-8")
+    monkeypatch.setenv("COMPANY_BID_SEMI_FINISHED_NODE", str(node))
+    monkeypatch.setenv("COMPANY_BID_SEMI_FINISHED_DSH_CLI", str(cli))
+    monkeypatch.setenv("NODE_OPTIONS", "--import=unexpected-preload.mjs")
+
+    versions = iter((b"v16.20.2\r\n", b"v24.23.0\r\n"))
+
+    def local_version(command, **options):
+        assert command == [str(node), "--version"]
+        assert "NODE_OPTIONS" not in options["env"]
+        assert options["timeout"] == 5
+        return SimpleNamespace(stdout=next(versions))
+
+    monkeypatch.setattr(runner.subprocess, "run", local_version)
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_SDK_CONFIGURATION_INVALID"):
+        runner.sdk_configuration()
+    assert runner.sdk_configuration()["node_sha256"] == sha256(node.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("reconciled", [True, False])
+def test_standalone_budgeted_sdk_authenticates_settlement_without_forwarding_credentials(tmp_path, monkeypatch, reconciled):
+    sdk = runpy.run_path(str(runner.harness_dir() / "runner/run_sdk.py"))
+    budget = tmp_path / "budget.json"
+    budget.write_text(json.dumps({"deadline": int((time.time() + 10) * 1000), "max_calls": 3,
+                                  "limit_nanos": 200_000_000}), encoding="utf-8")
+    summary = {"reconciled": reconciled, "budget_stop_reason": None, "over_reservation": False,
+               "completed_turn": True, "provider_calls": 1, "estimated_cost_usd": 0.001,
+               "maximum_admission_usd": 0.01}
+
+    def local_settlement(command, *, env, stdout, stderr, timeout):
+        assert Path(command[1]).name == "settle-platform.mjs" and Path(command[2]) == tmp_path
+        assert env == {"PATH": "fixture"}
+        assert stderr.name.endswith("settlement-stderr.private.log")
+        assert 0 < timeout <= 10
+        stdout.write(json.dumps(summary).encode())
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, "run", local_settlement)
+    args = SimpleNamespace(platform_budget=budget, node=tmp_path / "node.exe")
+    env = {"DEEPSEEK_API_KEY": "synthetic-only", "BID_PLATFORM_BUDGET": str(budget), "PATH": "fixture"}
+    if reconciled:
+        sdk["verify_platform_settlement"](args, tmp_path, env)
+    else:
+        with pytest.raises(RuntimeError, match="could not be authenticated"):
+            sdk["verify_platform_settlement"](args, tmp_path, env)
+    assert json.loads((tmp_path / "settlement.private.json").read_bytes()) == summary

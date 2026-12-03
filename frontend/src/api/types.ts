@@ -109,6 +109,7 @@ export interface CompanyArchiveSummary {
   };
   personnel: {
     total: number;
+    // Existing API key counts material presence from evidence roles. Dates have no verification here.
     with_recent_social_security: number;
   };
   archive_scope_note: string;
@@ -147,6 +148,11 @@ export interface ProjectSummary {
   revision: number;
   created_at: string;
   updated_at: string;
+  latest_run_id: string | null;
+  latest_run_status: RunStatus | null;
+  latest_run_pipeline: RunPipeline | null;
+  latest_published_run_id: string | null;
+  has_published_release: boolean;
 }
 
 export type InputPurpose = 'tender' | 'supplement';
@@ -162,6 +168,13 @@ export interface ProjectInputItem {
   sha256: string;
   size_bytes: number;
   media_type: string;
+}
+
+export interface TenderPageComposition {
+  total_pages: number;
+  native_text_pages: number;
+  image_only_pages_count: number;
+  cached_ocr_pages_count: number;
 }
 
 export interface TenderEmbeddedFile {

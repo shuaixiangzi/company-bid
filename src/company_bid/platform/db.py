@@ -29,9 +29,24 @@ _TOKEN = r"[A-Za-z0-9_.:-]{1,100}"
 _DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _MAX_AUTO_RETRIES = 2
 _PROJECT = """
-    SELECT p.*, CASE WHEN EXISTS (SELECT 1 FROM generation_runs r WHERE r.project_id = p.project_id)
-                    THEN 'with_runs' ELSE 'without_runs' END AS status
+    SELECT p.*, CASE WHEN latest.run_id IS NOT NULL THEN 'with_runs' ELSE 'without_runs' END AS status,
+           latest.run_id AS latest_run_id, latest.status AS latest_run_status,
+           latest.pipeline AS latest_run_pipeline, published.run_id AS latest_published_run_id,
+           published.run_id IS NOT NULL AS has_published_release
     FROM projects p
+    LEFT JOIN LATERAL (
+        SELECT r.run_id, j.status, r.pipeline
+        FROM generation_runs r JOIN jobs j USING (project_id, run_id)
+        WHERE r.project_id = p.project_id
+        ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1
+    ) latest ON true
+    LEFT JOIN LATERAL (
+        SELECT r.run_id
+        FROM generation_runs r JOIN jobs j USING (project_id, run_id)
+        WHERE r.project_id = p.project_id AND j.status = 'succeeded'
+          AND EXISTS (SELECT 1 FROM run_results d WHERE d.run_id = r.run_id AND d.role = 'bid_docx')
+        ORDER BY j.updated_at DESC, r.run_id DESC LIMIT 1
+    ) published ON true
 """
 _RUN = """
     SELECT r.run_id, r.project_id, r.parent_run_id, r.fork_from_node, r.config_hash,
@@ -305,7 +320,10 @@ class Database:
             row = connection.execute("INSERT INTO projects (project_id, owner_user_id, name) VALUES (%s, %s, %s) RETURNING *",
                                      (uuid4().hex, actor_id, _name(name))).fetchone()
             self._audit(connection, "project.created", actor_id=actor_id, project_id=row["project_id"])
-            return {**row, "status": "without_runs"}
+            return {
+                **row, "status": "without_runs", "latest_run_id": None, "latest_run_status": None,
+                "latest_run_pipeline": None, "latest_published_run_id": None, "has_published_release": False,
+            }
 
     def list_projects(self, actor_id):
         with self._transaction() as connection:
@@ -727,14 +745,28 @@ class Database:
             if row is None:
                 raise Conflict("Provider dispatch requires one unstarted reservation under the current lease.")
             if not simulated and self.run_transport_ceiling is not None:
-                used = connection.execute("""SELECT COALESCE(sum(
-                    COALESCE(known_usage_cost_estimate_usd, estimated_upper_usd)), 0) AS usd
-                    FROM provider_call_attempts WHERE run_id = %s AND simulated IS FALSE
-                    AND transport_started_at IS NOT NULL""", (claim.run_id,)).fetchone()["usd"]
-                if used > self.run_transport_ceiling:
+                if self._run_dispatched_usd(connection, claim.run_id) > self.run_transport_ceiling:
                     raise RunBudgetExceeded("RUN_BUDGET_ESTIMATED_USD")
             if not simulated and self.provider_ceiling is not None:
                 self._check_provider_ceiling(connection)
+
+    @staticmethod
+    def _run_dispatched_usd(connection, run_id):
+        return connection.execute("""SELECT
+            (SELECT COALESCE(sum(COALESCE(known_usage_cost_estimate_usd, estimated_upper_usd)), 0)
+             FROM provider_call_attempts WHERE run_id = %s AND simulated IS FALSE AND transport_started_at IS NOT NULL)
+            + (SELECT COALESCE(sum(COALESCE(settled_usd, reserved_usd)), 0)
+               FROM sdk_budget_reservations WHERE run_id = %s) AS usd""", (run_id, run_id)).fetchone()["usd"]
+
+    def semi_finished_ocr_dispatched(self, claim, run_id, call_id):
+        """Authenticate dispatch of an internal cache intent while holding the page lock."""
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            return connection.execute("""SELECT EXISTS (SELECT 1 FROM provider_call_attempts p
+                JOIN node_attempts n ON (n.run_id, n.attempt_id) = (p.run_id, p.node_attempt_id)
+                WHERE p.run_id = %s AND p.call_id = %s AND p.call_attempt = 1 AND p.call_kind = 'ocr'
+                  AND n.node_key = 'SEMI_FINISHED' AND p.transport_started_at IS NOT NULL) AS used""",
+                (_match(run_id, _IDENTITY), _match(call_id, _IDENTITY))).fetchone()["used"]
 
     def _check_provider_ceiling(self, connection):
         used = connection.execute("""SELECT
@@ -754,8 +786,10 @@ class Database:
             budget = RunBudget.from_dict(run["platform_budget"])
             if run["pipeline"] != "semi_finished_agent" or run["backend"] != "deepseek":
                 raise Conflict("Only the live SDK pipeline may reserve a generation budget.")
-            if (amount <= 0 or amount > min(Decimal("0.20"), budget.max_estimated_usd)
-                    or self.run_transport_ceiling is not None and amount > self.run_transport_ceiling):
+            run_ceiling = budget.max_estimated_usd
+            if self.run_transport_ceiling is not None:
+                run_ceiling = min(run_ceiling, self.run_transport_ceiling)
+            if amount <= 0 or amount > Decimal("0.20") or self._run_dispatched_usd(connection, claim.run_id) + amount > run_ceiling:
                 raise RunBudgetExceeded("RUN_BUDGET_ESTIMATED_USD")
             connection.execute("SELECT pg_advisory_xact_lock(1974162531, 3)")
             inserted = connection.execute("""INSERT INTO sdk_budget_reservations (run_id, reserved_usd)

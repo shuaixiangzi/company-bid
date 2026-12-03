@@ -11,28 +11,76 @@ export const nanos = 1_000_000_000;
 const inputPrice = 300;
 const cachedPrice = 6;
 const outputPrice = 1200;
-const contextLimit = 256_000;
+const localInputLimit = 256_000;
 const outputLimit = 32_768;
+const initialFrameAllowance = 4096;
+const extensionFrameAllowance = 2048;
+const imageAllowance = 1600;
 export const peakCost = usage => inputPrice * (usage.input_tokens + usage.cache_creation_input_tokens)
     + cachedPrice * usage.cache_read_input_tokens + outputPrice * usage.output_tokens;
+const inputTokens = usage => usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
 
-export function readRows(file) {
+export function exceedsReservation(usage, reservation) {
+    return inputTokens(usage) > reservation.input_bound || usage.output_tokens > reservation.max_output
+        || peakCost(usage) > reservation.reserved_nanos;
+}
+
+export function readRows(file, { complete = false } = {}) {
     if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).filter(Boolean).map(JSON.parse);
+    const content = fs.readFileSync(file, 'utf8');
+    if (complete && content && !content.endsWith('\n')) throw new Error('Incomplete final SDK ledger row');
+    return content.split('\n').slice(0, -1).filter(Boolean).map(JSON.parse);
 }
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-function measure(value) {
+export function pairCalls(wire, reservations) {
+    const started = new Map();
+    const terminals = new Map();
+    let mismatch = false;
+    for (const row of wire) {
+        if (row.phase === 'started') {
+            if (typeof row.call_id !== 'string' || !row.call_id || started.has(row.call_id)) mismatch = true;
+            started.set(row.call_id, row);
+        } else if (row.call_id) {
+            if (!started.has(row.call_id) || terminals.has(row.call_id)) mismatch = true;
+            terminals.set(row.call_id, row);
+        } else if (['blocked_unexpected_request', 'blocked_unexpected_destination'].includes(row.phase)) {
+            mismatch = true;
+        }
+    }
+    const starts = [...started.values()];
+    if (starts.length > reservations.length) mismatch = true;
+    const pairs = reservations.map((reservation, index) => {
+        const start = starts[index];
+        if (reservation.index !== index || !positive(reservation.input_bound) || reservation.input_bound > localInputLimit
+            || !positive(reservation.max_output) || reservation.max_output > outputLimit
+            || !Number.isSafeInteger(reservation.prior_peak_nanos) || reservation.prior_peak_nanos < 0
+            || reservation.reserved_nanos !== reservation.input_bound * inputPrice + reservation.max_output * outputPrice
+            || (start && reservation.max_output !== start.max_output_tokens)) mismatch = true;
+        return { reservation, start, end: start && terminals.get(start.call_id) };
+    });
+    return { pairs, started: starts.length, mismatch };
+}
+
+function measure(messages, body) {
     let images = 0;
-    const length = JSON.stringify(value, (_key, item) => {
-        if (item?.type !== 'image' || !item.source) return item;
+    function countImage(block) {
+        if (block?.type !== 'image' || !block.source) return block;
         images++;
-        const { data: _data, ...source } = item.source;
-        return { ...item, source };
-    }).length;
-    return length + images * 1600;
+        if (block.source.type !== 'base64' || typeof block.source.data !== 'string') return block;
+        const { data: _data, ...source } = block.source;
+        return { ...block, source };
+    }
+    const measuredMessages = messages.map(message => {
+        if (!Array.isArray(message?.content)) return message;
+        const content = message.content.map(block => block?.type === 'tool_result' && Array.isArray(block.content)
+            ? { ...block, content: block.content.map(countImage) } : countImage(block));
+        return { ...message, content };
+    });
+    const encoded = JSON.stringify(body ? { ...body, messages: measuredMessages } : measuredMessages);
+    return Buffer.byteLength(encoded, 'utf8') + images * imageAllowance;
 }
 
 function describe(body) {
@@ -41,17 +89,13 @@ function describe(body) {
 }
 
 function inputBound(body, current, previous) {
-    if (!previous) return Math.min(contextLimit, measure(body) + 4096);
-    let shared = 0;
-    const last = previous.description;
-    while (shared < last.messageHashes.length && last.messageHashes[shared] === current.messageHashes[shared]) shared++;
-    const { messages, max_tokens: _max, ...header } = body;
-    const changed = messages.slice(shared);
-    const delta = !shared || last.headerHash !== current.headerHash ? measure({ ...header, messages: changed })
-        : changed.length ? measure(changed) : 0;
-    const priorLength = previous.usage.input_tokens + previous.usage.cache_read_input_tokens
-        + previous.usage.cache_creation_input_tokens + previous.usage.output_tokens;
-    return Math.min(contextLimit, priorLength + delta + 2048);
+    const last = previous?.description;
+    if (!last || last.headerHash !== current.headerHash
+        || !last.messageHashes.every((hash, index) => hash === current.messageHashes[index])) {
+        return measure(body.messages, body) + initialFrameAllowance;
+    }
+    const added = body.messages.slice(last.messageHashes.length);
+    return inputTokens(previous.usage) + (added.length ? measure(added) : 0) + extensionFrameAllowance;
 }
 
 export function startPlatformMeter(config, ledger) {
@@ -76,39 +120,33 @@ export function startPlatformMeter(config, ledger) {
 
     async function account(reservations) {
         let wireRows;
-        let started;
-        let terminal;
-        for (let i = 0; i < 50; i++) {
+        let pairs;
+        for (;;) {
             wireRows = readRows(ledger);
-            started = wireRows.filter(row => row.phase === 'started');
-            terminal = new Map(wireRows.filter(row => row.call_id && row.phase !== 'started')
-                .map(row => [row.call_id, row]));
-            if (started.every(row => terminal.has(row.call_id))) break;
+            const matched = pairCalls(wireRows, reservations);
+            if (matched.mismatch) stop('reservation_reconciliation');
+            if (matched.started !== reservations.length) stop('reservation_without_dispatch');
+            pairs = matched.pairs;
+            if (pairs.every(({ end }) => end)) break;
+            if (Date.now() >= deadline) stop('in_flight_at_deadline');
             await delay(20);
-        }
-        if (started.length !== reservations.length || new Set(started.map(row => row.call_id)).size !== started.length) {
-            stop('reservation_reconciliation');
         }
         let trace = readRows(traceFile);
         let occupied = 0;
         let previous;
-        for (const [i, start] of started.entries()) {
-            const reservation = reservations[i];
-            if (!positive(reservation.reserved_nanos) || reservation.max_output !== start.max_output_tokens) {
-                stop('reservation_reconciliation');
-            }
-            const end = terminal.get(start.call_id);
+        for (const { reservation, end } of pairs) {
             let usage = settledUsage(end, trace, wireRows);
-            if (!usage && end?.phase === 'completed' && end.reader_interrupted === true) {
-                for (let wait = 0; wait < 20 && !usage; wait++) {
+            if (!usage && end.phase === 'completed' && end.reader_interrupted === true) {
+                for (let wait = 0; wait < 20 && !usage && Date.now() < deadline; wait++) {
                     await delay(50);
                     trace = readRows(traceFile);
                     usage = settledUsage(end, trace, wireRows);
                 }
             }
-            if (usage && peakCost(usage) > reservation.reserved_nanos) stop('usage_exceeds_reservation');
-            occupied += usage ? peakCost(usage) : reservation.reserved_nanos;
-            if (usage) previous = { usage, description: descriptions[i] };
+            if (!usage) stop('unknown_dispatched_usage');
+            if (exceedsReservation(usage, reservation)) stop('usage_exceeds_reservation');
+            occupied += peakCost(usage);
+            previous = { usage, description: descriptions[reservation.index] };
         }
         return { occupied, previous };
     }
@@ -128,6 +166,7 @@ export function startPlatformMeter(config, ledger) {
         const { occupied, previous } = await account(reservations);
         const description = describe(body);
         const bound = inputBound(body, description, previous);
+        if (bound > localInputLimit) stop('input_context_limit');
         const available = Math.floor((limit - occupied - bound * inputPrice) / outputPrice);
         if (available < 1) stop('cost_limit');
         if (Date.now() >= deadline) stop('wall_clock');

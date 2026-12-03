@@ -5,7 +5,7 @@ import { api, ApiError } from '@/api/client';
 import type { CompanyArchiveSummary, LibraryHealth, ProjectSummary } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
-import { formatTime, shortHash } from '@/utils/format';
+import { formatTime, RUN_STATUS_META, shortHash } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
 
 const router = useRouter();
@@ -19,7 +19,8 @@ const loading = ref(true);
 const loadError = ref('');
 const searchText = ref('');
 const ownerFilter = ref<'all' | 'mine'>('all');
-const statusFilter = ref<'all' | 'active' | 'draft'>('all');
+type ProjectStage = 'published' | 'in_progress' | 'draft' | 'attention';
+const statusFilter = ref<'all' | ProjectStage>('all');
 
 // New project modal
 const showCreateModal = ref(false);
@@ -39,8 +40,24 @@ const scopedProjects = computed(() =>
   projects.value.filter((item) => ownerFilter.value === 'all' || isMine(item)),
 );
 
-const activeCount = computed(() => scopedProjects.value.filter((p) => p.status === 'active').length);
-const draftCount = computed(() => scopedProjects.value.filter((p) => p.status !== 'active').length);
+function projectStage(project: ProjectSummary): ProjectStage {
+  if (project.has_published_release) return 'published';
+  if (!project.latest_run_id) return 'draft';
+  if (['queued', 'running', 'retry_wait'].includes(project.latest_run_status || '')) return 'in_progress';
+  return 'attention';
+}
+
+function projectBadge(project: ProjectSummary) {
+  if (project.has_published_release) return { label: '已有出稿版本', tone: 'success' };
+  if (!project.latest_run_id) return { label: '待上传制作', tone: 'muted' };
+  return (project.latest_run_status && RUN_STATUS_META[project.latest_run_status]) || { label: '状态待核', tone: 'muted' };
+}
+
+const stageCounts = computed(() => {
+  const counts = { published: 0, in_progress: 0, draft: 0, attention: 0 };
+  for (const project of scopedProjects.value) counts[projectStage(project)] += 1;
+  return counts;
+});
 const expiringCount = computed(() => {
   const c = libraryHealth.value?.counts;
   return c ? c.expired_active + c.expiring_30d_active : 0;
@@ -49,8 +66,7 @@ const expiringCount = computed(() => {
 const filteredProjects = computed(() => {
   const q = searchText.value.trim().toLowerCase();
   return scopedProjects.value.filter((item) => {
-    if (statusFilter.value === 'active' && item.status !== 'active') return false;
-    if (statusFilter.value === 'draft' && item.status === 'active') return false;
+    if (statusFilter.value !== 'all' && projectStage(item) !== statusFilter.value) return false;
     if (!q) return true;
     return item.name.toLowerCase().includes(q) || item.project_id.toLowerCase().includes(q);
   });
@@ -175,16 +191,16 @@ onMounted(loadProjects);
           <span class="badge badge-muted">账号隔离</span>
         </div>
         <div class="kpi-value num">{{ scopedProjects.length }}</div>
-        <div class="kpi-sub">待上传制作 {{ draftCount }} 个 · 已有版本 {{ activeCount }} 个</div>
+        <div class="kpi-sub">待上传制作 {{ stageCounts.draft }} 个 · 制作中 {{ stageCounts.in_progress }} 个</div>
       </div>
 
-      <div class="kpi-tile clickable" @click="statusFilter = 'active'">
+      <div class="kpi-tile clickable" @click="statusFilter = 'published'">
         <div class="kpi-label">
           <span>已有出稿版本</span>
           <span class="badge badge-success">不可变留档</span>
         </div>
-        <div class="kpi-value num" style="color: var(--success)">{{ activeCount }}</div>
-        <div class="kpi-sub">点击列表项目可直接查看交付两件套</div>
+        <div class="kpi-value num" style="color: var(--success)">{{ stageCounts.published }}</div>
+        <div class="kpi-sub">通过「最新交付」查看和下载已发布文件</div>
       </div>
 
       <div class="kpi-tile clickable" @click="router.push('/company')">
@@ -216,7 +232,7 @@ onMounted(loadProjects);
         </div>
         <div class="kpi-sub">
           <template v-if="archiveSummary">
-            人员近期社保覆盖 {{ archiveSummary.personnel.with_recent_social_security }}/{{ archiveSummary.personnel.total }}
+            含社保材料（日期待核） {{ archiveSummary.personnel.with_recent_social_security }}/{{ archiveSummary.personnel.total }}
           </template>
           <template v-else>30 天内到期及已过期证照提醒</template>
         </div>
@@ -243,10 +259,18 @@ onMounted(loadProjects);
             <button
               type="button"
               class="chip"
-              :class="{ active: statusFilter === 'active' }"
-              @click="statusFilter = 'active'"
+              :class="{ active: statusFilter === 'published' }"
+              @click="statusFilter = 'published'"
             >
-              已有版本（{{ activeCount }}）
+              已有出稿版本（{{ stageCounts.published }}）
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'in_progress' }"
+              @click="statusFilter = 'in_progress'"
+            >
+              制作中（{{ stageCounts.in_progress }}）
             </button>
             <button
               type="button"
@@ -254,7 +278,16 @@ onMounted(loadProjects);
               :class="{ active: statusFilter === 'draft' }"
               @click="statusFilter = 'draft'"
             >
-              待上传制作（{{ draftCount }}）
+              待上传制作（{{ stageCounts.draft }}）
+            </button>
+            <button
+              v-if="stageCounts.attention || statusFilter === 'attention'"
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'attention' }"
+              @click="statusFilter = 'attention'"
+            >
+              待处理（{{ stageCounts.attention }}）
             </button>
           </div>
 
@@ -331,9 +364,13 @@ onMounted(loadProjects);
                 </span>
               </td>
               <td>
-                <span class="badge" :class="item.status === 'active' ? 'badge-success' : 'badge-muted'">
-                  {{ item.status === 'active' ? '已有生成版本' : item.status === 'draft' ? '待上传制作' : item.status }}
+                <span class="badge" :class="`badge-${projectBadge(item).tone}`">
+                  {{ projectBadge(item).label }}
                 </span>
+                <div
+                  v-if="item.has_published_release && item.latest_run_status && item.latest_run_status !== 'succeeded'"
+                  class="subtle"
+                >最近制作 · {{ RUN_STATUS_META[item.latest_run_status]?.label || '状态待核' }}</div>
               </td>
               <td class="mono">v{{ item.revision }}</td>
               <td class="mono subtle" style="font-size: 12.5px">{{ formatTime(item.updated_at) }}</td>
@@ -341,6 +378,14 @@ onMounted(loadProjects);
                 <div style="display: inline-flex; gap: 6px; align-items: center">
                   <RouterLink :to="`/projects/${item.project_id}`" class="btn btn-soft btn-sm">
                     进入工作区
+                  </RouterLink>
+                  <RouterLink
+                    v-if="item.latest_run_id"
+                    :to="`/projects/${item.project_id}/runs/${item.latest_published_run_id || item.latest_run_id}`"
+                    :title="item.has_published_release ? '查看最近一次发布' : '查看最新任务进度'"
+                    class="btn btn-secondary btn-sm"
+                  >
+                    最新交付
                   </RouterLink>
                   <button
                     v-if="isMine(item)"
@@ -352,7 +397,7 @@ onMounted(loadProjects);
                     <Icon name="edit" :size="14" />
                   </button>
                   <button
-                    v-if="isMine(item) && item.status !== 'active'"
+                    v-if="isMine(item) && !item.latest_run_id"
                     type="button"
                     class="btn btn-ghost btn-sm"
                     title="删除空项目"

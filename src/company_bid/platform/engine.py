@@ -344,13 +344,16 @@ class Engine:
         store = StagingStore(self.store.root, self.db)
         if pipeline == "semi_finished_agent":
             from .quotas import RunBudget
+            from .tender_ocr import MAX_PAID_PAGES, OCR_CAP, ocr_configuration
 
             selected = backend or self.backend
             limit = RunBudget.from_environment()
             budget = RunBudget(max_model_calls=limit.max_model_calls if selected == "deepseek" else 0,
-                               max_ocr_pages=0,
-                               max_estimated_usd=min(limit.max_estimated_usd, Decimal("0.20")) if selected == "deepseek" else Decimal(0),
-                               max_execution_seconds=min(900, limit.max_execution_seconds))
+                               max_ocr_pages=min(limit.max_ocr_pages, MAX_PAID_PAGES) if selected == "deepseek" else 0,
+                               max_estimated_usd=min(limit.max_estimated_usd, Decimal("0.20") + OCR_CAP)
+                               if selected == "deepseek" else Decimal(0),
+                               max_execution_seconds=limit.max_execution_seconds if selected == "deepseek"
+                               else min(900, limit.max_execution_seconds))
             config = {"pipeline": pipeline, PLATFORM_BACKEND: selected, "platform_budget": budget.as_dict()}
             if selected == "deepseek":
                 if self.backend != "deepseek":
@@ -359,6 +362,7 @@ class Engine:
 
                 try:
                     config["semi_finished_sdk"] = sdk_configuration()
+                    config["semi_finished_ocr"] = ocr_configuration()
                 except ProviderFailure as exc:
                     raise Conflict("The official SDK is unavailable on this host.") from exc
         elif fixture:

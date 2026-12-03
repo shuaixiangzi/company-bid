@@ -59,6 +59,8 @@ _ERRORS = {
     "upload_corrupted": (422, "文件结构损坏或无法读取。请在原应用打开并重新导出后上传。"),
     "project_input_in_use": (409, "该原件已被生成版本冻结，须保留以供回查。"),
     "tender_attachment_duplicate": (409, "所选招标附件与另一份已选文件内容相同，请取消重复文件的勾选。"),
+    "tender_pdf_required": (422, "仅支持查看招标 PDF 的扫描页构成。"),
+    "tender_ocr_probe_failed": (409, "未能核对扫描页及其读取缓存，请检查受控存储。"),
     "embedded_inventory_invalid": (422, "PDF 内嵌附件的目录或文件流不完整，无法可靠盘点。请向招标人核对原件。"),
     "embedded_inventory_limit": (413, "PDF 内嵌附件的数量或解包体积超过处理上限。请索取独立原件。"),
     "embedded_inventory_unsupported_encoding": (422, "PDF 内嵌附件的文件流编码无法可靠解包。请索取独立原件。"),

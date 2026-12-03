@@ -194,11 +194,13 @@ def standalone_slot(db, kind: str, *, check=None):
 
 
 @contextmanager
-def work_slot(kind: str, *, ctx=None):
+def work_slot(kind: str, *, ctx=None, check=None):
     executor = getattr(ctx, "executor", None)
     quota = getattr(getattr(executor, "store", None), "quota", None)
     if quota is None:
+        if check is not None:
+            check()
         yield Slot()
     else:
-        with _acquire(quota.db, kind, quota=quota) as slot:
+        with _acquire(quota.db, kind, quota=quota, check=check) as slot:
             yield slot

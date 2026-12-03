@@ -862,7 +862,7 @@ onMounted(loadAll);
             </div>
             <div class="kpi-value mono">{{ archiveSummary.personnel.total }}</div>
             <div class="kpi-sub">
-              含近期社保
+              含社保材料（日期待核）
               <strong class="mono" style="color: var(--success)">
                 {{ archiveSummary.personnel.with_recent_social_security }} / {{ archiveSummary.personnel.total }}
               </strong>

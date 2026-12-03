@@ -9,8 +9,13 @@ import re
 from tempfile import TemporaryDirectory
 
 from company_bid.intake import IntakeManifest
+from company_bid.provider import ProviderFailure
 from docx import Document
-import pdfplumber
+
+if __package__:
+    from .knowledge import tender_ocr_by_source, verify_tender_pdf
+else:
+    from knowledge import tender_ocr_by_source, verify_tender_pdf
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -183,19 +188,24 @@ def build(args):
     if company["pdf"]["sha256"] == args.pdf_sha256:
         raise ValueError("Use a different official tender for the blind snapshot.")
     evidence, groups, facts, ocr, excluded = select_company(args, company)
-    with pdfplumber.open(pdf) as document:
-        pages = len(document.pages)
-        native_pages = sum(bool((page.extract_text() or "").strip()) for page in document.pages)
-    if not native_pages:
-        raise ValueError("No native text was readable. This builder accepts native PDF tenders.")
+    source_id = "tender-" + args.pdf_sha256[:24]
+    pdf_row = {"source_id": source_id, "title": pdf.name, "path": str(pdf), "sha256": args.pdf_sha256}
+    if bool(args.tender_ocr) != bool(args.tender_ocr_sha256):
+        raise ValueError("Tender OCR requires a certified records file and its SHA-256.")
+    tender_ocr = (read_binding({"path": args.tender_ocr, "sha256": args.tender_ocr_sha256})
+                  if args.tender_ocr else [])
+    scan_pages = tender_ocr_by_source(tender_ocr, {source_id: pdf_row})[source_id]
+    readings = verify_tender_pdf(pdf_row, pdf.read_bytes(), scan_pages)
+    pages = len(readings)
+    native_pages = sum(bool(text.strip()) for text in readings)
+    if not native_pages and not scan_pages:
+        raise ValueError("No native text or certified official OCR was readable.")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=target.parent, prefix="tender-freeze-") as work:
         temp = Path(work)
         stage = temp / "snapshot"
         stage.mkdir()
-        source_id = "tender-" + args.pdf_sha256[:24]
-        pdf_row = {"source_id": source_id, "title": pdf.name, "path": str(pdf), "sha256": args.pdf_sha256}
         docx_rows = []
         child_digests = set(args.embedded_docx_sha256)
         if child_digests:
@@ -229,6 +239,8 @@ def build(args):
             return {"path": str(target / name), "sha256": hashlib.sha256(blob).hexdigest()}
 
         additional = {}
+        if scan_pages:
+            additional["tender_ocr"] = persist("tender-ocr.private.local.json", tender_ocr)
         decisions = []
         if bool(args.project_decisions) != bool(args.project_decisions_sha256):
             raise ValueError("Project decisions require their original file and SHA-256.")
@@ -262,6 +274,7 @@ def build(args):
         })
         receipt = {"manifest_sha256": manifest["sha256"], "company_snapshot_sha256": checksum(args.company_manifest),
                    "tender_sha256": args.pdf_sha256, "physical_pdf_pages": pages, "pages_with_native_text": native_pages,
+                   "pages_with_certified_ocr": len(scan_pages),
                    "official_docx": len(docx_rows), "company_groups": len(groups), "company_images": len(evidence),
                    "public_facts": len(facts), "company_ocr_existing": len(ocr), "excluded_company_images": excluded,
                    "explicit_project_decisions": len(decisions)}
@@ -278,6 +291,8 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--pdf", type=Path, required=True)
     cli.add_argument("--pdf-sha256", type=sha256, required=True)
+    cli.add_argument("--tender-ocr", type=Path, help="Certified official OCR records for scanned pages of this tender.")
+    cli.add_argument("--tender-ocr-sha256", type=sha256)
     cli.add_argument("--embedded-docx-sha256", type=sha256, action="append", default=[])
     cli.add_argument("--official-docx", nargs=2, metavar=("PATH", "SHA256"), action="append", default=[])
     cli.add_argument("--company-manifest", type=Path, required=True)
@@ -298,7 +313,7 @@ def main():
     args = cli.parse_args()
     try:
         build(args)
-    except (ValueError, OSError, KeyError) as exc:
+    except (ValueError, OSError, KeyError, ProviderFailure) as exc:
         raise SystemExit(str(exc)) from None
 
 

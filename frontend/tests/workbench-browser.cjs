@@ -51,6 +51,11 @@ async function project(page, name) {
   const { result: created } = await watchPost(page, '/projects', () => page.getByRole('button', { name: '创建并进入工作区' }).click());
   await page.waitForURL(projectPattern);
   assert.equal(new URL(page.url()).pathname, '/app/projects/' + created.project_id);
+  const backend = page.getByLabel('执行方式');
+  await backend.waitFor();
+  assert.equal(await backend.inputValue(), 'deepseek');
+  await backend.selectOption('offline');
+  assert.equal(await backend.inputValue(), 'offline');
   await page.locator('input[name="pipeline"][value="automatic"]').check();
   return '/projects/' + created.project_id;
 }
@@ -274,6 +279,16 @@ async function main() {
         result.automatic.main_input = autoMain;
         result.automatic.supplement_selection = { default_unchecked: 2, included: selected, excluded: ignored };
         result.checkpoints.push('full_automatic_generation');
+        await page.goto(base + '/app/projects');
+        const projectRow = page.getByRole('row').filter({ hasText: '离线验收·全自动制作' });
+        await projectRow.getByText('已有出稿版本', { exact: true }).waitFor();
+        assert.doesNotMatch(await projectRow.innerText(), /with_runs|without_runs/);
+        const latest = projectRow.getByRole('link', { name: '最新交付', exact: true });
+        assert.equal(await latest.getAttribute('href'), '/app' + autoRun.runRoute);
+        await latest.click();
+        await page.waitForURL(base + '/app' + autoRun.runRoute);
+        await page.getByRole('heading', { name: 'L1 经办人必办总览预览' }).waitFor();
+        result.checkpoints.push('latest_release_from_workspace_list');
       }
 
       const review = await project(page, '离线验收·写标前核对');

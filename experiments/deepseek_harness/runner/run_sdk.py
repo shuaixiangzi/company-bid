@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -220,6 +221,33 @@ def runtime_environment(args, run_dir, api_key):
     return env
 
 
+def verify_platform_settlement(args, run_dir, env):
+    budget = json.loads(args.platform_budget.read_text(encoding="utf-8"))
+    report = run_dir / "settlement.private.json"
+    stderr = run_dir / "settlement-stderr.private.log"
+    script = Path(__file__).with_name("settle-platform.mjs")
+    settlement_env = {name: value for name, value in env.items()
+                      if name not in ("DEEPSEEK_API_KEY", "BID_PLATFORM_BUDGET")}
+    timeout = min(10, budget["deadline"] / 1000 - time.time())
+    if timeout <= 0:
+        raise RuntimeError("Platform SDK deadline elapsed before settlement")
+    with report.open("xb") as output, stderr.open("xb") as errors:
+        try:
+            check = subprocess.run([str(args.node), str(script), str(run_dir)], env=settlement_env,
+                                   stdout=output, stderr=errors, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Platform SDK settlement timed out") from exc
+    summary = json.loads(report.read_text(encoding="utf-8")) if check.returncode == 0 else {}
+    if (not summary.get("reconciled") or summary.get("budget_stop_reason") or summary.get("over_reservation")
+            or not summary.get("completed_turn") or not 1 <= summary["provider_calls"] <= budget["max_calls"]):
+        raise RuntimeError("Platform SDK ledger or completed turn could not be authenticated")
+    estimated = Decimal(str(summary["estimated_cost_usd"]))
+    admission = Decimal(str(summary["maximum_admission_usd"]))
+    limit = Decimal(budget["limit_nanos"]) / 1_000_000_000
+    if (not estimated.is_finite() or not admission.is_finite() or not 0 <= estimated <= admission <= limit):
+        raise RuntimeError("Platform SDK ledger exceeded the configured budget")
+
+
 def run(args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,70}", args.session_id):
         raise ValueError("Invalid SDK session ID")
@@ -324,6 +352,8 @@ def run(args):
                 process.terminate()
                 process.wait(timeout=25)
             drain_stderr.join(timeout=10)
+    if platform_budget:
+        verify_platform_settlement(args, run_dir, env)
     print(f"SDK result: {sdk.turn_terminal or 'no_new_turn'}; evidence: {run_dir}", flush=True)
     return returncode or (1 if prompt and sdk.turn_terminal != "completed" else 0)
 

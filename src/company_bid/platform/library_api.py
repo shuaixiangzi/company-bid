@@ -13,6 +13,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationEr
 from starlette.concurrency import run_in_threadpool
 
 from ..models import Sha256
+from ..provider import ProviderFailure
 from .library_m3 import BatchMaterialStatusRequest, Library, MaterialPatch, MaterialWrite, ProfileWrite
 from .uploads import FILE_TYPES, LibraryProblem, stream_upload
 
@@ -135,6 +136,20 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     @router.get("/projects/{project_id}/inputs/{input_id}/embedded")
     def input_embedded(project_id: OpaqueId, input_id: OpaqueId, actor: dict = Depends(current_user)):
         return library.input_embedded(actor["user_id"], project_id, input_id)
+
+    @router.get("/projects/{project_id}/inputs/{input_id}/page-composition")
+    def input_page_composition(project_id: OpaqueId, input_id: OpaqueId, actor: dict = Depends(current_user)):
+        from .tender_ocr import probe_tender_pdf
+
+        row = library.get_input(actor["user_id"], project_id, input_id, purpose="tender")
+        if row["format"] != "pdf":
+            raise LibraryProblem("tender_pdf_required")
+        try:
+            return probe_tender_pdf({**row, "source_id": "tender-" + input_id}, library.store)
+        except ProviderFailure as exc:
+            if exc.code == "SEMI_FINISHED_TENDER_PDF_INVALID":
+                raise LibraryProblem("upload_corrupted") from exc
+            raise LibraryProblem("tender_ocr_probe_failed") from exc
 
     @router.get("/projects/{project_id}/inputs/{input_id}/embedded/{sha256}/download")
     def download_embedded(project_id: OpaqueId, input_id: OpaqueId, sha256: Sha256, actor: dict = Depends(current_user)):

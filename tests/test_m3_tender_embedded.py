@@ -7,6 +7,30 @@ from test_tender_embedded_pdf import _docx, _hash, _pdf_with_members
 from company_bid.storage import LocalStore
 
 
+def test_page_composition_authorizes_tender_and_verifies_source(m3_http):
+    db, root, (admin, owner, other), _, _ = m3_http
+    project = _project(owner)
+    upload = _ready(_upload(owner, project, "混合.pdf", _pdf(mixed=True)), 201)
+    supplement = _ready(_upload(owner, project, "补件.pdf", _pdf(), "supplement"), 201)
+    form = _ready(_upload(owner, project, "表式.docx", _docx("采购附表")), 201)
+
+    def route(item):
+        return f"/projects/{project}/inputs/{item['input_id']}/page-composition"
+
+    for user in (owner, admin):
+        assert _ready(user.get(route(upload))) == {
+            "total_pages": 2, "native_text_pages": 1,
+            "image_only_pages_count": 1, "cached_ocr_pages_count": 0,
+        }
+    assert other.get(route(upload)).status_code == 404
+    assert owner.get(route(supplement)).status_code == 404
+    assert owner.get(route(form)).status_code == 422
+    path = _sql(db, """SELECT a.path FROM project_inputs i JOIN artifacts a USING (artifact_id)
+                       WHERE i.input_id=%s""", (upload["input_id"],))[0]["path"]
+    LocalStore(root / "store").resolve(path).write_bytes(b"incomplete PDF")
+    assert _ready(owner.get(route(upload)), 409)["error"]["code"] == "source_integrity_failed"
+
+
 def test_m3_embedded_tender_roles_permissions_freezing_and_duplicate_sources(m3_http):
     db, root, (admin, member, stranger), worker, _ = m3_http
     project, other_project = _project(admin), _project(member)

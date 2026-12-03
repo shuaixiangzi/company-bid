@@ -124,7 +124,10 @@ def test_package_index_distinguishes_contract_stamp_from_acceptance_and_cross_li
     assert summary["performances"]["with_contract_stamp"] == 1  # G003 only; G004 only has acceptance!
     assert summary["performances"]["with_acceptance"] == 1
     assert summary["performances"]["with_invoice"] == 0
-    assert "示范" in summary["archive_scope_note"]
+    assert "2 份业绩和 1 名人员" in summary["archive_scope_note"]
+    assert "未命中的条件及所缺材料" in summary["archive_scope_note"]
+    summary_tool = next(tool for tool in knowledge.tool_specs() if tool["name"] == "bid_company_archive_summary")
+    assert all(term not in summary["archive_scope_note"] + summary_tool["description"] for term in ("示范库", "示范子集"))
 
     stamped = _kcall("bid_company_search_performances", require_contract_stamp=True)
     assert [it["group_id"] for it in stamped["items"]] == ["G003"]
@@ -177,7 +180,7 @@ def test_package_index_scales_to_1200_performances_and_50_personnel():
     build_ms = (time.monotonic() - t0) * 1000
     assert idx.summary()["performances"]["total"] == 1200
     assert idx.summary()["personnel"]["total"] == 50
-    assert "批量规模" in idx.summary()["archive_scope_note"]
+    assert "1200 份业绩和 50 名人员" in idx.summary()["archive_scope_note"]
 
     t1 = time.monotonic()
     res = idx.search_performances(query="恒电位仪 设备供货 Modbus", min_year=2023, min_amount_wan=50, require_contract_stamp=True, limit=10)
@@ -297,7 +300,7 @@ def test_clean_semi_finished_bid_publishes_two_docs_with_zero_false_positives(se
         {"type": "heading", "level": 1, "text": "待办与风险清单"},
         {"type": "table", "rows": [
             ["优先级", "事项", "说明"],
-            ["P0", "补齐业绩合同签章页与发票", "G004缺合同签署页与发票；当前受限于示范库范围，扩库后可补配"],
+            ["P0", "补齐业绩合同签章页与发票", "G004缺合同签署页与发票，待经办补齐"],
             ["P0", "人员社保与劳动合同", "张三缺近6个月社保与劳动合同，且人选待经办确认"],
             ["P0", "审计附注与审计机构执业证书", "G002未见财务报表附注及审计机构证照，须核补"],
             ["P3", "交货期澄清（8周 vs 3年）", "原件两处口径冲突，须发问询澄清后再填响应函"],
@@ -425,6 +428,32 @@ def test_directory_heading_has_bookmark_and_page_break_outside_outline(tmp_path,
     assert all(run.bold for run in title.runs if run.text)
     assert set(title._p.xpath(".//w:bookmarkStart/@w:name")) == {key, "contents_title"}
     assert next(p for p in paragraphs if p.text == "正文").style.name == "Heading 1"
+
+
+@pytest.mark.parametrize("boundary", ["implicit", "explicit_break", "explicit_flag", "cover_ends_with_break"])
+def test_cover_has_exactly_one_page_boundary_before_contents(tmp_path, boundary):
+    cover = [{"type": "title", "text": "投标文件"}, {"type": "p", "text": "响应人：待填写"}]
+    heading = {"type": "heading", "text": "目录"}
+    contents = [heading, {"type": "toc"}]
+    if boundary == "explicit_break":
+        contents.insert(0, {"type": "break"})
+    elif boundary == "explicit_flag":
+        heading["page_break_before"] = True
+    elif boundary == "cover_ends_with_break":
+        cover.append({"type": "break"})
+    target = tmp_path / "cover-page.docx"
+    draft._render("bid", [("cover", cover), ("toc", contents)], target, "测试")
+    paragraphs = Document(target).paragraphs
+    last_cover = next(i for i, p in enumerate(paragraphs) if p.text == "响应人：待填写")
+    contents_title = next(i for i, p in enumerate(paragraphs) if p.text == "目录")
+    boundaries = sum(len(p._p.xpath(".//w:br[@w:type='page']")) for p in paragraphs)
+    boundaries += sum(p.paragraph_format.page_break_before is True for p in paragraphs)
+    assert boundaries == 1
+    if boundary == "explicit_flag":
+        assert paragraphs[contents_title].paragraph_format.page_break_before is True
+    else:
+        assert len(paragraphs[last_cover + 1:contents_title]) == 1
+        assert paragraphs[last_cover + 1]._p.xpath(".//w:br[@w:type='page']")
 
 
 @pytest.mark.parametrize("text,statement,blocked", [
@@ -681,6 +710,11 @@ def test_business_prompt_requires_empty_forms_calibrated_reflow_and_ordered_atta
     assert "连续通读" in prompt and "暂估" in prompt and "否决" in prompt
     assert "或" in prompt and "近 6 个月" in prompt
     assert "示范库" not in prompt and "示范子集" not in prompt
+    formula = next(line for line in lines if "评审公式" in line)
+    assert all(term in formula for term in ("报价章", "待办与风险清单", "超限", "格式不符", "无效后果",
+                                            "严禁代算自评分", "含税金额", "税率", "不含税金额", "税额", "槽位"))
+    eligibility = next(line for line in lines if "合同履约义务" in line)
+    assert all(term in eligibility for term in ("开工或履约阶段", "劳动合同", "安全协议", "不得并入投标一票否决补件"))
 
 
 def test_guardrail_blocks_missing_veto_fixed_amount_and_clears_when_covered(semi_env, monkeypatch):
@@ -739,6 +773,28 @@ def test_landscape_table_pulls_adjacent_heading_into_landscape_section(tmp_path)
     assert body.index(doc.tables[0]._tbl) < body.index(by_text["附表二 试验检测仪器表"]._p) < body.index(doc.tables[1]._tbl) < breaks[1]
     assert by_text["附表一 拟投入设备表"].paragraph_format.keep_with_next is True
     assert by_text["附表二 试验检测仪器表"].paragraph_format.keep_with_next is True
+
+
+@pytest.mark.parametrize("length,page_break,grouped", [(260, False, True), (261, False, False), (24, True, False)])
+def test_landscape_table_pulls_in_only_an_adjacent_short_note(tmp_path, length, page_break, grouped):
+    text = "说" * length
+    blocks = [
+        {"type": "p", "text": "纵向正文"},
+        {"type": "heading", "text": "宽表标题"},
+        {"type": "p", "text": text, "page_break_before": page_break},
+        {"type": "table", "rows": _table_fixture(8), "landscape": True},
+    ]
+    target = tmp_path / "landscape-note.docx"
+    draft._render("bid", [("table_section", blocks)], target, "测试")
+    doc = Document(target)
+    assert [section.orientation for section in doc.sections] == [WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE]
+    body = list(doc.element.body)
+    boundary = next(i for i, child in enumerate(body) if child.xpath("./w:pPr/w:sectPr"))
+    paragraphs = {p.text: p for p in doc.paragraphs}
+    assert body.index(paragraphs["纵向正文"]._p) < boundary < body.index(doc.tables[0]._tbl)
+    for candidate in (paragraphs["宽表标题"], paragraphs[text]):
+        assert (body.index(candidate._p) > boundary) is grouped
+        assert (candidate.paragraph_format.keep_with_next is True) is grouped
 
 
 def test_cover_long_signature_line_uses_compact_15pt_songti(semi_env):

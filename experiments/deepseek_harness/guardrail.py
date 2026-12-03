@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v4"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v5"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
@@ -659,15 +659,12 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
     """Block publish when a tender page declares a veto-linked fixed/provisional amount absent from both docs."""
     if loaded_knowledge is None:
         return
-    page_texts = getattr(loaded_knowledge, "_page_texts", None) or []
-    if not page_texts:
-        return
 
     all_doc_text = "\n".join(text for _, _, _, text, _ in _iter_doc_texts(docs))
     covered_amounts = _extract_amount_canonicals(all_doc_text)
     first_bid_key = docs["bid"][0][0] if docs.get("bid") else "quote"
 
-    for page_no, raw_page in enumerate(page_texts, 1):
+    for source_id, page_no, raw_page in loaded_knowledge.tender_pages():
         page_text = _norm(raw_page)
         if not page_text:
             continue
@@ -709,18 +706,22 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
 
         missing = [display for canon, display in required_on_page if canon not in covered_amounts]
         if missing:
+            primary = source_id == loaded_knowledge.pdf_row["source_id"]
+            location = f"tender:page:{page_no}" if primary else f"tender:{source_id}:page:{page_no}"
+            source_label = "招标原件" if primary else f"招标附件（{source_id}）"
+            source_arg = "" if primary else f", source_id={source_id!r}"
             findings.append({
                 "doc": "bid",
                 "key": first_bid_key,
-                "location": f"tender:page:{page_no}",
+                "location": location,
                 "rule": "missing_mandatory_fixed_amount",
                 "matched": ", ".join(missing[:4]),
                 "issue": (
-                    f"招标原件物理第 {page_no} 页载有与否决/不得更改条款关联的固定或暂估金额"
+                    f"{source_label}物理第 {page_no} 页载有与否决/不得更改条款关联的固定或暂估金额"
                     f"（{'、'.join(missing[:4])}），但《投标文件》与《待办与风险清单》均未列出该金额。"
                 ),
                 "action": (
-                    f"请调用 bid_tender_page(page={page_no}) 核读该页全部内容及前后报价表，"
+                    f"请调用 bid_tender_page(page={page_no}{source_arg}) 核读该页全部内容及前后报价表，"
                     "在《投标文件》报价章保留对应固定/暂估金额及独立填报槽，并在《待办与风险清单》P0/P1 明列提醒。"
                 ),
             })
@@ -728,23 +729,30 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
 
 def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     """Run deterministic zero-cost guardrail checks on semi-finished business docs."""
+    if __package__:
+        from . import knowledge
+    else:
+        import knowledge
+
+    findings: list[dict] = []
     loaded_knowledge = None
     tender_compact = ""
     auth_compact = ""
     authorizations = []
     try:
-        if __package__:
-            from . import knowledge
-        else:
-            import knowledge
-        loaded_knowledge = knowledge._knowledge()
-        tender_compact = _compact("\n".join(loaded_knowledge._page_texts))
+        loaded_knowledge = knowledge._knowledge(manifest_path)
+        tender_compact = _compact("\n".join(text for _, _, text in loaded_knowledge.tender_pages()))
         authorizations = loaded_knowledge.authorizations
         auth_compact = _compact("\n".join(a.get("statement", "") for a in authorizations))
     except Exception:
         loaded_knowledge = None
+        first_key = docs["bid"][0][0] if docs.get("bid") else "cover"
+        findings.append({
+            "doc": "bid", "key": first_key, "location": "tender:manifest", "rule": "tender_source_unavailable",
+            "issue": "招标原件及认证转录读取失败，本次无法核对来源。",
+            "action": "请检查冻结来源清单、原件完整性及扫描页 OCR 记录后重新核验。",
+        })
 
-    findings: list[dict] = []
     _check_toc_and_bookmarks(docs, findings)
     _check_performance_sequence(docs, findings)
     _check_performance_attachment_order(docs, loaded_knowledge, findings)

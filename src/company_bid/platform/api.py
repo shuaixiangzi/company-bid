@@ -183,7 +183,10 @@ def _public_fields(row: dict, *fields: str) -> dict:
 
 
 def _project_view(row: dict) -> dict:
-    return _public_fields(row, "project_id", "owner_user_id", "name", "status", "revision", "created_at", "updated_at")
+    return _public_fields(
+        row, "project_id", "owner_user_id", "name", "status", "revision", "created_at", "updated_at",
+        "latest_run_id", "latest_run_status", "latest_run_pipeline", "latest_published_run_id", "has_published_release",
+    )
 
 
 def _run_view(row: dict) -> dict:

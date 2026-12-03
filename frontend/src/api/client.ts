@@ -20,6 +20,7 @@ import type {
   SemiFinishedBackend,
   TenderEmbeddedFile,
   TenderEmbeddedSelection,
+  TenderPageComposition,
 } from './types';
 
 export class ApiError extends Error {
@@ -268,6 +269,9 @@ export const api = {
   },
   listProjectInputs(projectId: string): Promise<ProjectInputItem[]> {
     return request<ProjectInputItem[]>(`/projects/${projectId}/inputs`);
+  },
+  getTenderPageComposition(projectId: string, inputId: string, signal: AbortSignal): Promise<TenderPageComposition> {
+    return request<TenderPageComposition>(`/projects/${projectId}/inputs/${inputId}/page-composition`, { signal });
   },
   listTenderEmbeddedFiles(
     projectId: string,

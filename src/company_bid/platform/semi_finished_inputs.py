@@ -7,7 +7,6 @@ from hashlib import file_digest, sha256
 import importlib
 import os
 from pathlib import Path
-import re
 
 from ..evidence import prepare_evidence
 from ..intake import IntakeManifest
@@ -15,6 +14,7 @@ from ..provider import ProviderFailure
 from ..storage import _sync_directory, json_bytes
 from .pdf_embedded import embedded_files
 from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
+from .tender_ocr import pdf_pages, read_tender_pdf
 from .uploads import CHUNK_BYTES, FILE_TYPES
 
 
@@ -137,41 +137,17 @@ def _embedded_tenders(pdfs, sources, selected, work, guard):
 
 
 def _native_pdf_check(row, guard):
-    import pypdfium2
-    from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
-
-    unread = []
-    read = 0
-    try:
-        with pypdfium2.PdfDocument(row["path"]) as pdf:
-            for index in range(len(pdf)):
-                guard()
-                page = pdf[index]
-                try:
-                    text_page = page.get_textpage()
-                    try:
-                        text = text_page.get_text_bounded().strip()
-                    finally:
-                        text_page.close()
-                    if text and not re.fullmatch(r"[\d\s第页/—\-]+", text):
-                        read += 1
-                        continue
-                    width, height = page.get_size()
-                    for image in page.get_objects(filter=[FPDF_PAGEOBJ_IMAGE]):
-                        left, bottom, right, top = image.get_bounds()
-                        if (right - left) * (top - bottom) >= 0.20 * width * height:
-                            unread.append(index + 1)
-                            break
-                finally:
-                    page.close()
-    except (OSError, ValueError, pypdfium2.PdfiumError):
-        raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID") from None
-    return {"source_id": row["source_id"], "source_sha256": row["sha256"], "native_text_pages": read,
-            "image_only_pages": unread}
+    with pdf_pages(row["path"], guard, render=False) as (total, pages):
+        pages = list(pages)
+    return {"source_id": row["source_id"], "source_sha256": row["sha256"], "total_pages": total,
+            "native_text_pages": sum(page.has_native_text for page in pages),
+            "image_only_pages": [page.number for page in pages if page.image_only]}
 
 
-def freeze_inputs(ctx, data, work, guard):
+def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None):
     root = ctx.executor.store.root
+    if backend is None:
+        backend = ctx.execution_config.get("platform_model_backend", "offline")
     intake = IntakeManifest.model_validate(data["manifest"]).model_dump(mode="json")
     roles = intake["source_roles"]
     source_ids = {s["source_id"]: s for s in intake["sources"]}
@@ -202,13 +178,12 @@ def freeze_inputs(ctx, data, work, guard):
     origins = [TenderEmbeddedOrigin.model_validate(item) for item in data.get(ORIGINS_KEY, [])]
     for row in _embedded_tenders(tender, sources, origins, work, guard):
         (tender if Path(row["path"]).suffix == ".pdf" else docx).append(row)
+    scans, readings = [], []
     for row in tender:
-        if row["role"] == "tender":
-            guard()
-            reading = _native_pdf_check(row, guard)
-            if not reading["native_text_pages"] or reading["image_only_pages"]:
-                ctx.capture("semi-finished-native-pdf", reading, partial=True)
-                raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
+        guard()
+        records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential)
+        scans.extend(records)
+        readings.append(reading)
 
     attachments = list(intake["attachments"])
     selections = [item for item in intake["evidence_selections"]
@@ -237,6 +212,9 @@ def freeze_inputs(ctx, data, work, guard):
                 "unread_supplements": unread_supplements,
                 "company": intake["company"], "facts": write_json_binding(work, "facts.private.json", facts),
                 "ocr": write_json_binding(work, "ocr.private.json", [])}
+    if scans:
+        manifest["tender_ocr"] = write_json_binding(work, "tender-ocr.private.json",
+            sorted(scans, key=lambda item: (item["source_id"], item["page"])))
     if overlay:
         manifest["verified_cards"] = write_json_binding(work, "verified-cards.private.json", {"cards": overlay})
     if decision := data.get("platform_project_decisions"):
@@ -249,4 +227,10 @@ def freeze_inputs(ctx, data, work, guard):
             **write_binding(work, "project-decisions-original.private.json", raw)}
         manifest["authorizations"] = write_json_binding(work, "project-decisions.private.json", authorizations)
     binding = write_json_binding(work, "manifest.private.local.json", manifest)
-    return binding, intake["project"]["name"]
+    ocr_summary = {key: sum(reading[key] for reading in readings) for key in (
+        "ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits")}
+    capture = ctx.capture("semi-finished-tender-ocr-summary", {"manifest_sha256": binding["sha256"],
+                          "sources": readings, **ocr_summary})
+    if scans and capture["status"] != "captured":
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_DIAGNOSTICS_REQUIRED")
+    return binding, intake["project"]["name"], ocr_summary

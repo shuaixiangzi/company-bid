@@ -408,10 +408,8 @@ class PackageIndex:
         pers_with_ss = sum(1 for p in self.personnel if p["has_recent_social_security"])
         pers_with_labor = sum(1 for p in self.personnel if p["has_labor_contract"])
         scope_note = (
-            "当前档案库仅含已授权导入的示范子集；若未命中符合本标全部条件的业绩、发票或人员，"
-            "请在《待办与风险清单》注明“当前受限于已入库示范资料范围，扩充公司全量业绩与人员库后可自动补配”。"
-            if len(self.performances) <= 30 else
-            "当前档案库已载入批量规模资料；检索时优先用结构化硬条件筛选并结合原图核验。"
+            f"当前已入库档案收录 {len(self.performances)} 份业绩和 {len(self.personnel)} 名人员。"
+            "请按本标条件筛选并核对原件，在《待办与风险清单》写明未命中的条件及所缺材料。"
         )
         return {
             "schema_version": CARD_SCHEMA_VERSION,

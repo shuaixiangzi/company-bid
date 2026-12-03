@@ -36,6 +36,8 @@ _PAGING = {"offset": _INT, "limit": {**_POS, "maximum": 25}}
 _CROP = {"type": "array", "minItems": 4, "maxItems": 4,
          "items": {"type": "number", "minimum": 0, "maximum": 1},
          "description": "[left,top,right,bottom], fractions of displayed page or photo, origin top left."}
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_OFFICIAL_OCR = "deepseek_official_ocr"
 
 
 def _images_enabled():
@@ -53,7 +55,7 @@ def tool_specs() -> list[dict]:
          {"scope": _enum("all", "tender", "company"), **_PAGING}, ()),
         ("bid_tender_search", "搜索招标 PDF 原生文字、官方 OCR 转录及内嵌 DOCX 原文，返回物理页/块和短摘录。可用原词或空格分隔多个词。",
          {"query": _STRING, "scope": _enum("all", "pdf", "docx"), **_PAGING}, ("query",)),
-        ("bid_tender_page", "按从 1 起的物理页查看原生文字、原生表网格或渲染图。tables 枚举表；table 读指定表（每页从 1 起，行列从 0 起）；image 可用归一化坐标裁剪。" + image_note,
+        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源。tables 枚举原生表；table 读指定表（每页从 1 起，行列从 0 起）；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
          {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
           "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
         ("bid_tender_docx", "查看官方随附 DOCX 的原序块和原生表。block 从 1 起；行列编号从 0 起。省略 source_id 默认首份 DOCX。",
@@ -68,7 +70,7 @@ def tool_specs() -> list[dict]:
           "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
         ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
-        ("bid_company_archive_summary", "查看冻结公司档案库总体规模、分类数量、含合同签章页/发票/验收单的业绩统计及示范库范围说明。",
+        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量，以及含合同签章页、发票或验收单的业绩数量。",
          {}, ()),
         ("bid_company_search_performances", "按年份、金额、必备证明页（合同签章页/发票/验收单/中标通知书）硬过滤并结合关键词混合排序检索公司业绩套包（适配千份级档案库），返回套包卡片、页角色映射与已知缺口。",
          {"query": _STRING, "min_year": _INT, "max_year": _INT, "min_amount_wan": _NUM,
@@ -100,6 +102,51 @@ def _bytes(row):
 
 def _json_bytes(row):
     return json.loads(_bytes(row).decode("utf-8-sig"))
+
+
+def tender_ocr_by_source(rows, pdf_sources):
+    """Index hash-bound OCR attestations by their frozen source and physical page."""
+    if not isinstance(rows, list):
+        raise EvidenceError("冻结招标 OCR 清单必须是页记录列表。")
+    indexed = {key: {} for key in pdf_sources}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(source_id := row.get("source_id"), str):
+            raise EvidenceError("冻结招标 OCR 记录格式无效。")
+        pdf = pdf_sources.get(source_id)
+        if (pdf is None or row.get("source_sha256") != pdf["sha256"]
+                or row.get("reading_source") != _OFFICIAL_OCR
+                or any(not isinstance(row.get(key), str) or not _SHA256.fullmatch(row[key]) for key in
+                       ("source_sha256", "rendered_png_sha256", "engine_fingerprint_sha256", "response_sha256"))
+                or not isinstance(row.get("text"), str) or not row["text"].strip()):
+            raise EvidenceError("冻结招标 OCR 记录缺少有效转录或与采购原件绑定不符。")
+        page = row.get("page")
+        if type(page) is not int or page < 1 or page in indexed[source_id]:
+            raise EvidenceError("冻结招标 OCR 物理页号无效或重复。")
+        indexed[source_id][page] = row
+    return indexed
+
+
+def verify_tender_pdf(pdf, data, ocr_pages):
+    """Verify scan coverage and reproduction of each authenticated page image."""
+    from company_bid.platform.tender_ocr import pdf_pages
+    from company_bid.provider import ProviderFailure
+
+    required = pdf.get("role", "tender") == "tender"
+    ordinary_texts = []
+    try:
+        with pdf_pages(data, lambda: None, render=set(ocr_pages)) as (total, pages):
+            if any(page > total for page in ocr_pages):
+                raise EvidenceError("冻结招标 OCR 物理页超出原件范围。")
+            for page in pages:
+                row = ocr_pages.get(page.number)
+                if required and page.image_only and row is None:
+                    raise EvidenceError(f"招标扫描原件物理第 {page.number} 页缺少已认证的官方 OCR 转录。")
+                if row is not None and (page.png is None or hashlib.sha256(page.png).hexdigest() != row["rendered_png_sha256"]):
+                    raise EvidenceError(f"冻结招标 OCR 物理第 {page.number} 页与原件渲染图不符。")
+                ordinary_texts.append("" if page.image_only else page.native_text)
+    except ProviderFailure:
+        raise EvidenceError("冻结采购 PDF 无法读取。") from None
+    return ordinary_texts
 
 
 def _by_id(rows, key):
@@ -279,9 +326,10 @@ class Knowledge:
             self.pdf = self.pdf_data[self.pdf_row["source_id"]]
             self.docx_bytes = {key: _bytes(row) for key, row in self.docx_rows.items()}
             self.docx_blocks = {key: self._docx_blocks(data) for key, data in self.docx_bytes.items()}
-            self._page_texts = self._native_pages()
-            self.pdf_texts = {key: self._page_texts if key == self.pdf_row["source_id"] else self._native_pages(data)
-                              for key, data in self.pdf_data.items()}
+            rows = _json_bytes(manifest["tender_ocr"]) if "tender_ocr" in manifest else []
+            self.tender_ocr = tender_ocr_by_source(rows, self.pdf_rows)
+            self.pdf_texts = {key: self._read_pdf(key, data) for key, data in self.pdf_data.items()}
+            self._page_texts = self.pdf_texts[self.pdf_row["source_id"]]
             self._grids = {}
         except EvidenceError:
             raise
@@ -299,9 +347,23 @@ class Knowledge:
                 blocks.append({"type": "table", **_docx_table(Table(node, document))})
         return [{"block": index, **block} for index, block in enumerate(blocks, 1)]
 
-    def _native_pages(self, data=None):
-        with pdfplumber.open(io.BytesIO(self.pdf if data is None else data)) as document:
-            return [page.dedupe_chars().extract_text() or "" for page in document.pages]
+    def _read_pdf(self, source_id, data):
+        transcripts = self.tender_ocr[source_id]
+        native = verify_tender_pdf(self.pdf_rows[source_id], data, transcripts)
+        with pdfplumber.open(io.BytesIO(data)) as document:
+            if len(document.pages) != len(native):
+                raise EvidenceError("冻结采购 PDF 的物理页计数不一致。")
+            return [transcripts[number]["text"] if number in transcripts
+                    else (page.dedupe_chars().extract_text() or native[number - 1])
+                    for number, page in enumerate(document.pages, 1)]
+
+    def tender_pages(self):
+        for source_id, row in self.pdf_rows.items():
+            if row.get("role", "tender") != "tender":
+                continue
+            texts = self._page_texts if source_id == self.pdf_row["source_id"] else self.pdf_texts[source_id]
+            for page, text in enumerate(texts, 1):
+                yield source_id, page, text
 
     def _page(self, number, source_id=None):
         pages = _fetch(self.pdf_texts, source_id or self.pdf_row["source_id"], "采购 PDF")
@@ -426,7 +488,7 @@ class Knowledge:
     def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None, crop=None, source_id=None):
         source_id = source_id or self.pdf_row["source_id"]
         pdf = _fetch(self.pdf_rows, source_id, "采购 PDF")
-        native = self._page(page, source_id)
+        text = self._page(page, source_id)
         header = {"source_id": source_id, "source_sha256": pdf["sha256"], "page": page, **_public(pdf, "role")}
         if view == "image":
             if _images_enabled():
@@ -440,8 +502,13 @@ class Knowledge:
         if view == "table":
             grid = self.tender_table(page, table, source_id)
             return [_text_block({**header, "table": table, **self._grid_page(grid, rows_offset, limit or 12)})]
+        window = _text_window(text, text_offset, min(limit or 6000, 10000))
+        if transcript := self.tender_ocr[source_id].get(page):
+            provenance = _public(transcript, "rendered_png_sha256", "response_sha256")
+            return [_text_block({**header, "text_source": _OFFICIAL_OCR,
+                                 "ocr_transcription": {**provenance, **window}})]
         ocr = self._ocr(pdf["sha256"], page)
-        return [_text_block({**header, "native": _text_window(native, text_offset, min(limit or 6000, 10000)),
+        return [_text_block({**header, "text_source": "native", "native": window,
                              "ocr_unverified_transcription": [self._ocr_text(row, text_offset, limit) for row in ocr]})]
 
     @staticmethod
@@ -492,9 +559,14 @@ class Knowledge:
         hits = []
         if scope in {"all", "pdf"}:
             for source_id, texts in self.pdf_texts.items():
-                for page, native in enumerate(texts, 1):
-                    if (excerpt := _snippet(native, terms)) is not None:
-                        hits.append({"source_id": source_id, "page": page, "origin": "pdf_native", "excerpt": excerpt})
+                for page, text in enumerate(texts, 1):
+                    transcript = self.tender_ocr[source_id].get(page)
+                    if (excerpt := _snippet(text, terms)) is not None:
+                        hits.append({"source_id": source_id, "page": page,
+                                     "origin": "ocr_transcription" if transcript else "pdf_native",
+                                     "text_source": _OFFICIAL_OCR if transcript else "native", "excerpt": excerpt})
+                    if transcript:
+                        continue
                     for ocr in self._ocr(self.pdf_rows[source_id]["sha256"], page):
                         if (excerpt := _snippet(ocr["text"], terms)) is not None:
                             hits.append({"source_id": source_id, "page": page, "origin": "ocr_transcription",
@@ -581,8 +653,8 @@ def _loaded(manifest_path, manifest_sha256):
     return loaded
 
 
-def _knowledge():
-    path = os.environ.get("DSH_BID_MANIFEST")
+def _knowledge(manifest_path=None):
+    path = str(manifest_path) if manifest_path is not None else os.environ.get("DSH_BID_MANIFEST")
     if not path:
         raise EvidenceError("本次运行未配置冻结证据清单。")
     return _loaded(path, hashlib.sha256(Path(path).read_bytes()).hexdigest())

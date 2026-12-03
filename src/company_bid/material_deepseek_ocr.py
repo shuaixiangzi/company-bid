@@ -150,10 +150,11 @@ def _request_once(body, media, secret, timeout):
         connection.close()
 
 
-def _transport(body, media, secret, timeout):
+def _transport(body, media, secret, timeout, *, guard=None):
     """Hard deadline includes startup, DNS, upload, keepalive and body reads."""
     kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
               "shell": False, "close_fds": True}
+    job = None
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         startup = subprocess.STARTUPINFO()
@@ -162,14 +163,47 @@ def _transport(body, media, secret, timeout):
         kwargs["startupinfo"] = startup
     request = json_bytes({"body": base64.b64encode(body).decode("ascii"), "media": media,
                           "credential": secret, "timeout": timeout})
-    child = subprocess.Popen([sys.executable, "-m", "company_bid.material_deepseek_ocr", "--transport"], **kwargs)
+    child = None
+    deadline = time.monotonic() + timeout
     try:
-        output, _stderr = child.communicate(request, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        child.communicate()
+        if guard is not None:
+            guard()
+            if os.name == "nt":
+                from .platform.semi_finished_process import _WindowsJob
+
+                job = _WindowsJob()
+                kwargs["creationflags"] |= 0x00000004  # CREATE_SUSPENDED
+        child = subprocess.Popen([sys.executable, "-m", "company_bid.material_deepseek_ocr", "--transport"], **kwargs)
+        if job:
+            job.attach(child)
+            guard()
+            job.resume(child)
+        while True:
+            if guard is not None:
+                guard()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("official OCR transport", timeout)
+            try:
+                output, _stderr = child.communicate(request, timeout=min(0.20, remaining) if guard else remaining)
+                break
+            except subprocess.TimeoutExpired:
+                if guard is None:
+                    raise
+                request = None  # communicate retains partial input and output after a timed wait.
+    except BaseException as exc:
+        if job:
+            job.close()
+        if child is not None:
+            child.kill()
+            child.communicate()
+        if not isinstance(exc, subprocess.TimeoutExpired):
+            raise
         raise MaterialDeepSeekOCRFailure("MATERIAL_OCR_TIMEOUT_OUTCOME_UNKNOWN", details={"child_killed": True,
             "server_completion": "unknown", "automatic_retry": False}) from None
+    finally:
+        if job:
+            job.close()
     _require(child.returncode == 0 and len(output) <= (MAX_RESPONSE_BYTES + 1) * 2 + 8192,
              "MATERIAL_OCR_TRANSPORT_OUTCOME_UNKNOWN")
     try:
@@ -242,7 +276,9 @@ def parse_response(payload, *, width, height, image_sha256, identity, options, c
 
 
 def _capture(ctx, name, payload, secret=""):
-    _require(ctx.capture(name, redact_secret(payload, secret))["status"] == "captured", "MATERIAL_OCR_DIAGNOSTICS_REQUIRED")
+    record = ctx.capture(name, redact_secret(payload, secret))
+    _require(record["status"] == "captured", "MATERIAL_OCR_DIAGNOSTICS_REQUIRED")
+    return record.get("ref")
 
 
 def _failure(exc, fallback):
@@ -260,33 +296,63 @@ def _unique_json_object(pairs):
     return result
 
 
+def _record_raw_response(ctx, raw, secret, *, strict, name):
+    payload = None
+    if len(raw) <= MAX_RESPONSE_BYTES:
+        try:
+            payload = json.loads(raw.decode("utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()),
+                                 object_pairs_hook=_unique_json_object if strict else None)
+        except (ValueError, UnicodeError):
+            pass
+    # A JSON \u escape must not bypass literal credential redaction.
+    secret_echo = secret.encode("utf-8") in raw or payload is not None and secret in json_bytes(payload).decode("utf-8")
+    if b"\\u" in raw and payload is None:
+        # Strict parsing may fail on duplicates or truncation. Inspect the
+        # malformed wire's Unicode escapes before preserving its bytes.
+        decoded = raw.decode("utf-8", errors="replace")
+        unescaped = re.sub(r"\\u([a-fA-F0-9]{4})", lambda match: chr(int(match[1], 16)), decoded)
+        if secret in unescaped:
+            redacted = redact_secret(unescaped, secret).encode("utf-8", errors="backslashreplace")
+            return None, True, ctx.store_bytes(name, redacted)
+    captured_bytes = (json_bytes(redact_secret(payload, secret)) if payload is not None else
+                      redact_secret(raw.decode("utf-8", errors="replace"), secret).encode("utf-8")) if secret_echo else raw
+    return payload, secret_echo, ctx.store_bytes(name, captured_bytes)
+
+
 def recognize(ctx, *, image_path, image_sha256, identity, options, numeric_reference=None,
-              purchase_key=None, operation="material_ocr", validate_result=None):
+              purchase_key=None, operation="material_ocr", validate_result=None, reserve=None, guard=None,
+              credential=None):
     """One request, durable reservation and capture; errors always propagate."""
     from .platform.quotas import work_slot
 
     with work_slot("ocr", ctx=ctx) as slot:
         return _recognize(ctx, image_path, image_sha256, identity, options, numeric_reference,
-                          purchase_key, operation, validate_result, slot)
+                          purchase_key, operation, validate_result, slot, reserve, guard, credential)
 
 
 def _recognize(ctx, image_path, image_sha256, identity, options, numeric_reference,
-               purchase_key, operation, validate_result, slot):
+               purchase_key, operation, validate_result, slot, reserve, guard, credential):
     preflight = uuid.uuid4().hex
-    tender = operation == "tender_ocr"
-    base = {"provider": "deepseek_official_ocr", "operation": "tender_ocr" if tender else "material_ocr"}
+    semi_finished = operation == "semi_finished_tender_ocr"
+    tender = operation == "tender_ocr" or semi_finished
+    base = {"provider": "deepseek_official_ocr", "operation": operation if tender else "material_ocr"}
     secret = ""
     store = getattr(getattr(ctx, "executor", None), "store", None)
     adapter = getattr(store, "ocr_transport", None)
     try:
-        _require(tender and isinstance(purchase_key, str) and _SHA.fullmatch(purchase_key) and callable(validate_result)
-                 or operation == "material_ocr" and purchase_key is None and validate_result is None,
+        _require((tender and isinstance(purchase_key, str) and _SHA.fullmatch(purchase_key) and callable(validate_result)
+                  or operation == "material_ocr" and purchase_key is None and validate_result is None)
+                 and (semi_finished and callable(reserve) and callable(guard) or
+                      not semi_finished and reserve is None and guard is None and credential is None),
                  "MATERIAL_OCR_OPERATION_INVALID")
         config = _options(options, require_expected=True)
         fingerprint = engine_fingerprint(config)
         _require(isinstance(identity, dict) and len(json_bytes(identity)) <= 65536
                  and identity.get("image_sha256") == image_sha256, "MATERIAL_OCR_IDENTITY_INVALID")
-        secret = os.environ.get(config["auth_env"], "") if adapter is None else "platform-offline-test-credential"
+        if adapter is None:
+            secret = credential() if credential is not None else os.environ.get(config["auth_env"], "")
+        else:
+            secret = "platform-offline-test-credential"
         _require(15 < len(secret) < 512 and not any(c.isspace() for c in secret), "MATERIAL_OCR_CREDENTIAL_MISSING")
         _capture(ctx, "ocr-preflight-" + preflight, {"identity": identity, "options": config,
                  "image_sha256": image_sha256, "numeric_reference": numeric_reference}, secret)
@@ -301,8 +367,10 @@ def _recognize(ctx, image_path, image_sha256, identity, options, numeric_referen
                    "engine_fingerprint": fingerprint, "automatic_retry": False, "local_fallback": False}
         if tender:
             request.update(operation=operation, purchase_key=purchase_key)
-        _capture(ctx, "request-" + call_id, request, secret)
-        if tender:
+        request_ref = _capture(ctx, "request-" + call_id, request, secret)
+        if semi_finished:
+            reserve(call_id, request["body_sha256"])
+        elif tender:
             from .material_ocr_budget import reserve_tender_ocr
 
             reserve_tender_ocr(ctx, purchase_key, call_id, config, input_hash=request["body_sha256"])
@@ -327,29 +395,37 @@ def _recognize(ctx, image_path, image_sha256, identity, options, numeric_referen
         metadata.update(trace_id=format(context.trace_id, "032x"), span_id=format(context.span_id, "016x"))
         ctx.call_event("call.started", metadata)
         status, raw, payload, fee = None, None, None, None
+        raw_evidence = None
         try:
             try:
                 transport = _transport if adapter is None else adapter
                 kwargs = {} if adapter is None else {"identity": identity, "image": image, "width": width,
                                                      "height": height, "purpose": config["purpose"]}
-                status, headers, raw = slot.transport(call_id, 1, transport, body, media, secret,
+                if guard is not None:
+                    guard()
+                    if adapter is None:
+                        kwargs["guard"] = guard
+
+                def capture_before_fenced_settlement(*args, **wire_kwargs):
+                    nonlocal raw_evidence
+                    response = transport(*args, **wire_kwargs)
+                    if isinstance(response, tuple) and len(response) == 3 and isinstance(response[2], bytes):
+                        # The HTTP result already arrived. Preserve it even if
+                        # the lease is lost before the transport ledger update.
+                        raw_evidence = _record_raw_response(ctx, response[2], secret, strict=True,
+                                                            name=f"ocr-response-raw-{call_id}.bin")
+                    return response
+
+                dispatch = capture_before_fenced_settlement if semi_finished else transport
+                status, headers, raw = slot.transport(call_id, 1, dispatch, body, media, secret,
                                                       slot.timeout(config["timeout_seconds"]), simulated=adapter is not None,
                                                       **kwargs)
             finally:
                 slot.release()
             _require(type(status) is int and isinstance(headers, dict) and isinstance(raw, bytes), "MATERIAL_OCR_TRANSPORT_CONTRACT_INVALID")
             metadata["output_hash"] = hashlib.sha256(raw).hexdigest()
-            if len(raw) <= MAX_RESPONSE_BYTES:
-                try:
-                    payload = json.loads(raw.decode("utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError()),
-                                         object_pairs_hook=_unique_json_object if tender else None)
-                except (ValueError, UnicodeError):
-                    pass
-            # A JSON \u escape must not bypass literal credential redaction.
-            secret_echo = secret.encode("utf-8") in raw or payload is not None and secret in json_bytes(payload).decode("utf-8")
-            captured_bytes = (json_bytes(redact_secret(payload, secret)) if payload is not None else
-                              redact_secret(raw.decode("utf-8", errors="replace"), secret).encode("utf-8")) if secret_echo else raw
-            raw_ref = ctx.store_bytes("ocr-response-raw.bin", captured_bytes)
+            payload, secret_echo, raw_ref = (raw_evidence if raw_evidence is not None else
+                _record_raw_response(ctx, raw, secret, strict=tender, name="ocr-response-raw.bin"))
             fee = returned_billable_pages(status, payload, config["purpose"])
             billing = {"provider_returned_pages": fee, "official_page_fee_estimate_cny": str(PAGE_PRICE_CNY * fee) if fee is not None else None,
                        "fee_status": "estimated_returned_pages" if fee is not None else "unknown_reservation_retained",
@@ -366,6 +442,8 @@ def _recognize(ctx, image_path, image_sha256, identity, options, numeric_referen
             _require(len(raw) <= MAX_RESPONSE_BYTES, "MATERIAL_OCR_RESPONSE_LIMIT_EXCEEDED")
             _require(status == 200, "MATERIAL_OCR_HTTP_ERROR")
             _require(payload is not None, "MATERIAL_OCR_RESPONSE_NOT_JSON")
+            if semi_finished:
+                _require(fee == 1, "MATERIAL_OCR_FEE_UNRECONCILED")
             provider_id = payload.get("id") if isinstance(payload, dict) else None
             if isinstance(provider_id, str) and _PROVIDER_ID.fullmatch(provider_id):
                 metadata["provider_request_id"] = provider_id
@@ -377,8 +455,10 @@ def _recognize(ctx, image_path, image_sha256, identity, options, numeric_referen
                           actual_external_call=adapter is None, response_reused=False, local_fallback=False)
             if tender:
                 result["tender_ocr_response"] = validate_result(result)
-            _capture(ctx, "validation-" + call_id, {"call_id": call_id, "validation_status": "passed",
-                     "validated_output": result, "validated_output_hash": digest(result)}, secret)
+            validation_ref = _capture(ctx, "validation-" + call_id, {"call_id": call_id, "validation_status": "passed",
+                                      "validated_output": result, "validated_output_hash": digest(result)}, secret)
+            if semi_finished:
+                result.update(request_ref=request_ref, validation_ref=validation_ref)
             metadata.update(http_status=status, elapsed_ms=round((time.monotonic() - start) * 1000),
                             validation_status="passed", usage_status=response_usage_status)
             span.set_attributes(metadata)
@@ -389,7 +469,7 @@ def _recognize(ctx, image_path, image_sha256, identity, options, numeric_referen
             try:
                 _capture(ctx, "validation-" + call_id, {"call_id": call_id, "validation_status": "failed",
                          "error_code": failure.code, "error_class": type(exc).__name__, "details": failure.details,
-                         "http_status": status, "raw_response_available": raw is not None,
+                         "http_status": status, "raw_response_available": raw is not None or raw_evidence is not None,
                          "fee_pages": fee if adapter is None else None, "reserve_usd_retained": config["reserve_usd_per_page"],
                          **({"simulated_returned_pages": fee} if adapter is not None else {}),
                          "server_completion": "unknown" if status is None else "response_received",

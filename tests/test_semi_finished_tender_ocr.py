@@ -1,0 +1,381 @@
+"""Verify scan OCR freezing with synthetic pages and zero external calls."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from decimal import Decimal
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+from PIL import Image
+import pytest
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
+
+from company_bid import material_deepseek_ocr as official
+from company_bid.platform import semi_finished_runner as runner, tender_ocr
+from company_bid.platform import quotas
+from company_bid.platform.db import Conflict
+from company_bid.platform.quotas import RunBudget, RunBudgetExceeded
+from company_bid.platform.semi_finished_inputs import freeze_inputs
+from company_bid.provider import ProviderFailure
+from company_bid.runtime import Executor, NodeSpec
+from company_bid.storage import LocalStore, atomic_json, json_bytes
+
+from test_m2_platform import _command, _login, _project, _schema, _view, _worker, platform, web
+from test_m3_platform import _upload
+from test_semi_finished_runner import _manifest, _source
+
+
+def _scan_pdf(path, *, native=True, scans=2):
+    canvas = Canvas(str(path))
+    if native:
+        canvas.drawString(50, 650, "Native deadline 15 March 2028")
+        canvas.showPage()
+    for index in range(scans):
+        image = ImageReader(Image.new("RGB", (240, 320), (70 + index, 190, 210)))
+        canvas.drawImage(image, 50, 100, 480, 640)
+        canvas.drawString(285, 30, str(index + 1 + native))
+        canvas.showPage()
+    canvas.save()
+
+
+def _reply(text, purpose="rich_layout_recognition", finish_reason="stop"):
+    return 200, {}, json_bytes({"id": "ocr-scan-fixture", "object": "ocr.result", "created": 0,
+        "purpose": purpose, "page_count": 1, "pages": [{"index": 0, "text": text, "finish_reason": finish_reason}],
+        "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}})
+
+
+def _forbid_network(*args, **kwargs):
+    pytest.fail("an offline scan requested the real HTTP transport")
+
+
+def _freeze(root, source, transport=None):
+    def handler(ctx, data):
+        work = root / ctx.run_id
+        work.mkdir()
+        manifest, _, stats = freeze_inputs(ctx, data, work, lambda: None)
+        return {"manifest": manifest, "stats": stats}
+
+    executor = Executor(root, [NodeSpec("SEMI_FINISHED", "synthetic-scan-ocr.v1", handler)],
+                        {"platform_model_backend": "offline"})
+    if transport is not None:
+        executor.store.ocr_transport = transport
+    return executor, executor.create_run({"manifest": source})
+
+
+def _frozen(executor, result):
+    assert result["status"] == "succeeded", result["error_code"]
+    output = executor.store.read_json(result["nodes"][0]["output_ref"])["data"]
+    manifest = json.loads(Path(output["manifest"]["path"]).read_bytes())
+    raw = Path(manifest["tender_ocr"]["path"]).read_bytes()
+    assert sha256(raw).hexdigest() == manifest["tender_ocr"]["sha256"]
+    return json.loads(raw), output["stats"]
+
+
+def test_selected_scan_pages_concurrent_cache_and_cross_page_authentication(tmp_path, monkeypatch):
+    pdf = tmp_path / "mixed.pdf"
+    _scan_pdf(pdf)
+    source = _manifest(tmp_path, pdf)
+    calls = []
+
+    def recorded(body, media, secret, timeout, *, identity, purpose, **kwargs):
+        calls.append(identity["page"])
+        return _reply(f"必须提交扫描页证明 {identity['page']}", purpose)
+
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    cold = tender_ocr.probe_tender_pdf(_source(pdf, "tender-primary"), LocalStore(tmp_path))
+    assert cold == {"total_pages": 3, "native_text_pages": 1, "image_only_pages_count": 2, "cached_ocr_pages_count": 0}
+    jobs = [_freeze(tmp_path, source, recorded) for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [pool.submit(executor.execute, run) for executor, run in jobs]
+        outputs = [_frozen(executor, job.result(timeout=30)) for (executor, _), job in zip(jobs, [first, second])]
+    assert calls == [2, 3]
+    assert outputs[0][0] == outputs[1][0]
+    assert [row["page"] for row in outputs[0][0]] == [2, 3]
+    assert all(row["reading_source"] == "deepseek_official_ocr" for row in outputs[0][0])
+    assert sum(stats["simulated_ocr_calls"] for _, stats in outputs) == 2
+    assert sum(stats["simulated_ocr_cache_hits"] for _, stats in outputs) == 2
+    assert all(stats["ocr_calls"] == stats["ocr_cache_hits"] == 0 for _, stats in outputs)
+
+    folder = tmp_path / "tender-ocr-test-cache"
+    receipts = sorted(folder.rglob("*.json"))
+    first_receipt, second_receipt = [json.loads(path.read_bytes()) for path in receipts]
+    # A different page from the same run also has a valid response artifact.
+    # Rebinding its text and response together must still fail authentication.
+    atomic_json(receipts[0], {**second_receipt, "key": first_receipt["key"]})
+    executor, run = _freeze(tmp_path, source, recorded)
+    assert executor.execute(run)["error_code"] == "SEMI_FINISHED_TENDER_OCR_CACHE_INTEGRITY"
+    assert calls == [2, 3]
+
+
+@pytest.mark.parametrize("failure,detail", [
+    ("http", "MATERIAL_OCR_HTTP_ERROR"),
+    ("truncated", "MATERIAL_OCR_OUTPUT_INCOMPLETE"),
+    ("garbled", "SEMI_FINISHED_TENDER_OCR_TEXT_UNREADABLE"),
+    ("empty", "SEMI_FINISHED_TENDER_OCR_TEXT_UNREADABLE"),
+])
+def test_first_failure_stops_next_page_and_never_purchases_again(tmp_path, monkeypatch, failure, detail):
+    pdf = tmp_path / "scanned.pdf"
+    _scan_pdf(pdf, native=False)
+    source = _manifest(tmp_path, pdf)
+    calls = []
+
+    def record_failure(body, media, secret, timeout, *, identity, **kwargs):
+        calls.append(identity["page"])
+        if failure == "http":
+            return 429, {}, b'{"error":{"code":"test-rate-limit"}}'
+        return _reply({"truncated": "输出中断", "garbled": "\ufffd\ufffd漏", "empty": ""}[failure],
+                      finish_reason="length" if failure == "truncated" else "stop")
+
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    executor, run = _freeze(tmp_path, source, record_failure)
+    first = executor.execute(run)
+    assert first["error_code"] == "SEMI_FINISHED_TENDER_OCR_FAILED"
+    validation = next(item for item in first["nodes"][0]["attempts"][0]["captures"] if item["name"].startswith("validation-"))
+    assert executor.store.read_json(validation["ref"])["error_code"] == detail
+    assert list(tmp_path.rglob("*ocr-response-raw-*.bin"))
+    assert not list((tmp_path / "tender-ocr-test-cache").rglob("*.json"))
+    fresh, second = _freeze(tmp_path, source, record_failure)
+    assert fresh.execute(second)["error_code"] == "SEMI_FINISHED_TENDER_OCR_FAILED"
+    assert calls == [1]
+
+
+def test_success_rebuilt_from_immutable_call_capture_after_cache_promotion_loss(tmp_path, monkeypatch):
+    pdf = tmp_path / "scanned.pdf"
+    _scan_pdf(pdf, native=False, scans=1)
+    source = _manifest(tmp_path, pdf)
+    calls = []
+
+    def recorded(*args, identity, **kwargs):
+        calls.append(identity["page"])
+        return _reply("请于截止前提交采购响应文件")
+
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    executor, run = _freeze(tmp_path, source, recorded)
+    original, _ = _frozen(executor, executor.execute(run))
+    cache = next((tmp_path / "tender-ocr-test-cache").rglob("*.json"))
+    cache.unlink()
+    resumed, second = _freeze(tmp_path, source, recorded)
+    replayed, stats = _frozen(resumed, resumed.execute(second))
+    assert replayed == original and stats["simulated_ocr_cache_hits"] == 1 and calls == [1]
+
+
+def test_active_http_child_is_killed_on_guard_stop(monkeypatch):
+    class IsolatedJob:
+        def attach(self, process):
+            assert process is child
+
+        def resume(self, process):
+            assert process is child
+
+        def close(self):
+            pass
+
+    class ActiveChild:
+        killed = False
+
+        def communicate(self, request=None, *, timeout=None):
+            if not self.killed:
+                assert request is not None and timeout <= 0.20
+                raise subprocess.TimeoutExpired("fixture", timeout)
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+
+    child = ActiveChild()
+    monkeypatch.setattr(official.subprocess, "Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr("company_bid.platform.semi_finished_process._WindowsJob", IsolatedJob)
+    checks = iter(([True] if official.os.name == "nt" else []) + [True, True, False])
+
+    def guard():
+        if not next(checks):
+            raise ProviderFailure("LEASE_STOPPED_FIXTURE")
+
+    with pytest.raises(ProviderFailure, match="LEASE_STOPPED_FIXTURE"):
+        official._transport(b"body", "test", "synthetic-secret", 3, guard=guard)
+    assert child.killed
+
+
+def test_transport_drains_a_real_bounded_local_child_without_network(monkeypatch):
+    popen = subprocess.Popen
+    child = ("import json, sys, time; json.load(sys.stdin); time.sleep(0.25); "
+             "json.dump({'status': 200, 'headers': {}, 'body': 'b2s='}, sys.stdout)")
+    monkeypatch.setattr(official.subprocess, "Popen", lambda _, **options: popen([sys.executable, "-c", child], **options))
+    assert official._transport(b"body", "local-test", "synthetic-secret", 5, guard=lambda: None) == (200, {}, b"ok")
+
+
+@pytest.mark.parametrize(("backend", "frozen_seconds", "remaining", "freeze_seconds", "expected_end"), [
+    ("deepseek", 3600, None, 1200, 2100),
+    ("deepseek", 3600, None, 3200, 3600),
+    ("deepseek", 900, None, 800, 900),
+    ("deepseek", 3600, 1000, 950, 1000),
+    ("deepseek", 3600, 1000, 1000, None),
+    ("offline", 3600, None, 800, 900),
+])
+def test_freeze_has_run_deadline_and_sdk_gets_a_separate_cap(tmp_path, monkeypatch, backend, frozen_seconds,
+                                                        remaining, freeze_seconds, expected_end):
+    started = 100
+    now = started
+    config = {"platform_model_backend": backend,
+              "platform_budget": RunBudget(max_execution_seconds=frozen_seconds).as_dict()}
+    store = SimpleNamespace()
+    if remaining is not None:
+        store.quota = SimpleNamespace(db=SimpleNamespace(remaining_execution=lambda _: remaining), claim=object())
+    ctx = SimpleNamespace(execution_config=config, executor=SimpleNamespace(store=store))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(runner, "harness_dir", lambda: tmp_path)
+    monkeypatch.setattr(runner, "package_index_class", lambda: None)
+    monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda _: None)
+    monkeypatch.setattr(runner, "_credential", lambda: "synthetic-only")
+    monkeypatch.setattr(runner, "_work_directory", lambda _: tmp_path)
+    monkeypatch.setattr(runner, "ocr_run_reserve", lambda _: Decimal(0))
+
+    def freeze(_ctx, _data, _work, guard, **_options):
+        nonlocal now
+        now += freeze_seconds
+        guard()
+        return {"path": "fixture.json"}, "fixture", {}
+
+    def stop_at_boundary(guard, deadline):
+        nonlocal now
+        assert expected_end is not None and deadline == started + expected_end
+        guard()
+        now = deadline
+        with pytest.raises(ProviderFailure, match="SEMI_FINISHED_TIME_LIMIT"):
+            guard()
+        raise ProviderFailure("LOCAL_DEADLINE_FIXTURE")
+
+    def mock_sdk(_ctx, _work, _manifest, _output, _harness, _env, _budget, guard, deadline, **_options):
+        assert backend == "deepseek"
+        stop_at_boundary(guard, deadline)
+
+    def mock_render(_command, *, guard, deadline, **_options):
+        assert backend == "offline"
+        stop_at_boundary(guard, deadline)
+
+    monkeypatch.setattr(runner, "freeze_inputs", freeze)
+    monkeypatch.setattr(runner, "_sdk_runner", mock_sdk)
+    monkeypatch.setattr(runner, "run_process", mock_render)
+    error = "SEMI_FINISHED_TIME_LIMIT" if expected_end is None else "LOCAL_DEADLINE_FIXTURE"
+    with pytest.raises(ProviderFailure, match=error):
+        runner.run_semi_finished(ctx, {})
+
+
+def test_sdk_deadline_fences_the_model_slot_wait_before_reservation(tmp_path, monkeypatch):
+    expired = False
+
+    def sdk_guard():
+        if expired:
+            raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
+
+    @contextmanager
+    def wait_in_slot(db, kind, *, quota, check):
+        nonlocal expired
+        assert db is quota.db and kind == "model"
+        check()
+        expired = True
+        check()
+        pytest.fail("expired SDK should never acquire a model slot")
+        yield
+
+    store = LocalStore(tmp_path)
+    db = SimpleNamespace(reserve_sdk_budget=_forbid_network)
+    store.quota = SimpleNamespace(db=db)
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=store))
+    monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda _: {"node": "fixture", "cli": "fixture"})
+    monkeypatch.setattr(quotas, "_acquire", wait_in_slot)
+    monkeypatch.setattr(runner, "run_process", _forbid_network)
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_TIME_LIMIT"):
+        runner._sdk_runner(ctx, tmp_path, {"path": "fixture.json"}, tmp_path / "draft", tmp_path,
+                           {}, RunBudget(), sdk_guard, runner.time.monotonic() + 60, credential="synthetic-only")
+    assert not list(tmp_path.rglob("*sdk-intent*"))
+
+
+def test_platform_live_path_reserves_ocr_before_sdk_and_reuses_in_a_second_run(web, monkeypatch, tmp_path):
+    db, engine, _, _, app = web
+    engine.backend = "deepseek"
+    _, owner = _login(app, db)
+    project = _project(owner)
+    mixed = tmp_path / "mixed.pdf"
+    _scan_pdf(mixed, scans=1)
+    upload = _upload(owner, project, "tender.pdf", mixed.read_bytes()).json()
+    route = f"/projects/{project}/runs"
+    body = {"pipeline": "semi_finished_agent", "backend": "deepseek", "tender_input_id": upload["input_id"]}
+    calls, freezes = [], []
+    monkeypatch.setenv("COMPANY_BID_DEEPSEEK_API_KEY", "host-fixture-secret-no-network")
+    monkeypatch.delenv("COMPANY_BID_M3_MAX_EXECUTION_SECONDS", raising=False)
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: {"version": "instrumented-fixture"})
+
+    def wire(body, media, secret, timeout, *, guard):
+        guard()
+        assert b"name=\"file\"" in body and b"host-fixture-secret" not in body
+        with _schema(db) as connection:
+            rows = connection.execute("""SELECT estimated_upper_usd, simulated, transport_started_at
+                FROM provider_call_attempts WHERE call_kind = 'ocr'""").fetchall()
+        assert len(rows) == 1 and rows[0]["estimated_upper_usd"] == Decimal("0.0015")
+        assert rows[0]["simulated"] is False and rows[0]["transport_started_at"] is not None
+        calls.append(1)
+        return _reply("扫描件明确要求提供营业执照")
+
+    def freeze_boundary(ctx, work, binding, *args, ocr_reserved, credential):
+        assert credential == "host-fixture-secret-no-network"
+        assert ctx.execution_config["platform_budget"]["max_estimated_usd"] == "0.30"
+        assert ctx.execution_config["platform_budget"]["max_execution_seconds"] == 3600
+        assert ocr_reserved == (Decimal(0) if freezes else Decimal("0.0015"))
+        freezes.append(json.loads(Path(binding["path"]).read_bytes()))
+        claim = ctx.executor.store.claim
+        if len(freezes) == 1:
+            db.run_transport_ceiling = Decimal("0.201")
+            with pytest.raises(RunBudgetExceeded):
+                db.reserve_sdk_budget(claim, Decimal("0.20"))
+            db.run_transport_ceiling = Decimal("0.30")
+        db.reserve_sdk_budget(claim, Decimal("0.20"))
+        with pytest.raises(Conflict):
+            db.reserve_sdk_budget(claim, Decimal("0.01"))
+        db.settle_sdk_budget(claim, Decimal(0))
+        raise ProviderFailure("OFFLINE_FIXTURE_STOP_BEFORE_SDK")
+
+    monkeypatch.setattr(official, "_transport", wire)
+    monkeypatch.setattr(runner, "_sdk_runner", freeze_boundary)
+    for index in range(2):
+        created = _command(owner, route, body)
+        assert created.status_code == 201, created.text
+        assert _worker(db, engine).run_once()
+        info = _view(owner, f"{route}/{created.json()['run_id']}")
+        assert info["error_code"] == "OFFLINE_FIXTURE_STOP_BEFORE_SDK"
+        assert len(calls) == 1 and len(freezes) == index + 1
+    with _schema(db) as connection:
+        attempts = connection.execute("SELECT * FROM provider_call_attempts WHERE call_kind='ocr'").fetchall()
+    assert len(attempts) == 1 and attempts[0]["transport_status"] == "response_received"
+    first_ocr, second_ocr = [manifest["tender_ocr"] for manifest in freezes]
+    assert first_ocr["sha256"] == second_ocr["sha256"]
+    row = freezes[-1]["pdf"]
+    assert tender_ocr.probe_tender_pdf(row, engine.store)["cached_ocr_pages_count"] == 1
+
+
+def test_platform_zero_page_budget_blocks_uncached_scan_before_dispatch(web, monkeypatch, tmp_path):
+    db, engine, _, _, app = web
+    engine.backend = "deepseek"
+    monkeypatch.setenv("COMPANY_BID_DEEPSEEK_API_KEY", "host-fixture-secret-no-network")
+    monkeypatch.setenv("COMPANY_BID_M3_MAX_OCR_PAGES", "0")
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: {"version": "instrumented-fixture"})
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    monkeypatch.setattr(runner, "_sdk_runner", _forbid_network)
+    _, owner = _login(app, db)
+    project = _project(owner)
+    pdf = tmp_path / "scan.pdf"
+    _scan_pdf(pdf, native=False, scans=1)
+    upload = _upload(owner, project, "tender.pdf", pdf.read_bytes()).json()
+    route = f"/projects/{project}/runs"
+    response = _command(owner, route, {"pipeline": "semi_finished_agent", "backend": "deepseek",
+                                       "tender_input_id": upload["input_id"]})
+    assert response.status_code == 201, response.text
+    assert _worker(db, engine).run_once()
+    assert _view(owner, f"{route}/{response.json()['run_id']}")["error_code"] == "SEMI_FINISHED_OCR_BUDGET_EXCEEDED"
+    with _schema(db) as connection:
+        assert connection.execute("SELECT count(*) AS n FROM provider_call_attempts").fetchone()["n"] == 0

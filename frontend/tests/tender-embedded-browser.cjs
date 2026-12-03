@@ -84,6 +84,15 @@ async function main() {
         input('main'), input('appendix'), input('editable', 'docx', digest), input('retry'),
       ] });
     }
+    if (pathname.startsWith(project + '/inputs/') && pathname.endsWith('/page-composition')) {
+      const id = pathname.split('/').at(-2);
+      const [total_pages, native_text_pages, image_only_pages_count, cached_ocr_pages_count] = {
+        main: [5, 2, 3, 1], appendix: [2, 0, 2, 2], retry: [1, 1, 0, 0],
+      }[id];
+      return route.fulfill({ json: {
+        total_pages, native_text_pages, image_only_pages_count, cached_ocr_pages_count,
+      } });
+    }
     if (pathname === project + '/runs' && route.request().method() === 'POST') {
       runRequests.push({ payload: route.request().postDataJSON(), key: route.request().headers()['idempotency-key'] });
       return route.fulfill({ status: 409, json: { detail: 'conflict' } });
@@ -138,8 +147,21 @@ async function main() {
 
   try {
     await page.goto(base + '/app' + project);
-    await page.locator('input[name="pipeline"][value="automatic"]').check();
+    await page.getByText('商务半成品（快速两件套）', { exact: true }).waitFor();
+    await page.getByText(/DeepSeek 正式生成 · 投标文件和待办与风险清单/).waitFor();
+    assert.equal(await page.getByLabel('执行方式').count(), 0);
+    assert.equal(await page.locator('input[name="pipeline"]').count(), 0);
+    assert.equal(await page.getByTestId('stop-after-node').count(), 0);
     await primary('main').check();
+    const scanNotice = page.getByTestId('tender-scan-notice');
+    await scanNotice.getByText('检测到 3/5 页为扫描图').waitFor();
+    assert.match(await scanNotice.innerText(), /已缓存 1 页转录/);
+    assert.match(await scanNotice.innerText(), /将对 2 页按需调用 DeepSeek 官网 OCR/);
+    assert.deepEqual((await start()).payload, {
+      tender_input_id: 'main', supplement_input_ids: [], pipeline: 'semi_finished_agent', backend: 'deepseek',
+    });
+    await page.getByRole('button', { name: '切换制作模式' }).click();
+    await page.locator('input[name="pipeline"][value="automatic"]').check();
     await page.getByText('PDF 内嵌附件', { exact: true }).waitFor();
     assert.equal(await page.getByText('同名表.docx', { exact: true }).count(), 2);
     assert.equal(await page.getByRole('checkbox', { name: /采购全文/ }).count(), 0);
@@ -178,6 +200,8 @@ async function main() {
     await page.getByText('正在查找 PDF 内嵌附件…').waitFor({ state: 'hidden' });
     assert.equal(await page.getByText('规范回执.docx').count(), 0);
     await attachment('appendix').check();
+    await scanNotice.getByText('检测到 2/2 页为扫描图').waitFor();
+    assert.match(await scanNotice.filter({ hasText: '检测到 2/2 页为扫描图' }).innerText(), /已缓存 2 页转录/);
     await embeddedChoice(child).check();
     await embeddedChoice(different).check();
     await embeddedChoice(digest).first().check();
@@ -210,6 +234,7 @@ async function main() {
     await embeddedChoice(digest).check();
     await primary('editable').check();
     await files.waitFor({ state: 'hidden' });
+    assert.equal(await scanNotice.count(), 0);
     const legacy = await start();
     assert.deepEqual(legacy.payload, {
       tender_input_id: 'editable', supplement_input_ids: [], pause_before_writing: false,
@@ -227,9 +252,10 @@ async function main() {
     await page.evaluate((destination) => document.querySelector('#app').__vue_app__.config.globalProperties.$router.push(destination), otherProject);
     await page.getByRole('heading', { name: '另一个项目' }).waitFor();
     assert.equal(await files.count(), 0);
+    assert.equal(await scanNotice.count(), 0);
     assert.equal(await launch.isEnabled(), false);
     assert.deepEqual(pageErrors, []);
-    console.log('PASS: selected PDF discovery, alias display and original download names/bytes, duplicate selection, order, omission, retry, and project switch');
+    console.log('PASS: member production defaults, PDF scan notice, selected PDF discovery, alias display and original download names/bytes, duplicate selection, order, omission, retry, and project switch');
   } finally {
     releaseClearedParent();
     await browser.close();

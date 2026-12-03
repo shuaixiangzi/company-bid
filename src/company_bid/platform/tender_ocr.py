@@ -1,0 +1,459 @@
+"""Read required scan pages through the platform's official OCR call ledger."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from decimal import Decimal
+from hashlib import file_digest, sha256
+from io import BytesIO
+import json
+import math
+from pathlib import Path
+import re
+from threading import Lock
+from time import sleep
+import unicodedata
+
+import pypdfium2 as pdfium
+from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
+
+from .. import material_deepseek_ocr as official
+from ..material_ocr_quality import MATERIAL_OCR_QUALITY_VERSION, MaterialOCRQualityFailure
+from ..ocr import renderer_version
+from ..provider import ProviderFailure
+from ..runtime import ProviderBudgetLedgerError, call_budget_summary
+from ..storage import RunLockedError, StorageError, atomic_json, digest, process_lock
+from .quotas import RunBudget, RunBudgetExceeded
+
+
+OCR_CAP = Decimal("0.10")
+PAGE_RESERVE = Decimal("0.0015")
+MAX_PAID_PAGES = int(OCR_CAP / PAGE_RESERVE)
+_SOURCE = "deepseek_official_ocr"
+_OPERATION = "semi_finished_tender_ocr"
+_SCHEMA = "bid.tender-ocr-cache.v1"
+_INTENT = "bid.tender-ocr-intent.v1"
+_READING_VERSION = "semi-finished-tender-ocr.v1"
+_ID = re.compile(r"[0-9a-f]{32}\Z")
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
+_PAGE_NUMBER = re.compile(r"[\d\s第页/—\-]+\Z")
+_UNREADABLE = re.compile(r"[\[【（(](?:无法识别|不可辨认|模糊不清|unreadable|illegible)[\]】）)]|<\?>", re.I)
+_PDF_LOCK = Lock()  # PDFium is not safe to enter concurrently, including for distinct PDFs.
+
+
+def ocr_configuration() -> dict:
+    adapter = {"engine": "deepseek_ocr", "purpose": "rich_layout_recognition", "max_attempts": 1,
+               "timeout_seconds": 90, "max_run_calls": MAX_PAID_PAGES, "max_run_usd": str(OCR_CAP),
+               "reserve_usd_per_page": str(PAGE_RESERVE)}
+    adapter["expected_engine_fingerprint"] = official.engine_fingerprint(adapter)
+    return {"adapter": adapter, "engine_fingerprint_sha256": digest({
+        "adapter": adapter["expected_engine_fingerprint"], "reading_version": _READING_VERSION,
+        "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200,
+    })}
+
+
+def _usable_text(text: str) -> bool:
+    return (bool(text) and "\ufffd" not in text and any(c.isalnum() for c in text)
+            and all(unicodedata.category(c) not in {"Cs", "Co", "Cn"} for c in text))
+
+
+def _usable_native(text: str) -> bool:
+    return _usable_text(text) and _PAGE_NUMBER.fullmatch(text) is None
+
+
+def pdf_page_reading(page) -> tuple[str, bool]:
+    """Return stripped native text and whether a large image must be transcribed."""
+    text_page = page.get_textpage()
+    try:
+        text = text_page.get_text_bounded().strip()
+    finally:
+        text_page.close()
+    if _usable_native(text):
+        return text, False
+    width, height = page.get_size()
+    if not all(math.isfinite(value) and value > 0 for value in (width, height)):
+        raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID")
+    coverage = 0.0
+    for image in page.get_objects(filter=[FPDF_PAGEOBJ_IMAGE]):
+        left, bottom, right, top = image.get_bounds()
+        coverage += max(0, min(width, right) - max(0, left)) * max(0, min(height, top) - max(0, bottom))
+        if coverage >= 0.20 * width * height:
+            return text, True
+    return text, False
+
+
+def render_png(page) -> bytes:
+    width, height = page.get_size()
+    if not all(math.isfinite(value) and value > 0 for value in (width, height)):
+        raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID")
+    scale = min(200 / 72, (official.MAX_IMAGE_DIMENSION - 1) / max(width, height),
+                math.sqrt((official.MAX_IMAGE_PIXELS * 0.99) / (width * height)))
+    for _ in range(6):
+        bitmap = page.render(scale=scale, rev_byteorder=True)
+        try:
+            image = bitmap.to_pil()
+            try:
+                output = BytesIO()
+                image.save(output, format="PNG")
+            finally:
+                image.close()
+        finally:
+            bitmap.close()
+        raw = output.getvalue()
+        if len(raw) <= official.MAX_IMAGE_BYTES:
+            return raw
+        scale *= 0.82
+    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_IMAGE_LIMIT")
+
+
+@dataclass(frozen=True)
+class Page:
+    number: int
+    has_native_text: bool
+    image_only: bool
+    png: bytes | None
+    native_text: str
+
+
+@contextmanager
+def pdf_pages(path, guard, *, render: bool | set[int]):
+    """Hold PDFium's lock for local operations only, leaving it free during traffic."""
+    pdf = None
+    try:
+        try:
+            with _PDF_LOCK:
+                pdf = pdfium.PdfDocument(path)
+                count = len(pdf)
+        except (OSError, ValueError, pdfium.PdfiumError):
+            raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID") from None
+
+        def pages():
+            for index in range(count):
+                guard()
+                try:
+                    with _PDF_LOCK:
+                        page = pdf[index]
+                        try:
+                            text, image_only = pdf_page_reading(page)
+                            should_render = render is True or isinstance(render, set) and index + 1 in render
+                            png = render_png(page) if image_only and should_render else None
+                        finally:
+                            page.close()
+                except (OSError, ValueError, pdfium.PdfiumError):
+                    raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID") from None
+                yield Page(index + 1, _usable_native(text), image_only, png, text if _usable_text(text) else "")
+
+        yield count, pages()
+    finally:
+        if pdf is not None:
+            with _PDF_LOCK:
+                pdf.close()
+
+
+def _verify_source(row, store):
+    path = Path(row["path"]).resolve()
+    if not path.is_relative_to(store.root.resolve()):
+        raise ProviderFailure("SEMI_FINISHED_SOURCE_OUTSIDE_STORE")
+    try:
+        with path.open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() == row["sha256"]:
+                return path
+    except OSError:
+        pass
+    raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
+
+
+def _key(row, page, config) -> dict:
+    return {"source_sha256": row["sha256"], "page": page.number,
+            "rendered_png_sha256": sha256(page.png).hexdigest(),
+            "engine_fingerprint_sha256": config["engine_fingerprint_sha256"]}
+
+
+def _cache_directory(store, source_sha, fingerprint, simulation):
+    base = "tender-ocr-test-cache" if simulation else "tender-ocr-cache"
+    identifier = digest([source_sha, fingerprint])[:32]
+    return store.resolve(f"{base}/{identifier}")
+
+
+def _paths(store, key, simulation) -> tuple[Path, Path, Path]:
+    folder = _cache_directory(store, key["source_sha256"], key["engine_fingerprint_sha256"], simulation)
+    identifier = digest(key)[:32]
+    location = folder / f"p{key['page']}-{identifier}"
+    return location.with_suffix(".json"), location.with_suffix(".intent"), location.with_suffix(".lock")
+
+
+def _ocr_text(result) -> str:
+    text = result["text"].strip()
+    if not _usable_text(text) or _UNREADABLE.search(text):
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_TEXT_UNREADABLE")
+    return text
+
+
+def _json(raw):
+    def reject_constant(_):
+        raise ValueError("Unsupported JSON constant.")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=official._unique_json_object,
+                      parse_constant=reject_constant)
+
+
+def _authenticate(store, receipt, key, png, config, simulation) -> str:
+    try:
+        call_id, run_id = receipt["call_id"], receipt["run_id"]
+        raw_ref = receipt["raw_response_ref"]
+        if (receipt["schema_version"] != _SCHEMA or receipt["key"] != key or receipt["simulated"] is not simulation
+                or not _ID.fullmatch(call_id) or not _ID.fullmatch(run_id)
+                or re.fullmatch(rf"runs/{run_id}/artifacts/[0-9a-f]{{32}}-ocr-response-raw-{call_id}\.bin", raw_ref["path"]) is None
+                or raw_ref["sha256"] != receipt["response_sha256"]
+                or not 0 < raw_ref["size_bytes"] <= official.MAX_RESPONSE_BYTES):
+            raise ValueError("Invalid OCR receipt.")
+        for field in ("request_ref", "validation_ref"):
+            if re.fullmatch(rf"runs/{run_id}/artifacts/[0-9a-f]{{32}}-capture\.json", receipt[field]["path"]) is None:
+                raise ValueError("OCR capture belongs to a different run.")
+        request = store.read_json(receipt["request_ref"])
+        validation = store.read_json(receipt["validation_ref"])
+        accepted = validation["validated_output"]
+        body, _ = official.multipart(png, key["rendered_png_sha256"], config["adapter"]["purpose"])
+        if (request["call_id"] != call_id or request["operation"] != _OPERATION or request["purchase_key"] != digest(key)
+                or request["identity"] != _identity(key) or request["body_sha256"] != sha256(body).hexdigest()
+                or request["engine_fingerprint"] != config["adapter"]["expected_engine_fingerprint"]
+                or validation["call_id"] != call_id or validation["validation_status"] != "passed"
+                or validation["validated_output_hash"] != digest(accepted) or accepted["call_id"] != call_id
+                or accepted["actual_external_call"] is simulation or accepted["response_raw_ref"] != raw_ref
+                or accepted["response_raw_sha256"] != receipt["response_sha256"]):
+            raise ValueError("OCR captures conflict with the receipt.")
+        raw = store.read_bytes(raw_ref)
+        payload = _json(raw)
+        if official.returned_billable_pages(200, payload, config["adapter"]["purpose"]) != 1:
+            raise ValueError("Unknown OCR page fee.")
+        # PNG IHDR follows the 8-byte signature and the first chunk header.
+        width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+        result = official.parse_response(payload, width=width, height=height, image_sha256=key["rendered_png_sha256"],
+                                         identity=_identity(key), options=config["adapter"], call_id=call_id)
+        text = _ocr_text(result)
+        if digest(text) != receipt["text_sha256"]:
+            raise ValueError("OCR result changed.")
+        return text
+    except (OSError, StorageError, KeyError, TypeError, ValueError, ProviderFailure,
+            official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure):
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CACHE_INTEGRITY") from None
+
+
+def _cached(store, path, key, png, config, simulation):
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        receipt = _json(raw)
+    except (ValueError, UnicodeError):
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CACHE_INTEGRITY") from None
+    return receipt, _authenticate(store, receipt, key, png, config, simulation)
+
+
+def probe_tender_pdf(row, store, guard=lambda: None) -> dict:
+    """Count native, scan and authenticated official-cache pages without dispatch."""
+    path = _verify_source(row, store)
+    config = ocr_configuration()
+    archive = _cache_directory(store, row["sha256"], config["engine_fingerprint_sha256"], simulation=False)
+    candidates = {int(match[1]) for item in archive.glob("p*-*.json")
+                  if (match := re.fullmatch(r"p([1-9][0-9]{0,8})-[0-9a-f]{32}\.json", item.name))}
+    native = scanned = cached = 0
+    with pdf_pages(path, guard, render=candidates) as (total, pages):
+        for page in pages:
+            native += page.has_native_text
+            scanned += page.image_only
+            if page.png is not None:
+                key = _key(row, page, config)
+                receipt, _, _ = _paths(store, key, simulation=False)
+                cached += _cached(store, receipt, key, page.png, config, False) is not None
+    _verify_source(row, store)
+    return {"total_pages": total, "native_text_pages": native, "image_only_pages_count": scanned,
+            "cached_ocr_pages_count": cached}
+
+
+@contextmanager
+def _page_lock(path, guard):
+    with ExitStack() as stack:
+        while True:
+            guard()
+            try:
+                stack.enter_context(process_lock(path))
+                break
+            except RunLockedError:
+                sleep(0.10)
+        yield
+
+
+def _identity(key):
+    return {**key, "locator": f"pdf/page[{key['page']}]", "image_sha256": key["rendered_png_sha256"]}
+
+
+def _call_receipt(run_id, key, result, simulation, request_ref, validation_ref):
+    return {"schema_version": _SCHEMA, "key": key, "simulated": simulation, "run_id": run_id,
+            "call_id": result["call_id"], "raw_response_ref": result["response_raw_ref"],
+            "response_sha256": result["response_raw_sha256"], "text_sha256": digest(_ocr_text(result)),
+            "request_ref": request_ref, "validation_ref": validation_ref}
+
+
+def _prior_receipt(ctx, intent_path, key, simulation):
+    try:
+        raw = intent_path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        intent = _json(raw)
+        run_id, call_id = intent["run_id"], intent["call_id"]
+        if (intent["schema_version"] != _INTENT or intent["key"] != key or intent["simulated"] is not simulation
+                or not _ID.fullmatch(run_id) or not _ID.fullmatch(call_id) or not _SHA.fullmatch(intent["input_hash"])):
+            raise ValueError("Invalid OCR intent.")
+        store = ctx.executor.store
+        quota = getattr(store, "quota", None)
+        read_state = getattr(store, "read_purchase_state", store.read_state)
+        state = read_state(run_id)
+        budget = state.get("call_budget", {})
+        call_budget_summary(budget)
+        reservation = next((row for row in budget.get("reservations", []) if row["call_id"] == call_id), None)
+        dispatched = (quota.db.semi_finished_ocr_dispatched(quota.claim, run_id, call_id)
+                      if quota else reservation is not None)
+        if not dispatched:
+            return None
+        if (reservation is None or reservation["input_hash"] != intent["input_hash"]
+                or reservation["node_key"] != "SEMI_FINISHED" or reservation["call_attempt"] != 1):
+            raise ValueError("OCR intent conflicts with its durable reservation.")
+        captures = [item for node in state["nodes"] if node["key"] == "SEMI_FINISHED"
+                    for attempt in node["attempts"] if attempt["attempt_id"] == reservation["node_attempt_id"]
+                    for item in attempt.get("captures", []) if item["status"] == "captured"]
+        validated = next((item for item in captures if item["name"] == "validation-" + call_id), None)
+        request = next((item for item in captures if item["name"] == "request-" + call_id), None)
+        if validated is None:
+            raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_ALREADY_ATTEMPTED")
+        if request is None:
+            raise ValueError("OCR dispatch request capture was lost.")
+        saved = store.read_json(validated["ref"])
+        if saved["validation_status"] != "passed":
+            raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_ALREADY_ATTEMPTED")
+        result = saved["validated_output"]
+        if (saved["call_id"] != call_id or result["call_id"] != call_id or saved["validated_output_hash"] != digest(result)
+                or result["image_sha256"] != key["rendered_png_sha256"] or result["actual_external_call"] is simulation):
+            raise ValueError("Invalid OCR recovery record.")
+        return _call_receipt(run_id, key, result, simulation, request["ref"], validated["ref"])
+    except (OSError, StorageError, ProviderBudgetLedgerError, KeyError, TypeError, ValueError):
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_LEDGER_INVALID") from None
+
+
+def ocr_run_reserve(ctx) -> Decimal:
+    budget = ctx.executor.store.read_state(ctx.run_id).get("call_budget", {})
+    try:
+        call_budget_summary(budget)
+    except ProviderBudgetLedgerError:
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_LEDGER_INVALID") from None
+    return sum((Decimal(row["estimated_upper_usd"]) for row in budget.get("reservations", [])
+                if row.get("call_kind") == "ocr" or (row["node_key"] == "SEMI_FINISHED"
+                                                       and row["input_usd_per_million"] is None)), start=Decimal(0))
+
+
+def _admit(ctx, intent_path, key, call_id, input_hash, simulation, guard):
+    guard()
+    cap, pages = OCR_CAP, MAX_PAID_PAGES
+    if not simulation:
+        budget = RunBudget.from_dict(ctx.execution_config["platform_budget"])
+        cap, pages = min(cap, budget.max_estimated_usd), min(pages, budget.max_ocr_pages)
+    spent = ocr_run_reserve(ctx)
+    if spent + PAGE_RESERVE > min(cap, PAGE_RESERVE * pages):
+        raise ProviderFailure("SEMI_FINISHED_OCR_BUDGET_EXCEEDED")
+    atomic_json(intent_path, {"schema_version": _INTENT, "key": key, "call_id": call_id,
+                             "run_id": ctx.run_id, "simulated": simulation, "input_hash": input_hash})
+    ctx.reserve_call(call_id, 1, PAGE_RESERVE, str(cap), pages, input_hash=input_hash, call_kind="ocr")
+
+
+def _recognize(ctx, page, work, key, config, receipt_path, intent_path, simulation, guard, credential):
+    from .semi_finished_inputs import write_binding
+
+    path = write_binding(work, "scan-" + digest(key)[:24] + ".png", page.png)["path"]
+    result = official.recognize(ctx, image_path=path, image_sha256=key["rendered_png_sha256"],
+                                identity=_identity(key), options=config["adapter"], purchase_key=digest(key),
+                                operation=_OPERATION, validate_result=_ocr_text, guard=guard, credential=credential,
+                                reserve=lambda call_id, input_hash: _admit(ctx, intent_path, key, call_id,
+                                                                          input_hash, simulation, guard))
+    receipt = _call_receipt(ctx.run_id, key, result, simulation, result["request_ref"], result["validation_ref"])
+    store = ctx.executor.store
+    text = _authenticate(store, receipt, key, page.png, config, simulation)
+    guard()
+    atomic_json(receipt_path, receipt)
+    return receipt, text
+
+
+def _read_page(ctx, row, page, work, config, backend, guard, credential):
+    store = ctx.executor.store
+    simulation = getattr(store, "ocr_transport", None) is not None
+    key = _key(row, page, config)
+    paths = _paths(store, key, simulation=False)
+    receipt_path, intent_path, lock_path = paths
+    with _page_lock(lock_path, guard):
+        found = _cached(store, receipt_path, key, page.png, config, False)
+        if found is not None:
+            return (*found, "cached")
+        if backend == "deepseek" and not simulation:
+            if getattr(store, "quota", None) is None:
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_PLATFORM_REQUIRED")
+            if prior := _prior_receipt(ctx, intent_path, key, simulation=False):
+                text = _authenticate(store, prior, key, page.png, config, False)
+                atomic_json(receipt_path, prior)
+                return prior, text, "cached"
+            return (*_recognize(ctx, page, work, key, config, receipt_path, intent_path, False, guard, credential), "live")
+    if backend != "offline" or not simulation:
+        raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED" if backend == "offline"
+                              else "SEMI_FINISHED_TENDER_OCR_CONFIGURATION_INVALID")
+    receipt_path, intent_path, lock_path = _paths(store, key, simulation=True)
+    with _page_lock(lock_path, guard):
+        found = _cached(store, receipt_path, key, page.png, config, True)
+        if found is not None:
+            return (*found, "simulated_cached")
+        if prior := _prior_receipt(ctx, intent_path, key, simulation=True):
+            text = _authenticate(store, prior, key, page.png, config, True)
+            atomic_json(receipt_path, prior)
+            return prior, text, "simulated_cached"
+        return (*_recognize(ctx, page, work, key, config, receipt_path, intent_path, True, guard, credential), "simulated")
+
+
+def read_tender_pdf(ctx, row, work, backend, guard, credential=None):
+    """Freeze transcriptions in physical order, stopping at the first unread scan page."""
+    config = ocr_configuration()
+    frozen = ctx.execution_config.get("semi_finished_ocr")
+    if backend == "deepseek" and frozen != config:
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CONFIGURATION_CHANGED")
+    store = ctx.executor.store
+    path = _verify_source(row, store)
+    page_num = None
+    scans, decisions = [], []
+    native = 0
+    try:
+        with pdf_pages(path, guard, render=True) as (total, pages):
+            for page in pages:
+                page_num = page.number
+                native += page.has_native_text
+                if not page.image_only:
+                    continue
+                receipt, text, decision = _read_page(ctx, row, page, work, config, backend, guard, credential)
+                decisions.append(decision)
+                scans.append({"source_id": row["source_id"], **receipt["key"], "reading_source": _SOURCE,
+                              "response_sha256": receipt["response_sha256"], "text": text})
+        if row["role"] == "tender" and not (native or scans):
+            raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
+        _verify_source(row, store)
+    except (ProviderFailure, official.MaterialDeepSeekOCRFailure, RunBudgetExceeded, StorageError, OSError) as exc:
+        code = getattr(exc, "code", "SEMI_FINISHED_TENDER_OCR_STORAGE_ERROR")
+        ctx.capture("semi-finished-tender-ocr-error", {"source_id": row["source_id"], "source_sha256": row["sha256"],
+                    "page": page_num, "error_code": code, "read_scan_pages": len(scans)}, partial=True)
+        if code.startswith("RUN_BUDGET_") or code == "SEMI_FINISHED_OCR_BUDGET_EXCEEDED":
+            raise ProviderFailure("SEMI_FINISHED_OCR_BUDGET_EXCEEDED") from None
+        if isinstance(exc, ProviderFailure) and code not in {"SEMI_FINISHED_TENDER_OCR_ALREADY_ATTEMPTED",
+                                                              "SEMI_FINISHED_TENDER_OCR_TEXT_UNREADABLE"}:
+            raise
+        raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_FAILED") from None
+    return scans, {"source_id": row["source_id"], "total_pages": total, "native_text_pages": native,
+                   "ocr_calls": decisions.count("live"), "ocr_cache_hits": decisions.count("cached"),
+                   "simulated_ocr_calls": decisions.count("simulated"),
+                   "simulated_ocr_cache_hits": decisions.count("simulated_cached")}

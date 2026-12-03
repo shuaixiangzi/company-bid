@@ -2,13 +2,16 @@ import base64
 import hashlib
 import io
 import json
+import sys
 
+import pypdfium2
 import pytest
 from docx import Document
 from PIL import Image
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
-from experiments.deepseek_harness import knowledge
+from experiments.deepseek_harness import freeze_blind, guardrail, knowledge
 
 
 @pytest.fixture
@@ -89,6 +92,8 @@ def test_original_pdf_and_official_word(corpus):
     assert sources["items"][0]["physical_pages"] == 1
     hits, _ = result("bid_tender_search", query="contract conditions")
     assert [item["page"] for item in hits["items"]] == [1]
+    native, _ = result("bid_tender_page", page=1)
+    assert native["text_source"] == "native" and "Contract Conditions" in native["native"]["text"]
     assert knowledge.tender_table(1, 1)["rows"][0] == ["Contract No.", "Date"]
     official, _ = result("bid_tender_docx", block=2)
     assert official["rows"][0] == ["Fee", ""]
@@ -148,3 +153,141 @@ def test_on_demand_ocr_uses_single_frozen_source_and_durable_result(corpus, monk
     assert proof["ocr_unverified_transcription"][0]["text"] == "Visible example on the original"
     hits, _ = result("bid_company_search", query="visible example")
     assert hits["items"][0]["matches"][0]["origin"] == "ocr_transcription"
+
+
+_SCAN_AMOUNT_TEXT = "临时占地补偿费暂估价 34,608 元，必须按此金额计入总报价，否则否决其响应。"
+
+
+def _binding(path):
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def _scan_pdf(path, *, native_first):
+    from company_bid.platform.tender_ocr import render_png
+
+    pdf = Canvas(str(path), pagesize=(200, 200))
+    if native_first:
+        pdf.drawString(20, 170, "Contract Conditions")
+        pdf.showPage()
+    image = Image.new("RGB", (180, 180), (10, 120, 180))
+    pdf.drawImage(ImageReader(image), 10, 10, 180, 180)
+    pdf.drawString(90, 3, str(1 + native_first))
+    pdf.showPage()
+    pdf.save()
+    with pypdfium2.PdfDocument(path) as document:
+        scan = document[int(native_first)]
+        try:
+            png_hash = hashlib.sha256(render_png(scan)).hexdigest()
+        finally:
+            scan.close()
+    return png_hash
+
+
+def _scan_record(pdf, page, png_hash):
+    return {"source_id": pdf["source_id"], "source_sha256": pdf["sha256"], "page": page,
+            "rendered_png_sha256": png_hash, "response_sha256": "c" * 64,
+            "engine_fingerprint_sha256": "e" * 64, "reading_source": "deepseek_official_ocr",
+            "text": _SCAN_AMOUNT_TEXT}
+
+
+def _write_manifest(path, manifest, rows):
+    transcripts = path.parent / "tender-ocr.json"
+    transcripts.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps({**manifest, "tender_ocr": _binding(transcripts)}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("primary", [True, False])
+def test_certified_tender_ocr_feeds_search_page_and_fixed_amount_guardrail(corpus, primary):
+    root, manifest = corpus
+    pdf = root / "mixed.pdf"
+    png_hash = _scan_pdf(pdf, native_first=primary)
+    source_id = "T1" if primary else "T2"
+    row = {**_binding(pdf), "source_id": source_id, "title": "Scanned tender", "role": "tender"}
+    page = 2 if primary else 1
+    if primary:
+        manifest["pdf"] = row
+    else:
+        manifest["pdfs"] = [row]
+    manifest_path = root / "manifest.json"
+    _write_manifest(manifest_path, manifest, [_scan_record(row, page, png_hash)])
+
+    hits, _ = result("bid_tender_search", query="补偿费 暂估价")
+    hit, = hits["items"]
+    assert hit["source_id"] == source_id and hit["page"] == page
+    assert hit["origin"] == "ocr_transcription" and hit["text_source"] == "deepseek_official_ocr"
+    native_hits, _ = result("bid_tender_search", query="contract conditions")
+    native, = native_hits["items"]
+    assert native["page"] == 1 and native["text_source"] == "native"
+    transcribed, _ = result("bid_tender_page", source_id=source_id, page=page, limit=12)
+    assert transcribed["text_source"] == "deepseek_official_ocr"
+    assert transcribed["ocr_transcription"]["text"] == _SCAN_AMOUNT_TEXT[:12]
+    assert transcribed["ocr_transcription"]["next_text_offset"] == 12
+    assert transcribed["ocr_transcription"]["rendered_png_sha256"] == png_hash
+    image, blocks = result("bid_tender_page", source_id=source_id, page=page, view="image")
+    assert image["page"] == page and blocks[0]["mimeType"] == "image/jpeg"
+
+    docs = {"bid": [("toc", [{"type": "toc"}]), ("quote", [{"type": "p", "text": "待报价"}])],
+            "issues": [("todo", [{"type": "p", "text": "P1：填报单价。"}])]}
+    blocked = guardrail.verify_semi_finished(manifest_path, docs, root, "测试")
+    finding, = [item for item in blocked["findings"] if item["rule"] == "missing_mandatory_fixed_amount"]
+    assert finding["location"] == ("tender:page:2" if primary else "tender:T2:page:1")
+    assert finding["matched"] == "34,608元"
+    docs["issues"][0][1][0]["text"] = "P0：固定暂估价 34608 元"
+    cleared = guardrail.verify_semi_finished(manifest_path, docs, root, "测试")
+    assert cleared["passed"]
+
+
+@pytest.mark.parametrize("tamper", ["pdf_hash", "png_hash", "native_page", "duplicate", "missing_page", "binding"])
+def test_tender_ocr_attestation_errors_block_knowledge_and_publish(corpus, tamper):
+    root, manifest = corpus
+    pdf = root / "mixed.pdf"
+    png_hash = _scan_pdf(pdf, native_first=True)
+    manifest["pdf"] = {**manifest["pdf"], **_binding(pdf)}
+    row = _scan_record(manifest["pdf"], 2, png_hash)
+    rows = [row]
+    if tamper == "pdf_hash":
+        row["source_sha256"] = "0" * 64
+    elif tamper == "png_hash":
+        row["rendered_png_sha256"] = "0" * 64
+    elif tamper == "native_page":
+        row["page"] = 1
+    elif tamper == "duplicate":
+        rows.append(row)
+    elif tamper == "missing_page":
+        rows.clear()
+    path = root / "manifest.json"
+    _write_manifest(path, manifest, rows)
+    if tamper == "binding":
+        (root / "tender-ocr.json").write_text("[]", encoding="utf-8")
+
+    with pytest.raises(knowledge.EvidenceError):
+        knowledge.Knowledge(path)
+    result = guardrail.verify_semi_finished(path, {"bid": [("toc", [{"type": "toc"}])]}, root, "测试")
+    assert not result["passed"]
+    assert any(item["rule"] == "tender_source_unavailable" for item in result["findings"])
+
+
+def test_freeze_blind_admits_pure_scan_only_with_bound_transcript(corpus, monkeypatch, capsys):
+    root, _ = corpus
+    monkeypatch.setattr(freeze_blind, "REPO", root)
+    pdf = root / "scanned.pdf"
+    png_hash = _scan_pdf(pdf, native_first=False)
+    source = _binding(pdf)
+    source["source_id"] = "tender-" + source["sha256"][:24]
+    path = root / "scanned-transcript.json"
+    path.write_text(json.dumps([_scan_record(source, 1, png_hash)]), encoding="utf-8")
+    out = root / ".local" / "pure-scan"
+    args = ["freeze_blind", "--pdf", str(pdf), "--pdf-sha256", source["sha256"],
+            "--company-manifest", str(root / "manifest.json"), "--output", str(out)]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit, match="缺少已认证的官方 OCR"):
+        freeze_blind.main()
+    assert not out.exists()
+
+    monkeypatch.setattr(sys, "argv", args + ["--tender-ocr", str(path), "--tender-ocr-sha256", _binding(path)["sha256"]])
+    freeze_blind.main()
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["pages_with_native_text"] == 0 and receipt["pages_with_certified_ocr"] == 1
+    monkeypatch.setenv("DSH_BID_MANIFEST", str(out / "manifest.private.local.json"))
+    transcribed, _ = result("bid_tender_page", page=1)
+    assert transcribed["ocr_transcription"]["text"] == _SCAN_AMOUNT_TEXT

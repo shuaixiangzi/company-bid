@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import subprocess
 import sys
 import time
 import unicodedata
@@ -23,12 +24,14 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
+from ..material_deepseek_ocr import PAGE_PRICE_CNY
 from ..provider import ProviderFailure
 from ..storage import _sync_directory, digest
 from .quotas import RunBudget, work_slot
 from .semi_finished_inputs import freeze_inputs, proof_groups, verified_cards, write_json_binding
 from .semi_finished_process import run_process, wait_for_parent
 from .store import DOCX_MEDIA_TYPE
+from .tender_ocr import ocr_run_reserve
 
 
 _RELEASE = re.compile(r"[0-9a-f]{64}\Z")
@@ -36,6 +39,7 @@ _DOCUMENTS = {"bid_docx": ("bid.docx", "投标文件.docx"), "issues_docx": ("is
 _SCHEMA = "bid.semi-finished-release.v1"
 _OFFICIAL_SDK = "0.2.2-rc.5"
 _KEY_ENV = "COMPANY_BID_DEEPSEEK_API_KEY"
+_SDK_MAX_SECONDS = 900
 
 
 def _json(path: Path):
@@ -79,12 +83,13 @@ def runner_fingerprint() -> str:
     source = Path(__file__).resolve().parent
     paths = [source / name for name in (
         "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py",
-        "pdf_embedded.py", "tender_embedded_intake.py")]
+        "pdf_embedded.py", "tender_embedded_intake.py", "tender_ocr.py")]
     paths.extend(root / name for name in (
         "server.py", "draft.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
         "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "runner/run_sdk.py",
         "runner/verify-wire.mjs", "runner/budget-v3.mjs", "runner/settled-usage.mjs", "runner/settle-platform.mjs"))
-    paths.extend(source.parent / name for name in ("rendering.py", "intake.py", "evidence.py"))
+    paths.extend(source.parent / name for name in ("rendering.py", "intake.py", "evidence.py",
+                                                   "material_deepseek_ocr.py", "material_ocr_quality.py"))
     return digest([[path.name, _hash(path)] for path in paths])
 
 
@@ -98,10 +103,16 @@ def sdk_configuration() -> dict:
         if (package["name"] != "@deepseek-ai/dsh" or package["version"] != _OFFICIAL_SDK
                 or cli.parts[-2:] != ("lib", "bin.js") or not node.is_file()):
             raise ValueError
+        env = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR") if name in os.environ}
+        version = subprocess.run([str(node), "--version"], cwd=node.parent, env=env, timeout=5, check=True,
+                                 capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        runtime = re.fullmatch(rb"v(\d+)\.(\d+)\.\d+\s*", version.stdout)
+        if not runtime or tuple(map(int, runtime.groups())) < (24, 9):
+            raise ValueError
         return {"node": str(node), "node_sha256": _hash(node), "cli": str(cli), "cli_sha256": _hash(cli),
                 "package_sha256": _hash(package_path), "version": _OFFICIAL_SDK,
                 "provider": "deepseek-official", "model": "deepseek-flash", "effort": "low"}
-    except (OSError, ValueError, IndexError, KeyError, TypeError):
+    except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError):
         raise ProviderFailure("SEMI_FINISHED_SDK_CONFIGURATION_INVALID") from None
 
 
@@ -129,6 +140,13 @@ def _credential() -> str:
     return token
 
 
+def _ocr_credential() -> str:
+    try:
+        return _credential()
+    except ProviderFailure:
+        raise ProviderFailure("MATERIAL_OCR_CREDENTIAL_MISSING") from None
+
+
 def _acquire_purchase_intent(ctx, guard):
     """Never buy a second fresh SDK turn following a Worker recovery."""
     path = ctx.executor.store.root / "runs" / ctx.run_id
@@ -153,25 +171,38 @@ def _reserve_after_failure(session, work):
     """Keep unconfirmed purchases on the reservation upper bound after abort."""
     try:
         with (session / "reservations.jsonl").open(encoding="utf-8") as ledger:
-            reservations = [json.loads(line) for line in ledger if line.endswith("\n")]
-        write_json_binding(work, "settlement-conservative.private.json", {
-            "status": "partial_no_terminal_usage",
-            "unknown_reserved_calls": len(reservations),
-            "unknown_reserved_usd": sum(row["reserved_nanos"] for row in reservations) / 1_000_000_000,
-        })
+            lines = ledger.readlines()
+        reservations = [json.loads(line) for line in lines if line.endswith("\n")]
+        evidence = {
+            "ledger_status": "partial" if lines and not lines[-1].endswith("\n") else "readable",
+            "recorded_reservation_count": len(reservations),
+            "recorded_reservation_total_usd": sum(row["reserved_nanos"] for row in reservations) / 1_000_000_000,
+        }
     except (OSError, ValueError, KeyError, TypeError):
+        evidence = {"ledger_status": "unavailable"}
+    try:
+        write_json_binding(work, "settlement-conservative.private.json", {
+            "status": "run_ceiling_retained", **evidence,
+        })
+    except OSError:
         # The original ledger and its durable per-call reservations remain.
         pass
 
 
-def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline):
-    if budget.max_model_calls < 1 or budget.max_estimated_usd <= 0:
-        raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
+def _verify_sdk_configuration(ctx):
     sdk = sdk_configuration()
-    if ctx.execution_config.get("semi_finished_sdk", sdk) != sdk:
+    if ctx.execution_config.get("semi_finished_sdk") != sdk:
         raise ProviderFailure("SEMI_FINISHED_SDK_CONFIGURATION_CHANGED")
-    credential = _credential()
-    cost_ceiling = min(Decimal("0.20"), budget.max_estimated_usd)
+    return sdk
+
+
+def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline, *, credential=None, ocr_reserved=Decimal(0)):
+    cost_ceiling = min(Decimal("0.20"), budget.max_estimated_usd - ocr_reserved)
+    if budget.max_model_calls < 1 or cost_ceiling <= 0:
+        raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
+    sdk = _verify_sdk_configuration(ctx)
+    if credential is None:
+        credential = _credential()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
@@ -192,7 +223,7 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     # The shared model slot prevents a separate platform model job from
     # bypassing configured concurrency while this bounded SDK turn runs.
     quota = getattr(ctx.executor.store, "quota", None)
-    with work_slot("model", ctx=ctx):
+    with work_slot("model", ctx=ctx, check=guard):
         _acquire_purchase_intent(ctx, guard)
         if quota:
             quota.db.reserve_sdk_budget(ctx.executor.store.claim, cost_ceiling)
@@ -214,15 +245,25 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     if checked:
         _reserve_after_failure(session, work)
         raise ProviderFailure("SEMI_FINISHED_SDK_LEDGER_INVALID")
-    summary = _json(settlement_file)
-    if (not summary.get("reconciled") or summary.get("over_reservation")
-            or Decimal(str(summary["estimated_cost_usd"])) > cost_ceiling
-            or summary["provider_calls"] > budget.max_model_calls):
+    try:
+        summary = _json(settlement_file)
+        cost = Decimal(str(summary["estimated_cost_usd"]))
+        max_admission = Decimal(str(summary["maximum_admission_usd"]))
+        safe = (summary["reconciled"] is True and summary["unknown_usage_calls"] == 0
+                and summary["unstarted_reservations"] == 0 and not summary["budget_stop_reason"]
+                and not summary["over_reservation"] and cost.is_finite() and max_admission.is_finite()
+                and 0 <= cost <= max_admission <= cost_ceiling
+                and summary["provider_calls"] <= budget.max_model_calls)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        safe = False
+    if not safe:
+        _reserve_after_failure(session, work)
         raise ProviderFailure("SEMI_FINISHED_SDK_LEDGER_INVALID")
     if returncode or not summary.get("completed_turn") or summary["provider_calls"] < 1:
+        _reserve_after_failure(session, work)
         raise ProviderFailure("SEMI_FINISHED_SDK_TURN_FAILED")
     if quota:
-        quota.db.settle_sdk_budget(ctx.executor.store.claim, Decimal(str(summary["estimated_cost_usd"])))
+        quota.db.settle_sdk_budget(ctx.executor.store.claim, cost)
     return summary
 
 
@@ -304,17 +345,30 @@ def run_semi_finished(ctx, data) -> dict:
     if backend not in {"offline", "deepseek"}:
         raise ProviderFailure("SEMI_FINISHED_BACKEND_INVALID")
     budget = RunBudget.from_dict(config["platform_budget"]) if "platform_budget" in config else RunBudget()
-    deadline = started + min(900, budget.max_execution_seconds)
-    lease = getattr(ctx.executor.store, "guard", None)
+    store = ctx.executor.store
+    lease = getattr(store, "guard", None)
+    quota = getattr(store, "quota", None)
+    execution_seconds = budget.max_execution_seconds
+    if backend == "offline":
+        execution_seconds = min(_SDK_MAX_SECONDS, execution_seconds)
+    elif quota is not None:
+        execution_seconds = min(execution_seconds, quota.db.remaining_execution(quota.claim))
+    deadline = started + execution_seconds
 
-    def guard():
+    def guard(until=deadline):
         if lease is not None:
             lease.check()
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= until:
             raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
 
     guard()
     harness = harness_dir()
+    credential = None
+    if backend == "deepseek":
+        if budget.max_model_calls < 1 or budget.max_estimated_usd <= 0:
+            raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
+        _verify_sdk_configuration(ctx)
+        credential = _credential()
     # Make the identical namespace available in an editable checkout as well
     # as in an installed wheel, without having to import draft.py in the Worker.
     package_index_class()
@@ -322,9 +376,17 @@ def run_semi_finished(ctx, data) -> dict:
     output = work / "draft"
     env = _environment(harness)
     try:
-        manifest, title = freeze_inputs(ctx, data, work, guard)
+        manifest, title, ocr = freeze_inputs(ctx, data, work, guard, backend=backend, credential=_ocr_credential)
+        ocr_reserved = ocr_run_reserve(ctx) if backend == "deepseek" else Decimal(0)
         if backend == "deepseek":
-            money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline)
+            guard()
+            sdk_deadline = min(deadline, time.monotonic() + _SDK_MAX_SECONDS)
+
+            def sdk_guard():
+                guard(sdk_deadline)
+
+            money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
+                                credential=credential, ocr_reserved=ocr_reserved)
         else:
             command = [sys.executable, "-B", "-m", __name__, "offline", str(harness), manifest["path"], str(output)]
             env["COMPANY_BID_OFFLINE_PROJECT_TITLE"] = title
@@ -340,7 +402,8 @@ def run_semi_finished(ctx, data) -> dict:
         raise ProviderFailure("SEMI_FINISHED_INPUT_OR_RELEASE_INVALID") from None
     guard()
     stats = {"backend": backend, "version": version, "guardrail_status": "passed",
-             "ocr_calls": 0, "claim_review_calls": 0,
+             **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
+             "ocr_page_fee_estimate_cny": str(PAGE_PRICE_CNY * ocr["ocr_calls"]), "claim_review_calls": 0,
              "unread_supplement_count": len(_json(Path(manifest["path"]))["unread_supplements"]),
              "elapsed_seconds": round(time.monotonic() - started, 3),
              "priority_counts": priority_counts(docs["issues_docx"]),

@@ -18,6 +18,7 @@ import {
 } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
 import TenderEmbeddedFiles from '@/components/TenderEmbeddedFiles.vue';
+import TenderPageComposition from '@/components/TenderPageComposition.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -43,7 +44,8 @@ const selectedTenderAttachmentIds = ref<string[]>([]);
 const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
 const selectedPipeline = ref<RunPipeline>('semi_finished_agent');
-const selectedBackend = ref<SemiFinishedBackend>('offline');
+const selectedBackend = ref<SemiFinishedBackend>('deepseek');
+const showModeOptions = ref(false);
 const selectedModelResponseOrigin = ref('');
 const pauseBeforeWriting = ref(false);
 const stopAfterNode = ref<NodeKey | ''>('');
@@ -59,6 +61,7 @@ const tenderInputs = computed(() => inputs.value.filter((item) => item.purpose =
 const supplementInputs = computed(() => inputs.value.filter((item) => item.purpose === 'supplement'));
 const selectedTender = computed(() => tenderInputs.value.find((item) => item.input_id === selectedTenderId.value));
 const isSemiFinished = computed(() => selectedPipeline.value === 'semi_finished_agent');
+const semiFinishedBackend = computed(() => isSuperadmin.value ? selectedBackend.value : 'deepseek');
 const unsupportedSemiFinishedTender = computed(() =>
   isSemiFinished.value && selectedTender.value && selectedTender.value.format.toLowerCase() !== 'pdf',
 );
@@ -216,9 +219,9 @@ async function handleStartRun() {
     ...(embeddedFiles.length ? { tender_embedded_files: embeddedFiles } : {}),
     supplement_input_ids: includedSupplementIds.value,
     ...(isSemiFinished.value
-      ? { pipeline: selectedPipeline.value, backend: selectedBackend.value }
+      ? { pipeline: selectedPipeline.value, backend: semiFinishedBackend.value }
       : {
-          ...(selectedModelResponseOrigin.value
+          ...(isSuperadmin.value && selectedModelResponseOrigin.value
             ? { reuse_model_responses_from_run_id: selectedModelResponseOrigin.value }
             : {}),
           pause_before_writing: pauseBeforeWriting.value,
@@ -380,6 +383,12 @@ onMounted(loadWorkspace);
                         <span>附件</span>
                       </label>
                     </div>
+                    <TenderPageComposition
+                      v-if="activeTenderPdfs.includes(item)"
+                      :project-id="projectId"
+                      :input-id="item.input_id"
+                      :uses-tender-ocr="isSemiFinished && semiFinishedBackend === 'deepseek'"
+                    />
                     <TenderEmbeddedFiles
                       v-if="activeTenderPdfs.includes(item)"
                       :project-id="projectId"
@@ -483,7 +492,20 @@ onMounted(loadWorkspace);
               <div class="muted" style="font-size: 13px">
                 发起后自动冻结当前公司档案及已启用公共资料快照；后台异步执行，关闭页面不影响生成。
               </div>
-              <fieldset class="launch-modes" :disabled="inputActionsDisabled">
+              <div v-if="!isSuperadmin" class="launch-summary">
+                <div>
+                  <strong>{{ isSemiFinished ? '商务半成品（快速两件套）' : '完整流水线' }}</strong>
+                  <div class="subtle">{{ isSemiFinished ? 'DeepSeek 正式生成 · 投标文件和待办与风险清单' : '按 N0～N6 执行' }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :aria-expanded="showModeOptions"
+                  :disabled="inputActionsDisabled"
+                  @click="showModeOptions = !showModeOptions"
+                >切换制作模式</button>
+              </div>
+              <fieldset v-if="isSuperadmin || showModeOptions" class="launch-modes" :disabled="inputActionsDisabled">
                 <legend class="field-label">制作模式</legend>
                 <div class="grid-2">
                   <label class="launch-mode" :class="{ selected: isSemiFinished }">
@@ -502,7 +524,7 @@ onMounted(loadWorkspace);
                   </label>
                 </div>
               </fieldset>
-              <label v-if="isSemiFinished" class="launch-backend">
+              <label v-if="isSemiFinished && isSuperadmin" class="launch-backend">
                 <span>执行方式</span>
                 <select v-model="selectedBackend" class="select" :disabled="inputActionsDisabled">
                   <option value="offline">本地离线校验（不调用外部模型）</option>
@@ -515,7 +537,7 @@ onMounted(loadWorkspace);
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
                 本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方勾选。
               </div>
-              <label v-if="!isSemiFinished && modelResponseOrigins.length" class="checkbox-line">
+              <label v-if="!isSemiFinished && isSuperadmin && modelResponseOrigins.length" class="checkbox-line">
                 <span>复用同一招标主件的模型响应</span>
                 <select
                   v-model="selectedModelResponseOrigin"
@@ -709,6 +731,15 @@ onMounted(loadWorkspace);
   justify-content: space-between;
   gap: 20px;
   flex-wrap: wrap;
+}
+
+.launch-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  font-size: 13px;
 }
 
 .launch-modes {
