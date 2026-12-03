@@ -1,0 +1,578 @@
+"""Read-only tender and company evidence tools for a DeepSeek Harness run."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+from contextlib import closing
+from functools import lru_cache
+from pathlib import Path
+import re
+import unicodedata
+
+import pdfplumber
+import pypdfium2
+from docx import Document
+from docx.oxml.ns import qn
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+from PIL import Image, ImageOps
+
+
+class EvidenceError(ValueError):
+    """A safe evidence error that can be sent to the model."""
+
+
+_INT = {"type": "integer", "minimum": 0}
+_POS = {"type": "integer", "minimum": 1}
+_STRING = {"type": "string"}
+_PAGING = {"offset": _INT, "limit": {**_POS, "maximum": 25}}
+_CROP = {"type": "array", "minItems": 4, "maxItems": 4,
+         "items": {"type": "number", "minimum": 0, "maximum": 1},
+         "description": "[left,top,right,bottom], fractions of displayed page or photo, origin top left."}
+
+
+def _images_enabled():
+    return os.environ.get("DSH_BID_MCP_IMAGES", "1") == "1"
+
+
+def _enum(*values):
+    return {"type": "string", "enum": list(values)}
+
+
+def tool_specs() -> list[dict]:
+    image_note = "当前会话发送图片块。" if _images_enabled() else "当前模型连接使用文本证据，image 返回文字入口和可用文字。"
+    definitions = [
+        ("bid_sources_list", "分页枚举冻结目录。tender 列 PDF 和官方随附 DOCX；company 列公司原件组及原件页数，不依赖检索命中。",
+         {"scope": _enum("all", "tender", "company"), **_PAGING}, ()),
+        ("bid_tender_search", "搜索招标 PDF 原生文字、官方 OCR 转录及内嵌 DOCX 原文，返回物理页/块和短摘录。可用原词或空格分隔多个词。",
+         {"query": _STRING, "scope": _enum("all", "pdf", "docx"), **_PAGING}, ("query",)),
+        ("bid_tender_page", "按从 1 起的物理页查看原生文字、原生表网格或渲染图。tables 枚举表；table 读指定表（每页从 1 起，行列从 0 起）；image 可用归一化坐标裁剪。" + image_note,
+         {"page": _POS, "view": _enum("text", "tables", "table", "image"), "table": _POS,
+          "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
+        ("bid_tender_docx", "查看官方随附 DOCX 的原序块和原生表。block 从 1 起；行列编号从 0 起。省略 source_id 默认首份 DOCX。",
+         {"source_id": _STRING, "block": _POS, "rows_offset": _INT, **_PAGING}, ()),
+        ("bid_company_search", "搜索冻结公司原件的目录提示及逐图认证的官方 OCR 转录。目录匹配只用于导航。可通过目录和套包继续查看未命中的资料。",
+         {"query": _STRING, **_PAGING}, ("query",)),
+        ("bid_company_group", "按冻结组编号分页列出图像证据编号及原件页序。",
+         {"group_id": _STRING, **_PAGING}, ("group_id",)),
+        ("bid_company_evidence", "查看冻结公司证明图及可用的逐图认证官方 OCR。目录提示、OCR 和已核事实有不同来源；可分区裁剪原图。" + image_note,
+         {"evidence_id": _STRING, "view": {**_enum("text", "image", "both", "ocr"), "description":
+           "text 返回已有文字；ocr 按需读取此编号的完整原图，每张最多一次 DeepSeek 官网 OCR，有缓存时复用。用于认真核对相关候选。"},
+          "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
+        ("bid_company_facts", "列出公司已核档案事实及其来源编号。它们不替代本标人员、报价、资格满足等判断。",
+         _PAGING, ()),
+    ]
+    return [{"name": name, "description": description,
+             "inputSchema": {"type": "object", "properties": properties, "required": list(required),
+                             "additionalProperties": False}}
+            for name, description, properties, required in definitions]
+
+
+def _bytes(row):
+    try:
+        blob = Path(row["path"]).read_bytes()
+    except OSError:
+        raise EvidenceError("冻结证据文件不可读。") from None
+    if hashlib.sha256(blob).hexdigest() != row["sha256"]:
+        raise EvidenceError("冻结证据文件完整性失败。")
+    return blob
+
+
+def _json_bytes(row):
+    return json.loads(_bytes(row).decode("utf-8-sig"))
+
+
+def _by_id(rows, key):
+    ids = {row[key]: row for row in rows}
+    if len(ids) != len(rows):
+        raise EvidenceError("证据清单含重复编号。")
+    return ids
+
+
+def _fetch(rows, key, label):
+    if not isinstance(key, str) or key not in rows:
+        raise EvidenceError(f"未知的{label}编号。")
+    return rows[key]
+
+
+def _public(row, *keys):
+    return {key: row[key] for key in keys if key in row}
+
+
+_PATH = re.compile(r"(?i)(?:[A-Z]:[/\\]|file:///)[^\s\"<>]+|(?<!\w)(?:/(?:home|Users|mnt|workspace|tmp)/|\\\\)[^\s\"<>]+")
+
+
+def _scrub(value):
+    if isinstance(value, str):
+        return _PATH.sub("[本机路径]", value)
+    if isinstance(value, list):
+        return [_scrub(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub(item) for key, item in value.items()}
+    return value
+
+
+def _text_block(value):
+    return {"type": "text", "text": json.dumps(_scrub(value), ensure_ascii=False, separators=(",", ":"))}
+
+
+def _window(items, offset, limit):
+    return {"items": items[offset:offset + limit], "offset": offset, "total": len(items),
+            "next_offset": offset + limit if offset + limit < len(items) else None}
+
+
+def _text_window(text, offset, limit):
+    return {"text": text[offset:offset + limit], "text_offset": offset, "text_length": len(text),
+            "next_text_offset": offset + limit if offset + limit < len(text) else None}
+
+
+def _image_block(image, crop):
+    if crop is not None:
+        left, top, right, bottom = crop
+        width, height = image.size
+        edges = (int(left * width), int(top * height), int(right * width), int(bottom * height))
+        if not 0 <= left < right <= 1 or not 0 <= top < bottom <= 1 or edges[0] == edges[2] or edges[1] == edges[3]:
+            raise EvidenceError("裁剪坐标未形成有效区域。")
+        image = image.crop(edges)
+    image = image.convert("RGB")
+    image.thumbnail((1600, 1600))
+    out = io.BytesIO()
+    image.save(out, format="JPEG", quality=88)
+    return {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(out.getvalue()).decode("ascii")}
+
+
+def _terms(query):
+    if not 1 <= len(query.strip()) <= 120:
+        raise EvidenceError("请输入 1 至 120 字的搜索词。")
+    normalized = unicodedata.normalize("NFKC", query).casefold().strip()
+    return tuple(dict.fromkeys(normalized.split()))
+
+
+def _snippet(text, terms):
+    comparable = unicodedata.normalize("NFKC", text).casefold()
+    compact = re.sub(r"\s+", "", comparable)
+    if not all(term in compact for term in terms):
+        return None
+    pattern = r"\s*".join(map(re.escape, terms[0]))
+    match = re.search(pattern, comparable)
+    start = max(0, match.start() - 55) if match else 0
+    return text[start:start + 170]
+
+
+def _nearest(edges, value):
+    index = min(range(len(edges)), key=lambda i: abs(edges[i] - value))
+    if abs(edges[index] - value) > 1:
+        raise EvidenceError("原生表网格边界无法确认。")
+    return index
+
+
+def _edges(values):
+    merged = []
+    for edge in sorted(set(values)):
+        if not merged or edge - merged[-1] > 0.75:
+            merged.append(edge)
+    return merged
+
+
+def _pdf_grid(page, table):
+    lefts = _edges(x for left, _, right, _ in table.cells for x in (left, right))
+    tops = _edges(y for _, top, _, bottom in table.cells for y in (top, bottom))
+    nrows, ncols = len(tops) - 1, len(lefts) - 1
+    if nrows < 2 or ncols < 2 or nrows * ncols > 4000:
+        raise EvidenceError("未发现可确认的二维网格。")
+    rows = [[""] * ncols for _ in range(nrows)]
+    occupied = set()
+    merges = []
+    for cell in table.cells:
+        x0, y0, x1, y1 = cell
+        c0, c1 = _nearest(lefts, x0), _nearest(lefts, x1) - 1
+        r0, r1 = _nearest(tops, y0), _nearest(tops, y1) - 1
+        rectangle = {(row, col) for row in range(r0, r1 + 1) for col in range(c0, c1 + 1)}
+        if not rectangle or occupied & rectangle:
+            raise EvidenceError("原生表网格含重叠或中断边界。")
+        occupied.update(rectangle)
+        if r0 != r1 or c0 != c1:
+            merges.append([r0, c0, r1, c1])
+        rows[r0][c0] = page.crop(cell, strict=False).extract_text() or ""
+    if len(occupied) != nrows * ncols:
+        raise EvidenceError("原生表网格边界中断，请查图。")
+    return {"rows": rows, "widths": [round(right - left, 3) for left, right in zip(lefts, lefts[1:])],
+            "merges": sorted(merges), "bbox": [round(edge, 3) for edge in table.bbox]}
+
+
+def _docx_table(table):
+    columns = len(table.columns)
+    rows, locations = [], {}
+    for row_index, row in enumerate(table.rows):
+        values = [""] * columns
+        for index, cell in enumerate(row.cells, row.grid_cols_before):
+            if index >= columns:
+                raise EvidenceError("官方 Word 表的网格边界超出列定义。")
+            box = locations.setdefault(cell._tc, [row_index, index, row_index, index])
+            if box[:2] == [row_index, index]:
+                values[index] = cell.text
+            box[2:] = [row_index, max(index, box[3])]
+        rows.append(values)
+    merges = [box for box in locations.values() if box[:2] != box[2:]]
+    return {"rows": rows, "widths": [col.width.pt if col.width is not None else None for col in table.columns],
+            "merges": sorted(merges)}
+
+
+class Knowledge:
+    def __init__(self, manifest_path):
+        try:
+            path = Path(manifest_path)
+            manifest = json.loads(path.read_text("utf-8-sig"))
+            self.ocr_root = path.parent / "company-ocr-runtime"
+            if manifest["schema_version"] != 1:
+                raise EvidenceError("证据清单版本不受支持。")
+            self.pdf_row = manifest["pdf"]
+            self.docx_rows = _by_id(manifest["docx"], "source_id")
+            self.groups = _by_id(manifest["groups"], "group_id")
+            self.evidence = _by_id(manifest["evidence"], "evidence_id")
+            self.company = manifest.get("company")
+            self.facts = _json_bytes(manifest["facts"])
+            self.ocr = _json_bytes(manifest["ocr"]) if manifest.get("ocr") else []
+            self.pdf = _bytes(self.pdf_row)
+            self.docx_bytes = {key: _bytes(row) for key, row in self.docx_rows.items()}
+            self.docx_blocks = {key: self._docx_blocks(data) for key, data in self.docx_bytes.items()}
+            self._page_texts = self._native_pages()
+            self._grids = {}
+        except EvidenceError:
+            raise
+        except (OSError, KeyError, ValueError, TypeError):
+            raise EvidenceError("证据清单缺失或格式无效。") from None
+
+    @staticmethod
+    def _docx_blocks(data):
+        document = Document(io.BytesIO(data))
+        blocks = []
+        for node in document.element.body:
+            if node.tag == qn("w:p"):
+                blocks.append({"type": "paragraph", "text": Paragraph(node, document).text})
+            if node.tag == qn("w:tbl"):
+                blocks.append({"type": "table", **_docx_table(Table(node, document))})
+        return [{"block": index, **block} for index, block in enumerate(blocks, 1)]
+
+    def _native_pages(self):
+        with pdfplumber.open(io.BytesIO(self.pdf)) as document:
+            return [page.dedupe_chars().extract_text() or "" for page in document.pages]
+
+    def _page(self, number):
+        if not 1 <= number <= len(self._page_texts):
+            raise EvidenceError("物理页超出冻结 PDF 范围。")
+        return self._page_texts[number - 1]
+
+    def _page_grids(self, number):
+        self._page(number)
+        if number not in self._grids:
+            with pdfplumber.open(io.BytesIO(self.pdf)) as document:
+                page = document.pages[number - 1].dedupe_chars()
+                tables = []
+                for candidate in page.find_tables():
+                    try:
+                        tables.append(_pdf_grid(page, candidate))
+                    except EvidenceError:
+                        continue
+                self._grids[number] = tables
+        return self._grids[number]
+
+    def tender_table(self, page, table):
+        grids = self._page_grids(page)
+        if not 1 <= table <= len(grids):
+            raise EvidenceError("该物理页上没有此编号的可确认原生表，请查看原页。")
+        return grids[table - 1]
+
+    def tender_docx_bytes(self, source_id=None):
+        return _fetch(self.docx_bytes, source_id or next(iter(self.docx_bytes), None), "官方随附 DOCX")
+
+    def _ocr(self, sha256, page=None):
+        return [row for row in self.ocr if row["source_sha256"] == sha256 and row.get("page") == page]
+
+    def _company_ocr_rows(self, row):
+        historical = self._ocr(row["sha256"])
+        if historical:
+            return historical
+        binding = self.ocr_root / "by-image" / (row["sha256"] + ".json")
+        if not binding.is_file():
+            return []
+        from company_bid.storage import LocalStore
+
+        store = LocalStore(self.ocr_root)
+        run_id = json.loads(binding.read_text("utf-8"))["run_id"]
+        snapshot = store.read_state(run_id)
+        if snapshot["status"] != "succeeded":
+            return [{"status": "ocr_unresolved", "locator": "full_image", "image_sha256": row["sha256"],
+                     "provider": "deepseek_official_ocr", "text": ""}]
+        output = store.read_json(snapshot["nodes"][0]["output_ref"])["data"]
+        if output["source_sha256"] != row["sha256"] or output["image_sha256"] != row["sha256"]:
+            raise EvidenceError("历史 OCR 的原图绑定完整性失败。")
+        if hashlib.sha256(store.read_bytes(output["raw_ref"])).hexdigest() != output["response_sha256"]:
+            raise EvidenceError("历史 OCR 的原响应完整性失败。")
+        return [output]
+
+    def _read_official_company_ocr(self, row):
+        from company_bid.material_deepseek_ocr import engine_fingerprint, recognize
+        from company_bid.runtime import Executor, NodeSpec
+        from company_bid.storage import process_lock
+
+        sha256 = row["sha256"]
+        binding = self.ocr_root / "by-image" / (sha256 + ".json")
+        binding.parent.mkdir(parents=True, exist_ok=True)
+        with process_lock(binding.with_suffix(".lock")):
+            if prior := self._company_ocr_rows(row):
+                return prior
+            key_file = os.environ.get("DSH_BID_OCR_CREDENTIAL_FILE")
+            if not key_file:
+                raise EvidenceError("本次运行尚未启用按需官网 OCR。")
+            try:
+                with Path(key_file).open("rb") as source:
+                    key = source.read(513).decode("utf-8-sig").strip()
+            except (OSError, UnicodeError):
+                raise EvidenceError("官网 OCR 凭据不可读。") from None
+            if not 15 < len(key) < 512 or any(char.isspace() for char in key):
+                raise EvidenceError("官网 OCR 凭据格式无效。")
+            key_name = "DSH_BID_INTERNAL_OCR_KEY"
+            self.evidence_image(row["evidence_id"])
+            options = {"engine": "deepseek_ocr", "auth_env": key_name, "max_attempts": 1, "max_run_calls": 1,
+                       "max_run_usd": "0.0015", "reserve_usd_per_page": "0.0015", "timeout_seconds": 75}
+            options["expected_engine_fingerprint"] = engine_fingerprint(options)
+            identity = {"source_id": row["source_id"], "source_sha256": sha256, "target": "full_image",
+                        "image_sha256": sha256, "crop_box_normalized": None, "rotate_clockwise": 0,
+                        "usage_scope": "bid_comparison_evidence_reading"}
+
+            def transcribe(ctx, initial):
+                result = recognize(ctx, image_path=row["path"], image_sha256=sha256, identity=initial, options=options)
+                return {"status": result["reading_status"], "source_sha256": sha256, "image_sha256": sha256,
+                        "locator": "full_image", "provider": result["provider"], "text": result["text"],
+                        "response_sha256": result["response_raw_sha256"], "raw_ref": result["response_raw_ref"],
+                        "billing": result["billing"], "usage": result["usage"]}
+
+            executor = Executor(self.ocr_root, [NodeSpec("OCR", "dsh-company-ocr.v1", transcribe)],
+                                {"run_purpose": "bid_comparison_evidence_reading", "debug_capture": True,
+                                 "options": options})
+            run_id = executor.create_run(identity)
+            staging = binding.with_suffix(".staging")
+            staging.write_text(json.dumps({"run_id": run_id, "source_sha256": sha256}), encoding="utf-8")
+            os.replace(staging, binding)
+            prior_key = os.environ.get(key_name)
+            os.environ[key_name] = key
+            try:
+                executor.execute(run_id)
+            finally:
+                if prior_key is None:
+                    os.environ.pop(key_name, None)
+                else:
+                    os.environ[key_name] = prior_key
+            return self._company_ocr_rows(row)
+
+    def _pdf_image(self, page_number, crop):
+        with pypdfium2.PdfDocument(self.pdf) as pdf:
+            with closing(pdf[page_number - 1]) as page:
+                with closing(page.render(scale=min(3, 2400 / max(page.get_size())))) as bitmap:
+                    return _image_block(bitmap.to_pil(), crop)
+
+    def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None, crop=None):
+        native = self._page(page)
+        header = {"source_id": self.pdf_row["source_id"], "source_sha256": self.pdf_row["sha256"], "page": page}
+        if view == "image":
+            if _images_enabled():
+                return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop)]
+            header["image_delivery"] = "当前模型使用文本工具。以下为本原页原生文字和已认证的 OCR 转录；网格使用 view=tables 或 table。"
+        if view == "tables":
+            return [_text_block({**header, "tables": [
+                {"table": index, "bbox": grid["bbox"], "row_count": len(grid["rows"]),
+                 "column_count": len(grid["widths"])}
+                for index, grid in enumerate(self._page_grids(page), 1)]})]
+        if view == "table":
+            grid = self.tender_table(page, table)
+            return [_text_block({**header, "table": table, **self._grid_page(grid, rows_offset, limit or 12)})]
+        ocr = self._ocr(self.pdf_row["sha256"], page)
+        return [_text_block({**header, "native": _text_window(native, text_offset, min(limit or 6000, 10000)),
+                             "ocr_unverified_transcription": [self._ocr_text(row, text_offset, limit) for row in ocr]})]
+
+    @staticmethod
+    def _grid_page(grid, offset, limit):
+        rows = _window(grid["rows"], offset, min(limit, 25))
+        return {**_public(grid, "widths", "merges", "bbox"), "rows": rows["items"],
+                "rows_offset": offset, "total_rows": rows["total"], "next_rows_offset": rows["next_offset"]}
+
+    @staticmethod
+    def _ocr_text(row, offset, limit):
+        return {**_public(row, "locator", "image_sha256", "response_sha256", "provider", "status", "usage", "billing"),
+                **_text_window(row["text"], offset, min(limit or 6000, 10000))}
+
+    def _docx_view(self, source_id=None, block=None, offset=0, limit=12, rows_offset=0):
+        source_id = source_id or next(iter(self.docx_blocks), None)
+        blocks = _fetch(self.docx_blocks, source_id, "官方随附 DOCX")
+        header = _public(self.docx_rows[source_id], "source_id", "sha256", "title", "parent_id")
+        if block is None:
+            summaries = []
+            for item in blocks:
+                if item["type"] == "paragraph":
+                    summary = {"preview": item["text"][:150]}
+                else:
+                    summary = {"row_count": len(item["rows"]), "column_count": len(item["widths"]),
+                               "first_row": [cell[:80] for cell in item["rows"][0]] if item["rows"] else []}
+                summaries.append({**_public(item, "block", "type"), **summary})
+            return {**header, **_window(summaries, offset, limit)}
+        if not 1 <= block <= len(blocks):
+            raise EvidenceError("官方 DOCX 块编号超出范围。")
+        item = blocks[block - 1]
+        data = self._grid_page(item, rows_offset, limit) if item["type"] == "table" else _text_window(item["text"], offset, 6000)
+        return {**header, **_public(item, "block", "type"), **data}
+
+    def _sources(self, scope="all", offset=0, limit=12):
+        tender = [{**_public(self.pdf_row, "source_id", "title", "sha256"), "format": "pdf",
+                   "physical_pages": len(self._page_texts)}]
+        tender.extend({**_public(row, "source_id", "title", "sha256", "parent_id"), "format": "docx"}
+                      for row in self.docx_rows.values())
+        groups = [{**_public(row, "group_id", "title", "category"), "image_count": len(row["evidence_ids"])}
+                  for row in self.groups.values()]
+        return _window({"all": tender + groups, "tender": tender, "company": groups}[scope], offset, limit)
+
+    def _tender_search(self, query, scope="all", offset=0, limit=12):
+        terms = _terms(query)
+        hits = []
+        if scope in {"all", "pdf"}:
+            source_id = self.pdf_row["source_id"]
+            for page, native in enumerate(self._page_texts, 1):
+                if (excerpt := _snippet(native, terms)) is not None:
+                    hits.append({"source_id": source_id, "page": page, "origin": "pdf_native", "excerpt": excerpt})
+                for ocr in self._ocr(self.pdf_row["sha256"], page):
+                    if (excerpt := _snippet(ocr["text"], terms)) is not None:
+                        hits.append({"source_id": source_id, "page": page, "origin": "ocr_transcription",
+                                     "locator": ocr["locator"], "excerpt": excerpt})
+        if scope in {"all", "docx"}:
+            for source_id, blocks in self.docx_blocks.items():
+                for block in blocks:
+                    text = block["text"] if block["type"] == "paragraph" else "\n".join(" | ".join(row) for row in block["rows"])
+                    if (excerpt := _snippet(text, terms)) is not None:
+                        hits.append({"source_id": source_id, "block": block["block"], "origin": "docx_native", "excerpt": excerpt})
+        return _window(hits, offset, limit)
+
+    def _evidence_header(self, row):
+        return {**_public(row, "evidence_id", "source_id", "group_id", "title", "category", "page_index", "sha256"),
+                "catalog_hint": row.get("description", ""),
+                "ocr_available": any(match["text"].strip() for match in self._company_ocr_rows(row))}
+
+    def _company_search(self, query, offset=0, limit=12):
+        terms = _terms(query)
+        hits = []
+        for row in self.evidence.values():
+            header = self._evidence_header(row)
+            catalog = " ".join(str(header[key]) for key in ("title", "category", "catalog_hint") if key in header)
+            fragments = [dict(origin="ocr_transcription", excerpt=excerpt, locator=ocr["locator"])
+                         for ocr in self._company_ocr_rows(row) if (excerpt := _snippet(ocr["text"], terms)) is not None]
+            if (excerpt := _snippet(catalog, terms)) is not None:
+                fragments.append({"origin": "catalog_hint", "excerpt": excerpt})
+            if fragments:
+                hits.append({**_public(header, "evidence_id", "group_id", "title", "page_index"), "matches": fragments})
+        return _window(hits, offset, limit)
+
+    def evidence_group(self, group_id):
+        group = _fetch(self.groups, group_id, "资料组")
+        return [self._evidence_header(self.evidence[key]) for key in group["evidence_ids"]]
+
+    def evidence_image(self, evidence_id):
+        row = _fetch(self.evidence, evidence_id, "公司原件")
+        return _bytes(row), row["mime_type"]
+
+    def _company_group(self, group_id, offset=0, limit=12):
+        group = _fetch(self.groups, group_id, "资料组")
+        return {**_public(group, "group_id", "title", "category"), **_window(self.evidence_group(group_id), offset, limit)}
+
+    def _company_facts(self, offset=0, limit=12):
+        result = _window(self.facts, offset, limit)
+        if self.company:
+            result["fixed_company"] = _public(self.company, "name", "source_refs")
+        return result
+
+    def _company_evidence(self, evidence_id, view="both", crop=None, text_offset=0, limit=None):
+        row = _fetch(self.evidence, evidence_id, "公司原件")
+        header = self._evidence_header(row)
+        if view == "ocr" and crop is not None:
+            raise EvidenceError("官网 OCR 绑定整张原图。查看裁剪区域可使用 image。")
+        if view in {"both", "image"} and not _images_enabled():
+            view = "text"
+            header["image_delivery"] = "当前模型使用文本工具。相关候选如无文字，可调用本工具 view=ocr 按需读取原图。"
+        if view in {"text", "both", "ocr"}:
+            rows = self._read_official_company_ocr(row) if view == "ocr" else self._company_ocr_rows(row)
+            header["ocr_available"] = any(match["text"].strip() for match in rows)
+            header["ocr_unverified_transcription"] = [self._ocr_text(match, text_offset, limit) for match in rows]
+        if view in {"text", "ocr"}:
+            return [_text_block(header)]
+        header["crop"] = crop
+        image, _ = self.evidence_image(evidence_id)
+        with Image.open(io.BytesIO(image)) as original:
+            return [_text_block(header), _image_block(ImageOps.exif_transpose(original), crop)]
+
+
+@lru_cache(maxsize=2)
+def _loaded(manifest_path):
+    return Knowledge(manifest_path)
+
+
+def _knowledge():
+    path = os.environ.get("DSH_BID_MANIFEST")
+    if not path:
+        raise EvidenceError("本次运行未配置冻结证据清单。")
+    return _loaded(path)
+
+
+def tender_table(page: int, table: int) -> dict:
+    """Read confirmed PDF grid with one-based page/table and zero-based cells."""
+    return _knowledge().tender_table(page, table)
+
+
+def tender_docx_bytes(source_id: str | None = None) -> bytes:
+    return _knowledge().tender_docx_bytes(source_id)
+
+
+def evidence_image(evidence_id: str) -> tuple[bytes, str]:
+    return _knowledge().evidence_image(evidence_id)
+
+
+def evidence_group(group_id: str) -> list[dict]:
+    return _knowledge().evidence_group(group_id)
+
+
+def _validate(args, schema):
+    properties = schema["properties"]
+    if not isinstance(args, dict) or not set(args).issubset(properties) or not set(schema["required"]).issubset(args):
+        raise EvidenceError("参数缺失或包含未支持的字段。")
+    for key, value in args.items():
+        rule = properties[key]
+        valid = False
+        if rule["type"] == "string":
+            valid = isinstance(value, str) and len(value) <= 200 and ("enum" not in rule or value in rule["enum"])
+        if rule["type"] == "integer":
+            valid = type(value) is int and rule["minimum"] <= value <= rule.get("maximum", 10_000_000)
+        if rule["type"] == "array":
+            valid = isinstance(value, list) and len(value) == 4 and all(type(v) in {int, float} and 0 <= v <= 1 for v in value)
+        if not valid:
+            raise EvidenceError(f"参数 {key} 超出允许范围。")
+
+
+def call(name: str, args: dict) -> list[dict]:
+    try:
+        spec = next((item for item in tool_specs() if item["name"] == name), None)
+        if spec is None:
+            raise EvidenceError("未知证据工具。")
+        _validate(args, spec["inputSchema"])
+        knowledge = _knowledge()
+        methods = {"bid_sources_list": knowledge._sources, "bid_tender_search": knowledge._tender_search,
+                   "bid_tender_page": knowledge._page_view, "bid_tender_docx": knowledge._docx_view,
+                   "bid_company_search": knowledge._company_search, "bid_company_group": knowledge._company_group,
+                   "bid_company_evidence": knowledge._company_evidence,
+                   "bid_company_facts": knowledge._company_facts}
+        result = methods[name](**args)
+        return result if name in {"bid_tender_page", "bid_company_evidence"} else [_text_block(result)]
+    except EvidenceError as error:
+        return [_text_block({"error": str(error)})]
+    except Exception:
+        return [_text_block({"error": "冻结证据读取失败。"})]

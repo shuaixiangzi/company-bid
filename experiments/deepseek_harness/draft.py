@@ -1,0 +1,291 @@
+"""Incremental model-authored Word documents for the isolated comparison."""
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import tempfile
+from copy import deepcopy
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
+from docx.shared import Cm
+from PIL import Image
+
+from company_bid.models import DocumentStyle
+from company_bid.rendering import _base_document, _field, _format_table, _index_bookmark, _page_furniture
+
+NAMES = {"bid": "投标文件", "issues": "待补清单", "appendix": "办理与诊断附录"}
+KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,38}\Z")
+REF = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
+TYPES = {"title","heading","p","break","toc","table","source_table","evidence","group","issued_form"}
+GRAMMAR = (
+    "逐章写入。blocks 是对象数组，每块 type 如下。title/heading/p 用 text，heading 可用 level 1–3，"
+    "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
+    "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
+    "source_table 用 page,table(均从1开始)，可选 fills([[零基行,零基列,文本]])，保留原件网格。"
+    "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
+    "issued_form 用 source_id 复制内嵌 Word 的原生段表和域。"
+    "任一块可给 anchor(字母开头的ASCII字母、数字、下划线，最长39)；"
+    "在同一件文档任何文本/表格中写 [[page:anchor]] 即显示真实页码。"
+    "章 key 自动成为书签。sources 可附定位引用供主审回查。"
+)
+
+
+def tool_specs():
+    text = {"type":"string"}
+    role = {"type":"string","enum":list(NAMES)}
+    def tool(name, description, properties, required=()):
+        return {"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,
+                "required":list(required),"additionalProperties":False}}
+    return [
+        tool("draft_write",GRAMMAR,{"doc":role,"key":dict(text,description="稳定章节ID"),
+             "order":{"type":"integer"},"blocks":{"type":"array","items":{"type":"object","properties":{
+                 "type":{"type":"string","enum":sorted(TYPES)}},"required":["type"],"additionalProperties":True}},
+             "sources":{"type":"array","items":text},"expected_revision":{"type":"integer"}},
+             ("doc","key","order","blocks")),
+        tool("draft_status","查看三件章节写作进度。可按 doc/key 取回单个章节，利于断点续写。",
+             {"doc":role,"key":text}),
+        tool("draft_publish","将当前三份完整草稿保存成一套不可变的可编辑 Word。检查引用和完整性，返回文件摘要。",
+             {"project_title":text},("project_title",)),
+    ]
+
+
+def _folder():
+    root = Path(os.environ["DSH_BID_OUTPUT"]).resolve()
+    root.mkdir(parents=True,exist_ok=True)
+    return root
+
+
+def _encode(value):
+    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
+
+
+def _check_text(value):
+    if not isinstance(value,str) or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]",value):
+        raise ValueError("内容必须是有效文本")
+    return value
+
+
+def _check_block(block):
+    if not isinstance(block,dict) or block.get("type") not in TYPES:
+        raise ValueError("未知块类型。"+GRAMMAR)
+    if "anchor" in block and not KEY.fullmatch(str(block["anchor"])):
+        raise ValueError("anchor 无效")
+    kind=block["type"]
+    if kind in {"title","heading","p"}:
+        _check_text(block.get("text"))
+    if kind=="heading" and block.get("level",1) not in (1,2,3):
+        raise ValueError("heading.level 取 1、2 或 3")
+    if kind=="table":
+        rows=block.get("rows")
+        if not isinstance(rows,list) or not rows or not isinstance(rows[0],list) or not rows[0]:
+            raise ValueError("table.rows 需为非空矩阵")
+        for row in rows:
+            if not isinstance(row,list) or len(row)!=len(rows[0]):
+                raise ValueError("每行列数应一致，可用 merges 合并")
+            for cell in row:
+                _check_text(cell)
+    for k,field in (("group","group_id"),("evidence","evidence_id"),("issued_form","source_id")):
+        if kind==k and not _check_text(block.get(field)):
+            raise ValueError("缺少 "+field)
+    if kind=="source_table" and not all(isinstance(block.get(k),int) and block[k]>0 for k in ("page","table")):
+        raise ValueError("page、table 从 1 开始")
+
+
+def _add_text(p,text):
+    start=0
+    for match in REF.finditer(text):
+        p.add_run(text[start:match.start()])
+        _field(p,"PAGEREF "+match[1]+" \\h",placeholder="更新页码")
+        start=match.end()
+    p.add_run(text[start:])
+
+
+def _table(d,block,style):
+    if block["type"]=="source_table":
+        import knowledge
+        native=knowledge.tender_table(block["page"],block["table"])
+        rows=deepcopy(native["rows"])
+        for i,j,text in block.get("fills",[]):
+            if not (0<=i<len(rows) and 0<=j<len(rows[i])):
+                raise ValueError(f"填表坐标超界：{i},{j}")
+            rows[i][j]=_check_text(text)
+        block={**native,**block,"rows":rows}
+    rows=block["rows"]
+    n=len(rows[0])
+    t=d.add_table(rows=len(rows),cols=n)
+    for i,row in enumerate(rows):
+        for j,value in enumerate(row):
+            _add_text(t.cell(i,j).paragraphs[0],value or "")
+    widths=block.get("widths") or [1]*n
+    if len(widths)!=n or not all(isinstance(x,(int,float)) and x>0 for x in widths):
+        raise ValueError("列宽数量或数值无效")
+    _format_table(d,t,widths,style,header_rows=block.get("header_rows",1))
+    for r,c,r2,c2 in block.get("merges",[]):
+        if not(0<=r<=r2<len(rows) and 0<=c<=c2<n):
+            raise ValueError("合并范围越界")
+        t.cell(r,c).merge(t.cell(r2,c2))
+    return t.cell(0,0).paragraphs[0]
+
+
+def _picture(d,item,caption):
+    import knowledge
+    data,_=knowledge.evidence_image(item)
+    with Image.open(BytesIO(data)) as img:
+        w,h=img.size
+    if caption:
+        p=d.add_paragraph(caption)
+        p.paragraph_format.keep_with_next=True
+    p=d.add_paragraph()
+    p.alignment=WD_ALIGN_PARAGRAPH.CENTER
+    p.add_run().add_picture(BytesIO(data),width=Cm(min(15.7,21.0*w/h)))
+    return p
+
+
+def _block(d,b,style):
+    kind=b["type"]
+    if kind in ("table","source_table"):
+        return _table(d,b,style)
+    if kind=="evidence":
+        return _picture(d,b["evidence_id"],b.get("caption",""))
+    if kind=="group":
+        import knowledge
+        pages=knowledge.evidence_group(b["group_id"])
+        if not pages:
+            raise ValueError("证据组为空")
+        first=None
+        for i,page in enumerate(pages):
+            if i:
+                d.add_page_break()
+            p=_picture(d,page["evidence_id"],b.get("caption","") if not i else "")
+            if first is None:
+                first=p
+        return first
+    if kind=="issued_form":
+        import knowledge
+        original=Document(BytesIO(knowledge.tender_docx_bytes(b["source_id"])))
+        p=d.add_paragraph(b.get("caption",""))
+        for element in original.element.body:
+            if element.tag==qn("w:sectPr"):
+                continue
+            if element.xpath(".//*[@r:id or @r:embed or @r:link]"):
+                raise ValueError("该原表含外部部件，需使用原表工具逐表装配")
+            d.element.body.sectPr.addprevious(deepcopy(element))
+        return p
+    if kind=="break":
+        return d.add_page_break()
+    p=d.add_paragraph()
+    if kind=="toc":
+        _field(p,r'TOC \o "1-3" \h \z \u',placeholder="更新目录")
+        return p
+    if kind=="title":
+        p.style="Title"
+    elif kind=="heading":
+        p.style=f"Heading {b.get('level',1)}"
+    _add_text(p,b["text"])
+    align={"left":WD_ALIGN_PARAGRAPH.LEFT,"center":WD_ALIGN_PARAGRAPH.CENTER,"right":WD_ALIGN_PARAGRAPH.RIGHT}
+    if "align" in b:
+        p.alignment=align[b["align"]]
+    return p
+
+
+def _render(role,chapters,target,title):
+    style=DocumentStyle()
+    d=_base_document(SimpleNamespace(style=style,project=SimpleNamespace(name=title)),NAMES[role])
+    _page_furniture(d.sections[0],style,numbered=True,start=1)
+    anchors=set()
+    index=1
+    for key,blocks in chapters:
+        for i,b in enumerate(blocks):
+            if b.get("page_break_before") and b["type"] not in ("heading","title","p"):
+                d.add_page_break()
+            p=_block(d,b,style)
+            if b.get("page_break_before") and b["type"] in ("heading","title","p"):
+                p.paragraph_format.page_break_before=True
+            names=[key] if i==0 else []
+            if b.get("anchor") and b["anchor"] not in names:
+                names.append(b["anchor"])
+            for name in names:
+                if name in anchors:
+                    raise ValueError("书签重名 "+name)
+                _index_bookmark(p,index,name)
+                anchors.add(name)
+                index+=1
+    targets={v.split()[1] for v in d.element.xpath(".//w:instrText/text()") if v.strip().startswith("PAGEREF ")}
+    if targets-anchors:
+        raise ValueError("本件缺书签 "+", ".join(sorted(targets-anchors)))
+    d.save(target)
+    with ZipFile(target) as z:
+        if z.testzip() is not None:
+            raise ValueError("Word ZIP 无效")
+
+
+def _publish(db,args):
+    title=_check_text(args["project_title"]).strip()
+    if not title:
+        raise ValueError("缺少项目名称")
+    docs={role:[] for role in NAMES}
+    for role,key,body in db.execute("SELECT role,key,body FROM chapters ORDER BY role,position,key"):
+        docs[role].append((key,json.loads(body)["blocks"]))
+    if not all(docs.values()):
+        raise ValueError("三件都有已保存章节后才能发布")
+    version=hashlib.sha256(_encode([title,docs]).encode()).hexdigest()
+    base=_folder()/"releases"
+    base.mkdir(exist_ok=True)
+    dest=base/version
+    if not dest.exists():
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            stage=Path(tmp)/"package"
+            stage.mkdir()
+            for role in NAMES:
+                try:
+                    _render(role,docs[role],stage/(NAMES[role]+".docx"),title)
+                except (KeyError,ValueError,IndexError,TypeError) as exc:
+                    raise ValueError(f"{role} 出稿失败：{exc}") from exc
+            files={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in stage.glob("*.docx")}
+            (stage/"receipt.json").write_text(_encode({"version":version,"files":files}),encoding="utf-8")
+            stage.rename(dest)
+    return json.loads((dest/"receipt.json").read_text(encoding="utf-8"))
+
+
+def call(name,args):
+    db=sqlite3.connect(_folder()/"draft.sqlite",timeout=120)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,PRIMARY KEY(role,key))")
+        db.execute("BEGIN IMMEDIATE")
+        role=args.get("doc")
+        if role is not None and role not in NAMES:
+            raise ValueError("doc 应为 bid/issues/appendix")
+        if name=="draft_write":
+            key=args["key"]
+            if not KEY.fullmatch(key) or not args["blocks"] or not isinstance(args["order"],int):
+                raise ValueError("请给有效的 key、整数 order 和非空 blocks")
+            for b in args["blocks"]:
+                _check_block(b)
+            body=_encode({"blocks":args["blocks"],"sources":args.get("sources",[])})
+            old=db.execute("SELECT rev,position,body FROM chapters WHERE role=? AND key=?",(role,key)).fetchone()
+            rev=old[0] if old else 0
+            if not old or (args["order"],body)!=old[1:]:
+                if args.get("expected_revision",0)!=rev:
+                    raise ValueError(f"章节已存在或版本过期；请先读取当前章节，并提供 expected_revision={rev}")
+                rev+=1
+                db.execute("INSERT OR REPLACE INTO chapters VALUES (?,?,?,?,?)",(role,key,args["order"],body,rev))
+            result={"doc":role,"key":key,"revision":rev,"blocks":len(args["blocks"])}
+        elif name=="draft_publish":
+            result=_publish(db,args)
+        elif name=="draft_status":
+            rows=db.execute("SELECT role,key,position,rev,body FROM chapters ORDER BY role,position,key")
+            result=[{"doc":r,"key":k,"order":p,"revision":v,**(json.loads(body) if args.get("key")==k else {})}
+                    for r,k,p,v,body in rows if (not role or r==role) and (not args.get("key") or args["key"]==k)]
+        else:
+            raise ValueError("未知撰写工具")
+        db.commit()
+        return [{"type":"text","text":_encode(result)}]
+    finally:
+        db.close()
