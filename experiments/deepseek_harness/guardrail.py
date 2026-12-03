@@ -145,7 +145,8 @@ def _table_date_label(ctx: dict, loaded_knowledge) -> re.Match | None:
             return None
         block = ctx["block"]
         try:
-            rows = loaded_knowledge.tender_table(block["page"], block["table"])["rows"]
+            locator = {"source_id": block["source_id"]} if "source_id" in block else {}
+            rows = loaded_knowledge.tender_table(block["page"], block["table"], **locator)["rows"]
         except (KeyError, ValueError):
             # Rendering already rejects invalid frozen table references.
             return None

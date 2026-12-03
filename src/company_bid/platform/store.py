@@ -13,10 +13,9 @@ import psycopg
 from ..observability import append_json, safe_metadata, utc_now
 from ..runtime import RuntimeContractError
 from ..storage import ArtifactIntegrityError, LocalStore, digest
-from .db import Claim, Database, NotFound
+from .db import Claim, Database, NotFound, result_roles
 
 
-RESULT_ROLES = ("bid_docx", "issues_docx", "review_appendix_docx")
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _SNAPSHOT_NAME = "executor-state"
 
@@ -206,14 +205,15 @@ class FencedStore(SnapshotStore):
         node = state["nodes"][-1]
         output = self.read_json(node["output_ref"])["data"]
         files = output.get("files")
-        if not isinstance(files, dict) or set(files) != set(RESULT_ROLES):
+        required = result_roles(state["execution_config"].get("pipeline"))
+        if not isinstance(files, dict) or set(files) != required:
             raise PublicationInvalid("The final node must supply the complete result manifest.")
         for ref in files.values():
             if (not isinstance(ref, dict) or ref.get("media_type") != DOCX_MEDIA_TYPE or
                     not str(ref.get("path")).startswith(f"runs/{self.claim.run_id}/artifacts/")):
                 raise PublicationInvalid("A result file lacks a valid reference for this run.")
             self.read_bytes(ref)
-        if len({ref["artifact_id"] for ref in files.values()}) != len(RESULT_ROLES):
+        if len({ref["artifact_id"] for ref in files.values()}) != len(required):
             raise PublicationInvalid("The result manifest contains duplicate file references.")
         return files
 

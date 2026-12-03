@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { api, ApiError } from '@/api/client';
 import type {
+  CompanyArchiveSummary,
   CompanyProfile,
   LibraryHealth,
   MaterialCategory,
@@ -42,6 +43,7 @@ const savingProfile = ref(false);
 
 // Library health & materials state
 const health = ref<LibraryHealth | null>(null);
+const archiveSummary = ref<CompanyArchiveSummary | null>(null);
 const materials = ref<MaterialSummary[]>([]);
 const filterCategory = ref<string>('all');
 const filterStatus = ref<string>('all');
@@ -352,15 +354,17 @@ async function loadAll() {
   loading.value = true;
   loadError.value = '';
   try {
-    const [prof, mats, libHealth] = await Promise.all([
+    const [prof, mats, libHealth, archive] = await Promise.all([
       api.getCompanyProfile(),
       api.listMaterials(),
       api.getLibraryHealth(),
+      api.getCompanyArchiveSummary().catch(() => null),
     ]);
     profile.value = prof;
     syncProfileDraft(prof);
     materials.value = mats;
     health.value = libHealth;
+    archiveSummary.value = archive;
     const validIds = new Set(mats.map((m) => m.material_id));
     selectedIds.value = selectedIds.value.filter((id) => validIds.has(id));
   } catch (err) {
@@ -827,6 +831,42 @@ onMounted(loadAll);
       <Icon name="alert" :size="16" />
       <span>{{ loadError }}</span>
     </div>
+
+    <section v-if="!loadError" class="card" aria-labelledby="archive-summary-title">
+      <div class="card-header">
+        <h2 id="archive-summary-title" class="card-title">公司档案套包概览</h2>
+        <span v-if="archiveSummary" class="subtle">已启用 {{ archiveSummary.total_groups }} 个套包</span>
+      </div>
+      <div v-if="archiveSummary" class="card-body stack-sm">
+        <div class="grid-3">
+          <div class="kpi-tile">
+            <div class="kpi-label">业绩套包</div>
+            <div class="kpi-value mono">{{ archiveSummary.performances.total }}</div>
+            <div class="kpi-sub">
+              含合同签章 {{ archiveSummary.performances.with_contract_stamp }} 个 ·
+              含发票 {{ archiveSummary.performances.with_invoice }} 个
+            </div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">人员档案</div>
+            <div class="kpi-value mono">{{ archiveSummary.personnel.total }}</div>
+            <div class="kpi-sub">含近期社保 {{ archiveSummary.personnel.with_recent_social_security }} 个</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">资质及审计套包</div>
+            <div class="kpi-value mono">
+              {{ archiveSummary.by_category.qualification_certificate ?? 0 }} /
+              {{ archiveSummary.by_category.financial_audit ?? 0 }}
+            </div>
+            <div class="kpi-sub">资质证书 / 财务审计</div>
+          </div>
+        </div>
+        <p v-if="archiveSummary.archive_scope_note" class="subtle">{{ archiveSummary.archive_scope_note }}</p>
+      </div>
+      <div v-else class="card-body subtle" role="status">
+        {{ loading ? '正在读取套包统计…' : '暂未获取套包统计，可刷新重试。' }}
+      </div>
+    </section>
 
     <!-- Top KPI strip -->
     <div class="grid-4">

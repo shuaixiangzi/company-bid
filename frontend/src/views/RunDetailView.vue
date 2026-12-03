@@ -10,6 +10,7 @@ import type {
   PreWritingQuestionsResponse,
   ProjectInputItem,
   ProjectSummary,
+  RiskPriority,
   RunDetail,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
@@ -84,6 +85,21 @@ const isOwner = computed(
   () => project.value !== null && project.value.owner_user_id === user.value?.user_id,
 );
 
+const semiFinishedSummary = computed(() => run.value?.semi_finished_summary);
+const isSemiFinished = computed(() => run.value?.pipeline === 'semi_finished_agent' || Boolean(semiFinishedSummary.value));
+const priorityItems: { key: RiskPriority; label: string }[] = [
+  { key: 'P0', label: '否决红线' },
+  { key: 'P1', label: '报价与决策' },
+  { key: 'P2', label: '补件与签章' },
+  { key: 'P3', label: '冲突与澄清' },
+];
+const guardrailLabels = { passed: '已通过', blocked: '需修正', pending: '待核验' };
+const costLabel = computed(() => {
+  const raw = semiFinishedSummary.value?.estimated_cost_usd;
+  const value = raw == null || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(value) && value >= 0 ? `US$ ${value.toLocaleString('en-US', { maximumFractionDigits: 6 })}` : '—';
+});
+
 const isPreWritingPause = computed(
   () => run.value?.status === 'paused_debug' && run.value?.pause_reason === 'pre_writing_review',
 );
@@ -119,6 +135,10 @@ const timelineNodes = computed(() => {
 });
 
 const deliverableFiles = computed<DeliverableFile[]>(() => {
+  if (isSemiFinished.value) {
+    const files = semiFinishedSummary.value?.files?.length ? semiFinishedSummary.value.files : fallbackFiles.value;
+    return ['bid_docx', 'issues_docx'].flatMap((role) => files.filter((file) => file.role === role));
+  }
   if (run.value?.l1_summary?.files?.length) {
     return run.value.l1_summary.files;
   }
@@ -199,11 +219,13 @@ async function fetchRun(silent = false) {
     project.value = proj;
     run.value = detail;
 
-    if (detail.status === 'succeeded' && !detail.l1_summary?.files?.length) {
+    if (detail.status === 'succeeded' && !detail.l1_summary?.files?.length && !detail.semi_finished_summary?.files?.length) {
       const arts = await api.listRunArtifacts(projectId.value, runId.value);
       fallbackFiles.value = arts.map((art) => ({
         ...art,
-        filename: ARTIFACT_ROLE_META[art.role]?.title || `${art.role}.docx`,
+        filename: detail.pipeline === 'semi_finished_agent' && art.role === 'issues_docx'
+          ? '待办与风险清单.docx'
+          : ARTIFACT_ROLE_META[art.role]?.title || `${art.role}.docx`,
         download_url: `/projects/${projectId.value}/runs/${runId.value}/artifacts/${art.artifact_id}`,
       }));
     } else {
@@ -517,7 +539,7 @@ onBeforeUnmount(stopPolling);
           {{ run.cancel_requested_at ? '取消中…' : '取消任务' }}
         </button>
         <button
-          v-if="isOwner && run.status === 'failed'"
+          v-if="isOwner && !isSemiFinished && run.status === 'failed'"
           type="button"
           class="btn btn-primary"
           data-testid="resume-run-btn"
@@ -528,7 +550,7 @@ onBeforeUnmount(stopPolling);
           <span>断点续跑</span>
         </button>
         <button
-          v-if="isOwner && ['succeeded', 'failed', 'cancelled'].includes(run.status)"
+          v-if="isOwner && !isSemiFinished && ['succeeded', 'failed', 'cancelled'].includes(run.status)"
           type="button"
           class="btn btn-secondary"
           @click="showRerunModal = true"
@@ -568,7 +590,10 @@ onBeforeUnmount(stopPolling);
       <div v-else-if="isActiveRunStatus(run.status)" class="banner banner-info">
         <span class="spinner" />
         <div>
-          <div style="font-weight: 600">
+          <div v-if="isSemiFinished" style="font-weight: 600">
+            {{ run.status === 'queued' ? '商务半成品等待后台 Worker 开始' : '后台 Worker 正在制作商务半成品' }}
+          </div>
+          <div v-else style="font-weight: 600">
             后台独立 Worker 正在执行 {{ run.current_node ? NODE_META[run.current_node]?.label : '' }}
           </div>
           <div>页面每 2.5 秒自动同步进度；您可以随时离开或刷新页面，任务状态保存在 PostgreSQL 中不会丢失。</div>
@@ -578,10 +603,14 @@ onBeforeUnmount(stopPolling);
       <div v-if="run.status === 'failed'" class="banner banner-danger">
         <Icon name="alert" :size="16" />
         <div>
-          <div style="font-weight: 600">
+          <div v-if="isSemiFinished" style="font-weight: 600">
+            商务半成品制作停止（错误码：<span class="mono">{{ run.error_code || 'UNKNOWN' }}</span>）
+          </div>
+          <div v-else style="font-weight: 600">
             任务在 {{ run.current_node || '执行中' }} 停止（错误码：<span class="mono">{{ run.error_code || 'UNKNOWN' }}</span>）
           </div>
-          <div v-if="run.error_code === 'MODEL_REUSE_ORIGIN_INVALID'">
+          <div v-if="isSemiFinished">如需再次制作，可返回项目创建新版本。</div>
+          <div v-else-if="run.error_code === 'MODEL_REUSE_ORIGIN_INVALID'">
             所选历史版本的快照无法确认。已停止校验该版本的模型响应。
           </div>
           <div v-else-if="run.error_code === 'MODEL_REUSE_EVIDENCE_INVALID'">
@@ -602,8 +631,33 @@ onBeforeUnmount(stopPolling);
         </div>
       </div>
 
+      <section v-if="isSemiFinished" class="card" aria-labelledby="semi-finished-run-title">
+        <div class="card-header">
+          <h2 id="semi-finished-run-title" class="card-title">商务半成品</h2>
+          <span v-if="run.backend" class="subtle">
+            {{ run.backend === 'offline' ? '离线演示' : 'DeepSeek 正式生成' }}
+          </span>
+        </div>
+        <div class="card-body grid-3">
+          <div class="kpi-tile">
+            <div class="kpi-label">执行耗时</div>
+            <div class="kpi-value mono">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">估算模型费用</div>
+            <div class="kpi-value mono">{{ costLabel }}</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">发布轻护栏</div>
+            <div class="kpi-value">
+              {{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '—' }}
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- 7-Node Stepper -->
-      <div class="card">
+      <div v-else class="card">
         <div class="card-header">
           <h2 class="card-title">流水线执行阶段（N0～N6）</h2>
           <div class="mono subtle" style="font-size: 12.5px">
@@ -841,15 +895,19 @@ onBeforeUnmount(stopPolling);
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">正式交付件下载（不可变版本）</h2>
+              <h2 class="card-title">
+                {{ isSemiFinished ? '商务半成品下载（不可变版本）' : '正式交付件下载（不可变版本）' }}
+              </h2>
               <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
-                所有 Word 均保留自动目录与可编辑原生表格；请经办人对照《待补清单》首页 L1 逐项核对后线下定稿。
+                {{ isSemiFinished
+                  ? '请对照《待办与风险清单》核对商务内容，再在线下补件、编辑和定稿。'
+                  : '所有 Word 均保留自动目录与可编辑原生表格；请经办人对照《待补清单》首页 L1 逐项核对后线下定稿。' }}
               </div>
             </div>
             <span class="badge badge-success">已完成发布</span>
           </div>
           <div class="card-body stack-md">
-            <div class="grid-3">
+            <div :class="isSemiFinished ? 'grid-2' : 'grid-3'">
               <div v-for="file in deliverableFiles" :key="file.artifact_id" class="deliverable-card">
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
                   <span class="badge badge-brand">
@@ -859,7 +917,11 @@ onBeforeUnmount(stopPolling);
                 </div>
                 <div class="deliverable-title">{{ file.filename }}</div>
                 <div class="deliverable-sub">
-                  {{ ARTIFACT_ROLE_META[file.role]?.subtitle || '标书生成正式交付文件' }}
+                  {{ isSemiFinished && file.role === 'issues_docx'
+                    ? '按 P0～P3 整理待办与风险'
+                    : isSemiFinished
+                      ? '可编辑商务正文、投标原表和自动目录'
+                      : ARTIFACT_ROLE_META[file.role]?.subtitle || '标书生成正式交付文件' }}
                 </div>
                 <div class="mono subtle" style="font-size: 11px; margin-top: auto; padding-top: 8px">
                   SHA-256: {{ shortHash(file.sha256, 16) }}
@@ -886,8 +948,20 @@ onBeforeUnmount(stopPolling);
           </div>
         </div>
 
+        <section v-if="semiFinishedSummary?.priority_counts" class="card" aria-labelledby="semi-finished-priority-title">
+          <div class="card-header">
+            <h2 id="semi-finished-priority-title" class="card-title">待办与风险概览</h2>
+          </div>
+          <div class="card-body grid-4">
+            <div v-for="priority in priorityItems" :key="priority.key" class="kpi-tile">
+              <div class="kpi-label">{{ priority.key }} · {{ priority.label }}</div>
+              <div class="kpi-value mono">{{ semiFinishedSummary.priority_counts[priority.key] }}</div>
+            </div>
+          </div>
+        </section>
+
         <!-- L1 Operator Summary Preview -->
-        <div v-if="run.l1_summary" class="card">
+        <div v-if="!isSemiFinished && run.l1_summary" class="card">
           <div class="card-header">
             <div>
               <h2 class="card-title">L1 经办人必办总览预览</h2>

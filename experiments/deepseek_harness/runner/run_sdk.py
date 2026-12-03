@@ -51,6 +51,11 @@ def frozen_file(path, content):
 
 def profile_setup(args, cwd):
     mcp_environment = {}
+    if getattr(args, "platform_budget", None):
+        # The platform child constructs this path from its own installed or
+        # checked-out source roots. Do not inherit the operator's Node options.
+        mcp_environment["PYTHONPATH"] = os.environ.get("PYTHONPATH", "")
+        mcp_environment["PYTHONNOUSERSITE"] = "1"
     if args.enable_mcp_ocr:
         mcp_environment["DSH_BID_OCR_CREDENTIAL_FILE"] = str(args.key_file)
     if args.enable_claim_review:
@@ -220,9 +225,10 @@ def run(args):
         raise ValueError("Invalid SDK session ID")
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,24}", args.mcp_namespace):
         raise ValueError("Invalid comparison MCP namespace")
-    api_key = args.key_file.read_text(encoding="utf-8-sig").strip()
+    key_env = getattr(args, "key_env", None)
+    api_key = (os.environ.get(key_env, "") if key_env else args.key_file.read_text(encoding="utf-8-sig")).strip()
     if re.fullmatch(r"[^\s]+", api_key) is None:
-        raise ValueError("Credential file must contain one token")
+        raise ValueError("A configured credential must contain one token")
     run_dir = args.engine / "sessions" / args.session_id
     run_dir.mkdir(parents=True, exist_ok=True)
     cwd = run_dir / "workspace"
@@ -249,6 +255,11 @@ def run(args):
         str(args.node), "--import", Path(__file__).with_name("verify-wire.mjs").as_uri(),
         str(args.cli), "--profile", "sdk-minimal", "--patch", str(overlay),
     ]
+    if platform_budget := getattr(args, "platform_budget", None):
+        if args.resume or args.enable_claim_review or args.enable_mcp_ocr:
+            raise ValueError("Platform runs use a fresh two-document session without external review or OCR")
+        env["BID_PLATFORM_BUDGET"] = str(platform_budget)
+        launch[3:3] = ["--import", Path(__file__).with_name("budget-v3.mjs").as_uri()]
     started = time.monotonic()
     # Prevent an automatically rerun prompt if the caller stops after the
     # durable receipt but before the corresponding turn terminal.
@@ -319,8 +330,12 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("engine", "node", "cli", "key-file", "mcp-command"):
+    for name in ("engine", "node", "cli", "mcp-command"):
         parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(), required=True)
+    credential = parser.add_mutually_exclusive_group(required=True)
+    credential.add_argument("--key-file", type=lambda value: Path(value).resolve())
+    credential.add_argument("--key-env")
+    parser.add_argument("--platform-budget", type=lambda value: Path(value).resolve())
     parser.add_argument("--mcp-arg", action="append", default=[])
     parser.add_argument("--mcp-namespace", default="bid")
     parser.add_argument("--enable-mcp-ocr", action="store_true",
@@ -332,10 +347,13 @@ def main():
     parser.add_argument("--prompt", type=lambda value: Path(value).resolve())
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if args.key_env and (args.enable_claim_review or args.enable_mcp_ocr):
+        parser.error("External MCP tools require their separately selected credential file")
     try:
         return run(args)
     except (OSError, RuntimeError, ValueError) as exc:
-        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        message = type(exc).__name__ if args.platform_budget else f"{type(exc).__name__}: {exc}"
+        print(message, file=sys.stderr)
         return 1
 
 

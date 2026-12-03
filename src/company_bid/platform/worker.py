@@ -183,9 +183,9 @@ class Worker:
         except psycopg.Error:
             _process_event("worker.setup_persistence_uncertain", "DATABASE_UNAVAILABLE")
 
-    def run_forever(self, *, idle_seconds: float = 0.5) -> None:
-        idle = Event()
-        while True:
+    def run_forever(self, *, idle_seconds: float = 0.5, stop_event=None) -> None:
+        idle = stop_event if stop_event is not None else Event()
+        while not idle.is_set():
             try:
                 if self.run_once():
                     continue

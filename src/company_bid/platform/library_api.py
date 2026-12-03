@@ -65,6 +65,12 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     def company_library_health(actor: dict = Depends(current_user)):
         return library.library_health(actor["user_id"])
 
+    @router.get("/company/archive-summary")
+    def company_archive_summary(actor: dict = Depends(current_user)):
+        from .archive_index import company_archive_summary as summarize
+
+        return summarize(library, actor["user_id"])
+
     @router.get("/company/materials")
     def materials(actor: dict = Depends(current_user)):
         return library.materials(actor["user_id"])

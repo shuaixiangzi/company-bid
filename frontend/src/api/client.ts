@@ -1,6 +1,7 @@
 import type {
   AuthUser,
   BatchMaterialStatusResponse,
+  CompanyArchiveSummary,
   CompanyProfile,
   DeliverableFile,
   InputPurpose,
@@ -14,7 +15,9 @@ import type {
   ProjectSummary,
   RunDetail,
   RunDiagnostics,
+  RunPipeline,
   RunSummary,
+  SemiFinishedBackend,
   TenderEmbeddedFile,
   TenderEmbeddedSelection,
 } from './types';
@@ -167,6 +170,9 @@ export const api = {
   getCompanyProfile(): Promise<CompanyProfile> {
     return request<CompanyProfile>('/company/profile');
   },
+  getCompanyArchiveSummary(): Promise<CompanyArchiveSummary> {
+    return request<CompanyArchiveSummary>('/company/archive-summary');
+  },
   updateCompanyProfile(payload: {
     expected_revision: number;
     fields: Record<string, string>;
@@ -304,6 +310,8 @@ export const api = {
       tender_attachment_input_ids?: string[];
       tender_embedded_files?: TenderEmbeddedSelection[];
       supplement_input_ids: string[];
+      pipeline?: RunPipeline;
+      backend?: SemiFinishedBackend;
       reuse_model_responses_from_run_id?: string;
       pause_before_writing?: boolean;
       stop_after_node?: NodeKey;

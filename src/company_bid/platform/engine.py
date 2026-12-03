@@ -287,7 +287,13 @@ class Engine:
             store.ocr_transport = partial(ocr_transport, recordings)
 
     def _executor(self, store: LocalStore, config: dict, *, execute=False, frozen_manifest=None) -> Executor:
-        if config.get("pipeline") != "automatic":
+        if config.get("pipeline") == "semi_finished_agent":
+            from .semi_finished_runner import run_semi_finished, runner_fingerprint
+
+            if config[PLATFORM_BACKEND] == "deepseek" and self.backend != "deepseek":
+                raise Conflict("The official SDK backend is disabled on this host.")
+            executor = Executor(store.root, [NodeSpec("SEMI_FINISHED", runner_fingerprint(), run_semi_finished)], config)
+        elif config.get("pipeline") != "automatic":
             executor = Executor(store.root, self.nodes, config)
         else:
             executor = build_executor(store.root, config)
@@ -334,9 +340,28 @@ class Engine:
         return executor
 
     def stage_new(self, initial_input: dict, *, fixture=False, pause_before_writing=False,
-                  model_response_origin=None, tender_embedded_max_bytes=None) -> StagedRun:
+                  model_response_origin=None, tender_embedded_max_bytes=None, pipeline="automatic", backend=None) -> StagedRun:
         store = StagingStore(self.store.root, self.db)
-        if fixture:
+        if pipeline == "semi_finished_agent":
+            from .quotas import RunBudget
+
+            selected = backend or self.backend
+            limit = RunBudget.from_environment()
+            budget = RunBudget(max_model_calls=limit.max_model_calls if selected == "deepseek" else 0,
+                               max_ocr_pages=0,
+                               max_estimated_usd=min(limit.max_estimated_usd, Decimal("0.20")) if selected == "deepseek" else Decimal(0),
+                               max_execution_seconds=min(900, limit.max_execution_seconds))
+            config = {"pipeline": pipeline, PLATFORM_BACKEND: selected, "platform_budget": budget.as_dict()}
+            if selected == "deepseek":
+                if self.backend != "deepseek":
+                    raise Conflict("The official SDK backend is disabled on this host.")
+                from .semi_finished_runner import sdk_configuration
+
+                try:
+                    config["semi_finished_sdk"] = sdk_configuration()
+                except ProviderFailure as exc:
+                    raise Conflict("The official SDK is unavailable on this host.") from exc
+        elif fixture:
             config = self.config
         else:
             from .tender_embedded_intake import CONFIG_KEY, ORIGINS_KEY
@@ -366,6 +391,8 @@ class Engine:
     def stage_fork(self, parent_run_id: str, from_node: str, *, fresh_budget=False) -> StagedRun:
         executor, store = self._for_parent(parent_run_id)
         config = executor.execution_config
+        if config.get("pipeline") == "semi_finished_agent":
+            raise Conflict("N0–N6 reruns are unavailable for this pipeline.")
         if from_node == "N6" and config.get("pipeline") == "automatic":
             from .quotas import RunBudget
 

@@ -2,7 +2,9 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
-import type { InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunSummary } from '@/api/types';
+import type {
+  InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend,
+} from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import {
@@ -40,6 +42,8 @@ const selectedTenderId = ref<string>('');
 const selectedTenderAttachmentIds = ref<string[]>([]);
 const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
+const selectedPipeline = ref<RunPipeline>('semi_finished_agent');
+const selectedBackend = ref<SemiFinishedBackend>('offline');
 const selectedModelResponseOrigin = ref('');
 const pauseBeforeWriting = ref(false);
 const stopAfterNode = ref<NodeKey | ''>('');
@@ -53,6 +57,11 @@ const isOwner = computed(
 
 const tenderInputs = computed(() => inputs.value.filter((item) => item.purpose === 'tender'));
 const supplementInputs = computed(() => inputs.value.filter((item) => item.purpose === 'supplement'));
+const selectedTender = computed(() => tenderInputs.value.find((item) => item.input_id === selectedTenderId.value));
+const isSemiFinished = computed(() => selectedPipeline.value === 'semi_finished_agent');
+const unsupportedSemiFinishedTender = computed(() =>
+  isSemiFinished.value && selectedTender.value && selectedTender.value.format.toLowerCase() !== 'pdf',
+);
 const includedTenderAttachmentIds = computed(() =>
   tenderInputs.value
     .filter((item) => item.input_id !== selectedTenderId.value && selectedTenderAttachmentIds.value.includes(item.input_id))
@@ -91,13 +100,14 @@ const inputActionsDisabled = computed(
 );
 const canStartRun = computed(
   () => isOwner.value && !inputActionsDisabled.value &&
-    tenderInputs.value.some((item) => item.input_id === selectedTenderId.value),
+    Boolean(selectedTender.value) && !unsupportedSemiFinishedTender.value,
 );
 const sortedRuns = computed(() =>
   [...runs.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
 );
 const modelResponseOrigins = computed(() => sortedRuns.value.filter(
-  (run) => run.platform_budget !== null && run.cursor >= 2 && ['succeeded', 'failed', 'paused_debug'].includes(run.status),
+  (run) => run.pipeline !== 'semi_finished_agent' && run.platform_budget !== null &&
+    run.cursor >= 2 && ['succeeded', 'failed', 'paused_debug'].includes(run.status),
 ));
 
 async function loadWorkspace() {
@@ -200,14 +210,20 @@ async function handleStartRun() {
   if (!canStartRun.value) return;
   const tenderAttachments = includedTenderAttachmentIds.value;
   const embeddedFiles = includedEmbeddedFiles.value;
-  const payload = {
+  const payload: Parameters<typeof api.startRun>[1] = {
     tender_input_id: selectedTenderId.value,
     ...(tenderAttachments.length ? { tender_attachment_input_ids: tenderAttachments } : {}),
     ...(embeddedFiles.length ? { tender_embedded_files: embeddedFiles } : {}),
     supplement_input_ids: includedSupplementIds.value,
-    ...(selectedModelResponseOrigin.value ? { reuse_model_responses_from_run_id: selectedModelResponseOrigin.value } : {}),
-    pause_before_writing: pauseBeforeWriting.value,
-    ...(isSuperadmin.value && stopAfterNode.value ? { stop_after_node: stopAfterNode.value } : {}),
+    ...(isSemiFinished.value
+      ? { pipeline: selectedPipeline.value, backend: selectedBackend.value }
+      : {
+          ...(selectedModelResponseOrigin.value
+            ? { reuse_model_responses_from_run_id: selectedModelResponseOrigin.value }
+            : {}),
+          pause_before_writing: pauseBeforeWriting.value,
+          ...(isSuperadmin.value && stopAfterNode.value ? { stop_after_node: stopAfterNode.value } : {}),
+        }),
   };
   const key = startKeyTracker.forPayload('start', { projectId: projectId.value, ...payload });
   startingRun.value = true;
@@ -216,11 +232,13 @@ async function handleStartRun() {
     startKeyTracker.reset();
     toast.success(
       '标书制作任务已入队',
-      payload.pause_before_writing
-        ? '将在 N3 完成后暂停并提示填写项目核对信息。'
-        : payload.stop_after_node
-          ? `将在 ${payload.stop_after_node} 完成后暂停，可在进度页断点续跑。`
-          : '后台独立 Worker 将自动完成 N0～N6 并发布三份 Word。',
+      payload.pipeline === 'semi_finished_agent'
+        ? '完成后可下载投标文件和待办与风险清单。'
+        : payload.pause_before_writing
+          ? '将在 N3 完成后暂停并提示填写项目核对信息。'
+          : payload.stop_after_node
+            ? `将在 ${payload.stop_after_node} 完成后暂停，可在进度页断点续跑。`
+            : '后台独立 Worker 将自动完成 N0～N6 并发布三份 Word。',
     );
     await router.push(`/projects/${projectId.value}/runs/${created.run_id}`);
   } catch (err) {
@@ -464,10 +482,39 @@ onMounted(loadWorkspace);
               <div class="muted" style="font-size: 13px">
                 发起后自动冻结当前公司档案及已启用公共资料快照；后台异步执行，关闭页面不影响生成。
               </div>
+              <fieldset class="launch-modes" :disabled="inputActionsDisabled">
+                <legend class="field-label">制作模式</legend>
+                <div class="grid-2">
+                  <label class="launch-mode" :class="{ selected: isSemiFinished }">
+                    <input v-model="selectedPipeline" type="radio" name="pipeline" value="semi_finished_agent" />
+                    <span>
+                      <strong>商务半成品（快速两件套）</strong>
+                      <small>投标文件和待办与风险清单，技术正文留待编写。</small>
+                    </span>
+                  </label>
+                  <label class="launch-mode" :class="{ selected: !isSemiFinished }">
+                    <input v-model="selectedPipeline" type="radio" name="pipeline" value="automatic" />
+                    <span>
+                      <strong>完整流水线</strong>
+                      <small>按 N0～N6 执行，可先核对项目信息。</small>
+                    </span>
+                  </label>
+                </div>
+              </fieldset>
+              <label v-if="isSemiFinished" class="launch-backend">
+                <span>执行方式</span>
+                <select v-model="selectedBackend" class="select" :disabled="inputActionsDisabled">
+                  <option value="offline">离线演示（不调用模型）</option>
+                  <option value="deepseek">DeepSeek 正式生成</option>
+                </select>
+              </label>
+              <div v-if="unsupportedSemiFinishedTender" class="banner banner-warning" role="status">
+                商务半成品需要 PDF 招标主件。请选择 PDF 或改用完整流水线。
+              </div>
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
                 本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方勾选。
               </div>
-              <label v-if="modelResponseOrigins.length" class="checkbox-line">
+              <label v-if="!isSemiFinished && modelResponseOrigins.length" class="checkbox-line">
                 <span>复用同一招标主件的模型响应</span>
                 <select
                   v-model="selectedModelResponseOrigin"
@@ -481,13 +528,13 @@ onMounted(loadWorkspace);
                   </option>
                 </select>
               </label>
-              <label class="checkbox-line">
+              <label v-if="!isSemiFinished" class="checkbox-line">
                 <input v-model="pauseBeforeWriting" type="checkbox" :disabled="inputActionsDisabled || !!stopAfterNode" />
                 <span>
                   <strong>写标前核对项目信息</strong>（可选：在 N3 规划完成后暂停，补充拟派负责人/签署身份/社保凭证后再生成正文）
                 </span>
               </label>
-              <label v-if="isSuperadmin" class="checkbox-line">
+              <label v-if="!isSemiFinished && isSuperadmin" class="checkbox-line">
                 <span>指定节点完成后暂停</span>
                 <select
                   v-model="stopAfterNode"
@@ -553,6 +600,7 @@ onMounted(loadWorkspace);
                       · {{ shortHash(r.run_id, 10) }}
                     </span>
                   </div>
+                  <div v-if="r.pipeline === 'semi_finished_agent'" class="subtle">商务半成品</div>
                 </td>
                 <td>
                   <span v-if="r.parent_run_id" class="badge badge-info">
@@ -659,6 +707,52 @@ onMounted(loadWorkspace);
   justify-content: space-between;
   gap: 20px;
   flex-wrap: wrap;
+}
+
+.launch-modes {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.launch-modes legend {
+  margin-bottom: 6px;
+}
+
+.launch-mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.launch-mode.selected {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.launch-mode input {
+  accent-color: var(--brand);
+  margin-top: 3px;
+}
+
+.launch-mode small {
+  display: block;
+  margin-top: 4px;
+  color: var(--ink-muted);
+}
+
+.launch-backend {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
 }
 
 .checkbox-line {

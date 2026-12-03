@@ -54,6 +54,12 @@ _DELIVERY_NAMES = {
 _DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
+def delivery_name(role, pipeline):
+    if pipeline == "semi_finished_agent" and role == "issues_docx":
+        return "待办与风险清单.docx"
+    return _DELIVERY_NAMES.get(role)
+
+
 class RequestBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -76,7 +82,26 @@ class TenderEmbeddedSelection(RequestBody):
     sha256: Sha256
 
 
+class ProjectDecision(RequestBody):
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
+    statement: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
+
+
+class ProjectDecisions(RequestBody):
+    tender_sha256: Sha256
+    decisions: list[ProjectDecision] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def distinct_ids(self):
+        if len({row.id for row in self.decisions}) != len(self.decisions):
+            raise ValueError("项目决定编号重复")
+        return self
+
+
 class StartRun(RequestBody):
+    pipeline: Literal["automatic", "semi_finished_agent"] = "automatic"
+    backend: Literal["offline", "deepseek"] | None = None
+    project_decisions: ProjectDecisions | None = None
     fixture_id: OpaqueID | None = None
     tender_input_id: OpaqueID | None = None
     tender_attachment_input_ids: list[OpaqueID] = Field(
@@ -101,6 +126,12 @@ class StartRun(RequestBody):
     def validate_run_mode(self):
         if bool(self.fixture_id) == bool(self.tender_input_id):
             raise ValueError("需要且仅允许一种招标输入")
+        if self.pipeline == "semi_finished_agent" and (
+            self.fixture_id or self.pause_before_writing or self.stop_after_node or self.reuse_model_responses_from_run_id
+        ):
+            raise ValueError("商务半成品需要上传招标原件并完整运行")
+        if self.pipeline == "automatic" and (self.backend is not None or self.project_decisions is not None):
+            raise ValueError("此后端选择与项目决定仅供商务半成品使用")
         if self.fixture_id and (self.pause_before_writing or self.tender_attachment_input_ids or self.tender_embedded_files
                                 or self.supplement_input_ids or self.reuse_model_responses_from_run_id):
             raise ValueError("模拟任务不支持招标附件、项目补充资料或写标前核对")
@@ -159,7 +190,7 @@ def _run_view(row: dict) -> dict:
     view = _public_fields(
         row, "project_id", "run_id", "job_id", "parent_run_id", "fork_from_node", "status", "revision",
         "cursor", "pause_after", "cancel_requested_at", "error_code", "created_at", "updated_at",
-        "wait_reason", "execution_seconds", "platform_budget",
+        "wait_reason", "execution_seconds", "platform_budget", "pipeline", "backend",
     )
     keys = [node["key"] for node in row["node_manifest"]]
     cursor = row["cursor"]
@@ -190,6 +221,12 @@ def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = No
     payload = body.model_dump(mode="json")
     if isinstance(body, StartRun):
         # Preserve existing command identities when optional inputs are omitted.
+        if body.pipeline == "automatic":
+            payload.pop("pipeline")
+        if body.backend is None:
+            payload.pop("backend")
+        if body.project_decisions is None:
+            payload.pop("project_decisions")
         if not body.tender_attachment_input_ids:
             payload.pop("tender_attachment_input_ids")
         if not body.tender_embedded_files:
@@ -454,12 +491,23 @@ def create_app(
                 frozen = library.freeze_for_run(connection, actor["user_id"], project_id,
                                                 body.tender_input_id, body.supplement_input_ids,
                                                 tender_attachment_input_ids=body.tender_attachment_input_ids,
-                                                tender_embedded_files=body.tender_embedded_files)
+                                                tender_embedded_files=body.tender_embedded_files,
+                                                with_archive_cards=body.pipeline == "semi_finished_agent")
                 origin = (db._run(connection, project_id, body.reuse_model_responses_from_run_id)
                           if body.reuse_model_responses_from_run_id else None)
-                staged = engine.stage_new(frozen.initial_input, pause_before_writing=body.pause_before_writing,
+                initial = frozen.initial_input
+                if body.pipeline == "semi_finished_agent" and frozen.input_rows[0]["format"] != "pdf":
+                    raise HTTPException(422, "SEMI_FINISHED_MAIN_PDF_REQUIRED")
+                if body.project_decisions is not None:
+                    if body.project_decisions.tender_sha256 != frozen.input_rows[0]["sha256"]:
+                        raise Conflict("Project decisions are bound to another tender.")
+                    reference = engine.store.put_json(uuid4().hex, "project-decisions", body.project_decisions.model_dump())
+                    initial = {**initial, "platform_project_decisions": {
+                        "sha256": reference["sha256"], "path": str(engine.store.resolve(reference["path"]))}}
+                staged = engine.stage_new(initial, pause_before_writing=body.pause_before_writing,
                                           model_response_origin=origin,
-                                          tender_embedded_max_bytes=library.max_upload_bytes if body.tender_embedded_files else None)
+                                          tender_embedded_max_bytes=library.max_upload_bytes if body.tender_embedded_files else None,
+                                          pipeline=body.pipeline, backend=body.backend)
                 return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
 
             return _run_result(request, db.create_run(
@@ -567,7 +615,7 @@ def create_app(
     def download(request: Request, project_id: OpaqueID, run_id: OpaqueID, artifact_id: OpaqueID,
                  actor: dict = Depends(current_user)):
         row = db.get_artifact(actor["user_id"], project_id, run_id, artifact_id)
-        name = _DELIVERY_NAMES.get(row["role"])
+        name = delivery_name(row["role"], row.get("pipeline", "automatic"))
         if name is None:
             raise NotFound()
         request.state.run = {"project_id": project_id, "run_id": run_id, "artifact_id": row["artifact_id"],

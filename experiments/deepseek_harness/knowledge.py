@@ -54,7 +54,7 @@ def tool_specs() -> list[dict]:
         ("bid_tender_search", "搜索招标 PDF 原生文字、官方 OCR 转录及内嵌 DOCX 原文，返回物理页/块和短摘录。可用原词或空格分隔多个词。",
          {"query": _STRING, "scope": _enum("all", "pdf", "docx"), **_PAGING}, ("query",)),
         ("bid_tender_page", "按从 1 起的物理页查看原生文字、原生表网格或渲染图。tables 枚举表；table 读指定表（每页从 1 起，行列从 0 起）；image 可用归一化坐标裁剪。" + image_note,
-         {"page": _POS, "view": _enum("text", "tables", "table", "image"), "table": _POS,
+         {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
           "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
         ("bid_tender_docx", "查看官方随附 DOCX 的原序块和原生表。block 从 1 起；行列编号从 0 起。省略 source_id 默认首份 DOCX。",
          {"source_id": _STRING, "block": _POS, "rows_offset": _INT, **_PAGING}, ()),
@@ -247,7 +247,9 @@ class Knowledge:
             if manifest["schema_version"] != 1:
                 raise EvidenceError("证据清单版本不受支持。")
             self.pdf_row = manifest["pdf"]
+            self.pdf_rows = _by_id([self.pdf_row, *manifest.get("pdfs", [])], "source_id")
             self.docx_rows = _by_id(manifest["docx"], "source_id")
+            self.unread_supplements = manifest.get("unread_supplements", [])
             self.groups = _by_id(manifest["groups"], "group_id")
             self.evidence = _by_id(manifest["evidence"], "evidence_id")
             self.company = manifest.get("company")
@@ -273,10 +275,13 @@ class Knowledge:
             else:
                 from package_index import PackageIndex
             self.package_index = PackageIndex(self.groups, self.evidence, self.ocr, verified_cards)
-            self.pdf = _bytes(self.pdf_row)
+            self.pdf_data = {key: _bytes(row) for key, row in self.pdf_rows.items()}
+            self.pdf = self.pdf_data[self.pdf_row["source_id"]]
             self.docx_bytes = {key: _bytes(row) for key, row in self.docx_rows.items()}
             self.docx_blocks = {key: self._docx_blocks(data) for key, data in self.docx_bytes.items()}
             self._page_texts = self._native_pages()
+            self.pdf_texts = {key: self._page_texts if key == self.pdf_row["source_id"] else self._native_pages(data)
+                              for key, data in self.pdf_data.items()}
             self._grids = {}
         except EvidenceError:
             raise
@@ -294,19 +299,22 @@ class Knowledge:
                 blocks.append({"type": "table", **_docx_table(Table(node, document))})
         return [{"block": index, **block} for index, block in enumerate(blocks, 1)]
 
-    def _native_pages(self):
-        with pdfplumber.open(io.BytesIO(self.pdf)) as document:
+    def _native_pages(self, data=None):
+        with pdfplumber.open(io.BytesIO(self.pdf if data is None else data)) as document:
             return [page.dedupe_chars().extract_text() or "" for page in document.pages]
 
-    def _page(self, number):
-        if not 1 <= number <= len(self._page_texts):
+    def _page(self, number, source_id=None):
+        pages = _fetch(self.pdf_texts, source_id or self.pdf_row["source_id"], "采购 PDF")
+        if not 1 <= number <= len(pages):
             raise EvidenceError("物理页超出冻结 PDF 范围。")
-        return self._page_texts[number - 1]
+        return pages[number - 1]
 
-    def _page_grids(self, number):
-        self._page(number)
-        if number not in self._grids:
-            with pdfplumber.open(io.BytesIO(self.pdf)) as document:
+    def _page_grids(self, number, source_id=None):
+        source_id = source_id or self.pdf_row["source_id"]
+        self._page(number, source_id)
+        key = (source_id, number)
+        if key not in self._grids:
+            with pdfplumber.open(io.BytesIO(self.pdf_data[source_id])) as document:
                 page = document.pages[number - 1].dedupe_chars()
                 tables = []
                 for candidate in page.find_tables():
@@ -314,17 +322,20 @@ class Knowledge:
                         tables.append(_pdf_grid(page, candidate))
                     except EvidenceError:
                         continue
-                self._grids[number] = tables
-        return self._grids[number]
+                self._grids[key] = tables
+        return self._grids[key]
 
-    def tender_table(self, page, table):
-        grids = self._page_grids(page)
+    def tender_table(self, page, table, source_id=None):
+        grids = self._page_grids(page, source_id)
         if not 1 <= table <= len(grids):
             raise EvidenceError("该物理页上没有此编号的可确认原生表，请查看原页。")
         return grids[table - 1]
 
     def tender_docx_bytes(self, source_id=None):
-        return _fetch(self.docx_bytes, source_id or next(iter(self.docx_bytes), None), "官方随附 DOCX")
+        source_id = source_id or next(iter(self.docx_bytes), None)
+        if _fetch(self.docx_rows, source_id, "官方随附 DOCX").get("role") == "project_supplement":
+            raise EvidenceError("项目补充 DOCX 不能作为采购人发布的随附表式嵌入。")
+        return self.docx_bytes[source_id]
 
     def _ocr(self, sha256, page=None):
         return [row for row in self.ocr if row["source_sha256"] == sha256 and row.get("page") == page]
@@ -406,28 +417,30 @@ class Knowledge:
                     os.environ[key_name] = prior_key
             return self._company_ocr_rows(row)
 
-    def _pdf_image(self, page_number, crop):
-        with pypdfium2.PdfDocument(self.pdf) as pdf:
+    def _pdf_image(self, page_number, crop, source_id=None):
+        with pypdfium2.PdfDocument(self.pdf_data[source_id or self.pdf_row["source_id"]]) as pdf:
             with closing(pdf[page_number - 1]) as page:
                 with closing(page.render(scale=min(3, 2400 / max(page.get_size())))) as bitmap:
                     return _image_block(bitmap.to_pil(), crop)
 
-    def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None, crop=None):
-        native = self._page(page)
-        header = {"source_id": self.pdf_row["source_id"], "source_sha256": self.pdf_row["sha256"], "page": page}
+    def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None, crop=None, source_id=None):
+        source_id = source_id or self.pdf_row["source_id"]
+        pdf = _fetch(self.pdf_rows, source_id, "采购 PDF")
+        native = self._page(page, source_id)
+        header = {"source_id": source_id, "source_sha256": pdf["sha256"], "page": page, **_public(pdf, "role")}
         if view == "image":
             if _images_enabled():
-                return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop)]
+                return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop, source_id)]
             header["image_delivery"] = "当前模型使用文本工具。以下为本原页原生文字和已认证的 OCR 转录；网格使用 view=tables 或 table。"
         if view == "tables":
             return [_text_block({**header, "tables": [
                 {"table": index, "bbox": grid["bbox"], "row_count": len(grid["rows"]),
                  "column_count": len(grid["widths"])}
-                for index, grid in enumerate(self._page_grids(page), 1)]})]
+                for index, grid in enumerate(self._page_grids(page, source_id), 1)]})]
         if view == "table":
-            grid = self.tender_table(page, table)
+            grid = self.tender_table(page, table, source_id)
             return [_text_block({**header, "table": table, **self._grid_page(grid, rows_offset, limit or 12)})]
-        ocr = self._ocr(self.pdf_row["sha256"], page)
+        ocr = self._ocr(pdf["sha256"], page)
         return [_text_block({**header, "native": _text_window(native, text_offset, min(limit or 6000, 10000)),
                              "ocr_unverified_transcription": [self._ocr_text(row, text_offset, limit) for row in ocr]})]
 
@@ -445,7 +458,7 @@ class Knowledge:
     def _docx_view(self, source_id=None, block=None, offset=0, limit=12, rows_offset=0):
         source_id = source_id or next(iter(self.docx_blocks), None)
         blocks = _fetch(self.docx_blocks, source_id, "官方随附 DOCX")
-        header = _public(self.docx_rows[source_id], "source_id", "sha256", "title", "parent_id")
+        header = _public(self.docx_rows[source_id], "source_id", "sha256", "title", "parent_id", "role")
         if block is None:
             summaries = []
             for item in blocks:
@@ -463,10 +476,13 @@ class Knowledge:
         return {**header, **_public(item, "block", "type"), **data}
 
     def _sources(self, scope="all", offset=0, limit=12):
-        tender = [{**_public(self.pdf_row, "source_id", "title", "sha256"), "format": "pdf",
-                   "physical_pages": len(self._page_texts)}]
-        tender.extend({**_public(row, "source_id", "title", "sha256", "parent_id"), "format": "docx"}
+        tender = [{**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "pdf",
+                   "physical_pages": len(self.pdf_texts[key])} for key, row in self.pdf_rows.items()]
+        tender.extend({**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "docx"}
                       for row in self.docx_rows.values())
+        tender.extend({**_public(row, "source_id", "title", "sha256"), "role": "project_supplement",
+                       "status": "待经办读取；本流程仅原生读取补充 PDF 与 DOCX。"}
+                      for row in self.unread_supplements)
         groups = [{**_public(row, "group_id", "title", "category"), "image_count": len(row["evidence_ids"])}
                   for row in self.groups.values()]
         return _window({"all": tender + groups, "tender": tender, "company": groups}[scope], offset, limit)
@@ -475,14 +491,14 @@ class Knowledge:
         terms = _terms(query)
         hits = []
         if scope in {"all", "pdf"}:
-            source_id = self.pdf_row["source_id"]
-            for page, native in enumerate(self._page_texts, 1):
-                if (excerpt := _snippet(native, terms)) is not None:
-                    hits.append({"source_id": source_id, "page": page, "origin": "pdf_native", "excerpt": excerpt})
-                for ocr in self._ocr(self.pdf_row["sha256"], page):
-                    if (excerpt := _snippet(ocr["text"], terms)) is not None:
-                        hits.append({"source_id": source_id, "page": page, "origin": "ocr_transcription",
-                                     "locator": ocr["locator"], "excerpt": excerpt})
+            for source_id, texts in self.pdf_texts.items():
+                for page, native in enumerate(texts, 1):
+                    if (excerpt := _snippet(native, terms)) is not None:
+                        hits.append({"source_id": source_id, "page": page, "origin": "pdf_native", "excerpt": excerpt})
+                    for ocr in self._ocr(self.pdf_rows[source_id]["sha256"], page):
+                        if (excerpt := _snippet(ocr["text"], terms)) is not None:
+                            hits.append({"source_id": source_id, "page": page, "origin": "ocr_transcription",
+                                         "locator": ocr["locator"], "excerpt": excerpt})
         if scope in {"all", "docx"}:
             for source_id, blocks in self.docx_blocks.items():
                 for block in blocks:
@@ -572,9 +588,9 @@ def _knowledge():
     return _loaded(path, hashlib.sha256(Path(path).read_bytes()).hexdigest())
 
 
-def tender_table(page: int, table: int) -> dict:
+def tender_table(page: int, table: int, source_id=None) -> dict:
     """Read confirmed PDF grid with one-based page/table and zero-based cells."""
-    return _knowledge().tender_table(page, table)
+    return _knowledge().tender_table(page, table, source_id)
 
 
 def tender_docx_bytes(source_id: str | None = None) -> bytes:

@@ -43,7 +43,7 @@ GRAMMAR = (
     "逐章写入。blocks 是对象数组，每块 type 如下。title/heading/p 用 text，heading 可用 level 1–3，"
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
-    "source_table 用 page,table(均从1开始)，可选 fills([[零基行,零基列,文本]])、header_rows，保留原件网格。"
+    "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、header_rows，保留原件网格。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合 8 列及以上的宽表。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
@@ -98,6 +98,14 @@ def tool_specs():
 
 def _folder():
     root = Path(os.environ["DSH_BID_OUTPUT"]).resolve()
+    if os.name == "nt" and len(str(root)) > 130:
+        # Windows native rename and SQLite receive paths far beyond the
+        # workspace's own length once release IDs and temp names are added.
+        spelling = str(root)
+        if spelling.startswith("\\\\") and not spelling.startswith("\\\\?\\"):
+            root = Path("\\\\?\\UNC\\" + spelling[2:])
+        elif not spelling.startswith("\\\\?\\"):
+            root = Path("\\\\?\\" + spelling)
     root.mkdir(parents=True,exist_ok=True)
     return root
 
@@ -154,7 +162,8 @@ def _table(d,block,style):
     options = block
     if source_table:
         import knowledge
-        native=knowledge.tender_table(block["page"],block["table"])
+        locator = {"source_id": block["source_id"]} if "source_id" in block else {}
+        native=knowledge.tender_table(block["page"],block["table"],**locator)
         template_rows = native["rows"]
         rows = deepcopy(template_rows)
         for i,j,text in block.get("fills",[]):

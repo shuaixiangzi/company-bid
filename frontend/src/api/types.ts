@@ -97,6 +97,23 @@ export interface LibraryHealth {
   readiness_checks: LibraryReadinessCheck[];
 }
 
+export interface CompanyArchiveSummary {
+  schema_version: string;
+  total_groups: number;
+  by_category: Record<string, number>;
+  by_verification_status: Record<string, number>;
+  performances: {
+    total: number;
+    with_contract_stamp: number;
+    with_invoice: number;
+  };
+  personnel: {
+    total: number;
+    with_recent_social_security: number;
+  };
+  archive_scope_note: string;
+}
+
 export interface BatchMaterialStatusResponse {
   updated_count: number;
   materials: MaterialSummary[];
@@ -164,6 +181,9 @@ export interface TenderEmbeddedSelection {
 }
 
 export type NodeKey = 'N0' | 'N1' | 'N2' | 'N3' | 'N4' | 'N5' | 'N6';
+export type RunPipeline = 'automatic' | 'semi_finished_agent';
+export type SemiFinishedBackend = 'offline' | 'deepseek';
+export type RiskPriority = 'P0' | 'P1' | 'P2' | 'P3';
 
 export type RunStatus =
   | 'queued'
@@ -232,6 +252,14 @@ export interface L1Summary {
   files: DeliverableFile[];
 }
 
+export interface SemiFinishedSummary {
+  guardrail_status: 'passed' | 'blocked' | 'pending';
+  elapsed_seconds: number | null;
+  estimated_cost_usd: number | string | null;
+  priority_counts: Record<RiskPriority, number> | null;
+  files: DeliverableFile[];
+}
+
 export interface RunSummary {
   project_id: string;
   run_id: string;
@@ -251,6 +279,8 @@ export interface RunSummary {
   platform_budget: Record<string, unknown> | null;
   current_node: NodeKey | null;
   nodes: RunNodeState[];
+  pipeline?: RunPipeline;
+  backend?: SemiFinishedBackend | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -260,6 +290,7 @@ export interface RunDetail extends RunSummary {
   pause_reason?: string | null;
   generation_mode?: string;
   l1_summary?: L1Summary;
+  semi_finished_summary?: SemiFinishedSummary;
 }
 
 export type PreWritingPersonFields = Record<string, string | string[]>;

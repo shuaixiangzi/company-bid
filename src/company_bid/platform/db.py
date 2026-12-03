@@ -26,7 +26,6 @@ SCHEMA = "company_bid_platform"
 _IDENTITY = r"[0-9a-f]{32}"
 _HASH = r"[0-9a-f]{64}"
 _TOKEN = r"[A-Za-z0-9_.:-]{1,100}"
-_RESULT_ROLES = {"bid_docx", "issues_docx", "review_appendix_docx"}
 _DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _MAX_AUTO_RETRIES = 2
 _PROJECT = """
@@ -37,7 +36,7 @@ _PROJECT = """
 _RUN = """
     SELECT r.run_id, r.project_id, r.parent_run_id, r.fork_from_node, r.config_hash,
            r.initial_input_hash, r.node_manifest, r.trace_id, r.span_id, r.created_at, r.platform_budget,
-           r.platform_pre_writing,
+           r.platform_pre_writing, r.pipeline, r.backend,
            j.job_id, j.status, j.revision, j.cursor, j.pause_after, j.fencing_token,
            j.lease_expires_at, j.cancel_requested_at, j.error_code, j.updated_at,
            CASE WHEN j.status = 'running' AND j.cancel_requested_at IS NULL AND j.lease_expires_at > clock_timestamp()
@@ -59,6 +58,12 @@ _RUN = """
     JOIN jobs j USING (project_id, run_id)
     JOIN artifacts a ON a.artifact_id = j.state_artifact_id
 """
+
+
+def result_roles(pipeline):
+    if pipeline == "semi_finished_agent":
+        return {"bid_docx", "issues_docx"}
+    return {"bid_docx", "issues_docx", "review_appendix_docx"}
 
 
 class NotFound(RuntimeError):
@@ -493,11 +498,13 @@ class Database:
             budget = config.get("platform_budget")
             platform_budget = Jsonb(RunBudget.from_dict(budget).as_dict()) if budget is not None else None
             connection.execute("""INSERT INTO generation_runs (run_id, project_id, parent_run_id, fork_from_node, initial_input_artifact_id,
-                                  initial_input_hash, config_hash, node_manifest, trace_id, span_id, platform_budget, platform_pre_writing)
-                                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                  initial_input_hash, config_hash, node_manifest, trace_id, span_id, platform_budget, platform_pre_writing,
+                                  pipeline, backend)
+                                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                                (run_id, project_id, parent_id, fork_at, initial["artifact_id"], initial["sha256"],
                                 config_hash, Jsonb(manifest), _optional(trace_id, _IDENTITY),
-                                _optional(span_id, r"[0-9a-f]{16}"), platform_budget, pre_writing))
+                                _optional(span_id, r"[0-9a-f]{16}"), platform_budget, pre_writing,
+                                config.get("pipeline", "automatic"), config.get("platform_model_backend")))
             connection.execute("""INSERT INTO jobs (job_id, project_id, run_id, status, cursor, state_revision, state_artifact_id, pause_after)
                                   VALUES (%s, %s, %s, 'queued', %s, %s, %s, %s)""",
                                (uuid4().hex, project_id, run_id, cursor, _number(state["revision"]), state_id, pause_after))
@@ -733,10 +740,39 @@ class Database:
         used = connection.execute("""SELECT
             (SELECT COALESCE(sum(COALESCE(known_usage_cost_estimate_usd, estimated_upper_usd)), 0)
              FROM provider_call_attempts WHERE simulated IS FALSE AND transport_started_at IS NOT NULL)
-            + (SELECT COALESCE(sum(estimated_upper_usd), 0) FROM standalone_ocr_dispatches) AS usd
+            + (SELECT COALESCE(sum(estimated_upper_usd), 0) FROM standalone_ocr_dispatches)
+            + (SELECT COALESCE(sum(COALESCE(settled_usd, reserved_usd)), 0) FROM sdk_budget_reservations) AS usd
             """).fetchone()["usd"]
         if used > self.provider_ceiling:
             raise RunBudgetExceeded("RUN_BUDGET_PLATFORM_ESTIMATED_USD")
+
+    def reserve_sdk_budget(self, claim, amount):
+        """Charge the whole isolated SDK ceiling before dispatch; retain it across lease loss."""
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            run = self._run(connection, claim.project_id, claim.run_id)
+            budget = RunBudget.from_dict(run["platform_budget"])
+            if run["pipeline"] != "semi_finished_agent" or run["backend"] != "deepseek":
+                raise Conflict("Only the live SDK pipeline may reserve a generation budget.")
+            if (amount <= 0 or amount > min(Decimal("0.20"), budget.max_estimated_usd)
+                    or self.run_transport_ceiling is not None and amount > self.run_transport_ceiling):
+                raise RunBudgetExceeded("RUN_BUDGET_ESTIMATED_USD")
+            connection.execute("SELECT pg_advisory_xact_lock(1974162531, 3)")
+            inserted = connection.execute("""INSERT INTO sdk_budget_reservations (run_id, reserved_usd)
+                VALUES (%s, %s) ON CONFLICT (run_id) DO NOTHING RETURNING run_id""", (claim.run_id, amount)).fetchone()
+            if not inserted:
+                raise Conflict("This run already holds an SDK reservation.")
+            if self.provider_ceiling is not None:
+                self._check_provider_ceiling(connection)
+
+    def settle_sdk_budget(self, claim, amount):
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            row = connection.execute("""UPDATE sdk_budget_reservations SET settled_usd = %s
+                WHERE run_id = %s AND settled_usd IS NULL AND %s BETWEEN 0 AND reserved_usd
+                RETURNING run_id""", (amount, claim.run_id, amount)).fetchone()
+            if row is None:
+                raise Conflict("SDK settlement does not match the active reservation.")
 
     def reserve_standalone_ocr(self, call_id: str, amount: Decimal):
         # Standalone ingestion uses a separate executor and has no generation run.
@@ -1037,10 +1073,11 @@ class Database:
     def finish(self, claim, state_ref, state, results):
         with self._transaction() as connection:
             job = self._fence(connection, claim)
-            if not isinstance(results, dict) or set(results) != _RESULT_ROLES or state.get("artifact_scope", "standard") != "standard":
+            required = result_roles(state["execution_config"].get("pipeline"))
+            if not isinstance(results, dict) or set(results) != required or state.get("artifact_scope", "standard") != "standard":
                 raise Conflict("Publication requires a complete standard result package.")
             refs = {role: _ref(reference) for role, reference in results.items()}
-            if (len({ref["artifact_id"] for ref in refs.values()}) != len(_RESULT_ROLES) or
+            if (len({ref["artifact_id"] for ref in refs.values()}) != len(required) or
                     any(ref["media_type"] != _DOCX_MEDIA_TYPE or ref["size_bytes"] == 0 for ref in refs.values())):
                 raise Conflict("The result package contains an invalid Word reference.")
             self._persist(connection, job, state_ref, state, "succeeded")
@@ -1062,9 +1099,10 @@ class Database:
             delay = _interval(retry_delay_seconds) if retry_delay_seconds is not None else 0
             self._release(connection, job, "retry_wait" if retry else "failed", error_code=error_code, delay=delay)
 
-    _RESULT_SELECT = """SELECT a.artifact_id, a.path, a.sha256, a.size_bytes, a.media_type, x.role
+    _RESULT_SELECT = """SELECT a.artifact_id, a.path, a.sha256, a.size_bytes, a.media_type, x.role, r.pipeline
                         FROM run_results x JOIN artifacts a USING (artifact_id)
                         JOIN jobs j ON j.project_id = x.project_id AND j.run_id = x.run_id
+                        JOIN generation_runs r ON r.project_id = x.project_id AND r.run_id = x.run_id
                         WHERE j.status = 'succeeded' AND x.project_id = %s AND x.run_id = %s"""
     _DIAGNOSTIC_SELECT = """SELECT a.artifact_id, a.path, a.sha256, a.size_bytes, a.media_type, a.kind AS role
                             FROM artifacts a WHERE a.project_id = %s AND a.run_id = %s

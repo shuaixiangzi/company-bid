@@ -138,6 +138,7 @@ async function main() {
 
   try {
     await page.goto(base + '/app' + project);
+    await page.locator('input[name="pipeline"][value="automatic"]').check();
     await primary('main').check();
     await page.getByText('PDF 内嵌附件', { exact: true }).waitFor();
     assert.equal(await page.getByText('同名表.docx', { exact: true }).count(), 2);

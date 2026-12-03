@@ -51,6 +51,7 @@ async function project(page, name) {
   const { result: created } = await watchPost(page, '/projects', () => page.getByRole('button', { name: '创建并进入工作区' }).click());
   await page.waitForURL(projectPattern);
   assert.equal(new URL(page.url()).pathname, '/app/projects/' + created.project_id);
+  await page.locator('input[name="pipeline"][value="automatic"]').check();
   return '/projects/' + created.project_id;
 }
 
@@ -233,6 +234,7 @@ async function main() {
         assert.equal(await selectedAnnex(second).isChecked(), false);
         await page.reload();
         await selectedMain(main).waitFor();
+        await page.locator('input[name="pipeline"][value="automatic"]').check();
         assert.equal(await page.locator('input[name="selected-tender"]:checked').count(), 0);
         assert.equal(await page.getByTestId('start-run-btn').isDisabled(), true);
         await selectedMain(main).check();

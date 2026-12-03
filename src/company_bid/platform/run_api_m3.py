@@ -9,7 +9,7 @@ from ..project_review import UPLOAD_ALIAS
 from ..provider import ProviderFailure
 from ..storage import ArtifactIntegrityError
 from .api import (CommandKey, OpaqueID, RequestBody, Revision, _DELIVERY_NAMES, _artifact_view,
-                  _command_fingerprint, _problem, _run_result)
+                  _command_fingerprint, _problem, _run_result, delivery_name)
 from .db import Conflict
 from .engine import PRE_WRITING
 from .store import SnapshotStore
@@ -102,7 +102,7 @@ def _l1_sections(summary):
 def result_view(db, engine, actor_id, row) -> dict:
     """Expose the published L1 projection, and only owner-visible timing metadata."""
     snapshot = _snapshot(db, engine, row)
-    is_automatic = snapshot["execution_config"].get("pipeline") == "automatic"
+    pipeline = snapshot["execution_config"].get("pipeline")
     timeline = []
     for node in snapshot["nodes"]:
         attempts = node["attempts"]
@@ -117,16 +117,24 @@ def result_view(db, engine, actor_id, row) -> dict:
                                  for attempt in node["attempts"]),
               "pause_reason": ("pre_writing_review" if row["status"] == "paused_debug" and row["pause_after"] == "N3"
                                and snapshot["execution_config"].get(PRE_WRITING) is True else None)}
-    if row["status"] != "succeeded" or not is_automatic:
+    if row["status"] != "succeeded" or pipeline not in {"automatic", "semi_finished_agent"}:
         return result
     node_output = engine.store.read_json(snapshot["nodes"][-1]["output_ref"])["data"]
+    files = [{**_artifact_view(file), "filename": delivery_name(file["role"], pipeline),
+              "download_url": f"/projects/{row['project_id']}/runs/{row['run_id']}/artifacts/{file['artifact_id']}"}
+             for file in db.list_artifacts(actor_id, row["project_id"], row["run_id"]) if file["role"] in _DELIVERY_NAMES]
+    if pipeline == "semi_finished_agent":
+        summary = node_output["semi_finished_summary"]
+        fields = ("guardrail_status", "priority_counts", "elapsed_seconds", "estimated_cost_usd", "version",
+                  "provider_calls", "ocr_calls", "claim_review_calls", "known_usage_calls", "unknown_usage_calls",
+                  "unread_supplement_count")
+        result["semi_finished_summary"] = {**{k: summary[k] for k in fields if k in summary},
+                                           "model_calls": summary["provider_calls"], "files": files}
+        return result
     index = engine.store.read_json(node_output["review_document_index"]["ref"])
     if index.get("mode") != "layered":
         raise ArtifactIntegrityError("The published checklist is missing its layered index.")
     summary = index["operator_summary"]
-    files = [{**_artifact_view(file), "filename": _DELIVERY_NAMES[file["role"]],
-              "download_url": f"/projects/{row['project_id']}/runs/{row['run_id']}/artifacts/{file['artifact_id']}"}
-             for file in db.list_artifacts(actor_id, row["project_id"], row["run_id"]) if file["role"] in _DELIVERY_NAMES]
     result.update(warnings=[*warnings, *node_output["warnings"]],
                   generation_mode=node_output["generation_mode"],
                   l1_summary={"schema_version": summary["schema_version"], "sections": _l1_sections(summary),

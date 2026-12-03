@@ -868,7 +868,7 @@ class Library:
                 continue
 
     def freeze_for_run(self, connection, actor_id, project_id, tender_input_id, supplement_input_ids=(), *,
-                       tender_attachment_input_ids=(), tender_embedded_files=()):
+                       tender_attachment_input_ids=(), tender_embedded_files=(), with_archive_cards=False):
         project = self.db._project(connection, actor_id, project_id, write=True)
         input_ids = (tender_input_id, *tender_attachment_input_ids, *supplement_input_ids)
         if len(set(input_ids)) != len(input_ids):
@@ -894,8 +894,15 @@ class Library:
             ORDER BY v.material_id
         """).fetchall()
         manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials)
+        archive_cards = {}
+        if with_archive_cards:
+            from .archive_index import archive_documents, archive_overrides, package_hashes
+
+            groups, evidence = archive_documents(materials)
+            archive_cards = archive_overrides(connection, package_hashes(groups, evidence))
         return FrozenLibrary(
             {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
+             **({"platform_archive_cards": archive_cards} if archive_cards else {}),
              "platform_library_snapshot": {"profile_revision": head["revision"],
                  "material_versions": [{key: row[key] for key in ("material_id", "version", "sha256", "ingest_status",
                                                                   "ingest_error_code")} for row in materials]}},
@@ -979,7 +986,7 @@ class Library:
             else:
                 single_images.append(entry)
         for (cat, gkey), entries in sorted(grouped_images.items()):
-            if len(entries) == 1:
+            if len(entries) == 1 and entries[0][0]["source_metadata"].get("basis") != "bulk_archive_ingest":
                 single_images.append(entries[0])
                 continue
             entries.sort(key=lambda item: (item[0]["name"], item[1]))
@@ -999,7 +1006,9 @@ class Library:
             total_pages = len(entries)
             for page_idx, (material, identity, source_id, path, _, item_summary) in enumerate(entries, 1):
                 desc = f"固定资料库成套原件图像（第{page_idx}/{total_pages}页：{material['name']}）。"
-                detail_text = summary or item_summary
+                detail_text = item_summary if material["source_metadata"].get("basis") == "bulk_archive_ingest" else (
+                    summary or item_summary
+                )
                 if detail_text:
                     desc = (desc + " " + detail_text)[:360]
                 attachments.append({

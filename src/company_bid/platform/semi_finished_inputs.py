@@ -1,0 +1,252 @@
+"""Translate a frozen platform intake into the read-only bid MCP manifest."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from hashlib import file_digest, sha256
+import importlib
+import os
+from pathlib import Path
+import re
+
+from ..evidence import prepare_evidence
+from ..intake import IntakeManifest
+from ..provider import ProviderFailure
+from ..storage import _sync_directory, json_bytes
+from .pdf_embedded import embedded_files
+from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
+from .uploads import CHUNK_BYTES, FILE_TYPES
+
+
+def verified_path(source, root: Path) -> Path:
+    path = Path(source["path"]).resolve(strict=True)
+    if not path.is_file() or not path.is_relative_to(root.resolve()):
+        raise ProviderFailure("SEMI_FINISHED_SOURCE_OUTSIDE_STORE")
+    with path.open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != source["sha256"]:
+            raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
+    return path
+
+
+def write_json_binding(work: Path, name: str, value) -> dict:
+    return write_binding(work, name, json_bytes(value))
+
+
+def write_binding(work: Path, name: str, raw: bytes) -> dict:
+    target = work / name
+    with target.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_directory(work)
+    return {"path": str(target), "sha256": sha256(raw).hexdigest()}
+
+
+def proof_groups(sources, attachments):
+    """Keep page-specific source hints and the installed library's bundle IDs."""
+    by_id = {row["source_id"]: row for row in sources}
+    groups = defaultdict(list)
+    for row in attachments:
+        src = by_id[row["source_refs"][0]]
+        category = src.get("library_category") or "other"
+        if category != "technical_reference":
+            groups[row.get("bundle_id") or row["attachment_id"]].append((row, src, category))
+    result, images = [], []
+    for gid, items in groups.items():
+        entries = []
+        for row, src, category in sorted(items, key=lambda entry: entry[0].get("page_index") or 1):
+            suffix = Path(row["path"]).suffix.lower()
+            media = "image/png" if suffix == ".png" else "image/jpeg" if suffix in {".jpg", ".jpeg"} else None
+            if media is None:
+                raise ProviderFailure("SEMI_FINISHED_EVIDENCE_FORMAT")
+            summary = src.get("library_summary", "")
+            description = " | ".join(item for item in (summary, row.get("description", "")) if item)
+            image = {**{key: row[key] for key in ("title", "path", "sha256")},
+                     "evidence_id": row["attachment_id"], "source_id": src["source_id"],
+                     "source_sha256": src["sha256"], "locator": src["locator"], "group_id": gid,
+                     "category": category, "mime_type": media, "description": description,
+                     "page_index": row.get("page_index") or 1}
+            # A grouped Library description repeats a group's merged role.
+            # Keep that prose available while stripping role signals from it.
+            if row.get("bundle_id") and Path(src["path"]).suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                image["description"] = summary
+                if "页面/文件角色" not in summary:
+                    image["page_role"] = "本页未独立标注角色"
+            elif src["locator"].startswith(("pdf/page[", "docx/")):
+                image["description"] = row.get("description", "")
+            images.append(image)
+            entries.append(image["evidence_id"])
+        first = items[0]
+        if any(category != first[2] for _, _, category in items):
+            raise ProviderFailure("SEMI_FINISHED_EVIDENCE_CATEGORY")
+        result.append({"group_id": gid, "category": first[2], "title": first[0]["title"], "evidence_ids": entries})
+    return result, images
+
+
+def verified_cards(cards, groups, images):
+    candidates = {item["evidence_id"]: item["sha256"] for item in images}
+    return {g["group_id"]: card for g in groups if isinstance(card := (cards or {}).get(g["group_id"]), dict)
+            and card.get("verification_status", "human_verified") in {"human_verified", "unverified"}
+            and card.get("source_sha256") == [candidates[key] for key in g["evidence_ids"]]}
+
+
+def _tender_row(source, role):
+    return {**{key: source[key] for key in ("source_id", "title", "path", "sha256")}, "role": role}
+
+
+def _embedded_tenders(pdfs, sources, selected, work, guard):
+    result = []
+    known = {row["sha256"] for row in sources}
+    selected_by_parent = defaultdict(dict)
+    for item in selected:
+        selected_by_parent[item.parent_source_id][item.sha256] = item
+    parents = {row["source_id"] for row in pdfs if row["role"] == "tender"}
+    if not selected_by_parent.keys() <= parents:
+        raise ProviderFailure("SEMI_FINISHED_EMBEDDED_SOURCE_MISMATCH")
+    for parent in pdfs:
+        if parent["role"] != "tender":
+            continue
+        guard()
+        explicit = selected_by_parent.get(parent["source_id"], {})
+        initial = embedded_files(parent["path"], parent_sha256=parent["sha256"], max_bytes=30 * CHUNK_BYTES,
+                                 temporary_root=work)
+        inventory = {row.sha256: row for row in initial}
+        if any(origin.parent_sha256 != parent["sha256"] or digest not in inventory
+               or not origin.member_matches(inventory[digest]) for digest, origin in explicit.items()):
+            raise ProviderFailure("SEMI_FINISHED_EMBEDDED_SOURCE_MISMATCH")
+        approved = set(explicit) if explicit else {row.sha256 for row in initial if row.format in {"pdf", "docx"}}
+        needed = approved - known
+        if not needed:
+            continue
+        members = embedded_files(parent["path"], parent_sha256=parent["sha256"], max_bytes=30 * CHUNK_BYTES,
+                                 temporary_root=work, include_content=needed)
+        for member in members:
+            if member.sha256 not in needed:
+                continue
+            guard()
+            if member.content is None or member.format not in {"pdf", "docx"}:
+                raise ProviderFailure("SEMI_FINISHED_EMBEDDED_SOURCE_MISMATCH")
+            suffix, _ = FILE_TYPES[member.format]
+            binding = write_binding(work, member.sha256 + suffix, member.content)
+            if binding["sha256"] != member.sha256:
+                raise ProviderFailure("SEMI_FINISHED_EMBEDDED_SOURCE_MISMATCH")
+            result.append({**binding, "source_id": child_source_id(member.sha256), "title": member.filename,
+                           "parent_id": parent["source_id"], "role": "tender"})
+            known.add(member.sha256)
+    return result
+
+
+def _native_pdf_check(row, guard):
+    import pypdfium2
+    from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
+
+    unread = []
+    read = 0
+    try:
+        with pypdfium2.PdfDocument(row["path"]) as pdf:
+            for index in range(len(pdf)):
+                guard()
+                page = pdf[index]
+                try:
+                    text_page = page.get_textpage()
+                    try:
+                        text = text_page.get_text_bounded().strip()
+                    finally:
+                        text_page.close()
+                    if text and not re.fullmatch(r"[\d\s第页/—\-]+", text):
+                        read += 1
+                        continue
+                    width, height = page.get_size()
+                    for image in page.get_objects(filter=[FPDF_PAGEOBJ_IMAGE]):
+                        left, bottom, right, top = image.get_bounds()
+                        if (right - left) * (top - bottom) >= 0.20 * width * height:
+                            unread.append(index + 1)
+                            break
+                finally:
+                    page.close()
+    except (OSError, ValueError, pypdfium2.PdfiumError):
+        raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID") from None
+    return {"source_id": row["source_id"], "source_sha256": row["sha256"], "native_text_pages": read,
+            "image_only_pages": unread}
+
+
+def freeze_inputs(ctx, data, work, guard):
+    root = ctx.executor.store.root
+    intake = IntakeManifest.model_validate(data["manifest"]).model_dump(mode="json")
+    roles = intake["source_roles"]
+    source_ids = {s["source_id"]: s for s in intake["sources"]}
+    sources = list(source_ids.values())
+    tender, docx, unread_supplements = [], [], []
+    for source in sources:
+        guard()
+        role = roles[source["source_id"]]
+        if role not in {"tender", "project_supplement"}:
+            if role == "provenance_only" and source["source_id"].startswith("project-supplement-"):
+                verified_path(source, root)
+                unread_supplements.append({key: source[key] for key in ("source_id", "title", "sha256")})
+            continue
+        src = verified_path(source, root)
+        row = _tender_row(source, role)
+        if src.suffix.lower() == ".pdf":
+            tender.append(row)
+        elif src.suffix.lower() == ".docx":
+            docx.append(row)
+        elif role == "tender":
+            raise ProviderFailure("SEMI_FINISHED_TENDER_FORMAT")
+        else:
+            unread_supplements.append({key: source[key] for key in ("source_id", "title", "sha256")})
+    main = next((row for row in tender if row["role"] == "tender"
+                 and row["source_id"] in intake["project"]["source_refs"]), None)
+    if main is None:
+        raise ProviderFailure("SEMI_FINISHED_MAIN_PDF_REQUIRED")
+    origins = [TenderEmbeddedOrigin.model_validate(item) for item in data.get(ORIGINS_KEY, [])]
+    for row in _embedded_tenders(tender, sources, origins, work, guard):
+        (tender if Path(row["path"]).suffix == ".pdf" else docx).append(row)
+    for row in tender:
+        if row["role"] == "tender":
+            guard()
+            reading = _native_pdf_check(row, guard)
+            if not reading["native_text_pages"] or reading["image_only_pages"]:
+                ctx.capture("semi-finished-native-pdf", reading, partial=True)
+                raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
+
+    attachments = list(intake["attachments"])
+    selections = [item for item in intake["evidence_selections"]
+                  if source_ids[item["source_id"]].get("library_category") != "technical_reference"]
+    if selections:
+        for item in selections:
+            verified_path(source_ids[item["source_id"]], root)
+        converted = prepare_evidence(ctx, sources, selections, root)
+        sources.extend(converted["sources"])
+        attachments.extend(converted["attachments"])
+    group_rows, image_rows = proof_groups(sources, attachments)
+    for image in image_rows:
+        guard()
+        verified_path(image, root)
+
+    # Facts submitted to the profile are claims with an explicit source,
+    # distinct from a model inference or an imported historical archive card.
+    relevant = {ref for fact in intake["facts"] for ref in fact["source_refs"]}
+    for ref in sorted(relevant):
+        guard()
+        verified_path(source_ids[ref], root)
+    facts = [{**fact, "status": "verified_company_profile"} for fact in intake["facts"]]
+    overlay = verified_cards(data.get("platform_archive_cards", {}), group_rows, image_rows)
+    manifest = {"schema_version": 1, "pdf": main, "pdfs": [row for row in tender if row is not main],
+                "docx": docx, "groups": group_rows, "evidence": image_rows,
+                "unread_supplements": unread_supplements,
+                "company": intake["company"], "facts": write_json_binding(work, "facts.private.json", facts),
+                "ocr": write_json_binding(work, "ocr.private.json", [])}
+    if overlay:
+        manifest["verified_cards"] = write_json_binding(work, "verified-cards.private.json", {"cards": overlay})
+    if decision := data.get("platform_project_decisions"):
+        raw = verified_path(decision, root).read_bytes()
+        if sha256(raw).hexdigest() != decision["sha256"]:
+            raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
+        package = importlib.import_module("deepseek_harness.freeze_blind")
+        source_id, authorizations = package.project_decisions(raw, main["sha256"])
+        manifest["authorization_source"] = {"source_id": source_id,
+            **write_binding(work, "project-decisions-original.private.json", raw)}
+        manifest["authorizations"] = write_json_binding(work, "project-decisions.private.json", authorizations)
+    binding = write_json_binding(work, "manifest.private.local.json", manifest)
+    return binding, intake["project"]["name"]
