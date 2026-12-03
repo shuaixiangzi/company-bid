@@ -8,9 +8,12 @@ import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from PIL import Image
 from reportlab.pdfgen.canvas import Canvas
@@ -342,3 +345,123 @@ def test_guardrail_first_batch_delivery_order_and_tender_exemption():
     findings_with_tender = []
     guardrail._check_overreach(docs, tender_compact="首批21路合同签订之日起8周内交付", auth_compact="", findings=findings_with_tender)
     assert not any(f["rule"] == "unapproved_delivery_commitment" for f in findings_with_tender)
+
+
+@pytest.mark.parametrize("command", [
+    "AUTOTEXT", "DOCPROPERTY", "MERGEFIELD", "MACROBUTTON", "INCLUDETEXT", "REF",
+    "PAGE", "NUMPAGES", "PAGEREF REF", 'TOC \\o "1-3"',
+])
+def test_issued_form_checks_simple_and_split_nested_field_codes(monkeypatch, command):
+    for simple in (True, False):
+        original = Document()
+        paragraph = original.add_paragraph()
+        if simple:
+            field = OxmlElement("w:fldSimple")
+            field.set(qn("w:instr"), command)
+            paragraph._p.append(field)
+        else:
+            # Wrap a split field inside an otherwise allowed complex field.
+            for kind, value in [
+                ("fldChar", "begin"), ("instrText", " TOC "), ("fldChar", "begin"),
+                ("instrText", command[:2]), ("instrText", command[2:]), ("fldChar", "separate"),
+                ("fldChar", "end"), ("fldChar", "end"),
+            ]:
+                element = OxmlElement("w:" + kind)
+                if kind == "fldChar":
+                    element.set(qn("w:fldCharType"), value)
+                else:
+                    element.text = value
+                paragraph.add_run()._r.append(element)
+        buf = io.BytesIO()
+        original.save(buf)
+        monkeypatch.setattr(knowledge, "tender_docx_bytes", lambda source: buf.getvalue())
+        target = Document()
+        block = {"type": "issued_form", "source_id": "fixture"}
+        if command.split()[0] in {"PAGE", "NUMPAGES", "PAGEREF", "TOC"}:
+            draft._block(target, block, draft.DocumentStyle())
+            assert target.element.body.xpath(".//w:fldSimple | .//w:instrText")
+        else:
+            with pytest.raises(ValueError, match="bid_tender_docx.*table"):
+                draft._block(target, block, draft.DocumentStyle())
+
+
+@pytest.mark.parametrize("form_type,first_row,header_override,repeated", [
+    ("table", ["联系人", ""], None, False),
+    ("table", ["项目", "说明"], None, True),
+    ("table", ["字段", "值"], 0, False),
+    ("table", ["联系人", ""], 1, True),
+    ("source_table", ["响应人名称", "", "单位地址", ""], None, False),
+    ("source_table", ["序号", "项目名称", "单位"], None, True),
+    ("source_table", ["姓名", "", "职务", ""], 1, True),
+])
+def test_table_repeat_header_uses_original_form_and_explicit_override(
+        monkeypatch, form_type, first_row, header_override, repeated):
+    rows = [first_row, [""] * len(first_row)]
+    block = {"type": form_type}
+    if form_type == "source_table":
+        monkeypatch.setattr(knowledge, "tender_table", lambda page, table: {"rows": rows})
+        block.update(page=1, table=1, fills=[[0, 0, "改填值"]])
+    else:
+        block["rows"] = rows
+    if header_override is not None:
+        block["header_rows"] = header_override
+    doc = Document()
+    draft._table(doc, block, draft.DocumentStyle())
+    assert bool(doc.tables[0].rows[0]._tr.xpath("./w:trPr/w:tblHeader")) == repeated
+
+
+@pytest.mark.parametrize("key,with_field", [("contents", True), ("toc", False)])
+def test_directory_heading_has_bookmark_and_page_break_outside_outline(tmp_path, key, with_field):
+    blocks = [{"type": "heading", "text": "目　录", "anchor": "contents_title", "page_break_before": True}]
+    if with_field:
+        blocks.append({"type": "toc"})
+    output = tmp_path / "outline.docx"
+    draft._render("bid", [(key, blocks), ("chapter", [{"type": "heading", "text": "正文"}])], output, "测试")
+    paragraphs = Document(output).paragraphs
+    title = next(p for p in paragraphs if p.text == "目　录")
+    assert title.style.name == "Normal" and title.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert title.paragraph_format.space_after.pt == 8 and title.paragraph_format.page_break_before
+    assert all(run.bold for run in title.runs if run.text)
+    assert set(title._p.xpath(".//w:bookmarkStart/@w:name")) == {key, "contents_title"}
+    assert next(p for p in paragraphs if p.text == "正文").style.name == "Heading 1"
+
+
+@pytest.mark.parametrize("text,statement,blocked", [
+    ("日期：2031 年 5 月", "", True),
+    ("2031年5月8日", "", True),
+    ("日期：2031 年 5 月 8 日", "本项目开标日期为2031年5月8日", True),
+    ("日期：2031 年 5 月 8 日", "本次递交日期为2031年5月8日", False),
+    ("日期：2031 年 5 月 9 日", "本次递交日期为2031年5月8日", True),
+    ("日期：2031 年   月   日", "", False),
+    ("日期：____年__月__日", "", False),
+    ("日期：【待填】", "", False),
+    ("2031 年 5 月设备采购项目响应文件", "", False),
+])
+def test_cover_date_requires_matching_project_decision(semi_env, monkeypatch, text, statement, blocked):
+    decisions = [{"statement": statement}] if statement else []
+    monkeypatch.setattr(knowledge._knowledge(), "authorizations", decisions)
+    docs = {"bid": [("cover", [{"type": "p", "text": text}]),
+                    ("toc", [{"type": "toc"}]),
+                    ("chapter", [{"type": "p", "text": "日期：2031年6月1日"}])],
+            "issues": [("todo", [{"type": "p", "text": "待核"}])]}
+    findings = guardrail.verify_semi_finished(None, docs, semi_env[2], "测试")["findings"]
+    dates = [item for item in findings if item["rule"] == "cover_date_filled"]
+    assert len(dates) == int(blocked)
+    assert all(item["key"] == "cover" for item in dates)
+
+
+def test_wps_field_errors_keep_physical_pages_and_limit_summary(tmp_path, monkeypatch):
+    fragments = ["错误！未定义", "错误！ 未找到引用源", "Error! Reference source not found",
+                 "Error! Bookmark\nnot defined", "Error! Not a valid bookmark", "[[page:target]]"]
+    pages = [SimpleNamespace(extract_text=lambda value=value: value) for value in ["正常页", *fragments]]
+    errors = preview._scan_field_errors(pages)
+    assert [error["page"] for error in errors] == list(range(2, 8))
+    assert all(error["snippet"] for error in errors)
+    assert preview._scan_field_errors(pages[:1]) == []
+    monkeypatch.setenv("DSH_BID_OUTPUT", str(tmp_path))
+    monkeypatch.setattr(preview, "ensure", lambda *args: tmp_path)
+    receipt = {"pageCount": len(pages), "pdf_sha256": "fixture", "field_errors": errors}
+    (tmp_path / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    summary = json.loads(preview.call("draft_preview", {"doc": "bid", "version": "fixture", "view": "summary"})[0]["text"])
+    assert summary["field_errors_count"] == len(errors)
+    assert summary["field_errors"] == errors[:5]

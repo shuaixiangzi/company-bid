@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v1"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v2"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
@@ -57,6 +57,25 @@ _FIRST_BATCH_COMMIT_RE = re.compile(
 )
 _NOTICE_DEADLINE_RE = re.compile(r"通知后\s*(\d+)\s*([周天日])内?")
 
+_COVER_PREFIX = r"(?:(?:投标|响应)文件)?封面"
+_COVER_DATE_PURPOSE = rf"{_COVER_PREFIX}|(?:投标|响应)(?:文件(?:递交|提交)?)?|递交|提交"
+_SIGNING_DATE_PURPOSE = rf"(?:{_COVER_PREFIX})?(?:签署|签字|签章|盖章|落款)"
+_DATE_LABEL_RE = re.compile(
+    rf"(?:(?P<cover>{_COVER_DATE_PURPOSE})|(?P<signing>{_SIGNING_DATE_PURPOSE}))?"
+    r"(?:日期|时间)(?P<annotation>\([^)]*\))?[:：]?"
+)
+_COVER_DATE_RE = re.compile(
+    r"(?P<year>[0-9]{4}|[〇○零一二三四五六七八九]{4})"
+    r"(?:年(?P<cn_month>0?[1-9]|1[0-2]|十[一二]?|[一二三四五六七八九])月"
+    r"(?:(?P<cn_day>[0-9]{1,2}|[二三]?十[一二三四五六七八九]?|[一二三四五六七八九])[日号])?"
+    r"|(?P<sep>[-/.])(?P<month>0?[1-9]|1[0-2])"
+    r"(?:(?P=sep)(?P<day>[12][0-9]|3[01]|0?[1-9]))?(?![0-9]|[./-][0-9]))"
+)
+_DATE_SLOT_END_RE = re.compile(r"(?:[_—\-]*日)?(?:\([^()]*\)|【[^【】]*】)?[)】\]]?[。.;]?$")
+_DATE_DECISION_PREFIX_RE = re.compile(r"(?:本次|本项目)?(?:已确认|确认|确定|同意)?(?:本次|本项目)?")
+_DATE_DECISION_VALUE_RE = re.compile(r"(?:确定为|定为|填写为?|填为|为|是|=)?")
+_CHINESE_DATE_DIGITS = str.maketrans("〇○零一二三四五六七八九", "000123456789")
+
 
 def _norm(text: str | None) -> str:
     return unicodedata.normalize("NFKC", text or "").strip()
@@ -64,6 +83,104 @@ def _norm(text: str | None) -> str:
 
 def _compact(text: str | None) -> str:
     return re.sub(r"[\s《》〈〉「」『』“”\"'（）()【】\[\]、，。；：:.,\-_/]+", "", _norm(text)).casefold()
+
+
+def _date_value(match: re.Match) -> tuple[int, int, int | None]:
+    def number(value: str) -> int:
+        tens, separator, ones = value.translate(_CHINESE_DATE_DIGITS).partition("十")
+        if separator:
+            return 10 * int(tens or "1") + int(ones or "0")
+        return int(tens)
+
+    day = match["cn_day"] or match["day"]
+    return number(match["year"]), number(match["cn_month"] or match["month"]), number(day) if day else None
+
+
+def _authorized_cover_dates(authorizations) -> set[tuple[str, tuple[int, int, int | None]]]:
+    """Recognize affirmative, date-specific decisions without borrowing unrelated dates."""
+    approved = set()
+    for authorization in authorizations:
+        clauses = re.split(r"[\n，,。；;]", _norm(authorization.get("statement")))
+        for clause in clauses:
+            clause = re.sub(r"\s+", "", clause)
+            prefix = _DATE_DECISION_PREFIX_RE.match(clause)
+            label = _DATE_LABEL_RE.match(clause, prefix.end())
+            if not label or label["annotation"] or not (label["cover"] or label["signing"]):
+                continue
+            value_prefix = _DATE_DECISION_VALUE_RE.match(clause, label.end())
+            value = _COVER_DATE_RE.match(clause, value_prefix.end())
+            if not value or clause[value.end():] not in ("", "."):
+                continue
+            purpose = "signing" if label["signing"] else "cover"
+            year, month, day = _date_value(value)
+            approved.add((purpose, (year, month, day)))
+            approved.add((purpose, (year, month, None)))
+    return approved
+
+
+def _cover_date_label(text: str | None) -> re.Match | None:
+    return _DATE_LABEL_RE.fullmatch(re.sub(r"\s+", "", _norm(text)))
+
+
+def _table_date_label(ctx: dict, loaded_knowledge) -> re.Match | None:
+    col = ctx["col_index"] - 1
+    if ctx["type"] == "table_cell":
+        row, headers = ctx["row"], ctx["headers"]
+        original = ""
+    else:
+        if loaded_knowledge is None:
+            return None
+        block = ctx["block"]
+        try:
+            rows = loaded_knowledge.tender_table(block["page"], block["table"])["rows"]
+        except (KeyError, ValueError):
+            # Rendering already rejects invalid frozen table references.
+            return None
+        row_index = ctx["row_index"] - 1
+        if not (0 <= row_index < len(rows) and 0 <= col < len(rows[row_index])):
+            return None
+        row, headers = list(rows[row_index]), rows[0]
+        original = row[col]
+        for r, c, value in block["fills"]:
+            if r == row_index and 0 <= c < len(row):
+                row[c] = value
+    left = next((cell for cell in reversed(row[:col]) if _norm(cell)), "")
+    header = headers[col] if ctx["row_index"] > 1 and col < len(headers) else ""
+    return _cover_date_label(original) or _cover_date_label(left) or _cover_date_label(header)
+
+
+def _check_cover_dates(docs: dict, loaded_knowledge, authorizations, findings: list[dict]):
+    cover = [(key, blocks) for key, blocks in docs.get("bid", []) if key == "cover"]
+    if not cover:
+        return
+    approved = _authorized_cover_dates(authorizations)
+    for doc, key, loc, text, ctx in _iter_doc_texts({"bid": cover}):
+        prior_label = None
+        for line in _norm(text).splitlines():
+            line = re.sub(r"\s+", "", line)
+            label = _DATE_LABEL_RE.match(line)
+            if label and label["annotation"] and _COVER_DATE_RE.match(label["annotation"][1:]):
+                candidate = label["annotation"]
+            else:
+                candidate = line[label.end():] if label else line
+            candidate = candidate.lstrip("([【")
+            date = _COVER_DATE_RE.match(candidate)
+            if not date or (not label and not _DATE_SLOT_END_RE.fullmatch(candidate[date.end():])):
+                prior_label = _cover_date_label(line)
+                continue
+            slot = label or prior_label
+            if not slot and ctx["type"] in {"table_cell", "source_fill"}:
+                slot = _table_date_label(ctx, loaded_knowledge)
+            purpose = "signing" if slot and slot["signing"] else "cover"
+            if (purpose, _date_value(date)) not in approved:
+                findings.append({
+                    "doc": doc, "key": key, "location": loc, "rule": "cover_date_filled",
+                    "matched": date.group(0),
+                    "issue": "封面日期栏不得直接填入具体年月（如招标印发年月），无公司明确递交日期决定时请留空为“2026 年   月   日”或“【待填】”。",
+                    "action": "请按相应用途留空日期，或使用公司明确确认的本次封面日期。",
+                })
+                break
+            prior_label = None
 
 
 def _has_negation_before(text: str, start: int) -> bool:
@@ -99,6 +216,7 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                             r0, c0, val = fill
                             yield doc, key, f"block:{b_idx}:fill:{r0 + 1}:{c0 + 1}", val or "", {
                                 "type": "source_fill",
+                                "block": block,
                                 "row_index": r0 + 1,
                                 "col_index": c0 + 1,
                             }
@@ -403,6 +521,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     loaded_knowledge = None
     tender_compact = ""
     auth_compact = ""
+    authorizations = []
     try:
         if __package__:
             from . import knowledge
@@ -410,7 +529,8 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
             import knowledge
         loaded_knowledge = knowledge._knowledge()
         tender_compact = _compact("\n".join(loaded_knowledge._page_texts))
-        auth_compact = _compact("\n".join(a.get("statement", "") for a in loaded_knowledge.authorizations))
+        authorizations = loaded_knowledge.authorizations
+        auth_compact = _compact("\n".join(a.get("statement", "") for a in authorizations))
     except Exception:
         loaded_knowledge = None
 
@@ -418,6 +538,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     _check_toc_and_bookmarks(docs, findings)
     _check_performance_sequence(docs, findings)
     _check_overreach(docs, tender_compact, auth_compact, findings)
+    _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)
 
     # Deduplicate identical (doc, key, location, rule) findings

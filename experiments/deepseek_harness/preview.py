@@ -8,13 +8,44 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
+from collections.abc import Iterable
 from io import BytesIO
 from pathlib import Path
 
 import pypdfium2 as pdfium
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader
 
 from draft import NAMES, SEMI_FINISHED_NAMES, _active_names
+
+
+_FIELD_ERROR_MESSAGES = (
+    "错误!未定义",
+    "错误!未找到引用源",
+    "Error! Reference source not found",
+    "Error! Bookmark not defined",
+    "Error! Not a valid bookmark",
+    "[[page:",
+)
+# PDF extraction can insert spacing or line breaks between glyphs of a field result.
+_PDF_TEXT_GAP = r"[\s\u00ad\u200b\u2060\ufeff]*"
+_FIELD_ERROR_PATTERN = re.compile(
+    "|".join(
+        _PDF_TEXT_GAP.join(re.escape(char) for char in message if not char.isspace())
+        for message in _FIELD_ERROR_MESSAGES
+    ),
+    re.IGNORECASE,
+)
+
+
+def _scan_field_errors(pages: Iterable[PageObject]) -> list[dict[str, int | str]]:
+    findings = []
+    for number, page in enumerate(pages, start=1):
+        text = unicodedata.normalize("NFKC", page.extract_text() or "")
+        for match in _FIELD_ERROR_PATTERN.finditer(text):
+            snippet = " ".join(text[match.start():match.end() + 32].split())
+            findings.append({"page": number, "snippet": snippet})
+    return findings
 
 
 def _role_filename(published, role):
@@ -73,21 +104,27 @@ def _export(src, work, source_hash, root):
         _fail(root, process.stdout)
 
     identity = json.loads((work / "engine.json").read_text(encoding="utf-8-sig"))
-    reader = PdfReader(work / "pages.pdf")
-    metadata = str(reader.metadata).lower()
-    if (
-        identity["engine"] != "WPS"
-        or "wps" not in identity["enginePath"].lower()
-        or not any(name in metadata for name in ("wps", "kingsoft"))
-        or len(reader.pages) < 1
-        or len(reader.pages) != identity["pageCount"]
-        or not identity["document_closed_without_saving"]
-        or identity["source_sha256"] != source_hash
-        or _hash(src) != source_hash
-        or _hash(work / "source.docx") != source_hash
-    ):
-        raise ValueError("WPS 实页来源或页数无法认证")
-    receipt = dict(identity, pdf_sha256=_hash(work / "pages.pdf"), refreshed_sha256=_hash(work / "refreshed.docx"))
+    with PdfReader(work / "pages.pdf") as reader:
+        metadata = str(reader.metadata).lower()
+        if (
+            identity["engine"] != "WPS"
+            or "wps" not in identity["enginePath"].lower()
+            or not any(name in metadata for name in ("wps", "kingsoft"))
+            or len(reader.pages) < 1
+            or len(reader.pages) != identity["pageCount"]
+            or not identity["document_closed_without_saving"]
+            or identity["source_sha256"] != source_hash
+            or _hash(src) != source_hash
+            or _hash(work / "source.docx") != source_hash
+        ):
+            raise ValueError("WPS 实页来源或页数无法认证")
+        field_errors = _scan_field_errors(reader.pages)
+    receipt = dict(
+        identity,
+        pdf_sha256=_hash(work / "pages.pdf"),
+        refreshed_sha256=_hash(work / "refreshed.docx"),
+        field_errors=field_errors,
+    )
     (work / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False), encoding="utf-8")
     (work / "source.docx").unlink()
 
@@ -118,7 +155,7 @@ def ensure(root, version, role):
 
 
 def tool_specs():
-    return [{"name":"draft_preview","description":"查看已发布版本某一份 Word 的 WPS 实页。view=summary 取页数，text/image 按物理页抽查。",
+    return [{"name":"draft_preview","description":"查看已发布版本某一份 Word 的 WPS 实页。view=summary 取页数和域错误，text/image 按物理页抽查。",
              "inputSchema":{"type":"object","properties":{"version":{"type":"string"},
                  "doc":{"type":"string","enum":list(_active_names())},"view":{"type":"string","enum":["summary","text","image"]},
                  "page":{"type":"integer","minimum":1}},"required":["version","doc"],"additionalProperties":False}}]
@@ -129,7 +166,18 @@ def call(name,args):
     receipt=json.loads((directory/"receipt.json").read_bytes())
     count=receipt["pageCount"]
     if args.get("view","summary")=="summary":
-        return [{"type":"text","text":json.dumps({"pages":count,"pdf_sha256":receipt["pdf_sha256"]})}]
+        field_errors = receipt.get("field_errors")
+        if field_errors is None:
+            # Reuse the verified PDF without rewriting a legacy receipt.
+            with PdfReader(directory / "pages.pdf") as reader:
+                field_errors = _scan_field_errors(reader.pages)
+        summary = {
+            "pages": count,
+            "pdf_sha256": receipt["pdf_sha256"],
+            "field_errors_count": len(field_errors),
+            "field_errors": field_errors[:5],
+        }
+        return [{"type": "text", "text": json.dumps(summary, ensure_ascii=False)}]
     n=args.get("page",1)
     if not 1<=n<=count:
         raise ValueError("物理页超出范围")

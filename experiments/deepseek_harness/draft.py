@@ -19,7 +19,7 @@ from docx.shared import Cm, Pt
 from PIL import Image
 
 from company_bid.models import DocumentStyle
-from company_bid.rendering import _base_document, _field, _format_table, _index_bookmark, _page_furniture
+from company_bid.rendering import _base_document, _field, _format_table, _index_bookmark, _page_furniture, _plain
 
 NAMES = {"bid": "投标文件", "issues": "待补清单", "appendix": "办理与诊断附录"}
 SEMI_FINISHED_NAMES = {"bid": "投标文件", "issues": "待办与风险清单"}
@@ -38,9 +38,11 @@ GRAMMAR = (
     "逐章写入。blocks 是对象数组，每块 type 如下。title/heading/p 用 text，heading 可用 level 1–3，"
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
-    "source_table 用 page,table(均从1开始)，可选 fills([[零基行,零基列,文本]])，保留原件网格。"
+    "source_table 用 page,table(均从1开始)，可选 fills([[零基行,零基列,文本]])、header_rows，保留原件网格。"
+    "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
-    "issued_form 用 source_id 复制内嵌 Word 的原生段表和域。"
+    "issued_form 用 source_id 复制内嵌 Word 原生段表，仅允许 PAGE/NUMPAGES/PAGEREF/TOC 域；"
+    "遇外部模板域时，用 bid_tender_docx 读取原字段后以 table 块按原列重排。"
     "任一块可给 anchor(字母开头的ASCII字母、数字、下划线，最长39)；"
     "在同一件文档任何文本/表格中写 [[page:anchor]] 即显示真实页码。"
     "章 key 自动成为书签。sources 可附定位引用供主审回查。"
@@ -138,26 +140,43 @@ def _add_text(p,text):
 
 
 def _table(d,block,style):
-    if block["type"]=="source_table":
+    source_table = block["type"] == "source_table"
+    options = block
+    if source_table:
         import knowledge
         native=knowledge.tender_table(block["page"],block["table"])
-        rows=deepcopy(native["rows"])
+        template_rows = native["rows"]
+        rows = deepcopy(template_rows)
         for i,j,text in block.get("fills",[]):
             if not (0<=i<len(rows) and 0<=j<len(rows[i])):
                 raise ValueError(f"填表坐标超界：{i},{j}")
             rows[i][j]=_check_text(text)
-        block={**native,**block,"rows":rows}
-    rows=block["rows"]
+        options = {**native, **block}
+    else:
+        template_rows = rows = block["rows"]
     n=len(rows[0])
+    if "header_rows" in block:
+        header_rows = block["header_rows"]
+    else:
+        label = "".join((template_rows[0][0] or "").split()).strip("：:")
+        header_name = re.split(r"[（(]", label, maxsplit=1)[0]
+        list_header = label.startswith(("序号", "编号", "优先级", "条款", "评审条款", "评审项", "字段")) or header_name in {
+            "项目", "项目类别", "项目分类",
+        }
+        form_field = "序号" not in label and any(field in label for field in (
+            "姓名", "响应人名称", "投标人名称", "单位名称", "项目名称", "法定代表人",
+        ))
+        key_value_form = (n == 2 and not list_header) or (source_table and len(rows) >= 2 and form_field)
+        header_rows = 0 if key_value_form else 1
     t=d.add_table(rows=len(rows),cols=n)
     for i,row in enumerate(rows):
         for j,value in enumerate(row):
             _add_text(t.cell(i,j).paragraphs[0],value or "")
-    widths=block.get("widths") or [1]*n
+    widths=options.get("widths") or [1]*n
     if len(widths)!=n or not all(isinstance(x,(int,float)) and x>0 for x in widths):
         raise ValueError("列宽数量或数值无效")
-    _format_table(d,t,widths,style,header_rows=block.get("header_rows",1))
-    for r,c,r2,c2 in block.get("merges",[]):
+    _format_table(d,t,widths,style,header_rows=header_rows)
+    for r,c,r2,c2 in options.get("merges",[]):
         if not(0<=r<=r2<len(rows) and 0<=c<=c2<n):
             raise ValueError("合并范围越界")
         t.cell(r,c).merge(t.cell(r2,c2))
@@ -178,7 +197,36 @@ def _picture(d,item,caption):
     return p
 
 
-def _block(d,b,style):
+def _field_instructions(body):
+    """Read simple fields and join complex field codes in document order."""
+    instruction_text = qn("w:instrText")
+    simple_field = qn("w:fldSimple")
+    field_character = qn("w:fldChar")
+    stack = []
+    for element in body.iter(instruction_text, simple_field, field_character):
+        if element.tag == instruction_text:
+            if stack and stack[-1] is not None:
+                stack[-1].append(element.text or "")
+            elif element.text and element.text.strip():
+                yield element.text
+        elif element.tag == simple_field:
+            yield element.get(qn("w:instr"), "")
+        else:
+            kind = element.get(qn("w:fldCharType"))
+            if kind == "begin":
+                stack.append([])
+            elif stack and kind in {"separate", "end"}:
+                chunks = stack[-1] if kind == "separate" else stack.pop()
+                if chunks is not None:
+                    yield "".join(chunks)
+                if kind == "separate":
+                    stack[-1] = None
+    for chunks in stack:
+        if chunks is not None:
+            yield "".join(chunks)
+
+
+def _block(d,b,style,*,toc_heading=False):
     kind=b["type"]
     if kind in ("table","source_table"):
         return _table(d,b,style)
@@ -200,6 +248,13 @@ def _block(d,b,style):
     if kind=="issued_form":
         import knowledge
         original=Document(BytesIO(knowledge.tender_docx_bytes(b["source_id"])))
+        for instruction in _field_instructions(original.element.body):
+            command = re.match(r"\s*([A-Za-z]+)(?=\s|\\|$)", instruction)
+            if command is None or command[1].upper() not in {"PAGE", "NUMPAGES", "PAGEREF", "TOC"}:
+                raise ValueError(
+                    "该随附 Word 含外部模板域（如 AUTOTEXT/DOCPROPERTY），直接嵌入会导致 WPS 刷新报错；"
+                    "请用 bid_tender_docx 读取原字段后以 table 块按原列重排"
+                )
         p=d.add_paragraph(b.get("caption",""))
         for element in original.element.body:
             if element.tag==qn("w:sectPr"):
@@ -210,6 +265,10 @@ def _block(d,b,style):
         return p
     if kind=="break":
         return d.add_page_break()
+    if toc_heading:
+        p = _plain(d, b["text"], style, size=style.heading_pt[0], bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+        p.paragraph_format.space_after = Pt(8)
+        return p
     p=d.add_paragraph()
     if kind=="toc":
         _field(p,r'TOC \o "1-3" \h \z \u',placeholder="更新目录")
@@ -234,11 +293,13 @@ def _render(role,chapters,target,title,names=None):
     index=1
     for key,blocks in chapters:
         compact_chapter = _is_semi_finished() and key == "cover"
+        toc_chapter = key == "toc" or any(b["type"] == "toc" for b in blocks)
         for i,b in enumerate(blocks):
+            toc_heading = toc_chapter and b["type"] == "heading" and "".join(b["text"].split()) == "目录"
             if b.get("page_break_before") and b["type"] not in ("heading","title","p"):
                 d.add_page_break()
-            p=_block(d,b,style)
-            if (compact_chapter or b.get("compact")) and b["type"] in ("title","heading","p"):
+            p=_block(d,b,style,toc_heading=toc_heading)
+            if not toc_heading and (compact_chapter or b.get("compact")) and b["type"] in ("title","heading","p"):
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(4)
                 p.paragraph_format.line_spacing = 1.15
@@ -253,9 +314,14 @@ def _render(role,chapters,target,title,names=None):
                 _index_bookmark(p,index,name)
                 anchors.add(name)
                 index+=1
-    targets={v.split()[1] for v in d.element.xpath(".//w:instrText/text()") if v.strip().startswith("PAGEREF ")}
-    if targets-anchors:
-        raise ValueError("本件缺书签 "+", ".join(sorted(targets-anchors)))
+    targets = set()
+    for instruction in _field_instructions(d.element.body):
+        match = re.match(r'\s*PAGEREF\s+(?:"([^"]+)"|([^\s\\]+))', instruction, re.IGNORECASE)
+        if match:
+            targets.add(match[1] or match[2])
+    bookmark_names = set(d.element.body.xpath(".//w:bookmarkStart/@w:name"))
+    if targets - bookmark_names:
+        raise ValueError("本件缺书签 " + ", ".join(sorted(targets - bookmark_names)))
     d.save(target)
     with ZipFile(target) as z:
         if z.testzip() is not None:
