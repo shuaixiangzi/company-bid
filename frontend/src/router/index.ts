@@ -12,25 +12,25 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/projects' },
     { path: '/login', name: 'login', component: LoginView, meta: { public: true, title: '登录' } },
-    { path: '/projects', name: 'projects', component: ProjectsView, meta: { title: '项目与标书' } },
+    { path: '/projects', name: 'projects', component: ProjectsView, meta: { title: '项目工作台' } },
     {
       path: '/projects/:projectId',
       name: 'project-detail',
       component: ProjectDetailView,
-      meta: { title: '项目工作区' },
+      meta: { title: '项目详情' },
     },
     {
       path: '/projects/:projectId/runs/:runId',
       name: 'run-detail',
       component: RunDetailView,
-      meta: { title: '制作进度与结果' },
+      meta: { title: '交付与销项' },
     },
-    { path: '/company', name: 'company', component: CompanyView, meta: { title: '公司资料管理' } },
+    { path: '/company', name: 'company', component: CompanyView, meta: { title: '公司档案中心' } },
     {
       path: '/debug',
       name: 'debug-home',
       component: DebugConsoleView,
-      meta: { requiresAdmin: true, title: '超管调试工作台' },
+      meta: { requiresAdmin: true, title: '运行日志与调试' },
     },
     {
       path: '/debug/:projectId/:runId',
@@ -66,7 +66,7 @@ router.beforeEach(async (to) => {
 
 router.afterEach((to) => {
   const suffix = typeof to.meta.title === 'string' ? `${to.meta.title} · ` : '';
-  document.title = `${suffix}公司标书制作工作台`;
+  document.title = `${suffix}标书制作工作台`;
 });
 
 bindUnauthorizedRedirect(() => {

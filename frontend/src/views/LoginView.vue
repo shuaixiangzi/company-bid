@@ -36,33 +36,52 @@ async function handleSubmit() {
 
 <template>
   <div class="login-page">
-    <div class="login-frame">
-      <div class="login-brand-panel">
-        <div class="brand-badge">标</div>
-        <h1>公司标书制作工作台</h1>
+    <aside class="login-aside">
+      <div class="login-grid-bg" aria-hidden="true" />
+      <div class="login-aside-content">
+        <div class="login-brand-row">
+          <div class="brand-badge" aria-hidden="true">
+            <Icon name="file" :size="19" />
+          </div>
+          <div>
+            <div class="brand-name">标书制作工作台</div>
+            <div class="brand-sub">商务半成品内部生产系统</div>
+          </div>
+        </div>
+
+        <h1 class="login-headline">
+          上传招标原件，<br />直接输出可线下定稿的<br />商务两件套
+        </h1>
         <p class="lead">
-          面向内部投标团队的半自动标书生产底座：上传招标原件，后台自动解析要求、核对公司冻结资料库并生成可编辑 Word 与首页 L1 经办必办清单。
+          严格依据公司真实套包档案与招标文件原表格式自动组装商务标半成品，所有缺项、待填槽位与废标风险显式列出，不编造事实、不替代线下最终核签。
         </p>
-        <ul class="feature-list">
-          <li>
-            <Icon name="shield" :size="16" />
-            <span>固定单公司公共资料库，成员项目与私有补充材料严格按账号隔离</span>
-          </li>
-          <li>
-            <Icon name="clock" :size="16" />
-            <span>后台独立 Worker 断点续跑，关闭浏览器不丢进度，产物不可变溯源</span>
-          </li>
-          <li>
-            <Icon name="file" :size="16" />
-            <span>同步交付《投标文件》《待补清单》《办理与诊断附录》三份 Word</span>
-          </li>
-        </ul>
+
+        <div class="pillar-list">
+          <div class="pillar-item">
+            <div class="pillar-title">固定两件套交付</div>
+            <div class="pillar-desc">每次制作同步输出《投标文件.docx》（含自动实页目录与规范宋体排版）与《待办与风险清单.docx》（P0–P3 分级销项）。</div>
+          </div>
+          <div class="pillar-item">
+            <div class="pillar-title">项目隔离 · 档案共用</div>
+            <div class="pillar-desc">公司业绩套包、人员证照与财务审计统一维护；个人项目与私有补充材料按账号独立隔离，超管可统筹查阅。</div>
+          </div>
+          <div class="pillar-item">
+            <div class="pillar-title">原件可溯源 · 零越界护栏</div>
+            <div class="pillar-desc">后台独立 Worker 异步执行并原子归档；绝不擅填最终报价、签章日期或伪造未入库证明。</div>
+          </div>
+        </div>
       </div>
 
-      <div class="login-form-panel">
+      <div class="login-aside-foot">
+        内网部署 · 所有招标原文与公司档案均保存在本单位受控存储区
+      </div>
+    </aside>
+
+    <div class="login-form-side">
+      <div class="login-box">
         <div class="form-head">
           <h2>账号登录</h2>
-          <p class="muted">使用管理员分配的内部账号登录工作台</p>
+          <p class="subtle">请使用编标部内网账号登录工作台</p>
         </div>
 
         <form class="stack-md" @submit.prevent="handleSubmit">
@@ -76,10 +95,10 @@ async function handleSubmit() {
             <input
               id="login-username"
               v-model="username"
-              class="input"
+              class="input login-input"
               type="text"
               autocomplete="username"
-              placeholder="例如 operator-a"
+              placeholder="请输入内网工号或用户名"
               :disabled="submitting"
               autofocus
             />
@@ -90,7 +109,7 @@ async function handleSubmit() {
             <input
               id="login-password"
               v-model="password"
-              class="input"
+              class="input login-input"
               type="password"
               autocomplete="current-password"
               placeholder="请输入登录密码"
@@ -98,14 +117,14 @@ async function handleSubmit() {
             />
           </div>
 
-          <button type="submit" class="btn btn-primary btn-lg" :disabled="submitting">
+          <button type="submit" class="btn btn-primary btn-lg" style="width: 100%; margin-top: 4px" :disabled="submitting">
             <span v-if="submitting" class="spinner" />
             <span>{{ submitting ? '正在验证…' : '登录工作台' }}</span>
           </button>
         </form>
 
         <p class="login-foot subtle">
-          系统仅输出待核初稿与清单，所有签章、报价与资格核验均需经办人线下复核定稿。
+          本系统输出商务半成品与经办待办清单，最终报价、签章及资格核验均需经办人线下复核定稿。
         </p>
       </div>
     </div>
@@ -116,88 +135,132 @@ async function handleSubmit() {
 .login-page {
   min-height: 100vh;
   display: grid;
-  place-items: center;
-  padding: 24px;
-  background: radial-gradient(circle at 18% 12%, #e8eef3 0%, #f5f4ef 58%);
+  grid-template-columns: 1.06fr 0.94fr;
+  background: var(--bg-canvas);
 }
 
-.login-frame {
-  width: 100%;
-  max-width: 900px;
-  display: grid;
-  grid-template-columns: 1.05fr 0.95fr;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-  box-shadow: var(--shadow-md);
-}
-
-.login-brand-panel {
-  background: var(--bg-rail);
-  color: var(--ink-on-rail);
-  padding: 40px 36px;
+.login-aside {
+  background: linear-gradient(155deg, #271e17 0%, #382a20 62%, #483527 100%);
+  color: #efe8de;
+  padding: 52px 58px;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: space-between;
+  position: relative;
+  overflow: hidden;
+}
+
+.login-grid-bg {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 240, 220, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 240, 220, 0.045) 1px, transparent 1px);
+  background-size: 42px 42px;
+  pointer-events: none;
+}
+
+.login-aside-content {
+  position: relative;
+  z-index: 2;
+  max-width: 490px;
+}
+
+.login-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
 .brand-badge {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   border-radius: 10px;
-  background: linear-gradient(135deg, #2b6cb0, #1b4965);
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: linear-gradient(135deg, #c85a32 0%, #9e3d1c 100%);
   display: grid;
   place-items: center;
-  color: #ffffff;
-  font-size: 20px;
-  font-weight: 700;
-  margin-bottom: 18px;
+  color: #fffbf5;
+  box-shadow: 0 3px 12px rgba(158, 61, 28, 0.35);
 }
 
-.login-brand-panel h1 {
-  margin: 0 0 12px;
-  font-size: 24px;
-  color: #ffffff;
-  line-height: 1.3;
+.brand-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: #fffbf5;
+}
+
+.brand-sub {
+  font-size: 12px;
+  color: #c2b2a0;
+  margin-top: 2px;
+}
+
+.login-headline {
+  font-family: var(--font-serif);
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  color: #fffbf5;
+  margin: 28px 0 14px;
 }
 
 .lead {
-  margin: 0 0 24px;
+  margin: 0 0 28px;
+  font-size: 14px;
+  color: #cfc0ae;
+  line-height: 1.75;
+}
+
+.pillar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.pillar-item {
+  padding: 13px 16px;
+  border: 1px solid rgba(255, 240, 220, 0.12);
+  border-radius: 10px;
+  background: rgba(255, 245, 232, 0.04);
+}
+
+.pillar-title {
   font-size: 13.5px;
-  color: #b7c9da;
-  line-height: 1.65;
+  font-weight: 600;
+  color: #fffbf5;
 }
 
-.feature-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-}
-
-.feature-list li {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  font-size: 13px;
-  color: #dce7f1;
-}
-
-.feature-list li :deep(svg) {
-  flex-shrink: 0;
+.pillar-desc {
+  font-size: 12.5px;
+  color: #c2b2a0;
   margin-top: 3px;
-  color: #7cc0f2;
+  line-height: 1.55;
 }
 
-.login-form-panel {
-  padding: 42px 38px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
+.login-aside-foot {
+  position: relative;
+  z-index: 2;
+  font-size: 12px;
+  color: #9c8c7b;
+  margin-top: 28px;
+}
+
+.login-form-side {
+  display: grid;
+  place-items: center;
+  padding: 36px;
+  background: var(--bg-canvas);
+}
+
+.login-box {
+  width: 100%;
+  max-width: 408px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 36px 34px;
+  box-shadow: var(--shadow-md);
 }
 
 .form-head {
@@ -207,6 +270,7 @@ async function handleSubmit() {
 .form-head h2 {
   margin: 0 0 6px;
   font-size: 21px;
+  color: var(--ink-primary);
 }
 
 .form-head p {
@@ -214,20 +278,27 @@ async function handleSubmit() {
   font-size: 13px;
 }
 
-.login-foot {
-  margin: 26px 0 0;
-  font-size: 12px;
-  line-height: 1.5;
+.login-input {
+  height: 41px;
 }
 
-@media (max-width: 760px) {
-  .login-frame {
+.login-foot {
+  margin: 22px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@media (max-width: 880px) {
+  .login-page {
     grid-template-columns: 1fr;
   }
-  .login-brand-panel {
-    padding: 28px 24px;
+  .login-aside {
+    display: none;
   }
-  .login-form-panel {
+  .login-form-side {
+    padding: 24px 16px;
+  }
+  .login-box {
     padding: 28px 24px;
   }
 }

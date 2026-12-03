@@ -256,13 +256,14 @@ onMounted(loadWorkspace);
     <div class="page-header">
       <div>
         <div class="breadcrumb">
-          <RouterLink to="/projects">项目与标书</RouterLink>
+          <RouterLink to="/projects">项目工作台</RouterLink>
           <span>/</span>
           <span>{{ project?.name || '加载中…' }}</span>
         </div>
-        <h1 class="page-title">{{ project?.name || '项目工作区' }}</h1>
-        <p v-if="project" class="page-subtitle mono">
-          项目 ID: {{ project.project_id }} · 修订 r{{ project.revision }} · 创建于 {{ formatTime(project.created_at) }}
+        <h1 class="page-title">{{ project?.name || '项目详情' }}</h1>
+        <p v-if="project" class="page-subtitle">
+          <span>修订 v{{ project.revision }} · 创建于 {{ formatTime(project.created_at) }}</span>
+          <span v-if="isSuperadmin" class="mono"> · ID {{ shortHash(project.project_id, 12) }}</span>
         </p>
       </div>
       <div class="header-actions">
@@ -504,7 +505,7 @@ onMounted(loadWorkspace);
               <label v-if="isSemiFinished" class="launch-backend">
                 <span>执行方式</span>
                 <select v-model="selectedBackend" class="select" :disabled="inputActionsDisabled">
-                  <option value="offline">离线演示（不调用模型）</option>
+                  <option value="offline">本地离线校验（不调用外部模型）</option>
                   <option value="deepseek">DeepSeek 正式生成</option>
                 </select>
               </label>
@@ -697,8 +698,9 @@ onMounted(loadWorkspace);
 }
 
 .launch-card {
-  border-color: #c5d7e4;
-  background: linear-gradient(180deg, #ffffff 0%, #f8fbfd 100%);
+  border-color: var(--brand-border);
+  background: linear-gradient(180deg, var(--bg-surface) 0%, var(--bg-subtle) 100%);
+  box-shadow: var(--shadow-sm);
 }
 
 .launch-row {

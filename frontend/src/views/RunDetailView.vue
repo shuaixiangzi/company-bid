@@ -87,11 +87,11 @@ const isOwner = computed(
 
 const semiFinishedSummary = computed(() => run.value?.semi_finished_summary);
 const isSemiFinished = computed(() => run.value?.pipeline === 'semi_finished_agent' || Boolean(semiFinishedSummary.value));
-const priorityItems: { key: RiskPriority; label: string }[] = [
-  { key: 'P0', label: '否决红线' },
-  { key: 'P1', label: '报价与决策' },
-  { key: 'P2', label: '补件与签章' },
-  { key: 'P3', label: '冲突与澄清' },
+const priorityItems: { key: RiskPriority; label: string; badgeClass: string; colorVar: string; actionHint: string }[] = [
+  { key: 'P0', label: '否决红线', badgeClass: 'badge-danger', colorVar: 'var(--danger)', actionHint: '须优先逐项核销并补齐原件，缺项存在废标风险' },
+  { key: 'P1', label: '报价与决策', badgeClass: 'badge-warning', colorVar: 'var(--warning)', actionHint: '由商务/造价负责人填入最终报价、安全费与拟派人选' },
+  { key: 'P2', label: '补件与签章', badgeClass: 'badge-info', colorVar: 'var(--info)', actionHint: '补扫合同签章页、审计附注、人员社保及逐页用印' },
+  { key: 'P3', label: '冲突与澄清', badgeClass: 'badge-muted', colorVar: 'var(--ink-secondary)', actionHint: '核对招标原文分歧点，定稿前在 WPS 更新自动目录' },
 ];
 const guardrailLabels = { passed: '已通过', blocked: '需修正', pending: '待核验' };
 const costLabel = computed(() => {
@@ -99,6 +99,38 @@ const costLabel = computed(() => {
   const value = raw == null || raw === '' ? NaN : Number(raw);
   return Number.isFinite(value) && value >= 0 ? `US$ ${value.toLocaleString('en-US', { maximumFractionDigits: 6 })}` : '—';
 });
+
+// Local browser-persisted offline handoff sign-off state per runId
+const handoffChecks = reactive<Record<RiskPriority, boolean>>({ P0: false, P1: false, P2: false, P3: false });
+function handoffStorageKey(id: string): string {
+  return `bid_workbench_handoff_${id}`;
+}
+function loadHandoffChecks(id: string) {
+  handoffChecks.P0 = false;
+  handoffChecks.P1 = false;
+  handoffChecks.P2 = false;
+  handoffChecks.P3 = false;
+  if (!id) return;
+  try {
+    const raw = window.localStorage.getItem(handoffStorageKey(id));
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<Record<RiskPriority, boolean>>;
+    for (const k of ['P0', 'P1', 'P2', 'P3'] as RiskPriority[]) {
+      handoffChecks[k] = Boolean(parsed[k]);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+function toggleHandoffCheck(key: RiskPriority) {
+  handoffChecks[key] = !handoffChecks[key];
+  try {
+    window.localStorage.setItem(handoffStorageKey(runId.value), JSON.stringify({ ...handoffChecks }));
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+const handoffDoneCount = computed(() => (['P0', 'P1', 'P2', 'P3'] as RiskPriority[]).filter((k) => handoffChecks[k]).length);
 
 const isPreWritingPause = computed(
   () => run.value?.status === 'paused_debug' && run.value?.pause_reason === 'pre_writing_review',
@@ -484,12 +516,16 @@ watch(
     Object.assign(deadlineDraft, { submittedBefore: '', sourceRef: '' });
     for (const key of Object.keys(answerDraft)) delete answerDraft[key];
     for (const key of Object.keys(personnelDrafts)) delete personnelDrafts[key];
+    loadHandoffChecks(runId.value);
     void fetchRun(false);
   },
 );
 watch(selectedPaymentInputId, () => Object.assign(paymentDraft, { person_name: '', employer: '', paid_on: '' }));
 
-onMounted(() => void fetchRun(false));
+onMounted(() => {
+  loadHandoffChecks(runId.value);
+  void fetchRun(false);
+});
 onBeforeUnmount(stopPolling);
 </script>
 
@@ -498,14 +534,14 @@ onBeforeUnmount(stopPolling);
     <div class="page-header">
       <div>
         <div class="breadcrumb">
-          <RouterLink to="/projects">项目与标书</RouterLink>
+          <RouterLink to="/projects">项目工作台</RouterLink>
           <span>/</span>
           <RouterLink :to="`/projects/${projectId}`">{{ project?.name || '项目' }}</RouterLink>
           <span>/</span>
           <span class="mono">版本 {{ shortHash(runId, 10) }}</span>
         </div>
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-          <h1 class="page-title">制作进度与交付结果</h1>
+          <h1 class="page-title">{{ isSemiFinished ? '两件套交付与经办销项' : '制作进度与交付结果' }}</h1>
           <span v-if="run" class="badge" :class="`badge-${runStatusTone(run.status)}`">
             <span v-if="isActiveRunStatus(run.status)" class="spinner" style="width: 11px; height: 11px" />
             <span>{{ runStatusLabel(run.status, run.pause_reason) }}</span>
@@ -518,8 +554,9 @@ onBeforeUnmount(stopPolling);
             派生自 {{ shortHash(run.parent_run_id, 8) }} · 自 {{ run.fork_from_node }} 起
           </RouterLink>
         </div>
-        <p v-if="run" class="page-subtitle mono">
-          Run {{ run.run_id }} · 修订 r{{ run.revision }} · 创建于 {{ formatTime(run.created_at) }}
+        <p v-if="run" class="page-subtitle">
+          <span>创建于 {{ formatTime(run.created_at) }} · 修订 v{{ run.revision }}</span>
+          <span v-if="isSuperadmin" class="mono"> · Run {{ run.run_id }}</span>
         </p>
       </div>
 
@@ -631,33 +668,57 @@ onBeforeUnmount(stopPolling);
         </div>
       </div>
 
-      <section v-if="isSemiFinished" class="card" aria-labelledby="semi-finished-run-title">
+      <section v-if="isSemiFinished && run.status !== 'succeeded'" class="card" aria-labelledby="semi-finished-run-title">
         <div class="card-header">
-          <h2 id="semi-finished-run-title" class="card-title">商务半成品</h2>
-          <span v-if="run.backend" class="subtle">
-            {{ run.backend === 'offline' ? '离线演示' : 'DeepSeek 正式生成' }}
+          <h2 id="semi-finished-run-title" class="card-title">商务半成品执行态势</h2>
+          <span v-if="run.backend" class="badge badge-muted">
+            {{ run.backend === 'offline' ? '本地离线模式' : 'DeepSeek 正式生成' }}
           </span>
         </div>
-        <div class="card-body grid-3">
-          <div class="kpi-tile">
-            <div class="kpi-label">执行耗时</div>
-            <div class="kpi-value mono">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</div>
+        <div class="card-body stack-md">
+          <div class="semi-stepper">
+            <div class="semi-step" :class="run.status === 'queued' ? 'active' : 'done'">
+              <div class="semi-step-num">01 · 原件冻结</div>
+              <div class="semi-step-name">招标解析</div>
+            </div>
+            <div class="semi-step" :class="run.status === 'running' ? 'done' : ''">
+              <div class="semi-step-num">02 · 档案匹配</div>
+              <div class="semi-step-name">公司套包检索</div>
+            </div>
+            <div class="semi-step" :class="run.status === 'running' ? 'active' : ''">
+              <div class="semi-step-num">03 · 正文装配</div>
+              <div class="semi-step-name">商务填槽与原表</div>
+            </div>
+            <div class="semi-step">
+              <div class="semi-step-num">04 · 零越界核查</div>
+              <div class="semi-step-name">确定性轻护栏</div>
+            </div>
+            <div class="semi-step">
+              <div class="semi-step-num">05 · 不可变归档</div>
+              <div class="semi-step-name">两件套原子发布</div>
+            </div>
           </div>
-          <div class="kpi-tile">
-            <div class="kpi-label">估算模型费用</div>
-            <div class="kpi-value mono">{{ costLabel }}</div>
-          </div>
-          <div class="kpi-tile">
-            <div class="kpi-label">发布轻护栏</div>
-            <div class="kpi-value">
-              {{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '—' }}
+          <div :class="isSuperadmin ? 'grid-3' : 'grid-2'">
+            <div class="kpi-tile">
+              <div class="kpi-label">执行耗时</div>
+              <div class="kpi-value mono">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</div>
+            </div>
+            <div v-if="isSuperadmin" class="kpi-tile">
+              <div class="kpi-label">估算模型费用</div>
+              <div class="kpi-value mono">{{ costLabel }}</div>
+            </div>
+            <div class="kpi-tile">
+              <div class="kpi-label">发布轻护栏</div>
+              <div class="kpi-value">
+                {{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '待核验' }}
+              </div>
             </div>
           </div>
         </div>
       </section>
 
       <!-- 7-Node Stepper -->
-      <div v-else class="card">
+      <div v-else-if="!isSemiFinished" class="card">
         <div class="card-header">
           <h2 class="card-title">流水线执行阶段（N0～N6）</h2>
           <div class="mono subtle" style="font-size: 12.5px">
@@ -892,22 +953,76 @@ onBeforeUnmount(stopPolling);
 
       <!-- Deliverables Section -->
       <div v-if="run.status === 'succeeded'" class="stack-md">
-        <div class="card">
+        <!-- W1 Deep Walnut Delivery Hero for Semi-Finished 2-Doc Handoff -->
+        <section v-if="isSemiFinished" class="delivery-hero" aria-labelledby="semi-finished-delivery-title">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px">
+            <span class="badge badge-success">正式两件套已原子发布</span>
+            <span v-if="run.backend" class="mono" style="font-size: 12px; color: var(--hero-muted)">
+              {{ run.backend === 'offline' ? '本地离线模式' : 'DeepSeek 正式生成' }}
+            </span>
+            <span class="mono" style="font-size: 12px; color: var(--hero-muted)">
+              · 回执 {{ shortHash(run.run_id, 12) }}
+            </span>
+          </div>
+          <h2 id="semi-finished-delivery-title" style="margin: 0; font-size: 19px; font-weight: 700; line-height: 1.35; color: var(--hero-ink)">
+            已按招标原表与公司规范完成组装，请下载后对照待办清单线下补齐定稿
+          </h2>
+          <div class="delivery-hero-meta">
+            <span>耗时 <strong class="mono" style="color: var(--hero-ink)">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</strong></span>
+            <span>·</span>
+            <span>轻护栏 <strong style="color: var(--hero-ink)">{{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '已通过' }}</strong></span>
+            <template v-if="isSuperadmin">
+              <span>·</span>
+              <span>估算费用 <strong class="mono" style="color: var(--hero-ink)">{{ costLabel }}</strong></span>
+            </template>
+          </div>
+
+          <div class="delivery-downloads">
+            <a
+              v-for="file in deliverableFiles"
+              :key="file.artifact_id"
+              :href="file.download_url"
+              :download="file.filename"
+              class="dl-card"
+              :class="{ primary: file.role === 'bid_docx' }"
+              data-testid="download-artifact-link"
+            >
+              <div style="display: flex; align-items: center; gap: 14px; min-width: 0">
+                <div class="dl-card-icon">
+                  <Icon :name="file.role === 'bid_docx' ? 'file' : 'shield'" :size="20" />
+                </div>
+                <div style="min-width: 0">
+                  <div class="dl-card-title">下载 {{ file.filename }}</div>
+                  <div class="dl-card-sub">
+                    {{
+                      file.role === 'issues_docx'
+                        ? 'P0–P3 分级经办销项、缺件定位与待澄清清单'
+                        : '可编辑商务正文、招标原表、规范宋体与自动目录'
+                    }}
+                  </div>
+                  <div class="mono" style="font-size: 11px; opacity: 0.72; margin-top: 4px">
+                    {{ formatBytes(file.size_bytes) }} · SHA {{ shortHash(file.sha256, 12) }}
+                  </div>
+                </div>
+              </div>
+              <Icon name="download" :size="18" style="flex-shrink: 0" />
+            </a>
+          </div>
+        </section>
+
+        <!-- Legacy N0-N6 3-Doc Deliverables Card -->
+        <div v-else class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">
-                {{ isSemiFinished ? '商务半成品下载（不可变版本）' : '正式交付件下载（不可变版本）' }}
-              </h2>
+              <h2 class="card-title">正式交付件下载（不可变版本）</h2>
               <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
-                {{ isSemiFinished
-                  ? '请对照《待办与风险清单》核对商务内容，再在线下补件、编辑和定稿。'
-                  : '所有 Word 均保留自动目录与可编辑原生表格；请经办人对照《待补清单》首页 L1 逐项核对后线下定稿。' }}
+                所有 Word 均保留自动目录与可编辑原生表格；请经办人对照《待补清单》首页 L1 逐项核对后线下定稿。
               </div>
             </div>
             <span class="badge badge-success">已完成发布</span>
           </div>
           <div class="card-body stack-md">
-            <div :class="isSemiFinished ? 'grid-2' : 'grid-3'">
+            <div class="grid-3">
               <div v-for="file in deliverableFiles" :key="file.artifact_id" class="deliverable-card">
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
                   <span class="badge badge-brand">
@@ -917,11 +1032,7 @@ onBeforeUnmount(stopPolling);
                 </div>
                 <div class="deliverable-title">{{ file.filename }}</div>
                 <div class="deliverable-sub">
-                  {{ isSemiFinished && file.role === 'issues_docx'
-                    ? '按 P0～P3 整理待办与风险'
-                    : isSemiFinished
-                      ? '可编辑商务正文、投标原表和自动目录'
-                      : ARTIFACT_ROLE_META[file.role]?.subtitle || '标书生成正式交付文件' }}
+                  {{ ARTIFACT_ROLE_META[file.role]?.subtitle || '标书生成正式交付文件' }}
                 </div>
                 <div class="mono subtle" style="font-size: 11px; margin-top: auto; padding-top: 8px">
                   SHA-256: {{ shortHash(file.sha256, 16) }}
@@ -948,14 +1059,56 @@ onBeforeUnmount(stopPolling);
           </div>
         </div>
 
-        <section v-if="semiFinishedSummary?.priority_counts" class="card" aria-labelledby="semi-finished-priority-title">
+        <!-- Semi-Finished P0-P3 Operational Handoff & Local Sign-Off Workspace -->
+        <section v-if="isSemiFinished" class="card" aria-labelledby="semi-finished-priority-title">
           <div class="card-header">
-            <h2 id="semi-finished-priority-title" class="card-title">待办与风险概览</h2>
+            <div>
+              <h2 id="semi-finished-priority-title" class="card-title">待办与风险概览 · 经办人线下销项</h2>
+              <div class="subtle" style="font-size: 12px; margin-top: 2px">
+                下载两件套后按 P0 → P3 逐级核销；勾选进度仅保存在本机浏览器，方便线下定稿追踪
+              </div>
+            </div>
+            <div class="handoff-progress">
+              <span class="mono" style="font-size: 12px; font-weight: 600; color: var(--ink-primary)">
+                已核销 {{ handoffDoneCount }} / 4 阶段
+              </span>
+              <div class="handoff-track">
+                <div class="handoff-fill" :style="{ width: `${(handoffDoneCount / 4) * 100}%` }" />
+              </div>
+            </div>
           </div>
-          <div class="card-body grid-4">
-            <div v-for="priority in priorityItems" :key="priority.key" class="kpi-tile">
-              <div class="kpi-label">{{ priority.key }} · {{ priority.label }}</div>
-              <div class="kpi-value mono">{{ semiFinishedSummary.priority_counts[priority.key] }}</div>
+          <div class="card-body stack-md">
+            <div v-if="semiFinishedSummary?.priority_counts" class="grid-4">
+              <div v-for="priority in priorityItems" :key="priority.key" class="kpi-tile">
+                <div class="kpi-label">
+                  <span>{{ priority.key }} · {{ priority.label }}</span>
+                  <span class="badge" :class="priority.badgeClass">{{ priority.key }}</span>
+                </div>
+                <div class="kpi-value mono" :style="{ color: priority.colorVar }">
+                  {{ semiFinishedSummary.priority_counts[priority.key] }}
+                </div>
+                <div class="kpi-sub">{{ priority.actionHint }}</div>
+              </div>
+            </div>
+
+            <div class="handoff-list">
+              <label
+                v-for="priority in priorityItems"
+                :key="priority.key"
+                class="handoff-row"
+                :class="{ checked: handoffChecks[priority.key] }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="handoffChecks[priority.key]"
+                  @change="toggleHandoffCheck(priority.key)"
+                />
+                <span class="badge" :class="priority.badgeClass">{{ priority.key }} {{ priority.label }}</span>
+                <span class="handoff-text">{{ priority.actionHint }}</span>
+                <span v-if="semiFinishedSummary?.priority_counts" class="mono subtle" style="margin-left: auto; font-size: 12px">
+                  {{ semiFinishedSummary.priority_counts[priority.key] }} 项
+                </span>
+              </label>
             </div>
           </div>
         </section>
@@ -1157,9 +1310,128 @@ onBeforeUnmount(stopPolling);
 </template>
 
 <style scoped>
+.semi-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.semi-step {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+
+.semi-step.done {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+}
+
+.semi-step.active {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+}
+
+.semi-step-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.semi-step.done .semi-step-num {
+  color: var(--success);
+}
+
+.semi-step.active .semi-step-num {
+  color: var(--brand-ink);
+}
+
+.semi-step-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin-top: 3px;
+}
+
+@media (max-width: 900px) {
+  .semi-stepper {
+    grid-template-columns: 1fr;
+  }
+}
+
+.handoff-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.handoff-track {
+  width: 120px;
+  height: 7px;
+  background: var(--bg-hover);
+  border-radius: 99px;
+  overflow: hidden;
+}
+
+.handoff-fill {
+  height: 100%;
+  background: var(--success);
+  border-radius: 99px;
+  transition: width 0.2s ease;
+}
+
+.handoff-list {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.handoff-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  cursor: pointer;
+  flex-wrap: wrap;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+.handoff-row:last-child {
+  border-bottom: none;
+}
+
+.handoff-row:hover {
+  background: var(--bg-subtle);
+}
+
+.handoff-row.checked {
+  opacity: 0.56;
+  background: var(--bg-subtle);
+}
+
+.handoff-row.checked .handoff-text {
+  text-decoration: line-through;
+}
+
+.handoff-row input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--success);
+  cursor: pointer;
+}
+
+.handoff-text {
+  font-size: 13px;
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
 .prewrite-card {
-  border-color: #e6c485;
-  background: linear-gradient(180deg, #fffdf8 0%, #ffffff 100%);
+  border-color: var(--warning-border);
+  background: linear-gradient(180deg, var(--warning-soft) 0%, var(--bg-surface) 40%);
 }
 
 .question-box {

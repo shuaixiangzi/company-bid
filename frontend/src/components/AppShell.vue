@@ -18,44 +18,56 @@ async function handleLogout() {
 function isActive(prefix: string): boolean {
   return route.path === prefix || route.path.startsWith(`${prefix}/`);
 }
+
+function avatarChar(name: string): string {
+  const trimmed = name.trim();
+  return trimmed ? trimmed.slice(0, 1).toUpperCase() : '员';
+}
 </script>
 
 <template>
   <div class="app-shell">
     <aside class="rail">
       <div class="rail-brand">
-        <div class="rail-emblem">标</div>
+        <div class="rail-emblem" aria-hidden="true">
+          <Icon name="file" :size="17" />
+        </div>
         <div>
           <div class="rail-brand-title">标书制作工作台</div>
-          <div class="rail-brand-sub">固定单公司 · 内部协同</div>
+          <div class="rail-brand-sub">商务半成品生产系统</div>
         </div>
       </div>
 
       <nav class="rail-nav" aria-label="主导航">
-        <div class="rail-section-label">业务工作区</div>
+        <div class="rail-section-label">标书作业</div>
         <RouterLink to="/projects" class="rail-link" :class="{ active: isActive('/projects') }">
           <Icon name="folder" :size="17" />
-          <span>{{ isSuperadmin ? '全部项目与标书' : '我的项目与标书' }}</span>
+          <span>{{ isSuperadmin ? '全部项目工作台' : '项目工作台' }}</span>
         </RouterLink>
+
+        <div class="rail-section-label">公司基础库</div>
         <RouterLink to="/company" class="rail-link" :class="{ active: isActive('/company') }">
           <Icon name="library" :size="17" />
-          <span>公司资料管理</span>
+          <span>公司档案中心</span>
         </RouterLink>
 
         <template v-if="isSuperadmin">
-          <div class="rail-section-label">运维与调试</div>
+          <div class="rail-section-label">系统维护（超管）</div>
           <RouterLink to="/debug" class="rail-link" :class="{ active: isActive('/debug') }">
             <Icon name="terminal" :size="17" />
-            <span>超管调试工作台</span>
+            <span>运行日志与调试</span>
           </RouterLink>
         </template>
       </nav>
 
       <div class="rail-footer" v-if="user">
         <div class="user-card">
-          <div>
-            <div class="user-name">{{ user.username }}</div>
-            <div class="user-role">{{ user.role === 'superadmin' ? '超级管理员' : '经办成员' }}</div>
+          <div class="user-card-left">
+            <div class="user-avatar" aria-hidden="true">{{ avatarChar(user.username) }}</div>
+            <div>
+              <div class="user-name">{{ user.username }}</div>
+              <div class="user-role">{{ user.role === 'superadmin' ? '超级管理员 · 全员可见' : '编标经办 · 仅本人项目' }}</div>
+            </div>
           </div>
           <button
             type="button"
@@ -64,7 +76,7 @@ function isActive(prefix: string): boolean {
             aria-label="退出登录"
             @click="handleLogout"
           >
-            <Icon name="logout" :size="17" />
+            <Icon name="logout" :size="16" />
           </button>
         </div>
       </div>

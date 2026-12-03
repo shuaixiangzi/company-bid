@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { api, ApiError } from '@/api/client';
-import type { ProjectSummary } from '@/api/types';
+import type { CompanyArchiveSummary, LibraryHealth, ProjectSummary } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import { formatTime, shortHash } from '@/utils/format';
@@ -13,10 +13,13 @@ const { user, isSuperadmin } = useAuth();
 const toast = useToast();
 
 const projects = ref<ProjectSummary[]>([]);
+const archiveSummary = ref<CompanyArchiveSummary | null>(null);
+const libraryHealth = ref<LibraryHealth | null>(null);
 const loading = ref(true);
 const loadError = ref('');
 const searchText = ref('');
 const ownerFilter = ref<'all' | 'mine'>('all');
+const statusFilter = ref<'all' | 'active' | 'draft'>('all');
 
 // New project modal
 const showCreateModal = ref(false);
@@ -28,24 +31,43 @@ const renamingProject = ref<ProjectSummary | null>(null);
 const renameValue = ref('');
 const savingRename = ref(false);
 
+function isMine(project: ProjectSummary): boolean {
+  return project.owner_user_id === user.value?.user_id;
+}
+
+const scopedProjects = computed(() =>
+  projects.value.filter((item) => ownerFilter.value === 'all' || isMine(item)),
+);
+
+const activeCount = computed(() => scopedProjects.value.filter((p) => p.status === 'active').length);
+const draftCount = computed(() => scopedProjects.value.filter((p) => p.status !== 'active').length);
+const expiringCount = computed(() => {
+  const c = libraryHealth.value?.counts;
+  return c ? c.expired_active + c.expiring_30d_active : 0;
+});
+
 const filteredProjects = computed(() => {
   const q = searchText.value.trim().toLowerCase();
-  return projects.value.filter((item) => {
-    if (ownerFilter.value === 'mine' && item.owner_user_id !== user.value?.user_id) return false;
+  return scopedProjects.value.filter((item) => {
+    if (statusFilter.value === 'active' && item.status !== 'active') return false;
+    if (statusFilter.value === 'draft' && item.status === 'active') return false;
     if (!q) return true;
     return item.name.toLowerCase().includes(q) || item.project_id.toLowerCase().includes(q);
   });
 });
 
-function isMine(project: ProjectSummary): boolean {
-  return project.owner_user_id === user.value?.user_id;
-}
-
 async function loadProjects() {
   loading.value = true;
   loadError.value = '';
   try {
-    projects.value = await api.listProjects();
+    const [list, archive, health] = await Promise.all([
+      api.listProjects(),
+      api.getCompanyArchiveSummary().catch(() => null),
+      api.getLibraryHealth().catch(() => null),
+    ]);
+    projects.value = list;
+    archiveSummary.value = archive;
+    libraryHealth.value = health;
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载项目列表失败。';
   } finally {
@@ -119,17 +141,21 @@ onMounted(loadProjects);
   <div class="stack-md">
     <div class="page-header">
       <div>
-        <div class="breadcrumb">工作台 / {{ isSuperadmin ? '全部项目与标书' : '我的项目与标书' }}</div>
-        <h1 class="page-title">{{ isSuperadmin ? '全部项目与标书' : '我的项目与标书' }}</h1>
+        <div class="breadcrumb">标书制作工作台 / {{ isSuperadmin ? '全部项目工作台' : '项目工作台' }}</div>
+        <h1 class="page-title">{{ isSuperadmin ? '全部项目工作台' : '项目工作台' }}</h1>
         <p class="page-subtitle">
           {{
             isSuperadmin
-              ? '超级管理员可查看所有成员项目及运行历史；项目文件上传与写操作仍严格按所有者权限执行。'
-              : '每个项目独立隔离本项目的招标原件、私有补充资料与不可变历史版本。'
+              ? '部门主管可统筹查阅全员投标项目与出稿状态；项目文件上传与写操作仍严格按负责人隔离。'
+              : '管理本人负责的投标项目、招标原件与不可变历史版本，快速交付商务两件套。'
           }}
         </p>
       </div>
       <div class="header-actions">
+        <RouterLink to="/company" class="btn btn-secondary">
+          <Icon name="library" :size="15" />
+          <span>查阅公司档案库</span>
+        </RouterLink>
         <button type="button" class="btn btn-secondary" @click="loadProjects" :disabled="loading">
           <Icon name="refresh" :size="15" />
           <span>刷新</span>
@@ -141,6 +167,62 @@ onMounted(loadProjects);
       </div>
     </div>
 
+    <!-- Production Pulse Strip -->
+    <div class="grid-4">
+      <div class="kpi-tile clickable" @click="statusFilter = 'all'">
+        <div class="kpi-label">
+          <span>{{ isSuperadmin && ownerFilter === 'all' ? '全员项目总数' : '本人负责项目' }}</span>
+          <span class="badge badge-muted">账号隔离</span>
+        </div>
+        <div class="kpi-value num">{{ scopedProjects.length }}</div>
+        <div class="kpi-sub">待上传制作 {{ draftCount }} 个 · 已有版本 {{ activeCount }} 个</div>
+      </div>
+
+      <div class="kpi-tile clickable" @click="statusFilter = 'active'">
+        <div class="kpi-label">
+          <span>已有出稿版本</span>
+          <span class="badge badge-success">不可变留档</span>
+        </div>
+        <div class="kpi-value num" style="color: var(--success)">{{ activeCount }}</div>
+        <div class="kpi-sub">点击列表项目可直接查看交付两件套</div>
+      </div>
+
+      <div class="kpi-tile clickable" @click="router.push('/company')">
+        <div class="kpi-label">
+          <span>公司档案套包</span>
+          <span class="badge badge-info">全员共用</span>
+        </div>
+        <div class="kpi-value num">{{ archiveSummary ? archiveSummary.total_groups : '—' }}</div>
+        <div class="kpi-sub">
+          <template v-if="archiveSummary">
+            业绩 {{ archiveSummary.performances.total }} 套 · 人员 {{ archiveSummary.personnel.total }} 人
+          </template>
+          <template v-else>进入公司档案中心维护证照与业绩</template>
+        </div>
+      </div>
+
+      <div class="kpi-tile clickable" @click="router.push('/company')">
+        <div class="kpi-label">
+          <span>证照到期预警</span>
+          <span class="badge" :class="expiringCount > 0 ? 'badge-danger' : 'badge-success'">
+            {{ expiringCount > 0 ? '需提前续期' : '状态正常' }}
+          </span>
+        </div>
+        <div
+          class="kpi-value num"
+          :style="{ color: expiringCount > 0 ? 'var(--danger)' : 'var(--success)' }"
+        >
+          {{ libraryHealth ? expiringCount : '—' }}
+        </div>
+        <div class="kpi-sub">
+          <template v-if="archiveSummary">
+            人员近期社保覆盖 {{ archiveSummary.personnel.with_recent_social_security }}/{{ archiveSummary.personnel.total }}
+          </template>
+          <template v-else>30 天内到期及已过期证照提醒</template>
+        </div>
+      </div>
+    </div>
+
     <div v-if="loadError" class="banner banner-danger">
       <Icon name="alert" :size="16" />
       <span>{{ loadError }}</span>
@@ -148,32 +230,58 @@ onMounted(loadProjects);
 
     <div class="card">
       <div class="card-header">
-        <div class="chip-row" v-if="isSuperadmin">
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: ownerFilter === 'all' }"
-            @click="ownerFilter = 'all'"
-          >
-            全部项目（{{ projects.length }}）
-          </button>
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: ownerFilter === 'mine' }"
-            @click="ownerFilter = 'mine'"
-          >
-            仅本人项目（{{ projects.filter(isMine).length }}）
-          </button>
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+          <div class="chip-row">
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'all' }"
+              @click="statusFilter = 'all'"
+            >
+              全部项目（{{ scopedProjects.length }}）
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'active' }"
+              @click="statusFilter = 'active'"
+            >
+              已有版本（{{ activeCount }}）
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'draft' }"
+              @click="statusFilter = 'draft'"
+            >
+              待上传制作（{{ draftCount }}）
+            </button>
+          </div>
+
+          <div v-if="isSuperadmin" class="view-toggle" role="group" aria-label="归属筛选">
+            <button
+              type="button"
+              :class="{ active: ownerFilter === 'all' }"
+              @click="ownerFilter = 'all'"
+            >
+              全员（{{ projects.length }}）
+            </button>
+            <button
+              type="button"
+              :class="{ active: ownerFilter === 'mine' }"
+              @click="ownerFilter = 'mine'"
+            >
+              仅本人（{{ projects.filter(isMine).length }}）
+            </button>
+          </div>
         </div>
-        <div v-else class="card-title">项目列表（共 {{ projects.length }} 个）</div>
 
         <input
           v-model="searchText"
           type="search"
           class="input"
-          style="width: 240px"
-          placeholder="按项目名称或 ID 搜索…"
+          style="width: 260px"
+          placeholder="搜索项目名称…"
         />
       </div>
 
@@ -182,8 +290,10 @@ onMounted(loadProjects);
       </div>
 
       <div v-else-if="!filteredProjects.length" class="empty-state">
-        <div style="font-weight: 600; color: var(--ink-primary); margin-bottom: 6px">暂无标书项目</div>
-        <div style="margin-bottom: 14px">点击“新建标书项目”，上传招标文件即可一键启动制作。</div>
+        <div style="font-weight: 700; color: var(--ink-primary); margin-bottom: 6px; font-size: 15px">
+          暂无匹配的投标项目
+        </div>
+        <div style="margin-bottom: 16px">点击“新建标书项目”，上传招标原件即可启动商务半成品制作。</div>
         <button type="button" class="btn btn-primary" @click="showCreateModal = true">
           <Icon name="plus" :size="15" />
           <span>立即新建项目</span>
@@ -194,7 +304,7 @@ onMounted(loadProjects);
         <table class="table">
           <thead>
             <tr>
-              <th>项目名称</th>
+              <th style="width: 44%">项目名称</th>
               <th v-if="isSuperadmin">归属权限</th>
               <th>项目状态</th>
               <th>修订</th>
@@ -210,24 +320,26 @@ onMounted(loadProjects);
               @click="router.push(`/projects/${item.project_id}`)"
             >
               <td>
-                <div style="font-weight: 600; color: var(--ink-primary)">{{ item.name }}</div>
-                <div class="mono subtle" style="font-size: 11.5px">ID: {{ shortHash(item.project_id, 12) }}</div>
+                <div style="font-weight: 600; color: var(--ink-primary); font-size: 14px">{{ item.name }}</div>
+                <div v-if="isSuperadmin" class="mono subtle" style="font-size: 11.5px; margin-top: 2px">
+                  {{ shortHash(item.project_id, 12) }}
+                </div>
               </td>
               <td v-if="isSuperadmin">
                 <span class="badge" :class="isMine(item) ? 'badge-brand' : 'badge-muted'">
-                  {{ isMine(item) ? '本人项目' : `成员项目（只读 · ${shortHash(item.owner_user_id, 8)}）` }}
+                  {{ isMine(item) ? '本人项目' : `成员项目 · ${shortHash(item.owner_user_id, 8)}` }}
                 </span>
               </td>
               <td>
-                <span class="badge" :class="item.status === 'active' ? 'badge-success' : 'badge-info'">
+                <span class="badge" :class="item.status === 'active' ? 'badge-success' : 'badge-muted'">
                   {{ item.status === 'active' ? '已有生成版本' : item.status === 'draft' ? '待上传制作' : item.status }}
                 </span>
               </td>
-              <td class="mono">r{{ item.revision }}</td>
-              <td class="mono">{{ formatTime(item.updated_at) }}</td>
+              <td class="mono">v{{ item.revision }}</td>
+              <td class="mono subtle" style="font-size: 12.5px">{{ formatTime(item.updated_at) }}</td>
               <td style="text-align: right; white-space: nowrap" @click.stop>
-                <div style="display: inline-flex; gap: 6px">
-                  <RouterLink :to="`/projects/${item.project_id}`" class="btn btn-secondary btn-sm">
+                <div style="display: inline-flex; gap: 6px; align-items: center">
+                  <RouterLink :to="`/projects/${item.project_id}`" class="btn btn-soft btn-sm">
                     进入工作区
                   </RouterLink>
                   <button
@@ -274,10 +386,10 @@ onMounted(loadProjects);
                 v-model="newProjectName"
                 class="input"
                 maxlength="160"
-                placeholder="例如：2026年南山街道市集运营服务采购项目"
+                placeholder="例如：2026年东部管网管道外腐蚀成因分析技术服务"
                 autofocus
               />
-              <span class="field-hint">创建后即可上传招标原件（PDF/DOCX）及本项目私有补充资料。</span>
+              <span class="field-hint">创建后即可上传招标原件（PDF）及本项目私有补充资料。</span>
             </div>
           </div>
           <div class="modal-footer">

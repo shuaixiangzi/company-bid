@@ -803,10 +803,10 @@ onMounted(loadAll);
   <div class="stack-md">
     <div class="page-header">
       <div>
-        <div class="breadcrumb">工作台 / 公司资料管理</div>
-        <h1 class="page-title">公司资料管理</h1>
+        <div class="breadcrumb">标书制作工作台 / 公司档案中心</div>
+        <h1 class="page-title">公司档案中心</h1>
         <p class="page-subtitle">
-          固定单公司档案与分套包证照、业绩、人员与参考素材库；发起标书制作时自动冻结已启用快照。
+          全员共享的套包级业绩、人员证照与财务审计档案库；发起标书制作时自动按签章、发票与社保齐全度优先匹配。
         </p>
       </div>
       <div class="header-actions">
@@ -834,34 +834,52 @@ onMounted(loadAll);
 
     <section v-if="!loadError" class="card" aria-labelledby="archive-summary-title">
       <div class="card-header">
-        <h2 id="archive-summary-title" class="card-title">公司档案套包概览</h2>
-        <span v-if="archiveSummary" class="subtle">已启用 {{ archiveSummary.total_groups }} 个套包</span>
+        <div>
+          <h2 id="archive-summary-title" class="card-title">公司档案套包概览</h2>
+          <div v-if="archiveSummary?.archive_scope_note" class="subtle" style="font-size: 12px; margin-top: 2px">
+            {{ archiveSummary.archive_scope_note }}
+          </div>
+        </div>
+        <span v-if="archiveSummary" class="badge badge-info">已启用 {{ archiveSummary.total_groups }} 个套包</span>
       </div>
-      <div v-if="archiveSummary" class="card-body stack-sm">
+      <div v-if="archiveSummary" class="card-body">
         <div class="grid-3">
           <div class="kpi-tile">
-            <div class="kpi-label">业绩套包</div>
+            <div class="kpi-label">
+              <span>业绩套包总数</span>
+              <span class="badge badge-muted">套包级索引</span>
+            </div>
             <div class="kpi-value mono">{{ archiveSummary.performances.total }}</div>
             <div class="kpi-sub">
-              含合同签章 {{ archiveSummary.performances.with_contract_stamp }} 个 ·
-              含发票 {{ archiveSummary.performances.with_invoice }} 个
+              含合同签章 <strong class="mono" style="color: var(--success)">{{ archiveSummary.performances.with_contract_stamp }}</strong> ·
+              含发票 <strong class="mono" style="color: var(--ink-primary)">{{ archiveSummary.performances.with_invoice }}</strong>
             </div>
           </div>
           <div class="kpi-tile">
-            <div class="kpi-label">人员档案</div>
+            <div class="kpi-label">
+              <span>在册人员档案</span>
+              <span class="badge badge-success">社保联动</span>
+            </div>
             <div class="kpi-value mono">{{ archiveSummary.personnel.total }}</div>
-            <div class="kpi-sub">含近期社保 {{ archiveSummary.personnel.with_recent_social_security }} 个</div>
+            <div class="kpi-sub">
+              含近期社保
+              <strong class="mono" style="color: var(--success)">
+                {{ archiveSummary.personnel.with_recent_social_security }} / {{ archiveSummary.personnel.total }}
+              </strong>
+            </div>
           </div>
           <div class="kpi-tile">
-            <div class="kpi-label">资质及审计套包</div>
+            <div class="kpi-label">
+              <span>资质与财务审计套包</span>
+              <span class="badge badge-brand">原件核验</span>
+            </div>
             <div class="kpi-value mono">
               {{ archiveSummary.by_category.qualification_certificate ?? 0 }} /
               {{ archiveSummary.by_category.financial_audit ?? 0 }}
             </div>
-            <div class="kpi-sub">资质证书 / 财务审计</div>
+            <div class="kpi-sub">资质体系证书 / 年度财务审计报告</div>
           </div>
         </div>
-        <p v-if="archiveSummary.archive_scope_note" class="subtle">{{ archiveSummary.archive_scope_note }}</p>
       </div>
       <div v-else class="card-body subtle" role="status">
         {{ loading ? '正在读取套包统计…' : '暂未获取套包统计，可刷新重试。' }}
