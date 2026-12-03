@@ -59,6 +59,30 @@ def result(name, **args):
     return json.loads(content[0]["text"]), content[1:]
 
 
+def test_written_project_decision_must_match_original_and_tender(corpus):
+    from experiments.deepseek_harness.freeze_blind import project_decisions
+
+    root, manifest = corpus
+    tender = manifest["pdf"]["sha256"]
+    raw = json.dumps({"tender_sha256":tender, "decisions":[{"id":"delivery", "statement":"Confirm lot A."}]}).encode()
+    source_id, decisions = project_decisions(raw, tender)
+    def store_file(name, value):
+        path = root / name
+        path.write_bytes(value)
+        return {"path":str(path), "sha256":hashlib.sha256(value).hexdigest()}
+    manifest["authorization_source"] = dict(store_file("original.json", raw), source_id=source_id)
+    manifest["authorizations"] = store_file("decisions.json", json.dumps(decisions).encode())
+    (root/"manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    facts, _ = result("bid_company_facts")
+    assert facts["items"][-1]["statement"] == "Confirm lot A."
+    with pytest.raises(ValueError, match="different procurement"):
+        project_decisions(raw, "0"*64)
+    decisions[0]["statement"] = "Confirm another lot."
+    manifest["authorizations"] = store_file("decisions.json", json.dumps(decisions).encode())
+    (root/"manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    denied, _ = result("bid_company_facts")
+    assert "不一致" in denied["error"]
+
 def test_original_pdf_and_official_word(corpus):
     sources, _ = result("bid_sources_list", scope="tender")
     assert [item["format"] for item in sources["items"]] == ["pdf", "docx"]

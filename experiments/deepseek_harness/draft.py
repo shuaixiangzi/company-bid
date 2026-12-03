@@ -6,6 +6,7 @@ import re
 import sqlite3
 import tempfile
 from copy import deepcopy
+from importlib.metadata import version as installed_version
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,7 +52,15 @@ def tool_specs():
              ("doc","key","order","blocks")),
         tool("draft_status","查看三件章节写作进度。可按 doc/key 取回单个章节，利于断点续写。",
              {"doc":role,"key":text}),
-        tool("draft_publish","将当前三份完整草稿保存成一套不可变的可编辑 Word。检查引用和完整性，返回文件摘要。",
+        tool("draft_edit","按已保存章节的小段原文修订。block、row、column 从1开始；改表格时须同时给行列。before 须在目标段/格只出现一次，整组编辑一次保存。",
+             {"doc":role,"key":text,"expected_revision":{"type":"integer","minimum":1},
+              "edits":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":False,
+                  "properties":{"block":{"type":"integer","minimum":1},"row":{"type":"integer","minimum":1},
+                                "column":{"type":"integer","minimum":1},"before":text,"after":text},
+                  "required":["block","before","after"]}}},("doc","key","expected_revision","edits")),
+        tool("draft_review_findings","按审查编号分页读取独立复核发现的具体问题，按章修订后再次发布。",
+             {"review_id":text,"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":40}},("review_id",)),
+        tool("draft_publish","独立复核三件中的资格判断、实际或预估得分和履约期限承诺。证据不足会返回章节、问题及审查编号。通过后发布不可变 Word 和文件回执。",
              {"project_title":text},("project_title",)),
     ]
 
@@ -226,35 +235,170 @@ def _render(role,chapters,target,title):
             raise ValueError("Word ZIP 无效")
 
 
-def _publish(db,args):
-    title=_check_text(args["project_title"]).strip()
-    if not title:
-        raise ValueError("缺少项目名称")
+def _documents(db):
     docs={role:[] for role in NAMES}
     for role,key,body in db.execute("SELECT role,key,body FROM chapters ORDER BY role,position,key"):
         docs[role].append((key,json.loads(body)["blocks"]))
+    return docs
+
+
+def _digest(value):
+    return hashlib.sha256(_encode(value).encode()).hexdigest()
+
+
+def _edit(db, args):
+    role, key = args["doc"], args["key"]
+    current = db.execute("SELECT rev,body FROM chapters WHERE role=? AND key=?", (role,key)).fetchone()
+    if not current or args["expected_revision"] != current[0]:
+        raise ValueError("章节版本已变化或不存在，请用 draft_status 获取当前修订号")
+    payload = json.loads(current[1])
+    edits = args["edits"]
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("至少需要一处修订")
+    def index(value, items):
+        if type(value) is not int or not 1 <= value <= len(items):
+            raise ValueError("修订位置超出段落或单元格范围")
+        return value - 1
+    for edit in edits:
+        block = payload["blocks"][index(edit["block"], payload["blocks"])]
+        kind = block["type"]
+        if kind == "table":
+            rows = block["rows"]
+            container = rows[index(edit.get("row"), rows)]
+            field = index(edit.get("column"), container)
+        else:
+            if "row" in edit or "column" in edit or kind not in {"heading","p","title","group","evidence","issued_form"}:
+                raise ValueError("此位置需要通过 draft_write 修改完整章节或原表填槽")
+            container = block
+            field = "text" if kind in {"p","heading","title"} else "caption"
+        before, after = _check_text(edit["before"]), _check_text(edit["after"])
+        current_text = container.get(field, "") if isinstance(container, dict) else container[field]
+        if not before or current_text.count(before) != 1:
+            raise ValueError("原文在指定位置没有唯一匹配，尚未保存任何修改")
+        container[field] = current_text.replace(before, after, 1)
+    body = _encode(payload)
+    revision = current[0]
+    if body != current[1]:
+        revision += 1
+        db.execute("UPDATE chapters SET body=?, rev=? WHERE role=? AND key=?", (body,revision,role,key))
+    return {"doc":role,"key":key,"revision":revision,"edits":len(edits)}
+
+
+def _review_release(manifest, docs, root, title):
+    import claim_review
+    return claim_review.review_release(manifest, docs, root, title)
+
+
+def _release_binding(title, docs, manifest):
+    from company_bid import rendering
+    files = [Path(__file__), Path(__file__).with_name("claim_review.py"),
+             Path(__file__).with_name("knowledge.py"), Path(__file__).with_name("freeze_blind.py"),
+             Path(rendering.__file__)]
+    return {"schema": "bid.claim-reviewed-release.v1", "content_sha256": _digest([title, docs]),
+            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "code_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+            "libraries": {name: installed_version(name) for name in ("python-docx", "pdfplumber", "pypdf", "Pillow")}}
+
+
+def _review_record(key):
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
+        raise ValueError("审查编号无效")
+    path = _folder() / "claim-receipts" / (key + ".json")
+    if not path.is_file():
+        raise ValueError("此项目没有对应的审查记录")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != key:
+        raise ValueError("审查记录哈希不一致")
+    return json.loads(raw)
+
+
+def _show_findings(args):
+    key = args["review_id"]
+    offset = args.get("offset", 0)
+    limit = args.get("limit", 12)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 40:
+        raise ValueError("审查分页参数无效")
+    result = _review_record(key)["review"]
+    findings = result["findings"]
+    return {"review_id": key, "passed": result["passed"], "total": len(findings),
+            "findings": findings[offset:offset + limit]}
+
+
+def _save_review(root, binding, result):
+    if (not isinstance(result, dict) or type(result.get("passed")) is not bool
+            or not isinstance(result.get("findings"), list)
+            or (result["passed"] and result["findings"])):
+        raise ValueError("独立核验未返回可认证结论，草稿已保留")
+    record = {"binding": binding, "review": result}
+    review_id = _digest(record)
+    target = root / "claim-receipts" / (review_id + ".json")
+    target.parent.mkdir(exist_ok=True)
+    raw = _encode(record).encode()
+    # Publish complete files in one rename. Readers can only see the final bytes.
+    if not target.exists():
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            source = Path(temp) / "record.json"
+            source.write_bytes(raw)
+            os.replace(source, target)
+    if target.read_bytes() != raw:
+        raise ValueError("审查记录内容不一致")
+    return review_id
+
+
+def _publish(db, args):
+    title = _check_text(args["project_title"]).strip()
+    if not title:
+        raise ValueError("缺少项目名称")
+    docs = _documents(db)
     if not all(docs.values()):
         raise ValueError("三件都有已保存章节后才能发布")
-    version=hashlib.sha256(_encode([title,docs]).encode()).hexdigest()
-    base=_folder()/"releases"
+    db.commit()  # Long PDF, verifier and Word operations may run concurrently with editing.
+    root = _folder()
+    manifest_path = os.environ.get("DSH_BID_MANIFEST")
+    if not manifest_path or not Path(manifest_path).is_file():
+        raise ValueError("缺少冻结来源清单，无法独立核验")
+    manifest = Path(manifest_path)
+    binding = _release_binding(title, docs, manifest)
+    version = _digest(binding)
+    base=root/"releases"
     base.mkdir(exist_ok=True)
     dest=base/version
-    if not dest.exists():
-        with tempfile.TemporaryDirectory(dir=base) as tmp:
-            stage=Path(tmp)/"package"
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        stage=Path(tmp)/"package"
+        if not dest.exists():
             stage.mkdir()
             for role in NAMES:
                 try:
                     _render(role,docs[role],stage/(NAMES[role]+".docx"),title)
                 except (KeyError,ValueError,IndexError,TypeError) as exc:
                     raise ValueError(f"{role} 出稿失败：{exc}") from exc
-            files={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in stage.glob("*.docx")}
-            (stage/"receipt.json").write_text(_encode({"version":version,"files":files}),encoding="utf-8")
+        result = _review_release(manifest, docs, root, title)
+        review_id = _save_review(root, binding, result)
+        if not result["passed"]:
+            brief = _show_findings({"review_id": review_id, "limit": 6})
+            raise ValueError("核验未通过，三件尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
+                             + _encode(brief))
+        db.execute("BEGIN IMMEDIATE")
+        if docs != _documents(db) or binding["manifest_sha256"] != hashlib.sha256(manifest.read_bytes()).hexdigest():
+            raise ValueError("审查期间草稿或来源已改变，请重新发布当前稿")
+        if not dest.exists():
+            files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in stage.glob("*.docx")}
+            (stage / "receipt.json").write_text(_encode({"version":version,"files":files,
+                                                        "claim_review_id": review_id, "binding": binding}),encoding="utf-8")
             stage.rename(dest)
-    return json.loads((dest/"receipt.json").read_text(encoding="utf-8"))
+    receipt = json.loads((dest/"receipt.json").read_bytes())
+    recorded = _review_record(receipt["claim_review_id"])
+    if (receipt.get("binding") != binding or receipt.get("version") != version
+            or recorded["binding"] != binding or not recorded["review"]["passed"]
+            or any(receipt["files"].get(name + ".docx") != hashlib.sha256((dest / (name + ".docx")).read_bytes()).hexdigest()
+                   for name in NAMES.values())):
+        raise ValueError("发布回执完整性校验失败")
+    return receipt
 
 
 def call(name,args):
+    if name=="draft_review_findings":
+        return [{"type":"text","text":_encode(_show_findings(args))}]
     db=sqlite3.connect(_folder()/"draft.sqlite",timeout=120)
     try:
         db.execute("CREATE TABLE IF NOT EXISTS chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,PRIMARY KEY(role,key))")
@@ -277,6 +421,8 @@ def call(name,args):
                 rev+=1
                 db.execute("INSERT OR REPLACE INTO chapters VALUES (?,?,?,?,?)",(role,key,args["order"],body,rev))
             result={"doc":role,"key":key,"revision":rev,"blocks":len(args["blocks"])}
+        elif name=="draft_edit":
+            result=_edit(db, args)
         elif name=="draft_publish":
             result=_publish(db,args)
         elif name=="draft_status":

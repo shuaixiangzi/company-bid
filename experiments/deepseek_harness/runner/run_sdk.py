@@ -50,6 +50,11 @@ def frozen_file(path, content):
 
 
 def profile_setup(args, cwd):
+    mcp_environment = {}
+    if args.enable_mcp_ocr:
+        mcp_environment["DSH_BID_OCR_CREDENTIAL_FILE"] = str(args.key_file)
+    if args.enable_claim_review:
+        mcp_environment["DSH_BID_REVIEW_CREDENTIAL_FILE"] = str(args.key_file)
     overlay = "".join(f"- id: {row}\n  disabled: true\n" for row in DISABLED_ROWS)
     overlay += """- id: llm-deepseek
   config:
@@ -65,7 +70,7 @@ def profile_setup(args, cwd):
         cwd: {cwd}
         env: {environment}
         startupTimeoutMs: 80000
-        toolCallTimeoutMs: 420000
+        toolCallTimeoutMs: 1200000
         failOnStartupError: true
         reconnect:
           enabled: false
@@ -74,9 +79,7 @@ def profile_setup(args, cwd):
         command=json.dumps(str(args.mcp_command)),
         arguments=json.dumps(args.mcp_arg),
         cwd=json.dumps(str(cwd)),
-        environment=json.dumps(
-            {"DSH_BID_OCR_CREDENTIAL_FILE": str(args.key_file)} if args.enable_mcp_ocr else {}
-        ),
+        environment=json.dumps(mcp_environment),
     )
     return overlay.encode()
 
@@ -322,6 +325,8 @@ def main():
     parser.add_argument("--mcp-namespace", default="bid")
     parser.add_argument("--enable-mcp-ocr", action="store_true",
                         help="allow the fixed local MCP server to read the OCR credential file")
+    parser.add_argument("--enable-claim-review", action="store_true",
+                        help="allow the fixed local bid MCP server to invoke the independent prepublication reviewer")
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--effort", choices=("off", "low", "high", "max"), default="high")
     parser.add_argument("--prompt", type=lambda value: Path(value).resolve())

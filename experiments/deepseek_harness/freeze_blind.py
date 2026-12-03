@@ -9,7 +9,6 @@ import re
 from tempfile import TemporaryDirectory
 
 from company_bid.intake import IntakeManifest
-from company_bid.platform.pdf_embedded import embedded_files
 from docx import Document
 import pdfplumber
 
@@ -101,6 +100,29 @@ def encode(value):
     return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def project_decisions(raw, tender_sha256):
+    supplied = json.loads(raw.decode("utf-8-sig"))
+    if supplied.get("tender_sha256") != tender_sha256:
+        raise ValueError("Project decisions refer to a different procurement original.")
+    decisions = supplied.get("decisions")
+    if not isinstance(decisions, list) or not decisions:
+        raise ValueError("Supply at least one explicit project decision.")
+    source_id = "project-decisions-" + hashlib.sha256(raw).hexdigest()[:24]
+    approved = []
+    seen = set()
+    for row in decisions:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid project decision.")
+        key, statement = row.get("id"), row.get("statement")
+        if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key)
+                or key in seen or not isinstance(statement, str) or not statement.strip()):
+            raise ValueError("A project decision requires a unique ID and statement.")
+        seen.add(key)
+        approved.append({"authorization_id":key, "statement":statement, "source_refs":[source_id],
+                         "tender_sha256":tender_sha256, "status":"verified_project_authorization"})
+    return source_id, approved
+
+
 def standard_intake(args, tender, images, groups, facts):
     template = json.loads(verified(args.company_intake, args.company_intake_sha256).read_text("utf-8-sig"))
     old_sources = {item["source_id"]: item for item in template["sources"]}
@@ -177,6 +199,7 @@ def build(args):
         docx_rows = []
         child_digests = set(args.embedded_docx_sha256)
         if child_digests:
+            from company_bid.platform.pdf_embedded import embedded_files
             received = embedded_files(pdf, parent_sha256=args.pdf_sha256, max_bytes=30_000_000,
                                       temporary_root=temp, include_content=child_digests)
             children = {item.sha256: item for item in received if item.format == "docx" and item.content is not None}
@@ -206,12 +229,32 @@ def build(args):
             return {"path": str(target / name), "sha256": hashlib.sha256(blob).hexdigest()}
 
         additional = {}
+        decisions = []
+        if bool(args.project_decisions) != bool(args.project_decisions_sha256):
+            raise ValueError("Project decisions require their original file and SHA-256.")
+        if args.project_decisions:
+            raw = verified(args.project_decisions, args.project_decisions_sha256).read_bytes()
+            decision_source, decisions = project_decisions(raw, args.pdf_sha256)
+            original = "project-decisions-original.private.local.json"
+            (stage / original).write_bytes(raw)
+            additional["authorization_source"] = {"source_id":decision_source, "path":str(target / original),
+                                                   "sha256":hashlib.sha256(raw).hexdigest()}
+            additional["authorizations"] = persist("project-authorizations.private.local.json", decisions)
         if args.company_intake:
             if not all((args.company_intake_sha256, args.project_id, args.project_name)):
                 raise ValueError("The standard intake requires its company source SHA, project ID and project name.")
             cold, company_info = standard_intake(args, [pdf_row, *docx_rows], evidence, groups, facts)
+            if decisions:
+                cold["sources"].append({**additional["authorization_source"], "kind":"manual_input",
+                                        "title":"本次项目的明确办理决定", "locator":"decisions",
+                                        "provenance":"user_authorized_fact", "synthetic":False})
+                cold["source_roles"][decision_source] = "project_supplement"
+                cold["facts"].extend({"fact_id":"project-decision-" + row["authorization_id"],
+                                      "label":"本次项目明确决定", "value":row["statement"],
+                                      "source_refs":row["source_refs"]} for row in decisions)
+                cold = IntakeManifest.model_validate(cold).model_dump(mode="json")
             standard = persist("standard-intake.private.local.json", cold)
-            additional = {"company": company_info}
+            additional["company"] = company_info
         manifest = persist("manifest.private.local.json", {
             "schema_version": 1, "pdf": pdf_row, "docx": docx_rows, "groups": groups, "evidence": evidence,
             "facts": persist("facts.private.local.json", facts), "ocr": persist("company-ocr.private.local.json", ocr),
@@ -220,7 +263,8 @@ def build(args):
         receipt = {"manifest_sha256": manifest["sha256"], "company_snapshot_sha256": checksum(args.company_manifest),
                    "tender_sha256": args.pdf_sha256, "physical_pdf_pages": pages, "pages_with_native_text": native_pages,
                    "official_docx": len(docx_rows), "company_groups": len(groups), "company_images": len(evidence),
-                   "public_facts": len(facts), "company_ocr_existing": len(ocr), "excluded_company_images": excluded}
+                   "public_facts": len(facts), "company_ocr_existing": len(ocr), "excluded_company_images": excluded,
+                   "explicit_project_decisions": len(decisions)}
         if args.company_intake:
             receipt.update(standard_intake_sha256=standard["sha256"], standard_attachment_pages=len(cold["attachments"]),
                            shared_originals_and_facts=True, cold_intake_has_no_prior_ocr=True,
@@ -241,6 +285,9 @@ def main():
     cli.add_argument("--company-intake-sha256", type=sha256)
     cli.add_argument("--project-id")
     cli.add_argument("--project-name")
+    cli.add_argument("--project-decisions", type=Path,
+                     help="Optional company-supplied decisions JSON bound to this tender's SHA-256.")
+    cli.add_argument("--project-decisions-sha256", type=sha256)
     cli.add_argument("--company-origin-receipt", type=Path)
     cli.add_argument("--exclude-company-origin-contains", action="append", default=[])
     cli.add_argument("--exclude-company-image-sha256", type=sha256, action="append", default=[])

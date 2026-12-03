@@ -63,7 +63,7 @@ def tool_specs() -> list[dict]:
          {"evidence_id": _STRING, "view": {**_enum("text", "image", "both", "ocr"), "description":
            "text 返回已有文字；ocr 按需读取此编号的完整原图，每张最多一次 DeepSeek 官网 OCR，有缓存时复用。用于认真核对相关候选。"},
           "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
-        ("bid_company_facts", "列出公司已核档案事实及其来源编号。它们不替代本标人员、报价、资格满足等判断。",
+        ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
     ]
     return [{"name": name, "description": description,
@@ -236,6 +236,17 @@ class Knowledge:
             self.evidence = _by_id(manifest["evidence"], "evidence_id")
             self.company = manifest.get("company")
             self.facts = _json_bytes(manifest["facts"])
+            self.authorizations = []
+            if "authorizations" in manifest:
+                if __package__:
+                    from .freeze_blind import project_decisions
+                else:
+                    from freeze_blind import project_decisions
+                original = manifest["authorization_source"]
+                source_id, decisions = project_decisions(_bytes(original), self.pdf_row["sha256"])
+                if original["source_id"] != source_id or _json_bytes(manifest["authorizations"]) != decisions:
+                    raise EvidenceError("本次项目办理决定与冻结原始输入不一致。")
+                self.authorizations = decisions
             self.ocr = _json_bytes(manifest["ocr"]) if manifest.get("ocr") else []
             self.pdf = _bytes(self.pdf_row)
             self.docx_bytes = {key: _bytes(row) for key, row in self.docx_rows.items()}
@@ -487,7 +498,7 @@ class Knowledge:
         return {**_public(group, "group_id", "title", "category"), **_window(self.evidence_group(group_id), offset, limit)}
 
     def _company_facts(self, offset=0, limit=12):
-        result = _window(self.facts, offset, limit)
+        result = _window(self.facts + self.authorizations, offset, limit)
         if self.company:
             result["fixed_company"] = _public(self.company, "name", "source_refs")
         return result
@@ -513,15 +524,18 @@ class Knowledge:
 
 
 @lru_cache(maxsize=2)
-def _loaded(manifest_path):
-    return Knowledge(manifest_path)
+def _loaded(manifest_path, manifest_sha256):
+    loaded = Knowledge(manifest_path)
+    if hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest() != manifest_sha256:
+        raise EvidenceError("载入时冻结清单已变化。")
+    return loaded
 
 
 def _knowledge():
     path = os.environ.get("DSH_BID_MANIFEST")
     if not path:
         raise EvidenceError("本次运行未配置冻结证据清单。")
-    return _loaded(path)
+    return _loaded(path, hashlib.sha256(Path(path).read_bytes()).hexdigest())
 
 
 def tender_table(page: int, table: int) -> dict:

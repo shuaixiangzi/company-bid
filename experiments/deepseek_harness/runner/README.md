@@ -22,7 +22,7 @@ $output = Join-Path $base 'jiuquan/authoring'
   --engine $engine --node $node --cli $dsh --key-file $key `
   --mcp-command $python --mcp-arg=-B --mcp-arg=$server `
   --mcp-arg=--manifest --mcp-arg=$manifest --mcp-arg=--output --mcp-arg=$output `
-  --mcp-namespace bid --enable-mcp-ocr `
+  --mcp-namespace bid --enable-mcp-ocr --enable-claim-review `
   --session-id jiuquan-first --effort low --prompt $prompt
 ```
 
