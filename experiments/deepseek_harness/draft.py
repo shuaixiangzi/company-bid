@@ -15,13 +15,22 @@ from zipfile import ZipFile
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
-from docx.shared import Cm
+from docx.shared import Cm, Pt
 from PIL import Image
 
 from company_bid.models import DocumentStyle
 from company_bid.rendering import _base_document, _field, _format_table, _index_bookmark, _page_furniture
 
 NAMES = {"bid": "投标文件", "issues": "待补清单", "appendix": "办理与诊断附录"}
+SEMI_FINISHED_NAMES = {"bid": "投标文件", "issues": "待办与风险清单"}
+
+
+def _is_semi_finished():
+    return os.environ.get("DSH_BID_PUBLISH_MODE", "legacy") == "semi_finished"
+
+
+def _active_names():
+    return SEMI_FINISHED_NAMES if _is_semi_finished() else NAMES
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,38}\Z")
 REF = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 TYPES = {"title","heading","p","break","toc","table","source_table","evidence","group","issued_form"}
@@ -39,18 +48,30 @@ GRAMMAR = (
 
 
 def tool_specs():
+    active = _active_names()
     text = {"type":"string"}
-    role = {"type":"string","enum":list(NAMES)}
+    role = {"type":"string","enum":list(active)}
     def tool(name, description, properties, required=()):
         return {"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,
                 "required":list(required),"additionalProperties":False}}
+    publish_desc = (
+        "执行零费用确定性半成品护栏核验（可刷新目录、书签页码、汇总与详表序号一致、禁止越权判资格/自评分/擅自承诺、已挂材料缺口同步至清单）。"
+        "未通过会返回章节、问题及审查编号；通过后发布《投标文件》《待办与风险清单》两份不可变 Word 和回执。"
+        if _is_semi_finished() else
+        "独立复核三件中的资格判断、实际或预估得分和履约期限承诺。证据不足会返回章节、问题及审查编号。通过后发布不可变 Word 和文件回执。"
+    )
+    status_desc = (
+        "查看两件章节写作进度（bid/issues）。可按 doc/key 取回单个章节，利于断点续写。"
+        if _is_semi_finished() else
+        "查看三件章节写作进度。可按 doc/key 取回单个章节，利于断点续写。"
+    )
     return [
         tool("draft_write",GRAMMAR,{"doc":role,"key":dict(text,description="稳定章节ID"),
              "order":{"type":"integer"},"blocks":{"type":"array","items":{"type":"object","properties":{
                  "type":{"type":"string","enum":sorted(TYPES)}},"required":["type"],"additionalProperties":True}},
              "sources":{"type":"array","items":text},"expected_revision":{"type":"integer"}},
              ("doc","key","order","blocks")),
-        tool("draft_status","查看三件章节写作进度。可按 doc/key 取回单个章节，利于断点续写。",
+        tool("draft_status",status_desc,
              {"doc":role,"key":text}),
         tool("draft_edit","按已保存章节的小段原文修订。block、row、column 从1开始；改表格时须同时给行列。before 须在目标段/格只出现一次，整组编辑一次保存。",
              {"doc":role,"key":text,"expected_revision":{"type":"integer","minimum":1},
@@ -58,9 +79,9 @@ def tool_specs():
                   "properties":{"block":{"type":"integer","minimum":1},"row":{"type":"integer","minimum":1},
                                 "column":{"type":"integer","minimum":1},"before":text,"after":text},
                   "required":["block","before","after"]}}},("doc","key","expected_revision","edits")),
-        tool("draft_review_findings","按审查编号分页读取独立复核发现的具体问题，按章修订后再次发布。",
+        tool("draft_review_findings","按审查编号分页读取发布核验发现的具体问题，按章修订后再次发布。",
              {"review_id":text,"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":40}},("review_id",)),
-        tool("draft_publish","独立复核三件中的资格判断、实际或预估得分和履约期限承诺。证据不足会返回章节、问题及审查编号。通过后发布不可变 Word 和文件回执。",
+        tool("draft_publish",publish_desc,
              {"project_title":text},("project_title",)),
     ]
 
@@ -204,23 +225,29 @@ def _block(d,b,style):
     return p
 
 
-def _render(role,chapters,target,title):
+def _render(role,chapters,target,title,names=None):
+    active_names = names or _active_names()
     style=DocumentStyle()
-    d=_base_document(SimpleNamespace(style=style,project=SimpleNamespace(name=title)),NAMES[role])
+    d=_base_document(SimpleNamespace(style=style,project=SimpleNamespace(name=title)),active_names[role])
     _page_furniture(d.sections[0],style,numbered=True,start=1)
     anchors=set()
     index=1
     for key,blocks in chapters:
+        compact_chapter = _is_semi_finished() and key == "cover"
         for i,b in enumerate(blocks):
             if b.get("page_break_before") and b["type"] not in ("heading","title","p"):
                 d.add_page_break()
             p=_block(d,b,style)
+            if (compact_chapter or b.get("compact")) and b["type"] in ("title","heading","p"):
+                p.paragraph_format.space_before = Pt(0)
+                p.paragraph_format.space_after = Pt(4)
+                p.paragraph_format.line_spacing = 1.15
             if b.get("page_break_before") and b["type"] in ("heading","title","p"):
                 p.paragraph_format.page_break_before=True
-            names=[key] if i==0 else []
-            if b.get("anchor") and b["anchor"] not in names:
-                names.append(b["anchor"])
-            for name in names:
+            names_here=[key] if i==0 else []
+            if b.get("anchor") and b["anchor"] not in names_here:
+                names_here.append(b["anchor"])
+            for name in names_here:
                 if name in anchors:
                     raise ValueError("书签重名 "+name)
                 _index_bookmark(p,index,name)
@@ -236,9 +263,11 @@ def _render(role,chapters,target,title):
 
 
 def _documents(db):
-    docs={role:[] for role in NAMES}
+    active = _active_names()
+    docs={role:[] for role in active}
     for role,key,body in db.execute("SELECT role,key,body FROM chapters ORDER BY role,position,key"):
-        docs[role].append((key,json.loads(body)["blocks"]))
+        if role in docs:
+            docs[role].append((key,json.loads(body)["blocks"]))
     return docs
 
 
@@ -285,16 +314,33 @@ def _edit(db, args):
 
 
 def _review_release(manifest, docs, root, title):
-    import claim_review
+    if _is_semi_finished():
+        if __package__:
+            from . import guardrail
+        else:
+            import guardrail
+        return guardrail.verify_semi_finished(manifest, docs, root, title)
+    if __package__:
+        from . import claim_review
+    else:
+        import claim_review
     return claim_review.review_release(manifest, docs, root, title)
 
 
 def _release_binding(title, docs, manifest):
     from company_bid import rendering
-    files = [Path(__file__), Path(__file__).with_name("claim_review.py"),
-             Path(__file__).with_name("knowledge.py"), Path(__file__).with_name("freeze_blind.py"),
-             Path(rendering.__file__)]
-    return {"schema": "bid.claim-reviewed-release.v1", "content_sha256": _digest([title, docs]),
+    if _is_semi_finished():
+        files = [Path(__file__), Path(__file__).with_name("guardrail.py"),
+                 Path(__file__).with_name("package_index.py"),
+                 Path(__file__).with_name("knowledge.py"), Path(__file__).with_name("freeze_blind.py"),
+                 Path(rendering.__file__)]
+        schema = "bid.semi-finished-release.v1"
+    else:
+        files = [Path(__file__), Path(__file__).with_name("claim_review.py"),
+                 Path(__file__).with_name("knowledge.py"), Path(__file__).with_name("freeze_blind.py"),
+                 Path(rendering.__file__)]
+        schema = "bid.claim-reviewed-release.v1"
+    return {"schema": schema, "content_sha256": _digest([title, docs]),
             "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
             "code_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
             "libraries": {name: installed_version(name) for name in ("python-docx", "pdfplumber", "pypdf", "Pillow")}}
@@ -346,12 +392,14 @@ def _save_review(root, binding, result):
 
 
 def _publish(db, args):
+    active = _active_names()
     title = _check_text(args["project_title"]).strip()
     if not title:
         raise ValueError("缺少项目名称")
     docs = _documents(db)
     if not all(docs.values()):
-        raise ValueError("三件都有已保存章节后才能发布")
+        missing = "、".join(active[r] for r, ch in docs.items() if not ch)
+        raise ValueError(f"需先保存全部文档章节后才能发布（缺少：{missing}）")
     db.commit()  # Long PDF, verifier and Word operations may run concurrently with editing.
     root = _folder()
     manifest_path = os.environ.get("DSH_BID_MANIFEST")
@@ -365,19 +413,34 @@ def _publish(db, args):
     dest=base/version
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         stage=Path(tmp)/"package"
-        if not dest.exists():
-            stage.mkdir()
-            for role in NAMES:
-                try:
-                    _render(role,docs[role],stage/(NAMES[role]+".docx"),title)
-                except (KeyError,ValueError,IndexError,TypeError) as exc:
-                    raise ValueError(f"{role} 出稿失败：{exc}") from exc
-        result = _review_release(manifest, docs, root, title)
-        review_id = _save_review(root, binding, result)
-        if not result["passed"]:
-            brief = _show_findings({"review_id": review_id, "limit": 6})
-            raise ValueError("核验未通过，三件尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
-                             + _encode(brief))
+        if _is_semi_finished():
+            result = _review_release(manifest, docs, root, title)
+            review_id = _save_review(root, binding, result)
+            if not result["passed"]:
+                brief = _show_findings({"review_id": review_id, "limit": 12})
+                raise ValueError("核验未通过，文档尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
+                                 + _encode(brief))
+            if not dest.exists():
+                stage.mkdir()
+                for role in active:
+                    try:
+                        _render(role,docs[role],stage/(active[role]+".docx"),title,names=active)
+                    except (KeyError,ValueError,IndexError,TypeError) as exc:
+                        raise ValueError(f"{role} 出稿失败：{exc}") from exc
+        else:
+            if not dest.exists():
+                stage.mkdir()
+                for role in active:
+                    try:
+                        _render(role,docs[role],stage/(active[role]+".docx"),title,names=active)
+                    except (KeyError,ValueError,IndexError,TypeError) as exc:
+                        raise ValueError(f"{role} 出稿失败：{exc}") from exc
+            result = _review_release(manifest, docs, root, title)
+            review_id = _save_review(root, binding, result)
+            if not result["passed"]:
+                brief = _show_findings({"review_id": review_id, "limit": 6})
+                raise ValueError("核验未通过，文档尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
+                                 + _encode(brief))
         db.execute("BEGIN IMMEDIATE")
         if docs != _documents(db) or binding["manifest_sha256"] != hashlib.sha256(manifest.read_bytes()).hexdigest():
             raise ValueError("审查期间草稿或来源已改变，请重新发布当前稿")
@@ -391,7 +454,7 @@ def _publish(db, args):
     if (receipt.get("binding") != binding or receipt.get("version") != version
             or recorded["binding"] != binding or not recorded["review"]["passed"]
             or any(receipt["files"].get(name + ".docx") != hashlib.sha256((dest / (name + ".docx")).read_bytes()).hexdigest()
-                   for name in NAMES.values())):
+                   for name in active.values())):
         raise ValueError("发布回执完整性校验失败")
     return receipt
 
@@ -399,13 +462,14 @@ def _publish(db, args):
 def call(name,args):
     if name=="draft_review_findings":
         return [{"type":"text","text":_encode(_show_findings(args))}]
+    active = _active_names()
     db=sqlite3.connect(_folder()/"draft.sqlite",timeout=120)
     try:
         db.execute("CREATE TABLE IF NOT EXISTS chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,PRIMARY KEY(role,key))")
         db.execute("BEGIN IMMEDIATE")
         role=args.get("doc")
-        if role is not None and role not in NAMES:
-            raise ValueError("doc 应为 bid/issues/appendix")
+        if role is not None and role not in active:
+            raise ValueError("doc 应为 " + "/".join(active))
         if name=="draft_write":
             key=args["key"]
             if not KEY.fullmatch(key) or not args["blocks"] or not isinstance(args["order"],int):

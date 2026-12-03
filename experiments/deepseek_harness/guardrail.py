@@ -1,0 +1,447 @@
+"""Zero-cost deterministic semi-finished business guardrail for draft_publish."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+
+GUARDRAIL_VERSION = "semi-finished-guardrail.v1"
+
+_REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
+_SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:尚不|暂不|并不|未|未能|不能|无法|不可|不得|切勿|严禁|禁止|是否|能否|有待|须经|待经办|待核|若|如|假定|假设|否则|尚不足以|暂不足以)"
+)
+
+# High-risk overreach patterns (business semi-finished contract)
+_OVERREACH_QUAL_PATTERNS = (
+    (re.compile(r"满足[（(]远超[）)]"), "禁止使用“满足（远超）”等未证实的资格结论，请改写为候选清单与待核状态。"),
+    (re.compile(r"远超.{0,12}(?:资格|评分|满分|要求)"), "禁止宣称材料“远超资格/满分要求”，请仅列候选与原件缺口。"),
+    (re.compile(r"(?:硬性条件|资格条件|业绩要求|资格要求|项目经理资格).{0,10}(?:已稳固满足|已完全满足|均已满足)"),
+     "禁止总括宣称资格/硬性条件已稳固或完全满足，请逐项区分已核基本事实与待补项。"),
+    (re.compile(r"(?:^|[，。；：、\s])(?:已|可)?满足[“\"「]?至少\s*\d+\s*[个项].{0,10}资格"),
+     "禁止在未完成原件逐项核验前宣称满足业绩资格门槛，请标明候选套包、缺页状态并留待经办核验。"),
+)
+
+_OVERREACH_SCORE_PATTERNS = (
+    (re.compile(r"(?:现有|已附|本册|上述|这批|该)\s*\d+\s*[项个套组份].{0,14}(?:足以满足|足够|可拿满|稳拿).{0,10}满分"),
+     "禁止宣称现有候选数量“已足以满足满分”，请改为列明招标满分口径与各候选当前缺页，交经办核算。"),
+    (re.compile(r"(?:稳妥(?:可得|计|拿|得)?|预计(?:可得|可获|得|支撑)?|可(?:自主)?支撑|已支撑)\s*(?:约\s*)?(?!0(?:\.0+)?\s*分)\d+(?:\.\d+)?\s*分"),
+     "半成品禁止预估或宣称“稳妥可得/预计/可支撑 X 分”，请保留招标分值规则并将本公司得分留待经办核算。"),
+    (re.compile(r"(?:商务部分|技术部分|人员资质|企业业绩).{0,24}(?:合计|约)\s*(?!0(?:\.0+)?\s*分)\d+(?:\.\d+)?\s*分.{0,12}(?:可由现有材料支撑|可支撑|稳妥)"),
+     "禁止汇总宣称“合计/约 X 分可由现有材料支撑”，请改为列出缺口（如社保/盖章/签章页/发票）并留待核算。"),
+)
+
+_SELF_SCORE_COL_RE = re.compile(r"自评|自我评分|预估(?:得分|分)?|拟得分|预计得分")
+_PENDING_SCORE_CELL_RE = re.compile(
+    r"待核算|待经办|待定|待决策|待补|待编|待报价|待确认|待评委|不预估|不计分|暂不计|暂缓|留空|0\s*分?[（(]待|^\s*[-—/]*\s*$"
+)
+_BARE_SCORE_CLAIM_RE = re.compile(
+    r"^\s*\d+(?:\.\d+)?\s*(?:分)?\s*(?:[（(](?:满分|上限|待核实|目标)[^）)]*[）)])?\s*$"
+    r"|(?:约|预计|稳妥)\s*\d+(?:\.\d+)?\s*分"
+    r"|\d+\s*分目标"
+    r"|^\s*已承诺\s*$"
+)
+
+_QUAL_STATUS_COL_RE = re.compile(r"^(?:状态|结论|自检结论|核验结论|满足性)$")
+_QUAL_SENSITIVE_ROW_RE = re.compile(r"业绩|项目经理|负责人|财务|审计|信誉|信用中国|信用记录|失信|严重违法|截图|授权|制造|代理|承诺|保证金|社保|劳动合同|检测报告")
+_BARE_QUAL_PASS_RE = re.compile(r"^\s*(?:满足|已具备|合格|完全满足|已满足|已声明|已承诺|符合)\s*(?:[（(][^待核补签]*[）)])?\s*$")
+
+_UNILATERAL_MANUFACTURER_RE = re.compile(r"(?:拟以|作为)制造商身份响应")
+_SIMULTANEOUS_SATISFY_RE = re.compile(r"(?:两项|两者)同时满足|按[“\"「][^”\"」]{2,30}[”\"」]同时满足两者")
+_FIRST_BATCH_COMMIT_RE = re.compile(
+    r"(?:保证并承诺|完全响应|本册按|交付|交货|签订之日起).{0,24}(?:首批|余批).{0,16}\d+\s*[周天日]"
+    r"|\d+\s*[周天日]\s*[（(]\s*(?:首批|余批)"
+    r"|(?:首批|余批)\s*(?:\d+\s*[路台套批个项])?\s*\d+\s*[周天日]"
+)
+_NOTICE_DEADLINE_RE = re.compile(r"通知后\s*(\d+)\s*([周天日])内?")
+
+
+def _norm(text: str | None) -> str:
+    return unicodedata.normalize("NFKC", text or "").strip()
+
+
+def _compact(text: str | None) -> str:
+    return re.sub(r"[\s《》〈〉「」『』“”\"'（）()【】\[\]、，。；：:.,\-_/]+", "", _norm(text)).casefold()
+
+
+def _has_negation_before(text: str, start: int) -> bool:
+    window = text[max(0, start - 16):start]
+    return bool(_NEGATION_PREFIX_RE.search(window))
+
+
+def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
+    """Yield (doc, key, location, text, context) for every text paragraph and table cell."""
+    for doc, chapters in docs.items():
+        for key, blocks in chapters:
+            for b_idx, block in enumerate(blocks, 1):
+                btype = block["type"]
+                if btype in {"title", "heading", "p"}:
+                    yield doc, key, f"block:{b_idx}", block.get("text", ""), {"type": btype, "block": block}
+                elif btype in {"evidence", "group", "issued_form"} and block.get("caption"):
+                    yield doc, key, f"block:{b_idx}:caption", block.get("caption", ""), {"type": btype, "block": block}
+                elif btype == "table":
+                    rows = block.get("rows", [])
+                    headers = rows[0] if rows else []
+                    for r_idx, row in enumerate(rows, 1):
+                        for c_idx, cell in enumerate(row, 1):
+                            yield doc, key, f"block:{b_idx}:row:{r_idx}:col:{c_idx}", cell or "", {
+                                "type": "table_cell",
+                                "headers": headers,
+                                "row_index": r_idx,
+                                "col_index": c_idx,
+                                "row": row,
+                            }
+                elif btype == "source_table":
+                    for fill in block.get("fills", []):
+                        if len(fill) == 3:
+                            r0, c0, val = fill
+                            yield doc, key, f"block:{b_idx}:fill:{r0 + 1}:{c0 + 1}", val or "", {
+                                "type": "source_fill",
+                                "row_index": r0 + 1,
+                                "col_index": c0 + 1,
+                            }
+
+
+def _check_toc_and_bookmarks(docs: dict, findings: list[dict]):
+    bid_chapters = docs.get("bid", [])
+    has_toc = any(b.get("type") == "toc" for _, blocks in bid_chapters for b in blocks)
+    if not has_toc:
+        first_key = bid_chapters[0][0] if bid_chapters else "toc"
+        findings.append({
+            "doc": "bid",
+            "key": first_key,
+            "location": "document",
+            "rule": "toc_required",
+            "issue": "《投标文件》缺少可刷新的 Word 目录域（type=\"toc\"）。",
+            "action": "在封面章节之后添加目录章节，并在 blocks 中加入 {\"type\": \"toc\"}。",
+        })
+
+    for doc, chapters in docs.items():
+        anchors = set()
+        for key, blocks in chapters:
+            if key in anchors:
+                findings.append({
+                    "doc": doc, "key": key, "location": "chapter", "rule": "duplicate_anchor",
+                    "issue": f"书签重名：{key}。", "action": "使用唯一章节 key 与 block anchor。",
+                })
+            anchors.add(key)
+            for b_idx, block in enumerate(blocks, 1):
+                anc = block.get("anchor")
+                if anc and anc != key:
+                    if anc in anchors:
+                        findings.append({
+                            "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "duplicate_anchor",
+                            "issue": f"书签重名：{anc}。", "action": "为该块设置唯一的 anchor 名称。",
+                        })
+                    anchors.add(anc)
+
+        for _, key, loc, text, _ in _iter_doc_texts({doc: chapters}):
+            for m in _REF_RE.finditer(text):
+                target = m.group(1)
+                if target not in anchors:
+                    findings.append({
+                        "doc": doc, "key": key, "location": loc, "rule": "dangling_pageref",
+                        "issue": f"页码引用 [[page:{target}]] 在本文档中找不到对应章节或书签。",
+                        "action": f"修正书签名或在目标块补充 anchor=\"{target}\"。",
+                    })
+
+
+def _check_performance_sequence(docs: dict, findings: list[dict]):
+    """Verify 1-to-1 correspondence between performance summary table rows and numbered detail cards."""
+    summary_rows: dict[int, tuple[str, str, str]] = {}  # seq -> (title, key, loc)
+    detail_rows: dict[int, tuple[str, str, str]] = {}
+
+    for key, blocks in docs.get("bid", []):
+        pending_seq: int | None = None
+        for b_idx, block in enumerate(blocks, 1):
+            btype = block["type"]
+            if btype in {"p", "heading"}:
+                txt = _norm(block.get("text", ""))
+                if m := _SEQ_HEAD_RE.match(txt):
+                    pending_seq = int(m.group(1))
+                elif not txt:
+                    continue
+                else:
+                    # Also handle "序号1：项目名" inline or reset pending if unrelated long heading
+                    if len(txt) > 30:
+                        pending_seq = None
+            elif btype == "table":
+                rows = block.get("rows", [])
+                if not rows:
+                    continue
+                header_line = " ".join(_norm(c) for c in rows[0])
+                # Case A: Summary table with 序号 + 业绩/项目名称
+                seq_col = next((i for i, c in enumerate(rows[0]) if "序号" in _norm(c)), None)
+                name_col = next((i for i, c in enumerate(rows[0])
+                                 if any(k in _norm(c) for k in ("业绩项目名称", "类似业绩", "项目名称", "业绩名称"))), None)
+                if len(rows) >= 2 and seq_col is not None and name_col is not None and len(rows[0]) >= 3 and ("业绩" in header_line or "发包人" in header_line or "业主" in header_line):
+                    for r_idx, row in enumerate(rows[1:], 2):
+                        s_raw = _norm(row[seq_col]) if seq_col < len(row) else ""
+                        n_raw = _norm(row[name_col]) if name_col < len(row) else ""
+                        if s_raw.isdigit() and n_raw:
+                            summary_rows[int(s_raw)] = (n_raw, key, f"block:{b_idx}:row:{r_idx}")
+                    pending_seq = None
+                    continue
+
+                # Case B: Key-value detail card following "序号N："
+                if pending_seq is not None and len(rows[0]) == 2:
+                    proj_name = None
+                    for row in rows:
+                        if "项目名称" in _norm(row[0]):
+                            proj_name = _norm(row[1])
+                            break
+                    if proj_name:
+                        detail_rows[pending_seq] = (proj_name, key, f"block:{b_idx}")
+                    pending_seq = None
+
+    for seq in sorted(set(summary_rows) & set(detail_rows)):
+        sum_name, sum_key, sum_loc = summary_rows[seq]
+        det_name, det_key, det_loc = detail_rows[seq]
+        cs, cd = _compact(sum_name), _compact(det_name)
+        if not cs or not cd:
+            continue
+        if cs != cd and cs not in cd and cd not in cs:
+            findings.append({
+                "doc": "bid",
+                "key": det_key,
+                "location": det_loc,
+                "rule": "performance_sequence_mismatch",
+                "issue": f"业绩汇总表与详表序号 {seq} 指向不同项目：汇总表（{sum_key} {sum_loc}）为“{sum_name}”，详表为“{det_name}”。",
+                "action": f"将详表序号 {seq} 与汇总表序号 {seq} 对齐为同一项目，保持编号一一对应。",
+            })
+
+
+def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, findings: list[dict]):
+    for doc, key, loc, raw_text, ctx in _iter_doc_texts(docs):
+        text = _norm(raw_text)
+        if not text:
+            continue
+
+        # 1. Qualification overreach phrases
+        for pat, msg in _OVERREACH_QUAL_PATTERNS:
+            for m in pat.finditer(text):
+                if not _has_negation_before(text, m.start()):
+                    findings.append({
+                        "doc": doc, "key": key, "location": loc, "rule": "overreach_qualification",
+                        "matched": m.group(0), "issue": msg,
+                        "action": "改为客观陈述已挂载候选与缺页情况，删除未经核验的资格满足结论。",
+                    })
+                    break
+
+        # 2. Score overreach phrases
+        for pat, msg in _OVERREACH_SCORE_PATTERNS:
+            for m in pat.finditer(text):
+                if not _has_negation_before(text, m.start()):
+                    findings.append({
+                        "doc": doc, "key": key, "location": loc, "rule": "overreach_score",
+                        "matched": m.group(0), "issue": msg,
+                        "action": "删除自估分数与满分断言，仅保留招标评分规则并将本公司得分标为【待经办核算】。",
+                    })
+                    break
+
+        # 3. Table-cell specialized checks (self-score column & sensitive qualification status column)
+        if ctx.get("type") == "table_cell" and ctx["row_index"] > 1:
+            headers = [_norm(h) for h in ctx.get("headers", [])]
+            c_idx = ctx["col_index"] - 1
+            col_header = headers[c_idx] if 0 <= c_idx < len(headers) else ""
+            row_text = " ".join(_norm(c) for c in ctx.get("row", []))
+
+            if _SELF_SCORE_COL_RE.search(col_header):
+                if not _PENDING_SCORE_CELL_RE.search(text) and _BARE_SCORE_CLAIM_RE.search(text):
+                    findings.append({
+                        "doc": doc, "key": key, "location": loc, "rule": "overreach_self_score_cell",
+                        "matched": text[:60],
+                        "issue": f"自评/预估列（“{col_header}”）写入了确定或预估分值“{text[:40]}”，违反半成品不替人算分原则。",
+                        "action": "将该自评单元格改为“【待经办核算】”（或“待报价/待决策/待编”），不在稿中预填得分。",
+                    })
+
+            if _QUAL_STATUS_COL_RE.match(col_header) and _QUAL_SENSITIVE_ROW_RE.search(row_text):
+                if _BARE_QUAL_PASS_RE.match(text):
+                    findings.append({
+                        "doc": doc, "key": key, "location": loc, "rule": "overreach_qual_status_cell",
+                        "matched": text[:40],
+                        "issue": f"资格/评审自检表敏感项的状态栏直接填写了“{text}”，未体现待补件/待签章/待经办确认状态。",
+                        "action": "改为具体现状（如“候选在册，缺签章页/待经办核验”或“文本在册，待签章”），不得直接标“满足/已具备”。",
+                    })
+
+        # 4. Unilateral conflict resolution / unapproved manufacturer identity / fabricated notice deadline
+        if doc == "bid" and _UNILATERAL_MANUFACTURER_RE.search(text) and "制造商" not in auth_compact:
+            if not _has_negation_before(text, _UNILATERAL_MANUFACTURER_RE.search(text).start()):
+                findings.append({
+                    "doc": doc, "key": key, "location": loc, "rule": "unapproved_identity",
+                    "matched": _UNILATERAL_MANUFACTURER_RE.search(text).group(0),
+                    "issue": "缺少公司本次明确决定时，不得仅凭营业执照经营范围宣称“拟以制造商身份响应”。",
+                    "action": "改为“【待经办确认：以制造商还是代理商身份响应】”，并在待办清单列为 P0 决策项。",
+                })
+
+        if _SIMULTANEOUS_SATISFY_RE.search(text) and "能否同时满足" not in text and "是否同时满足" not in text:
+            m = _SIMULTANEOUS_SATISFY_RE.search(text)
+            if not _has_negation_before(text, m.start()):
+                findings.append({
+                    "doc": doc, "key": key, "location": loc, "rule": "unilateral_conflict_resolution",
+                    "matched": m.group(0),
+                    "issue": "招标条款存在冲突时，禁止自行宣称“两项同时满足”，须保留原文分歧并提请澄清。",
+                    "action": "将冲突条款正文响应改为【待采购人澄清后经办确认】，并在待办清单列明冲突原件物理页与澄清问句。",
+                })
+
+        if doc == "bid" and _FIRST_BATCH_COMMIT_RE.search(text):
+            m = _FIRST_BATCH_COMMIT_RE.search(text)
+            if "首批" not in tender_compact and "首批" not in auth_compact and not _has_negation_before(text, m.start()):
+                findings.append({
+                    "doc": doc, "key": key, "location": loc, "rule": "unapproved_delivery_commitment",
+                    "matched": m.group(0),
+                    "issue": "采购原件未写明“首批”交付划分且无公司授权决定，禁止在响应函/报价表/响应表中对外承诺首批交付时限。",
+                    "action": "保留招标两处原文物理页与口径冲突提示，交付期填位改标【待澄清后经办填写】。",
+                })
+
+        if doc == "bid" and (m := _NOTICE_DEADLINE_RE.search(text)):
+            phrase = _compact(m.group(0))
+            if phrase not in tender_compact and phrase not in auth_compact and not _has_negation_before(text, m.start()):
+                findings.append({
+                    "doc": doc, "key": key, "location": loc, "rule": "unapproved_delivery_commitment",
+                    "matched": m.group(0),
+                    "issue": f"采购原件未出现“{m.group(0)}”的起算约定且无公司决定，禁止擅自新增交付时限承诺。",
+                    "action": "删除自行拟定的通知起算时限，改为引用原件分批要求并标【待澄清后确认】。",
+                })
+
+
+def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict]):
+    if loaded_knowledge is None:
+        return
+    pkg_idx = loaded_knowledge.package_index
+    mounted_groups: list[str] = []
+    used_issued_forms: set[str] = set()
+
+    for doc, chapters in docs.items():
+        for key, blocks in chapters:
+            for b_idx, block in enumerate(blocks, 1):
+                btype = block["type"]
+                if btype == "group":
+                    gid = block["group_id"]
+                    if gid not in loaded_knowledge.groups:
+                        findings.append({
+                            "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
+                            "issue": f"引用了冻结清单中不存在的资料组 {gid}。", "action": "仅引用已冻结档案中的 group_id。",
+                        })
+                    elif doc == "bid":
+                        mounted_groups.append(gid)
+                elif btype == "evidence":
+                    eid = block["evidence_id"]
+                    if eid not in loaded_knowledge.evidence:
+                        findings.append({
+                            "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
+                            "issue": f"引用了冻结清单中不存在的公司原件 {eid}。", "action": "仅引用已冻结档案中的 evidence_id。",
+                        })
+                elif btype == "issued_form":
+                    sid = block["source_id"]
+                    if sid not in loaded_knowledge.docx_rows:
+                        findings.append({
+                            "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
+                            "issue": f"引用了不存在的官方随附 DOCX {sid}。", "action": "核对 bid_sources_list 返回的 source_id。",
+                        })
+                    else:
+                        used_issued_forms.add(sid)
+
+    # Check mounted evidence critical known gaps are surfaced in issues (待办与风险清单)
+    issues_text = "\n".join(text for _, _, _, text, _ in _iter_doc_texts({"issues": docs.get("issues", [])}))
+    issues_compact = _compact(issues_text)
+    if not issues_compact:
+        findings.append({
+            "doc": "issues", "key": "todo", "location": "document", "rule": "empty_checklist",
+            "issue": "《待办与风险清单》缺少实质经办事项内容。",
+            "action": "按 P0/P1/P2/P3 列出报价、签章、人选、缺页及招标条款冲突事项。",
+        })
+        return
+
+    missing_stamp_groups = []
+    missing_audit_groups = []
+    missing_ss_groups = []
+    for gid in dict.fromkeys(mounted_groups):
+        card = pkg_idx.cards.get(gid)
+        if not card:
+            continue
+        if card["kind"] == "performance" and not card["page_roles"].get("has_contract_stamp"):
+            missing_stamp_groups.append(gid)
+        elif card["kind"] == "financial_audit" and card.get("known_gaps"):
+            missing_audit_groups.append(gid)
+        elif card["kind"] == "personnel" and not card.get("has_recent_social_security"):
+            missing_ss_groups.append(gid)
+
+    first_issue_key = docs["issues"][0][0] if docs.get("issues") else "todo"
+    if missing_stamp_groups and not any(k in issues_compact for k in ("签章页", "签署页", "合同签章", "合同签署")):
+        findings.append({
+            "doc": "issues", "key": first_issue_key, "location": "document", "rule": "missing_gap_in_checklist",
+            "issue": f"主稿挂载的业绩组（{', '.join(missing_stamp_groups[:6])}）缺少合同签章页，但《待办与风险清单》未列补扫合同签章页事项。",
+            "action": "在《待办与风险清单》中明确列出须从合同正本补扫签章页的业绩清单。",
+        })
+    if missing_audit_groups and not any(k in issues_compact for k in ("附注", "执业证书", "审计机构", "审计单位")):
+        findings.append({
+            "doc": "issues", "key": first_issue_key, "location": "document", "rule": "missing_gap_in_checklist",
+            "issue": f"主稿挂载的财务审计组（{', '.join(missing_audit_groups[:4])}）存在缺页（附注/审计机构证照），但《待办与风险清单》未提示核补。",
+            "action": "在《待办与风险清单》中明确提示核查并补齐财务报表附注及审计机构证照。",
+        })
+    if missing_ss_groups and "社保" not in issues_compact:
+        findings.append({
+            "doc": "issues", "key": first_issue_key, "location": "document", "rule": "missing_gap_in_checklist",
+            "issue": f"主稿挂载的人员组（{', '.join(missing_ss_groups[:6])}）缺少社保缴纳证明，但《待办与风险清单》未列补交社保事项。",
+            "action": "在《待办与风险清单》中明确列出拟投入人员近 6 个月社保及劳动合同补件事项。",
+        })
+
+    # Conciseness sanity bound (avoid 60-page noisy dump)
+    if len(issues_text) > 45_000:
+        findings.append({
+            "doc": "issues", "key": first_issue_key, "location": "document", "rule": "checklist_bloated",
+            "issue": f"《待办与风险清单》正文达 {len(issues_text)} 字，过于冗长不利于经办人快速接手。",
+            "action": "按 P0/P1/P2/P3 合并同类待办，控制在精简可读的 3～8 页内。",
+        })
+
+
+def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
+    """Run deterministic zero-cost guardrail checks on semi-finished business docs."""
+    loaded_knowledge = None
+    tender_compact = ""
+    auth_compact = ""
+    try:
+        if __package__:
+            from . import knowledge
+        else:
+            import knowledge
+        loaded_knowledge = knowledge._knowledge()
+        tender_compact = _compact("\n".join(loaded_knowledge._page_texts))
+        auth_compact = _compact("\n".join(a.get("statement", "") for a in loaded_knowledge.authorizations))
+    except Exception:
+        loaded_knowledge = None
+
+    findings: list[dict] = []
+    _check_toc_and_bookmarks(docs, findings)
+    _check_performance_sequence(docs, findings)
+    _check_overreach(docs, tender_compact, auth_compact, findings)
+    _check_evidence_and_gaps(docs, loaded_knowledge, findings)
+
+    # Deduplicate identical (doc, key, location, rule) findings
+    deduped = []
+    seen = set()
+    for item in findings:
+        sig = (item.get("doc"), item.get("key"), item.get("location"), item.get("rule"))
+        if sig not in seen:
+            seen.add(sig)
+            deduped.append(item)
+
+    units_by_doc = {role: sum(len(blocks) for _, blocks in chapters) for role, chapters in docs.items()}
+    return {
+        "passed": not deduped,
+        "version": GUARDRAIL_VERSION,
+        "mode": "semi_finished",
+        "costs": {
+            "new_requests": 0,
+            "new_known_estimated_usd_peak_upper": "0",
+            "engine": "deterministic_local",
+        },
+        "coverage": {
+            "by_doc": units_by_doc,
+            "total_blocks": sum(units_by_doc.values()),
+        },
+        "findings": deduped,
+    }

@@ -14,7 +14,17 @@ from pathlib import Path
 import pypdfium2 as pdfium
 from pypdf import PdfReader
 
-from draft import NAMES
+from draft import NAMES, SEMI_FINISHED_NAMES, _active_names
+
+
+def _role_filename(published, role):
+    files = published.get("files", {})
+    for mapping in (SEMI_FINISHED_NAMES, NAMES):
+        if role in mapping:
+            candidate = mapping[role] + ".docx"
+            if candidate in files:
+                return candidate
+    raise ValueError(f"发布回执中未包含文档角色：{role}")
 
 
 def _hash(path):
@@ -87,7 +97,7 @@ def ensure(root, version, role):
         raise ValueError("发布编号或文档角色无效")
     release = root.resolve() / "releases" / version
     published = json.loads((release / "receipt.json").read_bytes())
-    source = release / (NAMES[role] + ".docx")
+    source = release / _role_filename(published, role)
     source_hash = _hash(source)
     if published["version"] != version or published["files"][source.name] != source_hash:
         raise ValueError("发布原件哈希不一致")
@@ -110,7 +120,7 @@ def ensure(root, version, role):
 def tool_specs():
     return [{"name":"draft_preview","description":"查看已发布版本某一份 Word 的 WPS 实页。view=summary 取页数，text/image 按物理页抽查。",
              "inputSchema":{"type":"object","properties":{"version":{"type":"string"},
-                 "doc":{"type":"string","enum":list(NAMES)},"view":{"type":"string","enum":["summary","text","image"]},
+                 "doc":{"type":"string","enum":list(_active_names())},"view":{"type":"string","enum":["summary","text","image"]},
                  "page":{"type":"integer","minimum":1}},"required":["version","doc"],"additionalProperties":False}}]
 
 
@@ -141,5 +151,11 @@ if __name__=="__main__":
     parser.add_argument("root",type=Path)
     parser.add_argument("version")
     args=parser.parse_args()
+    release = args.root.resolve() / "releases" / args.version
+    published = json.loads((release / "receipt.json").read_bytes())
     for role in NAMES:
+        try:
+            _role_filename(published, role)
+        except ValueError:
+            continue
         print(ensure(args.root.resolve(),args.version,role),flush=True)

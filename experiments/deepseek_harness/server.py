@@ -11,9 +11,10 @@ import draft
 import preview
 
 
-def run(manifest, output):
+def run(manifest, output, mode="semi-finished"):
     os.environ["DSH_BID_MANIFEST"]=str(manifest.resolve(strict=True))
     os.environ["DSH_BID_OUTPUT"]=str(output.resolve())
+    os.environ["DSH_BID_PUBLISH_MODE"]="semi_finished" if mode == "semi-finished" else "legacy"
     output.mkdir(exist_ok=True,parents=True)
     import knowledge
     tools = {spec["name"]:(module,spec) for module in (knowledge,draft,preview) for spec in module.tool_specs()}
@@ -69,7 +70,8 @@ if __name__=="__main__":
     cli=argparse.ArgumentParser()
     cli.add_argument("--manifest",type=Path,default=os.environ.get("DSH_BID_MANIFEST"))
     cli.add_argument("--output",type=Path,default=os.environ.get("DSH_BID_OUTPUT"))
+    cli.add_argument("--mode",choices=("semi-finished","legacy"),default="semi-finished")
     args=cli.parse_args()
     if not args.manifest or not args.output:
         cli.error("provide manifest and output")
-    run(args.manifest,args.output)
+    run(args.manifest,args.output,mode=args.mode)

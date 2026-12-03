@@ -28,7 +28,10 @@ class EvidenceError(ValueError):
 
 _INT = {"type": "integer", "minimum": 0}
 _POS = {"type": "integer", "minimum": 1}
+_BOOL = {"type": "boolean"}
+_NUM = {"type": "number", "minimum": 0}
 _STRING = {"type": "string"}
+_STR_LIST = {"type": "array", "maxItems": 10, "items": _STRING}
 _PAGING = {"offset": _INT, "limit": {**_POS, "maximum": 25}}
 _CROP = {"type": "array", "minItems": 4, "maxItems": 4,
          "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -65,6 +68,19 @@ def tool_specs() -> list[dict]:
           "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
         ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
+        ("bid_company_archive_summary", "查看冻结公司档案库总体规模、分类数量、含合同签章页/发票/验收单的业绩统计及示范库范围说明。",
+         {}, ()),
+        ("bid_company_search_performances", "按年份、金额、必备证明页（合同签章页/发票/验收单/中标通知书）硬过滤并结合关键词混合排序检索公司业绩套包（适配千份级档案库），返回套包卡片、页角色映射与已知缺口。",
+         {"query": _STRING, "min_year": _INT, "max_year": _INT, "min_amount_wan": _NUM,
+          "require_contract_stamp": _BOOL, "require_invoice": _BOOL,
+          "require_acceptance": _BOOL, "require_award_notice": _BOOL,
+          "only_verified": _BOOL, **_PAGING}, ()),
+        ("bid_company_search_personnel", "按证书关键词、职称、CP等级、劳动合同、社保及历史项目经理经历检索公司业务人员套包（适配几十人以上档案库），返回人员档案卡与已知缺口。",
+         {"query": _STRING, "cert_keywords": _STR_LIST,
+          "min_title": _enum("初级", "中级", "高级", "正高"),
+          "min_cp_level": _enum("CP1", "CP2", "CP3", "CP4"),
+          "require_social_security": _BOOL, "require_labor_contract": _BOOL,
+          "only_pm_attested": _BOOL, **_PAGING}, ()),
     ]
     return [{"name": name, "description": description,
              "inputSchema": {"type": "object", "properties": properties, "required": list(required),
@@ -248,6 +264,15 @@ class Knowledge:
                     raise EvidenceError("本次项目办理决定与冻结原始输入不一致。")
                 self.authorizations = decisions
             self.ocr = _json_bytes(manifest["ocr"]) if manifest.get("ocr") else []
+            verified_cards = {}
+            if manifest.get("verified_cards"):
+                vc_raw = _json_bytes(manifest["verified_cards"])
+                verified_cards = vc_raw.get("cards", vc_raw) if isinstance(vc_raw, dict) else {}
+            if __package__:
+                from .package_index import PackageIndex
+            else:
+                from package_index import PackageIndex
+            self.package_index = PackageIndex(self.groups, self.evidence, self.ocr, verified_cards)
             self.pdf = _bytes(self.pdf_row)
             self.docx_bytes = {key: _bytes(row) for key, row in self.docx_rows.items()}
             self.docx_blocks = {key: self._docx_blocks(data) for key, data in self.docx_bytes.items()}
@@ -503,6 +528,15 @@ class Knowledge:
             result["fixed_company"] = _public(self.company, "name", "source_refs")
         return result
 
+    def _archive_summary(self):
+        return self.package_index.summary()
+
+    def _search_performances(self, **kwargs):
+        return self.package_index.search_performances(**kwargs)
+
+    def _search_personnel(self, **kwargs):
+        return self.package_index.search_personnel(**kwargs)
+
     def _company_evidence(self, evidence_id, view="both", crop=None, text_offset=0, limit=None):
         row = _fetch(self.evidence, evidence_id, "公司原件")
         header = self._evidence_header(row)
@@ -555,6 +589,18 @@ def evidence_group(group_id: str) -> list[dict]:
     return _knowledge().evidence_group(group_id)
 
 
+def package_index():
+    return _knowledge().package_index
+
+
+def authorizations() -> list[dict]:
+    return list(_knowledge().authorizations)
+
+
+def docx_source_ids() -> list[str]:
+    return list(_knowledge().docx_rows.keys())
+
+
 def _validate(args, schema):
     properties = schema["properties"]
     if not isinstance(args, dict) or not set(args).issubset(properties) or not set(schema["required"]).issubset(args):
@@ -564,10 +610,19 @@ def _validate(args, schema):
         valid = False
         if rule["type"] == "string":
             valid = isinstance(value, str) and len(value) <= 200 and ("enum" not in rule or value in rule["enum"])
-        if rule["type"] == "integer":
+        elif rule["type"] == "integer":
             valid = type(value) is int and rule["minimum"] <= value <= rule.get("maximum", 10_000_000)
-        if rule["type"] == "array":
-            valid = isinstance(value, list) and len(value) == 4 and all(type(v) in {int, float} and 0 <= v <= 1 for v in value)
+        elif rule["type"] == "number":
+            valid = type(value) in {int, float} and rule.get("minimum", -1e12) <= value <= rule.get("maximum", 1e12)
+        elif rule["type"] == "boolean":
+            valid = type(value) is bool
+        elif rule["type"] == "array":
+            item_type = rule.get("items", {}).get("type")
+            if item_type == "string":
+                valid = (isinstance(value, list) and len(value) <= rule.get("maxItems", 20)
+                         and all(isinstance(v, str) and 1 <= len(v.strip()) <= 80 for v in value))
+            else:
+                valid = isinstance(value, list) and len(value) == 4 and all(type(v) in {int, float} and 0 <= v <= 1 for v in value)
         if not valid:
             raise EvidenceError(f"参数 {key} 超出允许范围。")
 
@@ -583,7 +638,10 @@ def call(name: str, args: dict) -> list[dict]:
                    "bid_tender_page": knowledge._page_view, "bid_tender_docx": knowledge._docx_view,
                    "bid_company_search": knowledge._company_search, "bid_company_group": knowledge._company_group,
                    "bid_company_evidence": knowledge._company_evidence,
-                   "bid_company_facts": knowledge._company_facts}
+                   "bid_company_facts": knowledge._company_facts,
+                   "bid_company_archive_summary": knowledge._archive_summary,
+                   "bid_company_search_performances": knowledge._search_performances,
+                   "bid_company_search_personnel": knowledge._search_personnel}
         result = methods[name](**args)
         return result if name in {"bid_tender_page", "bid_company_evidence"} else [_text_block(result)]
     except EvidenceError as error:

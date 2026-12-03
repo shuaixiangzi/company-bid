@@ -1,19 +1,14 @@
-# DeepSeek Harness 商务稿对照实验
+# DeepSeek Harness 商务半成品原型
 
-本目录用官方 DeepSeek Harness SDK 在隔离会话中起草三份可编辑 Word。采购原件、公司事实、人工对照稿、费用账本和运行产物保存在 Git 以外的受控目录。实验与现有 N0～N6 执行器各自运行，使用同一批获准输入。
+本目录用官方 DeepSeek Harness 无头 SDK（`sdk-minimal`）搭配本地标准 MCP 工具，在隔离会话中起草商务半成品可编辑 Word。采购原件、公司事实、费用账本和运行产物保存在 Git 以外的受控目录。路线转向与技术规格见 [商务半成品 Agent 路线转向规格](../../docs/22-agent-semi-finished-business-pivot.md)。
 
-## 运行
+## 默认模式：商务半成品（`semi-finished`，两件交付＋零费用确定性轻护栏）
 
-1. 对采购原件和公共资料清单计算并核对 SHA-256。运行 `freeze_blind.py --help` 查看参数。冻结入口支持独立原生 PDF 和可选的发行 Word 附件，生成 Harness 清单、现流程 intake 与筛选回执。公司字段按事实来源逐项放行，可按来源剔除同标往期材料。
-2. 使用 [SDK 启动说明](runner/README.md) 创建新的隔离会话。评审人员单独保管人工稿和评分依据。`business-task.zh.md` 是通用的商务出稿任务。运行时用 `--enable-claim-review` 启用发布复核的官网凭据，OCR 凭据按需单独启用。
-3. 本地 stdio 服务由 `server.py --manifest <已冻结清单> --output <本次产物目录>` 启动。模型可按需检索原页、查看证据原图、分段保存和预览。图片使用 MCP 图像内容，官方 OCR 按需调用并另记历史与费用。已保存段落可按修订号续写。
-4. `draft_publish` 核验当前三件所有章节里的资格认定、实际或预计得分和确定履约期限，以冻结采购原件、公司事实和原图为依据。退回后可通过 `draft_review_findings` 按章节定位并修订。审查失败或稿件在审查期间发生变化时，草稿可从检查点继续。核验通过后，`releases/<版本>/receipt.json` 记录三件 Word 哈希、稿件与来源指纹以及独立核验回执编号。`claim-receipts/` 保存对应判定，`claim-review/` 保存受控的审查调用与逐项证据。同目录 `wps/<角色>/` 保存发布件的 WPS 刷新副本、PDF 和回执。宿主预热 WPS 使用 `preview.py <产物目录> <版本>`。
-5. 核对 SDK 与请求账本中的输入、缓存读取、输出、调用数和耗时。按调用发生时段换算估算额，OCR 另记。已生成部分和成功的 OCR 结果可以恢复，同题首次运行结论独立保留。
+1. **资料与冻结**：对采购原件和公共资料清单核对 SHA-256（`freeze_blind.py`）。`package_index.py` 将公司资料组织为面向千份业绩/几十名人员的**套包级结构化档案卡**（区分 `auto_indexed` 与 `human_verified`，显式记录页角色与已知缺口），通过 `bid_company_archive_summary`、`bid_company_search_performances`、`bid_company_search_personnel` 提供硬过滤＋混合排序检索。
+2. **任务与范围**：使用 [business-semi-finished.zh.md](business-semi-finished.zh.md)（商务优先、技术正文留空、四条禁止越权红线）。本地 MCP 默认以 `server.py --manifest <清单> --output <产物目录> --mode semi-finished` 启动。
+3. **零费用发布护栏**：`draft_publish` 调用 [guardrail.py](guardrail.py) 在本地 < 1 秒、\$0 成本执行确定性核验（强制可刷新 `toc` 目录域、书签页码完整、业绩汇总与详表序号 1-to-1 一致、禁止越权判资格/自评分/拍板冲突交期、已挂原件缺口同步至清单）。通过后原子发布 `投标文件.docx` 与 `待办与风险清单.docx` 及不可变回执 `releases/<版本>/receipt.json`，WPS 预览通过 `preview.py <产物目录> <版本>` 自动适配两件或三件回执。
+4. **遗留模式兼容**：原三件＋重型 AI 审查门禁（`claim_review.py`）已退出默认路径，仅在显式传 `server.py --mode legacy` 且启用 `--enable-claim-review` 时保留用于历史回溯与兼容测试。
 
-实际经办人已作决定时，可在冻结时提供 `--project-decisions` 和 `--project-decisions-sha256`。输入 JSON 的 `tender_sha256` 指向本次采购 PDF，`decisions` 中每项包含唯一的 `id` 与经办人原话 `statement`。冻结保留原始文件和哈希，原样提供给写手与复核方。无明确决定时可省略这两项。采购条款冲突仍须按原件或后续澄清处理。
+## 本地验收
 
-## 验收
-
-有同标人工定稿时，使用项目冻结的 16 项商务 A/B 量表，对照采购原件、人工稿和 WPS 实页。没有人工定稿时，在两条流程交稿前独立列出采购可核验要求，逐项记录满足、部分、缺失或无法核验，并单列错误认定的资格、履约与递交状态。比较时同时标明各臂收到的公共事实、来源、附件、已有 OCR、实际调用和公司仍须办理的事项。
-
-本地检查可运行 `python -m pytest experiments/deepseek_harness`。WPS 核验需要能在用户会话内实例化 KWPS 并向系统临时目录写文件的 Windows 进程。
+运行 `python -m pytest experiments/deepseek_harness`。WPS 实页导出需在用户会话内运行支持 `KWPS.Application` 的 Windows 进程。

@@ -14,16 +14,17 @@ $node = Join-Path $engine 'node-v24.23.0-win-x64/node.exe'
 $dsh = Join-Path $engine 'dsh-app/node_modules/@deepseek-ai/dsh/lib/bin.js'
 $key = (Resolve-Path .local/credentials/deepseek.key).Path
 $server = (Resolve-Path experiments/deepseek_harness/server.py).Path
-$prompt = (Resolve-Path experiments/deepseek_harness/business-task.zh.md).Path
+$prompt = (Resolve-Path experiments/deepseek_harness/business-semi-finished.zh.md).Path
 $manifest = Join-Path $base 'knowledge/manifest.private.local.json'
-$output = Join-Path $base 'jiuquan/authoring'
+$output = Join-Path $base 'jiuquan/semi-finished'
 
 & $python -B experiments/deepseek_harness/runner/run_sdk.py `
   --engine $engine --node $node --cli $dsh --key-file $key `
   --mcp-command $python --mcp-arg=-B --mcp-arg=$server `
   --mcp-arg=--manifest --mcp-arg=$manifest --mcp-arg=--output --mcp-arg=$output `
-  --mcp-namespace bid --enable-mcp-ocr --enable-claim-review `
-  --session-id jiuquan-first --effort low --prompt $prompt
+  --mcp-arg=--mode --mcp-arg=semi-finished `
+  --mcp-namespace bid --enable-mcp-ocr `
+  --session-id jiuquan-semi-v1 --effort low --prompt $prompt
 ```
 
 每个会话单独使用空工作区、运行配置和本地持久化目录。Shell、文件工具、会话日志上传及扩展上报均关闭。模型请求只允许官网 Messages 接口和当前 MCP 命名空间中的工具。图像通过官方适配器的内联方式发给模型。启用 `--enable-mcp-ocr` 时，本地 MCP 获得独立官网 OCR 的凭据文件路径。
