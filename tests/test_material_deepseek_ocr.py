@@ -280,3 +280,27 @@ def test_deadline_terminates_actual_stalled_child_without_network(monkeypatch):
         ocr._transport(b"image-bytes", "multipart/form-data", SECRET, 1)
     assert 0.9 <= time.monotonic() - start < 5
     assert len(children) == 1 and children[0].poll() is not None
+
+
+@pytest.mark.parametrize("operation,purpose,allowed", [
+    ("material_ocr", "rich_layout_recognition", False),
+    ("tender_ocr", "rich_layout_recognition", False),
+    ("semi_finished_tender_ocr", "text_recognition", False),
+    ("semi_finished_tender_ocr", "rich_layout_recognition", True),
+])
+def test_decorative_layout_policy_is_limited_to_semi_finished_rich_layout(operation, purpose, allowed):
+    from company_bid.material_ocr_quality import MaterialOCRQualityFailure
+
+    text = ("<｜ref｜>header<｜/ref｜><｜box｜>[[10,20,30,20]]<｜/box｜> 页眉\n"
+            "<｜ref｜>text<｜/ref｜><｜box｜>[[10,200,900,900]]<｜/box｜> 正文")
+    raw = {**payload(text), "purpose": purpose}
+    digest = "1" * 64
+    args = dict(width=100, height=100, image_sha256=digest, identity={"image_sha256": digest},
+                options=options(purpose=purpose), call_id="test", operation=operation)
+    if allowed:
+        recognized = ocr.parse_response(raw, **args)
+        assert recognized["text"] == "页眉\n正文"
+        assert recognized["layout_validation"]["findings"][0]["region_index"] == 0
+    else:
+        with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_COORDINATES_INVALID"):
+            ocr.parse_response(raw, **args)

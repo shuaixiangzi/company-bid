@@ -19,7 +19,7 @@ import pypdfium2 as pdfium
 from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
 
 from .. import material_deepseek_ocr as official
-from ..material_ocr_quality import MATERIAL_OCR_QUALITY_VERSION, MaterialOCRQualityFailure
+from ..material_ocr_quality import MATERIAL_OCR_QUALITY_VERSION, MaterialOCRQualityFailure, SEMI_FINISHED_TENDER_LAYOUT_POLICY
 from ..ocr import renderer_version
 from ..provider import ProviderFailure
 from ..runtime import ProviderBudgetLedgerError, call_budget_summary
@@ -42,15 +42,18 @@ _UNREADABLE = re.compile(r"[\[【（(](?:无法识别|不可辨认|模糊不清|
 _PDF_LOCK = Lock()  # PDFium is not safe to enter concurrently, including for distinct PDFs.
 
 
-def ocr_configuration() -> dict:
+def ocr_configuration(*, legacy=False) -> dict:
     adapter = {"engine": "deepseek_ocr", "purpose": "rich_layout_recognition", "max_attempts": 1,
                "timeout_seconds": 90, "max_run_calls": MAX_PAID_PAGES, "max_run_usd": str(OCR_CAP),
                "reserve_usd_per_page": str(PAGE_RESERVE)}
     adapter["expected_engine_fingerprint"] = official.engine_fingerprint(adapter)
-    return {"adapter": adapter, "engine_fingerprint_sha256": digest({
+    identity = {
         "adapter": adapter["expected_engine_fingerprint"], "reading_version": _READING_VERSION,
         "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200,
-    })}
+    }
+    if not legacy:
+        identity["layout_policy"] = SEMI_FINISHED_TENDER_LAYOUT_POLICY
+    return {"adapter": adapter, "engine_fingerprint_sha256": digest(identity)}
 
 
 def _usable_text(text: str) -> bool:
@@ -230,7 +233,7 @@ def _authenticate(store, receipt, key, png, config, simulation) -> str:
         # PNG IHDR follows the 8-byte signature and the first chunk header.
         width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
         result = official.parse_response(payload, width=width, height=height, image_sha256=key["rendered_png_sha256"],
-                                         identity=_identity(key), options=config["adapter"], call_id=call_id)
+                                         identity=_identity(key), options=config["adapter"], call_id=call_id, operation=_OPERATION)
         text = _ocr_text(result)
         if digest(text) != receipt["text_sha256"]:
             raise ValueError("OCR result changed.")
@@ -249,6 +252,10 @@ def _cached(store, path, key, png, config, simulation):
         receipt = _json(raw)
     except (ValueError, UnicodeError):
         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CACHE_INTEGRITY") from None
+    from .tender_ocr_recovery import RECEIPT_SCHEMA, authenticate_receipt
+
+    if not simulation and isinstance(receipt, dict) and receipt.get("schema_version") == RECEIPT_SCHEMA:
+        return receipt, authenticate_receipt(store, receipt, key, png, config)
     return receipt, _authenticate(store, receipt, key, png, config, simulation)
 
 
@@ -385,23 +392,57 @@ def _recognize(ctx, page, work, key, config, receipt_path, intent_path, simulati
     return receipt, text
 
 
-def _read_page(ctx, row, page, work, config, backend, guard, credential):
+def _check_cross_version_intents(store, key):
+    """Block dispatch for an existing intent under a different render or policy."""
+    cache = store.resolve("tender-ocr-cache")
+    for candidate in cache.glob(f"*/p{key['page']}-*"):
+        if candidate.suffix not in {".intent", ".json"}:
+            continue
+        try:
+            previous = _json(candidate.read_bytes())["key"]
+            expected = _paths(store, previous, False)[0 if candidate.suffix == ".json" else 1]
+            if expected != candidate or previous["page"] != key["page"]:
+                raise ValueError("OCR purchase identity disagrees with the controlled path.")
+        except (OSError, KeyError, TypeError, ValueError):
+            raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_LEDGER_INVALID") from None
+        if previous["source_sha256"] == key["source_sha256"] and previous != key:
+            raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED")
+
+
+def _read_page(ctx, row, page, work, config, backend, guard, credential, recovered=None):
     store = ctx.executor.store
     simulation = getattr(store, "ocr_transport", None) is not None
     key = _key(row, page, config)
     paths = _paths(store, key, simulation=False)
     receipt_path, intent_path, lock_path = paths
-    with _page_lock(lock_path, guard):
+    source_lock = store.resolve(f"tender-ocr-page-locks/{row['sha256'][:32]}/p{page.number}.lock")
+    with _page_lock(source_lock, guard), _page_lock(lock_path, guard):
         found = _cached(store, receipt_path, key, page.png, config, False)
         if found is not None:
+            if recovered is not None and found[0]["response_sha256"] != recovered[0]["response_sha256"]:
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID")
             return (*found, "cached")
         if backend == "deepseek" and not simulation:
             if getattr(store, "quota", None) is None:
                 raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_PLATFORM_REQUIRED")
             if prior := _prior_receipt(ctx, intent_path, key, simulation=False):
+                if recovered is not None and prior["response_sha256"] != recovered[0]["response_sha256"]:
+                    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID")
                 text = _authenticate(store, prior, key, page.png, config, False)
                 atomic_json(receipt_path, prior)
                 return prior, text, "cached"
+            if recovered is not None:
+                receipt, text = recovered
+                if receipt["key"] != key:
+                    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID")
+                guard()
+                record = ctx.capture("semi-finished-tender-ocr-recovered-page", receipt)
+                if record["status"] != "captured":
+                    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_DIAGNOSTICS_REQUIRED")
+                guard()
+                atomic_json(receipt_path, receipt)
+                return receipt, text, "cached"
+            _check_cross_version_intents(store, key)
             return (*_recognize(ctx, page, work, key, config, receipt_path, intent_path, False, guard, credential), "live")
     if backend != "offline" or not simulation:
         raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED" if backend == "offline"
@@ -430,13 +471,19 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None):
     scans, decisions = [], []
     native = 0
     try:
+        from .tender_ocr_recovery import CONFIG_KEY, certify_origin
+
+        recovery = ctx.execution_config.get(CONFIG_KEY) or {}
+        recovered = (certify_origin(ctx, row, config, guard)
+                     if backend == "deepseek" and recovery.get("source_sha256") == row["sha256"] else {})
         with pdf_pages(path, guard, render=True) as (total, pages):
             for page in pages:
                 page_num = page.number
                 native += page.has_native_text
                 if not page.image_only:
                     continue
-                receipt, text, decision = _read_page(ctx, row, page, work, config, backend, guard, credential)
+                receipt, text, decision = _read_page(ctx, row, page, work, config, backend, guard, credential,
+                                                     recovered=recovered.get(page.number))
                 decisions.append(decision)
                 scans.append({"source_id": row["source_id"], **receipt["key"], "reading_source": _SOURCE,
                               "response_sha256": receipt["response_sha256"], "text": text})

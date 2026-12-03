@@ -6,13 +6,14 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 import json
-import math
 import re
 import unicodedata
 
 from .storage import digest
 
 MATERIAL_OCR_QUALITY_VERSION = "material-ocr-quality.v1"
+SEMI_FINISHED_TENDER_LAYOUT_POLICY = "semi-finished-tender-layout.v2"
+_UNPOSITIONED_FURNITURE = "OCR_DECORATIVE_REGION_NO_POSITION"
 _REF = "<｜ref｜>"
 _CLOSE_REF = "<｜/ref｜>"
 _BOX = "<｜box｜>"
@@ -193,7 +194,17 @@ def _content(text, region_index, tables):
     return "".join(pieces).strip()
 
 
-def _regions(raw, width, height):
+def _decorative_furniture(kind, boxes, text):
+    # Provider role alone is insufficient. Require a short label entirely
+    # inside the appropriate outer tenth of the rendered page.
+    if not 0 < len(text) <= 80 or re.search(r"[\r\n<>|]", text) or not any(c.isalnum() for c in text):
+        return False
+    if kind == "header":
+        return all(box[3] <= 100 for box in boxes)
+    return kind == "footer" and all(box[1] >= 900 for box in boxes)
+
+
+def _regions(raw, width, height, layout_policy=None):
     matches = list(_REGION.finditer(raw))
     _require(len(matches) <= 2048, "MATERIAL_OCR_REGION_LIMIT")
     if not matches:
@@ -209,19 +220,30 @@ def _regions(raw, width, height):
         except (TypeError, ValueError):
             raise MaterialOCRQualityFailure("MATERIAL_OCR_COORDINATES_INVALID", {"region_index": i}) from None
         _require(isinstance(boxes, list) and 1 <= len(boxes) <= 16, "MATERIAL_OCR_COORDINATES_INVALID", region_index=i)
+        kind = match.group(1).strip()
         for box in boxes:
-            _require(isinstance(box, list) and len(box) == 4 and all(type(n) in (int, float) and math.isfinite(n) for n in box)
-                     and 0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000,
+            _require(isinstance(box, list) and len(box) == 4
+                     and all(type(n) in (int, float) and 0 <= n <= 1000 for n in box)
+                     and box[0] <= box[2] and box[1] <= box[3],
                      "MATERIAL_OCR_COORDINATES_INVALID", region_index=i)
+        if any(box[0] == box[2] or box[1] == box[3] for box in boxes):
+            _require(layout_policy == SEMI_FINISHED_TENDER_LAYOUT_POLICY
+                     and _decorative_furniture(kind.casefold(), boxes, content),
+                     "MATERIAL_OCR_COORDINATES_INVALID", region_index=i)
+            regions.append({"region_index": i, "kind": kind, "normalized_boxes": [],
+                            "raw_normalized_boxes": boxes, "bounding_box": None,
+                            "position_status": "no_usable_position", "raw_text": content})
+            continue
         pixel = [min(b[0] for b in boxes) * width / 1000, min(b[1] for b in boxes) * height / 1000,
                  max(b[2] for b in boxes) * width / 1000, max(b[3] for b in boxes) * height / 1000]
-        regions.append({"region_index": i, "kind": match.group(1).strip(), "normalized_boxes": boxes,
+        regions.append({"region_index": i, "kind": kind, "normalized_boxes": boxes,
                         "bounding_box": pixel, "raw_text": content})
     return regions
 
 
 def _repetitions(regions):
-    exact = Counter((json.dumps(r["normalized_boxes"]), _normal(r["raw_text"])) for r in regions)
+    exact = Counter((json.dumps(r.get("raw_normalized_boxes", r["normalized_boxes"])), _normal(r["raw_text"]))
+                    for r in regions)
     maximum = max(exact.values(), default=0)
     _require(maximum <= 4, "MATERIAL_OCR_REPETITIVE_OUTPUT", repeated_region_count=maximum)
     long_lines = Counter(_normal(line) for r in regions for line in r["raw_text"].splitlines()
@@ -238,6 +260,8 @@ def _repetitions(regions):
 def _inventory(regions):
     result, findings = [], []
     for region in regions:
+        if region.get("position_status") == "no_usable_position":
+            continue
         text = region["text"]
         for kind, pattern in (("measure", _MEASURE), ("date", _DATE), ("number", _NUMBER), ("identifier", _CODE)):
             for match in pattern.finditer(text):
@@ -323,6 +347,8 @@ def _references(reference, identity, regions, tables):
             index = check.get("region_index")
             _require(type(index) is int and 0 <= index < len(regions), "MATERIAL_OCR_NUMERIC_REFERENCE_SCOPE_MISSING",
                      field_id=check["field_id"])
+            _require(regions[index].get("position_status") != "no_usable_position",
+                     "MATERIAL_OCR_NUMERIC_REFERENCE_SCOPE_MISSING", field_id=check["field_id"])
             scope = regions[index]["text"]
         kind, expected = check.get("kind"), check.get("expected_text")
         _require(kind in {"measure", "number", "date", "identifier", "expected_blank"}
@@ -359,12 +385,13 @@ def _references(reference, identity, regions, tables):
     return checked
 
 
-def assess_ocr_response(payload, *, width, height, identity, numeric_reference=None):
+def assess_ocr_response(payload, *, width, height, identity, numeric_reference=None, layout_policy=None):
     """Validate one selected PNG response. Caller authenticates reference provenance.
 
     Numeric reference matches cover only named fields, never the complete page.
     Without independent reviewed reference, consistency cannot establish accuracy.
     """
+    _require(layout_policy in (None, SEMI_FINISHED_TENDER_LAYOUT_POLICY), "MATERIAL_OCR_LAYOUT_POLICY_INVALID")
     _require(type(width) is int and type(height) is int and 0 < width <= 10000 and 0 < height <= 10000,
              "MATERIAL_OCR_DIMENSIONS_INVALID")
     _require(isinstance(identity, dict) and isinstance(identity.get("image_sha256"), str)
@@ -379,14 +406,24 @@ def assess_ocr_response(payload, *, width, height, identity, numeric_reference=N
     raw = page.get("text")
     _require(isinstance(raw, str) and len(raw) <= 100000, "MATERIAL_OCR_TEXT_LIMIT")
     _require(not any(ord(c) < 32 and c not in "\t\r\n" for c in raw), "MATERIAL_OCR_CONTROL_CHARACTER_INVALID")
-    regions = _regions(raw, width, height)
+    regions = _regions(raw, width, height, layout_policy)
     repeat = _repetitions(regions)
-    tables, lines = [], []
+    tables, lines, layout_findings = [], [], []
     for region in regions:
         region["text"] = _content(region.pop("raw_text"), region["region_index"], tables)
         if region["text"].strip():
-            lines.append({"line_index": len(lines), "text": region["text"], "bounding_box": region["bounding_box"],
-                          "region_index": region["region_index"], "words": []})
+            line = {"line_index": len(lines), "text": region["text"], "bounding_box": region["bounding_box"],
+                    "region_index": region["region_index"], "words": []}
+            if region.get("position_status") == "no_usable_position":
+                line["position_status"] = region["position_status"]
+                layout_findings.append({"code": _UNPOSITIONED_FURNITURE, "region_index": region["region_index"],
+                                        "kind": region["kind"], "disposition": "transcription_without_position"})
+            lines.append(line)
+    if layout_findings:
+        _require(any(region["bounding_box"] is not None
+                     and region["kind"].casefold() not in {"header", "footer", "page_number", "image", "figure", "logo"}
+                     and any(c.isalnum() for c in region["text"]) for region in regions),
+                 "MATERIAL_OCR_POSITIONED_TEXT_REQUIRED")
     for table in tables:
         region = regions[table["source_region_index"]]
         table.update(normalized_boxes=region["normalized_boxes"], bounding_box=region["bounding_box"],
@@ -396,7 +433,8 @@ def assess_ocr_response(payload, *, width, height, identity, numeric_reference=N
     arithmetic, arithmetic_findings = _arithmetic(tables)
     findings.extend(arithmetic_findings)
     reviewed = _references(numeric_reference, identity, regions, tables)
-    return {"schema_version": MATERIAL_OCR_QUALITY_VERSION, "width": width, "height": height,
+    layout = {"layout_validation": {"policy": layout_policy, "findings": layout_findings}} if layout_policy else {}
+    return {"schema_version": MATERIAL_OCR_QUALITY_VERSION, "width": width, "height": height, **layout,
             "image_sha256": identity["image_sha256"], "text": text, "lines": lines, "regions": regions, "tables": tables,
             "repetition_check": repeat, "quality_status": "machine_transcription_unverified",
             "reading_status": "candidate_text_unverified" if text.strip() else "ocr_no_text_unresolved",

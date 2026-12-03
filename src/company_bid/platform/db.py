@@ -768,6 +768,21 @@ class Database:
                   AND n.node_key = 'SEMI_FINISHED' AND p.transport_started_at IS NOT NULL) AS used""",
                 (_match(run_id, _IDENTITY), _match(call_id, _IDENTITY))).fetchone()["used"]
 
+    def semi_finished_ocr_recovery_origin(self, claim, run_id):
+        """Read sealed same-project dispatch evidence under the new run's lease."""
+        with self._transaction() as connection:
+            self._fence(connection, claim)
+            origin = self._run(connection, claim.project_id, _match(run_id, _IDENTITY))
+            if (run_id == claim.run_id or origin["status"] not in {"failed", "succeeded"}
+                    or origin["pipeline"] != "semi_finished_agent" or origin["backend"] != "deepseek"):
+                raise Conflict("The OCR origin is not a sealed same-project formal run.")
+            calls = connection.execute("""SELECT p.call_id, p.call_attempt, p.node_attempt_id, p.call_kind,
+                    p.simulated, p.estimated_upper_usd, p.settlement_status, p.response_sha256,
+                    p.transport_status, p.transport_started_at, p.transport_finished_at, n.node_key
+                FROM provider_call_attempts p JOIN node_attempts n ON (n.run_id, n.attempt_id) = (p.run_id, p.node_attempt_id)
+                WHERE p.run_id = %s ORDER BY p.reserved_at, p.call_id""", (run_id,)).fetchall()
+            return origin, calls
+
     def _check_provider_ceiling(self, connection):
         used = connection.execute("""SELECT
             (SELECT COALESCE(sum(COALESCE(known_usage_cost_estimate_usd, estimated_upper_usd)), 0)

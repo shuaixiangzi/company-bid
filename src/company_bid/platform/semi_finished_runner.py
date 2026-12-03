@@ -83,7 +83,7 @@ def runner_fingerprint() -> str:
     source = Path(__file__).resolve().parent
     paths = [source / name for name in (
         "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py",
-        "pdf_embedded.py", "tender_embedded_intake.py", "tender_ocr.py")]
+        "pdf_embedded.py", "tender_embedded_intake.py", "tender_ocr.py", "tender_ocr_recovery.py")]
     paths.extend(root / name for name in (
         "server.py", "draft.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
         "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "runner/run_sdk.py",

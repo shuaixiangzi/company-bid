@@ -259,14 +259,18 @@ def returned_billable_pages(status, payload, purpose):
     return None
 
 
-def parse_response(payload, *, width, height, image_sha256, identity, options, call_id, numeric_reference=None):
+def parse_response(payload, *, width, height, image_sha256, identity, options, call_id, numeric_reference=None,
+                   operation="material_ocr"):
     """Shared normalization for live or authenticated recorded responses."""
-    from .material_ocr_quality import assess_ocr_response
+    from .material_ocr_quality import SEMI_FINISHED_TENDER_LAYOUT_POLICY, assess_ocr_response
 
     config = _options(options, require_expected=True)
     fingerprint = engine_fingerprint(config)
     validate_provider_response(payload, config["purpose"])
-    value = assess_ocr_response(payload, width=width, height=height, identity=identity, numeric_reference=numeric_reference)
+    layout_policy = (SEMI_FINISHED_TENDER_LAYOUT_POLICY
+                     if operation == "semi_finished_tender_ocr" and config["purpose"] == "rich_layout_recognition" else None)
+    value = assess_ocr_response(payload, width=width, height=height, identity=identity,
+                                numeric_reference=numeric_reference, layout_policy=layout_policy)
     _require(value.get("image_sha256") == image_sha256 and value.get("width") == width and value.get("height") == height,
              "MATERIAL_OCR_RESPONSE_IMAGE_INVALID")
     return {**value, "quality_schema_version": value["schema_version"], "schema_version": RESPONSE_SCHEMA,
@@ -448,7 +452,8 @@ def _recognize(ctx, image_path, image_sha256, identity, options, numeric_referen
             if isinstance(provider_id, str) and _PROVIDER_ID.fullmatch(provider_id):
                 metadata["provider_request_id"] = provider_id
             result = parse_response(payload, width=width, height=height, image_sha256=image_sha256,
-                                    identity=identity, options=config, call_id=call_id, numeric_reference=numeric_reference)
+                                    identity=identity, options=config, call_id=call_id, numeric_reference=numeric_reference,
+                                    operation=operation)
             final_path, final_bytes, _, _ = _image(path, image_sha256)
             _require(final_path == path and final_bytes == image, "MATERIAL_OCR_IMAGE_CHANGED_DURING_CALL")
             result.update(billing=billing, response_raw_ref=raw_ref, response_raw_sha256=metadata["output_hash"],

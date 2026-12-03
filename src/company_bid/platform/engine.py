@@ -340,8 +340,11 @@ class Engine:
         return executor
 
     def stage_new(self, initial_input: dict, *, fixture=False, pause_before_writing=False,
-                  model_response_origin=None, tender_embedded_max_bytes=None, pipeline="automatic", backend=None) -> StagedRun:
+                  model_response_origin=None, tender_embedded_max_bytes=None, pipeline="automatic", backend=None,
+                  tender_ocr_recovery=None) -> StagedRun:
         store = StagingStore(self.store.root, self.db)
+        if tender_ocr_recovery is not None and (pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek"):
+            raise Conflict("OCR recovery requires a formal semi-finished run.")
         if pipeline == "semi_finished_agent":
             from .quotas import RunBudget
             from .tender_ocr import MAX_PAID_PAGES, OCR_CAP, ocr_configuration
@@ -365,6 +368,10 @@ class Engine:
                     config["semi_finished_ocr"] = ocr_configuration()
                 except ProviderFailure as exc:
                     raise Conflict("The official SDK is unavailable on this host.") from exc
+                if tender_ocr_recovery is not None:
+                    from .tender_ocr_recovery import CONFIG_KEY, freeze_origin
+
+                    config[CONFIG_KEY] = freeze_origin(tender_ocr_recovery, initial_input)
         elif fixture:
             config = self.config
         else:

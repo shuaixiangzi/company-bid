@@ -3,7 +3,9 @@ import json
 
 import pytest
 
-from company_bid.material_ocr_quality import assess_ocr_response, MaterialOCRQualityFailure
+from company_bid.material_ocr_quality import (
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY, MaterialOCRQualityFailure, assess_ocr_response,
+)
 
 
 IDENTITY = {"image_sha256": "1" * 64}
@@ -245,3 +247,59 @@ def test_input_payload_identity_and_reviewed_reference_not_mutated():
 def test_control_character_not_silently_removed():
     with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_CONTROL_CHARACTER_INVALID"):
         assess("12\x00元")
+
+
+@pytest.mark.parametrize("kind,box", [("header", [30, 20, 280, 20]), ("footer", [500, 920, 500, 960])])
+def test_tender_margin_label_keeps_text_and_raw_box_without_a_position(kind, box):
+    body = block(table([["项目", "数量"], ["材料", "3"]]), [100, 200, 900, 800], "table")
+    raw = block("第 53 页", box, kind) + body
+    result = assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+
+    header = result["regions"][0]
+    assert header == {"region_index": 0, "kind": kind, "normalized_boxes": [],
+                      "raw_normalized_boxes": [box], "bounding_box": None,
+                      "position_status": "no_usable_position", "text": "第 53 页"}
+    assert result["text"] == "第 53 页\n项目\t数量\n材料\t3"
+    assert result["lines"][0]["bounding_box"] is None
+    assert result["lines"][0]["position_status"] == "no_usable_position"
+    assert result["layout_validation"] == {"policy": SEMI_FINISHED_TENDER_LAYOUT_POLICY, "findings": [
+        {"code": "OCR_DECORATIVE_REGION_NO_POSITION", "region_index": 0, "kind": kind,
+         "disposition": "transcription_without_position"}]}
+    assert result["tables"][0]["bounding_box"] == [120, 360, 1080, 1440]
+    assert [cell["text"] for cell in result["tables"][0]["cells"]] == ["项目", "数量", "材料", "3"]
+    assert all(item["region_index"] == 1 for item in result["numeric_validation"]["inventory"])
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_NUMERIC_REFERENCE_SCOPE_MISSING"):
+        assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY,
+               numeric_reference=reference("number", "53", region_index=0))
+
+
+@pytest.mark.parametrize("kind,box,text", [
+    ("title", [30, 20, 280, 20], "投标文件"),
+    ("text", [30, 20, 280, 20], "递交截止"),
+    ("table", [30, 20, 280, 20], "<table><tr><td>3</td></tr></table>"),
+    ("header", [30, 400, 280, 400], "误标在正文的页眉"),
+    ("footer", [30, 20, 280, 20], "页脚位置错误"),
+    ("header", [30, 20, 1001, 20], "超出右边界"),
+    ("header", [280, 20, 30, 20], "横向反序"),
+    ("header", [30, -1, 280, -1], "纵坐标小于零"),
+    ("header", [False, 20, 280, 20], "布尔框"),
+    ("header", [30, 20, 280, 20], "多行\n文本"),
+    ("header", [30, 20, 280, 20], "<table><tr><td>3</td></tr></table>"),
+    ("header", [30, 20, 280, 20], " "),
+])
+def test_tender_margin_policy_does_not_repair_business_regions_or_invalid_boxes(kind, box, text):
+    raw = block(text, box, kind) + block("可读业务正文", [100, 200, 900, 800])
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_COORDINATES_INVALID"):
+        assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+
+
+def test_tender_margin_labels_cannot_make_empty_business_content_pass():
+    raw = block("采购文件", [30, 20, 280, 20], "header") + block("", [100, 200, 900, 800])
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_POSITIONED_TEXT_REQUIRED"):
+        assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+
+
+def test_tender_margin_labels_do_not_bypass_repetition_check():
+    raw = block("采购文件", [30, 20, 280, 20], "header") * 5 + block("可读正文")
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_REPETITIVE_OUTPUT"):
+        assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
