@@ -23,7 +23,7 @@ from company_bid.platform.quotas import RunBudget, RunBudgetExceeded
 from company_bid.platform.semi_finished_inputs import freeze_inputs
 from company_bid.provider import ProviderFailure
 from company_bid.runtime import Executor, NodeSpec
-from company_bid.storage import LocalStore, atomic_json, json_bytes
+from company_bid.storage import LocalStore, atomic_json, digest, json_bytes
 
 from test_m2_platform import _command, _login, _project, _schema, _view, _worker, platform, web
 from test_m3_platform import _upload
@@ -162,6 +162,53 @@ def test_success_rebuilt_from_immutable_call_capture_after_cache_promotion_loss(
     resumed, second = _freeze(tmp_path, source, recorded)
     replayed, stats = _frozen(resumed, resumed.execute(second))
     assert replayed == original and stats["simulated_ocr_cache_hits"] == 1 and calls == [1]
+
+
+def test_scan_table_shapes_from_each_authenticated_response_without_extra_parsing(tmp_path, monkeypatch):
+    pdf = tmp_path / "forms.pdf"
+    _scan_pdf(pdf, native=False)
+    source = _manifest(tmp_path, pdf)
+    headers = ["序号", "名称", "职务", "资质", "经验", "备注"]
+    form = ("<table><tr>" + "".join(f"<th>{value}</th>" for value in headers) + "</tr>"
+            + ("<tr>" + "<td></td>" * 6 + "</tr>") * 10 + "</table>")
+    merged = ("<table><tr><th rowspan=\"2\">分组</th><th colspan=\"2\"></th></tr>"
+              "<tr><td></td><td></td></tr><tr><td></td><td></td><td></td></tr></table>")
+    calls, parses = [], []
+    parse = official.parse_response
+
+    def counted_parse(*args, **kwargs):
+        parses.append(kwargs["identity"]["page"])
+        return parse(*args, **kwargs)
+
+    def recorded(*args, identity, **kwargs):
+        calls.append(identity["page"])
+        return _reply(form + "\n" + merged if identity["page"] == 1 else "本页无申请表")
+
+    monkeypatch.setattr(official, "parse_response", counted_parse)
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    executor, cold = _freeze(tmp_path, source, recorded)
+    original, stats = _frozen(executor, executor.execute(cold))
+    assert stats["simulated_ocr_calls"] == 2 and calls == [1, 2]
+    assert parses == [1, 1, 2, 2]
+    assert original[0]["tables"] == [
+        {"table": 1, "row_count": 11, "column_count": 6, "blank_rows": 10, "headers": headers},
+        {"table": 2, "row_count": 3, "column_count": 3, "blank_rows": 1, "headers": ["分组", ""]},
+    ]
+    assert "tables" not in original[1]
+    paths = sorted((tmp_path / "tender-ocr-test-cache").rglob("p*-*.json"))
+    cached_bytes = [path.read_bytes() for path in paths]
+    for page, raw in zip(original, cached_bytes, strict=True):
+        receipt = json.loads(raw)
+        assert "tables" not in receipt
+        assert receipt["text_sha256"] == digest(page["text"])
+        assert all(page[field] == value for field, value in receipt["key"].items())
+
+    resumed, warm = _freeze(tmp_path, source, recorded)
+    replay, stats = _frozen(resumed, resumed.execute(warm))
+    assert stats["simulated_ocr_cache_hits"] == 2 and calls == [1, 2]
+    assert parses == [1, 1, 2, 2, 1, 2]
+    assert replay == original
+    assert [path.read_bytes() for path in paths] == cached_bytes
 
 
 def test_active_http_child_is_killed_on_guard_stop(monkeypatch):

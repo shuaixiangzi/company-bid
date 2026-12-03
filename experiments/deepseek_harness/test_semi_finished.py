@@ -620,7 +620,7 @@ def test_landscape_table_is_between_a4_sections_with_continued_page_numbers(tmp_
     assert "landscape" in draft.GRAMMAR
 
     target = tmp_path / "a4-sections.docx"
-    blocks = [{"type": "p", "text": "表前正文"}, block, {"type": "p", "text": "表后正文"}]
+    blocks = [{"type": "p", "text": "表前正文"}, block, {"type": "p", "text": "表后正文", "page_break_before": True}]
     draft._render("bid", [("schedule", blocks)], target, "测试")
     doc = Document(target)
     assert [sec.orientation for sec in doc.sections] == [
@@ -758,7 +758,7 @@ def test_landscape_table_pulls_adjacent_heading_into_landscape_section(tmp_path)
         t1,
         {"type": "heading", "text": "附表二 试验检测仪器表", "level": 2},
         t2,
-        {"type": "p", "text": "表后纵向正文"},
+        {"type": "p", "text": "表后纵向正文", "page_break_before": True},
     ]
     target = tmp_path / "landscape-headings.docx"
     draft._render("bid", [("org", blocks)], target, "测试")

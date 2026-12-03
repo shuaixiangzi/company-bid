@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v5"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v6"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
@@ -26,6 +26,8 @@ _TEMPLATE_SIGN_END_RE = re.compile(rf"{_SIGNATURE_TERM}(?:处|栏|位)?$")
 _NEGATION_PREFIX_RE = re.compile(
     r"(?:尚不|暂不|并不|未|未能|不能|无法|不可|不得|切勿|严禁|禁止|是否|能否|有待|须经|待经办|待核|若|如|假定|假设|否则|尚不足以|暂不足以)"
 )
+_QUAL_CLAUSE_BREAK = re.compile(r"[，,。；;!?！？\n]")
+_QUAL_REVIEW_ISSUE = "请仅列证书主体、等级、编号、有效期及对应招标口径，是否满足资格条件交经办和评审小组核定。"
 
 # High-risk overreach patterns (business semi-finished contract)
 _OVERREACH_QUAL_PATTERNS = (
@@ -35,6 +37,19 @@ _OVERREACH_QUAL_PATTERNS = (
      "禁止总括宣称资格/硬性条件已稳固或完全满足，请逐项区分已核基本事实与待补项。"),
     (re.compile(r"(?:^|[，。；：、\s])(?:已|可)?满足[“\"「]?至少\s*\d+\s*[个项].{0,10}资格"),
      "禁止在未完成原件逐项核验前宣称满足业绩资格门槛，请标明候选套包、缺页状态并留待经办核验。"),
+    (re.compile(r"(?:属于?|系|构成)[^，,。；;!?！？\n]{0,16}?(?<!不)(?P<claim>满足)"
+                r"[^，,。；;!?！？\n]{0,8}?(?:其中一项|一项|资格|资质|条件|要求|门槛)"),
+     _QUAL_REVIEW_ISSUE),
+    (re.compile(r"(?<!不)(?P<claim>(?:已经?|可|均|即)?满足)"
+                r"(?:本标(?:段)?|本项目|本项|该项目|该标(?:段)?|该项|该条件|"
+                r"该[“”‘’\"'「」]?或[“”‘’\"'「」]?关系|(?:本|该)?采购(?:文件|公告)?)(?:的)?"
+                r"(?:要求的?|规定的?)?(?:资格|资质|条件|门槛|其中一项|一项)"),
+     _QUAL_REVIEW_ISSUE),
+    (re.compile(r"(?:我司|我方|本公司|本企业|本单位|供应商|投标人|响应人|"
+                r"(?:项目负责人|项目经理|技术负责人|安全负责人|拟派人员|人员)(?:[\u4e00-\u9fff·]{2,4})?|"
+                r"(?:上述|该|本|资质|资格|职称|执业资格|安全生产)?证书)\s*[:：]?\s*"
+                r"(?<!应)(?P<claim>(?:已经?|可|均|即)?满足)(?:本标(?:段)?|本项目|该项目|采购(?:文件|公告)?)(?:的)?要求"),
+     _QUAL_REVIEW_ISSUE),
 )
 
 _OVERREACH_SCORE_PATTERNS = (
@@ -450,7 +465,13 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
         # 1. Qualification overreach phrases
         for pat, msg in _OVERREACH_QUAL_PATTERNS:
             for m in pat.finditer(text):
-                if not _has_negation_before(text, m.start()):
+                if "claim" in pat.groupindex:
+                    before_claim = _QUAL_CLAUSE_BREAK.split(text[:m.start("claim")])[-1]
+                    negated = (_has_negation_before(before_claim, len(before_claim))
+                               or before_claim.rstrip().endswith(("应", "须", "需")))
+                else:
+                    negated = _has_negation_before(text, m.start())
+                if not negated:
                     findings.append({
                         "doc": doc, "key": key, "location": loc, "rule": "overreach_qualification",
                         "matched": m.group(0), "issue": msg,

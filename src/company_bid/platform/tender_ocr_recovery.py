@@ -86,7 +86,7 @@ def _wires(store, receipt, legacy_key, png, legacy_config):
     return request, raw_ref, payload, validation, width, height
 
 
-def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=True):
+def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=True) -> current.OCRPageText:
     """Reproduce both historical validation and the separately bound current result."""
     try:
         purpose = config["adapter"]["purpose"]
@@ -126,13 +126,16 @@ def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=T
                      and accepted["response_raw_sha256"] == receipt["response_sha256"]
                      and accepted["image_sha256"] == legacy_key["rendered_png_sha256"]
                      and accepted["tender_ocr_response"] == original_text)
-        hints.update(identity=current._identity(key), config=config)
-        new = current.parse_ocr_response(payload, **hints)
+        if previous == config and original_text is not None:
+            new = old
+        else:
+            hints.update(identity=current._identity(key), config=config)
+            new = current.parse_ocr_response(payload, **hints)
         text = current._ocr_text(new)
         _require(original_text is None or original_text == text)
         if verify_text_hash:
             _require(receipt["text_sha256"] == digest(text))
-        return text
+        return current.OCRPageText(text, new.get("tables", ()))
     except (StorageError, OSError, KeyError, TypeError, ValueError, ArithmeticError,
             official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure):
         raise ProviderFailure(_ERROR) from None

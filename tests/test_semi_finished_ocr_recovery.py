@@ -116,8 +116,9 @@ def test_fenced_recovery_certifies_old_success_and_failure_before_first_unread_d
 
 _V1_COORDINATES = ("<｜ref｜>header<｜/ref｜><｜box｜>[[146,36,183,36]]<｜/box｜>\n采购标识\n"
                    "<｜ref｜>text<｜/ref｜><｜box｜>[[50,200,700,600]]<｜/box｜>\n提交证明文件")
-_V2_BLANK_FORM = ("<table><tr><th>条目</th><th>名称</th><th>备注</th></tr>"
-                  + "<tr><td></td><td></td><td></td></tr>" * 10 + "</table>")
+_FORM_HEADERS = ["条目", "名称", "岗位", "数量", "证书", "备注"]
+_V2_BLANK_FORM = ("<table><tr>" + "".join(f"<th>{value}</th>" for value in _FORM_HEADERS) + "</tr>"
+                  + ("<tr>" + "<td></td>" * 6 + "</tr>") * 10 + "</table>")
 _V2_REPETITION = "同一供应商不得重复递交同一份报价文件及其附件资料。" * 8
 _OCR_FAILED = "SEMI_FINISHED_TENDER_OCR_FAILED"
 _RECOVERY_INVALID = "SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID"
@@ -237,6 +238,10 @@ def test_mixed_origins_replay_blank_form_and_both_text_overrides_without_repurch
         assert row["engine_fingerprint_sha256"] == tender_ocr.ocr_configuration(purpose="text_recognition")["engine_fingerprint_sha256"]
     assert "提交证明文件" in rows[1]["text"]
     assert all(value in rows[5]["text"] for value in ("条目", "名称", "备注"))
+    assert rows[5]["tables"] == [
+        {"table": 1, "row_count": 11, "column_count": 6, "blank_rows": 10, "headers": _FORM_HEADERS},
+    ]
+    assert all("tables" not in row for row in rows[:5] + rows[6:])
     assert rows[5]["response_sha256"] == blank_response["raw_received_sha256"]
     assert case.engine.store.read_json(case.db.state_ref(upgraded))["execution_config"][CONFIG_KEY] == {
         **recovery, "origin_run_ids": sorted(origins),

@@ -14,6 +14,7 @@ from zipfile import ZipFile
 
 from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION_START
+from docx.enum.table import WD_ROW_HEIGHT_RULE
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
@@ -43,9 +44,10 @@ GRAMMAR = (
     "逐章写入。blocks 是对象数组，每块 type 如下。title/heading/p 用 text，heading 可用 level 1–3，"
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
+    "证件粘贴位可用空字符串矩阵和 header_rows=0，min_row_height_cm 可设最小行高 0.3–6 厘米，内容较高时自动扩展。"
     "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、header_rows，保留原件网格。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
-    "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合 8 列及以上的宽表。"
+    "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合原件横表或内容较宽的表。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
     "issued_form 用 source_id 复制内嵌 Word 原生段表，仅允许 PAGE/NUMPAGES/PAGEREF/TOC 域；"
     "遇外部模板域时，用 bid_tender_docx 读取原字段后以 table 块按原列重排。"
@@ -77,7 +79,9 @@ def tool_specs():
         tool("draft_write",GRAMMAR,{"doc":role,"key":dict(text,description="稳定章节ID"),
              "order":{"type":"integer"},"blocks":{"type":"array","items":{"type":"object","properties":{
                  "type":{"type":"string","enum":sorted(TYPES)},
-                 "landscape":{"type":"boolean","description":"仅 table/source_table，使用 A4 横向页"}},
+                 "landscape":{"type":"boolean","description":"仅 table/source_table，使用 A4 横向页"},
+                 "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
+                                      "description":"仅 table，最小行高（厘米），内容可撑高"}},
                  "required":["type"],"additionalProperties":True}},
              "sources":{"type":"array","items":text},"expected_revision":{"type":"integer"}},
              ("doc","key","order","blocks")),
@@ -128,6 +132,10 @@ def _check_block(block):
     kind=block["type"]
     if "landscape" in block and (kind not in TABLE_BLOCKS or not isinstance(block["landscape"], bool)):
         raise ValueError("landscape 仅用于 table/source_table，取布尔值")
+    if "min_row_height_cm" in block:
+        height = block["min_row_height_cm"]
+        if kind != "table" or type(height) not in (int, float) or not 0.3 <= height <= 6:
+            raise ValueError("min_row_height_cm 仅用于 table，范围为 0.3–6 厘米")
     if kind in TEXT_BLOCKS:
         _check_text(block.get("text"))
     if kind=="heading" and block.get("level",1) not in (1,2,3):
@@ -195,8 +203,16 @@ def _table(d,block,style):
     if len(widths)!=n or not all(isinstance(x,(int,float)) and x>0 for x in widths):
         raise ValueError("列宽数量或数值无效")
     wide = n >= 7
-    table_style = style.model_copy(update={"table_pt": 9}) if wide else style
-    _format_table(d,t,widths,table_style,header_rows=header_rows,tight_cells=wide)
+    landscape = _landscape_table(block)
+    table_options = {"table_pt": 9} if wide else {}
+    if landscape:
+        table_options["body_line_spacing"] = 1.0
+    table_style = style.model_copy(update=table_options) if table_options else style
+    _format_table(d,t,widths,table_style,header_rows=header_rows,tight_cells=wide or landscape)
+    if "min_row_height_cm" in block:
+        for row in t.rows:
+            row.height = Cm(block["min_row_height_cm"])
+            row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
     for r,c,r2,c2 in options.get("merges",[]):
         if not(0<=r<=r2<len(rows) and 0<=c<=c2<n):
             raise ValueError("合并范围越界")
@@ -204,21 +220,23 @@ def _table(d,block,style):
     return t.cell(0,0).paragraphs[0]
 
 
-def _picture(d,item,caption):
+def _picture(d,item,caption,*,page_break_before=False,max_height_cm=20.0):
     import knowledge
     data,_=knowledge.evidence_image(item)
     with Image.open(BytesIO(data)) as img:
         w,h=img.size
     if caption:
-        p=d.add_paragraph()
-        _add_text(p, caption)
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _indent(p._p, 0, 12)
-        p.paragraph_format.keep_with_next=True
+        label=d.add_paragraph()
+        _add_text(label, caption)
+        label.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _indent(label._p, 0, 12)
+        label.paragraph_format.keep_with_next=True
     p=d.add_paragraph()
     p.alignment=WD_ALIGN_PARAGRAPH.CENTER
     _indent(p._p, 0, 12)
-    p.add_run().add_picture(BytesIO(data),width=Cm(min(15.7,21.0*w/h)))
+    if page_break_before:
+        (label if caption else p).paragraph_format.page_break_before=True
+    p.add_run().add_picture(BytesIO(data),width=Cm(min(15.7,max_height_cm*w/h)))
     return p
 
 
@@ -251,24 +269,22 @@ def _field_instructions(body):
             yield "".join(chunks)
 
 
-def _block(d,b,style,*,toc_heading=False):
+def _block(d,b,style,*,toc_heading=False,evidence_page_break=False):
     kind=b["type"]
     if kind in TABLE_BLOCKS:
         return _table(d,b,style)
     if kind=="evidence":
-        return _picture(d,b["evidence_id"],b.get("caption",""))
+        return _picture(d,b["evidence_id"],b.get("caption",""),page_break_before=evidence_page_break,
+                        max_height_cm=20.5 if evidence_page_break else 18.5)
     if kind=="group":
         import knowledge
         pages=knowledge.evidence_group(b["group_id"])
         if not pages:
             raise ValueError("证据组为空")
-        first=None
-        for i,page in enumerate(pages):
-            if i:
-                d.add_page_break()
-            p=_picture(d,page["evidence_id"],b.get("caption","") if not i else "")
-            if first is None:
-                first=p
+        first=_picture(d,pages[0]["evidence_id"],b.get("caption",""),page_break_before=evidence_page_break,
+                       max_height_cm=20.5 if evidence_page_break else 18.5)
+        for page in pages[1:]:
+            _picture(d,page["evidence_id"],"",page_break_before=True,max_height_cm=20.5)
         return first
     if kind=="issued_form":
         import knowledge
@@ -358,9 +374,10 @@ def _block_wants_landscape(blocks, index):
         if next_index < len(blocks) and _short_table_note(blocks[next_index]):
             next_index += 1
         return next_index < len(blocks) and _landscape_table(blocks[next_index])
-    if (kind == "p" and index > 0 and blocks[index - 1]["type"] == "heading"
-            and _short_table_note(block) and index + 1 < len(blocks)):
-        return _landscape_table(blocks[index + 1])
+    if kind == "p" and index > 0 and _short_table_note(block):
+        previous = blocks[index - 1]
+        return _landscape_table(previous) or (previous["type"] == "heading" and index + 1 < len(blocks)
+                                              and _landscape_table(blocks[index + 1]))
     return False
 
 
@@ -401,8 +418,10 @@ def _render(role,chapters,target,title,names=None):
     for key,blocks in chapters:
         if not blocks:
             continue
-        if (previous_cover and previous_break is None and blocks[0]["type"] != "break"
-                and not blocks[0].get("page_break_before")):
+        cover_break = (previous_cover and previous_break is None and blocks[0]["type"] != "break"
+                       and not blocks[0].get("page_break_before"))
+        cover_break_before_evidence = cover_break and blocks[0]["type"] in {"evidence", "group"}
+        if cover_break and not cover_break_before_evidence:
             previous_break = d.add_page_break()
         cover_chapter = key == "cover"
         previous_cover = cover_chapter
@@ -421,14 +440,18 @@ def _render(role,chapters,target,title,names=None):
             if section_started:
                 _table_section(d, style, wants_landscape, previous_break)
                 landscape = wants_landscape
-            page_break = b.get("page_break_before") and not section_started
+            page_break = (b.get("page_break_before") or i == 0 and cover_break_before_evidence) and not section_started
+            evidence = kind in {"evidence", "group"}
             toc_heading = toc_chapter and kind == "heading" and "".join(b["text"].split()) == "目录"
-            if page_break and kind not in TEXT_BLOCKS:
+            if page_break and kind not in TEXT_BLOCKS and not evidence:
                 d.add_page_break()
-            p=_block(d,b,style,toc_heading=toc_heading)
+            p=_block(d,b,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break))
             previous_break = p if kind == "break" else None
             if kind in {"heading", "p"} and wants_landscape:
-                p.paragraph_format.keep_with_next = True
+                if kind == "p" and i > 0 and _landscape_table(blocks[i - 1]):
+                    p.paragraph_format.keep_together = True
+                else:
+                    p.paragraph_format.keep_with_next = True
             if cover_chapter and kind in TEXT_BLOCKS and not toc_heading:
                 _cover_text(p, b, style, title, compact_meta=compact_cover_meta)
             elif not toc_heading and b.get("compact") and kind in TEXT_BLOCKS:

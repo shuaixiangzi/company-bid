@@ -55,7 +55,7 @@ def tool_specs() -> list[dict]:
          {"scope": _enum("all", "tender", "company"), **_PAGING}, ()),
         ("bid_tender_search", "搜索招标 PDF 原生文字、官方 OCR 转录及内嵌 DOCX 原文，返回物理页/块和短摘录。可用原词或空格分隔多个词。",
          {"query": _STRING, "scope": _enum("all", "pdf", "docx"), **_PAGING}, ("query",)),
-        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源。tables 枚举原生表；table 读指定表（每页从 1 起，行列从 0 起）；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
+        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（每页从 1 起，行列从 0 起）；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
          {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
           "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
         ("bid_tender_docx", "查看官方随附 DOCX 的原序块和原生表。block 从 1 起；行列编号从 0 起。省略 source_id 默认首份 DOCX。",
@@ -104,6 +104,25 @@ def _json_bytes(row):
     return json.loads(_bytes(row).decode("utf-8-sig"))
 
 
+def _validate_ocr_tables(tables, page):
+    def invalid():
+        raise EvidenceError(f"冻结招标 OCR 物理第 {page} 页表格摘要格式无效。")
+
+    # Keep the same bounds as the authenticated OCR table parser.
+    if not isinstance(tables, list) or not 1 <= len(tables) <= 10:
+        invalid()
+    for index, shape in enumerate(tables, 1):
+        if (not isinstance(shape, dict) or set(shape) != {"table", "row_count", "column_count", "blank_rows", "headers"}
+                or any(type(shape[key]) is not int for key in ("table", "row_count", "column_count", "blank_rows"))):
+            invalid()
+        headers = shape["headers"]
+        if (shape["table"] != index or not 1 <= shape["row_count"] <= 200 or not 1 <= shape["column_count"] <= 40
+                or not 0 <= shape["blank_rows"] <= shape["row_count"] or not isinstance(headers, list)
+                or not 1 <= len(headers) <= shape["column_count"] or not all(isinstance(header, str) for header in headers)
+                or (shape["blank_rows"] == shape["row_count"] and any(header.strip() for header in headers))):
+            invalid()
+
+
 def tender_ocr_by_source(rows, pdf_sources):
     """Index hash-bound OCR attestations by their frozen source and physical page."""
     if not isinstance(rows, list):
@@ -125,6 +144,8 @@ def tender_ocr_by_source(rows, pdf_sources):
         rotation = row.get("rotate_cw", 0)
         if type(rotation) is not int or rotation not in {0, 90, 180, 270}:
             raise EvidenceError(f"冻结招标 OCR 物理第 {page} 页旋转角无效。")
+        if "tables" in row:
+            _validate_ocr_tables(row["tables"], page)
         indexed[source_id][page] = row
     return indexed
 
@@ -494,23 +515,32 @@ class Knowledge:
         pdf = _fetch(self.pdf_rows, source_id, "采购 PDF")
         text = self._page(page, source_id)
         header = {"source_id": source_id, "source_sha256": pdf["sha256"], "page": page, **_public(pdf, "role")}
+        transcript = self.tender_ocr[source_id].get(page)
+        ocr_tables = transcript.get("tables", []) if transcript is not None else []
         if view == "image":
             if _images_enabled():
                 return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop, source_id)]
             header["image_delivery"] = "当前模型使用文本工具。以下为本原页原生文字和已认证的 OCR 转录；网格使用 view=tables 或 table。"
         if view == "tables":
-            return [_text_block({**header, "tables": [
+            grids = self._page_grids(page, source_id)
+            summaries = [
                 {"table": index, "bbox": grid["bbox"], "row_count": len(grid["rows"]),
                  "column_count": len(grid["widths"])}
-                for index, grid in enumerate(self._page_grids(page, source_id), 1)]})]
+                for index, grid in enumerate(grids, 1)
+            ]
+            if not grids and ocr_tables:
+                summaries = [{**shape, "source": _OFFICIAL_OCR} for shape in ocr_tables]
+            return [_text_block({**header, "tables": summaries})]
         if view == "table":
             grid = self.tender_table(page, table, source_id)
             return [_text_block({**header, "table": table, **self._grid_page(grid, rows_offset, limit or 12)})]
         window = _text_window(text, text_offset, min(limit or 6000, 10000))
-        if transcript := self.tender_ocr[source_id].get(page):
+        if transcript is not None:
             provenance = _public(transcript, "rendered_png_sha256", "response_sha256")
-            return [_text_block({**header, "text_source": _OFFICIAL_OCR,
-                                 "ocr_transcription": {**provenance, **window}})]
+            output = {**header, "text_source": _OFFICIAL_OCR, "ocr_transcription": {**provenance, **window}}
+            if ocr_tables:
+                output["ocr_tables"] = ocr_tables
+            return [_text_block(output)]
         ocr = self._ocr(pdf["sha256"], page)
         return [_text_block({**header, "text_source": "native", "native": window,
                              "ocr_unverified_transcription": [self._ocr_text(row, text_offset, limit) for row in ocr]})]

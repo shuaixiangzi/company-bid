@@ -231,6 +231,26 @@ def _ocr_text(result) -> str:
     return text
 
 
+class OCRPageText(str):
+    """Authenticated page text with transient table shapes from the same response."""
+
+    tables: list[dict]
+
+    def __new__(cls, text: str, tables=()):
+        reading = super().__new__(cls, text)
+        reading.tables = []
+        for number, table in enumerate(tables, 1):
+            cells = table["cells"]
+            reading.tables.append({
+                "table": number,
+                "row_count": table["row_count"],
+                "column_count": table["column_count"],
+                "blank_rows": sum(not any(cells[index]["text"] for index in row) for row in table["grid"]),
+                "headers": [cell["text"] for cell in cells if cell["row"] == 0],
+            })
+        return reading
+
+
 def _json(raw):
     def reject_constant(_):
         raise ValueError("Unsupported JSON constant.")
@@ -239,7 +259,7 @@ def _json(raw):
                       parse_constant=reject_constant)
 
 
-def _authenticate(store, receipt, key, png, config, simulation) -> str:
+def _authenticate(store, receipt, key, png, config, simulation) -> OCRPageText:
     try:
         call_id, run_id = receipt["call_id"], receipt["run_id"]
         raw_ref = receipt["raw_response_ref"]
@@ -275,7 +295,7 @@ def _authenticate(store, receipt, key, png, config, simulation) -> str:
         text = _ocr_text(result)
         if digest(text) != receipt["text_sha256"]:
             raise ValueError("OCR result changed.")
-        return text
+        return OCRPageText(text, result.get("tables", ()))
     except (OSError, StorageError, KeyError, TypeError, ValueError, ProviderFailure,
             official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure):
         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CACHE_INTEGRITY") from None
@@ -620,8 +640,10 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
                     })
                     if applied["status"] != "captured":
                         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_DIAGNOSTICS_REQUIRED")
+                if text.tables:
+                    metadata["tables"] = text.tables
                 scans.append({"source_id": row["source_id"], **receipt["key"], **metadata, "reading_source": _SOURCE,
-                              "response_sha256": receipt["response_sha256"], "text": text})
+                              "response_sha256": receipt["response_sha256"], "text": str(text)})
         if row["role"] == "tender" and not (native or scans):
             raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
         _verify_source(row, store)

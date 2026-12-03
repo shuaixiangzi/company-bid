@@ -1,10 +1,14 @@
 import json
 import sys
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 from docx import Document
+from docx.enum.section import WD_ORIENT
+from docx.enum.table import WD_ROW_HEIGHT_RULE
 from docx.oxml.ns import qn
+from PIL import Image
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import draft
@@ -94,3 +98,105 @@ def test_targeted_edits_are_atomic_and_reject_stale_revisions(isolated_review):
     assert json.loads(result[0]["text"])["revision"] == 2
     with pytest.raises(ValueError, match="版本已变化"):
         draft.call("draft_edit", {**args, "edits":[paragraph]})
+
+
+@pytest.mark.parametrize("first_break, first_caption, starts_cover", [
+    (False, "档案原图说明", False), (True, "档案原图说明", False),
+    (True, "", False), (False, "", True),
+])
+def test_evidence_pagination_uses_the_caption_or_image_paragraph(tmp_path, monkeypatch, first_break, first_caption, starts_cover):
+    import knowledge
+
+    payload = BytesIO()
+    with Image.new("RGB", (300, 600), "white") as image:
+        image.save(payload, format="PNG")
+    monkeypatch.setattr(knowledge, "evidence_image", lambda _key: (payload.getvalue(), "image/png"))
+    monkeypatch.setattr(knowledge, "evidence_group", lambda _key: [{"evidence_id": f"img-{i}"} for i in range(3)])
+
+    group = {"type": "group", "group_id": "group-a", "caption": first_caption,
+             "page_break_before": first_break, "anchor": "group_start"}
+    next_evidence = {"type": "evidence", "evidence_id": "img-b", "caption": "独立证据说明",
+                     "page_break_before": True}
+    intro = {"type": "heading", "text": "证明材料"}
+    chapters = ([("cover", [{"type": "title", "text": "响应文件"}]), ("proof", [group, next_evidence])]
+                if starts_cover else [("proof", [intro, group, next_evidence])])
+    target = tmp_path / "evidence-pages.docx"
+    draft._render("bid", chapters, target, "测试")
+    doc = Document(target)
+
+    assert not doc.element.body.xpath("./w:p/w:r/w:br[@w:type='page']")
+    image_paragraphs = [p for p in doc.paragraphs if p._p.xpath("./w:r/w:drawing")]
+    assert len(image_paragraphs) == 4
+    assert [round(shape.height.cm, 3) for shape in doc.inline_shapes] == [
+        20.5 if first_break or starts_cover else 18.5, 20.5, 20.5, 20.5,
+    ]
+    assert image_paragraphs[0]._p.xpath("./w:bookmarkStart[@w:name='group_start']")
+    assert all(p.paragraph_format.page_break_before is True for p in image_paragraphs[1:3])
+    assert image_paragraphs[3].paragraph_format.page_break_before is None
+    [last_caption] = [p for p in doc.paragraphs if p.text == "独立证据说明"]
+    assert last_caption.paragraph_format.page_break_before and last_caption.paragraph_format.keep_with_next
+    if first_caption:
+        [label] = [p for p in doc.paragraphs if p.text == first_caption]
+        assert label.paragraph_format.keep_with_next is True
+        assert bool(label.paragraph_format.page_break_before) == first_break
+        assert image_paragraphs[0].paragraph_format.page_break_before is None
+    else:
+        assert bool(image_paragraphs[0].paragraph_format.page_break_before) == (first_break or starts_cover)
+
+
+@pytest.mark.parametrize("note, force_break, in_landscape", [
+    ("以上数量为暂定数量，以双方确认的实际数量为准（原件物理 P40）。", False, True),
+    ("释" * 260, False, True), ("释" * 261, False, False),
+    ("协商依据见原件", True, False), ("正文跳转 [[page:start]]", False, False),
+])
+def test_table_following_note_stays_in_landscape_only_when_short_and_adjacent(tmp_path, note, force_break, in_landscape):
+    columns = ["项目", "单位", "数量", "单价", "总价", "工作内容", "备注"]
+    blocks = [
+        {"type": "p", "text": "纵向章节", "anchor": "start"},
+        {"type": "heading", "text": "横向表标题"},
+        {"type": "p", "text": "前置说明"},
+        {"type": "table", "rows": [columns, ["一", "项", "1", "", "", "说明", ""]], "landscape": True},
+        {"type": "p", "text": note, "page_break_before": force_break},
+        {"type": "heading", "text": "后续纵向章节"},
+    ]
+    target = tmp_path / "landscape-note.docx"
+    draft._render("bid", [("body", blocks)], target, "测试")
+    doc = Document(target)
+    assert [section.orientation for section in doc.sections] == [WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE, WD_ORIENT.PORTRAIT]
+    body = list(doc.element.body)
+    first_boundary, second_boundary = [i for i, element in enumerate(body) if element.xpath("./w:pPr/w:sectPr")]
+    assert first_boundary < body.index(doc.tables[0]._tbl) < second_boundary
+    note_para = next(p for p in doc.paragraphs if p.text.startswith(note.split("[[")[0]))
+    assert (body.index(note_para._p) < second_boundary) is in_landscape
+    assert bool(note_para.paragraph_format.keep_together) is in_landscape
+    assert note_para.paragraph_format.keep_with_next is not True
+    paragraph = doc.tables[0].cell(1, 0).paragraphs[0]
+    assert paragraph.paragraph_format.line_spacing == 1.0
+    assert paragraph.runs[0].font.size.pt == 9
+    assert doc.tables[0].rows[-1].height_rule is None
+
+
+@pytest.mark.parametrize("rows", [[['', '']], [['', ''], ['', '']]])
+def test_editable_id_paste_grid_has_a_minimum_height_and_no_forced_header(tmp_path, rows):
+    block = {"type": "table", "rows": rows, "header_rows": 0, "min_row_height_cm": 3.5}
+    draft._check_block(block)
+    [tool] = [tool for tool in draft.tool_specs() if tool["name"] == "draft_write"]
+    setting = tool["inputSchema"]["properties"]["blocks"]["items"]["properties"]["min_row_height_cm"]
+    assert setting["type"] == "number" and (setting["minimum"], setting["maximum"]) == (0.3, 6)
+    document = Document()
+    draft._table(document, block, draft.DocumentStyle())
+    path = tmp_path / "identification.docx"
+    document.save(path)
+    [table] = Document(path).tables
+    assert [[cell.text for cell in row.cells] for row in table.rows] == rows
+    assert all(row.height_rule == WD_ROW_HEIGHT_RULE.AT_LEAST and round(row.height.cm, 2) == 3.5 for row in table.rows)
+    assert not table._tbl.xpath("./w:tr/w:trPr/w:tblHeader")
+    assert len(table._tbl.xpath("./w:tblPr/w:tblBorders/*")) == 6
+
+
+@pytest.mark.parametrize("kind,value", [("table", 0.2), ("table", 6.1), ("table", True), ("table", "4"),
+                                        ("table", float("nan")), ("p", 3), ("source_table", 3)])
+def test_minimum_row_height_rejects_unsupported_values(kind, value):
+    block = {"type": kind, "min_row_height_cm": value, "rows": [[""]], "text": "说明", "page": 1, "table": 1}
+    with pytest.raises(ValueError, match="min_row_height_cm"):
+        draft._check_block(block)
