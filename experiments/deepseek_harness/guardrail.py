@@ -6,10 +6,23 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v2"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v3"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
+_ATTACHMENT_SEQ_RE = re.compile(r"序号\s*:?\s*(\d{1,8})(?!\d|\s*[.、,~～—–－至到-]\s*\d)")
+_PERFORMANCE_TITLE_RE = re.compile(r"业绩|类似项目(?:合同|证明|原件)")
+_ATTACHMENT_PARAGRAPH_TITLE_RE = re.compile(r"^(?:(?:业绩(?:原件|证明(?:材料)?)?|类似项目(?:合同|证明|原件))[\s:(·-]*)?序号")
+_TEMPLATE_FIELD_RE = re.compile(
+    r"(?:投标人|响应人|供应商|报价人|法定代表人|代理人|授权代表|联系人|项目编号|招标编号|"
+    r"项目名称|单位名称|地址|电话|日期|授权委托书|签字|签名|签章|盖章|公章)$"
+)
+_SIGNATURE_TERM = r"(?:签字|签名|签章|盖章|(?:加盖)?(?:本单位|单位|企业|电子)?公章)"
+_TEMPLATE_PAREN_TERM_RE = re.compile(
+    rf"(?:{_SIGNATURE_TERM}(?:\s*(?:或|并|及|/|、)\s*{_SIGNATURE_TERM})?"
+    r"(?:处|栏|位)?|大写|小写|必填|选填|如适用)(?:\s*:\s*[_—-]*)?$"
+)
+_TEMPLATE_SIGN_END_RE = re.compile(rf"{_SIGNATURE_TERM}(?:处|栏|位)?$")
 _NEGATION_PREFIX_RE = re.compile(
     r"(?:尚不|暂不|并不|未|未能|不能|无法|不可|不得|切勿|严禁|禁止|是否|能否|有待|须经|待经办|待核|若|如|假定|假设|否则|尚不足以|暂不足以)"
 )
@@ -331,6 +344,89 @@ def _check_performance_sequence(docs: dict, findings: list[dict]):
             })
 
 
+def _numbered_attachment(text: str) -> int | None:
+    text = _norm(text)
+    matches = list(_ATTACHMENT_SEQ_RE.finditer(text))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    if re.search(r"(?:见|参照|参考)\s*$", text[:match.start()]):
+        return None
+    return int(match.group(1))
+
+
+def _check_performance_attachment_order(docs: dict, loaded_knowledge, findings: list[dict]):
+    cards = loaded_knowledge.package_index.cards if loaded_knowledge is not None else {}
+    evidence = loaded_knowledge.evidence if loaded_knowledge is not None else {}
+    for doc, chapters in docs.items():
+        previous = None
+        for key, blocks in chapters:
+            for index, block in enumerate(blocks):
+                kind = block["type"]
+                if kind not in {"group", "evidence"}:
+                    continue
+                gid = block.get("group_id") if kind == "group" else evidence.get(block.get("evidence_id"), {}).get("group_id")
+                card = cards.get(gid)
+                if card is not None and card["kind"] != "performance":
+                    continue
+                preceding = blocks[index - 1] if index else {}
+                adjacent = _norm(preceding.get("text")) if preceding.get("type") in {"p", "heading", "title"} else ""
+                if preceding.get("type") == "p" and not _ATTACHMENT_PARAGRAPH_TITLE_RE.match(adjacent):
+                    adjacent = ""
+                caption = block.get("caption", "")
+                if card is None and not _PERFORMANCE_TITLE_RE.search(f"{caption}\n{adjacent}"):
+                    continue
+                number = _numbered_attachment(caption)
+                location = f"block:{index + 1}:caption"
+                if number is None:
+                    number = _numbered_attachment(adjacent)
+                    location = f"block:{index}"
+                if number is None:
+                    continue
+                if previous is not None and number < previous[0]:
+                    earlier_number, earlier_key, earlier_location = previous
+                    findings.append({
+                        "doc": doc, "key": key, "location": location, "rule": "performance_attachment_order",
+                        "issue": f"业绩原件序号 {number} 排在序号 {earlier_number}（{earlier_key} {earlier_location}）之后。",
+                        "action": f"按业绩汇总表顺序调整挂载，将序号 {number} 置于序号 {earlier_number} 之前。",
+                    })
+                previous = (number, key, location)
+
+
+def _template_parenthesis_fragment(text: str) -> str | None:
+    text = _norm(text)
+    opened = []
+    stray_closing = []
+    for match in re.finditer(r"[()]", text):
+        if match.group() == "(":
+            opened.append(match.start())
+        elif opened:
+            opened.pop()
+        else:
+            stray_closing.append(match.start())
+    for index in opened:
+        prefix, suffix = text[:index].rstrip(), text[index + 1:].strip()
+        if _TEMPLATE_PAREN_TERM_RE.fullmatch(suffix) or (not suffix and _TEMPLATE_FIELD_RE.search(prefix)):
+            return text[max(0, index - 24):][:64]
+    for index in stray_closing:
+        prefix, suffix = text[:index].rstrip(), text[index + 1:].strip()
+        if _TEMPLATE_SIGN_END_RE.search(prefix) and (not suffix or suffix.startswith(":")):
+            return text[max(0, index - 24):][:64]
+    return None
+
+
+def _check_template_parentheses(docs: dict, findings: list[dict]):
+    for doc, key, location, text, _ in _iter_doc_texts({"bid": docs.get("bid", [])}):
+        fragment = _template_parenthesis_fragment(text)
+        if fragment:
+            findings.append({
+                "doc": doc, "key": key, "location": location, "rule": "template_parenthesis_truncation",
+                "matched": fragment,
+                "issue": "表单文字出现未配对的括号，签章位或填槽说明疑似截断。",
+                "action": "对照招标原表恢复完整字段、括号及签章位，保留待填写空槽。",
+            })
+
+
 def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, findings: list[dict]):
     for doc, key, loc, raw_text, ctx in _iter_doc_texts(docs):
         text = _norm(raw_text)
@@ -537,6 +633,8 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     findings: list[dict] = []
     _check_toc_and_bookmarks(docs, findings)
     _check_performance_sequence(docs, findings)
+    _check_performance_attachment_order(docs, loaded_knowledge, findings)
+    _check_template_parentheses(docs, findings)
     _check_overreach(docs, tender_compact, auth_compact, findings)
     _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)

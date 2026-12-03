@@ -13,13 +13,16 @@ from types import SimpleNamespace
 from zipfile import ZipFile
 
 from docx import Document
+from docx.enum.section import WD_ORIENT, WD_SECTION_START
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 from PIL import Image
 
 from company_bid.models import DocumentStyle
-from company_bid.rendering import _base_document, _field, _format_table, _index_bookmark, _page_furniture, _plain
+from company_bid.rendering import (
+    _base_document, _field, _font, _format_table, _geometry, _indent, _index_bookmark, _page_furniture, _plain,
+)
 
 NAMES = {"bid": "投标文件", "issues": "待补清单", "appendix": "办理与诊断附录"}
 SEMI_FINISHED_NAMES = {"bid": "投标文件", "issues": "待办与风险清单"}
@@ -34,12 +37,15 @@ def _active_names():
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,38}\Z")
 REF = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 TYPES = {"title","heading","p","break","toc","table","source_table","evidence","group","issued_form"}
+TEXT_BLOCKS = {"title", "heading", "p"}
+TABLE_BLOCKS = {"table", "source_table"}
 GRAMMAR = (
     "逐章写入。blocks 是对象数组，每块 type 如下。title/heading/p 用 text，heading 可用 level 1–3，"
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
     "source_table 用 page,table(均从1开始)，可选 fills([[零基行,零基列,文本]])、header_rows，保留原件网格。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
+    "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合 8 列及以上的宽表。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
     "issued_form 用 source_id 复制内嵌 Word 原生段表，仅允许 PAGE/NUMPAGES/PAGEREF/TOC 域；"
     "遇外部模板域时，用 bid_tender_docx 读取原字段后以 table 块按原列重排。"
@@ -70,7 +76,9 @@ def tool_specs():
     return [
         tool("draft_write",GRAMMAR,{"doc":role,"key":dict(text,description="稳定章节ID"),
              "order":{"type":"integer"},"blocks":{"type":"array","items":{"type":"object","properties":{
-                 "type":{"type":"string","enum":sorted(TYPES)}},"required":["type"],"additionalProperties":True}},
+                 "type":{"type":"string","enum":sorted(TYPES)},
+                 "landscape":{"type":"boolean","description":"仅 table/source_table，使用 A4 横向页"}},
+                 "required":["type"],"additionalProperties":True}},
              "sources":{"type":"array","items":text},"expected_revision":{"type":"integer"}},
              ("doc","key","order","blocks")),
         tool("draft_status",status_desc,
@@ -110,7 +118,9 @@ def _check_block(block):
     if "anchor" in block and not KEY.fullmatch(str(block["anchor"])):
         raise ValueError("anchor 无效")
     kind=block["type"]
-    if kind in {"title","heading","p"}:
+    if "landscape" in block and (kind not in TABLE_BLOCKS or not isinstance(block["landscape"], bool)):
+        raise ValueError("landscape 仅用于 table/source_table，取布尔值")
+    if kind in TEXT_BLOCKS:
         _check_text(block.get("text"))
     if kind=="heading" and block.get("level",1) not in (1,2,3):
         raise ValueError("heading.level 取 1、2 或 3")
@@ -175,7 +185,9 @@ def _table(d,block,style):
     widths=options.get("widths") or [1]*n
     if len(widths)!=n or not all(isinstance(x,(int,float)) and x>0 for x in widths):
         raise ValueError("列宽数量或数值无效")
-    _format_table(d,t,widths,style,header_rows=header_rows)
+    wide = n >= 7
+    table_style = style.model_copy(update={"table_pt": 9}) if wide else style
+    _format_table(d,t,widths,table_style,header_rows=header_rows,tight_cells=wide)
     for r,c,r2,c2 in options.get("merges",[]):
         if not(0<=r<=r2<len(rows) and 0<=c<=c2<n):
             raise ValueError("合并范围越界")
@@ -189,10 +201,14 @@ def _picture(d,item,caption):
     with Image.open(BytesIO(data)) as img:
         w,h=img.size
     if caption:
-        p=d.add_paragraph(caption)
+        p=d.add_paragraph()
+        _add_text(p, caption)
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _indent(p._p, 0, 12)
         p.paragraph_format.keep_with_next=True
     p=d.add_paragraph()
     p.alignment=WD_ALIGN_PARAGRAPH.CENTER
+    _indent(p._p, 0, 12)
     p.add_run().add_picture(BytesIO(data),width=Cm(min(15.7,21.0*w/h)))
     return p
 
@@ -228,7 +244,7 @@ def _field_instructions(body):
 
 def _block(d,b,style,*,toc_heading=False):
     kind=b["type"]
-    if kind in ("table","source_table"):
+    if kind in TABLE_BLOCKS:
         return _table(d,b,style)
     if kind=="evidence":
         return _picture(d,b["evidence_id"],b.get("caption",""))
@@ -281,7 +297,59 @@ def _block(d,b,style,*,toc_heading=False):
     align={"left":WD_ALIGN_PARAGRAPH.LEFT,"center":WD_ALIGN_PARAGRAPH.CENTER,"right":WD_ALIGN_PARAGRAPH.RIGHT}
     if "align" in b:
         p.alignment=align[b["align"]]
+        if b["align"] in {"center", "right"}:
+            _indent(p._p, 0, style.body_pt)
     return p
+
+
+def _cover_text(paragraph, block, style, project_title):
+    text = "".join(block["text"].split())
+    note = block["type"] == "p" and len(text) > 12 and any(label in text for label in ("说明：", "说明:"))
+    document_title = len(text) <= 12 and (
+        block["type"] == "title" or re.fullmatch(r"(?:投标|响应)文件(?:[（(][^）)]+[）)])?", text)
+    )
+    project_name = len(text) > 12 and (block["type"] == "title" or text == "".join(project_title.split()))
+    if document_title:
+        size, before, after = 36, 12, 10
+    elif project_name:
+        size, before, after = 20, 4, 8
+    elif note:
+        size, before, after = style.body_pt, 6, 0
+    else:
+        size, before, after = style.cover_meta_pt, 0, 4
+    if not note:
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    elif "align" not in block:
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    formatting = paragraph.paragraph_format
+    formatting.space_before, formatting.space_after = Pt(before), Pt(after)
+    formatting.line_spacing = 1.15 if note else 1.3
+    for run in paragraph.runs:
+        _font(run, name=style.font_family, size=size, bold=bool(document_title or project_name))
+
+
+def _table_section(document, style, landscape, previous_break):
+    if len(document.element.body) == 1:
+        section = document.sections[-1]
+    else:
+        section = document.add_section(WD_SECTION_START.NEW_PAGE)
+        separator = document.paragraphs[-1]
+        if previous_break is not None:
+            # Reuse a standalone page break so its bookmarks stay in place and only one page is advanced.
+            for page_break in previous_break._p.xpath("./w:r/w:br[@w:type='page']"):
+                page_break.getparent().remove(page_break)
+            previous_break._p.get_or_add_pPr().append(separator._p.pPr.sectPr)
+            separator._p.getparent().remove(separator._p)
+            separator = previous_break
+        formatting = separator.paragraph_format
+        formatting.space_before = formatting.space_after = Pt(0)
+        formatting.line_spacing = Pt(1)
+        formatting.keep_with_next = formatting.keep_together = False
+        _page_furniture(section, style, numbered=True)
+    _geometry(section, style)
+    if landscape:
+        section.orientation = WD_ORIENT.LANDSCAPE
+        section.page_width, section.page_height = Cm(29.7), Cm(21)
 
 
 def _render(role,chapters,target,title,names=None):
@@ -291,19 +359,33 @@ def _render(role,chapters,target,title,names=None):
     _page_furniture(d.sections[0],style,numbered=True,start=1)
     anchors=set()
     index=1
+    landscape = False
+    previous_break = None
     for key,blocks in chapters:
-        compact_chapter = _is_semi_finished() and key == "cover"
+        cover_chapter = key == "cover"
         toc_chapter = key == "toc" or any(b["type"] == "toc" for b in blocks)
         for i,b in enumerate(blocks):
-            toc_heading = toc_chapter and b["type"] == "heading" and "".join(b["text"].split()) == "目录"
-            if b.get("page_break_before") and b["type"] not in ("heading","title","p"):
+            kind = b["type"]
+            wants_landscape = kind in TABLE_BLOCKS and b.get("landscape") is True
+            section_started = kind != "break" and wants_landscape != landscape
+            if section_started:
+                _table_section(d, style, wants_landscape, previous_break)
+                landscape = wants_landscape
+            page_break = b.get("page_break_before") and not section_started
+            toc_heading = toc_chapter and kind == "heading" and "".join(b["text"].split()) == "目录"
+            if page_break and kind not in TEXT_BLOCKS:
                 d.add_page_break()
             p=_block(d,b,style,toc_heading=toc_heading)
-            if not toc_heading and (compact_chapter or b.get("compact")) and b["type"] in ("title","heading","p"):
+            previous_break = p if kind == "break" else None
+            if cover_chapter and kind in TEXT_BLOCKS and not toc_heading:
+                _cover_text(p, b, style, title)
+            elif not toc_heading and b.get("compact") and kind in TEXT_BLOCKS:
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(4)
                 p.paragraph_format.line_spacing = 1.15
-            if b.get("page_break_before") and b["type"] in ("heading","title","p"):
+            if cover_chapter or toc_chapter:
+                _indent(p._p, 0, style.body_pt)
+            if page_break and kind in TEXT_BLOCKS:
                 p.paragraph_format.page_break_before=True
             names_here=[key] if i==0 else []
             if b.get("anchor") and b["anchor"] not in names_here:

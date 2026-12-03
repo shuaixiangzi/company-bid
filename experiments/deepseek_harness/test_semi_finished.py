@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from docx import Document
+from docx.enum.section import WD_ORIENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -465,3 +466,215 @@ def test_wps_field_errors_keep_physical_pages_and_limit_summary(tmp_path, monkey
     summary = json.loads(preview.call("draft_preview", {"doc": "bid", "version": "fixture", "view": "summary"})[0]["text"])
     assert summary["field_errors_count"] == len(errors)
     assert summary["field_errors"] == errors[:5]
+
+
+def _visible_typeface(paragraph):
+    run = next(run for run in paragraph.runs if run.text)
+    size = run._r.xpath("./w:rPr/w:sz/@w:val") or paragraph.style.element.xpath("./w:rPr/w:sz/@w:val")
+    east_asia = (
+        run._r.xpath("./w:rPr/w:rFonts/@w:eastAsia")
+        or paragraph.style.element.xpath("./w:rPr/w:rFonts/@w:eastAsia")
+    )
+    return int(size[0]) / 2, east_asia[0]
+
+
+def _assert_unindented(paragraph):
+    assert paragraph.paragraph_format.first_line_indent == 0
+    assert paragraph._p.xpath("./w:pPr/w:ind/@w:firstLine") == ["0"]
+    assert paragraph._p.xpath("./w:pPr/w:ind/@w:firstLineChars") == ["0"]
+
+
+@pytest.mark.parametrize("main_kind,main_title", [
+    ("title", "投 标 文 件"),
+    ("p", "响应文件"),
+    ("p", "投标文件（商务部分）"),
+])
+def test_cover_typography_preserves_company_default_body(semi_env, main_kind, main_title):
+    project = "城市公共设施维护及应急保障服务采购项目"
+    meta = "投标人：示例科技有限公司"
+    note = "说明：本文件为商务半成品，报价与签章仍需经办人核对后补齐。"
+    cover = [
+        {"type": "title", "text": project},
+        {"type": main_kind, "text": main_title},
+        {"type": "p", "text": meta},
+        {"type": "p", "text": note},
+    ]
+    body = [{"type": "heading", "text": f"正文标题{level}", "level": level} for level in (1, 2, 3)]
+    body.append({"type": "p", "text": "左对齐的普通正文。", "align": "left"})
+    output = semi_env[0] / "cover-layout.docx"
+    draft._render("bid", [("cover", cover), ("business", body)], output, project)
+    doc = Document(output)
+    paragraphs = {p.text: p for p in doc.paragraphs}
+
+    for text, size in [(project, 20), (main_title, 36)]:
+        paragraph = paragraphs[text]
+        assert _visible_typeface(paragraph) == (size, "宋体")
+        assert paragraph.alignment == WD_ALIGN_PARAGRAPH.CENTER
+        for run in paragraph.runs:
+            if run.text:
+                assert run.bold if run.bold is not None else paragraph.style.font.bold
+    assert paragraphs[project].paragraph_format.line_spacing == pytest.approx(1.3)
+    metadata_size, metadata_font = _visible_typeface(paragraphs[meta])
+    assert 15 <= metadata_size <= 16
+    assert metadata_font == "宋体"
+    assert paragraphs[meta].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert _visible_typeface(paragraphs[note]) == (12, "宋体")
+    for block in cover:
+        _assert_unindented(paragraphs[block["text"]])
+
+    for level, size in enumerate((16, 15, 14), start=1):
+        assert _visible_typeface(paragraphs[f"正文标题{level}"]) == (size, "宋体")
+    plain = paragraphs["左对齐的普通正文。"]
+    assert _visible_typeface(plain) == (12, "宋体")
+    assert not plain._p.xpath("./w:pPr/w:ind/@w:firstLine | ./w:pPr/w:ind/@w:firstLineChars")
+    assert plain.style.element.xpath("./w:pPr/w:ind/@w:firstLineChars") == ["200"]
+    assert plain.style.paragraph_format.line_spacing == pytest.approx(1.5)
+
+
+def test_center_right_toc_and_image_paragraphs_clear_first_line_indent(semi_env):
+    chapters = [
+        ("contents", [{"type": "heading", "text": "目录"}, {"type": "toc"},
+                      {"type": "p", "text": "目录使用说明。"}]),
+        ("body", [{"type": "p", "text": "业务居中行", "align": "center"},
+                  {"type": "p", "text": "业务落款行", "align": "right"},
+                  {"type": "evidence", "evidence_id": "E003", "caption": "业绩原件图注"}]),
+    ]
+    output = semi_env[0] / "paragraph-layout.docx"
+    draft._render("bid", chapters, output, "测试")
+    paragraphs = Document(output).paragraphs
+    by_text = {p.text: p for p in paragraphs}
+    for text in ("目录", "目录使用说明。", "业务居中行", "业务落款行", "业绩原件图注"):
+        _assert_unindented(by_text[text])
+    assert by_text["业务居中行"].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert by_text["业务落款行"].alignment == WD_ALIGN_PARAGRAPH.RIGHT
+    assert by_text["业绩原件图注"].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    picture = next(p for p in paragraphs if p._p.xpath(".//w:drawing"))
+    _assert_unindented(picture)
+    toc = next(p for p in paragraphs if p._p.xpath(".//w:instrText[contains(., 'TOC')]"))
+    _assert_unindented(toc)
+
+
+def _table_fixture(columns):
+    headings = ["序号"] + [f"字段{n}" for n in range(2, columns + 1)]
+    values = ["1"] + ["待录"] * (columns - 1)
+    return [headings, values]
+
+
+def test_wide_portrait_table_has_smaller_song_type_and_cell_padding(tmp_path):
+    target = tmp_path / "portrait-tables.docx"
+    tables = [{"type": "table", "rows": _table_fixture(n)} for n in (6, 7)]
+    draft._render("bid", [("schedule", tables)], target, "测试")
+    doc = Document(target)
+    assert len(doc.sections) == 1
+    assert doc.sections[0].orientation == WD_ORIENT.PORTRAIT
+    narrow, wide = doc.tables
+    for table, size in [(narrow, 10.5), (wide, 9)]:
+        assert _visible_typeface(table.cell(0, 0).paragraphs[0]) == (size, "宋体")
+        assert _visible_typeface(table.cell(1, 1).paragraphs[0]) == (size, "宋体")
+    for edge in ("top", "bottom", "left", "right"):
+        path = f"./w:tblPr/w:tblCellMar/w:{edge}/@w:w"
+        assert int(wide._tbl.xpath(path)[0]) < int(narrow._tbl.xpath(path)[0])
+
+
+@pytest.mark.parametrize("kind", ["table", "source_table"])
+def test_landscape_table_is_between_a4_sections_with_continued_page_numbers(tmp_path, monkeypatch, kind):
+    rows = _table_fixture(8)
+    block = {"type": kind, "landscape": True}
+    if kind == "table":
+        block["rows"] = rows
+    else:
+        monkeypatch.setattr(knowledge, "tender_table", lambda page, table: {"rows": rows})
+        block.update(page=1, table=1, fills=[[1, 1, "已核填入"]])
+    draft._check_block(block)
+    with pytest.raises(ValueError, match="landscape"):
+        draft._check_block({**block, "landscape": "true"})
+    assert "landscape" in draft.GRAMMAR
+
+    target = tmp_path / "a4-sections.docx"
+    blocks = [{"type": "p", "text": "表前正文"}, block, {"type": "p", "text": "表后正文"}]
+    draft._render("bid", [("schedule", blocks)], target, "测试")
+    doc = Document(target)
+    assert [sec.orientation for sec in doc.sections] == [
+        WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE, WD_ORIENT.PORTRAIT,
+    ]
+    for section, (width, height) in zip(doc.sections, [(21, 29.7), (29.7, 21), (21, 29.7)], strict=True):
+        assert section.page_width.cm == pytest.approx(width, abs=0.03)
+        assert section.page_height.cm == pytest.approx(height, abs=0.03)
+        commands = section.footer._element.xpath(".//w:instrText/text() | .//w:fldSimple/@w:instr")
+        assert any(command.strip().split()[0] == "PAGE" for command in commands if command.strip())
+    assert doc.sections[0]._sectPr.xpath("./w:pgNumType/@w:start") == ["1"]
+    assert all(not sec._sectPr.xpath("./w:pgNumType/@w:start") for sec in doc.sections[1:])
+    body = list(doc.element.body)
+    breaks = [i for i, child in enumerate(body) if child.xpath("./w:pPr/w:sectPr")]
+    table = doc.tables[0]
+    assert breaks[0] < body.index(table._tbl) < breaks[1]
+    assert _visible_typeface(table.cell(0, 0).paragraphs[0]) == (9, "宋体")
+    assert table.cell(1, 1).text == ("已核填入" if kind == "source_table" else "待录")
+
+
+def test_consecutive_landscape_tables_at_document_edges_have_no_empty_portrait_sections(tmp_path):
+    table = {"type": "table", "rows": _table_fixture(8), "landscape": True}
+    output = tmp_path / "adjacent-landscape.docx"
+    draft._render("bid", [("schedules", [table, table])], output, "测试")
+    doc = Document(output)
+    assert len(doc.tables) == 2
+    assert [section.orientation for section in doc.sections] == [WD_ORIENT.LANDSCAPE]
+    assert doc.sections[0]._sectPr.xpath("./w:pgNumType/@w:start") == ["1"]
+
+
+@pytest.mark.parametrize("order", [(9, 11), (11, 9)])
+def test_attachment_order_uses_group_caption_and_adjacent_evidence_heading(semi_env, order):
+    one, two = order
+    docs = {
+        "bid": [
+            ("toc", [{"type": "toc"}]),
+            ("performance", [
+                {"type": "p", "text": "说明中提到序号 99，无对应原件。"},
+                {"type": "group", "group_id": "G003", "caption": f"序号 {one}：项目原件"},
+                {"type": "evidence", "evidence_id": "E004", "caption": f"序号 {one}：同组另一证明页"},
+                {"type": "evidence", "evidence_id": "E001", "caption": "序号 99：营业执照原件"},
+            ]),
+            ("performance-cont", [
+                {"type": "heading", "text": f"序号 {two}：项目原件"},
+                {"type": "evidence", "evidence_id": "E005", "caption": "业绩合同原件"},
+            ]),
+        ],
+        "issues": [("todo", [{"type": "p", "text": "G004缺合同签章页与发票，待补。"}])],
+    }
+    result = guardrail.verify_semi_finished(None, docs, semi_env[2], "测试")
+    findings = [finding for finding in result["findings"] if finding["rule"] == "performance_attachment_order"]
+    assert len(findings) == int(one > two)
+    if findings:
+        assert findings[0]["doc"] == "bid"
+        assert findings[0]["key"] == "performance-cont"
+        assert str(one) in findings[0]["issue"] and str(two) in findings[0]["issue"]
+
+
+@pytest.mark.parametrize("block,blocked", [
+    ({"type": "p", "text": "投标人（盖章"}, True),
+    ({"type": "table", "rows": [["项目", "法定代表人签字("]]}, True),
+    ({"type": "p", "text": "授权代表签字)"}, True),
+    ({"type": "p", "text": "投标人（盖章）"}, False),
+    ({"type": "p", "text": "1）资格说明"}, False),
+    ({"type": "p", "text": "适用区间 (0, 1]"}, False),
+])
+def test_parenthesis_guard_only_blocks_confident_template_truncation(semi_env, block, blocked):
+    docs = {
+        "bid": [("toc", [{"type": "toc"}]), ("signature", [block])],
+        "issues": [("todo", [{"type": "p", "text": "投标人（盖章"}])],
+    }
+    result = guardrail.verify_semi_finished(None, docs, semi_env[2], "测试")
+    findings = [finding for finding in result["findings"] if finding["rule"] == "template_parenthesis_truncation"]
+    assert len(findings) == int(blocked)
+    assert all(finding["doc"] == "bid" and finding["key"] == "signature" for finding in findings)
+
+
+def test_business_prompt_requires_empty_forms_calibrated_reflow_and_ordered_attachments():
+    prompt = Path(draft.__file__).with_name("business-semi-finished.zh.md").read_text(encoding="utf-8")
+    lines = prompt.splitlines()
+    empty_form = next(line for line in lines if "附表" in line and "可编辑" in line)
+    assert all(text in empty_form for text in ("source_table", "留空", "省略", "文字", "“无”"))
+    reflow = next(line for line in lines if "bid_tender_docx" in line and "外部模板域" in line)
+    assert all(text in reflow for text in ("签章", "原列", "重排", "table", "校对", "差异", "保留 PDF 原表"))
+    attachment = next(line for line in lines if "业绩" in line and "挂载" in line and "递增" in line)
+    assert all(text in attachment for text in ("汇总表", "序号", "范围", "严格", "group", "evidence"))
