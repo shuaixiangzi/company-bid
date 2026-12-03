@@ -341,10 +341,19 @@ class Engine:
 
     def stage_new(self, initial_input: dict, *, fixture=False, pause_before_writing=False,
                   model_response_origin=None, tender_embedded_max_bytes=None, pipeline="automatic", backend=None,
-                  tender_ocr_recovery=None) -> StagedRun:
+                  tender_ocr_recovery=None, tender_ocr_page_overrides=None, tender_ocr_parent_run_id=None) -> StagedRun:
         store = StagingStore(self.store.root, self.db)
         if tender_ocr_recovery is not None and (pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek"):
             raise Conflict("OCR recovery requires a formal semi-finished run.")
+        if tender_ocr_page_overrides is not None or tender_ocr_parent_run_id is not None:
+            from .tender_ocr_overrides import CONFIG_KEY as OVERRIDES_KEY, freeze_overrides
+
+            if fixture or pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek":
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
+            overrides = freeze_overrides(tender_ocr_page_overrides, initial_input)
+            if tender_ocr_parent_run_id is not None and not any(
+                    entry["origin_run_id"] == tender_ocr_parent_run_id for entry in overrides):
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
         if pipeline == "semi_finished_agent":
             from .quotas import RunBudget
             from .tender_ocr import MAX_PAID_PAGES, OCR_CAP, ocr_configuration
@@ -372,6 +381,8 @@ class Engine:
                     from .tender_ocr_recovery import CONFIG_KEY, freeze_origin
 
                     config[CONFIG_KEY] = freeze_origin(tender_ocr_recovery, initial_input)
+                if tender_ocr_page_overrides is not None:
+                    config[OVERRIDES_KEY] = overrides
         elif fixture:
             config = self.config
         else:
@@ -392,7 +403,15 @@ class Engine:
             config[CONFIG_KEY] = model_response_origin["run_id"]
             config[ORIGIN_SNAPSHOT_KEY] = model_response_origin["state_ref"]["sha256"]
             config[POLICY_KEY] = VERSION
-        return store.publish(self._executor(store, config).create_run(initial_input))
+        run_id = self._executor(store, config).create_run(initial_input)
+        if tender_ocr_parent_run_id is not None:
+            # A new first-node execution, with no completed prefix or costs copied
+            # into the child. Queue admission checks the project and parent revision.
+            child = store.read_state(run_id)
+            child.update(parent_run_id=tender_ocr_parent_run_id, fork_from_node="SEMI_FINISHED",
+                         fork_reason="tender_ocr_page_override")
+            store.write_state(child)
+        return store.publish(run_id)
 
     def _for_parent(self, parent_run_id):
         store = StagingStore(self.store.root, self.db, parent_run_id=parent_run_id)

@@ -15,6 +15,7 @@ from ..storage import _sync_directory, json_bytes
 from .pdf_embedded import embedded_files
 from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
 from .tender_ocr import pdf_pages, read_tender_pdf
+from .tender_ocr_overrides import certify_overrides
 from .uploads import CHUNK_BYTES, FILE_TYPES
 
 
@@ -178,10 +179,11 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None):
     origins = [TenderEmbeddedOrigin.model_validate(item) for item in data.get(ORIGINS_KEY, [])]
     for row in _embedded_tenders(tender, sources, origins, work, guard):
         (tender if Path(row["path"]).suffix == ".pdf" else docx).append(row)
+    overrides = certify_overrides(ctx, tender, guard)
     scans, readings = [], []
     for row in tender:
         guard()
-        records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential)
+        records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential, overrides=overrides)
         scans.extend(records)
         readings.append(reading)
 

@@ -122,6 +122,9 @@ def tender_ocr_by_source(rows, pdf_sources):
         page = row.get("page")
         if type(page) is not int or page < 1 or page in indexed[source_id]:
             raise EvidenceError("冻结招标 OCR 物理页号无效或重复。")
+        rotation = row.get("rotate_cw", 0)
+        if type(rotation) is not int or rotation not in {0, 90, 180, 270}:
+            raise EvidenceError(f"冻结招标 OCR 物理第 {page} 页旋转角无效。")
         indexed[source_id][page] = row
     return indexed
 
@@ -133,8 +136,9 @@ def verify_tender_pdf(pdf, data, ocr_pages):
 
     required = pdf.get("role", "tender") == "tender"
     ordinary_texts = []
+    rotations = {page: row["rotate_cw"] for page, row in ocr_pages.items() if "rotate_cw" in row}
     try:
-        with pdf_pages(data, lambda: None, render=set(ocr_pages)) as (total, pages):
+        with pdf_pages(data, lambda: None, render=set(ocr_pages), rotations=rotations) as (total, pages):
             if any(page > total for page in ocr_pages):
                 raise EvidenceError("冻结招标 OCR 物理页超出原件范围。")
             for page in pages:

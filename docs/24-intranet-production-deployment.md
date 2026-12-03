@@ -63,7 +63,9 @@
 
 发现队列不前进时先查数据库、Worker 进程与租约。遇到关键招标页读取失败、账本异常或预算保护触发，保存调用与来源，等待复核。成功 OCR 仅在原件、物理页、渲染图及引擎指纹认证后复用。失败页及已发出的购买记录须保留。当运行已经进入 SDK 付费尝试时，Worker 恢复仍受该运行的购买意图限制。
 
-切换 OCR 读取策略前，先排空队列并停掉旧版本 Worker，成套保留数据库、原始响应、调用意图和缓存目录。跨版本遇到 `SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED` 时，由运维在同一项目核对原 run、原件哈希、每页结算及失败原因。经授权的离线恢复可在新运行的 `Engine.stage_new` 中传入 `tender_ocr_recovery`，指定 `origin_run_id` 和 `source_sha256`。先认证已购页，再首购尚未读取的页。官网主动截断、重复输出或原文缺失时，保留失败页并索取完整的原件或可编辑附件。
+切换 OCR 读取策略前，先排空队列并停掉旧版本 Worker，成套保留数据库、原始响应、调用意图和缓存目录。跨版本遇到 `SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED` 时，由运维在同一项目核对原 run、原件哈希、每页结算及失败原因。经授权的离线恢复可在新运行的 `Engine.stage_new` 中传入 `tender_ocr_recovery`，指定 `origin_run_id` 和 `source_sha256`。先认证已购页，再首购尚未读取的页。
+
+**侧倒扫描页的截断恢复。** 先对照原图和已保存的官网回包，确认失败页的物理页码、方向及遗漏字段。取得单页重读授权后，以同一项目、原件、资料版本和受控库创建正式子运行。在 `Engine.stage_new` 传入 `tender_ocr_parent_run_id` 和 `tender_ocr_page_overrides` 列表，每项填写 `source_sha256`、`page`、`origin_run_id`、`origin_call_id`、顺时针角度 `rotate_cw` 和官网识别用途 `purpose`。可用角度为 0、90、180、270，用途为 `rich_layout_recognition` 或 `text_recognition`。入队时核对父运行修订号。Worker 逐项核对招标派发表 `provider_call_attempts`、原预算、请求、原响应和失败回执，要求 HTTP 200、`MATERIAL_OCR_OUTPUT_INCOMPLETE`、`finish_reason=length` 相符，并检查独立资料 OCR 账本无重复。覆写配置须改变方向或用途，单页仅派发一次。保留旧意图与失败回包，分别对账新旧页费。核对重读结果覆盖原图关键字段；重读仍失败、证据不全或预算不足时停止，保留断点并索取完整来源。
 
 ## 每日一致性备份
 

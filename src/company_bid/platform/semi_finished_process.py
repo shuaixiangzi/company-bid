@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from errno import EINVAL
 import os
 import select
 import signal
@@ -133,6 +134,11 @@ def wait_for_parent():
     return True
 
 
+def _closed_stdin_pipe(error, windows):
+    # The Windows C runtime can report a closed pipe as EINVAL instead of EPIPE.
+    return isinstance(error, BrokenPipeError) or (windows and error.errno == EINVAL)
+
+
 def run_process(command, *, cwd, env, stdout_path, stderr_path, guard, deadline, gated=False):
     """Launch a child, admit it only after fencing, and wait with bounded cleanup."""
     guard()
@@ -141,6 +147,7 @@ def run_process(command, *, cwd, env, stdout_path, stderr_path, guard, deadline,
     windows = os.name == "nt"
     job = _WindowsJob() if windows else None
     process = None
+    gate_sent = False
     try:
         # CREATE_SUSPENDED stops even the Windows virtual-environment
         # launcher from spawning real Python before the root joins the Job.
@@ -148,7 +155,7 @@ def run_process(command, *, cwd, env, stdout_path, stderr_path, guard, deadline,
         child_env = {**env, _JOB_ENV: job.name} if gated and job else env
         with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
             process = subprocess.Popen(command, cwd=cwd, env=child_env, stdout=stdout, stderr=stderr,
-                                       stdin=subprocess.PIPE if gated else subprocess.DEVNULL, **options)
+                                       stdin=subprocess.PIPE if gated else subprocess.DEVNULL, bufsize=0, **options)
             if job:
                 job.attach(process)
                 job.resume(process)
@@ -156,6 +163,8 @@ def run_process(command, *, cwd, env, stdout_path, stderr_path, guard, deadline,
                 guard()
                 process.stdin.write(b"1")
                 process.stdin.flush()
+                gate_sent = True
+            send_pulses = gate_sent
             while True:
                 guard()
                 remaining = deadline - time.monotonic()
@@ -164,13 +173,14 @@ def run_process(command, *, cwd, env, stdout_path, stderr_path, guard, deadline,
                 try:
                     return process.wait(timeout=min(0.20, remaining))
                 except subprocess.TimeoutExpired:
-                    if gated:
+                    if send_pulses:
                         try:
                             process.stdin.write(b"1")
                             process.stdin.flush()
-                        except BrokenPipeError:
-                            # Let wait() collect the child's exit code.
-                            pass
+                        except OSError as exc:
+                            if not _closed_stdin_pipe(exc, windows):
+                                raise
+                            send_pulses = False
     finally:
         if job:
             job.close()
@@ -190,5 +200,6 @@ def run_process(command, *, cwd, env, stdout_path, stderr_path, guard, deadline,
         if process is not None and process.stdin is not None:
             try:
                 process.stdin.close()
-            except BrokenPipeError:
-                pass
+            except OSError as exc:
+                if not gate_sent or not _closed_stdin_pipe(exc, windows):
+                    raise

@@ -1,8 +1,10 @@
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import runpy
+import sys
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -16,9 +18,24 @@ from reportlab.pdfgen.canvas import Canvas
 
 from company_bid.platform import semi_finished_runner as runner
 from company_bid.platform.quotas import RunBudget
+from company_bid.platform.semi_finished_process import run_process
 from company_bid.provider import ProviderFailure
 from company_bid.runtime import Executor, NodeSpec
 from company_bid.storage import LocalStore
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_admitted_child_exit_code_survives_stdin_closing_before_last_heartbeat(tmp_path, exit_code):
+    child = (
+        "import os,sys,time; assert os.read(sys.stdin.fileno(),1)==b'1'; "
+        "os.close(sys.stdin.fileno()); time.sleep(0.6); sys.exit(int(sys.argv[1]))"
+    )
+    environment = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ}
+    command = [sys._base_executable, "-B", "-c", child, str(exit_code)]
+    stdout, stderr = tmp_path / "stdout", tmp_path / "stderr"
+    rc = run_process(command, cwd=tmp_path, env=environment, stdout_path=stdout, stderr_path=stderr,
+                     guard=lambda: None, deadline=time.monotonic() + 15, gated=True)
+    assert rc == exit_code, stderr.read_bytes()
 
 
 def _source(path, identifier, kind="tender"):

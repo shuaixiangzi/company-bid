@@ -162,7 +162,7 @@ def _binding(path):
     return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def _scan_pdf(path, *, native_first):
+def _scan_pdf(path, *, native_first, rotate_cw=0):
     from company_bid.platform.tender_ocr import render_png
 
     pdf = Canvas(str(path), pagesize=(200, 200))
@@ -177,7 +177,7 @@ def _scan_pdf(path, *, native_first):
     with pypdfium2.PdfDocument(path) as document:
         scan = document[int(native_first)]
         try:
-            png_hash = hashlib.sha256(render_png(scan)).hexdigest()
+            png_hash = hashlib.sha256(render_png(scan, rotate_cw=rotate_cw)).hexdigest()
         finally:
             scan.close()
     return png_hash
@@ -265,6 +265,38 @@ def test_tender_ocr_attestation_errors_block_knowledge_and_publish(corpus, tampe
     result = guardrail.verify_semi_finished(path, {"bid": [("toc", [{"type": "toc"}])]}, root, "测试")
     assert not result["passed"]
     assert any(item["rule"] == "tender_source_unavailable" for item in result["findings"])
+
+
+@pytest.mark.parametrize("tamper", [None, "rotate", "hash", "omit", "invalid_angle", "boolean"])
+def test_tender_ocr_manifest_authenticates_each_frozen_page_rotation(corpus, tamper):
+    root, manifest = corpus
+    pdf = root / "rotated.pdf"
+    png_hash = _scan_pdf(pdf, native_first=True, rotate_cw=90)
+    manifest["pdf"] = {**manifest["pdf"], **_binding(pdf)}
+    row = {**_scan_record(manifest["pdf"], 2, png_hash), "rotate_cw": 90,
+           "purpose": "text_recognition"}
+    if tamper == "rotate":
+        row["rotate_cw"] = 180
+    elif tamper == "hash":
+        row["rendered_png_sha256"] = "0" * 64
+    elif tamper == "omit":
+        del row["rotate_cw"]
+    elif tamper == "invalid_angle":
+        row["rotate_cw"] = 45
+    elif tamper == "boolean":
+        row["rotate_cw"] = False
+    path = root / "manifest.json"
+    _write_manifest(path, manifest, [row])
+
+    if tamper is None:
+        page, _ = result("bid_tender_page", page=2)
+        assert page["text_source"] == "deepseek_official_ocr"
+        assert page["ocr_transcription"]["rendered_png_sha256"] == png_hash
+        assert page["ocr_transcription"]["text"] == _SCAN_AMOUNT_TEXT
+    else:
+        error = "旋转角无效" if tamper in {"invalid_angle", "boolean"} else "与原件渲染图不符"
+        with pytest.raises(knowledge.EvidenceError, match=error):
+            knowledge.Knowledge(path)
 
 
 def test_freeze_blind_admits_pure_scan_only_with_bound_transcript(corpus, monkeypatch, capsys):

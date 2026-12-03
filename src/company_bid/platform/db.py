@@ -778,7 +778,9 @@ class Database:
                 raise Conflict("The OCR origin is not a sealed same-project formal run.")
             calls = connection.execute("""SELECT p.call_id, p.call_attempt, p.node_attempt_id, p.call_kind,
                     p.simulated, p.estimated_upper_usd, p.settlement_status, p.response_sha256,
-                    p.transport_status, p.transport_started_at, p.transport_finished_at, n.node_key
+                    p.transport_status, p.transport_started_at, p.transport_finished_at, n.node_key,
+                    EXISTS (SELECT 1 FROM standalone_ocr_dispatches s WHERE s.call_id = p.call_id)
+                        AS standalone_conflict
                 FROM provider_call_attempts p JOIN node_attempts n ON (n.run_id, n.attempt_id) = (p.run_id, p.node_attempt_id)
                 WHERE p.run_id = %s ORDER BY p.reserved_at, p.call_id""", (run_id,)).fetchall()
             return origin, calls
