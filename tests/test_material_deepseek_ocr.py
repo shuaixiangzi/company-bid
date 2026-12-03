@@ -304,3 +304,36 @@ def test_decorative_layout_policy_is_limited_to_semi_finished_rich_layout(operat
     else:
         with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_COORDINATES_INVALID"):
             ocr.parse_response(raw, **args)
+
+
+def test_tender_rich_layout_can_explicitly_reproduce_old_v2_repetition():
+    from company_bid.material_ocr_quality import (
+        SEMI_FINISHED_TENDER_LAYOUT_POLICY, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, MaterialOCRQualityFailure,
+    )
+
+    markup = "<table><tr><th>姓名</th><th>职务</th></tr>" + "<tr><td></td><td></td></tr>" * 10 + "</table>"
+    raw = payload(markup)
+    image_hash = "1" * 64
+    args = dict(width=100, height=100, image_sha256=image_hash, identity={"image_sha256": image_hash},
+                options=options(), call_id="test", operation="semi_finished_tender_ocr")
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_REPETITIVE_OUTPUT"):
+        ocr.parse_response(raw, **args, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2)
+    recognized = ocr.parse_response(raw, **args)
+    assert recognized["layout_validation"]["policy"] == SEMI_FINISHED_TENDER_LAYOUT_POLICY
+    assert recognized["tables"][0]["row_count"] == 11
+
+
+@pytest.mark.parametrize("operation,purpose", [
+    ("material_ocr", "rich_layout_recognition"),
+    ("tender_ocr", "rich_layout_recognition"),
+    ("semi_finished_tender_ocr", "text_recognition"),
+])
+def test_layout_override_rejected_for_other_operations_or_text_recognition(operation, purpose):
+    from company_bid.material_ocr_quality import SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2
+
+    image_hash = "1" * 64
+    raw = {**payload("ordinary text"), "purpose": purpose}
+    with pytest.raises(ocr.MaterialDeepSeekOCRFailure, match="MATERIAL_OCR_LAYOUT_POLICY_INVALID"):
+        ocr.parse_response(raw, width=100, height=100, image_sha256=image_hash, identity={"image_sha256": image_hash},
+                           options=options(purpose=purpose), call_id="test", operation=operation,
+                           layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2)

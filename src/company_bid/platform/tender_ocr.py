@@ -20,7 +20,8 @@ from PIL import Image
 from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
 
 from .. import material_deepseek_ocr as official
-from ..material_ocr_quality import MATERIAL_OCR_QUALITY_VERSION, MaterialOCRQualityFailure, SEMI_FINISHED_TENDER_LAYOUT_POLICY
+from ..material_ocr_quality import (MATERIAL_OCR_QUALITY_VERSION, MaterialOCRQualityFailure,
+                                    SEMI_FINISHED_TENDER_LAYOUT_POLICY, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2)
 from ..ocr import renderer_version
 from ..provider import ProviderFailure
 from ..runtime import ProviderBudgetLedgerError, call_budget_summary
@@ -43,7 +44,11 @@ _UNREADABLE = re.compile(r"[\[【（(](?:无法识别|不可辨认|模糊不清|
 _PDF_LOCK = Lock()  # PDFium is not safe to enter concurrently, including for distinct PDFs.
 
 
-def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition") -> dict:
+def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition", version=None) -> dict:
+    if version is None:
+        version = 1 if legacy else 3
+    if type(version) is not int or version not in {1, 2, 3} or (legacy and version != 1):
+        raise ValueError("Unknown tender OCR policy version.")
     adapter = {"engine": "deepseek_ocr", "purpose": purpose, "max_attempts": 1,
                "timeout_seconds": 90, "max_run_calls": MAX_PAID_PAGES, "max_run_usd": str(OCR_CAP),
                "reserve_usd_per_page": str(PAGE_RESERVE)}
@@ -52,9 +57,29 @@ def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition") -> dic
         "adapter": adapter["expected_engine_fingerprint"], "reading_version": _READING_VERSION,
         "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200,
     }
-    if not legacy and purpose == "rich_layout_recognition":
-        identity["layout_policy"] = SEMI_FINISHED_TENDER_LAYOUT_POLICY
+    if version != 1 and purpose == "rich_layout_recognition":
+        identity["layout_policy"] = (SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2 if version == 2
+                                     else SEMI_FINISHED_TENDER_LAYOUT_POLICY)
     return {"adapter": adapter, "engine_fingerprint_sha256": digest(identity)}
+
+
+def ocr_config_version(config):
+    purpose = config["adapter"]["purpose"]
+    for version in (3, 2, 1):
+        if config == ocr_configuration(version=version, purpose=purpose):
+            return version
+    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CONFIGURATION_CHANGED")
+
+
+def parse_ocr_response(payload, *, config, **kwargs):
+    version = ocr_config_version(config)
+    if config["adapter"]["purpose"] == "rich_layout_recognition":
+        if version == 1:
+            return official.parse_response(payload, options=config["adapter"], **kwargs)
+        if version == 2:
+            return official.parse_response(payload, options=config["adapter"], operation=_OPERATION,
+                                           layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, **kwargs)
+    return official.parse_response(payload, options=config["adapter"], operation=_OPERATION, **kwargs)
 
 
 def _usable_text(text: str) -> bool:
@@ -245,8 +270,8 @@ def _authenticate(store, receipt, key, png, config, simulation) -> str:
             raise ValueError("Unknown OCR page fee.")
         # PNG IHDR follows the 8-byte signature and the first chunk header.
         width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
-        result = official.parse_response(payload, width=width, height=height, image_sha256=key["rendered_png_sha256"],
-                                         identity=_identity(key), options=config["adapter"], call_id=call_id, operation=_OPERATION)
+        result = parse_ocr_response(payload, width=width, height=height, image_sha256=key["rendered_png_sha256"],
+                                    identity=_identity(key), config=config, call_id=call_id)
         text = _ocr_text(result)
         if digest(text) != receipt["text_sha256"]:
             raise ValueError("OCR result changed.")
@@ -503,16 +528,18 @@ def _read_page(ctx, row, page, work, config, backend, guard, credential, recover
             return (*_recognize(ctx, page, work, key, config, receipt_path, intent_path, False, guard, credential), "live")
         found = _cached(store, receipt_path, key, page.png, config, False)
         if found is not None:
-            if recovered is not None and found[0]["response_sha256"] != recovered[0]["response_sha256"]:
+            if recovered is not None and (found[1] != recovered[1] or any(
+                    found[0][field] != recovered[0][field] for field in ("run_id", "call_id", "response_sha256"))):
                 raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID")
             return (*found, "cached")
         if backend == "deepseek" and not simulation:
             if getattr(store, "quota", None) is None:
                 raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_PLATFORM_REQUIRED")
             if prior := _prior_receipt(ctx, intent_path, key, simulation=False):
-                if recovered is not None and prior["response_sha256"] != recovered[0]["response_sha256"]:
-                    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID")
                 text = _authenticate(store, prior, key, page.png, config, False)
+                if recovered is not None and (text != recovered[1] or any(
+                        prior[field] != recovered[0][field] for field in ("run_id", "call_id", "response_sha256"))):
+                    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID")
                 atomic_json(receipt_path, prior)
                 return prior, text, "cached"
             if recovered is not None:
@@ -543,7 +570,7 @@ def _read_page(ctx, row, page, work, config, backend, guard, credential, recover
         return (*_recognize(ctx, page, work, key, config, receipt_path, intent_path, True, guard, credential), "simulated")
 
 
-def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, overrides=None):
+def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, overrides=None, recoveries=None):
     """Freeze transcriptions in physical order, stopping at the first unread scan page."""
     config = ocr_configuration()
     frozen = ctx.execution_config.get("semi_finished_ocr")
@@ -566,8 +593,12 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
         rotations = {page: choice.spec["rotate_cw"] for page, choice in page_overrides.items() if choice.spec["rotate_cw"]}
 
         recovery = ctx.execution_config.get(CONFIG_KEY) or {}
-        recovered = (certify_origin(ctx, row, config, guard)
-                     if backend == "deepseek" and recovery.get("source_sha256") == row["sha256"] else {})
+        if recoveries is None:
+            recovered = {}
+            if backend == "deepseek" and recovery.get("source_sha256") == row["sha256"]:
+                recovered = certify_origin(ctx, row, config, guard, overrides=page_overrides)
+        else:
+            recovered = {page: value for (sha, page), value in recoveries.items() if sha == row["sha256"]}
         with pdf_pages(path, guard, render=True, rotations=rotations) as (total, pages):
             for page in pages:
                 page_num = page.number

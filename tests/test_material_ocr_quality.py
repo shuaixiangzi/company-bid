@@ -4,7 +4,8 @@ import json
 import pytest
 
 from company_bid.material_ocr_quality import (
-    SEMI_FINISHED_TENDER_LAYOUT_POLICY, MaterialOCRQualityFailure, assess_ocr_response,
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
+    MaterialOCRQualityFailure, assess_ocr_response,
 )
 
 
@@ -303,3 +304,82 @@ def test_tender_margin_labels_do_not_bypass_repetition_check():
     raw = block("采购文件", [30, 20, 280, 20], "header") * 5 + block("可读正文")
     with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_REPETITIVE_OUTPUT"):
         assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+
+
+_FORM_HEADERS = ["序号", "姓名", "电话", "职务", "工作年限", "备注"]
+
+
+@pytest.mark.parametrize("policy", [None, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2])
+def test_historical_policies_still_reject_a_repeated_ten_row_empty_table(policy):
+    raw = block(table([_FORM_HEADERS] + [[""] * 6 for _ in range(10)]), kind="table")
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_REPETITIVE_OUTPUT") as error:
+        assess(raw, layout_policy=policy)
+    assert error.value.details == {"region_index": 0}
+
+
+def test_v2_decorative_geometry_and_successful_result_remain_reproducible():
+    raw = block("采购文件", [30, 20, 280, 20], "header") + block("有效正文 12")
+    old = assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2)
+    new = assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+    assert old["layout_validation"]["policy"] == "semi-finished-tender-layout.v2"
+    assert old["regions"][0]["bounding_box"] is None
+    assert {**new, "layout_validation": {**new["layout_validation"], "policy": SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2}} == old
+
+
+@pytest.mark.parametrize("count", [10, 30, 40])
+def test_v3_keeps_the_exact_grid_of_valid_blank_table_rows(count):
+    raw = block(table([_FORM_HEADERS] + [[""] * 6 for _ in range(count)]), kind="table")
+    result = assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+    [grid] = result["tables"]
+    assert (grid["row_count"], grid["column_count"]) == (count + 1, 6)
+    assert [cell["text"] for cell in grid["cells"][:6]] == _FORM_HEADERS
+    assert len(grid["cells"]) == 6 * (count + 1)
+    assert all(cell["text"] == "" and cell["empty_cell"] for cell in grid["cells"][6:])
+    assert result["repetition_check"]["deduplicated_or_repaired"] is False
+    assert result["numeric_validation"]["inventory"] == []
+
+
+def test_v3_accepts_multiline_blank_cells_and_keeps_empty_page_disposition():
+    raw = "<table><tbody>\n" + "<tr>\n<th>&nbsp;</th>\n<td> \n</td>\n</tr >\n" * 12 + "</tbody></table>"
+    result = assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+    assert result["reading_status"] == "ocr_no_text_unresolved"
+    assert result["tables"][0]["row_count"] == 12
+    assert result["tables"][0]["column_count"] == 2
+
+
+@pytest.mark.parametrize("blank_count", [41, 60])
+def test_v3_rejects_more_than_forty_blank_rows(blank_count):
+    raw = table([_FORM_HEADERS] + [[""] * 6 for _ in range(blank_count)])
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_REPETITIVE_OUTPUT") as error:
+        assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+    assert error.value.details["blank_row_count"] == blank_count
+
+
+@pytest.mark.parametrize("raw,code", [
+    (table([["甲"]] * 8), "MATERIAL_OCR_REPETITIVE_OUTPUT"),
+    (table([["甲"], [""]] * 8), "MATERIAL_OCR_REPETITIVE_OUTPUT"),
+    (table([["甲" * 200]] * 8), "MATERIAL_OCR_REPETITIVE_OUTPUT"),
+    ("连续复制同一段没有独立内容的文字会让整份采购材料难以核实" * 8, "MATERIAL_OCR_REPETITIVE_OUTPUT"),
+    ("<table><tr><td>待核字段</td></tr>", "MATERIAL_OCR_TABLE_INVALID"),
+    ("<table><tr><td>待核字段<td></tr></table>", "MATERIAL_OCR_TABLE_INVALID"),
+    (table([_FORM_HEADERS, [""]]), "MATERIAL_OCR_TABLE_INVALID"),
+    (table([_FORM_HEADERS] + [[""] * 6 for _ in range(250)]), "MATERIAL_OCR_TABLE_INVALID"),
+    (table([["<span></span>"] * 6] * 10), "MATERIAL_OCR_REPETITIVE_OUTPUT"),
+])
+def test_v3_still_rejects_nonempty_loops_and_unqualified_table_markup(raw, code):
+    with pytest.raises(MaterialOCRQualityFailure, match=code):
+        assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+
+
+def test_v3_does_not_exempt_rows_prolonging_nonempty_merged_content():
+    raw = ("<table><tr><td rowspan='11'>同一份材料</td>" + "<td>栏目</td>" * 5 + "</tr>"
+           + "<tr>" + (("<td></td>" * 5) + "</tr><tr>") * 9 + "<td></td>" * 5 + "</tr></table>")
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_REPETITIVE_OUTPUT"):
+        assess(raw, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+
+
+def test_v3_requires_stop_before_applying_the_blank_table_exception():
+    raw = table([_FORM_HEADERS] + [[""] * 6 for _ in range(10)])
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_OUTPUT_INCOMPLETE"):
+        assess_ocr_response(page(raw, "length"), width=100, height=100, identity=IDENTITY,
+                            layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)

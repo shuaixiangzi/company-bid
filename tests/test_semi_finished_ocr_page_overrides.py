@@ -15,7 +15,11 @@ from PIL import Image
 import pytest
 
 from company_bid import material_deepseek_ocr as official
-from company_bid.material_ocr_quality import MATERIAL_OCR_QUALITY_VERSION, SEMI_FINISHED_TENDER_LAYOUT_POLICY
+from company_bid.material_ocr_quality import (
+    MATERIAL_OCR_QUALITY_VERSION,
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY,
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
+)
 from company_bid.ocr import renderer_version
 from company_bid.platform import semi_finished_runner as runner, tender_ocr
 from company_bid.platform.db import Conflict
@@ -36,34 +40,42 @@ _TEXT = "text_recognition"
 _KEY = "semi_finished_ocr_page_overrides"
 
 
-def test_default_policy_matches_wave_f_cache_identity():
+def test_frozen_policy_fingerprints_and_unchanged_text_override_identity():
     adapter = {"engine": "deepseek_ocr", "purpose": _RICH, "max_attempts": 1, "timeout_seconds": 90,
                "max_run_calls": 66, "max_run_usd": "0.10", "reserve_usd_per_page": "0.0015"}
     adapter["expected_engine_fingerprint"] = official.engine_fingerprint(adapter)
     identity = {"adapter": adapter["expected_engine_fingerprint"], "reading_version": "semi-finished-tender-ocr.v1",
-                "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200,
-                "layout_policy": SEMI_FINISHED_TENDER_LAYOUT_POLICY}
+                "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200}
+    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2 == "semi-finished-tender-layout.v2"
+    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY == "semi-finished-tender-layout.v3"
+    assert tender_ocr.ocr_configuration(legacy=True) == {"adapter": adapter, "engine_fingerprint_sha256": digest(identity)}
+    assert json_bytes(tender_ocr.ocr_configuration(version=2)) == json_bytes({
+        "adapter": adapter,
+        "engine_fingerprint_sha256": digest({**identity, "layout_policy": "semi-finished-tender-layout.v2"}),
+    })
     assert json_bytes(tender_ocr.ocr_configuration()) == json_bytes({
-        "adapter": adapter, "engine_fingerprint_sha256": digest(identity),
+        "adapter": adapter,
+        "engine_fingerprint_sha256": digest({**identity, "layout_policy": "semi-finished-tender-layout.v3"}),
     })
     text_adapter = {**adapter, "purpose": _TEXT}
     text_adapter.pop("expected_engine_fingerprint")
     text_adapter["expected_engine_fingerprint"] = official.engine_fingerprint(text_adapter)
-    identity.pop("layout_policy")
     identity["adapter"] = text_adapter["expected_engine_fingerprint"]
-    assert tender_ocr.ocr_configuration(purpose=_TEXT) == {
+    expected = {
         "adapter": text_adapter, "engine_fingerprint_sha256": digest(identity),
     }
+    assert tender_ocr.ocr_configuration(purpose=_TEXT) == expected
+    assert tender_ocr.ocr_configuration(purpose=_TEXT, version=2) == expected
 
 
 @pytest.fixture
-def scanned_project(web, monkeypatch, tmp_path):
+def scanned_project(web, monkeypatch, tmp_path, request):
     db, engine, _, _, app = web
     engine.backend = "deepseek"
     actor, owner = _login(app, db)
     project = _project(owner)
     pdf = tmp_path / "scan.pdf"
-    _scan_pdf(pdf, native=False, scans=3)
+    _scan_pdf(pdf, native=False, scans=getattr(request, "param", 3))
     uploaded = _upload(owner, project, "tender.pdf", pdf.read_bytes())
     assert uploaded.status_code == 201, uploaded.text
     responses, calls = deque(), []
@@ -103,7 +115,7 @@ def scanned_project(web, monkeypatch, tmp_path):
 
 
 def _stage(case, overrides=None, *, project=None, upload=None, pipeline="semi_finished_agent", backend="deepseek",
-           parent=None):
+           parent=None, recovery=None):
     project = project or case.project
     selected = upload or case.input
     library = Library(case.db, case.engine.store.root)
@@ -113,11 +125,14 @@ def _stage(case, overrides=None, *, project=None, upload=None, pipeline="semi_fi
         parameters = {"tender_ocr_page_overrides": overrides} if overrides is not None else {}
         if parent is not None:
             parameters["tender_ocr_parent_run_id"] = parent
+        if recovery is not None:
+            parameters["tender_ocr_recovery"] = recovery
         staged = case.engine.stage_new(frozen.initial_input, pipeline=pipeline, backend=backend, **parameters)
         return staged, lambda database, run_id: frozen.persist(database, project, run_id)
 
     revision = case.db.get_run(case.actor, project, parent)["revision"] if parent else None
-    return case.db.create_run(case.actor, project, uuid4().hex, digest([project, selected["input_id"], overrides, parent]),
+    return case.db.create_run(case.actor, project, uuid4().hex,
+                              digest([project, selected["input_id"], overrides, parent, recovery]),
                               stage_factory=freeze, expected_revision=revision)["run_id"]
 
 

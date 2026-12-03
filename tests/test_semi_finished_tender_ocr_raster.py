@@ -31,15 +31,17 @@ def scans():
     return output.getvalue()
 
 
-def test_default_and_legacy_configuration_match_frozen_serialization():
-    # Recorded before the change at 68d15d3c with the repository's pinned runtime.
-    expected = "5d18eb79dc0add1630145cb7c76a4b0bbeeaee6d1ce063e427665b077ced3b14"
-    config = tender_ocr.ocr_configuration()
-    assert digest(config) == expected
-    assert config == tender_ocr.ocr_configuration(purpose="rich_layout_recognition")
-    assert config["engine_fingerprint_sha256"] == "d293eaaf6e12f886c8b0acd74f7728a83938f8086cc28ee1a9d925cc110e50cf"
+def test_each_layout_policy_matches_its_frozen_serialization():
+    # v1/v2 were recorded at 68d15d3c with the repository's pinned runtime.
+    v2 = tender_ocr.ocr_configuration(version=2)
+    assert digest(v2) == "5d18eb79dc0add1630145cb7c76a4b0bbeeaee6d1ce063e427665b077ced3b14"
+    assert v2["engine_fingerprint_sha256"] == "d293eaaf6e12f886c8b0acd74f7728a83938f8086cc28ee1a9d925cc110e50cf"
     old = tender_ocr.ocr_configuration(legacy=True)
     assert digest(old) == "d3fbb81a67df9c8e6e4dc66980fa46b5da41d0562da8e804686684753d8a7578"
+    v3 = tender_ocr.ocr_configuration()
+    assert v3 == tender_ocr.ocr_configuration(version=3, purpose="rich_layout_recognition")
+    assert digest(v3) == "22733b60c50956174be0b1e84df49e0cb078cc4c6eff5159ff426d09f92024b0"
+    assert v3["engine_fingerprint_sha256"] == "0320e157bf4daeb06325d3aac587c9a0e27dfaebd969d2c8adfde607907f5fb6"
 
 
 def test_text_recognition_has_its_own_fingerprint_without_the_layout_policy():
@@ -47,7 +49,8 @@ def test_text_recognition_has_its_own_fingerprint_without_the_layout_policy():
     default = tender_ocr.ocr_configuration()
     assert text["adapter"]["purpose"] == text["adapter"]["expected_engine_fingerprint"]["purpose"] == "text_recognition"
     assert text["engine_fingerprint_sha256"] != default["engine_fingerprint_sha256"]
-    assert text == tender_ocr.ocr_configuration(legacy=True, purpose="text_recognition")
+    for version in (1, 2, 3):
+        assert text == tender_ocr.ocr_configuration(version=version, purpose="text_recognition")
     with pytest.raises(MaterialDeepSeekOCRFailure, match="MATERIAL_OCR_PURPOSE_INVALID"):
         tender_ocr.ocr_configuration(purpose="unknown")
 

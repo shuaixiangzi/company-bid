@@ -72,8 +72,10 @@ def _origin(store, claim, db, spec, page, source):
     state = store._load_snapshot(run_id, origin["state_ref"])
     config = state["execution_config"]["semi_finished_ocr"]
     _require(state["run_id"] == run_id and state["status"] == origin["status"] == "failed"
-             and state["config_hash"] == origin["config_hash"] and state["initial_input_hash"] == origin["initial_input_hash"]
-             and config in (current.ocr_configuration(), current.ocr_configuration(legacy=True)))
+             and state["config_hash"] == origin["config_hash"] == digest(state["execution_config"])
+             and state["initial_input_hash"] == origin["initial_input_hash"]
+             and config["adapter"]["purpose"] == "rich_layout_recognition")
+    current.ocr_config_version(config)
     initial = store.read_json(state["initial_input_ref"])
     _require(digest(initial) == state["initial_input_hash"] and freeze_overrides([spec], initial) == [spec])
     _require(not any((prior["source_sha256"], prior["page"]) == (spec["source_sha256"], spec["page"])
@@ -118,9 +120,8 @@ def _origin(store, claim, db, spec, page, source):
              and payload["page_count"] == 1 and len(payload["pages"]) == 1
              and payload["pages"][0]["index"] == 0 and payload["pages"][0]["finish_reason"] == "length")
     try:
-        official.parse_response(payload, width=width, height=height, image_sha256=original_key["rendered_png_sha256"],
-                                identity=current._identity(original_key), options=config["adapter"], call_id=call_id,
-                                operation=current._OPERATION)
+        current.parse_ocr_response(payload, width=width, height=height, image_sha256=original_key["rendered_png_sha256"],
+                                   identity=current._identity(original_key), config=config, call_id=call_id)
     except official.MaterialDeepSeekOCRFailure as exc:
         _require(exc.code == _TRUNCATION)
     else:

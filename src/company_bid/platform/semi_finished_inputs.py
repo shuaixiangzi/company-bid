@@ -146,6 +146,8 @@ def _native_pdf_check(row, guard):
 
 
 def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None):
+    from .tender_ocr_recovery import certify_recoveries
+
     root = ctx.executor.store.root
     if backend is None:
         backend = ctx.execution_config.get("platform_model_backend", "offline")
@@ -180,10 +182,12 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None):
     for row in _embedded_tenders(tender, sources, origins, work, guard):
         (tender if Path(row["path"]).suffix == ".pdf" else docx).append(row)
     overrides = certify_overrides(ctx, tender, guard)
+    recoveries = certify_recoveries(ctx, tender, guard, overrides=overrides)
     scans, readings = [], []
     for row in tender:
         guard()
-        records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential, overrides=overrides)
+        records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential,
+                                          overrides=overrides, recoveries=recoveries)
         scans.extend(records)
         readings.append(reading)
 

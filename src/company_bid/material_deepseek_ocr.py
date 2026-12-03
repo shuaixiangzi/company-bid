@@ -260,15 +260,17 @@ def returned_billable_pages(status, payload, purpose):
 
 
 def parse_response(payload, *, width, height, image_sha256, identity, options, call_id, numeric_reference=None,
-                   operation="material_ocr"):
+                   operation="material_ocr", layout_policy=None):
     """Shared normalization for live or authenticated recorded responses."""
     from .material_ocr_quality import SEMI_FINISHED_TENDER_LAYOUT_POLICY, assess_ocr_response
 
     config = _options(options, require_expected=True)
     fingerprint = engine_fingerprint(config)
     validate_provider_response(payload, config["purpose"])
-    layout_policy = (SEMI_FINISHED_TENDER_LAYOUT_POLICY
-                     if operation == "semi_finished_tender_ocr" and config["purpose"] == "rich_layout_recognition" else None)
+    semi_finished_layout = operation == "semi_finished_tender_ocr" and config["purpose"] == "rich_layout_recognition"
+    _require(layout_policy is None or semi_finished_layout, "MATERIAL_OCR_LAYOUT_POLICY_INVALID")
+    if semi_finished_layout and layout_policy is None:
+        layout_policy = SEMI_FINISHED_TENDER_LAYOUT_POLICY
     value = assess_ocr_response(payload, width=width, height=height, identity=identity,
                                 numeric_reference=numeric_reference, layout_policy=layout_policy)
     _require(value.get("image_sha256") == image_sha256 and value.get("width") == width and value.get("height") == height,

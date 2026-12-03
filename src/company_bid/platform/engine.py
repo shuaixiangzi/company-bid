@@ -343,17 +343,11 @@ class Engine:
                   model_response_origin=None, tender_embedded_max_bytes=None, pipeline="automatic", backend=None,
                   tender_ocr_recovery=None, tender_ocr_page_overrides=None, tender_ocr_parent_run_id=None) -> StagedRun:
         store = StagingStore(self.store.root, self.db)
-        if tender_ocr_recovery is not None and (pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek"):
+        if tender_ocr_recovery is not None and (fixture or pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek"):
             raise Conflict("OCR recovery requires a formal semi-finished run.")
-        if tender_ocr_page_overrides is not None or tender_ocr_parent_run_id is not None:
-            from .tender_ocr_overrides import CONFIG_KEY as OVERRIDES_KEY, freeze_overrides
-
-            if fixture or pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek":
-                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
-            overrides = freeze_overrides(tender_ocr_page_overrides, initial_input)
-            if tender_ocr_parent_run_id is not None and not any(
-                    entry["origin_run_id"] == tender_ocr_parent_run_id for entry in overrides):
-                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
+        if (tender_ocr_page_overrides is not None or tender_ocr_parent_run_id is not None) and (
+                fixture or pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek"):
+            raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
         if pipeline == "semi_finished_agent":
             from .quotas import RunBudget
             from .tender_ocr import MAX_PAID_PAGES, OCR_CAP, ocr_configuration
@@ -377,12 +371,22 @@ class Engine:
                     config["semi_finished_ocr"] = ocr_configuration()
                 except ProviderFailure as exc:
                     raise Conflict("The official SDK is unavailable on this host.") from exc
+                origin_runs = set()
                 if tender_ocr_recovery is not None:
                     from .tender_ocr_recovery import CONFIG_KEY, freeze_origin
 
-                    config[CONFIG_KEY] = freeze_origin(tender_ocr_recovery, initial_input)
+                    recovery = freeze_origin(tender_ocr_recovery, initial_input)
+                    config[CONFIG_KEY] = recovery
+                    origin_runs.update(recovery["origin_run_ids"] if "origin_run_ids" in recovery else [recovery["origin_run_id"]])
                 if tender_ocr_page_overrides is not None:
+                    from .tender_ocr_overrides import CONFIG_KEY as OVERRIDES_KEY, freeze_overrides
+
+                    overrides = freeze_overrides(tender_ocr_page_overrides, initial_input)
                     config[OVERRIDES_KEY] = overrides
+                    origin_runs.update(entry["origin_run_id"] for entry in overrides)
+                if tender_ocr_parent_run_id is not None and (
+                        not isinstance(tender_ocr_parent_run_id, str) or tender_ocr_parent_run_id not in origin_runs):
+                    raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
         elif fixture:
             config = self.config
         else:
@@ -409,7 +413,7 @@ class Engine:
             # into the child. Queue admission checks the project and parent revision.
             child = store.read_state(run_id)
             child.update(parent_run_id=tender_ocr_parent_run_id, fork_from_node="SEMI_FINISHED",
-                         fork_reason="tender_ocr_page_override")
+                         fork_reason="tender_ocr_policy_recovery" if tender_ocr_recovery is not None else "tender_ocr_page_override")
             store.write_state(child)
         return store.publish(run_id)
 

@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
+from itertools import groupby
 import json
 import re
 import unicodedata
@@ -12,7 +13,9 @@ import unicodedata
 from .storage import digest
 
 MATERIAL_OCR_QUALITY_VERSION = "material-ocr-quality.v1"
-SEMI_FINISHED_TENDER_LAYOUT_POLICY = "semi-finished-tender-layout.v2"
+SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2 = "semi-finished-tender-layout.v2"
+SEMI_FINISHED_TENDER_LAYOUT_POLICY = "semi-finished-tender-layout.v3"
+_TENDER_LAYOUT_POLICIES = (SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, SEMI_FINISHED_TENDER_LAYOUT_POLICY)
 _UNPOSITIONED_FURNITURE = "OCR_DECORATIVE_REGION_NO_POSITION"
 _REF = "<｜ref｜>"
 _CLOSE_REF = "<｜/ref｜>"
@@ -21,6 +24,10 @@ _CLOSE_BOX = "<｜/box｜>"
 _REGION = re.compile(re.escape(_REF) + r"([^<>\r\n]{1,40})" + re.escape(_CLOSE_REF)
                      + r"\s*" + re.escape(_BOX) + r"([^<>]{1,500})" + re.escape(_CLOSE_BOX))
 _SPECIAL = re.compile(r"<\|[^<>]*\|>|<｜[^<>]*｜>")
+_CLOSED_TABLE = re.compile(r"<table\b[^>]*>.*?</table\s*>", re.I | re.S)
+_TABLE_TAG = re.compile(r"</?table\b", re.I)
+_BLANK_TABLE_ROW = re.compile(r"<tr(?:\s+[^<>]*)?>\s*(?:<(td|th)(?:\s+[^<>]*)?>[^<>]*</\1\s*>\s*)+</tr\s*>", re.I)
+_REPEATED_SPAN = re.compile(r"(.{24,160})\1{7}", re.S)
 _UNIT = r"(?:mm|cm|km|m|毫米|厘米|千米|米)(?:\s*(?:\^?\s*[23]|[²³]))?|平方米|立方米|万元|元|%|％|kg|t|吨|个|处|站"
 _MEASURE = re.compile(r"(?<![A-Za-z0-9.])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(" + _UNIT + r")(?![A-Za-z0-9])", re.I)
 _NUMBER = re.compile(r"(?<![A-Za-z0-9.])(?:[+-]?\d+(?:,\d{3})*(?:\.\d+)?)(?![A-Za-z0-9.])")
@@ -58,13 +65,14 @@ class _Table(HTMLParser):
     """Restricted HTML reader: no DOM execution, external resolution or repair."""
     _inline = {"b", "i", "strong", "em", "u", "sub", "sup", "span", "p", "div"}
 
-    def __init__(self):
+    def __init__(self, *, track_row_spans=False):
         super().__init__(convert_charrefs=True)
         self.stack = []
         self.rows = []
         self.current_row = None
         self.current_cell = None
         self.table_seen = False
+        self.row_spans = [] if track_row_spans else None
 
     def handle_starttag(self, tag, attrs):
         _require(tag in {"table", "thead", "tbody", "tfoot", "tr", "td", "th", "br"} | self._inline,
@@ -87,6 +95,8 @@ class _Table(HTMLParser):
             _require(self.current_row is None and self.stack[-1] in {"table", "thead", "tbody", "tfoot"},
                      "MATERIAL_OCR_TABLE_INVALID")
             self.current_row = []
+            if self.row_spans is not None:
+                self.row_start = self.getpos()
         if tag in {"td", "th"}:
             _require(self.current_row is not None and self.current_cell is None and self.stack[-1] == "tr",
                      "MATERIAL_OCR_TABLE_INVALID")
@@ -119,6 +129,8 @@ class _Table(HTMLParser):
         if tag == "tr":
             _require(self.current_row and len(self.current_row) <= 40, "MATERIAL_OCR_TABLE_LIMIT")
             self.rows.append(self.current_row)
+            if self.row_spans is not None:
+                self.row_spans.append((self.row_start, self.getpos()))
             self.current_row = None
             _require(len(self.rows) <= 200, "MATERIAL_OCR_TABLE_LIMIT")
 
@@ -171,7 +183,7 @@ def _content(text, region_index, tables):
     if re.search(r"<!|<\?|<(?:script|style|iframe|img|svg)\b", text, re.I):
         raise MaterialOCRQualityFailure("MATERIAL_OCR_HTML_UNSAFE")
     pieces, position = [], 0
-    for match in re.finditer(r"<table\b[^>]*>.*?</table\s*>", text, re.I | re.S):
+    for match in _CLOSED_TABLE.finditer(text):
         _require(len(tables) < 10, "MATERIAL_OCR_TABLE_LIMIT")
         prefix = text[position:match.start()]
         _require(not re.search(r"</?[A-Za-z][^>]*>|</?(?:table|tr|td|th|thead|tbody|tfoot)\b", prefix, re.I),
@@ -227,7 +239,7 @@ def _regions(raw, width, height, layout_policy=None):
                      and box[0] <= box[2] and box[1] <= box[3],
                      "MATERIAL_OCR_COORDINATES_INVALID", region_index=i)
         if any(box[0] == box[2] or box[1] == box[3] for box in boxes):
-            _require(layout_policy == SEMI_FINISHED_TENDER_LAYOUT_POLICY
+            _require(layout_policy in _TENDER_LAYOUT_POLICIES
                      and _decorative_furniture(kind.casefold(), boxes, content),
                      "MATERIAL_OCR_COORDINATES_INVALID", region_index=i)
             regions.append({"region_index": i, "kind": kind, "normalized_boxes": [],
@@ -241,7 +253,64 @@ def _regions(raw, width, height, layout_policy=None):
     return regions
 
 
-def _repetitions(regions):
+def _without_blank_table_rows(markup, region_index):
+    parser = _Table(track_row_spans=True)
+    try:
+        parser.feed(markup)
+        table = parser.finish()
+    except MaterialOCRQualityFailure as error:
+        raise MaterialOCRQualityFailure("MATERIAL_OCR_TABLE_INVALID", {
+            "region_index": region_index, "table_error_code": error.code,
+        }) from None
+    cells = table["cells"]
+    blank_rows = [index for index, row in enumerate(table["grid"])
+                  if all(cells[cell]["empty_cell"] for cell in row)]
+    _require(len(blank_rows) <= 40, "MATERIAL_OCR_REPETITIVE_OUTPUT",
+             region_index=region_index, blank_row_count=len(blank_rows))
+    line_starts = [0, *(match.end() for match in re.finditer("\n", markup))]
+    parts, position = [], 0
+    omitted = set()
+    for index in blank_rows:
+        start, end = parser.row_spans[index]
+        start_offset = line_starts[start[0] - 1] + start[1]
+        end_tag_offset = line_starts[end[0] - 1] + end[1]
+        end_offset = markup.index(">", end_tag_offset) + 1
+        # Structure alone does not make markup eligible. The original row
+        # must contain only its direct cells and already-validated blank text.
+        if _BLANK_TABLE_ROW.fullmatch(markup, start_offset, end_offset) is None:
+            continue
+        parts.append(markup[position:start_offset])
+        position = end_offset
+        omitted.add(index)
+    parts.append(markup[position:])
+
+    physical_rows = [[] for _ in table["grid"]]
+    for cell in cells:
+        physical_rows[cell["row"]].append(_normal(cell["text"]))
+    # Compare physical cell content so that a single merged cell does not
+    # look like repeated text merely because the grid refers to it twice.
+    for content, repeats in groupby(row for index, row in enumerate(physical_rows) if index not in omitted):
+        _require(not any(content) or sum(1 for _ in repeats) < 8,
+                 "MATERIAL_OCR_REPETITIVE_OUTPUT", region_index=region_index)
+    return "".join(parts)
+
+
+def _repetition_view(raw, region_index):
+    # A row can be omitted from this check only after the unmodified enclosing
+    # table passes the same parser and grid validation used for transcription.
+    parts, position = [], 0
+    for match in _CLOSED_TABLE.finditer(raw):
+        prefix = raw[position:match.start()]
+        _require(not _TABLE_TAG.search(prefix), "MATERIAL_OCR_TABLE_INVALID", region_index=region_index)
+        parts.extend((prefix, _without_blank_table_rows(match.group(), region_index)))
+        position = match.end()
+    suffix = raw[position:]
+    _require(not _TABLE_TAG.search(suffix), "MATERIAL_OCR_TABLE_INVALID", region_index=region_index)
+    parts.append(suffix)
+    return "".join(parts)
+
+
+def _repetitions(regions, layout_policy=None):
     exact = Counter((json.dumps(r.get("raw_normalized_boxes", r["normalized_boxes"])), _normal(r["raw_text"]))
                     for r in regions)
     maximum = max(exact.values(), default=0)
@@ -252,8 +321,10 @@ def _repetitions(regions):
              repeated_long_line_count=max(long_lines.values(), default=0))
     # An unbroken repeated phrase is a loop too, not a reason to deduplicate.
     for region in regions:
-        _require(not re.search(r"(.{24,160})\1{7}", region["raw_text"], re.S),
-                 "MATERIAL_OCR_REPETITIVE_OUTPUT", region_index=region["region_index"])
+        raw = region["raw_text"]
+        index = region["region_index"]
+        checked = _repetition_view(raw, index) if layout_policy == SEMI_FINISHED_TENDER_LAYOUT_POLICY else raw
+        _require(not _REPEATED_SPAN.search(checked), "MATERIAL_OCR_REPETITIVE_OUTPUT", region_index=index)
     return {"maximum_identical_region_count": maximum, "deduplicated_or_repaired": False}
 
 
@@ -391,7 +462,7 @@ def assess_ocr_response(payload, *, width, height, identity, numeric_reference=N
     Numeric reference matches cover only named fields, never the complete page.
     Without independent reviewed reference, consistency cannot establish accuracy.
     """
-    _require(layout_policy in (None, SEMI_FINISHED_TENDER_LAYOUT_POLICY), "MATERIAL_OCR_LAYOUT_POLICY_INVALID")
+    _require(layout_policy is None or layout_policy in _TENDER_LAYOUT_POLICIES, "MATERIAL_OCR_LAYOUT_POLICY_INVALID")
     _require(type(width) is int and type(height) is int and 0 < width <= 10000 and 0 < height <= 10000,
              "MATERIAL_OCR_DIMENSIONS_INVALID")
     _require(isinstance(identity, dict) and isinstance(identity.get("image_sha256"), str)
@@ -407,7 +478,7 @@ def assess_ocr_response(payload, *, width, height, identity, numeric_reference=N
     _require(isinstance(raw, str) and len(raw) <= 100000, "MATERIAL_OCR_TEXT_LIMIT")
     _require(not any(ord(c) < 32 and c not in "\t\r\n" for c in raw), "MATERIAL_OCR_CONTROL_CHARACTER_INVALID")
     regions = _regions(raw, width, height, layout_policy)
-    repeat = _repetitions(regions)
+    repeat = _repetitions(regions, layout_policy)
     tables, lines, layout_findings = [], [], []
     for region in regions:
         region["text"] = _content(region.pop("raw_text"), region["region_index"], tables)

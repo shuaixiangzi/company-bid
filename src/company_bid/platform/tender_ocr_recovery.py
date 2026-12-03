@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from decimal import Decimal
 from hashlib import sha256
 import re
@@ -18,6 +19,8 @@ from .db import Conflict, NotFound
 CONFIG_KEY = "semi_finished_ocr_recovery"
 RECEIPT_SCHEMA = "bid.tender-ocr-recovery.v1"
 _COORDINATE_FAILURE = "MATERIAL_OCR_COORDINATES_INVALID"
+_REPETITION_FAILURE = "MATERIAL_OCR_REPETITIVE_OUTPUT"
+_TRUNCATION = "MATERIAL_OCR_OUTPUT_INCOMPLETE"
 _ERROR = "SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID"
 
 
@@ -27,14 +30,20 @@ def _require(test):
 
 
 def freeze_origin(value, initial_input):
-    if (not isinstance(value, dict) or set(value) != {"origin_run_id", "source_sha256"}
-            or not isinstance(value["origin_run_id"], str) or not current._ID.fullmatch(value["origin_run_id"])
-            or not isinstance(value["source_sha256"], str) or not current._SHA.fullmatch(value["source_sha256"])):
-        raise ProviderFailure(_ERROR)
+    _require(isinstance(value, dict) and set(value) in ({"origin_run_id", "source_sha256"},
+                                                        {"origin_run_ids", "source_sha256"})
+             and isinstance(value["source_sha256"], str) and current._SHA.fullmatch(value["source_sha256"]))
+    runs = _selected_runs(value)
+    _require(isinstance(runs, list) and bool(runs) and all(isinstance(run, str) and current._ID.fullmatch(run) for run in runs)
+             and len(set(runs)) == len(runs))
     manifest = initial_input["manifest"]
     _require(any(row["sha256"] == value["source_sha256"] and manifest["source_roles"][row["source_id"]] == "tender"
                  for row in manifest["sources"]))
-    return dict(value)
+    return {**value, "origin_run_ids": sorted(runs)} if "origin_run_ids" in value else dict(value)
+
+
+def _selected_runs(value):
+    return value["origin_run_ids"] if "origin_run_ids" in value else [value["origin_run_id"]]
 
 
 def _capture_ref(ref, run_id):
@@ -70,7 +79,7 @@ def _wires(store, receipt, legacy_key, png, legacy_config):
     raw = store.read_bytes(raw_ref)
     payload = current._json(raw)
     billing = response["billing"]
-    _require(official.returned_billable_pages(200, payload, old_options["purpose"]) == 1
+    _require(payload == response["response"] and official.returned_billable_pages(200, payload, old_options["purpose"]) == 1
              and billing["provider_returned_pages"] == 1 and billing["fee_status"] == "estimated_returned_pages"
              and Decimal(billing["official_page_fee_estimate_cny"]) == official.PAGE_PRICE_CNY
              and Decimal(billing["reserve_usd_retained"]) == current.PAGE_RESERVE)
@@ -80,20 +89,29 @@ def _wires(store, receipt, legacy_key, png, legacy_config):
 def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=True):
     """Reproduce both historical validation and the separately bound current result."""
     try:
-        legacy_config = current.ocr_configuration(legacy=True)
-        legacy_key = {**key, "engine_fingerprint_sha256": legacy_config["engine_fingerprint_sha256"]}
-        _require(receipt["schema_version"] == RECEIPT_SCHEMA and receipt["key"] == key and receipt["legacy_key"] == legacy_key
-                 and receipt["simulated"] is False and config == current.ocr_configuration()
+        purpose = config["adapter"]["purpose"]
+        version = current.ocr_config_version(config)
+        legacy_key = receipt["legacy_key"]
+        candidates = [current.ocr_configuration(version=old, purpose=purpose) for old in range(1, version + 1)]
+        previous = next((option for option in candidates if option["engine_fingerprint_sha256"] ==
+                         legacy_key["engine_fingerprint_sha256"]), None)
+        _require(previous is not None and receipt["schema_version"] == RECEIPT_SCHEMA and receipt["key"] == key
+                 and legacy_key == {**key, "engine_fingerprint_sha256": previous["engine_fingerprint_sha256"]}
+                 and receipt["simulated"] is False
                  and sha256(png).hexdigest() == key["rendered_png_sha256"])
-        _request, raw_ref, payload, validation, width, height = _wires(store, receipt, legacy_key, png, legacy_config)
+        old_version = current.ocr_config_version(previous)
+        _request, raw_ref, payload, validation, width, height = _wires(store, receipt, legacy_key, png, previous)
         call_id = receipt["call_id"]
         hints = {"width": width, "height": height, "image_sha256": key["rendered_png_sha256"],
-                 "identity": current._identity(legacy_key), "options": legacy_config["adapter"], "call_id": call_id}
+                 "identity": current._identity(legacy_key), "config": previous, "call_id": call_id}
         original_text = None
         try:
-            old = official.parse_response(payload, **hints)
+            old = current.parse_ocr_response(payload, **hints)
         except MaterialOCRQualityFailure as error:
-            _require(error.code == _COORDINATE_FAILURE == validation.get("error_code") == receipt["origin_error_code"]
+            permitted = ((old_version == 1 and version in {2, 3} and error.code == _COORDINATE_FAILURE)
+                         or (old_version == 2 and version == 3 and error.code == _REPETITION_FAILURE))
+            _require(purpose == "rich_layout_recognition" and permitted and payload["pages"][0]["finish_reason"] == "stop"
+                     and error.code == validation.get("error_code") == receipt["origin_error_code"]
                      and validation["validation_status"] == receipt["origin_validation_status"] == "failed"
                      and validation["details"] == error.details and validation["http_status"] == 200
                      and validation["raw_response_available"] is True and validation["fee_pages"] == 1
@@ -108,8 +126,8 @@ def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=T
                      and accepted["response_raw_sha256"] == receipt["response_sha256"]
                      and accepted["image_sha256"] == legacy_key["rendered_png_sha256"]
                      and accepted["tender_ocr_response"] == original_text)
-        hints.update(identity=current._identity(key), options=config["adapter"])
-        new = official.parse_response(payload, operation=current._OPERATION, **hints)
+        hints.update(identity=current._identity(key), config=config)
+        new = current.parse_ocr_response(payload, **hints)
         text = current._ocr_text(new)
         _require(original_text is None or original_text == text)
         if verify_text_hash:
@@ -120,19 +138,24 @@ def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=T
         raise ProviderFailure(_ERROR) from None
 
 
-def _origin_entries(ctx, row):
+def _origin_entries(ctx, row, run_id):
     store = ctx.executor.store
     selected = ctx.execution_config[CONFIG_KEY]
-    run_id = selected["origin_run_id"]
     quota = getattr(store, "quota", None)
     _require(quota is not None and selected["source_sha256"] == row["sha256"])
     origin, calls = quota.db.semi_finished_ocr_recovery_origin(quota.claim, run_id)
     state = store._load_snapshot(run_id, origin["state_ref"])
+    config = state["execution_config"]["semi_finished_ocr"]
+    _require(config["adapter"]["purpose"] == "rich_layout_recognition")
+    current.ocr_config_version(config)
     _require(state["run_id"] == run_id and state["status"] == origin["status"]
-             and state["config_hash"] == origin["config_hash"] and state["initial_input_hash"] == origin["initial_input_hash"]
-             and state["execution_config"]["semi_finished_ocr"] == current.ocr_configuration(legacy=True))
+             and state["config_hash"] == origin["config_hash"] == digest(state["execution_config"])
+             and state["initial_input_hash"] == origin["initial_input_hash"])
     initial = store.read_json(state["initial_input_ref"])
     _require(digest(initial) == state["initial_input_hash"] and freeze_origin(selected, initial) == selected)
+    from .tender_ocr_overrides import CONFIG_KEY as OVERRIDES_KEY, overrides_for_source
+
+    declared = overrides_for_source(state["execution_config"].get(OVERRIDES_KEY, []), row["sha256"])
     budget = state["call_budget"]
     call_budget_summary(budget)
     reservations = {r["call_id"]: r for r in budget["reservations"]}
@@ -148,7 +171,8 @@ def _origin_entries(ctx, row):
                  and dispatch["node_key"] == reservation["node_key"] == "SEMI_FINISHED"
                  and dispatch["node_attempt_id"] == reservation["node_attempt_id"]
                  and dispatch["estimated_upper_usd"] == Decimal(reservation["estimated_upper_usd"]) == current.PAGE_RESERVE
-                 and dispatch["simulated"] is False and dispatch["transport_status"] == "response_received"
+                 and dispatch["simulated"] is False and dispatch["standalone_conflict"] is False
+                 and dispatch["transport_status"] == "response_received"
                  and dispatch["transport_started_at"] is not None and dispatch["transport_finished_at"] is not None
                  and dispatch["transport_finished_at"] >= dispatch["transport_started_at"]
                  and dispatch["settlement_status"] == reservation["settlement_status"] == "reserved_unknown_actual_cost")
@@ -167,11 +191,15 @@ def _origin_entries(ctx, row):
                  and request["body_sha256"] == reservation["input_hash"]
                  and dispatch["response_sha256"] in {None, response["raw_received_sha256"]})
         legacy_key = {name: identity[name] for name in ("source_sha256", "page", "rendered_png_sha256", "engine_fingerprint_sha256")}
+        spec = declared.get(page)
+        page_config = current.ocr_configuration(purpose=spec["purpose"], version=current.ocr_config_version(config)) if spec else config
+        _require(request["purpose"] == page_config["adapter"]["purpose"]
+                 and legacy_key["engine_fingerprint_sha256"] == page_config["engine_fingerprint_sha256"])
         _cache, intent_path, _lock = current._paths(store, legacy_key, False)
         intent = current._json(intent_path.read_bytes())
         _require(intent == {"schema_version": current._INTENT, "key": legacy_key, "run_id": run_id, "call_id": call,
                             "simulated": False, "input_hash": reservation["input_hash"]})
-        entries[page] = {"schema_version": RECEIPT_SCHEMA, "legacy_key": legacy_key, "run_id": run_id, "call_id": call,
+        receipt = {"schema_version": RECEIPT_SCHEMA, "legacy_key": legacy_key, "run_id": run_id, "call_id": call,
                          "response_sha256": response["raw_received_sha256"], "origin_validation_status": validation["validation_status"],
                          "origin_error_code": validation.get("error_code"),
                          "origin_dispatch": {"started_at": dispatch["transport_started_at"].isoformat(),
@@ -180,16 +208,113 @@ def _origin_entries(ctx, row):
                                              "reserved_usd": str(dispatch["estimated_upper_usd"]),
                                              "settlement_status": dispatch["settlement_status"]},
                          "origin_state_sha256": origin["state_ref"]["sha256"], "simulated": False, **refs}
+        entries[page] = (receipt, spec, intent)
     return entries
 
 
-def certify_origin(ctx, row, config, guard):
-    """Re-render and certify every bought origin page without dispatch or cache writes."""
+def _check_inventory(store, source_sha, entries, guard):
+    """Match physical coverage against all immutable spend intents for this source."""
+    known = {current._cache_directory(store, source_sha, config["engine_fingerprint_sha256"], simulation=False)
+             for config in (current.ocr_configuration(legacy=True), current.ocr_configuration(version=2),
+                            current.ocr_configuration(version=3), current.ocr_configuration(purpose="text_recognition"))}
+    expected = {digest(intent["key"]): intent for group in entries.values() for _receipt, _spec, intent in group}
+    seen = set()
+    for path in store.resolve("tender-ocr-cache").glob("*/p*-*"):
+        if path.suffix not in {".intent", ".json"}:
+            continue
+        guard()
+        try:
+            record = current._json(path.read_bytes())
+            key = record["key"]
+            same_source = key["source_sha256"] == source_sha
+        except (OSError, ValueError, TypeError, KeyError):
+            _require(path.parent not in known)
+            continue
+        if same_source or path.parent in known:
+            purchase = path.suffix == ".intent"
+            _require(same_source and current._paths(store, key, False)[int(purchase)] == path and record["simulated"] is False)
+            if purchase:
+                identity = digest(key)
+                _require(expected.get(identity) == record and identity not in seen)
+                seen.add(identity)
+            else:
+                schema = record["schema_version"]
+                _require(schema in {current._SCHEMA, RECEIPT_SCHEMA})
+                purchase_key = record["legacy_key"] if schema == RECEIPT_SCHEMA else key
+                intent = expected.get(digest(purchase_key))
+                _require(intent is not None and intent["run_id"] == record["run_id"] and intent["call_id"] == record["call_id"])
+    _require(seen == set(expected))
+
+
+def _certify_override_page(ctx, page, group, override, rotated, guard):
+    """The original truncation and its authorized single alternate must both be in scope."""
+    store = ctx.executor.store
+    _require(len(group) in {1, 2})
+    originals = [entry for entry in group if entry[2] == override.allowed_intent]
+    _require(len(originals) == 1)
+    original, = originals
+    old, old_spec, _old_intent = original
+    _require(old_spec is None and old["origin_error_code"] == _TRUNCATION
+             and old["run_id"] == override.spec["origin_run_id"] and old["call_id"] == override.spec["origin_call_id"]
+             and old["response_sha256"] == override.evidence["response_sha256"]
+             and old["origin_state_sha256"] == override.evidence["origin_state_sha256"])
+    page_config = current.ocr_configuration(purpose=override.spec["purpose"])
+    target = rotated if rotated is not None else page
+    paths = current._paths(store, override.key, False)
+    with current._page_lock(current._source_page_lock(store, override.key), guard), current._page_lock(paths[2], guard):
+        found = current._override_cache_state(ctx, paths[0], paths[1], override.key, target.png, page_config)
+        if len(group) == 1:
+            _require(found is None)
+            return
+        _require(found is not None)
+        replacement, = [entry for entry in group if entry is not original]
+        receipt, spec, _new_intent = replacement
+        _require(spec == override.spec and receipt["legacy_key"] == override.key
+                 and receipt["origin_validation_status"] == "passed")
+        cache, cached_text = found
+        verified = authenticate_receipt(store, {**receipt, "key": override.key}, override.key, target.png, page_config,
+                                        verify_text_hash=False)
+        _require(cache["run_id"] == receipt["run_id"] and cache["call_id"] == receipt["call_id"]
+                 and cache["response_sha256"] == receipt["response_sha256"] and cached_text == verified)
+
+
+def _certify_rich_page(store, row, page, config, entry):
+    key = current._key(row, page, config)
+    receipt = {**entry, "key": key}
+    text = authenticate_receipt(store, receipt, key, page.png, config, verify_text_hash=False)
+    # A prior upgrade may already have produced accepted text for a failed
+    # origin, even when the current-policy receipt does not yet exist.
+    for version in range(1, current.ocr_config_version(config) + 1):
+        prior_config = current.ocr_configuration(version=version)
+        prior_key = current._key(row, page, prior_config)
+        path, _intent, _lock = current._paths(store, prior_key, False)
+        if found := current._cached(store, path, prior_key, page.png, prior_config, False):
+            cached, cached_text = found
+            _require(all(cached[field] == receipt[field] for field in ("run_id", "call_id", "response_sha256"))
+                     and cached_text == text)
+    return {**receipt, "text_sha256": digest(text)}, text
+
+
+def certify_origin(ctx, row, config, guard, *, overrides=None):
+    """Preflight all known purchases before tender reads, without dispatch or cache writes."""
     try:
-        entries = _origin_entries(ctx, row)
         store = ctx.executor.store
+        selected = ctx.execution_config[CONFIG_KEY]
+        _require(selected["source_sha256"] == row["sha256"])
+        entries = defaultdict(list)
+        for run_id in _selected_runs(selected):
+            for page, entry in _origin_entries(ctx, row, run_id).items():
+                entries[page].append(entry)
+        _check_inventory(store, row["sha256"], entries, guard)
         path = current._verify_source(row, store)
         validated = {}
+        overrides = overrides or {}
+        from .tender_ocr_overrides import _renders
+
+        rotations = {page: item.spec["rotate_cw"] for page, item in overrides.items()
+                     if page in entries and item.spec["rotate_cw"]}
+        rotated = _renders(path, set(rotations), guard, rotations=rotations) if rotations else {}
+        consumed = set()
         with current.pdf_pages(path, guard, render=set(entries)) as (total, pages):
             _require(max(entries) <= total)
             for page in pages:
@@ -197,12 +322,31 @@ def certify_origin(ctx, row, config, guard):
                     continue
                 guard()
                 _require(page.image_only and page.png is not None)
-                key = current._key(row, page, config)
-                receipt = {**entries[page.number], "key": key}
-                text = authenticate_receipt(store, receipt, key, page.png, config, verify_text_hash=False)
-                validated[page.number] = ({**receipt, "text_sha256": digest(text)}, text)
-        _require(set(validated) == set(entries))
+                group = entries[page.number]
+                if page.number in overrides:
+                    _certify_override_page(ctx, page, group, overrides[page.number], rotated.get(page.number), guard)
+                else:
+                    _require(len(group) == 1 and group[0][1] is None)
+                    validated[page.number] = _certify_rich_page(store, row, page, config, group[0][0])
+                consumed.add(page.number)
+                if len(consumed) == len(entries):
+                    break
+        _require(consumed == set(entries))
         current._verify_source(row, store)
         return validated
     except (Conflict, NotFound, StorageError, ProviderBudgetLedgerError, OSError, KeyError, TypeError, ValueError, ArithmeticError):
         raise ProviderFailure(_ERROR) from None
+
+
+def certify_recoveries(ctx, tender_rows, guard, *, overrides=None):
+    selected = ctx.execution_config.get(CONFIG_KEY)
+    if selected is None:
+        return {}
+    rows = [row for row in tender_rows if row["role"] == "tender" and row["sha256"] == selected["source_sha256"]]
+    _require(len(rows) == 1)
+    row, = rows
+    choices = {page: choice for (source, page), choice in (overrides or {}).items() if source == row["sha256"]}
+    config = ctx.execution_config["semi_finished_ocr"]
+    pages = (certify_origin(ctx, row, config, guard, overrides=choices) if choices
+             else certify_origin(ctx, row, config, guard))
+    return {(row["sha256"], page): recovery for page, recovery in pages.items()}
