@@ -311,7 +311,7 @@ def _block(d,b,style,*,toc_heading=False):
     return p
 
 
-def _cover_text(paragraph, block, style, project_title):
+def _cover_text(paragraph, block, style, project_title, *, compact_meta=False):
     text = "".join(block["text"].split())
     note = block["type"] == "p" and len(text) > 12 and any(label in text for label in ("说明：", "说明:"))
     document_title = len(text) <= 12 and (
@@ -325,7 +325,7 @@ def _cover_text(paragraph, block, style, project_title):
     elif note:
         size, before, after = style.body_pt, 6, 0
     else:
-        size, before, after = style.cover_meta_pt, 0, 4
+        size, before, after = (min(15, style.cover_meta_pt) if compact_meta else style.cover_meta_pt), 0, 4
     if not note:
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     elif "align" not in block:
@@ -335,6 +335,19 @@ def _cover_text(paragraph, block, style, project_title):
     formatting.line_spacing = 1.15 if note else 1.3
     for run in paragraph.runs:
         _font(run, name=style.font_family, size=size, bold=bool(document_title or project_name))
+
+
+def _block_wants_landscape(blocks, index):
+    block = blocks[index]
+    kind = block["type"]
+    if kind in TABLE_BLOCKS:
+        return block.get("landscape") is True
+    if kind == "heading":
+        j = index + 1
+        while j < len(blocks) and blocks[j]["type"] == "heading":
+            j += 1
+        return j < len(blocks) and blocks[j]["type"] in TABLE_BLOCKS and blocks[j].get("landscape") is True
+    return False
 
 
 def _table_section(document, style, landscape, previous_break):
@@ -373,9 +386,16 @@ def _render(role,chapters,target,title,names=None):
     for key,blocks in chapters:
         cover_chapter = key == "cover"
         toc_chapter = key == "toc" or any(b["type"] == "toc" for b in blocks)
+        compact_cover_meta = cover_chapter and any(
+            b["type"] == "p"
+            and len("".join(b.get("text", "").split())) >= 26
+            and not any(label in b.get("text", "") for label in ("说明：", "说明:"))
+            and "".join(b.get("text", "").split()) != "".join(title.split())
+            for b in blocks
+        )
         for i,b in enumerate(blocks):
             kind = b["type"]
-            wants_landscape = kind in TABLE_BLOCKS and b.get("landscape") is True
+            wants_landscape = _block_wants_landscape(blocks, i)
             section_started = kind != "break" and wants_landscape != landscape
             if section_started:
                 _table_section(d, style, wants_landscape, previous_break)
@@ -386,8 +406,10 @@ def _render(role,chapters,target,title,names=None):
                 d.add_page_break()
             p=_block(d,b,style,toc_heading=toc_heading)
             previous_break = p if kind == "break" else None
+            if kind == "heading" and wants_landscape:
+                p.paragraph_format.keep_with_next = True
             if cover_chapter and kind in TEXT_BLOCKS and not toc_heading:
-                _cover_text(p, b, style, title)
+                _cover_text(p, b, style, title, compact_meta=compact_cover_meta)
             elif not toc_heading and b.get("compact") and kind in TEXT_BLOCKS:
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(4)

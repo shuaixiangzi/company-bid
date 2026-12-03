@@ -678,3 +678,79 @@ def test_business_prompt_requires_empty_forms_calibrated_reflow_and_ordered_atta
     assert all(text in reflow for text in ("签章", "原列", "重排", "table", "校对", "差异", "保留 PDF 原表"))
     attachment = next(line for line in lines if "业绩" in line and "挂载" in line and "递增" in line)
     assert all(text in attachment for text in ("汇总表", "序号", "范围", "严格", "group", "evidence"))
+    assert "连续通读" in prompt and "暂估" in prompt and "否决" in prompt
+    assert "或" in prompt and "近 6 个月" in prompt
+    assert "示范库" not in prompt and "示范子集" not in prompt
+
+
+def test_guardrail_blocks_missing_veto_fixed_amount_and_clears_when_covered(semi_env, monkeypatch):
+    loaded = knowledge._knowledge()
+    monkeypatch.setattr(
+        loaded,
+        "_page_texts",
+        [
+            "第一章 询比公告\n最高投标限价（采购控制价）：584,471.04 元（含9%增值税）。",
+            "第五章 工程量清单\n临时占地及青苗补偿费暂估价 34,608 元，必须按此金额计入总报价，不按此金额填报将否决其响应。",
+        ],
+    )
+    base_docs = {
+        "bid": [
+            ("toc", [{"type": "toc"}]),
+            ("quote", [{"type": "p", "text": "采购控制价 584,471.04 元，具体报价【待报价】。"}]),
+        ],
+        "issues": [("todo", [{"type": "p", "text": "P1：请造价人员填报综合单价，总价不超限价。"}])],
+    }
+    blocked = guardrail.verify_semi_finished(None, base_docs, semi_env[2], "测试")
+    fixed_findings = [f for f in blocked["findings"] if f["rule"] == "missing_mandatory_fixed_amount"]
+    assert len(fixed_findings) == 1
+    assert fixed_findings[0]["location"] == "tender:page:2"
+    assert "34,608" in fixed_findings[0]["issue"]
+    assert "584,471" not in fixed_findings[0]["issue"]
+
+    covered_docs = {
+        "bid": base_docs["bid"],
+        "issues": [("todo", [{"type": "p", "text": "P0：原件第2页临时占地及青苗补偿费暂估价 34608 元必须按原文计入，不得修改。"}])],
+    }
+    cleared = guardrail.verify_semi_finished(None, covered_docs, semi_env[2], "测试")
+    assert not [f for f in cleared["findings"] if f["rule"] == "missing_mandatory_fixed_amount"]
+
+
+def test_landscape_table_pulls_adjacent_heading_into_landscape_section(tmp_path):
+    t1 = {"type": "table", "rows": _table_fixture(8), "landscape": True}
+    t2 = {"type": "table", "rows": _table_fixture(8), "landscape": True}
+    blocks = [
+        {"type": "p", "text": "纵向正文"},
+        {"type": "heading", "text": "附表一 拟投入设备表", "level": 2},
+        t1,
+        {"type": "heading", "text": "附表二 试验检测仪器表", "level": 2},
+        t2,
+        {"type": "p", "text": "表后纵向正文"},
+    ]
+    target = tmp_path / "landscape-headings.docx"
+    draft._render("bid", [("org", blocks)], target, "测试")
+    doc = Document(target)
+    assert [sec.orientation for sec in doc.sections] == [
+        WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE, WD_ORIENT.PORTRAIT,
+    ]
+    body = list(doc.element.body)
+    breaks = [i for i, child in enumerate(body) if child.xpath("./w:pPr/w:sectPr")]
+    by_text = {p.text: p for p in doc.paragraphs}
+    assert breaks[0] < body.index(by_text["附表一 拟投入设备表"]._p) < body.index(doc.tables[0]._tbl)
+    assert body.index(doc.tables[0]._tbl) < body.index(by_text["附表二 试验检测仪器表"]._p) < body.index(doc.tables[1]._tbl) < breaks[1]
+    assert by_text["附表一 拟投入设备表"].paragraph_format.keep_with_next is True
+    assert by_text["附表二 试验检测仪器表"].paragraph_format.keep_with_next is True
+
+
+def test_cover_long_signature_line_uses_compact_15pt_songti(semi_env):
+    cover = [
+        {"type": "title", "text": "响应文件"},
+        {"type": "title", "text": "南昌输气分公司西二线干线昌北-吉安段增加排流项目"},
+        {"type": "p", "text": "响应人：青岛雅合科技发展有限公司（盖单位章）"},
+        {"type": "p", "text": "法定代表人（单位负责人）或委托代理人：＿＿＿＿＿＿（签字）"},
+    ]
+    target = semi_env[0] / "cover-compact-meta.docx"
+    draft._render("bid", [("cover", cover)], target, "南昌输气分公司西二线干线昌北-吉安段增加排流项目")
+    doc = Document(target)
+    sig_para = next(p for p in doc.paragraphs if "委托代理人" in p.text)
+    size, font = _visible_typeface(sig_para)
+    assert size == 15 and font == "宋体"

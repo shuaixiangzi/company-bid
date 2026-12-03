@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v3"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v4"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
@@ -88,6 +88,19 @@ _DATE_SLOT_END_RE = re.compile(r"(?:[_—\-]*日)?(?:\([^()]*\)|【[^【】]*】
 _DATE_DECISION_PREFIX_RE = re.compile(r"(?:本次|本项目)?(?:已确认|确认|确定|同意)?(?:本次|本项目)?")
 _DATE_DECISION_VALUE_RE = re.compile(r"(?:确定为|定为|填写为?|填为|为|是|=)?")
 _CHINESE_DATE_DIGITS = str.maketrans("〇○零一二三四五六七八九", "000123456789")
+
+_FIXED_FEE_TERM_RE = re.compile(
+    r"(?:暂估(?:价|项|费|金额|款)?|暂列(?:金额|费|项)?|不可竞争(?:费|费用|项目)?|"
+    r"安全文明施工费|安全生产费|临时占地|临占|青苗补偿|指定金额|固定费用)"
+)
+_VETO_MANDATORY_RE = re.compile(
+    r"(?:否决|废标|无效响应|无效投标|不得修改|不得更改|不得调整|不得变动|不得遗漏|"
+    r"不按(?:此|规定|上述|要求)?(?:金额|数额|标准)?(?:填报|计入|报价)|必须(?:按|计入|包含))"
+)
+_CONTROL_PRICE_PREFIX_RE = re.compile(r"(?:最高(?:投标|响应)?限价|采购控制价|招标控制价|控制价|限价|预算金额|概算)\s*[:：为是]?\s*$")
+_AMOUNT_TOKEN_RE = re.compile(
+    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?|\d{3,}(?:\.\d{1,4})?)\s*(?P<unit>万元|元)?"
+)
 
 
 def _norm(text: str | None) -> str:
@@ -601,7 +614,7 @@ def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict])
         findings.append({
             "doc": "issues", "key": first_issue_key, "location": "document", "rule": "missing_gap_in_checklist",
             "issue": f"主稿挂载的人员组（{', '.join(missing_ss_groups[:6])}）缺少社保缴纳证明，但《待办与风险清单》未列补交社保事项。",
-            "action": "在《待办与风险清单》中明确列出拟投入人员近 6 个月社保及劳动合同补件事项。",
+            "action": "在《待办与风险清单》中按招标原件口径明确列出拟投入人员的社保缴纳证明或劳动合同补件事项。",
         })
 
     # Conciseness sanity bound (avoid 60-page noisy dump)
@@ -611,6 +624,106 @@ def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict])
             "issue": f"《待办与风险清单》正文达 {len(issues_text)} 字，过于冗长不利于经办人快速接手。",
             "action": "按 P0/P1/P2/P3 合并同类待办，控制在精简可读的 3～8 页内。",
         })
+
+
+def _canonical_amount(raw_num: str, unit: str | None) -> str | None:
+    cleaned = raw_num.replace(",", "")
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    if unit == "万元":
+        value *= 10000.0
+    if value < 100.0:
+        return None
+    if abs(value - round(value)) < 1e-6:
+        return str(int(round(value)))
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _extract_amount_canonicals(text: str) -> set[str]:
+    found: set[str] = set()
+    normed = _norm(text)
+    for m in _AMOUNT_TOKEN_RE.finditer(normed):
+        raw = m.group("num")
+        unit = m.group("unit")
+        canonical = _canonical_amount(raw, unit)
+        if canonical:
+            found.add(canonical)
+    return found
+
+
+def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[dict]):
+    """Block publish when a tender page declares a veto-linked fixed/provisional amount absent from both docs."""
+    if loaded_knowledge is None:
+        return
+    page_texts = getattr(loaded_knowledge, "_page_texts", None) or []
+    if not page_texts:
+        return
+
+    all_doc_text = "\n".join(text for _, _, _, text, _ in _iter_doc_texts(docs))
+    covered_amounts = _extract_amount_canonicals(all_doc_text)
+    first_bid_key = docs["bid"][0][0] if docs.get("bid") else "quote"
+
+    for page_no, raw_page in enumerate(page_texts, 1):
+        page_text = _norm(raw_page)
+        if not page_text:
+            continue
+        if not (_FIXED_FEE_TERM_RE.search(page_text) and _VETO_MANDATORY_RE.search(page_text)):
+            continue
+        lines = [line.strip() for line in page_text.splitlines() if line.strip()]
+        required_on_page: list[tuple[str, str]] = []
+        seen_canon: set[str] = set()
+        for idx, line in enumerate(lines):
+            window = line if idx + 1 >= len(lines) else f"{line} {lines[idx + 1]}"
+            if not _FIXED_FEE_TERM_RE.search(line):
+                continue
+            for m in _AMOUNT_TOKEN_RE.finditer(window):
+                raw_num = m.group("num")
+                unit = m.group("unit")
+                prefix = window[max(0, m.start() - 20):m.start()]
+                suffix = window[m.end():m.end() + 4]
+                # Skip dates/years/codes/percentages and overall control prices
+                if re.match(r"^(?:年|月|日|%|％)", suffix):
+                    continue
+                if _CONTROL_PRICE_PREFIX_RE.search(prefix):
+                    continue
+                if unit is None:
+                    # Without explicit 元/万元, require decimal or comma or >=1000 non-year integer on fee line
+                    plain_num = raw_num.replace(",", "")
+                    if plain_num.isdigit() and 1990 <= int(plain_num) <= 2099:
+                        continue
+                    if not ("," in raw_num or "." in raw_num or (plain_num.isdigit() and 1000 <= int(plain_num) <= 99_999_999)):
+                        continue
+                    # Avoid code columns like 01010100401001
+                    if plain_num.startswith("0") or len(plain_num.split(".")[0]) >= 9:
+                        continue
+                canon = _canonical_amount(raw_num, unit)
+                if not canon or canon in seen_canon:
+                    continue
+                seen_canon.add(canon)
+                display = f"{raw_num}{unit or '元'}"
+                required_on_page.append((canon, display))
+
+        missing = [display for canon, display in required_on_page if canon not in covered_amounts]
+        if missing:
+            findings.append({
+                "doc": "bid",
+                "key": first_bid_key,
+                "location": f"tender:page:{page_no}",
+                "rule": "missing_mandatory_fixed_amount",
+                "matched": ", ".join(missing[:4]),
+                "issue": (
+                    f"招标原件物理第 {page_no} 页载有与否决/不得更改条款关联的固定或暂估金额"
+                    f"（{'、'.join(missing[:4])}），但《投标文件》与《待办与风险清单》均未列出该金额。"
+                ),
+                "action": (
+                    f"请调用 bid_tender_page(page={page_no}) 核读该页全部内容及前后报价表，"
+                    "在《投标文件》报价章保留对应固定/暂估金额及独立填报槽，并在《待办与风险清单》P0/P1 明列提醒。"
+                ),
+            })
 
 
 def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
@@ -639,6 +752,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     _check_overreach(docs, tender_compact, auth_compact, findings)
     _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)
+    _check_mandatory_fixed_amounts(docs, loaded_knowledge, findings)
 
     # Deduplicate identical (doc, key, location, rule) findings
     deduped = []
