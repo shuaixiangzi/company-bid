@@ -446,6 +446,10 @@ def _template_parenthesis_fragment(text: str) -> str | None:
 
 _COMMITMENT_NUMBER = re.compile(r"^(?:第[一二三四五六七八九十百\d]+[章节]|\d+(?:\.\d+)*(?:\s+|(?=[\u4e00-\u9fff]))|\(?[一二三四五六七八九十百\d]+\)?[.、:)])\s*")
 _COMMITMENT_TITLE = re.compile(r"[\u4e00-\u9fff]{0,24}(?:承诺|声明|保证)(?:书|函)?")
+_COMMITMENT_COLON_NOTE = re.compile(
+    r"(?:格式自拟|表式自拟|自拟格式|如有|如适用|可选|(?:参?见|详见)附件(?:\s*[A-Za-z0-9一二三四五六七八九十]+)?)"
+    r"(?:\s*[,、]\s*(?:格式自拟|表式自拟|如有|如适用|可选))*"
+)
 _COMMITMENT_SELF_DRAFT = re.compile(r"(?:格式|表式)[：:\s]*(?:由[^，。；\n]{0,10})?(?:自拟|自行(?:拟定|编制|编写))|(?:自行)?自拟格式|自行(?:拟定|编制|编写)格式")
 _COMMITMENT_OPTIONAL = re.compile(r"如有|如适用|可选|(?:非|无需|不必)提交|自愿提供")
 _COMMITMENT_OPTIONAL_NOTE = re.compile(
@@ -488,11 +492,20 @@ _CLAUSE_SOURCE_PAGE = re.compile(r"(?<![A-Za-z])(?:P\s*(\d+)|(?:物理\s*)?第\s
 
 def _commitment_title(text):
     text = _COMMITMENT_NUMBER.sub("", _norm(text))
-    title = re.split(r"[(:]", text, maxsplit=1)[0].strip()
-    title = re.sub(r"\s+", "", title)
-    if _COMMITMENT_TITLE.fullmatch(title):
-        return re.sub(r"[书函]$", "", title)
-    return ""
+    label = re.split(r"[(:]", text, maxsplit=1)[0]
+    title = re.sub(r"\s+", "", label)
+    if not _COMMITMENT_TITLE.fullmatch(title):
+        return ""
+    suffix = text[len(label):]
+    # A colon after the title can introduce either a short format note or the
+    # actual numbered clause. Parenthetical notes may themselves contain colons.
+    if annotation := re.match(r"(?:\((?:[^()]|\([^()]*\))*\)\s*)+", suffix):
+        suffix = suffix[annotation.end():]
+    if suffix.startswith(":"):
+        note = suffix[1:].strip("()[]【】 ")
+        if note and (len(note) > 32 or not _COMMITMENT_COLON_NOTE.fullmatch(note)):
+            return ""
+    return re.sub(r"[书函]$", "", title)
 
 
 def _commitment_source_formats(line_groups, *, adjacent_paragraphs=False):
@@ -558,6 +571,9 @@ def _commitment_clause_lines(block, loaded_knowledge):
 
 def _commitment_substantive(line):
     text = _norm(line)
+    if _COMMITMENT_NUMBER.match(text):
+        # A drafting note in a numbered label does not qualify the duty after the colon.
+        text = re.sub(r"\([^()]*\)(?=\s*:)", lambda m: "" if _COMMITMENT_SELF_DRAFT.search(m[0]) else m[0], text)
     text = re.sub(r"【[^】]*】", lambda match: "" if _COMMITMENT_PLACEHOLDER.search(match[0]) else match[0], text)
     for clause in re.split(r"[。；;]", text):
         if (_COMMITMENT_PLACEHOLDER.search(clause) or _COMMITMENT_SIGNATURE.fullmatch(clause.strip())
@@ -624,13 +640,15 @@ def _check_commitment_clauses(docs, loaded_knowledge, findings):
     formats = _commitment_source_formats([line.strip() for line in _norm(page).splitlines() if line.strip()]
                                          for _, _, page in pages)
     known = {}
+    main_source_id = getattr(loaded_knowledge, "pdf_row", {}).get("source_id")
     for source_id, page, text in pages:
         # Native PDF wraps can split a term or its unit. Keep visible clause
         # punctuation and numbered paragraph boundaries when joining lines.
         source_text = re.sub(r"\n(?=\s*(?:\(?\d+(?:\.\d+|[.)、])|第[一二三四五六七八九十\d]+[章节条]))", "；", text)
         source_text = re.sub(r"\s*\n\s*", "", source_text)
         for kind, value in _commitment_known_clauses(source_text):
-            known.setdefault(kind, (value, f"原件 {source_id} 物理第 {page} 页"))
+            source_label = "招标原件" if source_id == main_source_id else f"招标附件（{source_id}）"
+            known.setdefault(kind, (value, f"{source_label}物理第 {page} 页"))
     for source_id, source in getattr(loaded_knowledge, "docx_rows", {}).items():
         if source.get("role", "tender") != "tender":
             continue
@@ -950,6 +968,7 @@ def _evaluation_columns(rows, *, navigation=False):
 
 def _evaluation_item_name(value):
     name = re.sub(r"\s+", "", _norm(value))
+    name = re.sub(r"\((?:满分|最高|标准分)?\d+(?:\.\d+)?分\)$", "", name)
     return re.sub(r"^(?:\(\d+\)|\d+[.、]|[一二三四五六七八九十]+[、.])", "", name)
 
 
@@ -1166,21 +1185,21 @@ def _evaluation_navigation(docs, loaded_knowledge, sources):
                                     if (found := _evaluation_navigation_dimension(cell))), scope)
                 dimension = next((col for col, label in enumerate(rows[offset])
                                   if _EVALUATION_DIMENSION_COL.fullmatch(_compact(label))), None)
-                table_items = {_compact(_evaluation_item_name(row[item]))
-                               for row in rows[offset + 1:] if item < len(row)}
-                if title_scope in (None, "详细评审", "综合") and title_scope not in sources and dimension is None:
-                    matches = [scope for scope, table in sources.items() if table_items & table["items"].keys()]
-                    if len(matches) == 1:
-                        title_scope = matches[0]
                 for row in rows[offset + 1:]:
                     if max(item, position) >= len(row):
                         continue
+                    item_name = _compact(_evaluation_item_name(row[item]))
                     row_scope = title_scope
                     if dimension is not None and dimension < len(row) and _norm(row[dimension]):
                         row_scope = _evaluation_dimension(row[dimension] + "评分表")
+                    elif dimension is None and row_scope not in sources and row_scope != "excluded":
+                        matches = [scope for scope, table in sources.items() if item_name in table["items"]]
+                        if len(matches) != 1:
+                            continue
+                        row_scope = matches[0]
                     if any(anchors.get(ref) not in (None, (key, None), (key, index))
                            for ref in _REF_RE.findall(row[position] or "")):
-                        linked.add((row_scope, _compact(_evaluation_item_name(row[item]))))
+                        linked.add((row_scope, item_name))
     return linked
 
 

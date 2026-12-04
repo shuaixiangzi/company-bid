@@ -131,13 +131,13 @@ def equipment_tender(semi_env):
     path = root / "equipment.pdf"
     canvas = Canvas(str(path))
     for dimension, criteria in (
-        ("商务", ["供货业绩", "备件库存"]),
-        ("技术", ["接口兼容性", "故障诊断"]),
+        ("商务", [("供货业绩", "8"), ("备件库存", "12")]),
+        ("技术", [("接口兼容性", "15"), ("故障诊断", "10")]),
     ):
         canvas.setFont(font, 12)
         canvas.drawString(45, 750, f"{dimension}部分详细评分表")
         rows = [["序号", "评审项目", "评审标准", "标准分"]]
-        rows.extend([[str(i), item, "按所列证明评审", "5"] for i, item in enumerate(criteria, 1)])
+        rows.extend([[str(i), item, "按所列证明评审", score] for i, (item, score) in enumerate(criteria, 1)])
         table = PdfTable(rows, colWidths=[40, 100, 180, 60],
                          style=[("FONTNAME", (0, 0), (-1, -1), font),
                                 ("GRID", (0, 0), (-1, -1), 1, colors.black)])
@@ -163,13 +163,13 @@ def _equipment_bid():
             ("toc", [{"type": "toc"}]),
             ("business_index", [
                 {"type": "heading", "text": "商务部分详细评分索引表"},
-                {"type": "table", "rows": [header, ["供货业绩", "按所列证明评审", "5", "[[page:proof]]"],
-                                            ["备件库存", "按所列证明评审", "5", "[[page:proof]] 缺清单，待补"]]},
+                {"type": "table", "rows": [header, ["供货业绩", "按所列证明评审", "8", "[[page:proof]]"],
+                                            ["备件库存", "按所列证明评审", "12", "[[page:proof]] 缺清单，待补"]]},
             ]),
             ("technical_index", [
                 {"type": "heading", "text": "技术部分详细评分索引表"},
-                {"type": "table", "rows": [header, ["接口兼容性", "按所列证明评审", "5", "[[page:tech]]【技术正文待编】"],
-                                            ["故障诊断", "按所列证明评审", "5", "[[page:tech]]【技术正文待编】"]]},
+                {"type": "table", "rows": [header, ["接口兼容性", "按所列证明评审", "15", "[[page:tech]]【技术正文待编】"],
+                                            ["故障诊断", "按所列证明评审", "10", "[[page:tech]]【技术正文待编】"]]},
             ]),
             ("proof", [{"type": "heading", "text": "商务证明材料"}]),
             ("tech", [{"type": "heading", "text": "8 技术服务方案"}, {"type": "p", "text": "【技术正文待编】"}]),
@@ -228,18 +228,45 @@ def test_evaluation_dimensions_on_one_page_produce_separate_findings(semi_env, m
     }
 
 
-@pytest.mark.parametrize("defect", ["mixed_without_dimensions", "points_to_toc"])
-def test_navigation_needs_an_identifiable_dimension_and_response_location(equipment_tender, defect):
+def test_merged_evaluation_navigation_infers_dimensions_for_unique_rows(equipment_tender):
     docs = _equipment_bid()
     business = docs["bid"][1][1]
-    if defect == "mixed_without_dimensions":
-        business[0]["text"] = "评审导航"
-        business[1]["rows"].extend(docs["bid"][2][1][1]["rows"][1:])
-        del docs["bid"][2]
-    else:
-        for _, blocks in docs["bid"][1:3]:
-            for row in blocks[1]["rows"][1:]:
-                row[-1] = "[[page:toc]]"
+    business[0]["text"] = "详细评审导航表"
+    business[1]["rows"].extend(docs["bid"][2][1][1]["rows"][1:])
+    del docs["bid"][2]
+    review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
+    assert review["passed"], review["findings"]
+
+
+def test_merged_navigation_does_not_guess_shared_items_or_override_explicit_dimensions():
+    sources = {"商务": {"items": {"服务经验": "服务经验", "备货能力": "备货能力"}},
+               "技术": {"items": {"服务经验": "服务经验", "接口设计": "接口设计"}}}
+    rows = [["评审项目", "对应页码"], ["服务经验", "[[page:proof]]"], ["接口设计", "[[page:proof]]"]]
+    heading = {"type": "heading", "text": "详细评审导航表"}
+    docs = {"bid": [("index", [heading, {"type": "table", "rows": rows}]), ("proof", [{"type": "p", "text": "证明"}])]}
+    assert guardrail._evaluation_navigation(docs, None, sources) == {("技术", "接口设计")}
+    for row, label in zip(rows, ["类别", "商务", "商务"]):
+        row.insert(0, label)
+    linked = guardrail._evaluation_navigation(docs, None, sources)
+    assert ("商务", "服务经验") in linked and ("技术", "接口设计") not in linked
+
+
+def test_evaluation_item_trailing_score_annotation_preserves_business_qualifiers(equipment_tender):
+    docs = _equipment_bid()
+    for (_, blocks), scores in zip(docs["bid"][1:3], [("（8分）", "(最高12分)"), ("（满分15分）", "（标准分10分）")]):
+        for row, suffix in zip(blocks[1]["rows"][1:], scores):
+            row[0] += suffix
+    review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
+    assert review["passed"], review["findings"]
+    assert guardrail._evaluation_item_name("1. 供货业绩（境内）（最高 1.5 分）") == "供货业绩(境内)"
+    assert guardrail._evaluation_item_name("供货业绩（至少8分入围）") == "供货业绩(至少8分入围)"
+
+
+def test_navigation_needs_a_response_location(equipment_tender):
+    docs = _equipment_bid()
+    for _, blocks in docs["bid"][1:3]:
+        for row in blocks[1]["rows"][1:]:
+            row[-1] = "[[page:toc]]"
     findings = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["findings"]
     assert [(f["rule"], f["dimension"]) for f in findings] == [
         ("missing_evaluation_index_table", "商务"), ("missing_evaluation_index_table", "技术"),
@@ -268,6 +295,57 @@ def test_self_drafted_mandatory_commitments_need_substance(equipment_tender, tit
     assert review["passed"] is has_draft
     assert [(f["rule"], f["severity"], f["key"]) for f in review["findings"]] == (
         [] if has_draft else [("empty_shell_mandatory_self_draft", "mandatory_submission", "promise")])
+
+
+@pytest.mark.parametrize("clause", [
+    "1. 质量保证承诺：我方负责免费修复设备缺陷并提交整改记录。",
+    "1. 质量保证承诺:我方负责免费修复设备缺陷并提交整改记录。",
+    "（1）质量保证承诺：我方负责免费修复设备缺陷并提交整改记录。",
+    "（1）人员稳定保证：未经甲方书面许可，不擅自更换项目负责人。",
+    "2. 违约责任承诺：按合同第九条承担相应违约责任。",
+    "(1) 质量保证承诺（格式自拟，须签章）:我方负责免费修复设备缺陷并提交整改记录。",
+])
+def test_numbered_commitment_clause_remains_in_its_section(equipment_tender, clause):
+    docs = _equipment_bid()
+    docs["bid"].append(("promise", [
+        {"type": "heading", "text": "10 售后服务承诺（格式自拟，须由授权代表签章）"},
+        {"type": "p", "text": "1. 质量保证承诺：格式自拟。"},
+        {"type": "p", "text": clause},
+    ]))
+    assert guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["passed"]
+
+
+@pytest.mark.parametrize("suffix", ["：", ":格式自拟", "：（格式自拟，如有）", ": 如有", "：见附件2"])
+def test_commitment_colon_format_notes_leave_empty_shell_subject_to_check(equipment_tender, suffix):
+    docs = _equipment_bid()
+    docs["bid"].append(("promise", [
+        {"type": "p", "text": "（1）履约承诺书" + suffix},
+        {"type": "p", "text": "【待经办编制】"},
+        {"type": "p", "text": "响应人（盖单位章）：______"},
+    ]))
+    finding, = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["findings"]
+    assert finding["rule"] == "empty_shell_mandatory_self_draft"
+
+
+@pytest.mark.parametrize(("source_id", "expected"), [
+    ("tender-2bb926bfdfe44c37a929fd363108ed30", "招标原件物理第 6 页"),
+    ("tender-attachment-baa7de", "招标附件（tender-attachment-baa7de）物理第 6 页"),
+])
+def test_commitment_contradiction_identifies_main_pdf_and_attachment(source_id, expected):
+    loaded = SimpleNamespace(
+        pdf_row={"source_id": "tender-2bb926bfdfe44c37a929fd363108ed30"},
+        tender_pages=lambda: [(source_id, 6, "质量保证期为18个月。")],
+    )
+    docs = {"bid": [("promise", [
+        {"type": "heading", "text": "质量保证承诺书"},
+        {"type": "p", "text": "质保期未在原件明确。"},
+    ])]}
+    findings = []
+    guardrail._check_commitment_clauses(docs, loaded, findings)
+    finding, = findings
+    assert finding["rule"] == "checklist_vs_bid_clause_contradiction"
+    assert expected in finding["issue"]
+    assert "tender-2bb926bfdfe44c37a929fd363108ed30" not in finding["issue"]
 
 
 @pytest.mark.parametrize(("response", "blocked"), [
