@@ -1,6 +1,7 @@
 """Publish human-reviewed intake pages in the existing company library transaction."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 import json
@@ -133,10 +134,13 @@ def _card_reviews(bindings, reviewed_pages, active):
     })
 
 
-def commit_session(library, actor_id, session_id, body):
+def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, transaction=None):
     root, state = _session_path(library, actor_id, session_id)
+    if state.get("chat_thread_id") != chat_thread_id:
+        raise _error("intake_session_unavailable", "该录入会话不可用。", 404)
     pages = {page["page_id"]: page for page in state["pages"]}
-    with _session_operation(library, session_id), library.db._transaction() as connection:
+    with _session_operation(library, session_id), (nullcontext(transaction) if transaction is not None
+                                                  else library.db._transaction()) as connection:
         library.db._actor(connection, actor_id, lock=True)
         library._company(connection, write=True)
         if connection.execute("SELECT 1 FROM company_assistant_intake_commits WHERE session_id = %s", (session_id,)).fetchone():

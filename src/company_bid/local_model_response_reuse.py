@@ -104,7 +104,11 @@ class _LocalOrigin(_OriginRun):
         report = inspect_diagnostics(root, run_id)
         _require(report["capture_policy"], "SOURCE_DIAGNOSTICS_INCOMPLETE")
         self.request = None
-        self.interrupted_decisions = None if not report["gaps"] else self._audit_interrupted_decisions(report["gaps"])
+        # A complete observer receipt still describes a partial business
+        # outcome. Require the original source-level proof before wire reuse.
+        partials = [*report["gaps"], *({"code": "CAPTURE_INCOMPLETE", **capture}
+                                      for capture in report["attested_partial_decisions"])]
+        self.interrupted_decisions = self._audit_interrupted_decisions(partials) if partials else None
         self.config = _options(self.state["execution_config"], self.state)
 
     def _audit_interrupted_decisions(self, gaps):

@@ -5,6 +5,7 @@ import json
 import re
 from collections import Counter
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 
 from .chain_purpose import DIAGNOSTIC_PURPOSES
@@ -19,6 +20,7 @@ def inspect_diagnostics(root: Path, run_id: str) -> dict:
     state = store.read_state(run_id)
     directory = store.run_dir(run_id)
     gaps, integrity, json_cache, content_limitations = [], {}, {}, []
+    attested_partial_decisions = []
     artifact_identities = {}
 
     def gap(code, **metadata):
@@ -229,6 +231,20 @@ def inspect_diagnostics(root: Path, run_id: str) -> dict:
             "unresolved_unit_count": len(unresolved), "diagnostic_ledger_status": "captured"})
         return True
 
+    @cache
+    def attested_failed_handlers():
+        # A terminated handler can leave a complete, hash-verified record of
+        # its decisions up to failure. Keep the partial business outcome.
+        from .decision_inspection import inspect_decisions
+        try:
+            report = inspect_decisions(store, run_id)
+        except (StorageError, ValueError, KeyError, TypeError, OSError):
+            return set()
+        return {entry["id"] for node in report["nodes"] if node["producer"] == run_id
+                for entry in node["attempts"] if entry["execution"] == "failed"
+                and entry["recording"] == "handler_failed" and entry["start_events"] == 1
+                and entry["batch_receipts"] == "verified"}
+
     def attempt(item, *, inherited=False):
         result = {key: item.get(key) for key in ("attempt_id", "node_attempt_id", "job_attempt_id", "started_at", "ended_at",
                   "status", "duration_ms", "input_hash", "output_hash", "trace_id", "span_id", "error_code", "error_type")}
@@ -243,6 +259,13 @@ def inspect_diagnostics(root: Path, run_id: str) -> dict:
             if capture.get("name") == "reading-coverage" and capture.get("status") in {"captured", "partial"}:
                 source_limitation = reading_limitation(artifact_json(capture.get("ref")), item["attempt_id"],
                                                        (capture.get("ref") or {}).get("artifact_id"))
+            if capture.get("name") == "business-decisions" and capture.get("status") == "partial":
+                packet = artifact_json(capture.get("ref"))
+                source_limitation = (isinstance(packet, dict) and packet.get("status") == "handler_failed"
+                                     and item["attempt_id"] in attested_failed_handlers())
+                if source_limitation:
+                    attested_partial_decisions.append({"attempt_id": item["attempt_id"], "name": capture["name"],
+                                                       "status": capture["status"]})
             if capture["status"] == "write_failed" or capture["status"] == "partial" and not source_limitation:
                 gaps.append({"code": "CAPTURE_INCOMPLETE", "attempt_id": item["attempt_id"], "name": capture["name"], "status": capture["status"]})
         return result
@@ -461,7 +484,8 @@ def inspect_diagnostics(root: Path, run_id: str) -> dict:
             "observability": state["observability"], "capture_policy": state["capture_policy"],
             "evidence_status": "incomplete" if gaps else "metadata_only_capture_disabled" if not state["capture_policy"] else
                                "available_with_content_limitations" if content_limitations else "available",
-            "gaps": gaps, "content_limitations": content_limitations, "nodes": nodes, "execution_attempts": execution, "calls": list(calls.values()),
+            "gaps": gaps, "content_limitations": content_limitations, "attested_partial_decisions": attested_partial_decisions,
+            "nodes": nodes, "execution_attempts": execution, "calls": list(calls.values()),
             "actual_call_attempts": len(calls), "unknown_usage_attempts": sum(c.get("usage_status") not in {"known", "not_token_billed"} for c in calls.values()),
             "non_token_billed_attempts": sum(c.get("usage_status") == "not_token_billed" for c in calls.values()),
             "known_estimated_cost_usd": sum(c["cost"] for c in calls.values() if isinstance(c.get("cost"), (int, float))),

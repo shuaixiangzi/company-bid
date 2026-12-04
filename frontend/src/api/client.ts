@@ -29,6 +29,7 @@ import type {
   TenderEmbeddedSelection,
   TenderPageComposition,
 } from './types';
+import type { AssistantAction, AssistantDetail, AssistantMessage, AssistantQuestionReply, AssistantThread } from './assistantTypes';
 
 export class ApiError extends Error {
   status: number;
@@ -178,6 +179,8 @@ function downloadName(response: Response): string {
 }
 
 const assistantPath = '/company/assistant';
+const assistantThreads = `${assistantPath}/chat/threads`;
+const assistantThread = (id: string) => `${assistantThreads}/${encodeURIComponent(id)}`;
 
 export const api = {
   // Auth
@@ -309,6 +312,44 @@ export const api = {
       method: 'POST', body: JSON.stringify(payload),
     });
     return { blob: await response.blob(), filename: downloadName(response) };
+  },
+
+  assistantList(): Promise<{ threads: AssistantThread[] }> {
+    return request(assistantThreads);
+  },
+  assistantCreate(): Promise<{ thread: AssistantThread }> {
+    return request(assistantThreads, { method: 'POST', body: '{}' });
+  },
+  assistantDetail(id: string): Promise<AssistantDetail> {
+    return request(assistantThread(id));
+  },
+  assistantRename(id: string, title: string): Promise<{ thread: AssistantThread }> {
+    return request(assistantThread(id), { method: 'PATCH', body: JSON.stringify({ title }) });
+  },
+  assistantDelete(id: string): Promise<void> {
+    return request(assistantThread(id), { method: 'DELETE' });
+  },
+  assistantSend(id: string, content: string, files: File[]): Promise<{
+    user_message: AssistantMessage; assistant_message: AssistantMessage; stream_url: string;
+  }> {
+    const body = new FormData();
+    body.append('content', content);
+    for (const file of files) body.append('files', file, file.name);
+    return request(`${assistantThread(id)}/messages`, { method: 'POST', body });
+  },
+  assistantAnswer(id: string, questionId: string, reply: AssistantQuestionReply): Promise<AssistantDetail> {
+    return request(`${assistantThread(id)}/questions/${encodeURIComponent(questionId)}/answer`, {
+      method: 'POST', body: JSON.stringify(reply),
+    });
+  },
+  assistantAction(id: string, action: AssistantAction): Promise<AssistantDetail> {
+    return request(`${assistantThread(id)}/actions`, { method: 'POST', body: JSON.stringify(action) });
+  },
+  assistantCancel(id: string): Promise<AssistantDetail> {
+    return request(`${assistantThread(id)}/cancel`, { method: 'POST' });
+  },
+  assistantEvents(id: string, after: number): string {
+    return `${assistantThread(id)}/events?after=${encodeURIComponent(after)}`;
   },
 
   // Projects & inputs

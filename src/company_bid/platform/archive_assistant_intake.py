@@ -454,8 +454,10 @@ def _check_plan_pages(plan, pages, reject_path):
         raise _model_page_error()
 
 
-def analyze_session(library, actor_id, session_id, body):
+def analyze_session(library, actor_id, session_id, body, *, chat_thread_id=None):
     root, state = _session_path(library, actor_id, session_id)
+    if state.get("chat_thread_id") != chat_thread_id:
+        raise ArchiveAssistantError(404, "intake_session_unavailable", "该录入会话不可用。")
     with _session_operation(library, session_id):
         saved = root / "draft.json"
         if saved.exists():
@@ -486,7 +488,7 @@ def analyze_session(library, actor_id, session_id, body):
         if proposed_plan.exists():
             plan = Plan.model_validate_json(proposed_plan.read_bytes())
             _check_plan_pages(plan, state["pages"], rejected_plan)
-        elif mode == "deepseek":
+        elif mode == "deepseek" and chat_thread_id is None:
             instruction = body.instruction if body.instruction is not None else state["instruction"]
             payload = _model_payload(state["pages"], reads, existing_rows, instruction)
             atomic_json(plan_intent, {"operation": "archive_intake", "session_id": session_id})

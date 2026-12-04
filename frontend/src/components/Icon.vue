@@ -20,6 +20,11 @@ defineProps<{
     | 'shield'
     | 'file'
     | 'eye'
+    | 'message'
+    | 'attachment'
+    | 'chevron-left'
+    | 'chevron-right'
+    | 'stop'
     | 'x';
   size?: number;
 }>();
@@ -114,6 +119,21 @@ defineProps<{
     <template v-else-if="name === 'eye'">
       <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
       <circle cx="12" cy="12" r="3" />
+    </template>
+    <template v-else-if="name === 'message'">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </template>
+    <template v-else-if="name === 'attachment'">
+      <path d="M21 11.5 12 21a6 6 0 0 1-8.5-8.5L13 3a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" />
+    </template>
+    <template v-else-if="name === 'chevron-left'">
+      <polyline points="15 18 9 12 15 6" />
+    </template>
+    <template v-else-if="name === 'chevron-right'">
+      <polyline points="9 18 15 12 9 6" />
+    </template>
+    <template v-else-if="name === 'stop'">
+      <rect x="6" y="6" width="12" height="12" rx="2" />
     </template>
     <template v-else-if="name === 'x'">
       <line x1="18" y1="6" x2="6" y2="18" />

@@ -292,9 +292,10 @@ class _BoundedRequestBody:
         size = 0
         limit = _MAX_REQUEST_SIZE
         if scope["method"] == "POST":
-            if scope["path"] in {"/company/assistant/intake/sessions", "/company/assistant/export/inspect-template"}:
+            if (scope["path"] in {"/company/assistant/intake/sessions", "/company/assistant/export/inspect-template"}
+                    or re.fullmatch(r"/company/assistant/chat/threads/[^/]+/messages", scope["path"])):
                 limit = 121 * 1024 * 1024
-            elif re.fullmatch(r"/company/assistant/intake/sessions/[^/]+/commit", scope["path"]):
+            elif re.fullmatch(r"/company/assistant/(?:intake/sessions/[^/]+/commit|chat/threads/[^/]+/actions)", scope["path"]):
                 limit = 2 * 1024 * 1024
 
         async def bounded_receive():
@@ -318,6 +319,7 @@ def create_app(
     observer: PlatformObserver | None = None,
     web_dist: Path | None = None,
 ) -> FastAPI:
+    from .archive_assistant_chat import install_chat_routes
     from .library_api import install_library_routes
     from .library_m3 import Library
     from .run_api_m3 import register_pre_writing, result_view
@@ -337,9 +339,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app):
-        yield
-        if observer is not None:
-            await run_in_threadpool(observer.close)
+        try:
+            yield
+        finally:
+            try:
+                await _app.state.archive_assistant_chat.close()
+            finally:
+                if observer is not None:
+                    await run_in_threadpool(observer.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.add_middleware(_BoundedRequestBody)
@@ -669,6 +676,7 @@ def create_app(
         )
 
     install_library_routes(app, library, current_user)
+    install_chat_routes(app, library, current_user)
     register_pre_writing(app, db, engine, library, current_user, owned_project)
     install_web_routes(app, web_dist=web_dist)
     return app

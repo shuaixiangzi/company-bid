@@ -226,8 +226,8 @@ def test_archive_intake_audit_provenance_upgrades_009_history(tmp_path, monkeypa
         with db._transaction() as connection:
             assert connection.execute("SELECT * FROM audit_events").fetchone() == {**historical, "provenance": None}
             upgraded = connection.execute("SELECT version, sha256 FROM schema_migrations ORDER BY version").fetchall()
-            assert upgraded[:-1] == applied
-            assert upgraded[-1]["version"] == "010_archive_assistant_audit_provenance.sql"
+            assert upgraded[:len(applied)] == applied
+            assert upgraded[len(applied)]["version"] == "010_archive_assistant_audit_provenance.sql"
             db._audit(connection, "company.material_version_added", actor_id=actor)
             assert connection.execute("SELECT provenance FROM audit_events WHERE action = 'company.material_version_added'").fetchone()["provenance"] is None
     finally:

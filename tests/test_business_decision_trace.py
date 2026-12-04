@@ -6,6 +6,7 @@ from company_bid import decision_trace
 from company_bid.cli import main
 from company_bid.decision_inspection import inspect_decisions
 from company_bid.decision_trace import decisions_active, observed_handler, record_decision
+from company_bid.diagnostics import inspect_diagnostics
 from company_bid.runtime import Executor, NodeSpec
 from company_bid.storage import ArtifactIntegrityError
 
@@ -71,4 +72,13 @@ def test_partial_and_disabled_decisions(tmp_path):
         attempt = result["nodes"][0]["attempts"][0]
         assert attempt["recording"] == ("handler_failed" if enabled else "disabled_by_policy")
         assert len(result["rows"]) == int(enabled)
+        if enabled:
+            gaps = inspect_diagnostics(tmp_path, run)["gaps"]
+            assert not any(g.get("name") == "business-decisions" for g in gaps)
+            events = ex.store.run_dir(run) / "events.jsonl"
+            retained = [line for line in events.read_bytes().splitlines(True)
+                        if json.loads(line)["event"] != "decision.batch_stored"]
+            events.write_bytes(b"".join(retained))
+            assert any(g.get("name") == "business-decisions" and g["code"] == "CAPTURE_INCOMPLETE"
+                       for g in inspect_diagnostics(tmp_path, run)["gaps"])
         assert not decisions_active()

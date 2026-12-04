@@ -425,8 +425,8 @@ _TEMPLATE_INSTRUCTIONS = (
 )
 
 
-def _mapping_plan(library, tables, selected):
-    if provider.backend() == "deepseek":
+def _mapping_plan(library, tables, selected, *, use_model=True):
+    if use_model and provider.backend() == "deepseek":
         guide = [{"table_index": table["table_index"], "headers": [text[:160] for text in table["headers"]],
                   "column_count": table["column_count"]} for table in tables]
         plan = provider.json_call(library, "archive_template_columns", {
@@ -444,7 +444,7 @@ def _mapping_plan(library, tables, selected):
     return [by_index[table["table_index"]].model_dump() for table in tables]
 
 
-def _inspect_template(library, actor_id, incoming, keys):
+def _inspect_template(library, actor_id, incoming, keys, *, use_model=True):
     detect_type(incoming, frozenset({"docx"}))
     try:
         tables = inspect_tables(Document(incoming.temporary))
@@ -453,7 +453,7 @@ def _inspect_template(library, actor_id, incoming, keys):
     if not tables:
         raise ArchiveAssistantError(422, "archive_template_no_tables", "参考 Word 正文没有可识别的原生表格。")
     packages, _ = _catalog(library, actor_id)
-    mappings = _mapping_plan(library, tables, _selection(packages, keys))
+    mappings = _mapping_plan(library, tables, _selection(packages, keys), use_model=use_model)
     template_id = uuid4().hex
     relative = f"assistant-export/{template_id}/template.docx"
     path = library.store.resolve(relative)

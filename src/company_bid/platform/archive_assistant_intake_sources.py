@@ -33,10 +33,11 @@ SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg"}
 class IntakeMultipart(MultiPartParser):
     """Keep multipart spills under the private session staging directory."""
 
-    def __init__(self, request, directory, max_file_bytes):
+    def __init__(self, request, directory, max_file_bytes, *, text_field="instruction", max_text_bytes=2000):
         super().__init__(request.headers, self._bounded_stream(request), max_files=MAX_PAGES, max_fields=1,
-                         max_part_size=2000)
+                         max_part_size=max_text_bytes)
         self.directory = directory
+        self.text_field = text_field
         self.max_file_bytes = max_file_bytes
         self.file_size = 0
         self.complete = False
@@ -76,7 +77,7 @@ class IntakeMultipart(MultiPartParser):
             raise MultiPartException("Unexpected transfer encoding")
         super().on_headers_finished()
         if part.file is None:
-            if part.field_name != "instruction":
+            if part.field_name != self.text_field:
                 raise MultiPartException("Unexpected field")
             return
         if part.field_name != "files":
@@ -99,13 +100,13 @@ class IntakeMultipart(MultiPartParser):
             yield chunk
 
 
-async def multipart(request, directory, max_file_bytes):
+async def multipart(request, directory, max_file_bytes, *, text_field="instruction", max_text_bytes=2000):
     media, params = parse_options_header(request.headers.get("content-type"))
     boundary = params.get(b"boundary", b"")
     if (media != b"multipart/form-data" or not 1 <= len(boundary) <= 70
             or not all(32 < byte < 127 for byte in boundary)):
         raise ArchiveAssistantError(400, "intake_invalid_multipart", "请用 files 字段上传档案原件。")
-    parser = IntakeMultipart(request, directory, max_file_bytes)
+    parser = IntakeMultipart(request, directory, max_file_bytes, text_field=text_field, max_text_bytes=max_text_bytes)
     try:
         return await parser.parse(), parser.complete
     except MultiPartException as exc:

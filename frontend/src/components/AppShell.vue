@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
@@ -8,6 +9,15 @@ const route = useRoute();
 const router = useRouter();
 const { user, isSuperadmin, logout } = useAuth();
 const { toasts, dismiss, info } = useToast();
+const railPreferenceKey = 'company_bid_rail_collapsed';
+const railCollapsed = ref(window.localStorage.getItem(railPreferenceKey) === 'true');
+const railToggleLabel = computed(() => railCollapsed.value ? '展开左侧导航栏' : '收起左侧导航栏');
+const projectLinkLabel = computed(() => isSuperadmin.value ? '全部项目工作台' : '项目工作台');
+
+function toggleRail() {
+  railCollapsed.value = !railCollapsed.value;
+  window.localStorage.setItem(railPreferenceKey, String(railCollapsed.value));
+}
 
 async function handleLogout() {
   await logout();
@@ -26,34 +36,46 @@ function avatarChar(name: string): string {
 </script>
 
 <template>
-  <div class="app-shell">
-    <aside class="rail">
+  <div class="app-shell" :class="{ 'assistant-shell': isActive('/company/assistant') }">
+    <aside class="rail" :class="{ 'rail-collapsed': railCollapsed }">
       <div class="rail-brand">
         <div class="rail-emblem" aria-hidden="true">
           <Icon name="file" :size="17" />
         </div>
-        <div>
+        <div class="rail-brand-text">
           <div class="rail-brand-title">标书制作工作台</div>
           <div class="rail-brand-sub">商务半成品生产系统</div>
         </div>
+        <button type="button" class="rail-collapse-btn" data-testid="rail-collapse-btn"
+          :aria-label="railToggleLabel" :title="railToggleLabel" :aria-expanded="!railCollapsed" @click="toggleRail">
+          <Icon :name="railCollapsed ? 'chevron-right' : 'chevron-left'" :size="15" />
+        </button>
       </div>
 
       <nav class="rail-nav" aria-label="主导航">
         <div class="rail-section-label">标书作业</div>
-        <RouterLink to="/projects" class="rail-link" :class="{ active: isActive('/projects') }">
+        <RouterLink to="/projects" class="rail-link" :class="{ active: isActive('/projects') }"
+          :aria-label="projectLinkLabel" :title="projectLinkLabel">
           <Icon name="folder" :size="17" />
-          <span>{{ isSuperadmin ? '全部项目工作台' : '项目工作台' }}</span>
+          <span>{{ projectLinkLabel }}</span>
         </RouterLink>
 
         <div class="rail-section-label">公司基础库</div>
-        <RouterLink to="/company" class="rail-link" :class="{ active: isActive('/company') }">
+        <RouterLink to="/company" class="rail-link" :class="{ active: route.path === '/company' }"
+          aria-label="公司档案中心" title="公司档案中心">
           <Icon name="library" :size="17" />
           <span>公司档案中心</span>
+        </RouterLink>
+        <RouterLink to="/company/assistant" class="rail-link" :class="{ active: isActive('/company/assistant') }"
+          aria-label="档案智能助手" title="档案智能助手">
+          <Icon name="message" :size="17" />
+          <span>档案智能助手</span>
         </RouterLink>
 
         <template v-if="isSuperadmin">
           <div class="rail-section-label">系统维护（超管）</div>
-          <RouterLink to="/debug" class="rail-link" :class="{ active: isActive('/debug') }">
+          <RouterLink to="/debug" class="rail-link" :class="{ active: isActive('/debug') }"
+            aria-label="运行日志与调试" title="运行日志与调试">
             <Icon name="terminal" :size="17" />
             <span>运行日志与调试</span>
           </RouterLink>
@@ -61,10 +83,10 @@ function avatarChar(name: string): string {
       </nav>
 
       <div class="rail-footer" v-if="user">
-        <div class="user-card">
+        <div class="user-card" :title="user.username">
           <div class="user-card-left">
             <div class="user-avatar" aria-hidden="true">{{ avatarChar(user.username) }}</div>
-            <div>
+            <div class="user-card-text">
               <div class="user-name">{{ user.username }}</div>
               <div class="user-role">{{ user.role === 'superadmin' ? '超级管理员 · 全员可见' : '编标经办 · 仅本人项目' }}</div>
             </div>

@@ -5,6 +5,7 @@ import ProjectsView from '@/views/ProjectsView.vue';
 import ProjectDetailView from '@/views/ProjectDetailView.vue';
 import RunDetailView from '@/views/RunDetailView.vue';
 import CompanyView from '@/views/CompanyView.vue';
+import ArchiveAssistantView from '@/views/ArchiveAssistantView.vue';
 import DebugConsoleView from '@/views/DebugConsoleView.vue';
 
 const router = createRouter({
@@ -26,6 +27,8 @@ const router = createRouter({
       meta: { title: '交付与销项' },
     },
     { path: '/company', name: 'company', component: CompanyView, meta: { title: '公司档案中心' } },
+    { path: '/company/assistant', name: 'company-assistant', component: ArchiveAssistantView, meta: { title: '档案智能助手' } },
+    { path: '/company/assistant/:threadId', name: 'company-assistant-thread', component: ArchiveAssistantView, meta: { title: '档案智能助手' } },
     {
       path: '/debug',
       name: 'debug-home',

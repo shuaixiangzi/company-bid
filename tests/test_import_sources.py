@@ -86,17 +86,29 @@ class ImportSourcesTests(unittest.TestCase):
         self.assertEqual(entry["source_page_range"]["status"], "filename_inferred")
         self.assertTrue(entry["provenance"]["locator"]["verified"])
 
-    def test_symlink_is_skipped_instead_of_followed(self):
+    def test_link_is_skipped_instead_of_followed(self):
         self.pdf("input.pdf")
-        external = self.root / "outside.pdf"
+        outside = self.root / "outside"
+        outside.mkdir()
+        external = outside / "outside.pdf"
         external.write_bytes(b"%PDF-1.7\nexternal\n")
         try:
-            (self.source / "link.pdf").symlink_to(external)
-        except OSError:
-            self.skipTest("OS account cannot create symlinks")
+            link = self.source / "link.pdf"
+            link.symlink_to(external)
+            expected = "linked_file"
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            # Standard Windows users can exercise traversal protection with a
+            # real NTFS junction when file symlink creation needs a privilege.
+            import _winapi
+            link = self.source / "linked-directory"
+            _winapi.CreateJunction(str(outside), str(link))
+            self.assertTrue(link.is_junction())
+            expected = "linked_directory"
         result = import_directory(self.source, self.catalog)
         self.assertEqual(result["counts"]["source_files"], 1)
-        self.assertEqual(result["skipped"][0]["reason"], "linked_file")
+        self.assertIn({"relative_path": link.name, "reason": expected}, result["skipped"])
 
 
 if __name__ == "__main__":
