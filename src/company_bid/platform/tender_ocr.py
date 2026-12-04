@@ -590,7 +590,7 @@ def _read_page(ctx, row, page, work, config, backend, guard, credential, recover
         return (*_recognize(ctx, page, work, key, config, receipt_path, intent_path, True, guard, credential), "simulated")
 
 
-def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, overrides=None, recoveries=None):
+def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, overrides=None, recoveries=None, on_progress=None):
     """Freeze transcriptions in physical order, stopping at the first unread scan page."""
     config = ocr_configuration()
     frozen = ctx.execution_config.get("semi_finished_ocr")
@@ -620,11 +620,16 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
         else:
             recovered = {page: value for (sha, page), value in recoveries.items() if sha == row["sha256"]}
         with pdf_pages(path, guard, render=True, rotations=rotations) as (total, pages):
+            if on_progress is not None:
+                on_progress(event="pdf_open", total_pages=total, page=0, ocr_done=0, ocr_live=0, ocr_cached=0)
             for page in pages:
                 page_num = page.number
                 native += page.has_native_text
                 if not page.image_only:
                     continue
+                if on_progress is not None:
+                    on_progress(event="ocr_page_start", total_pages=total, page=page.number,
+                                ocr_done=len(scans), ocr_live=decisions.count("live"), ocr_cached=decisions.count("cached"))
                 override = page_overrides.get(page.number)
                 page_config = ocr_configuration(purpose=override.spec["purpose"]) if override is not None else config
                 receipt, text, decision = _read_page(ctx, row, page, work, page_config, backend, guard, credential,
@@ -644,6 +649,12 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
                     metadata["tables"] = text.tables
                 scans.append({"source_id": row["source_id"], **receipt["key"], **metadata, "reading_source": _SOURCE,
                               "response_sha256": receipt["response_sha256"], "text": str(text)})
+                if on_progress is not None:
+                    on_progress(event="ocr_page_done", total_pages=total, page=page.number,
+                                ocr_done=len(scans), ocr_live=decisions.count("live"), ocr_cached=decisions.count("cached"))
+            if on_progress is not None:
+                on_progress(event="pdf_done", total_pages=total, page=total,
+                            ocr_done=len(scans), ocr_live=decisions.count("live"), ocr_cached=decisions.count("cached"))
         if row["role"] == "tender" and not (native or scans):
             raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
         _verify_source(row, store)

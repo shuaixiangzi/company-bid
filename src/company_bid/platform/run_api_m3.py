@@ -117,6 +117,12 @@ def result_view(db, engine, actor_id, row) -> dict:
                                  for attempt in node["attempts"]),
               "pause_reason": ("pre_writing_review" if row["status"] == "paused_debug" and row["pause_after"] == "N3"
                                and snapshot["execution_config"].get(PRE_WRITING) is True else None)}
+    if pipeline == "semi_finished_agent":
+        from .semi_finished_progress import read_live_progress
+
+        result["semi_finished_progress"] = read_live_progress(
+            engine.store.root, row["run_id"], snapshot, status=row["status"]
+        )
     if row["status"] != "succeeded" or pipeline not in {"automatic", "semi_finished_agent"}:
         return result
     node_output = engine.store.read_json(snapshot["nodes"][-1]["output_ref"])["data"]
@@ -128,8 +134,19 @@ def result_view(db, engine, actor_id, row) -> dict:
         fields = ("guardrail_status", "priority_counts", "elapsed_seconds", "estimated_cost_usd", "version",
                   "provider_calls", "ocr_calls", "claim_review_calls", "known_usage_calls", "unknown_usage_calls",
                   "unread_supplement_count")
-        result["semi_finished_summary"] = {**{k: summary[k] for k in fields if k in summary},
-                                           "model_calls": summary["provider_calls"], "files": files}
+        projected = {**{k: summary[k] for k in fields if k in summary},
+                     "model_calls": summary["provider_calls"], "files": files}
+        issues_ref = (node_output.get("files") or {}).get("issues_docx")
+        if issues_ref is not None:
+            try:
+                from .semi_finished_checklist import extract_priority_details
+
+                details = extract_priority_details(engine.store.read_bytes(issues_ref))
+                projected["priority_details"] = details
+                projected["priority_counts"] = details["counts"]
+            except Exception:
+                pass
+        result["semi_finished_summary"] = projected
         return result
     index = engine.store.read_json(node_output["review_document_index"]["ref"])
     if index.get("mode") != "layered":

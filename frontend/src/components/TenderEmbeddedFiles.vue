@@ -76,8 +76,13 @@ onUnmounted(() => controller.abort());
       <button type="button" class="btn btn-secondary btn-sm" :disabled="disabled" @click="load">重试</button>
     </div>
     <template v-else>
-      <div class="embedded-title">PDF 内嵌附件</div>
-      <p v-if="items.some((item) => item.selectable)" class="file-note">勾选本次制作所需的文件，按列表顺序读取。</p>
+      <div class="embedded-head">
+        <span class="embedded-title">PDF 内嵌附件</span>
+        <span class="badge badge-info" style="font-size: 11px; padding: 1px 7px">发现 {{ rows.length }} 个内嵌文件</span>
+      </div>
+      <p v-if="items.some((item) => item.selectable)" class="file-note">
+        检测到该 PDF 内部夹带了以下文件。勾上“加入招标附件”后将自动拆出并与主件一并读取（如开标一览表、响应格式等）；不勾则仅可下载查看。
+      </p>
       <ul class="embedded-list">
         <li v-for="{ item, filename, title, aliases } in rows" :key="item.sha256" class="embedded-row">
           <div class="embedded-info">
@@ -87,7 +92,11 @@ onUnmounted(() => controller.abort());
             </div>
             <div v-if="title !== filename" class="file-note embedded-aliases">原文件名 {{ filename }}</div>
             <div v-if="aliases" class="file-note embedded-aliases">也称 {{ aliases }}</div>
-            <label v-if="item.selectable && !alreadySelected.includes(item.sha256)" class="embedded-choice">
+            <label
+              v-if="item.selectable && !alreadySelected.includes(item.sha256)"
+              class="embedded-choice"
+              :class="{ checked: selected.includes(item.sha256) }"
+            >
               <input
                 type="checkbox"
                 name="selected-tender-embedded"
@@ -123,6 +132,13 @@ onUnmounted(() => controller.abort());
   margin-top: 10px;
   padding-left: 10px;
   border-left: 2px solid var(--border-strong);
+}
+
+.embedded-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .embedded-title,
@@ -168,8 +184,29 @@ onUnmounted(() => controller.abort());
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-top: 3px;
+  margin-top: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-surface);
   font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-primary);
   cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.embedded-choice:hover {
+  border-color: var(--brand);
+}
+
+.embedded-choice.checked {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+
+.embedded-choice input {
+  accent-color: var(--brand);
 }
 </style>

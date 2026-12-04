@@ -311,31 +311,7 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str):
     return release.name, docs
 
 
-_PRIORITY = re.compile(r"(?<![A-Za-z0-9])P([0-3])(?![A-Za-z0-9])", re.I)
-
-
-def priority_counts(content: bytes) -> dict:
-    """Count actionable rows or list paragraphs from the published checklist."""
-    word = Document(BytesIO(content))
-    counts = Counter({f"P{i}": 0 for i in range(4)})
-    current = None
-    for element in word.element.body:
-        if element.tag == qn("w:p"):
-            paragraph = Paragraph(element, word._body)
-            text = unicodedata.normalize("NFKC", paragraph.text).strip()
-            match = _PRIORITY.search(text)
-            if paragraph.style.name.startswith("Heading"):
-                if match is not None and len(text) < 80:
-                    current = "P" + match[1]
-                elif paragraph.style.name in {"Heading 1", "Heading 2"}:
-                    current = None
-                continue
-            if current and re.match(r"^(?:P[0-3][-－]?\d+|[0-9]+[.)、]|[•·-])\s*", text):
-                counts[current] += 1
-        elif element.tag == qn("w:tbl") and current:
-            table = Table(element, word._body)
-            counts[current] += sum(any(cell.text.strip() for cell in row.cells) for row in list(table.rows)[1:])
-    return dict(counts)
+from .semi_finished_checklist import extract_priority_details, priority_counts
 
 
 def run_semi_finished(ctx, data) -> dict:
@@ -375,9 +351,55 @@ def run_semi_finished(ctx, data) -> dict:
     work = _work_directory(ctx)
     output = work / "draft"
     env = _environment(harness)
+    from .semi_finished_progress import write_milestone
+
+    work_id = work.name
+    pages_seen = {"total_pages": 0, "ocr_done": 0, "ocr_cached": 0}
+
+    def _on_ocr_progress(*, event: str, total_pages: int, page: int, ocr_done: int, ocr_live: int, ocr_cached: int) -> None:
+        if event == "pdf_open":
+            pages_seen["total_pages"] += total_pages
+            write_milestone(
+                store.root, ctx.run_id, stage=1, work_id=work_id, phase="freezing",
+                detail=f"正在解析招标原件（共 {pages_seen['total_pages']} 页）并检测扫描页…",
+                counts={"tender_pages_total": pages_seen["total_pages"]},
+                record_event=True,
+            )
+        elif event == "ocr_page_start":
+            write_milestone(
+                store.root, ctx.run_id, stage=1, work_id=work_id, phase="ocr",
+                detail=f"正在识别扫描页第 {page} 页（已完成 {ocr_done} 页，缓存命中 {ocr_cached} 页，新识别 {ocr_live} 页）…",
+                counts={"tender_pages_total": pages_seen["total_pages"], "ocr_done": ocr_done,
+                        "ocr_total": max(ocr_done + 1, pages_seen["ocr_done"]), "ocr_cache_hits": ocr_cached},
+                record_event=False,
+            )
+        elif event == "ocr_page_done":
+            pages_seen["ocr_done"] = max(pages_seen["ocr_done"], ocr_done)
+            pages_seen["ocr_cached"] = ocr_cached
+            write_milestone(
+                store.root, ctx.run_id, stage=1, work_id=work_id, phase="ocr",
+                detail=f"已读取扫描页第 {page} 页（累计 {ocr_done} 页，缓存命中 {ocr_cached} 页）",
+                counts={"tender_pages_total": pages_seen["total_pages"], "ocr_done": ocr_done,
+                        "ocr_total": pages_seen["ocr_done"], "ocr_cache_hits": ocr_cached},
+                record_event=(ocr_done == 1 or ocr_done % 5 == 0),
+            )
+
+    write_milestone(
+        store.root, ctx.run_id, stage=1, work_id=work_id, phase="freezing",
+        detail="正在校验招标原件并准备冻结公司档案快照…",
+    )
     try:
-        manifest, title, ocr = freeze_inputs(ctx, data, work, guard, backend=backend, credential=_ocr_credential)
+        manifest, title, ocr = freeze_inputs(ctx, data, work, guard, backend=backend, credential=_ocr_credential,
+                                             on_progress=_on_ocr_progress)
         ocr_reserved = ocr_run_reserve(ctx) if backend == "deepseek" else Decimal(0)
+        scan_total = ocr["ocr_calls"] + ocr["ocr_cache_hits"] + ocr["simulated_ocr_calls"] + ocr["simulated_ocr_cache_hits"]
+        scan_note = f"（含 {scan_total} 页扫描页已认证）" if scan_total else "（全部原生可读）"
+        write_milestone(
+            store.root, ctx.run_id, stage=1, work_id=work_id, phase="sdk_running",
+            detail=f"原件与公司档案已冻结，共 {pages_seen['total_pages']} 页{scan_note}，正在启动 AI 通读招标要求…",
+            counts={"tender_pages_total": pages_seen["total_pages"], "ocr_done": scan_total,
+                    "ocr_total": scan_total, "ocr_cache_hits": ocr["ocr_cache_hits"]},
+        )
         if backend == "deepseek":
             guard()
             sdk_deadline = min(deadline, time.monotonic() + _SDK_MAX_SECONDS)
@@ -388,6 +410,10 @@ def run_semi_finished(ctx, data) -> dict:
             money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
                                 credential=credential, ocr_reserved=ocr_reserved)
         else:
+            write_milestone(
+                store.root, ctx.run_id, stage=3, work_id=work_id, phase="offline_draft",
+                detail="正在执行本地离线草拟与确定性轻护栏核验…",
+            )
             command = [sys.executable, "-B", "-m", __name__, "offline", str(harness), manifest["path"], str(output)]
             env["COMPANY_BID_OFFLINE_PROJECT_TITLE"] = title
             with work_slot("render", ctx=ctx):
@@ -397,10 +423,18 @@ def run_semi_finished(ctx, data) -> dict:
                 raise ProviderFailure("SEMI_FINISHED_OFFLINE_DRAFT_FAILED")
             money = {"provider_calls": 0, "known_usage_calls": 0, "unknown_usage_calls": 0, "estimated_cost_usd": 0,
                      "known_usage_cost_estimate_usd": 0, "unknown_reserved_usd": 0}
+        write_milestone(
+            store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
+            detail="AI 写作与轻护栏已完成，正在封装并原子发布两件不可变 Word…",
+        )
         version, docs = _official_release(output, manifest["sha256"], backend=backend)
     except (OSError, ValueError, KeyError, TypeError):
         raise ProviderFailure("SEMI_FINISHED_INPUT_OR_RELEASE_INVALID") from None
     guard()
+    write_milestone(
+        store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed",
+        detail="两件正式 Word 已完成封装与哈希校验。",
+    )
     stats = {"backend": backend, "version": version, "guardrail_status": "passed",
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
              "ocr_page_fee_estimate_cny": str(PAGE_PRICE_CNY * ocr["ocr_calls"]), "claim_review_calls": 0,

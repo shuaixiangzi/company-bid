@@ -145,7 +145,7 @@ def _native_pdf_check(row, guard):
             "image_only_pages": [page.number for page in pages if page.image_only]}
 
 
-def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None):
+def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_progress=None):
     from .tender_ocr_recovery import certify_recoveries
 
     root = ctx.executor.store.root
@@ -187,7 +187,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None):
     for row in tender:
         guard()
         records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential,
-                                          overrides=overrides, recoveries=recoveries)
+                                          overrides=overrides, recoveries=recoveries, on_progress=on_progress)
         scans.extend(records)
         readings.append(reading)
 

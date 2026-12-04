@@ -44,6 +44,14 @@ async function watchPost(page, route, act, expected = 201) {
   return { payload: response.request().postDataJSON(), result: await responseJSON(response, expected) };
 }
 
+async function openAdvancedOptions(page) {
+  const toggle = page.getByTestId('toggle-advanced-options');
+  await toggle.waitFor();
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+    await toggle.click();
+  }
+}
+
 async function project(page, name) {
   await page.goto(base + '/app/projects');
   await page.getByRole('button', { name: '新建标书项目', exact: true }).click();
@@ -51,6 +59,7 @@ async function project(page, name) {
   const { result: created } = await watchPost(page, '/projects', () => page.getByRole('button', { name: '创建并进入工作区' }).click());
   await page.waitForURL(projectPattern);
   assert.equal(new URL(page.url()).pathname, '/app/projects/' + created.project_id);
+  await openAdvancedOptions(page);
   const backend = page.getByLabel('执行方式');
   await backend.waitFor();
   assert.equal(await backend.inputValue(), 'deepseek');
@@ -239,6 +248,7 @@ async function main() {
         assert.equal(await selectedAnnex(second).isChecked(), false);
         await page.reload();
         await selectedMain(main).waitFor();
+        await openAdvancedOptions(page);
         await page.locator('input[name="pipeline"][value="automatic"]').check();
         assert.equal(await page.locator('input[name="selected-tender"]:checked').count(), 0);
         assert.equal(await page.getByTestId('start-run-btn').isDisabled(), true);

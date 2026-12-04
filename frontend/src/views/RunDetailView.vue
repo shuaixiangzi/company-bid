@@ -86,7 +86,85 @@ const isOwner = computed(
 );
 
 const semiFinishedSummary = computed(() => run.value?.semi_finished_summary);
+const semiProgress = computed(() => run.value?.semi_finished_progress ?? null);
 const isSemiFinished = computed(() => run.value?.pipeline === 'semi_finished_agent' || Boolean(semiFinishedSummary.value));
+
+const semiStageMeta = [
+  { id: 1, code: '01 · 原件冻结', name: '招标解析与审标' },
+  { id: 2, code: '02 · 档案匹配', name: '公司套包检索' },
+  { id: 3, code: '03 · 正文装配', name: '两件套编写填槽' },
+  { id: 4, code: '04 · 零越界核查', name: '确定性轻护栏' },
+  { id: 5, code: '05 · 不可变归档', name: '两件套原子发布' },
+];
+
+const semiSteps = computed(() => {
+  const status = run.value?.status;
+  const stage = semiProgress.value?.stage ?? (status === 'queued' ? 1 : status === 'succeeded' ? 5 : 1);
+  const c = semiProgress.value?.counts;
+  return semiStageMeta.map((step) => {
+    let state: 'done' | 'active' | 'stopped' | 'pending' = 'pending';
+    if (status === 'succeeded') {
+      state = 'done';
+    } else if (status === 'queued') {
+      state = step.id === 1 ? 'active' : 'pending';
+    } else if (status === 'running') {
+      state = step.id < stage ? 'done' : step.id === stage ? 'active' : 'pending';
+    } else if (status === 'failed' || status === 'cancelled') {
+      state = step.id < stage ? 'done' : step.id === stage ? 'stopped' : 'pending';
+    }
+    let hint = '';
+    if (c) {
+      if (step.id === 1) {
+        if (c.ocr_total > 0 && c.ocr_done < c.ocr_total) hint = `扫描页 OCR ${c.ocr_done}/${c.ocr_total}`;
+        else if (c.tender_pages_read > 0) hint = `已核读 ${c.tender_pages_read} 页`;
+        else if (c.tender_pages_total > 0) hint = `原件共 ${c.tender_pages_total} 页`;
+      } else if (step.id === 2 && c.company_searches > 0) {
+        hint = `已检索 ${c.company_searches} 次`;
+      } else if (step.id === 3 && (c.bid_chapters > 0 || c.issues_chapters > 0)) {
+        hint = `主稿 ${c.bid_chapters} 章 · 待办 ${c.issues_chapters} 章`;
+      } else if (step.id === 4 && (c.guardrail_passes > 0 || c.guardrail_blocks > 0)) {
+        hint = c.guardrail_passes > 0
+          ? `已通过 ${c.guardrail_passes} 次`
+          : `回改中（拦截 ${c.guardrail_blocks} 次）`;
+      } else if (step.id === 5 && status === 'succeeded') {
+        hint = '两件 Word 已发布';
+      }
+    }
+    return { ...step, state, hint };
+  });
+});
+
+const semiProgressPercent = computed(() => {
+  const status = run.value?.status;
+  if (status === 'succeeded') return 100;
+  if (status === 'queued') return 6;
+  const stage = semiProgress.value?.stage ?? 1;
+  const c = semiProgress.value?.counts;
+  const base = (stage - 1) * 20;
+  let sub = 8;
+  if (c) {
+    if (stage === 1) {
+      if (c.ocr_total > 0) sub = Math.min(18, Math.round((c.ocr_done / c.ocr_total) * 18));
+      else if (c.tender_pages_read > 0) sub = Math.min(18, 6 + Math.min(12, c.tender_pages_read));
+    } else if (stage === 2) {
+      sub = Math.min(18, 6 + c.company_searches * 2);
+    } else if (stage === 3) {
+      sub = Math.min(18, 4 + (c.bid_chapters + c.issues_chapters) * 2);
+    } else if (stage === 4) {
+      sub = c.guardrail_passes > 0 ? 18 : 10;
+    } else if (stage === 5) {
+      sub = 16;
+    }
+  }
+  return Math.min(96, base + sub);
+});
+
+function formatEventClock(iso: string): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 const priorityItems: { key: RiskPriority; label: string; badgeClass: string; colorVar: string; actionHint: string }[] = [
   { key: 'P0', label: '否决红线', badgeClass: 'badge-danger', colorVar: 'var(--danger)', actionHint: '须优先逐项核销并补齐原件，缺项存在废标风险' },
   { key: 'P1', label: '报价与决策', badgeClass: 'badge-warning', colorVar: 'var(--warning)', actionHint: '由商务/造价负责人填入最终报价、安全费与拟派人选' },
@@ -102,22 +180,67 @@ const costLabel = computed(() => {
 
 // Local browser-persisted offline handoff sign-off state per runId
 const handoffChecks = reactive<Record<RiskPriority, boolean>>({ P0: false, P1: false, P2: false, P3: false });
+const handoffItemChecks = reactive<Record<string, boolean>>({});
+const expandedPriorities = reactive<Record<RiskPriority, boolean>>({ P0: false, P1: false, P2: false, P3: false });
+const prioritySearch = ref('');
+const priorityOnlyPending = ref(false);
+
+const priorityDetails = computed(() => semiFinishedSummary.value?.priority_details ?? null);
+const hasPriorityDetails = computed(() => {
+  const details = priorityDetails.value;
+  if (!details) return false;
+  return (['P0', 'P1', 'P2', 'P3'] as RiskPriority[]).some(
+    (k) => (details.sections[k]?.items?.length ?? 0) > 0 || (details.sections[k]?.notes?.length ?? 0) > 0,
+  );
+});
+
 function handoffStorageKey(id: string): string {
   return `bid_workbench_handoff_${id}`;
+}
+function handoffItemsStorageKey(id: string): string {
+  return `bid_workbench_handoff_items_${id}`;
 }
 function loadHandoffChecks(id: string) {
   handoffChecks.P0 = false;
   handoffChecks.P1 = false;
   handoffChecks.P2 = false;
   handoffChecks.P3 = false;
+  for (const key of Object.keys(handoffItemChecks)) {
+    delete handoffItemChecks[key];
+  }
+  expandedPriorities.P0 = false;
+  expandedPriorities.P1 = false;
+  expandedPriorities.P2 = false;
+  expandedPriorities.P3 = false;
+  prioritySearch.value = '';
+  priorityOnlyPending.value = false;
   if (!id) return;
   try {
     const raw = window.localStorage.getItem(handoffStorageKey(id));
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Partial<Record<RiskPriority, boolean>>;
-    for (const k of ['P0', 'P1', 'P2', 'P3'] as RiskPriority[]) {
-      handoffChecks[k] = Boolean(parsed[k]);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Record<RiskPriority, boolean>>;
+      for (const k of ['P0', 'P1', 'P2', 'P3'] as RiskPriority[]) {
+        handoffChecks[k] = Boolean(parsed[k]);
+      }
     }
+    const rawItems = window.localStorage.getItem(handoffItemsStorageKey(id));
+    if (rawItems) {
+      const parsedItems = JSON.parse(rawItems) as Record<string, boolean>;
+      for (const [k, v] of Object.entries(parsedItems)) {
+        if (v) handoffItemChecks[k] = true;
+      }
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+function persistItemChecks() {
+  try {
+    const active: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(handoffItemChecks)) {
+      if (v) active[k] = true;
+    }
+    window.localStorage.setItem(handoffItemsStorageKey(runId.value), JSON.stringify(active));
   } catch {
     // Ignore storage unavailability
   }
@@ -130,7 +253,80 @@ function toggleHandoffCheck(key: RiskPriority) {
     // Ignore storage unavailability
   }
 }
+function togglePriorityItem(itemId: string) {
+  handoffItemChecks[itemId] = !handoffItemChecks[itemId];
+  persistItemChecks();
+}
+function toggleAllInPriority(key: RiskPriority) {
+  const items = priorityDetails.value?.sections[key]?.items || [];
+  if (!items.length) return;
+  const allChecked = items.every((item) => handoffItemChecks[item.id]);
+  for (const item of items) {
+    handoffItemChecks[item.id] = !allChecked;
+  }
+  persistItemChecks();
+}
+function togglePriorityExpand(key: RiskPriority) {
+  expandedPriorities[key] = !expandedPriorities[key];
+}
+function setAllPrioritiesExpanded(expanded: boolean) {
+  for (const k of ['P0', 'P1', 'P2', 'P3'] as RiskPriority[]) {
+    expandedPriorities[k] = expanded;
+  }
+}
+const allPrioritiesExpanded = computed(() =>
+  (['P0', 'P1', 'P2', 'P3'] as RiskPriority[]).every((k) => expandedPriorities[k]),
+);
+
+function prioritySectionItems(key: RiskPriority) {
+  const items = priorityDetails.value?.sections[key]?.items || [];
+  const q = prioritySearch.value.trim().toLowerCase();
+  return items.filter((item) => {
+    if (priorityOnlyPending.value && handoffItemChecks[item.id]) return false;
+    if (!q) return true;
+    const hay = [
+      item.code,
+      item.title,
+      item.subgroup,
+      ...item.fields.flatMap((f) => [f.label, f.value]),
+    ].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function priorityDoneCount(key: RiskPriority): number {
+  const items = priorityDetails.value?.sections[key]?.items || [];
+  return items.filter((item) => handoffItemChecks[item.id]).length;
+}
+
+const totalDetailItems = computed(() => {
+  if (!priorityDetails.value) return 0;
+  return (['P0', 'P1', 'P2', 'P3'] as RiskPriority[]).reduce(
+    (sum, k) => sum + (priorityDetails.value?.sections[k]?.items?.length ?? 0),
+    0,
+  );
+});
+
+const doneDetailItems = computed(() => {
+  if (!priorityDetails.value) return 0;
+  return (['P0', 'P1', 'P2', 'P3'] as RiskPriority[]).reduce((sum, k) => sum + priorityDoneCount(k), 0);
+});
+
 const handoffDoneCount = computed(() => (['P0', 'P1', 'P2', 'P3'] as RiskPriority[]).filter((k) => handoffChecks[k]).length);
+
+const handoffProgressPercent = computed(() => {
+  if (hasPriorityDetails.value && totalDetailItems.value > 0) {
+    return Math.round((doneDetailItems.value / totalDetailItems.value) * 100);
+  }
+  return Math.round((handoffDoneCount.value / 4) * 100);
+});
+
+function isPriorityOpen(key: RiskPriority): boolean {
+  if (prioritySearch.value.trim()) {
+    return prioritySectionItems(key).length > 0;
+  }
+  return expandedPriorities[key];
+}
 
 const isPreWritingPause = computed(
   () => run.value?.status === 'paused_debug' && run.value?.pause_reason === 'pre_writing_review',
@@ -202,7 +398,7 @@ function schedulePolling() {
   if (run.value && isActiveRunStatus(run.value.status)) {
     pollTimer = window.setTimeout(() => {
       void fetchRun(true);
-    }, 2500);
+    }, 2000);
   }
 }
 
@@ -628,12 +824,12 @@ onBeforeUnmount(stopPolling);
         <span class="spinner" />
         <div>
           <div v-if="isSemiFinished" style="font-weight: 600">
-            {{ run.status === 'queued' ? '商务半成品等待后台 Worker 开始' : '后台 Worker 正在制作商务半成品' }}
+            {{ semiProgress?.detail || (run.status === 'queued' ? '商务半成品等待后台 Worker 开始' : '后台 Worker 正在制作商务半成品') }}
           </div>
           <div v-else style="font-weight: 600">
             后台独立 Worker 正在执行 {{ run.current_node ? NODE_META[run.current_node]?.label : '' }}
           </div>
-          <div>页面每 2.5 秒自动同步进度；您可以随时离开或刷新页面，任务状态保存在 PostgreSQL 中不会丢失。</div>
+          <div>页面每 2 秒自动同步实时进度；您可以随时离开或刷新页面，任务状态保存在 PostgreSQL 中不会丢失。</div>
         </div>
       </div>
 
@@ -670,34 +866,78 @@ onBeforeUnmount(stopPolling);
 
       <section v-if="isSemiFinished && run.status !== 'succeeded'" class="card" aria-labelledby="semi-finished-run-title">
         <div class="card-header">
-          <h2 id="semi-finished-run-title" class="card-title">商务半成品执行态势</h2>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <h2 id="semi-finished-run-title" class="card-title">商务半成品执行态势</h2>
+            <span v-if="semiProgress" class="badge badge-brand">
+              当前：0{{ semiProgress.stage }} · {{ semiProgress.stage_name }}
+            </span>
+          </div>
           <span v-if="run.backend" class="badge badge-muted">
             {{ run.backend === 'offline' ? '本地离线模式' : 'DeepSeek 正式生成' }}
           </span>
         </div>
         <div class="card-body stack-md">
           <div class="semi-stepper">
-            <div class="semi-step" :class="run.status === 'queued' ? 'active' : 'done'">
-              <div class="semi-step-num">01 · 原件冻结</div>
-              <div class="semi-step-name">招标解析</div>
-            </div>
-            <div class="semi-step" :class="run.status === 'running' ? 'done' : ''">
-              <div class="semi-step-num">02 · 档案匹配</div>
-              <div class="semi-step-name">公司套包检索</div>
-            </div>
-            <div class="semi-step" :class="run.status === 'running' ? 'active' : ''">
-              <div class="semi-step-num">03 · 正文装配</div>
-              <div class="semi-step-name">商务填槽与原表</div>
-            </div>
-            <div class="semi-step">
-              <div class="semi-step-num">04 · 零越界核查</div>
-              <div class="semi-step-name">确定性轻护栏</div>
-            </div>
-            <div class="semi-step">
-              <div class="semi-step-num">05 · 不可变归档</div>
-              <div class="semi-step-name">两件套原子发布</div>
+            <div v-for="step in semiSteps" :key="step.id" class="semi-step" :class="step.state">
+              <div class="semi-step-top">
+                <span class="semi-step-num">{{ step.code }}</span>
+                <span v-if="step.state === 'done'" class="semi-step-tag done">已完成</span>
+                <span v-else-if="step.state === 'active'" class="semi-step-tag active">进行中</span>
+                <span v-else-if="step.state === 'stopped'" class="semi-step-tag stopped">已停止</span>
+              </div>
+              <div class="semi-step-name">{{ step.name }}</div>
+              <div v-if="step.hint" class="semi-step-hint mono">{{ step.hint }}</div>
             </div>
           </div>
+
+          <div v-if="semiProgress" class="live-progress-box">
+            <div class="live-progress-head">
+              <div class="live-progress-title">
+                <span v-if="run.status === 'running'" class="live-dot" aria-hidden="true" />
+                <span>{{ semiProgress.detail }}</span>
+              </div>
+              <span class="mono subtle" style="font-size: 12px">{{ semiProgressPercent }}%</span>
+            </div>
+            <div class="live-bar-track" role="progressbar" :aria-valuenow="semiProgressPercent" aria-valuemin="0" aria-valuemax="100">
+              <div
+                class="live-bar-fill"
+                :class="{ stopped: run.status === 'failed' || run.status === 'cancelled' }"
+                :style="{ width: `${semiProgressPercent}%` }"
+              />
+            </div>
+            <div class="live-pill-row">
+              <span v-if="semiProgress.counts.tender_pages_total > 0" class="live-pill">
+                招标原件 <strong>{{ semiProgress.counts.tender_pages_total }}</strong> 页
+              </span>
+              <span v-if="semiProgress.counts.ocr_total > 0" class="live-pill">
+                扫描 OCR <strong>{{ semiProgress.counts.ocr_done }}/{{ semiProgress.counts.ocr_total }}</strong>
+                <template v-if="semiProgress.counts.ocr_cache_hits > 0">（缓存命中 {{ semiProgress.counts.ocr_cache_hits }}）</template>
+              </span>
+              <span v-if="semiProgress.counts.tender_pages_read > 0" class="live-pill">
+                已核读招标 <strong>{{ semiProgress.counts.tender_pages_read }}</strong> 页
+              </span>
+              <span v-if="semiProgress.counts.company_searches > 0" class="live-pill">
+                档案检索 <strong>{{ semiProgress.counts.company_searches }}</strong> 次
+              </span>
+              <span v-if="semiProgress.counts.bid_chapters > 0 || semiProgress.counts.issues_chapters > 0" class="live-pill">
+                已落稿 主稿 <strong>{{ semiProgress.counts.bid_chapters }}</strong> 章 / 待办 <strong>{{ semiProgress.counts.issues_chapters }}</strong> 章
+              </span>
+              <span v-if="semiProgress.counts.model_calls > 0" class="live-pill">
+                模型交互 <strong>{{ semiProgress.counts.model_calls }}</strong> 轮
+              </span>
+            </div>
+            <div v-if="semiProgress.recent_events.length" class="live-feed">
+              <div class="live-feed-label">实时作业动态（最近 {{ semiProgress.recent_events.length }} 步）</div>
+              <ul class="live-feed-list">
+                <li v-for="(ev, idx) in [...semiProgress.recent_events].reverse()" :key="idx" class="live-feed-item">
+                  <span class="mono live-feed-time">{{ formatEventClock(ev.time) }}</span>
+                  <span class="badge badge-muted" style="font-size: 10.5px; padding: 0 6px">0{{ ev.stage }}</span>
+                  <span class="live-feed-text">{{ ev.text }}</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+
           <div :class="isSuperadmin ? 'grid-3' : 'grid-2'">
             <div class="kpi-tile">
               <div class="kpi-label">执行耗时</div>
@@ -710,7 +950,10 @@ onBeforeUnmount(stopPolling);
             <div class="kpi-tile">
               <div class="kpi-label">发布轻护栏</div>
               <div class="kpi-value">
-                {{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '待核验' }}
+                <template v-if="semiFinishedSummary">{{ guardrailLabels[semiFinishedSummary.guardrail_status] }}</template>
+                <template v-else-if="(semiProgress?.counts.guardrail_passes ?? 0) > 0">已通过（{{ semiProgress?.counts.guardrail_passes }} 次）</template>
+                <template v-else-if="(semiProgress?.counts.guardrail_blocks ?? 0) > 0">回改中（拦截 {{ semiProgress?.counts.guardrail_blocks }} 次）</template>
+                <template v-else>待核验</template>
               </div>
             </div>
           </div>
@@ -1065,21 +1308,34 @@ onBeforeUnmount(stopPolling);
             <div>
               <h2 id="semi-finished-priority-title" class="card-title">待办与风险概览 · 经办人线下销项</h2>
               <div class="subtle" style="font-size: 12px; margin-top: 2px">
-                下载两件套后按 P0 → P3 逐级核销；勾选进度仅保存在本机浏览器，方便线下定稿追踪
+                点击任意 P0～P3 卡片或下方分组即可展开查看全部明细并逐条核销；勾选进度保存在本机浏览器
               </div>
             </div>
             <div class="handoff-progress">
               <span class="mono" style="font-size: 12px; font-weight: 600; color: var(--ink-primary)">
-                已核销 {{ handoffDoneCount }} / 4 阶段
+                <template v-if="hasPriorityDetails && totalDetailItems > 0">
+                  已核销 {{ doneDetailItems }} / {{ totalDetailItems }} 项
+                </template>
+                <template v-else>
+                  已核销 {{ handoffDoneCount }} / 4 阶段
+                </template>
               </span>
               <div class="handoff-track">
-                <div class="handoff-fill" :style="{ width: `${(handoffDoneCount / 4) * 100}%` }" />
+                <div class="handoff-fill" :style="{ width: `${handoffProgressPercent}%` }" />
               </div>
             </div>
           </div>
           <div class="card-body stack-md">
             <div v-if="semiFinishedSummary?.priority_counts" class="grid-4">
-              <div v-for="priority in priorityItems" :key="priority.key" class="kpi-tile">
+              <button
+                v-for="priority in priorityItems"
+                :key="priority.key"
+                type="button"
+                class="kpi-tile kpi-tile-btn"
+                :class="{ expanded: hasPriorityDetails && isPriorityOpen(priority.key) }"
+                :disabled="!hasPriorityDetails"
+                @click="hasPriorityDetails && togglePriorityExpand(priority.key)"
+              >
                 <div class="kpi-label">
                   <span>{{ priority.key }} · {{ priority.label }}</span>
                   <span class="badge" :class="priority.badgeClass">{{ priority.key }}</span>
@@ -1088,10 +1344,140 @@ onBeforeUnmount(stopPolling);
                   {{ semiFinishedSummary.priority_counts[priority.key] }}
                 </div>
                 <div class="kpi-sub">{{ priority.actionHint }}</div>
+                <div v-if="hasPriorityDetails" class="kpi-expand-hint">
+                  <span>{{ isPriorityOpen(priority.key) ? '点击收起明细 ▴' : '点击展开明细 ▾' }}</span>
+                  <span v-if="(priorityDetails?.sections[priority.key]?.items.length ?? 0) > 0" class="mono">
+                    {{ priorityDoneCount(priority.key) }}/{{ priorityDetails?.sections[priority.key]?.items.length }}
+                  </span>
+                </div>
+              </button>
+            </div>
+
+            <div v-if="hasPriorityDetails && priorityDetails?.intro?.length" class="priority-intro">
+              <div v-for="(line, idx) in priorityDetails.intro" :key="idx" class="priority-intro-line">
+                {{ line }}
               </div>
             </div>
 
-            <div class="handoff-list">
+            <div v-if="hasPriorityDetails" class="priority-toolbar">
+              <input
+                v-model="prioritySearch"
+                type="search"
+                class="input priority-search"
+                placeholder="搜索 P0～P3 事项、原件页码、材料或动作…"
+              />
+              <label class="checkbox-line" style="margin: 0; font-size: 12.5px">
+                <input v-model="priorityOnlyPending" type="checkbox" />
+                <span>仅看未核销</span>
+              </label>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                data-testid="toggle-all-priorities"
+                @click="setAllPrioritiesExpanded(!allPrioritiesExpanded)"
+              >
+                {{ allPrioritiesExpanded ? '收起全部明细' : '展开全部明细' }}
+              </button>
+            </div>
+
+            <div v-if="hasPriorityDetails" class="handoff-list">
+              <div
+                v-for="priority in priorityItems"
+                :key="priority.key"
+                class="priority-accordion"
+                :data-testid="`priority-section-${priority.key}`"
+              >
+                <div class="priority-accordion-head" @click="togglePriorityExpand(priority.key)">
+                  <div class="priority-accordion-left">
+                    <span class="badge" :class="priority.badgeClass">{{ priority.key }} {{ priority.label }}</span>
+                    <span class="handoff-text">
+                      {{ priorityDetails?.sections[priority.key]?.title || priority.actionHint }}
+                    </span>
+                  </div>
+                  <div class="priority-accordion-right">
+                    <span
+                      v-if="(priorityDetails?.sections[priority.key]?.items.length ?? 0) > 0"
+                      class="mono subtle"
+                      style="font-size: 12px"
+                    >
+                      已核 {{ priorityDoneCount(priority.key) }} / {{ priorityDetails?.sections[priority.key]?.items.length }} 项
+                    </span>
+                    <span v-else class="mono subtle" style="font-size: 12px">0 项</span>
+                    <button
+                      v-if="isPriorityOpen(priority.key) && (priorityDetails?.sections[priority.key]?.items.length ?? 0) > 0"
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      @click.stop="toggleAllInPriority(priority.key)"
+                    >
+                      {{ priorityDoneCount(priority.key) === priorityDetails?.sections[priority.key]?.items.length ? '取消本组全选' : '本组全部核销' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      :aria-expanded="isPriorityOpen(priority.key)"
+                      @click.stop="togglePriorityExpand(priority.key)"
+                    >
+                      {{ isPriorityOpen(priority.key) ? '收起 ▴' : '展开明细 ▾' }}
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="isPriorityOpen(priority.key)" class="priority-accordion-body">
+                  <div
+                    v-if="priorityDetails?.sections[priority.key]?.notes?.length"
+                    class="priority-notes"
+                  >
+                    <div
+                      v-for="(note, nIdx) in priorityDetails.sections[priority.key].notes"
+                      :key="nIdx"
+                      class="priority-note-line"
+                    >
+                      {{ note }}
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="!prioritySectionItems(priority.key).length"
+                    class="subtle"
+                    style="padding: 12px 16px; font-size: 12.5px"
+                  >
+                    {{ prioritySearch.trim() || priorityOnlyPending ? '当前筛选条件下暂无匹配事项。' : '本级别暂无条目。' }}
+                  </div>
+
+                  <div v-else class="priority-items-list">
+                    <template v-for="(item, iIdx) in prioritySectionItems(priority.key)" :key="item.id">
+                      <div
+                        v-if="item.subgroup && (iIdx === 0 || prioritySectionItems(priority.key)[iIdx - 1].subgroup !== item.subgroup)"
+                        class="priority-subgroup"
+                      >
+                        {{ item.subgroup }}
+                      </div>
+                      <label class="priority-item-row" :class="{ checked: handoffItemChecks[item.id] }">
+                        <input
+                          type="checkbox"
+                          :checked="Boolean(handoffItemChecks[item.id])"
+                          @change="togglePriorityItem(item.id)"
+                        />
+                        <div class="priority-item-content">
+                          <div class="priority-item-head">
+                            <span class="badge badge-muted mono" style="font-size: 11px">{{ item.code }}</span>
+                            <span class="priority-item-title">{{ item.title }}</span>
+                          </div>
+                          <div v-if="item.fields.length" class="priority-item-fields">
+                            <div v-for="(field, fIdx) in item.fields" :key="fIdx" class="priority-field">
+                              <span class="priority-field-label">{{ field.label }}</span>
+                              <span class="priority-field-val">{{ field.value }}</span>
+                            </div>
+                          </div>
+                        </div>
+                      </label>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-else class="handoff-list">
               <label
                 v-for="priority in priorityItems"
                 :key="priority.key"
@@ -1333,10 +1719,44 @@ onBeforeUnmount(stopPolling);
   background: var(--brand-soft);
 }
 
+.semi-step.stopped {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+}
+
+.semi-step-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .semi-step-num {
   font-size: 11px;
   font-weight: 700;
   color: var(--ink-muted);
+}
+
+.semi-step-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+}
+
+.semi-step-tag.done {
+  background: var(--bg-surface);
+  color: var(--success);
+}
+
+.semi-step-tag.active {
+  background: var(--brand);
+  color: #fff;
+}
+
+.semi-step-tag.stopped {
+  background: var(--bg-surface);
+  color: var(--warning);
 }
 
 .semi-step.done .semi-step-num {
@@ -1351,7 +1771,130 @@ onBeforeUnmount(stopPolling);
   font-size: 13px;
   font-weight: 700;
   color: var(--ink-primary);
-  margin-top: 3px;
+  margin-top: 4px;
+}
+
+.semi-step-hint {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  margin-top: 4px;
+}
+
+.live-progress-box {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.live-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.live-progress-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--brand);
+  flex-shrink: 0;
+  animation: livePulse 1.4s ease-in-out infinite;
+}
+
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
+}
+
+.live-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 99px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.live-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--brand);
+  transition: width 0.35s ease;
+}
+
+.live-bar-fill.stopped {
+  background: var(--warning);
+}
+
+.live-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.live-pill {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 99px;
+  padding: 2px 10px;
+}
+
+.live-pill strong {
+  color: var(--ink-primary);
+}
+
+.live-feed {
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 10px;
+}
+
+.live-feed-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: 6px;
+}
+
+.live-feed-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.live-feed-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.live-feed-time {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.live-feed-text {
+  line-height: 1.45;
 }
 
 @media (max-width: 900px) {
@@ -1427,6 +1970,233 @@ onBeforeUnmount(stopPolling);
   font-size: 13px;
   color: var(--ink-primary);
   font-weight: 500;
+}
+
+.kpi-tile-btn {
+  text-align: left;
+  width: 100%;
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.kpi-tile-btn:not(:disabled):hover {
+  border-color: var(--brand-border);
+  box-shadow: var(--shadow-sm);
+}
+
+.kpi-tile-btn.expanded {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.kpi-tile-btn:disabled {
+  cursor: default;
+}
+
+.kpi-expand-hint {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--brand-ink);
+}
+
+.priority-intro {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.priority-intro-line {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.priority-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.priority-search {
+  flex: 1;
+  min-width: 220px;
+}
+
+.priority-accordion {
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.priority-accordion:last-child {
+  border-bottom: none;
+}
+
+.priority-accordion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  cursor: pointer;
+  flex-wrap: wrap;
+  transition: background 0.12s ease;
+}
+
+.priority-accordion-head:hover {
+  background: var(--bg-subtle);
+}
+
+.priority-accordion-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.priority-accordion-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.priority-accordion-body {
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+
+.priority-notes {
+  padding: 10px 16px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.priority-note-line {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.priority-items-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.priority-subgroup {
+  padding: 8px 16px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  background: var(--bg-hover);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.priority-item-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+  cursor: pointer;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+.priority-item-row:last-child {
+  border-bottom: none;
+}
+
+.priority-item-row:hover {
+  background: var(--bg-subtle);
+}
+
+.priority-item-row.checked {
+  opacity: 0.56;
+  background: var(--bg-subtle);
+}
+
+.priority-item-row.checked .priority-item-title {
+  text-decoration: line-through;
+}
+
+.priority-item-row input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: var(--success);
+  cursor: pointer;
+}
+
+.priority-item-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.priority-item-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.priority-item-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.45;
+  white-space: pre-line;
+}
+
+.priority-item-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px 16px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.priority-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.priority-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.priority-field-val {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-primary);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .prewrite-card {

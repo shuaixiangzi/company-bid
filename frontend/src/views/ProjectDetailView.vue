@@ -345,7 +345,12 @@ onMounted(loadWorkspace);
 
               <div v-if="tenderInputs.length" class="stack-sm">
                 <div class="subtle" style="font-size: 12.5px">
-                  选一份招标主件，可勾选招标人提供的技术规范、澄清等作为招标附件。附件按列表顺序读取。
+                  <template v-if="tenderInputs.length === 1">
+                    已自动设为本次招标主件；若招标人另发了独立的技术规范或澄清文件，可继续上传到此处勾选为附件。
+                  </template>
+                  <template v-else>
+                    请指定 1 份作为招标主件，其余上传文件可按需勾选为额外招标附件（按列表顺序读取）。
+                  </template>
                 </div>
                 <div
                   v-for="item in tenderInputs"
@@ -358,7 +363,10 @@ onMounted(loadWorkspace);
                     <div class="file-row-meta mono">
                       {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }} · SHA {{ shortHash(item.sha256, 8) }}
                     </div>
-                    <div class="tender-roles">
+                    <div v-if="tenderInputs.length === 1" class="tender-roles">
+                      <span class="badge badge-brand">当前招标主件</span>
+                    </div>
+                    <div v-else class="tender-roles">
                       <label class="checkbox-line">
                         <input
                           type="radio"
@@ -369,9 +377,13 @@ onMounted(loadWorkspace);
                           :disabled="inputActionsDisabled"
                           @change="selectPrimaryTender(item.input_id)"
                         />
-                        <span>主件</span>
+                        <span>{{ selectedTenderId === item.input_id ? '当前主件' : '设为主件' }}</span>
                       </label>
-                      <label class="checkbox-line">
+                      <label
+                        class="checkbox-line"
+                        :class="{ 'role-muted': selectedTenderId === item.input_id }"
+                        :title="selectedTenderId === item.input_id ? '当前文件已设为主件，无需再勾为附件' : '勾选后作为额外招标附件与主件一并读取'"
+                      >
                         <input
                           v-model="selectedTenderAttachmentIds"
                           type="checkbox"
@@ -380,7 +392,7 @@ onMounted(loadWorkspace);
                           :value="item.input_id"
                           :disabled="inputActionsDisabled || selectedTenderId === item.input_id"
                         />
-                        <span>附件</span>
+                        <span>{{ selectedTenderId === item.input_id ? '附件（主件无需再选）' : '作为额外附件读取' }}</span>
                       </label>
                     </div>
                     <TenderPageComposition
@@ -492,39 +504,47 @@ onMounted(loadWorkspace);
               <div class="muted" style="font-size: 13px">
                 发起后自动冻结当前公司档案及已启用公共资料快照；后台异步执行，关闭页面不影响生成。
               </div>
-              <div v-if="!isSuperadmin" class="launch-summary">
+              <div class="launch-summary">
                 <div>
-                  <strong>{{ isSemiFinished ? '商务半成品（快速两件套）' : '完整流水线' }}</strong>
-                  <div class="subtle">{{ isSemiFinished ? 'DeepSeek 正式生成 · 投标文件和待办与风险清单' : '按 N0～N6 执行' }}</div>
+                  <strong>{{ isSemiFinished ? '商务半成品（快速两件套）' : '旧版全节点流水线（N0～N6）' }}</strong>
+                  <div class="subtle">
+                    <template v-if="isSemiFinished">
+                      {{ semiFinishedBackend === 'offline' ? '本地离线校验（不调用外部模型）' : 'DeepSeek 正式生成' }} · 投标文件和待办与风险清单（技术正文留人工编写）
+                    </template>
+                    <template v-else>
+                      早期架构调试兼容模式（按 N0～N6 执行）
+                    </template>
+                  </div>
                 </div>
                 <button
                   type="button"
-                  class="btn btn-secondary btn-sm"
+                  class="btn btn-ghost btn-sm"
+                  data-testid="toggle-advanced-options"
                   :aria-expanded="showModeOptions"
                   :disabled="inputActionsDisabled"
                   @click="showModeOptions = !showModeOptions"
-                >切换制作模式</button>
+                >{{ isSuperadmin ? (showModeOptions ? '收起高级选项' : '运维与高级选项') : (showModeOptions ? '收起选项' : '切换制作模式') }}</button>
               </div>
-              <fieldset v-if="isSuperadmin || showModeOptions" class="launch-modes" :disabled="inputActionsDisabled">
-                <legend class="field-label">制作模式</legend>
+              <fieldset v-if="showModeOptions" class="launch-modes" :disabled="inputActionsDisabled">
+                <legend class="field-label">高级模式选择（日常制标保持默认「商务半成品」即可）</legend>
                 <div class="grid-2">
                   <label class="launch-mode" :class="{ selected: isSemiFinished }">
                     <input v-model="selectedPipeline" type="radio" name="pipeline" value="semi_finished_agent" />
                     <span>
-                      <strong>商务半成品（快速两件套）</strong>
-                      <small>投标文件和待办与风险清单，技术正文留待编写。</small>
+                      <strong>商务半成品（推荐 · 正式两件套）</strong>
+                      <small>自动生成《投标文件》商务半成品与《待办与风险清单》，技术正文留人工编写。</small>
                     </span>
                   </label>
                   <label class="launch-mode" :class="{ selected: !isSemiFinished }">
                     <input v-model="selectedPipeline" type="radio" name="pipeline" value="automatic" />
                     <span>
-                      <strong>完整流水线</strong>
-                      <small>按 N0～N6 执行，可先核对项目信息。</small>
+                      <strong>旧版 N0～N6 流水线（仅调试兼容）</strong>
+                      <small>早期老版本架构，仅用于历史任务核对与节点调试，日常制标无需选用。</small>
                     </span>
                   </label>
                 </div>
               </fieldset>
-              <label v-if="isSemiFinished && isSuperadmin" class="launch-backend">
+              <label v-if="showModeOptions && isSemiFinished && isSuperadmin" class="launch-backend">
                 <span>执行方式</span>
                 <select v-model="selectedBackend" class="select" :disabled="inputActionsDisabled">
                   <option value="offline">本地离线校验（不调用外部模型）</option>
@@ -800,5 +820,18 @@ onMounted(loadWorkspace);
 
 .checkbox-line input {
   margin-top: 3px;
+}
+
+.tender-roles {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.role-muted {
+  color: var(--ink-muted);
+  cursor: not-allowed;
 }
 </style>

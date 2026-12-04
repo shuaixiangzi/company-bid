@@ -265,11 +265,68 @@ export interface L1Summary {
   files: DeliverableFile[];
 }
 
+export interface SemiFinishedProgressCounts {
+  tender_pages_total: number;
+  ocr_total: number;
+  ocr_done: number;
+  ocr_cache_hits: number;
+  tender_pages_read: number;
+  company_searches: number;
+  bid_chapters: number;
+  issues_chapters: number;
+  draft_edits: number;
+  guardrail_passes: number;
+  guardrail_blocks: number;
+  model_calls: number;
+  tool_calls: number;
+}
+
+export interface SemiFinishedProgressEvent {
+  time: string;
+  stage: number;
+  text: string;
+}
+
+export interface SemiFinishedProgress {
+  stage: number;
+  stage_name: string;
+  detail: string;
+  counts: SemiFinishedProgressCounts;
+  recent_events: SemiFinishedProgressEvent[];
+  updated_at?: string | null;
+}
+
+export interface PriorityDetailField {
+  label: string;
+  value: string;
+}
+
+export interface PriorityDetailItem {
+  id: string;
+  code: string;
+  title: string;
+  subgroup: string;
+  fields: PriorityDetailField[];
+}
+
+export interface PriorityDetailSection {
+  title: string;
+  notes: string[];
+  items: PriorityDetailItem[];
+}
+
+export interface PriorityDetails {
+  intro: string[];
+  counts: Record<RiskPriority, number>;
+  sections: Record<RiskPriority, PriorityDetailSection>;
+}
+
 export interface SemiFinishedSummary {
   guardrail_status: 'passed' | 'blocked' | 'pending';
   elapsed_seconds: number | null;
   estimated_cost_usd: number | string | null;
   priority_counts: Record<RiskPriority, number> | null;
+  priority_details?: PriorityDetails | null;
   files: DeliverableFile[];
 }
 
@@ -304,6 +361,7 @@ export interface RunDetail extends RunSummary {
   generation_mode?: string;
   l1_summary?: L1Summary;
   semi_finished_summary?: SemiFinishedSummary;
+  semi_finished_progress?: SemiFinishedProgress;
 }
 
 export type PreWritingPersonFields = Record<string, string | string[]>;

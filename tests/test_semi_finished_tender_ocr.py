@@ -270,10 +270,10 @@ def test_freeze_has_run_deadline_and_sdk_gets_a_separate_cap(tmp_path, monkeypat
     now = started
     config = {"platform_model_backend": backend,
               "platform_budget": RunBudget(max_execution_seconds=frozen_seconds).as_dict()}
-    store = SimpleNamespace()
+    store = SimpleNamespace(root=tmp_path)
     if remaining is not None:
         store.quota = SimpleNamespace(db=SimpleNamespace(remaining_execution=lambda _: remaining), claim=object())
-    ctx = SimpleNamespace(execution_config=config, executor=SimpleNamespace(store=store))
+    ctx = SimpleNamespace(run_id="a" * 32, execution_config=config, executor=SimpleNamespace(store=store))
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(runner, "harness_dir", lambda: tmp_path)
     monkeypatch.setattr(runner, "package_index_class", lambda: None)
@@ -286,7 +286,12 @@ def test_freeze_has_run_deadline_and_sdk_gets_a_separate_cap(tmp_path, monkeypat
         nonlocal now
         now += freeze_seconds
         guard()
-        return {"path": "fixture.json"}, "fixture", {}
+        return {"path": "fixture.json"}, "fixture", {
+            "ocr_calls": 0,
+            "ocr_cache_hits": 0,
+            "simulated_ocr_calls": 0,
+            "simulated_ocr_cache_hits": 0,
+        }
 
     def stop_at_boundary(guard, deadline):
         nonlocal now
