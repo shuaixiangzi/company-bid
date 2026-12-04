@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v6"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v7"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
@@ -444,6 +444,245 @@ def _template_parenthesis_fragment(text: str) -> str | None:
     return None
 
 
+_COMMITMENT_NUMBER = re.compile(r"^(?:第[一二三四五六七八九十百\d]+[章节]|\d+(?:\.\d+)*(?:\s+|(?=[\u4e00-\u9fff]))|\(?[一二三四五六七八九十百\d]+\)?[.、:)])\s*")
+_COMMITMENT_TITLE = re.compile(r"[\u4e00-\u9fff]{0,24}(?:承诺|声明|保证)(?:书|函)?")
+_COMMITMENT_SELF_DRAFT = re.compile(r"(?:格式|表式)[：:\s]*(?:由[^，。；\n]{0,10})?(?:自拟|自行(?:拟定|编制|编写))|(?:自行)?自拟格式|自行(?:拟定|编制|编写)格式")
+_COMMITMENT_OPTIONAL = re.compile(r"如有|如适用|可选|(?:非|无需|不必)提交|自愿提供")
+_COMMITMENT_OPTIONAL_NOTE = re.compile(
+    r"^[([【\s]*(?:格式自拟[，,。;；\s]*)?(?:本(?:函|章|件|表)(?:为|属|可)?\s*)?"
+    r"(?:如有|如适用|可选(?!补充|增强|待定)|非必交|(?:无需|不必)提交|自愿提供)"
+)
+_COMMITMENT_FORMAT_NOTE = re.compile(
+    r"^[([【\s]*(?:格式|表式|自拟格式|自行(?:拟定|编制|编写)格式|固定(?:全文|文本|格式)|(?:请|应|须)?按(?:照)?(?:以下|下列|所附|附件)格式|不得(?:改动|修改))"
+)
+_COMMITMENT_FIXED = re.compile(r"固定(?:全文|文本|格式)|按(?:照)?(?:以下|下列|所附|附件)格式|不得(?:改动|修改)(?:正文|原文|格式)")
+_COMMITMENT_BODY_ACTION = re.compile(
+    r"执行|遵守|按(?:照|期)|负责|承担|履行|提供|采用|配合|落实|(?:免费)?(?:修复|修正|修改|改正|整改|维修|更换)|"
+    r"不得|不擅|确保|(?:接受|组织|通过)验收|保留|归还|返还|赔偿|保密|质保期|质量保证期|保修期|服务期|服务期限"
+)
+_COMMITMENT_PLACEHOLDER = re.compile(r"占位|待编|待补|由[^。；]{0,18}(?:经办|人员)[^。；]{0,16}(?:填写|起草|编制)|不代为承诺|可选补充")
+_COMMITMENT_SIGNATURE = re.compile(
+    rf"^(?:投标人|响应人|供应商|单位(?:名称)?|法定代表人(?:或授权代表)?|授权(?:代表|代理人)|委托代理人|日期|签署日期|签章|{_SIGNATURE_TERM})"
+    rf"(?:\s*\([^)]*\))?(?:\s*[:：][^。；\n]{{0,50}}|\s*{_SIGNATURE_TERM}[_\s]*)?$|^[_\s年月至日\d/.-]+$"
+)
+_CLAUSE_BASELINE_TERMS = {
+    "质保期": r"质量保证期|质量保修期|质保期|保修期",
+    "质量标准": r"质量标准|质量要求|适用(?:技术)?标准|验收标准",
+    "服务期": r"服务期限|服务期|服务周期",
+    "验收整改": r"验收(?:不合格(?:的)?(?:整改|修改|改正)?|整改|修改|改正)",
+}
+_CLAUSE_TERM = re.compile("|".join(f"(?P<term{index}>{pattern})" for index, pattern in enumerate(_CLAUSE_BASELINE_TERMS.values())))
+_CLAUSE_KINDS = tuple(_CLAUSE_BASELINE_TERMS)
+_CLAUSE_UNKNOWN = re.compile(
+    r"(?:原件|招标(?:文件)?|采购(?:文件)?|合同(?:条款)?)?(?:(?:中|内|正文|条款中))?(?:均|尚|仍|并)?"
+    r"(?:未(?:在(?:采购文件|招标文件|招标原件|采购原件|原件|合同)(?:中|内)?)?(?:明确|规定|约定|载明|写明|列明)|"
+    r"没有(?:明确|规定|约定|载明)|无明确(?:规定|约定)?)"
+)
+_CLAUSE_SOURCE_WORD = re.compile(r"原件|(?:招标|采购)文件|合同")
+_CLAUSE_MODIFIER = re.compile(r"延(?:长|保)|额外|附加|可选|是否|上限|延保|备选|如需|若需")
+_CLAUSE_DETAIL = re.compile(r"(?:的)?(?:起算|起止|故障|响应|到场|小时|赔偿|费用|质保金|选择|延长|延保|补充|额外|是否|期间|届满|内)")
+_CLAUSE_DURATION = re.compile(r"(?<![A-Za-z0-9_.年月])(?:\d{1,3}(?:\.\d+)?|[一二三四五六七八九十百两]+)(?:个)?(?:月|年|日|天)(?![\d年月号])")
+_CLAUSE_STANDARD = re.compile(r"(?<![A-Z])[A-Z]{1,8}(?:\s*/\s*[A-Z]{1,8})?\s*\d{2,}(?:[.-]\d+)*")
+_CLAUSE_SOURCE_PAGE = re.compile(r"(?<![A-Za-z])(?:P\s*(\d+)|(?:物理\s*)?第\s*(\d+)\s*页)", re.I)
+
+
+def _commitment_title(text):
+    text = _COMMITMENT_NUMBER.sub("", _norm(text))
+    title = re.split(r"[(:]", text, maxsplit=1)[0].strip()
+    title = re.sub(r"\s+", "", title)
+    if _COMMITMENT_TITLE.fullmatch(title):
+        return re.sub(r"[书函]$", "", title)
+    return ""
+
+
+def _commitment_source_formats(line_groups, *, adjacent_paragraphs=False):
+    formats = {}
+    for lines in line_groups:
+        for index, line in enumerate(lines):
+            # Dotted TOC leaders and table cells can follow a heading on the same line.
+            text = re.split(r"\t|\.{2,}|…{2,}", line, maxsplit=1)[0]
+            instruction = re.search(r"(?:须|应|必须|需)(?:随(?:投标|响应)文件)?(?:提交|提供|出具|编制)\s*[《\"“]?", text)
+            if instruction:
+                text = text[instruction.end():].replace("》", "").replace("”", "")
+                text = re.split(r"[，,。；;]", text, maxsplit=1)[0]
+            title = _commitment_title(text)
+            if not title:
+                continue
+            scope = line
+            for following in lines[index + 1:index + 3]:
+                if _COMMITMENT_NUMBER.match(following) or _commitment_title(following):
+                    break
+                if (_COMMITMENT_FORMAT_NOTE.match(following) or _COMMITMENT_OPTIONAL_NOTE.match(following)
+                        or not adjacent_paragraphs and re.match(r"^(?:[(（]|请按|按|应按|须按|须提交|必须提交)", following)):
+                    scope += "\n" + following
+                else:
+                    break
+            flags = formats.setdefault(title, set())
+            for flag, pattern in (("self_draft", _COMMITMENT_SELF_DRAFT), ("fixed", _COMMITMENT_FIXED),
+                                  ("optional", _COMMITMENT_OPTIONAL)):
+                if pattern.search(scope):
+                    flags.add(flag)
+    return formats
+
+
+def _commitment_sections(docs):
+    for key, blocks in docs.get("bid", []):
+        headings = [index for index, block in enumerate(blocks) if block["type"] in {"heading", "title"}
+                    or (block["type"] == "p" and (index == 0 or _COMMITMENT_NUMBER.match(_norm(block["text"])))
+                        and _commitment_title(block["text"]))]
+        for index, start in enumerate(headings):
+            title = _norm(blocks[start]["text"])
+            if _commitment_title(title) or re.search(r"(?:商务|条款|质量|售后|履约|服务|合同).*?响应|响应(?:函|表|承诺)", title):
+                level = blocks[start].get("level", 1)
+                end = next((other for other in headings[index + 1:]
+                            if blocks[other].get("level", 1) <= level or _commitment_title(blocks[other]["text"])), len(blocks))
+                yield key, start, title, blocks[start + 1:end]
+
+
+def _commitment_clause_lines(block, loaded_knowledge):
+    if block["type"] == "p":
+        return _norm(block.get("text")).splitlines()
+    if block["type"] == "table":
+        return ["\t".join(row) for row in block["rows"]]
+    if block["type"] == "source_table" and loaded_knowledge is not None:
+        try:
+            locator = {"source_id": block["source_id"]} if "source_id" in block else {}
+            rows = [list(row) for row in loaded_knowledge.tender_table(block["page"], block["table"], **locator)["rows"]]
+            for row, column, value in block.get("fills", []):
+                rows[row][column] = value
+        except (AttributeError, IndexError, KeyError, ValueError):
+            return []  # Rendering handles invalid table references.
+        return ["\t".join(row) for row in rows]
+    return []
+
+
+def _commitment_substantive(line):
+    text = _norm(line)
+    text = re.sub(r"【[^】]*】", lambda match: "" if _COMMITMENT_PLACEHOLDER.search(match[0]) else match[0], text)
+    for clause in re.split(r"[。；;]", text):
+        if (_COMMITMENT_PLACEHOLDER.search(clause) or _COMMITMENT_SIGNATURE.fullmatch(clause.strip())
+                or _COMMITMENT_SELF_DRAFT.search(clause) or _CLAUSE_UNKNOWN.search(clause)):
+            continue
+        if next(_commitment_known_clauses(clause), None):
+            return True
+        if len(re.findall(r"[\u4e00-\u9fff]", clause)) >= 10 and _COMMITMENT_BODY_ACTION.search(clause):
+            if not re.fullmatch(r"\s*(?:(?:我方|本公司|本单位)?(?:承诺|保证))?(?:严格|全面)?(?:遵守|履行|执行)(?:招标|采购|合同|相关|全部|文件|规定|要求|义务|约定|上述|各项)+\s*", clause):
+                return True
+    return False
+
+
+def _commitment_known_clauses(text):
+    for clause in re.split(r"[。；;\n]", _norm(text)):
+        for match in _CLAUSE_TERM.finditer(clause):
+            kind = _CLAUSE_KINDS[int(match.lastgroup[4:])]
+            before, after = clause[max(0, match.start() - 10):match.start()], clause[match.end():match.end() + 55]
+            current, _, next_cells = after.partition("\t")
+            after = current if current.strip(" :") else next_cells.partition("\t")[0]
+            after = _CLAUSE_TERM.split(after, maxsplit=1)[0]
+            if _CLAUSE_MODIFIER.search(before) or _CLAUSE_UNKNOWN.search(after) or _CLAUSE_DETAIL.match(after.strip()):
+                continue
+            if kind in {"质保期", "服务期"}:
+                after = re.split(r"[，,]", after, maxsplit=1)[0]
+                duration = _CLAUSE_DURATION.search(after)
+                if duration and not re.search(r"另(?:行|作)|待定|待确认|商定|未定", after[:duration.start()]) and not _CLAUSE_MODIFIER.search(after[:duration.start()]):
+                    yield kind, f"{match[0]} {duration[0]}"
+            elif kind == "质量标准" and (standard := _CLAUSE_STANDARD.search(after)):
+                yield kind, f"{match[0]} {standard[0]}"
+            elif kind == "验收整改" and re.search(r"应|须|负责|要求|免费", before + after) and re.search(r"改正|整改|修改|重新验收", match[0] + after):
+                yield kind, clause.strip()[:65]
+
+
+def _commitment_denied_clauses(line):
+    # The predicate must govern the baseline term itself, not a detail such as
+    # extra warranty, its starting date, or a fault response during the period.
+    for clause in re.split(r"[。；;]", _norm(line)):
+        for unknown in _CLAUSE_UNKNOWN.finditer(clause):
+            if not _CLAUSE_SOURCE_WORD.search(clause):
+                continue
+            for match in _CLAUSE_TERM.finditer(clause):
+                if match.end() <= unknown.start():
+                    between = clause[match.end():unknown.start()]
+                    subject_tail = re.split(r"[、,，及和与或等]", between, maxsplit=1)[0].strip()
+                    if (len(between) > 36 or _CLAUSE_DETAIL.match(subject_tail)
+                            or re.search(r"已经?|明确|另行|[，,]|(?:为|是|约定|规定|\d+个?月)$", between)):
+                        continue
+                elif unknown.end() <= match.start():
+                    between = clause[unknown.end():match.start()]
+                    subject_tail = clause[match.end():].strip()
+                    if len(between) > 12 or re.search(r"[，,:：]", between) or _CLAUSE_DETAIL.match(subject_tail):
+                        continue
+                else:
+                    continue
+                before = clause[max(0, match.start() - 9):match.start()]
+                if _CLAUSE_MODIFIER.search(before) or re.search(r"若|如果|如(?:原件|合同|招标文件|采购文件)", clause[:min(unknown.start(), match.start())]):
+                    continue
+                yield _CLAUSE_KINDS[int(match.lastgroup[4:])]
+
+
+def _check_commitment_clauses(docs, loaded_knowledge, findings):
+    pages = list(loaded_knowledge.tender_pages()) if loaded_knowledge is not None else []
+    formats = _commitment_source_formats([line.strip() for line in _norm(page).splitlines() if line.strip()]
+                                         for _, _, page in pages)
+    known = {}
+    for source_id, page, text in pages:
+        # Native PDF wraps can split a term or its unit. Keep visible clause
+        # punctuation and numbered paragraph boundaries when joining lines.
+        source_text = re.sub(r"\n(?=\s*(?:\(?\d+(?:\.\d+|[.)、])|第[一二三四五六七八九十\d]+[章节条]))", "；", text)
+        source_text = re.sub(r"\s*\n\s*", "", source_text)
+        for kind, value in _commitment_known_clauses(source_text):
+            known.setdefault(kind, (value, f"原件 {source_id} 物理第 {page} 页"))
+    for source_id, source in getattr(loaded_knowledge, "docx_rows", {}).items():
+        if source.get("role", "tender") != "tender":
+            continue
+        blocks = loaded_knowledge.docx_blocks[source_id]
+        if source.get("role") == "tender":
+            # Keep non-paragraph blocks as boundaries, so only adjacent
+            # purchase paragraphs can qualify a DOCX commitment heading.
+            paragraphs = [_norm(block["text"]) if block["type"] == "paragraph" else "" for block in blocks]
+            for title, flags in _commitment_source_formats([paragraphs], adjacent_paragraphs=True).items():
+                formats.setdefault(title, set()).update(flags)
+        for block in blocks:
+            lines = [block["text"]] if block["type"] == "paragraph" else ["\t".join(row) for row in block["rows"]]
+            for line in lines:
+                for kind, value in _commitment_known_clauses(line):
+                    known.setdefault(kind, (value, f"随附采购 DOCX {source_id} 第 {block['block']} 块"))
+    for _, blocks in docs.get("issues", []):
+        for block in blocks:
+            for line in _commitment_clause_lines(block, loaded_knowledge):
+                page = _CLAUSE_SOURCE_PAGE.search(line)
+                evidence = f"待办注明原件物理第 {page[1] or page[2]} 页" if page else "待办同一事项"
+                for kind, value in _commitment_known_clauses(line):
+                    known.setdefault(kind, (value, evidence))
+    for key, start, title, blocks in _commitment_sections(docs):
+        location = f"block:{start + 1}"
+        lines = [line for block in blocks for line in _commitment_clause_lines(block, loaded_knowledge)]
+        title_key = _commitment_title(title)
+        flags = formats.get(title_key, set())
+        opening = "\n".join([title, *lines[:2]])
+        self_draft = "self_draft" in flags or _COMMITMENT_SELF_DRAFT.search(opening)
+        optional_draft = "self_draft" not in flags and (_COMMITMENT_OPTIONAL.search(title)
+                                                        or any(_COMMITMENT_OPTIONAL_NOTE.match(line) for line in lines[:2]))
+        if (title_key and self_draft and not optional_draft
+                and not {"optional", "fixed"} & flags
+                and not _COMMITMENT_FIXED.search(opening)
+                and not any(_commitment_substantive(line) for line in lines)):
+            findings.append({
+                "doc": "bid", "key": key, "location": location, "rule": "empty_shell_mandatory_self_draft",
+                "severity": "mandatory_submission", "matched": title,
+                "issue": f"《{title}》为格式自拟承诺或声明，当前仅有说明、占位或签章栏，缺少实质草稿。",
+                "action": "通读原件技术要求及合同质量、质保、验收和履约条款，逐条起草原件明确的义务，另列可选待定槽并保留签章栏。",
+            })
+        denied = dict.fromkeys(kind for line in lines for kind in _commitment_denied_clauses(line) if kind in known)
+        if denied:
+            contradictions = "；".join(f"{evidence}明确载明“{value}”" for value, evidence in (known[kind] for kind in denied))
+            findings.append({
+                "doc": "bid", "key": key, "location": location, "rule": "checklist_vs_bid_clause_contradiction",
+                "severity": "mandatory_submission", "matched": "、".join(denied),
+                "issue": f"《{title}》宣称“{'、'.join(denied)}”未明确，但{contradictions}。",
+                "action": "对照冻结原件恢复明确条款及适用条件，并与同一待办口径核对；仅将额外增强条件列为待决。",
+            })
+
+
 def _check_template_parentheses(docs: dict, findings: list[dict]):
     for doc, key, location, text, _ in _iter_doc_texts({"bid": docs.get("bid", [])}):
         fragment = _template_parenthesis_fragment(text)
@@ -647,6 +886,346 @@ def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict])
         })
 
 
+_EVALUATION_TITLE = re.compile(
+    r"(?P<scope>[\u4e00-\u9fffA-Za-z/·]{0,14}?)(?:详细评审|详细评分|详评|评分|评审)(?:标准|细则)?表"
+)
+_EVALUATION_ITEM = re.compile(r"(?:评审|评分|评价|评标|评估|考核)(?:项目(?:名称)?|项|因素|要素|内容|指标|因子)")
+_EVALUATION_STANDARD = re.compile(r"(?:(?:评审|评分|评价|评标|计分|打分)?(?:标准|细则|规则|办法|依据)(?:及说明)?|评审要求)")
+_EVALUATION_SCORE = re.compile(r"(?:标准分(?:值)?|分数|分值|满分|最高分(?:值)?|权重(?:分值|占比)?|得分|分)")
+_EVALUATION_POSITION = re.compile(
+    r"(?:本稿|本册|本文|投标文件|响应文件)?(?:中的?)?(?:对应|所在|响应|证明材料|评审)?"
+    r"(?:位置(?:与|及)?页码|页码(?:与|及)?位置|位置|页码|导航|索引|章节(?:与|及)?页码)"
+)
+_EVALUATION_SEPARATOR = re.compile(r"\t+|[|│¦]| {2,}")
+_EVALUATION_ROW_NUMBER = re.compile(r"(?:\d+(?:[.．]\d+)*|[一二三四五六七八九十]+)[、.．)）]?")
+_EVALUATION_TOTAL = re.compile(r"(?:合计|总计|小计|总分|总得分|说明|备注)(?:[：:].*)?")
+_EVALUATION_DIMENSION_COL = re.compile(r"(?:评审|评分|评价)?(?:维度|类别|部分)")
+_EVALUATION_NAV_TITLE = re.compile(r"(?P<scope>[\u4e00-\u9fffA-Za-z]{0,14}?)(?:详细)?(?:评审|评分|评价)?(?:导航|索引|对照)表?")
+_EVALUATION_HEADING_NUMBER = re.compile(r"^(?:\d+(?:\.\d+)*[.、\s]+|[一二三四五六七八九十]+[、.])")
+
+
+def _evaluation_dimension(line):
+    text = _compact(_EVALUATION_HEADING_NUMBER.sub("", _norm(line)))
+    text = re.sub(r"^(?:附表|表|附件)\d+", "", text)
+    match = _EVALUATION_TITLE.fullmatch(text)
+    if not match or text in {"评审表", "评分表"}:
+        return None
+    scope = re.sub(r"(?:部分|分项|标段|标|组)$", "", match["scope"])
+    if any(word in scope for word in ("价格", "报价", "初步", "初审", "资格", "符合性", "形式", "自评")):
+        return "excluded"
+    if any(word in scope for word in ("关于", "详见", "参见", "附见", "见下", "应附", "详见附件")):
+        return None
+    return scope or "详细评审"
+
+
+def _evaluation_navigation_dimension(line):
+    text = _EVALUATION_HEADING_NUMBER.sub("", _norm(line))
+    if match := _EVALUATION_NAV_TITLE.fullmatch(_compact(text)):
+        return _evaluation_dimension(match["scope"] + "详细评分表")
+    return _evaluation_dimension(text)
+
+
+def _evaluation_parts(text):
+    parts = [(None, [])]
+    for line in text.splitlines():
+        title = _evaluation_dimension(line.strip(" |│¦"))
+        if title:
+            parts.append((title, []))
+        else:
+            parts[-1][1].append(line)
+    return parts
+
+
+def _evaluation_columns(rows, *, navigation=False):
+    required = ((_EVALUATION_ITEM, _EVALUATION_POSITION) if navigation else
+                (_EVALUATION_ITEM, _EVALUATION_STANDARD, _EVALUATION_SCORE))
+    for index, row in enumerate(rows[:6]):
+        labels = [_compact(re.sub(r"\([^()]*\)$", "", _norm(value))) for value in row]
+        columns = [next((c for c, label in enumerate(labels) if pattern.fullmatch(label)), None)
+                   for pattern in required]
+        if None not in columns and len(set(columns)) == len(columns):
+            return index, columns
+    return None
+
+
+def _evaluation_item_name(value):
+    name = re.sub(r"\s+", "", _norm(value))
+    return re.sub(r"^(?:\(\d+\)|\d+[.、]|[一二三四五六七八九十]+[、.])", "", name)
+
+
+def _evaluation_items(rows, columns):
+    item, standard, _ = columns
+    names = []
+    for row in rows:
+        if len(row) <= max(columns) or not _norm(row[standard]):
+            continue
+        name = _evaluation_item_name(row[item])
+        if (2 <= len(name) <= 80 and not _EVALUATION_TOTAL.fullmatch(name)
+                and not _EVALUATION_ITEM.fullmatch(_compact(name))
+                and not _EVALUATION_ROW_NUMBER.fullmatch(name)
+                and not _evaluation_dimension(name)):
+            names.append(name)
+    return names
+
+
+def _evaluation_text_rows(lines, header, columns):
+    rows = []
+    for line in lines:
+        cells = _EVALUATION_SEPARATOR.split(line.strip(" |│¦\t"))
+        if len(cells) != len(header) and len(header) == 4 and columns == [1, 2, 3]:
+            inline = re.fullmatch(r"(\d+[.、]?)\s+(\S{2,40})\s+(.+)\s+(\d+(?:\.\d+)?(?:分|%)?)", line.strip())
+            cells = list(inline.groups()) if inline else []
+        if len(cells) == len(header) and not all(re.fullmatch(r"[-:]+", cell.strip()) for cell in cells):
+            rows.append(cells)
+    return rows
+
+
+def _evaluation_text_grid(lines, attested_shapes=()):
+    """Use text rows only when separators or aligned serial/item/score fields recover the columns."""
+    for index, line in enumerate(lines):
+        header = _EVALUATION_SEPARATOR.split(line.strip(" |│¦\t"))
+        if len(header) <= 1:
+            header = line.split()
+        match = _evaluation_columns([header])
+        if not match:
+            continue
+        columns = match[1]
+        return header, columns, _evaluation_text_rows(lines[index + 1:], header, columns)
+    for shape in attested_shapes:
+        header = shape["headers"]
+        if len(header) == shape["column_count"] and (match := _evaluation_columns([header])):
+            return header, match[1], _evaluation_text_rows(lines, header, match[1])
+    return None
+
+
+def _evaluation_native_dimensions(parts, tables, previous):
+    """Associate geometry-backed score grids with nearby ordered captions."""
+    captions = [(scope, _compact("\n".join(lines))) for scope, lines in parts if scope]
+    with_header = [(scope, text) for scope, text in captions
+                   if _EVALUATION_ITEM.search(text) and _EVALUATION_STANDARD.search(text)]
+    if len(with_header) == len(tables):
+        return [scope for scope, _ in with_header]
+    if len(captions) == len(tables):
+        return [scope for scope, _ in captions]
+    if not captions and previous and len(tables) == 1:
+        return [previous[0]]
+    result = []
+    for _, names in tables:
+        prefixes = [_compact(name)[:4] for name in names]
+        matches = [scope for scope, text in captions if any(prefix in text for prefix in prefixes)]
+        result.append(matches[0] if len(matches) == 1 else None)
+    return result
+
+
+def _evaluation_continuation(grid, previous):
+    _, columns, widths, last_number = previous
+    more_widths = grid.get("widths", [])
+    rows = grid["rows"]
+    if (not widths or not more_widths or len(more_widths) != len(widths)
+            or any(abs(a / sum(widths) - b / sum(more_widths)) > 0.06 for a, b in zip(widths, more_widths))
+            or not rows or len(rows[0]) <= max(columns)):
+        return []
+    first = rows[0]
+    sequence = next((_compact(row[0]) for row in rows if _compact(row[0]).isdigit()), None)
+    if sequence and (last_number is None or int(sequence) != last_number + 1):
+        return []
+    if not sequence and (any(_norm(first[c]) for c in (0, columns[0], columns[2]))
+                         or not _norm(first[columns[1]])):
+        return []
+    return rows
+
+
+def _evaluation_serials(rows):
+    return [int(number) for row in rows if (number := _compact(row[0])).isdigit()]
+
+
+def _evaluation_sources(loaded_knowledge):
+    """Collect confirmed item labels and their original frozen source positions."""
+    tables = {}
+
+    def register(scope, source_id, position, names, *, docx=False):
+        if not scope or scope == "excluded":
+            return
+        entry = tables.get(scope)
+        items = {_compact(name): name for name in names}
+        if entry is None and items:
+            entry = tables.setdefault(scope, {"items": {}, "sources": {}})
+        if entry is None:
+            return
+        where = entry["sources"]
+        locations = (source_id, "blocks" if docx else "pages")
+        if locations in where or items.keys() - entry["items"].keys():
+            where.setdefault(locations, set()).add(position)
+        for key, name in items.items():
+            entry["items"].setdefault(key, name)
+
+    previous = text_previous = None
+    for source_id, page, text in loaded_knowledge.tender_pages():
+        carry = previous[2] if previous and previous[:2] == (source_id, page - 1) else None
+        text_carry = text_previous[2:] if text_previous and text_previous[:2] == (source_id, page - 1) else None
+        previous = text_previous = None
+        parts = _evaluation_parts(text)
+        if not any(scope and scope != "excluded" for scope, _ in parts) and carry is None and text_carry is None:
+            continue
+        ocr = getattr(loaded_knowledge, "tender_ocr", {}).get(source_id, {})
+        read_grids = getattr(loaded_knowledge, "_page_grids", None)
+        grids = read_grids(page, source_id) if read_grids is not None and page not in ocr else []
+        scored = []
+        for grid in grids:
+            rows = grid["rows"]
+            if header := _evaluation_columns(rows):
+                index, columns = header
+                body = rows[index + 1:]
+                names = _evaluation_items(body, columns)
+                scored.append(((columns, grid.get("widths", []), body), names))
+            elif carry and not scored and (more := _evaluation_continuation(grid, carry)):
+                scope, columns, _, _ = carry
+                register(scope, source_id, page, _evaluation_items(more, columns))
+                numbers = _evaluation_serials(more)
+                carry = (scope, columns, grid.get("widths", []), max(numbers) if numbers else carry[3])
+                previous = (source_id, page, carry)
+        dimensions = _evaluation_native_dimensions(parts, scored, carry)
+        for scope, ((columns, widths, body), names) in zip(dimensions, scored):
+            if not scope or not names:
+                continue
+            numbers = _evaluation_serials(body)
+            if len(parts) == 1 and (not numbers or carry[3] is None or numbers[0] != carry[3] + 1):
+                continue
+            register(scope, source_id, page, names)
+            previous = (source_id, page, (scope, columns, widths, max(numbers) if numbers else None))
+        if text_carry:
+            scope, header, columns, last_number = text_carry
+            rows = _evaluation_text_rows(parts[0][1], header, columns)
+            numbers = _evaluation_serials(rows)
+            if numbers and numbers[0] == last_number + 1:
+                register(scope, source_id, page, _evaluation_items(rows, columns))
+                text_previous = (source_id, page, scope, header, columns, max(numbers))
+        scored_parts = [scope for scope, _ in parts if scope]
+        for scope, lines in parts:
+            if not scope or scope in dimensions or scope == "excluded":
+                continue
+            shapes = ocr.get(page, {}).get("tables", []) if len(scored_parts) == 1 else []
+            if text_grid := _evaluation_text_grid(lines, shapes):
+                header, columns, rows = text_grid
+                names = _evaluation_items(rows, columns)
+                register(scope, source_id, page, names)
+                numbers = _evaluation_serials(rows)
+                if names and numbers:
+                    text_previous = (source_id, page, scope, header, columns, max(numbers))
+
+    for source_id, blocks in getattr(loaded_knowledge, "docx_blocks", {}).items():
+        if getattr(loaded_knowledge, "docx_rows", {}).get(source_id, {}).get("role") == "project_supplement":
+            continue
+        scope = None
+        for block in blocks:
+            if block["type"] == "paragraph":
+                if text := block["text"].strip():
+                    scope = _evaluation_dimension(text)
+                continue
+            rows = block.get("rows", [])
+            if header := _evaluation_columns(rows):
+                index, columns = header
+                inner = next((name for row in rows[:index] for cell in row
+                              if (name := _evaluation_dimension(cell))), None)
+                register(inner or scope, source_id, block["block"], _evaluation_items(rows[index + 1:], columns), docx=True)
+            scope = None
+    return tables
+
+
+def _evaluation_navigation(docs, loaded_knowledge, sources):
+    chapters = docs.get("bid", [])
+    anchors = {key: (key, None) for key, blocks in chapters if not any(b["type"] == "toc" for b in blocks)}
+    anchors.update({block["anchor"]: (key, index) for key, blocks in chapters for index, block in enumerate(blocks)
+                    if block.get("anchor") and block["type"] != "toc"})
+    linked = set()
+    for key, blocks in chapters:
+        scope = None
+        for index, block in enumerate(blocks):
+            kind = block["type"]
+            if kind in {"title", "heading", "p"}:
+                if found := _evaluation_navigation_dimension(block.get("text", "")):
+                    scope = found
+                elif kind in {"title", "heading"}:
+                    scope = None
+            if kind == "table":
+                rows = block.get("rows", [])
+            elif kind == "source_table" and any(_REF_RE.search(value or "") for _, _, value in block.get("fills", [])):
+                try:
+                    native = loaded_knowledge.tender_table(block["page"], block["table"], block.get("source_id"))
+                except (AttributeError, KeyError, ValueError):
+                    continue
+                rows = [list(row) for row in native["rows"]]
+                for row, col, value in block.get("fills", []):
+                    if 0 <= row < len(rows) and 0 <= col < len(rows[row]):
+                        rows[row][col] = value
+            else:
+                continue
+            if header := _evaluation_columns(rows, navigation=True):
+                offset, (item, position) = header
+                title_scope = next((found for row in rows[:offset] for cell in row
+                                    if (found := _evaluation_navigation_dimension(cell))), scope)
+                dimension = next((col for col, label in enumerate(rows[offset])
+                                  if _EVALUATION_DIMENSION_COL.fullmatch(_compact(label))), None)
+                table_items = {_compact(_evaluation_item_name(row[item]))
+                               for row in rows[offset + 1:] if item < len(row)}
+                if title_scope in (None, "详细评审", "综合") and title_scope not in sources and dimension is None:
+                    matches = [scope for scope, table in sources.items() if table_items & table["items"].keys()]
+                    if len(matches) == 1:
+                        title_scope = matches[0]
+                for row in rows[offset + 1:]:
+                    if max(item, position) >= len(row):
+                        continue
+                    row_scope = title_scope
+                    if dimension is not None and dimension < len(row) and _norm(row[dimension]):
+                        row_scope = _evaluation_dimension(row[dimension] + "评分表")
+                    if any(anchors.get(ref) not in (None, (key, None), (key, index))
+                           for ref in _REF_RE.findall(row[position] or "")):
+                        linked.add((row_scope, _compact(_evaluation_item_name(row[item]))))
+    return linked
+
+
+def _check_evaluation_index(docs, loaded_knowledge, findings):
+    if loaded_knowledge is None:
+        return
+    sources = _evaluation_sources(loaded_knowledge)
+    if not sources:
+        return
+    covered = _evaluation_navigation(docs, loaded_knowledge, sources)
+    chapters = docs.get("bid", [])
+    toc_key = next((key for key, blocks in chapters if any(block["type"] == "toc" for block in blocks)), "toc")
+    primary = getattr(loaded_knowledge, "pdf_row", {}).get("source_id")
+    for scope, table in sources.items():
+        missing = [
+            name for normalized, name in table["items"].items()
+            if (scope, normalized) not in covered
+        ]
+        if not missing:
+            continue
+        positions = [{"source_id": source_id, unit: sorted(numbers)}
+                     for (source_id, unit), numbers in table["sources"].items()]
+        first = positions[0]
+        source_id = first["source_id"]
+        pages = first.get("pages", [])
+        unit = "page" if pages else "block"
+        number = (pages or first["blocks"])[0]
+        ref = "tender" if source_id == primary else f"tender:{source_id}"
+        origin = "；".join(
+            f"{'招标原件' if source['source_id'] == primary else source['source_id']}"
+            + ("物理页 " + "、".join(map(str, source["pages"])) if "pages" in source else
+               " DOCX 块 " + "、".join(map(str, source["blocks"])))
+            for source in positions
+        )
+        findings.append({
+            "doc": "bid", "key": toc_key, "location": f"{ref}:{unit}:{number}",
+            "rule": "missing_evaluation_index_table", "severity": "review_navigation",
+            "matched": "、".join(missing), "dimension": scope, "missing_items": missing,
+            "source_id": source_id, "pages": pages, "sources": positions,
+            "issue": f"{origin}的{scope}评分项目缺少有效的本稿导航：{'、'.join(missing)}。",
+            "action": "请在目录后补齐对应评审导航表，保留原件评分项目、标准与分值口径。"
+                      "逐项用 [[page:anchor]] 指向本稿实际位置，暂缓的技术项标记【技术正文待编】，不得代算得分。",
+        })
+
+
 def _canonical_amount(raw_num: str, unit: str | None) -> str | None:
     cleaned = raw_num.replace(",", "")
     try:
@@ -782,12 +1361,14 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)
     _check_mandatory_fixed_amounts(docs, loaded_knowledge, findings)
+    _check_evaluation_index(docs, loaded_knowledge, findings)
+    _check_commitment_clauses(docs, loaded_knowledge, findings)
 
     # Deduplicate identical (doc, key, location, rule) findings
     deduped = []
     seen = set()
     for item in findings:
-        sig = (item.get("doc"), item.get("key"), item.get("location"), item.get("rule"))
+        sig = (item.get("doc"), item.get("key"), item.get("location"), item.get("rule"), item.get("dimension"))
         if sig not in seen:
             seen.add(sig)
             deduped.append(item)

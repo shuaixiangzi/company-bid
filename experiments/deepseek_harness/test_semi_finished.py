@@ -17,7 +17,11 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from PIL import Image
+from reportlab.lib import colors
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
+from reportlab.platypus import Table as PdfTable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import draft
@@ -116,6 +120,227 @@ def _kcall(name: str, **args) -> dict:
 
 def _dwrite(doc: str, key: str, blocks: list[dict], order: int = 1, **extra) -> dict:
     return json.loads(draft.call("draft_write", dict(doc=doc, key=key, order=order, blocks=blocks, **extra))[0]["text"])
+
+
+@pytest.fixture
+def equipment_tender(semi_env):
+    """An unrelated procurement with two real PDF grids and a separate contract page."""
+    root, manifest, _ = semi_env
+    font = "STSong-Light"
+    pdfmetrics.registerFont(UnicodeCIDFont(font))
+    path = root / "equipment.pdf"
+    canvas = Canvas(str(path))
+    for dimension, criteria in (
+        ("商务", ["供货业绩", "备件库存"]),
+        ("技术", ["接口兼容性", "故障诊断"]),
+    ):
+        canvas.setFont(font, 12)
+        canvas.drawString(45, 750, f"{dimension}部分详细评分表")
+        rows = [["序号", "评审项目", "评审标准", "标准分"]]
+        rows.extend([[str(i), item, "按所列证明评审", "5"] for i, item in enumerate(criteria, 1)])
+        table = PdfTable(rows, colWidths=[40, 100, 180, 60],
+                         style=[("FONTNAME", (0, 0), (-1, -1), font),
+                                ("GRID", (0, 0), (-1, -1), 1, colors.black)])
+        table.wrapOn(canvas, 500, 600)
+        table.drawOn(canvas, 45, 650)
+        canvas.showPage()
+    canvas.setFont(font, 12)
+    for i, line in enumerate(("质量保证承诺书（格式自拟）", "售后服务承诺（格式自拟）", "履约承诺书（格式自拟）",
+                              "合同约定：设备验收合格后，质量保证期为18个月。",
+                              "质保期内设备存在质量缺陷，供应商应免费修改和改正。")):
+        canvas.drawString(45, 750 - i * 25, line)
+    canvas.save()
+    manifest["pdf"] = {**manifest["pdf"], "path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    knowledge._loaded.cache_clear()
+    return root
+
+
+def _equipment_bid():
+    header = ["评审项目", "评审标准", "标准分", "本稿对应位置与页码"]
+    return {
+        "bid": [
+            ("toc", [{"type": "toc"}]),
+            ("business_index", [
+                {"type": "heading", "text": "商务部分详细评分索引表"},
+                {"type": "table", "rows": [header, ["供货业绩", "按所列证明评审", "5", "[[page:proof]]"],
+                                            ["备件库存", "按所列证明评审", "5", "[[page:proof]] 缺清单，待补"]]},
+            ]),
+            ("technical_index", [
+                {"type": "heading", "text": "技术部分详细评分索引表"},
+                {"type": "table", "rows": [header, ["接口兼容性", "按所列证明评审", "5", "[[page:tech]]【技术正文待编】"],
+                                            ["故障诊断", "按所列证明评审", "5", "[[page:tech]]【技术正文待编】"]]},
+            ]),
+            ("proof", [{"type": "heading", "text": "商务证明材料"}]),
+            ("tech", [{"type": "heading", "text": "8 技术服务方案"}, {"type": "p", "text": "【技术正文待编】"}]),
+        ],
+        "issues": [("todo", [{"type": "p", "text": "P1 请经办决定是否延长质保期。"}])],
+    }
+
+
+@pytest.mark.parametrize(("defect", "missing"), [
+    ("both", {"供货业绩", "备件库存", "接口兼容性", "故障诊断"}),
+    ("technical", {"接口兼容性", "故障诊断"}),
+    ("one_row", {"故障诊断"}), ("static_page", {"故障诊断"}), ("complete", set()),
+])
+def test_detailed_evaluation_navigation_requires_each_item_and_live_target(equipment_tender, defect, missing):
+    docs = _equipment_bid()
+    if defect == "both":
+        del docs["bid"][1:3]
+    elif defect == "technical":
+        del docs["bid"][2]
+    elif defect == "one_row":
+        docs["bid"][2][1][1]["rows"].pop()
+    elif defect == "static_page":
+        docs["bid"][2][1][1]["rows"][-1][-1] = "第90页"
+    review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
+    assert review["passed"] == (not missing)
+    assert review["version"] == "semi-finished-guardrail.v7"
+    findings = review["findings"]
+    assert all(f["rule"] == "missing_evaluation_index_table" and f["severity"] == "review_navigation" for f in findings)
+    assert len(findings) == (2 if defect == "both" else int(bool(missing)))
+    reported = " ".join(f["issue"] for f in findings)
+    assert {name for name in ("供货业绩", "备件库存", "接口兼容性", "故障诊断") if name in reported} == missing
+
+
+def test_minimum_price_tender_mentioning_score_forms_does_not_require_navigation(semi_env, monkeypatch):
+    monkeypatch.setattr(knowledge._knowledge(), "_page_texts", [
+        "简易询比采用最低价法，不设置商务或技术评分。其他采购方式有时使用商务部分详细评分表。",
+    ])
+    docs = {"bid": [("toc", [{"type": "toc"}]), ("tech", [{"type": "heading", "text": "施工组织设计"},
+                                                           {"type": "p", "text": "【技术正文待编】"}])],
+            "issues": [("todo", [{"type": "p", "text": "经办核签报价。"}])]}
+    assert guardrail.verify_semi_finished(None, docs, semi_env[2], "简易询比")["passed"]
+
+
+def test_evaluation_dimensions_on_one_page_produce_separate_findings(semi_env, monkeypatch):
+    # Plain text with explicit column boundaries, as returned for a transcribed page.
+    page = (
+        "商务部分详细评分表\n序号 | 评审项目 | 评审标准 | 分值\n1 | 备货能力 | 按库存情况评审 | 4\n"
+        "技术部分详细评分表\n序号 | 评审项目 | 评审标准 | 分值\n1 | 兼容性 | 按测试结果评审 | 6"
+    )
+    monkeypatch.setattr(knowledge._knowledge(), "_page_texts", [page])
+    docs = _equipment_bid()
+    del docs["bid"][1:3]
+    findings = guardrail.verify_semi_finished(None, docs, semi_env[2], "软件设备")["findings"]
+    assert {(f["rule"], f["dimension"], f["location"]) for f in findings} == {
+        ("missing_evaluation_index_table", dimension, "tender:page:1") for dimension in ("商务", "技术")
+    }
+
+
+@pytest.mark.parametrize("defect", ["mixed_without_dimensions", "points_to_toc"])
+def test_navigation_needs_an_identifiable_dimension_and_response_location(equipment_tender, defect):
+    docs = _equipment_bid()
+    business = docs["bid"][1][1]
+    if defect == "mixed_without_dimensions":
+        business[0]["text"] = "评审导航"
+        business[1]["rows"].extend(docs["bid"][2][1][1]["rows"][1:])
+        del docs["bid"][2]
+    else:
+        for _, blocks in docs["bid"][1:3]:
+            for row in blocks[1]["rows"][1:]:
+                row[-1] = "[[page:toc]]"
+    findings = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["findings"]
+    assert [(f["rule"], f["dimension"]) for f in findings] == [
+        ("missing_evaluation_index_table", "商务"), ("missing_evaluation_index_table", "技术"),
+    ]
+
+
+@pytest.mark.parametrize("title", ["质量保证承诺书", "售后服务承诺", "履约承诺书"])
+@pytest.mark.parametrize("has_draft", [False, True])
+def test_self_drafted_mandatory_commitments_need_substance(equipment_tender, title, has_draft):
+    docs = _equipment_bid()
+    blocks = [{"type": "heading", "level": 1, "text": f"第九章 {title}"},
+              {"type": "p", "text": "（格式自拟，须由授权代表签字并加盖公章）"}]
+    if has_draft:
+        blocks.extend([
+            {"type": "p", "text": "致采购人：就本次设备供货项目，我方承诺如下。"},
+            {"type": "p", "text": "设备验收合格后质量保证期为18个月。质保期内设备存在质量缺陷，我方负责免费修改和改正。"},
+            {"type": "p", "text": "【可选补充（待经办决定，不拟额外承诺可删）：延长质保期。】"},
+        ])
+    else:
+        blocks.extend([{"type": "p", "text": "致采购人：关于本项目，我公司郑重承诺如下。"},
+                       {"type": "p", "text": "【具体承诺内容由经办编制】"}, {"type": "p", "text": "特此承诺。"}])
+    blocks.extend([{"type": "p", "text": "响应人（盖单位章）：______"},
+                   {"type": "p", "text": "法定代表人或授权代表（签字）：____ 日期：____年__月__日"}])
+    docs["bid"].append(("promise", blocks))
+    review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
+    assert review["passed"] is has_draft
+    assert [(f["rule"], f["severity"], f["key"]) for f in review["findings"]] == (
+        [] if has_draft else [("empty_shell_mandatory_self_draft", "mandatory_submission", "promise")])
+
+
+@pytest.mark.parametrize(("response", "blocked"), [
+    ("质保期等未在原件明确。", True),
+    ("质保期故障响应时限未在原件明确。", False),
+    ("质量保证期为18个月，额外延保期限未在合同明确。", False),
+])
+def test_commitment_denial_matches_the_specific_sourced_clause(equipment_tender, response, blocked):
+    docs = _equipment_bid()
+    docs["issues"][0][1].append({"type": "table", "rows": [
+        ["事项", "依据"], ["质量保证期：验收合格后18个月", "合同物理第3页"],
+    ]})
+    docs["bid"].append(("warranty", [
+        {"type": "heading", "text": "售后服务承诺"}, {"type": "p", "text": "（格式自拟）"},
+        {"type": "p", "text": "设备成果出现质量缺陷时，我方负责免费修改和改正，按合同约定承担相关费用。"},
+        {"type": "p", "text": response},
+    ]))
+    review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
+    assert review["passed"] is not blocked
+    if blocked:
+        finding, = review["findings"]
+        assert (finding["rule"], finding["severity"], finding["key"]) == (
+            "checklist_vs_bid_clause_contradiction", "mandatory_submission", "warranty")
+        assert "3" in finding["issue"] and "18个月" in finding["issue"].replace(" ", "")
+
+
+def test_optional_declaration_fixed_form_and_technical_placeholder_remain_valid(semi_env, monkeypatch):
+    monkeypatch.setattr(knowledge._knowledge(), "_page_texts", [
+        "可持续服务承诺书（格式自拟，如适用）\n保密承诺函（按以下格式，固定全文不得修改）",
+    ])
+    docs = _equipment_bid()
+    docs["bid"].append(("declarations", [
+        {"type": "heading", "text": "可持续服务承诺书"}, {"type": "p", "text": "（格式自拟，如适用）"},
+        {"type": "p", "text": "【待经办确认适用性】"}, {"type": "heading", "text": "保密承诺函"},
+        {"type": "p", "text": "我方依本合同保守所接触的技术资料及商业秘密。"},
+    ]))
+    assert guardrail.verify_semi_finished(None, docs, semi_env[2], "供应链服务")["passed"]
+
+
+def test_checklist_only_clause_links_to_its_source_without_inventing_a_page(semi_env):
+    docs = _equipment_bid()
+    docs["issues"] = [("todo", [{"type": "table", "rows": [
+        ["待核条款", "经办事项"], ["服务期限为三年", "与合同核对起算日期"],
+    ]}])]
+    docs["bid"].append(("response", [{"type": "heading", "text": "商务条款响应"},
+                                      {"type": "p", "text": "服务期限未在原件规定。"}]))
+    finding, = guardrail.verify_semi_finished(None, docs, semi_env[2], "数据运维")["findings"]
+    assert finding["rule"] == "checklist_vs_bid_clause_contradiction"
+    assert "待办" in finding["issue"] and "三年" in finding["issue"] and "物理第" not in finding["issue"]
+
+
+def test_publish_returns_both_severities_and_clears_after_revision(equipment_tender, semi_env):
+    docs = _equipment_bid()
+    for role, chapters in docs.items():
+        for order, (key, blocks) in enumerate(chapters, 1):
+            if key != "technical_index":
+                _dwrite(role, key, blocks, order)
+    promise = [{"type": "heading", "text": "履约承诺书"}, {"type": "p", "text": "（格式自拟）"},
+               {"type": "p", "text": "【具体内容待编】"}, {"type": "p", "text": "授权代表（签字）：______"}]
+    _dwrite("bid", "promise", promise, 6)
+    with pytest.raises(ValueError, match="核验未通过"):
+        draft.call("draft_publish", {"project_title": "设备供货"})
+    receipt, = (semi_env[2] / "claim-receipts").glob("*.json")
+    details = json.loads(draft.call("draft_review_findings", {"review_id": receipt.stem})[0]["text"])
+    assert {(f["rule"], f["severity"]) for f in details["findings"]} == {
+        ("missing_evaluation_index_table", "review_navigation"),
+        ("empty_shell_mandatory_self_draft", "mandatory_submission"),
+    }
+    _dwrite("bid", "technical_index", docs["bid"][2][1], 3)
+    promise[2] = {"type": "p", "text": "本项目设备质保期间存在质量缺陷，我方按合同约定负责免费修改和改正。"}
+    _dwrite("bid", "promise", promise, 6, expected_revision=1)
+    published = json.loads(draft.call("draft_publish", {"project_title": "设备供货"})[0]["text"])
+    assert published["version"] and (semi_env[2] / "releases" / published["version"] / "receipt.json").is_file()
 
 
 def test_package_index_distinguishes_contract_stamp_from_acceptance_and_cross_links_pm(semi_env):
