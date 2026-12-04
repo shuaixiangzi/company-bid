@@ -337,7 +337,10 @@ def _material_view(row, *, detail=False):
                                        "relative_path", "group_ids", "source_provenance")
                                       if key in provenance}
         result["ingest_trace_id"] = row["ingest_trace_id"]
-    result["verification_status"] = "pending_review"
+    provenance = row.get("source_metadata") or {}
+    result["verification_status"] = (provenance.get("verification_status", "auto_indexed")
+                                     if provenance.get("basis") == "archive_assistant_intake"
+                                     else "pending_review")
     return result
 
 
@@ -696,28 +699,33 @@ class Library:
                 if previous["status"] == request.status and request.source_note is None:
                     updated.append(_material_view(previous))
                     continue
-                values = {key: previous[key] for key in MaterialWrite.model_fields if key in previous}
-                values["status"] = request.status
-                values = MaterialWrite.model_validate(values)
-                version = previous["version"] + 1
-                provenance = dict(previous["source_metadata"])
-                if request.source_note is not None:
-                    provenance["note"] = request.source_note
-                self._insert_material(connection, actor_id, item.material_id, version, previous["artifact_id"], values,
-                                      previous["filename"], previous["format"], provenance)
-                if previous["ingest_status"] == "succeeded":
-                    connection.execute(
-                        """INSERT INTO material_ingest_jobs
-                           (ingest_id, material_id, material_version, requested_by, status, reader_version, trace_id,
-                            finished_at, reused_from_ingest_id, result_artifact_id)
-                           SELECT %s, material_id, %s, %s, status, reader_version, trace_id,
-                                  clock_timestamp(), ingest_id, result_artifact_id
-                           FROM material_ingest_jobs WHERE ingest_id = %s""",
-                        (uuid4().hex, version, actor_id, previous["ingest_id"]),
-                    )
+                version = self._append_status_version(connection, actor_id, previous, request.status,
+                                                      source_note=request.source_note)
                 updated.append(_material_view(self._material(connection, item.material_id, version)))
             self.db._audit(connection, "company.material_batch_status_changed", actor_id=actor_id)
             return {"updated_count": len(updated), "materials": updated}
+
+    def _append_status_version(self, connection, actor_id, previous, status, *, source_note=None):
+        values = {key: previous[key] for key in MaterialWrite.model_fields if key in previous}
+        values["status"] = status
+        values = MaterialWrite.model_validate(values)
+        version = previous["version"] + 1
+        provenance = dict(previous["source_metadata"])
+        if source_note is not None:
+            provenance["note"] = source_note
+        self._insert_material(connection, actor_id, previous["material_id"], version, previous["artifact_id"], values,
+                              previous["filename"], previous["format"], provenance)
+        if previous["ingest_status"] == "succeeded":
+            connection.execute(
+                """INSERT INTO material_ingest_jobs
+                   (ingest_id, material_id, material_version, requested_by, status, reader_version, trace_id,
+                    finished_at, reused_from_ingest_id, result_artifact_id)
+                   SELECT %s, material_id, %s, %s, status, reader_version, trace_id,
+                          clock_timestamp(), ingest_id, result_artifact_id
+                   FROM material_ingest_jobs WHERE ingest_id = %s""",
+                (uuid4().hex, version, actor_id, previous["ingest_id"]),
+            )
+        return version
 
     def queue_ingest(self, actor_id, material_id, version=None):
         with self.db._transaction() as connection:

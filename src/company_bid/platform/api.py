@@ -290,12 +290,18 @@ class _BoundedRequestBody:
             await self._app(scope, receive, send)
             return
         size = 0
+        limit = _MAX_REQUEST_SIZE
+        if scope["method"] == "POST":
+            if scope["path"] in {"/company/assistant/intake/sessions", "/company/assistant/export/inspect-template"}:
+                limit = 121 * 1024 * 1024
+            elif re.fullmatch(r"/company/assistant/intake/sessions/[^/]+/commit", scope["path"]):
+                limit = 2 * 1024 * 1024
 
         async def bounded_receive():
             nonlocal size
             message = await receive()
             size += len(message.get("body", b""))
-            if size > _MAX_REQUEST_SIZE:
+            if size > limit:
                 raise HTTPException(413)
             return message
 
@@ -324,6 +330,11 @@ def create_app(
     verifier = PasswordVerifier()
     login_gate = LoginGate()
 
+    def active_session_user(request: Request) -> dict | None:
+        user_id = signer.identify(request.cookies.get(cookie_name))
+        user = db.get_user(user_id.hex) if user_id is not None else None
+        return user if user is not None and user["active"] else None
+
     @asynccontextmanager
     async def lifespan(_app):
         yield
@@ -341,6 +352,11 @@ def create_app(
 
         async def handle() -> Response:
             try:
+                if request.url.path.startswith("/company/assistant/"):
+                    actor = await run_in_threadpool(active_session_user, request)
+                    if actor is None:
+                        return _problem(401)
+                    request.state.assistant_actor = actor
                 if not _origin_allowed(request):
                     return _problem(403)
                 return await call_next(request)
@@ -402,11 +418,12 @@ def create_app(
         return _problem(error.status_code if error.status_code in _ERRORS else 500)
 
     def current_user(request: Request) -> dict:
-        user_id = signer.identify(request.cookies.get(cookie_name))
-        user = db.get_user(user_id.hex) if user_id is not None else None
-        if user is None or not user["active"]:
+        actor = getattr(request.state, "assistant_actor", None)
+        if actor is None:
+            actor = active_session_user(request)
+        if actor is None:
             raise HTTPException(401)
-        return user
+        return actor
 
     def administrator(actor: dict = Depends(current_user)) -> dict:
         if actor["role"] != "superadmin":

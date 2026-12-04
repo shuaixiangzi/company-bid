@@ -45,6 +45,17 @@ class IngestRequest(BaseModel):
 
 
 def install_library_routes(app: FastAPI, library: Library, current_user):
+    from .archive_assistant_export import install_export_routes
+    from .archive_assistant_intake import install_intake_routes
+    from .archive_assistant_provider import ArchiveAssistantError
+
+    @app.exception_handler(ArchiveAssistantError)
+    async def assistant_error(_, exc: ArchiveAssistantError):
+        return JSONResponse({"detail": exc.code, "error": {"code": exc.code, "message": exc.message}},
+                            status_code=exc.status)
+
+    install_intake_routes(app, library, current_user)
+    install_export_routes(app, library, current_user)
     router = APIRouter()
 
     @app.exception_handler(LibraryProblem)

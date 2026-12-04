@@ -27,6 +27,7 @@ import {
   validityBadge,
 } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
+import ArchiveAssistantPanel from '@/components/ArchiveAssistantPanel.vue';
 
 const { isSuperadmin } = useAuth();
 const toast = useToast();
@@ -34,6 +35,7 @@ const toast = useToast();
 const activeTab = ref<'materials' | 'profile'>('materials');
 const loading = ref(true);
 const loadError = ref('');
+const showArchiveAssistant = ref(false);
 
 // Company profile state
 const profile = ref<CompanyProfile>({ revision: 0, fields: {}, sources: {} });
@@ -626,6 +628,14 @@ function openPreview(item: {
   previewTarget.value = item;
 }
 
+async function openAssistantPreview(materialId: string) {
+  try {
+    openPreview(await api.getMaterial(materialId));
+  } catch (err) {
+    toast.error('获取原件预览失败', err instanceof ApiError ? err.message : '请稍后重试。');
+  }
+}
+
 function openDetailFromPreview() {
   if (!previewTarget.value) return;
   const id = previewTarget.value.material_id;
@@ -633,11 +643,11 @@ function openDetailFromPreview() {
   void openDetail(id);
 }
 
-async function openDetail(materialId: string) {
+async function openDetail(materialId: string, previewPdf = false) {
   detailLoading.value = true;
   detailError.value = '';
   newVersionFile.value = null;
-  showDetailPdfPreview.value = false;
+  showDetailPdfPreview.value = previewPdf;
   try {
     const detail = await api.getMaterial(materialId);
     selectedDetail.value = detail;
@@ -810,6 +820,16 @@ onMounted(loadAll);
         </p>
       </div>
       <div class="header-actions">
+        <button
+          type="button"
+          class="btn btn-primary"
+          aria-controls="archive-assistant"
+          :aria-expanded="showArchiveAssistant"
+          @click="showArchiveAssistant = !showArchiveAssistant"
+        >
+          <Icon name="library" :size="15" />
+          <span>档案智能助手</span>
+        </button>
         <button type="button" class="btn btn-secondary" @click="loadAll" :disabled="loading">
           <Icon name="refresh" :size="15" />
           <span>刷新</span>
@@ -817,7 +837,7 @@ onMounted(loadAll);
         <button
           v-if="isSuperadmin"
           type="button"
-          class="btn btn-primary"
+          class="btn btn-secondary"
           data-testid="upload-material-btn"
           @click="openUploadModal()"
         >
@@ -826,6 +846,13 @@ onMounted(loadAll);
         </button>
       </div>
     </div>
+
+    <ArchiveAssistantPanel
+      v-show="showArchiveAssistant"
+      @committed="loadAll"
+      @open-material="openDetail($event, true)"
+      @open-preview="openAssistantPreview"
+    />
 
     <div v-if="loadError" class="banner banner-danger">
       <Icon name="alert" :size="16" />
@@ -1824,7 +1851,7 @@ onMounted(loadAll);
             >
               编辑详情
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" @click="previewTarget = null">
+            <button type="button" class="btn btn-ghost btn-sm" aria-label="关闭" @click="previewTarget = null">
               <Icon name="x" :size="16" />
             </button>
           </div>
@@ -1876,7 +1903,7 @@ onMounted(loadAll);
               <Icon name="download" :size="14" />
               <span>下载原件</span>
             </a>
-            <button type="button" class="btn btn-ghost btn-sm" @click="selectedDetail = null">
+            <button type="button" class="btn btn-ghost btn-sm" aria-label="关闭" @click="selectedDetail = null">
               <Icon name="x" :size="16" />
             </button>
           </div>

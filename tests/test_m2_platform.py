@@ -188,6 +188,53 @@ def test_postgresql_migrations_and_connection_guard(platform):
         assert connection.execute("SHOW server_version").fetchone()["server_version"]
 
 
+def test_archive_intake_audit_provenance_upgrades_009_history(tmp_path, monkeypatch):
+    dsn = os.environ.get("COMPANY_BID_M2_TEST_DSN")
+    if not dsn:
+        pytest.skip("Set COMPANY_BID_M2_TEST_DSN to an isolated M2 test database")
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+    from company_bid.platform import db as database_module
+
+    assert database_module.Database(dsn).database_name.startswith("company_bid_m2_test")
+    name = "company_bid_m2_test_audit_" + uuid4().hex
+    identifier = sql.Identifier(name)
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute(sql.SQL("CREATE DATABASE {}").format(identifier))
+    try:
+        db = database_module.Database(make_conninfo(dsn, dbname=name))
+        legacy_package = tmp_path / "platform-through-009"
+        legacy_migrations = legacy_package / "migrations"
+        legacy_migrations.mkdir(parents=True)
+        current_migrations = database_module.files(database_module.__package__).joinpath("migrations")
+        for source in current_migrations.iterdir():
+            if source.name.endswith(".sql") and source.name[:3].isdigit() and int(source.name[:3]) <= 9:
+                (legacy_migrations / source.name).write_bytes(source.read_bytes())
+        with monkeypatch.context() as previous:
+            previous.setattr(database_module, "files", lambda _: legacy_package)
+            db.migrate()
+        actor = db.create_user("before_provenance", "not-used-for-login")["user_id"]
+        with db._transaction() as connection:
+            db._audit(connection, "company.assistant.intake_commit", actor_id=actor)
+            historical = connection.execute("SELECT * FROM audit_events").fetchone()
+            applied = connection.execute("SELECT version, sha256 FROM schema_migrations ORDER BY version").fetchall()
+            assert len(applied) == 9 and "provenance" not in historical
+
+        db.migrate()
+        db.migrate()
+        with db._transaction() as connection:
+            assert connection.execute("SELECT * FROM audit_events").fetchone() == {**historical, "provenance": None}
+            upgraded = connection.execute("SELECT version, sha256 FROM schema_migrations ORDER BY version").fetchall()
+            assert upgraded[:-1] == applied
+            assert upgraded[-1]["version"] == "010_archive_assistant_audit_provenance.sql"
+            db._audit(connection, "company.material_version_added", actor_id=actor)
+            assert connection.execute("SELECT provenance FROM audit_events WHERE action = 'company.material_version_added'").fetchone()["provenance"] is None
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            connection.execute(sql.SQL("DROP DATABASE {}").format(identifier))
+
+
 def test_process_crash_recovers_n3_and_reuses_committed_unit(web):
     from company_bid.platform.engine import Engine
 

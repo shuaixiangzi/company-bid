@@ -23,16 +23,17 @@ def group_id(category: str, key: str) -> str:
     return f"library-group-{category}-{key}"
 
 
-def archive_documents(rows):
-    """Map current or already-frozen M3 image rows to one package per group."""
+def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outside_validity=False):
+    """Map supported current or frozen library rows to one package per group."""
     today = datetime.now(_COMPANY_TIMEZONE).date()
     grouped = defaultdict(list)
     for row in rows:
         selection = row["selection"] or {}
-        if (row["category"] == "technical_reference" or row["format"] not in {"png", "jpeg"}
+        outside_validity = ((row["valid_from"] and row["valid_from"] > today)
+                            or (row["valid_through"] and row["valid_through"] < today))
+        if (row["category"] == "technical_reference" or row["format"] not in formats
                 or selection.get("crop_box_normalized") or selection.get("rotate_clockwise")
-                or row["valid_from"] and row["valid_from"] > today
-                or row["valid_through"] and row["valid_through"] < today):
+                or outside_validity and not include_outside_validity):
             continue
         identity = f"{row['material_id']}-{row['version']}"
         gid = group_id(row["category"], row["group_key"]) if row["group_key"] else f"library-image-{identity}"
@@ -41,7 +42,7 @@ def archive_documents(rows):
     for gid, members in sorted(grouped.items()):
         members.sort(key=lambda row: (row["name"], f"{row['material_id']}-{row['version']}"))
         first = members[0]
-        if len(members) == 1 and first["source_metadata"].get("basis") != "bulk_archive_ingest":
+        if len(members) == 1 and first["source_metadata"].get("basis") not in {"bulk_archive_ingest", "archive_assistant_intake"}:
             gid = f"library-image-{first['material_id']}-{first['version']}"
         title = first["group_title"] or first["name"]
         if first["category"] == "business_license":

@@ -1,4 +1,11 @@
 import type {
+  ArchiveExportRequest,
+  ArchiveExportTemplate,
+  ArchiveIntakeAnalysis,
+  ArchiveIntakeGroupInput,
+  ArchiveIntakeReceipt,
+  ArchiveIntakeSession,
+  ArchiveSearchResult,
   AuthUser,
   BatchMaterialStatusResponse,
   CompanyArchiveSummary,
@@ -120,11 +127,11 @@ async function parseError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, code, message);
 }
 
-async function request<T>(
+async function requestResponse(
   path: string,
   options: RequestInit = {},
   { suppressAuthRedirect = false } = {},
-): Promise<T> {
+): Promise<Response> {
   const headers = new Headers(options.headers);
   if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -141,6 +148,11 @@ async function request<T>(
     }
     throw error;
   }
+  return response;
+}
+
+async function request<T>(path: string, options: RequestInit = {}, config = {}): Promise<T> {
+  const response = await requestResponse(path, options, config);
   if (response.status === 204) {
     return undefined as T;
   }
@@ -150,6 +162,22 @@ async function request<T>(
   }
   return (await response.text()) as unknown as T;
 }
+
+function downloadName(response: Response): string {
+  const disposition = response.headers.get('content-disposition') || '';
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  let filename = /filename="([^"]+)"/i.exec(disposition)?.[1] || '公司档案汇总.docx';
+  if (encoded) {
+    try {
+      filename = decodeURIComponent(encoded);
+    } catch {
+      // The plain filename remains usable if its encoded counterpart is malformed.
+    }
+  }
+  return filename.replace(/[\\/]/g, '_');
+}
+
+const assistantPath = '/company/assistant';
 
 export const api = {
   // Auth
@@ -241,6 +269,46 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(version ? { version } : {}),
     });
+  },
+
+  createArchiveIntake(files: File[], instruction: string): Promise<ArchiveIntakeSession> {
+    const form = new FormData();
+    for (const file of files) form.append('files', file, file.name);
+    if (instruction) form.append('instruction', instruction);
+    return request<ArchiveIntakeSession>(`${assistantPath}/intake/sessions`, { method: 'POST', body: form });
+  },
+  analyzeArchiveIntake(
+    sessionId: string,
+    payload: { confirm_ocr: boolean; instruction: string | null },
+  ): Promise<ArchiveIntakeAnalysis> {
+    return request<ArchiveIntakeAnalysis>(`${assistantPath}/intake/sessions/${encodeURIComponent(sessionId)}/analyze`, {
+      method: 'POST', body: JSON.stringify(payload),
+    });
+  },
+  commitArchiveIntake(
+    sessionId: string,
+    payload: { mark_human_verified: boolean; groups: ArchiveIntakeGroupInput[] },
+  ): Promise<ArchiveIntakeReceipt> {
+    return request<ArchiveIntakeReceipt>(`${assistantPath}/intake/sessions/${encodeURIComponent(sessionId)}/commit`, {
+      method: 'POST', body: JSON.stringify(payload),
+    });
+  },
+  searchArchive(query: string): Promise<ArchiveSearchResult> {
+    return request<ArchiveSearchResult>(`${assistantPath}/search`, {
+      method: 'POST', body: JSON.stringify({ query }),
+    });
+  },
+  inspectArchiveTemplate(file: File, groupKeys: string[]): Promise<ArchiveExportTemplate> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    form.append('group_keys', JSON.stringify(groupKeys));
+    return request<ArchiveExportTemplate>(`${assistantPath}/export/inspect-template`, { method: 'POST', body: form });
+  },
+  async exportArchiveWord(payload: ArchiveExportRequest): Promise<{ blob: Blob; filename: string }> {
+    const response = await requestResponse(`${assistantPath}/export/docx`, {
+      method: 'POST', body: JSON.stringify(payload),
+    });
+    return { blob: await response.blob(), filename: downloadName(response) };
   },
 
   // Projects & inputs

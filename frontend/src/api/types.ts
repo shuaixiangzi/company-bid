@@ -140,6 +140,153 @@ export interface MaterialDetail extends MaterialSummary {
   candidate_fields?: Array<Record<string, unknown>>;
 }
 
+export type ArchiveIntakeOcrStatus = 'native' | 'cached' | 'pending' | 'simulated' | 'recognized' | 'failed';
+export type ArchiveIntakeAction = 'append_existing' | 'create_new';
+
+export interface ArchiveIntakePage {
+  page_id: string;
+  filename: string;
+  preview_url: string;
+  ocr_status: ArchiveIntakeOcrStatus;
+  physical_page: number;
+  relative_path: string;
+}
+
+export interface ArchiveIntakeSession {
+  session_id: string;
+  total_files: number;
+  total_pages: number;
+  native_pages: number;
+  cached_ocr_pages: number;
+  pending_ocr_pages: number;
+  estimated_ocr_cny: string;
+  requires_ocr_confirmation: boolean;
+  message: string;
+  pages: ArchiveIntakePage[];
+}
+
+export interface ArchiveIntakeGroupTarget {
+  group_key: string;
+  group_title: string;
+  category: MaterialCategory;
+}
+
+export interface ArchiveIntakeItemInput {
+  page_id: string;
+  include: boolean;
+  name: string;
+  page_role: string;
+  structured_facts: Record<string, StructuredFactValue | null>;
+  valid_from: string | null;
+  valid_through: string | null;
+}
+
+export interface ArchiveIntakeItem extends ArchiveIntakeItemInput {
+  filename: string;
+  preview_url: string;
+  ocr_status: ArchiveIntakeOcrStatus;
+  ocr_error_code?: string | null;
+}
+
+export interface ArchiveIntakeGroupInput {
+  draft_group_id: string;
+  action: ArchiveIntakeAction;
+  target_group_key: string | null;
+  group_title: string;
+  category: MaterialCategory;
+  deactivate_material_ids: string[];
+  items: ArchiveIntakeItemInput[];
+}
+
+export interface ArchiveIntakeGroup extends Omit<ArchiveIntakeGroupInput, 'deactivate_material_ids' | 'items'> {
+  suggested_deactivate_material_ids: Array<{ material_id: string; name: string }>;
+  warnings: string[];
+  items: ArchiveIntakeItem[];
+}
+
+export interface ArchiveIntakeAnalysis {
+  session_id: string;
+  existing_groups: ArchiveIntakeGroupTarget[];
+  fact_labels: Record<string, string>;
+  page_roles: string[];
+  ocr_summary: {
+    ocr_calls: number;
+    ocr_cache_hits: number;
+    ocr_failed_pages: number;
+    estimated_ocr_cny: string;
+  };
+  groups: ArchiveIntakeGroup[];
+}
+
+export interface ArchiveIntakeReceipt {
+  created_count: number;
+  reused_count: number;
+  deactivated_count: number;
+  group_keys: string[];
+  archive_summary: CompanyArchiveSummary;
+}
+
+export type ArchiveSearchFlag = 'has_contract_stamp' | 'has_invoice' | 'has_acceptance' |
+  'has_award_notice' | 'has_social_security' | 'has_labor_contract';
+
+export interface ArchiveSearchPlan {
+  categories: MaterialCategory[];
+  keywords: string[];
+  year_from: number | null;
+  year_to: number | null;
+  require_flags: ArchiveSearchFlag[];
+  sort_by: 'relevance' | 'year_desc' | 'amount_desc' | 'title_asc';
+  target_count: number | null;
+}
+
+export interface ArchiveSearchMatch {
+  group_id: string;
+  group_key: string;
+  category: MaterialCategory;
+  title: string;
+  match_reason: string;
+  facts: Record<string, StructuredFactValue>;
+  page_roles: Record<string, boolean>;
+  known_gaps: string[];
+  materials: Array<{ material_id: string; name: string; page_role: string; format: string; file_url: string }>;
+}
+
+export interface ArchiveSearchResult {
+  interpreted_plan: ArchiveSearchPlan;
+  total_matched: number;
+  matches: ArchiveSearchMatch[];
+}
+
+export type ArchiveExportField = 'seq' | 'title' | 'owner' | 'amount' | 'sign_year' | 'sign_date' |
+  'service_scope' | 'person_name' | 'certificate' | 'certificate_level' | 'certificate_no' | 'issuing_authority' |
+  'social_security' | 'audit_year' | 'audit_firm' | 'valid_through' | 'missing_gaps' | 'blank_pending';
+
+export interface ArchiveExportTable {
+  table_index: number;
+  headers: string[];
+  row_count: number;
+  column_count: number;
+  sample_rows: string[][];
+}
+
+export interface ArchiveExportTemplate {
+  template_id: string;
+  filename: string;
+  tables: ArchiveExportTable[];
+  column_mappings: Array<{ table_index: number; fields: ArchiveExportField[] }>;
+}
+
+export interface ArchiveExportRequest {
+  title: string;
+  group_keys: string[];
+  mode: 'default' | 'template';
+  template_id: string | null;
+  table_index: number;
+  column_mappings: ArchiveExportField[] | null;
+  attachment_mode: 'none' | 'key_pages' | 'all_pages';
+  include_gap_note: boolean;
+}
+
 export interface ProjectSummary {
   project_id: string;
   owner_user_id: string;
