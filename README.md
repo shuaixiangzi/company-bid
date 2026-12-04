@@ -27,6 +27,8 @@ N2 也会从原生资格章节和人员评分表列出逐项核对清单，保�
 
 公司档案中心和对话式档案助手分别位于 `/app/company` 与 `/app/company/assistant`。成员与超管共享公司已启用资料，各自保有对话、上传原件、草案及导出件。侧栏顶部按钮可收起导航，浏览器会记住宽度。
 
+档案助手每批可免费预检合计最多 500 页。已上传的标书可在原对话中要求重新预检；扫描页先显示 OCR 报价，确认后开始识别。
+
 档案助手沿用平台 PostgreSQL 与受控文件根目录，启动前运行现有数据库迁移至 `011_archive_assistant_chat.sql`。设置 `COMPANY_BID_PLATFORM_BACKEND=offline` 可离线使用确定性驱动。官网模式使用 `deepseek`、钉版 Harness 及既有 `COMPANY_BID_SEMI_FINISHED_NODE`、`COMPANY_BID_SEMI_FINISHED_DSH_CLI`、`COMPANY_BID_SEMI_FINISHED_KEY_FILE` 配置。用 `COMPANY_BID_ASSISTANT_MAX_USD` 设置模型与 OCR 的共享美元上限。识别和入库分两次确认。重启后从历史对话续聊，受控会话和账本随平台存储保留。
 
 ## 阅读顺序

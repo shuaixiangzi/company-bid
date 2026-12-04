@@ -2,11 +2,13 @@
 
 from hashlib import sha256
 from io import BytesIO
+from types import SimpleNamespace
 from uuid import uuid4
 
 from PIL import Image
 import pytest
 
+from company_bid.platform import archive_assistant_tools as archive_tools
 from company_bid.platform.archive_assistant_chat_store import ChatStore
 from company_bid.platform.archive_assistant_chat_intake import commit_groups
 from company_bid.platform.archive_assistant_intake import Analyze, analyze_session
@@ -43,6 +45,36 @@ def test_mcp_allowlist_and_question_binding():
     answer = {"answers": [{"id": "q2", "selected": ["确认写入档案库"]}]}
     assert "commit_approval" not in approve_question({**reviewed, "draft_revision": "version-2"}, approval, answer)
     assert approve_question(reviewed, approval, answer)["commit_approval"] == ["batch", "version-1"]
+
+
+@pytest.mark.parametrize("page_count", [60, 61, 500])
+def test_preflight_tool_compacts_large_quote_without_changing_card(monkeypatch, page_count):
+    pages = [{"page_id": f"page-{index}", "preview_url": f"/preview/page-{index}"}
+             for index in range(page_count)]
+    duplicates = [{"page_id": "page-0", "material_id": "material-a", "basis": "sha256"},
+                  {"page_id": "page-0", "material_id": "material-b", "basis": "title"},
+                  {"page_id": "page-1", "material_id": "material-c", "basis": "title"}]
+    quote = {"session_id": "batch", "total_files": 1, "total_pages": page_count, "native_pages": page_count - 10,
+             "cached_ocr_pages": 3, "pending_ocr_pages": 7, "estimated_ocr_cny": "0.0105",
+             "requires_ocr_confirmation": True, "message": "发现 7 页扫描页，预计 OCR 费用约 ¥0.02，点确认开始识别",
+             "pages": pages, "duplicates": duplicates}
+    cards = []
+    context = archive_tools.Context(None, SimpleNamespace(upsert_card=lambda _, __, card: cards.append(card)), None,
+                                    {"state_json": {"ocr_quote": quote}})
+    monkeypatch.setattr(archive_tools.intake, "inspect", lambda ctx, ids: quote)
+
+    result = archive_tools._run(context, "intake_inspect_uploads", SimpleNamespace(attachment_ids=[]))
+
+    assert cards == [{"kind": "ocr_quote", "card_id": "quote-batch", "payload": quote, "resolved": False}]
+    assert len(cards[0]["payload"]["pages"]) == page_count
+    assert len(cards[0]["payload"]["duplicates"]) == 3
+    if page_count == 60:
+        assert result == quote
+    else:
+        assert result == {**{key: value for key, value in quote.items() if key not in {"pages", "duplicates"}},
+                          "quote_resolved": False, "page_details_in_card": True,
+                          "duplicate_summary": {"page_count": 2, "candidate_count": 3,
+                                                "candidates_by_basis": {"sha256": 1, "title": 2}}}
 
 
 def test_private_tools_quote_revision_and_transactional_commit(archive_db, monkeypatch):

@@ -14,6 +14,7 @@ import pytest
 
 from company_bid.platform.api import create_app
 from company_bid.platform.archive_assistant_intake import PREFIX, _session_operation
+from company_bid.platform.archive_assistant_intake_sources import MAX_PAGES
 from company_bid.platform.auth import SESSION_COOKIE, SessionSigner
 from company_bid.platform.library_m3 import MaterialPatch, MaterialWrite
 from company_bid.platform.uploads import IncomingFile
@@ -211,7 +212,7 @@ def test_intake_zip_slip_rejected(intake, bad_name):
     assert response["detail"] == "upload_archive_unsafe"
 
 
-def test_intake_refuses_link_encrypted_pdf_and_excess_pages(intake):
+def test_intake_refuses_link_and_encrypted_pdf(intake):
     client = intake[3]
     link = ZipInfo("目录/链接.png")
     link.create_system = 3
@@ -223,12 +224,22 @@ def test_intake_refuses_link_encrypted_pdf_and_excess_pages(intake):
         writer.encrypt("password")
         writer.write(output)
         assert _upload(client, ("加密.pdf", output.getvalue()), status=422)["detail"] == "upload_encrypted"
+
+
+def test_intake_accepts_full_length_pdf_and_applies_limit_across_files(intake):
+    client = intake[3]
+    writer = PdfWriter()
+    for _ in range(MAX_PAGES):
+        writer.add_blank_page(width=80, height=120)
     with BytesIO() as output:
-        writer = PdfWriter()
-        for _ in range(61):
-            writer.add_blank_page(width=80, height=120)
         writer.write(output)
-        assert _upload(client, ("过多.pdf", output.getvalue()), status=413)["detail"] == "intake_page_limit"
+        document = ("整本.pdf", output.getvalue())
+    session = _upload(client, document)
+    assert session["total_pages"] == 500
+    assert [page["physical_page"] for page in session["pages"]] == list(range(1, 501))
+    assert not session["requires_ocr_confirmation"]
+    error = _upload(client, ("封面.png", _png("white")), document, status=413)
+    assert error["detail"] == "intake_page_limit"
 
 
 def test_intake_keeps_original_pdf_continuation_in_the_same_package(intake, tmp_path):

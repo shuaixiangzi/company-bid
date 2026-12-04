@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .archive_assistant_export import ArchiveField, GroupKey, SearchPlan
 from .archive_assistant_intake import Action, FactValue, MaterialCategory, OpaqueId, ShortText
+from .archive_assistant_intake_sources import MAX_PAGES, MAX_UPLOAD_FILES
 
 
 class Args(BaseModel):
@@ -33,7 +34,7 @@ class Selection(Args):
 
 
 class Uploads(Args):
-    attachment_ids: list[OpaqueId] = Field(default_factory=list, max_length=60)
+    attachment_ids: list[OpaqueId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES)
 
 
 class DraftPage(Args):
@@ -46,7 +47,7 @@ class DraftPage(Args):
 
 
 class DraftEdit(Args):
-    group_index: int = Field(0, ge=0, le=59)
+    group_index: int = Field(0, ge=0, lt=MAX_PAGES)
     group_title: ShortText | None = None
     category: MaterialCategory | None = None
     action: Action | None = None

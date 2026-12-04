@@ -22,6 +22,9 @@ from .archive_index import company_archive_summary
 from .library_m3 import _COMPANY_TIMEZONE
 
 
+_MAX_TOOL_QUOTE_PAGES = 60
+
+
 @dataclass
 class Context:
     library: object
@@ -247,6 +250,21 @@ def _quote_card(ctx):
                     bool(ctx.state.get("draft") or ctx.state.get("ocr_declined")))
 
 
+def _inspection_result(ctx):
+    quote = _quote_card(ctx)
+    if quote["total_pages"] <= _MAX_TOOL_QUOTE_PAGES:
+        return quote
+    duplicates = quote.get("duplicates", [])
+    return {**{key: quote[key] for key in ("session_id", "total_files", "total_pages", "native_pages",
+                                          "cached_ocr_pages", "pending_ocr_pages", "estimated_ocr_cny",
+                                          "requires_ocr_confirmation", "message")},
+            "quote_resolved": bool(ctx.state.get("draft") or ctx.state.get("ocr_declined")),
+            "page_details_in_card": True,
+            "duplicate_summary": {"page_count": len({item["page_id"] for item in duplicates}),
+                                  "candidate_count": len(duplicates),
+                                  "candidates_by_basis": dict(Counter(item["basis"] for item in duplicates))}}
+
+
 def _draft_card(ctx, result):
     _quote_card(ctx)
     ctx.card("intake_draft", result, "draft-" + result["session_id"], bool(ctx.state.get("intake_receipt")))
@@ -278,7 +296,7 @@ def _run(ctx, name, args):
             ctx.card("ocr_quote", previous_quote, "quote-" + sid, True)
             if previous_draft:
                 ctx.card("intake_draft", previous_draft, "draft-" + sid, True)
-        return _quote_card(ctx)
+        return _inspection_result(ctx)
     if name == "intake_run_ocr_and_draft":
         return _draft_card(ctx, intake.draft(ctx))
     if name == "intake_update_draft":

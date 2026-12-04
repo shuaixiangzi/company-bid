@@ -24,8 +24,10 @@ from .tender_ocr import _PDF_LOCK, pdf_page_reading, render_png
 from .uploads import CHUNK_BYTES, IncomingFile, LibraryProblem, _zip_structure, detect_type, safe_filename
 
 
-MAX_PAGES = 60
+MAX_PAGES = 500
+MAX_UPLOAD_FILES = 60
 MAX_ARCHIVE_BYTES = 120 * CHUNK_BYTES
+MAX_PREVIEW_BYTES = 1024 * 1024 * 1024
 FORMATS = frozenset({"pdf", "png", "jpeg"})
 SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg"}
 
@@ -34,7 +36,7 @@ class IntakeMultipart(MultiPartParser):
     """Keep multipart spills under the private session staging directory."""
 
     def __init__(self, request, directory, max_file_bytes, *, text_field="instruction", max_text_bytes=2000):
-        super().__init__(request.headers, self._bounded_stream(request), max_files=MAX_PAGES, max_fields=1,
+        super().__init__(request.headers, self._bounded_stream(request), max_files=MAX_UPLOAD_FILES, max_fields=1,
                          max_part_size=max_text_bytes)
         self.directory = directory
         self.text_field = text_field
@@ -241,7 +243,7 @@ def stage_sources(form, complete, directory, max_file_bytes):
             with closing(_render(source, format, MAX_PAGES - len(pages))) as renderings:
                 for physical_page, source_pages, native, needs_ocr, content in renderings:
                     preview_bytes += len(content)
-                    if preview_bytes > 2 * MAX_ARCHIVE_BYTES:
+                    if preview_bytes > MAX_PREVIEW_BYTES:
                         raise LibraryProblem("upload_too_large")
                     page_id = uuid4().hex
                     (previews / (page_id + ".png")).write_bytes(content)
