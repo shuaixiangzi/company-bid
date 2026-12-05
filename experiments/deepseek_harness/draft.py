@@ -607,7 +607,8 @@ def _flatten_form_fields(body, replacements=None, *, filled_cells=()):
         if len(keys) > 1:
             raise ValueError(f"replacements 对待办域 {ordinal} 同时指定了域名和序号")
         used.update(keys)
-        _write_form_field(anchor, replacements[next(iter(keys))] if keys else _FORM_PLACEHOLDER, todo=not keys)
+        display = replacements[next(iter(keys))] if keys else _FORM_PLACEHOLDER
+        _write_form_field(anchor, display, todo=TODO_MARKER_RE.fullmatch(display) is not None)
         remove.extend(node for node in item.cached if node.tag == qn("w:t"))
     if replacements.keys() - used:
         raise ValueError("replacements 指向不存在的待办域")

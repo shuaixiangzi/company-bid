@@ -108,6 +108,29 @@ def test_word_source_table_uses_exact_body_block_and_keeps_source_geometry(sourc
     assert main.read_bytes() == before
 
 
+def test_official_annex_with_signature_and_date_outside_grid_requires_issued_form(source_manifest, tmp_path):
+    _, manifest, _, main_block, annex_block = source_manifest
+    frozen = json.loads(manifest.read_bytes())
+    row = frozen["docx"][1]
+    original = Document(row["path"])
+    outside = ["投标人（电子签章）：________", "日期：____年__月__日"]
+    for paragraph in outside:
+        original.add_paragraph(paragraph)
+    original.save(row["path"])
+    row.update(sha256=sha256((tmp_path / row["title"]).read_bytes()).hexdigest(), parent_id="main")
+    manifest.write_text(json.dumps(frozen, ensure_ascii=False), encoding="utf-8")
+    form_blocks = [_source_table("main", main_block), _source_table("annex", annex_block)]
+    docs = {"bid": [("toc", [{"type": "toc"}]), ("forms", form_blocks)],
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]}
+    review = guardrail.verify_semi_finished(manifest, docs, tmp_path, "示例")
+    assert [(f["rule"], f["blocks"]) for f in review["findings"]] == [("missing_issued_form_signature", [2, 3])]
+    form_blocks[1] = {"type": "issued_form", "source_id": "annex"}
+    assert guardrail.verify_semi_finished(manifest, docs, tmp_path, "示例")["passed"]
+    target = tmp_path / "complete-issued-form.docx"
+    draft._render("bid", docs["bid"], target, "示例", names=draft.SEMI_FINISHED_NAMES)
+    assert all(text in [p.text for p in Document(target).paragraphs] for text in outside)
+
+
 @pytest.mark.parametrize("fill", [
     [[0, 0, "覆盖标签"]], [[0, 2, "合并占位"]], [[2, 1, "纵合并占位"]], [[50, 0, "越界"]],
     [[0, 1, "首个"], [0, 1, "重复"]], [[False, 1, "布尔坐标"]],

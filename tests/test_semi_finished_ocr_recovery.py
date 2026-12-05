@@ -362,6 +362,62 @@ def test_http_v5_discovers_both_v3_and_v4_origins_without_any_new_dispatch(recov
     ]
 
 
+@pytest.mark.parametrize("scanned_project", [1], indirect=True)
+@pytest.mark.parametrize("alternate", ["附件报价明细", ""])
+def test_http_recovers_empty_rich_purchase_and_never_rebuys_either_mode(recovery_http, monkeypatch, tmp_path, alternate):
+    from company_bid.platform import tender_ocr_recovery
+
+    case = recovery_http
+    path = tmp_path / "annex.pdf"
+    _scan_pdf(path, native=False, scans=2)
+    attachment = _http_upload(case.owner, case.project, "服务清单.pdf", path.read_bytes())
+    case.responses.extend(["主件为本次采购须知", ""])
+    authenticate = tender_ocr_recovery.authenticate_unread_attempt
+    with _historic_layout(monkeypatch, 4), monkeypatch.context() as older:
+        # The historic Worker captured and stopped at the failure without an alternate purpose.
+        older.setattr(tender_ocr_recovery, "authenticate_unread_attempt", lambda *_: None)
+        admitted = _http_start(case, attachment)
+        assert admitted.status_code == 201, admitted.text
+        old = admitted.json()["run_id"]
+        assert _execute(case, old)["error_code"] == _OCR_FAILED
+    assert tender_ocr_recovery.authenticate_unread_attempt is authenticate
+    prior = _ledger(case, old)
+    assert len(prior) == 2 and _validated_call(case, old, prior[1])["error_code"] == tender_ocr.TEXT_UNREADABLE
+    saved = case.db.state_ref(old)
+    freezes = _deterministic_sdk(monkeypatch)
+    case.responses.extend([alternate, "附件后页核对事项"])
+    admitted = _http_start(case, attachment)
+    assert admitted.status_code == 201, admitted.text
+    child = admitted.json()["run_id"]
+    detail = _execute(case, child)
+    assert detail["status"] == "succeeded", detail["error_code"]
+    assert detail["semi_finished_summary"]["ocr_calls"] == 2
+    calls = _ledger(case, child)
+    assert len(calls) == 2 and len({record["call_id"] for record in [*prior, *calls]}) == 4
+    request = case.engine.store.read_json(_capture_ref(case, child, "request-" + calls[0]["call_id"]))
+    assert request["purpose"] == tender_ocr.TEXT_PURPOSE and request["identity"]["page"] == 1
+    assert request["automatic_retry"] is request["local_fallback"] is False
+    assert [record["purpose"] for record in case.calls] == [tender_ocr.RICH_PURPOSE, tender_ocr.RICH_PURPOSE,
+                                                          tender_ocr.TEXT_PURPOSE, tender_ocr.RICH_PURPOSE]
+    assert all(record["estimated_upper_usd"] == tender_ocr.PAGE_RESERVE for record in calls)
+    _, pages = freezes[0]
+    text_pages = [page for page in pages if page.get("purpose") == tender_ocr.TEXT_PURPOSE]
+    if alternate:
+        assert [page["text"] for page in text_pages] == [alternate]
+    else:
+        assert not text_pages
+    assert any(page["text"] == "附件后页核对事项" for page in pages)
+
+    admitted = _http_start(case, attachment)
+    assert admitted.status_code == 201, admitted.text
+    warm = admitted.json()["run_id"]
+    detail = _execute(case, warm)
+    assert detail["status"] == "succeeded", detail["error_code"]
+    assert detail["semi_finished_summary"]["ocr_calls"] == 0 and _ledger(case, warm) == []
+    assert freezes[1][1] == pages and len(case.calls) == 4 and not case.responses
+    assert case.db.state_ref(old) == saved and _ledger(case, old) == prior
+
+
 @pytest.mark.parametrize("scanned_project", [2], indirect=True)
 @pytest.mark.parametrize("problem", ["foreign_project", "raw_mismatch", "missing_ledger", "missing_intent", "missing_cache"])
 def test_http_recovery_blocks_unsafe_origin_without_new_dispatch(recovery_http, monkeypatch, tmp_path, problem):

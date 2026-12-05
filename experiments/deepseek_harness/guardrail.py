@@ -7,12 +7,13 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v9"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v10"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|(?P<label>[^\[\]\r\n]+)\]\]")
-TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:][^】]{1,200}】")
+TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:](?=[^【】]*[^\s【】])[^【】]{1,200}】")
 TODO_CLEAR_NOTICE = "定稿前请在《投标文件》中 Ctrl+F 搜索 【待办-P 并逐项处理清理至 0 处（正文已自动红字黄底高亮）"
+_TODO_SEARCH_LITERAL = re.compile(r"Ctrl\s*\+\s*F\s*搜索\s*【待办-P(?=\s|$)", re.I)
 _MANUAL_TAG = re.compile(
     r"【(?:待(?:办|报价|补|填|编|定|核|签|决策|确认|经办|采购人|澄清)|技术正文待编|可选补充"
     r"|经办(?:提示|核对|据实|确认)|有\s*[/／]\s*无)[^【】]*(?:】|(?=【|$))"
@@ -21,12 +22,17 @@ _MANUAL_TAG = re.compile(
 
 def _check_todo_markers(docs, findings):
     counts = dict.fromkeys(("P0", "P1", "P2", "P3"), 0)
-    for _, key, loc, raw, _ in _iter_doc_texts({"bid": docs.get("bid", [])}):
+    for doc, key, loc, raw, _ in _iter_doc_texts(docs):
+        if doc not in {"bid", "issues"}:
+            continue
+        if doc == "issues":
+            raw = _TODO_SEARCH_LITERAL.sub("", raw)
         for tag in _MANUAL_TAG.finditer(raw):
             if valid := TODO_MARKER_RE.fullmatch(tag[0]):
-                counts[valid["priority"]] += 1
+                if doc == "bid":
+                    counts[valid["priority"]] += 1
             else:
-                findings.append({"doc": "bid", "key": key, "location": loc, "rule": "nonstandard_todo_marker",
+                findings.append({"doc": doc, "key": key, "location": loc, "rule": "nonstandard_todo_marker",
                                  "matched": tag[0], "issue": f"人工处理标签 {tag[0]} 缺少规范优先级或事项。",
                                  "action": "改用【待办-P0：事项】至【待办-P3：事项】，保留具体动作。"})
     issues = docs.get("issues", [])
@@ -939,6 +945,142 @@ def _docx_fill_context(ctx, loaded_knowledge):
         return ctx  # The native-form rule reports an invalid source or slot.
 
 
+_CREDIT_CLAIM = re.compile(
+    r"(?P<credit>信用(?:状况|情况|状态|记录)?\s*(?:(?:目前|总体|一直|持续|均|为|保持)\s*)*良好)"
+    r"|(?P<serious>(?:未(?:曾|被)?(?:列入|纳入)|不在|无)\s*[^，。；;!?！？\n]{0,10}?严重违法(?:企业)?失信(?:企业)?名单)"
+    r"|(?P<abnormal>(?:未(?:曾|被)?(?:列入|纳入)|不在|无)\s*[^，。；;!?！？\n]{0,10}?经营异常(?:名录|名单))"
+    r"|(?P<penalty>(?:无|没有|不存在|未(?:曾)?(?:受到?|发生|有))\s*(?:重大)?行政处罚(?:记录)?"
+    r"(?:\s*(?:或|及|与|和|、)\s*不良行为(?:记录)?)?)"
+    r"|(?P<misconduct>(?:无|没有|不存在|未(?:曾)?(?:发生|有))\s*不良行为(?:记录)?)"
+)
+_CREDIT_NONFACT = re.compile(r"待(?:核|查|确认|经办|签)|是否|能否|若|如果|"
+                             r"(?:应当|应|须|需|请)(?:(?:确保|核实|核对|确认|查询|证明)|(?:投标人|供应商|响应人|本公司))?\s*$")
+_CREDIT_SUBJECT_CONDITION = re.compile(r"^(?:内)?的(?:投标人|响应人|供应商|企业)(?:可|方|才能)")
+_CREDIT_QUERY_PROOF = re.compile(r"(?:信用|信(?:用中国|息公示系统)|失信).{0,18}(?:查询|公示|报告|截图|凭证|PDF)", re.I)
+_CURRENT_PROJECT_QUERY = re.compile(r"本次|本项目|本标(?:段)?|当期")
+_CHECKED_QUERY = re.compile(r"(?:已|经)(?:经办)?核[对验实]|核验(?:通过|确认)")
+_CREDIT_FORM_TITLE = re.compile(r"[\u4e00-\u9fff]{0,25}(?:声明函|声明书|承诺函|承诺书)")
+_CREDIT_TODO = re.compile(r"信用|信誉|失信|经营异常|行政处罚|不良行为|核签")
+
+
+def _credit_assertions(raw):
+    for clause in _QUAL_CLAUSE_BREAK.split(_norm(_visible_text(TODO_MARKER_RE.sub("", raw)))):
+        for match in _CREDIT_CLAIM.finditer(clause):
+            if (_CREDIT_NONFACT.search(clause[:match.start()])
+                    or _CREDIT_SUBJECT_CONDITION.match(clause[match.end():])):
+                continue
+            categories = {match.lastgroup}
+            if "penalty" in categories and "不良行为" in match[0]:
+                categories.add("misconduct")
+            yield categories, match[0], _compact(clause)
+
+
+def _supported_credit_claims(loaded, authorizations):
+    supported = set()
+    for entry in authorizations:
+        statement = _norm(entry["statement"])
+        if _CREDIT_QUERY_PROOF.search(statement) and _CURRENT_PROJECT_QUERY.search(statement) and _CHECKED_QUERY.search(statement):
+            for categories, _, _ in _credit_assertions(statement):
+                supported.update(categories)
+    for fact in getattr(loaded, "facts", ()):
+        value = fact.get("value")
+        if fact.get("status") != "verified_company_original" or not isinstance(value, str):
+            continue
+        text = _norm(f"{fact.get('label', '')} {value}")
+        if not _CURRENT_PROJECT_QUERY.search(text):
+            continue
+        evidence_id = fact.get("evidence_id")
+        original = loaded.evidence.get(evidence_id)
+        if (not original or fact.get("source_sha256") != original["sha256"]
+                or original["source_id"] not in fact.get("source_refs", ())
+                or not _CREDIT_QUERY_PROOF.search(_norm(f"{original.get('title', '')} {original.get('description', '')}"))):
+            continue
+        try:
+            loaded.evidence_image(evidence_id)
+        except (OSError, ValueError):
+            continue
+        for categories, _, _ in _credit_assertions(value):
+            supported.update(categories)
+    return supported
+
+
+def _credit_form_title(text):
+    label = _response_form_heading(text).strip("《》")
+    return label if _CREDIT_FORM_TITLE.fullmatch(label) else None
+
+
+def _credit_template_clauses(loaded):
+    pages = {}
+    for source_id, _, text in loaded.tender_pages():
+        pages.setdefault(source_id, []).extend(text.splitlines())
+    originals = list(pages.values())
+    originals.extend([re.sub(r"\.docx$", "", source.get("title", ""), flags=re.I),
+                      *(line for block in blocks for text in _docx_lines(block) for line in text.splitlines())]
+                     for _, source, blocks in _official_docx(loaded))
+    templates = {}
+    for lines in originals:
+        title, body = None, []
+        for line in lines:
+            if heading := _credit_form_title(line):
+                title, body = heading, []
+            elif title and _OUTSIDE_FORM_SLOT.search(_norm(line).strip()):
+                templates.setdefault(title, set()).update(clause for _, _, clause in _credit_assertions("".join(body)))
+                title = None
+            elif title:
+                body.append(line)
+                if len(body) > 40:
+                    title = None
+    return templates
+
+
+def _check_credit_claims(docs, loaded, authorizations, tender_compact, findings):
+    supported = _supported_credit_claims(loaded, authorizations)
+    bid = {"bid": docs.get("bid", [])}
+    generated = [(key, loc, ctx, claims) for _, key, loc, raw, ctx in _iter_doc_texts(bid)
+                 if (claims := [claim for claim in _credit_assertions(raw) if not claim[0] <= supported])]
+    issues = "\n".join(text for _, _, _, text, _ in _iter_doc_texts({"issues": docs.get("issues", [])}))
+    checklist = bool(_CREDIT_TODO.search(issues) and re.search(r"核[对实签验]|查[询验]|签章", issues))
+    pending_sections = {}
+    for key, blocks in bid["bid"]:
+        for index, block in enumerate(blocks):
+            if block["type"] not in {"heading", "title"} or not (title := _credit_form_title(block["text"])):
+                continue
+            start = index + 1
+            end = next((n for n in range(start, len(blocks)) if blocks[n]["type"] in {"heading", "title"}), len(blocks))
+            texts = [paragraph.get("text", "") for paragraph in blocks[start:end]]
+            if (checklist and any(_OUTSIDE_FORM_SLOT.search(_norm(text).strip()) for text in texts)
+                    and any(_CREDIT_TODO.search(todo[0]) for text in texts for todo in TODO_MARKER_RE.finditer(text))):
+                pending_sections.update({(key, f"block:{n + 1}"): title for n in range(start, end)})
+    templates = _credit_template_clauses(loaded) if loaded is not None and generated and pending_sections else {}
+    for key, loc, ctx, claims in generated:
+        exact = templates.get(pending_sections.get((key, loc)), ()) if ctx["type"] == "p" else ()
+        headers = ctx.get("headers", ())
+        col = ctx.get("col_index", 0) - 1
+        label = _compact(headers[col]) if 0 <= col < len(headers) else ""
+        source_standard = _EVALUATION_STANDARD.fullmatch(label) or label in {"招标要求", "采购要求", "招标原文", "资格要求"}
+        if matched := next((claim for _, claim, clause in claims if clause not in exact and not (
+                source_standard and clause in tender_compact and not re.search(r"本公司|我公司|我方|我司|本单位", clause))), None):
+            findings.append({"doc": "bid", "key": key, "location": loc, "rule": "unverified_current_credit",
+                             "matched": matched, "issue": f"本次缺少支持“{matched}”的当期信用查询凭证。",
+                             "action": "综述和响应说明改写为待核事项。招标声明函保留原文、签章槽及经办核签待办。"})
+
+    for key, blocks in bid["bid"]:
+        for index, block in enumerate(blocks):
+            if block["type"] != "issued_form":
+                continue
+            source_id = block["source_id"]
+            form = getattr(loaded, "docx_blocks", {}).get(source_id, [])
+            if not any(not categories <= supported for row in form for line in _docx_lines(row)
+                       for categories, _, _ in _credit_assertions(line)):
+                continue
+            if checklist and any(_CREDIT_TODO.search(todo[0]) for todo in TODO_MARKER_RE.finditer(block.get("caption", ""))):
+                continue
+            findings.append({"doc": "bid", "key": key, "location": f"block:{index + 1}",
+                             "rule": "unverified_credit_form_pending", "source_id": source_id,
+                             "issue": "官方信用声明含当期信用结论，缺少原式核签待办。",
+                             "action": "保留整件原式和签章槽，在表单说明及清单标明经办查取当期凭证后核签。"})
+
+
 def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, findings: list[dict], loaded_knowledge=None):
     for doc, key, loc, raw_text, ctx in _iter_doc_texts(docs):
         text = _norm(TODO_MARKER_RE.sub("", raw_text))
@@ -1131,11 +1273,54 @@ def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict])
         })
 
 
+_UNREAD_PAGE_NUMBER = re.compile(
+    r"(?:(?<![A-Za-z0-9])P\s*(?P<p>\d+)(?:\s*[-~—–～至]\s*P?\s*(?P<p_end>\d+))?(?![\dA-Za-z])"
+    r"|第\s*(?P<page>\d+)(?:\s*页?\s*[-~—–～至]\s*第?\s*(?P<page_end>\d+))?\s*页)", re.I
+)
+_REVIEW_UNREAD_ORIGINAL = re.compile(r"核[对实查验]|复核|查[阅看验]|比对|审阅")
+
+
+def _check_unread_ocr_pages(docs, loaded, findings):
+    unread = getattr(loaded, "unread_ocr_pages", {})
+    if not any(unread.values()):
+        return
+    issues = docs.get("issues", [])
+    items = [_norm(text) for _, _, _, text, context in _iter_doc_texts({"issues": issues})
+             if context["type"] in {"p", "heading"}]
+    items.extend(_norm(" ".join(row)) for _, blocks in issues for block in blocks if block["type"] == "table"
+                 for row in block["rows"])
+    actions = [clause for item in items for clause in re.split(r"[。；;\n]", item)
+               if _REVIEW_UNREAD_ORIGINAL.search(clause) and re.search(r"原件|原图|扫描件", clause)]
+    titles = [_compact(re.sub(r"\.pdf$", "", row["title"], flags=re.I)) for row in loaded.pdf_rows.values()]
+    for source_id, pages in unread.items():
+        if not pages:
+            continue
+        title = loaded.pdf_rows[source_id]["title"]
+        source_token = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(source_id)}(?![A-Za-z0-9_-])")
+        name = _compact(re.sub(r"\.pdf$", "", title, flags=re.I))
+        covered = []
+        for action in actions:
+            if not (source_token.search(action) or name and titles.count(name) == 1 and name in _compact(action)):
+                continue
+            for match in _UNREAD_PAGE_NUMBER.finditer(action):
+                first = int(match["p"] or match["page"])
+                last = int(match["p_end"] or match["page_end"] or first)
+                covered.append((first, last))
+        for page in sorted(pages):
+            if any(first <= page <= last for first, last in covered):
+                continue
+            findings.append({"doc": "issues", "key": issues[0][0] if issues else "todo",
+                             "location": f"tender:{source_id}:page:{page}", "rule": "unread_ocr_page_missing_in_checklist",
+                             "severity": "mandatory_submission", "source_id": source_id, "pages": [page],
+                             "issue": f"《{title}》物理第 {page} 页没有可用转录，清单缺少原件核对事项。",
+                             "action": f"在清单写明【待办-P2：核对《{title}》物理第 {page} 页的扫描原件】。"})
+
+
 _EVALUATION_TITLE = re.compile(
     r"(?P<scope>[\u4e00-\u9fffA-Za-z/·]{0,14}?)(?:详细评审|详细评分|详评|评分|评审)(?:标准|细则)?表"
 )
-_EVALUATION_ITEM = re.compile(r"(?:评审|评分|评价|评标|评估|考核)(?:项目(?:名称)?|细?项|因素|要素|内容|指标|因子)")
-_EVALUATION_STANDARD = re.compile(r"(?:(?:评审|评分|评价|评标|计分|打分)?(?:标准|细则|规则|办法|依据)(?:及说明)?|评审要求)")
+_EVALUATION_ITEM = re.compile(r"(?:(?:评审|评分|评价|评标|评估|考核|审查|检查)(?:项目(?:名称)?|细?项|因素|要素|内容|指标|因子)|审查项)")
+_EVALUATION_STANDARD = re.compile(r"(?:(?:评审|评分|评价|评标|计分|打分|审查)?(?:标准|细则|规则|办法|依据)(?:及说明)?|评审要求)")
 _EVALUATION_SCORE = re.compile(r"(?:标准分(?:值)?|分数|分值|满分|最高分(?:值)?|权重(?:分值|占比)?|得分|分)")
 _EVALUATION_POSITION = re.compile(
     r"(?:本稿|本册|本文|投标文件|响应文件)?(?:中的?)?(?:对应|所在|响应|证明材料|评审)?"
@@ -1148,11 +1333,19 @@ _EVALUATION_DIMENSION_COL = re.compile(r"(?:评审|评分|评价)?(?:维度|类�
 _EVALUATION_NAV_TITLE = re.compile(r"(?P<scope>[\u4e00-\u9fffA-Za-z]{0,14}?)(?:详细)?(?:评审|评分|评价)?(?:导航|索引|对照)表?")
 _EVALUATION_HEADING_NUMBER = re.compile(r"^(?:\d+(?:\.\d+)*[.、\s]+|[一二三四五六七八九十]+[、.])")
 _SUBSECTION_NUMBER = re.compile(r"^(?:(?:参见|详见|见|对应位置[:：]?)\s*)?(?:第\s*)?(\d+\.\d+)(?!\d|\.\d)")
+_PRELIMINARY_SCOPE = "初步评审"
+_PRELIMINARY_TITLE = re.compile(
+    r"(?:(?:初步|形式|资格|响应性|符合性)(?:评审|审查)|初评|初审)"
+    r"(?:标准|细则|导航|索引|对照|一览)?表(?:[/／兼及]废标一览表)?|废标一览表"
+)
+_PRELIMINARY_GROUP = re.compile(r"(?:初步|形式|资格|响应性|符合性)(?:评审|审查)(?:标准|要求)?")
 
 
 def _evaluation_dimension(line):
     text = _compact(_EVALUATION_HEADING_NUMBER.sub("", _norm(line)))
     text = re.sub(r"^(?:附表|表|附件)\d+", "", text)
+    if _PRELIMINARY_TITLE.fullmatch(text):
+        return _PRELIMINARY_SCOPE
     match = _EVALUATION_TITLE.fullmatch(text)
     if not match or text in {"评审表", "评分表"}:
         return None
@@ -1168,9 +1361,12 @@ def _evaluation_dimension(line):
 
 def _evaluation_navigation_dimension(line):
     text = _EVALUATION_HEADING_NUMBER.sub("", _norm(line))
+    dimension = _evaluation_dimension(text)
+    if dimension == _PRELIMINARY_SCOPE:
+        return dimension
     if match := _EVALUATION_NAV_TITLE.fullmatch(_compact(text)):
         return _evaluation_dimension(match["scope"] + "详细评分表")
-    return _evaluation_dimension(text)
+    return dimension
 
 
 def _evaluation_parts(text):
@@ -1184,14 +1380,22 @@ def _evaluation_parts(text):
     return parts
 
 
-def _evaluation_columns(rows, *, navigation=False):
+def _evaluation_columns(rows, *, navigation=False, preliminary=False):
     required = ((_EVALUATION_ITEM, _EVALUATION_POSITION) if navigation else
+                (_EVALUATION_ITEM, _EVALUATION_STANDARD) if preliminary else
                 (_EVALUATION_ITEM, _EVALUATION_STANDARD, _EVALUATION_SCORE))
     for index, row in enumerate(rows[:6]):
         labels = [_compact(re.sub(r"\([^()]*\)$", "", _norm(value))) for value in row]
         columns = [next((c for c, label in enumerate(labels) if pattern.fullmatch(label)), None)
                    for pattern in required]
         if None not in columns and len(set(columns)) == len(columns):
+            if preliminary and not navigation:
+                item, standard = columns
+                # A merged item header can cover both a category and its individual item column.
+                if item + 1 < standard and not labels[item + 1] and any(
+                        len(tail) > item + 1 and _PRELIMINARY_GROUP.fullmatch(_compact(tail[item]))
+                        and _norm(tail[item + 1]) for tail in rows[index + 1:]):
+                    columns[0] = item + 1
             return index, columns
     return None
 
@@ -1203,7 +1407,7 @@ def _evaluation_item_name(value):
 
 
 def _evaluation_items(rows, columns):
-    item, standard, _ = columns
+    item, standard = columns[:2]
     names = []
     for row in rows:
         if len(row) <= max(columns) or not _norm(row[standard]):
@@ -1229,20 +1433,20 @@ def _evaluation_text_rows(lines, header, columns):
     return rows
 
 
-def _evaluation_text_grid(lines, attested_shapes=()):
+def _evaluation_text_grid(lines, attested_shapes=(), *, preliminary=False):
     """Use text rows only when separators or aligned serial/item/score fields recover the columns."""
     for index, line in enumerate(lines):
         header = _EVALUATION_SEPARATOR.split(line.strip(" |│¦\t"))
         if len(header) <= 1:
             header = line.split()
-        match = _evaluation_columns([header])
+        match = _evaluation_columns([header], preliminary=preliminary)
         if not match:
             continue
         columns = match[1]
         return header, columns, _evaluation_text_rows(lines[index + 1:], header, columns)
     for shape in attested_shapes:
         header = shape["headers"]
-        if len(header) == shape["column_count"] and (match := _evaluation_columns([header])):
+        if len(header) == shape["column_count"] and (match := _evaluation_columns([header], preliminary=preliminary)):
             return header, match[1], _evaluation_text_rows(lines, header, match[1])
     return None
 
@@ -1278,7 +1482,7 @@ def _evaluation_continuation(grid, previous):
     sequence = next((_compact(row[0]) for row in rows if _compact(row[0]).isdigit()), None)
     if sequence and (last_number is None or int(sequence) != last_number + 1):
         return []
-    if not sequence and (any(_norm(first[c]) for c in (0, columns[0], columns[2]))
+    if not sequence and (any(_norm(first[c]) for c in (0, *columns[::2]))
                          or not _norm(first[columns[1]])):
         return []
     return rows
@@ -1319,10 +1523,12 @@ def _evaluation_sources(loaded_knowledge):
         ocr = getattr(loaded_knowledge, "tender_ocr", {}).get(source_id, {})
         read_grids = getattr(loaded_knowledge, "_page_grids", None)
         grids = read_grids(page, source_id) if read_grids is not None and page not in ocr else []
+        has_preliminary = any(scope == _PRELIMINARY_SCOPE for scope, _ in parts) or (
+            carry is not None and carry[0] == _PRELIMINARY_SCOPE)
         scored = []
         for grid in grids:
             rows = grid["rows"]
-            if header := _evaluation_columns(rows):
+            if header := (_evaluation_columns(rows) or (has_preliminary and _evaluation_columns(rows, preliminary=True))):
                 index, columns = header
                 body = rows[index + 1:]
                 names = _evaluation_items(body, columns)
@@ -1335,7 +1541,7 @@ def _evaluation_sources(loaded_knowledge):
                 previous = (source_id, page, carry)
         dimensions = _evaluation_native_dimensions(parts, scored, carry)
         for scope, ((columns, widths, body), names) in zip(dimensions, scored):
-            if not scope or not names:
+            if not scope or not names or (len(columns) == 2 and scope != _PRELIMINARY_SCOPE):
                 continue
             numbers = _evaluation_serials(body)
             if len(parts) == 1 and (not numbers or carry[3] is None or numbers[0] != carry[3] + 1):
@@ -1354,7 +1560,7 @@ def _evaluation_sources(loaded_knowledge):
             if not scope or scope in dimensions or scope == "excluded":
                 continue
             shapes = ocr.get(page, {}).get("tables", []) if len(scored_parts) == 1 else []
-            if text_grid := _evaluation_text_grid(lines, shapes):
+            if text_grid := _evaluation_text_grid(lines, shapes, preliminary=scope == _PRELIMINARY_SCOPE):
                 header, columns, rows = text_grid
                 names = _evaluation_items(rows, columns)
                 register(scope, source_id, page, names)
@@ -1370,20 +1576,20 @@ def _evaluation_sources(loaded_knowledge):
                     scope = _evaluation_dimension(text)
                 continue
             rows = block.get("rows", [])
-            if header := _evaluation_columns(rows):
+            inner = next((name for row in rows[:6] for cell in row if (name := _evaluation_dimension(cell))), None)
+            dimension = inner or scope
+            if header := _evaluation_columns(rows, preliminary=dimension == _PRELIMINARY_SCOPE):
                 index, columns = header
-                inner = next((name for row in rows[:index] for cell in row
-                              if (name := _evaluation_dimension(cell))), None)
-                register(inner or scope, source_id, block["block"], _evaluation_items(rows[index + 1:], columns), unit="blocks")
+                register(dimension, source_id, block["block"], _evaluation_items(rows[index + 1:], columns), unit="blocks")
             scope = None
     for source_id, sheets in _official_xlsx(loaded_knowledge):
         for sheet in sheets:
             leading_rows = _xlsx_table_matrix(sheet["rows"][:6])
-            if not (header := _evaluation_columns(leading_rows)):
-                continue
-            index, columns = header
             name = sheet["name"]
             scope = _evaluation_dimension(name) or _evaluation_dimension(name + "表")
+            if not (header := _evaluation_columns(leading_rows, preliminary=scope == _PRELIMINARY_SCOPE)):
+                continue
+            index, columns = header
             dimension = next((col for col, value in enumerate(leading_rows[index])
                               if _EVALUATION_DIMENSION_COL.fullmatch(_compact(value))), None)
             for row in sheet["rows"][index + 1:]:
@@ -1502,10 +1708,14 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                         rows[row][col] = value
             else:
                 continue
-            if header := _evaluation_columns(rows, navigation=True):
+            header = _evaluation_columns(rows, navigation=True)
+            leading = rows[:header[0] if header else 3]
+            title_scope = next((found for row in leading for cell in row
+                                if (found := _evaluation_navigation_dimension(cell))), scope)
+            if header is None and title_scope == _PRELIMINARY_SCOPE:
+                header = _evaluation_columns(rows, preliminary=True)
+            if header:
                 offset, (item, position) = header
-                title_scope = next((found for row in rows[:offset] for cell in row
-                                    if (found := _evaluation_navigation_dimension(cell))), scope)
                 dimension = next((col for col, label in enumerate(rows[offset])
                                   if _EVALUATION_DIMENSION_COL.fullmatch(_compact(label))), None)
                 broad_items = {}
@@ -1515,9 +1725,9 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                     if len(cells) == 1:
                         section = cells[0]
                         dimension_title = _evaluation_navigation_dimension(section)
-                        dimension_label = _evaluation_dimension(section + "评分表")
+                        dimension_label = _evaluation_dimension(section + "表") or _evaluation_dimension(section + "评分表")
                         if dimension_title or (not scopes_by_item.get(_compact(section)) and (
-                                dimension_label in sources or dimension_label in {"商务", "技术", "价格", "excluded"})):
+                                dimension_label in sources or dimension_label in {"商务", "技术", "价格", "excluded", _PRELIMINARY_SCOPE})):
                             section_scope = dimension_title or dimension_label
                             continue
                     if item >= len(row):
@@ -1528,20 +1738,22 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                         continue
                     row_scope = section_scope
                     if dimension is not None and dimension < len(row) and _norm(row[dimension]):
-                        row_scope = _evaluation_dimension(row[dimension] + "评分表")
+                        row_scope = _evaluation_dimension(row[dimension] + "表") or _evaluation_dimension(row[dimension] + "评分表")
                     if row_scope == "excluded":
                         continue
-                    if row_scope not in sources:
+                    preliminary = row_scope == _PRELIMINARY_SCOPE
+                    if row_scope not in sources and not preliminary:
                         matches = scopes_by_item.get(item_name, [])
                         row_scope = matches[0] if len(matches) == 1 else None
-                    text = row[position] if position < len(row) else ""
+                    col = len(row) - 1 if preliminary or row_scope == _PRELIMINARY_SCOPE else position
+                    text = row[col] if col < len(row) else ""
                     if problem := _evaluation_row_problem(text, key, index, anchors, toc_anchors, parents, numbered):
                         if rejected is not None and row_scope is not None:
                             rejected.add((row_scope, item_name))
                         if findings is not None:
                             reason, issue, action = problem
                             findings.append({"doc": "bid", "key": key,
-                                             "location": f"block:{index + 1}:row:{row_index}:col:{position + 1}",
+                                             "location": f"block:{index + 1}:row:{row_index}:col:{col + 1}",
                                              "rule": "review_navigation", "severity": "review_navigation",
                                              "reason": reason, "matched": name,
                                              "issue": f"评审项目《{name}》{issue}", "action": action})
@@ -1596,7 +1808,7 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
             "rule": "missing_evaluation_index_table", "severity": "review_navigation",
             "matched": "、".join(missing), "dimension": scope, "missing_items": missing,
             "source_id": source_id, "pages": pages, "sources": positions,
-            "issue": f"{origin}的{scope}评分项目缺少有效的本稿导航：{'、'.join(missing)}。",
+            "issue": f"{origin}的{scope}项目缺少有效的本稿导航：{'、'.join(missing)}。",
             "action": "请在目录后补齐对应评审导航表，保留原件评分项目、标准与分值口径。"
                       "逐项用 [[link:anchor|子节名]] 与 [[page:anchor]] 指向本稿实际位置，暂缓的技术项标记【待办-P1：技术正文待编】，不得代算得分。",
         })
@@ -1768,6 +1980,27 @@ _STANDALONE_WORD_FORM = re.compile(
     r"(?:开标一览表|(?:投标|报价|响应|应答|偏离|授权委托|身份|签章)"
     r"(?:函|书|声明|一览表|明细表|格式表|表)(?:格式|模板)?)$"
 )
+_OUTSIDE_FORM_SLOT = re.compile(
+    r"^.{0,24}?(?:签字|签名|签章|盖章|公章|盖(?:单位|公司)章)(?:处|栏|位)?[)）】_：:\s。]*$"
+    r"|^(?:[\w]{0,10})?日期(?:\s*[:：]|[\s_年月日（(]|$)|^[_\s]+年[_\s]+月[_\s]+日"
+)
+
+
+def word_response_attachments(loaded_knowledge):
+    """Standalone official Word forms whose signing or dating slots are outside the grid."""
+    primary = _main_source_id(loaded_knowledge)
+    for source_id, source, blocks in _official_docx(loaded_knowledge):
+        first_table = next((index for index, block in enumerate(blocks) if block["type"] == "table"), None)
+        if source_id == primary or first_table is None:
+            continue
+        title = _response_form_heading(re.sub(r"\.docx$", "", source.get("title", ""), flags=re.I))
+        leading = [_response_form_heading(line) for block in blocks[:first_table] for line in block["text"].splitlines()]
+        if not any(_STANDALONE_WORD_FORM.search(label) for label in [title, *leading]):
+            continue
+        slots = [block["block"] for block in blocks if block["type"] == "paragraph" and any(
+            _OUTSIDE_FORM_SLOT.search(_norm(line).strip()) for line in block["text"].splitlines())]
+        if slots:
+            yield source_id, slots
 
 
 def word_response_tables(loaded_knowledge):
@@ -1834,6 +2067,14 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                 "issue": f"招标 DOCX 第 {number} 块的响应原表尚未装配。",
                 "action": f"调用 bid_tender_docx 核对第 {number} 块，再用 source_table 保留原表及可填槽。",
             })
+    for source_id, slots in word_response_attachments(loaded_knowledge):
+        if source_id not in whole_attachments:
+            title = docx[source_id][0]["title"]
+            findings.append({"doc": "bid", "key": bid[0][0] if bid else "forms",
+                             "location": f"tender:{source_id}:block:{slots[0]}", "rule": "missing_issued_form_signature",
+                             "severity": "mandatory_submission", "source_id": source_id, "blocks": slots,
+                             "issue": f"《{title}》的指定表单在表外还有签章或日期段，主稿缺少整件原表装配。",
+                             "action": "用 issued_form 整件装配，保留表外段落。已核字段用 replacements，未知字段保留待办。"})
 
 
 def _canonical_amount(raw_num: str, unit: str | None) -> str | None:
@@ -2140,9 +2381,11 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     _check_template_parentheses(docs, findings)
     _check_template_keys(docs, loaded_knowledge, findings)
     _check_overreach(docs, tender_compact, auth_compact, findings, loaded_knowledge)
+    _check_credit_claims(docs, loaded_knowledge, authorizations, tender_compact, findings)
     _check_submission_text(docs, loaded_knowledge, authorizations, tender_compact, findings)
     _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)
+    _check_unread_ocr_pages(docs, loaded_knowledge, findings)
     _check_mandatory_fixed_amounts(docs, loaded_knowledge, findings)
     _check_xlsx_commercial_coverage(docs, loaded_knowledge, findings)
     _check_evaluation_index(docs, loaded_knowledge, findings)

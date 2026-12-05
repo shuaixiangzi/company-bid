@@ -89,18 +89,14 @@ def discover_recovery(store, db, connection, project_id, initial_input):
         if not sources:
             return None
         older = {ocr.ocr_configuration(version=v)["engine_fingerprint_sha256"] for v in range(1, version)}
-        other = {current["engine_fingerprint_sha256"], ocr.ocr_configuration(purpose="text_recognition")["engine_fingerprint_sha256"]}
+        other = {current["engine_fingerprint_sha256"], ocr.ocr_configuration(purpose=ocr.TEXT_PURPOSE)["engine_fingerprint_sha256"]}
         claims = _cache_claims(store, sources, older, other)
-        hinted = {run for purchases in claims.values() for run, _ in purchases}
         matched = defaultdict(set)
         for history in db.tender_ocr_purchase_history(connection, project_id):
             run = history["run_id"]
             ref = {k: history[k] for k in ("path", "sha256", "artifact_id", "size_bytes", "media_type")}
             state = load_run_snapshot(store, run, ref)
             _require(state["config_hash"] == history["config_hash"])
-            old_policy = state["execution_config"]["semi_finished_ocr"]["engine_fingerprint_sha256"] in older
-            if not old_policy and run not in hinted:
-                continue
             original = store.read_json(state["initial_input_ref"])
             _require(digest(original) == state["initial_input_hash"])
             frozen_sources = frozen_tender_pdf_hashes(original)
@@ -111,9 +107,19 @@ def discover_recovery(store, db, connection, project_id, initial_input):
                 source = identity["source_sha256"]
                 if source not in sources or source not in frozen_sources:
                     continue
-                # Files alone cannot distinguish an unpurchased page from a lost intent.
-                if old_policy and identity["engine_fingerprint_sha256"] in older:
-                    _require((run, call) in claims.get(source, ()))
+                # Even a latest-policy empty response is a purchase. Its
+                # missing intent must never be mistaken for a first request.
+                fingerprint = identity["engine_fingerprint_sha256"]
+                page = identity["page"]
+                image = identity["rendered_png_sha256"]
+                _require(fingerprint in older | other and type(page) is int and page > 0 and ocr._SHA.fullmatch(image))
+                key = {"source_sha256": source, "page": page, "rendered_png_sha256": image,
+                       "engine_fingerprint_sha256": fingerprint}
+                _require(identity == ocr._identity(key))
+                _, intent_path, _ = ocr._paths(store, key, False)
+                intent = ocr._json(intent_path.read_bytes())
+                _require(intent["key"] == key and intent["run_id"] == run and intent["call_id"] == call
+                         and intent["schema_version"] == ocr._INTENT and intent["simulated"] is False)
                 if sealed:
                     matched[source].add((run, call))
         result = []

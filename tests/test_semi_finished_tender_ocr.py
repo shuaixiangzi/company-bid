@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from decimal import Decimal
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+from docx import Document
 from PIL import Image
 import pytest
 from reportlab.lib.utils import ImageReader
@@ -45,9 +47,10 @@ def _scan_pdf(path, *, native=True, scans=2):
 
 
 def _reply(text, purpose="rich_layout_recognition", finish_reason="stop"):
+    output_tokens = 3 if text.strip() else 0
     return 200, {}, json_bytes({"id": "ocr-scan-fixture", "object": "ocr.result", "created": 0,
         "purpose": purpose, "page_count": 1, "pages": [{"index": 0, "text": text, "finish_reason": finish_reason}],
-        "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}})
+        "usage": {"input_tokens": 2, "output_tokens": output_tokens, "total_tokens": 2 + output_tokens}})
 
 
 def _forbid_network(*args, **kwargs):
@@ -262,11 +265,11 @@ def test_first_failure_stops_next_page_and_never_purchases_again(tmp_path, monke
     source = _manifest(tmp_path, pdf)
     calls = []
 
-    def record_failure(body, media, secret, timeout, *, identity, **kwargs):
-        calls.append(identity["page"])
+    def record_failure(body, media, secret, timeout, *, identity, purpose, **kwargs):
+        calls.append((identity["page"], purpose))
         if failure == "http":
             return 429, {}, b'{"error":{"code":"test-rate-limit"}}'
-        return _reply({"truncated": "输出中断", "garbled": "\ufffd\ufffd漏", "empty": ""}[failure],
+        return _reply({"truncated": "输出中断", "garbled": "\ufffd\ufffd漏", "empty": ""}[failure], purpose,
                       finish_reason="length" if failure == "truncated" else "stop")
 
     monkeypatch.setattr(official, "_transport", _forbid_network)
@@ -279,7 +282,83 @@ def test_first_failure_stops_next_page_and_never_purchases_again(tmp_path, monke
     assert not list((tmp_path / "tender-ocr-test-cache").rglob("*.json"))
     fresh, second = _freeze(tmp_path, source, record_failure)
     assert fresh.execute(second)["error_code"] == "SEMI_FINISHED_TENDER_OCR_FAILED"
-    assert calls == [1]
+    assert calls == [(1, tender_ocr.RICH_PURPOSE)] + ([(1, tender_ocr.TEXT_PURPOSE)] if failure == "empty" else [])
+
+
+@pytest.mark.parametrize("alternate", ["扫描附件可读正文", "", "[无法识别]"])
+def test_empty_scan_switches_once_and_publishes_with_exact_unread_page_checklist(tmp_path, monkeypatch, alternate):
+    from experiments.deepseek_harness import guardrail, knowledge
+
+    main, annex = tmp_path / "main.pdf", tmp_path / "站场分布表.pdf"
+    _scan_pdf(main, scans=0)
+    _scan_pdf(annex, native=False)
+    initial = _manifest(tmp_path, main, [_source(annex, "annex-1")])
+    calls = []
+
+    def wire(*args, purpose, identity, **kwargs):
+        calls.append((identity["page"], purpose))
+        text = "后续扫描页通过" if identity["page"] == 2 else alternate if purpose == tender_ocr.TEXT_PURPOSE else " \n"
+        return _reply(text, purpose)
+
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    engine = Executor(tmp_path, [NodeSpec("SEMI_FINISHED", runner.runner_fingerprint(), runner.run_semi_finished)],
+                      {"platform_model_backend": "offline"})
+    engine.store.ocr_transport = wire
+    state = engine.execute(engine.create_run({"manifest": initial}))
+    assert state["status"] == "succeeded", state["error_code"]
+    result = engine.store.read_json(state["nodes"][0]["output_ref"])["data"]
+    stats = result["semi_finished_summary"]
+    assert stats["ocr_calls"] == stats["provider_calls"] == 0 and stats["simulated_ocr_calls"] == 3
+    assert set(result["files"]) == {"bid_docx", "issues_docx"}
+    assert calls == [(1, tender_ocr.RICH_PURPOSE), (1, tender_ocr.TEXT_PURPOSE), (2, tender_ocr.RICH_PURPOSE)]
+    captured = [engine.store.read_json(c["ref"]) for c in state["nodes"][0]["attempts"][0]["captures"]
+                if c["name"].startswith("request-")]
+    assert len({r["call_id"] for r in captured}) == 3
+    assert len({r["purchase_key"] for r in captured}) == 3
+    assert all(r["automatic_retry"] is r["local_fallback"] is False for r in captured)
+
+    path = next(tmp_path.glob("dsh/*/manifest.private.local.json"))
+    frozen = json.loads(path.read_bytes())
+    loaded = knowledge.Knowledge(path)
+    reading = json.loads(loaded._page_view(1, source_id="annex-1")[0]["text"])
+    assert loaded._page(2, "annex-1") == "后续扫描页通过"
+    if alternate.startswith("扫描"):
+        assert reading["ocr_transcription"]["purpose"] == tender_ocr.TEXT_PURPOSE
+        assert reading["ocr_transcription"]["text"] == alternate
+        assert "unread_ocr_pages" not in frozen
+        (cache,) = list((tmp_path / "tender-ocr-test-cache").rglob("p1-*.json"))
+        cache.unlink()  # A lost cache promotion must still reuse the original text purchase.
+    else:
+        [unread] = frozen["unread_ocr_pages"]
+        assert unread == {"source_id": "annex-1", "source_sha256": sha256(annex.read_bytes()).hexdigest(),
+                          "page": 1, "reason": tender_ocr.TEXT_UNREADABLE,
+                          "rendered_png_sha256": captured[1]["image_sha256"]}
+        assert reading["text_source"] == "unread_ocr" and "核对原件" in reading["notice"]
+        assert "ocr_transcription" not in reading and loaded._page(1, "annex-1") == ""
+        monkeypatch.setenv("DSH_BID_MCP_IMAGES", "1")
+        assert loaded._page_view(1, view="image", source_id="annex-1")[1]["type"] == "image"
+        issues = Document(BytesIO(engine.store.read_bytes(result["files"]["issues_docx"])))
+        assert "核对《站场分布表.pdf》物理第 1 页的扫描原件" in "\n".join(
+            c.text for t in issues.tables for r in t.rows for c in r.cells)
+        todo = [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}]
+        docs = {"bid": [("toc", [{"type": "toc"}])], "issues": [("todo", todo)]}
+        for wrong in ["核对《站场分布表.pdf》物理第 11 页原件", "核对《其他附件.pdf》物理第 1 页原件"]:
+            todo[:] = [todo[0], {"type": "p", "text": wrong}]
+            findings = guardrail.verify_semi_finished(path, docs, tmp_path, "样本")["findings"]
+            assert any(f["rule"] == "unread_ocr_page_missing_in_checklist" and f["pages"] == [1] for f in findings)
+        todo[1]["text"] = "【待办-P2：核对《站场分布表.pdf》物理第 1 页扫描原件】"
+        assert guardrail.verify_semi_finished(path, docs, tmp_path, "样本")["passed"]
+        unread["rendered_png_sha256"] = "f" * 64
+        bad = tmp_path / "bad-manifest.json"
+        bad.write_bytes(json_bytes(frozen))
+        with pytest.raises(knowledge.EvidenceError, match="渲染图不符"):
+            knowledge.Knowledge(bad)
+
+    resumed, child = _freeze(tmp_path, initial, wire)
+    _, warm = _frozen(resumed, resumed.execute(child))
+    assert warm["simulated_ocr_calls"] == 0 and len(calls) == 3
+    assert warm["ocr_read_pages"] == stats["ocr_read_pages"]
+    assert warm["ocr_unread_pages"] == stats["ocr_unread_pages"]
 
 
 def test_success_rebuilt_from_immutable_call_capture_after_cache_promotion_loss(tmp_path, monkeypatch):
@@ -430,6 +509,8 @@ def test_freeze_has_run_deadline_and_sdk_gets_a_separate_cap(tmp_path, monkeypat
             "ocr_cache_hits": 0,
             "simulated_ocr_calls": 0,
             "simulated_ocr_cache_hits": 0,
+            "ocr_read_pages": 0,
+            "ocr_unread_pages": 0,
             "native_text_pages": 0,
             "pua_symbol_pages": 0,
             "blank_pages": 0,

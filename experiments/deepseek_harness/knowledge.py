@@ -152,26 +152,54 @@ def tender_ocr_by_source(rows, pdf_sources):
         rotation = row.get("rotate_cw", 0)
         if type(rotation) is not int or rotation not in {0, 90, 180, 270}:
             raise EvidenceError(f"冻结招标 OCR 物理第 {page} 页旋转角无效。")
+        if "purpose" in row and row["purpose"] not in ("rich_layout_recognition", "text_recognition"):
+            raise EvidenceError(f"冻结招标 OCR 物理第 {page} 页读取用途无效。")
         if "tables" in row:
             _validate_ocr_tables(row["tables"], page)
         indexed[source_id][page] = row
     return indexed
 
 
-def verify_tender_pdf(pdf, data, ocr_pages, *, symbol_counts=None):
+def _unread_ocr_by_source(rows, pdf_sources, main_id):
+    from company_bid.platform.tender_ocr import TEXT_UNREADABLE
+
+    if not isinstance(rows, list):
+        raise EvidenceError("待核扫描页清单格式无效。")
+    indexed = {key: {} for key in pdf_sources}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+                "source_id", "source_sha256", "page", "rendered_png_sha256", "reason"}:
+            raise EvidenceError("待核扫描页记录格式无效。")
+        source_id, page = row["source_id"], row["page"]
+        if (not isinstance(source_id, str) or source_id == main_id or source_id not in indexed
+                or row["source_sha256"] != pdf_sources[source_id]["sha256"] or row["reason"] != TEXT_UNREADABLE
+                or not isinstance(row["rendered_png_sha256"], str) or not _SHA256.fullmatch(row["rendered_png_sha256"])
+                or type(page) is not int or page < 1 or page in indexed[source_id]):
+            raise EvidenceError("待核扫描页与冻结附件的原件、页号或失败原因不符。")
+        indexed[source_id][page] = row
+    return indexed
+
+
+def verify_tender_pdf(pdf, data, ocr_pages, *, unread_pages=None, symbol_counts=None):
     """Verify scan coverage and reproduction of each authenticated page image."""
     from company_bid.platform.tender_ocr import pdf_pages
     from company_bid.provider import ProviderFailure
 
     required = pdf.get("role", "tender") == "tender"
     ordinary_texts = []
+    unread_pages = unread_pages or {}
+    if ocr_pages.keys() & unread_pages.keys() or any(
+            row["source_id"] != pdf["source_id"] or row["source_sha256"] != pdf["sha256"] or row["page"] != number
+            for number, row in unread_pages.items()):
+        raise EvidenceError("待核扫描页与冻结原件或已认证转录冲突。")
+    scan_pages = ocr_pages | unread_pages
     rotations = {page: row["rotate_cw"] for page, row in ocr_pages.items() if "rotate_cw" in row}
     try:
-        with pdf_pages(data, lambda: None, render=set(ocr_pages), rotations=rotations) as (total, pages):
-            if any(page > total for page in ocr_pages):
+        with pdf_pages(data, lambda: None, render=set(scan_pages), rotations=rotations) as (total, pages):
+            if any(not 1 <= page <= total for page in scan_pages):
                 raise EvidenceError("冻结招标 OCR 物理页超出原件范围。")
             for page in pages:
-                row = ocr_pages.get(page.number)
+                row = scan_pages.get(page.number)
                 if required and page.image_only and row is None:
                     raise EvidenceError(f"招标扫描原件物理第 {page.number} 页缺少已认证的官方 OCR 转录。")
                 if row is not None and (page.png is None or hashlib.sha256(page.png).hexdigest() != row["rendered_png_sha256"]):
@@ -442,6 +470,7 @@ class Knowledge:
                 self.xlsx_sheets = {key: read_workbook(_bytes(row)) for key, row in self.xlsx_rows.items()}
             rows = _json_bytes(manifest["tender_ocr"]) if "tender_ocr" in manifest else []
             self.tender_ocr = tender_ocr_by_source(rows, self.pdf_rows)
+            self.unread_ocr_pages = _unread_ocr_by_source(manifest.get("unread_ocr_pages", []), self.pdf_rows, main_id)
             self.pdf_symbol_counts = {key: {} for key in self.pdf_rows}
             self.pdf_texts = {key: self._read_pdf(key, data) for key, data in self.pdf_data.items()}
             self._page_texts = self.pdf_texts[main_id] if self.pdf_row is not None else []
@@ -465,7 +494,9 @@ class Knowledge:
     def _read_pdf(self, source_id, data):
         transcripts = self.tender_ocr[source_id]
         symbol_counts = self.pdf_symbol_counts[source_id]
-        native = verify_tender_pdf(self.pdf_rows[source_id], data, transcripts, symbol_counts=symbol_counts)
+        native = verify_tender_pdf(self.pdf_rows[source_id], data, transcripts,
+                                   unread_pages=getattr(self, "unread_ocr_pages", {}).get(source_id),
+                                   symbol_counts=symbol_counts)
         with pdfplumber.open(io.BytesIO(data)) as document:
             if len(document.pages) != len(native):
                 raise EvidenceError("冻结采购 PDF 的物理页计数不一致。")
@@ -503,6 +534,8 @@ class Knowledge:
     def _page_grids(self, number, source_id=None):
         source_id = self._pdf_source(source_id)
         self._page(number, source_id)
+        if number in getattr(self, "unread_ocr_pages", {}).get(source_id, {}):
+            return []
         key = (source_id, number)
         if key not in self._grids:
             with pdfplumber.open(io.BytesIO(self.pdf_data[source_id])) as document:
@@ -620,6 +653,11 @@ class Knowledge:
         text = self._page(page, source_id)
         header = {"source_id": source_id, "source_sha256": pdf["sha256"], "page": page, **_public(pdf, "role")}
         transcript = self.tender_ocr[source_id].get(page)
+        unread = getattr(self, "unread_ocr_pages", {}).get(source_id, {}).get(page)
+        if unread is not None:
+            header.update(unread_ocr_page=unread, text_source="unread_ocr",
+                          notice="该扫描页自动识别返回空文本或不可读，未编造正文。请用 view=image 核看原图，"
+                                 "并在《待办与风险清单》注明附件名称及物理页码，交经办核对原件。")
         ocr_tables = transcript.get("tables", []) if transcript is not None else []
         if transcript and transcript.get("layout_findings"):
             header.update(layout_findings=transcript["layout_findings"],
@@ -628,6 +666,8 @@ class Knowledge:
             if _images_enabled():
                 return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop, source_id)]
             header["image_delivery"] = "当前模型使用文本工具。以下为本原页原生文字和已认证的 OCR 转录；网格使用 view=tables 或 table。"
+        if unread is not None:
+            return [_text_block(header)]
         if count := self.pdf_symbol_counts.get(source_id, {}).get(page):
             header.update(pua_symbol_count=count,
                           symbol_notice="原生文字含未确认的勾选框或公式符号。请用 view=\"image\" 核对原图；"
@@ -648,7 +688,7 @@ class Knowledge:
         header["native_tables"] = summaries
         window = _text_window(text, text_offset, min(limit or 6000, 10000))
         if transcript is not None:
-            provenance = _public(transcript, "rendered_png_sha256", "response_sha256")
+            provenance = _public(transcript, "rendered_png_sha256", "response_sha256", "purpose")
             output = {**header, "text_source": _OFFICIAL_OCR, "ocr_transcription": {**provenance, **window}}
             if ocr_tables:
                 output["ocr_tables"] = ocr_tables
@@ -779,6 +819,9 @@ class Knowledge:
     def _sources(self, scope="all", offset=0, limit=12):
         tender = [{**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "pdf",
                    "physical_pages": len(self.pdf_texts[key])} for key, row in self.pdf_rows.items()]
+        for source in tender:
+            if pages := self.unread_ocr_pages[source["source_id"]]:
+                source["unread_ocr_pages"] = sorted(pages)
         tender.extend({**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "docx",
                        "is_main": self.main_tender == {"format": "docx", "source_id": key},
                        "block_count": len(self.docx_blocks[key])} for key, row in self.docx_rows.items())
@@ -797,7 +840,10 @@ class Knowledge:
         hits = []
         if scope in {"all", "pdf"}:
             for source_id, texts in self.pdf_texts.items():
+                unread = getattr(self, "unread_ocr_pages", {}).get(source_id, {})
                 for page, text in enumerate(texts, 1):
+                    if page in unread:
+                        continue
                     transcript = self.tender_ocr[source_id].get(page)
                     if (excerpt := _snippet(text, terms)) is not None:
                         hits.append({"source_id": source_id, "page": page,

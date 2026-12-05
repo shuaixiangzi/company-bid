@@ -195,7 +195,7 @@ def test_detailed_evaluation_navigation_requires_each_item_and_live_target(equip
         docs["bid"][2][1][1]["rows"][-1][-1] = "第90页"
     review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
     assert review["passed"] == (not missing)
-    assert review["version"] == "semi-finished-guardrail.v9"
+    assert review["version"] == "semi-finished-guardrail.v10"
     findings = review["findings"]
     expected_rule = "review_navigation" if defect == "static_page" else "missing_evaluation_index_table"
     assert all(f["rule"] == expected_rule and f["severity"] == "review_navigation" for f in findings)
@@ -847,6 +847,114 @@ def test_verified_company_fact_must_bind_the_specific_submission_original(semi_e
     assert guardrail._supported_submission_steps(loaded, []) == {"ca_issue"}
     fact["source_sha256"] = "1" * 64
     assert guardrail._supported_submission_steps(loaded, []) == set()
+
+
+@pytest.mark.parametrize("statement", [
+    "本公司信用良好。", "我方未被列入严重违法失信名单。", "投标人未被列入经营异常名录。",
+    "本企业无重大行政处罚或不良行为记录。",
+])
+def test_current_credit_assertions_require_corresponding_current_proof(semi_env, monkeypatch, statement):
+    tmp_path, _, _ = semi_env
+    loaded = knowledge._knowledge()
+    docs = {"bid": [("toc", [{"type": "toc"}]), ("company", [{"type": "p", "text": statement}])],
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]}
+
+    def review():
+        return guardrail.verify_semi_finished(None, docs, tmp_path, "示例")
+
+    assert any(f["rule"] == "unverified_current_credit" for f in review()["findings"])
+    monkeypatch.setattr(loaded, "authorizations", [{"statement": "已核验历史信用查询报告。" + statement}])
+    assert not review()["passed"]
+    loaded.authorizations[:] = [{"statement": "本次已核验信用查询报告。" + statement}]
+    assert review()["passed"]
+    loaded.authorizations.clear()
+    docs["bid"][1][1][0]["text"] = "经办需核实本公司是否未被列入严重违法失信名单。"
+    assert review()["passed"]
+
+
+def test_literal_credit_declaration_can_retain_original_clause_with_signing_slot_and_todo(semi_env):
+    tmp_path, manifest, _ = semi_env
+    title = "企业信用声明函"
+    claim = "本公司信用良好，未被列入经营异常名录。"
+    stamp = "投标人（签章）：________"
+    todo = "【待办-P2：凭当期信用查询凭证核签声明函】"
+    original = Document()
+    original.add_paragraph(title)
+    original.add_paragraph(claim)
+    original.add_paragraph(stamp)
+    path = tmp_path / "声明函.docx"
+    original.save(path)
+    manifest["docx"] = [{"source_id": "credit-form", "path": str(path), "title": path.name,
+                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}]
+    bound = tmp_path / "manifest.json"
+    bound.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    blocks = [{"type": "heading", "text": title}, {"type": "p", "text": claim},
+              {"type": "p", "text": stamp}, {"type": "p", "text": todo}]
+    docs = {"bid": [("toc", [{"type": "toc"}]), ("declaration", blocks)],
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": todo}])]}
+
+    def review():
+        return guardrail.verify_semi_finished(bound, docs, tmp_path, "示例")
+
+    assert review()["passed"]
+    blocks[0]["text"] = "信用情况综述"
+    assert any(f["rule"] == "unverified_current_credit" for f in review()["findings"])
+    blocks[0]["text"] = title
+    blocks.pop(2)
+    assert any(f["rule"] == "unverified_current_credit" for f in review()["findings"])
+    blocks[:] = [{"type": "issued_form", "source_id": "credit-form", "caption": todo}]
+    assert review()["passed"]
+    blocks[0].pop("caption")
+    assert any(f["rule"] == "unverified_credit_form_pending" for f in review()["findings"])
+
+
+@pytest.mark.parametrize("tag", ["【待办-P3】", "【待办-P3：】", "【待办-P3：　】", "【待核】"])
+def test_checklist_rejects_unhighlighted_markers_but_allows_clearance_literal(semi_env, tag):
+    tmp_path, _, _ = semi_env
+    p = {"type": "p", "text": f"{guardrail.TODO_CLEAR_NOTICE}。{tag}"}
+    docs = {"bid": [("toc", [{"type": "toc"}])], "issues": [("todo", [p])]}
+    findings = guardrail.verify_semi_finished(None, docs, tmp_path, "示例")["findings"]
+    assert [(f["doc"], f["matched"]) for f in findings if f["rule"] == "nonstandard_todo_marker"] == [("issues", tag)]
+    p["text"] = f"{guardrail.TODO_CLEAR_NOTICE}。【待办-P3：核对采购澄清回复】"
+    assert guardrail.verify_semi_finished(None, docs, tmp_path, "示例")["passed"]
+
+
+def test_preliminary_evaluation_items_require_dual_links_in_the_last_cell(semi_env):
+    tmp_path, manifest, _ = semi_env
+    original = Document()
+    original.add_paragraph("初步评审标准表")
+    names = ["单位名称", "签字盖章", "报价唯一", "许可证", "履约响应"]
+    groups = ["形式评审标准", "", "", "资格评审标准", "响应性评审标准"]
+    table = original.add_table(rows=0, cols=4)
+    for values in [("序号", "评审内容", "", "评审标准"),
+                   *[(str(i), group, name, "按原件核对") for i, (group, name) in enumerate(zip(groups, names), 1)]]:
+        for cell, value in zip(table.add_row().cells, values, strict=True):
+            cell.text = value
+    table.cell(0, 1).merge(table.cell(0, 2))
+    path = tmp_path / "review.docx"
+    original.save(path)
+    manifest["docx"] = [{"source_id": "review-source", "path": str(path), "title": path.name,
+                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}]
+    bound = tmp_path / "manifest.json"
+    bound.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    rows = [["评审项目", "评审标准", "本稿对应位置与页码"], *[[name, "按原件核对", "第 8 页"] for name in names]]
+    docs = {"bid": [("toc", [{"type": "toc"}, {"type": "heading", "text": "初步评审表／废标一览表"},
+                             {"type": "table", "rows": rows}]),
+                    ("proof", [{"type": "heading", "text": "资格证明", "anchor": "evidence_here"}])],
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]}
+
+    def review():
+        return guardrail.verify_semi_finished(bound, docs, tmp_path, "示例")
+
+    assert list(guardrail._evaluation_sources(knowledge._knowledge(bound))["初步评审"]["items"].values()) == names
+    assert [f["matched"] for f in review()["findings"] if f["rule"] == "review_navigation"] == names
+    for row in rows[1:]:
+        row[-1] = "[[link:evidence_here|证明材料]]（[[page:evidence_here]]）"
+    assert review()["passed"]
+    rows[1][-1] = "[[link:evidence_here|证明材料]]"
+    assert any(f.get("reason") == "missing_navigation_fields" and f["matched"] == names[0] for f in review()["findings"])
+    rows.pop(1)
+    assert any(f["rule"] == "missing_evaluation_index_table" and f["missing_items"] == names[:1] for f in review()["findings"])
 
 
 def test_bare_template_keys_in_main_text_and_embedded_word(semi_env):

@@ -228,16 +228,17 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     report_progress(event="project_open")
     overrides = certify_overrides(ctx, tender, guard)
     recoveries = certify_recoveries(ctx, tender, guard, overrides=overrides)
-    scans, readings = [], []
+    scans, unread_ocr_pages, readings = [], [], []
     for row in tender:
         guard()
-        records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential,
-                                          overrides=overrides, recoveries=recoveries,
-                                          on_progress=partial(report_progress, source=row) if on_progress else None)
+        records, unread, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential,
+                                                  is_main=row is main, overrides=overrides, recoveries=recoveries,
+                                                  on_progress=partial(report_progress, source=row) if on_progress else None)
         scans.extend(records)
+        unread_ocr_pages.extend(unread)
         readings.append(reading)
-        finished["ocr_done"] += len(records)
-        finished["ocr_live"] += reading["ocr_calls"] + reading["simulated_ocr_calls"]
+        finished["ocr_done"] += len(records) + len(unread)
+        finished["ocr_live"] += reading["ocr_live_pages"]
         finished["ocr_cached"] += reading["ocr_cache_hits"] + reading["simulated_ocr_cache_hits"]
 
     attachments = list(intake["attachments"])
@@ -271,6 +272,8 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     if scans:
         manifest["tender_ocr"] = write_json_binding(work, "tender-ocr.private.json",
             sorted(scans, key=lambda item: (item["source_id"], item["page"])))
+    if unread_ocr_pages:
+        manifest["unread_ocr_pages"] = unread_ocr_pages
     if overlay:
         manifest["verified_cards"] = write_json_binding(work, "verified-cards.private.json", {"cards": overlay})
     if decision := data.get("platform_project_decisions"):
@@ -285,7 +288,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     binding = write_json_binding(work, "manifest.private.local.json", manifest)
     ocr_summary = {key: sum(reading[key] for reading in readings) for key in (
         "ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits", "native_text_pages",
-        "blank_pages", "pua_symbol_pages", "pua_symbol_count", "unread_native_pages")}
+        "blank_pages", "pua_symbol_pages", "pua_symbol_count", "unread_native_pages", "ocr_read_pages", "ocr_unread_pages")}
     ocr_summary.update(project_pages_total=project_pages_total, project_ocr_total=project_ocr_total)
     ocr_summary.update(tender_docx_blocks_total=docx_blocks, tender_xlsx_sheets_total=sheet_count,
                        main_tender_format=main_format, docx_default_source_id=docx[0]["source_id"] if docx else None,
@@ -294,6 +297,6 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         ocr_summary["tender_main_docx_blocks_total"] = main_blocks
     capture = ctx.capture("semi-finished-tender-ocr-summary", {"manifest_sha256": binding["sha256"],
                           "sources": readings, **ocr_summary})
-    if scans and capture["status"] != "captured":
+    if (scans or unread_ocr_pages) and capture["status"] != "captured":
         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_DIAGNOSTICS_REQUIRED")
     return binding, intake["project"]["name"], ocr_summary

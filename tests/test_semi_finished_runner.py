@@ -397,7 +397,7 @@ def test_wps_final_failure_updates_progress_without_publishing(tmp_path, monkeyp
     monkeypatch.setattr(runner._harness_module("preview"), "preflight_wps", lambda: None)
     ocr = dict.fromkeys(("ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits",
                          "native_text_pages", "pua_symbol_pages", "pua_symbol_count", "blank_pages", "unread_native_pages",
-                         "project_pages_total", "project_ocr_total"), 0)
+                         "ocr_read_pages", "ocr_unread_pages", "project_pages_total", "project_ocr_total"), 0)
     monkeypatch.setattr(runner, "freeze_inputs", lambda *args, **kwargs: ({"sha256": "a" * 64}, "样例", ocr))
     monkeypatch.setattr(runner, "ocr_run_reserve", lambda ctx: 0)
     monkeypatch.setattr(runner, "_sdk_runner", lambda *args, **kwargs: {})
