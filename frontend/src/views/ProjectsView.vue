@@ -63,7 +63,12 @@ function projectStage(project: ProjectSummary): ProjectStage {
 
 function projectBadge(project: ProjectSummary) {
   if (project.has_published_release) return { label: '已有出稿版本', tone: 'success' };
-  if (!project.latest_run_id) return { label: '待上传制作', tone: 'muted' };
+  if (!project.latest_run_id) {
+    if (!project.has_tender_input) return { label: '待上传招标原件', tone: 'muted' };
+    if (!project.main_tender_format) return { label: '已上传 · 待选择主件', tone: 'info' };
+    if (project.main_tender_format !== 'pdf') return { label: '主件格式受限（需 PDF）', tone: 'warning' };
+    return { label: '已上传 · 待开始制作', tone: 'info' };
+  }
   return (project.latest_run_status && RUN_STATUS_META[project.latest_run_status]) || { label: '状态待核', tone: 'muted' };
 }
 
@@ -215,7 +220,7 @@ onMounted(loadProjects);
           <span class="badge badge-muted">账号隔离</span>
         </div>
         <div class="kpi-value num">{{ scopedProjects.length }}</div>
-        <div class="kpi-sub">待上传制作 {{ stageCounts.draft }} 个 · 制作中 {{ stageCounts.in_progress }} 个</div>
+        <div class="kpi-sub">尚未制作 {{ stageCounts.draft }} 个 · 制作中 {{ stageCounts.in_progress }} 个</div>
       </div>
 
       <div class="kpi-tile clickable" @click="statusFilter = 'published'">
@@ -302,7 +307,7 @@ onMounted(loadProjects);
               :class="{ active: statusFilter === 'draft' }"
               @click="statusFilter = 'draft'"
             >
-              待上传制作（{{ stageCounts.draft }}）
+              尚未制作（{{ stageCounts.draft }}）
             </button>
             <button
               v-if="stageCounts.attention || statusFilter === 'attention'"
@@ -365,7 +370,7 @@ onMounted(loadProjects);
               <th v-if="isSuperadmin">归属权限</th>
               <th>项目状态</th>
               <th>修订</th>
-              <th>最近更新</th>
+              <th>最近活动</th>
               <th style="text-align: right">操作</th>
             </tr>
           </thead>
@@ -397,19 +402,26 @@ onMounted(loadProjects);
                 >最近制作 · {{ RUN_STATUS_META[item.latest_run_status]?.label || '状态待核' }}</div>
               </td>
               <td class="mono">v{{ item.revision }}</td>
-              <td class="mono subtle" style="font-size: 12.5px">{{ formatTime(item.updated_at) }}</td>
+              <td class="mono subtle" style="font-size: 12.5px">{{ formatTime(item.last_active_at) }}</td>
               <td style="text-align: right; white-space: nowrap" @click.stop>
                 <div style="display: inline-flex; gap: 6px; align-items: center">
                   <RouterLink :to="`/projects/${item.project_id}`" class="btn btn-soft btn-sm">
                     进入工作区
                   </RouterLink>
                   <RouterLink
-                    v-if="item.latest_run_id"
-                    :to="`/projects/${item.project_id}/runs/${item.latest_published_run_id || item.latest_run_id}`"
-                    :title="item.has_published_release ? '查看最近一次发布' : '查看最新任务进度'"
+                    v-if="item.latest_published_run_id"
+                    :to="`/projects/${item.project_id}/runs/${item.latest_published_run_id}`"
                     class="btn btn-secondary btn-sm"
                   >
                     最新交付
+                  </RouterLink>
+                  <RouterLink
+                    v-if="item.latest_run_id && item.latest_run_id !== item.latest_published_run_id"
+                    :to="`/projects/${item.project_id}/runs/${item.latest_run_id}`"
+                    class="btn btn-secondary btn-sm"
+                  >
+                    {{ item.latest_run_status === 'failed' ? '查看失败详情' :
+                      ['queued', 'running', 'retry_wait'].includes(item.latest_run_status || '') ? '查看制作进度' : '查看任务详情' }}
                   </RouterLink>
                   <button
                     v-if="isMine(item)"

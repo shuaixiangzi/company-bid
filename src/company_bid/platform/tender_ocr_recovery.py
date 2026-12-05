@@ -20,6 +20,7 @@ CONFIG_KEY = "semi_finished_ocr_recovery"
 RECEIPT_SCHEMA = "bid.tender-ocr-recovery.v1"
 _COORDINATE_FAILURE = "MATERIAL_OCR_COORDINATES_INVALID"
 _REPETITION_FAILURE = "MATERIAL_OCR_REPETITIVE_OUTPUT"
+_TABLE_FAILURE = "MATERIAL_OCR_TABLE_INVALID"
 _TRUNCATION = "MATERIAL_OCR_OUTPUT_INCOMPLETE"
 _ERROR = "SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID"
 
@@ -108,8 +109,12 @@ def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=T
         try:
             old = current.parse_ocr_response(payload, **hints)
         except MaterialOCRQualityFailure as error:
-            permitted = ((old_version == 1 and version in {2, 3} and error.code == _COORDINATE_FAILURE)
-                         or (old_version == 2 and version == 3 and error.code == _REPETITION_FAILURE))
+            permitted = (
+                old_version == 1 and version >= 2 and error.code == _COORDINATE_FAILURE
+                or old_version == 2 and version >= 3 and error.code == _REPETITION_FAILURE
+                or old_version == 3 and version == 4 and error.code == _TABLE_FAILURE
+                and error.details.get("table_error_code") == _TABLE_FAILURE
+            )
             _require(purpose == "rich_layout_recognition" and permitted and payload["pages"][0]["finish_reason"] == "stop"
                      and error.code == validation.get("error_code") == receipt["origin_error_code"]
                      and validation["validation_status"] == receipt["origin_validation_status"] == "failed"
@@ -217,9 +222,11 @@ def _origin_entries(ctx, row, run_id):
 
 def _check_inventory(store, source_sha, entries, guard):
     """Match physical coverage against all immutable spend intents for this source."""
+    latest = current.ocr_config_version(current.ocr_configuration())
+    configs = [current.ocr_configuration(version=version) for version in range(1, latest + 1)]
+    configs.append(current.ocr_configuration(purpose="text_recognition"))
     known = {current._cache_directory(store, source_sha, config["engine_fingerprint_sha256"], simulation=False)
-             for config in (current.ocr_configuration(legacy=True), current.ocr_configuration(version=2),
-                            current.ocr_configuration(version=3), current.ocr_configuration(purpose="text_recognition"))}
+             for config in configs}
     expected = {digest(intent["key"]): intent for group in entries.values() for _receipt, _spec, intent in group}
     seen = set()
     for path in store.resolve("tender-ocr-cache").glob("*/p*-*"):

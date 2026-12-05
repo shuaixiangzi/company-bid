@@ -40,20 +40,29 @@ def run(manifest, output, mode="semi-finished"):
                 name=params["name"]
                 args=params.get("arguments",{})
                 start=time.monotonic()
+                publish_outcome = None
                 try:
                     if name not in tools:
                         raise ValueError("未知工具")
                     content=tools[name][0].call(name,args)
                     result={"content":content,"isError":False}
+                    if name == "draft_publish":
+                        publish_outcome = {"kind": "passed"}
                 except Exception as exc:
                     # Do not disclose host paths in tool output.
                     message=str(exc)
-                    safe=type(exc) in (ValueError,KeyError,IndexError,TypeError) and not any(x in message for x in (":\\",":/","Traceback"))
+                    known_error = type(exc) in (ValueError, KeyError, IndexError, TypeError, draft.GuardrailRejected)
+                    safe=known_error and not any(x in message for x in (":\\",":/","Traceback"))
                     result={"isError":True,"content":[{"type":"text","text":message if safe else type(exc).__name__}]}
+                    if name == "draft_publish":
+                        publish_outcome = ({"kind": "guardrail_rejected", "review_id": exc.review_id}
+                                           if isinstance(exc, draft.GuardrailRejected) else {"kind": "tool_error"})
                 audit={"time":time.time(),"id":request["id"],"tool":name,"arguments":args,
                        "ok":not result["isError"],"seconds":round(time.monotonic()-start,3),
                        "result_chars":[len(x.get("text",x.get("data",""))) for x in result["content"]],
                        "result_sha256":hashlib.sha256(json.dumps(result,ensure_ascii=False).encode()).hexdigest()}
+                if publish_outcome is not None:
+                    audit["publish_outcome"] = publish_outcome
                 with (output/"tool-events.private.jsonl").open("a",encoding="utf-8") as log:
                     log.write(json.dumps(audit,ensure_ascii=False)+"\n")
             else:

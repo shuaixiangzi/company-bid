@@ -350,13 +350,14 @@ class Engine:
             raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
         if pipeline == "semi_finished_agent":
             from .quotas import RunBudget
+            from .semi_finished_runner import SDK_MAX_ESTIMATED_USD
             from .tender_ocr import MAX_PAID_PAGES, OCR_CAP, ocr_configuration
 
             selected = backend or self.backend
             limit = RunBudget.from_environment()
             budget = RunBudget(max_model_calls=limit.max_model_calls if selected == "deepseek" else 0,
                                max_ocr_pages=min(limit.max_ocr_pages, MAX_PAID_PAGES) if selected == "deepseek" else 0,
-                               max_estimated_usd=min(limit.max_estimated_usd, Decimal("0.20") + OCR_CAP)
+                               max_estimated_usd=min(limit.max_estimated_usd, SDK_MAX_ESTIMATED_USD + OCR_CAP)
                                if selected == "deepseek" else Decimal(0),
                                max_execution_seconds=limit.max_execution_seconds if selected == "deepseek"
                                else min(900, limit.max_execution_seconds))

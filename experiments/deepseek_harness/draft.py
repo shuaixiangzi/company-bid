@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unicodedata
 from copy import deepcopy
+from dataclasses import dataclass, field
 from importlib.metadata import version as installed_version
 from io import BytesIO
 from pathlib import Path
@@ -60,8 +61,8 @@ GRAMMAR = (
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合原件横表或内容较宽的表。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
-    "issued_form 用 source_id 复制内嵌 Word 原生段表，仅允许 PAGE/NUMPAGES/PAGEREF/TOC 域；"
-    "遇外部模板域时，用 bid_tender_docx 读取原字段后以 table 块按原列重排。"
+    "issued_form 用 source_id 复制内嵌 Word 原生段表，保留 PAGE/NUMPAGES/PAGEREF/TOC 域；"
+    "其余域只保留已显示文字或原空槽。含外部关系部件的表单仍须用 bid_tender_docx 核对原字段。"
     "任一块可给 anchor(字母开头的ASCII字母、数字、下划线，最长39)；"
     "在同一件文档正文或表格写 [[page:anchor]] 显示真实页码，[[link:anchor|显示文字]] 生成可点击内部链接。"
     "【待办-P0：…】至【待办-P3：…】会自动红字加粗并黄色高亮。"
@@ -168,29 +169,51 @@ def _check_block(block):
         raise ValueError("page、table 从 1 开始")
 
 
-def _add_text(p,text):
+def _style_todo_run(run, *, keep_color=False):
+    run.bold = True
+    if not keep_color:
+        run.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+    run.font.highlight_color = WD_COLOR_INDEX.YELLOW
+    return run
+
+
+def _add_ref(p, match, *, todo=False):
+    if anchor := match["page"]:
+        _field(p, f"PAGEREF {anchor} \\h", placeholder="更新页码")
+        if todo and len(p.runs) >= 2:
+            _style_todo_run(p.runs[-2])
+    elif anchor := match["link"]:
+        hyperlink = OxmlElement("w:hyperlink")
+        hyperlink.set(qn("w:anchor"), anchor)
+        # WPS preserves a visited-history link as an internal field when exporting PDF.
+        hyperlink.set(qn("w:history"), "1")
+        run = Run(OxmlElement("w:r"), p)
+        run.text = match["label"]
+        run.underline = True
+        run.font.color.rgb = RGBColor(0x05, 0x63, 0xC1)
+        if todo:
+            _style_todo_run(run, keep_color=True)
+        hyperlink.append(run._r)
+        p._p.append(hyperlink)
+
+
+def _add_text(p, text):
     start = 0
     for match in _INLINE_TEXT.finditer(text):
         if match.start() > start:
             p.add_run(text[start:match.start()])
-        if anchor := match["page"]:
-            _field(p, f"PAGEREF {anchor} \\h", placeholder="更新页码")
-        elif anchor := match["link"]:
-            hyperlink = OxmlElement("w:hyperlink")
-            hyperlink.set(qn("w:anchor"), anchor)
-            # WPS preserves a visited-history link as an internal field when exporting PDF.
-            hyperlink.set(qn("w:history"), "1")
-            run = Run(OxmlElement("w:r"), p)
-            run.text = match["label"]
-            run.underline = True
-            run.font.color.rgb = RGBColor(0x05, 0x63, 0xC1)
-            hyperlink.append(run._r)
-            p._p.append(hyperlink)
+        if match["page"] or match["link"]:
+            _add_ref(p, match)
         else:
-            run = p.add_run(match["todo"])
-            run.bold = True
-            run.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
-            run.font.highlight_color = WD_COLOR_INDEX.YELLOW
+            todo_text = match["todo"]
+            sub_start = 0
+            for ref in REF.finditer(todo_text):
+                if ref.start() > sub_start:
+                    _style_todo_run(p.add_run(todo_text[sub_start:ref.start()]))
+                _add_ref(p, ref, todo=True)
+                sub_start = ref.end()
+            if sub_start < len(todo_text):
+                _style_todo_run(p.add_run(todo_text[sub_start:]))
         start = match.end()
     if start < len(text):
         p.add_run(text[start:])
@@ -309,7 +332,221 @@ def _field_instructions(body):
             yield "".join(chunks)
 
 
-def _block(d,b,style,*,toc_heading=False,evidence_page_break=False):
+_FIELD_CONTROL = qn("w:fldChar")
+_FIELD_INSTRUCTION = qn("w:instrText")
+_SIMPLE_FIELD = qn("w:fldSimple")
+_FIELD_TYPE = qn("w:fldCharType")
+_FIELD_CONTENT = {qn("w:" + name) for name in ("t", "delText", "tab", "br", "cr", "noBreakHyphen", "softHyphen", "sym")}
+_SAFE_FORM_FIELDS = {"PAGE", "NUMPAGES", "PAGEREF", "TOC"}
+
+
+def _safe_form_field(instruction):
+    command = re.match(r"\s*([A-Za-z]+)(?=\s|\\|$)", instruction)
+    return command is not None and command[1].upper() in _SAFE_FORM_FIELDS
+
+
+@dataclass
+class _ComplexFormField:
+    hidden_by: tuple
+    code: list[str] = field(default_factory=list)
+    controls: list = field(default_factory=list)
+    separator: bool = False
+    closed: bool = False
+    nested_code: bool = False
+
+    @property
+    def supported(self):
+        return (self.closed and not self.hidden_by
+                and not self.nested_code and _safe_form_field("".join(self.code)))
+
+
+def _flatten_form_fields(body):
+    """Remove unsupported field machinery while retaining cached display and layout XML."""
+    fields, stack, simple, hidden_content, remove = [], [], [], [], []
+    for node in body.iter():
+        tag = node.tag
+        if tag == _FIELD_CONTROL:
+            kind = node.get(_FIELD_TYPE)
+            if kind == "begin":
+                if stack and not stack[-1].separator:
+                    stack[-1].nested_code = True
+                current = _ComplexFormField(tuple(parent for parent in stack if not parent.separator))
+                current.controls.append(node)
+                fields.append(current)
+                stack.append(current)
+            elif not stack or kind not in {"separate", "end"}:
+                remove.append(node)
+            elif kind == "end":
+                current = stack.pop()
+                current.controls.append(node)
+                current.closed = True
+            elif stack[-1].separator:
+                remove.append(node)
+            else:
+                stack[-1].controls.append(node)
+                stack[-1].separator = True
+        elif tag == _FIELD_INSTRUCTION:
+            if stack and not stack[-1].separator:
+                stack[-1].code.append(node.text or "")
+                stack[-1].controls.append(node)
+            else:
+                remove.append(node)
+        elif tag == _SIMPLE_FIELD:
+            in_code = any(not parent.separator for parent in stack)
+            if in_code:
+                stack[-1].nested_code = True
+            if in_code or not _safe_form_field(node.get(qn("w:instr"), "")):
+                simple.append(node)
+        elif tag in _FIELD_CONTENT and stack:
+            hidden_content.append((node, tuple(parent for parent in stack if not parent.separator)))
+        elif tag in {qn("w:delInstrText"), qn("w:fldData"), qn("w:ffData")}:
+            remove.append(node)
+
+    for item in fields:
+        if not item.supported:
+            remove.extend(item.controls)
+    # Only a delimited code region can reliably distinguish cached results
+    # from display text. A malformed open field must not hide later paragraphs.
+    remove.extend(node for node, owners in hidden_content if any(owner.separator for owner in owners))
+    for node in remove:
+        if (parent := node.getparent()) is not None:
+            parent.remove(node)
+    for node in reversed(simple):
+        parent = node.getparent()
+        offset = parent.index(node)
+        for child in list(node):
+            parent.insert(offset, child)
+            offset += 1
+        parent.remove(node)
+
+
+def _keep_form_tables_separate(body):
+    for table in body.iter(qn("w:tbl")):
+        previous = table.getprevious()
+        if previous is not None and previous.tag == table.tag:
+            # WPS merges adjacent table elements on save. A blank, one-twip
+            # separator keeps both source grids intact in the editable copy.
+            separator = OxmlElement("w:p")
+            spacing = OxmlElement("w:spacing")
+            for name, value in (("before", "0"), ("after", "0"), ("line", "1"), ("lineRule", "exact")):
+                spacing.set(qn("w:" + name), value)
+            separator.get_or_add_pPr().append(spacing)
+            table.addprevious(separator)
+
+
+def _copy_form_styles(document, source, body):
+    """Isolate inherited source formatting from the main document's styles."""
+    original = source.styles.element
+    target = document.styles.element
+    style_id, attr = qn("w:styleId"), qn("w:val")
+    styles = {item.get(style_id): item for item in original.findall(qn("w:style")) if item.get(style_id)}
+    prefix = "CBForm" + hashlib.sha256(original.xml.encode()).hexdigest()[:16]
+    aliases = {key: f"{prefix}S{index}" for index, key in enumerate(styles)}
+    defaults = {item.get(qn("w:type")): key for key, item in styles.items()
+                if item.get(qn("w:default")) in {"1", "true", "on"}}
+    installed = {item.get(style_id) for item in target.findall(qn("w:style"))}
+
+    def import_style(key):
+        if key not in styles:
+            return None
+        alias = aliases[key]
+        if alias in installed:
+            return alias
+        installed.add(alias)
+        copy = deepcopy(styles[key])
+        if copy.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
+            raise ValueError("该原表样式含外部部件，需使用原表工具逐表装配")
+        copy.set(style_id, alias)
+        copy.set(qn("w:customStyle"), "1")
+        copy.attrib.pop(qn("w:default"), None)
+        if (style_name := copy.find(qn("w:name"))) is None:
+            style_name = OxmlElement("w:name")
+            copy.insert(0, style_name)
+        style_name.set(attr, alias)
+        for name in ("basedOn", "next", "link"):
+            if (reference := copy.find(qn("w:" + name))) is not None:
+                if inherited := import_style(reference.get(attr)):
+                    reference.set(attr, inherited)
+                else:
+                    copy.remove(reference)
+        if copy.get(qn("w:type")) == "paragraph" and copy.find(qn("w:basedOn")) is None:
+            _form_root_defaults(copy, original)
+        target.append(copy)
+        return alias
+
+    for tag in ("pStyle", "rStyle", "tblStyle"):
+        for reference in body.iter(qn("w:" + tag)):
+            if alias := import_style(reference.get(attr)):
+                reference.set(attr, alias)
+    if default_paragraph := import_style(defaults.get("paragraph")):
+        for paragraph in body.iter(qn("w:p")):
+            props = paragraph.get_or_add_pPr()
+            if props.pStyle is None:
+                props.get_or_add_pStyle().val = default_paragraph
+    if default_table := import_style(defaults.get("table")):
+        for table in body.iter(qn("w:tbl")):
+            if table.tblPr.find(qn("w:tblStyle")) is None:
+                table.tblPr.get_or_add_tblStyle().val = default_table
+
+
+def _form_root_defaults(style, source_styles):
+    source_ppr = source_styles.find("./" + qn("w:docDefaults") + "/" + qn("w:pPrDefault") + "/" + qn("w:pPr"))
+    source_rpr = source_styles.find("./" + qn("w:docDefaults") + "/" + qn("w:rPrDefault") + "/" + qn("w:rPr"))
+    ppr, rpr = style.get_or_add_pPr(), style.get_or_add_rPr()
+    for target, defaults in ((ppr, source_ppr), (rpr, source_rpr)):
+        if defaults is None:
+            continue
+        for node in defaults:
+            if (current := target.find(node.tag)) is None:
+                target.append(deepcopy(node))
+            elif not len(node):
+                for name, value in node.attrib.items():
+                    if name not in current.attrib:
+                        current.set(name, value)
+    spacing, ind = ppr.get_or_add_spacing(), ppr.get_or_add_ind()
+    for name, value in {"before": "0", "after": "0", "line": "240", "lineRule": "auto"}.items():
+        if spacing.get(qn("w:" + name)) is None:
+            spacing.set(qn("w:" + name), value)
+    if not any(ind.get(qn("w:" + name)) is not None for name in ("firstLine", "firstLineChars", "hanging", "hangingChars")):
+        ind.set(qn("w:firstLine"), "0")
+        ind.set(qn("w:firstLineChars"), "0")
+
+
+def _issued_form_document(source_id):
+    if __package__:
+        from . import knowledge
+    else:
+        import knowledge
+    return Document(BytesIO(knowledge.tender_docx_bytes(source_id)))
+
+
+def _keep_form_table_line_height(document, source):
+    # OOXML applies this layout compatibility option to the whole document.
+    # Preserve the requirement when an imported form relies on it, without
+    # copying unrelated source settings or changing any WPS user options.
+    flag = qn("w:adjustLineHeightInTable")
+    compat = qn("w:compat")
+    original = source.settings.element.find(f"./{compat}/{flag}")
+    if original is None or original.get(qn("w:val"), "1") not in {"1", "true", "on"}:
+        return
+    settings = document.settings.element
+    target = settings.find(compat)
+    if target is None:
+        target = OxmlElement("w:compat")
+        settings.append(target)
+    if (existing := target.find(flag)) is not None:
+        existing.set(qn("w:val"), "1")
+    else:
+        successor = target.find(qn("w:useFELayout"))
+        if successor is None:
+            successor = target.find(qn("w:compatSetting"))
+        if successor is None:
+            target.append(deepcopy(original))
+        else:
+            successor.addprevious(deepcopy(original))
+
+
+def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form=None):
     kind=b["type"]
     if kind in TABLE_BLOCKS:
         return _table(d,b,style)
@@ -327,22 +564,19 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=False):
             _picture(d,page["evidence_id"],"",page_break_before=True,max_height_cm=20.5)
         return first
     if kind=="issued_form":
-        import knowledge
-        original=Document(BytesIO(knowledge.tender_docx_bytes(b["source_id"])))
-        for instruction in _field_instructions(original.element.body):
-            command = re.match(r"\s*([A-Za-z]+)(?=\s|\\|$)", instruction)
-            if command is None or command[1].upper() not in {"PAGE", "NUMPAGES", "PAGEREF", "TOC"}:
-                raise ValueError(
-                    "该随附 Word 含外部模板域（如 AUTOTEXT/DOCPROPERTY），直接嵌入会导致 WPS 刷新报错；"
-                    "请用 bid_tender_docx 读取原字段后以 table 块按原列重排"
-                )
-        p=d.add_paragraph(b.get("caption",""))
-        for element in original.element.body:
-            if element.tag==qn("w:sectPr"):
-                continue
-            if element.xpath(".//*[@r:id or @r:embed or @r:link]"):
+        original = original_form if original_form is not None else _issued_form_document(b["source_id"])
+        body = deepcopy(original.element.body)
+        for element in body:
+            if element.tag != qn("w:sectPr") and element.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
                 raise ValueError("该原表含外部部件，需使用原表工具逐表装配")
-            d.element.body.sectPr.addprevious(deepcopy(element))
+        _flatten_form_fields(body)
+        _keep_form_tables_separate(body)
+        _copy_form_styles(d, original, body)
+        _keep_form_table_line_height(d, original)
+        p=d.add_paragraph(b.get("caption",""))
+        for element in list(body):
+            if element.tag != qn("w:sectPr"):
+                d.element.body.sectPr.addprevious(element)
         return p
     if kind=="break":
         return d.add_page_break()
@@ -470,6 +704,55 @@ def _block_wants_landscape(blocks, index):
     return False
 
 
+_FORM_GEOMETRY = ("page_width", "page_height", "left_margin", "right_margin",
+                  "top_margin", "bottom_margin", "gutter")
+_DOC_GRID = qn("w:docGrid")
+
+
+def _issued_form_for_position(blocks, index):
+    block = blocks[index]
+    kind = block["type"]
+    if kind == "issued_form":
+        return block
+    if kind not in {"heading", "p"} or (kind == "p" and not _short_table_note(block)):
+        return None
+    next_index = index + 1
+    if kind == "heading":
+        while next_index < len(blocks) and blocks[next_index]["type"] == "heading":
+            next_index += 1
+        if next_index < len(blocks) and _short_table_note(blocks[next_index]):
+            next_index += 1
+    if next_index < len(blocks) and blocks[next_index]["type"] == "issued_form":
+        return blocks[next_index]
+    return None
+
+
+def _geometry_values(section):
+    return tuple(getattr(section, name) for name in _FORM_GEOMETRY)
+
+
+def _issued_form_geometry(original):
+    # Copy only page geometry, never the source header/footer relationships.
+    # The source page box governs the table's relative widths and wrapping.
+    width, height, left, right, top, bottom, gutter = _geometry_values(original.sections[-1])
+    if any(value is None for value in (width, height, left, right, top, bottom)):
+        return None
+    gutter = gutter or 0
+    if (not all(Cm(3) <= value <= Cm(60) for value in (width, height))
+            or min(left, right, top, bottom, gutter) < 0
+            or left + right + gutter + Cm(1) > width or top + bottom + Cm(1) > height):
+        return None
+    return width, height, left, right, top, bottom, gutter
+
+
+def _use_doc_grid(section, grid):
+    sectpr = section._sectPr
+    if (old := sectpr.find(_DOC_GRID)) is not None:
+        sectpr.remove(old)
+    if grid is not None:
+        sectpr.insert_element_before(deepcopy(grid), "w:printerSettings", "w:sectPrChange")
+
+
 def _table_section(document, style, landscape, previous_break):
     if len(document.element.body) == 1:
         section = document.sections[-1]
@@ -489,6 +772,7 @@ def _table_section(document, style, landscape, previous_break):
         formatting.keep_with_next = formatting.keep_together = False
         _page_furniture(section, style, numbered=True)
     _geometry(section, style)
+    section.gutter = Pt(0)
     if landscape:
         section.orientation = WD_ORIENT.LANDSCAPE
         section.page_width, section.page_height = Cm(29.7), Cm(21)
@@ -502,6 +786,9 @@ def _render(role,chapters,target,title,names=None):
     anchors=set()
     index=1
     landscape = False
+    form_layout = None
+    default_grid = deepcopy(d.sections[0]._sectPr.find(_DOC_GRID))
+    forms = {}
     previous_break = None
     previous_cover = False
     for key,blocks in chapters:
@@ -518,17 +805,36 @@ def _render(role,chapters,target,title,names=None):
         cover_layout = _cover_layout(blocks, style, title, d.sections[-1]) if cover_chapter else {}
         for i,b in enumerate(blocks):
             kind = b["type"]
-            wants_landscape = _block_wants_landscape(blocks, i)
-            section_started = kind != "break" and wants_landscape != landscape
+            form_block = _issued_form_for_position(blocks, i)
+            original = None
+            if form_block:
+                source_id = form_block["source_id"]
+                if source_id not in forms:
+                    forms[source_id] = _issued_form_document(source_id)
+                original = forms[source_id]
+            desired_geometry = _issued_form_geometry(original) if original is not None else None
+            grid = original.sections[-1]._sectPr.find(_DOC_GRID) if desired_geometry is not None else default_grid
+            desired_layout = (desired_geometry, tuple(sorted(grid.attrib.items())) if grid is not None else None)
+            desired_layout = desired_layout if desired_geometry is not None else None
+            wants_landscape = (desired_geometry[0] > desired_geometry[1] if desired_geometry is not None
+                               else _block_wants_landscape(blocks, i))
+            section_started = kind != "break" and (wants_landscape != landscape or desired_layout != form_layout)
             if section_started:
                 _table_section(d, style, wants_landscape, previous_break)
+                section = d.sections[-1]
+                _use_doc_grid(section, grid)
+                if desired_geometry is not None:
+                    for attribute, value in zip(_FORM_GEOMETRY, desired_geometry):
+                        setattr(section, attribute, value)
                 landscape = wants_landscape
+                form_layout = desired_layout
             page_break = (b.get("page_break_before") or i == 0 and cover_break_before_evidence) and not section_started
             evidence = kind in {"evidence", "group"}
             toc_heading = toc_chapter and kind == "heading" and "".join(b["text"].split()) == "目录"
             if page_break and kind not in TEXT_BLOCKS and not evidence:
                 d.add_page_break()
-            p=_block(d,b,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break))
+            p=_block(d,b,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
+                     original_form=original)
             previous_break = p if kind == "break" else None
             if kind in {"heading", "p"} and wants_landscape:
                 if kind == "p" and i > 0 and _landscape_table(blocks[i - 1]):
@@ -700,6 +1006,16 @@ def _save_review(root, binding, result):
     return review_id
 
 
+class GuardrailRejected(ValueError):
+    """A published review exists and can be located by its immutable ID."""
+
+    def __init__(self, review_id, limit):
+        self.review_id = review_id
+        brief = _show_findings({"review_id": review_id, "limit": limit})
+        super().__init__("核验未通过，文档尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
+                         + _encode(brief))
+
+
 def _publish(db, args):
     active = _active_names()
     title = _check_text(args["project_title"]).strip()
@@ -726,9 +1042,7 @@ def _publish(db, args):
             result = _review_release(manifest, docs, root, title)
             review_id = _save_review(root, binding, result)
             if not result["passed"]:
-                brief = _show_findings({"review_id": review_id, "limit": 12})
-                raise ValueError("核验未通过，文档尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
-                                 + _encode(brief))
+                raise GuardrailRejected(review_id, 12)
             if not dest.exists():
                 stage.mkdir()
                 for role in active:
@@ -747,9 +1061,7 @@ def _publish(db, args):
             result = _review_release(manifest, docs, root, title)
             review_id = _save_review(root, binding, result)
             if not result["passed"]:
-                brief = _show_findings({"review_id": review_id, "limit": 6})
-                raise ValueError("核验未通过，文档尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
-                                 + _encode(brief))
+                raise GuardrailRejected(review_id, 6)
         db.execute("BEGIN IMMEDIATE")
         if docs != _documents(db) or binding["manifest_sha256"] != hashlib.sha256(manifest.read_bytes()).hexdigest():
             raise ValueError("审查期间草稿或来源已改变，请重新发布当前稿")

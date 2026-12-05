@@ -19,6 +19,7 @@ from company_bid.material_ocr_quality import (
     MATERIAL_OCR_QUALITY_VERSION,
     SEMI_FINISHED_TENDER_LAYOUT_POLICY,
     SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
 )
 from company_bid.ocr import renderer_version
 from company_bid.platform import semi_finished_runner as runner, tender_ocr
@@ -47,13 +48,14 @@ def test_frozen_policy_fingerprints_and_unchanged_text_override_identity():
     identity = {"adapter": adapter["expected_engine_fingerprint"], "reading_version": "semi-finished-tender-ocr.v1",
                 "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200}
     assert SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2 == "semi-finished-tender-layout.v2"
-    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY == "semi-finished-tender-layout.v3"
+    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3 == "semi-finished-tender-layout.v3"
+    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY == "semi-finished-tender-layout.v4"
     assert tender_ocr.ocr_configuration(legacy=True) == {"adapter": adapter, "engine_fingerprint_sha256": digest(identity)}
     assert json_bytes(tender_ocr.ocr_configuration(version=2)) == json_bytes({
         "adapter": adapter,
         "engine_fingerprint_sha256": digest({**identity, "layout_policy": "semi-finished-tender-layout.v2"}),
     })
-    assert json_bytes(tender_ocr.ocr_configuration()) == json_bytes({
+    assert json_bytes(tender_ocr.ocr_configuration(version=3)) == json_bytes({
         "adapter": adapter,
         "engine_fingerprint_sha256": digest({**identity, "layout_policy": "semi-finished-tender-layout.v3"}),
     })
@@ -110,6 +112,7 @@ def scanned_project(web, monkeypatch, tmp_path, request):
     monkeypatch.setattr(official, "_transport", wire)
     monkeypatch.setattr(runner, "sdk_configuration", lambda: {"version": "only-synthetic-sdk"})
     monkeypatch.setattr(runner, "_sdk_runner", no_sdk)
+    monkeypatch.setattr(runner._harness_module("preview"), "preflight_wps", lambda: None)
     return SimpleNamespace(db=db, engine=engine, owner=owner, actor=actor["user_id"], project=project,
                            input=uploaded.json(), pdf=pdf, responses=responses, calls=calls)
 
@@ -202,6 +205,15 @@ def _deterministic_sdk(monkeypatch):
                 "known_usage_cost_estimate_usd": 0, "unknown_reserved_usd": 0}
 
     monkeypatch.setattr(runner, "_sdk_runner", publish)
+
+    def replace_wps_only(root, version):
+        # The test exercises actual deterministic draft and the platform's
+        # release/hash checks. Native WPS refresh has its own delivery tests.
+        source = root / "releases" / version / "投标文件.docx"
+        value = sha256(source.read_bytes()).hexdigest()
+        return source, {"status": "fixture_no_wps", "source_sha256": value, "refreshed_sha256": value}
+
+    monkeypatch.setattr(runner._harness_module("preview"), "certify_delivery", replace_wps_only)
     return freezes
 
 
@@ -243,6 +255,10 @@ def test_spends_only_on_rotated_page_and_unread_page_then_reuses_all(scanned_pro
     assert rows[0]["response_sha256"] == passed_response["raw_received_sha256"]
     repaired_state = case.engine.store.read_json(case.db.state_ref(repaired))
     assert repaired_state["execution_config"][_KEY] == [selection]
+    completed = next(node for node in repaired_state["nodes"] if node["key"] == "SEMI_FINISHED")
+    output = case.engine.store.read_json(completed["output_ref"])["data"]
+    delivery = output["semi_finished_summary"]["bid_delivery"]
+    assert delivery["status"] == "fixture_no_wps"
     captures_after = [c for n in repaired_state["nodes"] for a in n["attempts"] for c in a["captures"]]
     [audit_capture] = [c for c in captures_after if c["name"] == "semi-finished-ocr-page-overrides"]
     assert audit_capture["status"] == "captured"
@@ -250,11 +266,16 @@ def test_spends_only_on_rotated_page_and_unread_page_then_reuses_all(scanned_pro
     assert audited_page["origin_call_id"] == failed["call_id"]
     assert audited_page["finish_reason"] == "length" and audited_page["ledger_table"] == "provider_call_attempts"
     assert audited_page["standalone_same_call_id_count"] == 0
+    bid_download_verified = False
     for file in outcome["semi_finished_summary"]["files"]:
         content = case.owner.get(file["download_url"]).content
         assert sha256(content).hexdigest() == file["sha256"]
         with ZipFile(BytesIO(content)) as package:
             assert package.testzip() is None and "word/document.xml" in package.namelist()
+            if file["sha256"] == delivery["delivered_sha256"]:
+                assert "【待办-P2：核填投标人公司名称】".encode() in package.read("word/document.xml")
+                bid_download_verified = True
+    assert bid_download_verified
     assert len(outcome["semi_finished_summary"]["files"]) == 2
 
     repeated = _stage(case, [selection])

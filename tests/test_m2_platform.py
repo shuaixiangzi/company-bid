@@ -550,9 +550,15 @@ def test_project_list_orders_by_rename_upload_and_latest_job_activity(web):
     renamed, uploaded, generated = [_project(client) for _ in range(3)]
 
     def assert_order(*project_ids):
-        assert [row["project_id"] for row in _view(client, "/projects")] == list(project_ids)
+        rows = _view(client, "/projects")
+        assert [row["project_id"] for row in rows] == list(project_ids)
+        times = [row["last_active_at"] for row in rows]
+        assert times == sorted(times, reverse=True)
 
     assert_order(generated, uploaded, renamed)
+    new = _view(client, f"/projects/{uploaded}")
+    assert new["last_active_at"] == new["updated_at"] and new["has_tender_input"] is False
+    assert new["main_tender_format"] is None
     url = f"/projects/{renamed}"
     edit = client.patch(url, json={"name": "Recently renamed", "expected_revision": _view(client, url)["revision"]})
     assert edit.status_code == 200
@@ -566,6 +572,9 @@ def test_project_list_orders_by_rename_upload_and_latest_job_activity(web):
                          data={"purpose": "tender"})
     assert upload.status_code == 201
     assert_order(uploaded, renamed, generated)
+    detail = _view(client, f"/projects/{uploaded}")
+    assert detail["last_active_at"] == upload.json()["created_at"]
+    assert detail["has_tender_input"] is True and detail["main_tender_format"] == "docx"
 
     run = _request_run(client, generated, _fixture(stage, user["user_id"]))
     assert_order(generated, uploaded, renamed)
@@ -577,6 +586,15 @@ def test_project_list_orders_by_rename_upload_and_latest_job_activity(web):
     cancelled = _command(client, _run_route(generated, run["run_id"]) + "/cancel", {"expected_revision": run["revision"]})
     assert cancelled.status_code == 200
     assert_order(generated, uploaded, renamed)
+
+    from test_m3_platform import _pdf, _upload
+
+    assert _upload(client, renamed, "supplement.pdf", _pdf(), purpose="supplement").status_code == 201
+    assert _view(client, url)["has_tender_input"] is False
+    assert _upload(client, renamed, "main.pdf", _pdf()).status_code == 201
+    assert _view(client, url)["main_tender_format"] == "pdf"
+    assert _upload(client, uploaded, "other.pdf", _pdf()).status_code == 201
+    assert _view(client, f"/projects/{uploaded}")["main_tender_format"] is None
 
 
 def test_superadmin_pause_resume_and_project_crud(web):

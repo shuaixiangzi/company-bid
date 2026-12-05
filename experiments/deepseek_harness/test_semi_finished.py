@@ -686,12 +686,11 @@ def test_issued_form_checks_simple_and_split_nested_field_codes(monkeypatch, com
         monkeypatch.setattr(knowledge, "tender_docx_bytes", lambda source: buf.getvalue())
         target = Document()
         block = {"type": "issued_form", "source_id": "fixture"}
-        if command.split()[0] in {"PAGE", "NUMPAGES", "PAGEREF", "TOC"}:
-            draft._block(target, block, draft.DocumentStyle())
-            assert target.element.body.xpath(".//w:fldSimple | .//w:instrText")
-        else:
-            with pytest.raises(ValueError, match="bid_tender_docx.*table"):
-                draft._block(target, block, draft.DocumentStyle())
+        draft._block(target, block, draft.DocumentStyle())
+        # Unsupported simple fields and fields nested in executable
+        # instruction regions are both flattened.
+        expected = [command] if simple and command.split()[0] in {"PAGE", "NUMPAGES", "PAGEREF", "TOC"} else []
+        assert list(draft._field_instructions(target.element.body)) == expected
 
 
 @pytest.mark.parametrize("form_type,first_row,header_override,repeated", [

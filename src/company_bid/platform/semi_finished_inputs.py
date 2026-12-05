@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import partial
 from hashlib import file_digest, sha256
 import importlib
 import os
@@ -14,7 +15,7 @@ from ..provider import ProviderFailure
 from ..storage import _sync_directory, json_bytes
 from .pdf_embedded import embedded_files
 from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
-from .tender_ocr import pdf_pages, read_tender_pdf
+from .tender_ocr import ocr_source_title, pdf_pages, read_tender_pdf
 from .tender_ocr_overrides import certify_overrides
 from .uploads import CHUNK_BYTES, FILE_TYPES
 
@@ -181,15 +182,36 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     origins = [TenderEmbeddedOrigin.model_validate(item) for item in data.get(ORIGINS_KEY, [])]
     for row in _embedded_tenders(tender, sources, origins, work, guard):
         (tender if Path(row["path"]).suffix == ".pdf" else docx).append(row)
+    inventory = [_native_pdf_check(row, guard) for row in tender]
+    project_pages_total = sum(row["total_pages"] for row in inventory)
+    project_ocr_total = sum(len(row["image_only_pages"]) for row in inventory)
+    finished = {"ocr_done": 0, "ocr_live": 0, "ocr_cached": 0}
+
+    def report_progress(*, event, source=None, total_pages=0, page=None, ocr_done=0, ocr_live=0, ocr_cached=0,
+                        error_code=None):
+        if on_progress is not None:
+            on_progress(event=event, total_pages=total_pages, page=page,
+                        source_title=ocr_source_title(source) if source else None,
+                        project_pages_total=project_pages_total, project_ocr_total=project_ocr_total,
+                        ocr_total=project_ocr_total,
+                        ocr_done=finished["ocr_done"] + ocr_done,
+                        ocr_live=finished["ocr_live"] + ocr_live, ocr_cached=finished["ocr_cached"] + ocr_cached,
+                        error_code=error_code)
+
+    report_progress(event="project_open")
     overrides = certify_overrides(ctx, tender, guard)
     recoveries = certify_recoveries(ctx, tender, guard, overrides=overrides)
     scans, readings = [], []
     for row in tender:
         guard()
         records, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential,
-                                          overrides=overrides, recoveries=recoveries, on_progress=on_progress)
+                                          overrides=overrides, recoveries=recoveries,
+                                          on_progress=partial(report_progress, source=row) if on_progress else None)
         scans.extend(records)
         readings.append(reading)
+        finished["ocr_done"] += len(records)
+        finished["ocr_live"] += reading["ocr_calls"] + reading["simulated_ocr_calls"]
+        finished["ocr_cached"] += reading["ocr_cache_hits"] + reading["simulated_ocr_cache_hits"]
 
     attachments = list(intake["attachments"])
     selections = [item for item in intake["evidence_selections"]
@@ -234,7 +256,9 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         manifest["authorizations"] = write_json_binding(work, "project-decisions.private.json", authorizations)
     binding = write_json_binding(work, "manifest.private.local.json", manifest)
     ocr_summary = {key: sum(reading[key] for reading in readings) for key in (
-        "ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits")}
+        "ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits", "native_text_pages",
+        "blank_pages", "pua_symbol_pages", "pua_symbol_count", "unread_native_pages")}
+    ocr_summary.update(project_pages_total=project_pages_total, project_ocr_total=project_ocr_total)
     capture = ctx.capture("semi-finished-tender-ocr-summary", {"manifest_sha256": binding["sha256"],
                           "sources": readings, **ocr_summary})
     if scans and capture["status"] != "captured":

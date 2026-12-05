@@ -111,6 +111,55 @@ def test_project_decisions_require_the_owned_tender_and_stay_private(web):
     assert "synthetic-owner-private-note" not in owner.get(f"{url}/{run_id}").text
 
 
+def test_failed_detail_reconciles_model_and_ocr_without_exposing_receipts(web, monkeypatch):
+    from company_bid.platform import semi_finished_runner
+    from company_bid.platform.semi_finished_progress import write_milestone
+    from company_bid.provider import ProviderFailure
+
+    db, engine, _, _, app = web
+    _, owner = _login(app, db)
+    _, other = _login(app, db)
+    route, _ = start(owner, _project(owner))
+    run_id = route.rsplit("/", 1)[1]
+    returned, uncertain, simulated = (uuid4().hex for _ in range(3))
+
+    def fail_after_recorded_response(ctx, _data):
+        ctx.capture("response-" + returned, {
+            "call_id": returned, "http_status": 200, "response": {"private": "receipt-canary"},
+            "billing": {"fee_status": "estimated_returned_pages", "provider_returned_pages": 1,
+                        "official_page_fee_estimate_cny": "0.15"},
+        })
+        write_milestone(ctx.executor.store.root, ctx.run_id, stage=1, phase="ocr", detail="扫描识别停止",
+                        ocr_source_title="技术规范书.pdf", ocr_page=10)
+        raise ProviderFailure("MATERIAL_OCR_TABLE_INVALID")
+
+    monkeypatch.setattr(semi_finished_runner, "run_semi_finished", fail_after_recorded_response)
+    assert _worker(db, engine).run_once()
+    # Seed dispatch/settlement records only in the disposable database. There is no transport.
+    with _schema(db) as conn:
+        attempt = conn.execute("SELECT attempt_id FROM node_attempts WHERE run_id=%s AND node_key='SEMI_FINISHED'",
+                               (run_id,)).fetchone()["attempt_id"]
+        conn.execute("INSERT INTO sdk_budget_reservations(run_id,reserved_usd,settled_usd) VALUES(%s,0.8,0.031)",
+                     (run_id,))
+        for call, status in ((returned, "response_received"), (uncertain, "transport_failed"), (simulated, "response_received")):
+            conn.execute("""INSERT INTO provider_call_attempts(run_id,call_id,call_attempt,node_attempt_id,reserved_at,
+                estimated_upper_usd,settlement_status,call_kind,simulated,transport_started_at,transport_finished_at,
+                transport_status) VALUES (%s,%s,1,%s,now(),0.02,'reserved_unknown_actual_cost','ocr',%s,now(),now(),%s)""",
+                         (run_id, call, attempt, call == simulated, status))
+    detail = _view(owner, route)
+    assert detail["status"] == "failed"
+    assert detail["semi_finished_costs"] == {
+        "model_settled_usd": "0.031", "ocr_billed_pages": 1, "ocr_estimated_cny": "0.15",
+        "ocr_reserved_usd": "0.04", "ocr_unconfirmed_calls": 1,
+    }
+    assert detail["semi_finished_progress"]["ocr_source_title"] == "技术规范书.pdf"
+    assert detail["semi_finished_progress"]["ocr_page"] == 10
+    assert "receipt-canary" not in str(detail) and other.get(route).status_code == 404
+    with _schema(db) as conn:
+        conn.execute("UPDATE sdk_budget_reservations SET settled_usd=NULL WHERE run_id=%s", (run_id,))
+    assert _view(owner, route)["semi_finished_costs"]["model_settled_usd"] is None
+
+
 def test_sdk_reserves_once_under_shared_ceiling_without_dispatch(web, monkeypatch):
     from company_bid.platform import semi_finished_runner
     from company_bid.platform.db import Conflict

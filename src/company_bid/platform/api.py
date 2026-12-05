@@ -186,7 +186,7 @@ def _project_view(row: dict) -> dict:
     return _public_fields(
         row, "project_id", "owner_user_id", "name", "status", "revision", "created_at", "updated_at",
         "latest_run_id", "latest_run_status", "latest_run_pipeline", "latest_published_run_id", "has_published_release",
-        "has_active_run",
+        "has_active_run", "last_active_at", "has_tender_input", "main_tender_format",
     )
 
 

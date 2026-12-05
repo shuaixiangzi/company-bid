@@ -8,6 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { settledUsage } from './settled-usage.mjs';
 
 export const nanos = 1_000_000_000;
+export const MAX_PLATFORM_SDK_USD = 1.00;
+export const DEFAULT_MAX_TRANSIENT_FAILURES = 3;
+export const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
 const inputPrice = 300;
 const cachedPrice = 6;
 const outputPrice = 1200;
@@ -23,6 +26,18 @@ const inputTokens = usage => usage.input_tokens + usage.cache_creation_input_tok
 export function exceedsReservation(usage, reservation) {
     return inputTokens(usage) > reservation.input_bound || usage.output_tokens > reservation.max_output
         || peakCost(usage) > reservation.reserved_nanos;
+}
+
+export function classifyUnsettled(end) {
+    if (!end) return 'in_flight';
+    if (end.phase === 'http_error' && RETRYABLE_HTTP_STATUSES.has(end.http_status) && !end.model_message_id) {
+        return 'unbilled_transient';
+    }
+    if (end.phase === 'transport_error' || end.phase === 'stream_interrupted'
+        || end.phase === 'missing_body' || end.phase === 'completed') {
+        return 'ambiguous_transient';
+    }
+    return 'non_retryable';
 }
 
 export function readRows(file, { complete = false } = {}) {
@@ -100,8 +115,10 @@ function inputBound(body, current, previous) {
 
 export function startPlatformMeter(config, ledger) {
     const { deadline, limit_nanos: limit, max_calls: maxCalls, output } = config;
-    if (![deadline, limit, maxCalls].every(positive) || limit > 0.20 * nanos || !path.isAbsolute(output || '')
-        || !path.isAbsolute(ledger || '')) {
+    const maxTransient = config.max_transient_failures ?? DEFAULT_MAX_TRANSIENT_FAILURES;
+    if (![deadline, limit, maxCalls].every(positive) || limit > MAX_PLATFORM_SDK_USD * nanos
+        || !Number.isSafeInteger(maxTransient) || maxTransient < 0 || maxTransient > DEFAULT_MAX_TRANSIENT_FAILURES
+        || !path.isAbsolute(output || '') || !path.isAbsolute(ledger || '')) {
         throw new Error('Invalid platform SDK budget configuration');
     }
     const parent = path.dirname(ledger);
@@ -133,6 +150,7 @@ export function startPlatformMeter(config, ledger) {
         }
         let trace = readRows(traceFile);
         let occupied = 0;
+        let transientFailures = 0;
         let previous;
         for (const { reservation, end } of pairs) {
             let usage = settledUsage(end, trace, wireRows);
@@ -143,10 +161,19 @@ export function startPlatformMeter(config, ledger) {
                     usage = settledUsage(end, trace, wireRows);
                 }
             }
-            if (!usage) stop('unknown_dispatched_usage');
-            if (exceedsReservation(usage, reservation)) stop('usage_exceeds_reservation');
-            occupied += peakCost(usage);
-            previous = { usage, description: descriptions[reservation.index] };
+            if (usage) {
+                if (exceedsReservation(usage, reservation)) stop('usage_exceeds_reservation');
+                occupied += peakCost(usage);
+                previous = { usage, description: descriptions[reservation.index] };
+                continue;
+            }
+            const kind = classifyUnsettled(end);
+            if (kind === 'non_retryable' || kind === 'in_flight') stop('unknown_dispatched_usage');
+            transientFailures++;
+            if (transientFailures > maxTransient) {
+                stop(maxTransient === 0 ? 'unknown_dispatched_usage' : 'transient_retry_limit');
+            }
+            if (kind === 'ambiguous_transient') occupied += reservation.reserved_nanos;
         }
         return { occupied, previous };
     }
@@ -173,7 +200,7 @@ export function startPlatformMeter(config, ledger) {
         const max = Math.min(body.max_tokens, outputLimit, available);
         append(reserveFile, { index: descriptions.length, input_bound: bound, max_output: max,
             reserved_nanos: bound * inputPrice + max * outputPrice, prior_peak_nanos: occupied,
-            soft_warning: occupied >= Math.min(limit, 0.12 * nanos) });
+            soft_warning: occupied >= Math.floor(limit * 0.6) });
         descriptions.push(description);
         return max === body.max_tokens ? init : { ...init, body: JSON.stringify({ ...body, max_tokens: max }) };
     }

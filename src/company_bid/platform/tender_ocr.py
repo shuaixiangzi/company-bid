@@ -21,7 +21,8 @@ from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
 
 from .. import material_deepseek_ocr as official
 from ..material_ocr_quality import (MATERIAL_OCR_QUALITY_VERSION, MaterialOCRQualityFailure,
-                                    SEMI_FINISHED_TENDER_LAYOUT_POLICY, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2)
+                                    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
+                                    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
 from ..ocr import renderer_version
 from ..provider import ProviderFailure
 from ..runtime import ProviderBudgetLedgerError, call_budget_summary
@@ -40,14 +41,18 @@ _READING_VERSION = "semi-finished-tender-ocr.v1"
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _PAGE_NUMBER = re.compile(r"[\d\s第页/—\-]+\Z")
+_WINDOWS_SYMBOL = re.compile(r"[\uf020-\uf0ff]")
+_SYMBOL_PLACEHOLDER = "□[符号待核原图]"
 _UNREADABLE = re.compile(r"[\[【（(](?:无法识别|不可辨认|模糊不清|unreadable|illegible)[\]】）)]|<\?>", re.I)
 _PDF_LOCK = Lock()  # PDFium is not safe to enter concurrently, including for distinct PDFs.
+_LAYOUT_BY_VERSION = {2: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, 3: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
+                      4: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4}
 
 
 def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition", version=None) -> dict:
     if version is None:
-        version = 1 if legacy else 3
-    if type(version) is not int or version not in {1, 2, 3} or (legacy and version != 1):
+        version = 1 if legacy else 4
+    if type(version) is not int or version not in {1, *_LAYOUT_BY_VERSION} or (legacy and version != 1):
         raise ValueError("Unknown tender OCR policy version.")
     adapter = {"engine": "deepseek_ocr", "purpose": purpose, "max_attempts": 1,
                "timeout_seconds": 90, "max_run_calls": MAX_PAID_PAGES, "max_run_usd": str(OCR_CAP),
@@ -58,14 +63,13 @@ def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition", versio
         "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200,
     }
     if version != 1 and purpose == "rich_layout_recognition":
-        identity["layout_policy"] = (SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2 if version == 2
-                                     else SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+        identity["layout_policy"] = _LAYOUT_BY_VERSION[version]
     return {"adapter": adapter, "engine_fingerprint_sha256": digest(identity)}
 
 
 def ocr_config_version(config):
     purpose = config["adapter"]["purpose"]
-    for version in (3, 2, 1):
+    for version in (4, 3, 2, 1):
         if config == ocr_configuration(version=version, purpose=purpose):
             return version
     raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CONFIGURATION_CHANGED")
@@ -76,9 +80,8 @@ def parse_ocr_response(payload, *, config, **kwargs):
     if config["adapter"]["purpose"] == "rich_layout_recognition":
         if version == 1:
             return official.parse_response(payload, options=config["adapter"], **kwargs)
-        if version == 2:
-            return official.parse_response(payload, options=config["adapter"], operation=_OPERATION,
-                                           layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, **kwargs)
+        return official.parse_response(payload, options=config["adapter"], operation=_OPERATION,
+                                       layout_policy=_LAYOUT_BY_VERSION[version], **kwargs)
     return official.parse_response(payload, options=config["adapter"], operation=_OPERATION, **kwargs)
 
 
@@ -91,15 +94,29 @@ def _usable_native(text: str) -> bool:
     return _usable_text(text) and _PAGE_NUMBER.fullmatch(text) is None
 
 
-def pdf_page_reading(page) -> tuple[str, bool]:
-    """Return stripped native text and whether a large image must be transcribed."""
+def _native_symbols(text: str) -> tuple[str, int]:
+    candidates = _WINDOWS_SYMBOL.findall(text)
+    if not candidates:
+        return text, 0
+    # A font-dependent code point cannot establish a checkbox state or an
+    # operator. Keep the surrounding readable text and flag the glyph itself.
+    readable = _WINDOWS_SYMBOL.sub("", text)
+    count = len(candidates)
+    if (count <= 16 and count * 50 <= sum(not c.isspace() for c in readable)
+            and _usable_native(readable) and sum(c.isalnum() for c in readable) >= 24):
+        return _WINDOWS_SYMBOL.sub(_SYMBOL_PLACEHOLDER, text), count
+    return text, 0
+
+
+def _classify_pdf_page(page) -> tuple[str, bool, int, bool]:
     text_page = page.get_textpage()
     try:
-        text = text_page.get_text_bounded().strip()
+        raw = text_page.get_text_bounded().strip()
     finally:
         text_page.close()
-    if _usable_native(text):
-        return text, False
+    text, symbol_count = _native_symbols(raw)
+    if not symbol_count and _usable_native(text):
+        return text, False, 0, False
     width, height = page.get_size()
     if not all(math.isfinite(value) and value > 0 for value in (width, height)):
         raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID")
@@ -108,8 +125,23 @@ def pdf_page_reading(page) -> tuple[str, bool]:
         left, bottom, right, top = image.get_bounds()
         coverage += max(0, min(width, right) - max(0, left)) * max(0, min(height, top) - max(0, bottom))
         if coverage >= 0.20 * width * height:
-            return text, True
-    return text, False
+            return raw, True, 0, False
+    if symbol_count:
+        return text, False, symbol_count, False
+    # An empty extraction is not a blank page if PDFium found painted content.
+    # For a bare page number, require that there be no non-text objects.
+    if not text:
+        blank = not any(page.get_objects())
+    else:
+        blank = _PAGE_NUMBER.fullmatch(text) is not None and not any(
+            obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
+    return text, False, 0, blank
+
+
+def pdf_page_reading(page) -> tuple[str, bool]:
+    """Return stripped native text and whether a large image must be transcribed."""
+    text, image_only, _, _ = _classify_pdf_page(page)
+    return text, image_only
 
 
 def render_png(page, *, rotate_cw=0) -> bytes:
@@ -147,10 +179,12 @@ class Page:
     image_only: bool
     png: bytes | None
     native_text: str
+    pua_symbol_count: int = 0
+    blank: bool = False
 
 
 @contextmanager
-def pdf_pages(path, guard, *, render: bool | set[int], rotations: dict[int, int] | None = None):
+def pdf_pages(path, guard, *, render: bool | set[int], rotations: dict[int, int] | None = None, on_page=None):
     """Hold PDFium's lock for local operations only, leaving it free during traffic."""
     pdf = None
     try:
@@ -171,19 +205,22 @@ def pdf_pages(path, guard, *, render: bool | set[int], rotations: dict[int, int]
         def pages():
             for index in range(count):
                 guard()
+                number = index + 1
+                if on_page is not None:
+                    on_page(number)
                 try:
                     with _PDF_LOCK:
                         page = pdf[index]
                         try:
-                            text, image_only = pdf_page_reading(page)
-                            number = index + 1
+                            text, image_only, symbol_count, blank = _classify_pdf_page(page)
                             should_render = render is True or isinstance(render, set) and number in render
                             png = render_png(page, rotate_cw=rotations.get(number, 0)) if image_only and should_render else None
                         finally:
                             page.close()
                 except (OSError, ValueError, pdfium.PdfiumError):
                     raise ProviderFailure("SEMI_FINISHED_TENDER_PDF_INVALID") from None
-                yield Page(index + 1, _usable_native(text), image_only, png, text if _usable_text(text) else "")
+                yield Page(number, _usable_native(text), image_only, png, text if _usable_native(text) else "",
+                           symbol_count, blank)
 
         yield count, pages()
     finally:
@@ -203,6 +240,11 @@ def _verify_source(row, store):
     except OSError:
         pass
     raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
+
+
+def ocr_source_title(row) -> str:
+    title = re.split(r"[/\\]", row["title"])[-1]
+    return "".join(c for c in title if not unicodedata.category(c).startswith("C")).strip()[:160]
 
 
 def _key(row, page, config) -> dict:
@@ -247,6 +289,7 @@ class OCRPageText(str):
                 "column_count": table["column_count"],
                 "blank_rows": sum(not any(cells[index]["text"] for index in row) for row in table["grid"]),
                 "headers": [cell["text"] for cell in cells if cell["row"] == 0],
+                **({"caption": table["caption"]} if "caption" in table else {}),
             })
         return reading
 
@@ -597,14 +640,26 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
     if backend == "deepseek" and frozen != config:
         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CONFIGURATION_CHANGED")
     store = ctx.executor.store
-    path = _verify_source(row, store)
     page_num = None
+    total = 0
     scans, decisions = [], []
-    native = 0
+    native = blank = flagged = symbols = 0
+
+    def publish(event, **extra):
+        if on_progress is not None:
+            on_progress(event=event, total_pages=total, page=page_num, ocr_done=len(scans),
+                        ocr_live=decisions.count("live") + decisions.count("simulated"),
+                        ocr_cached=decisions.count("cached") + decisions.count("simulated_cached"), **extra)
+
+    def track_page(number):
+        nonlocal page_num
+        page_num = number
+
     try:
         from .tender_ocr_recovery import CONFIG_KEY, certify_origin
         from .tender_ocr_overrides import CONFIG_KEY as OVERRIDES_KEY
 
+        path = _verify_source(row, store)
         page_overrides = {page: choice for (sha, page), choice in (overrides or {}).items() if sha == row["sha256"]}
         declared = {item["page"] for item in ctx.execution_config.get(OVERRIDES_KEY, [])
                     if item["source_sha256"] == row["sha256"]}
@@ -619,17 +674,16 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
                 recovered = certify_origin(ctx, row, config, guard, overrides=page_overrides)
         else:
             recovered = {page: value for (sha, page), value in recoveries.items() if sha == row["sha256"]}
-        with pdf_pages(path, guard, render=True, rotations=rotations) as (total, pages):
-            if on_progress is not None:
-                on_progress(event="pdf_open", total_pages=total, page=0, ocr_done=0, ocr_live=0, ocr_cached=0)
+        with pdf_pages(path, guard, render=True, rotations=rotations, on_page=track_page) as (total, pages):
+            publish("pdf_open")
             for page in pages:
-                page_num = page.number
                 native += page.has_native_text
+                blank += page.blank
+                flagged += bool(page.pua_symbol_count)
+                symbols += page.pua_symbol_count
                 if not page.image_only:
                     continue
-                if on_progress is not None:
-                    on_progress(event="ocr_page_start", total_pages=total, page=page.number,
-                                ocr_done=len(scans), ocr_live=decisions.count("live"), ocr_cached=decisions.count("cached"))
+                publish("ocr_page_start")
                 override = page_overrides.get(page.number)
                 page_config = ocr_configuration(purpose=override.spec["purpose"]) if override is not None else config
                 receipt, text, decision = _read_page(ctx, row, page, work, page_config, backend, guard, credential,
@@ -649,19 +703,17 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
                     metadata["tables"] = text.tables
                 scans.append({"source_id": row["source_id"], **receipt["key"], **metadata, "reading_source": _SOURCE,
                               "response_sha256": receipt["response_sha256"], "text": str(text)})
-                if on_progress is not None:
-                    on_progress(event="ocr_page_done", total_pages=total, page=page.number,
-                                ocr_done=len(scans), ocr_live=decisions.count("live"), ocr_cached=decisions.count("cached"))
-            if on_progress is not None:
-                on_progress(event="pdf_done", total_pages=total, page=total,
-                            ocr_done=len(scans), ocr_live=decisions.count("live"), ocr_cached=decisions.count("cached"))
+                publish("ocr_page_done")
         if row["role"] == "tender" and not (native or scans):
             raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
         _verify_source(row, store)
+        publish("pdf_done")
     except (ProviderFailure, official.MaterialDeepSeekOCRFailure, RunBudgetExceeded, StorageError, OSError) as exc:
         code = getattr(exc, "code", "SEMI_FINISHED_TENDER_OCR_STORAGE_ERROR")
         ctx.capture("semi-finished-tender-ocr-error", {"source_id": row["source_id"], "source_sha256": row["sha256"],
-                    "page": page_num, "error_code": code, "read_scan_pages": len(scans)}, partial=True)
+                    "source_title": ocr_source_title(row), "page": page_num, "error_code": code,
+                    "read_scan_pages": len(scans)}, partial=True)
+        publish("ocr_page_failed", error_code=code)
         if code.startswith("RUN_BUDGET_") or code == "SEMI_FINISHED_OCR_BUDGET_EXCEEDED":
             raise ProviderFailure("SEMI_FINISHED_OCR_BUDGET_EXCEEDED") from None
         if isinstance(exc, ProviderFailure) and code not in {"SEMI_FINISHED_TENDER_OCR_ALREADY_ATTEMPTED",
@@ -669,6 +721,8 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
             raise
         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_FAILED") from None
     return scans, {"source_id": row["source_id"], "total_pages": total, "native_text_pages": native,
+                   "blank_pages": blank, "pua_symbol_pages": flagged, "pua_symbol_count": symbols,
+                   "unread_native_pages": total - native - blank - len(scans),
                    "ocr_calls": decisions.count("live"), "ocr_cache_hits": decisions.count("cached"),
                    "simulated_ocr_calls": decisions.count("simulated"),
                    "simulated_ocr_cache_hits": decisions.count("simulated_cached")}

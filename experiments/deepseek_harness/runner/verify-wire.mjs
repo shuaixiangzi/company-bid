@@ -59,8 +59,12 @@ async function observeStream(response, info) {
       const lines = pending.split('\n')
       pending = lines.pop()
       for (const line of lines) observeLine(line)
+      if (stopped) {
+        void reader.cancel().catch(() => {})
+        break
+      }
     }
-    observeLine(pending + decoder.decode())
+    if (!stopped) observeLine(pending + decoder.decode())
   } catch {
     readerInterrupted = true
   }
@@ -68,7 +72,8 @@ async function observeStream(response, info) {
   record({
     ...info, phase: completed ? 'completed' : 'stream_interrupted',
     model_message_id: messageId, returned_model: returnedModel, stop_reason: stopReason,
-    reader_interrupted: readerInterrupted, elapsed_ms: Date.now() - info.started_ms, usage,
+    message_stopped: stopped, reader_interrupted: readerInterrupted,
+    elapsed_ms: Date.now() - info.started_ms, usage,
   })
 }
 

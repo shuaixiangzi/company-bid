@@ -99,3 +99,46 @@ def test_issued_form_must_correspond_when_other_handwritten_tables_are_present()
 
     assert check(pages, {21: [original]}, chapters, {"procurement-form": [original]}) == []
     assert len(check(pages, {21: [original]}, chapters, {"procurement-form": [table([["另一份原表"]])]})) == 1
+
+
+def test_expanded_list_form_accepts_shifted_total_merge_and_rejects_unmerged_total():
+    original = table(
+        [["序号", "费用项", "金额", "备注"], ["1", "", "", ""], ["合计", "", "", ""]],
+        merges=[[2, 0, 2, 1]],
+    )
+    pages = [(15, "第三章 投标文件格式"), (16, "4 分项报价表")]
+    expanded_rows = [["序号", "费用项", "金额", "备注"], ["1", "甲", "10", ""], ["2", "乙", "20", ""],
+                     ["3", "丙", "30", ""], ["合计", "", "60", ""]]
+    preserved = [("price", [heading("4 分项报价表"), table(expanded_rows, merges=[[4, 0, 4, 1]])])]
+    missing_merge = [("price", [heading("4 分项报价表"), table(expanded_rows, merges=[])])]
+
+    assert check(pages, {16: [original]}, preserved) == []
+    assert [row["rule"] for row in check(pages, {16: [original]}, missing_merge)] == ["native_response_form_replaced"]
+
+
+def test_split_subchapters_match_native_table_in_child_chapter_and_still_catch_reordered_columns():
+    original = table([["序号", "项目名称", "负责人", "发包人", "合同额"], ["1", "", "", "", ""]])
+    pages = [
+        (30, "第五章 响应文件格式"),
+        (39, "7 资格审查材料\n7.1 资质材料：\n7.2 业绩材料：\n响应人业绩统计表"),
+    ]
+    # Level-2 child chapter holds the preserved 5-column table (or source_table) while level-1 parent holds other tables.
+    split_ok_table = [
+        ("ch7_qual", [heading("第7章 资格审查材料", 1), heading("7.1 资质材料", 2), table([["证书", "编号"], ["A", "1"]])]),
+        ("ch7_perf", [heading("7.2 业绩材料", 2), table([["序号", "项目名称", "负责人", "发包人", "合同额"], ["1", "甲", "王", "乙", "100"]])]),
+    ]
+    split_ok_source = [
+        ("ch7_qual", [heading("第7章 资格审查材料", 1), table([["证书", "编号"], ["A", "1"]])]),
+        ("ch7_perf", [heading("7.2 业绩材料", 1), {"type": "source_table", "page": 39, "table": 1, "fills": []}]),
+    ]
+    split_bad_cols = [
+        ("ch7_qual", [heading("第7章 资格审查材料", 1), table([["证书", "编号"], ["A", "1"]])]),
+        ("ch7_perf", [heading("7.2 业绩材料", 2), table([["序号", "项目名称", "发包人", "负责人", "合同额"], ["1", "甲", "乙", "王", "100"]])]),
+    ]
+
+    assert check(pages, {39: [original]}, split_ok_table) == []
+    assert check(pages, {39: [original]}, split_ok_source) == []
+    findings = check(pages, {39: [original]}, split_bad_cols)
+    assert [(row["rule"], row["key"], row["location"]) for row in findings] == [
+        ("native_response_form_replaced", "ch7_perf", "tender:page:39:table:1"),
+    ]

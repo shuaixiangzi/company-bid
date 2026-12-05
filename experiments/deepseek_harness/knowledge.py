@@ -105,6 +105,8 @@ def _json_bytes(row):
 
 
 def _validate_ocr_tables(tables, page):
+    from company_bid.material_ocr_quality import valid_table_caption
+
     def invalid():
         raise EvidenceError(f"冻结招标 OCR 物理第 {page} 页表格摘要格式无效。")
 
@@ -112,7 +114,9 @@ def _validate_ocr_tables(tables, page):
     if not isinstance(tables, list) or not 1 <= len(tables) <= 10:
         invalid()
     for index, shape in enumerate(tables, 1):
-        if (not isinstance(shape, dict) or set(shape) != {"table", "row_count", "column_count", "blank_rows", "headers"}
+        if (not isinstance(shape, dict)
+                or set(shape) - {"caption"} != {"table", "row_count", "column_count", "blank_rows", "headers"}
+                or "caption" in shape and not valid_table_caption(shape["caption"])
                 or any(type(shape[key]) is not int for key in ("table", "row_count", "column_count", "blank_rows"))):
             invalid()
         headers = shape["headers"]
@@ -150,7 +154,7 @@ def tender_ocr_by_source(rows, pdf_sources):
     return indexed
 
 
-def verify_tender_pdf(pdf, data, ocr_pages):
+def verify_tender_pdf(pdf, data, ocr_pages, *, symbol_counts=None):
     """Verify scan coverage and reproduction of each authenticated page image."""
     from company_bid.platform.tender_ocr import pdf_pages
     from company_bid.provider import ProviderFailure
@@ -168,6 +172,8 @@ def verify_tender_pdf(pdf, data, ocr_pages):
                     raise EvidenceError(f"招标扫描原件物理第 {page.number} 页缺少已认证的官方 OCR 转录。")
                 if row is not None and (page.png is None or hashlib.sha256(page.png).hexdigest() != row["rendered_png_sha256"]):
                     raise EvidenceError(f"冻结招标 OCR 物理第 {page.number} 页与原件渲染图不符。")
+                if symbol_counts is not None and page.pua_symbol_count:
+                    symbol_counts[page.number] = page.pua_symbol_count
                 ordinary_texts.append("" if page.image_only else page.native_text)
     except ProviderFailure:
         raise EvidenceError("冻结采购 PDF 无法读取。") from None
@@ -375,6 +381,7 @@ class Knowledge:
             self.docx_blocks = {key: self._docx_blocks(data) for key, data in self.docx_bytes.items()}
             rows = _json_bytes(manifest["tender_ocr"]) if "tender_ocr" in manifest else []
             self.tender_ocr = tender_ocr_by_source(rows, self.pdf_rows)
+            self.pdf_symbol_counts = {key: {} for key in self.pdf_rows}
             self.pdf_texts = {key: self._read_pdf(key, data) for key, data in self.pdf_data.items()}
             self._page_texts = self.pdf_texts[self.pdf_row["source_id"]]
             self._grids = {}
@@ -396,13 +403,20 @@ class Knowledge:
 
     def _read_pdf(self, source_id, data):
         transcripts = self.tender_ocr[source_id]
-        native = verify_tender_pdf(self.pdf_rows[source_id], data, transcripts)
+        symbol_counts = self.pdf_symbol_counts[source_id]
+        native = verify_tender_pdf(self.pdf_rows[source_id], data, transcripts, symbol_counts=symbol_counts)
         with pdfplumber.open(io.BytesIO(data)) as document:
             if len(document.pages) != len(native):
                 raise EvidenceError("冻结采购 PDF 的物理页计数不一致。")
-            return [transcripts[number]["text"] if number in transcripts
-                    else (page.dedupe_chars().extract_text() or native[number - 1])
-                    for number, page in enumerate(document.pages, 1)]
+            readings = []
+            for number, (page, text) in enumerate(zip(document.pages, native), 1):
+                if number in transcripts:
+                    readings.append(transcripts[number]["text"])
+                elif not text or number in symbol_counts:
+                    readings.append(text)
+                else:
+                    readings.append(page.dedupe_chars().extract_text() or text)
+            return readings
 
     def tender_pages(self):
         for source_id, row in self.pdf_rows.items():
@@ -543,6 +557,10 @@ class Knowledge:
             if _images_enabled():
                 return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop, source_id)]
             header["image_delivery"] = "当前模型使用文本工具。以下为本原页原生文字和已认证的 OCR 转录；网格使用 view=tables 或 table。"
+        if count := self.pdf_symbol_counts.get(source_id, {}).get(page):
+            header.update(pua_symbol_count=count,
+                          symbol_notice="原生文字含未确认的勾选框或公式符号。请用 view=\"image\" 核对原图；"
+                                        "文字工具无法查看原图时，将具体选项或运算符列为经办待核。")
         grids = self._page_grids(page, source_id)
         summaries = [{"table": index, "row_count": len(grid["rows"]), "column_count": len(grid["widths"]),
                       "merges_count": len(grid["merges"])} for index, grid in enumerate(grids, 1)]

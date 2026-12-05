@@ -33,13 +33,12 @@ _PROJECT = """
            latest.run_id AS latest_run_id, latest.status AS latest_run_status,
            latest.pipeline AS latest_run_pipeline, published.run_id AS latest_published_run_id,
            published.run_id IS NOT NULL AS has_published_release,
-           EXISTS (SELECT 1 FROM jobs j WHERE j.project_id = p.project_id
-                   AND j.status IN ('queued', 'running', 'retry_wait')) AS has_active_run,
-           GREATEST(p.updated_at, COALESCE(latest.updated_at, p.updated_at),
-                    COALESCE(latest_input.created_at, p.updated_at)) AS last_active_at
+           COALESCE(activity.active, false) AS has_active_run,
+           inputs.has_tender_input, inputs.main_tender_format,
+           GREATEST(p.updated_at, activity.last_update, inputs.last_upload) AS last_active_at
     FROM projects p
     LEFT JOIN LATERAL (
-        SELECT r.run_id, j.status, r.pipeline, j.updated_at
+        SELECT r.run_id, j.status, r.pipeline
         FROM generation_runs r JOIN jobs j USING (project_id, run_id)
         WHERE r.project_id = p.project_id
         ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1
@@ -52,8 +51,19 @@ _PROJECT = """
         ORDER BY j.updated_at DESC, r.run_id DESC LIMIT 1
     ) published ON true
     LEFT JOIN LATERAL (
-        SELECT max(i.created_at) AS created_at FROM project_inputs i WHERE i.project_id = p.project_id
-    ) latest_input ON true
+        SELECT max(j.updated_at) AS last_update,
+               bool_or(j.status IN ('queued', 'running', 'retry_wait')) AS active
+        FROM jobs j WHERE j.project_id = p.project_id
+    ) activity ON true
+    LEFT JOIN LATERAL (
+        SELECT max(i.created_at) AS last_upload,
+               count(*) FILTER (WHERE i.purpose = 'tender') > 0 AS has_tender_input,
+               CASE WHEN count(DISTINCT i.file_format) FILTER (WHERE i.purpose = 'tender') = 1
+                    THEN min(i.file_format) FILTER (WHERE i.purpose = 'tender') END AS main_tender_format
+        FROM (SELECT DISTINCT ON (input_id) created_at, purpose, file_format
+              FROM project_inputs WHERE project_id = p.project_id AND owner_user_id = p.owner_user_id
+              ORDER BY input_id, version DESC) i
+    ) inputs ON true
 """
 _RUN = """
     SELECT r.run_id, r.project_id, r.parent_run_id, r.fork_from_node, r.config_hash,
@@ -336,7 +346,8 @@ class Database:
             return {
                 **row, "status": "without_runs", "latest_run_id": None, "latest_run_status": None,
                 "latest_run_pipeline": None, "latest_published_run_id": None, "has_published_release": False,
-                "has_active_run": False,
+                "has_active_run": False, "has_tender_input": False, "main_tender_format": None,
+                "last_active_at": row["updated_at"],
             }
 
     def list_projects(self, actor_id):
@@ -401,6 +412,18 @@ class Database:
             if row is None:
                 raise NotFound("Resource unavailable.")
             return row["state_ref"]
+
+    def semi_finished_cost_records(self, actor_id, project_id, run_id):
+        with self._transaction() as connection:
+            self._project(connection, actor_id, project_id)
+            self._run(connection, project_id, run_id)
+            sdk = connection.execute(
+                "SELECT settled_usd FROM sdk_budget_reservations WHERE run_id = %s", (run_id,)
+            ).fetchone()
+            ocr = connection.execute("""SELECT call_id, node_attempt_id, estimated_upper_usd, transport_status
+                FROM provider_call_attempts WHERE run_id = %s AND call_kind = 'ocr'
+                AND simulated IS FALSE AND transport_started_at IS NOT NULL""", (run_id,)).fetchall()
+            return sdk, ocr
 
     def tender_ocr_origin(self, claim, run_id, call_id):
         """Locate the sealed journal of a completed real OCR dispatch in this project."""
@@ -828,7 +851,7 @@ class Database:
             run_ceiling = budget.max_estimated_usd
             if self.run_transport_ceiling is not None:
                 run_ceiling = min(run_ceiling, self.run_transport_ceiling)
-            if amount <= 0 or amount > Decimal("0.20") or self._run_dispatched_usd(connection, claim.run_id) + amount > run_ceiling:
+            if amount <= 0 or amount > Decimal("1.00") or self._run_dispatched_usd(connection, claim.run_id) + amount > run_ceiling:
                 raise RunBudgetExceeded("RUN_BUDGET_ESTIMATED_USD")
             connection.execute("SELECT pg_advisory_xact_lock(1974162531, 3)")
             inserted = connection.execute("""INSERT INTO sdk_budget_reservations (run_id, reserved_usd)

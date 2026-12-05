@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from company_bid import material_deepseek_ocr as official
-from company_bid.material_ocr_quality import SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2
+from company_bid.material_ocr_quality import SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3
 from company_bid.platform import semi_finished_runner as runner, tender_ocr
 from company_bid.platform.tender_ocr_recovery import CONFIG_KEY, RECEIPT_SCHEMA, certify_origin
 from company_bid.provider import ProviderFailure
@@ -33,6 +33,7 @@ def test_fenced_recovery_certifies_old_success_and_failure_before_first_unread_d
     body = {"pipeline": "semi_finished_agent", "backend": "deepseek", "tender_input_id": upload["input_id"]}
     monkeypatch.setenv("COMPANY_BID_DEEPSEEK_API_KEY", "controlled-fixture-secret")
     monkeypatch.setattr(runner, "sdk_configuration", lambda: {"version": "fixture"})
+    monkeypatch.setattr(runner._harness_module("preview"), "preflight_wps", lambda: None)
     wire_calls = []
 
     def wire(body, media, secret, timeout, *, guard):
@@ -58,10 +59,7 @@ def test_fenced_recovery_certifies_old_success_and_failure_before_first_unread_d
         assert _worker(db, engine).run_once()
         return _view(owner, f"{route}/{admitted.json()['run_id']}")
 
-    config, parse = tender_ocr.ocr_configuration, official.parse_response
-    with monkeypatch.context() as legacy:
-        legacy.setattr(tender_ocr, "ocr_configuration", lambda **kwargs: config(legacy=True))
-        legacy.setattr(official, "parse_response", lambda *args, operation=None, **kwargs: parse(*args, **kwargs))
+    with _historic_layout(monkeypatch, 1):
         origin = run_job()
     assert origin["error_code"] == "SEMI_FINISHED_TENDER_OCR_FAILED" and len(wire_calls) == 2
     original_cache = list((engine.store.root / "tender-ocr-cache").rglob("p1-*.json"))
@@ -143,7 +141,8 @@ def _historic_layout(monkeypatch, version):
             if version == 1:
                 kwargs.pop("operation")
             else:
-                kwargs["layout_policy"] = SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2
+                kwargs["layout_policy"] = {2: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
+                                           3: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3}[version]
         return parse(*args, **kwargs)
 
     with monkeypatch.context() as history:
@@ -158,6 +157,48 @@ def _validated_call(case, run, call):
 
 def _response_capture(case, run, call):
     return case.engine.store.read_json(_capture_ref(case, run, "response-" + call["call_id"]))
+
+
+@pytest.mark.parametrize("scanned_project", [3], indirect=True)
+def test_v4_certifies_paid_v3_caption_failure_without_purchasing_it_again(scanned_project, monkeypatch):
+    case = scanned_project
+    case.responses.extend(["第一页的有效原始转录",
+                           "<table>工程名称：待报价项目<tr><th>工程量</th><th>报价</th></tr>"
+                           "<tr><td>36</td><td></td></tr></table>"])
+    with _historic_layout(monkeypatch, 3):
+        prior = _stage(case)
+        assert _execute(case, prior)["error_code"] == _OCR_FAILED
+    passed, failed = _ledger(case, prior)
+    assert _validated_call(case, prior, failed)["error_code"] == "MATERIAL_OCR_TABLE_INVALID"
+    assert len(case.calls) == 2
+    prior_state = case.db.state_ref(prior)
+
+    case.responses.append("只购买第三页")
+    denied = _stage(case)
+    assert _execute(case, denied)["error_code"] == "SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED"
+    assert len(case.calls) == 2
+
+    frozen = []
+
+    def stop_at_sdk(_ctx, _work, binding, *args, **kwargs):
+        manifest = json.loads(Path(binding["path"]).read_bytes())
+        frozen.extend(json.loads(Path(manifest["tender_ocr"]["path"]).read_bytes()))
+        raise ProviderFailure("FIXTURE_STOP_AT_SDK")
+
+    monkeypatch.setattr(runner, "_sdk_runner", stop_at_sdk)
+    recovery = {"origin_run_id": prior, "source_sha256": case.input["sha256"]}
+    recovered = _stage(case, recovery=recovery)
+    assert _execute(case, recovered)["error_code"] == "FIXTURE_STOP_AT_SDK"
+    assert len(case.calls) == 3 and not case.responses
+    [new_call] = _ledger(case, recovered)
+    request = case.engine.store.read_json(_capture_ref(case, recovered, "request-" + new_call["call_id"]))
+    assert request["identity"]["page"] == 3
+    assert [row["page"] for row in frozen] == [1, 2, 3]
+    assert frozen[0]["response_sha256"] == _response_capture(case, prior, passed)["raw_received_sha256"]
+    assert frozen[1]["response_sha256"] == _response_capture(case, prior, failed)["raw_received_sha256"]
+    assert frozen[1]["tables"] == [{"table": 1, "row_count": 2, "column_count": 2, "blank_rows": 0,
+                                    "headers": ["工程量", "报价"], "caption": "工程名称：待报价项目"}]
+    assert case.db.state_ref(prior) == prior_state
 
 
 @pytest.mark.parametrize("scanned_project", [7], indirect=True)

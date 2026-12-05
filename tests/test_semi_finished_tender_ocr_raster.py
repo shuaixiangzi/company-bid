@@ -38,10 +38,14 @@ def test_each_layout_policy_matches_its_frozen_serialization():
     assert v2["engine_fingerprint_sha256"] == "d293eaaf6e12f886c8b0acd74f7728a83938f8086cc28ee1a9d925cc110e50cf"
     old = tender_ocr.ocr_configuration(legacy=True)
     assert digest(old) == "d3fbb81a67df9c8e6e4dc66980fa46b5da41d0562da8e804686684753d8a7578"
-    v3 = tender_ocr.ocr_configuration()
-    assert v3 == tender_ocr.ocr_configuration(version=3, purpose="rich_layout_recognition")
+    v3 = tender_ocr.ocr_configuration(version=3)
     assert digest(v3) == "22733b60c50956174be0b1e84df49e0cb078cc4c6eff5159ff426d09f92024b0"
     assert v3["engine_fingerprint_sha256"] == "0320e157bf4daeb06325d3aac587c9a0e27dfaebd969d2c8adfde607907f5fb6"
+    assert tender_ocr.ocr_config_version(v3) == 3
+    v4 = tender_ocr.ocr_configuration()
+    assert v4 == tender_ocr.ocr_configuration(version=4)
+    assert v4["engine_fingerprint_sha256"] != v3["engine_fingerprint_sha256"]
+    assert tender_ocr.ocr_config_version(v4) == 4
 
 
 def test_text_recognition_has_its_own_fingerprint_without_the_layout_policy():
@@ -49,7 +53,7 @@ def test_text_recognition_has_its_own_fingerprint_without_the_layout_policy():
     default = tender_ocr.ocr_configuration()
     assert text["adapter"]["purpose"] == text["adapter"]["expected_engine_fingerprint"]["purpose"] == "text_recognition"
     assert text["engine_fingerprint_sha256"] != default["engine_fingerprint_sha256"]
-    for version in (1, 2, 3):
+    for version in (1, 2, 3, 4):
         assert text == tender_ocr.ocr_configuration(version=version, purpose="text_recognition")
     with pytest.raises(MaterialDeepSeekOCRFailure, match="MATERIAL_OCR_PURPOSE_INVALID"):
         tender_ocr.ocr_configuration(purpose="unknown")

@@ -48,7 +48,7 @@ def _previous_tender(library, image, image_sha):
     if not directory.exists():
         return None
     configs = {c["engine_fingerprint_sha256"]: c for purpose in ("rich_layout_recognition", "text_recognition")
-               for version in (1, 2, 3) for c in (tender_ocr.ocr_configuration(version=version, purpose=purpose),)}
+               for version in (1, 2, 3, 4) for c in (tender_ocr.ocr_configuration(version=version, purpose=purpose),)}
     prior_purchase = False
     for path in directory.glob("*/p*-*"):
         if path.suffix not in {".json", ".intent"}:

@@ -33,8 +33,17 @@ function isolated(t) {
     };
 }
 
-function meter(directory, ledger) {
-    startPlatformMeter({ deadline: Date.now() + 5000, limit_nanos: 200000000, max_calls: 5, output: directory }, ledger);
+function meter(directory, ledger, overrides = {}) {
+    startPlatformMeter({ deadline: Date.now() + 5000, limit_nanos: 1_000_000_000, max_calls: 8, output: directory, ...overrides }, ledger);
+}
+
+function completedTurnTrace(fixture) {
+    const trace = (event, data) => fixture.append('sdk-trace.jsonl', { event, session_id: 'fixture', ...data });
+    trace('prompt_intent', { prompt_sha256: 'a'.repeat(64) });
+    trace('prompt_receipt', { messageId: 'message-1' });
+    trace('turn/start', { turn: 1 });
+    trace('turn/end', { turn: 1, finish_reason: 'completed' });
+    trace('runtime_finished', { returncode: 0, finish_reason: 'completed' });
 }
 
 function dispatchReceipt(init, count) {
@@ -118,17 +127,17 @@ for (const withPrefix of [false, true]) {
     });
 }
 
-test('unknown usage stops the next provider dispatch and is recorded as a started call', async t => {
+test('non-retryable unknown usage stops the next provider dispatch immediately', async t => {
     const fixture = isolated(t);
     let calls = 0;
     globalThis.fetch = async (_url, payload) => {
         const start = dispatchReceipt(payload, ++calls);
         fixture.append('provider-calls.jsonl', start);
-        fixture.append('provider-calls.jsonl', { ...start, phase: 'transport_error' });
-        throw new Error('Synthetic transport failure');
+        fixture.append('provider-calls.jsonl', { ...start, phase: 'http_error', http_status: 400 });
+        return new Response('', { status: 400 });
     };
     meter(fixture.directory, fixture.ledger);
-    await assert.rejects(fetch(url, init), /Synthetic transport failure/);
+    await fetch(url, init);
     await assert.rejects(fetch(url, init), /stopped by its budget/);
     assert.equal(calls, 1);
     const summary = fixture.summary();
@@ -138,6 +147,75 @@ test('unknown usage stops the next provider dispatch and is recorded as a starte
     assert.equal(summary.in_flight_calls, 0);
     assert.equal(summary.budget_stop_reason, 'unknown_dispatched_usage');
     assert.ok(summary.unknown_reserved_usd > 0);
+});
+
+test('allows bounded transient retries with conservative accounting and enforces the ceiling', async t => {
+    const fixture = isolated(t);
+    assert.throws(() => startPlatformMeter({
+        deadline: Date.now() + 5000, limit_nanos: 1_000_000_001, max_calls: 5, output: fixture.directory,
+    }, fixture.ledger), /Invalid platform SDK budget configuration/);
+
+    let calls = 0;
+    globalThis.fetch = async (_url, payload) => {
+        const start = dispatchReceipt(payload, ++calls);
+        fixture.append('provider-calls.jsonl', start);
+        if (calls === 1) {
+            fixture.append('provider-calls.jsonl', { ...start, phase: 'http_error', http_status: 503 });
+            return new Response('', { status: 503 });
+        }
+        if (calls === 2) {
+            fixture.append('provider-calls.jsonl', { ...start, phase: 'stream_interrupted' });
+            return new Response();
+        }
+        if (calls === 3) {
+            fixture.append('provider-calls.jsonl', { ...terminal(start, true), message_stopped: true });
+            return new Response();
+        }
+        fixture.append('provider-calls.jsonl', terminal(start));
+        return new Response();
+    };
+    meter(fixture.directory, fixture.ledger);
+    await fetch(url, init);
+    await fetch(url, init);
+    await fetch(url, init);
+    await fetch(url, init);
+    completedTurnTrace(fixture);
+    assert.equal(calls, 4);
+    const reservations = fixture.reservations();
+    assert.equal(reservations[1].prior_peak_nanos, 0);
+    assert.equal(reservations[2].prior_peak_nanos, reservations[1].reserved_nanos);
+    const summary = fixture.summary();
+    assert.equal(summary.reconciled, true);
+    assert.equal(summary.provider_calls, 4);
+    assert.equal(summary.known_usage_calls, 2);
+    assert.equal(summary.unknown_usage_calls, 1);
+    assert.equal(summary.unbilled_transient_calls, 1);
+    assert.equal(summary.ambiguous_transient_calls, 1);
+    assert.equal(summary.transient_retry_calls, 2);
+    assert.ok(summary.estimated_cost_usd > summary.known_usage_cost_estimate_usd);
+    assert.ok(summary.maximum_admission_usd <= 1.0);
+});
+
+test('stops once transient failures exceed the bounded retry cap', async t => {
+    const fixture = isolated(t);
+    let calls = 0;
+    globalThis.fetch = async (_url, payload) => {
+        const start = dispatchReceipt(payload, ++calls);
+        fixture.append('provider-calls.jsonl', start);
+        fixture.append('provider-calls.jsonl', { ...start, phase: 'transport_error' });
+        throw new Error('Synthetic transport failure');
+    };
+    meter(fixture.directory, fixture.ledger, { max_transient_failures: 2 });
+    await assert.rejects(fetch(url, init), /Synthetic transport failure/);
+    await assert.rejects(fetch(url, init), /Synthetic transport failure/);
+    await assert.rejects(fetch(url, init), /Synthetic transport failure/);
+    await assert.rejects(fetch(url, init), /stopped by its budget/);
+    assert.equal(calls, 3);
+    const summary = fixture.summary();
+    assert.equal(summary.reconciled, false);
+    assert.equal(summary.unknown_usage_calls, 3);
+    assert.equal(summary.ambiguous_transient_calls, 3);
+    assert.equal(summary.budget_stop_reason, 'transient_retry_limit');
 });
 
 test('stops on reported input above the reservation even when cache pricing keeps the estimate lower', async t => {

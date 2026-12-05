@@ -247,7 +247,7 @@ def _check_cover_dates(docs: dict, loaded_knowledge, authorizations, findings: l
                 findings.append({
                     "doc": doc, "key": key, "location": loc, "rule": "cover_date_filled",
                     "matched": date.group(0),
-                    "issue": "封面日期栏不得直接填入具体年月（如招标印发年月），无公司明确递交日期决定时请留空为“2026 年   月   日”或“【待填】”。",
+                    "issue": "封面日期栏不得直接填入具体年月（如招标印发年月），无公司明确递交日期决定时请留空为“2026 年   月   日”或“【待办-P2：经办核签日期】”。",
                     "action": "请按相应用途留空日期，或使用公司明确确认的本次封面日期。",
                 })
                 break
@@ -1342,20 +1342,20 @@ def _response_form_heading(value):
 
 
 def _response_form_windows(docs):
+    flat = [(key, block) for key, blocks in docs.get("bid", []) for block in blocks]
     windows = {}
-    for key, blocks in docs.get("bid", []):
-        for index, block in enumerate(blocks):
-            if block["type"] not in {"heading", "title"}:
-                continue
-            level = block.get("level", 1)
-            stop = next((end for end in range(index + 1, len(blocks))
-                         if blocks[end]["type"] in {"heading", "title"} and blocks[end].get("level", 1) <= level),
-                        len(blocks))
-            title = _response_form_heading(block.get("text", ""))
-            candidates = [item for item in blocks[index + 1:stop]
-                          if item["type"] in {"source_table", "issued_form", "table"}]
-            if title and candidates:
-                windows.setdefault(title, []).append((key, candidates))
+    for index, (key, block) in enumerate(flat):
+        if block["type"] not in {"heading", "title"}:
+            continue
+        level = block.get("level", 1)
+        stop = next((end for end in range(index + 1, len(flat))
+                     if flat[end][1]["type"] in {"heading", "title"} and flat[end][1].get("level", 1) <= level),
+                    len(flat))
+        title = _response_form_heading(block.get("text", ""))
+        candidates = [item for _, item in flat[index + 1:stop]
+                      if item["type"] in {"source_table", "issued_form", "table"}]
+        if title and candidates:
+            windows.setdefault(title, []).append((key, candidates))
     return windows
 
 
@@ -1376,14 +1376,26 @@ def _response_form_source_groups(loaded_knowledge, windows):
         if not in_format.get(source_id):
             continue
 
-        title = next((item for line in lines[section_index:] if (item := _response_form_heading(line)) in windows), None)
-        if title is not None:
-            previously_matched[source_id] = title
+        matched_titles = list(dict.fromkeys(
+            item for line in lines[section_index:]
+            if (item := _response_form_heading(line)) in windows and len(windows[item]) == 1
+        ))
+        if matched_titles:
+            previously_matched[source_id] = matched_titles[0]
+            key = windows[matched_titles[-1]][0][0]
+            seen = set()
+            merged = []
+            for title in matched_titles:
+                for block in windows[title][0][1]:
+                    if id(block) not in seen:
+                        seen.add(id(block))
+                        merged.append(block)
+            yield source_id, page, key, merged
         elif any(re.match(r"^(?:续表|接上页|上页续|表续)", line) for line in lines[:2]):
-            title = previously_matched.get(source_id)
-        if title is not None and len(windows[title]) == 1:
-            key, blocks = windows[title][0]
-            yield source_id, page, key, blocks
+            prev = previously_matched.get(source_id)
+            if prev is not None and len(windows.get(prev, ())) == 1:
+                key, blocks = windows[prev][0]
+                yield source_id, page, key, blocks
 
 
 def _preserves_response_form(native, rendered):
@@ -1392,17 +1404,40 @@ def _preserves_response_form(native, rendered):
         return False
     if min(len(expected), len(expected[0])) == 1 and len(actual) != len(expected):
         return False
-    if not {tuple(box) for box in native.get("merges", ())} <= {tuple(box) for box in rendered.get("merges", ())}:
-        return False
     # Blank rows and serial numbers can be filled or extended. Fixed cell
     # labels must stay in their original column and relative row order.
-    remaining = iter(actual)
-    for row in expected:
+    row_map = {}
+    cursor = 0
+    for expected_index, row in enumerate(expected):
         labels = [(index, text) for index, item in enumerate(row)
                   if (text := _response_form_label(item)) and not text.isdigit()]
-        if labels and not any(all(index < len(candidate) and text in _response_form_label(candidate[index])
-                                  for index, text in labels) for candidate in remaining):
+        if not labels:
+            continue
+        matched = next(
+            (idx for idx in range(cursor, len(actual))
+             if all(index < len(actual[idx]) and text in _response_form_label(actual[idx][index])
+                    for index, text in labels)),
+            None,
+        )
+        if matched is None:
             return False
+        row_map[expected_index] = matched
+        cursor = matched + 1
+    expected_merges = [tuple(box) for box in native.get("merges", ())]
+    actual_merges = {tuple(box) for box in rendered.get("merges", ())}
+    if len(actual) == len(expected) or min(len(expected), len(expected[0])) == 1:
+        return set(expected_merges) <= actual_merges
+    for r0, c0, r1, c1 in expected_merges:
+        if (r0, c0, r1, c1) in actual_merges:
+            continue
+        height = r1 - r0
+        mapped = row_map.get(r0)
+        if mapped is not None and (mapped, c0, mapped + height, c1) in actual_merges:
+            continue
+        if mapped is None and any(a_r0 >= r0 and a_c0 == c0 and a_c1 == c1 and (a_r1 - a_r0) == height
+                                  for a_r0, a_c0, a_r1, a_c1 in actual_merges):
+            continue
+        return False
     return True
 
 

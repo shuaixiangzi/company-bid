@@ -65,6 +65,21 @@ def profile_setup(args, cwd):
     overlay += """- id: llm-deepseek
   config:
     streamIdleTimeoutMs: 240000
+    retryPolicy:
+      mode: normal
+      maxRetries: 2
+      retryableCodes:
+        - EMPTY_RESPONSE
+        - RATE_LIMIT
+        - SERVER
+        - TIMEOUT
+        - TRANSPORT
+        - MALFORMED_RESPONSE
+        - STREAM_CLOSED
+      backoff:
+        initialDelayMs: 1000
+        maxDelayMs: 8000
+        jitterRatio: 0.1
 - insert:
     - id: comparison-mcp
       name: '@deepseek-ai/dsh-mcp-client'

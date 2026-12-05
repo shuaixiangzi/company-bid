@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
+import re
+
 from fastapi import Depends, Request
 from pydantic import Field, JsonValue, model_validator
 
@@ -99,6 +102,85 @@ def _l1_sections(summary):
         for item in group["items"]]} for group in summary["sections"]]
 
 
+def _recorded_capture(store, run_id, capture):
+    ref = capture.get("ref") or {}
+    if (not isinstance(ref, dict) or not isinstance(ref.get("path"), str) or
+            capture.get("hash") != ref.get("sha256") or
+            not re.fullmatch(rf"runs/{run_id}/artifacts/[0-9a-f]{{32}}-capture\.json", ref["path"])):
+        return None
+    try:
+        return store.read_json(ref)
+    except ArtifactIntegrityError:
+        return None
+
+
+def _ocr_fee_receipt(store, run_id, capture, call):
+    """Read only the frozen billing fields of a returned, non-simulated dispatch."""
+    if not capture or call["transport_status"] != "response_received":
+        return None
+    receipt = _recorded_capture(store, run_id, capture)
+    try:
+        billing = receipt["billing"]
+        pages = billing["provider_returned_pages"]
+        fee = Decimal(billing["official_page_fee_estimate_cny"])
+        if (receipt["call_id"] == call["call_id"] and receipt["http_status"] == 200 and
+                billing["fee_status"] == "estimated_returned_pages" and type(pages) is int and pages == 1
+                and fee.is_finite() and fee >= 0):
+            return pages, fee
+    except (KeyError, TypeError, InvalidOperation):
+        pass
+    return None
+
+
+def _historical_ocr_location(store, snapshot):
+    """Recover a pre-milestone failure locator from the last attempt and its frozen input."""
+    from .tender_ocr import ocr_source_title
+
+    attempts = snapshot["nodes"][-1]["attempts"]
+    if not attempts:
+        return {}
+    capture = next((c for c in reversed(attempts[-1].get("captures", []))
+                    if c["name"] == "semi-finished-tender-ocr-error" and c["status"] in {"partial", "captured"}), None)
+    if not capture:
+        return {}
+    error = _recorded_capture(store, snapshot["run_id"], capture)
+    if not isinstance(error, dict) or type(error.get("page")) is not int or error["page"] <= 0:
+        return {}
+    try:
+        sources = store.read_json(snapshot["initial_input_ref"])["manifest"]["sources"]
+        for source in sources:
+            if source["source_id"] == error["source_id"] and source["sha256"] == error["source_sha256"]:
+                return {"ocr_source_title": ocr_source_title(source), "ocr_page": error["page"]}
+    except (ArtifactIntegrityError, KeyError, TypeError):
+        pass
+    return {}
+
+
+def _failure_costs(db, store, actor_id, row, snapshot, progress):
+    sdk, calls = db.semi_finished_cost_records(actor_id, row["project_id"], row["run_id"])
+    captures = {(attempt["attempt_id"], c["name"]): c for node in snapshot["nodes"] if node["key"] == "SEMI_FINISHED"
+                for attempt in node["attempts"] for c in attempt.get("captures", [])
+                if c["status"] == "captured" and c["name"].startswith("response-")}
+    pages = unresolved = 0
+    cny = reserve = Decimal(0)
+    for call in calls:
+        reserve += call["estimated_upper_usd"]
+        capture = captures.get((call["node_attempt_id"], "response-" + call["call_id"]))
+        charge = _ocr_fee_receipt(store, row["run_id"], capture, call)
+        if charge is None:
+            unresolved += 1
+        else:
+            pages += charge[0]
+            cny += charge[1]
+    # A historical model event without a settlement cannot substantiate a zero charge.
+    model = sdk["settled_usd"] if sdk else 0
+    if not sdk and (progress or {}).get("counts", {}).get("model_calls"):
+        model = None
+    return {"model_settled_usd": str(model) if model is not None else None,
+            "ocr_billed_pages": pages, "ocr_estimated_cny": str(cny), "ocr_reserved_usd": str(reserve),
+            "ocr_unconfirmed_calls": unresolved}
+
+
 def result_view(db, engine, actor_id, row) -> dict:
     """Expose the published L1 projection, and only owner-visible timing metadata."""
     snapshot = _snapshot(db, engine, row)
@@ -123,6 +205,13 @@ def result_view(db, engine, actor_id, row) -> dict:
         result["semi_finished_progress"] = read_live_progress(
             engine.store.root, row["run_id"], snapshot, status=row["status"]
         )
+        if row["status"] == "failed":
+            progress = result["semi_finished_progress"]
+            if (row["error_code"] or "").startswith("SEMI_FINISHED_TENDER_OCR") and not progress.get("ocr_page"):
+                progress.update(_historical_ocr_location(engine.store, snapshot))
+            result["semi_finished_costs"] = _failure_costs(
+                db, engine.store, actor_id, row, snapshot, progress
+            )
     if row["status"] != "succeeded" or pipeline not in {"automatic", "semi_finished_agent"}:
         return result
     node_output = engine.store.read_json(snapshot["nodes"][-1]["output_ref"])["data"]

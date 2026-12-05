@@ -1,5 +1,20 @@
-param([Parameter(Mandatory=$true)][string]$Folder)
+param(
+    [Parameter(Mandatory=$true, ParameterSetName='Export')][string]$Folder,
+    [Parameter(Mandatory=$true, ParameterSetName='Probe')][switch]$Probe
+)
 $ErrorActionPreference = 'Stop'
+
+if ($Probe) {
+    $probeApp = $null
+    try {
+        $probeApp = New-Object -ComObject KWPS.Application
+        if ([string]$probeApp.Path -notmatch 'wps') { throw 'Unexpected Writer COM application' }
+    } finally {
+        # COM may hand back a user's existing instance. Do not call Quit or touch documents.
+        if ($probeApp) { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($probeApp) | Out-Null }
+    }
+    return
+}
 
 $scratch = $null
 $doc = $null

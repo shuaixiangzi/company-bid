@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -53,11 +54,11 @@ def _forbid_network(*args, **kwargs):
     pytest.fail("an offline scan requested the real HTTP transport")
 
 
-def _freeze(root, source, transport=None):
+def _freeze(root, source, transport=None, *, on_progress=None):
     def handler(ctx, data):
         work = root / ctx.run_id
         work.mkdir()
-        manifest, _, stats = freeze_inputs(ctx, data, work, lambda: None)
+        manifest, _, stats = freeze_inputs(ctx, data, work, lambda: None, on_progress=on_progress)
         return {"manifest": manifest, "stats": stats}
 
     executor = Executor(root, [NodeSpec("SEMI_FINISHED", "synthetic-scan-ocr.v1", handler)],
@@ -74,6 +75,143 @@ def _frozen(executor, result):
     raw = Path(manifest["tender_ocr"]["path"]).read_bytes()
     assert sha256(raw).hexdigest() == manifest["tender_ocr"]["sha256"]
     return json.loads(raw), output["stats"]
+
+
+def test_project_ocr_counts_stay_cumulative_and_keep_failed_source_and_page(tmp_path, monkeypatch):
+    main, attachment = tmp_path / "main.pdf", tmp_path / "attachment.pdf"
+    _scan_pdf(main, scans=1)
+    _scan_pdf(attachment, scans=2)
+    manifest = _manifest(tmp_path, main, [_source(attachment, "tender-attachment")])
+    events, transported = [], []
+
+    def record(body, media, secret, timeout, *, identity, **kwargs):
+        transported.append(identity["page"])
+        if len(transported) == 2:
+            return _reply("模型输出截断", finish_reason="length")
+        return _reply("第一份原件的扫描正文")
+
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    executor, run = _freeze(tmp_path, manifest, record, on_progress=lambda **event: events.append(event))
+    result = executor.execute(run)
+    assert result["error_code"] == "SEMI_FINISHED_TENDER_OCR_FAILED"
+    assert transported == [2, 2]
+    assert [(e["event"], e["source_title"], e["page"], e["ocr_done"]) for e in events] == [
+        ("project_open", None, None, 0),
+        ("pdf_open", "main.pdf", None, 0),
+        ("ocr_page_start", "main.pdf", 2, 0),
+        ("ocr_page_done", "main.pdf", 2, 1),
+        ("pdf_done", "main.pdf", 2, 1),
+        ("pdf_open", "attachment.pdf", None, 1),
+        ("ocr_page_start", "attachment.pdf", 2, 1),
+        ("ocr_page_failed", "attachment.pdf", 2, 1),
+    ]
+    assert all(e["project_pages_total"] == 5 and e["project_ocr_total"] == e["ocr_total"] == 3 for e in events)
+    assert events[-1]["error_code"] == "MATERIAL_OCR_OUTPUT_INCOMPLETE"
+    assert events[-1]["ocr_live"] == 1 and events[-1]["ocr_cached"] == 0
+    attempt = result["nodes"][0]["attempts"][0]
+    failure = next(item for item in attempt["captures"] if item["name"] == "semi-finished-tender-ocr-error")
+    capture = executor.store.read_json(failure["ref"])
+    assert capture["source_title"] == "attachment.pdf" and capture["page"] == 2
+
+
+@pytest.mark.parametrize("text", [
+    "正文可读内容" * 20 + "\uf052\uE303",
+    "正文可读内容" * 20 + "\ufffd\uf052",
+    "正文可读内容" * 20 + "\uf052" * 10,
+    "正文可读内容" * 5 + " " * 1000 + "\uf052" * 6,
+    "只有几个字\uf052",
+    "\uf052" * 150,
+])
+def test_symbol_handling_rejects_garbled_or_insubstantial_text(text):
+    normalized, count = tender_ocr._native_symbols(text)
+    assert (normalized, count) == (text, 0)
+    assert not tender_ocr._usable_native(normalized)
+
+
+def test_empty_native_extraction_with_painted_text_is_not_counted_as_blank():
+    def objects(*, filter=None):
+        return iter(()) if filter else iter((SimpleNamespace(type=1),))
+
+    page = SimpleNamespace(get_textpage=lambda: SimpleNamespace(get_text_bounded=lambda: "", close=lambda: None),
+                           get_size=lambda: (600, 800), get_objects=objects)
+    assert tender_ocr._classify_pdf_page(page) == ("", False, 0, False)
+    page.get_objects = lambda **_: iter(())
+    assert tender_ocr._classify_pdf_page(page) == ("", False, 0, True)
+
+
+@pytest.fixture
+def real_ocr_fixture():
+    if not (path := os.environ.get("COMPANY_BID_REAL_TENDER_OCR_FIXTURE")):
+        pytest.skip("未指定受控原件及已保存响应的离线验证清单")
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+@pytest.mark.parametrize("name,total,anchors,blanks", [
+    ("inspection", 74, {8: "响应人须知前附表", 23: "45万元", 52: "现场或异地培训费用",
+                         53: "不含税服务费用保持不变", 54: "履约保函应为由甲方认可",
+                         57: "万分之五作为违约金", 59: "知识产权和工作条件", 63: "与履行本合同有关"}, {30}),
+    ("nanchang", 94, {11: "最高投标限价", 45: "本费用为包干含税价格", 46: "分别承担各自因履行本合同",
+                       47: "见索即付的履约保函", 50: "甲方应按合同规定按时向乙方支付",
+                       51: "甲方单方终止合同自书面通知送达", 55: "适用法律和争议解决"}, set()),
+    ("zhejiang", 74, {31: "报价部分评分标准"}, set()),
+])
+def test_real_native_tender_symbols_remain_searchable(real_ocr_fixture, name, total, anchors, blanks):
+    from experiments.deepseek_harness.knowledge import Knowledge
+
+    source = real_ocr_fixture[name]
+    raw = Path(source["path"]).read_bytes()
+    assert sha256(raw).hexdigest() == source["sha256"]
+    with tender_ocr.pdf_pages(raw, lambda: None, render=False) as (count, pages):
+        pages = list(pages)
+    assert count == total
+    assert {page.number for page in pages if page.blank} == blanks
+    assert {page.number for page in pages if page.pua_symbol_count} == set(anchors)
+    assert all(page.has_native_text and "□[符号待核原图]" in page.native_text for page in pages if page.number in anchors)
+    assert all(not page.has_native_text and not page.native_text for page in pages if page.number in blanks)
+
+    knowledge = Knowledge.__new__(Knowledge)
+    # Search and view tests have no frozen OCR records; an independent scan
+    # elsewhere in the document deliberately remains outside this replay.
+    knowledge.pdf_row = {"source_id": "sample", "sha256": source["sha256"], "role": "project_supplement"}
+    knowledge.pdf_rows = {"sample": knowledge.pdf_row}
+    knowledge.tender_ocr = {"sample": {}}
+    knowledge.pdf_symbol_counts = {"sample": {}}
+    knowledge.pdf_texts = {"sample": knowledge._read_pdf("sample", raw)}
+    knowledge.ocr = []
+    knowledge._page_grids = lambda *_: []
+    for number, query in anchors.items():
+        hits = knowledge._tender_search(query, scope="pdf", limit=total)["items"]
+        assert any(hit["page"] == number and hit["text_source"] == "native" for hit in hits)
+        result = json.loads(knowledge._page_view(number)[0]["text"])
+        assert result["pua_symbol_count"] == pages[number - 1].pua_symbol_count
+        assert result["native"]["text"].count("□[符号待核原图]") == result["pua_symbol_count"]
+        assert "核对原图" in result["symbol_notice"]
+
+
+def test_saved_zhejiang_p10_response_replays_v4_without_replacing_prior_failure(real_ocr_fixture):
+    from experiments.deepseek_harness.knowledge import _validate_ocr_tables
+
+    fixture = real_ocr_fixture["zhejiang_p10"]
+    source, response = (Path(fixture[k]).read_bytes() for k in ("path", "response"))
+    assert sha256(source).hexdigest() == fixture["sha256"]
+    assert sha256(response).hexdigest() == fixture["response_sha256"]
+    with tender_ocr.pdf_pages(source, lambda: None, render={10}) as (_, pages):
+        page = next(page for page in pages if page.number == 10)
+    image_hash = sha256(page.png).hexdigest()
+    assert image_hash == fixture["rendered_png_sha256"]
+    args = {"width": int.from_bytes(page.png[16:20], "big"), "height": int.from_bytes(page.png[20:24], "big"),
+            "image_sha256": image_hash, "identity": {"image_sha256": image_hash}, "call_id": fixture["call_id"]}
+    payload = tender_ocr._json(response)
+    with pytest.raises(tender_ocr.MaterialOCRQualityFailure, match="MATERIAL_OCR_TABLE_INVALID"):
+        tender_ocr.parse_ocr_response(payload, config=tender_ocr.ocr_configuration(version=3), **args)
+    result = tender_ocr.parse_ocr_response(payload, config=tender_ocr.ocr_configuration(), **args)
+    summary, breakdown = result["tables"]
+    assert [(t["row_count"], t["column_count"]) for t in (summary, breakdown)] == [(5, 3), (3, 8)]
+    assert all(t["caption"].startswith("工程名称：") for t in (summary, breakdown))
+    assert {c["text"] for c in breakdown["cells"] if c["column"] == 4} >= {"工程量", "36", "200"}
+    assert [sum(c["empty_cell"] for c in t["cells"]) for t in (summary, breakdown)] == [4, 8]
+    assert all(word in result["text"] for word in ("工程名称", "综合单价", "合价"))
+    _validate_ocr_tables(tender_ocr.OCRPageText(result["text"], result["tables"]).tables, 10)
 
 
 def test_selected_scan_pages_concurrent_cache_and_cross_page_authentication(tmp_path, monkeypatch):
@@ -277,6 +415,7 @@ def test_freeze_has_run_deadline_and_sdk_gets_a_separate_cap(tmp_path, monkeypat
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(runner, "harness_dir", lambda: tmp_path)
     monkeypatch.setattr(runner, "package_index_class", lambda: None)
+    monkeypatch.setattr(runner, "_harness_module", lambda _: SimpleNamespace(preflight_wps=lambda: None))
     monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda _: None)
     monkeypatch.setattr(runner, "_credential", lambda: "synthetic-only")
     monkeypatch.setattr(runner, "_work_directory", lambda _: tmp_path)
@@ -291,6 +430,12 @@ def test_freeze_has_run_deadline_and_sdk_gets_a_separate_cap(tmp_path, monkeypat
             "ocr_cache_hits": 0,
             "simulated_ocr_calls": 0,
             "simulated_ocr_cache_hits": 0,
+            "native_text_pages": 0,
+            "pua_symbol_pages": 0,
+            "blank_pages": 0,
+            "unread_native_pages": 0,
+            "project_pages_total": 0,
+            "project_ocr_total": 0,
         }
 
     def stop_at_boundary(guard, deadline):
@@ -376,17 +521,17 @@ def test_platform_live_path_reserves_ocr_before_sdk_and_reuses_in_a_second_run(w
 
     def freeze_boundary(ctx, work, binding, *args, ocr_reserved, credential):
         assert credential == "host-fixture-secret-no-network"
-        assert ctx.execution_config["platform_budget"]["max_estimated_usd"] == "0.30"
+        assert ctx.execution_config["platform_budget"]["max_estimated_usd"] == "1.10"
         assert ctx.execution_config["platform_budget"]["max_execution_seconds"] == 3600
         assert ocr_reserved == (Decimal(0) if freezes else Decimal("0.0015"))
         freezes.append(json.loads(Path(binding["path"]).read_bytes()))
         claim = ctx.executor.store.claim
         if len(freezes) == 1:
-            db.run_transport_ceiling = Decimal("0.201")
+            db.run_transport_ceiling = Decimal("1.001")
             with pytest.raises(RunBudgetExceeded):
-                db.reserve_sdk_budget(claim, Decimal("0.20"))
-            db.run_transport_ceiling = Decimal("0.30")
-        db.reserve_sdk_budget(claim, Decimal("0.20"))
+                db.reserve_sdk_budget(claim, Decimal("1.00"))
+            db.run_transport_ceiling = Decimal("1.10")
+        db.reserve_sdk_budget(claim, Decimal("1.00"))
         with pytest.raises(Conflict):
             db.reserve_sdk_budget(claim, Decimal("0.01"))
         db.settle_sdk_budget(claim, Decimal(0))

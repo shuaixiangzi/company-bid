@@ -5,6 +5,7 @@ import pytest
 
 from company_bid.material_ocr_quality import (
     SEMI_FINISHED_TENDER_LAYOUT_POLICY, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4,
     MaterialOCRQualityFailure, assess_ocr_response,
 )
 
@@ -31,6 +32,32 @@ def reference(kind, expected, **scope):
 
 def table(rows):
     return "<table>" + "".join("<tr>" + "".join("<td>" + cell + "</td>" for cell in row) + "</tr>" for row in rows) + "</table>"
+
+
+def test_tender_v4_preserves_table_caption_and_note_without_altering_blank_grid():
+    rows = "<tr><th>工程量</th><th>报价</th></tr>" + "<tr><td></td><td></td></tr>" * 10
+    markup = "<table><caption>工程名称：通用项目</caption>" + rows + "金额不含增值税</table>"
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_TABLE_INVALID"):
+        assess(markup, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3)
+    result = assess(markup, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
+    [shape] = result["tables"]
+    assert shape["caption"] == "工程名称：通用项目\n金额不含增值税"
+    assert (shape["row_count"], shape["column_count"]) == (11, 2)
+    assert sum(cell["empty_cell"] for cell in shape["cells"]) == 20
+    assert result["text"].startswith(shape["caption"] + "\n工程量\t报价")
+
+
+@pytest.mark.parametrize("markup", [
+    "<table>工程表<tr>错位杂文<td>工程量</td></tr></table>",
+    "<table>工程表<tr><td>工程量</td></tr>夹在两行间<tr><td>报价</td></tr></table>",
+    "<table>工程表<tr><td>工程量</td><td>报价</td></tr><tr><td>残缺</td></tr></table>",
+    '<table><caption><img src="https://ignored.test/image"></caption><tr><td>内容</td></tr></table>',
+    "<table><caption>转义 &lt;script&gt;</caption><tr><td>内容</td></tr></table>",
+    "<table>" + "工程" * 150 + "<tr><td>内容</td></tr></table>",
+])
+def test_tender_v4_keeps_html_and_table_boundaries_strict(markup):
+    with pytest.raises(MaterialOCRQualityFailure, match=r"MATERIAL_OCR_(HTML_UNSAFE|TABLE_INVALID)"):
+        assess(markup, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
 
 
 def test_regions_preserve_text_and_coordinate_scope_without_invented_word_boxes():

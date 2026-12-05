@@ -296,6 +296,9 @@ export interface ProjectSummary {
   created_at: string;
   updated_at: string;
   latest_run_id: string | null;
+  last_active_at: string;
+  has_tender_input: boolean;
+  main_tender_format: string | null;
   latest_run_status: RunStatus | null;
   latest_run_pipeline: RunPipeline | null;
   latest_published_run_id: string | null;
@@ -415,6 +418,7 @@ export interface L1Summary {
 
 export interface SemiFinishedProgressCounts {
   tender_pages_total: number;
+  project_ocr_total?: number;
   ocr_total: number;
   ocr_done: number;
   ocr_cache_hits: number;
@@ -425,6 +429,8 @@ export interface SemiFinishedProgressCounts {
   draft_edits: number;
   guardrail_passes: number;
   guardrail_blocks: number;
+  publish_tool_errors?: number;
+  publish_unclassified_errors?: number;
   model_calls: number;
   tool_calls: number;
 }
@@ -442,6 +448,18 @@ export interface SemiFinishedProgress {
   counts: SemiFinishedProgressCounts;
   recent_events: SemiFinishedProgressEvent[];
   updated_at?: string | null;
+  refresh_error_reason?: string | null;
+  ocr_source_title?: string | null;
+  ocr_page?: number | null;
+  last_publish_outcome?: { kind: 'passed' | 'guardrail_rejected' | 'tool_error'; review_id?: string; time?: string } | null;
+}
+
+export interface SemiFinishedCosts {
+  model_settled_usd: string | null;
+  ocr_billed_pages: number;
+  ocr_estimated_cny: string;
+  ocr_reserved_usd: string;
+  ocr_unconfirmed_calls: number;
 }
 
 export interface PriorityDetailField {
@@ -510,6 +528,7 @@ export interface RunDetail extends RunSummary {
   l1_summary?: L1Summary;
   semi_finished_summary?: SemiFinishedSummary;
   semi_finished_progress?: SemiFinishedProgress;
+  semi_finished_costs?: SemiFinishedCosts;
 }
 
 export type PreWritingPersonFields = Record<string, string | string[]>;

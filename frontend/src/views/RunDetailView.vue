@@ -115,17 +115,19 @@ const semiSteps = computed(() => {
     let hint = '';
     if (c) {
       if (step.id === 1) {
-        if (c.ocr_total > 0 && c.ocr_done < c.ocr_total) hint = `扫描页 OCR ${c.ocr_done}/${c.ocr_total}`;
+        if (c.ocr_total > 0 && c.ocr_done < c.ocr_total) hint = `扫描页识别 ${c.ocr_done}/${c.ocr_total}`;
         else if (c.tender_pages_read > 0) hint = `已核读 ${c.tender_pages_read} 页`;
-        else if (c.tender_pages_total > 0) hint = `原件共 ${c.tender_pages_total} 页`;
+        else if (c.tender_pages_total > 0) hint = `招标文件共 ${c.tender_pages_total} 页`;
       } else if (step.id === 2 && c.company_searches > 0) {
         hint = `已检索 ${c.company_searches} 次`;
       } else if (step.id === 3 && (c.bid_chapters > 0 || c.issues_chapters > 0)) {
-        hint = `主稿 ${c.bid_chapters} 章 · 待办 ${c.issues_chapters} 章`;
-      } else if (step.id === 4 && (c.guardrail_passes > 0 || c.guardrail_blocks > 0)) {
-        hint = c.guardrail_passes > 0
-          ? `已通过 ${c.guardrail_passes} 次`
-          : `回改中（拦截 ${c.guardrail_blocks} 次）`;
+        hint = `初稿 ${c.bid_chapters} 章 · 待办 ${c.issues_chapters} 部分`;
+      } else if (step.id === 4 && (c.guardrail_passes || c.guardrail_blocks || c.publish_tool_errors)) {
+        hint = [
+          c.guardrail_passes && `检查通过 ${c.guardrail_passes} 次`,
+          c.guardrail_blocks && `护栏退回 ${c.guardrail_blocks} 轮`,
+          c.publish_tool_errors && `装配异常 ${c.publish_tool_errors} 次`,
+        ].filter(Boolean).join(' · ');
       } else if (step.id === 5 && status === 'succeeded') {
         hint = '两件 Word 已发布';
       }
@@ -171,9 +173,48 @@ const priorityItems: { key: RiskPriority; label: string; badgeClass: string; col
   { key: 'P2', label: '补件与签章', badgeClass: 'badge-info', colorVar: 'var(--info)', actionHint: '补扫合同签章页、审计附注、人员社保及逐页用印' },
   { key: 'P3', label: '冲突与澄清', badgeClass: 'badge-muted', colorVar: 'var(--ink-secondary)', actionHint: '核对招标原文分歧点，定稿前在 WPS 更新自动目录' },
 ];
-const guardrailLabels = { passed: '已通过', blocked: '需修正', pending: '待核验' };
+const guardrailLabels = { passed: '已通过', blocked: '需修改', pending: '待检查' };
+const semiFinishedErrorMessages: Record<string, string> = {
+  SEMI_FINISHED_SDK_BUDGET_EXHAUSTED: '本次制作已达到单次费用上限，已安全停止。可返回项目调整预算或创建新版本。',
+  SEMI_FINISHED_SDK_RETRY_EXHAUSTED: 'AI 接口多次波动或中断，自动重试后仍未恢复，请稍后返回项目重新创建版本。',
+  SEMI_FINISHED_SDK_MALFORMED_RESPONSE: 'AI 返回的内容格式多次异常，自动重试后仍未恢复，请返回项目重新创建版本。',
+  SEMI_FINISHED_SDK_PROVIDER_QUOTA: '模型接口账户额度或余额不足，请联系管理员检查账户后重试。',
+  SEMI_FINISHED_SDK_CREDENTIAL_UNAVAILABLE: '未检测到可用的模型接口密钥，请联系管理员检查配置。',
+  SEMI_FINISHED_SDK_CALL_LIMIT: '本次制作交互轮次已达上限，任务已安全停止。',
+  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，请查看最近一次发稿结果。',
+  SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED: '制作前的 WPS 检查失败，请检查服务的运行账号和 WPS 安装。',
+  SEMI_FINISHED_REFRESH_INVALID: 'Word 自动目录与页码刷新校验未通过，请查看日志排查后重试。',
+  SEMI_FINISHED_TIME_LIMIT: '本次制作已超过单次最长耗时限制，请稍后重试。',
+  SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED: '招标文件包含扫描页，当前离线校验模式无法识别扫描图，请切换为正式生成模式。',
+  RUN_BUDGET_ESTIMATED_USD: '当前运行预算不足，任务已安全停止。',
+  RUN_BUDGET_PLATFORM_ESTIMATED_USD: '平台累计费用已达到保护上限，请联系管理员放宽上限后重试。',
+};
+const refreshMessages: Record<string, string> = {
+  wps_com_elevated_hkcu_blocked: '当前服务以管理员权限运行，无法调用用户级 WPS。请用安装 WPS 的账号，在普通权限 PowerShell 中重启服务。',
+  com_class_not_registered: '服务账号无法激活 WPS 组件。请在该账号下检查 WPS 文字是否已正确安装并注册。',
+  wps_timeout: 'WPS 未在限时内响应。请检查服务账号桌面上是否有待处理的 WPS 对话框。',
+  toc_not_expanded: 'WPS 刷新后目录仍未展开，请检查交付文档的目录域及标题。',
+  field_errors_remaining: '刷新后的文档仍含错误域，请核对模板域和书签引用。',
+  wps_activation_failed: '服务账号启动 WPS 组件失败，请在该账号的桌面上检查 WPS 是否可启动。',
+  wps_unavailable: '当前服务环境无法运行 WPS，请检查 Worker 的操作系统与 WPS 安装。',
+  wps_receipt_invalid: 'WPS 刷新回执未通过验证，请检查交付诊断记录。',
+  wps_export_failed: 'WPS 打开或导出交付副本失败，请检查服务账号对交付目录的访问权限。',
+};
+const semiFinishedErrorDetail = computed(() => {
+  const code = run.value?.error_code;
+  const reason = semiProgress.value?.refresh_error_reason;
+  return (reason && refreshMessages[reason]) || (code && semiFinishedErrorMessages[code]) || '请根据下方制作进度和错误记录定位停止环节。';
+});
+const failureCosts = computed(() => run.value?.semi_finished_costs);
+const ocrFeesLabel = computed(() => {
+  const fees = failureCosts.value;
+  if (!fees) return '';
+  const pending = fees.ocr_unconfirmed_calls ? ` · 另有 ${fees.ocr_unconfirmed_calls} 次请求费用待核` : '';
+  return `OCR 已确认 ${fees.ocr_billed_pages} 页，估算 ¥${fees.ocr_estimated_cny} · 美元预留 US$ ${fees.ocr_reserved_usd}${pending}`;
+});
 const costLabel = computed(() => {
-  const raw = semiFinishedSummary.value?.estimated_cost_usd;
+  const raw = failureCosts.value ? failureCosts.value.model_settled_usd : semiFinishedSummary.value?.estimated_cost_usd;
+  if (failureCosts.value && raw == null) return '结算待核';
   const value = raw == null || raw === '' ? NaN : Number(raw);
   return Number.isFinite(value) && value >= 0 ? `US$ ${value.toLocaleString('en-US', { maximumFractionDigits: 6 })}` : '—';
 });
@@ -837,12 +878,12 @@ onBeforeUnmount(stopPolling);
         <Icon name="alert" :size="16" />
         <div>
           <div v-if="isSemiFinished" style="font-weight: 600">
-            商务半成品制作停止（错误码：<span class="mono">{{ run.error_code || 'UNKNOWN' }}</span>）
+            投标文件初稿制作停止<span v-if="isSuperadmin">（错误码：<span class="mono">{{ run.error_code || 'UNKNOWN' }}</span>）</span>
           </div>
           <div v-else style="font-weight: 600">
             任务在 {{ run.current_node || '执行中' }} 停止（错误码：<span class="mono">{{ run.error_code || 'UNKNOWN' }}</span>）
           </div>
-          <div v-if="isSemiFinished">如需再次制作，可返回项目创建新版本。</div>
+          <div v-if="isSemiFinished">{{ semiFinishedErrorDetail }}</div>
           <div v-else-if="run.error_code === 'MODEL_REUSE_ORIGIN_INVALID'">
             所选历史版本的快照无法确认。已停止校验该版本的模型响应。
           </div>
@@ -853,6 +894,10 @@ onBeforeUnmount(stopPolling);
             该请求有历史调用记录，当前无法认证可用的成功响应。该请求没有再次发送。
           </div>
           <div v-else>已完成的前置节点检查点已安全保存。处理原因后可点击右上角“断点续跑”继续。</div>
+          <div v-if="failureCosts">模型费用（已结算估算）{{ costLabel }} · {{ ocrFeesLabel }}</div>
+          <div v-if="semiProgress?.stage === 1 && semiProgress.ocr_source_title && semiProgress.ocr_page">
+            扫描来源《{{ semiProgress.ocr_source_title }}》物理第 {{ semiProgress.ocr_page }} 页
+          </div>
         </div>
       </div>
 
@@ -907,11 +952,14 @@ onBeforeUnmount(stopPolling);
             </div>
             <div class="live-pill-row">
               <span v-if="semiProgress.counts.tender_pages_total > 0" class="live-pill">
-                招标原件 <strong>{{ semiProgress.counts.tender_pages_total }}</strong> 页
+                招标文件 <strong>{{ semiProgress.counts.tender_pages_total }}</strong> 页
               </span>
               <span v-if="semiProgress.counts.ocr_total > 0" class="live-pill">
-                扫描 OCR <strong>{{ semiProgress.counts.ocr_done }}/{{ semiProgress.counts.ocr_total }}</strong>
-                <template v-if="semiProgress.counts.ocr_cache_hits > 0">（缓存命中 {{ semiProgress.counts.ocr_cache_hits }}）</template>
+                扫描页识别 <strong>{{ semiProgress.counts.ocr_done }}/{{ semiProgress.counts.ocr_total }}</strong>
+                <template v-if="semiProgress.counts.ocr_cache_hits > 0">（跳过 {{ semiProgress.counts.ocr_cache_hits }} 页已识别）</template>
+              </span>
+              <span v-if="semiProgress.stage === 1 && semiProgress.ocr_source_title && semiProgress.ocr_page" class="live-pill">
+                {{ semiProgress.ocr_source_title }} · 物理第 {{ semiProgress.ocr_page }} 页
               </span>
               <span v-if="semiProgress.counts.tender_pages_read > 0" class="live-pill">
                 已核读招标 <strong>{{ semiProgress.counts.tender_pages_read }}</strong> 页
@@ -943,17 +991,24 @@ onBeforeUnmount(stopPolling);
               <div class="kpi-label">执行耗时</div>
               <div class="kpi-value mono">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</div>
             </div>
-            <div v-if="isSuperadmin" class="kpi-tile">
-              <div class="kpi-label">估算模型费用</div>
+            <div v-if="isSuperadmin || failureCosts" class="kpi-tile">
+              <div class="kpi-label">{{ failureCosts ? '已结算模型费用（估算）' : '估算费用' }}</div>
               <div class="kpi-value mono">{{ costLabel }}</div>
+              <div v-if="failureCosts" class="kpi-sub">{{ ocrFeesLabel }}</div>
             </div>
             <div class="kpi-tile">
-              <div class="kpi-label">发布轻护栏</div>
+              <div class="kpi-label">发稿自动检查</div>
               <div class="kpi-value">
                 <template v-if="semiFinishedSummary">{{ guardrailLabels[semiFinishedSummary.guardrail_status] }}</template>
-                <template v-else-if="(semiProgress?.counts.guardrail_passes ?? 0) > 0">已通过（{{ semiProgress?.counts.guardrail_passes }} 次）</template>
-                <template v-else-if="(semiProgress?.counts.guardrail_blocks ?? 0) > 0">回改中（拦截 {{ semiProgress?.counts.guardrail_blocks }} 次）</template>
-                <template v-else>待核验</template>
+                <template v-else-if="semiProgress?.last_publish_outcome?.kind === 'tool_error'">发稿装配异常</template>
+                <template v-else-if="semiProgress?.last_publish_outcome?.kind === 'guardrail_rejected'">护栏退回</template>
+                <template v-else-if="(semiProgress?.counts.guardrail_passes ?? 0) > 0">已通过</template>
+                <template v-else-if="(semiProgress?.counts.guardrail_blocks ?? 0) > 0">护栏退回</template>
+                <template v-else>待检查</template>
+              </div>
+              <div v-if="semiProgress" class="kpi-sub">
+                已记录护栏退回 {{ semiProgress.counts.guardrail_blocks }} 轮 · 装配异常 {{ semiProgress.counts.publish_tool_errors ?? 0 }} 次
+                <template v-if="semiProgress.counts.publish_unclassified_errors"> · 历史未分类 {{ semiProgress.counts.publish_unclassified_errors }} 次</template>
               </div>
             </div>
           </div>

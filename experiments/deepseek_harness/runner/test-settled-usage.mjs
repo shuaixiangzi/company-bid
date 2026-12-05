@@ -34,6 +34,11 @@ test('settles a complete provider stream using its terminal counters', () => {
   assert.deepEqual(settledUsage({ ...row, reader_interrupted: false }), usage)
 })
 
+test('settles a completed stream whose reader stopped after message_stop even without an SDK receipt', () => {
+  assert.deepEqual(settledUsage({ ...row, reader_interrupted: true, message_stopped: true }, [stepStart]), usage)
+  assert.equal(settledUsage({ ...row, reader_interrupted: true, message_stopped: false }, [stepStart]), null)
+})
+
 test('uses a matching SDK receipt when the observer stopped reading after final usage', () => {
   const providers = [{ call_id: row.call_id, phase: 'started', started_ms: row.started_ms }, row]
   assert.deepEqual(settledUsage(row, [stepStart, receipt], providers), usage)

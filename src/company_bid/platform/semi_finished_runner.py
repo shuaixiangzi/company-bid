@@ -40,6 +40,14 @@ _SCHEMA = "bid.semi-finished-release.v1"
 _OFFICIAL_SDK = "0.2.2-rc.5"
 _KEY_ENV = "COMPANY_BID_DEEPSEEK_API_KEY"
 _SDK_MAX_SECONDS = 900
+SDK_MAX_ESTIMATED_USD = Decimal("1.00")
+SDK_MAX_TRANSIENT_FAILURES = 3
+
+
+class RefreshFailure(ProviderFailure):
+    def __init__(self, code: str, reason: str):
+        super().__init__(code)
+        self.reason = reason
 
 
 def _json(path: Path):
@@ -201,7 +209,7 @@ def _verify_sdk_configuration(ctx):
 
 
 def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline, *, credential=None, ocr_reserved=Decimal(0)):
-    cost_ceiling = min(Decimal("0.20"), budget.max_estimated_usd - ocr_reserved)
+    cost_ceiling = min(SDK_MAX_ESTIMATED_USD, budget.max_estimated_usd - ocr_reserved)
     if budget.max_model_calls < 1 or cost_ceiling <= 0:
         raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
     sdk = _verify_sdk_configuration(ctx)
@@ -212,7 +220,8 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
         raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
     meter = write_json_binding(work, "meter-config.private.json", {
         "deadline": int((time.time() + remaining) * 1000), "max_calls": budget.max_model_calls,
-        "limit_nanos": int(cost_ceiling * 1_000_000_000), "output": str(output),
+        "limit_nanos": int(cost_ceiling * 1_000_000_000), "max_transient_failures": SDK_MAX_TRANSIENT_FAILURES,
+        "output": str(output),
     })
     session_id = "platform-" + uuid4().hex
     sdk_output = work / "sdk"
@@ -253,17 +262,51 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
         summary = _json(settlement_file)
         cost = Decimal(str(summary["estimated_cost_usd"]))
         max_admission = Decimal(str(summary["maximum_admission_usd"]))
-        safe = (summary["reconciled"] is True and summary["unknown_usage_calls"] == 0
-                and summary["unstarted_reservations"] == 0 and not summary["budget_stop_reason"]
-                and not summary["over_reservation"] and cost.is_finite() and max_admission.is_finite()
-                and 0 <= cost <= max_admission <= cost_ceiling
-                and summary["provider_calls"] <= budget.max_model_calls)
+        unknown_calls = int(summary["unknown_usage_calls"])
+        ambiguous_transient = int(summary.get("ambiguous_transient_calls", 0))
+        transient_retries = int(summary.get("transient_retry_calls", ambiguous_transient))
+        in_flight = int(summary.get("in_flight_calls", 0))
+        unreserved = int(summary.get("unreserved_calls", 0))
+        unstarted = int(summary["unstarted_reservations"])
+        provider_calls = int(summary["provider_calls"])
+        stop_reason = summary.get("budget_stop_reason")
+        turn_error = summary.get("turn_error_code")
+        bounds_ok = (not summary["over_reservation"] and not summary.get("ledger_mismatch", False)
+                     and unstarted == 0 and in_flight == 0 and unreserved == 0
+                     and cost.is_finite() and max_admission.is_finite()
+                     and 0 <= cost <= max_admission <= cost_ceiling
+                     and provider_calls <= budget.max_model_calls)
+        safe = (bounds_ok and summary["reconciled"] is True
+                and unknown_calls == ambiguous_transient
+                and 0 <= ambiguous_transient <= transient_retries <= SDK_MAX_TRANSIENT_FAILURES
+                and not stop_reason)
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
-        safe = False
+        summary, bounds_ok, safe, stop_reason, turn_error, provider_calls = {}, False, False, None, None, 0
     if not safe:
         _reserve_after_failure(session, work)
+        if bounds_ok:
+            if stop_reason == "cost_limit":
+                raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
+            if stop_reason == "call_limit":
+                raise ProviderFailure("SEMI_FINISHED_SDK_CALL_LIMIT")
+            if stop_reason in ("wall_clock", "in_flight_at_deadline"):
+                raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
+            if stop_reason == "transient_retry_limit":
+                raise ProviderFailure("SEMI_FINISHED_SDK_RETRY_EXHAUSTED")
+            if stop_reason == "publish_limit":
+                raise ProviderFailure("SEMI_FINISHED_SDK_PUBLISH_LIMIT")
+            if not stop_reason and not summary.get("completed_turn") and turn_error:
+                if turn_error == "MALFORMED_RESPONSE":
+                    raise ProviderFailure("SEMI_FINISHED_SDK_MALFORMED_RESPONSE")
+                if turn_error in ("RATE_LIMIT", "SERVER", "TIMEOUT", "TRANSPORT", "STREAM_CLOSED", "EMPTY_RESPONSE"):
+                    raise ProviderFailure("SEMI_FINISHED_SDK_RETRY_EXHAUSTED")
+                if turn_error in ("AUTH", "MISSING_CREDENTIAL", "INVALID_CREDENTIAL"):
+                    raise ProviderFailure("SEMI_FINISHED_SDK_CREDENTIAL_UNAVAILABLE")
+                if turn_error in ("QUOTA", "ACCOUNT_QUOTA"):
+                    raise ProviderFailure("SEMI_FINISHED_SDK_PROVIDER_QUOTA")
+                raise ProviderFailure("SEMI_FINISHED_SDK_TURN_FAILED")
         raise ProviderFailure("SEMI_FINISHED_SDK_LEDGER_INVALID")
-    if returncode or not summary.get("completed_turn") or summary["provider_calls"] < 1:
+    if returncode or not summary.get("completed_turn") or provider_calls < 1:
         _reserve_after_failure(session, work)
         raise ProviderFailure("SEMI_FINISHED_SDK_TURN_FAILED")
     if quota:
@@ -318,17 +361,16 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str):
         preview = _harness_module("preview")
         try:
             refreshed, certificate = preview.certify_delivery(output, release.name)
-        except preview.WpsUnavailable:
-            delivery["status"] = "wps_unavailable_original"
-        except preview.PreviewError as exc:
-            raise ProviderFailure("SEMI_FINISHED_REFRESH_INVALID") from exc
-        else:
             blob = refreshed.read_bytes()
             delivered = sha256(blob).hexdigest()
-            if certificate["source_sha256"] != original or certificate["refreshed_sha256"] != delivered:
-                raise ProviderFailure("SEMI_FINISHED_REFRESH_INVALID")
-            docs["bid_docx"] = blob
-            delivery = {**certificate, "delivered_sha256": delivered}
+        except preview.PreviewError as exc:
+            raise RefreshFailure("SEMI_FINISHED_REFRESH_INVALID", exc.refresh_error_reason) from exc
+        except OSError as exc:
+            raise RefreshFailure("SEMI_FINISHED_REFRESH_INVALID", "wps_receipt_invalid") from exc
+        if certificate.get("source_sha256") != original or certificate.get("refreshed_sha256") != delivered:
+            raise RefreshFailure("SEMI_FINISHED_REFRESH_INVALID", "wps_receipt_invalid")
+        docs["bid_docx"] = blob
+        delivery = {**certificate, "delivered_sha256": delivered}
     return release.name, docs, delivery
 
 
@@ -360,66 +402,68 @@ def run_semi_finished(ctx, data) -> dict:
 
     guard()
     harness = harness_dir()
+    from .semi_finished_progress import write_milestone
+
     credential = None
     if backend == "deepseek":
         if budget.max_model_calls < 1 or budget.max_estimated_usd <= 0:
             raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
         _verify_sdk_configuration(ctx)
         credential = _credential()
+        preview = _harness_module("preview")
+        try:
+            preview.preflight_wps()
+        except preview.PreviewError as exc:
+            write_milestone(store.root, ctx.run_id, stage=1, phase="failed",
+                            detail="WPS 刷域前置检查未通过，已停止制作。",
+                            refresh_error_reason=exc.refresh_error_reason)
+            raise RefreshFailure("SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED", exc.refresh_error_reason) from exc
+        guard()
     # Make the identical namespace available in an editable checkout as well
     # as in an installed wheel, without having to import draft.py in the Worker.
     package_index_class()
     work = _work_directory(ctx)
     output = work / "draft"
     env = _environment(harness)
-    from .semi_finished_progress import write_milestone
 
     work_id = work.name
-    pages_seen = {"total_pages": 0, "ocr_done": 0, "ocr_cached": 0}
-
-    def _on_ocr_progress(*, event: str, total_pages: int, page: int, ocr_done: int, ocr_live: int, ocr_cached: int) -> None:
-        if event == "pdf_open":
-            pages_seen["total_pages"] += total_pages
-            write_milestone(
-                store.root, ctx.run_id, stage=1, work_id=work_id, phase="freezing",
-                detail=f"正在解析招标原件（共 {pages_seen['total_pages']} 页）并检测扫描页…",
-                counts={"tender_pages_total": pages_seen["total_pages"]},
-                record_event=True,
-            )
-        elif event == "ocr_page_start":
-            write_milestone(
-                store.root, ctx.run_id, stage=1, work_id=work_id, phase="ocr",
-                detail=f"正在识别扫描页第 {page} 页（已完成 {ocr_done} 页，缓存命中 {ocr_cached} 页，新识别 {ocr_live} 页）…",
-                counts={"tender_pages_total": pages_seen["total_pages"], "ocr_done": ocr_done,
-                        "ocr_total": max(ocr_done + 1, pages_seen["ocr_done"]), "ocr_cache_hits": ocr_cached},
-                record_event=False,
-            )
-        elif event == "ocr_page_done":
-            pages_seen["ocr_done"] = max(pages_seen["ocr_done"], ocr_done)
-            pages_seen["ocr_cached"] = ocr_cached
-            write_milestone(
-                store.root, ctx.run_id, stage=1, work_id=work_id, phase="ocr",
-                detail=f"已读取扫描页第 {page} 页（累计 {ocr_done} 页，缓存命中 {ocr_cached} 页）",
-                counts={"tender_pages_total": pages_seen["total_pages"], "ocr_done": ocr_done,
-                        "ocr_total": pages_seen["ocr_done"], "ocr_cache_hits": ocr_cached},
-                record_event=(ocr_done == 1 or ocr_done % 5 == 0),
-            )
+    def _on_ocr_progress(*, event, source_title, page, project_pages_total, project_ocr_total, ocr_done,
+                         ocr_total, ocr_live, ocr_cached, **_source_progress):
+        counts = {"tender_pages_total": project_pages_total, "project_ocr_total": project_ocr_total,
+                  "ocr_done": ocr_done, "ocr_total": ocr_total, "ocr_cache_hits": ocr_cached}
+        if event == "project_open":
+            write_milestone(store.root, ctx.run_id, stage=1, work_id=work_id, phase="freezing",
+                            detail=f"已清点招标 PDF 共 {project_pages_total} 页，其中 {project_ocr_total} 页需扫描识别。",
+                            counts=counts, record_event=True)
+        elif event in {"ocr_page_start", "ocr_page_done", "ocr_page_failed"}:
+            status = {"ocr_page_start": "正在识别", "ocr_page_done": "已识别", "ocr_page_failed": "读取失败"}[event]
+            location = f"《{source_title}》" + (f"物理第 {page} 页" if page is not None else "")
+            write_milestone(store.root, ctx.run_id, stage=1, work_id=work_id, phase="ocr",
+                            detail=f"{location}{status}。项目扫描页 {ocr_done}/{ocr_total}，"
+                                   f"已复用 {ocr_cached} 页，新识别 {ocr_live} 页。",
+                            counts=counts, ocr_source_title=source_title, ocr_page=page,
+                            record_event=event == "ocr_page_failed" or
+                            (event == "ocr_page_done" and (ocr_done == 1 or ocr_done % 5 == 0)))
 
     write_milestone(
         store.root, ctx.run_id, stage=1, work_id=work_id, phase="freezing",
-        detail="正在校验招标原件并准备冻结公司档案快照…",
+        detail="正在核对招标文件与公司资料…",
     )
     try:
         manifest, title, ocr = freeze_inputs(ctx, data, work, guard, backend=backend, credential=_ocr_credential,
                                              on_progress=_on_ocr_progress)
         ocr_reserved = ocr_run_reserve(ctx) if backend == "deepseek" else Decimal(0)
         scan_total = ocr["ocr_calls"] + ocr["ocr_cache_hits"] + ocr["simulated_ocr_calls"] + ocr["simulated_ocr_cache_hits"]
-        scan_note = f"（含 {scan_total} 页扫描页已认证）" if scan_total else "（全部原生可读）"
+        coverage = (f"原生可读 {ocr['native_text_pages']} 页，其中 {ocr['pua_symbol_pages']} 页有符号待核，"
+                    f"扫描页已识别 {scan_total} 页，空白 {ocr['blank_pages']} 页")
+        if ocr["unread_native_pages"]:
+            coverage += f"，未取得可用文字 {ocr['unread_native_pages']} 页"
         write_milestone(
             store.root, ctx.run_id, stage=1, work_id=work_id, phase="sdk_running",
-            detail=f"原件与公司档案已冻结，共 {pages_seen['total_pages']} 页{scan_note}，正在启动 AI 通读招标要求…",
-            counts={"tender_pages_total": pages_seen["total_pages"], "ocr_done": scan_total,
-                    "ocr_total": scan_total, "ocr_cache_hits": ocr["ocr_cache_hits"]},
+            detail=f"招标 PDF 共 {ocr['project_pages_total']} 页。{coverage}。正在逐页核对招标要求…",
+            counts={"tender_pages_total": ocr["project_pages_total"], "ocr_done": scan_total,
+                    "project_ocr_total": ocr["project_ocr_total"], "ocr_total": ocr["project_ocr_total"],
+                    "ocr_cache_hits": ocr["ocr_cache_hits"] + ocr["simulated_ocr_cache_hits"]},
         )
         if backend == "deepseek":
             guard()
@@ -433,7 +477,7 @@ def run_semi_finished(ctx, data) -> dict:
         else:
             write_milestone(
                 store.root, ctx.run_id, stage=3, work_id=work_id, phase="offline_draft",
-                detail="正在执行本地离线草拟与确定性轻护栏核验…",
+                detail="正在执行本地离线草拟与发稿自动检查…",
             )
             command = [sys.executable, "-B", "-m", __name__, "offline", str(harness), manifest["path"], str(output)]
             env["COMPANY_BID_OFFLINE_PROJECT_TITLE"] = title
@@ -446,15 +490,19 @@ def run_semi_finished(ctx, data) -> dict:
                      "known_usage_cost_estimate_usd": 0, "unknown_reserved_usd": 0}
         write_milestone(
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
-            detail="AI 写作与轻护栏已完成，正在封装并原子发布两件不可变 Word…",
+            detail="内容编写与发稿检查已完成，正在导出最终 Word 文件…",
         )
         version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend)
+    except RefreshFailure as exc:
+        write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
+                        detail="WPS 刷域未通过，未发布 Word 文件。", refresh_error_reason=exc.reason)
+        raise
     except (OSError, ValueError, KeyError, TypeError):
         raise ProviderFailure("SEMI_FINISHED_INPUT_OR_RELEASE_INVALID") from None
     guard()
     write_milestone(
         store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed",
-        detail="两件正式 Word 已完成封装与哈希校验。",
+        detail="两份 Word 文件已生成并校验完成。",
     )
     stats = {"backend": backend, "version": version, "guardrail_status": "passed", "bid_delivery": delivery,
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
@@ -479,6 +527,8 @@ def _offline_draft(harness, manifest, output, title):
 
     sources = knowledge._knowledge()
     company = sources.company["name"]
+    if not company or company == "【待补公司名称】":
+        company = "【待办-P2：核填投标人公司名称】"
 
     def write(role, key, order, blocks):
         draft.call("draft_write", {"doc": role, "key": key, "order": order, "blocks": blocks})

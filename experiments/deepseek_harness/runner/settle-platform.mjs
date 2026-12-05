@@ -1,5 +1,13 @@
 import path from 'node:path';
-import { exceedsReservation, nanos, pairCalls, peakCost, readRows } from './budget-v3.mjs';
+import {
+    classifyUnsettled,
+    DEFAULT_MAX_TRANSIENT_FAILURES,
+    exceedsReservation,
+    nanos,
+    pairCalls,
+    peakCost,
+    readRows,
+} from './budget-v3.mjs';
 import { settledUsage } from './settled-usage.mjs';
 
 const [directory] = process.argv.slice(2);
@@ -17,14 +25,18 @@ let unstarted = 0;
 let knownNanos = 0;
 let unknownNanos = 0;
 let unstartedNanos = 0;
+let occupiedNanos = 0;
 let maxAdmissionNanos = 0;
 let overReservation = false;
 let priorMismatch = false;
+let unbilledTransient = 0;
+let ambiguousTransient = 0;
+let nonRetryableUnknown = 0;
 for (const { reservation, start, end } of pairs) {
     const reserved = Number.isSafeInteger(reservation.reserved_nanos) && reservation.reserved_nanos > 0
         ? reservation.reserved_nanos : 0;
-    if (reservation.prior_peak_nanos !== knownNanos) priorMismatch = true;
-    maxAdmissionNanos = Math.max(maxAdmissionNanos, knownNanos + reserved);
+    if (reservation.prior_peak_nanos !== occupiedNanos) priorMismatch = true;
+    maxAdmissionNanos = Math.max(maxAdmissionNanos, occupiedNanos + reserved);
     if (!start) {
         unstarted++;
         unstartedNanos += reserved;
@@ -33,12 +45,22 @@ for (const { reservation, start, end } of pairs) {
     const usage = settledUsage(end, trace, wire);
     if (usage) {
         known++;
-        knownNanos += peakCost(usage);
+        const cost = peakCost(usage);
+        knownNanos += cost;
+        occupiedNanos += cost;
         if (exceedsReservation(usage, reservation)) overReservation = true;
     } else {
-        unknown++;
-        if (!end) inFlight++;
-        unknownNanos += reserved;
+        const kind = classifyUnsettled(end);
+        if (kind === 'unbilled_transient') {
+            unbilledTransient++;
+        } else {
+            unknown++;
+            if (!end) inFlight++;
+            else if (kind === 'ambiguous_transient') ambiguousTransient++;
+            else nonRetryableUnknown++;
+            unknownNanos += reserved;
+            occupiedNanos += reserved;
+        }
     }
 }
 const events = event => trace.filter(row => row.event === event);
@@ -57,10 +79,19 @@ const completedTurn = oneTurn && /^[a-f0-9]{64}$/.test(intent.prompt_sha256)
     && trace.indexOf(turnEnd) < trace.indexOf(finished)
     && Number.isSafeInteger(turnStart.turn) && turnStart.turn === turnEnd.turn
     && turnEnd.finish_reason === 'completed' && finished.returncode === 0 && finished.finish_reason === 'completed';
+const transientFailures = unbilledTransient + ambiguousTransient;
+const transientWithinBound = transientFailures <= DEFAULT_MAX_TRANSIENT_FAILURES
+    && (ambiguousTransient === 0 || completedTurn)
+    && (unbilledTransient === 0 || completedTurn || known > 0);
+const reconciled = !mismatch && !priorMismatch && unstarted === 0 && inFlight === 0 && unreserved === 0
+    && nonRetryableUnknown === 0 && transientWithinBound;
 process.stdout.write(JSON.stringify({
     provider_calls: started,
     known_usage_calls: known,
     unknown_usage_calls: unknown,
+    unbilled_transient_calls: unbilledTransient,
+    ambiguous_transient_calls: ambiguousTransient,
+    transient_retry_calls: transientFailures,
     in_flight_calls: inFlight,
     unreserved_calls: unreserved,
     unstarted_reservations: unstarted,
@@ -69,8 +100,11 @@ process.stdout.write(JSON.stringify({
     unknown_reserved_usd: unknownNanos / nanos,
     unstarted_reserved_usd: unstartedNanos / nanos,
     maximum_admission_usd: maxAdmissionNanos / nanos,
-    reconciled: !mismatch && !priorMismatch && unstarted === 0 && known === started,
+    reconciled,
+    ledger_mismatch: mismatch || priorMismatch,
     budget_stop_reason: budgetStops[0]?.reason ?? (budgetStops.length ? 'invalid_stop' : null),
     over_reservation: overReservation,
     completed_turn: completedTurn,
+    turn_finish_reason: turnEnd?.finish_reason ?? null,
+    turn_error_code: turnEnd?.error_code ?? null,
 }));

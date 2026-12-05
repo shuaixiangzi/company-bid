@@ -33,6 +33,8 @@ _FIELD_ERROR_MESSAGES = (
     "Error! Not a valid bookmark",
     "[[page:",
     "[[link:",
+)
+_FIELD_PLACEHOLDER_MESSAGES = (
     "更新目录",
     "更新页码",
 )
@@ -42,6 +44,13 @@ _FIELD_ERROR_PATTERN = re.compile(
     "|".join(
         _PDF_TEXT_GAP.join(re.escape(char) for char in message if not char.isspace())
         for message in _FIELD_ERROR_MESSAGES
+    ),
+    re.IGNORECASE,
+)
+_FIELD_PLACEHOLDER_PATTERN = re.compile(
+    "|".join(
+        _PDF_TEXT_GAP.join(re.escape(char) for char in message if not char.isspace())
+        for message in _FIELD_PLACEHOLDER_MESSAGES
     ),
     re.IGNORECASE,
 )
@@ -60,25 +69,163 @@ def _scan_field_errors(pages: Iterable[PageObject]) -> list[dict[str, int | str]
 class PreviewError(RuntimeError):
     """Failed WPS export or certification."""
 
+    def __init__(self, message="WPS 刷新稿未通过发布认证", *, refresh_error_reason="wps_receipt_invalid"):
+        super().__init__(message)
+        self.refresh_error_reason = refresh_error_reason
+
 
 class WpsUnavailable(PreviewError):
     """No registered WPS Writer COM implementation on this host."""
 
+    def __init__(self):
+        super().__init__("当前环境未安装支持 COM 的 WPS Writer", refresh_error_reason="wps_unavailable")
 
-def _wps_available():
-    if os.name != "nt":
-        return False
+
+def _windows_elevated():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    security.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+    security.GetTokenInformation.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    )
+    token = wintypes.HANDLE()
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        elevated, length = wintypes.DWORD(), wintypes.DWORD()
+        if not security.GetTokenInformation(token, 20, ctypes.byref(elevated),  # TokenElevation
+                                            ctypes.sizeof(elevated), ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return bool(elevated.value)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _wps_registry_scopes():
     import winreg
 
-    for registry_view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+    def default_value(hive, path, view):
         try:
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"KWPS.Application\CLSID",
-                                access=winreg.KEY_READ | registry_view) as key:
-                if winreg.QueryValueEx(key, None)[0]:
-                    return True
+            with winreg.OpenKey(hive, "Software\\Classes\\" + path, access=winreg.KEY_READ | view) as key:
+                return winreg.QueryValueEx(key, None)[0]
         except FileNotFoundError:
-            continue
-    return False
+            return None
+
+    hives = {"machine": winreg.HKEY_LOCAL_MACHINE, "user": winreg.HKEY_CURRENT_USER}
+    scopes = set()
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        clsids = {value for hive in hives.values()
+                  if isinstance(value := default_value(hive, r"KWPS.Application\CLSID", view), str)
+                  and re.fullmatch(r"\{[0-9a-fA-F-]{36}\}", value)}
+        for name, hive in hives.items():
+            if any(default_value(hive, f"CLSID\\{clsid}\\LocalServer32", view) for clsid in clsids):
+                scopes.add(name)
+    return scopes
+
+
+def wps_registration_reason():
+    """Check WPS registration without launching COM or opening a document."""
+    if os.name != "nt":
+        return "wps_unavailable"
+    scopes = _wps_registry_scopes()
+    if scopes == {"user"} and _windows_elevated():
+        return "wps_com_elevated_hkcu_blocked"
+    if not scopes:
+        return "com_class_not_registered"
+    return None
+
+
+def warn_if_wps_elevated(stream):
+    """Warn a local launcher about the user-only registration without activating WPS."""
+    try:
+        reason = wps_registration_reason()
+    except OSError:
+        return
+    if reason == "wps_com_elevated_hkcu_blocked":
+        print("\n*** 本地试用启动警告 ***\n"
+              "当前终端以管理员权限运行，WPS COM 仅为本用户注册。正式制作将无法刷域，"
+              "store/dsh 权限也可能异常。请改用普通权限的 PowerShell 启动。\n", file=stream)
+
+
+def _check_wps_registration():
+    try:
+        reason = wps_registration_reason()
+    except OSError as error:
+        raise PreviewError("无法检查 WPS COM 注册", refresh_error_reason="wps_activation_failed") from error
+    if reason == "wps_unavailable":
+        raise WpsUnavailable()
+    if reason:
+        raise PreviewError("当前权限下无法激活 WPS COM", refresh_error_reason=reason)
+
+
+def _error_reason(detail, default):
+    # Match identifiers only. Never put raw PowerShell diagnostics in UI or trace metadata.
+    normalized = detail.replace(b"\0", b"").lower()
+    if b"regdb_e_classnotreg" in normalized or b"80040154" in normalized:
+        return "com_class_not_registered"
+    return default
+
+
+def _powershell(*args, timeout, cwd=None):
+    env = {key: value for key, value in os.environ.items()
+           if key == "DSH_WPS_STAGE" or not key.startswith(("COMPANY_BID_", "DEEPSEEK_", "DSH_", "PG"))}
+    windows_root = os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT")
+    program_files = os.environ.get("ProgramFiles")
+    if not windows_root or not program_files:
+        raise OSError("Windows PowerShell environment is unavailable")
+    shell_directory = Path(windows_root) / "System32" / "WindowsPowerShell" / "v1.0"
+    env["PSModulePath"] = f"{shell_directory / 'Modules'};{Path(program_files) / 'WindowsPowerShell' / 'Modules'}"
+    script = Path(__file__).with_name("wps_export.ps1").resolve()
+    return subprocess.run(
+        [str(shell_directory / "powershell.exe"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(script), *args],
+        cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def preflight_wps():
+    """Probe Writer COM without asking it to open, change, or close any document."""
+    _check_wps_registration()
+    try:
+        process = _powershell("-Probe", timeout=15)
+    except subprocess.TimeoutExpired as error:
+        raise PreviewError("WPS COM 激活超时", refresh_error_reason="wps_timeout") from error
+    except OSError as error:
+        raise PreviewError("无法启动 WPS COM 检查", refresh_error_reason="wps_activation_failed") from error
+    if process.returncode:
+        raise PreviewError("无法激活 WPS COM",
+                           refresh_error_reason=_error_reason(process.stdout, "wps_activation_failed"))
+
+
+def _field_result_texts(body):
+    """Yield rendered result text inside complex and simple Word fields only."""
+    field_char = qn("w:fldChar")
+    simple_field = qn("w:fldSimple")
+    text_node = qn("w:t")
+    states = []
+    for element in body.iter(field_char, simple_field, text_node):
+        if element.tag == simple_field:
+            text = "".join(element.xpath(".//w:t/text()"))
+            if text:
+                yield text
+        elif element.tag == field_char:
+            kind = element.get(qn("w:fldCharType"))
+            if kind == "begin":
+                states.append([False, []])
+            elif states and kind == "separate":
+                states[-1][0] = True
+            elif states and kind == "end":
+                in_result, chunks = states.pop()
+                if in_result and chunks:
+                    yield "".join(chunks)
+        elif states and states[-1][0] and element.text:
+            states[-1][1].append(element.text)
 
 
 def _refresh_state(path):
@@ -88,7 +235,10 @@ def _refresh_state(path):
     toc_styles = {style.style_id for style in document.styles
                   if re.fullmatch(r"(?:TOC|目录)\s*[1-9]", style.name, re.IGNORECASE)}
     entries = 0
-    placeholder = False
+    placeholder = any(
+        _FIELD_PLACEHOLDER_PATTERN.search(unicodedata.normalize("NFKC", result))
+        for result in _field_result_texts(body)
+    )
     for paragraph in body.iter(qn("w:p")):
         text = "".join(paragraph.xpath(".//w:t/text()")).strip()
         if not text:
@@ -116,10 +266,13 @@ def _hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _fail(root, detail):
-    with (root / "wps-failures.private.log").open("ab") as log:
-        log.write(detail + b"\n")
-    raise ValueError("WPS 导出未完成，已记录诊断，可稍后再次读取")
+def _fail(root, detail, reason):
+    try:
+        with (root / "wps-failures.private.log").open("ab") as log:
+            log.write(detail + b"\n")
+    except OSError:
+        pass
+    raise PreviewError("WPS 导出未完成", refresh_error_reason=reason)
 
 
 def _verify_receipt(directory, source_hash):
@@ -137,25 +290,14 @@ def _verify_receipt(directory, source_hash):
 
 def _export(src, work, source_hash, root):
     shutil.copyfile(src, work / "source.docx")
-    env = dict(os.environ)
-    env["PSModulePath"] = (
-        os.environ["WINDIR"] + r"\System32\WindowsPowerShell\v1.0\Modules;"
-        + os.environ["ProgramFiles"] + r"\WindowsPowerShell\Modules"
-    )
-    script = Path(__file__).with_name("wps_export.ps1").resolve()
     try:
-        process = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", str(script), "-Folder", str(work)],
-            cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=360,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        process = _powershell("-Folder", str(work), timeout=360, cwd=work)
     except subprocess.TimeoutExpired as error:
-        _fail(root, b"WPS export timeout\n" + (error.stdout or b""))
+        _fail(root, b"WPS export timeout\n" + (error.stdout or b""), "wps_timeout")
     except OSError as error:
-        _fail(root, str(error).encode("utf-8", errors="replace"))
+        _fail(root, str(error).encode("utf-8", errors="replace"), "wps_export_failed")
     if process.returncode:
-        _fail(root, process.stdout)
+        _fail(root, process.stdout, _error_reason(process.stdout, "wps_export_failed"))
 
     identity = json.loads((work / "engine.json").read_text(encoding="utf-8-sig"))
     with PdfReader(work / "pages.pdf") as reader:
@@ -212,17 +354,20 @@ def ensure(root, version, role):
 def certify_delivery(root, version):
     """Return the verified editable WPS copy of bid Word and its delivery metadata."""
     proof = root.resolve() / "releases" / version / "wps" / "bid"
-    if not proof.is_dir() and not _wps_available():
-        raise WpsUnavailable("当前环境未安装支持 COM 的 WPS Writer")
+    if not proof.is_dir():
+        _check_wps_registration()
     try:
         directory = ensure(root, version, "bid")
         receipt = json.loads((directory / "receipt.json").read_bytes())
         refreshed = directory / "refreshed.docx"
-        if (receipt.get("refresh_order") != "toc-repaginate-fields-repaginate"
-                or receipt.get("field_errors") != []
-                or receipt.get("docx_field_placeholders") is not False
-                or not receipt.get("toc_entry_count")):
-            raise PreviewError("WPS 刷新稿的目录未展开或仍有域错误")
+        if receipt.get("refresh_order") != "toc-repaginate-fields-repaginate":
+            raise PreviewError()
+        if receipt.get("field_errors") != []:
+            raise PreviewError("WPS 刷新稿仍有域错误", refresh_error_reason="field_errors_remaining")
+        if not receipt.get("toc_entry_count"):
+            raise PreviewError("WPS 刷新稿的目录未展开", refresh_error_reason="toc_not_expanded")
+        if receipt.get("docx_field_placeholders") is not False:
+            raise PreviewError("WPS 刷新稿仍有未更新的域", refresh_error_reason="field_errors_remaining")
     except (OSError, ValueError, TypeError, KeyError, BadZipFile) as error:
         raise PreviewError("WPS 刷新稿未通过发布认证") from error
     return refreshed, {

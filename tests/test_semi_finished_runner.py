@@ -186,7 +186,8 @@ def test_sdk_tighter_frozen_limit_and_durable_single_intent(tmp_path, monkeypatc
     {"unknown_usage_calls": 1},
     {"unstarted_reservations": 1},
     {"budget_stop_reason": "unknown_dispatched_usage"},
-    {"maximum_admission_usd": 0.201},
+    {"maximum_admission_usd": 1.001},
+    {"unknown_usage_calls": 4, "ambiguous_transient_calls": 4, "transient_retry_calls": 4},
 ])
 def test_sdk_aborts_before_publication_when_settlement_is_uncertain(tmp_path, monkeypatch, uncertain):
     sdk = {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")}
@@ -217,6 +218,95 @@ def test_sdk_aborts_before_publication_when_settlement_is_uncertain(tmp_path, mo
     assert json.loads((work / "settlement-conservative.private.json").read_bytes())["status"] == "run_ceiling_retained"
 
 
+def test_sdk_accepts_bounded_transient_retry_under_one_dollar_ceiling(tmp_path, monkeypatch):
+    sdk = {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")}
+    store = LocalStore(tmp_path)
+    run_id = uuid4().hex
+    store.run_dir(run_id).mkdir(parents=True)
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=store), run_id=run_id,
+                          attempt_id="attempt-one", execution_config={"semi_finished_sdk": sdk})
+    work = tmp_path / "sdk-retry-ok"
+    work.mkdir()
+
+    def child(_command, **options):
+        if not options.get("gated"):
+            options["stdout_path"].write_text(json.dumps({
+                "reconciled": True, "over_reservation": False, "completed_turn": True,
+                "estimated_cost_usd": 0.42, "maximum_admission_usd": 0.85, "provider_calls": 46,
+                "known_usage_calls": 44, "unknown_usage_calls": 1,
+                "unbilled_transient_calls": 1, "ambiguous_transient_calls": 1, "transient_retry_calls": 2,
+                "in_flight_calls": 0, "unreserved_calls": 0, "unstarted_reservations": 0,
+                "budget_stop_reason": None, "ledger_mismatch": False,
+            }), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: sdk)
+    monkeypatch.setattr(runner, "run_process", child)
+    summary = runner._sdk_runner(ctx, work, {"path": "manifest.json"}, work / "draft", runner.harness_dir(),
+                                 {}, RunBudget(), lambda: None, time.monotonic() + 15, credential="synthetic-only")
+    assert summary["estimated_cost_usd"] == 0.42
+    meter = json.loads((work / "meter-config.private.json").read_bytes())
+    assert meter["limit_nanos"] == 1_000_000_000
+    assert meter["max_transient_failures"] == 3
+
+
+@pytest.mark.parametrize(("overrides", "expected_code"), [
+    ({"reconciled": False, "budget_stop_reason": "cost_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED"),
+    ({"reconciled": False, "budget_stop_reason": "call_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_CALL_LIMIT"),
+    ({"reconciled": False, "budget_stop_reason": "wall_clock", "completed_turn": False}, "SEMI_FINISHED_TIME_LIMIT"),
+    ({"reconciled": False, "budget_stop_reason": "transient_retry_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_RETRY_EXHAUSTED"),
+    ({"reconciled": False, "budget_stop_reason": "publish_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_PUBLISH_LIMIT"),
+    ({"reconciled": False, "completed_turn": False, "turn_error_code": "MALFORMED_RESPONSE"}, "SEMI_FINISHED_SDK_MALFORMED_RESPONSE"),
+    ({"reconciled": False, "completed_turn": False, "turn_error_code": "RATE_LIMIT"}, "SEMI_FINISHED_SDK_RETRY_EXHAUSTED"),
+    ({"reconciled": False, "completed_turn": False, "turn_error_code": "QUOTA"}, "SEMI_FINISHED_SDK_PROVIDER_QUOTA"),
+])
+def test_sdk_classifies_operational_failures_while_retaining_conservative_ceiling(tmp_path, monkeypatch, overrides, expected_code):
+    sdk = {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")}
+    store = LocalStore(tmp_path)
+    run_id = uuid4().hex
+    store.run_dir(run_id).mkdir(parents=True)
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=store), run_id=run_id,
+                          attempt_id="attempt-one", execution_config={"semi_finished_sdk": sdk})
+    work = tmp_path / f"sdk-err-{expected_code.lower()}"
+    work.mkdir()
+
+    def child(_command, **options):
+        if not options.get("gated"):
+            options["stdout_path"].write_text(json.dumps({
+                "reconciled": True, "over_reservation": False, "completed_turn": True,
+                "estimated_cost_usd": 0.14, "maximum_admission_usd": 0.25, "provider_calls": 44,
+                "known_usage_calls": 43, "unknown_usage_calls": 1, "ambiguous_transient_calls": 1,
+                "transient_retry_calls": 1, "in_flight_calls": 0, "unreserved_calls": 0,
+                "unstarted_reservations": 0, "budget_stop_reason": None, "ledger_mismatch": False,
+                **overrides,
+            }), encoding="utf-8")
+        return 1 if options.get("gated") else 0
+
+    monkeypatch.setattr(runner, "sdk_configuration", lambda: sdk)
+    monkeypatch.setattr(runner, "run_process", child)
+    with pytest.raises(ProviderFailure, match=expected_code):
+        runner._sdk_runner(ctx, work, {"path": "manifest.json"}, work / "draft", runner.harness_dir(),
+                           {}, RunBudget(), lambda: None, time.monotonic() + 15, credential="synthetic-only")
+    assert json.loads((work / "settlement-conservative.private.json").read_bytes())["status"] == "run_ceiling_retained"
+
+
+def test_run_sdk_profile_enables_bounded_retry_for_malformed_and_stream_errors(tmp_path):
+    sdk = runpy.run_path(str(runner.harness_dir() / "runner/run_sdk.py"))
+    args = SimpleNamespace(
+        platform_budget=tmp_path / "budget.json",
+        enable_mcp_ocr=False,
+        enable_claim_review=False,
+        mcp_namespace="bid",
+        mcp_command="python",
+        mcp_arg=["server.py"],
+    )
+    overlay = sdk["profile_setup"](args, tmp_path).decode("utf-8")
+    assert "mode: normal" in overlay
+    assert "maxRetries: 2" in overlay
+    assert "- MALFORMED_RESPONSE" in overlay
+    assert "- STREAM_CLOSED" in overlay
+
+
 @pytest.mark.parametrize(("sdk_matches", "max_calls", "error"), [
     (False, 1, "SEMI_FINISHED_SDK_CONFIGURATION_CHANGED"),
     (True, 0, "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED"),
@@ -238,6 +328,62 @@ def test_sdk_preflight_stops_before_tender_freeze(tmp_path, monkeypatch, sdk_mat
     monkeypatch.setattr(runner, "freeze_inputs", unexpected_freeze)
     with pytest.raises(ProviderFailure, match=error):
         runner.run_semi_finished(ctx, {})
+
+
+def test_wps_preflight_stops_before_freeze_and_preserves_safe_failure(tmp_path, monkeypatch):
+    from company_bid.platform import semi_finished_progress
+
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=LocalStore(tmp_path)),
+                          execution_config={"platform_model_backend": "deepseek"},
+                          run_id="a" * 32, attempt_id="b" * 32)
+    preview = runner._harness_module("preview")
+    monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda ctx: None)
+    monkeypatch.setattr(runner, "_credential", lambda: "synthetic")
+    monkeypatch.setattr(runner, "freeze_inputs", lambda *args, **kwargs: pytest.fail("Tender freeze was attempted"))
+    monkeypatch.setattr(runner, "_sdk_runner", lambda *args, **kwargs: pytest.fail("SDK processing was attempted"))
+    milestones = []
+    monkeypatch.setattr(semi_finished_progress, "write_milestone", lambda *args, **kwargs: milestones.append(kwargs))
+
+    def preflight():
+        raise preview.PreviewError("test-only detail", refresh_error_reason="wps_com_elevated_hkcu_blocked")
+
+    monkeypatch.setattr(preview, "preflight_wps", preflight)
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED"):
+        runner.run_semi_finished(ctx, {})
+    assert len(milestones) == 1
+    assert milestones[0]["phase"] == "failed"
+    assert milestones[0]["refresh_error_reason"] == "wps_com_elevated_hkcu_blocked"
+    assert "test-only detail" not in milestones[0]["detail"]
+
+
+def test_wps_final_failure_updates_progress_without_publishing(tmp_path, monkeypatch):
+    from company_bid.platform import semi_finished_progress
+
+    store = LocalStore(tmp_path)
+    ctx = SimpleNamespace(executor=SimpleNamespace(store=store),
+                          execution_config={"platform_model_backend": "deepseek"},
+                          run_id="a" * 32, attempt_id="b" * 32)
+    progress = semi_finished_progress._progress_path(store.root, ctx.run_id)
+    progress.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda ctx: None)
+    monkeypatch.setattr(runner, "_credential", lambda: "synthetic")
+    monkeypatch.setattr(runner._harness_module("preview"), "preflight_wps", lambda: None)
+    ocr = dict.fromkeys(("ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits",
+                         "native_text_pages", "pua_symbol_pages", "pua_symbol_count", "blank_pages", "unread_native_pages",
+                         "project_pages_total", "project_ocr_total"), 0)
+    monkeypatch.setattr(runner, "freeze_inputs", lambda *args, **kwargs: ({"sha256": "a" * 64}, "样例", ocr))
+    monkeypatch.setattr(runner, "ocr_run_reserve", lambda ctx: 0)
+    monkeypatch.setattr(runner, "_sdk_runner", lambda *args, **kwargs: {})
+
+    def reject(*args, **kwargs):
+        raise runner.RefreshFailure("SEMI_FINISHED_REFRESH_INVALID", "field_errors_remaining")
+
+    monkeypatch.setattr(runner, "_official_release", reject)
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_REFRESH_INVALID"):
+        runner.run_semi_finished(ctx, {})
+    snapshot = json.loads(progress.read_bytes())
+    assert snapshot["phase"] == "failed" and snapshot["stage"] == 5
+    assert snapshot["refresh_error_reason"] == "field_errors_remaining"
 
 
 def test_frozen_sdk_configuration_validates_the_node_version_without_inherited_hooks(tmp_path, monkeypatch):
@@ -297,7 +443,7 @@ def test_standalone_budgeted_sdk_authenticates_settlement_without_forwarding_cre
 
 
 @pytest.mark.parametrize("outcome", ["refreshed", "unavailable", "invalid", "changed"])
-def test_official_release_delivers_certified_bid_with_explicit_fallback(tmp_path, monkeypatch, outcome):
+def test_official_release_requires_certified_bid(tmp_path, monkeypatch, outcome):
     def json_file(path, value):
         raw = json.dumps(value, ensure_ascii=False).encode()
         path.write_bytes(raw)
@@ -332,19 +478,19 @@ def test_official_release_delivers_certified_bid_with_explicit_fallback(tmp_path
         if outcome == "unavailable":
             raise preview.WpsUnavailable()
         if outcome == "invalid":
-            raise preview.PreviewError()
+            raise preview.PreviewError(refresh_error_reason="field_errors_remaining")
         return refreshed, {"status": "refreshed", "source_sha256": original,
                            "refreshed_sha256": refreshed_hash if outcome == "refreshed" else "0" * 64}
 
     monkeypatch.setattr(preview, "certify_delivery", certify)
-    if outcome in {"changed", "invalid"}:
-        with pytest.raises(ProviderFailure, match="SEMI_FINISHED_REFRESH_INVALID"):
+    if outcome != "refreshed":
+        reasons = {"changed": "wps_receipt_invalid", "invalid": "field_errors_remaining",
+                   "unavailable": "wps_unavailable"}
+        with pytest.raises(ProviderFailure, match="SEMI_FINISHED_REFRESH_INVALID") as caught:
             runner._official_release(tmp_path, binding["manifest_sha256"], backend="deepseek")
+        assert caught.value.reason == reasons[outcome]
         return
     selected, docs, metadata = runner._official_release(tmp_path, binding["manifest_sha256"], backend="deepseek")
     assert selected == version and docs["issues_docx"] == b"issues_docx"
     assert metadata["source_sha256"] == original
-    if outcome == "refreshed":
-        assert docs["bid_docx"] == refreshed.read_bytes() and metadata["delivered_sha256"] == refreshed_hash
-    else:
-        assert docs["bid_docx"] == b"bid_docx" and metadata["status"] == "wps_unavailable_original"
+    assert docs["bid_docx"] == refreshed.read_bytes() and metadata["delivered_sha256"] == refreshed_hash

@@ -74,6 +74,7 @@ export function settledUsage(row, traceRows = [], providerRows = []) {
   if (total === null) return null
   if (row.reader_interrupted === false) return usage
   if (row.reader_interrupted !== true || usage.output_tokens === 0) return null
+  if (row.message_stopped === true) return usage
 
   const receipt = matchingReceipt(row, traceRows, providerRows)
   return receipt && matchesUsage(receipt, usage, total) ? usage : null
