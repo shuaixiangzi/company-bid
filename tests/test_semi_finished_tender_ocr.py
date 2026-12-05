@@ -204,7 +204,7 @@ def test_saved_zhejiang_p10_response_replays_v4_without_replacing_prior_failure(
     payload = tender_ocr._json(response)
     with pytest.raises(tender_ocr.MaterialOCRQualityFailure, match="MATERIAL_OCR_TABLE_INVALID"):
         tender_ocr.parse_ocr_response(payload, config=tender_ocr.ocr_configuration(version=3), **args)
-    result = tender_ocr.parse_ocr_response(payload, config=tender_ocr.ocr_configuration(), **args)
+    result = tender_ocr.parse_ocr_response(payload, config=tender_ocr.ocr_configuration(version=4), **args)
     summary, breakdown = result["tables"]
     assert [(t["row_count"], t["column_count"]) for t in (summary, breakdown)] == [(5, 3), (3, 8)]
     assert all(t["caption"].startswith("工程名称：") for t in (summary, breakdown))

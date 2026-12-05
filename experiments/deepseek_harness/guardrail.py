@@ -7,10 +7,10 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v8"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v9"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
-_LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|[^\[\]\r\n]+\]\]")
+_LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|(?P<label>[^\[\]\r\n]+)\]\]")
 TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:][^】]{1,200}】")
 TODO_CLEAR_NOTICE = "定稿前请在《投标文件》中 Ctrl+F 搜索 【待办-P 并逐项处理清理至 0 处（正文已自动红字黄底高亮）"
 _MANUAL_TAG = re.compile(
@@ -138,6 +138,37 @@ _FIXED_FEE_TERM_RE = re.compile(
     r"(?:暂估(?:价|项|费|金额|款)?|暂列(?:金额|费|项)?|不可竞争(?:费|费用|项目)?|"
     r"安全文明施工费|安全生产费|临时占地|临占|青苗补偿|指定金额|固定费用)"
 )
+
+_TEMPLATE_KEY = re.compile(r"(?<![A-Za-z0-9_-])input\d+(?![A-Za-z0-9_-])", re.IGNORECASE)
+_FIELD_REFRESH_NOTE = re.compile(
+    r"(?:右键|手动|请)[^。；;\n]{0,16}?(?:更新|刷新)\s*(?:整个|全部)?\s*(?:目录|域|页码)"
+    r"|(?:按(?:下)?|使用)\s*F9(?![0-9])"
+    r"|(?:目录|域|页码)\s*(?:待|须|需)\s*(?:手动)?\s*(?:更新|刷新)", re.IGNORECASE,
+)
+_COVER_REMINDER = re.compile(
+    r"(?:请|交由|须由|需由)\s*(?:经办|编制人员)|经办(?:人)?(?:核[查对签实]|填写|补齐|确认|提醒|提示)"
+    r"|(?:定稿|封标|出稿|发文|提交)前(?:再)?(?:请|核[查对实]|检查|填写|补齐|删除|更新)"
+    r"|(?:待经办|待核|待补|待签|待填)|(?:内部|编制|经办|操作|排版|填写)(?:提示|备注|说明)\s*[:：]"
+)
+_TENDER_FILE = r"(?:本(?:次|项目))?(?:招标|采购|询比|比选|谈判)文件(?:电子版)?"
+_CA_CERTIFICATE = r"(?:CA(?:数字)?(?:证书|电子钥匙)?(?![A-Za-z])|数字证书)"
+_SUBMISSION_OPERATIONS = (
+    ("tender_download", r"(?:获取|下载|取得|领取|购领)", _TENDER_FILE, "确认已下载招标文件"),
+    ("ca_issue", r"(?:办(?:理|妥)?|申领|取得|开通)", _CA_CERTIFICATE, "确认已办理 CA 数字证书"),
+    ("ca_activation", "激活", _CA_CERTIFICATE, "确认已激活 CA 数字证书"),
+    ("platform_signup", r"(?:办理|完成)", r"(?:本项目)?(?:交易|电子招投标|采购)?平台(?:投标)?报名", "确认已完成平台报名"),
+    ("tender_fee", r"(?:缴纳|缴付|交纳|支付|交付)", r"(?:本项目)?(?:标书费|招标文件(?:工本)?费|采购文件(?:工本)?费)", "确认已缴纳标书费"),
+)
+_COMPLETION = r"(?:已(?:经)?(?:成功|正式)?(?:完成)?|完成了)(?:于[^，。；;\n]{1,45}?(?:期间|当日|前))?(?:按[^，。；;\n]{0,10}?要求)?"
+_COMPLETION_TESTS = {
+    step: (re.compile(rf"(?:{_COMPLETION}(?:{verb}(?:了)?{obj}|{obj}{verb})|{obj}[:：]?{_COMPLETION}{verb}"
+                      rf"|(?:{verb}(?:了)?{obj}|{obj}{verb})[:：]?(?:已完成|已办妥|已办结))", re.IGNORECASE),
+           re.compile(rf"^(?:同时)?{verb}(?:了)?{obj}", re.IGNORECASE), action)
+    for step, verb, obj, action in _SUBMISSION_OPERATIONS
+}
+_COMPLETION_NONFACT = re.compile(r"未|尚待|待(?:核|确认|检查|经办|办)|是否|能否|如果|若|如需|如已|如未|(?<!申)请|须|需要")
+_COMPLETION_CONDITION = re.compile(r"^(?:的(?:投标人|响应人|供应商|申请人|单位)|后(?:方可|才能|再|须)|吗)")
+_COMPLETION_CHAIN = re.compile(r"并(?:且)?|以及|、")
 _VETO_MANDATORY_RE = re.compile(
     r"(?:否决|废标|无效响应|无效投标|不得修改|不得更改|不得调整|不得变动|不得遗漏|"
     r"不按(?:此|规定|上述|要求)?(?:金额|数额|标准)?(?:填报|计入|报价)|必须(?:按|计入|包含))"
@@ -251,8 +282,8 @@ def _check_cover_dates(docs: dict, loaded_knowledge, authorizations, findings: l
                 findings.append({
                     "doc": doc, "key": key, "location": loc, "rule": "cover_date_filled",
                     "matched": date.group(0),
-                    "issue": "封面日期栏不得直接填入具体年月（如招标印发年月），无公司明确递交日期决定时请留空为“2026 年   月   日”或“【待办-P2：经办核签日期】”。",
-                    "action": "请按相应用途留空日期，或使用公司明确确认的本次封面日期。",
+                    "issue": "封面日期需要对应本次项目的明确日期决定。",
+                    "action": "使用经办确认的日期，或保留日期空槽并在《待办与风险清单》列核签事项。",
                 })
                 break
             prior_label = None
@@ -271,8 +302,12 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                 btype = block["type"]
                 if btype in {"title", "heading", "p"}:
                     yield doc, key, f"block:{b_idx}", block.get("text", ""), {"type": btype, "block": block}
-                elif btype in {"evidence", "group", "issued_form"} and block.get("caption"):
-                    yield doc, key, f"block:{b_idx}:caption", block.get("caption", ""), {"type": btype, "block": block}
+                elif btype in {"evidence", "group", "issued_form"}:
+                    if block.get("caption"):
+                        yield doc, key, f"block:{b_idx}:caption", block["caption"], {"type": btype, "block": block}
+                    if btype == "issued_form":
+                        for field, value in block.get("replacements", {}).items():
+                            yield doc, key, f"block:{b_idx}:replacement:{field}", value, {"type": btype, "block": block}
                 elif btype == "table":
                     rows = block.get("rows", [])
                     headers = rows[0] if rows else []
@@ -295,6 +330,111 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                                 "row_index": r0 + 1,
                                 "col_index": c0 + 1,
                             }
+
+
+def _visible_text(text):
+    return _REF_RE.sub("", _LINK_RE.sub(lambda match: match["label"], text))
+
+
+def _completed_submission_steps(text):
+    """Extract affirmative completions, including verbs sharing the same '已' in a clause."""
+    text = re.sub(r"[^\S\r\n]+", "", _norm(TODO_MARKER_RE.sub("", _visible_text(text))))
+    for clause in re.findall(r"[^，,。；;!?\n]+[?]?", text):
+        if clause.endswith("?"):
+            continue
+        completed = False
+        for part in _COMPLETION_CHAIN.split(clause):
+            matches = {}
+            for step, (explicit, continued, _) in _COMPLETION_TESTS.items():
+                match = explicit.search(part) or (continued.match(part) if completed else None)
+                if (match and not _COMPLETION_NONFACT.search(part[:match.start()])
+                        and not _COMPLETION_CONDITION.match(part[match.end():])):
+                    matches[step] = match[0]
+            completed = bool(matches)
+            yield from matches.items()
+
+
+def _supported_submission_steps(loaded, authorizations):
+    steps = {step for entry in authorizations for step, _ in _completed_submission_steps(entry["statement"])}
+    for fact in getattr(loaded, "facts", ()):
+        if fact.get("status") != "verified_company_original" or not isinstance(fact.get("value"), str):
+            continue
+        matches = {step for step, _ in _completed_submission_steps(f"{fact.get('label', '')}：{fact['value']}")}
+        if not matches - steps:
+            continue
+        evidence_id = fact.get("evidence_id")
+        original = loaded.evidence.get(evidence_id)
+        if (original and fact.get("source_sha256") == original["sha256"]
+                and original["source_id"] in fact.get("source_refs", ())):
+            try:
+                loaded.evidence_image(evidence_id)
+            except (OSError, ValueError):
+                continue
+            steps.update(matches)
+    return steps
+
+
+def _check_submission_text(docs, loaded, authorizations, tender_compact, findings):
+    supported = _supported_submission_steps(loaded, authorizations)
+    for doc, key, location, raw, _ in _iter_doc_texts({"bid": docs.get("bid", [])}):
+        for step, phrase in _completed_submission_steps(raw):
+            if step not in supported:
+                action = _COMPLETION_TESTS[step][2]
+                findings.append({"doc": doc, "key": key, "location": location,
+                                 "rule": "unverified_submission_completion", "step": step, "matched": phrase,
+                                 "issue": f"主稿声明已完成投标手续“{phrase}”，冻结来源中缺少相应凭证或本项目完成决定。",
+                                 "action": f"改为【待办-P0：{action}】，在《待办与风险清单》列明需核对的凭据。"})
+        text = _norm(_visible_text(raw))
+        if match := _FIELD_REFRESH_NOTE.search(text):
+            findings.append({"doc": doc, "key": key, "location": location, "rule": "stale_field_refresh_note",
+                             "matched": match[0], "issue": "主稿残留手工刷新目录、域或页码的提示，发布流程已安排 WPS 刷域。",
+                             "action": "删除手工刷新提示，保留可刷新的目录和页码域。"})
+        if key == "cover":
+            reminder = _COVER_REMINDER.search(text)
+            if TODO_MARKER_RE.search(text) or (reminder and _compact(text) not in tender_compact):
+                findings.append({"doc": doc, "key": key, "location": location, "rule": "cover_handling_note",
+                                 "issue": "封面包含经办待办或原件之外的提示。",
+                                 "action": "将提示移至《待办与风险清单》，封面保留原行项和所需日期空槽。"})
+
+
+def _check_template_keys(docs, loaded, findings):
+    def check(key, location, text):
+        if match := _TEMPLATE_KEY.search(_norm(_visible_text(text))):
+            findings.append({"doc": "bid", "key": key, "location": location, "rule": "unfilled_template_key",
+                             "matched": match[0], "issue": f"投标文件显示了未填写的模板键 {match[0]}。",
+                             "action": "用有凭据的事实填入该字段，或改为【待办-P2：核填原表字段】。"})
+
+    bid = docs.get("bid", [])
+    for _, key, location, text, _ in _iter_doc_texts({"bid": bid}):
+        check(key, location, text)
+    if loaded is None:
+        return
+    if __package__:
+        from . import draft
+    else:
+        import draft
+    for key, blocks in bid:
+        for index, block in enumerate(blocks, 1):
+            kind = block["type"]
+            if kind not in {"issued_form", "source_table"}:
+                continue
+            try:
+                native = _read_source_table(loaded, block) if kind == "source_table" else None
+                if kind == "issued_form" or "block" in block:
+                    texts = draft.rendered_form_paragraph_texts(
+                        block, docx_bytes=loaded.tender_docx_bytes(block["source_id"]), native=native,
+                    )
+                    for paragraph, text in enumerate(texts, 1):
+                        check(key, f"block:{index}:form:paragraph:{paragraph}", text)
+                else:
+                    filled = {(r, c) for r, c, _ in block.get("fills", [])}
+                    for r, row in enumerate(native["rows"]):
+                        for c, text in enumerate(row):
+                            if (r, c) not in filled:
+                                check(key, f"block:{index}:row:{r + 1}:col:{c + 1}", text)
+            except (KeyError, ValueError):
+                # Invalid source references and non-embeddable form fields are rejected by assembly.
+                continue
 
 
 def _check_toc_and_bookmarks(docs: dict, findings: list[dict]):
@@ -994,7 +1134,7 @@ def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict])
 _EVALUATION_TITLE = re.compile(
     r"(?P<scope>[\u4e00-\u9fffA-Za-z/·]{0,14}?)(?:详细评审|详细评分|详评|评分|评审)(?:标准|细则)?表"
 )
-_EVALUATION_ITEM = re.compile(r"(?:评审|评分|评价|评标|评估|考核)(?:项目(?:名称)?|项|因素|要素|内容|指标|因子)")
+_EVALUATION_ITEM = re.compile(r"(?:评审|评分|评价|评标|评估|考核)(?:项目(?:名称)?|细?项|因素|要素|内容|指标|因子)")
 _EVALUATION_STANDARD = re.compile(r"(?:(?:评审|评分|评价|评标|计分|打分)?(?:标准|细则|规则|办法|依据)(?:及说明)?|评审要求)")
 _EVALUATION_SCORE = re.compile(r"(?:标准分(?:值)?|分数|分值|满分|最高分(?:值)?|权重(?:分值|占比)?|得分|分)")
 _EVALUATION_POSITION = re.compile(
@@ -1007,6 +1147,7 @@ _EVALUATION_TOTAL = re.compile(r"(?:合计|总计|小计|总分|总得分|说明
 _EVALUATION_DIMENSION_COL = re.compile(r"(?:评审|评分|评价)?(?:维度|类别|部分)")
 _EVALUATION_NAV_TITLE = re.compile(r"(?P<scope>[\u4e00-\u9fffA-Za-z]{0,14}?)(?:详细)?(?:评审|评分|评价)?(?:导航|索引|对照)表?")
 _EVALUATION_HEADING_NUMBER = re.compile(r"^(?:\d+(?:\.\d+)*[.、\s]+|[一二三四五六七八九十]+[、.])")
+_SUBSECTION_NUMBER = re.compile(r"^(?:(?:参见|详见|见|对应位置[:：]?)\s*)?(?:第\s*)?(\d+\.\d+)(?!\d|\.\d)")
 
 
 def _evaluation_dimension(line):
@@ -1269,29 +1410,75 @@ def _xlsx_table_matrix(source_rows):
     return rows
 
 
-def _navigation_parent_anchors(chapters):
+def _navigation_heading_anchors(chapters):
     parents = {}
+    numbered = {}
     for key, blocks in chapters:
         parent = key
+        parents.setdefault(key, set())
         for block in blocks:
             if block["type"] != "heading":
                 continue
             level = block.get("level", 1)
             if level == 1:
                 parent = block.get("anchor") or key
-            elif level == 2 and block.get("anchor"):
-                parents.setdefault(parent, set()).add(block["anchor"])
-                if parent != key:
-                    parents.setdefault(key, set()).add(block["anchor"])
-    return {target for target, children in parents.items() if len(children) >= 2}
+                parents.setdefault(parent, set())
+            elif level == 2 and (anchor := block.get("anchor")):
+                parents[parent].add(anchor)
+                parents[key].add(anchor)
+                if match := _SUBSECTION_NUMBER.match(_norm(block["text"])):
+                    numbered.setdefault(match[1], set()).add(anchor)
+    return parents, numbered
 
 
-def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None):
+def _evaluation_row_problem(text, key, index, anchors, toc_anchors, parents, numbered):
+    pages = set(_REF_RE.findall(text))
+    link_matches = list(_LINK_RE.finditer(text))
+    links = {match[1] for match in link_matches if match["label"].strip()}
+    for ref in sorted(pages | links):
+        if ref in toc_anchors:
+            return ("toc_anchor", f"锚点 {ref} 为目录章本身或目录域，不能作为评分项的正文落点。",
+                    "请改指封面、对应正文或编制说明子节锚点，文字链接和页码使用同一目标。")
+        if ref not in anchors:
+            return ("unknown_anchor", f"锚点 {ref} 在本稿中不存在。",
+                    "请改指已有的正文或证明材料书签，或先在对应内容块设置书签。")
+        if ref == key or anchors[ref] == (key, index):
+            return ("self_reference", f"锚点 {ref} 指回本导航章或本表。",
+                    "请改指实际正文或证明材料的位置，文字链接和页码使用同一目标。")
+    if not (pages and links):
+        missing = "可点击文字链接与页码域" if not (pages or links) else "可点击文字链接" if not links else "页码域"
+        return ("missing_navigation_fields", f"位置单元格缺少{missing}。",
+                "请在该格同时写入 [[link:anchor|子节名]] 与 [[page:anchor]]，指向同一实际书签。")
+    if links != pages:
+        return ("mismatched_targets", "跳转文字与页码目标不一致。", "将链接与对应页码指向同一实际子节书签。")
+    labels = [(match[1], match["label"]) for match in link_matches]
+    plain = _REF_RE.sub("", _LINK_RE.sub("", text))
+    labels.extend((target, plain) for target in links)
+    for target, label in labels:
+        if target not in parents or not (match := _SUBSECTION_NUMBER.match(_norm(label))):
+            continue
+        number = match[1]
+        choices = numbered.get(number, set())
+        if choices and target not in choices:
+            candidates = "、".join(sorted((choices & parents[target]) or choices))
+            return ("section_anchor_too_broad", f"位置写明二级子节 {number}，链接和页码仍指向一级章 {target}。",
+                    f"请将链接和页码改指二级子节 {number} 的书签 {candidates}。")
+    return None
+
+
+def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, rejected=None):
     chapters = docs.get("bid", [])
-    anchors = {key: (key, None) for key, blocks in chapters if not any(b["type"] == "toc" for b in blocks)}
+    toc_anchors = {key for key, blocks in chapters if any(block["type"] == "toc" for block in blocks)}
+    toc_anchors.update(block["anchor"] for _, blocks in chapters for block in blocks
+                       if block["type"] == "toc" and block.get("anchor"))
+    anchors = {key: (key, None) for key, _ in chapters}
     anchors.update({block["anchor"]: (key, index) for key, blocks in chapters for index, block in enumerate(blocks)
                     if block.get("anchor") and block["type"] != "toc"})
-    parents = _navigation_parent_anchors(chapters)
+    parents, numbered = _navigation_heading_anchors(chapters)
+    scopes_by_item = {}
+    for scope, table in sources.items():
+        for item_name in table["items"]:
+            scopes_by_item.setdefault(item_name, []).append(scope)
     linked = set()
     for key, blocks in chapters:
         scope = None
@@ -1304,7 +1491,7 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None):
                     scope = None
             if kind == "table":
                 rows = block.get("rows", [])
-            elif kind == "source_table" and any(_REF_RE.search(value or "") or _LINK_RE.search(value or "") for _, _, value in block.get("fills", [])):
+            elif kind == "source_table":
                 try:
                     native = _read_source_table(loaded_knowledge, block)
                 except (AttributeError, KeyError, ValueError):
@@ -1323,39 +1510,46 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None):
                                   if _EVALUATION_DIMENSION_COL.fullmatch(_compact(label))), None)
                 broad_items = {}
                 section_scope = title_scope
-                for row in rows[offset + 1:]:
+                for row_index, row in enumerate(rows[offset + 1:], offset + 2):
                     cells = [value.strip() for value in row if value.strip()]
                     if len(cells) == 1:
                         section = cells[0]
-                        section_scope = (_evaluation_navigation_dimension(section) or
-                                         _evaluation_dimension(section + "评分表") or section_scope)
-                        continue
-                    if max(item, position) >= len(row):
+                        dimension_title = _evaluation_navigation_dimension(section)
+                        dimension_label = _evaluation_dimension(section + "评分表")
+                        if dimension_title or (not scopes_by_item.get(_compact(section)) and (
+                                dimension_label in sources or dimension_label in {"商务", "技术", "价格", "excluded"})):
+                            section_scope = dimension_title or dimension_label
+                            continue
+                    if item >= len(row):
                         continue
                     name = _evaluation_item_name(row[item])
                     item_name = _compact(name)
-                    pages = set(_REF_RE.findall(row[position]))
-                    links = set(_LINK_RE.findall(row[position]))
-                    targets = links | pages
-                    if not item_name or not targets:
+                    if not item_name or _EVALUATION_TOTAL.fullmatch(name) or _EVALUATION_ROW_NUMBER.fullmatch(name):
                         continue
-                    if links and pages and links != pages:
-                        if findings is not None:
-                            findings.append({"doc": "bid", "key": key, "location": f"block:{index + 1}:{name}",
-                                             "rule": "review_navigation", "issue": f"《{name}》的跳转文字与页码目标不一致。",
-                                             "action": "将链接与对应页码指向同一实际子节书签。"})
-                        continue
-                    if len(targets) == 1 and targets <= parents:
-                        broad_items.setdefault(next(iter(targets)), set()).add(name)
                     row_scope = section_scope
                     if dimension is not None and dimension < len(row) and _norm(row[dimension]):
                         row_scope = _evaluation_dimension(row[dimension] + "评分表")
-                    elif dimension is None and row_scope not in sources and row_scope != "excluded":
-                        matches = [scope for scope, table in sources.items() if item_name in table["items"]]
-                        if len(matches) != 1:
-                            continue
-                        row_scope = matches[0]
-                    if all(anchors.get(ref) not in (None, (key, None), (key, index)) for ref in targets):
+                    if row_scope == "excluded":
+                        continue
+                    if row_scope not in sources:
+                        matches = scopes_by_item.get(item_name, [])
+                        row_scope = matches[0] if len(matches) == 1 else None
+                    text = row[position] if position < len(row) else ""
+                    if problem := _evaluation_row_problem(text, key, index, anchors, toc_anchors, parents, numbered):
+                        if rejected is not None and row_scope is not None:
+                            rejected.add((row_scope, item_name))
+                        if findings is not None:
+                            reason, issue, action = problem
+                            findings.append({"doc": "bid", "key": key,
+                                             "location": f"block:{index + 1}:row:{row_index}:col:{position + 1}",
+                                             "rule": "review_navigation", "severity": "review_navigation",
+                                             "reason": reason, "matched": name,
+                                             "issue": f"评审项目《{name}》{issue}", "action": action})
+                        continue
+                    targets = set(_REF_RE.findall(text))
+                    if len(targets) == 1 and len(parents.get(target := next(iter(targets)), ())) >= 2:
+                        broad_items.setdefault(target, set()).add(name)
+                    if row_scope is not None:
                         linked.add((row_scope, item_name))
                 for target, names in broad_items.items():
                     if findings is not None and len(names) >= 3:
@@ -1370,14 +1564,15 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
     if loaded_knowledge is None:
         return
     sources = _evaluation_sources(loaded_knowledge)
-    covered = _evaluation_navigation(docs, loaded_knowledge, sources, findings)
+    rejected = set()
+    linked = _evaluation_navigation(docs, loaded_knowledge, sources, findings, rejected=rejected)
     chapters = docs.get("bid", [])
     toc_key = next((key for key, blocks in chapters if any(block["type"] == "toc" for block in blocks)), "toc")
     primary = _main_source_id(loaded_knowledge)
     for scope, table in sources.items():
         missing = [
             name for normalized, name in table["items"].items()
-            if (scope, normalized) not in covered
+            if (scope, normalized) not in linked and (scope, normalized) not in rejected
         ]
         if not missing:
             continue
@@ -1943,7 +2138,9 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     _check_performance_sequence(docs, findings)
     _check_performance_attachment_order(docs, loaded_knowledge, findings)
     _check_template_parentheses(docs, findings)
+    _check_template_keys(docs, loaded_knowledge, findings)
     _check_overreach(docs, tender_compact, auth_compact, findings, loaded_knowledge)
+    _check_submission_text(docs, loaded_knowledge, authorizations, tender_compact, findings)
     _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)
     _check_mandatory_fixed_amounts(docs, loaded_knowledge, findings)
@@ -1955,7 +2152,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     deduped = []
     seen = set()
     for item in findings:
-        sig = (item.get("doc"), item.get("key"), item.get("location"), item.get("rule"), item.get("dimension"))
+        sig = (item.get("doc"), item.get("key"), item.get("location"), item.get("rule"), item.get("dimension"), item.get("step"))
         if sig not in seen:
             seen.add(sig)
             deduped.append(item)

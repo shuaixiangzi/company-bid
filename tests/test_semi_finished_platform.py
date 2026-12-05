@@ -2,12 +2,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
 import pytest
+from docx import Document
 
 from test_m2_platform import _command, _login, _project, _schema, _view, _worker, platform, web
 from test_m3_platform import _pdf, _upload
@@ -46,9 +48,16 @@ def test_published_pair_and_owner_visibility(web):
     assert summary["guardrail_status"] == "passed" and float(summary["estimated_cost_usd"]) == 0
     assert summary["model_calls"] == summary["ocr_calls"] == summary["claim_review_calls"] == 0
     assert {file["filename"] for file in summary["files"]} == {"投标文件.docx", "待办与风险清单.docx"}
+    documents = {}
     for file in summary["files"]:
-        assert sha256(owner.get(file["download_url"]).content).hexdigest() == file["sha256"]
+        content = owner.get(file["download_url"]).content
+        assert sha256(content).hexdigest() == file["sha256"]
+        documents[file["filename"]] = Document(BytesIO(content))
         assert other.get(file["download_url"]).status_code == 404
+    bidder_rows = [p.text for p in documents["投标文件.docx"].paragraphs if p.text.startswith("投标人：")]
+    assert bidder_rows == ["投标人：____________（盖单位章）", "投标人：【待办-P2：核填投标人公司名称】"]
+    assert any("核实投标人公司全称" in cell.text for table in documents["待办与风险清单.docx"].tables
+               for row in table.rows for cell in row.cells)
     assert _view(owner, f"/projects/{project}/runs")[0]["pipeline"] == "semi_finished_agent"
     assert "prompt" not in str(summary)
     assert other.get("/company/archive-summary").json()["total_groups"] == 0
@@ -184,4 +193,7 @@ def test_sdk_reserves_once_under_shared_ceiling_without_dispatch(web, monkeypatc
     with pytest.raises(RunBudgetExceeded):
         db.reserve_standalone_ocr(uuid4().hex, Decimal("0.02"))
     db.settle_sdk_budget(claim, Decimal("0.01"))
+    db.settle_sdk_budget(claim, Decimal("0.01"))
+    with pytest.raises(Conflict):
+        db.settle_sdk_budget(claim, Decimal(0))
     db.reserve_standalone_ocr(uuid4().hex, Decimal("0.10"))

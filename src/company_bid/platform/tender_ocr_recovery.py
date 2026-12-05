@@ -22,6 +22,7 @@ RECEIPT_SCHEMA = "bid.tender-ocr-recovery.v1"
 _COORDINATE_FAILURE = "MATERIAL_OCR_COORDINATES_INVALID"
 _REPETITION_FAILURE = "MATERIAL_OCR_REPETITIVE_OUTPUT"
 _TABLE_FAILURE = "MATERIAL_OCR_TABLE_INVALID"
+_TABLE_GRID_INCOMPLETE = "MATERIAL_OCR_TABLE_GRID_INCOMPLETE"
 _TRUNCATION = "MATERIAL_OCR_OUTPUT_INCOMPLETE"
 _ERROR = "SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID"
 
@@ -161,8 +162,12 @@ def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=T
             permitted = (
                 old_version == 1 and version >= 2 and error.code == _COORDINATE_FAILURE
                 or old_version == 2 and version >= 3 and error.code == _REPETITION_FAILURE
-                or old_version == 3 and version == 4 and error.code == _TABLE_FAILURE
+                or old_version == 3 and version >= 4 and error.code == _TABLE_FAILURE
                 and error.details.get("table_error_code") == _TABLE_FAILURE
+                or old_version == 4 and version >= 5 and (
+                    error.code == _TABLE_GRID_INCOMPLETE
+                    or error.code == _TABLE_FAILURE and error.details.get("table_error_code") == _TABLE_GRID_INCOMPLETE
+                )
             )
             _require(purpose == "rich_layout_recognition" and permitted and payload["pages"][0]["finish_reason"] == "stop"
                      and error.code == validation.get("error_code") == receipt["origin_error_code"]
@@ -189,7 +194,8 @@ def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=T
         _require(original_text is None or original_text == text)
         if verify_text_hash:
             _require(receipt["text_sha256"] == digest(text))
-        return current.OCRPageText(text, new.get("tables", ()))
+        return current.OCRPageText(text, new.get("tables", ()),
+                                   layout_findings=new.get("layout_validation", {}).get("findings", ()))
     except (StorageError, OSError, KeyError, TypeError, ValueError, ArithmeticError,
             official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure):
         raise ProviderFailure(_ERROR) from None

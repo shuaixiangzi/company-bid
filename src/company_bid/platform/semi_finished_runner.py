@@ -42,6 +42,15 @@ _KEY_ENV = "COMPANY_BID_DEEPSEEK_API_KEY"
 _SDK_MAX_SECONDS = 900
 SDK_MAX_ESTIMATED_USD = Decimal("1.00")
 SDK_MAX_TRANSIENT_FAILURES = 3
+_SDK_BOUNDED_STOP_ERRORS = {
+    "cost_limit": "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED",
+    "call_limit": "SEMI_FINISHED_SDK_CALL_LIMIT",
+    "wall_clock": "SEMI_FINISHED_TIME_LIMIT",
+    "in_flight_at_deadline": "SEMI_FINISHED_TIME_LIMIT",
+    "transient_retry_limit": "SEMI_FINISHED_SDK_RETRY_EXHAUSTED",
+    "publish_limit": "SEMI_FINISHED_SDK_PUBLISH_LIMIT",
+    "input_context_limit": "SEMI_FINISHED_SDK_LEDGER_INVALID",
+}
 
 
 class RefreshFailure(ProviderFailure):
@@ -283,18 +292,14 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         summary, bounds_ok, safe, stop_reason, turn_error, provider_calls = {}, False, False, None, None, 0
     if not safe:
+        bounded_error = _SDK_BOUNDED_STOP_ERRORS.get(stop_reason) if isinstance(stop_reason, str) else None
+        if bounds_ok and bounded_error and summary["reconciled"] is True and unknown_calls == 0 and quota:
+            quota.db.settle_sdk_budget(ctx.executor.store.claim, cost)
+            raise ProviderFailure(bounded_error)
         _reserve_after_failure(session, work)
         if bounds_ok:
-            if stop_reason == "cost_limit":
-                raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
-            if stop_reason == "call_limit":
-                raise ProviderFailure("SEMI_FINISHED_SDK_CALL_LIMIT")
-            if stop_reason in ("wall_clock", "in_flight_at_deadline"):
-                raise ProviderFailure("SEMI_FINISHED_TIME_LIMIT")
-            if stop_reason == "transient_retry_limit":
-                raise ProviderFailure("SEMI_FINISHED_SDK_RETRY_EXHAUSTED")
-            if stop_reason == "publish_limit":
-                raise ProviderFailure("SEMI_FINISHED_SDK_PUBLISH_LIMIT")
+            if bounded_error:
+                raise ProviderFailure(bounded_error)
             if not stop_reason and not summary.get("completed_turn") and turn_error:
                 if turn_error == "MALFORMED_RESPONSE":
                     raise ProviderFailure("SEMI_FINISHED_SDK_MALFORMED_RESPONSE")
@@ -549,7 +554,9 @@ def _offline_draft(harness, manifest, output, title):
 
     sources = knowledge._knowledge()
     company = sources.company["name"]
-    if not company or company == "【待补公司名称】":
+    company_missing = not company or company == "【待补公司名称】"
+    cover_company = "____________" if company_missing else company
+    if company_missing:
         company = "【待办-P2：核填投标人公司名称】"
 
     def write(role, key, order, blocks):
@@ -562,7 +569,7 @@ def _offline_draft(harness, manifest, output, title):
         return {"type": "heading", "text": text}
 
     write("bid", "cover", 1, [{"type": "title", "text": "投标文件"},
-          {"type": "title", "text": title}, para("投标人：" + company + "（盖单位章）"),
+          {"type": "title", "text": title}, para("投标人：" + cover_company + "（盖单位章）"),
           para("法定代表人或委托代理人：________（签字）"), para("____年__月__日")])
     toc = [{**heading("目录"), "page_break_before": True}, {"type": "toc"}]
     review_items = []
@@ -638,6 +645,8 @@ def _offline_draft(harness, manifest, output, title):
     ]
     if sources.unread_supplements:
         issues[2][1].append("本次补充资料中有无法原生读取的文件，须经办确认或转交可编辑 PDF、DOCX。")
+    if company_missing:
+        issues[2][1].append("核实投标人公司全称，并填入封面和商务响应的投标人栏。")
     write("issues", "intro", 0, [para(guardrail.TODO_CLEAR_NOTICE)])
     for i, (label, rows) in enumerate(issues, 1):
         write("issues", "p" + str(i - 1), i, [heading(label),

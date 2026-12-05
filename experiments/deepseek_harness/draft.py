@@ -65,7 +65,8 @@ GRAMMAR = (
     "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合原件横表或内容较宽的表。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
     "issued_form 用 source_id 复制内嵌 Word 原生段表，保留 PAGE/NUMPAGES/PAGEREF/TOC 域；"
-    "其余域只保留已显示文字或原空槽。含外部关系部件的表单仍须用 bid_tender_docx 核对原字段。"
+    "其余域保留实际显示文字，模板键和空域转为红黄待办；可选 replacements 按域名或按文档顺序从 1 开始的待办域序号写入已核事实。"
+    "含外部关系部件的表单仍须用 bid_tender_docx 核对原字段。"
     "任一块可给 anchor(字母开头的ASCII字母、数字、下划线，最长39)；"
     "在同一件文档正文或表格写 [[page:anchor]] 显示真实页码，[[link:anchor|显示文字]] 生成可点击内部链接。"
     "【待办-P0：…】至【待办-P3：…】会自动红字加粗并黄色高亮。"
@@ -96,6 +97,8 @@ def tool_specs():
              "order":{"type":"integer"},"blocks":{"type":"array","items":{"type":"object","properties":{
                  "type":{"type":"string","enum":sorted(TYPES)},
                  "landscape":{"type":"boolean","description":"仅 table/source_table，使用 A4 横向页"},
+                 "replacements":{"type":"object","additionalProperties":text,
+                                 "description":"仅 issued_form，键为原表域名或从 1 开始的待办域序号，值为已核事实"},
                  "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
                                       "description":"table/source_table 的显式最小行高（厘米），内容可撑高"}},
                  "required":["type"],"additionalProperties":True}},
@@ -168,6 +171,10 @@ def _check_block(block):
     for k,field in (("group","group_id"),("evidence","evidence_id"),("issued_form","source_id")):
         if kind==k and not _check_text(block.get(field)):
             raise ValueError("缺少 "+field)
+    if "replacements" in block:
+        if kind != "issued_form":
+            raise ValueError("replacements 仅用于 issued_form")
+        _form_replacements(block)
     if kind == "source_table":
         if "block" in block:
             if (not _check_text(block.get("source_id")) or type(block["block"]) is not int or block["block"] < 1
@@ -191,9 +198,32 @@ def _docx_fills(block):
     return cells
 
 
+def _form_key(text):
+    return unicodedata.normalize("NFKC", text).strip().casefold()
+
+
+def _form_replacements(block):
+    replacements = block.get("replacements", {})
+    if not isinstance(replacements, dict):
+        raise ValueError("replacements 必须为以原表域名或待办域序号为键的对象")
+    result = {}
+    for key, value in replacements.items():
+        key = _form_key(_check_text(key))
+        value = _check_text(value)
+        if not key or key in result or not value.strip():
+            raise ValueError("replacements 的键必须有效且唯一，已核值必须为非空文本")
+        result[key] = value
+    return result
+
+
 def _style_todo_run(run, *, keep_color=False):
     run.bold = True
     if not keep_color:
+        # A source run can carry an Office text fill that WPS prioritizes
+        # over w:color when it saves the refreshed copy.
+        properties = run._r.get_or_add_rPr()
+        for fill in properties.findall(qn("w14:textFill")):
+            properties.remove(fill)
         run.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
     run.font.highlight_color = WD_COLOR_INDEX.YELLOW
     return run
@@ -241,6 +271,57 @@ def _add_text(p, text):
         p.add_run(text[start:])
 
 
+def _wide_table_weights(rows):
+    def extent(text):
+        visible = REF.sub(lambda match: match["label"] or "999", text)
+        return max((sum(2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+                        for char in line.strip()) for line in visible.splitlines()), default=0)
+
+    weights = []
+    for header, *values in zip(*rows):
+        if header.strip() in {"序号", "编号", "序"}:
+            weights.append(6)
+            continue
+        lengths = sorted(extent(value) for value in values if value.strip())
+        typical = lengths[(len(lengths) - 1) * 3 // 4] if lengths else 0
+        # Give prose columns room while keeping every label column readable.
+        weights.append(min(28, max(10, extent(header), typical)))
+    return weights
+
+
+def _keep_rows_whole(body):
+    for row in body.iter(qn("w:tr")):
+        properties = row.get_or_add_trPr()
+        no_split = properties.find(qn("w:cantSplit"))
+        if no_split is None:
+            no_split = OxmlElement("w:cantSplit")
+            properties.insert_element_before(no_split, "w:trHeight", "w:tblHeader", "w:tblCellSpacing",
+                                             "w:jc", "w:hidden", "w:ins", "w:del", "w:trPrChange")
+        no_split.attrib.pop(qn("w:val"), None)
+
+
+def _keep_short_fixed_table(table, section):
+    # A compact fixed form can start on the next page as one unit. Large forms
+    # can still paginate between rows and preserve explicit source page breaks.
+    rows = table.rows
+    if not 2 <= len(rows) <= 6 or table._tbl.xpath(".//w:pageBreakBefore | .//w:br[@w:type='page'] | .//w:tbl | .//w:vMerge"):
+        return
+    height = 0
+    for row in rows:
+        text = [value for cell in row.cells for value in _rendered_paragraphs(cell._tc)]
+        if max(map(len, text), default=0) > 90:
+            return
+        lines = max((len(cell.paragraphs) for cell in row.cells), default=1)
+        height += max(row.height.pt if row.height is not None else 0, 28 * lines)
+    available = (section.page_height - section.top_margin - section.bottom_margin) / 12700
+    if height > available * .45:
+        return
+    for row in rows[:-1]:
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.keep_with_next = True
+
+
 def _table(d,block,style):
     source_table = block["type"] == "source_table"
     options = block
@@ -275,10 +356,10 @@ def _table(d,block,style):
     for i,row in enumerate(rows):
         for j,value in enumerate(row):
             _add_text(t.cell(i,j).paragraphs[0],value or "")
-    widths=options.get("widths") or [1]*n
+    wide = n >= 7
+    widths = options.get("widths") or (_wide_table_weights(rows) if wide and not source_table else [1] * n)
     if len(widths)!=n or not all(isinstance(x,(int,float)) and x>0 for x in widths):
         raise ValueError("列宽数量或数值无效")
-    wide = n >= 7
     landscape = _landscape_table(block)
     table_options = {"table_pt": 9} if wide else {}
     if landscape:
@@ -302,6 +383,9 @@ def _table(d,block,style):
         if not(0<=r<=r2<len(rows) and 0<=c<=c2<n):
             raise ValueError("合并范围越界")
         t.cell(r,c).merge(t.cell(r2,c2))
+    _keep_rows_whole(t._tbl)
+    if source_table:
+        _keep_short_fixed_table(t, d.sections[-1])
     return t.cell(0,0).paragraphs[0]
 
 
@@ -358,8 +442,12 @@ _FIELD_CONTROL = qn("w:fldChar")
 _FIELD_INSTRUCTION = qn("w:instrText")
 _SIMPLE_FIELD = qn("w:fldSimple")
 _FIELD_TYPE = qn("w:fldCharType")
-_FIELD_CONTENT = {qn("w:" + name) for name in ("t", "delText", "tab", "br", "cr", "noBreakHyphen", "softHyphen", "sym")}
+_FIELD_TEXT = {qn("w:" + name) for name in ("t", "tab", "br", "cr", "noBreakHyphen", "softHyphen", "sym")}
+_FIELD_OBJECTS = {qn(name) for name in ("w:drawing", "w:object", "w:pict", "m:oMath", "m:oMathPara")}
+_FIELD_CONTENT = _FIELD_TEXT | _FIELD_OBJECTS | {qn("w:delText")}
 _SAFE_FORM_FIELDS = {"PAGE", "NUMPAGES", "PAGEREF", "TOC"}
+_FORM_FIELD_NAME = re.compile(r'^\s*[A-Za-z]+\s+(?:"([^"]+)"|([^\s\\]+))')
+_FORM_PLACEHOLDER = "【待办-P2：核填原表字段】"
 
 
 def _safe_form_field(instruction):
@@ -367,32 +455,101 @@ def _safe_form_field(instruction):
     return command is not None and command[1].upper() in _SAFE_FORM_FIELDS
 
 
-@dataclass
-class _ComplexFormField:
+@dataclass(eq=False)
+class _FormField:
     hidden_by: tuple
     code: list[str] = field(default_factory=list)
     controls: list = field(default_factory=list)
+    cached: list = field(default_factory=list)
+    wrapper: object | None = None
     separator: bool = False
     closed: bool = False
     nested_code: bool = False
+    nested_result: bool = False
 
     @property
     def supported(self):
         return (self.closed and not self.hidden_by
                 and not self.nested_code and _safe_form_field("".join(self.code)))
 
+    def placeholder_name(self):
+        if not self.closed or self.hidden_by or self.supported or self.nested_result:
+            return None
+        if any(node.tag in _FIELD_OBJECTS or node.tag == qn("w:sym") for node in self.cached):
+            return None
+        shown = _form_key("".join(_field_result_text(node) for node in self.cached))
+        match = _FORM_FIELD_NAME.match("".join(self.code))
+        name = _form_key(match[1] or match[2]) if match else ""
+        if not shown or shown == name or re.fullmatch(r"input[0-9]+", shown):
+            return name
+        return None
 
-def _flatten_form_fields(body):
-    """Remove unsupported field machinery while retaining cached display and layout XML."""
-    fields, stack, simple, hidden_content, remove = [], [], [], [], []
+    def insertion_anchor(self):
+        if self.cached:
+            return next((node for node in self.cached if node.tag == qn("w:t")), self.cached[0])
+        if self.wrapper is not None:
+            return self.wrapper
+        return next((node for node in self.controls if node.get(_FIELD_TYPE) == "separate"), self.controls[-1])
+
+
+def _field_result_text(node):
+    if node.tag == qn("w:t"):
+        return node.text or ""
+    if node.tag in {qn("w:tab"), qn("w:br"), qn("w:cr")}:
+        return " "
+    if node.tag in {qn("w:noBreakHyphen"), qn("w:softHyphen")}:
+        return "-"
+    return ""
+
+
+def _write_form_field(anchor, replacement, *, todo):
+    # Insert at the original cached value, keeping surrounding text even when
+    # the input producer used the same w:r for field controls and visible text.
+    if anchor.tag == _SIMPLE_FIELD:
+        run = OxmlElement("w:r")
+        if (cached_run := anchor.find(qn("w:r"))) is not None and cached_run.rPr is not None:
+            run.append(deepcopy(cached_run.rPr))
+        anchor.append(run)
+    else:
+        original_run = anchor.getparent()
+        if original_run is None or original_run.tag != qn("w:r"):
+            raise ValueError("原表域没有可安全写入的显示位置")
+        run = OxmlElement("w:r")
+        if original_run.rPr is not None:
+            run.append(deepcopy(original_run.rPr))
+        earlier = [node for node in original_run[:original_run.index(anchor)] if node is not original_run.rPr]
+        if earlier:
+            prefix = OxmlElement("w:r")
+            prefix.attrib.update(original_run.attrib)
+            if original_run.rPr is not None:
+                prefix.append(deepcopy(original_run.rPr))
+            prefix.extend(earlier)
+            original_run.addprevious(prefix)
+        original_run.addprevious(run)
+    display = Run(run, None)
+    display.text = replacement
+    if todo:
+        _style_todo_run(display)
+
+
+def _flatten_form_fields(body, replacements=None, *, filled_cells=()):
+    """Keep supported fields and visible results, marking invalid cached placeholders."""
+    fields, stack, cached_content, remove = [], [], [], []
+    simple = {}
     for node in body.iter():
         tag = node.tag
+        if tag == _SIMPLE_FIELD or tag == _FIELD_CONTROL and node.get(_FIELD_TYPE) == "begin":
+            for parent in node.iterancestors(_SIMPLE_FIELD):
+                simple[parent].nested_result = True
+            for parent in stack:
+                if parent.separator:
+                    parent.nested_result = True
         if tag == _FIELD_CONTROL:
             kind = node.get(_FIELD_TYPE)
             if kind == "begin":
                 if stack and not stack[-1].separator:
                     stack[-1].nested_code = True
-                current = _ComplexFormField(tuple(parent for parent in stack if not parent.separator))
+                current = _FormField(tuple(parent for parent in stack if not parent.separator))
                 current.controls.append(node)
                 fields.append(current)
                 stack.append(current)
@@ -414,26 +571,52 @@ def _flatten_form_fields(body):
             else:
                 remove.append(node)
         elif tag == _SIMPLE_FIELD:
-            in_code = any(not parent.separator for parent in stack)
-            if in_code:
+            hidden_by = tuple(parent for parent in stack if not parent.separator)
+            if hidden_by:
                 stack[-1].nested_code = True
-            if in_code or not _safe_form_field(node.get(qn("w:instr"), "")):
-                simple.append(node)
-        elif tag in _FIELD_CONTENT and stack:
-            hidden_content.append((node, tuple(parent for parent in stack if not parent.separator)))
+            item = _FormField(hidden_by, [node.get(qn("w:instr"), "")], wrapper=node, closed=True)
+            simple[node] = item
+            fields.append(item)
+        elif tag in _FIELD_CONTENT and (stack or simple):
+            owners = tuple(stack) + tuple(simple[parent] for parent in node.iterancestors(_SIMPLE_FIELD))
+            if owners:
+                cached_content.append((node, owners, tuple(parent for parent in stack if not parent.separator)))
         elif tag in {qn("w:delInstrText"), qn("w:fldData"), qn("w:ffData")}:
             remove.append(node)
 
     for item in fields:
         if not item.supported:
             remove.extend(item.controls)
-    # Only a delimited code region can reliably distinguish cached results
-    # from display text. A malformed open field must not hide later paragraphs.
-    remove.extend(node for node, owners in hidden_content if any(owner.separator for owner in owners))
+    for node, owners, in_code in cached_content:
+        # Only a delimited code region can distinguish results from display.
+        if any(owner.separator for owner in in_code):
+            remove.append(node)
+        elif node.tag != qn("w:delText"):
+            for owner in owners:
+                if owner.wrapper is not None or owner.separator and owner not in in_code:
+                    owner.cached.append(node)
+
+    replacements = replacements or {}
+    pending = [(item, name) for item in fields if (name := item.placeholder_name()) is not None]
+    used = set()
+    for ordinal, (item, name) in enumerate(pending, start=1):
+        anchor = item.insertion_anchor()
+        if any(cell in filled_cells for cell in anchor.iterancestors(qn("w:tc"))):
+            continue
+        keys = replacements.keys() & {name, str(ordinal)}
+        if len(keys) > 1:
+            raise ValueError(f"replacements 对待办域 {ordinal} 同时指定了域名和序号")
+        used.update(keys)
+        _write_form_field(anchor, replacements[next(iter(keys))] if keys else _FORM_PLACEHOLDER, todo=not keys)
+        remove.extend(node for node in item.cached if node.tag == qn("w:t"))
+    if replacements.keys() - used:
+        raise ValueError("replacements 指向不存在的待办域")
     for node in remove:
         if (parent := node.getparent()) is not None:
             parent.remove(node)
-    for node in reversed(simple):
+    for node, item in reversed(simple.items()):
+        if item.supported:
+            continue
         parent = node.getparent()
         offset = parent.index(node)
         for child in list(node):
@@ -554,31 +737,72 @@ def _docx_table_block(source_id, block):
     return knowledge.docx_table_block(source_id, block)
 
 
-def _copy_docx_table(document, block, original, native):
+def _prepared_docx_table(block, original, native):
     _check_block(block)
     source_table = original.element.body[native["body_index"]]
     if source_table.tag != qn("w:tbl") or source_table.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
         raise ValueError("该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
     copy = deepcopy(source_table)
-    _flatten_form_fields(copy)
-    _keep_form_tables_separate(copy)
     allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
     fills = _docx_fills(block)
     if not fills.keys() <= allowed:
         raise ValueError("DOCX 原表只能填写 fillable_slots，固定文字和合并占位不得改写")
-    table = Table(copy, document)
+    table = Table(copy, original)
+    fill_cells = {}
     for (row, column), text in fills.items():
         source_row = table.rows[row]
         cell = source_row.cells[column - source_row.grid_cols_before]
-        if cell.text.strip() or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
+        fill_cells[cell._tc] = (cell, text)
+    _flatten_form_fields(copy, filled_cells=fill_cells)
+    _keep_rows_whole(copy)
+    _keep_form_tables_separate(copy)
+    for cell, text in fill_cells.values():
+        if (any(value.strip() for value in _rendered_paragraphs(cell._tc))
+                or any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict")):
             raise ValueError("DOCX 原表填槽含原文或图表，无法安全写入")
         _add_text(cell.paragraphs[0], text)
+    return copy
+
+
+def _prepared_issued_form(block, original):
+    _check_block(block)
+    body = deepcopy(original.element.body)
+    for element in body:
+        if element.tag != qn("w:sectPr") and element.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
+            raise ValueError("该原表含外部部件，需使用原表工具逐表装配")
+    _flatten_form_fields(body, _form_replacements(block))
+    _keep_rows_whole(body)
+    _keep_form_tables_separate(body)
+    return body
+
+
+def _rendered_paragraphs(body):
+    for paragraph in body.iter(qn("w:p")):
+        yield "".join(_field_result_text(node) for node in paragraph.iter(*_FIELD_TEXT)
+                      if next(node.iterancestors(qn("w:p")), None) is paragraph
+                      and next(node.iterancestors(qn("w:del")), None) is None)
+
+
+def rendered_form_paragraph_texts(block, *, docx_bytes, native=None):
+    """Expose the same frozen source text and user fills that reach the Word body."""
+    original = Document(BytesIO(docx_bytes))
+    if block["type"] == "issued_form":
+        body = _prepared_issued_form(block, original)
+    else:
+        body = _prepared_docx_table(block, original, native)
+    return list(_rendered_paragraphs(body))
+
+
+def _copy_docx_table(document, block, original, native):
+    copy = _prepared_docx_table(block, original, native)
     _copy_form_styles(document, original, copy)
     _keep_form_table_line_height(document, original)
     end = document.element.body.sectPr
     if (previous := end.getprevious()) is not None and previous.tag == copy.tag:
         end.addprevious(_form_table_separator())
     end.addprevious(copy)
+    table = Table(copy, document)
+    _keep_short_fixed_table(table, document.sections[-1])
     return table.rows[0].cells[0].paragraphs[0]
 
 
@@ -632,18 +856,16 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form
         return first
     if kind=="issued_form":
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
-        body = deepcopy(original.element.body)
-        for element in body:
-            if element.tag != qn("w:sectPr") and element.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
-                raise ValueError("该原表含外部部件，需使用原表工具逐表装配")
-        _flatten_form_fields(body)
-        _keep_form_tables_separate(body)
+        body = _prepared_issued_form(b, original)
         _copy_form_styles(d, original, body)
         _keep_form_table_line_height(d, original)
         p=d.add_paragraph(b.get("caption",""))
+        p.paragraph_format.keep_with_next = True
         for element in list(body):
             if element.tag != qn("w:sectPr"):
                 d.element.body.sectPr.addprevious(element)
+            if element.tag == qn("w:tbl"):
+                _keep_short_fixed_table(Table(element, d), d.sections[-1])
         return p
     if kind=="break":
         return d.add_page_break()
@@ -776,20 +998,23 @@ _FORM_GEOMETRY = ("page_width", "page_height", "left_margin", "right_margin",
 _DOC_GRID = qn("w:docGrid")
 
 
-def _issued_form_for_position(blocks, index):
+def _response_form_for_position(blocks, index):
     block = blocks[index]
     kind = block["type"]
-    if _uses_word_geometry(block):
+    if kind in {"source_table", "issued_form"}:
         return block
     if kind not in {"heading", "p"} or (kind == "p" and not _short_table_note(block)):
         return None
     next_index = index + 1
     if kind == "heading":
         while next_index < len(blocks) and blocks[next_index]["type"] == "heading":
+            if blocks[next_index].get("page_break_before"):
+                return None
             next_index += 1
         if next_index < len(blocks) and _short_table_note(blocks[next_index]):
             next_index += 1
-    if next_index < len(blocks) and _uses_word_geometry(blocks[next_index]):
+    if (next_index < len(blocks) and blocks[next_index]["type"] in {"source_table", "issued_form"}
+            and not blocks[next_index].get("page_break_before")):
         return blocks[next_index]
     return None
 
@@ -885,10 +1110,10 @@ def _render(role,chapters,target,title,names=None):
         cover_layout = _cover_layout(blocks, style, title, d.sections[-1]) if cover_chapter else {}
         for i,b in enumerate(blocks):
             kind = b["type"]
-            form_block = _issued_form_for_position(blocks, i)
+            form_block = _response_form_for_position(blocks, i)
             original = None
             native = None
-            if form_block:
+            if form_block and _uses_word_geometry(form_block):
                 source_id = form_block["source_id"]
                 if source_id not in forms:
                     forms[source_id] = _issued_form_document(source_id)
@@ -923,7 +1148,10 @@ def _render(role,chapters,target,title,names=None):
             p=_block(d,b,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
                      original_form=original,native_form=native)
             previous_break = p if kind == "break" else None
-            if kind in {"heading", "p"} and wants_landscape:
+            if kind in {"heading", "p"} and form_block:
+                p.paragraph_format.keep_together = True
+                p.paragraph_format.keep_with_next = True
+            elif kind in {"heading", "p"} and wants_landscape:
                 if kind == "p" and i > 0 and _landscape_table(blocks[i - 1]):
                     p.paragraph_format.keep_together = True
                 else:

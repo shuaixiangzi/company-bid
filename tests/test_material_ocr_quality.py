@@ -6,6 +6,7 @@ import pytest
 from company_bid.material_ocr_quality import (
     SEMI_FINISHED_TENDER_LAYOUT_POLICY, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
     SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4,
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5,
     MaterialOCRQualityFailure, assess_ocr_response,
 )
 
@@ -58,6 +59,46 @@ def test_tender_v4_preserves_table_caption_and_note_without_altering_blank_grid(
 def test_tender_v4_keeps_html_and_table_boundaries_strict(markup):
     with pytest.raises(MaterialOCRQualityFailure, match=r"MATERIAL_OCR_(HTML_UNSAFE|TABLE_INVALID)"):
         assess(markup, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_tender_v5_pads_only_missing_trailing_cells_and_preserves_transcribed_values(missing):
+    head = ["数量", "价格", "小计", "备注"]
+    values = ["36", "1000", "260"][:len(head) - missing]
+    markup = table([head, values, ["43", "2", "86", "原有备注"]])
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_TABLE_INVALID") as legacy:
+        assess(markup, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
+    assert legacy.value.details == {"region_index": 0, "table_error_code": "MATERIAL_OCR_TABLE_GRID_INCOMPLETE"}
+
+    result = assess(markup, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+    [shape] = result["tables"]
+    row = [shape["cells"][cell] for cell in shape["grid"][1]]
+    assert [cell["text"] for cell in row] == values + [""] * missing
+    assert not any("padded_trailing_cell" in cell for cell in row[:-missing])
+    assert all(cell["empty_cell"] and cell["padded_trailing_cell"] is True for cell in row[-missing:])
+    assert result["layout_validation"] == {"policy": SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5, "findings": [
+        {"code": "OCR_TABLE_TRAILING_CELLS_PADDED", "region_index": 0, "table_index": 0, "row_index": 1,
+         "first_padded_column": len(values), "padded_cell_count": missing, "disposition": "verify_original_image"},
+    ]}
+
+
+@pytest.mark.parametrize("markup, code", [
+    (table([["A", "B", "C", "D"], ["36"]]), "MATERIAL_OCR_TABLE_GRID_INCOMPLETE"),
+    (table([["A", "B"], ["36", "1000", "260"]]), "MATERIAL_OCR_TABLE_GRID_INCOMPLETE"),
+    ("<table><tr><td>A</td><td>B</td><td rowspan='2'>C</td></tr>"
+     "<tr><td>36</td></tr></table>", "MATERIAL_OCR_TABLE_GRID_INCOMPLETE"),
+    ("<table><tr><td>A</td><td rowspan='2'>B</td><td>C</td></tr>"
+     "<tr><td colspan='2'>36</td></tr></table>", "MATERIAL_OCR_TABLE_SPAN_OVERLAP"),
+    ("<table><tr><td rowspan='2'>36</td></tr></table>", "MATERIAL_OCR_TABLE_SPAN_INVALID"),
+    ("<table><tr><td colspan='41'>36</td></tr></table>", "MATERIAL_OCR_TABLE_SPAN_INVALID"),
+    ("<table><tr><td>A</td><td>B</td></tr><tr><td>36</tr></table>", "MATERIAL_OCR_TABLE_INVALID"),
+    ("<table><tr><td>A</td><td>B</td></tr><tr><td><input /></td></tr></table>", "MATERIAL_OCR_HTML_UNSAFE"),
+    ("<table></table>", "MATERIAL_OCR_TABLE_INVALID"),
+])
+def test_tender_v5_rejects_gaps_unproven_width_bad_spans_and_damaged_markup(markup, code):
+    with pytest.raises(MaterialOCRQualityFailure, match="MATERIAL_OCR_TABLE_INVALID") as rejected:
+        assess(markup, layout_policy=SEMI_FINISHED_TENDER_LAYOUT_POLICY)
+    assert rejected.value.details == {"region_index": 0, "table_error_code": code}
 
 
 def test_regions_preserve_text_and_coordinate_scope_without_invented_word_boxes():

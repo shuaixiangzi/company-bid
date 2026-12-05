@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 from hashlib import sha256
 from io import BytesIO
@@ -15,6 +16,7 @@ from docx.enum.text import WD_COLOR_INDEX
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import RGBColor
+from docx.text.run import Run
 from PIL import Image
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -37,14 +39,15 @@ def _geometry_of_tables(doc):
 
     def tree(node):
         return node.tag, sorted(node.attrib.items()), [
-            tree(child) for child in node if child.tag != qn("w:tblStyle")
+            tree(child) for child in node if child.tag not in {qn("w:tblStyle"), qn("w:cantSplit")}
         ]
 
-    return [[tree(node) for node in table._tbl.iter() if node.tag in tags] for table in doc.tables]
+    return [[item for node in table._tbl.iter() if node.tag in tags and
+             (item := tree(node)) != (qn("w:trPr"), [], [])] for table in doc.tables]
 
 
 def _table_cell_text(doc):
-    return [[[cell.xpath(".//w:t/text()") for cell in row.tc_lst] for row in table._tbl.tr_lst]
+    return [[["".join(cell.xpath(".//w:t/text()")) for cell in row.tc_lst] for row in table._tbl.tr_lst]
             for table in doc.tables]
 
 
@@ -102,6 +105,60 @@ def test_issued_form_flattens_nested_and_malformed_fields_without_losing_visible
     assert list(draft._field_instructions(target.element.body)) == [" NUMPAGES ", " PAGE "]
     assert len(target.element.body.xpath(".//w:fldChar")) == 2
     assert target.paragraphs[-1].text == "表后段落"
+    assert len(target.tables[0]._tbl.xpath("./w:tr/w:trPr/w:cantSplit")) == 2
+
+
+def test_issued_form_replaces_placeholder_caches_and_only_accepts_existing_slots(monkeypatch):
+    form = Document()
+    table = form.add_table(rows=1, cols=1)
+    p = table.cell(0, 0).paragraphs[0]
+    # Most producers use a separate run for each control, but mixed runs
+    # are legal and must keep the prefix and suffix around the new value.
+    run = p.add_run("项目前缀")._r
+    for kind, content in (("begin", None), (None, " AUTO"), (None, "TEXT input1 "),
+                          ("separate", None), (None, "input"), (None, "1"), ("end", None), (None, "后缀")):
+        tag = "w:fldChar" if kind else "w:instrText" if content.startswith((" AUTO", "TEXT")) else "w:t"
+        node = OxmlElement(tag)
+        if kind:
+            node.set(qn("w:fldCharType"), kind)
+        else:
+            node.text = content
+        run.append(node)
+    for code, value in ((r'DOCPROPERTY "Project Name" \* MERGEFORMAT', "Project Name"),
+                        ("MERGEFIELD unsigned", "  "), ("AUTOTEXT actual", "原件既有值"), ("MERGEFIELD empty", None)):
+        simple = OxmlElement("w:fldSimple")
+        simple.set(qn("w:instr"), code)
+        if value is not None:
+            simple.append(p.add_run(value)._r)
+        p._p.append(simple)
+    data = _embed_form(form, monkeypatch)
+    block = {"type": "issued_form", "source_id": "input-form",
+             "replacements": {"1": "已核项目编号", "PROJECT NAME": "已核项目名称"}}
+    target = Document()
+    draft._block(target, block, None)
+    expected = "项目前缀已核项目编号后缀已核项目名称【待办-P2：核填原表字段】原件既有值【待办-P2：核填原表字段】"
+    assert target.tables[0].cell(0, 0).text == expected
+    assert draft.rendered_form_paragraph_texts(block, docx_bytes=data) == [expected]
+    assert not list(draft._field_instructions(target.element.body))
+    markers = [run for run in target.tables[0].cell(0, 0).paragraphs[0].runs if "【待办-P" in run.text]
+    assert len(markers) == 2
+    assert all(run.bold and run.font.color.rgb == RGBColor.from_string("C00000")
+               and run.font.highlight_color == WD_COLOR_INDEX.YELLOW for run in markers)
+    with pytest.raises(ValueError, match="不存在的待办域"):
+        draft._block(Document(), {**block, "replacements": {"actual": "不能覆盖原件显示值"}}, None)
+    with pytest.raises(ValueError, match="同时指定了域名和序号"):
+        draft._block(Document(), {**block, "replacements": {"1": "事实一", "input1": "事实二"}}, None)
+
+
+def test_generated_wide_table_gives_last_comment_column_room_and_disallows_long_row_splitting(tmp_path):
+    output = tmp_path / "wide.docx"
+    rows = [["序号", "年份", "类别", "业主单位", "项目名称", "金额", "页码", "验收证明及证据缺项说明"],
+            ["1", "2026", "检测", "示例单位", "过程检测", "", "4", "长段原件核对说明" * 35]]
+    draft._render("bid", [("results", [{"type": "table", "rows": rows}])], output, "验收测试")
+    table = Document(output).tables[0]
+    assert table.columns[-1].width > table.columns[2].width * 2
+    assert table.columns[-1].width > table.columns[0].width * 3
+    assert len(table._tbl.xpath("./w:tr/w:trPr/w:cantSplit")) == len(rows)
 
 
 def test_issued_form_rejects_external_relationship_even_in_cached_display(monkeypatch):
@@ -118,32 +175,49 @@ def test_issued_form_rejects_external_relationship_even_in_cached_display(monkey
     assert target.paragraphs == []
 
 
-def _render_nanchang_opening(output, monkeypatch, *, following_page=False):
+def _render_opening(output, monkeypatch, fixture, *, following_page=False):
     import knowledge
 
-    source = os.environ.get("COMPANY_BID_NANCHANG_FORM_FIXTURE")
+    source = os.environ.get(fixture)
     if not source:
-        pytest.skip("set COMPANY_BID_NANCHANG_FORM_FIXTURE to the frozen embedded DOCX")
+        pytest.skip(f"set {fixture} to the frozen embedded DOCX")
     raw = Path(source).read_bytes()
     original = Document(BytesIO(raw))
     assert sum("AUTOTEXT" in code for code in draft._field_instructions(original.element.body)) == 5
     monkeypatch.setattr(knowledge, "tender_docx_bytes", lambda _source_id: raw)
     chapters = [
-        ("cover", [{"type": "title", "text": "南昌内嵌开标一览表离线验收"}]),
+        ("cover", [{"type": "title", "text": "内嵌开标一览表离线验收"}]),
         ("toc", [{"type": "toc"}]),
         ("opening", [{"type": "heading", "text": "开标一览表"},
                      {"type": "issued_form", "source_id": "frozen-test-source"}]),
     ]
     if following_page:
         chapters.append(("after", [{"type": "p", "text": "续接主稿页面"}]))
-    draft._render("bid", chapters, output, "南昌开标一览表", names=draft.SEMI_FINISHED_NAMES)
+    draft._render("bid", chapters, output, "开标一览表", names=draft.SEMI_FINISHED_NAMES)
     assert Path(source).read_bytes() == raw
     return original, sha256(raw).hexdigest()
 
 
-def test_nanchang_issued_form_keeps_original_opening_tables(tmp_path, monkeypatch):
+def _assert_opening_placeholders(original, assembled):
+    key = re.compile(r"(?<![A-Za-z0-9_])input[0-9]+(?![A-Za-z0-9_])", re.IGNORECASE)
+    marker = "【待办-P2：核填原表字段】"
+    expected = [[[key.sub(marker, cell) for cell in row] for row in table] for table in _table_cell_text(original)]
+    if expected != _table_cell_text(assembled):
+        pytest.fail("the opening table must preserve original text and replace only raw template keys")
+    raw_text = "\n".join(draft._rendered_paragraphs(assembled.element.body))
+    assert len(key.findall(raw_text)) == 0
+    assert raw_text.count("【待办-P") == 5
+    runs = [Run(run, None) for run in assembled.element.body.xpath(".//w:r[w:t]")]
+    marks = [run for run in runs if marker in run.text]
+    assert len(marks) == 5
+    assert all(run.bold and run.font.color.rgb == RGBColor.from_string("C00000")
+               and run.font.highlight_color == WD_COLOR_INDEX.YELLOW for run in marks)
+
+
+@pytest.mark.parametrize("fixture", ["COMPANY_BID_NANCHANG_FORM_FIXTURE", "COMPANY_BID_INSPECTION_FORM_FIXTURE"])
+def test_issued_form_keeps_original_opening_tables(tmp_path, monkeypatch, fixture):
     output = tmp_path / "source.docx"
-    original, _ = _render_nanchang_opening(output, monkeypatch, following_page=True)
+    original, _ = _render_opening(output, monkeypatch, fixture, following_page=True)
     assembled = Document(output)
     assert len(assembled.sections) == 3
     leading, form, trailing = assembled.sections
@@ -156,7 +230,8 @@ def test_nanchang_issued_form_keeps_original_opening_tables(tmp_path, monkeypatc
     assert dict(leading._sectPr.find(draft._DOC_GRID).attrib) == dict(trailing._sectPr.find(draft._DOC_GRID).attrib)
     assert assembled.settings.element.xpath("./w:compat/w:adjustLineHeightInTable")
     assert assembled.tables[1]._tbl.getprevious().xpath("./w:pPr/w:spacing/@w:line") == ["1"]
-    assert _table_cell_text(assembled) == _table_cell_text(original)
+    assert len(assembled.element.body.xpath(".//w:tr/w:trPr/w:cantSplit")) == sum(len(table.rows) for table in original.tables)
+    _assert_opening_placeholders(original, assembled)
     assert [code.strip().split()[0] for code in draft._field_instructions(assembled.element.body)] == ["TOC"]
 
 
@@ -175,7 +250,8 @@ def _physical_form_borders(pdf_path):
         return [(top - origin, left, right) for top, left, right in horizontal], vertical
 
 
-def test_nanchang_issued_form_refreshes_with_real_unelevated_wps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fixture", ["COMPANY_BID_NANCHANG_FORM_FIXTURE", "COMPANY_BID_INSPECTION_FORM_FIXTURE"])
+def test_issued_form_refreshes_with_real_unelevated_wps(tmp_path, monkeypatch, fixture):
     if os.environ.get("COMPANY_BID_TEST_REAL_WPS") != "1":
         pytest.skip("set COMPANY_BID_TEST_REAL_WPS=1 under ordinary Windows permissions to run WPS")
     assert os.name == "nt" and not preview._windows_elevated()
@@ -188,7 +264,7 @@ def test_nanchang_issued_form_refreshes_with_real_unelevated_wps(tmp_path, monke
     release = tmp_path / "releases" / version
     release.mkdir(parents=True)
     output = release / "投标文件.docx"
-    original, source_hash = _render_nanchang_opening(output, monkeypatch)
+    original, source_hash = _render_opening(output, monkeypatch, fixture)
     assert source_hash == receipt["source_sha256"]
     original_delivery_sha = sha256(output.read_bytes()).hexdigest()
     (release / "receipt.json").write_text(json.dumps(
@@ -199,7 +275,8 @@ def test_nanchang_issued_form_refreshes_with_real_unelevated_wps(tmp_path, monke
     assert sha256(output.read_bytes()).hexdigest() == certificate["source_sha256"] == original_delivery_sha
     refreshed_document = Document(refreshed)
     assert _geometry_of_tables(refreshed_document) == _geometry_of_tables(original)
-    assert _table_cell_text(refreshed_document) == _table_cell_text(original)
+    _assert_opening_placeholders(original, refreshed_document)
+    assert len(refreshed_document.element.body.xpath(".//w:tr/w:trPr/w:cantSplit")) == sum(len(table.rows) for table in original.tables)
     expected = _physical_form_borders(baseline_pdf)
     observed = _physical_form_borders(refreshed.with_name("pages.pdf"))
     assert [len(lines) for lines in expected] == [7, 5]
@@ -418,6 +495,7 @@ def test_editable_id_paste_grid_has_a_minimum_height_and_no_forced_header(tmp_pa
     assert all(row.height_rule == WD_ROW_HEIGHT_RULE.AT_LEAST and round(row.height.cm, 2) == 3.5 for row in table.rows)
     assert not table._tbl.xpath("./w:tr/w:trPr/w:tblHeader")
     assert len(table._tbl.xpath("./w:tblPr/w:tblBorders/*")) == 6
+    assert len(table._tbl.xpath("./w:tr/w:trPr/w:cantSplit")) == len(rows)
 
 
 @pytest.mark.parametrize("kind,value", [("table", 0.2), ("table", 6.1), ("table", True), ("table", "4"),
@@ -445,6 +523,31 @@ def test_source_table_inherits_physical_row_heights(tmp_path, monkeypatch, overr
     assert [row.height_rule for row in table.rows] == [WD_ROW_HEIGHT_RULE.AT_LEAST] * 2
     assert [round(row.height.cm, 2) for row in table.rows] == expected
     assert not table._tbl.xpath(".//w:tblHeader")
+    assert len(table._tbl.xpath("./w:tr/w:trPr/w:cantSplit")) == 2
+
+
+def test_compact_fixed_table_keeps_intro_and_rows_together_without_changing_its_grid(tmp_path, monkeypatch):
+    original = Document()
+    table = original.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "项目"
+    table.cell(1, 0).text = "日期"
+    cache = OxmlElement("w:fldSimple")
+    cache.set(qn("w:instr"), " MERGEFIELD Project ")
+    table.cell(0, 1).paragraphs[0]._p.append(cache)
+    raw = _embed_form(original, monkeypatch)
+    native = {"body_index": 0, "fillable_slots": [{"row": 0, "column": 1}]}
+    monkeypatch.setattr(draft, "_docx_table_block", lambda source_id, block: native)
+    block = {"type": "source_table", "source_id": "word-form", "block": 1, "fills": [[0, 1, "已核项目"]]}
+    output = tmp_path / "form.docx"
+    draft._render("bid", [("form", [{"type": "heading", "text": "固定表"}, {"type": "p", "text": "原表说明"}, block])],
+                  output, "响应文件")
+    saved = Document(output)
+    assert _geometry_of_tables(saved) == _geometry_of_tables(original)
+    assert [p.paragraph_format.keep_with_next for p in saved.paragraphs] == [True, True]
+    [table] = saved.tables
+    assert len(table._tbl.xpath("./w:tr/w:trPr/w:cantSplit")) == 2
+    assert [row.cells[0].paragraphs[0].paragraph_format.keep_with_next for row in table.rows] == [True, None]
+    assert draft.rendered_form_paragraph_texts(block, docx_bytes=raw, native=native) == ["项目", "已核项目", "日期", ""]
 
 
 def test_internal_links_and_priority_markup_in_body_and_cells(tmp_path):

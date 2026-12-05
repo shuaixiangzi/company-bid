@@ -11,6 +11,25 @@ import draft
 import preview
 
 
+def _docx_progress_receipt(content):
+    """Keep only resolved source and window coordinates from a DOCX response."""
+    try:
+        data = json.loads(content[0]["text"])
+        if not isinstance(data, dict) or "source_id" not in data:
+            return None
+        if "items" in data:
+            return {"source_id": data["source_id"], "start": data["offset"],
+                    "end": data["offset"] + len(data["items"]), "total": data["total"]}
+        if data.get("type") == "table":
+            start, end, total = data["rows_offset"], data["next_rows_offset"], data["total_rows"]
+        else:
+            start, end, total = data["text_offset"], data["next_text_offset"], data["text_length"]
+        return {"source_id": data["source_id"], "block": data["block"], "start": start,
+                "end": total if end is None else end, "total": total}
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
 def run(manifest, output, mode="semi-finished"):
     os.environ["DSH_BID_MANIFEST"]=str(manifest.resolve(strict=True))
     os.environ["DSH_BID_OUTPUT"]=str(output.resolve())
@@ -64,6 +83,8 @@ def run(manifest, output, mode="semi-finished"):
                        "result_sha256":hashlib.sha256(json.dumps(result,ensure_ascii=False).encode()).hexdigest()}
                 if publish_outcome is not None:
                     audit["publish_outcome"] = publish_outcome
+                if name == "bid_tender_docx":
+                    audit["docx_progress"] = _docx_progress_receipt(result["content"])
                 with (output/"tool-events.private.jsonl").open("a",encoding="utf-8") as log:
                     log.write(json.dumps(audit,ensure_ascii=False)+"\n")
             else:

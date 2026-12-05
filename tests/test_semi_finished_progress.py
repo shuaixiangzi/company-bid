@@ -143,25 +143,43 @@ def test_office_progress_counts_successful_unique_blocks_and_worksheets(tmp_path
                             "tender_xlsx_sheets_total": 3})
     draft_dir = tmp_path / "dsh" / work_id / "draft"
     draft_dir.mkdir(parents=True)
-    events = [
+    legacy_events = [
         ("bid_tender_docx", {"source_id": primary}, True),
         ("bid_tender_docx", {"block": 1}, True),
-        ("bid_tender_docx", {"source_id": primary, "block": 1, "rows_offset": 4}, True),
-        ("bid_tender_docx", {"source_id": "tender-docx-extra", "block": 1}, True),
-        ("bid_tender_docx", {"source_id": primary, "block": 4}, False),
-        ("bid_tender_docx", {"source_id": primary, "block": True}, True),
+        ("bid_tender_docx", {"offset": 1, "limit": 2}, True),
+    ]
+    def docx_receipt(source, start, end, total, *, block=None, ok=True):
+        progress = dict(source_id=source, start=start, end=end, total=total)
+        if block is not None:
+            progress["block"] = block
+        return {"tool": "bid_tender_docx", "ok": ok, "docx_progress": progress}
+
+    events = [
+        docx_receipt("tender-docx-extra", 1, 2, 3),
+        docx_receipt("tender-docx-extra", 1, 2, 3),
+        docx_receipt(primary, 3, 5, 5, block=1),
+        docx_receipt(primary, 0, 3, 5, block=1),
+        docx_receipt(primary, 0, 2, 5, block=2),
+        docx_receipt(primary, 3, 5, 5, block=2),
+        docx_receipt("tender-docx-extra", 0, 4, 4, block=1),
+        docx_receipt(primary, 0, 4, 4, block=4, ok=False),
+        docx_receipt(primary, 0, 4, 4, block=True),
+        {"tool": "bid_tender_docx", "ok": True, "docx_progress": None, "arguments": {"block": 3}},
+    ]
+    xlsx_events = [
         ("bid_tender_xlsx", {"source_id": "book-one"}, True),
         ("bid_tender_xlsx", {"sheet": hidden_sheet_name}, True),
         ("bid_tender_xlsx", {"source_id": "book-one", "sheet": hidden_sheet_name, "rows_offset": 20}, True),
         ("bid_tender_xlsx", {"source_id": "book-two", "sheet": hidden_sheet_name}, True),
         ("bid_tender_xlsx", {"source_id": "book-two", "sheet": "missing"}, False),
     ]
-    (draft_dir / "tool-events.private.jsonl").write_text("\n".join(
-        json.dumps({"tool": name, "arguments": args, "ok": ok}) for name, args, ok in events
-    ), encoding="utf-8")
+    recorded = ([{"tool": name, "arguments": args, "ok": ok} for name, args, ok in legacy_events] + events +
+                [{"tool": name, "arguments": args, "ok": ok} for name, args, ok in xlsx_events])
+    (draft_dir / "tool-events.private.jsonl").write_text("\n".join(map(json.dumps, recorded)), encoding="utf-8")
 
     live = read_live_progress(tmp_path, run_id, snap, status="running")
     assert live["counts"]["tender_pages_total"] == 0
+    assert live["counts"]["tender_docx_blocks_previewed"] == 5
     assert live["counts"]["tender_docx_blocks_read"] == 2
     assert live["counts"]["tender_docx_blocks_total"] == 7
     assert live["counts"]["tender_main_docx_blocks_total"] == 4

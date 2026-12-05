@@ -176,7 +176,7 @@ def test_xlsx_upload_fails_closed_on_unsafe_package(tmp_path, problem, code):
         read_workbook(data)
 
 
-def test_mcp_lists_and_calls_xlsx_tool_with_no_pdf_main(mixed, tmp_path):
+def test_mcp_office_tool_windows_and_docx_progress_without_pdf_main(mixed, tmp_path):
     script = Path(__file__).with_name("server.py")
     root = script.parents[2]
     env = {**os.environ, "PYTHONPATH": str(root / "src")}
@@ -185,12 +185,22 @@ def test_mcp_lists_and_calls_xlsx_tool_with_no_pdf_main(mixed, tmp_path):
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
          "params": {"name": "bid_tender_xlsx", "arguments": {"sheet": "需求一览表", "cell": "B1"}}},
     ]
+    requests.extend({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                     "params": {"name": "bid_tender_docx", "arguments": args}}
+                    for ident, args in enumerate(({"offset": 1}, {"block": 3, "limit": 1}, {"block": 99}), 3))
     run = subprocess.run([sys.executable, "-B", str(script), "--manifest", str(mixed), "--output", str(tmp_path / "mcp")],
                          input="\n".join(json.dumps(request) for request in requests).encode(),
                          capture_output=True, check=True, env=env, timeout=30)
-    listed, reply = map(json.loads, run.stdout.decode("utf-8").splitlines())
+    listed, reply, *docx_replies = map(json.loads, run.stdout.decode("utf-8").splitlines())
     assert "bid_tender_xlsx" in {tool["name"] for tool in listed["result"]["tools"]}
     assert json.loads(reply["result"]["content"][0]["text"])["cell"]["raw_value"] == "0.98"
+    assert ["error" in json.loads(item["result"]["content"][0]["text"]) for item in docx_replies] == [False, False, True]
+    events = (tmp_path / "mcp" / "tool-events.private.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["docx_progress"] for line in events[1:]] == [
+        {"source_id": "main.docx", "start": 1, "end": 3, "total": 3},
+        {"source_id": "main.docx", "block": 3, "start": 0, "end": 1, "total": 3},
+        None,
+    ]
 
 
 def test_manifest_rejects_private_xlsx_in_the_official_tool_namespace(mixed):

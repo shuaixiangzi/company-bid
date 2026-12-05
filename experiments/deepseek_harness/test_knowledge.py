@@ -111,6 +111,25 @@ def test_original_pdf_and_official_word(corpus):
         assert png.width == 2 * png.height
 
 
+def test_docx_long_paragraph_preview_marks_omitted_text(corpus):
+    root, manifest = corpus
+    source = manifest["docx"][0]
+    path = root / "attachment.docx"
+    document = Document(path)
+    text = "请查询全部信用类别。" * 18 + "提交网站生成的 PDF。"
+    document.add_paragraph(text)
+    document.save(path)
+    source.update(_binding(path))
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    listing, _ = result("bid_tender_docx")
+    assert "truncated" not in listing["items"][0]
+    summary = listing["items"][-1]
+    assert summary["preview"] == text[:150] and summary["truncated"] is True
+    assert summary["text_length"] == len(text)
+    full, _ = result("bid_tender_docx", block=summary["block"])
+    assert full["text"] == text and full["next_text_offset"] is None
+
+
 def test_corpus_browsing_and_image_integrity(corpus, monkeypatch):
     tmp_path, manifest = corpus
     sources, _ = result("bid_sources_list", scope="company", limit=1)
@@ -216,7 +235,9 @@ def test_certified_tender_ocr_feeds_search_page_and_fixed_amount_guardrail(corpu
     else:
         manifest["pdfs"] = [row]
     manifest_path = root / "manifest.json"
-    _write_manifest(manifest_path, manifest, [_scan_record(row, page, png_hash)])
+    padding = {"code": "OCR_TABLE_TRAILING_CELLS_PADDED", "region_index": 0, "table_index": 0,
+               "row_index": 2, "first_padded_column": 2, "padded_cell_count": 1, "disposition": "verify_original_image"}
+    _write_manifest(manifest_path, manifest, [{**_scan_record(row, page, png_hash), "layout_findings": [padding]}])
 
     hits, _ = result("bid_tender_search", query="补偿费 暂估价")
     hit, = hits["items"]
@@ -230,6 +251,9 @@ def test_certified_tender_ocr_feeds_search_page_and_fixed_amount_guardrail(corpu
     assert transcribed["ocr_transcription"]["text"] == _SCAN_AMOUNT_TEXT[:12]
     assert transcribed["ocr_transcription"]["next_text_offset"] == 12
     assert transcribed["ocr_transcription"]["rendered_png_sha256"] == png_hash
+    assert transcribed["layout_findings"] == [padding] and "原页图" in transcribed["layout_notice"]
+    tables, _ = result("bid_tender_page", source_id=source_id, page=page, view="tables")
+    assert tables["layout_findings"] == [padding]
     image, blocks = result("bid_tender_page", source_id=source_id, page=page, view="image")
     assert image["page"] == page and blocks[0]["mimeType"] == "image/jpeg"
 

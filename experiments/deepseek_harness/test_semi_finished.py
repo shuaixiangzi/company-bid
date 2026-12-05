@@ -163,13 +163,13 @@ def _equipment_bid():
             ("toc", [{"type": "toc"}]),
             ("business_index", [
                 {"type": "heading", "text": "商务部分详细评分索引表"},
-                {"type": "table", "rows": [header, ["供货业绩", "按所列证明评审", "8", "[[page:proof]]"],
-                                            ["备件库存", "按所列证明评审", "12", "[[page:proof]] 缺清单，待补"]]},
+                {"type": "table", "rows": [header, ["供货业绩", "按所列证明评审", "8", "[[link:proof|供货业绩]] [[page:proof]]"],
+                                            ["备件库存", "按所列证明评审", "12", "[[link:proof|备货证明]] [[page:proof]] 缺清单，待补"]]},
             ]),
             ("technical_index", [
                 {"type": "heading", "text": "技术部分详细评分索引表"},
-                {"type": "table", "rows": [header, ["接口兼容性", "按所列证明评审", "15", "[[page:tech]]【待办-P1：技术正文待编】"],
-                                            ["故障诊断", "按所列证明评审", "10", "[[page:tech]]【待办-P1：技术正文待编】"]]},
+                {"type": "table", "rows": [header, ["接口兼容性", "按所列证明评审", "15", "[[link:tech|技术占位]] [[page:tech]]【待办-P1：技术正文待编】"],
+                                            ["故障诊断", "按所列证明评审", "10", "[[link:tech|技术占位]] [[page:tech]]【待办-P1：技术正文待编】"]]},
             ]),
             ("proof", [{"type": "heading", "text": "商务证明材料"}]),
             ("tech", [{"type": "heading", "text": "8 技术服务方案"}, {"type": "p", "text": "【待办-P1：技术正文待编】"}]),
@@ -195,9 +195,10 @@ def test_detailed_evaluation_navigation_requires_each_item_and_live_target(equip
         docs["bid"][2][1][1]["rows"][-1][-1] = "第90页"
     review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
     assert review["passed"] == (not missing)
-    assert review["version"] == "semi-finished-guardrail.v8"
+    assert review["version"] == "semi-finished-guardrail.v9"
     findings = review["findings"]
-    assert all(f["rule"] == "missing_evaluation_index_table" and f["severity"] == "review_navigation" for f in findings)
+    expected_rule = "review_navigation" if defect == "static_page" else "missing_evaluation_index_table"
+    assert all(f["rule"] == expected_rule and f["severity"] == "review_navigation" for f in findings)
     assert len(findings) == (2 if defect == "both" else int(bool(missing)))
     reported = " ".join(f["issue"] for f in findings)
     assert {name for name in ("供货业绩", "备件库存", "接口兼容性", "故障诊断") if name in reported} == missing
@@ -241,7 +242,8 @@ def test_merged_evaluation_navigation_infers_dimensions_for_unique_rows(equipmen
 def test_merged_navigation_does_not_guess_shared_items_or_override_explicit_dimensions():
     sources = {"商务": {"items": {"服务经验": "服务经验", "备货能力": "备货能力"}},
                "技术": {"items": {"服务经验": "服务经验", "接口设计": "接口设计"}}}
-    rows = [["评审项目", "对应页码"], ["服务经验", "[[page:proof]]"], ["接口设计", "[[page:proof]]"]]
+    rows = [["评审项目", "对应页码"], ["服务经验", "[[link:proof|证明]] [[page:proof]]"],
+            ["接口设计", "[[link:proof|证明]] [[page:proof]]"]]
     heading = {"type": "heading", "text": "详细评审导航表"}
     docs = {"bid": [("index", [heading, {"type": "table", "rows": rows}]), ("proof", [{"type": "p", "text": "证明"}])]}
     assert guardrail._evaluation_navigation(docs, None, sources) == {("技术", "接口设计")}
@@ -249,6 +251,37 @@ def test_merged_navigation_does_not_guess_shared_items_or_override_explicit_dime
         row.insert(0, label)
     linked = guardrail._evaluation_navigation(docs, None, sources)
     assert ("商务", "服务经验") in linked and ("技术", "接口设计") not in linked
+
+
+def test_detail_source_scope_accepts_dimensions_and_addresses_bad_rows(equipment_tender, monkeypatch):
+    docs = _equipment_bid()
+    index = docs["bid"][1][1]
+    index[1]["rows"][1][-1] = "[[link:toc|目录]] [[page:toc]]"
+    index[1]["rows"].extend(docs["bid"][2][1][1]["rows"][1:])
+    for row, dimension in zip(index[1]["rows"], ("部分", "商务", "商务", "技术", "技术")):
+        row.insert(0, dimension)
+    del docs["bid"][2]
+    source = guardrail._evaluation_sources(knowledge._knowledge())
+    merged = source["商务"]
+    merged["items"].update(source["技术"]["items"])
+    monkeypatch.setattr(guardrail, "_evaluation_sources", lambda _: {"详细评审": merged})
+    finding, = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["findings"]
+    assert (finding["key"], finding["location"], finding["reason"]) == ("business_index", "block:2:row:2:col:5", "toc_anchor")
+    assert "封面" in finding["action"] and "编制说明" in finding["action"]
+
+
+def test_evaluation_navigation_requires_text_link_and_specific_numbered_target(equipment_tender):
+    docs = _equipment_bid()
+    rows = docs["bid"][1][1][1]["rows"]
+    rows[0] = ["评审细项", *rows[0][1:]]
+    rows[1][-1] = "[[page:proof]]"
+    rows[2][-1] = "[[link:proof|3.2 备货证明]]（第 [[page:proof]] 页）"
+    docs["bid"][3][1].append({"type": "heading", "level": 2, "anchor": "stock", "text": "3.2 备货证明"})
+    findings = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["findings"]
+    assert [(f["rule"], f["reason"]) for f in findings] == [
+        ("review_navigation", "missing_navigation_fields"), ("review_navigation", "section_anchor_too_broad"),
+    ]
+    assert "可点击文字链接" in findings[0]["issue"] and "stock" in findings[1]["action"]
 
 
 def test_evaluation_item_trailing_score_annotation_preserves_business_qualifiers(equipment_tender):
@@ -268,9 +301,8 @@ def test_navigation_needs_a_response_location(equipment_tender):
         for row in blocks[1]["rows"][1:]:
             row[-1] = "[[page:toc]]"
     findings = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["findings"]
-    assert [(f["rule"], f["dimension"]) for f in findings] == [
-        ("missing_evaluation_index_table", "商务"), ("missing_evaluation_index_table", "技术"),
-    ]
+    assert {f["matched"] for f in findings} == {"供货业绩", "备件库存", "接口兼容性", "故障诊断"}
+    assert all(f["rule"] == "review_navigation" and f["reason"] == "toc_anchor" for f in findings)
 
 
 @pytest.mark.parametrize("title", ["质量保证承诺书", "售后服务承诺", "履约承诺书"])
@@ -570,8 +602,8 @@ def test_clean_semi_finished_bid_publishes_two_docs_with_zero_false_positives(se
         {"type": "p", "text": "招标评分规则原文：在满足1项资格要求基础上，每多提供1项得2分，满分6分；本公司当前不预估得分，由经办人核验后核算。"},
         {"type": "table", "rows": [
             ["评分项", "满分", "自我评分", "页码"],
-            ["企业业绩", "6", "【待办-P1：经办核算】", "[[page:perf]]"],
-            ["技术方案（本阶段留空）", "30", "待编", "[[page:tech]]"],
+            ["企业业绩", "6", "【待办-P1：经办核算】", "[[link:perf|企业业绩]] [[page:perf]]"],
+            ["技术方案（本阶段留空）", "30", "待编", "[[link:tech|技术方案]] [[page:tech]]"],
         ]},
         {"type": "table", "rows": [
             ["评审因素", "状态"],
@@ -782,6 +814,58 @@ def test_cover_date_requires_matching_project_decision(semi_env, monkeypatch, te
     dates = [item for item in findings if item["rule"] == "cover_date_filled"]
     assert len(dates) == int(blocked)
     assert all(item["key"] == "cover" for item in dates)
+
+
+def test_submission_receipts_and_cover_or_field_notes_require_action(semi_env, monkeypatch):
+    loaded = knowledge._knowledge()
+    monkeypatch.setattr(loaded, "authorizations", [{"statement": "本项目招标文件下载已完成。另请办理 CA 数字证书。"}])
+    docs = {"bid": [
+        ("cover", [{"type": "p", "text": "【待办-P2：经办核签日期】____年__月__日"},
+                   {"type": "p", "text": "经办提示：封标前核对报价"},
+                   {"type": "p", "text": "____年__月__日"}]),
+        ("toc", [{"type": "toc"}, {"type": "p", "text": "发文后右键“更新域—更新整个目录”即可刷新页码。"}]),
+        ("submit", [{"type": "p", "text": "我方已于2026年12月1日至5日期间获取招标文件并办理CA证书电子钥匙。"},
+                    {"type": "p", "text": "CA 已激活，已完成平台报名，已经缴纳标书费。"},
+                    {"type": "p", "text": "请确认是否已下载招标文件。尚未激活CA，按采购文件规定办理。"},
+                    {"type": "p", "text": "【待办-P0：确认已完成平台报名】"},
+                    {"type": "p", "text": "按 F9 更新页码。"}]),
+    ], "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]}
+    findings = guardrail.verify_semi_finished(None, docs, semi_env[2], "测试")["findings"]
+    assert {(f["location"], f["step"]) for f in findings if f["rule"] == "unverified_submission_completion"} == {
+        ("block:1", "ca_issue"), ("block:2", "ca_activation"), ("block:2", "platform_signup"), ("block:2", "tender_fee"),
+    }
+    assert [f["location"] for f in findings if f["rule"] == "cover_handling_note"] == ["block:1", "block:2"]
+    assert [f["key"] for f in findings if f["rule"] == "stale_field_refresh_note"] == ["toc", "submit"]
+
+
+def test_verified_company_fact_must_bind_the_specific_submission_original(semi_env, monkeypatch):
+    loaded = knowledge._knowledge()
+    original = loaded.evidence["E001"]
+    fact = {"label": "CA数字证书办理", "value": "已完成", "status": "verified_company_original",
+            "evidence_id": "E001", "source_refs": [original["source_id"]], "source_sha256": original["sha256"]}
+    monkeypatch.setattr(loaded, "facts", [fact])
+    assert guardrail._supported_submission_steps(loaded, []) == {"ca_issue"}
+    fact["source_sha256"] = "1" * 64
+    assert guardrail._supported_submission_steps(loaded, []) == set()
+
+
+def test_bare_template_keys_in_main_text_and_embedded_word(semi_env):
+    word = Document()
+    paragraph = word.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0]
+    paragraph.add_run("in")
+    paragraph.add_run("put6")
+    original = io.BytesIO()
+    word.save(original)
+    loaded = SimpleNamespace(tender_docx_bytes=lambda _: original.getvalue())
+    docs = {"bid": [("form", [{"type": "table", "rows": [["待补", "input3"]]},
+                             {"type": "p", "text": "[[link:input5|正文引用]] [[page:input5]]"},
+                             {"type": "issued_form", "source_id": "manual"}])],
+            "issues": [("todo", [{"type": "p", "text": "清除模板键 input1"}])]}
+    findings = []
+    guardrail._check_template_keys(docs, loaded, findings)
+    assert [(f["location"], f["matched"]) for f in findings] == [
+        ("block:1:row:1:col:2", "input3"), ("block:3:form:paragraph:1", "input6"),
+    ]
 
 
 def test_wps_field_errors_keep_physical_pages_and_limit_summary(tmp_path, monkeypatch):
@@ -1010,7 +1094,7 @@ def test_business_prompt_requires_empty_forms_calibrated_reflow_and_ordered_atta
     lines = prompt.splitlines()
     empty_form = next(line for line in lines if "附表" in line and "可编辑" in line)
     assert all(text in empty_form for text in ("source_table", "留空", "省略", "文字", "“无”"))
-    reflow = next(line for line in lines if "bid_tender_docx" in line and "外部模板域" in line)
+    reflow = next(line for line in lines if "bid_tender_docx" in line and "模板缓存" in line)
     assert all(text in reflow for text in ("签章", "原列", "重排", "table", "校对", "差异", "保留 PDF 原表"))
     attachment = next(line for line in lines if "业绩" in line and "挂载" in line and "递增" in line)
     assert all(text in attachment for text in ("汇总表", "序号", "范围", "严格", "group", "evidence"))
@@ -1158,7 +1242,7 @@ def test_merged_sections_price_and_fine_navigation(semi_env, monkeypatch):
     assert guardrail.verify_semi_finished(None, docs, semi_env[2], "设备供货")["passed"]
     rows[-1][-1] = "[[link:missing|报价表]] 第 [[page:price]] 页"
     findings = guardrail.verify_semi_finished(None, docs, semi_env[2], "设备供货")["findings"]
-    assert {"review_navigation", "dangling_pageref", "missing_evaluation_index_table"} == {f["rule"] for f in findings}
+    assert {"review_navigation", "dangling_pageref"} == {f["rule"] for f in findings}
 
 
 def test_coarse_review_links_require_alternative_child_bookmarks(semi_env):

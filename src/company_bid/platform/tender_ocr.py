@@ -20,9 +20,9 @@ from PIL import Image
 from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
 
 from .. import material_deepseek_ocr as official
-from ..material_ocr_quality import (MATERIAL_OCR_QUALITY_VERSION, MaterialOCRQualityFailure,
+from ..material_ocr_quality import (MATERIAL_OCR_QUALITY_VERSION, OCR_TABLE_TRAILING_CELLS_PADDED, MaterialOCRQualityFailure,
                                     SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
-                                    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
+                                    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5)
 from ..ocr import renderer_version
 from ..provider import ProviderFailure
 from ..runtime import ProviderBudgetLedgerError, call_budget_summary
@@ -46,12 +46,13 @@ _SYMBOL_PLACEHOLDER = "□[符号待核原图]"
 _UNREADABLE = re.compile(r"[\[【（(](?:无法识别|不可辨认|模糊不清|unreadable|illegible)[\]】）)]|<\?>", re.I)
 _PDF_LOCK = Lock()  # PDFium is not safe to enter concurrently, including for distinct PDFs.
 _LAYOUT_BY_VERSION = {2: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, 3: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
-                      4: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4}
+                      4: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4, 5: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5}
+_LATEST_LAYOUT_VERSION = max(_LAYOUT_BY_VERSION)
 
 
 def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition", version=None) -> dict:
     if version is None:
-        version = 1 if legacy else 4
+        version = 1 if legacy else _LATEST_LAYOUT_VERSION
     if type(version) is not int or version not in {1, *_LAYOUT_BY_VERSION} or (legacy and version != 1):
         raise ValueError("Unknown tender OCR policy version.")
     adapter = {"engine": "deepseek_ocr", "purpose": purpose, "max_attempts": 1,
@@ -69,7 +70,7 @@ def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition", versio
 
 def ocr_config_version(config):
     purpose = config["adapter"]["purpose"]
-    for version in (4, 3, 2, 1):
+    for version in range(_LATEST_LAYOUT_VERSION, 0, -1):
         if config == ocr_configuration(version=version, purpose=purpose):
             return version
     raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CONFIGURATION_CHANGED")
@@ -277,9 +278,11 @@ class OCRPageText(str):
     """Authenticated page text with transient table shapes from the same response."""
 
     tables: list[dict]
+    layout_findings: list[dict]
 
-    def __new__(cls, text: str, tables=()):
+    def __new__(cls, text: str, tables=(), *, layout_findings=()):
         reading = super().__new__(cls, text)
+        reading.layout_findings = list(layout_findings)
         reading.tables = []
         for number, table in enumerate(tables, 1):
             cells = table["cells"]
@@ -338,7 +341,8 @@ def _authenticate(store, receipt, key, png, config, simulation) -> OCRPageText:
         text = _ocr_text(result)
         if digest(text) != receipt["text_sha256"]:
             raise ValueError("OCR result changed.")
-        return OCRPageText(text, result.get("tables", ()))
+        return OCRPageText(text, result.get("tables", ()),
+                           layout_findings=result.get("layout_validation", {}).get("findings", ()))
     except (OSError, StorageError, KeyError, TypeError, ValueError, ProviderFailure,
             official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure):
         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_CACHE_INTEGRITY") from None
@@ -703,6 +707,9 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
                         raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_DIAGNOSTICS_REQUIRED")
                 if text.tables:
                     metadata["tables"] = text.tables
+                findings = [finding for finding in text.layout_findings if finding["code"] == OCR_TABLE_TRAILING_CELLS_PADDED]
+                if findings:
+                    metadata["layout_findings"] = findings
                 scans.append({"source_id": row["source_id"], **receipt["key"], **metadata, "reading_source": _SOURCE,
                               "response_sha256": receipt["response_sha256"], "text": str(text)})
                 publish("ocr_page_done")

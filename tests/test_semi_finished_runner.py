@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -250,44 +252,69 @@ def test_sdk_accepts_bounded_transient_retry_under_one_dollar_ceiling(tmp_path, 
     assert meter["max_transient_failures"] == 3
 
 
-@pytest.mark.parametrize(("overrides", "expected_code"), [
-    ({"reconciled": False, "budget_stop_reason": "cost_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED"),
-    ({"reconciled": False, "budget_stop_reason": "call_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_CALL_LIMIT"),
-    ({"reconciled": False, "budget_stop_reason": "wall_clock", "completed_turn": False}, "SEMI_FINISHED_TIME_LIMIT"),
-    ({"reconciled": False, "budget_stop_reason": "transient_retry_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_RETRY_EXHAUSTED"),
-    ({"reconciled": False, "budget_stop_reason": "publish_limit", "completed_turn": False}, "SEMI_FINISHED_SDK_PUBLISH_LIMIT"),
-    ({"reconciled": False, "completed_turn": False, "turn_error_code": "MALFORMED_RESPONSE"}, "SEMI_FINISHED_SDK_MALFORMED_RESPONSE"),
-    ({"reconciled": False, "completed_turn": False, "turn_error_code": "RATE_LIMIT"}, "SEMI_FINISHED_SDK_RETRY_EXHAUSTED"),
-    ({"reconciled": False, "completed_turn": False, "turn_error_code": "QUOTA"}, "SEMI_FINISHED_SDK_PROVIDER_QUOTA"),
+@pytest.mark.parametrize(("stop_reason", "turn_error", "ledger_state", "expected_code"), [
+    (stop, None, state, error)
+    for stop, error in [
+        ("cost_limit", "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED"),
+        ("call_limit", "SEMI_FINISHED_SDK_CALL_LIMIT"),
+        ("wall_clock", "SEMI_FINISHED_TIME_LIMIT"),
+        ("transient_retry_limit", "SEMI_FINISHED_SDK_RETRY_EXHAUSTED"),
+        ("publish_limit", "SEMI_FINISHED_SDK_PUBLISH_LIMIT"),
+    ]
+    for state in ("unreconciled", "unknown_usage", "known_usage", "in_flight")
+] + [
+    (None, "MALFORMED_RESPONSE", "unreconciled", "SEMI_FINISHED_SDK_MALFORMED_RESPONSE"),
+    (None, "RATE_LIMIT", "unreconciled", "SEMI_FINISHED_SDK_RETRY_EXHAUSTED"),
+    (None, "QUOTA", "unreconciled", "SEMI_FINISHED_SDK_PROVIDER_QUOTA"),
 ])
-def test_sdk_classifies_operational_failures_while_retaining_conservative_ceiling(tmp_path, monkeypatch, overrides, expected_code):
+def test_sdk_classifies_operational_failures_and_settles_only_verified_bounded_stops(
+    tmp_path, monkeypatch, stop_reason, turn_error, ledger_state, expected_code,
+):
     sdk = {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")}
     store = LocalStore(tmp_path)
     run_id = uuid4().hex
     store.run_dir(run_id).mkdir(parents=True)
     ctx = SimpleNamespace(executor=SimpleNamespace(store=store), run_id=run_id,
                           attempt_id="attempt-one", execution_config={"semi_finished_sdk": sdk})
+    budget_events = []
+    store.claim = object()
+    store.quota = SimpleNamespace(db=SimpleNamespace(
+        reserve_sdk_budget=lambda claim, cost: budget_events.append(("reserved", claim, cost)),
+        settle_sdk_budget=lambda claim, cost: budget_events.append(("settled", claim, cost)),
+    ))
     work = tmp_path / f"sdk-err-{expected_code.lower()}"
     work.mkdir()
+
+    uncertainty = int(ledger_state == "unknown_usage")
 
     def child(_command, **options):
         if not options.get("gated"):
             options["stdout_path"].write_text(json.dumps({
-                "reconciled": True, "over_reservation": False, "completed_turn": True,
+                "reconciled": ledger_state != "unreconciled", "over_reservation": False, "completed_turn": False,
                 "estimated_cost_usd": 0.14, "maximum_admission_usd": 0.25, "provider_calls": 44,
-                "known_usage_calls": 43, "unknown_usage_calls": 1, "ambiguous_transient_calls": 1,
-                "transient_retry_calls": 1, "in_flight_calls": 0, "unreserved_calls": 0,
-                "unstarted_reservations": 0, "budget_stop_reason": None, "ledger_mismatch": False,
-                **overrides,
+                "known_usage_calls": 44 - uncertainty, "unknown_usage_calls": uncertainty,
+                "ambiguous_transient_calls": uncertainty, "transient_retry_calls": uncertainty,
+                "in_flight_calls": int(ledger_state == "in_flight"), "unreserved_calls": 0,
+                "unstarted_reservations": 0, "budget_stop_reason": stop_reason, "ledger_mismatch": False,
+                "turn_error_code": turn_error,
             }), encoding="utf-8")
         return 1 if options.get("gated") else 0
 
     monkeypatch.setattr(runner, "sdk_configuration", lambda: sdk)
     monkeypatch.setattr(runner, "run_process", child)
-    with pytest.raises(ProviderFailure, match=expected_code):
+    monkeypatch.setattr(runner, "work_slot", lambda *_args, **_options: nullcontext())
+    error = "SEMI_FINISHED_SDK_LEDGER_INVALID" if ledger_state == "in_flight" else expected_code
+    with pytest.raises(ProviderFailure, match=error):
         runner._sdk_runner(ctx, work, {"path": "manifest.json"}, work / "draft", runner.harness_dir(),
                            {}, RunBudget(), lambda: None, time.monotonic() + 15, credential="synthetic-only")
-    assert json.loads((work / "settlement-conservative.private.json").read_bytes())["status"] == "run_ceiling_retained"
+    expected_budget = [("reserved", store.claim, Decimal("1.00"))]
+    conservative = work / "settlement-conservative.private.json"
+    if stop_reason and ledger_state == "known_usage":
+        expected_budget.append(("settled", store.claim, Decimal("0.14")))
+        assert not conservative.exists()
+    else:
+        assert json.loads(conservative.read_bytes())["status"] == "run_ceiling_retained"
+    assert budget_events == expected_budget
 
 
 def test_run_sdk_profile_enables_bounded_retry_for_malformed_and_stream_errors(tmp_path):

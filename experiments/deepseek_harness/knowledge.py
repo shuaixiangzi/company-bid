@@ -38,6 +38,7 @@ _CROP = {"type": "array", "minItems": 4, "maxItems": 4,
          "description": "[left,top,right,bottom], fractions of displayed page or photo, origin top left."}
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OFFICIAL_OCR = "deepseek_official_ocr"
+_DOCX_PREVIEW_LENGTH = 150
 
 
 def _images_enabled():
@@ -58,7 +59,7 @@ def tool_specs() -> list[dict]:
         ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
          {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
           "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
-        ("bid_tender_docx", "查看 DOCX 正文原序块及可填表槽。block 从 1 起，行列坐标从 0 起。默认取 DOCX 主件或首份 DOCX。",
+        ("bid_tender_docx", "查看 DOCX 正文原序块及可填表槽。列表中 truncated 为 true 的段落只显示预览，须按 block 核读全文。block 从 1 起，行列坐标从 0 起。默认取 DOCX 主件或首份 DOCX。",
          {"source_id": _STRING, "block": _POS, "rows_offset": _INT, **_PAGING}, ()),
         ("bid_tender_xlsx", "查看 XLSX 工作表目录或按行列分页读取原生坐标、合并范围、缓存显示值和公式原文。没有缓存时不计算。传 cell 可单读某个长单元格。",
          {"source_id": _STRING, "sheet": _STRING, "rows_offset": _INT, "columns_offset": _INT,
@@ -620,6 +621,9 @@ class Knowledge:
         header = {"source_id": source_id, "source_sha256": pdf["sha256"], "page": page, **_public(pdf, "role")}
         transcript = self.tender_ocr[source_id].get(page)
         ocr_tables = transcript.get("tables", []) if transcript is not None else []
+        if transcript and transcript.get("layout_findings"):
+            header.update(layout_findings=transcript["layout_findings"],
+                          layout_notice="OCR 表格有行尾空占位格，请查看原页图核对相应行列。")
         if view == "image":
             if _images_enabled():
                 return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop, source_id)]
@@ -701,7 +705,10 @@ class Knowledge:
             summaries = []
             for item in blocks:
                 if item["type"] == "paragraph":
-                    summary = {"preview": item["text"][:150]}
+                    text = item["text"]
+                    summary = {"preview": text[:_DOCX_PREVIEW_LENGTH]}
+                    if len(text) > _DOCX_PREVIEW_LENGTH:
+                        summary.update(truncated=True, text_length=len(text))
                 else:
                     summary = {"row_count": len(item["rows"]), "column_count": len(item["widths"]),
                                "first_row": [cell[:80] for cell in item["rows"][0]] if item["rows"] else []}

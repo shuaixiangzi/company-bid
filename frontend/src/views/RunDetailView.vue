@@ -102,8 +102,10 @@ const nativeTenderProgress = computed(() => {
   const docxTotal = counts?.tender_docx_blocks_total ?? 0;
   const mainDocxTotal = counts?.tender_main_docx_blocks_total ?? 0;
   const onlyMainDocx = mainDocxTotal > 0 && mainDocxTotal === docxTotal;
+  const docxLabel = onlyMainDocx ? 'DOCX 主件' : 'DOCX';
   const formats = [
-    { label: onlyMainDocx ? 'DOCX 主件已核读' : 'DOCX 已核读', read: counts?.tender_docx_blocks_read ?? 0, total: docxTotal, unit: '块' },
+    { label: `${docxLabel} 已预览结构`, read: counts?.tender_docx_blocks_previewed ?? 0, total: docxTotal, unit: '块' },
+    { label: `${docxLabel} 已全文核读`, read: counts?.tender_docx_blocks_read ?? 0, total: docxTotal, unit: '块' },
     { label: 'XLSX 已核读', read: counts?.tender_xlsx_sheets_read ?? 0, total: counts?.tender_xlsx_sheets_total ?? 0, unit: '张工作表' },
   ];
   const progress = formats.filter(({ read, total }) => read > 0 || total > 0).map(({ label, read, total, unit }) => ({
@@ -169,7 +171,8 @@ const semiProgressPercent = computed(() => {
     if (stage === 1) {
       if (c.ocr_total > 0) sub = Math.min(18, Math.round((c.ocr_done / c.ocr_total) * 18));
       else {
-        const read = c.tender_pages_read + (c.tender_docx_blocks_read ?? 0) + (c.tender_xlsx_sheets_read ?? 0);
+        const docxActivity = Math.max(c.tender_docx_blocks_previewed ?? 0, c.tender_docx_blocks_read ?? 0);
+        const read = c.tender_pages_read + docxActivity + (c.tender_xlsx_sheets_read ?? 0);
         if (read > 0) sub = Math.min(18, 6 + read);
       }
     } else if (stage === 2) {

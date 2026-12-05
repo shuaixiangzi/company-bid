@@ -14,7 +14,8 @@ from uuid import uuid4
 import pytest
 
 from company_bid import material_deepseek_ocr as official
-from company_bid.material_ocr_quality import SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3
+from company_bid.material_ocr_quality import (SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
+                                              SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
 from company_bid.platform import semi_finished_runner as runner, tender_ocr
 from company_bid.platform.tender_ocr_recovery import CONFIG_KEY, RECEIPT_SCHEMA, certify_origin
 from company_bid.provider import ProviderFailure
@@ -237,7 +238,7 @@ def test_http_docx_main_discovers_v3_recovery_for_paid_pdf_attachment(recovery_h
 
 
 @pytest.mark.parametrize("scanned_project", [2], indirect=True)
-def test_http_rolling_v3_to_v4_recovers_all_paid_pdf_pages_and_dispatches_only_unread(recovery_http, monkeypatch, tmp_path):
+def test_http_rolling_recovery_recovers_all_paid_pdf_pages_and_dispatches_only_unread(recovery_http, monkeypatch, tmp_path):
     case = recovery_http
     _, annex, origin, old_calls = _http_v3_origin(case, monkeypatch, tmp_path)
     new_pdf = tmp_path / "new-attachment.pdf"
@@ -312,6 +313,53 @@ def test_http_rolling_v3_to_v4_recovers_all_paid_pdf_pages_and_dispatches_only_u
     assert warm_detail["semi_finished_summary"]["ocr_calls"] == 0
     assert _ledger(case, warm_id) == [] and len(case.calls) == 6
     assert frozen[-1] == (warm_id, rows)
+
+
+def test_http_v5_discovers_both_v3_and_v4_origins_without_any_new_dispatch(recovery_http, monkeypatch):
+    case = recovery_http
+    case.responses.extend(["第一页的有效原始转录", _P10_LAYOUT])
+    with _historic_layout(monkeypatch, 3):
+        first = _http_start(case).json()["run_id"]
+        assert _execute(case, first)["error_code"] == _OCR_FAILED
+    assert len(case.calls) == 2 and not case.responses
+
+    case.responses.append("<table><tr><th>数量</th><th>报价</th><th>备注</th></tr>"
+                          "<tr><td>36</td><td>1000</td></tr><tr><td>260</td><td></td><td></td></tr></table>")
+    with _historic_layout(monkeypatch, 4):
+        second = _http_start(case).json()["run_id"]
+        assert _execute(case, second)["error_code"] == _OCR_FAILED
+    assert len(case.calls) == 3 and not case.responses
+    [short_row_call] = _ledger(case, second)
+    failure = _validated_call(case, second, short_row_call)
+    assert failure["error_code"] == "MATERIAL_OCR_TABLE_INVALID"
+    assert failure["details"]["table_error_code"] == "MATERIAL_OCR_TABLE_GRID_INCOMPLETE"
+
+    old_cache = _cache(case)
+    refs = [case.db.state_ref(origin) for origin in (first, second)]
+    frozen = _deterministic_sdk(monkeypatch)
+    admitted = _http_start(case)
+    assert admitted.status_code == 201, admitted.text
+    run_id = admitted.json()["run_id"]
+    selected = case.engine.store.read_json(case.db.state_ref(run_id))["execution_config"][CONFIG_KEY]
+    assert selected == {"source_sha256": case.input["sha256"], "origin_run_ids": sorted([first, second])}
+    result = _execute(case, run_id)
+    assert result["status"] == "succeeded" and result["semi_finished_summary"]["ocr_calls"] == 0
+    assert _ledger(case, run_id) == [] and len(case.calls) == 3
+    assert [case.db.state_ref(origin) for origin in (first, second)] == refs
+    assert {path: path.read_bytes() for path in old_cache} == old_cache
+    [(frozen_run, pages)] = frozen
+    assert frozen_run == run_id and [page["page"] for page in pages] == [1, 2, 3]
+    assert [page["response_sha256"] for page in pages] == [
+        _response_capture(case, origin, call)["raw_received_sha256"]
+        for origin in (first, second) for call in _ledger(case, origin)
+    ]
+    assert pages[-1]["tables"] == [{"table": 1, "row_count": 3, "column_count": 3, "blank_rows": 0,
+                                    "headers": ["数量", "报价", "备注"]}]
+    assert pages[-1]["text"] == "数量\t报价\t备注\n36\t1000\t\n260"
+    assert pages[-1]["layout_findings"] == [
+        {"code": "OCR_TABLE_TRAILING_CELLS_PADDED", "disposition": "verify_original_image", "region_index": 0,
+         "table_index": 0, "row_index": 1, "first_padded_column": 2, "padded_cell_count": 1},
+    ]
 
 
 @pytest.mark.parametrize("scanned_project", [2], indirect=True)
@@ -390,7 +438,8 @@ def _historic_layout(monkeypatch, version):
                 kwargs.pop("operation")
             else:
                 kwargs["layout_policy"] = {2: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
-                                           3: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3}[version]
+                                           3: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
+                                           4: SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4}[version]
         return parse(*args, **kwargs)
 
     with monkeypatch.context() as history:
@@ -408,7 +457,7 @@ def _response_capture(case, run, call):
 
 
 @pytest.mark.parametrize("scanned_project", [3], indirect=True)
-def test_v4_certifies_paid_v3_caption_failure_without_purchasing_it_again(scanned_project, monkeypatch):
+def test_latest_policy_certifies_paid_v3_caption_failure_without_purchasing_it_again(scanned_project, monkeypatch):
     case = scanned_project
     case.responses.extend(["第一页的有效原始转录",
                            "<table>工程名称：待报价项目<tr><th>工程量</th><th>报价</th></tr>"

@@ -102,6 +102,30 @@ def _positive_page(value):
     return value if type(value) is int and value > 0 else None
 
 
+def _docx_window(row: dict, args: dict, default_source: str | None, default_total: int) -> dict | None:
+    if "docx_progress" in row:
+        receipt = row["docx_progress"]
+        return receipt if isinstance(receipt, dict) else None
+    # Older logs kept only arguments. Reconstruct validated list pages of the
+    # frozen default source. They cannot prove that a specific block was read in full.
+    source = args.get("source_id", default_source)
+    offset, limit, rows_offset = args.get("offset", 0), args.get("limit", 12), args.get("rows_offset", 0)
+    if (default_source and source == default_source and default_total > 0 and "block" not in args
+            and type(offset) is int and 0 <= offset < default_total
+            and type(limit) is int and 1 <= limit <= 25 and type(rows_offset) is int and rows_offset >= 0):
+        return {"source_id": source, "start": offset, "end": min(offset + limit, default_total), "total": default_total}
+    return None
+
+
+def _covers_docx_block(windows: set[tuple[int, int]], total: int) -> bool:
+    covered = 0
+    for start, end in sorted(windows):
+        if start > covered:
+            return False
+        covered = max(covered, end)
+    return covered == total
+
+
 def _safe_refresh_reason(value):
     return value if isinstance(value, str) and value in _REFRESH_ERROR_REASONS else None
 
@@ -186,12 +210,13 @@ def _count_reservations(work_dir: Path) -> int:
     return total
 
 
-def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = None,
+def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = None, docx_default_total: int = 0,
                        xlsx_default_source_id: str | None = None) -> dict:
     events_file = work_dir / "draft" / "tool-events.private.jsonl"
     stats = {
         "tool_calls": 0,
         "tender_pages_read": set(),
+        "tender_docx_blocks_previewed": set(),
         "tender_docx_blocks_read": set(),
         "tender_xlsx_sheets_read": set(),
         "last_tender_page": None,
@@ -210,6 +235,7 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
         "last_time": None,
         "feed": [],
     }
+    docx_windows: dict[tuple[str, int], set[tuple[int, int]]] = {}
     try:
         if not events_file.is_file():
             return stats
@@ -241,12 +267,24 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
         stats["last_time"] = ts
 
         if tool == "bid_tender_docx" and ok:
-            source = args.get("source_id") or docx_default_source_id
-            block = _positive_page(args.get("block"))
-            if isinstance(source, str) and source and block is not None:
-                stats["tender_docx_blocks_read"].add((source, block))
-            count = len(stats["tender_docx_blocks_read"])
-            detail = f"已核读 DOCX 招标原件 {count} 块" if count else "正在查看 DOCX 招标原件的结构"
+            receipt = _docx_window(row, args, docx_default_source_id, docx_default_total)
+            if receipt is None:
+                continue
+            source, start, end, total = (receipt.get(key) for key in ("source_id", "start", "end", "total"))
+            if (not isinstance(source, str) or not source or any(type(value) is not int for value in (start, end, total))
+                    or not 0 <= start <= end <= total):
+                continue
+            if "block" not in receipt:
+                stats["tender_docx_blocks_previewed"].update((source, block) for block in range(start + 1, end + 1))
+            elif (block := _positive_page(receipt["block"])) is not None:
+                key = (source, block)
+                windows = docx_windows.setdefault(key, set())
+                windows.add((start, end))
+                if _covers_docx_block(windows, total):
+                    stats["tender_docx_blocks_read"].add(key)
+            previewed = len(stats["tender_docx_blocks_previewed"])
+            read = len(stats["tender_docx_blocks_read"])
+            detail = f"DOCX 已预览结构 {previewed} 块，已全文核读 {read} 块"
             stats["last_detail"] = detail
             push(ts, 1, detail)
 
@@ -374,7 +412,7 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
             "counts": {
                 "tender_pages_total": 0, "project_ocr_total": 0, "ocr_total": 0, "ocr_done": 0, "ocr_cache_hits": 0,
                 "tender_pages_read": 0, "company_searches": 0, "bid_chapters": 0,
-                "tender_docx_blocks_read": 0, "tender_docx_blocks_total": 0,
+                "tender_docx_blocks_previewed": 0, "tender_docx_blocks_read": 0, "tender_docx_blocks_total": 0,
                 "tender_main_docx_blocks_total": 0,
                 "tender_xlsx_sheets_read": 0, "tender_xlsx_sheets_total": 0,
                 "issues_chapters": 0, "draft_edits": 0, "guardrail_passes": 0,
@@ -391,8 +429,11 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
     milestones = list(saved.get("milestones") or [])
 
     work_dir = _resolve_work_dir(store_root, run_id, snapshot, saved.get("work_id"))
+    docx_total = int(saved_counts.get("tender_docx_blocks_total", 0))
+    main_docx_total = int(saved_counts.get("tender_main_docx_blocks_total", 0))
     tool_stats = _parse_tool_events(work_dir if work_dir is not None else Path("__missing__"),
                                     docx_default_source_id=saved.get("docx_default_source_id"),
+                                    docx_default_total=main_docx_total,
                                     xlsx_default_source_id=saved.get("xlsx_default_source_id"))
     model_calls = _count_reservations(work_dir) if work_dir is not None else 0
 
@@ -420,10 +461,11 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
         "ocr_done": int(saved_counts.get("ocr_done", 0)),
         "ocr_cache_hits": int(saved_counts.get("ocr_cache_hits", 0)),
         "tender_pages_read": len(tool_stats["tender_pages_read"]),
+        "tender_docx_blocks_previewed": len(tool_stats["tender_docx_blocks_previewed"]),
         "tender_docx_blocks_read": max(int(saved_counts.get("tender_docx_blocks_read", 0)),
                                        len(tool_stats["tender_docx_blocks_read"])),
-        "tender_docx_blocks_total": int(saved_counts.get("tender_docx_blocks_total", 0)),
-        "tender_main_docx_blocks_total": int(saved_counts.get("tender_main_docx_blocks_total", 0)),
+        "tender_docx_blocks_total": docx_total,
+        "tender_main_docx_blocks_total": main_docx_total,
         "tender_xlsx_sheets_read": max(int(saved_counts.get("tender_xlsx_sheets_read", 0)),
                                        len(tool_stats["tender_xlsx_sheets_read"])),
         "tender_xlsx_sheets_total": int(saved_counts.get("tender_xlsx_sheets_total", 0)),

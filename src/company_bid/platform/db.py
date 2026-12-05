@@ -884,8 +884,9 @@ class Database:
         with self._transaction() as connection:
             self._fence(connection, claim)
             row = connection.execute("""UPDATE sdk_budget_reservations SET settled_usd = %s
-                WHERE run_id = %s AND settled_usd IS NULL AND %s BETWEEN 0 AND reserved_usd
-                RETURNING run_id""", (amount, claim.run_id, amount)).fetchone()
+                WHERE run_id = %s AND (settled_usd IS NULL OR settled_usd = %s)
+                  AND %s BETWEEN 0 AND reserved_usd
+                RETURNING run_id""", (amount, claim.run_id, amount, amount)).fetchone()
             if row is None:
                 raise Conflict("SDK settlement does not match the active reservation.")
 

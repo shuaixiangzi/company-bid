@@ -424,6 +424,7 @@ export interface SemiFinishedProgressCounts {
   ocr_done: number;
   ocr_cache_hits: number;
   tender_pages_read: number;
+  tender_docx_blocks_previewed?: number;
   tender_docx_blocks_read?: number;
   tender_docx_blocks_total?: number;
   tender_main_docx_blocks_total?: number;

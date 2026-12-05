@@ -16,11 +16,16 @@ MATERIAL_OCR_QUALITY_VERSION = "material-ocr-quality.v1"
 SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2 = "semi-finished-tender-layout.v2"
 SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3 = "semi-finished-tender-layout.v3"
 SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4 = "semi-finished-tender-layout.v4"
-SEMI_FINISHED_TENDER_LAYOUT_POLICY = SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4
+SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5 = "semi-finished-tender-layout.v5"
+SEMI_FINISHED_TENDER_LAYOUT_POLICY = SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5
 _TENDER_LAYOUT_POLICIES = (SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
-                           SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
+                           SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5)
+_CAPTION_POLICIES = {SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5}
+_REPETITION_TABLE_POLICIES = {SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3, *_CAPTION_POLICIES}
 TABLE_CAPTION_MAX_CHARS = 240
 _UNPOSITIONED_FURNITURE = "OCR_DECORATIVE_REGION_NO_POSITION"
+OCR_TABLE_TRAILING_CELLS_PADDED = "OCR_TABLE_TRAILING_CELLS_PADDED"
+_MAX_TRAILING_PADDING = 2
 _REF = "<｜ref｜>"
 _CLOSE_REF = "<｜/ref｜>"
 _BOX = "<｜box｜>"
@@ -72,10 +77,10 @@ def valid_table_caption(text):
 
 
 class _Table(HTMLParser):
-    """Restricted HTML reader: no DOM execution, external resolution or repair."""
+    """Restricted HTML reader with optional empty trailing grid placeholders."""
     _inline = {"b", "i", "strong", "em", "u", "sub", "sup", "span", "p", "div"}
 
-    def __init__(self, *, track_row_spans=False, allow_caption=False):
+    def __init__(self, *, track_row_spans=False, allow_caption=False, allow_trailing_padding=False):
         super().__init__(convert_charrefs=True)
         self.stack = []
         self.rows = []
@@ -84,6 +89,8 @@ class _Table(HTMLParser):
         self.table_seen = False
         self.row_spans = [] if track_row_spans else None
         self.allow_caption = allow_caption
+        self.allow_trailing_padding = allow_trailing_padding
+        self.trailing_padding = []
         self.caption_seen = False
         self.caption_parts = []
         self.footer_started = False
@@ -181,6 +188,26 @@ class _Table(HTMLParser):
     def handle_pi(self, data):
         raise MaterialOCRQualityFailure("MATERIAL_OCR_HTML_UNSAFE")
 
+    def _pad_trailing_cells(self, grid, cells, width):
+        # Require the first row to establish the width. A longer later row
+        # cannot widen the grid and turn upstream omissions into empty cells.
+        _require(all((0, col) in grid for col in range(width)), "MATERIAL_OCR_TABLE_GRID_INCOMPLETE")
+        for row in range(1, len(self.rows)):
+            missing = [col for col in range(width) if (row, col) not in grid]
+            if not missing:
+                continue
+            start = missing[0]
+            _require(start > 0 and len(missing) <= _MAX_TRAILING_PADDING and len(missing) == width - start,
+                     "MATERIAL_OCR_TABLE_GRID_INCOMPLETE")
+            self.trailing_padding.append({"row_index": row, "first_padded_column": start,
+                                          "padded_cell_count": len(missing)})
+            for column in missing:
+                index = len(cells)
+                grid[row, column] = index
+                cells.append({"tag": "td", "rowspan": 1, "colspan": 1, "text": "", "empty_cell": True,
+                              "padded_trailing_cell": True, "row": row, "column": column, "cell_index": index,
+                              "source_coordinate_status": "table_region_only_not_cell_grounded"})
+
     def finish(self):
         self.close()
         _require(self.table_seen and not self.stack and self.rows, "MATERIAL_OCR_TABLE_INVALID")
@@ -201,8 +228,11 @@ class _Table(HTMLParser):
                         grid[(r, c)] = index
                 col += cell["colspan"]
         width = max(c for _, c in grid) + 1
-        _require(len(cells) <= 4000 and all((r, c) in grid for r in range(len(self.rows)) for c in range(width)),
-                 "MATERIAL_OCR_TABLE_GRID_INCOMPLETE")
+        complete = len(grid) == len(self.rows) * width
+        if not complete and self.allow_trailing_padding:
+            self._pad_trailing_cells(grid, cells, width)
+            complete = True
+        _require(len(cells) <= 4000 and complete, "MATERIAL_OCR_TABLE_GRID_INCOMPLETE")
         caption = "".join(self.caption_parts).strip()
         _require(not caption or valid_table_caption(caption), "MATERIAL_OCR_TABLE_INVALID")
         caption = "\n".join(line.strip() for line in caption.splitlines() if line.strip())
@@ -211,7 +241,7 @@ class _Table(HTMLParser):
                 "table_relationships": "machine_proposed_unverified", **({"caption": caption} if caption else {})}
 
 
-def _content(text, region_index, tables, *, allow_caption=False):
+def _content(text, region_index, tables, layout_findings, *, parser_options):
     if re.search(r"<!|<\?|<(?:script|style|iframe|img|svg)\b", text, re.I):
         raise MaterialOCRQualityFailure("MATERIAL_OCR_HTML_UNSAFE")
     pieces, position = [], 0
@@ -221,11 +251,14 @@ def _content(text, region_index, tables, *, allow_caption=False):
         _require(not re.search(r"</?[A-Za-z][^>]*>|</?(?:table|tr|td|th|thead|tbody|tfoot)\b", prefix, re.I),
                  "MATERIAL_OCR_MARKUP_INVALID")
         pieces.append(prefix)
-        parser = _Table(allow_caption=allow_caption)
+        parser = _Table(**parser_options)
         parser.feed(match.group())
         table = parser.finish()
         table.update(table_index=len(tables), source_region_index=region_index)
         tables.append(table)
+        layout_findings.extend({"code": OCR_TABLE_TRAILING_CELLS_PADDED, "region_index": region_index,
+                                "table_index": table["table_index"], **padding,
+                                "disposition": "verify_original_image"} for padding in parser.trailing_padding)
         # Physical cell text occurs once. Grid contains explicit span references.
         rows = [[cell["text"] for cell in table["cells"] if cell["row"] == row]
                 for row in range(table["row_count"])]
@@ -288,8 +321,8 @@ def _regions(raw, width, height, layout_policy=None):
     return regions
 
 
-def _without_blank_table_rows(markup, region_index, *, allow_caption=False):
-    parser = _Table(track_row_spans=True, allow_caption=allow_caption)
+def _without_blank_table_rows(markup, region_index, *, parser_options):
+    parser = _Table(track_row_spans=True, **parser_options)
     try:
         parser.feed(markup)
         table = parser.finish()
@@ -305,7 +338,10 @@ def _without_blank_table_rows(markup, region_index, *, allow_caption=False):
     line_starts = [0, *(match.end() for match in re.finditer("\n", markup))]
     parts, position = [], 0
     omitted = set()
+    padded_rows = {padding["row_index"] for padding in parser.trailing_padding}
     for index in blank_rows:
+        if index in padded_rows:
+            continue
         start, end = parser.row_spans[index]
         start_offset = line_starts[start[0] - 1] + start[1]
         end_tag_offset = line_starts[end[0] - 1] + end[1]
@@ -330,14 +366,14 @@ def _without_blank_table_rows(markup, region_index, *, allow_caption=False):
     return "".join(parts)
 
 
-def _repetition_view(raw, region_index, *, allow_caption=False):
+def _repetition_view(raw, region_index, *, parser_options):
     # A row can be omitted from this check only after the unmodified enclosing
     # table passes the same parser and grid validation used for transcription.
     parts, position = [], 0
     for match in _CLOSED_TABLE.finditer(raw):
         prefix = raw[position:match.start()]
         _require(not _TABLE_TAG.search(prefix), "MATERIAL_OCR_TABLE_INVALID", region_index=region_index)
-        parts.extend((prefix, _without_blank_table_rows(match.group(), region_index, allow_caption=allow_caption)))
+        parts.extend((prefix, _without_blank_table_rows(match.group(), region_index, parser_options=parser_options)))
         position = match.end()
     suffix = raw[position:]
     _require(not _TABLE_TAG.search(suffix), "MATERIAL_OCR_TABLE_INVALID", region_index=region_index)
@@ -345,7 +381,7 @@ def _repetition_view(raw, region_index, *, allow_caption=False):
     return "".join(parts)
 
 
-def _repetitions(regions, layout_policy=None):
+def _repetitions(regions, layout_policy, parser_options):
     exact = Counter((json.dumps(r.get("raw_normalized_boxes", r["normalized_boxes"])), _normal(r["raw_text"]))
                     for r in regions)
     maximum = max(exact.values(), default=0)
@@ -358,9 +394,8 @@ def _repetitions(regions, layout_policy=None):
     for region in regions:
         raw = region["raw_text"]
         index = region["region_index"]
-        checked = (_repetition_view(raw, index, allow_caption=layout_policy == SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
-                   if layout_policy in {SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3, SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4}
-                   else raw)
+        checked = (_repetition_view(raw, index, parser_options=parser_options)
+                   if layout_policy in _REPETITION_TABLE_POLICIES else raw)
         _require(not _REPEATED_SPAN.search(checked), "MATERIAL_OCR_REPETITIVE_OUTPUT", region_index=index)
     return {"maximum_identical_region_count": maximum, "deduplicated_or_repaired": False}
 
@@ -515,11 +550,13 @@ def assess_ocr_response(payload, *, width, height, identity, numeric_reference=N
     _require(isinstance(raw, str) and len(raw) <= 100000, "MATERIAL_OCR_TEXT_LIMIT")
     _require(not any(ord(c) < 32 and c not in "\t\r\n" for c in raw), "MATERIAL_OCR_CONTROL_CHARACTER_INVALID")
     regions = _regions(raw, width, height, layout_policy)
-    repeat = _repetitions(regions, layout_policy)
+    parser_options = {"allow_caption": layout_policy in _CAPTION_POLICIES,
+                      "allow_trailing_padding": layout_policy == SEMI_FINISHED_TENDER_LAYOUT_POLICY_V5}
+    repeat = _repetitions(regions, layout_policy, parser_options)
     tables, lines, layout_findings = [], [], []
     for region in regions:
-        region["text"] = _content(region.pop("raw_text"), region["region_index"], tables,
-                                  allow_caption=layout_policy == SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4)
+        region["text"] = _content(region.pop("raw_text"), region["region_index"], tables, layout_findings,
+                                  parser_options=parser_options)
         if region["text"].strip():
             line = {"line_index": len(lines), "text": region["text"], "bounding_box": region["bounding_box"],
                     "region_index": region["region_index"], "words": []}
@@ -528,7 +565,7 @@ def assess_ocr_response(payload, *, width, height, identity, numeric_reference=N
                 layout_findings.append({"code": _UNPOSITIONED_FURNITURE, "region_index": region["region_index"],
                                         "kind": region["kind"], "disposition": "transcription_without_position"})
             lines.append(line)
-    if layout_findings:
+    if any(finding["code"] == _UNPOSITIONED_FURNITURE for finding in layout_findings):
         _require(any(region["bounding_box"] is not None
                      and region["kind"].casefold() not in {"header", "footer", "page_number", "image", "figure", "logo"}
                      and any(c.isalnum() for c in region["text"]) for region in regions),

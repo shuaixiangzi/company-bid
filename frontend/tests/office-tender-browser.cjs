@@ -12,7 +12,8 @@ const pdfProbes = [];
 const started = [];
 const counts = {
   tender_pages_total: 0, tender_pages_read: 0, ocr_total: 0, ocr_done: 0, ocr_cache_hits: 0,
-  tender_docx_blocks_read: 3, tender_docx_blocks_total: 8, tender_main_docx_blocks_total: 5, tender_xlsx_sheets_read: 1,
+  tender_docx_blocks_previewed: 5, tender_docx_blocks_read: 3, tender_docx_blocks_total: 8, tender_main_docx_blocks_total: 5,
+  tender_xlsx_sheets_read: 1,
   tender_xlsx_sheets_total: 2, company_searches: 0, bid_chapters: 0, issues_chapters: 0,
   draft_edits: 0, guardrail_passes: 0, guardrail_blocks: 0, model_calls: 1, tool_calls: 5,
 };
@@ -94,7 +95,8 @@ async function main() {
     assert.deepEqual(started, [{ tender_input_id: 'main', tender_attachment_input_ids: ['folio'],
       supplement_input_ids: [], pipeline: 'semi_finished_agent', backend: 'deepseek' }]);
     await page.locator('.live-pill').filter({ hasText: /DOCX 主件\s*5 块/ }).waitFor();
-    await page.locator('.live-pill').filter({ hasText: /DOCX 已核读\s*3\/8 块/ }).waitFor();
+    await page.locator('.live-pill').filter({ hasText: /DOCX 已预览结构\s*5\/8 块/ }).waitFor();
+    await page.locator('.live-pill').filter({ hasText: /DOCX 已全文核读\s*3\/8 块/ }).waitFor();
     await page.locator('.live-pill').filter({ hasText: /XLSX 已核读\s*1\/2 张工作表/ }).waitFor();
     assert.equal(await page.getByText(/PDF 原件\s*0 页/).count(), 0);
     assert.deepEqual(pdfProbes, []);

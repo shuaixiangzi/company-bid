@@ -20,6 +20,7 @@ from company_bid.material_ocr_quality import (
     SEMI_FINISHED_TENDER_LAYOUT_POLICY,
     SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2,
     SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3,
+    SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4,
 )
 from company_bid.ocr import renderer_version
 from company_bid.platform import semi_finished_runner as runner, tender_ocr
@@ -49,7 +50,8 @@ def test_frozen_policy_fingerprints_and_unchanged_text_override_identity():
                 "quality_version": MATERIAL_OCR_QUALITY_VERSION, "renderer": renderer_version(), "dpi": 200}
     assert SEMI_FINISHED_TENDER_LAYOUT_POLICY_V2 == "semi-finished-tender-layout.v2"
     assert SEMI_FINISHED_TENDER_LAYOUT_POLICY_V3 == "semi-finished-tender-layout.v3"
-    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY == "semi-finished-tender-layout.v4"
+    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4 == "semi-finished-tender-layout.v4"
+    assert SEMI_FINISHED_TENDER_LAYOUT_POLICY == "semi-finished-tender-layout.v5"
     assert tender_ocr.ocr_configuration(legacy=True) == {"adapter": adapter, "engine_fingerprint_sha256": digest(identity)}
     assert json_bytes(tender_ocr.ocr_configuration(version=2)) == json_bytes({
         "adapter": adapter,
@@ -59,6 +61,9 @@ def test_frozen_policy_fingerprints_and_unchanged_text_override_identity():
         "adapter": adapter,
         "engine_fingerprint_sha256": digest({**identity, "layout_policy": "semi-finished-tender-layout.v3"}),
     })
+    assert tender_ocr.ocr_configuration(version=4) == {
+        "adapter": adapter, "engine_fingerprint_sha256": digest({**identity, "layout_policy": SEMI_FINISHED_TENDER_LAYOUT_POLICY_V4}),
+    }
     text_adapter = {**adapter, "purpose": _TEXT}
     text_adapter.pop("expected_engine_fingerprint")
     text_adapter["expected_engine_fingerprint"] = official.engine_fingerprint(text_adapter)
