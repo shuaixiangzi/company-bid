@@ -115,6 +115,8 @@ def write_milestone(
     work_id: str | None = None,
     phase: str | None = None,
     counts: dict | None = None,
+    docx_default_source_id: str | None = None,
+    xlsx_default_source_id: str | None = None,
     ocr_source_title: str | None = None,
     ocr_page: int | None = None,
     refresh_error_reason: str | None = None,
@@ -157,6 +159,11 @@ def write_milestone(
             payload["ocr_source_title"] = _safe_source_title(
                 existing.get("ocr_source_title") if ocr_source_title is None else ocr_source_title)
             payload["ocr_page"] = _positive_page(existing.get("ocr_page") if ocr_page is None else ocr_page)
+        for key, value in (("docx_default_source_id", docx_default_source_id),
+                           ("xlsx_default_source_id", xlsx_default_source_id)):
+            source = existing.get(key) if value is None else value
+            if isinstance(source, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", source):
+                payload[key] = source
         if safe_reason := _safe_refresh_reason(refresh_error_reason):
             payload["refresh_error_reason"] = safe_reason
         atomic_json(path, payload)
@@ -179,11 +186,14 @@ def _count_reservations(work_dir: Path) -> int:
     return total
 
 
-def _parse_tool_events(work_dir: Path) -> dict:
+def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = None,
+                       xlsx_default_source_id: str | None = None) -> dict:
     events_file = work_dir / "draft" / "tool-events.private.jsonl"
     stats = {
         "tool_calls": 0,
         "tender_pages_read": set(),
+        "tender_docx_blocks_read": set(),
+        "tender_xlsx_sheets_read": set(),
         "last_tender_page": None,
         "tender_searches": 0,
         "company_searches": 0,
@@ -230,17 +240,34 @@ def _parse_tool_events(work_dir: Path) -> dict:
         stats["tool_calls"] += 1
         stats["last_time"] = ts
 
-        if tool in {"bid_sources_list", "bid_tender_search", "bid_tender_page", "bid_tender_docx"}:
+        if tool == "bid_tender_docx" and ok:
+            source = args.get("source_id") or docx_default_source_id
+            block = _positive_page(args.get("block"))
+            if isinstance(source, str) and source and block is not None:
+                stats["tender_docx_blocks_read"].add((source, block))
+            count = len(stats["tender_docx_blocks_read"])
+            detail = f"已核读 DOCX 招标原件 {count} 块" if count else "正在查看 DOCX 招标原件的结构"
+            stats["last_detail"] = detail
+            push(ts, 1, detail)
+
+        elif tool == "bid_tender_xlsx" and ok:
+            source = args.get("source_id") or xlsx_default_source_id
+            sheet = args.get("sheet")
+            if isinstance(source, str) and source and isinstance(sheet, str) and sheet:
+                stats["tender_xlsx_sheets_read"].add((source, sheet))
+            count = len(stats["tender_xlsx_sheets_read"])
+            detail = f"已核读 XLSX 招标附件 {count} 张工作表" if count else "正在查看 XLSX 招标附件的工作表目录"
+            stats["last_detail"] = detail
+            push(ts, 1, detail)
+
+        elif tool in {"bid_sources_list", "bid_tender_search", "bid_tender_page"}:
             if tool == "bid_tender_page" and isinstance(args.get("page"), int) and args["page"] > 0:
                 stats["tender_pages_read"].add(args["page"])
                 stats["last_tender_page"] = args["page"]
             elif tool == "bid_tender_search":
                 stats["tender_searches"] += 1
             read_cnt = len(stats["tender_pages_read"])
-            if tool == "bid_tender_docx":
-                detail = "正在解析招标随附 Word 附表与字段结构…"
-                push(ts, 1, "已读取招标随附 Word 附表")
-            elif read_cnt > 0 and stats["last_tender_page"] is not None:
+            if read_cnt > 0 and stats["last_tender_page"] is not None:
                 detail = f"正在通读招标原件：已核读 {read_cnt} 页（刚查看物理第 {stats['last_tender_page']} 页）"
                 push(ts, 1, f"核读招标原件（累计 {read_cnt} 页，至第 {stats['last_tender_page']} 页）")
             else:
@@ -347,6 +374,9 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
             "counts": {
                 "tender_pages_total": 0, "project_ocr_total": 0, "ocr_total": 0, "ocr_done": 0, "ocr_cache_hits": 0,
                 "tender_pages_read": 0, "company_searches": 0, "bid_chapters": 0,
+                "tender_docx_blocks_read": 0, "tender_docx_blocks_total": 0,
+                "tender_main_docx_blocks_total": 0,
+                "tender_xlsx_sheets_read": 0, "tender_xlsx_sheets_total": 0,
                 "issues_chapters": 0, "draft_edits": 0, "guardrail_passes": 0,
                 "guardrail_blocks": 0, "publish_tool_errors": 0, "publish_unclassified_errors": 0,
                 "model_calls": 0, "tool_calls": 0,
@@ -361,7 +391,9 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
     milestones = list(saved.get("milestones") or [])
 
     work_dir = _resolve_work_dir(store_root, run_id, snapshot, saved.get("work_id"))
-    tool_stats = _parse_tool_events(work_dir) if work_dir is not None else _parse_tool_events(Path("__missing__"))
+    tool_stats = _parse_tool_events(work_dir if work_dir is not None else Path("__missing__"),
+                                    docx_default_source_id=saved.get("docx_default_source_id"),
+                                    xlsx_default_source_id=saved.get("xlsx_default_source_id"))
     model_calls = _count_reservations(work_dir) if work_dir is not None else 0
 
     stage = saved_stage
@@ -388,6 +420,13 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
         "ocr_done": int(saved_counts.get("ocr_done", 0)),
         "ocr_cache_hits": int(saved_counts.get("ocr_cache_hits", 0)),
         "tender_pages_read": len(tool_stats["tender_pages_read"]),
+        "tender_docx_blocks_read": max(int(saved_counts.get("tender_docx_blocks_read", 0)),
+                                       len(tool_stats["tender_docx_blocks_read"])),
+        "tender_docx_blocks_total": int(saved_counts.get("tender_docx_blocks_total", 0)),
+        "tender_main_docx_blocks_total": int(saved_counts.get("tender_main_docx_blocks_total", 0)),
+        "tender_xlsx_sheets_read": max(int(saved_counts.get("tender_xlsx_sheets_read", 0)),
+                                       len(tool_stats["tender_xlsx_sheets_read"])),
+        "tender_xlsx_sheets_total": int(saved_counts.get("tender_xlsx_sheets_total", 0)),
         "company_searches": int(tool_stats["company_searches"]),
         "bid_chapters": len(tool_stats["bid_chapters"]),
         "issues_chapters": len(tool_stats["issues_chapters"]),

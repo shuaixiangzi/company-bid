@@ -12,7 +12,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NullObject, StreamObject, TextStringObject
 
-from .uploads import CHUNK_BYTES, FILE_TYPES, OTHER_FORMATS, TENDER_FORMATS, IncomingFile, LibraryProblem
+from .uploads import CHUNK_BYTES, FILE_TYPES, MAIN_TENDER_FORMATS, OTHER_FORMATS, IncomingFile, LibraryProblem
 from .uploads import detect_type, safe_filename
 
 
@@ -34,7 +34,7 @@ class EmbeddedFile:
     def view(self) -> dict:
         return {"sha256": self.sha256, "filename": self.filename, "aliases": list(self.aliases),
                 "size_bytes": self.size_bytes, "format": self.format,
-                "selectable": self.format in TENDER_FORMATS, "downloadable": self.error_code is None,
+                "selectable": self.error_code is None and self.format in MAIN_TENDER_FORMATS, "downloadable": self.error_code is None,
                 "error_code": self.error_code}
 
 

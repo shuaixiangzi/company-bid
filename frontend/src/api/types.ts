@@ -298,6 +298,7 @@ export interface ProjectSummary {
   latest_run_id: string | null;
   last_active_at: string;
   has_tender_input: boolean;
+  has_main_tender_input?: boolean;
   main_tender_format: string | null;
   latest_run_status: RunStatus | null;
   latest_run_pipeline: RunPipeline | null;
@@ -423,6 +424,11 @@ export interface SemiFinishedProgressCounts {
   ocr_done: number;
   ocr_cache_hits: number;
   tender_pages_read: number;
+  tender_docx_blocks_read?: number;
+  tender_docx_blocks_total?: number;
+  tender_main_docx_blocks_total?: number;
+  tender_xlsx_sheets_read?: number;
+  tender_xlsx_sheets_total?: number;
   company_searches: number;
   bid_chapters: number;
   issues_chapters: number;

@@ -33,7 +33,8 @@ _UPLOAD_SCHEMA = {
 _INPUT_SCHEMA = {
     "requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
         "type": "object", "properties": {"file": {"type": "string", "format": "binary"},
-                                         "purpose": {"type": "string", "enum": ["tender", "supplement"]}},
+                                         "purpose": {"type": "string", "enum": ["tender", "supplement"],
+                                                     "description": "招标区 PDF、DOCX 可作主件，XLSX 仅作官方附件。"}},
         "required": ["file", "purpose"],
     }}}},
 }

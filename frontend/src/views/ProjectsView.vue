@@ -65,8 +65,10 @@ function projectBadge(project: ProjectSummary) {
   if (project.has_published_release) return { label: '已有出稿版本', tone: 'success' };
   if (!project.latest_run_id) {
     if (!project.has_tender_input) return { label: '待上传招标原件', tone: 'muted' };
+    if (project.has_main_tender_input === false || project.main_tender_format === 'xlsx') {
+      return { label: '待上传 PDF/DOCX 主件', tone: 'warning' };
+    }
     if (!project.main_tender_format) return { label: '已上传 · 待选择主件', tone: 'info' };
-    if (project.main_tender_format !== 'pdf') return { label: '主件格式受限（需 PDF）', tone: 'warning' };
     return { label: '已上传 · 待开始制作', tone: 'info' };
   }
   return (project.latest_run_status && RUN_STATUS_META[project.latest_run_status]) || { label: '状态待核', tone: 'muted' };

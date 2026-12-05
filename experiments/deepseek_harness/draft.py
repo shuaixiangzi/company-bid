@@ -20,7 +20,9 @@ from docx.enum.table import WD_ROW_HEIGHT_RULE
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.section import Section
 from docx.shared import Cm, Pt, RGBColor
+from docx.table import Table
 from docx.text.run import Run
 from PIL import Image
 
@@ -57,6 +59,7 @@ GRAMMAR = (
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
     "证件粘贴位可用空字符串矩阵和 header_rows=0，min_row_height_cm 可设最小行高 0.3–6 厘米，内容较高时自动扩展。"
     "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、header_rows，保留原件网格及最小行高。"
+    "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；按 bid_tender_docx 的 fillable_slots 零基坐标填槽，禁止覆盖固定文字和改动几何。"
     "显式 min_row_height_cm 可覆盖 table/source_table 的最小行高。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合原件横表或内容较宽的表。"
@@ -165,8 +168,27 @@ def _check_block(block):
     for k,field in (("group","group_id"),("evidence","evidence_id"),("issued_form","source_id")):
         if kind==k and not _check_text(block.get(field)):
             raise ValueError("缺少 "+field)
-    if kind=="source_table" and not all(isinstance(block.get(k),int) and block[k]>0 for k in ("page","table")):
-        raise ValueError("page、table 从 1 开始")
+    if kind == "source_table":
+        if "block" in block:
+            if (not _check_text(block.get("source_id")) or type(block["block"]) is not int or block["block"] < 1
+                    or {"page", "table", "landscape", "widths", "merges", "rows", "header_rows", "min_row_height_cm"} & block.keys()):
+                raise ValueError("DOCX 原表使用 source_id 和从 1 开始的 block，保留原件表式及页面几何")
+            _docx_fills(block)
+        elif not all(isinstance(block.get(k), int) and block[k] > 0 for k in ("page", "table")):
+            raise ValueError("page、table 从 1 开始")
+
+
+def _docx_fills(block):
+    fills = block.get("fills", [])
+    if not isinstance(fills, list):
+        raise ValueError("DOCX 原表 fills 必须是零基行、零基列、文本的数组")
+    cells = {}
+    for fill in fills:
+        if (not isinstance(fill, list) or len(fill) != 3 or type(fill[0]) is not int or type(fill[1]) is not int
+                or min(fill[:2]) < 0 or tuple(fill[:2]) in cells):
+            raise ValueError("DOCX 原表 fills 坐标必须有效且唯一")
+        cells[tuple(fill[:2])] = _check_text(fill[2])
+    return cells
 
 
 def _style_todo_run(run, *, keep_color=False):
@@ -420,18 +442,22 @@ def _flatten_form_fields(body):
         parent.remove(node)
 
 
+def _form_table_separator():
+    # WPS merges adjacent table elements on save. A blank, one-twip
+    # separator keeps both source grids intact in the editable copy.
+    separator = OxmlElement("w:p")
+    spacing = OxmlElement("w:spacing")
+    for name, value in (("before", "0"), ("after", "0"), ("line", "1"), ("lineRule", "exact")):
+        spacing.set(qn("w:" + name), value)
+    separator.get_or_add_pPr().append(spacing)
+    return separator
+
+
 def _keep_form_tables_separate(body):
     for table in body.iter(qn("w:tbl")):
         previous = table.getprevious()
         if previous is not None and previous.tag == table.tag:
-            # WPS merges adjacent table elements on save. A blank, one-twip
-            # separator keeps both source grids intact in the editable copy.
-            separator = OxmlElement("w:p")
-            spacing = OxmlElement("w:spacing")
-            for name, value in (("before", "0"), ("after", "0"), ("line", "1"), ("lineRule", "exact")):
-                spacing.set(qn("w:" + name), value)
-            separator.get_or_add_pPr().append(spacing)
-            table.addprevious(separator)
+            table.addprevious(_form_table_separator())
 
 
 def _copy_form_styles(document, source, body):
@@ -520,6 +546,42 @@ def _issued_form_document(source_id):
     return Document(BytesIO(knowledge.tender_docx_bytes(source_id)))
 
 
+def _docx_table_block(source_id, block):
+    if __package__:
+        from . import knowledge
+    else:
+        import knowledge
+    return knowledge.docx_table_block(source_id, block)
+
+
+def _copy_docx_table(document, block, original, native):
+    _check_block(block)
+    source_table = original.element.body[native["body_index"]]
+    if source_table.tag != qn("w:tbl") or source_table.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
+        raise ValueError("该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
+    copy = deepcopy(source_table)
+    _flatten_form_fields(copy)
+    _keep_form_tables_separate(copy)
+    allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
+    fills = _docx_fills(block)
+    if not fills.keys() <= allowed:
+        raise ValueError("DOCX 原表只能填写 fillable_slots，固定文字和合并占位不得改写")
+    table = Table(copy, document)
+    for (row, column), text in fills.items():
+        source_row = table.rows[row]
+        cell = source_row.cells[column - source_row.grid_cols_before]
+        if cell.text.strip() or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
+            raise ValueError("DOCX 原表填槽含原文或图表，无法安全写入")
+        _add_text(cell.paragraphs[0], text)
+    _copy_form_styles(document, original, copy)
+    _keep_form_table_line_height(document, original)
+    end = document.element.body.sectPr
+    if (previous := end.getprevious()) is not None and previous.tag == copy.tag:
+        end.addprevious(_form_table_separator())
+    end.addprevious(copy)
+    return table.rows[0].cells[0].paragraphs[0]
+
+
 def _keep_form_table_line_height(document, source):
     # OOXML applies this layout compatibility option to the whole document.
     # Preserve the requirement when an imported form relies on it, without
@@ -546,8 +608,13 @@ def _keep_form_table_line_height(document, source):
             successor.addprevious(deepcopy(original))
 
 
-def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form=None):
+def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form=None,native_form=None):
     kind=b["type"]
+    if kind == "source_table" and "block" in b:
+        _check_block(b)
+        original = original_form if original_form is not None else _issued_form_document(b["source_id"])
+        native = native_form if native_form is not None else _docx_table_block(b["source_id"], b["block"])
+        return _copy_docx_table(d, b, original, native)
     if kind in TABLE_BLOCKS:
         return _table(d,b,style)
     if kind=="evidence":
@@ -712,7 +779,7 @@ _DOC_GRID = qn("w:docGrid")
 def _issued_form_for_position(blocks, index):
     block = blocks[index]
     kind = block["type"]
-    if kind == "issued_form":
+    if _uses_word_geometry(block):
         return block
     if kind not in {"heading", "p"} or (kind == "p" and not _short_table_note(block)):
         return None
@@ -722,19 +789,31 @@ def _issued_form_for_position(blocks, index):
             next_index += 1
         if next_index < len(blocks) and _short_table_note(blocks[next_index]):
             next_index += 1
-    if next_index < len(blocks) and blocks[next_index]["type"] == "issued_form":
+    if next_index < len(blocks) and _uses_word_geometry(blocks[next_index]):
         return blocks[next_index]
     return None
+
+
+def _uses_word_geometry(block):
+    return block["type"] == "issued_form" or (block["type"] == "source_table" and "block" in block)
+
+
+def _word_source_section(document, native):
+    if native is not None:
+        for element in list(document.element.body)[native["body_index"] + 1:]:
+            if (sections := element.xpath("./w:pPr/w:sectPr")):
+                return Section(sections[0], document.part)
+    return document.sections[-1]
 
 
 def _geometry_values(section):
     return tuple(getattr(section, name) for name in _FORM_GEOMETRY)
 
 
-def _issued_form_geometry(original):
+def _issued_form_geometry(section):
     # Copy only page geometry, never the source header/footer relationships.
     # The source page box governs the table's relative widths and wrapping.
-    width, height, left, right, top, bottom, gutter = _geometry_values(original.sections[-1])
+    width, height, left, right, top, bottom, gutter = _geometry_values(section)
     if any(value is None for value in (width, height, left, right, top, bottom)):
         return None
     gutter = gutter or 0
@@ -789,6 +868,7 @@ def _render(role,chapters,target,title,names=None):
     form_layout = None
     default_grid = deepcopy(d.sections[0]._sectPr.find(_DOC_GRID))
     forms = {}
+    word_tables = {}
     previous_break = None
     previous_cover = False
     for key,blocks in chapters:
@@ -807,13 +887,20 @@ def _render(role,chapters,target,title,names=None):
             kind = b["type"]
             form_block = _issued_form_for_position(blocks, i)
             original = None
+            native = None
             if form_block:
                 source_id = form_block["source_id"]
                 if source_id not in forms:
                     forms[source_id] = _issued_form_document(source_id)
                 original = forms[source_id]
-            desired_geometry = _issued_form_geometry(original) if original is not None else None
-            grid = original.sections[-1]._sectPr.find(_DOC_GRID) if desired_geometry is not None else default_grid
+                if "block" in form_block:
+                    ref = (source_id, form_block["block"])
+                    if ref not in word_tables:
+                        word_tables[ref] = _docx_table_block(*ref)
+                    native = word_tables[ref]
+            source_section = _word_source_section(original, native) if original is not None else None
+            desired_geometry = _issued_form_geometry(source_section) if source_section is not None else None
+            grid = source_section._sectPr.find(_DOC_GRID) if desired_geometry is not None else default_grid
             desired_layout = (desired_geometry, tuple(sorted(grid.attrib.items())) if grid is not None else None)
             desired_layout = desired_layout if desired_geometry is not None else None
             wants_landscape = (desired_geometry[0] > desired_geometry[1] if desired_geometry is not None
@@ -834,7 +921,7 @@ def _render(role,chapters,target,title,names=None):
             if page_break and kind not in TEXT_BLOCKS and not evidence:
                 d.add_page_break()
             p=_block(d,b,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
-                     original_form=original)
+                     original_form=original,native_form=native)
             previous_break = p if kind == "break" else None
             if kind in {"heading", "p"} and wants_landscape:
                 if kind == "p" and i > 0 and _landscape_table(blocks[i - 1]):

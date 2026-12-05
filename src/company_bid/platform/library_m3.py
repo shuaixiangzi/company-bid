@@ -22,7 +22,7 @@ from ..storage import ArtifactIntegrityError, LocalStore, _sync_directory, diges
 from .db import Conflict, Database, NotFound
 from .pdf_embedded import embedded_files
 from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
-from .uploads import (CHUNK_BYTES, FILE_TYPES, OTHER_FORMATS, TENDER_FORMATS, IncomingFile, LibraryProblem,
+from .uploads import (CHUNK_BYTES, FILE_TYPES, MAIN_TENDER_FORMATS, OTHER_FORMATS, TENDER_FORMATS, IncomingFile, LibraryProblem,
                       detect_type, upload_limit)
 
 
@@ -840,7 +840,7 @@ class Library:
                 raise NotFound()
             if match.error_code is not None:
                 raise LibraryProblem(match.error_code)
-            if match.format not in TENDER_FORMATS:
+            if match.format not in MAIN_TENDER_FORMATS:
                 raise LibraryProblem("embedded_tender_format_unsupported")
             if match.sha256 in supplement_hashes:
                 raise LibraryProblem("embedded_supplement_duplicate")
@@ -876,14 +876,20 @@ class Library:
                 continue
 
     def freeze_for_run(self, connection, actor_id, project_id, tender_input_id, supplement_input_ids=(), *,
-                       tender_attachment_input_ids=(), tender_embedded_files=(), with_archive_cards=False):
+                       tender_attachment_input_ids=(), tender_embedded_files=(), with_archive_cards=False,
+                       pipeline="automatic"):
         project = self.db._project(connection, actor_id, project_id, write=True)
         input_ids = (tender_input_id, *tender_attachment_input_ids, *supplement_input_ids)
         if len(set(input_ids)) != len(input_ids):
             raise Conflict("Repeated project input.")
         tender = self._input(connection, project, tender_input_id, purpose="tender")
+        if tender["format"] not in MAIN_TENDER_FORMATS:
+            raise LibraryProblem("tender_main_format_invalid")
         tender_attachments = [self._input(connection, project, key, purpose="tender")
                               for key in tender_attachment_input_ids]
+        semi_finished = pipeline == "semi_finished_agent"
+        if not semi_finished and any(row["format"] == "xlsx" for row in tender_attachments):
+            raise LibraryProblem("tender_xlsx_requires_semi_finished")
         supplements = [self._input(connection, project, key, purpose="supplement") for key in supplement_input_ids]
         used_hashes = {row["sha256"] for row in (tender, *supplements)}
         for row in tender_attachments:
@@ -901,9 +907,10 @@ class Library:
               v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
             ORDER BY v.material_id
         """).fetchall()
-        manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials)
+        manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials,
+                                  readable_supplement_formats=TENDER_FORMATS if semi_finished else MAIN_TENDER_FORMATS)
         archive_cards = {}
-        if with_archive_cards:
+        if with_archive_cards or semi_finished:
             from .archive_index import archive_documents, archive_overrides, package_hashes
 
             groups, evidence = archive_documents(materials)
@@ -917,7 +924,8 @@ class Library:
             head["revision"], reference["artifact_id"], tuple(materials), (tender, *tender_attachments, *supplements),
         )
 
-    def _manifest(self, project, profile, reference, tender, tender_attachments, supplements, materials):
+    def _manifest(self, project, profile, reference, tender, tender_attachments, supplements, materials, *,
+                  readable_supplement_formats):
         profile_id = "company-profile-" + str(profile["revision"])
         tender_id = "tender-" + tender["input_id"]
         # Freeze the stored identities under the company lock. N0 hashes every
@@ -935,7 +943,8 @@ class Library:
             source_id = "project-supplement-" + supplement["input_id"]
             sources.append(_source(supplement, source_id, supplement["filename"], "manual_input",
                                    self.store.resolve(supplement["path"]), provenance="manual_input"))
-            roles[source_id] = ("project_supplement" if supplement["format"] in TENDER_FORMATS else "provenance_only")
+            roles[source_id] = ("project_supplement" if supplement["format"] in readable_supplement_formats
+                                else "provenance_only")
         selections, attachments = [], []
         current_date = datetime.now(_COMPANY_TIMEZONE).date()
         standalone_image_entries = []
@@ -957,7 +966,7 @@ class Library:
             if facts_summary:
                 source["library_summary"] = facts_summary
             sources.append(source)
-            if not in_period or material["format"] not in TENDER_FORMATS:
+            if not in_period or material["format"] not in {"pdf", "docx"}:
                 roles[source_id] = "provenance_only"
             else:
                 roles[source_id] = "reference_bid" if is_reference else "company_material"
@@ -970,7 +979,7 @@ class Library:
             proof_title = _EXACT_CATEGORY_CAPTIONS.get(
                 material["category"], material.get("group_title") or material["name"]
             )
-            if selection and material["format"] in TENDER_FORMATS:
+            if selection and material["format"] in {"pdf", "docx"}:
                 reason = "超管在资料版本中选定的原件范围"
                 if facts_summary:
                     reason = (reason + " · " + facts_summary)[:290]

@@ -9,6 +9,9 @@ import importlib
 import os
 from pathlib import Path
 
+from docx import Document
+from docx.oxml.ns import qn
+
 from ..evidence import prepare_evidence
 from ..intake import IntakeManifest
 from ..provider import ProviderFailure
@@ -156,7 +159,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     roles = intake["source_roles"]
     source_ids = {s["source_id"]: s for s in intake["sources"]}
     sources = list(source_ids.values())
-    tender, docx, unread_supplements = [], [], []
+    tender, docx, xlsx, unread_supplements = [], [], [], []
     for source in sources:
         guard()
         role = roles[source["source_id"]]
@@ -171,17 +174,40 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
             tender.append(row)
         elif src.suffix.lower() == ".docx":
             docx.append(row)
+        elif src.suffix.lower() == ".xlsx" and role == "tender":
+            xlsx.append(row)
         elif role == "tender":
             raise ProviderFailure("SEMI_FINISHED_TENDER_FORMAT")
         else:
             unread_supplements.append({key: source[key] for key in ("source_id", "title", "sha256")})
-    main = next((row for row in tender if row["role"] == "tender"
+    main = next((row for row in [*tender, *docx] if row["role"] == "tender"
                  and row["source_id"] in intake["project"]["source_refs"]), None)
     if main is None:
-        raise ProviderFailure("SEMI_FINISHED_MAIN_PDF_REQUIRED")
+        raise ProviderFailure("SEMI_FINISHED_MAIN_TENDER_REQUIRED")
+    main_format = Path(main["path"]).suffix.lower()[1:]
+    if main_format == "docx":
+        docx.remove(main)
+        docx.insert(0, main)
     origins = [TenderEmbeddedOrigin.model_validate(item) for item in data.get(ORIGINS_KEY, [])]
     for row in _embedded_tenders(tender, sources, origins, work, guard):
         (tender if Path(row["path"]).suffix == ".pdf" else docx).append(row)
+    # Count the same physical blocks and worksheets that the reading tools expose.
+    docx_blocks = 0
+    main_blocks = 0
+    for row in docx:
+        guard()
+        body = Document(row["path"]).element.body
+        count = len(body.findall(qn("w:p"))) + len(body.findall(qn("w:tbl")))
+        docx_blocks += count
+        if row is main:
+            main_blocks = count
+    sheet_count = 0
+    if xlsx:
+        from ..tender_xlsx import read_workbook
+
+    for row in xlsx:
+        guard()
+        sheet_count += len(read_workbook(Path(row["path"]), materialize=False))
     inventory = [_native_pdf_check(row, guard) for row in tender]
     project_pages_total = sum(row["total_pages"] for row in inventory)
     project_ocr_total = sum(len(row["image_only_pages"]) for row in inventory)
@@ -191,6 +217,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
                         error_code=None):
         if on_progress is not None:
             on_progress(event=event, total_pages=total_pages, page=page,
+                        docx_blocks_total=docx_blocks, xlsx_sheets_total=sheet_count,
                         source_title=ocr_source_title(source) if source else None,
                         project_pages_total=project_pages_total, project_ocr_total=project_ocr_total,
                         ocr_total=project_ocr_total,
@@ -235,8 +262,9 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         verified_path(source_ids[ref], root)
     facts = [{**fact, "status": "verified_company_profile"} for fact in intake["facts"]]
     overlay = verified_cards(data.get("platform_archive_cards", {}), group_rows, image_rows)
-    manifest = {"schema_version": 1, "pdf": main, "pdfs": [row for row in tender if row is not main],
-                "docx": docx, "groups": group_rows, "evidence": image_rows,
+    manifest = {"schema_version": 1, "main_tender": {"format": main_format, "source_id": main["source_id"]},
+                "pdf": main if main_format == "pdf" else None, "pdfs": [row for row in tender if row is not main],
+                "docx": docx, "xlsx": xlsx, "groups": group_rows, "evidence": image_rows,
                 "unread_supplements": unread_supplements,
                 "company": intake["company"], "facts": write_json_binding(work, "facts.private.json", facts),
                 "ocr": write_json_binding(work, "ocr.private.json", [])}
@@ -259,6 +287,11 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         "ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits", "native_text_pages",
         "blank_pages", "pua_symbol_pages", "pua_symbol_count", "unread_native_pages")}
     ocr_summary.update(project_pages_total=project_pages_total, project_ocr_total=project_ocr_total)
+    ocr_summary.update(tender_docx_blocks_total=docx_blocks, tender_xlsx_sheets_total=sheet_count,
+                       main_tender_format=main_format, docx_default_source_id=docx[0]["source_id"] if docx else None,
+                       xlsx_default_source_id=xlsx[0]["source_id"] if xlsx else None)
+    if main_format == "docx":
+        ocr_summary["tender_main_docx_blocks_total"] = main_blocks
     capture = ctx.capture("semi-finished-tender-ocr-summary", {"manifest_sha256": binding["sha256"],
                           "sources": readings, **ocr_summary})
     if scans and capture["status"] != "captured":

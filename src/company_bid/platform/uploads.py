@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import struct
@@ -12,16 +13,15 @@ import zlib
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 from lxml import etree
 from PIL import Image
 from pypdf import PdfReader
-from python_multipart import MultipartParser
-from python_multipart.exceptions import MultipartParseError
-from python_multipart.multipart import parse_options_header
-from starlette.concurrency import run_in_threadpool
-from starlette.requests import ClientDisconnect, Request
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
 
 
 CHUNK_BYTES = 1024 * 1024
@@ -39,7 +39,8 @@ FILE_TYPES = {
     "png": (".png", "image/png"),
     "jpeg": (".jpg", "image/jpeg"),
 }
-TENDER_FORMATS = frozenset({"pdf", "docx"})
+MAIN_TENDER_FORMATS = frozenset({"pdf", "docx"})
+TENDER_FORMATS = MAIN_TENDER_FORMATS | {"xlsx"}
 OTHER_FORMATS = frozenset(FILE_TYPES)
 
 _ERRORS = {
@@ -55,16 +56,18 @@ _ERRORS = {
     "upload_legacy_office": (422, "旧版二进制 Office 文件须另存为 DOCX、XLSX 或 PDF 后上传。"),
     "upload_archive_unsafe": (422, "文件内部压缩结构异常。请从 Office 重新另存为 DOCX、XLSX 或 PDF 后上传。"),
     "upload_extension_mismatch": (422, "扩展名与文件实际格式不符。请用原应用按实际格式另存后上传。"),
-    "upload_unsupported_format": (422, "文件格式不受支持。招标原件请转换为 PDF 或 DOCX，补充资料可使用 XLSX、PNG 或 JPEG。"),
+    "upload_unsupported_format": (422, "招标原件支持 PDF、DOCX 和 XLSX。项目补充资料还可使用 PNG 或 JPEG。"),
     "upload_corrupted": (422, "文件结构损坏或无法读取。请在原应用打开并重新导出后上传。"),
     "project_input_in_use": (409, "该原件已被生成版本冻结，须保留以供回查。"),
     "tender_attachment_duplicate": (409, "所选招标附件与另一份已选文件内容相同，请取消重复文件的勾选。"),
     "tender_pdf_required": (422, "仅支持查看招标 PDF 的扫描页构成。"),
+    "tender_main_format_invalid": (422, "XLSX 表格仅可作为招标附件，请先选定 PDF 或 DOCX 为招标主件。"),
+    "tender_xlsx_requires_semi_finished": (422, "官方 XLSX 招标附件须在「投标文件初稿」模式中读取。"),
     "tender_ocr_probe_failed": (409, "未能核对扫描页及其读取缓存，请检查受控存储。"),
     "embedded_inventory_invalid": (422, "PDF 内嵌附件的目录或文件流不完整，无法可靠盘点。请向招标人核对原件。"),
     "embedded_inventory_limit": (413, "PDF 内嵌附件的数量或解包体积超过处理上限。请索取独立原件。"),
     "embedded_inventory_unsupported_encoding": (422, "PDF 内嵌附件的文件流编码无法可靠解包。请索取独立原件。"),
-    "embedded_tender_format_unsupported": (422, "只有经文件校验的 PDF、DOCX 内嵌附件可以作为招标来源。"),
+    "embedded_tender_format_unsupported": (422, "可直接选择 PDF、DOCX 内嵌附件。内嵌 XLSX 请下载后上传到招标原件区，再勾选为招标附件。"),
     "embedded_supplement_duplicate": (409, "内嵌招标附件与已选投标人补充资料字节相同，请核对来源用途。"),
     "source_integrity_failed": (409, "原件与登记的大小或 SHA-256 不一致。请核对受控存储。"),
     "material_selection_invalid": (422, "选页或裁剪范围不属于原件。请核对物理页码或 DOCX 嵌图。"),
@@ -108,6 +111,12 @@ def safe_filename(value: str) -> str:
 @asynccontextmanager
 async def stream_upload(request: Request, temporary_root: Path, *,
                         fields: frozenset[str], max_bytes: int):
+    from python_multipart import MultipartParser
+    from python_multipart.exceptions import MultipartParseError
+    from python_multipart.multipart import parse_options_header
+    from starlette.concurrency import run_in_threadpool
+    from starlette.requests import ClientDisconnect
+
     media, parameters = parse_options_header(request.headers.get("content-type"))
     boundary = parameters.get(b"boundary", b"")
     if (media != b"multipart/form-data" or not 1 <= len(boundary) <= 70
@@ -262,9 +271,13 @@ def _xml(archive: zipfile.ZipFile, part: str):
     return root
 
 
-def _zip_structure(path: Path) -> None:
+def _office_stream(source):
+    return io.BytesIO(source) if isinstance(source, bytes) else Path(source).open("rb")
+
+
+def _zip_structure(source) -> None:
     # Inspect the non-ZIP64 directory trailer before allocating member objects.
-    with path.open("rb") as stream:
+    with _office_stream(source) as stream:
         size = stream.seek(0, os.SEEK_END)
         stream.seek(max(0, size - 65_557))
         tail = stream.read()
@@ -279,7 +292,7 @@ def _zip_structure(path: Path) -> None:
             or directory_size > 8 * CHUNK_BYTES or len(tail) - index != 22 + comment
             or offset + directory_size != eocd):
         raise LibraryProblem("upload_archive_unsafe")
-    with path.open("rb") as stream:
+    with _office_stream(source) as stream:
         stream.seek(offset)
         for _ in range(count):
             header = stream.read(46)
@@ -292,10 +305,12 @@ def _zip_structure(path: Path) -> None:
             raise LibraryProblem("upload_archive_unsafe")
 
 
-def _office_type(path: Path) -> str:
+@contextmanager
+def _office_archive(source):
+    """Open only an Office package whose directory, root and main part passed validation."""
     try:
-        _zip_structure(path)
-        with zipfile.ZipFile(path) as archive:
+        _zip_structure(source)
+        with _office_stream(source) as package, zipfile.ZipFile(package) as archive:
             names = {}
             expanded = compressed = 0
             for member in archive.infolist():
@@ -368,10 +383,19 @@ def _office_type(path: Path) -> str:
                     if parent is not None:
                         while element.getprevious() is not None:
                             del parent[0]
-            return kind
+            yield kind, archive
     except (LookupError, OSError, RuntimeError, StopIteration, EOFError, zlib.error,
             etree.XMLSyntaxError, zipfile.BadZipFile) as exc:
         raise LibraryProblem("upload_corrupted") from exc
+
+
+def _office_type(path: Path) -> str:
+    with _office_archive(path) as (kind, archive):
+        if kind == "xlsx":
+            from ..tender_xlsx import _parse_archive
+
+            _parse_archive(archive, materialize=False)
+        return kind
 
 
 def detect_type(incoming: IncomingFile, allowed: frozenset[str]) -> str:

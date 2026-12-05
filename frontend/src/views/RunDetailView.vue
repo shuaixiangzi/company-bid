@@ -97,6 +97,24 @@ const semiStageMeta = [
   { id: 5, code: '05 · 不可变归档', name: '两件套原子发布' },
 ];
 
+const nativeTenderProgress = computed(() => {
+  const counts = semiProgress.value?.counts;
+  const docxTotal = counts?.tender_docx_blocks_total ?? 0;
+  const mainDocxTotal = counts?.tender_main_docx_blocks_total ?? 0;
+  const onlyMainDocx = mainDocxTotal > 0 && mainDocxTotal === docxTotal;
+  const formats = [
+    { label: onlyMainDocx ? 'DOCX 主件已核读' : 'DOCX 已核读', read: counts?.tender_docx_blocks_read ?? 0, total: docxTotal, unit: '块' },
+    { label: 'XLSX 已核读', read: counts?.tender_xlsx_sheets_read ?? 0, total: counts?.tender_xlsx_sheets_total ?? 0, unit: '张工作表' },
+  ];
+  const progress = formats.filter(({ read, total }) => read > 0 || total > 0).map(({ label, read, total, unit }) => ({
+    label, value: total > 0 ? `${read}/${total}` : `${read}`, unit,
+  }));
+  if (mainDocxTotal > 0 && !onlyMainDocx) {
+    progress.unshift({ label: 'DOCX 主件', value: String(mainDocxTotal), unit: '块' });
+  }
+  return progress;
+});
+
 const semiSteps = computed(() => {
   const status = run.value?.status;
   const stage = semiProgress.value?.stage ?? (status === 'queued' ? 1 : status === 'succeeded' ? 5 : 1);
@@ -115,9 +133,12 @@ const semiSteps = computed(() => {
     let hint = '';
     if (c) {
       if (step.id === 1) {
-        if (c.ocr_total > 0 && c.ocr_done < c.ocr_total) hint = `扫描页识别 ${c.ocr_done}/${c.ocr_total}`;
-        else if (c.tender_pages_read > 0) hint = `已核读 ${c.tender_pages_read} 页`;
-        else if (c.tender_pages_total > 0) hint = `招标文件共 ${c.tender_pages_total} 页`;
+        let pdfHint = '';
+        if (c.ocr_total > 0 && c.ocr_done < c.ocr_total) pdfHint = `扫描页识别 ${c.ocr_done}/${c.ocr_total}`;
+        else if (c.tender_pages_read > 0) pdfHint = `PDF 已核读 ${c.tender_pages_read} 页`;
+        else if (c.tender_pages_total > 0) pdfHint = `PDF 共 ${c.tender_pages_total} 页`;
+        hint = [pdfHint, ...nativeTenderProgress.value.map(({ label, value, unit }) => `${label} ${value} ${unit}`)]
+          .filter(Boolean).join(' · ');
       } else if (step.id === 2 && c.company_searches > 0) {
         hint = `已检索 ${c.company_searches} 次`;
       } else if (step.id === 3 && (c.bid_chapters > 0 || c.issues_chapters > 0)) {
@@ -147,7 +168,10 @@ const semiProgressPercent = computed(() => {
   if (c) {
     if (stage === 1) {
       if (c.ocr_total > 0) sub = Math.min(18, Math.round((c.ocr_done / c.ocr_total) * 18));
-      else if (c.tender_pages_read > 0) sub = Math.min(18, 6 + Math.min(12, c.tender_pages_read));
+      else {
+        const read = c.tender_pages_read + (c.tender_docx_blocks_read ?? 0) + (c.tender_xlsx_sheets_read ?? 0);
+        if (read > 0) sub = Math.min(18, 6 + read);
+      }
     } else if (stage === 2) {
       sub = Math.min(18, 6 + c.company_searches * 2);
     } else if (stage === 3) {
@@ -954,7 +978,7 @@ onBeforeUnmount(stopPolling);
             </div>
             <div class="live-pill-row">
               <span v-if="semiProgress.counts.tender_pages_total > 0" class="live-pill">
-                招标文件 <strong>{{ semiProgress.counts.tender_pages_total }}</strong> 页
+                PDF 原件 <strong>{{ semiProgress.counts.tender_pages_total }}</strong> 页
               </span>
               <span v-if="semiProgress.counts.ocr_total > 0" class="live-pill">
                 扫描页识别 <strong>{{ semiProgress.counts.ocr_done }}/{{ semiProgress.counts.ocr_total }}</strong>
@@ -964,7 +988,10 @@ onBeforeUnmount(stopPolling);
                 {{ semiProgress.ocr_source_title }} · 物理第 {{ semiProgress.ocr_page }} 页
               </span>
               <span v-if="semiProgress.counts.tender_pages_read > 0" class="live-pill">
-                已核读招标 <strong>{{ semiProgress.counts.tender_pages_read }}</strong> 页
+                PDF 已核读 <strong>{{ semiProgress.counts.tender_pages_read }}</strong> 页
+              </span>
+              <span v-for="{ label, value, unit } in nativeTenderProgress" :key="label" class="live-pill">
+                {{ label }} <strong>{{ value }}</strong> {{ unit }}
               </span>
               <span v-if="semiProgress.counts.company_searches > 0" class="live-pill">
                 档案检索 <strong>{{ semiProgress.counts.company_searches }}</strong> 次
@@ -1271,6 +1298,10 @@ onBeforeUnmount(stopPolling);
             <span>耗时 <strong class="mono" style="color: var(--hero-ink)">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</strong></span>
             <span>·</span>
             <span>轻护栏 <strong style="color: var(--hero-ink)">{{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '已通过' }}</strong></span>
+            <template v-for="{ label, value, unit } in nativeTenderProgress" :key="label">
+              <span>·</span>
+              <span>{{ label }} <strong class="mono" style="color: var(--hero-ink)">{{ value }}</strong> {{ unit }}</span>
+            </template>
             <template v-if="isSuperadmin">
               <span>·</span>
               <span>估算费用 <strong class="mono" style="color: var(--hero-ink)">{{ costLabel }}</strong></span>

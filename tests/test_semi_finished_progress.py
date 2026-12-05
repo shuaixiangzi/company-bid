@@ -129,3 +129,50 @@ def test_live_tool_events_advance_stages_and_never_leak_queries_or_text(tmp_path
     failed = read_live_progress(tmp_path, run_id, snap, status="failed")
     assert failed["refresh_error_reason"] == "wps_timeout"
     assert "WPS 刷域未通过" in failed["detail"]
+
+
+def test_office_progress_counts_successful_unique_blocks_and_worksheets(tmp_path):
+    run_id, attempt_id = "e" * 32, "f" * 32
+    work_id = digest([run_id, attempt_id])[:24]
+    snap = _snapshot(run_id, attempt_id)
+    primary = "tender-main"
+    hidden_sheet_name = "PRIVATE_SHEET"
+    write_milestone(tmp_path, run_id, stage=1, work_id=work_id, phase="sdk_running", detail="已清点招标原件",
+                    docx_default_source_id=primary, xlsx_default_source_id="book-one",
+                    counts={"tender_docx_blocks_total": 7, "tender_main_docx_blocks_total": 4,
+                            "tender_xlsx_sheets_total": 3})
+    draft_dir = tmp_path / "dsh" / work_id / "draft"
+    draft_dir.mkdir(parents=True)
+    events = [
+        ("bid_tender_docx", {"source_id": primary}, True),
+        ("bid_tender_docx", {"block": 1}, True),
+        ("bid_tender_docx", {"source_id": primary, "block": 1, "rows_offset": 4}, True),
+        ("bid_tender_docx", {"source_id": "tender-docx-extra", "block": 1}, True),
+        ("bid_tender_docx", {"source_id": primary, "block": 4}, False),
+        ("bid_tender_docx", {"source_id": primary, "block": True}, True),
+        ("bid_tender_xlsx", {"source_id": "book-one"}, True),
+        ("bid_tender_xlsx", {"sheet": hidden_sheet_name}, True),
+        ("bid_tender_xlsx", {"source_id": "book-one", "sheet": hidden_sheet_name, "rows_offset": 20}, True),
+        ("bid_tender_xlsx", {"source_id": "book-two", "sheet": hidden_sheet_name}, True),
+        ("bid_tender_xlsx", {"source_id": "book-two", "sheet": "missing"}, False),
+    ]
+    (draft_dir / "tool-events.private.jsonl").write_text("\n".join(
+        json.dumps({"tool": name, "arguments": args, "ok": ok}) for name, args, ok in events
+    ), encoding="utf-8")
+
+    live = read_live_progress(tmp_path, run_id, snap, status="running")
+    assert live["counts"]["tender_pages_total"] == 0
+    assert live["counts"]["tender_docx_blocks_read"] == 2
+    assert live["counts"]["tender_docx_blocks_total"] == 7
+    assert live["counts"]["tender_main_docx_blocks_total"] == 4
+    assert live["counts"]["tender_xlsx_sheets_read"] == 2
+    assert live["counts"]["tender_xlsx_sheets_total"] == 3
+    assert "已核读 XLSX 招标附件 2 张工作表" in live["detail"]
+    assert hidden_sheet_name not in json.dumps(live)
+    assert primary not in json.dumps(live)
+
+    write_milestone(tmp_path, run_id, stage=5, phase="completed", detail="已发布",
+                    counts={"tender_docx_blocks_read": 7, "tender_xlsx_sheets_read": 3})
+    done = read_live_progress(tmp_path, run_id, snap, status="succeeded")
+    assert done["counts"]["tender_docx_blocks_read"] == 7
+    assert done["counts"]["tender_xlsx_sheets_read"] == 3

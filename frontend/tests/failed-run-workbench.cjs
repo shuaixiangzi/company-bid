@@ -14,6 +14,7 @@ const projects = [
   { name: '制作中项目', latest_run_id: 'working', latest_run_status: 'running' },
   { name: '历史交付', latest_run_id: 'failed', latest_run_status: 'failed', latest_published_run_id: 'old', has_published_release: true },
   { name: '首次制作失败', latest_run_id: 'preflight', latest_run_status: 'failed' },
+  { name: '仅上传 XLSX', has_tender_input: true, has_main_tender_input: false, main_tender_format: null },
 ].map((project, i) => ({ project_id: String(i), owner_user_id: 'owner', revision: 1,
   updated_at: '2020-01-01T00:00:00Z', last_active_at: active, ...project }));
 const counts = { tender_pages_total: 110, ocr_total: 37, ocr_done: 10, ocr_cache_hits: 0,
@@ -60,12 +61,13 @@ async function main() {
     await page.goto(origin + '/app/projects');
     await page.getByRole('columnheader', { name: '最近活动' }).waitFor();
     const rows = page.locator('tbody tr');
-    for (const [i, badge] of ['待上传招标原件', '已上传 · 待开始制作', '主件格式受限（需 PDF）', '已上传 · 待选择主件'].entries()) {
+    for (const [i, badge] of ['待上传招标原件', '已上传 · 待开始制作', '已上传 · 待开始制作', '已上传 · 待选择主件'].entries()) {
       await rows.nth(i).getByText(badge, { exact: true }).waitFor();
     }
+    await rows.nth(7).getByText('待上传 PDF/DOCX 主件', { exact: true }).waitFor();
     await rows.nth(4).getByRole('link', { name: '查看制作进度' }).waitFor();
     assert.equal(await rows.nth(4).getByRole('link', { name: '最新交付' }).count(), 0);
-    assert.equal(await rows.last().getByRole('link', { name: '最新交付' }).count(), 0);
+    assert.equal(await rows.nth(6).getByRole('link', { name: '最新交付' }).count(), 0);
     assert.match(await rows.nth(5).getByRole('link', { name: '最新交付' }).getAttribute('href'), /\/old$/);
     await rows.nth(5).getByRole('link', { name: '查看失败详情' }).click();
     const banner = page.locator('.banner-danger');
@@ -75,7 +77,7 @@ async function main() {
     assert.match(await banner.innerText(), /附件一.pdf.*物理第 10 页/);
     await page.getByText(/已记录护栏退回 1 轮 · 装配异常 2 次/).waitFor();
     await page.goBack();
-    await rows.last().getByRole('link', { name: '查看失败详情' }).click();
+    await rows.nth(6).getByRole('link', { name: '查看失败详情' }).click();
     await banner.getByText(/请用安装 WPS 的账号，在普通权限 PowerShell 中重启服务/).waitFor();
     assert.match(await banner.innerText(), /已结算估算）US\$ 0/);
     assert.deepEqual(errors, []);

@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from decimal import Decimal
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import socket
@@ -186,6 +187,53 @@ def _http_v3_origin(case, monkeypatch, tmp_path):
     ]
     assert _validated_call(case, origin, calls[-1])["error_code"] == "MATERIAL_OCR_TABLE_INVALID"
     return annex_pdf, annex, origin, calls
+
+
+def test_http_docx_main_discovers_v3_recovery_for_paid_pdf_attachment(recovery_http, monkeypatch):
+    from docx import Document
+
+    case = recovery_http
+    annex = case.input
+    case.responses.extend(["原扫描页需求说明", _P10_LAYOUT])
+    with _historic_layout(monkeypatch, 3):
+        first = _http_start(case)
+        assert first.status_code == 201, first.text
+        origin = first.json()["run_id"]
+        assert _execute(case, origin)["error_code"] == _OCR_FAILED
+    old_ref, old_calls, old_cache = case.db.state_ref(origin), _ledger(case, origin), _cache(case)
+    assert len(old_calls) == len(case.calls) == 2 and not case.responses
+    assert _validated_call(case, origin, old_calls[1])["error_code"] == "MATERIAL_OCR_TABLE_INVALID"
+
+    main = Document()
+    main.add_heading("安全服务询比采购文件", 1)
+    main.add_paragraph("请结合官方招标附件核对报价范围并提交响应文件。")
+    buffer = BytesIO()
+    main.save(buffer)
+    case.input = _http_upload(case.owner, case.project, "主件.docx", buffer.getvalue())
+    frozen = _deterministic_sdk(monkeypatch)
+    case.responses.append("扫描附件第三页仅首次购买")
+
+    admitted = _http_start(case, annex)
+    assert admitted.status_code == 201, admitted.text
+    run_id = admitted.json()["run_id"]
+    snapshot = case.engine.store.read_json(case.db.state_ref(run_id))
+    assert snapshot["execution_config"][CONFIG_KEY] == {"origin_run_id": origin, "source_sha256": annex["sha256"]}
+    detail = _execute(case, run_id)
+    assert detail["status"] == "succeeded", detail
+
+    [new_call] = _ledger(case, run_id)
+    request = case.engine.store.read_json(_capture_ref(case, run_id, "request-" + new_call["call_id"]))
+    assert (request["identity"]["source_sha256"], request["identity"]["page"]) == (annex["sha256"], 3)
+    assert len(case.calls) == 3 and not case.responses
+    [(frozen_run, transcript)] = frozen
+    assert frozen_run == run_id
+    assert [(row["source_sha256"], row["page"]) for row in transcript] == [(annex["sha256"], page) for page in (1, 2, 3)]
+    assert [table["caption"] for table in transcript[1]["tables"]] == ["工程名称：待报价项目", "采购数量明细"]
+    assert [row["response_sha256"] for row in transcript[:2]] == [
+        _response_capture(case, origin, call)["raw_received_sha256"] for call in old_calls
+    ]
+    assert case.db.state_ref(origin) == old_ref and _ledger(case, origin) == old_calls
+    assert {path: path.read_bytes() for path in old_cache} == old_cache
 
 
 @pytest.mark.parametrize("scanned_project", [2], indirect=True)

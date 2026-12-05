@@ -95,12 +95,12 @@ def runner_fingerprint() -> str:
     source = Path(__file__).resolve().parent
     paths = [source / name for name in (
         "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py",
-        "pdf_embedded.py", "tender_embedded_intake.py", "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py")]
+        "pdf_embedded.py", "tender_embedded_intake.py", "uploads.py", "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py")]
     paths.extend(root / name for name in (
         "server.py", "draft.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
         "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "runner/run_sdk.py",
         "runner/verify-wire.mjs", "runner/budget-v3.mjs", "runner/settled-usage.mjs", "runner/settle-platform.mjs"))
-    paths.extend(source.parent / name for name in ("rendering.py", "intake.py", "evidence.py",
+    paths.extend(source.parent / name for name in ("rendering.py", "intake.py", "evidence.py", "tender_xlsx.py",
                                                    "material_deepseek_ocr.py", "material_ocr_quality.py"))
     return digest([[path.name, _hash(path)] for path in paths])
 
@@ -314,7 +314,7 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     return summary
 
 
-def _official_release(output: Path, manifest_sha256: str, *, backend: str):
+def _official_release(output: Path, manifest_sha256: str, *, backend: str, refresh_offline=False):
     releases = output / "releases"
     directories = [path for path in releases.iterdir() if path.is_dir() and _RELEASE.fullmatch(path.name)]
     if not directories:
@@ -357,7 +357,7 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str):
         raise ProviderFailure("SEMI_FINISHED_RELEASE_INVALID")
     original = receipt["files"][_DOCUMENTS["bid_docx"][1]]
     delivery = {"status": "offline_original", "source_sha256": original, "delivered_sha256": original}
-    if backend == "deepseek":
+    if backend == "deepseek" or refresh_offline:
         preview = _harness_module("preview")
         try:
             refreshed, certificate = preview.certify_delivery(output, release.name)
@@ -428,12 +428,20 @@ def run_semi_finished(ctx, data) -> dict:
 
     work_id = work.name
     def _on_ocr_progress(*, event, source_title, page, project_pages_total, project_ocr_total, ocr_done,
-                         ocr_total, ocr_live, ocr_cached, **_source_progress):
+                         ocr_total, ocr_live, ocr_cached, docx_blocks_total=0, xlsx_sheets_total=0, **_source_progress):
         counts = {"tender_pages_total": project_pages_total, "project_ocr_total": project_ocr_total,
+                  "tender_docx_blocks_total": docx_blocks_total, "tender_xlsx_sheets_total": xlsx_sheets_total,
                   "ocr_done": ocr_done, "ocr_total": ocr_total, "ocr_cache_hits": ocr_cached}
         if event == "project_open":
+            inventory = []
+            if project_pages_total:
+                inventory.append(f"PDF 共 {project_pages_total} 页，其中 {project_ocr_total} 页需扫描识别")
+            if docx_blocks_total:
+                inventory.append(f"DOCX 共 {docx_blocks_total} 块")
+            if xlsx_sheets_total:
+                inventory.append(f"XLSX 共 {xlsx_sheets_total} 张工作表")
             write_milestone(store.root, ctx.run_id, stage=1, work_id=work_id, phase="freezing",
-                            detail=f"已清点招标 PDF 共 {project_pages_total} 页，其中 {project_ocr_total} 页需扫描识别。",
+                            detail="已清点招标原件。" + "，".join(inventory) + "。",
                             counts=counts, record_event=True)
         elif event in {"ocr_page_start", "ocr_page_done", "ocr_page_failed"}:
             status = {"ocr_page_start": "正在识别", "ocr_page_done": "已识别", "ocr_page_failed": "读取失败"}[event]
@@ -458,10 +466,19 @@ def run_semi_finished(ctx, data) -> dict:
                     f"扫描页已识别 {scan_total} 页，空白 {ocr['blank_pages']} 页")
         if ocr["unread_native_pages"]:
             coverage += f"，未取得可用文字 {ocr['unread_native_pages']} 页"
+        native_counts = {key: ocr.get(key, 0) for key in ("tender_docx_blocks_total", "tender_xlsx_sheets_total")}
+        if "tender_main_docx_blocks_total" in ocr:
+            native_counts["tender_main_docx_blocks_total"] = ocr["tender_main_docx_blocks_total"]
+        parts = [f"招标 PDF 共 {ocr['project_pages_total']} 页。{coverage}"] if ocr["project_pages_total"] else []
+        if native_counts["tender_docx_blocks_total"]:
+            parts.append(f"DOCX 共 {native_counts['tender_docx_blocks_total']} 块")
+        if native_counts["tender_xlsx_sheets_total"]:
+            parts.append(f"官方 XLSX 共 {native_counts['tender_xlsx_sheets_total']} 张工作表")
         write_milestone(
             store.root, ctx.run_id, stage=1, work_id=work_id, phase="sdk_running",
-            detail=f"招标 PDF 共 {ocr['project_pages_total']} 页。{coverage}。正在逐页核对招标要求…",
-            counts={"tender_pages_total": ocr["project_pages_total"], "ocr_done": scan_total,
+            detail="。".join(parts + ["正在核对招标要求…"]),
+            docx_default_source_id=ocr.get("docx_default_source_id"), xlsx_default_source_id=ocr.get("xlsx_default_source_id"),
+            counts={**native_counts, "tender_pages_total": ocr["project_pages_total"], "ocr_done": scan_total,
                     "project_ocr_total": ocr["project_ocr_total"], "ocr_total": ocr["project_ocr_total"],
                     "ocr_cache_hits": ocr["ocr_cache_hits"] + ocr["simulated_ocr_cache_hits"]},
         )
@@ -492,7 +509,10 @@ def run_semi_finished(ctx, data) -> dict:
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
             detail="内容编写与发稿检查已完成，正在导出最终 Word 文件…",
         )
-        version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend)
+        if backend == "offline" and ocr.get("main_tender_format") == "docx":
+            version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend, refresh_offline=True)
+        else:
+            version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend)
     except RefreshFailure as exc:
         write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
                         detail="WPS 刷域未通过，未发布 Word 文件。", refresh_error_reason=exc.reason)
@@ -503,6 +523,8 @@ def run_semi_finished(ctx, data) -> dict:
     write_milestone(
         store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed",
         detail="两份 Word 文件已生成并校验完成。",
+        counts=({"tender_docx_blocks_read": native_counts["tender_docx_blocks_total"],
+                 "tender_xlsx_sheets_read": native_counts["tender_xlsx_sheets_total"]} if backend == "offline" else None),
     )
     stats = {"backend": backend, "version": version, "guardrail_status": "passed", "bid_delivery": delivery,
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
@@ -542,14 +564,33 @@ def _offline_draft(harness, manifest, output, title):
     write("bid", "cover", 1, [{"type": "title", "text": "投标文件"},
           {"type": "title", "text": title}, para("投标人：" + company + "（盖单位章）"),
           para("法定代表人或委托代理人：________（签字）"), para("____年__月__日")])
-    write("bid", "toc", 2, [{**heading("目录"), "page_break_before": True}, {"type": "toc"}])
+    toc = [{**heading("目录"), "page_break_before": True}, {"type": "toc"}]
+    review_items = []
+    if sources.main_tender["format"] == "docx":
+        for scope, assessment in guardrail._evaluation_sources(sources).items():
+            navigation = [["评审项目", "本稿对应位置与页码"]]
+            positions = []
+            for (source_id, unit), locations in assessment["sources"].items():
+                original = (sources.docx_rows | sources.pdf_rows | sources.xlsx_rows)[source_id]
+                label = {"pages": "页", "blocks": "块", "cells": "单元格"}[unit]
+                positions.append(original["title"] + " · " + label + " " +
+                                 "、".join(str(n) for n in sorted(locations)))
+            for name in assessment["items"].values():
+                anchor = f"review_item_{len(review_items) + 1}"
+                navigation.append([name, f"[[link:{anchor}|{name}]]（第 [[page:{anchor}]] 页）"])
+                review_items.append({**heading(name), "level": 2, "anchor": anchor})
+                review_items.append(para("评审原表：" + "；".join(positions) +
+                                         "。【待办-P2：逐项核对本项证明和响应材料】"))
+            toc.extend([heading(scope + "评审索引表"), {"type": "table", "rows": navigation}])
+    write("bid", "toc", 2, toc)
     write("bid", "business", 3, [{**heading("商务响应"), "page_break_before": True},
           para("本次使用平台离线草拟。请对照冻结的采购原件逐条核定资格、指定格式及签章位置。"),
-          para("采购原件：" + sources.pdf_row["title"]),
+          para("采购原件：" + sources.main_row["title"]),
           *[para(("项目补充文件：" if row.get("role") == "project_supplement" else "采购随附文件：") + row["title"])
-            for key, row in sources.pdf_rows.items() if key != sources.pdf_row["source_id"]],
+            for key, row in sources.pdf_rows.items() if key != sources.main_row["source_id"]],
           para("项目名称：" + title),
-          para("投标人：" + company), para("投标报价：【待办-P1：填写报价】　大小写金额及分项合计须一致。")])
+          para("投标人：" + company), para("投标报价：【待办-P1：填写报价】　大小写金额及分项合计须一致。"),
+          *review_items])
     facts = [row for row in sources.facts if row["fact_id"] in {
         "profile-company_name", "profile-legal_representative", "profile-registered_address",
         "profile-unified_social_credit_code", "profile-established_date",
@@ -559,12 +600,30 @@ def _offline_draft(harness, manifest, output, title):
     write("bid", "company", 4, [heading("公司基本情况"),
           *[para(row["label"] + "：" + row["value"]) for row in facts], *evidence])
     official = [heading("随附表式核对")]
-    for sid, row in sources.docx_rows.items():
-        if row.get("role") != "project_supplement":
-            official.append(para(row["title"]))
-            for block in sources.docx_blocks[sid]:
-                if block["type"] == "table" and block["rows"]:
-                    official.append({"type": "table", **{k: block[k] for k in ("rows", "widths", "merges")}})
+    if sources.main_tender["format"] == "docx":
+        for sid, block in guardrail.word_response_tables(sources):
+            official.append(para(f"{sources.docx_rows[sid]['title']} · 块 {block}"))
+            official.append({"type": "source_table", "source_id": sid, "block": block})
+    else:
+        for sid, row in sources.docx_rows.items():
+            if row.get("role") != "project_supplement":
+                official.append(para(row["title"]))
+                for block in sources.docx_blocks[sid]:
+                    if block["type"] == "table" and block["rows"]:
+                        official.append({"type": "table", **{k: block[k] for k in ("rows", "widths", "merges")}})
+    for sid, sheets in sources.xlsx_sheets.items():
+        for sheet in sheets:
+            official.append(para(f"官方招标附件《{sources.xlsx_rows[sid]['title']}》 · {sheet['name']}"))
+            for kind, value, coordinate, display in guardrail.xlsx_commercial_terms(sheet):
+                if value[0] == "rate":
+                    kind = "最高投标折扣率"
+                    display = f"{display}（{value[1]}）"
+                official.append(para(f"{kind}：{display}（{coordinate}）"))
+            uncached = [cell["coordinate"] for row in sheet["rows"] for cell in row["cells"]
+                        if cell.get("formula_cache_status") == "missing"]
+            if uncached:
+                official.append(para(f"【待办-P1：核对 {len(uncached)} 个无缓存值的原表公式】 "
+                                     + "、".join(uncached[:8])))
     if len(official) > 1:
         write("bid", "forms", 5, official)
     write("bid", "technical", 6, [heading("技术方案"), para("【待办-P1：技术正文待编】")])

@@ -186,7 +186,7 @@ def _project_view(row: dict) -> dict:
     return _public_fields(
         row, "project_id", "owner_user_id", "name", "status", "revision", "created_at", "updated_at",
         "latest_run_id", "latest_run_status", "latest_run_pipeline", "latest_published_run_id", "has_published_release",
-        "has_active_run", "last_active_at", "has_tender_input", "main_tender_format",
+        "has_active_run", "last_active_at", "has_tender_input", "has_main_tender_input", "main_tender_format",
     )
 
 
@@ -530,12 +530,10 @@ def create_app(
                                                 body.tender_input_id, body.supplement_input_ids,
                                                 tender_attachment_input_ids=body.tender_attachment_input_ids,
                                                 tender_embedded_files=body.tender_embedded_files,
-                                                with_archive_cards=body.pipeline == "semi_finished_agent")
+                                                pipeline=body.pipeline)
                 origin = (db._run(connection, project_id, body.reuse_model_responses_from_run_id)
                           if body.reuse_model_responses_from_run_id else None)
                 initial = frozen.initial_input
-                if body.pipeline == "semi_finished_agent" and frozen.input_rows[0]["format"] != "pdf":
-                    raise HTTPException(422, "SEMI_FINISHED_MAIN_PDF_REQUIRED")
                 if body.project_decisions is not None:
                     if body.project_decisions.tender_sha256 != frozen.input_rows[0]["sha256"]:
                         raise Conflict("Project decisions are bound to another tender.")

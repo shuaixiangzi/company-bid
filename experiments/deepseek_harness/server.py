@@ -51,7 +51,8 @@ def run(manifest, output, mode="semi-finished"):
                 except Exception as exc:
                     # Do not disclose host paths in tool output.
                     message=str(exc)
-                    known_error = type(exc) in (ValueError, KeyError, IndexError, TypeError, draft.GuardrailRejected)
+                    known_error = type(exc) in (ValueError, KeyError, IndexError, TypeError, knowledge.EvidenceError,
+                                                draft.GuardrailRejected)
                     safe=known_error and not any(x in message for x in (":\\",":/","Traceback"))
                     result={"isError":True,"content":[{"type":"text","text":message if safe else type(exc).__name__}]}
                     if name == "draft_publish":

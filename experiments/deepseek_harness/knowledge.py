@@ -51,15 +51,18 @@ def _enum(*values):
 def tool_specs() -> list[dict]:
     image_note = "当前会话发送图片块。" if _images_enabled() else "当前模型连接使用文本证据，image 返回文字入口和可用文字。"
     definitions = [
-        ("bid_sources_list", "分页枚举冻结目录。tender 列 PDF 和官方随附 DOCX；company 列公司原件组及原件页数，不依赖检索命中。",
+        ("bid_sources_list", "分页枚举冻结目录。tender 列 PDF、DOCX 和 XLSX 及其来源角色；company 列公司原件组及原件页数。",
          {"scope": _enum("all", "tender", "company"), **_PAGING}, ()),
-        ("bid_tender_search", "搜索招标 PDF 原生文字、官方 OCR 转录及内嵌 DOCX 原文，返回物理页/块和短摘录。可用原词或空格分隔多个词。",
-         {"query": _STRING, "scope": _enum("all", "pdf", "docx"), **_PAGING}, ("query",)),
+        ("bid_tender_search", "搜索 PDF 原生文字/OCR、DOCX 块及 XLSX 单元格。结果标明来源角色、物理页、块或工作表和单元格。可用空格分隔多个词。",
+         {"query": _STRING, "scope": _enum("all", "pdf", "docx", "xlsx"), **_PAGING}, ("query",)),
         ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
          {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
           "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
-        ("bid_tender_docx", "查看官方随附 DOCX 的原序块和原生表。block 从 1 起；行列编号从 0 起。省略 source_id 默认首份 DOCX。",
+        ("bid_tender_docx", "查看 DOCX 正文原序块及可填表槽。block 从 1 起，行列坐标从 0 起。默认取 DOCX 主件或首份 DOCX。",
          {"source_id": _STRING, "block": _POS, "rows_offset": _INT, **_PAGING}, ()),
+        ("bid_tender_xlsx", "查看 XLSX 工作表目录或按行列分页读取原生坐标、合并范围、缓存显示值和公式原文。没有缓存时不计算。传 cell 可单读某个长单元格。",
+         {"source_id": _STRING, "sheet": _STRING, "rows_offset": _INT, "columns_offset": _INT,
+          "columns_limit": {**_POS, "maximum": 40}, "cell": _STRING, **_PAGING}, ()),
         ("bid_company_search", "搜索冻结公司原件的目录提示及逐图认证的官方 OCR 转录。目录匹配只用于导航。可通过目录和套包继续查看未命中的资料。",
          {"query": _STRING, **_PAGING}, ("query",)),
         ("bid_company_group", "按冻结组编号分页列出图像证据编号及原件页序。",
@@ -301,6 +304,7 @@ def _pdf_grid(page, table):
 
 def _fillable_slots(grid, offset, count):
     rows = grid["rows"]
+    anchors = grid.get("_cell_anchors")
     merged = {(r, c): (r0, c0, r1, c1) for r0, c0, r1, c1 in grid["merges"]
               for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)}
 
@@ -314,7 +318,7 @@ def _fillable_slots(grid, offset, count):
     for r in range(offset, offset + count):
         for c, value in enumerate(rows[r]):
             r0, c0, r1, c1 = merged.get((r, c), (r, c, r, c))
-            if (r, c) == (r0, c0) and not value.strip():
+            if (r, c) == (r0, c0) and not value.strip() and (anchors is None or (r, c) in anchors):
                 slots.append({"cell": [r, c], "range": [r, c, r1, c1],
                               "left_label": label(r, c - 1), "above_label": label(r - 1, c)})
     return slots
@@ -335,7 +339,33 @@ def _docx_table(table):
         rows.append(values)
     merges = [box for box in locations.values() if box[:2] != box[2:]]
     return {"rows": rows, "widths": [col.width.pt if col.width is not None else None for col in table.columns],
-            "merges": sorted(merges)}
+            "row_heights_cm": [row.height.cm if row.height is not None else None for row in table.rows],
+            "merges": sorted(merges), "_cell_anchors": {tuple(box[:2]) for box in locations.values()}}
+
+
+def _docx_paragraph(paragraph):
+    style = paragraph.style
+    result = {"type": "paragraph", "text": paragraph.text, "paragraph_kind": "paragraph"}
+    if style is not None:
+        result["style"] = style.name
+    prop = paragraph._p.find(qn("w:pPr"))
+    seen = set()
+    while prop is not None or style is not None:
+        outline = prop.find(qn("w:outlineLvl")) if prop is not None else None
+        if outline is not None:
+            value = outline.get(qn("w:val"), "")
+            if len(value) == 1 and value in "012345678":
+                result.update(paragraph_kind="heading", heading_level=int(value) + 1)
+            break
+        if style is None or style.style_id in seen:
+            break
+        seen.add(style.style_id)
+        if match := re.fullmatch(r"(?:heading|标题)\s*([1-9])", style.style_id or "", re.IGNORECASE):
+            result.update(paragraph_kind="heading", heading_level=int(match[1]))
+            break
+        prop = style.element.find(qn("w:pPr"))
+        style = style.base_style
+    return result
 
 
 class Knowledge:
@@ -347,9 +377,34 @@ class Knowledge:
             if manifest["schema_version"] != 1:
                 raise EvidenceError("证据清单版本不受支持。")
             self.pdf_row = manifest["pdf"]
-            self.pdf_rows = _by_id([self.pdf_row, *manifest.get("pdfs", [])], "source_id")
+            self.pdf_rows = _by_id(([self.pdf_row] if self.pdf_row is not None else []) + manifest.get("pdfs", []), "source_id")
             self.docx_rows = _by_id(manifest["docx"], "source_id")
+            self.xlsx_rows = _by_id(manifest.get("xlsx", []), "source_id")
+            if any(source.get("role") != "tender" for source in self.xlsx_rows.values()):
+                raise EvidenceError("只有正式招标 XLSX 附件可以进入工作表读取工具。")
+            if len(self.pdf_rows.keys() | self.docx_rows.keys() | self.xlsx_rows.keys()) != sum(
+                    len(rows) for rows in (self.pdf_rows, self.docx_rows, self.xlsx_rows)):
+                raise EvidenceError("不同冻结来源格式包含重复编号。")
+            self.main_tender = manifest.get("main_tender")
+            if self.main_tender is None and self.pdf_row is not None:
+                self.main_tender = {"format": "pdf", "source_id": self.pdf_row["source_id"]}
+            if not isinstance(self.main_tender, dict) or self.main_tender.get("format") not in {"pdf", "docx"}:
+                raise EvidenceError("冻结招标主件格式无效。")
+            main_id = self.main_tender["source_id"]
+            self.main_tender = {"format": self.main_tender["format"], "source_id": main_id}
+            if self.main_tender["format"] == "pdf":
+                if self.pdf_row is None or self.pdf_row["source_id"] != main_id:
+                    raise EvidenceError("冻结 PDF 主件与来源不一致。")
+                self.main_row = self.pdf_row
+            else:
+                if self.pdf_row is not None:
+                    raise EvidenceError("冻结 DOCX 主件与来源不一致。")
+                self.main_row = _fetch(self.docx_rows, main_id, "招标 DOCX 主件")
+            if self.main_row.get("role", "tender") != "tender":
+                raise EvidenceError("冻结招标主件角色无效。")
             self.unread_supplements = manifest.get("unread_supplements", [])
+            if self.xlsx_rows.keys() & {source["source_id"] for source in self.unread_supplements}:
+                raise EvidenceError("冻结 XLSX 来源同时登记为正式招标和项目补充。")
             self.groups = _by_id(manifest["groups"], "group_id")
             self.evidence = _by_id(manifest["evidence"], "evidence_id")
             self.company = manifest.get("company")
@@ -361,7 +416,7 @@ class Knowledge:
                 else:
                     from freeze_blind import project_decisions
                 original = manifest["authorization_source"]
-                source_id, decisions = project_decisions(_bytes(original), self.pdf_row["sha256"])
+                source_id, decisions = project_decisions(_bytes(original), self.main_row["sha256"])
                 if original["source_id"] != source_id or _json_bytes(manifest["authorizations"]) != decisions:
                     raise EvidenceError("本次项目办理决定与冻结原始输入不一致。")
                 self.authorizations = decisions
@@ -376,14 +431,19 @@ class Knowledge:
                 from package_index import PackageIndex
             self.package_index = PackageIndex(self.groups, self.evidence, self.ocr, verified_cards)
             self.pdf_data = {key: _bytes(row) for key, row in self.pdf_rows.items()}
-            self.pdf = self.pdf_data[self.pdf_row["source_id"]]
+            self.pdf = self.pdf_data[main_id] if self.pdf_row is not None else None
             self.docx_bytes = {key: _bytes(row) for key, row in self.docx_rows.items()}
             self.docx_blocks = {key: self._docx_blocks(data) for key, data in self.docx_bytes.items()}
+            self.xlsx_sheets = {}
+            if self.xlsx_rows:
+                from company_bid.tender_xlsx import read_workbook
+
+                self.xlsx_sheets = {key: read_workbook(_bytes(row)) for key, row in self.xlsx_rows.items()}
             rows = _json_bytes(manifest["tender_ocr"]) if "tender_ocr" in manifest else []
             self.tender_ocr = tender_ocr_by_source(rows, self.pdf_rows)
             self.pdf_symbol_counts = {key: {} for key in self.pdf_rows}
             self.pdf_texts = {key: self._read_pdf(key, data) for key, data in self.pdf_data.items()}
-            self._page_texts = self.pdf_texts[self.pdf_row["source_id"]]
+            self._page_texts = self.pdf_texts[main_id] if self.pdf_row is not None else []
             self._grids = {}
         except EvidenceError:
             raise
@@ -394,11 +454,11 @@ class Knowledge:
     def _docx_blocks(data):
         document = Document(io.BytesIO(data))
         blocks = []
-        for node in document.element.body:
+        for body_index, node in enumerate(document.element.body):
             if node.tag == qn("w:p"):
-                blocks.append({"type": "paragraph", "text": Paragraph(node, document).text})
+                blocks.append({"body_index": body_index, **_docx_paragraph(Paragraph(node, document))})
             if node.tag == qn("w:tbl"):
-                blocks.append({"type": "table", **_docx_table(Table(node, document))})
+                blocks.append({"body_index": body_index, "type": "table", **_docx_table(Table(node, document))})
         return [{"block": index, **block} for index, block in enumerate(blocks, 1)]
 
     def _read_pdf(self, source_id, data):
@@ -422,18 +482,25 @@ class Knowledge:
         for source_id, row in self.pdf_rows.items():
             if row.get("role", "tender") != "tender":
                 continue
-            texts = self._page_texts if source_id == self.pdf_row["source_id"] else self.pdf_texts[source_id]
+            texts = self._page_texts if self.pdf_row is not None and source_id == self.pdf_row["source_id"] else self.pdf_texts[source_id]
             for page, text in enumerate(texts, 1):
                 yield source_id, page, text
 
+    def _pdf_source(self, source_id):
+        if source_id is not None:
+            return source_id
+        if self.pdf_row is not None:
+            return self.pdf_row["source_id"]
+        raise EvidenceError("DOCX 主件没有默认 PDF。读取 PDF 附件时请提供来源编号。")
+
     def _page(self, number, source_id=None):
-        pages = _fetch(self.pdf_texts, source_id or self.pdf_row["source_id"], "采购 PDF")
+        pages = _fetch(self.pdf_texts, self._pdf_source(source_id), "采购 PDF")
         if not 1 <= number <= len(pages):
             raise EvidenceError("物理页超出冻结 PDF 范围。")
         return pages[number - 1]
 
     def _page_grids(self, number, source_id=None):
-        source_id = source_id or self.pdf_row["source_id"]
+        source_id = self._pdf_source(source_id)
         self._page(number, source_id)
         key = (source_id, number)
         if key not in self._grids:
@@ -455,8 +522,8 @@ class Knowledge:
         return grids[table - 1]
 
     def tender_docx_bytes(self, source_id=None):
-        source_id = source_id or next(iter(self.docx_bytes), None)
-        if _fetch(self.docx_rows, source_id, "官方随附 DOCX").get("role") == "project_supplement":
+        source_id = self._docx_source(source_id)
+        if _fetch(self.docx_rows, source_id, "官方随附 DOCX").get("role", "tender") != "tender":
             raise EvidenceError("项目补充 DOCX 不能作为采购人发布的随附表式嵌入。")
         return self.docx_bytes[source_id]
 
@@ -541,13 +608,13 @@ class Knowledge:
             return self._company_ocr_rows(row)
 
     def _pdf_image(self, page_number, crop, source_id=None):
-        with pypdfium2.PdfDocument(self.pdf_data[source_id or self.pdf_row["source_id"]]) as pdf:
+        with pypdfium2.PdfDocument(self.pdf_data[self._pdf_source(source_id)]) as pdf:
             with closing(pdf[page_number - 1]) as page:
                 with closing(page.render(scale=min(3, 2400 / max(page.get_size())))) as bitmap:
                     return _image_block(bitmap.to_pil(), crop)
 
     def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None, crop=None, source_id=None):
-        source_id = source_id or self.pdf_row["source_id"]
+        source_id = self._pdf_source(source_id)
         pdf = _fetch(self.pdf_rows, source_id, "采购 PDF")
         text = self._page(page, source_id)
         header = {"source_id": source_id, "source_sha256": pdf["sha256"], "page": page, **_public(pdf, "role")}
@@ -597,10 +664,39 @@ class Knowledge:
         return {**_public(row, "locator", "image_sha256", "response_sha256", "provider", "status", "usage", "billing"),
                 **_text_window(row["text"], offset, min(limit or 6000, 10000))}
 
+    def _docx_source(self, source_id):
+        if source_id is not None:
+            return source_id
+        return (self.main_tender["source_id"] if self.main_tender["format"] == "docx"
+                else next(iter(self.docx_blocks), None))
+
+    def _docx_block(self, source_id, block):
+        blocks = _fetch(self.docx_blocks, source_id, "招标 DOCX")
+        if type(block) is not int or not 1 <= block <= len(blocks):
+            raise EvidenceError("DOCX 块编号超出冻结来源范围。")
+        return blocks[block - 1]
+
+    @staticmethod
+    def _docx_slots(item, offset, count):
+        return [{**slot, "row": slot["cell"][0], "column": slot["cell"][1]}
+                for slot in _fillable_slots(item, offset, count)]
+
+    def docx_table_block(self, source_id, block):
+        """Return the native grid and physical body index for same-source XML assembly."""
+        source_id = self._docx_source(source_id)
+        self.tender_docx_bytes(source_id)
+        item = self._docx_block(source_id, block)
+        if item["type"] != "table":
+            raise EvidenceError("指定 DOCX 块不是原生表格。")
+        return {**{key: value for key, value in item.items() if not key.startswith("_")},
+                "source_id": source_id, "fillable_slots": self._docx_slots(item, 0, len(item["rows"]))}
+
     def _docx_view(self, source_id=None, block=None, offset=0, limit=12, rows_offset=0):
-        source_id = source_id or next(iter(self.docx_blocks), None)
+        source_id = self._docx_source(source_id)
         blocks = _fetch(self.docx_blocks, source_id, "官方随附 DOCX")
         header = _public(self.docx_rows[source_id], "source_id", "sha256", "title", "parent_id", "role")
+        header.update(is_main=self.main_tender == {"format": "docx", "source_id": source_id}, block_count=len(blocks))
+        structure_keys = ("block", "type", "paragraph_kind", "heading_level", "style")
         if block is None:
             summaries = []
             for item in blocks:
@@ -609,21 +705,81 @@ class Knowledge:
                 else:
                     summary = {"row_count": len(item["rows"]), "column_count": len(item["widths"]),
                                "first_row": [cell[:80] for cell in item["rows"][0]] if item["rows"] else []}
-                summaries.append({**_public(item, "block", "type"), **summary})
+                summaries.append({**_public(item, *structure_keys), **summary})
             return {**header, **_window(summaries, offset, limit)}
-        if not 1 <= block <= len(blocks):
-            raise EvidenceError("官方 DOCX 块编号超出范围。")
-        item = blocks[block - 1]
-        data = self._grid_page(item, rows_offset, limit) if item["type"] == "table" else _text_window(item["text"], offset, 6000)
-        return {**header, **_public(item, "block", "type"), **data}
+        item = self._docx_block(source_id, block)
+        if item["type"] == "table":
+            data = self._grid_page(item, rows_offset, limit)
+            data["fillable_slots"] = self._docx_slots(item, rows_offset, len(data["rows"]))
+        else:
+            data = _text_window(item["text"], offset, 6000)
+        return {**header, **_public(item, *structure_keys), **data}
+
+    @staticmethod
+    def _sheet_summary(sheet):
+        return _public(sheet, "name", "row_count", "column_count", "visibility")
+
+    @staticmethod
+    def _xlsx_cell_preview(cell):
+        preview = dict(cell)
+        for key in ("value", "raw_value", "formula"):
+            value = cell.get(key)
+            if value is not None and len(value) > 400:
+                preview[key] = value[:400]
+                preview[key + "_length"] = len(value)
+        return preview
+
+    def _xlsx_view(self, source_id=None, sheet=None, rows_offset=0, columns_offset=0,
+                   columns_limit=30, cell=None, offset=0, limit=12):
+        source_id = source_id or next(iter(self.xlsx_rows), None)
+        source = _fetch(self.xlsx_rows, source_id, "招标 XLSX")
+        from company_bid.tender_xlsx import cell_position
+        from company_bid.platform.uploads import LibraryProblem
+
+        sheets = self.xlsx_sheets[source_id]
+        header = _public(source, "source_id", "sha256", "title", "parent_id", "role")
+        if sheet is None:
+            if cell is not None:
+                raise EvidenceError("读取单元格时须指定工作表名称。")
+            return {**header, **_window([self._sheet_summary(tab) for tab in sheets], offset, limit)}
+        selected = next((tab for tab in sheets if tab["name"] == sheet), None)
+        if selected is None:
+            raise EvidenceError("工作表不在冻结 XLSX 来源内。")
+        header.update(sheet=sheet, total_rows=selected["row_count"], total_columns=selected["column_count"])
+        if cell is not None:
+            try:
+                row_number, column = cell_position(cell)
+            except LibraryProblem:
+                raise EvidenceError("请提供工作表内有效的 A1 单元格坐标。") from None
+            row = next((item for item in selected["rows"] if item["row"] == row_number), None)
+            match = next((item for item in row["cells"] if item["column"] == column), None) if row else None
+            return {**header, "cell": match, "coordinate": f"{sheet}!{cell}"}
+        end_row = min(rows_offset + limit, selected["row_count"])
+        end_column = min(columns_offset + columns_limit, selected["column_count"])
+        visible = [{"row": row["row"], "cells": [self._xlsx_cell_preview(item) for item in row["cells"]
+                                                  if columns_offset < item["column"] <= end_column]}
+                   for row in selected["rows"] if rows_offset < row["row"] <= end_row]
+
+        def overlaps(address):
+            (r0, c0), (r1, c1) = map(cell_position, address.split(":"))
+            return r0 <= end_row and r1 > rows_offset and c0 <= end_column and c1 > columns_offset
+
+        return {**header, "rows": visible, "merges": [span for span in selected["merges"] if overlaps(span)],
+                "rows_offset": rows_offset, "columns_offset": columns_offset,
+                "next_rows_offset": end_row if end_row < selected["row_count"] else None,
+                "next_columns_offset": end_column if end_column < selected["column_count"] else None}
 
     def _sources(self, scope="all", offset=0, limit=12):
         tender = [{**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "pdf",
                    "physical_pages": len(self.pdf_texts[key])} for key, row in self.pdf_rows.items()]
-        tender.extend({**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "docx"}
-                      for row in self.docx_rows.values())
+        tender.extend({**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "docx",
+                       "is_main": self.main_tender == {"format": "docx", "source_id": key},
+                       "block_count": len(self.docx_blocks[key])} for key, row in self.docx_rows.items())
+        tender.extend({**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "xlsx",
+                       "sheets": [self._sheet_summary(tab) for tab in self.xlsx_sheets[key]]}
+                      for key, row in self.xlsx_rows.items())
         tender.extend({**_public(row, "source_id", "title", "sha256"), "role": "project_supplement",
-                       "status": "待经办读取；本流程仅原生读取补充 PDF 与 DOCX。"}
+                       "status": "项目补充资料待经办读取。原生 XLSX 工具仅用于正式招标附件。"}
                       for row in self.unread_supplements)
         groups = [{**_public(row, "group_id", "title", "category"), "image_count": len(row["evidence_ids"])}
                   for row in self.groups.values()]
@@ -651,7 +807,22 @@ class Knowledge:
                 for block in blocks:
                     text = block["text"] if block["type"] == "paragraph" else "\n".join(" | ".join(row) for row in block["rows"])
                     if (excerpt := _snippet(text, terms)) is not None:
-                        hits.append({"source_id": source_id, "block": block["block"], "origin": "docx_native", "excerpt": excerpt})
+                        hits.append({"source_id": source_id, "block": block["block"], "origin": "docx_native", "excerpt": excerpt,
+                                     "role": self.docx_rows[source_id].get("role", "tender")})
+        if scope in {"all", "xlsx"}:
+            for source_id, sheets in self.xlsx_sheets.items():
+                role = self.xlsx_rows[source_id].get("role", "tender")
+                for sheet in sheets:
+                    for row in sheet["rows"]:
+                        for cell in row["cells"]:
+                            matches = dict.fromkeys([cell["value"], cell.get("formula")])
+                            if cell["value_type"] in {"number", "date", "datetime", "time"}:
+                                matches[cell["raw_value"]] = None
+                            text = "\n".join(value for value in matches if value is not None)
+                            if text and (excerpt := _snippet(text, terms)) is not None:
+                                hits.append({"source_id": source_id, "sheet": sheet["name"],
+                                             **_public(cell, "cell", "row", "column", "coordinate", "formula_cache_status"),
+                                             "role": role, "origin": "xlsx_native", "excerpt": excerpt})
         return _window(hits, offset, limit)
 
     def _evidence_header(self, row):
@@ -744,6 +915,10 @@ def tender_docx_bytes(source_id: str | None = None) -> bytes:
     return _knowledge().tender_docx_bytes(source_id)
 
 
+def docx_table_block(source_id: str, block: int) -> dict:
+    return _knowledge().docx_table_block(source_id, block)
+
+
 def evidence_image(evidence_id: str) -> tuple[bytes, str]:
     return _knowledge().evidence_image(evidence_id)
 
@@ -799,6 +974,7 @@ def call(name: str, args: dict) -> list[dict]:
         knowledge = _knowledge()
         methods = {"bid_sources_list": knowledge._sources, "bid_tender_search": knowledge._tender_search,
                    "bid_tender_page": knowledge._page_view, "bid_tender_docx": knowledge._docx_view,
+                   "bid_tender_xlsx": knowledge._xlsx_view,
                    "bid_company_search": knowledge._company_search, "bid_company_group": knowledge._company_group,
                    "bid_company_evidence": knowledge._company_evidence,
                    "bid_company_facts": knowledge._company_facts,

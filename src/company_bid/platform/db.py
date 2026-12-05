@@ -34,7 +34,7 @@ _PROJECT = """
            latest.pipeline AS latest_run_pipeline, published.run_id AS latest_published_run_id,
            published.run_id IS NOT NULL AS has_published_release,
            COALESCE(activity.active, false) AS has_active_run,
-           inputs.has_tender_input, inputs.main_tender_format,
+           inputs.has_tender_input, inputs.has_main_tender_input, inputs.main_tender_format,
            GREATEST(p.updated_at, activity.last_update, inputs.last_upload) AS last_active_at
     FROM projects p
     LEFT JOIN LATERAL (
@@ -58,9 +58,10 @@ _PROJECT = """
     LEFT JOIN LATERAL (
         SELECT max(i.created_at) AS last_upload,
                count(*) FILTER (WHERE i.purpose = 'tender') > 0 AS has_tender_input,
-               CASE WHEN count(DISTINCT i.file_format) FILTER (WHERE i.purpose = 'tender') = 1
-                    THEN min(i.file_format) FILTER (WHERE i.purpose = 'tender') END AS main_tender_format
-        FROM (SELECT DISTINCT ON (input_id) created_at, purpose, file_format
+               count(i.main_format) > 0 AS has_main_tender_input,
+               CASE WHEN count(DISTINCT i.main_format) = 1 THEN min(i.main_format) END AS main_tender_format
+        FROM (SELECT DISTINCT ON (input_id) created_at, purpose,
+                     CASE WHEN purpose = 'tender' AND file_format IN ('pdf', 'docx') THEN file_format END AS main_format
               FROM project_inputs WHERE project_id = p.project_id AND owner_user_id = p.owner_user_id
               ORDER BY input_id, version DESC) i
     ) inputs ON true
@@ -346,7 +347,7 @@ class Database:
             return {
                 **row, "status": "without_runs", "latest_run_id": None, "latest_run_status": None,
                 "latest_run_pipeline": None, "latest_published_run_id": None, "has_published_release": False,
-                "has_active_run": False, "has_tender_input": False, "main_tender_format": None,
+                "has_active_run": False, "has_tender_input": False, "has_main_tender_input": False, "main_tender_format": None,
                 "last_active_at": row["updated_at"],
             }
 

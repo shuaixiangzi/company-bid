@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import re
 import unicodedata
 
@@ -144,6 +145,9 @@ _VETO_MANDATORY_RE = re.compile(
 _CONTROL_PRICE_PREFIX_RE = re.compile(r"(?:最高(?:投标|响应)?限价|采购控制价|招标控制价|控制价|限价|预算金额|概算)\s*[:：为是]?\s*$")
 _AMOUNT_TOKEN_RE = re.compile(
     r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?|\d{3,}(?:\.\d{1,4})?)\s*(?P<unit>万元|元)?"
+)
+_EXPLICIT_CURRENCY_RE = re.compile(
+    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?|\d+(?:\.\d{1,4})?)\s*(?P<unit>万元|元)"
 )
 
 
@@ -581,6 +585,41 @@ def _commitment_sections(docs):
                 yield key, start, title, blocks[start + 1:end]
 
 
+def _main_source_id(loaded_knowledge):
+    row = getattr(loaded_knowledge, "main_row", None) or getattr(loaded_knowledge, "pdf_row", None) or {}
+    return row.get("source_id")
+
+
+def _official_docx(loaded_knowledge):
+    sources = getattr(loaded_knowledge, "docx_rows", {})
+    for source_id, blocks in getattr(loaded_knowledge, "docx_blocks", {}).items():
+        source = sources.get(source_id, {})
+        if source.get("role", "tender") == "tender":
+            yield source_id, source, blocks
+
+
+def _official_xlsx(loaded_knowledge):
+    sources = getattr(loaded_knowledge, "xlsx_rows", {})
+    for source_id, sheets in getattr(loaded_knowledge, "xlsx_sheets", {}).items():
+        if sources.get(source_id, {}).get("role", "tender") == "tender":
+            yield source_id, sheets
+
+
+def _xlsx_values(row):
+    return "\t".join(str(cell["value"]) for cell in row["cells"] if cell.get("value") is not None)
+
+
+def _docx_lines(block):
+    return [block["text"]] if block["type"] == "paragraph" else ["\t".join(row) for row in block.get("rows", ())]
+
+
+def _read_source_table(loaded_knowledge, block):
+    if "block" in block:
+        return loaded_knowledge.docx_table_block(block["source_id"], block["block"])
+    locator = {"source_id": block["source_id"]} if "source_id" in block else {}
+    return loaded_knowledge.tender_table(block["page"], block["table"], **locator)
+
+
 def _commitment_clause_lines(block, loaded_knowledge):
     if block["type"] == "p":
         return _norm(block.get("text")).splitlines()
@@ -588,8 +627,7 @@ def _commitment_clause_lines(block, loaded_knowledge):
         return ["\t".join(row) for row in block["rows"]]
     if block["type"] == "source_table" and loaded_knowledge is not None:
         try:
-            locator = {"source_id": block["source_id"]} if "source_id" in block else {}
-            rows = [list(row) for row in loaded_knowledge.tender_table(block["page"], block["table"], **locator)["rows"]]
+            rows = [list(row) for row in _read_source_table(loaded_knowledge, block)["rows"]]
             for row, column, value in block.get("fills", []):
                 rows[row][column] = value
         except (AttributeError, IndexError, KeyError, ValueError):
@@ -669,7 +707,7 @@ def _check_commitment_clauses(docs, loaded_knowledge, findings):
     formats = _commitment_source_formats([line.strip() for line in _norm(page).splitlines() if line.strip()]
                                          for _, _, page in pages)
     known = {}
-    main_source_id = getattr(loaded_knowledge, "pdf_row", {}).get("source_id")
+    main_source_id = _main_source_id(loaded_knowledge)
     for source_id, page, text in pages:
         # Native PDF wraps can split a term or its unit. Keep visible clause
         # punctuation and numbered paragraph boundaries when joining lines.
@@ -678,10 +716,7 @@ def _check_commitment_clauses(docs, loaded_knowledge, findings):
         for kind, value in _commitment_known_clauses(source_text):
             source_label = "招标原件" if source_id == main_source_id else f"招标附件（{source_id}）"
             known.setdefault(kind, (value, f"{source_label}物理第 {page} 页"))
-    for source_id, source in getattr(loaded_knowledge, "docx_rows", {}).items():
-        if source.get("role", "tender") != "tender":
-            continue
-        blocks = loaded_knowledge.docx_blocks[source_id]
+    for source_id, source, blocks in _official_docx(loaded_knowledge):
         if source.get("role") == "tender":
             # Keep non-paragraph blocks as boundaries, so only adjacent
             # purchase paragraphs can qualify a DOCX commitment heading.
@@ -689,10 +724,14 @@ def _check_commitment_clauses(docs, loaded_knowledge, findings):
             for title, flags in _commitment_source_formats([paragraphs], adjacent_paragraphs=True).items():
                 formats.setdefault(title, set()).update(flags)
         for block in blocks:
-            lines = [block["text"]] if block["type"] == "paragraph" else ["\t".join(row) for row in block["rows"]]
-            for line in lines:
+            for line in _docx_lines(block):
                 for kind, value in _commitment_known_clauses(line):
                     known.setdefault(kind, (value, f"随附采购 DOCX {source_id} 第 {block['block']} 块"))
+    for source_id, sheets in _official_xlsx(loaded_knowledge):
+        for sheet in sheets:
+            for row in sheet["rows"]:
+                for kind, value in _commitment_known_clauses(_xlsx_values(row)):
+                    known.setdefault(kind, (value, f"招标 XLSX {source_id} 的 {sheet['name']} 第 {row['row']} 行"))
     for _, blocks in docs.get("issues", []):
         for block in blocks:
             for line in _commitment_clause_lines(block, loaded_knowledge):
@@ -742,7 +781,25 @@ def _check_template_parentheses(docs: dict, findings: list[dict]):
             })
 
 
-def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, findings: list[dict]):
+def _docx_fill_context(ctx, loaded_knowledge):
+    if ctx.get("type") != "source_fill" or "block" not in ctx["block"] or loaded_knowledge is None:
+        return ctx
+    try:
+        rows = _read_source_table(loaded_knowledge, ctx["block"])["rows"]
+        r, c = ctx["row_index"] - 1, ctx["col_index"] - 1
+        row = rows[r]
+        labels = [_norm(candidate[c]) for candidate in rows[:min(r, 6)] if c < len(candidate)]
+        if c:
+            labels.append(_norm(row[c - 1]))
+        header = next((label for label in labels if _SELF_SCORE_COL_RE.search(label) or _QUAL_STATUS_COL_RE.match(label)), "")
+        headers = [""] * len(row)
+        headers[c] = header
+        return {**ctx, "type": "table_cell", "row_index": max(2, ctx["row_index"]), "headers": headers, "row": row}
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return ctx  # The native-form rule reports an invalid source or slot.
+
+
+def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, findings: list[dict], loaded_knowledge=None):
     for doc, key, loc, raw_text, ctx in _iter_doc_texts(docs):
         text = _norm(TODO_MARKER_RE.sub("", raw_text))
         if not text:
@@ -777,6 +834,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     break
 
         # 3. Table-cell specialized checks (self-score column & sensitive qualification status column)
+        ctx = _docx_fill_context(ctx, loaded_knowledge)
         if ctx.get("type") == "table_cell" and ctx["row_index"] > 1:
             headers = [_norm(h) for h in ctx.get("headers", [])]
             c_idx = ctx["col_index"] - 1
@@ -1093,7 +1151,7 @@ def _evaluation_sources(loaded_knowledge):
     """Collect confirmed item labels and their original frozen source positions."""
     tables = {}
 
-    def register(scope, source_id, position, names, *, docx=False):
+    def register(scope, source_id, position, names, *, unit="pages"):
         if not scope or scope == "excluded":
             return
         entry = tables.get(scope)
@@ -1103,7 +1161,7 @@ def _evaluation_sources(loaded_knowledge):
         if entry is None:
             return
         where = entry["sources"]
-        locations = (source_id, "blocks" if docx else "pages")
+        locations = (source_id, unit)
         if locations in where or items.keys() - entry["items"].keys():
             where.setdefault(locations, set()).add(position)
         for key, name in items.items():
@@ -1163,9 +1221,7 @@ def _evaluation_sources(loaded_knowledge):
                 if names and numbers:
                     text_previous = (source_id, page, scope, header, columns, max(numbers))
 
-    for source_id, blocks in getattr(loaded_knowledge, "docx_blocks", {}).items():
-        if getattr(loaded_knowledge, "docx_rows", {}).get(source_id, {}).get("role") == "project_supplement":
-            continue
+    for source_id, _, blocks in _official_docx(loaded_knowledge):
         scope = None
         for block in blocks:
             if block["type"] == "paragraph":
@@ -1177,9 +1233,40 @@ def _evaluation_sources(loaded_knowledge):
                 index, columns = header
                 inner = next((name for row in rows[:index] for cell in row
                               if (name := _evaluation_dimension(cell))), None)
-                register(inner or scope, source_id, block["block"], _evaluation_items(rows[index + 1:], columns), docx=True)
+                register(inner or scope, source_id, block["block"], _evaluation_items(rows[index + 1:], columns), unit="blocks")
             scope = None
+    for source_id, sheets in _official_xlsx(loaded_knowledge):
+        for sheet in sheets:
+            leading_rows = _xlsx_table_matrix(sheet["rows"][:6])
+            if not (header := _evaluation_columns(leading_rows)):
+                continue
+            index, columns = header
+            name = sheet["name"]
+            scope = _evaluation_dimension(name) or _evaluation_dimension(name + "表")
+            dimension = next((col for col, value in enumerate(leading_rows[index])
+                              if _EVALUATION_DIMENSION_COL.fullmatch(_compact(value))), None)
+            for row in sheet["rows"][index + 1:]:
+                grid, = _xlsx_table_matrix([row])
+                items = _evaluation_items([grid], columns)
+                if not items:
+                    continue
+                if cell := next((cell for cell in row["cells"] if cell["column"] == columns[0] + 1), None):
+                    row_scope = (_evaluation_dimension(grid[dimension] + "评分表")
+                                 if dimension is not None and dimension < len(grid) and grid[dimension].strip()
+                                 else None)
+                    register(row_scope or scope or "详细评审", source_id, cell["coordinate"], items, unit="cells")
     return tables
+
+
+def _xlsx_table_matrix(source_rows):
+    width = max((cell["column"] for row in source_rows for cell in row["cells"]), default=0)
+    rows = []
+    for source_row in source_rows:
+        row = [""] * width
+        for cell in source_row["cells"]:
+            row[cell["column"] - 1] = str(cell["value"]) if cell.get("value") is not None else ""
+        rows.append(row)
+    return rows
 
 
 def _navigation_parent_anchors(chapters):
@@ -1219,7 +1306,7 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None):
                 rows = block.get("rows", [])
             elif kind == "source_table" and any(_REF_RE.search(value or "") or _LINK_RE.search(value or "") for _, _, value in block.get("fills", [])):
                 try:
-                    native = loaded_knowledge.tender_table(block["page"], block["table"], block.get("source_id"))
+                    native = _read_source_table(loaded_knowledge, block)
                 except (AttributeError, KeyError, ValueError):
                     continue
                 rows = [list(row) for row in native["rows"]]
@@ -1286,7 +1373,7 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
     covered = _evaluation_navigation(docs, loaded_knowledge, sources, findings)
     chapters = docs.get("bid", [])
     toc_key = next((key for key, blocks in chapters if any(block["type"] == "toc" for block in blocks)), "toc")
-    primary = getattr(loaded_knowledge, "pdf_row", {}).get("source_id")
+    primary = _main_source_id(loaded_knowledge)
     for scope, table in sources.items():
         missing = [
             name for normalized, name in table["items"].items()
@@ -1299,13 +1386,14 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
         first = positions[0]
         source_id = first["source_id"]
         pages = first.get("pages", [])
-        unit = "page" if pages else "block"
-        number = (pages or first["blocks"])[0]
+        unit = "page" if pages else "block" if "blocks" in first else "cell"
+        number = first[unit + "s"][0]
         ref = "tender" if source_id == primary else f"tender:{source_id}"
         origin = "；".join(
             f"{'招标原件' if source['source_id'] == primary else source['source_id']}"
-            + ("物理页 " + "、".join(map(str, source["pages"])) if "pages" in source else
-               " DOCX 块 " + "、".join(map(str, source["blocks"])))
+            + ("物理页 " + "、".join(map(str, source["pages"])) if "pages" in source
+               else " DOCX 块 " + "、".join(map(str, source["blocks"])) if "blocks" in source
+               else " XLSX 单元格 " + "、".join(source["cells"]))
             for source in positions
         )
         findings.append({
@@ -1481,6 +1569,78 @@ def _check_native_response_forms(loaded_knowledge, docs, findings):
             })
 
 
+_STANDALONE_WORD_FORM = re.compile(
+    r"(?:开标一览表|(?:投标|报价|响应|应答|偏离|授权委托|身份|签章)"
+    r"(?:函|书|声明|一览表|明细表|格式表|表)(?:格式|模板)?)$"
+)
+
+
+def word_response_tables(loaded_knowledge):
+    """Identify native DOCX tables inside an issued response-format section."""
+    primary = _main_source_id(loaded_knowledge)
+    for source_id, source, blocks in _official_docx(loaded_knowledge):
+        title = _response_form_heading(re.sub(r"\.docx$", "", source.get("title", ""), flags=re.I))
+        standalone = source_id != primary and bool(_STANDALONE_WORD_FORM.search(title))
+        response_section = standalone or bool(_RESPONSE_FORMAT_HEADING.fullmatch(title))
+        response_level = None
+        for block in blocks:
+            if block["type"] == "paragraph":
+                level = block.get("heading_level")
+                lines = _norm(block["text"]).splitlines()
+                if any(_RESPONSE_FORMAT_HEADING.fullmatch(_response_form_heading(line)) for line in lines):
+                    response_section = True
+                    response_level = level
+                elif not standalone and (
+                    any(_RESPONSE_PART.match(line.strip()) for line in lines)
+                    or (level is not None and response_level is not None and level <= response_level)
+                ):
+                    response_section = False
+                    response_level = None
+            elif block["type"] == "table" and response_section:
+                yield source_id, block["block"]
+
+
+def _check_docx_response_tables(loaded_knowledge, docs, findings):
+    docx = {source_id: (source, blocks) for source_id, source, blocks in _official_docx(loaded_knowledge)}
+    primary = _main_source_id(loaded_knowledge)
+    bid = docs.get("bid", [])
+    mounted = set()
+    whole_attachments = set()
+    for key, blocks in bid:
+        for index, block in enumerate(blocks, 1):
+            if block["type"] == "issued_form" and block.get("source_id") != primary:
+                whole_attachments.add(block.get("source_id"))
+            if block["type"] != "source_table" or "block" not in block:
+                continue
+            source_id, number = block.get("source_id"), block["block"]
+            try:
+                if source_id not in docx:
+                    raise ValueError()
+                native = loaded_knowledge.docx_table_block(source_id, number)
+                allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
+                fills = [(row, col) for row, col, _ in block.get("fills", [])]
+                if len(fills) != len(set(fills)) or not set(fills) <= allowed:
+                    raise ValueError()
+            except (AttributeError, KeyError, TypeError, ValueError):
+                findings.append({
+                    "doc": "bid", "key": key, "location": f"block:{index}",
+                    "rule": "docx_source_table_invalid", "source_id": source_id, "blocks": [number],
+                    "issue": "DOCX 表格定位缺少有效冻结原表，或填槽越过了可填范围。",
+                    "action": "用 bid_tender_docx 核对 source_id、表格块号和 fillable_slots，保留固定文字及合并区。",
+                })
+                continue
+            mounted.add((source_id, number))
+    for source_id, number in word_response_tables(loaded_knowledge):
+        if source_id not in whole_attachments and (source_id, number) not in mounted:
+            findings.append({
+                "doc": "bid", "key": bid[0][0] if bid else "forms", "location": f"tender:{source_id}:block:{number}",
+                "rule": "missing_native_docx_response_form", "severity": "mandatory_submission",
+                "source_id": source_id, "blocks": [number],
+                "issue": f"招标 DOCX 第 {number} 块的响应原表尚未装配。",
+                "action": f"调用 bid_tender_docx 核对第 {number} 块，再用 source_table 保留原表及可填槽。",
+            })
+
+
 def _canonical_amount(raw_num: str, unit: str | None) -> str | None:
     cleaned = raw_num.replace(",", "")
     try:
@@ -1498,16 +1658,165 @@ def _canonical_amount(raw_num: str, unit: str | None) -> str | None:
     return f"{value:.2f}".rstrip("0").rstrip(".")
 
 
-def _extract_amount_canonicals(text: str) -> set[str]:
+def _extract_amount_canonicals(text: str, pattern=_AMOUNT_TOKEN_RE) -> set[str]:
     found: set[str] = set()
     normed = _norm(text)
-    for m in _AMOUNT_TOKEN_RE.finditer(normed):
+    for m in pattern.finditer(normed):
         raw = m.group("num")
         unit = m.group("unit")
         canonical = _canonical_amount(raw, unit)
         if canonical:
             found.add(canonical)
     return found
+
+
+_COMMERCIAL_TERMS = {
+    "最高限价": re.compile(r"最高(?:(?:投标|响应|报价|采购))?(?:单价)?限价|最高(?:(?:投标|响应|报价))?折扣率"),
+    "估算价": re.compile(r"估算(?:价|金额)"),
+    "服务期限": re.compile(r"服务(?:期(?:限)?|周期)|履约期限|交货期|工期"),
+}
+_COMMERCIAL_NUMBER = re.compile(r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元|%)?")
+_COMMERCIAL_DURATION = re.compile(
+    r"(?<![A-Za-z0-9_.年月])(?:\d+(?:\.\d+)?|[一二三四五六七八九十百两]+)"
+    r"(?:个)?(?:工作日|日历天|月|年|日|天)(?![\d年月号])"
+)
+_COMMERCIAL_RANGE = re.compile(
+    r"\d(?:\s*(?:万元|元|%|个?(?:工作日|日历天|月|年|日|天)))?\s*(?:至|到|[~～—–-])\s*\d"
+)
+_COMMERCIAL_HEADER_UNIT = re.compile(r"(?:\(|/)(万元|元|%|工作日|日历天|月|年|日|天)\)?$")
+
+
+def _commercial_value(kind, text, label):
+    clean = _norm(text)
+    if kind == "服务期限":
+        periods = _COMMERCIAL_DURATION.findall(clean)
+        if len(periods) == 1:
+            period = periods[0].replace("个", "")
+            if period.endswith("日") and not period.endswith("工作日"):
+                period = period.removesuffix("日") + "天"
+            return "duration", period
+        return None
+    if not (match := _COMMERCIAL_NUMBER.search(clean)):
+        return None
+    value = match[0].replace(",", "").strip()
+    if "万元" in value or (value[-1].isdigit() and "万元" in label):
+        return "amount", Decimal(value.removesuffix("万元")) * 10000
+    if "%" in value:
+        return "rate", Decimal(value.removesuffix("%")) / 100
+    if "元" in value:
+        return "amount", Decimal(value.removesuffix("元"))
+    number = Decimal(value)
+    if "折扣率" in label and 0 < number <= 1:
+        return "rate", number
+    return "number", number
+
+
+def _xlsx_commercial_cell(kind, display, label):
+    clean = _norm(display)
+    numbers = list(_COMMERCIAL_NUMBER.finditer(clean))
+    if _COMMERCIAL_RANGE.search(clean) or (kind != "服务期限" and len(numbers) != 1):
+        return None
+    if numbers and numbers[0][0].strip() == clean and clean[-1].isdigit():
+        unit = _COMMERCIAL_HEADER_UNIT.search(label)
+        if unit is not None:
+            display = clean + unit[1]
+    if value := _commercial_value(kind, display, label):
+        return value, display
+
+
+def xlsx_commercial_terms(sheet):
+    """Yield unambiguous (term, normalized value, physical cell, display value)."""
+    columns = {}
+    candidates = {}
+    for row in sheet["rows"]:
+        cells = {c["column"]: c for c in row["cells"] if c.get("value") is not None}
+        text = _xlsx_values(row)
+        declared = {}
+        for column, cell in cells.items():
+            label = _norm(str(cell["value"]))
+            for kind, pattern in _COMMERCIAL_TERMS.items():
+                if pattern.search(_compact(label)) and not _COMMERCIAL_NUMBER.search(label):
+                    declared[column] = (kind, label)
+        if len(declared) >= 2 or (declared and {"包号", "分标编号"} & {str(c["value"]) for c in cells.values()}):
+            columns = declared
+            continue
+        if len(declared) == 1 and not columns:
+            column, term = next(iter(declared.items()))
+            if column + 1 in cells:
+                columns_for_row = {column + 1: term}
+            else:
+                continue
+        else:
+            columns_for_row = columns
+        for column, (kind, label) in columns_for_row.items():
+            if (cell := cells.get(column)) is None:
+                continue
+            if kind == "最高限价" and "折扣率" in text and "折扣率" not in label:
+                label = "折扣率 " + label
+            if parsed := _xlsx_commercial_cell(kind, str(cell["value"]), label):
+                value, display = parsed
+                candidates.setdefault(kind, {}).setdefault(value, (cell["coordinate"], display))
+    # A multi-package table may attest several different values, but cannot
+    # establish which package the current draft represents on its own.
+    for kind, values in candidates.items():
+        if len(values) == 1:
+            value, (where, display) = next(iter(values.items()))
+            yield kind, value, where, display
+
+
+def _commercial_matches(lines, kind, expected):
+    for line in lines:
+        clean = _norm(line)
+        for match in _COMMERCIAL_TERMS[kind].finditer(clean):
+            tail = re.split(r"[。；;]|\n", clean[match.end():match.end() + 85], maxsplit=1)[0]
+            if _COMMERCIAL_RANGE.search(tail):
+                continue
+            value = _commercial_value(kind, tail, match[0])
+            if value == expected:
+                return True
+            # A source may omit a unit. A literal-number match still
+            # preserves the number without inferring a conversion.
+            if expected[0] == "number" and value is not None and value[1] == expected[1]:
+                return True
+    return False
+
+
+def _check_xlsx_commercial_coverage(docs, loaded_knowledge, findings):
+    sources = list(_official_xlsx(loaded_knowledge))
+    if not sources:
+        return
+    drafts = [text for _, _, _, text, _ in _iter_doc_texts(docs)]
+    for _, chapters in docs.items():
+        for _, blocks in chapters:
+            for block in blocks:
+                if block["type"] in {"table", "source_table"}:
+                    drafts.extend(_commitment_clause_lines(block, loaded_knowledge))
+    bid_key = docs["bid"][0][0] if docs.get("bid") else "quote"
+    for source_id, sheets in sources:
+        for sheet in sheets:
+            for kind, value, location, display in xlsx_commercial_terms(sheet):
+                if _commercial_matches(drafts, kind, value):
+                    continue
+                findings.append({
+                    "doc": "bid", "key": bid_key, "location": f"tender:{source_id}:cell:{location}",
+                    "rule": "missing_official_xlsx_commercial_term", "source_id": source_id, "cells": [location],
+                    "issue": f"官方招标附件 {location} 的{kind}（{display}）未在主稿或风险清单落位。",
+                    "action": "按单元格冻结原值、口径与标包写入相应商务段落，留出经办核填槽。",
+                })
+
+
+def _fixed_amount_sources(loaded_knowledge):
+    for source_id, page, text in loaded_knowledge.tender_pages():
+        yield source_id, "page", page, text
+    for source_id, _, blocks in _official_docx(loaded_knowledge):
+        for block in blocks:
+            yield source_id, "block", block["block"], "\n".join(_docx_lines(block))
+    for source_id, sheets in _official_xlsx(loaded_knowledge):
+        for sheet in sheets:
+            for row in sheet["rows"]:
+                term = next((cell for cell in row["cells"] if _FIXED_FEE_TERM_RE.search(_norm(cell.get("value")))), None)
+                if term is not None:
+                    yield source_id, "cell", term["coordinate"], _xlsx_values(row)
 
 
 def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[dict]):
@@ -1517,10 +1826,11 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
 
     all_doc_text = "\n".join(text for _, _, _, text, _ in _iter_doc_texts(docs))
     covered_amounts = _extract_amount_canonicals(all_doc_text)
+    explicitly_covered = _extract_amount_canonicals(all_doc_text, _EXPLICIT_CURRENCY_RE)
     first_bid_key = docs["bid"][0][0] if docs.get("bid") else "quote"
 
-    for source_id, page_no, raw_page in loaded_knowledge.tender_pages():
-        page_text = _norm(raw_page)
+    for source_id, position_kind, position, source_text in _fixed_amount_sources(loaded_knowledge):
+        page_text = _norm(source_text)
         if not page_text:
             continue
         if not (_FIXED_FEE_TERM_RE.search(page_text) and _VETO_MANDATORY_RE.search(page_text)):
@@ -1532,7 +1842,8 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
             window = line if idx + 1 >= len(lines) else f"{line} {lines[idx + 1]}"
             if not _FIXED_FEE_TERM_RE.search(line):
                 continue
-            for m in _AMOUNT_TOKEN_RE.finditer(window):
+            pattern = _AMOUNT_TOKEN_RE if position_kind == "page" else _EXPLICIT_CURRENCY_RE
+            for m in pattern.finditer(window):
                 raw_num = m.group("num")
                 unit = m.group("unit")
                 prefix = window[max(0, m.start() - 20):m.start()]
@@ -1559,12 +1870,24 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
                 display = f"{raw_num}{unit or '元'}"
                 required_on_page.append((canon, display))
 
-        missing = [display for canon, display in required_on_page if canon not in covered_amounts]
+        covered = covered_amounts if position_kind == "page" else explicitly_covered
+        missing = [display for canon, display in required_on_page if canon not in covered]
         if missing:
-            primary = source_id == loaded_knowledge.pdf_row["source_id"]
-            location = f"tender:page:{page_no}" if primary else f"tender:{source_id}:page:{page_no}"
+            primary = source_id == _main_source_id(loaded_knowledge)
             source_label = "招标原件" if primary else f"招标附件（{source_id}）"
-            source_arg = "" if primary else f", source_id={source_id!r}"
+            if position_kind == "page":
+                location = f"tender:page:{position}" if primary else f"tender:{source_id}:page:{position}"
+                location_label = f"物理第 {position} 页"
+                source_arg = "" if primary else f", source_id={source_id!r}"
+                instruction = f"调用 bid_tender_page(page={position}{source_arg}) 核读该页全部内容及前后报价表"
+            elif position_kind == "block":
+                location = f"tender:{source_id}:block:{position}"
+                location_label = f"DOCX 第 {position} 块"
+                instruction = f"调用 bid_tender_docx(source_id={source_id!r}, block={position}) 核读原件前后块"
+            else:
+                location = f"tender:{source_id}:cell:{position}"
+                location_label = f"XLSX 单元格 {position}"
+                instruction = f"调用 bid_tender_xlsx(source_id={source_id!r}) 核读原工作表对应行"
             findings.append({
                 "doc": "bid",
                 "key": first_bid_key,
@@ -1572,11 +1895,11 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
                 "rule": "missing_mandatory_fixed_amount",
                 "matched": ", ".join(missing[:4]),
                 "issue": (
-                    f"{source_label}物理第 {page_no} 页载有与否决/不得更改条款关联的固定或暂估金额"
+                    f"{source_label}{location_label}载有与否决/不得更改条款关联的固定或暂估金额"
                     f"（{'、'.join(missing[:4])}），但《投标文件》与《待办与风险清单》均未列出该金额。"
                 ),
                 "action": (
-                    f"请调用 bid_tender_page(page={page_no}{source_arg}) 核读该页全部内容及前后报价表，"
+                    f"请{instruction}，"
                     "在《投标文件》报价章保留对应固定/暂估金额及独立填报槽，并在《待办与风险清单》P0/P1 明列提醒。"
                 ),
             })
@@ -1596,7 +1919,12 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     authorizations = []
     try:
         loaded_knowledge = knowledge._knowledge(manifest_path)
-        tender_compact = _compact("\n".join(text for _, _, text in loaded_knowledge.tender_pages()))
+        pdf_text = _compact("\n".join(text for _, _, text in loaded_knowledge.tender_pages()))
+        docx_text = (_compact("\n".join(line for block in blocks for line in _docx_lines(block)))
+                     for _, _, blocks in _official_docx(loaded_knowledge))
+        xlsx_text = (_compact(_xlsx_values(row)) for _, sheets in _official_xlsx(loaded_knowledge)
+                     for sheet in sheets for row in sheet["rows"])
+        tender_compact = "\x1f".join((pdf_text, *docx_text, *xlsx_text))
         authorizations = loaded_knowledge.authorizations
         auth_compact = _compact("\n".join(a.get("statement", "") for a in authorizations))
     except Exception:
@@ -1611,13 +1939,15 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     todo_counts = _check_todo_markers(docs, findings)
     _check_toc_and_bookmarks(docs, findings)
     _check_native_response_forms(loaded_knowledge, docs, findings)
+    _check_docx_response_tables(loaded_knowledge, docs, findings)
     _check_performance_sequence(docs, findings)
     _check_performance_attachment_order(docs, loaded_knowledge, findings)
     _check_template_parentheses(docs, findings)
-    _check_overreach(docs, tender_compact, auth_compact, findings)
+    _check_overreach(docs, tender_compact, auth_compact, findings, loaded_knowledge)
     _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)
     _check_mandatory_fixed_amounts(docs, loaded_knowledge, findings)
+    _check_xlsx_commercial_coverage(docs, loaded_knowledge, findings)
     _check_evaluation_index(docs, loaded_knowledge, findings)
     _check_commitment_clauses(docs, loaded_knowledge, findings)
 

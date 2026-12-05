@@ -61,12 +61,13 @@ const isOwner = computed(
 
 const tenderInputs = computed(() => inputs.value.filter((item) => item.purpose === 'tender'));
 const supplementInputs = computed(() => inputs.value.filter((item) => item.purpose === 'supplement'));
-const selectedTender = computed(() => tenderInputs.value.find((item) => item.input_id === selectedTenderId.value));
+function isPrimaryTenderFormat(format: string): boolean {
+  return ['pdf', 'docx'].includes(format.toLowerCase());
+}
+const primaryTenderInputs = computed(() => tenderInputs.value.filter((item) => isPrimaryTenderFormat(item.format)));
+const selectedTender = computed(() => primaryTenderInputs.value.find((item) => item.input_id === selectedTenderId.value));
 const isSemiFinished = computed(() => selectedPipeline.value === 'semi_finished_agent');
 const semiFinishedBackend = computed(() => isSuperadmin.value ? selectedBackend.value : 'deepseek');
-const unsupportedSemiFinishedTender = computed(() =>
-  isSemiFinished.value && selectedTender.value && selectedTender.value.format.toLowerCase() !== 'pdf',
-);
 const includedTenderAttachmentIds = computed(() =>
   tenderInputs.value
     .filter((item) => item.input_id !== selectedTenderId.value && selectedTenderAttachmentIds.value.includes(item.input_id))
@@ -104,8 +105,7 @@ const inputActionsDisabled = computed(
   () => loading.value || uploadingPurpose.value !== null || deletingInput.value || startingRun.value,
 );
 const canStartRun = computed(
-  () => isOwner.value && !inputActionsDisabled.value &&
-    Boolean(selectedTender.value) && !unsupportedSemiFinishedTender.value,
+  () => isOwner.value && !inputActionsDisabled.value && Boolean(selectedTender.value),
 );
 const sortedRuns = computed(() =>
   [...runs.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
@@ -137,8 +137,8 @@ async function loadWorkspace() {
     runs.value = runList;
     inputs.value = inputList;
     selectedSupplementIds.value = includedSupplementIds.value;
-    if (!tenderInputs.value.some((item) => item.input_id === selectedTenderId.value)) {
-      selectPrimaryTender(tenderInputs.value.length === 1 ? tenderInputs.value[0].input_id : '');
+    if (!selectedTender.value) {
+      selectPrimaryTender(primaryTenderInputs.value.length === 1 ? primaryTenderInputs.value[0].input_id : '');
     }
     selectedTenderAttachmentIds.value = includedTenderAttachmentIds.value;
     if (!modelResponseOrigins.value.some((run) => run.run_id === selectedModelResponseOrigin.value)) {
@@ -177,7 +177,8 @@ async function uploadFiles(files: FileList | null, purpose: InputPurpose) {
         purpose === 'tender' ? '招标原件上传成功' : '项目补充资料上传成功',
         `${saved.filename}（${formatBytes(saved.size_bytes)}）`,
       );
-      if (purpose === 'tender' && !selectedTenderId.value && tenderInputs.value.length === 0) {
+      if (purpose === 'tender' && isPrimaryTenderFormat(saved.format) &&
+          !selectedTenderId.value && primaryTenderInputs.value.length === 0) {
         selectPrimaryTender(saved.input_id);
       }
     }
@@ -368,7 +369,7 @@ onMounted(loadWorkspace);
                   ref="tenderInput"
                   type="file"
                   name="tender-files"
-                  accept=".pdf,.docx"
+                  accept=".pdf,.docx,.xlsx"
                   multiple
                   :disabled="inputActionsDisabled"
                   style="display: none"
@@ -379,13 +380,16 @@ onMounted(loadWorkspace);
                   {{ uploadingPurpose === 'tender' ? '正在校验并冻结原件…' : '点击或拖拽上传招标文件' }}
                 </div>
                 <div class="subtle" style="font-size: 12px; margin-top: 3px">
-                  支持未加密 PDF 或 DOCX（自动拒绝加密、宏文档、旧版 .doc 与压缩包）
+                  PDF / DOCX 可设为主件或招标附件。XLSX 仅作官方招标附件。请上传未加密的原件。
                 </div>
               </div>
 
               <div v-if="tenderInputs.length" class="stack-sm">
                 <div class="subtle" style="font-size: 12.5px">
-                  <template v-if="tenderInputs.length === 1">
+                  <template v-if="!primaryTenderInputs.length">
+                    请先上传 PDF 或 DOCX 主件。已上传的 XLSX 可勾选为招标附件。
+                  </template>
+                  <template v-else-if="tenderInputs.length === 1">
                     已自动设为本次招标主件；若招标人另发了独立的技术规范或澄清文件，可继续上传到此处勾选为附件。
                   </template>
                   <template v-else>
@@ -403,21 +407,21 @@ onMounted(loadWorkspace);
                     <div class="file-row-meta mono">
                       {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }} · SHA {{ shortHash(item.sha256, 8) }}
                     </div>
-                    <div v-if="tenderInputs.length === 1" class="tender-roles">
+                    <div v-if="tenderInputs.length === 1 && selectedTender" class="tender-roles">
                       <span class="badge badge-brand">当前招标主件</span>
                     </div>
                     <div v-else class="tender-roles">
-                      <label class="checkbox-line">
+                      <label class="checkbox-line" :class="{ 'role-muted': !isPrimaryTenderFormat(item.format) }">
                         <input
                           type="radio"
                           name="selected-tender"
                           :aria-label="`将 ${item.filename} 设为招标主件`"
                           :value="item.input_id"
                           :checked="selectedTenderId === item.input_id"
-                          :disabled="inputActionsDisabled"
+                          :disabled="inputActionsDisabled || !isPrimaryTenderFormat(item.format)"
                           @change="selectPrimaryTender(item.input_id)"
                         />
-                        <span>{{ selectedTenderId === item.input_id ? '当前主件' : '设为主件' }}</span>
+                        <span>{{ selectedTenderId === item.input_id ? '当前主件' : isPrimaryTenderFormat(item.format) ? '设为主件' : '仅作招标附件' }}</span>
                       </label>
                       <label
                         class="checkbox-line"
@@ -591,9 +595,6 @@ onMounted(loadWorkspace);
                   <option value="deepseek">DeepSeek 正式生成</option>
                 </select>
               </label>
-              <div v-if="unsupportedSemiFinishedTender" class="banner banner-warning" role="status">
-                商务半成品需要 PDF 招标主件。请选择 PDF 或改用完整流水线。
-              </div>
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
                 本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方勾选。
               </div>

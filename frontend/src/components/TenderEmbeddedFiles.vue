@@ -107,6 +107,9 @@ onUnmounted(() => controller.abort());
               />
               <span>加入招标附件</span>
             </label>
+            <span v-else-if="item.format === 'xlsx' && item.downloadable && !item.selectable" class="file-note">
+              请下载后上传到招标文件原件区，再将其勾选为官方招标附件。
+            </span>
             <span v-else class="file-note">
               {{ item.selectable ? '本次已选相同内容' : item.downloadable ? '仅供下载' : '文件暂不可用' }}
             </span>
