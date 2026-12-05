@@ -6,6 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 from contextlib import closing
 import json
+import logging
 import re
 from uuid import uuid4
 
@@ -18,6 +19,9 @@ from . import tender_ocr
 from .archive_assistant_provider import ArchiveAssistantError
 from .offline import ocr_transport
 from .quotas import standalone_slot
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _directory(library, image_sha, mode):
@@ -47,8 +51,10 @@ def _previous_tender(library, image, image_sha):
     directory = library.store.resolve("tender-ocr-cache")
     if not directory.exists():
         return None
-    configs = {c["engine_fingerprint_sha256"]: c for purpose in ("rich_layout_recognition", "text_recognition")
-               for version in (1, 2, 3, 4) for c in (tender_ocr.ocr_configuration(version=version, purpose=purpose),)}
+    latest = tender_ocr.ocr_config_version(tender_ocr.ocr_configuration())
+    policies = (tender_ocr.ocr_configuration(version=version, purpose=purpose)
+                for purpose in ("rich_layout_recognition", "text_recognition") for version in range(1, latest + 1))
+    configs = {config["engine_fingerprint_sha256"]: config for config in policies}
     prior_purchase = False
     for path in directory.glob("*/p*-*"):
         if path.suffix not in {".json", ".intent"}:
@@ -117,6 +123,26 @@ def lookup(library, png_path, image_sha, backend):
         if isinstance(exc, ArchiveAssistantError):
             raise
         raise _integrity() from None
+
+
+def certified_archive_excerpt(library, material):
+    """Reuse an existing official, image-bound response for search without dispatching OCR."""
+    image_sha = material["sha256"]
+    metadata = material.get("source_metadata") or {}
+    reused_tender = metadata.get("basis") == "archive_assistant_intake" and metadata.get("ocr_status") == "cached"
+    official_receipt = (_directory(library, image_sha, "deepseek") / "success.json").is_file()
+    if not (official_receipt or reused_tender):
+        return None
+    try:
+        image, width, height = _image(library._checked_path(material), image_sha)
+        text = _hit(library, image, image_sha, width, height, "deepseek") if official_receipt else None
+        if text is None and reused_tender:
+            text = _previous_tender(library, image, image_sha)
+        return text[:600] if text else None
+    except (ArchiveAssistantError, StorageError, KeyError, TypeError, ValueError, OSError, ProviderFailure,
+            MaterialOCRQualityFailure, official.MaterialDeepSeekOCRFailure) as exc:
+        _LOGGER.warning("Archive search omitted an unverified OCR excerpt (%s).", type(exc).__name__)
+        return None
 
 
 def _result(text, status, code=None, called=0):

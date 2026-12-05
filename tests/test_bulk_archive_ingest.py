@@ -286,8 +286,10 @@ def test_bulk_archive_1200_performances_50_personnel_real_postgres(archive_db, t
         samples.append((perf_counter() - started) * 1000)
         correct += expected_code in query["items"][0]["person_name"]
     assert correct == len(samples)
-    assert index.search_performances(query="PERF0003", require_contract_stamp=True)["total"] == 0
-    assert index.search_personnel(query="PERSON05", require_social_security=True)["total"] == 0
+    assert index.search_performances(query="PERF0003", require_contract_stamp=True)["needs_verification_total"] == 1
+    assert index.search_personnel(query="PERSON05", require_social_security=True)["needs_verification_total"] == 1
+    assert index.search_performances(query="PERF0003", require_contract_stamp=True, filter_mode="strict")["total"] == 0
+    assert index.search_personnel(query="PERSON05", require_social_security=True, filter_mode="strict")["total"] == 0
     p95 = quantiles(samples, n=100, method="inclusive")[94]
     benchmark = {
         "storage": "isolated PostgreSQL",

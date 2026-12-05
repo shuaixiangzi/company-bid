@@ -237,12 +237,18 @@ async function handleUploadNewVersion() {
               <span>{{ spec.label }}</span>
             </label>
             <template v-else>
-              <label class="field-label">{{ spec.label }}</label>
+              <label class="field-label" :for="`edit-fact-${spec.key}`">{{ spec.label }}</label>
+              <select v-if="spec.kind === 'select'" :id="`edit-fact-${spec.key}`" v-model="editFacts[spec.key]" class="select">
+                <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+              </select>
               <input
+                v-else
+                :id="`edit-fact-${spec.key}`"
                 v-model="editFacts[spec.key]"
                 class="input"
-                :type="spec.kind === 'number' ? 'number' : 'text'"
-                step="any"
+                :type="spec.kind"
+                :step="spec.kind === 'number' ? 'any' : undefined"
+                :maxlength="spec.maxLength"
                 :placeholder="spec.placeholder"
               />
             </template>

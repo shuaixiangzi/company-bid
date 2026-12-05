@@ -44,6 +44,7 @@ export interface MaterialSummary {
   group_key: string | null;
   group_title: string | null;
   structured_facts: Record<string, StructuredFactValue>;
+  personnel_status?: Partial<Record<'employment_status' | 'dispatch_status' | 'current_project' | 'available_after', string>>;
   filename: string;
   format: string;
   selection: MaterialSelection | null;

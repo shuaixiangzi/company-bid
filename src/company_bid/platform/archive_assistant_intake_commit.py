@@ -12,7 +12,8 @@ from pydantic import ValidationError
 from .archive_assistant_intake import (_image_path, _session_operation, _session_path, checked_session_file,
                                        older_social_security, target_groups)
 from .archive_assistant_provider import ArchiveAssistantError
-from .archive_index import active_material_rows, archive_documents, archive_overrides, group_id, package_hashes, package_index
+from .archive_index import (active_material_rows, archive_documents, archive_overrides, group_id, package_hashes,
+                            package_index, sync_current_archive_embeddings)
 from .bulk_archive_ingest import ReviewedCards, _archive_object, _update_overrides
 from .library_m3 import _MATERIALS, MaterialWrite
 from .uploads import IncomingFile, safe_filename
@@ -214,6 +215,7 @@ def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, 
         bindings = package_hashes(archive_groups, evidence)
         if reviewed_pages:
             _update_overrides(connection, actor_id, _card_reviews(bindings, reviewed_pages, fresh_active), bindings)
+        sync_current_archive_embeddings(connection, rows=fresh_active, library=library)
         result["archive_summary"] = package_index(archive_groups, evidence, archive_overrides(connection, bindings)).summary()
         connection.execute("INSERT INTO company_assistant_intake_commits (session_id, actor_id, receipt) VALUES (%s,%s,%s)",
                            (session_id, actor_id, Jsonb(result)))

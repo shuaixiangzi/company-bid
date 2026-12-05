@@ -16,6 +16,8 @@ import {
   INGEST_STATUS_META,
   MATERIAL_CATEGORIES,
   MATERIAL_STATUS_META,
+  PERSONNEL_FACT_KEYS,
+  PERSONNEL_STATUS_OPTIONS,
   PROFILE_FIELD_LIST,
   STRUCTURED_FACT_SCHEMAS,
   categoryLabel,
@@ -27,7 +29,7 @@ import {
 import Icon from '@/components/Icon.vue';
 import CompanyMaterialDetailModal from '@/components/CompanyMaterialDetailModal.vue';
 import CompanyMaterialPreviewModal from '@/components/CompanyMaterialPreviewModal.vue';
-import { collectStructuredFacts, makeAutoGroupKey, parsePages, parseTags, resetFactsObject } from '@/utils/materialFields';
+import { collectStructuredFacts, makeAutoGroupKey, materialDisplayFacts, parsePages, parseTags, resetFactsObject } from '@/utils/materialFields';
 import { type MaterialPreview, materialPreview } from '@/utils/materialPreview';
 
 const { isSuperadmin } = useAuth();
@@ -49,6 +51,8 @@ const archiveSummary = ref<CompanyArchiveSummary | null>(null);
 const materials = ref<MaterialSummary[]>([]);
 const filterCategory = ref<string>('all');
 const filterStatus = ref<string>('all');
+const personnelFilters = reactive({ employment_status: 'all', dispatch_status: 'all' });
+const showPersonnelFilters = computed(() => ['all', 'personnel_social_security'].includes(filterCategory.value));
 const searchText = ref('');
 const viewMode = ref<'grouped' | 'table'>('grouped');
 const collapsedGroups = reactive<Record<string, boolean>>({});
@@ -133,9 +137,13 @@ const filteredMaterials = computed(() => {
     } else if (filterStatus.value !== 'all' && item.status !== filterStatus.value) {
       return false;
     }
+    const facts = materialDisplayFacts(item);
+    if (showPersonnelFilters.value && Object.entries(personnelFilters).some(([key, value]) =>
+      value !== 'all' && (item.category !== 'personnel_social_security' || facts[key] !== value),
+    )) return false;
     if (!q) return true;
-    const factValues = Object.values(item.structured_facts || {})
-      .map((v) => (Array.isArray(v) ? v.join(' ') : String(v)))
+    const factValues = [...Object.values(facts).map((v) => Array.isArray(v) ? v.join(' ') : String(v)),
+      ...formatStructuredFactPills(facts).map((pill) => pill.text)]
       .join(' ')
       .toLowerCase();
     return (
@@ -198,6 +206,14 @@ const groupedViewData = computed(() => {
     if (item.status === 'active') bucket.activeCount += 1;
     else if (item.status === 'pending_review') bucket.pendingCount += 1;
     else bucket.inactiveCount += 1;
+  }
+  for (const bucket of groupMap.values()) {
+    if (bucket.category !== 'personnel_social_security') continue;
+    const facts = materialDisplayFacts(bucket.items.find((item) => item.status === 'active') ?? bucket.items[0]);
+    for (const key of PERSONNEL_FACT_KEYS) {
+      delete bucket.mergedFacts[key];
+      if (facts[key] != null) bucket.mergedFacts[key] = facts[key];
+    }
   }
   return {
     groups: Array.from(groupMap.values()),
@@ -783,6 +799,16 @@ onMounted(loadAll);
         </div>
 
         <div class="filter-right" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <template v-if="showPersonnelFilters">
+            <select v-model="personnelFilters.employment_status" class="select" aria-label="在职状态筛选">
+              <option value="all">全部在职状态</option>
+              <option v-for="option in PERSONNEL_STATUS_OPTIONS.employment_status" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+            <select v-model="personnelFilters.dispatch_status" class="select" aria-label="可派状态筛选">
+              <option value="all">全部可派状态</option>
+              <option v-for="option in PERSONNEL_STATUS_OPTIONS.dispatch_status" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+          </template>
           <select v-model="filterStatus" class="select" style="width: 124px" aria-label="状态筛选">
             <option value="all">全部状态</option>
             <option value="active">已启用</option>
@@ -1073,9 +1099,9 @@ onMounted(loadAll);
                       <span class="mono">v{{ item.version }}</span> ·
                       <span class="mono">{{ shortHash(item.sha256, 8) }}</span>
                     </div>
-                    <div v-if="formatStructuredFactPills(item.structured_facts).length" class="lib-fact-pills">
+                    <div v-if="formatStructuredFactPills(materialDisplayFacts(item)).length" class="lib-fact-pills">
                       <span
-                        v-for="pill in formatStructuredFactPills(item.structured_facts)"
+                        v-for="pill in formatStructuredFactPills(materialDisplayFacts(item))"
                         :key="pill.key"
                         class="fact-pill"
                       >
@@ -1200,9 +1226,9 @@ onMounted(loadAll);
                   <span class="mono">v{{ item.version }}</span> ·
                   <span class="mono">{{ shortHash(item.sha256, 8) }}</span>
                 </div>
-                <div v-if="formatStructuredFactPills(item.structured_facts).length" class="lib-fact-pills">
+                <div v-if="formatStructuredFactPills(materialDisplayFacts(item)).length" class="lib-fact-pills">
                   <span
-                    v-for="pill in formatStructuredFactPills(item.structured_facts)"
+                    v-for="pill in formatStructuredFactPills(materialDisplayFacts(item))"
                     :key="pill.key"
                     class="fact-pill"
                   >
@@ -1499,12 +1525,18 @@ onMounted(loadAll);
                   <span>{{ spec.label }}</span>
                 </label>
                 <template v-else>
-                  <label class="field-label">{{ spec.label }}</label>
+                  <label class="field-label" :for="`upload-fact-${spec.key}`">{{ spec.label }}</label>
+                  <select v-if="spec.kind === 'select'" :id="`upload-fact-${spec.key}`" v-model="uploadFacts[spec.key]" class="select">
+                    <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+                  </select>
                   <input
+                    v-else
+                    :id="`upload-fact-${spec.key}`"
                     v-model="uploadFacts[spec.key]"
                     class="input"
-                    :type="spec.kind === 'number' ? 'number' : 'text'"
-                    step="any"
+                    :type="spec.kind"
+                    :step="spec.kind === 'number' ? 'any' : undefined"
+                    :maxlength="spec.maxLength"
                     :placeholder="spec.placeholder"
                   />
                 </template>

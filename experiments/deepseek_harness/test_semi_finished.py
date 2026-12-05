@@ -465,7 +465,12 @@ def test_package_index_distinguishes_contract_stamp_from_acceptance_and_cross_li
     assert all(term not in summary["archive_scope_note"] + summary_tool["description"] for term in ("示范库", "示范子集"))
 
     stamped = _kcall("bid_company_search_performances", require_contract_stamp=True)
-    assert [it["group_id"] for it in stamped["items"]] == ["G003"]
+    assert [(it["group_id"], it["match_tier"]) for it in stamped["items"]] == [
+        ("G003", "confirmed"), ("G004", "needs_verification"),
+    ]
+    assert stamped["items"][1]["unverified_conditions"] == ["require_contract_stamp"]
+    strict = _kcall("bid_company_search_performances", require_contract_stamp=True, filter_mode="strict")
+    assert [it["group_id"] for it in strict["items"]] == ["G003"]
     assert "缺合同双方签章页" not in " ".join(stamped["items"][0]["known_gaps"])
 
     pot = _kcall("bid_company_search_performances", query="恒电位仪供货", min_year=2025)

@@ -1,17 +1,26 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { api, ApiError } from '@/api/client';
 import type { ArchiveSearchMatch, MaterialDetail } from '@/api/types';
 import Icon from '@/components/Icon.vue';
 import CompanyMaterialEditor from '@/components/CompanyMaterialEditor.vue';
 import { useAuth } from '@/stores/auth';
-import { MATERIAL_STATUS_META, categoryLabel, formatStructuredFactPills, formatTime, shortHash } from '@/utils/format';
+import { MATERIAL_STATUS_META, PERSONNEL_FACT_KEYS, categoryLabel, formatStructuredFactPills, formatTime, shortHash } from '@/utils/format';
+import { materialDisplayFacts } from '@/utils/materialFields';
 import { companySourceUrl, imageFormat, materialPreview, type MaterialPreview } from '@/utils/materialPreview';
 
 const props = withDefaults(defineProps<{ materialId?: string | null; group?: ArchiveSearchMatch | null; editable?: boolean; active?: boolean }>(), { active: true });
 const emit = defineEmits<{ close: []; select: [materialId: string]; preview: [target: MaterialPreview]; updated: [] }>();
 const { isSuperadmin } = useAuth();
 const detail = ref<MaterialDetail | null>(null);
+const detailFacts = computed(() => detail.value ? formatStructuredFactPills(materialDisplayFacts(detail.value)) : []);
+const groupPersonnelFacts = computed(() => {
+  const facts = props.group?.facts ?? {};
+  return formatStructuredFactPills(Object.fromEntries(PERSONNEL_FACT_KEYS.map((key) => [key, facts[key]])));
+});
+const groupOtherFacts = computed(() => Object.fromEntries(
+  Object.entries(props.group?.facts ?? {}).filter(([key]) => !PERSONNEL_FACT_KEYS.some((field) => field === key)),
+));
 const loading = ref(false);
 const error = ref('');
 const showPdf = ref(false);
@@ -80,8 +89,8 @@ watch(() => props.active, async visible => {
               </div>
               <div v-if="showPdf" class="preview-stage"><iframe :src="materialPreview(detail).sourceUrl" :title="detail.name" /></div>
             </div>
-            <div v-if="Object.keys(detail.structured_facts || {}).length" class="material-actions">
-              <span v-for="fact in formatStructuredFactPills(detail.structured_facts)" :key="fact.key" class="badge badge-muted">{{ fact.text }}</span>
+            <div v-if="detailFacts.length" class="material-actions">
+              <span v-for="fact in detailFacts" :key="fact.key" class="badge badge-muted">{{ fact.text }}</span>
             </div>
             <CompanyMaterialEditor v-if="editable && isSuperadmin" :material="detail" @updated="refresh" />
             <details v-if="detail.source_provenance && Object.keys(detail.source_provenance).length" class="card material-details">
@@ -103,7 +112,8 @@ watch(() => props.active, async visible => {
           </template>
           <template v-else-if="group">
             <div class="material-actions">
-              <span v-for="(value, key) in group.facts" :key="key" class="badge badge-muted">{{ key === 'amount' ? '合同金额（万元）' : ({ owner: '业主', sign_year: '签订年份', service_scope: '服务范围', person_name: '人员姓名', certificate: '证书名称' }[key] || key) }} {{ Array.isArray(value) ? value.join('、') : value }}</span>
+              <span v-for="fact in groupPersonnelFacts" :key="fact.key" class="badge badge-muted">{{ fact.text }}</span>
+              <span v-for="(value, key) in groupOtherFacts" :key="key" class="badge badge-muted">{{ key === 'amount' ? '合同金额（万元）' : ({ owner: '业主', sign_year: '签订年份', service_scope: '服务范围', person_name: '人员姓名', certificate: '证书名称' }[key] || key) }} {{ Array.isArray(value) ? value.join('、') : value }}</span>
             </div>
             <article v-for="item in group.materials" :key="item.material_id" class="material-entry">
               <div><strong>{{ item.name }}</strong><div v-if="item.page_role" class="field-hint">{{ item.page_role }}</div></div>

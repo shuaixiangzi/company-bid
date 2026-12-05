@@ -49,3 +49,15 @@ $archiveHealth.failures
 用 `summary.by_verification_status` 查看 `auto_indexed` 与 `human_verified` 数量。`missing` 的 `contract_stamp`、`invoice`、`award_notice`、`social_security`、`audit_notes` 用于找待核套包，未命中或命中都要看原件。`with_recent_social_security` 是兼容字段，按含社保材料解读，缴费日期仍以人工核对为准。
 
 已核实的套包可另存 `verified-cards.template.json`，仅修改已核条目，填写 `human_verified` 和 `review_note`。保留模板中当前有序的 `source_sha256`，使用相同入库命令加 `--verified-cards <已核卡片路径>`，并检查 `counts.reviewed_cards_changed`。套包增减或改动页面后重新导出模板并核对原件。人工核验记录说明已查哪些原件和字段，具体资格仍由经办逐标判断。
+
+## 离线混合检索
+
+资料超管可维护人员在职状态、可派状态、占用项目和预计释放日期。档案卡优先采用绑定当前原件的人工核验记录。发生占用或限制时，候选列表提供项目和释放日期，供经办决定是否替换。已离职人员只在显式查找离职档案时返回。
+
+业绩与人员检索默认保留有具体待核条件的候选。明确不达标与人工确认缺项会从结果剔除。`strict` 仅返回档案标注符合当前筛选条件的候选。三态统计以查询召回范围为基数，在分页前汇总。
+
+1. 应用迁移 `014_archive_embeddings_and_status.sql`，给 API 与 Worker 的 Python 环境安装 `company-bid[semantic]`。将 CPU 版 `model.onnx` 和 `tokenizer.json` 放在 `.local/models/bge-small-zh-v1.5`，或设置 `COMPANY_BID_EMBEDDING_MODEL_DIR`。本次验证使用 Xenova ONNX 转换版 `75c43b069aac4d136ba6bc1122f995fedcfd2781`，模型权重 SHA-256 为 `69a0b846f4f116b5e6aabf9546ea6754d02264f3211a13a1bd69b31b8040749a`，tokenizer 为 `48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26`。[BAAI 模型说明](https://huggingface.co/BAAI/bge-small-zh-v1.5) · [钉版 ONNX 文件](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781)
+2. 核对 `COMPANY_BID_M2_DSN` 和 `COMPANY_BID_M2_ROOT` 指向预期档案库及受控文件根目录。需要回填时运行 `python -m company_bid.platform.archive_index --backfill`。核对输出的编码、复用和清理计数。原图已有官网 OCR 成功记录时，按受控凭证认证后可取短摘要参与向量匹配。
+3. API、Worker 与写标 MCP 使用同一模型版本。模型、依赖或当前原件版本对应向量不可用时走 BM25。临时停用语义路可设 `COMPANY_BID_EMBEDDING_DISABLED=1`。需要恢复时还原模型配置并回填；写标完整复演使用原冻结向量包及匹配的本地模型。
+
+仓库根目录可用 `python -m experiments.deepseek_harness.retrieval_benchmark --report .local/hybrid-retrieval-1k-benchmark-20261206/report.json` 运行合成评测。加 `--isolated-dsn-file <隔离 DSN 文件>` 可计时单包增量同步。该测试只接受回环地址上的 `company_bid_m2_test_hybrid`，并回滚测试写入。

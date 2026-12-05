@@ -2,28 +2,40 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
 from collections import defaultdict
 from datetime import datetime
 from functools import cache
 from importlib.util import module_from_spec, spec_from_file_location
+import logging
+import math
 from pathlib import Path
+import struct
 
+from ..archive_personnel import personnel_fields
+from ..embeddings import EmbeddingBackend, VectorStoreAdapter, get_embedding_backend
+from ..storage import digest
 from .library_m3 import _COMPANY_TIMEZONE, _MATERIALS, _structured_facts_summary
 
 
-def active_material_rows(connection):
+ARCHIVE_SEARCH_FORMATS = frozenset({"png", "jpeg", "pdf"})
+_LOGGER = logging.getLogger(__name__)
+
+
+def active_material_rows(connection, *, category=None, group_key=None):
     return connection.execute(_MATERIALS + """
-        WHERE v.availability = 'active' AND
+        WHERE v.availability = 'active' AND (%s::text IS NULL OR v.category = %s)
+          AND (%s::text IS NULL OR v.group_key = %s) AND
           v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
         ORDER BY v.material_id
-    """).fetchall()
+    """, (category, category, group_key, group_key)).fetchall()
 
 
 def group_id(category: str, key: str) -> str:
     return f"library-group-{category}-{key}"
 
 
-def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outside_validity=False):
+def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outside_validity=False, embedding_library=None):
     """Map supported current or frozen library rows to one package per group."""
     today = datetime.now(_COMPANY_TIMEZONE).date()
     grouped = defaultdict(list)
@@ -53,11 +65,18 @@ def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outsi
             eid = f"library-image-{identity}"
             facts = row["structured_facts"]
             description = _structured_facts_summary(facts, row["group_title"], row["tags"])
-            evidence[eid] = {
+            document = {
                 "evidence_id": eid, "group_id": gid, "source_id": f"library-{identity}",
                 "sha256": row["sha256"], "title": title, "description": description,
                 "page_role": facts.get("page_role") or "", "page_index": position,
+                "structured_facts": facts,
             }
+            if embedding_library and first["category"] == "performance_contract" and row["format"] == "png":
+                from .archive_assistant_ocr import certified_archive_excerpt
+
+                if text := certified_archive_excerpt(embedding_library, row):
+                    document["certified_ocr_excerpt"] = {"image_sha256": row["sha256"], "text": text}
+            evidence[eid] = document
             group["evidence_ids"].append(eid)
         groups[gid] = group
     return groups, evidence
@@ -80,6 +99,18 @@ def archive_overrides(connection, bindings):
             if row["source_sha256"] == bindings[row["group_id"]]}
 
 
+def archive_personnel_statuses(connection, rows):
+    rows = [row for row in rows if row["category"] == "personnel_social_security" and row["status"] == "active"]
+    groups, evidence = archive_documents(rows, formats=ARCHIVE_SEARCH_FORMATS, include_outside_validity=True)
+    overrides = archive_overrides(connection, package_hashes(groups, evidence))
+    result = {}
+    for gid, group in groups.items():
+        ids = group["evidence_ids"]
+        status = personnel_fields([evidence[eid]["structured_facts"] for eid in ids], overrides.get(gid))
+        result.update({eid: status for eid in ids})
+    return result
+
+
 @cache
 def package_index_class():
     try:
@@ -97,8 +128,112 @@ def package_index_class():
     return PackageIndex
 
 
-def package_index(groups, evidence, overrides=None):
-    return package_index_class()(groups, evidence, verified_cards=overrides)
+def package_index(groups, evidence, overrides=None, **options):
+    return package_index_class()(groups, evidence, verified_cards=overrides, **options)
+
+
+class PostgresArchiveVectorStore:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def fingerprints(self, model_id):
+        rows = self.connection.execute("""SELECT group_id, content_sha256 FROM company_archive_embeddings
+            WHERE model_id = %s""", (model_id,))
+        return {row["group_id"]: row["content_sha256"] for row in rows}
+
+    def read(self, model_id, group_ids):
+        if not group_ids:
+            return {}
+        rows = self.connection.execute("""SELECT group_id, content_sha256, dimensions, vector_f32
+            FROM company_archive_embeddings WHERE model_id = %s AND group_id = ANY(%s)""", (model_id, list(group_ids)))
+        return {row["group_id"]: (row["content_sha256"], row["dimensions"], bytes(row["vector_f32"])) for row in rows}
+
+    def upsert(self, model_id, rows):
+        if rows:
+            self.connection.cursor().executemany("""INSERT INTO company_archive_embeddings
+                (group_id, model_id, content_sha256, dimensions, vector_f32) VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (group_id, model_id) DO UPDATE SET content_sha256 = EXCLUDED.content_sha256,
+                    dimensions = EXCLUDED.dimensions, vector_f32 = EXCLUDED.vector_f32, updated_at = clock_timestamp()
+                WHERE company_archive_embeddings.content_sha256 <> EXCLUDED.content_sha256""",
+                [(gid, model_id, fingerprint, dimensions, vector) for gid, (fingerprint, dimensions, vector) in rows.items()])
+
+    def remove_inactive(self, active_group_ids):
+        stale = "FROM company_archive_embeddings WHERE NOT (group_id = ANY(%s))"
+        params = (list(active_group_ids),)
+        if not self.connection.execute(f"SELECT 1 {stale} LIMIT 1", params).fetchone():
+            return 0
+        return self.connection.execute(f"DELETE {stale}", params).rowcount
+
+
+def _embedding_inputs(groups, evidence, index):
+    bindings = package_hashes(groups, evidence)
+    return {gid: (digest(["archive-embedding-text.v1", bindings[gid], text]), text)
+            for gid, text in index.embedding_documents().items() if text}
+
+
+def sync_archive_embeddings(connection, groups, evidence, overrides, embedder: EmbeddingBackend | None):
+    """Rebuild only changed embeddings inside the caller's company write transaction."""
+    if embedder is None:
+        return {"encoded": 0, "unchanged": 0, "removed": 0, "status": "bm25"}
+    store: VectorStoreAdapter = PostgresArchiveVectorStore(connection)
+    index = package_index(groups, evidence, overrides, build_lexical=False)
+    inputs = _embedding_inputs(groups, evidence, index)
+    saved = store.fingerprints(embedder.model_id)
+    pending = [(gid, fingerprint, text) for gid, (fingerprint, text) in inputs.items() if saved.get(gid) != fingerprint]
+    writes = {}
+    if pending:
+        try:
+            vectors = embedder.encode_documents([text for _, _, text in pending])
+            for (gid, fingerprint, _), vector in zip(pending, vectors, strict=True):
+                if len(vector) != embedder.dimensions or not math.isclose(math.hypot(*vector), 1.0, abs_tol=1e-4):
+                    raise ValueError("Invalid archive embedding dimensions or norm.")
+                writes[gid] = fingerprint, embedder.dimensions, struct.pack(f"<{embedder.dimensions}f", *vector)
+        except Exception as exc:
+            _LOGGER.warning("Archive document embedding failed (%s); changed packages use BM25.", type(exc).__name__)
+            return {"encoded": 0, "unchanged": len(inputs) - len(pending),
+                    "removed": store.remove_inactive(inputs), "status": "embedding_failed"}
+        store.upsert(embedder.model_id, writes)
+    return {"encoded": len(writes), "unchanged": len(inputs) - len(writes),
+            "removed": store.remove_inactive(inputs), "status": "ready"}
+
+
+def sync_current_archive_embeddings(connection, *, rows=None, library=None):
+    embedder = get_embedding_backend()
+    if embedder is None:
+        return {"encoded": 0, "unchanged": 0, "removed": 0, "status": "bm25"}
+    groups, evidence = archive_documents(active_material_rows(connection) if rows is None else rows,
+                                         formats=ARCHIVE_SEARCH_FORMATS, include_outside_validity=True,
+                                         embedding_library=library)
+    overrides = archive_overrides(connection, package_hashes(groups, evidence))
+    return sync_archive_embeddings(connection, groups, evidence, overrides, embedder)
+
+
+def current_archive_vectors(connection, groups, evidence, index, backend: EmbeddingBackend):
+    inputs = _embedding_inputs(groups, evidence, index)
+    rows = PostgresArchiveVectorStore(connection).read(backend.model_id, inputs)
+    return {gid: vector for gid, (fingerprint, dimensions, vector) in rows.items()
+            if dimensions == backend.dimensions and fingerprint == inputs[gid][0]}
+
+
+def frozen_archive_vectors(connection, groups, evidence, overrides):
+    backend = get_embedding_backend()
+    if backend is None:
+        return None
+    index = package_index(groups, evidence, overrides, build_lexical=False)
+    vectors = current_archive_vectors(connection, groups, evidence, index, backend)
+    if vectors:
+        hashes = package_hashes(groups, evidence)
+        return {"schema_version": 1, "model_id": backend.model_id, "dimensions": backend.dimensions,
+                "vectors": {gid: {"source_sha256": hashes[gid], "vector_f32": b64encode(vector).decode("ascii")}
+                            for gid, vector in vectors.items()}}
+
+
+def archive_catalog_version(connection, model_id):
+    row = connection.execute("""SELECT revision,
+        (SELECT max(revision) FROM company_archive_card_overrides) AS review_revision,
+        (SELECT max(updated_at) FROM company_archive_embeddings WHERE model_id = %s) AS embedding_updated_at
+        FROM company_archive_catalog_version WHERE singleton FOR SHARE""", (model_id,)).fetchone()
+    return (row["revision"], row["review_revision"], row["embedding_updated_at"], model_id)
 
 
 def company_archive_summary(library, actor_id):
@@ -108,3 +243,29 @@ def company_archive_summary(library, actor_id):
         groups, evidence = archive_documents(active_material_rows(connection))
         overrides = archive_overrides(connection, package_hashes(groups, evidence))
     return package_index(groups, evidence, overrides).summary()
+
+
+def main(argv=None):
+    import argparse
+    import json
+    import os
+
+    from .db import Database
+    from .library_m3 import Library
+
+    parser = argparse.ArgumentParser(description="Backfill offline vectors for the selected company archive.")
+    parser.add_argument("--backfill", action="store_true", required=True)
+    parser.parse_args(argv)
+    if not (dsn := os.environ.get("COMPANY_BID_M2_DSN")):
+        parser.error("Set COMPANY_BID_M2_DSN to the intended independent archive database.")
+    db = Database(dsn)
+    library = Library(db, Path(root)) if (root := os.environ.get("COMPANY_BID_M2_ROOT")) else None
+    with db._transaction() as connection:
+        Library._company(connection, write=True)
+        result = sync_current_archive_embeddings(connection, library=library)
+    print(json.dumps(result))
+    return 0 if result["status"] == "ready" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

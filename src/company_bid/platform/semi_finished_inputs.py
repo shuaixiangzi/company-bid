@@ -6,6 +6,7 @@ from collections import defaultdict
 from functools import partial
 from hashlib import file_digest, sha256
 import importlib
+import json
 import os
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from docx import Document
 from docx.oxml.ns import qn
 
 from ..evidence import prepare_evidence
+from ..embeddings import decode_frozen_vectors
 from ..intake import IntakeManifest
 from ..provider import ProviderFailure
 from ..storage import _sync_directory, json_bytes
@@ -71,6 +73,8 @@ def proof_groups(sources, attachments):
                      "source_sha256": src["sha256"], "locator": src["locator"], "group_id": gid,
                      "category": category, "mime_type": media, "description": description,
                      "page_index": row.get("page_index") or 1}
+            if src.get("library_structured_facts"):
+                image["structured_facts"] = src["library_structured_facts"]
             # A grouped Library description repeats a group's merged role.
             # Keep that prose available while stripping role signals from it.
             if row.get("bundle_id") and Path(src["path"]).suffix.lower() in {".png", ".jpg", ".jpeg"}:
@@ -91,8 +95,22 @@ def proof_groups(sources, attachments):
 def verified_cards(cards, groups, images):
     candidates = {item["evidence_id"]: item["sha256"] for item in images}
     return {g["group_id"]: card for g in groups if isinstance(card := (cards or {}).get(g["group_id"]), dict)
-            and card.get("verification_status", "human_verified") in {"human_verified", "unverified"}
+            and card.get("verification_status", "human_verified") in {"human_verified", "auto_indexed", "unverified"}
             and card.get("source_sha256") == [candidates[key] for key in g["evidence_ids"]]}
+
+
+def _freeze_archive_vectors(reference, groups, images, root, work):
+    raw = verified_path(reference, root).read_bytes()
+    if sha256(raw).hexdigest() != reference["sha256"]:
+        raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
+    try:
+        payload = json.loads(raw)
+        source_hashes = {row["evidence_id"]: row["sha256"] for row in images}
+        bindings = {group["group_id"]: [source_hashes[key] for key in group["evidence_ids"]] for group in groups}
+        decode_frozen_vectors(payload, bindings)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ProviderFailure("SEMI_FINISHED_ARCHIVE_EMBEDDING_INTEGRITY") from exc
+    return write_binding(work, "archive-embeddings.private.json", raw)
 
 
 def _tender_row(source, role):
@@ -276,6 +294,8 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         manifest["unread_ocr_pages"] = unread_ocr_pages
     if overlay:
         manifest["verified_cards"] = write_json_binding(work, "verified-cards.private.json", {"cards": overlay})
+    if reference := data.get("platform_archive_embeddings"):
+        manifest["archive_embeddings"] = _freeze_archive_vectors(reference, group_rows, image_rows, root, work)
     if decision := data.get("platform_project_decisions"):
         raw = verified_path(decision, root).read_bytes()
         if sha256(raw).hexdigest() != decision["sha256"]:

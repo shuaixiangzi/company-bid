@@ -3,7 +3,6 @@
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
 from functools import partial
 from hashlib import sha256
 import os
@@ -113,13 +112,9 @@ def _overview(ctx):
 
 def _search(ctx, args):
     packages, index = _catalog(ctx.library, ctx.user)
-    floor = args.min_amount_wan
-    plan = SearchPlan(**args.model_dump(exclude={"min_amount_wan"}))
-    matches = _matched_packages(packages, index, plan)
-    if floor is not None:
-        matches = [p for p in matches if "amount" in p.facts and Decimal(p.facts["amount"]) >= Decimal(str(floor))]
-    items = [_match_result(p, plan) for p in matches[:plan.target_count or 20]]
-    result = {"plan": args.model_dump(exclude_none=True), "items": items, "total": len(matches)}
+    matches, stats = _matched_packages(packages, index, args)
+    items = [_match_result(package, args, match) for package, match in matches[:args.target_count or 20]]
+    result = {"plan": args.model_dump(exclude_none=True), "items": items, "total": len(matches), **stats}
     ctx.state["last_search"] = {"group_keys": [item["group_key"] for item in items], "plan": result["plan"]}
     ctx.card("search_results", result)
     return {**result, "items": [{k: v for k, v in item.items() if k not in {"materials", "page_roles"}}

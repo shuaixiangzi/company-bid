@@ -144,8 +144,10 @@ def test_natural_archive_search_current_versions_filters_gaps_and_permissions(ac
     assert admin.post("/company/assistant/search", json=query).json() == result
     assert result["interpreted_plan"]["year_from"] == year - 4
     assert result["interpreted_plan"]["require_flags"] == ["has_invoice"]
-    assert result["total_matched"] == 1
-    found, = result["matches"]
+    assert result["total_matched"] == 2
+    assert result["confirmed_total"] == 1 and result["needs_verification_total"] == 1
+    found, pending = result["matches"]
+    assert pending["group_key"] == "pipeline-two" and pending["unverified_conditions"] == ["require_invoice"]
     assert found["group_key"] == "pipeline-one" and found["facts"]["owner"] == "测试业主"
     assert found["facts"]["amount"] == "98.5" and "sign_date" not in found["facts"]
     assert found["page_roles"]["has_invoice"] and not found["page_roles"]["has_contract_stamp"]

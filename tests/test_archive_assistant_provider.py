@@ -355,11 +355,15 @@ def test_existing_official_tender_ocr_receipt_is_authenticated_and_reused(librar
     assert ocr.read_page(library, path, image_sha, 'deepseek') == {
         'text': text, 'ocr_status': 'cached', 'ocr_error_code': None, 'called': 0,
     }
+    library._checked_path = lambda _: path
+    material = {'sha256': image_sha, 'source_metadata': {'basis': 'archive_assistant_intake', 'ocr_status': 'cached'}}
+    assert ocr.certified_archive_excerpt(library, material) == text
     assert _ledger(library) == []
 
     atomic_json(receipt_path, {**receipt, 'text_sha256': '0' * 64})
     with pytest.raises(provider.ArchiveAssistantError, match='^assistant_ocr_cache_integrity$'):
         ocr.read_page(library, path, image_sha, 'deepseek')
+    assert ocr.certified_archive_excerpt(library, material) is None
     assert _ledger(library) == []
 
 

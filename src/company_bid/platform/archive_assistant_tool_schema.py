@@ -14,7 +14,7 @@ class Args(BaseModel):
 
 
 class Search(SearchPlan):
-    min_amount_wan: float | None = Field(None, ge=0, allow_inf_nan=False)
+    """Archive candidate filters with the same defaults as the HTTP search plan."""
 
 
 class Detail(Args):
@@ -83,7 +83,7 @@ class Word(Args):
 # Confirmation and verification flags are deliberately absent from every model tool.
 TOOLS = {
     "archive_overview": (Args, "查看公司资料数量、分类和健康摘要，以及当前工作篮。"),
-    "archive_search": (Search, "按分类、主题、年份、最低金额（万元）、证明标记及排序检索在用套包；条件可组合。"),
+    "archive_search": (Search, "按主题、年份、金额、证明标记与人员状态检索在用套包。默认保留待核候选、优先可拟派。仅明确查询离职档案时设 include_resigned。"),
     "archive_get_group_detail": (Detail, "按 group_keys 核对套包每页的原件、版本、有效期、字段与核验状态。"),
     "archive_audit_gaps": (Audit, "按紧急程度列出已到期、临近到期及档案未标注指定凭证的套包。"),
     "archive_manage_selection": (Selection, "设置、追加、移出、重排或清空本对话导出工作篮。"),

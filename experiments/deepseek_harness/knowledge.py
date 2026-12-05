@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import os
 from contextlib import closing
 from functools import lru_cache
@@ -20,6 +21,8 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from PIL import Image, ImageOps
+
+from company_bid.embeddings import decode_frozen_vectors, get_embedding_backend
 
 
 class EvidenceError(ValueError):
@@ -39,6 +42,7 @@ _CROP = {"type": "array", "minItems": 4, "maxItems": 4,
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OFFICIAL_OCR = "deepseek_official_ocr"
 _DOCX_PREVIEW_LENGTH = 150
+_LOGGER = logging.getLogger(__name__)
 
 
 def _images_enabled():
@@ -76,17 +80,22 @@ def tool_specs() -> list[dict]:
          _PAGING, ()),
         ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量，以及含合同签章页、发票或验收单的业绩数量。",
          {}, ()),
-        ("bid_company_search_performances", "按年份、金额、必备证明页（合同签章页/发票/验收单/中标通知书）硬过滤并结合关键词混合排序检索公司业绩套包（适配千份级档案库），返回套包卡片、页角色映射与已知缺口。",
+        ("bid_company_search_performances", "按年份、金额和必备证明页检索业绩套包。默认保留待核项，strict 只返回档案标注符合全部筛选条件的候选。对照原图核验。",
          {"query": _STRING, "min_year": _INT, "max_year": _INT, "min_amount_wan": _NUM,
           "require_contract_stamp": _BOOL, "require_invoice": _BOOL,
           "require_acceptance": _BOOL, "require_award_notice": _BOOL,
-          "only_verified": _BOOL, **_PAGING}, ()),
-        ("bid_company_search_personnel", "按证书关键词、职称、CP等级、劳动合同、社保及历史项目经理经历检索公司业务人员套包（适配几十人以上档案库），返回人员档案卡与已知缺口。",
+          "only_verified": _BOOL, "filter_mode": {**_enum("include_unknown", "strict"), "default": "include_unknown"},
+          **_PAGING}, ()),
+        ("bid_company_search_personnel", "按职称、证书、劳动合同、社保和派驻状态检索人员。默认优先可拟派候选。include_resigned 只用于明确查询离职档案，禁止用于拟派。",
          {"query": _STRING, "cert_keywords": _STR_LIST,
           "min_title": _enum("初级", "中级", "高级", "正高"),
           "min_cp_level": _enum("CP1", "CP2", "CP3", "CP4"),
           "require_social_security": _BOOL, "require_labor_contract": _BOOL,
-          "only_pm_attested": _BOOL, **_PAGING}, ()),
+          "only_pm_attested": _BOOL, "filter_mode": {**_enum("include_unknown", "strict"), "default": "include_unknown"},
+          "dispatch_filter": {**_enum("prefer_available", "available_only", "all"), "default": "prefer_available"},
+          "include_resigned": {**_BOOL, "default": False},
+          "employment_status": _enum("active", "retired_rehire", "resigned", "unknown"),
+          "dispatch_status": _enum("available", "assigned", "restricted", "unknown"), **_PAGING}, ()),
     ]
     return [{"name": name, "description": description,
              "inputSchema": {"type": "object", "properties": properties, "required": list(required),
@@ -106,6 +115,21 @@ def _bytes(row):
 
 def _json_bytes(row):
     return json.loads(_bytes(row).decode("utf-8-sig"))
+
+
+def _archive_vectors(binding, groups, evidence):
+    if not binding:
+        return {}
+    try:
+        hashes = {gid: [evidence[eid]["sha256"] for eid in group["evidence_ids"]] for gid, group in groups.items()}
+        model_id, dimensions, vectors = decode_frozen_vectors(_json_bytes(binding), hashes)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise EvidenceError("冻结档案向量或原件绑定无法核对。") from exc
+    backend = get_embedding_backend()
+    if backend is None or backend.model_id != model_id or backend.dimensions != dimensions:
+        _LOGGER.warning("The frozen archive embedding model is unavailable; using BM25.")
+        return {}
+    return {"vectors": vectors, "embed_query": backend.embed_query}
 
 
 def _validate_ocr_tables(tables, page):
@@ -458,7 +482,10 @@ class Knowledge:
                 from .package_index import PackageIndex
             else:
                 from package_index import PackageIndex
-            self.package_index = PackageIndex(self.groups, self.evidence, self.ocr, verified_cards)
+            self.package_index = PackageIndex(self.groups, self.evidence, self.ocr, verified_cards,
+                                              **_archive_vectors(manifest.get("archive_embeddings"), self.groups, self.evidence))
+            self._departed_groups = {card["group_id"] for card in self.package_index.personnel
+                                     if card["employment_status"] == "resigned"}
             self.pdf_data = {key: _bytes(row) for key, row in self.pdf_rows.items()}
             self.pdf = self.pdf_data[main_id] if self.pdf_row is not None else None
             self.docx_bytes = {key: _bytes(row) for key, row in self.docx_rows.items()}
@@ -832,7 +859,7 @@ class Knowledge:
                        "status": "项目补充资料待经办读取。原生 XLSX 工具仅用于正式招标附件。"}
                       for row in self.unread_supplements)
         groups = [{**_public(row, "group_id", "title", "category"), "image_count": len(row["evidence_ids"])}
-                  for row in self.groups.values()]
+                  for row in self.groups.values() if row["group_id"] not in self._departed_groups]
         return _window({"all": tender + groups, "tender": tender, "company": groups}[scope], offset, limit)
 
     def _tender_search(self, query, scope="all", offset=0, limit=12):
@@ -887,6 +914,8 @@ class Knowledge:
         terms = _terms(query)
         hits = []
         for row in self.evidence.values():
+            if row["group_id"] in self._departed_groups:
+                continue
             header = self._evidence_header(row)
             catalog = " ".join(str(header[key]) for key in ("title", "category", "catalog_hint") if key in header)
             fragments = [dict(origin="ocr_transcription", excerpt=excerpt, locator=ocr["locator"])
@@ -898,11 +927,15 @@ class Knowledge:
         return _window(hits, offset, limit)
 
     def evidence_group(self, group_id):
+        if group_id in self._departed_groups:
+            raise EvidenceError("已离职人员档案不可用作投标证明。")
         group = _fetch(self.groups, group_id, "资料组")
         return [self._evidence_header(self.evidence[key]) for key in group["evidence_ids"]]
 
     def evidence_image(self, evidence_id):
         row = _fetch(self.evidence, evidence_id, "公司原件")
+        if row["group_id"] in self._departed_groups:
+            raise EvidenceError("已离职人员档案不可用作投标证明。")
         return _bytes(row), row["mime_type"]
 
     def _company_group(self, group_id, offset=0, limit=12):
@@ -926,6 +959,8 @@ class Knowledge:
 
     def _company_evidence(self, evidence_id, view="both", crop=None, text_offset=0, limit=None):
         row = _fetch(self.evidence, evidence_id, "公司原件")
+        if row["group_id"] in self._departed_groups:
+            raise EvidenceError("已离职人员档案不可用作投标证明。")
         header = self._evidence_header(row)
         if view == "ocr" and crop is not None:
             raise EvidenceError("官网 OCR 绑定整张原图。查看裁剪区域可使用 image。")

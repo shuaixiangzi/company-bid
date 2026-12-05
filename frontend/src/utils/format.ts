@@ -32,9 +32,24 @@ export const PROFILE_FIELD_LIST: ProfileFieldSpec[] = [
 export interface StructuredFactFieldSpec {
   key: string;
   label: string;
-  kind: 'text' | 'number' | 'boolean';
+  kind: 'text' | 'number' | 'boolean' | 'select' | 'date';
   placeholder?: string;
+  options?: Array<{ value: string; label: string }>;
+  maxLength?: number;
 }
+
+export const PERSONNEL_STATUS_OPTIONS = {
+  employment_status: [
+    { value: 'active', label: '在职' }, { value: 'retired_rehire', label: '退休返聘' },
+    { value: 'resigned', label: '已离职' }, { value: 'unknown', label: '在职状态未维护' },
+  ],
+  dispatch_status: [
+    { value: 'available', label: '可拟派' }, { value: 'assigned', label: '在建已占用' },
+    { value: 'restricted', label: '暂不可派' }, { value: 'unknown', label: '可派状态未维护' },
+  ],
+};
+
+export const PERSONNEL_FACT_KEYS = ['employment_status', 'dispatch_status', 'current_project', 'available_after'] as const;
 
 export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFieldSpec[]> = {
   performance_contract: [
@@ -48,6 +63,10 @@ export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFie
   ],
   personnel_social_security: [
     { key: 'person_name', label: '人员姓名', kind: 'text', placeholder: '拟派/在职人员姓名' },
+    { key: 'employment_status', label: '在职状态', kind: 'select', options: PERSONNEL_STATUS_OPTIONS.employment_status },
+    { key: 'dispatch_status', label: '当前可派状态', kind: 'select', options: PERSONNEL_STATUS_OPTIONS.dispatch_status },
+    { key: 'current_project', label: '在建 / 占用项目', kind: 'text', maxLength: 200 },
+    { key: 'available_after', label: '预计释放日期', kind: 'date' },
     { key: 'role_title', label: '岗位 / 角色', kind: 'text', placeholder: '例如：项目负责人 / 技术负责人 / 安全员' },
     { key: 'certificate_name', label: '证书名称', kind: 'text', placeholder: '例如：一级建造师 / 腐蚀控制工程师' },
     { key: 'certificate_level', label: '职称 / 等级', kind: 'text', placeholder: '例如：高级工程师 / 一级' },
@@ -100,6 +119,10 @@ export const STRUCTURED_FACT_LABELS: Record<string, string> = {
   issuing_authority: '发证机关',
   scope_summary: '范围',
   social_security_period: '社保时段',
+  employment_status: '在职状态',
+  dispatch_status: '当前可派状态',
+  current_project: '在建项目',
+  available_after: '预计释放日期',
   audit_year: '审计年度',
   audit_firm: '事务所',
   equipment_or_topic: '主题',
@@ -117,7 +140,11 @@ export function formatStructuredFactPills(
   for (const [key, value] of Object.entries(facts)) {
     if (value === null || value === undefined || value === '' || value === false) continue;
     const label = STRUCTURED_FACT_LABELS[key] || key;
-    if (value === true) {
+    if (key === 'employment_status' || key === 'dispatch_status') {
+      const options = PERSONNEL_STATUS_OPTIONS[key];
+      const option = options.find((entry) => entry.value === value) || options.find((entry) => entry.value === 'unknown');
+      if (option) pills.push({ key, text: option.label });
+    } else if (value === true) {
       pills.push({ key, text: label });
     } else if (key === 'contract_amount_wan') {
       pills.push({ key, text: `${label} ${value} 万元` });

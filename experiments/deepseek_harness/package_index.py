@@ -3,19 +3,37 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
+from datetime import date
+from itertools import chain
+import logging
 import math
+from operator import ge, le
 import re
+import struct
 import unicodedata
 
+from company_bid.archive_personnel import (
+    DispatchFilter, DispatchStatus, EmploymentStatus, FilterMode, PERSONNEL_GAPS, personnel_fields,
+)
 
 CARD_SCHEMA_VERSION = "bid.package-cards.v1"
+_LOGGER = logging.getLogger(__name__)
+_DISPATCH_RANK = {"available": 2, "unknown": 1, "assigned": 0, "restricted": 0}
+_PERFORMANCE_REQUIREMENTS = {
+    "require_contract_stamp": "has_contract_stamp", "require_invoice": "has_invoice",
+    "require_acceptance": "has_acceptance", "require_award_notice": "has_award_notice",
+}
+_PERFORMANCE_GAPS = {"has_cover": "合同首页", "has_scope": "合同范围/内容页", "has_contract_stamp": "合同双方签章页",
+                     "has_invoice": "对应合同发票", "has_award_notice": "中标/成交通知书"}
+_PERSONNEL_ROLES = {"has_social_security": "has_recent_social_security", "has_labor_contract": "has_labor_contract"}
 
 _TITLE_RANK = {"初级": 1, "助理": 1, "中级": 2, "副高": 3, "高级": 3, "正高": 4}
 _CP_RANK = {"CP1": 1, "CPL1": 1, "CP2": 2, "CPL2": 2, "CP3": 3, "CPL3": 3, "CP4": 4, "CPL4": 4}
 
-_YEAR_RE = re.compile(r"签订年份[：:]\s*(20\d{2})")
-_DATE_RE = re.compile(r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})")
-_AMOUNT_RE = re.compile(r"合同金额[（(]万元[）)][：:]\s*([0-9]+(?:\.[0-9]+)?)")
+_YEAR_RE = re.compile(r"签订年份[：:]\s*((?:19|20)\d{2}|2100)(?!\d)")
+_DATE_RE = re.compile(r"(?:签订|签署|签约)日期[：:]\s*(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})")
+_AMOUNT_RE = re.compile(r"合同金额[（(]万元[）)][：:]\s*([0-9]+(?:\.[0-9]+)?)(?=[ \t]*(?:[|\n]|$))")
 _OWNER_RE = re.compile(r"业主/采购单位[：:]\s*([^|\n]+)")
 _SCOPE_RE = re.compile(r"服务范围/专业[：:]\s*([^|\n]+)")
 _NOTE_RE = re.compile(r"补充说明[：:]\s*([^|\n]+)")
@@ -25,6 +43,7 @@ _LEVEL_RE = re.compile(r"资质/职称等级[：:]\s*([^|\n]+)")
 _CERT_RE = re.compile(r"证书名称[：:]\s*([^|\n]+)")
 _PAGE_ROLE_PAREN_RE = re.compile(r"第\s*\d+/\d+\s*页[：:]\s*[^）)]*?[－-]\s*([^）)]+)")
 _PAGE_ROLE_FIELD_RE = re.compile(r"页面/文件角色[：:]\s*([^|\n]+)")
+_NEGATIVE_ROLE = re.compile(r"缺失|待补|未见|示例|(?:缺|无|未)(?:少|提交|提供)?(?:合同签章页|发票|验收|中标通知书|社保|劳动合同)")
 _PM_ATTEST_RE = re.compile(r"项目经理[：:]\s*([\u4e00-\u9fff]{2,4})")
 _VALID_UNTIL_RE = re.compile(r"有效期[^0-9]{0,6}(20\d{2}[-年./]\d{1,2}(?:[-月./]\d{1,2})?)")
 
@@ -34,6 +53,26 @@ _ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._/-]*")
 
 def _norm(text: str | None) -> str:
     return unicodedata.normalize("NFKC", text or "").strip()
+
+
+def _one_value(values):
+    distinct = set(values)
+    return next(iter(distinct)) if len(distinct) == 1 else None
+
+
+def _structured_facts(group, pages):
+    return [row["structured_facts"] for row in [group, *pages] if isinstance(row.get("structured_facts"), dict)]
+
+
+def _values(facts, key):
+    return [row[key] for row in facts if key in row and row[key] not in (None, "")]
+
+
+def _registered_text(facts, key, description, pattern):
+    values = [_norm(value) for value in _values(facts, key) if isinstance(value, str) and _norm(value)]
+    if values:
+        return _one_value(values)
+    return found.group(1).strip() if (found := pattern.search(description)) else None
 
 
 def _extract_page_role_text(row: dict) -> str:
@@ -46,7 +85,8 @@ def _extract_page_role_text(row: dict) -> str:
         parts.append(m.group(1).strip())
     if row.get("page_role"):
         parts.append(_norm(str(row["page_role"])))
-    return " | ".join(parts) if parts else _norm(row.get("title", ""))
+    labels = re.split(r"[、|]", " | ".join(parts) if parts else _norm(row.get("title", "")))
+    return " | ".join(label for label in labels if not _NEGATIVE_ROLE.search(label))
 
 
 def _classify_performance_page(role_text: str, ocr_text: str = "") -> set[str]:
@@ -94,20 +134,28 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict[str
     ocrs = [ocr_by_sha.get(p.get("sha256", ""), "") for p in pages]
     joined_ocr = "\n".join(o for o in ocrs if o)
 
-    owner = m.group(1).strip() if (m := _OWNER_RE.search(joined_desc)) else None
-    scope = m.group(1).strip() if (m := _SCOPE_RE.search(joined_desc)) else ""
-    note = m.group(1).strip() if (m := _NOTE_RE.search(joined_desc)) else ""
-    sign_year = int(m.group(1)) if (m := _YEAR_RE.search(joined_desc)) else None
-    amount_wan = float(m.group(1)) if (m := _AMOUNT_RE.search(joined_desc)) else None
+    facts = _structured_facts(group, pages)
+    owner = _registered_text(facts, "client_name", joined_desc, _OWNER_RE)
+    scope = _registered_text(facts, "service_scope", joined_desc, _SCOPE_RE)
+    note = _registered_text(facts, "remarks", joined_desc, _NOTE_RE) or ""
+    years = _YEAR_RE.findall(joined_desc) + [str(year) for year in _values(facts, "signed_year")
+                                           if re.fullmatch(r"(?:19|20)\d{2}|2100", str(year))]
+    sign_year = _one_value(map(int, years))
+    amounts = [float(value) for value in _AMOUNT_RE.findall(joined_desc)]
+    for value in _values(facts, "contract_amount_wan"):
+        if type(value) in {int, float} or isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value):
+            amounts.append(float(str(value)))
+    amount_wan = _one_value(value for value in amounts if math.isfinite(value) and value >= 0)
     sign_date = None
-    if m := _DATE_RE.search(joined_ocr):
-        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 2000 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= 31:
-            sign_date = f"{y:04d}-{mo:02d}-{d:02d}"
-            sign_year = sign_year or y
-    if sign_year is None:
-        if m := re.search(r"(20\d{2})年", _norm(group.get("title", ""))):
-            sign_year = int(m.group(1))
+    if date_parts := _one_value(_DATE_RE.findall(joined_ocr)):
+        try:
+            signed = date(*map(int, date_parts))
+        except ValueError:
+            pass
+        else:
+            sign_date = signed.isoformat()
+            if not years:
+                sign_year = signed.year
 
     role_map: dict[str, list[str]] = {
         "cover": [], "scope": [], "amount": [], "contract_stamp": [],
@@ -121,23 +169,13 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict[str
                 role_map[role].append(eid)
 
     page_roles = {f"has_{k}": bool(v) for k, v in role_map.items()}
+    for flag in ("has_award_notice", "has_acceptance"):
+        page_roles[flag] |= any(value is True for value in _values(facts, flag))
     pm_names = sorted(set(_PM_ATTEST_RE.findall(joined_ocr)))
 
     known_gaps = []
-    if not page_roles["has_cover"]:
-        known_gaps.append("缺合同首页")
-    elif "替代单独封面" in note or "正文首" in joined_desc:
+    if page_roles["has_cover"] and ("替代单独封面" in note or "正文首" in joined_desc):
         known_gaps.append("无独立合同封面页（以正文首页替代，严审时待核）")
-    if not page_roles["has_scope"]:
-        known_gaps.append("缺合同范围/内容页")
-    if not page_roles["has_contract_stamp"]:
-        known_gaps.append("缺合同双方签章页（仅有验收/用户证明章不能替代合同签章页）"
-                          if (page_roles["has_acceptance"] or page_roles["has_user_proof"])
-                          else "缺合同双方签章页")
-    if not page_roles["has_invoice"]:
-        known_gaps.append("缺对应合同发票")
-    if not page_roles["has_award_notice"]:
-        known_gaps.append("缺中标/成交通知书")
 
     return {
         "kind": "performance",
@@ -166,8 +204,10 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
     ocrs = [ocr_by_sha.get(p.get("sha256", ""), "") for p in pages]
     joined_all = joined_desc + "\n" + "\n".join(ocrs)
 
-    person_name = m.group(1).strip() if (m := _PERSON_RE.search(joined_desc)) else _norm(group.get("title", "")).split("·")[0].strip()
-    role_hint = m.group(1).strip() if (m := _ROLE_HINT_RE.search(joined_desc)) else None
+    facts = _structured_facts(group, pages)
+    person_name = (_registered_text(facts, "person_name", joined_desc, _PERSON_RE)
+                   or _norm(group.get("title", "")).split("·")[0].strip())
+    role_hint = _registered_text(facts, "role_title", joined_desc, _ROLE_HINT_RE)
 
     certs = []
     for p in pages:
@@ -181,6 +221,9 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
             if label and label not in certs:
                 certs.append(label)
 
+    certs = list(dict.fromkeys([*certs, *(name for name in _values(facts, "certificate_name") if isinstance(name, str))]))
+    levels = [f"职称等级:{value}" for value in _values(facts, "certificate_level") if isinstance(value, str)]
+    joined_all += "\n" + "\n".join([*certs, *levels])
     # Extract highest title & CP level conservatively from descriptions/OCR
     highest_title = None
     best_title_rank = 0
@@ -192,7 +235,7 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
 
     cp_level = None
     best_cp_rank = 0
-    for m in re.finditer(r"\b(CPL?[1-4])\b", joined_all, re.I):
+    for m in re.finditer(r"(?<![a-z0-9])(CPL?[1-4])(?![a-z0-9])", joined_all, re.I):
         code = m.group(1).upper()
         rank = _CP_RANK.get(code, 0)
         if rank > best_cp_rank:
@@ -203,13 +246,7 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
     has_labor = any("劳动合同" in t for t in page_role_texts)
     has_ss = any(any(k in t for k in ("社保", "社会保险", "参保证明", "缴费证明")) for t in page_role_texts)
 
-    known_gaps = []
-    if not has_labor:
-        known_gaps.append("缺本单位劳动合同原件")
-    if not has_ss:
-        known_gaps.append("缺投标截止前近6个月本单位社保缴纳证明（工伤/失业/养老+社保公章）")
-    known_gaps.append("原图证书未加盖本标公章（须线下补盖）")
-    known_gaps.append("档案岗位仅作历史参考，本标实际拟派岗位须经办确认")
+    known_gaps = ["按本标要求核对原图证书是否需补盖公章", "档案岗位仅作历史参考，本标实际拟派岗位须经办确认"]
 
     return {
         "kind": "personnel",
@@ -228,6 +265,7 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
         "page_count": len(pages),
         "known_gaps": known_gaps,
         "verification_status": "auto_indexed",
+        **personnel_fields(facts),
     }
 
 
@@ -272,10 +310,104 @@ def _apply_verified_overlay(card: dict, overlay: dict) -> dict:
             merged[key] = overlay[key]
     if isinstance(overlay.get("page_roles"), dict):
         merged["page_roles"] = {**merged.get("page_roles", {}), **overlay["page_roles"]}
+    merged["verified_absent_roles"] = overlay.get("verified_absent_roles") or []
+    if card["kind"] == "personnel":
+        merged.update(personnel_fields([card], overlay))
     status = overlay.get("verification_status", "human_verified")
     if status in {"human_verified", "auto_indexed", "unverified"}:
         merged["verification_status"] = status
     return merged
+
+
+def _absent_roles(card):
+    aliases = {"has_recent_social_security": "has_social_security", "recent_social_security": "has_social_security"}
+    return {aliases.get(role, role if role.startswith("has_") else "has_" + role)
+            for role in card.get("verified_absent_roles", [])}
+
+
+def _finalize_card(card, overlay):
+    absent = _absent_roles(card)
+    if card["kind"] == "performance":
+        roles = card["page_roles"]
+        if card["verification_status"] == "human_verified" and isinstance(overlay.get("page_roles"), dict):
+            absent.update(set(_PERFORMANCE_REQUIREMENTS.values()) - overlay["page_roles"].keys())
+        for flag in roles.keys() & absent:
+            roles[flag] = False
+        card["page_role_map"] = {key: ids for key, ids in card["page_role_map"].items() if roles[f"has_{key}"]}
+        gaps = list(card["known_gaps"] or [])
+        for flag, label in _PERFORMANCE_GAPS.items():
+            if not roles[flag]:
+                confirmed_absent = flag in absent or card["verification_status"] == "human_verified"
+                gaps.append(f"人工核验确认档案缺{label}" if confirmed_absent else f"档案未标注{label}，请核对原件")
+        card["known_gaps"] = list(dict.fromkeys(gaps))
+    elif card["kind"] == "personnel":
+        gaps = list(card["known_gaps"] or [])
+        marks = overlay.get("page_roles")
+        for flag, key in _PERSONNEL_ROLES.items():
+            if isinstance(marks, dict):
+                if flag in marks or key in marks:
+                    card[key] = marks.get(flag, marks.get(key)) is True
+                elif key not in overlay and card["verification_status"] == "human_verified":
+                    card[key] = False
+            if flag in absent:
+                card[key] = False
+            if not card[key]:
+                label = "社保缴费证明" if flag == "has_social_security" else "劳动合同"
+                confirmed_absent = flag in absent or card["verification_status"] == "human_verified"
+                gaps.append(f"人工核验确认档案缺{label}" if confirmed_absent else f"档案未标注{label}，请核对原件")
+        if "unknown" in (card["employment_status"], card["dispatch_status"]):
+            gaps.append(PERSONNEL_GAPS[0])
+        if card["employment_status"] == "retired_rehire":
+            gaps.append(PERSONNEL_GAPS[1])
+        card["known_gaps"] = list(dict.fromkeys(gaps))
+        if card["dispatch_status"] in {"assigned", "restricted"}:
+            state = "在建已占用" if card["dispatch_status"] == "assigned" else "暂不可派"
+            card["dispatch_warning"] = (f"{state}。在建/占用项目：{card['current_project'] or '未维护'}。"
+                                        f"预计释放日期：{card['available_after'] or '未维护'}。拟派前须经办确认替换或释放安排。")
+        else:
+            card["dispatch_warning"] = None
+    card["verified_absent_roles"] = sorted(absent)
+
+
+def _comparison(value, threshold, predicate):
+    return None if value is None or value == "" else predicate(value, threshold)
+
+
+def _required_role(card, flag, present):
+    if flag in card["verified_absent_roles"]:
+        return False
+    if present is True:
+        return True
+    return False if card["verification_status"] == "human_verified" else None
+
+
+def _status_comparison(value, expected):
+    return None if value == "unknown" and expected != "unknown" else value == expected
+
+
+def _normalized_vector(vector):
+    if isinstance(vector, (bytes, memoryview)):
+        if len(vector) % 4:
+            return None
+        vector = struct.unpack(f"<{len(vector) // 4}f", vector)
+    try:
+        norm = math.hypot(*vector)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return [value / norm for value in vector] if norm and math.isfinite(norm) else None
+
+
+def _ocr_summary(pages, ocr_by_sha):
+    summaries = []
+    for page in pages:
+        digest = page.get("sha256")
+        excerpt = page.get("certified_ocr_excerpt", {})
+        text = ocr_by_sha.get(digest, "")
+        if not text and excerpt.get("image_sha256") == digest:
+            text = excerpt.get("text", "")
+        if text:
+            summaries.append(text[:600])
+    return " ".join(summaries)[:600]
 
 
 def _tokenize(text: str) -> Counter:
@@ -300,15 +432,25 @@ class PackageIndex:
 
     def __init__(self, groups: dict[str, dict], evidence: dict[str, dict],
                  ocr_rows: list[dict] | None = None,
-                 verified_cards: dict[str, dict] | None = None):
+                 verified_cards: dict[str, dict] | None = None,
+                 vectors: dict[str, list[float] | bytes] | None = None,
+                 embed_query: Callable[[str], list[float]] | None = None, *, min_cosine: float = 0.48,
+                 build_lexical: bool = True):
         ocr_by_sha: dict[str, list[str]] = {}
+        certified_ocr: dict[str, list[str]] = {}
         for row in ocr_rows or []:
             if "page" not in row and row.get("text"):
-                ocr_by_sha.setdefault(row["source_sha256"], []).append(str(row["text"]))
+                image_sha = row["source_sha256"]
+                ocr_by_sha.setdefault(image_sha, []).append(str(row["text"]))
+                if row.get("image_sha256") == image_sha:
+                    certified_ocr.setdefault(image_sha, []).append(str(row["text"]))
         ocr_joined = {sha: "\n".join(chunks) for sha, chunks in ocr_by_sha.items()}
+        certified = {sha: "\n".join(chunks) for sha, chunks in certified_ocr.items()}
         overlays = verified_cards or {}
 
+        self.min_cosine = min_cosine
         self.cards: dict[str, dict] = {}
+        self._embedding_texts: dict[str, str] = {}
         self.performances: list[dict] = []
         self.personnel: list[dict] = []
         self.others: list[dict] = []
@@ -322,35 +464,66 @@ class PackageIndex:
                 card = _build_personnel_card(group, pages, ocr_joined)
             else:
                 card = _build_general_card(group, pages, ocr_joined)
-            if gid in overlays:
-                card = _apply_verified_overlay(card, overlays[gid])
+            overlay = overlays.get(gid, {})
+            if overlay and overlay.get("source_sha256") != [page.get("sha256") for page in pages]:
+                overlay = {}
+            if overlay:
+                card = _apply_verified_overlay(card, overlay)
+            _finalize_card(card, overlay)
             self.cards[gid] = card
             if card["kind"] == "performance":
                 self.performances.append(card)
+                self._embedding_texts[gid] = f"{self._perf_searchable_text(card)} {_ocr_summary(pages, certified)}".strip()
             elif card["kind"] == "personnel":
                 self.personnel.append(card)
+                self._embedding_texts[gid] = self._pers_searchable_text(card)
             else:
                 self.others.append(card)
 
         # Cross-link attested PM names from performance cards to personnel cards
         pm_to_groups: dict[str, list[str]] = {}
         for perf in self.performances:
-            for pm in perf.get("pm_names", []):
+            for pm in perf.get("pm_names") or []:
                 pm_to_groups.setdefault(pm, []).append(perf["group_id"])
         for person in self.personnel:
-            linked = sorted(set(person.get("pm_performance_groups", [])) | set(pm_to_groups.get(person["person_name"], [])))
+            linked = sorted(set(person.get("pm_performance_groups") or []) | set(pm_to_groups.get(person["person_name"], [])))
             person["pm_performance_groups"] = linked
 
-        # Precompute IDF & document vectors for fast BM25-style ranking across 1,000+ records
-        self._perf_docs = self._index_docs(self.performances, self._perf_searchable_text)
-        self._pers_docs = self._index_docs(self.personnel, self._pers_searchable_text)
+        # Prepare the BM25 posting lists once per catalog version.
+        if build_lexical:
+            self._perf_docs = self._index_docs(self.performances, self._perf_searchable_text)
+            self._pers_docs = self._index_docs(self.personnel, self._pers_searchable_text)
+        self.load_vectors(vectors, embed_query)
+
+    def embedding_documents(self) -> dict[str, str]:
+        return self._embedding_texts.copy()
+
+    def load_vectors(self, vectors, embed_query):
+        self._embed_query = embed_query
+        self._vector_lanes = {}
+        if not vectors or embed_query is None:
+            return
+        # Batch cosine scores efficiently when the optional numeric dependency is installed.
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        for cards in (self.performances, self.personnel):
+            by_dim = {}
+            for position, card in enumerate(cards):
+                if (vector := vectors.get(card["group_id"])) is not None and (unit := _normalized_vector(vector)):
+                    by_dim.setdefault(len(unit), []).append((position, unit))
+            self._vector_lanes[id(cards)] = {
+                dim: ([pos for pos, _ in rows], np.asarray([row for _, row in rows], dtype=np.float32)
+                      if np is not None else [row for _, row in rows]) for dim, rows in by_dim.items()
+            }
 
     @staticmethod
     def _perf_searchable_text(card: dict) -> str:
         return " ".join(filter(None, [
             card.get("title"), card.get("title"),  # title weighted 2x
             card.get("scope_summary"), card.get("owner"), card.get("note"),
-            " ".join(card.get("pm_names", [])),
+            " ".join(card.get("pm_names") or []),
         ]))
 
     @staticmethod
@@ -358,7 +531,7 @@ class PackageIndex:
         return " ".join(filter(None, [
             card.get("person_name"), card.get("title"),
             card.get("historical_role_hint"), card.get("highest_title"), card.get("cp_level"),
-            " ".join(card.get("certificates", [])),
+            " ".join(card.get("certificates") or []), card.get("current_project"),
         ]))
 
     @staticmethod
@@ -366,8 +539,11 @@ class PackageIndex:
         tf_list = []
         df: Counter = Counter()
         lengths = []
+        texts = []
         for card in cards:
-            tf = _tokenize(text_fn(card))
+            raw = _norm(text_fn(card)).casefold()
+            texts.append("".join(raw.split()))
+            tf = _tokenize(raw)
             tf_list.append(tf)
             lengths.append(sum(tf.values()) or 1)
             for term in tf:
@@ -375,7 +551,46 @@ class PackageIndex:
         n = len(cards) or 1
         avg_len = sum(lengths) / n
         idf = {term: math.log((n - freq + 0.5) / (freq + 0.5) + 1.0) for term, freq in df.items()}
-        return {"tf": tf_list, "len": lengths, "avg_len": avg_len, "idf": idf}
+        postings: dict[str, list[tuple[int, float]]] = {}
+        for pos, (terms, length) in enumerate(zip(tf_list, lengths)):
+            denominator = 1.2 * (0.25 + 0.75 * length / max(avg_len, 1.0))
+            for term, frequency in terms.items():
+                weight = idf[term] * frequency * 2.2 / (frequency + denominator)
+                postings.setdefault(term, []).append((pos, weight))
+        return {"tf": tf_list, "len": lengths, "avg_len": avg_len, "idf": idf, "postings": postings, "texts": texts}
+
+    @staticmethod
+    def _lexical_scores(query, docs):
+        scores = Counter()
+        for term, count in _tokenize(query).items():
+            for position, weight in docs["postings"].get(term, ()):
+                scores[position] += count * weight
+        for phrase in query.split():
+            if len(phrase) >= 2:
+                for position, text in enumerate(docs["texts"]):
+                    if phrase in text:
+                        scores[position] += 2.5
+        return scores
+
+    def _semantic_scores(self, query, cards):
+        lanes = self._vector_lanes.get(id(cards))
+        if not lanes or not self._embed_query:
+            return {}
+        try:
+            vector = _normalized_vector(self._embed_query(query))
+        except Exception as exc:
+            _LOGGER.warning("Archive query embedding failed (%s); using BM25.", type(exc).__name__)
+            return {}
+        if not vector or len(vector) not in lanes:
+            return {}
+        positions, matrix = lanes[len(vector)]
+        if isinstance(matrix, list):
+            scores = [sum(a * b for a, b in zip(row, vector)) for row in matrix]
+        else:
+            import numpy as np
+
+            scores = np.einsum("ij,j->i", matrix, np.asarray(vector, dtype=np.float32))
+        return {pos: float(score) for pos, score in zip(positions, scores) if score >= self.min_cosine}
 
     @staticmethod
     def _bm25_score(query_text: str, raw_text: str, doc_tf: Counter, doc_len: int, avg_len: float, idf: dict[str, float]) -> float:
@@ -431,6 +646,65 @@ class PackageIndex:
             "archive_scope_note": scope_note,
         }
 
+    def _retrieve(self, cards, docs, query, condition_test, tie_break, exact_fields, *, filter_mode, offset, limit):
+        query = _norm(query).casefold()
+        lexical = self._lexical_scores(query, docs) if query else {}
+        semantic = self._semantic_scores(query, cards) if query else {}
+        candidates = sorted(lexical.keys() | semantic.keys()) if query else range(len(cards))
+        eligible = {}
+        excluded_count = needs_verification_total = 0
+        for pos in candidates:
+            allowed, states = condition_test(cards[pos])
+            if not allowed or False in states.values():
+                excluded_count += 1
+                continue
+            unknown = [name for name, state in states.items() if state is None]
+            if unknown and filter_mode == "strict":
+                continue
+            needs_verification_total += bool(unknown)
+            eligible[pos] = unknown
+
+        lexical = {pos: lexical[pos] for pos in eligible.keys() & lexical.keys()}
+        semantic = {pos: semantic[pos] for pos in eligible.keys() & semantic.keys()}
+        if semantic:
+            relevance = Counter()
+            for lane in (lexical, semantic):
+                ranked = sorted(lane, key=lambda pos: (-lane[pos], cards[pos]["group_id"]))
+                for rank, pos in enumerate(ranked, 1):
+                    relevance[pos] += 1 / (60 + rank)
+        else:
+            relevance = lexical
+
+        def rank_key(pos):
+            card = cards[pos]
+            # Preserve exact lookup of identifiers, owners and names when a semantic lane is active.
+            exact = bool(query) and (any(query == _norm(card.get(field)).casefold() for field in exact_fields)
+                                    or bool(_ASCII_TOKEN_RE.fullmatch(query) and query in docs["tf"][pos]))
+            preference, *completeness = tie_break(card)
+            return (not eligible[pos], exact, preference, relevance.get(pos, 0.0), *completeness, card["group_id"])
+
+        window = sorted(eligible, key=rank_key, reverse=True)[offset:offset + limit]
+        items = []
+        for pos in window:
+            unknown = eligible[pos]
+            lexical_match, semantic_match = pos in lexical, pos in semantic
+            match_source = ("lexical+semantic" if lexical_match and semantic_match else "lexical" if lexical_match
+                            else "semantic" if semantic_match else None)
+            items.append({
+                **{key: value for key, value in cards[pos].items() if key not in {"note", "verified_absent_roles"}},
+                "match_tier": "needs_verification" if unknown else "confirmed",
+                "unverified_conditions": unknown, "match_source": match_source,
+                "lexical_score": round(lexical.get(pos, 0.0), 4), "semantic_score": semantic.get(pos),
+                "relevance": relevance.get(pos, 0.0),
+            })
+        total = len(eligible)
+        return {
+            "items": items, "offset": offset, "total": total, "total_in_archive": len(cards),
+            "next_offset": offset + limit if offset + limit < total else None,
+            "confirmed_total": total - needs_verification_total, "needs_verification_total": needs_verification_total,
+            "excluded_count": excluded_count,
+        }
+
     def search_performances(
         self,
         *,
@@ -445,70 +719,31 @@ class PackageIndex:
         only_verified: bool = False,
         offset: int = 0,
         limit: int = 12,
+        filter_mode: FilterMode = "include_unknown",
     ) -> dict:
-        scored = []
-        idx = self._perf_docs
-        for i, card in enumerate(self.performances):
-            if min_year is not None and (card["sign_year"] is None or card["sign_year"] < min_year):
-                continue
-            if max_year is not None and (card["sign_year"] is None or card["sign_year"] > max_year):
-                continue
-            if min_amount_wan is not None and (card["amount_wan"] is None or card["amount_wan"] < min_amount_wan):
-                continue
-            if require_contract_stamp and not card["page_roles"].get("has_contract_stamp"):
-                continue
-            if require_invoice and not card["page_roles"].get("has_invoice"):
-                continue
-            if require_acceptance and not card["page_roles"].get("has_acceptance"):
-                continue
-            if require_award_notice and not card["page_roles"].get("has_award_notice"):
-                continue
+        floors = [(name, key, value, compare) for name, key, value, compare in (
+            ("min_year", "sign_year", min_year, ge), ("max_year", "sign_year", max_year, le),
+            ("min_amount_wan", "amount_wan", min_amount_wan, ge),
+        ) if value is not None]
+        requirements = {name: flag for required, (name, flag) in zip(
+            (require_contract_stamp, require_invoice, require_acceptance, require_award_notice),
+            _PERFORMANCE_REQUIREMENTS.items(), strict=True,
+        ) if required}
+
+        def check(card):
             if only_verified and card["verification_status"] != "human_verified":
-                continue
+                return False, {}
+            states = {name: _comparison(card[key], threshold, compare) for name, key, threshold, compare in floors}
+            states.update({name: _required_role(card, flag, card["page_roles"].get(flag))
+                           for name, flag in requirements.items()})
+            return True, states
 
-            rel = self._bm25_score(
-                query, self._perf_searchable_text(card),
-                idx["tf"][i], idx["len"][i], idx["avg_len"], idx["idf"],
-            )
-            if query.strip() and rel <= 0:
-                continue
-            # Deterministic completeness tie-breaker (does NOT override relevance)
-            verified_bonus = 1 if card["verification_status"] == "human_verified" else 0
-            stamp_bonus = 1 if card["page_roles"].get("has_contract_stamp") else 0
-            year_key = card["sign_year"] or 0
-            amount_key = card["amount_wan"] or 0.0
-            scored.append(((rel, verified_bonus, stamp_bonus, year_key, amount_key, card["group_id"]), rel, card))
+        def tie_break(card):
+            return (0, card["verification_status"] == "human_verified", card["page_roles"]["has_contract_stamp"],
+                    card["sign_year"] or 0, card["amount_wan"] or 0.0)
 
-        scored.sort(key=lambda item: item[0], reverse=True)
-        total = len(scored)
-        window = scored[offset:offset + limit]
-        items = [
-            {
-                "group_id": c["group_id"],
-                "title": c["title"],
-                "owner": c["owner"],
-                "sign_year": c["sign_year"],
-                "sign_date": c["sign_date"],
-                "amount_wan": c["amount_wan"],
-                "scope_summary": c["scope_summary"],
-                "page_count": c["page_count"],
-                "page_roles": c["page_roles"],
-                "page_role_map": c["page_role_map"],
-                "pm_names": c["pm_names"],
-                "known_gaps": c["known_gaps"],
-                "verification_status": c["verification_status"],
-                "evidence_ids": c["evidence_ids"],
-                "relevance": rel,
-            }
-            for _, rel, c in window
-        ]
-        return {
-            "items": items,
-            "offset": offset,
-            "total": total,
-            "total_in_archive": len(self.performances),
-            "next_offset": offset + limit if offset + limit < total else None,
-        }
+        return self._retrieve(self.performances, self._perf_docs, query, check, tie_break, ("title", "owner"),
+                              filter_mode=filter_mode, offset=offset, limit=limit)
 
     def search_personnel(
         self,
@@ -522,65 +757,46 @@ class PackageIndex:
         only_pm_attested: bool = False,
         offset: int = 0,
         limit: int = 12,
+        filter_mode: FilterMode = "include_unknown",
+        dispatch_filter: DispatchFilter = "prefer_available",
+        include_resigned: bool = False,
+        employment_status: EmploymentStatus | None = None,
+        dispatch_status: DispatchStatus | None = None,
     ) -> dict:
-        min_title_rank = _TITLE_RANK.get(min_title or "", 0) if min_title else 0
-        min_cp_rank = _CP_RANK.get((min_cp_level or "").upper(), 0) if min_cp_level else 0
-        req_certs = [_norm(k).casefold() for k in (cert_keywords or []) if _norm(k)]
+        title_floor = _TITLE_RANK.get(min_title)
+        cp_floor = _CP_RANK.get((min_cp_level or "").upper())
+        req_certs = [_norm(key).casefold() for key in (cert_keywords or []) if _norm(key)]
 
-        scored = []
-        idx = self._pers_docs
-        for i, card in enumerate(self.personnel):
-            if min_title_rank and _TITLE_RANK.get(card["highest_title"] or "", 0) < min_title_rank:
-                continue
-            if min_cp_rank and _CP_RANK.get(card["cp_level"] or "", 0) < min_cp_rank:
-                continue
-            if require_social_security and not card["has_recent_social_security"]:
-                continue
-            if require_labor_contract and not card["has_labor_contract"]:
-                continue
+        def check(card):
+            if card["employment_status"] == "resigned" and not include_resigned:
+                return False, {}
             if only_pm_attested and not card["pm_performance_groups"]:
-                continue
+                return False, {}
             if req_certs:
-                cert_blob = " ".join(card["certificates"]).casefold() + " " + (card["cp_level"] or "").casefold() + " " + (card["highest_title"] or "").casefold()
-                if not all(k in cert_blob for k in req_certs):
-                    continue
+                certs = " ".join(chain(card["certificates"] or [], (card["cp_level"] or "", card["highest_title"] or "")))
+                if not all(key in certs.casefold() for key in req_certs):
+                    return False, {}
+            states = {}
+            if title_floor:
+                states["min_title"] = _comparison(_TITLE_RANK.get(card["highest_title"]), title_floor, ge)
+            if cp_floor:
+                states["min_cp_level"] = _comparison(_CP_RANK.get(card["cp_level"]), cp_floor, ge)
+            if require_social_security:
+                states["require_social_security"] = _required_role(card, "has_social_security", card["has_recent_social_security"])
+            if require_labor_contract:
+                states["require_labor_contract"] = _required_role(card, "has_labor_contract", card["has_labor_contract"])
+            if employment_status:
+                states["employment_status"] = _status_comparison(card["employment_status"], employment_status)
+            if dispatch_status:
+                states["dispatch_status"] = _status_comparison(card["dispatch_status"], dispatch_status)
+            if dispatch_filter == "available_only":
+                states["dispatch_filter"] = _status_comparison(card["dispatch_status"], "available")
+            return True, states
 
-            rel = self._bm25_score(
-                query, self._pers_searchable_text(card),
-                idx["tf"][i], idx["len"][i], idx["avg_len"], idx["idf"],
-            )
-            if query.strip() and rel <= 0:
-                continue
-            pm_bonus = len(card["pm_performance_groups"])
-            cp_rank = _CP_RANK.get(card["cp_level"] or "", 0)
-            t_rank = _TITLE_RANK.get(card["highest_title"] or "", 0)
-            scored.append(((rel, pm_bonus, cp_rank, t_rank, card["group_id"]), rel, card))
+        def tie_break(card):
+            preference = _DISPATCH_RANK[card["dispatch_status"]] if dispatch_filter == "prefer_available" else 0
+            return (preference, len(card["pm_performance_groups"]), _CP_RANK.get(card["cp_level"], 0),
+                    _TITLE_RANK.get(card["highest_title"], 0))
 
-        scored.sort(key=lambda item: item[0], reverse=True)
-        total = len(scored)
-        window = scored[offset:offset + limit]
-        items = [
-            {
-                "group_id": c["group_id"],
-                "person_name": c["person_name"],
-                "historical_role_hint": c["historical_role_hint"],
-                "certificates": c["certificates"],
-                "highest_title": c["highest_title"],
-                "cp_level": c["cp_level"],
-                "has_labor_contract": c["has_labor_contract"],
-                "has_recent_social_security": c["has_recent_social_security"],
-                "pm_performance_groups": c["pm_performance_groups"],
-                "known_gaps": c["known_gaps"],
-                "verification_status": c["verification_status"],
-                "evidence_ids": c["evidence_ids"],
-                "relevance": rel,
-            }
-            for _, rel, c in window
-        ]
-        return {
-            "items": items,
-            "offset": offset,
-            "total": total,
-            "total_in_archive": len(self.personnel),
-            "next_offset": offset + limit if offset + limit < total else None,
-        }
+        return self._retrieve(self.personnel, self._pers_docs, query, check, tie_break, ("person_name", "cp_level"),
+                              filter_mode=filter_mode, offset=offset, limit=limit)

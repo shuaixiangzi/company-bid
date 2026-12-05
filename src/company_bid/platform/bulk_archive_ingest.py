@@ -23,7 +23,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from typing import Annotated, Literal
 
 from ..storage import _sync_directory, atomic_json
-from .archive_index import active_material_rows, archive_documents, archive_overrides, group_id, package_hashes, package_index
+from ..archive_personnel import DispatchStatus, EmploymentStatus, clean_personnel_field
+from .archive_index import (active_material_rows, archive_documents, archive_overrides, group_id, package_hashes,
+                            package_index, sync_current_archive_embeddings)
 from .db import Database
 from .library_m3 import Library, MaterialWrite, _register
 from .uploads import FILE_TYPES, OTHER_FORMATS, IncomingFile, LibraryProblem, detect_type, safe_filename
@@ -68,10 +70,13 @@ NATIVE_HEADING_PREFIX = re.compile(r"^(?:[（(]?\d+[.)、） -]+|附件[一二�
 INVOICE_HEADING = re.compile(r"(?:电子)?(?:增值税)?(?:专用|普通)?发票(?:\((?:增值税)?(?:专用|普通)发票\))?")
 PERFORMANCE_FLAGS = {"has_cover", "has_scope", "has_amount", "has_contract_stamp",
                      "has_invoice", "has_acceptance", "has_award_notice", "has_user_proof"}
+REVIEW_FLAGS = PERFORMANCE_FLAGS | {"has_social_security", "has_recent_social_security", "has_labor_contract"}
 MaterialHash = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 CheckedText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300,
                                                 pattern=r"^[^\x00-\x1f\x7f]+$")]
-GroupId = Annotated[str, StringConstraints(pattern=r"^library-group-[a-z0-9_-]{1,140}$")]
+GroupId = Annotated[str, StringConstraints(pattern=r"^library-(group|image)-[a-z0-9_-]{1,160}$")]
+VerifiedAbsentRole = Literal["cover", "scope", "amount", "contract_stamp", "invoice", "acceptance", "award_notice",
+                             "user_proof", "social_security", "labor_contract"]
 
 
 class BulkArchiveError(ValueError):
@@ -92,6 +97,7 @@ class ReviewedCard(BaseModel):
     pm_names: list[CheckedText] | None = None
     known_gaps: list[CheckedText] | None = None
     page_roles: dict[str, bool] | None = None
+    verified_absent_roles: list[VerifiedAbsentRole] | None = None
     person_name: CheckedText | None = None
     certificates: list[CheckedText] | None = None
     highest_title: Literal["正高", "高级", "中级", "初级"] | None = None
@@ -101,13 +107,19 @@ class ReviewedCard(BaseModel):
     pm_performance_groups: list[GroupId] | None = None
     level: CheckedText | None = None
     valid_until: CheckedText | None = None
+    employment_status: EmploymentStatus | None = None
+    dispatch_status: DispatchStatus | None = None
+    current_project: CheckedText | None = None
+    available_after: str | None = None
 
     @model_validator(mode="after")
     def reviewer_fields(self):
         if self.verification_status == "human_verified" and not self.review_note:
             raise ValueError("A human review requires a note describing what was checked.")
-        if self.page_roles is not None and self.page_roles.keys() - PERFORMANCE_FLAGS:
-            raise ValueError("Unsupported performance page role.")
+        if self.page_roles is not None and self.page_roles.keys() - REVIEW_FLAGS:
+            raise ValueError("Unsupported archive page role.")
+        clean_personnel_field("current_project", self.current_project)
+        clean_personnel_field("available_after", self.available_after)
         return self
 
 
@@ -424,6 +436,7 @@ def bulk_archive_ingest(library, actor_id, source_directory, report_directory, *
             reviewed = _update_overrides(connection, actor_id, overrides, bindings)
             applied = archive_overrides(connection, bindings)
             if created or reviewed:
+                sync_current_archive_embeddings(connection, library=library)
                 library.db._audit(connection, "company.archive_batch_imported", actor_id=actor_id)
     index = package_index(groups, evidence, applied)
     counts = {"source_files": input_count, "scanned_groups": len(scanned), "unique_pages": len(pages),

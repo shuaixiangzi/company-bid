@@ -12,9 +12,11 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
+from threading import Lock
 from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 from zipfile import BadZipFile
 
 import pypdfium2 as pdfium
@@ -26,12 +28,15 @@ from PIL import UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from ..archive_personnel import DispatchFilter, DispatchStatus, EmploymentStatus, FilterMode, PERSONNEL_FIELDS, PERSONNEL_GAPS
+from ..embeddings import get_embedding_backend
 from ..provider import ProviderFailure
 from ..storage import ArtifactIntegrityError, atomic_json
 from . import archive_assistant_provider as provider
 from .archive_assistant_provider import ArchiveAssistantError
 from .archive_assistant_word import ArchiveField, ExportRow, FIELD_LABELS, inspect_tables, render_docx, suggest_field
-from .archive_index import active_material_rows, archive_documents, archive_overrides, package_hashes, package_index
+from .archive_index import (ARCHIVE_SEARCH_FORMATS, active_material_rows, archive_catalog_version, archive_documents,
+                            archive_overrides, current_archive_vectors, package_hashes, package_index)
 from .bulk_archive_ingest import ROLE_NAMES, _page_role
 from .library_m3 import _COMPANY_TIMEZONE, MaterialCategory
 from .tender_ocr import _PDF_LOCK, render_png
@@ -47,7 +52,8 @@ Keyword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, 
 _GroupList = Annotated[list[GroupKey], Field(max_length=50)]
 _GROUP_LIST = TypeAdapter(_GroupList)
 _DOCX_TYPE = FILE_TYPES["docx"][1]
-_FORMATS = frozenset({"png", "jpeg", "pdf"})
+_CATALOG_LOCK = Lock()
+_CATALOG_CACHE = WeakKeyDictionary()
 _CATEGORY_TERMS = {
     "performance_contract": ("合同业绩", "业绩", "过往项目", "项目案例"),
     "personnel_social_security": ("人员档案", "人员", "员工", "项目经理", "社保", "劳动合同"),
@@ -98,6 +104,14 @@ class SearchPlan(_Body):
     require_flags: list[ArchiveFlag] = Field(default_factory=list, max_length=6)
     sort_by: Sort = "relevance"
     target_count: int | None = Field(None, ge=1, le=50)
+    min_amount_wan: float | None = Field(None, ge=0, allow_inf_nan=False)
+    min_title: Literal["初级", "中级", "高级", "正高"] | None = None
+    min_cp_level: Literal["CP1", "CP2", "CP3", "CP4"] | None = None
+    employment_status: EmploymentStatus | None = None
+    dispatch_status: DispatchStatus | None = None
+    filter_mode: FilterMode = "include_unknown"
+    dispatch_filter: DispatchFilter = "prefer_available"
+    include_resigned: bool = False
 
     @model_validator(mode="after")
     def ordered_years(self):
@@ -231,7 +245,7 @@ def _archive_roles(category, rows, review):
             if (flag := _PAGE_FLAGS.get(role)) in roles:
                 roles[flag] = True
     if review.get("verification_status") == "human_verified":
-        roles.update(review.get("page_roles", {}))
+        roles.update(review.get("page_roles") or {})
         for field, flag in (("has_recent_social_security", "has_social_security"), ("has_labor_contract", "has_labor_contract")):
             if flag in roles and field in review:
                 roles[flag] = review[field]
@@ -250,6 +264,8 @@ def _archive_gaps(card, roles, rows, review):
         checks = {}
     unlabelled = [label for flag, label in checks.items() if not roles.get(flag)]
     gaps = list(reviewed_gaps)
+    if card["kind"] == "personnel":
+        gaps.extend(gap for gap in PERSONNEL_GAPS if gap in card["known_gaps"])
     if card["kind"] == "financial_audit" and not reviewed_gaps:
         if "known_gaps" in review:
             gaps.extend(f"档案待核提示“{note}”，请核对原件" for note in card["known_gaps"])
@@ -268,10 +284,24 @@ def _archive_gaps(card, roles, rows, review):
 def _catalog(library, actor_id):
     with library.db._transaction() as connection:
         library.db._actor(connection, actor_id)
+        backend = get_embedding_backend()
         library._company(connection)
-        rows = active_material_rows(connection)
-        groups, evidence = archive_documents(rows, formats=_FORMATS, include_outside_validity=True)
-        reviews = archive_overrides(connection, package_hashes(groups, evidence))
+        version = (*archive_catalog_version(connection, backend.model_id if backend else None),
+                   datetime.now(_COMPANY_TIMEZONE).date())
+        with _CATALOG_LOCK:
+            cached = _CATALOG_CACHE.get(library)
+            if cached is not None and cached[0] == version:
+                return cached[1]
+            rows = active_material_rows(connection)
+            groups, evidence = archive_documents(rows, formats=ARCHIVE_SEARCH_FORMATS, include_outside_validity=True,
+                                                 embedding_library=library if backend is not None else None)
+            reviews = archive_overrides(connection, package_hashes(groups, evidence))
+            result = _build_catalog(connection, rows, groups, evidence, reviews, backend)
+            _CATALOG_CACHE[library] = version, result
+            return result
+
+
+def _build_catalog(connection, rows, groups, evidence, reviews, backend):
     index = package_index(groups, evidence, reviews)
     by_evidence = {f"library-image-{row['material_id']}-{row['version']}": row for row in rows}
     group_members = {gid: [by_evidence[eid] for eid in group["evidence_ids"]] for gid, group in groups.items()}
@@ -285,10 +315,18 @@ def _catalog(library, actor_id):
         review = reviews.get(gid, {})
         roles = _archive_roles(group["category"], members, review)
         facts, conflicts = _archive_facts(members, review)
+        if card["kind"] == "personnel":
+            facts.update({field: card[field] for field in PERSONNEL_FIELDS if card[field] is not None})
+            roles.update(has_social_security=card["has_recent_social_security"], has_labor_contract=card["has_labor_contract"])
+        elif card["kind"] == "performance":
+            roles.update(card["page_roles"])
         packages[key] = ArchivePackage(
             gid, key, group["category"], group["title"], facts,
             roles, list(dict.fromkeys([*conflicts, *_archive_gaps(card, roles, members, review)])), members,
         )
+    if backend is not None:
+        vectors = current_archive_vectors(connection, groups, evidence, index, backend)
+        index.load_vectors(vectors, backend.embed_query)
     return packages, index
 
 
@@ -355,56 +393,97 @@ def _offline_plan(query):
 _SEARCH_INSTRUCTIONS = (
     "把输入解释为公司档案筛选条件，只输出指定 JSON。categories 仅填明确提及的系统分类，"
     "keywords 只保留有区分度的主题、机构或人名。年份区间含端点。require_flags 只记录用户明确要求存在的凭证，"
-    "包含社保只能按库内凭证存在理解。未提及条件留空，严禁推断人员或公司资格，严禁返回或编造候选档案。"
+    "包含社保只能按库内凭证存在理解。默认保留待核候选，明确只要已确认时才用 strict。"
+    "仅用户明确查找离职档案时设置 include_resigned。只要可拟派时用 available_only。"
+    "未提及条件留空，严禁推断人员或公司资格，严禁返回或编造候选档案。"
 )
 
 
 def _matched_packages(packages, index, plan):
     query = " ".join(plan.keywords)
-    relevance = {}
-    if query:
-        performance = index.search_performances(query=query, limit=len(index.performances))["items"]
-        personnel = index.search_personnel(query=query, limit=len(index.personnel))["items"]
-        relevance.update({card["group_id"]: card["relevance"] for card in performance + personnel})
-        general = [package for package in packages.values() if package.category not in {"performance_contract", "personnel_social_security"}]
-        texts = [" ".join([package.title, *(row["name"] for row in package.materials),
-                           *(str(value) for value in package.facts.values())]) for package in general]
-        vectors = index._index_docs(texts, str)
-        for pos, package in enumerate(general):
-            relevance[package.group_id] = index._bm25_score(query, texts[pos], vectors["tf"][pos], vectors["len"][pos],
-                                                           vectors["avg_len"], vectors["idf"])
+    flags = set(plan.require_flags)
+    perf_flags = {
+        "has_contract_stamp": "require_contract_stamp", "has_invoice": "require_invoice",
+        "has_acceptance": "require_acceptance", "has_award_notice": "require_award_notice",
+    }
+    person_flags = {"has_social_security": "require_social_security", "has_labor_contract": "require_labor_contract"}
+    has_year = plan.year_from is not None or plan.year_to is not None
+    wants_personnel = any(value is not None for value in (plan.employment_status, plan.dispatch_status,
+                                                           plan.min_title, plan.min_cp_level)) or plan.dispatch_filter == "available_only"
+    by_id = {package.group_id: package for package in packages.values()}
+    counts = {"confirmed_total": 0, "needs_verification_total": 0, "excluded_count": 0}
+    results = []
+    base = {"query": query, "filter_mode": plan.filter_mode}
+
+    def requested(category):
+        return not plan.categories or category in plan.categories
+
+    if requested("performance_contract") and not (flags & person_flags.keys() or wants_personnel):
+        results.append(index.search_performances(
+            **base, min_year=plan.year_from, max_year=plan.year_to, min_amount_wan=plan.min_amount_wan,
+            limit=len(index.performances), **{arg: flag in flags for flag, arg in perf_flags.items()},
+        ))
+    if requested("personnel_social_security") and not (flags & perf_flags.keys() or has_year or plan.min_amount_wan is not None):
+        results.append(index.search_personnel(
+            **base, min_title=plan.min_title, min_cp_level=plan.min_cp_level, employment_status=plan.employment_status,
+            dispatch_status=plan.dispatch_status, dispatch_filter=plan.dispatch_filter, include_resigned=plan.include_resigned,
+            limit=len(index.personnel), **{arg: flag in flags for flag, arg in person_flags.items()},
+        ))
 
     matches = []
-    for package in packages.values():
-        if plan.categories and package.category not in plan.categories:
-            continue
-        if any(not package.page_roles.get(flag) for flag in plan.require_flags):
-            continue
-        year = package.facts.get("sign_year") or package.facts.get("audit_year")
-        if plan.year_from is not None and (year is None or year < plan.year_from):
-            continue
-        if plan.year_to is not None and (year is None or year > plan.year_to):
-            continue
-        score = relevance.get(package.group_id, 0)
-        if query and score <= 0:
-            continue
-        amount = Decimal(package.facts.get("amount", "-1"))
-        rank = {"relevance": (-score, -(year or 0)), "year_desc": (-(year or 0), -score),
-                "amount_desc": (-amount, -score), "title_asc": ()}[plan.sort_by]
-        matches.append((rank, package))
-    return [package for _, package in sorted(matches, key=lambda pair: (pair[0], pair[1].title, pair[1].group_id))]
+    for result in results:
+        for key in counts:
+            counts[key] += result[key]
+        matches.extend((by_id[card["group_id"]], card, order) for order, card in enumerate(result["items"]))
+
+    if not (flags or wants_personnel or plan.min_amount_wan is not None):
+        general = [package for package in packages.values() if requested(package.category)
+                   and package.category not in {"performance_contract", "personnel_social_security"}]
+        texts = [" ".join([package.title, *(row["name"] for row in package.materials),
+                           *(str(value) for value in package.facts.values())]) for package in general]
+        scores = index._lexical_scores(unicodedata.normalize("NFKC", query).casefold(), index._index_docs(texts, str)) if query else {}
+        for pos, package in enumerate(general):
+            if query and not scores[pos]:
+                continue
+            year = package.facts.get("audit_year")
+            if has_year and (year is None or year < (plan.year_from or 0) or year > (plan.year_to or 2100)):
+                counts["excluded_count"] += year is not None
+                continue
+            matches.append((package, {"match_tier": "confirmed", "unverified_conditions": [], "relevance": scores.get(pos, 0)}, 0))
+            counts["confirmed_total"] += 1
+
+    def rank(entry):
+        package, match, order = entry
+        score = match["relevance"]
+        year = match.get("sign_year") or package.facts.get("audit_year") or 0
+        amount = match.get("amount_wan")
+        dispatch = match.get("dispatch_status")
+        priority = {"available": 0, "unknown": 1, "assigned": 2, "restricted": 2}.get(dispatch, 0)
+        if plan.dispatch_filter != "prefer_available" or query and plan.sort_by == "relevance":
+            priority = 0
+        sort = {"relevance": (order if query else 0, -score, -year), "year_desc": (-year, -score),
+                "amount_desc": (-(amount if amount is not None else -1), -score), "title_asc": ()}[plan.sort_by]
+        return (match["match_tier"] != "confirmed", priority, sort, package.title, package.group_id)
+
+    return [(package, match) for package, match, _ in sorted(matches, key=rank)], counts
 
 
-def _match_result(package, plan):
+def _match_result(package, plan, match=None):
+    match = match or {}
     reasons = ["与检索主题相关"] if plan.keywords else []
-    if plan.year_from is not None or plan.year_to is not None:
-        reasons.append("符合筛选年份")
-    if plan.require_flags:
-        reasons.append("档案含所选凭证")
+    if match.get("match_tier") == "needs_verification":
+        reasons.append("筛选条件待核对原件")
+    else:
+        if plan.year_from is not None or plan.year_to is not None:
+            reasons.append("档案标注年份符合筛选")
+        if plan.require_flags:
+            reasons.append("档案标注有所选凭证")
     return {
         "group_id": package.group_id, "group_key": package.group_key, "category": package.category, "title": package.title,
         "match_reason": "、".join(reasons) if reasons else "档案分类命中",
         "facts": package.facts, "page_roles": package.page_roles, "known_gaps": package.known_gaps,
+        **{key: match[key] for key in ("match_tier", "unverified_conditions", "dispatch_warning", "match_source",
+                                      "lexical_score", "semantic_score", "relevance") if key in match},
         "materials": [{"material_id": row["material_id"], "name": row["name"], "format": row["format"],
                        "page_role": _page_role_label(row),
                        "file_url": f"/company/materials/{row['material_id']}/file?version={row['version']}"}
@@ -576,10 +655,10 @@ def install_export_routes(app, library, current_user):
         else:
             plan = _offline_plan(body.query)
         packages, index = _catalog(library, actor["user_id"])
-        matches = _matched_packages(packages, index, plan)
+        matches, stats = _matched_packages(packages, index, plan)
         limit = min(body.limit, plan.target_count or body.limit)
         return {"interpreted_plan": plan.model_dump(), "total_matched": len(matches),
-                "matches": [_match_result(package, plan) for package in matches[:limit]]}
+                **stats, "matches": [_match_result(package, plan, match) for package, match in matches[:limit]]}
 
     @router.post("/export/inspect-template")
     async def inspect_template(request: Request, actor: dict = Depends(current_user)):

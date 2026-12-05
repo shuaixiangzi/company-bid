@@ -27,6 +27,7 @@ platform = [
   "python-multipart==0.0.34",
 ]
 otlp = ["opentelemetry-exporter-otlp-proto-http==1.45.2"]
+semantic = ["onnxruntime==1.23.2", "tokenizers==0.22.2", "numpy==2.3.5"]
 test = ["pytest==9.2.0", "httpx==0.28.1", "reportlab==4.4.9"]
 
 [project.scripts]

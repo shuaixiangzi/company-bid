@@ -45,6 +45,8 @@ class SourceRef(Contract):
     synthetic: bool = False
     library_category: Text | None = Field(default=None, exclude_if=lambda value: value is None)
     library_summary: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    library_structured_facts: dict[str, str | int | float | bool | list[str]] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
 
 
 class Project(Contract):

@@ -16,6 +16,8 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from pypdf import PdfReader
 
+from ..archive_personnel import PERSONNEL_FIELDS, clean_personnel_field, personnel_fields
+from ..embeddings import get_embedding_backend
 from ..intake import IntakeManifest
 from ..reading import READER_VERSION
 from ..storage import ArtifactIntegrityError, LocalStore, _sync_directory, digest
@@ -74,6 +76,10 @@ STRUCTURED_FACT_LABELS = {
     "issuing_authority": "发证机关",
     "scope_summary": "许可/资质范围",
     "social_security_period": "社保时段",
+    "employment_status": "在职状态",
+    "dispatch_status": "当前可派状态",
+    "current_project": "当前在建/占用项目",
+    "available_after": "预计释放日期",
     "audit_year": "审计年度",
     "audit_firm": "会计师事务所",
     "equipment_or_topic": "设备/技术主题",
@@ -118,7 +124,10 @@ def _clean_structured_facts(raw: dict | None) -> dict[str, str | int | float | b
             raise ValueError(f"Unsupported structured fact key: {key}")
         if value is None:
             continue
-        if isinstance(value, bool):
+        if key in PERSONNEL_FIELDS:
+            if (text := clean_personnel_field(key, value)) is not None:
+                cleaned[key] = text
+        elif isinstance(value, bool):
             cleaned[key] = value
         elif isinstance(value, (int, float)):
             if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
@@ -170,6 +179,12 @@ def _structured_facts_summary(facts: dict | None, group_title: str | None = None
     if tags:
         parts.append("标签：" + "、".join(tags[:8]))
     return " | ".join(parts)
+
+
+def _sync_archive_embeddings(connection, library):
+    from .archive_index import sync_current_archive_embeddings
+
+    sync_current_archive_embeddings(connection, library=library)
 
 
 class ProfileWrite(BaseModel):
@@ -326,10 +341,13 @@ def _source(artifact, source_id, title, kind, path, *, locator="原件", provena
             "kind": kind, "locator": locator, "provenance": provenance}
 
 
-def _material_view(row, *, detail=False):
+def _material_view(row, *, detail=False, personnel_status=None):
     excluded = {"path", "artifact_id", "ingest_artifact_id", "source_metadata", "created_by", "ingest_trace_id"}
     result = {key: value for key, value in row.items() if key not in excluded}
     result["structured_facts"] = dict(row.get("structured_facts") or {})
+    if row["category"] == "personnel_social_security":
+        status = personnel_status or personnel_fields([result["structured_facts"]])
+        result["personnel_status"] = {key: value for key, value in status.items() if value is not None}
     if detail:
         provenance = row["source_metadata"]
         result["source_provenance"] = {key: provenance[key] for key in
@@ -446,14 +464,19 @@ class Library:
         return row
 
     def materials(self, actor_id):
+        from .archive_index import archive_personnel_statuses
+
         with self.db._transaction() as connection:
             self.db._actor(connection, actor_id)
+            self._company(connection)
             rows = connection.execute(_MATERIALS + """
                 WHERE v.version = (SELECT max(n.version) FROM company_material_versions n
                                    WHERE n.material_id = v.material_id)
                 ORDER BY v.category, COALESCE(v.group_title, v.title), v.group_key NULLS LAST, v.title, v.material_id
             """).fetchall()
-            return [_material_view(row) for row in rows]
+            statuses = archive_personnel_statuses(connection, rows)
+            return [_material_view(row, personnel_status=statuses.get(f"library-image-{row['material_id']}-{row['version']}"))
+                    for row in rows]
 
     def get_material_file(self, actor_id, material_id, version=None):
         with self.db._transaction() as connection:
@@ -563,14 +586,23 @@ class Library:
         }
 
     def material(self, actor_id, material_id):
+        from .archive_index import active_material_rows, archive_personnel_statuses
+
         with self.db._transaction() as connection:
             actor = self.db._actor(connection, actor_id)
+            self._company(connection)
             rows = connection.execute(_MATERIALS + " WHERE v.material_id = %s ORDER BY v.version DESC",
                                       (material_id,)).fetchall()
             if not rows:
                 raise NotFound()
             admin = actor["role"] == "superadmin"
-            current = _material_view(rows[0], detail=admin)
+            head = rows[0]
+            status = None
+            if head["category"] == "personnel_social_security" and head["status"] == "active":
+                peers = (active_material_rows(connection, category=head["category"], group_key=head["group_key"])
+                         if head["group_key"] else [head])
+                status = archive_personnel_statuses(connection, peers).get(f"library-image-{material_id}-{head['version']}")
+            current = _material_view(head, detail=admin, personnel_status=status)
             current["versions"] = [_material_view(row, detail=admin) for row in rows]
             if admin:
                 current["ingest_history"] = connection.execute(
@@ -650,6 +682,7 @@ class Library:
                     (import_key, incoming.sha256, material_id, version),
                 )
             self.db._audit(connection, "company.material_version_added", actor_id=actor_id)
+            _sync_archive_embeddings(connection, self)
             return _material_view(self._material(connection, material_id, version), detail=True), True
 
     def edit_material(self, actor_id, material_id, patch: MaterialPatch):
@@ -685,6 +718,7 @@ class Library:
                     (uuid4().hex, version, actor_id, previous["ingest_id"]),
                 )
             self.db._audit(connection, "company.material_version_changed", actor_id=actor_id)
+            _sync_archive_embeddings(connection, self)
             return _material_view(self._material(connection, material_id, version), detail=True)
 
     def batch_update_status(self, actor_id, request: BatchMaterialStatusRequest):
@@ -692,6 +726,7 @@ class Library:
             self._admin(connection, actor_id)
             self._company(connection, write=True)
             updated = []
+            changed = False
             for item in request.items:
                 previous = self._material(connection, item.material_id)
                 if previous["version"] != item.expected_version:
@@ -701,8 +736,11 @@ class Library:
                     continue
                 version = self._append_status_version(connection, actor_id, previous, request.status,
                                                       source_note=request.source_note)
+                changed = True
                 updated.append(_material_view(self._material(connection, item.material_id, version)))
             self.db._audit(connection, "company.material_batch_status_changed", actor_id=actor_id)
+            if changed:
+                _sync_archive_embeddings(connection, self)
             return {"updated_count": len(updated), "materials": updated}
 
     def _append_status_version(self, connection, actor_id, previous, status, *, source_note=None):
@@ -908,16 +946,22 @@ class Library:
             ORDER BY v.material_id
         """).fetchall()
         manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials,
-                                  readable_supplement_formats=TENDER_FORMATS if semi_finished else MAIN_TENDER_FORMATS)
+                                  readable_supplement_formats=TENDER_FORMATS if semi_finished else MAIN_TENDER_FORMATS,
+                                  archive_facts=semi_finished)
         archive_cards = {}
+        vector_binding = None
         if with_archive_cards or semi_finished:
-            from .archive_index import archive_documents, archive_overrides, package_hashes
+            from .archive_index import archive_documents, archive_overrides, frozen_archive_vectors, package_hashes
 
-            groups, evidence = archive_documents(materials)
+            groups, evidence = archive_documents(materials, embedding_library=self if semi_finished and get_embedding_backend() else None)
             archive_cards = archive_overrides(connection, package_hashes(groups, evidence))
+            if semi_finished and (vectors := frozen_archive_vectors(connection, groups, evidence, archive_cards)):
+                ref = self.store.put_json(uuid4().hex, "archive-embeddings.private", vectors)
+                vector_binding = {"path": str(self.store.resolve(ref["path"])), "sha256": ref["sha256"]}
         return FrozenLibrary(
             {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
              **({"platform_archive_cards": archive_cards} if archive_cards else {}),
+             **({"platform_archive_embeddings": vector_binding} if vector_binding else {}),
              "platform_library_snapshot": {"profile_revision": head["revision"],
                  "material_versions": [{key: row[key] for key in ("material_id", "version", "sha256", "ingest_status",
                                                                   "ingest_error_code")} for row in materials]}},
@@ -925,7 +969,7 @@ class Library:
         )
 
     def _manifest(self, project, profile, reference, tender, tender_attachments, supplements, materials, *,
-                  readable_supplement_formats):
+                  readable_supplement_formats, archive_facts=False):
         profile_id = "company-profile-" + str(profile["revision"])
         tender_id = "tender-" + tender["input_id"]
         # Freeze the stored identities under the company lock. N0 hashes every
@@ -965,6 +1009,8 @@ class Library:
             source["library_category"] = material["category"]
             if facts_summary:
                 source["library_summary"] = facts_summary
+            if archive_facts and material["structured_facts"]:
+                source["library_structured_facts"] = material["structured_facts"]
             sources.append(source)
             if not in_period or material["format"] not in {"pdf", "docx"}:
                 roles[source_id] = "provenance_only"
@@ -1002,8 +1048,9 @@ class Library:
                 grouped_images.setdefault((material["category"], material["group_key"]), []).append(entry)
             else:
                 single_images.append(entry)
+        grouped_origins = {"bulk_archive_ingest", "archive_assistant_intake"} if archive_facts else {"bulk_archive_ingest"}
         for (cat, gkey), entries in sorted(grouped_images.items()):
-            if len(entries) == 1 and entries[0][0]["source_metadata"].get("basis") != "bulk_archive_ingest":
+            if len(entries) == 1 and entries[0][0]["source_metadata"].get("basis") not in grouped_origins:
                 single_images.append(entries[0])
                 continue
             entries.sort(key=lambda item: (item[0]["name"], item[1]))

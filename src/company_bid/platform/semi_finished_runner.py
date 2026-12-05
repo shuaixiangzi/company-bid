@@ -110,7 +110,8 @@ def runner_fingerprint() -> str:
         "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "runner/run_sdk.py",
         "runner/verify-wire.mjs", "runner/budget-v3.mjs", "runner/settled-usage.mjs", "runner/settle-platform.mjs"))
     paths.extend(source.parent / name for name in ("rendering.py", "intake.py", "evidence.py", "tender_xlsx.py",
-                                                   "material_deepseek_ocr.py", "material_ocr_quality.py"))
+                                                   "material_deepseek_ocr.py", "material_ocr_quality.py", "embeddings.py",
+                                                   "archive_personnel.py"))
     return digest([[path.name, _hash(path)] for path in paths])
 
 
@@ -138,8 +139,10 @@ def sdk_configuration() -> dict:
 
 
 def _environment(harness: Path) -> dict:
+    from ..embeddings import EMBEDDING_ENV
+
     names = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "ProgramFiles",
-             "ProgramFiles(x86)", "ProgramW6432", "PATH", "LANG", "LC_ALL")
+             "ProgramFiles(x86)", "ProgramW6432", "PATH", "LANG", "LC_ALL", *EMBEDDING_ENV)
     env = {key: os.environ[key] for key in names if key in os.environ}
     # There is no inherited model tool, proxy, OCR, custom Node preload or
     # Python module path. The child can import our checked-out or installed code.

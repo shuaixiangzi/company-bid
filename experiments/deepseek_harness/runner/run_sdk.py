@@ -57,6 +57,9 @@ def profile_setup(args, cwd):
         # checked-out source roots. Do not inherit the operator's Node options.
         mcp_environment["PYTHONPATH"] = os.environ.get("PYTHONPATH", "")
         mcp_environment["PYTHONNOUSERSITE"] = "1"
+    for name in ("COMPANY_BID_EMBEDDING_MODEL_DIR", "COMPANY_BID_EMBEDDING_DISABLED"):
+        if name in os.environ:
+            mcp_environment[name] = os.environ[name]
     if args.enable_mcp_ocr:
         mcp_environment["DSH_BID_OCR_CREDENTIAL_FILE"] = str(args.key_file)
     if args.enable_claim_review:

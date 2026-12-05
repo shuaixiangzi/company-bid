@@ -1,5 +1,5 @@
-import type { MaterialCategory, StructuredFactValue } from '@/api/types';
-import { STRUCTURED_FACT_SCHEMAS } from '@/utils/format';
+import type { MaterialCategory, MaterialSummary, StructuredFactValue } from '@/api/types';
+import { PERSONNEL_FACT_KEYS, STRUCTURED_FACT_SCHEMAS } from '@/utils/format';
 
 export function resetFactsObject(target: Record<string, string | boolean>, category: MaterialCategory, source?: Record<string, StructuredFactValue>) {
   for (const key of Object.keys(target)) {
@@ -9,6 +9,8 @@ export function resetFactsObject(target: Record<string, string | boolean>, categ
     const val = source?.[spec.key];
     if (spec.kind === 'boolean') {
       target[spec.key] = val === true;
+    } else if (spec.kind === 'select') {
+      target[spec.key] = spec.options?.find((option) => option.value === val)?.value ?? 'unknown';
     } else {
       target[spec.key] = val != null ? String(val) : '';
     }
@@ -35,6 +37,18 @@ export function collectStructuredFacts(
     }
   }
   return out;
+}
+
+export function materialDisplayFacts(material: Pick<MaterialSummary, 'category' | 'structured_facts' | 'personnel_status'>) {
+  const facts = { ...material.structured_facts };
+  if (material.category !== 'personnel_social_security') return facts;
+  if (material.personnel_status) {
+    for (const key of PERSONNEL_FACT_KEYS) delete facts[key];
+    Object.assign(facts, material.personnel_status);
+  }
+  facts.employment_status ??= 'unknown';
+  facts.dispatch_status ??= 'unknown';
+  return facts;
 }
 
 export function makeAutoGroupKey(category: MaterialCategory, title: string): string {
