@@ -374,11 +374,11 @@ class Engine:
                     raise Conflict("The official SDK is unavailable on this host.") from exc
                 origin_runs = set()
                 if tender_ocr_recovery is not None:
-                    from .tender_ocr_recovery import CONFIG_KEY, freeze_origin
+                    from .tender_ocr_recovery import CONFIG_KEY, freeze_origin, recovery_run_ids
 
                     recovery = freeze_origin(tender_ocr_recovery, initial_input)
                     config[CONFIG_KEY] = recovery
-                    origin_runs.update(recovery["origin_run_ids"] if "origin_run_ids" in recovery else [recovery["origin_run_id"]])
+                    origin_runs.update(recovery_run_ids(recovery))
                 if tender_ocr_page_overrides is not None:
                     from .tender_ocr_overrides import CONFIG_KEY as OVERRIDES_KEY, freeze_overrides
 

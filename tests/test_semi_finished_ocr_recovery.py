@@ -2,10 +2,13 @@
 
 from contextlib import contextmanager
 from decimal import Decimal
-from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
+import socket
+from threading import Thread
+import time
+from uuid import uuid4
 
 import pytest
 
@@ -17,7 +20,9 @@ from company_bid.provider import ProviderFailure
 
 from test_m2_platform import _command, _login, _project, _schema, _view, _worker, platform, web
 from test_m3_platform import _upload
-from test_semi_finished_ocr_page_overrides import _cache, _capture_ref, _execute, _ledger, _selection, _stage, scanned_project
+from test_semi_finished_ocr_page_overrides import (
+    _cache, _capture_ref, _deterministic_sdk, _execute, _ledger, _selection, _stage, scanned_project,
+)
 from test_semi_finished_tender_ocr import _reply, _scan_pdf
 
 
@@ -66,21 +71,14 @@ def test_fenced_recovery_certifies_old_success_and_failure_before_first_unread_d
     assert len(original_cache) == 1
     old_receipt = original_cache[0].read_bytes()
 
-    denied = run_job()
-    assert denied["error_code"] == "SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED" and len(wire_calls) == 2
-
     # Missing old success cache can be replaced by authentic original capture
     # bindings. The immutable response and actual dispatch are still mandatory.
     original_cache[0].unlink()
-    freeze = engine.stage_new
-    monkeypatch.setattr(engine, "stage_new", partial(freeze, tender_ocr_recovery={
-        "origin_run_id": origin["run_id"], "source_sha256": upload["sha256"],
-    }))
     admitted_recovery = []
     from company_bid.platform import tender_ocr_recovery
 
-    def certify_before_paid(ctx, row, config, guard):
-        certs = certify_origin(ctx, row, config, guard)
+    def certify_before_paid(ctx, row, config, guard, **options):
+        certs = certify_origin(ctx, row, config, guard, **options)
         admitted_recovery.extend((page, evidence[0]["origin_validation_status"]) for page, evidence in certs.items())
         assert len(wire_calls) == 2
         return certs
@@ -104,12 +102,214 @@ def test_fenced_recovery_certifies_old_success_and_failure_before_first_unread_d
     # purchasing the page, even after all candidates had once been certified.
     raw = next((engine.store.root / "runs" / origin["run_id"] / "artifacts").glob("*-ocr-response-raw-*.bin"))
     raw.unlink()
-    monkeypatch.setattr(engine, "stage_new", partial(freeze, tender_ocr_recovery={
-        "origin_run_ids": [origin["run_id"], recovered["run_id"]], "source_sha256": upload["sha256"],
-    }))
     rejected = run_job()
     assert rejected["error_code"] == "SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID" and len(wire_calls) == 3
     assert old_receipt
+
+
+@pytest.fixture
+def recovery_http(scanned_project, tmp_path):
+    """Serve the real route on loopback with an isolated M2 database."""
+    import httpx
+    import uvicorn
+    from company_bid.platform.api import create_app
+    from company_bid.platform.auth import new_password_hash
+
+    case = scanned_project
+    app = create_app(case.db, case.engine, staging_root=tmp_path / "http-staging",
+                     session_secret=uuid4().hex + uuid4().hex, secure_cookies=False)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_config=None, access_log=False))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started and thread.is_alive()
+            base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            username, password = "ocr_http_" + uuid4().hex, uuid4().hex
+            case.db.create_user(username, new_password_hash(password), "member")
+            with httpx.Client(base_url=base, headers={"Origin": base}, trust_env=False, timeout=20) as client:
+                assert client.post("/auth/login", json={"username": username, "password": password}).status_code == 200
+                case.owner = client
+                case.project = _project(client)
+                case.input = _http_upload(client, case.project, "主件扫描.pdf", case.pdf.read_bytes())
+                yield case
+        finally:
+            server.should_exit = True
+            thread.join(10)
+            assert not thread.is_alive(), "loopback API did not shut down"
+
+
+def _http_upload(client, project, name, data):
+    response = _upload(client, project, name, data)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _http_start(case, *attachments, key=None):
+    return _command(case.owner, f"/projects/{case.project}/runs", {
+        "pipeline": "semi_finished_agent",
+        "backend": "deepseek",
+        "tender_input_id": case.input["input_id"],
+        "tender_attachment_input_ids": [attachment["input_id"] for attachment in attachments],
+    }, key)
+
+
+_P10_LAYOUT = (
+    "<table>工程名称：待报价项目<tr><th>工程量</th><th>报价</th></tr><tr><td>36</td><td></td></tr></table>"
+    "<table><caption>采购数量明细</caption><tr><th>数量</th><th>单位</th></tr><tr><td>200</td><td></td></tr></table>"
+)
+
+
+def _http_v3_origin(case, monkeypatch, tmp_path):
+    annex_pdf = tmp_path / "annex.pdf"
+    _scan_pdf(annex_pdf, native=False, scans=3)
+    annex = _http_upload(case.owner, case.project, "附表扫描.pdf", annex_pdf.read_bytes())
+    assert case.input["sha256"] != annex["sha256"]
+    case.responses.extend(["主件第一页投标须知", "主件第二页资格证明", "附表第一页报价说明", _P10_LAYOUT])
+    with _historic_layout(monkeypatch, 3):
+        response = _http_start(case, annex)
+        assert response.status_code == 201, response.text
+        origin = response.json()["run_id"]
+        detail = _execute(case, origin)
+    assert detail["error_code"] == _OCR_FAILED
+    assert len(case.calls) == 4 and not case.responses
+    calls = _ledger(case, origin)
+    requests = [case.engine.store.read_json(_capture_ref(case, origin, "request-" + call["call_id"]))
+                for call in calls]
+    assert [(row["identity"]["source_sha256"], row["identity"]["page"]) for row in requests] == [
+        (case.input["sha256"], 1), (case.input["sha256"], 2), (annex["sha256"], 1), (annex["sha256"], 2),
+    ]
+    assert _validated_call(case, origin, calls[-1])["error_code"] == "MATERIAL_OCR_TABLE_INVALID"
+    return annex_pdf, annex, origin, calls
+
+
+@pytest.mark.parametrize("scanned_project", [2], indirect=True)
+def test_http_rolling_v3_to_v4_recovers_all_paid_pdf_pages_and_dispatches_only_unread(recovery_http, monkeypatch, tmp_path):
+    case = recovery_http
+    _, annex, origin, old_calls = _http_v3_origin(case, monkeypatch, tmp_path)
+    new_pdf = tmp_path / "new-attachment.pdf"
+    _scan_pdf(new_pdf, native=False, scans=1)
+    new_source = _http_upload(case.owner, case.project, "新补充扫描.pdf", new_pdf.read_bytes())
+    origin_ref = case.db.state_ref(origin)
+    old_cache = _cache(case)
+    raw_pages = [_response_capture(case, origin, call) for call in old_calls]
+    frozen = _deterministic_sdk(monkeypatch)
+    case.responses.extend(["采购附件第三页仅首次购买", "新增 PDF 第一次读取"])
+
+    key = uuid4().hex
+    admitted = _http_start(case, annex, new_source, key=key)
+    assert admitted.status_code == 201, admitted.text
+    run_id = admitted.json()["run_id"]
+    replay = _http_start(case, annex, new_source, key=key)
+    assert replay.status_code == 201 and replay.json()["run_id"] == run_id
+    detail = _execute(case, run_id)
+    assert detail["status"] == "succeeded", detail
+    assert [f["role"] for f in sorted(detail["semi_finished_summary"]["files"], key=lambda f: f["role"])] == [
+        "bid_docx", "issues_docx",
+    ]
+    for file in detail["semi_finished_summary"]["files"]:
+        delivered = case.owner.get(file["download_url"])
+        assert delivered.status_code == 200
+        assert sha256(delivered.content).hexdigest() == file["sha256"]
+    replay = _http_start(case, annex, new_source, key=key)
+    assert replay.status_code == 201 and replay.json()["run_id"] == run_id
+    assert not _worker(case.db, case.engine).run_once()
+    assert len(case.calls) == 6 and not case.responses
+
+    dispatches = _ledger(case, run_id)
+    assert len(dispatches) == 2
+    saved = [case.engine.store.read_json(_capture_ref(case, run_id, "request-" + row["call_id"])) for row in dispatches]
+    assert [(row["identity"]["source_sha256"], row["identity"]["page"]) for row in saved] == [
+        (annex["sha256"], 3), (new_source["sha256"], 1),
+    ]
+    assert all(row["estimated_upper_usd"] == tender_ocr.PAGE_RESERVE for row in dispatches)
+    assert [_response_capture(case, origin, call) for call in old_calls] == raw_pages
+    assert _ledger(case, origin) == old_calls and case.db.state_ref(origin) == origin_ref
+    assert {p: p.read_bytes() for p in old_cache} == old_cache
+    assert _ledger(case) == [*old_calls, *dispatches]
+    [frozen_run] = frozen
+    assert frozen_run[0] == run_id
+    rows = frozen_run[1]
+    ordered_keys = [
+        (case.input["sha256"], 1), (case.input["sha256"], 2), (annex["sha256"], 1),
+        (annex["sha256"], 2), (annex["sha256"], 3), (new_source["sha256"], 1),
+    ]
+    by_page = {(row["source_sha256"], row["page"]): row for row in rows}
+    assert len(rows) == len(ordered_keys) and set(by_page) == set(ordered_keys)
+    assert [by_page[key]["response_sha256"] for key in ordered_keys[:4]] == [
+        row["raw_received_sha256"] for row in raw_pages
+    ]
+    restored_form = by_page[(annex["sha256"], 2)]
+    assert [(t["caption"], t["headers"], t["row_count"], t["column_count"]) for t in restored_form["tables"]] == [
+        ("工程名称：待报价项目", ["工程量", "报价"], 2, 2),
+        ("采购数量明细", ["数量", "单位"], 2, 2),
+    ]
+    assert all(value in restored_form["text"] for value in ("36", "200", "报价", "单位"))
+    recovery = case.engine.store.read_json(case.db.state_ref(run_id))["execution_config"][CONFIG_KEY]
+    assert {source["source_sha256"] for source in recovery["sources"]} == {case.input["sha256"], annex["sha256"]}
+    assert detail["semi_finished_summary"]["ocr_calls"] == 2
+
+    # A deliberate new generation can use the completed current-policy OCR
+    # cache as well. A second command key must not buy any page twice.
+    warm = _http_start(case, annex, new_source)
+    assert warm.status_code == 201 and warm.json()["run_id"] != run_id
+    warm_id = warm.json()["run_id"]
+    warm_detail = _execute(case, warm_id)
+    assert warm_detail["status"] == "succeeded", warm_detail
+    assert warm_detail["semi_finished_summary"]["ocr_calls"] == 0
+    assert _ledger(case, warm_id) == [] and len(case.calls) == 6
+    assert frozen[-1] == (warm_id, rows)
+
+
+@pytest.mark.parametrize("scanned_project", [2], indirect=True)
+@pytest.mark.parametrize("problem", ["foreign_project", "raw_mismatch", "missing_ledger", "missing_intent", "missing_cache"])
+def test_http_recovery_blocks_unsafe_origin_without_new_dispatch(recovery_http, monkeypatch, tmp_path, problem):
+    case = recovery_http
+    annex_pdf, annex, origin, calls = _http_v3_origin(case, monkeypatch, tmp_path)
+    old_ref = case.db.state_ref(origin)
+    if problem == "foreign_project":
+        case.project = _project(case.owner)
+        case.input = _http_upload(case.owner, case.project, "主件扫描.pdf", case.pdf.read_bytes())
+        annex = _http_upload(case.owner, case.project, "附表扫描.pdf", annex_pdf.read_bytes())
+    elif problem == "raw_mismatch":
+        ref = _response_capture(case, origin, calls[-1])["raw_response_ref"]
+        case.engine.store.resolve(ref["path"]).write_bytes(b"{}")
+    elif problem == "missing_intent":
+        [intent] = [path for path, value in _cache(case).items()
+                    if path.suffix == ".intent" and json.loads(value)["call_id"] == calls[-1]["call_id"]]
+        intent.unlink()
+    elif problem == "missing_cache":
+        directory, = {path.parent for path, value in _cache(case).items()
+                      if json.loads(value)["key"]["source_sha256"] == annex["sha256"]}
+        for path in directory.iterdir():
+            assert path.is_file()
+            path.unlink()
+        directory.rmdir()
+    else:
+        with _schema(case.db) as connection:
+            connection.execute("DELETE FROM provider_call_attempts WHERE run_id=%s AND call_id=%s",
+                               (origin, calls[2]["call_id"]))
+    baseline, cache = _ledger(case), _cache(case)
+    listed = _view(case.owner, f"/projects/{case.project}/runs")
+
+    admitted = _http_start(case, annex)
+    if problem == "raw_mismatch":
+        assert admitted.status_code == 201, admitted.text
+        rejected = _execute(case, admitted.json()["run_id"])
+        assert rejected["status"] == "failed" and rejected["error_code"] == _RECOVERY_INVALID
+        assert _ledger(case, rejected["run_id"]) == []
+    else:
+        assert admitted.status_code == 409, admitted.text
+        assert admitted.json()["detail"] == "SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED"
+        assert _view(case.owner, f"/projects/{case.project}/runs") == listed
+        assert not _worker(case.db, case.engine).run_once()
+    assert _ledger(case) == baseline and _cache(case) == cache
+    assert case.db.state_ref(origin) == old_ref and len(case.calls) == 4 and not case.responses
 
 
 _V1_COORDINATES = ("<｜ref｜>header<｜/ref｜><｜box｜>[[146,36,183,36]]<｜/box｜>\n采购标识\n"

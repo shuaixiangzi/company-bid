@@ -817,18 +817,36 @@ class Database:
         """Read sealed same-project dispatch evidence under the new run's lease."""
         with self._transaction() as connection:
             self._fence(connection, claim)
-            origin = self._run(connection, claim.project_id, _match(run_id, _IDENTITY))
-            if (run_id == claim.run_id or origin["status"] not in {"failed", "succeeded"}
-                    or origin["pipeline"] != "semi_finished_agent" or origin["backend"] != "deepseek"):
-                raise Conflict("The OCR origin is not a sealed same-project formal run.")
-            calls = connection.execute("""SELECT p.call_id, p.call_attempt, p.node_attempt_id, p.call_kind,
+            if run_id == claim.run_id:
+                raise Conflict("The current run cannot be its own OCR origin.")
+            return self._sealed_tender_ocr_origin(connection, claim.project_id, run_id)
+
+    def _sealed_tender_ocr_origin(self, connection, project_id, run_id):
+        origin = self._run(connection, project_id, _match(run_id, _IDENTITY))
+        if (origin["status"] not in {"failed", "succeeded"} or origin["pipeline"] != "semi_finished_agent"
+                or origin["backend"] != "deepseek"):
+            raise Conflict("The OCR origin is not a sealed same-project formal run.")
+        calls = connection.execute("""SELECT p.call_id, p.call_attempt, p.node_attempt_id, p.call_kind,
                     p.simulated, p.estimated_upper_usd, p.settlement_status, p.response_sha256,
                     p.transport_status, p.transport_started_at, p.transport_finished_at, n.node_key,
                     EXISTS (SELECT 1 FROM standalone_ocr_dispatches s WHERE s.call_id = p.call_id)
                         AS standalone_conflict
                 FROM provider_call_attempts p JOIN node_attempts n ON (n.run_id, n.attempt_id) = (p.run_id, p.node_attempt_id)
                 WHERE p.run_id = %s ORDER BY p.reserved_at, p.call_id""", (run_id,)).fetchall()
-            return origin, calls
+        return origin, calls
+
+    @staticmethod
+    def tender_ocr_purchase_history(connection, project_id):
+        """Find only this project's real dispatches, including those whose disk intent went missing."""
+        return connection.execute("""SELECT r.run_id, r.config_hash, j.status, s.artifact_id, s.path,
+                s.sha256, s.size_bytes, s.media_type, array_agg(p.call_id) AS dispatched_calls
+            FROM generation_runs r JOIN jobs j USING (project_id, run_id)
+            JOIN artifacts s ON s.artifact_id = j.state_artifact_id
+            JOIN provider_call_attempts p ON p.run_id = r.run_id
+            WHERE r.project_id = %s AND r.pipeline = 'semi_finished_agent' AND r.backend = 'deepseek'
+              AND p.call_kind = 'ocr' AND p.simulated IS FALSE AND p.transport_started_at IS NOT NULL
+            GROUP BY r.run_id, j.status, s.artifact_id""",
+            (project_id,)).fetchall()
 
     def _check_provider_ceiling(self, connection):
         used = connection.execute("""SELECT

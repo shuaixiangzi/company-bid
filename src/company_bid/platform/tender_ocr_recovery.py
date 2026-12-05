@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from decimal import Decimal
 from hashlib import sha256
+from pathlib import Path
 import re
 
 from .. import material_deepseek_ocr as official
@@ -30,21 +31,69 @@ def _require(test):
         raise ProviderFailure(_ERROR)
 
 
-def freeze_origin(value, initial_input):
+def _frozen_pdfs(initial_input, roles):
+    manifest = initial_input["manifest"]
+    return {row["sha256"]: row for row in manifest["sources"]
+            if manifest["source_roles"][row["source_id"]] in roles and Path(row["path"]).suffix.lower() == ".pdf"}
+
+
+def _embedded_selections(initial_input):
+    from .tender_embedded_intake import ORIGINS_KEY, _origins, _validate_scope
+
+    if not initial_input.get(ORIGINS_KEY):
+        return []
+    origins = _origins(initial_input)
+    _validate_scope(origins, initial_input["manifest"])
+    return origins
+
+
+def frozen_tender_pdf_hashes(initial_input):
+    """Only frozen tender PDFs and explicitly selected embedded PDFs are eligible."""
+    return set(_frozen_pdfs(initial_input, {"tender"})) | {
+        item.sha256 for item in _embedded_selections(initial_input) if item.format == "pdf"
+    }
+
+
+def _freeze_selection(value, eligible):
     _require(isinstance(value, dict) and set(value) in ({"origin_run_id", "source_sha256"},
                                                         {"origin_run_ids", "source_sha256"})
-             and isinstance(value["source_sha256"], str) and current._SHA.fullmatch(value["source_sha256"]))
+             and isinstance(value["source_sha256"], str) and current._SHA.fullmatch(value["source_sha256"])
+             and value["source_sha256"] in eligible)
     runs = _selected_runs(value)
     _require(isinstance(runs, list) and bool(runs) and all(isinstance(run, str) and current._ID.fullmatch(run) for run in runs)
              and len(set(runs)) == len(runs))
-    manifest = initial_input["manifest"]
-    _require(any(row["sha256"] == value["source_sha256"] and manifest["source_roles"][row["source_id"]] == "tender"
-                 for row in manifest["sources"]))
     return {**value, "origin_run_ids": sorted(runs)} if "origin_run_ids" in value else dict(value)
+
+
+def freeze_origin(value, initial_input):
+    if isinstance(value, dict) and set(value) == {"sources"}:
+        eligible = frozen_tender_pdf_hashes(initial_input)
+        rows = value["sources"]
+        _require(isinstance(rows, list) and 0 < len(rows) <= len(eligible))
+        sources = [_freeze_selection(row, eligible) for row in rows]
+        _require(len({row["source_sha256"] for row in sources}) == len(sources))
+        return {"sources": sorted(sources, key=lambda row: row["source_sha256"])}
+    # Historical selections bound only the tender hash and role. The Worker
+    # still independently verifies that the original is an eligible PDF.
+    manifest = initial_input["manifest"]
+    eligible = {source["sha256"] for source in manifest["sources"]
+                if manifest["source_roles"][source["source_id"]] == "tender"}
+    source = value.get("source_sha256") if isinstance(value, dict) else None
+    if isinstance(source, str) and source not in eligible:
+        eligible.update(item.sha256 for item in _embedded_selections(initial_input) if item.format == "pdf")
+    return _freeze_selection(value, eligible)
+
+
+def _selections(value):
+    return value["sources"] if "sources" in value else [value]
 
 
 def _selected_runs(value):
     return value["origin_run_ids"] if "origin_run_ids" in value else [value["origin_run_id"]]
+
+
+def recovery_run_ids(value):
+    return {run for source in _selections(value) for run in _selected_runs(source)}
 
 
 def _capture_ref(ref, run_id):
@@ -146,11 +195,77 @@ def authenticate_receipt(store, receipt, key, png, config, *, verify_text_hash=T
         raise ProviderFailure(_ERROR) from None
 
 
-def _origin_entries(ctx, row, run_id):
+def _historic_pdf_inputs(ctx, initial, sources, guard):
+    """Bind unselected purchased pages to the historical run's frozen originals."""
     store = ctx.executor.store
-    selected = ctx.execution_config[CONFIG_KEY]
+    direct = _frozen_pdfs(initial, {"tender", "project_supplement"})
+    inputs = {source: current._verify_source(direct[source], store) for source in sources if source in direct}
+    missing = sources - inputs.keys()
+    if not missing:
+        return inputs
+    from .pdf_embedded import embedded_files
+    from .uploads import CHUNK_BYTES
+
+    explicit = defaultdict(dict)
+    for origin in _embedded_selections(initial):
+        explicit[origin.parent_source_id][origin.sha256] = origin
+    for parent in _frozen_pdfs(initial, {"tender"}).values():
+        guard()
+        approved = explicit.get(parent["source_id"])
+        wanted = missing & approved.keys() if approved else missing
+        if not wanted:
+            continue
+        path = current._verify_source(parent, store)
+        members = embedded_files(path, parent_sha256=parent["sha256"], max_bytes=30 * CHUNK_BYTES,
+                                 temporary_root=ctx.artifact_dir, include_content=wanted)
+        for member in members:
+            if member.sha256 not in wanted:
+                continue
+            _require(member.format == "pdf" and member.content is not None
+                     and sha256(member.content).hexdigest() == member.sha256
+                     and (not approved or approved[member.sha256].member_matches(member)))
+            inputs[member.sha256] = member.content
+        missing = sources - inputs.keys()
+        if not missing:
+            break
+    _require(not missing)
+    return inputs
+
+
+def _authenticate_unused_purchases(ctx, initial, entries, config, guard):
+    """Verify complete dispatch wires even when no page from a source will be reused."""
+    if not entries:
+        return
+    inputs = _historic_pdf_inputs(ctx, initial, entries.keys(), guard)
+    store = ctx.executor.store
+    for source, by_page in entries.items():
+        rotations = {page: spec["rotate_cw"] for page, (_, spec, _) in by_page.items() if spec and spec["rotate_cw"]}
+        pending = set(by_page)
+        with current.pdf_pages(inputs[source], guard, render=pending.copy(), rotations=rotations) as (total, pages):
+            _require(max(pending) <= total)
+            for page in pages:
+                if page.number not in pending:
+                    continue
+                guard()
+                receipt, spec, _ = by_page[page.number]
+                key = receipt["legacy_key"]
+                _require(page.image_only and page.png is not None
+                         and sha256(page.png).hexdigest() == key["rendered_png_sha256"])
+                policy = (current.ocr_configuration(purpose=spec["purpose"], version=current.ocr_config_version(config))
+                          if spec else config)
+                _wires(store, receipt, key, page.png, policy)
+                pending.remove(page.number)
+                if not pending:
+                    break
+        _require(not pending)
+        if isinstance(inputs[source], Path):
+            current._verify_source({"path": inputs[source], "sha256": source}, store)
+
+
+def _origin_entries(ctx, run_id, selected_sources, guard):
+    store = ctx.executor.store
     quota = getattr(store, "quota", None)
-    _require(quota is not None and selected["source_sha256"] == row["sha256"])
+    _require(quota is not None)
     origin, calls = quota.db.semi_finished_ocr_recovery_origin(quota.claim, run_id)
     state = store._load_snapshot(run_id, origin["state_ref"])
     config = state["execution_config"]["semi_finished_ocr"]
@@ -160,18 +275,20 @@ def _origin_entries(ctx, row, run_id):
              and state["config_hash"] == origin["config_hash"] == digest(state["execution_config"])
              and state["initial_input_hash"] == origin["initial_input_hash"])
     initial = store.read_json(state["initial_input_ref"])
-    _require(digest(initial) == state["initial_input_hash"] and freeze_origin(selected, initial) == selected)
+    _require(digest(initial) == state["initial_input_hash"] and selected_sources <= frozen_tender_pdf_hashes(initial))
     from .tender_ocr_overrides import CONFIG_KEY as OVERRIDES_KEY, overrides_for_source
 
-    declared = overrides_for_source(state["execution_config"].get(OVERRIDES_KEY, []), row["sha256"])
+    declarations = state["execution_config"].get(OVERRIDES_KEY, [])
+    declarations_by_source = {}
     budget = state["call_budget"]
     call_budget_summary(budget)
     reservations = {r["call_id"]: r for r in budget["reservations"]}
     _require(bool(calls) and len(reservations) == len(calls) == len(budget["reservations"]) and set(reservations) == {c["call_id"] for c in calls})
     attempts = {attempt["attempt_id"]: attempt for node in state["nodes"] if node["key"] == "SEMI_FINISHED"
                 for attempt in node["attempts"]}
-    entries = {}
+    entries = defaultdict(dict)
     for dispatch in calls:
+        guard()
         call = dispatch["call_id"]
         reservation = reservations[call]
         _require(dispatch["call_attempt"] == reservation["call_attempt"] == 1
@@ -194,12 +311,27 @@ def _origin_entries(ctx, row, run_id):
         response = store.read_json(refs["response_ref"])
         validation = store.read_json(refs["validation_ref"])
         identity = request["identity"]
-        page = identity["page"]
-        _require(type(page) is int and page > 0 and page not in entries and identity["source_sha256"] == row["sha256"]
+        source, page = identity["source_sha256"], identity["page"]
+        _require(isinstance(source, str) and current._SHA.fullmatch(source)
+                 and type(page) is int and page > 0 and page not in entries[source]
                  and request["body_sha256"] == reservation["input_hash"]
                  and dispatch["response_sha256"] in {None, response["raw_received_sha256"]})
+        if validation["validation_status"] == "passed":
+            accepted = validation["validated_output"]
+            _require(validation["validated_output_hash"] == digest(accepted) and accepted["call_id"] == call
+                     and accepted["actual_external_call"] is True
+                     and accepted["response_raw_ref"] == response["raw_response_ref"]
+                     and accepted["response_raw_sha256"] == response["raw_received_sha256"]
+                     and accepted["image_sha256"] == identity["rendered_png_sha256"])
+        else:
+            _require(validation["validation_status"] == "failed" and isinstance(validation["error_code"], str)
+                     and validation["http_status"] == 200 and validation["raw_response_available"] is True
+                     and validation["fee_pages"] == 1
+                     and validation["automatic_retry"] is False and validation["local_fallback"] is False)
         legacy_key = {name: identity[name] for name in ("source_sha256", "page", "rendered_png_sha256", "engine_fingerprint_sha256")}
-        spec = declared.get(page)
+        if source not in declarations_by_source:
+            declarations_by_source[source] = overrides_for_source(declarations, source)
+        spec = declarations_by_source[source].get(page)
         page_config = current.ocr_configuration(purpose=spec["purpose"], version=current.ocr_config_version(config)) if spec else config
         _require(request["purpose"] == page_config["adapter"]["purpose"]
                  and legacy_key["engine_fingerprint_sha256"] == page_config["engine_fingerprint_sha256"])
@@ -216,19 +348,24 @@ def _origin_entries(ctx, row, run_id):
                                              "reserved_usd": str(dispatch["estimated_upper_usd"]),
                                              "settlement_status": dispatch["settlement_status"]},
                          "origin_state_sha256": origin["state_ref"]["sha256"], "simulated": False, **refs}
-        entries[page] = (receipt, spec, intent)
-    return entries
+        entries[source][page] = (receipt, spec, intent)
+    _require(selected_sources <= entries.keys())
+    _authenticate_unused_purchases(ctx, initial, {source: group for source, group in entries.items()
+                                                   if source not in selected_sources}, config, guard)
+    return {source: entries[source] for source in selected_sources}
 
 
-def _check_inventory(store, source_sha, entries, guard):
-    """Match physical coverage against all immutable spend intents for this source."""
+def _check_inventory(store, source_entries, config, guard):
+    """Match spend intents for every frozen source before certifying any page."""
     latest = current.ocr_config_version(current.ocr_configuration())
     configs = [current.ocr_configuration(version=version) for version in range(1, latest + 1)]
     configs.append(current.ocr_configuration(purpose="text_recognition"))
     known = {current._cache_directory(store, source_sha, config["engine_fingerprint_sha256"], simulation=False)
-             for config in configs}
-    expected = {digest(intent["key"]): intent for group in entries.values() for _receipt, _spec, intent in group}
+             for source_sha in source_entries for config in configs}
+    expected = {digest(intent["key"]): intent for entries in source_entries.values()
+                for group in entries.values() for _receipt, _spec, intent in group}
     seen = set()
+    current_caches = defaultdict(dict)
     for path in store.resolve("tender-ocr-cache").glob("*/p*-*"):
         if path.suffix not in {".intent", ".json"}:
             continue
@@ -236,13 +373,21 @@ def _check_inventory(store, source_sha, entries, guard):
         try:
             record = current._json(path.read_bytes())
             key = record["key"]
-            same_source = key["source_sha256"] == source_sha
+            selected_source = key["source_sha256"] in source_entries
         except (OSError, ValueError, TypeError, KeyError):
             _require(path.parent not in known)
             continue
-        if same_source or path.parent in known:
+        if selected_source or path.parent in known:
             purchase = path.suffix == ".intent"
-            _require(same_source and current._paths(store, key, False)[int(purchase)] == path and record["simulated"] is False)
+            _require(selected_source and current._paths(store, key, False)[int(purchase)] == path
+                     and record["simulated"] is False)
+            source = key["source_sha256"]
+            if not source_entries[source] and key["engine_fingerprint_sha256"] == config["engine_fingerprint_sha256"]:
+                _require(record["schema_version"] == (current._INTENT if purchase else current._SCHEMA))
+                page_records = current_caches[source].setdefault(key["page"], {})
+                _require(path.suffix not in page_records)
+                page_records[path.suffix] = record
+                continue
             if purchase:
                 identity = digest(key)
                 _require(expected.get(identity) == record and identity not in seen)
@@ -254,6 +399,39 @@ def _check_inventory(store, source_sha, entries, guard):
                 intent = expected.get(digest(purchase_key))
                 _require(intent is not None and intent["run_id"] == record["run_id"] and intent["call_id"] == record["call_id"])
     _require(seen == set(expected))
+    for records in current_caches.values():
+        for pair in records.values():
+            _require(set(pair) == {".intent", ".json"})
+            intent, receipt = pair[".intent"], pair[".json"]
+            _require(all(intent[key] == receipt[key] for key in ("key", "run_id", "call_id")))
+    return current_caches
+
+
+def _preflight_current_caches(ctx, row, config, guard, records, overrides):
+    """Use the normal current-policy cache authentication on unplanned sources."""
+    store = ctx.executor.store
+    path = current._verify_source(row, store)
+    candidates = set(records)
+    verified = {}
+    with current.pdf_pages(path, guard, render=candidates) as (total, pages):
+        _require(max(candidates) <= total)
+        for page in pages:
+            if page.number not in candidates:
+                continue
+            guard()
+            _require(page.image_only and page.png is not None and page.number not in overrides)
+            key = current._key(row, page, config)
+            receipt = records[page.number][".json"]
+            _require(key == receipt["key"])
+            cache_path, intent_path, _ = current._paths(store, key, False)
+            found = current._override_cached_receipt(store, cache_path, intent_path, key, page.png, config)
+            _require(found is not None and found[0] == receipt)
+            verified[page.number] = found
+            if len(verified) == len(candidates):
+                break
+    _require(verified.keys() == candidates)
+    current._verify_source(row, store)
+    return verified
 
 
 def _certify_override_page(ctx, page, group, override, rotated, guard):
@@ -305,58 +483,87 @@ def _certify_rich_page(store, row, page, config, entry):
     return {**receipt, "text_sha256": digest(text)}, text
 
 
-def certify_origin(ctx, row, config, guard, *, overrides=None):
-    """Preflight all known purchases before tender reads, without dispatch or cache writes."""
-    try:
-        store = ctx.executor.store
-        selected = ctx.execution_config[CONFIG_KEY]
-        _require(selected["source_sha256"] == row["sha256"])
-        entries = defaultdict(list)
-        for run_id in _selected_runs(selected):
-            for page, entry in _origin_entries(ctx, row, run_id).items():
-                entries[page].append(entry)
-        _check_inventory(store, row["sha256"], entries, guard)
-        path = current._verify_source(row, store)
-        validated = {}
-        overrides = overrides or {}
-        from .tender_ocr_overrides import _renders
+def _certify_source(ctx, row, entries, config, guard, overrides):
+    from .tender_ocr_overrides import _renders
 
-        rotations = {page: item.spec["rotate_cw"] for page, item in overrides.items()
-                     if page in entries and item.spec["rotate_cw"]}
-        rotated = _renders(path, set(rotations), guard, rotations=rotations) if rotations else {}
-        consumed = set()
-        with current.pdf_pages(path, guard, render=set(entries)) as (total, pages):
-            _require(max(entries) <= total)
-            for page in pages:
-                if page.number not in entries:
-                    continue
-                guard()
-                _require(page.image_only and page.png is not None)
-                group = entries[page.number]
-                if page.number in overrides:
-                    _certify_override_page(ctx, page, group, overrides[page.number], rotated.get(page.number), guard)
-                else:
-                    _require(len(group) == 1 and group[0][1] is None)
-                    validated[page.number] = _certify_rich_page(store, row, page, config, group[0][0])
-                consumed.add(page.number)
-                if len(consumed) == len(entries):
-                    break
-        _require(consumed == set(entries))
-        current._verify_source(row, store)
-        return validated
+    store = ctx.executor.store
+    path = current._verify_source(row, store)
+    validated = {}
+    rotations = {page: item.spec["rotate_cw"] for page, item in overrides.items()
+                 if page in entries and item.spec["rotate_cw"]}
+    rotated = _renders(path, set(rotations), guard, rotations=rotations) if rotations else {}
+    pending = set(entries)
+    with current.pdf_pages(path, guard, render=pending.copy()) as (total, pages):
+        _require(max(pending) <= total)
+        for page in pages:
+            if page.number not in pending:
+                continue
+            guard()
+            _require(page.image_only and page.png is not None)
+            group = entries[page.number]
+            if page.number in overrides:
+                _certify_override_page(ctx, page, group, overrides[page.number], rotated.get(page.number), guard)
+            else:
+                _require(len(group) == 1 and group[0][1] is None)
+                validated[page.number] = _certify_rich_page(store, row, page, config, group[0][0])
+            pending.remove(page.number)
+            if not pending:
+                break
+    _require(not pending)
+    current._verify_source(row, store)
+    return validated
+
+
+def _certify_plan(ctx, selected, tender_rows, config, guard, overrides):
+    try:
+        eligible = {row["sha256"]: row for row in tender_rows if row["role"] == "tender"}
+        selections = [_freeze_selection(item, eligible) for item in _selections(selected)]
+        _require(bool(selections) and len({item["source_sha256"] for item in selections}) == len(selections))
+        current_rows = {row["sha256"]: row for row in tender_rows}
+        all_entries = {source: defaultdict(list) for source in current_rows}
+        scopes = defaultdict(set)
+        for item in selections:
+            for run_id in _selected_runs(item):
+                scopes[run_id].add(item["source_sha256"])
+        for run_id, source_hashes in scopes.items():
+            for source, entries in _origin_entries(ctx, run_id, source_hashes, guard).items():
+                for page, entry in entries.items():
+                    all_entries[source][page].append(entry)
+        current_caches = _check_inventory(ctx.executor.store, all_entries, config, guard)
+        certified = {}
+        for source, records in current_caches.items():
+            choices = {page: choice for (sha, page), choice in overrides.items() if sha == source}
+            pages = _preflight_current_caches(ctx, current_rows[source], config, guard, records, choices)
+            certified.update({(source, page): pair for page, pair in pages.items()})
+        for source, entries in all_entries.items():
+            if not entries:
+                continue
+            choices = {page: choice for (sha, page), choice in overrides.items() if sha == source}
+            pages = _certify_source(ctx, eligible[source], entries, config, guard, choices)
+            certified.update({(source, page): pair for page, pair in pages.items()})
+        return certified
     except (Conflict, NotFound, StorageError, ProviderBudgetLedgerError, OSError, KeyError, TypeError, ValueError, ArithmeticError):
         raise ProviderFailure(_ERROR) from None
+
+
+def certify_origin(ctx, row, config, guard, *, overrides=None):
+    """Compatibility entry point for a legacy single-source selection."""
+    selected = ctx.execution_config[CONFIG_KEY]
+    _require("sources" not in selected and selected["source_sha256"] == row["sha256"])
+    choices = {(row["sha256"], page): choice for page, choice in (overrides or {}).items()}
+    return {page: pair for (_, page), pair in _certify_plan(ctx, selected, [row], config, guard, choices).items()}
 
 
 def certify_recoveries(ctx, tender_rows, guard, *, overrides=None):
     selected = ctx.execution_config.get(CONFIG_KEY)
     if selected is None:
         return {}
-    rows = [row for row in tender_rows if row["role"] == "tender" and row["sha256"] == selected["source_sha256"]]
-    _require(len(rows) == 1)
-    row, = rows
-    choices = {page: choice for (source, page), choice in (overrides or {}).items() if source == row["sha256"]}
+    overrides = overrides or {}
     config = ctx.execution_config["semi_finished_ocr"]
-    pages = (certify_origin(ctx, row, config, guard, overrides=choices) if choices
-             else certify_origin(ctx, row, config, guard))
-    return {(row["sha256"], page): recovery for page, recovery in pages.items()}
+    if "sources" not in selected and len(tender_rows) == 1:
+        row, = tender_rows
+        choices = {page: choice for (source, page), choice in overrides.items() if source == row["sha256"]}
+        pages = (certify_origin(ctx, row, config, guard, overrides=choices) if choices
+                 else certify_origin(ctx, row, config, guard))
+        return {(row["sha256"], page): recovery for page, recovery in pages.items()}
+    return _certify_plan(ctx, selected, tender_rows, config, guard, overrides)

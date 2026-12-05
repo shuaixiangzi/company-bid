@@ -35,6 +35,23 @@ class StagedRun:
     state: dict
 
 
+def load_run_snapshot(store: LocalStore, run_id: str, reference: dict) -> dict:
+    """Read a PostgreSQL-bound immutable snapshot without creating a staging or Worker store."""
+    store.run_dir(run_id)
+    if not isinstance(reference, dict):
+        raise ArtifactIntegrityError("Executor snapshot reference is unavailable.")
+    artifact_id = reference.get("artifact_id")
+    expected_path = f"runs/{run_id}/artifacts/{artifact_id}-{_SNAPSHOT_NAME}.json"
+    if reference.get("path") != expected_path:
+        raise ArtifactIntegrityError("Executor snapshot belongs to a different run or role.")
+    state = store.read_json(reference)
+    if (not isinstance(state, dict) or state.get("run_id") != run_id or
+            state.get("schema_version") != "m1.local.v1" or
+            digest(state.get("execution_config")) != state.get("config_hash")):
+        raise ArtifactIntegrityError("Executor snapshot metadata is inconsistent.")
+    return state
+
+
 class SnapshotStore(LocalStore):
     def __init__(self, root: Path, db: Database):
         super().__init__(root)
@@ -42,19 +59,7 @@ class SnapshotStore(LocalStore):
         self._immutable = LocalStore(self.root)
 
     def _load_snapshot(self, run_id: str, reference: dict) -> dict:
-        self._immutable.run_dir(run_id)
-        if not isinstance(reference, dict):
-            raise ArtifactIntegrityError("Executor snapshot reference is unavailable.")
-        artifact_id = reference.get("artifact_id")
-        expected_path = f"runs/{run_id}/artifacts/{artifact_id}-{_SNAPSHOT_NAME}.json"
-        if reference.get("path") != expected_path:
-            raise ArtifactIntegrityError("Executor snapshot belongs to a different run or role.")
-        state = self.read_json(reference)
-        if (not isinstance(state, dict) or state.get("run_id") != run_id or
-                state.get("schema_version") != "m1.local.v1" or
-                digest(state.get("execution_config")) != state.get("config_hash")):
-            raise ArtifactIntegrityError("Executor snapshot metadata is inconsistent.")
-        return state
+        return load_run_snapshot(self._immutable, run_id, reference)
 
     def _publish_snapshot(self, state: dict) -> dict:
         return self.put_json(state["run_id"], _SNAPSHOT_NAME, state)

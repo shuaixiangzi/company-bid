@@ -669,6 +669,8 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, override
 
         recovery = ctx.execution_config.get(CONFIG_KEY) or {}
         if recoveries is None:
+            if "sources" in recovery:
+                raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID")
             recovered = {}
             if backend == "deepseek" and recovery.get("source_sha256") == row["sha256"]:
                 recovered = certify_origin(ctx, row, config, guard, overrides=page_overrides)

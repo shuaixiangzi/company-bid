@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
+import { api, ApiError, IdempotentKeyTracker, OCR_RECOVERY_REQUIRED_MESSAGE } from '@/api/client';
 import type {
   DeliverableFile,
   NodeKey,
@@ -175,6 +175,8 @@ const priorityItems: { key: RiskPriority; label: string; badgeClass: string; col
 ];
 const guardrailLabels = { passed: '已通过', blocked: '需修改', pending: '待检查' };
 const semiFinishedErrorMessages: Record<string, string> = {
+  SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED: OCR_RECOVERY_REQUIRED_MESSAGE,
+  SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID: '历史 OCR 的原始回执、账本或页图未通过校验。请联系管理员核对历史运行的原件与受控证据。',
   SEMI_FINISHED_SDK_BUDGET_EXHAUSTED: '本次制作已达到单次费用上限，已安全停止。可返回项目调整预算或创建新版本。',
   SEMI_FINISHED_SDK_RETRY_EXHAUSTED: 'AI 接口多次波动或中断，自动重试后仍未恢复，请稍后返回项目重新创建版本。',
   SEMI_FINISHED_SDK_MALFORMED_RESPONSE: 'AI 返回的内容格式多次异常，自动重试后仍未恢复，请返回项目重新创建版本。',

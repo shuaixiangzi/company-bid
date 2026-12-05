@@ -402,6 +402,12 @@ def create_app(
     async def model_response_source_conflict(_request: Request, _error: ModelResponseSourceConflict):
         return _problem(409, "model_response_source_unavailable")
 
+    from .tender_ocr_discovery import RecoveryRequired, discover_recovery
+
+    @app.exception_handler(RecoveryRequired)
+    async def recovery_required(_request: Request, error: RecoveryRequired):
+        return _problem(409, error.code)
+
     @app.exception_handler(Conflict)
     async def conflict(_request: Request, _error: Conflict):
         return _problem(409)
@@ -536,10 +542,13 @@ def create_app(
                     reference = engine.store.put_json(uuid4().hex, "project-decisions", body.project_decisions.model_dump())
                     initial = {**initial, "platform_project_decisions": {
                         "sha256": reference["sha256"], "path": str(engine.store.resolve(reference["path"]))}}
+                recovery = None
+                if body.pipeline == "semi_finished_agent" and (body.backend or engine.backend) == "deepseek":
+                    recovery = discover_recovery(engine.store, db, connection, project_id, initial)
                 staged = engine.stage_new(initial, pause_before_writing=body.pause_before_writing,
                                           model_response_origin=origin,
                                           tender_embedded_max_bytes=library.max_upload_bytes if body.tender_embedded_files else None,
-                                          pipeline=body.pipeline, backend=body.backend)
+                                          pipeline=body.pipeline, backend=body.backend, tender_ocr_recovery=recovery)
                 return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
 
             return _run_result(request, db.create_run(
