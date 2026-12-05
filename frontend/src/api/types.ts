@@ -300,6 +300,7 @@ export interface ProjectSummary {
   latest_run_pipeline: RunPipeline | null;
   latest_published_run_id: string | null;
   has_published_release: boolean;
+  has_active_run?: boolean;
 }
 
 export type InputPurpose = 'tender' | 'supplement';

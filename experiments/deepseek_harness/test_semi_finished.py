@@ -168,13 +168,13 @@ def _equipment_bid():
             ]),
             ("technical_index", [
                 {"type": "heading", "text": "技术部分详细评分索引表"},
-                {"type": "table", "rows": [header, ["接口兼容性", "按所列证明评审", "15", "[[page:tech]]【技术正文待编】"],
-                                            ["故障诊断", "按所列证明评审", "10", "[[page:tech]]【技术正文待编】"]]},
+                {"type": "table", "rows": [header, ["接口兼容性", "按所列证明评审", "15", "[[page:tech]]【待办-P1：技术正文待编】"],
+                                            ["故障诊断", "按所列证明评审", "10", "[[page:tech]]【待办-P1：技术正文待编】"]]},
             ]),
             ("proof", [{"type": "heading", "text": "商务证明材料"}]),
-            ("tech", [{"type": "heading", "text": "8 技术服务方案"}, {"type": "p", "text": "【技术正文待编】"}]),
+            ("tech", [{"type": "heading", "text": "8 技术服务方案"}, {"type": "p", "text": "【待办-P1：技术正文待编】"}]),
         ],
-        "issues": [("todo", [{"type": "p", "text": "P1 请经办决定是否延长质保期。"}])],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "P1 请经办决定是否延长质保期。"}])],
     }
 
 
@@ -195,7 +195,7 @@ def test_detailed_evaluation_navigation_requires_each_item_and_live_target(equip
         docs["bid"][2][1][1]["rows"][-1][-1] = "第90页"
     review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
     assert review["passed"] == (not missing)
-    assert review["version"] == "semi-finished-guardrail.v7"
+    assert review["version"] == "semi-finished-guardrail.v8"
     findings = review["findings"]
     assert all(f["rule"] == "missing_evaluation_index_table" and f["severity"] == "review_navigation" for f in findings)
     assert len(findings) == (2 if defect == "both" else int(bool(missing)))
@@ -208,8 +208,8 @@ def test_minimum_price_tender_mentioning_score_forms_does_not_require_navigation
         "简易询比采用最低价法，不设置商务或技术评分。其他采购方式有时使用商务部分详细评分表。",
     ])
     docs = {"bid": [("toc", [{"type": "toc"}]), ("tech", [{"type": "heading", "text": "施工组织设计"},
-                                                           {"type": "p", "text": "【技术正文待编】"}])],
-            "issues": [("todo", [{"type": "p", "text": "经办核签报价。"}])]}
+                                                           {"type": "p", "text": "【待办-P1：技术正文待编】"}])],
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "经办核签报价。"}])]}
     assert guardrail.verify_semi_finished(None, docs, semi_env[2], "简易询比")["passed"]
 
 
@@ -283,7 +283,7 @@ def test_self_drafted_mandatory_commitments_need_substance(equipment_tender, tit
         blocks.extend([
             {"type": "p", "text": "致采购人：就本次设备供货项目，我方承诺如下。"},
             {"type": "p", "text": "设备验收合格后质量保证期为18个月。质保期内设备存在质量缺陷，我方负责免费修改和改正。"},
-            {"type": "p", "text": "【可选补充（待经办决定，不拟额外承诺可删）：延长质保期。】"},
+            {"type": "p", "text": "【待办-P1：决定是否延长质保期】"},
         ])
     else:
         blocks.extend([{"type": "p", "text": "致采购人：关于本项目，我公司郑重承诺如下。"},
@@ -320,7 +320,7 @@ def test_commitment_colon_format_notes_leave_empty_shell_subject_to_check(equipm
     docs = _equipment_bid()
     docs["bid"].append(("promise", [
         {"type": "p", "text": "（1）履约承诺书" + suffix},
-        {"type": "p", "text": "【待经办编制】"},
+        {"type": "p", "text": "【待办-P0：经办编制承诺内容】"},
         {"type": "p", "text": "响应人（盖单位章）：______"},
     ]))
     finding, = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["findings"]
@@ -379,7 +379,7 @@ def test_optional_declaration_fixed_form_and_technical_placeholder_remain_valid(
     docs = _equipment_bid()
     docs["bid"].append(("declarations", [
         {"type": "heading", "text": "可持续服务承诺书"}, {"type": "p", "text": "（格式自拟，如适用）"},
-        {"type": "p", "text": "【待经办确认适用性】"}, {"type": "heading", "text": "保密承诺函"},
+        {"type": "p", "text": "【待办-P3：经办确认适用性】"}, {"type": "heading", "text": "保密承诺函"},
         {"type": "p", "text": "我方依本合同保守所接触的技术资料及商业秘密。"},
     ]))
     assert guardrail.verify_semi_finished(None, docs, semi_env[2], "供应链服务")["passed"]
@@ -387,7 +387,7 @@ def test_optional_declaration_fixed_form_and_technical_placeholder_remain_valid(
 
 def test_checklist_only_clause_links_to_its_source_without_inventing_a_page(semi_env):
     docs = _equipment_bid()
-    docs["issues"] = [("todo", [{"type": "table", "rows": [
+    docs["issues"] = [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "table", "rows": [
         ["待核条款", "经办事项"], ["服务期限为三年", "与合同核对起算日期"],
     ]}])]
     docs["bid"].append(("response", [{"type": "heading", "text": "商务条款响应"},
@@ -531,6 +531,7 @@ def test_guardrail_blocks_all_real_overreach_and_structural_defects(semi_env):
     ], order=3)
     _dwrite("issues", "todo", [
         {"type": "heading", "level": 1, "text": "待办与风险清单"},
+        {"type": "p", "text": guardrail.TODO_CLEAR_NOTICE},
         {"type": "p", "text": "请确认最终报价。"},
     ], order=1)
 
@@ -569,7 +570,7 @@ def test_clean_semi_finished_bid_publishes_two_docs_with_zero_false_positives(se
         {"type": "p", "text": "招标评分规则原文：在满足1项资格要求基础上，每多提供1项得2分，满分6分；本公司当前不预估得分，由经办人核验后核算。"},
         {"type": "table", "rows": [
             ["评分项", "满分", "自我评分", "页码"],
-            ["企业业绩", "6", "【待经办核算】", "[[page:perf]]"],
+            ["企业业绩", "6", "【待办-P1：经办核算】", "[[page:perf]]"],
             ["技术方案（本阶段留空）", "30", "待编", "[[page:tech]]"],
         ]},
         {"type": "table", "rows": [
@@ -580,7 +581,7 @@ def test_clean_semi_finished_bid_publishes_two_docs_with_zero_false_positives(se
     ], order=3)
     _dwrite("bid", "perf", [
         {"type": "heading", "level": 1, "text": "企业业绩候选"},
-        {"type": "p", "text": "交货期存在原文口径张力（8周与3年分批），能否同时满足须以采购人澄清为准，本稿填位留待【待澄清后经办填写】。"},
+        {"type": "p", "text": "交货期存在原文口径张力（8周与3年分批），能否同时满足须以采购人澄清为准，本稿填位留待【待办-P3：澄清后经办填写】。"},
         {"type": "table", "rows": [
             ["序号", "类似业绩项目名称", "业主"],
             ["1", "甲管道阴保检测项目", "甲能源"],
@@ -601,6 +602,7 @@ def test_clean_semi_finished_bid_publishes_two_docs_with_zero_false_positives(se
     ], order=5)
     _dwrite("issues", "todo", [
         {"type": "heading", "level": 1, "text": "待办与风险清单"},
+        {"type": "p", "text": guardrail.TODO_CLEAR_NOTICE},
         {"type": "table", "rows": [
             ["优先级", "事项", "说明"],
             ["P0", "补齐业绩合同签章页与发票", "G004缺合同签署页与发票，待经办补齐"],
@@ -638,7 +640,7 @@ def test_guardrail_first_batch_delivery_order_and_tender_exemption():
                 ]},
             ]),
         ],
-        "issues": [("todo", [{"type": "p", "text": "待办事项"}])],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "待办事项"}])],
     }
     findings_no_tender = []
     guardrail._check_overreach(docs, tender_compact="交货期限3年交付时间8周", auth_compact="", findings=findings_no_tender)
@@ -776,7 +778,7 @@ def test_cover_date_requires_matching_project_decision(semi_env, monkeypatch, te
     docs = {"bid": [("cover", [{"type": "p", "text": text}]),
                     ("toc", [{"type": "toc"}]),
                     ("chapter", [{"type": "p", "text": "日期：2031年6月1日"}])],
-            "issues": [("todo", [{"type": "p", "text": "待核"}])]}
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "待核"}])]}
     findings = guardrail.verify_semi_finished(None, docs, semi_env[2], "测试")["findings"]
     dates = [item for item in findings if item["rule"] == "cover_date_filled"]
     assert len(dates) == int(blocked)
@@ -838,7 +840,7 @@ def test_cover_typography_preserves_company_default_body(semi_env, main_kind, ma
     doc = Document(output)
     paragraphs = {p.text: p for p in doc.paragraphs}
 
-    for text, size in [(project, 20), (main_title, 36)]:
+    for text, size in [(project, 22), (main_title, 46)]:
         paragraph = paragraphs[text]
         assert _visible_typeface(paragraph) == (size, "宋体")
         assert paragraph.alignment == WD_ALIGN_PARAGRAPH.CENTER
@@ -846,10 +848,13 @@ def test_cover_typography_preserves_company_default_body(semi_env, main_kind, ma
             if run.text:
                 assert run.bold if run.bold is not None else paragraph.style.font.bold
     assert paragraphs[project].paragraph_format.line_spacing == pytest.approx(1.3)
+    assert 54 <= paragraphs[project].paragraph_format.space_before.pt <= 72
     metadata_size, metadata_font = _visible_typeface(paragraphs[meta])
-    assert 15 <= metadata_size <= 16
+    assert metadata_size == 16
     assert metadata_font == "宋体"
     assert paragraphs[meta].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert paragraphs[meta].paragraph_format.line_spacing == pytest.approx(1.5)
+    assert paragraphs[meta].paragraph_format.space_before.pt > 100
     assert _visible_typeface(paragraphs[note]) == (12, "宋体")
     for block in cover:
         _assert_unindented(paragraphs[block["text"]])
@@ -971,7 +976,7 @@ def test_attachment_order_uses_group_caption_and_adjacent_evidence_heading(semi_
                 {"type": "evidence", "evidence_id": "E005", "caption": "业绩合同原件"},
             ]),
         ],
-        "issues": [("todo", [{"type": "p", "text": "G004缺合同签章页与发票，待补。"}])],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "G004缺合同签章页与发票，待补。"}])],
     }
     result = guardrail.verify_semi_finished(None, docs, semi_env[2], "测试")
     findings = [finding for finding in result["findings"] if finding["rule"] == "performance_attachment_order"]
@@ -993,7 +998,7 @@ def test_attachment_order_uses_group_caption_and_adjacent_evidence_heading(semi_
 def test_parenthesis_guard_only_blocks_confident_template_truncation(semi_env, block, blocked):
     docs = {
         "bid": [("toc", [{"type": "toc"}]), ("signature", [block])],
-        "issues": [("todo", [{"type": "p", "text": "投标人（盖章"}])],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "投标人（盖章"}])],
     }
     result = guardrail.verify_semi_finished(None, docs, semi_env[2], "测试")
     findings = [finding for finding in result["findings"] if finding["rule"] == "template_parenthesis_truncation"]
@@ -1033,9 +1038,9 @@ def test_guardrail_blocks_missing_veto_fixed_amount_and_clears_when_covered(semi
     base_docs = {
         "bid": [
             ("toc", [{"type": "toc"}]),
-            ("quote", [{"type": "p", "text": "采购控制价 584,471.04 元，具体报价【待报价】。"}]),
+            ("quote", [{"type": "p", "text": "采购控制价 584,471.04 元，具体报价【待办-P1：填写报价】。"}]),
         ],
-        "issues": [("todo", [{"type": "p", "text": "P1：请造价人员填报综合单价，总价不超限价。"}])],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "P1：请造价人员填报综合单价，总价不超限价。"}])],
     }
     blocked = guardrail.verify_semi_finished(None, base_docs, semi_env[2], "测试")
     fixed_findings = [f for f in blocked["findings"] if f["rule"] == "missing_mandatory_fixed_amount"]
@@ -1046,7 +1051,7 @@ def test_guardrail_blocks_missing_veto_fixed_amount_and_clears_when_covered(semi
 
     covered_docs = {
         "bid": base_docs["bid"],
-        "issues": [("todo", [{"type": "p", "text": "P0：原件第2页临时占地及青苗补偿费暂估价 34608 元必须按原文计入，不得修改。"}])],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "P0：原件第2页临时占地及青苗补偿费暂估价 34608 元必须按原文计入，不得修改。"}])],
     }
     cleared = guardrail.verify_semi_finished(None, covered_docs, semi_env[2], "测试")
     assert not [f for f in cleared["findings"] if f["rule"] == "missing_mandatory_fixed_amount"]
@@ -1100,7 +1105,7 @@ def test_landscape_table_pulls_in_only_an_adjacent_short_note(tmp_path, length, 
         assert (candidate.paragraph_format.keep_with_next is True) is grouped
 
 
-def test_cover_long_signature_line_uses_compact_15pt_songti(semi_env):
+def test_cover_long_signature_line_keeps_sixteen_point_songti(semi_env):
     cover = [
         {"type": "title", "text": "响应文件"},
         {"type": "title", "text": "南昌输气分公司西二线干线昌北-吉安段增加排流项目"},
@@ -1112,4 +1117,60 @@ def test_cover_long_signature_line_uses_compact_15pt_songti(semi_env):
     doc = Document(target)
     sig_para = next(p for p in doc.paragraphs if "委托代理人" in p.text)
     size, font = _visible_typeface(sig_para)
-    assert size == 15 and font == "宋体"
+    assert size == 16 and font == "宋体"
+
+
+def test_priority_tags_cover_fills_and_cells_preserving_original_terminology():
+    docs = {"bid": [("form", [{"type": "p", "text": "术语【合同生效日】 【待办-P2：补页】【待经办核对】"},
+                             {"type": "table", "rows": [["【有／无关联】", "【待办-P1:确认】"]]},
+                             {"type": "source_table", "fills": [[0, 0, "【待报价】"], [0, 1, "【待办-P0：补件】"]]},
+                             {"type": "p", "text": "【待办-P4：处理】【待办-P2：】"}])],
+            "issues": [("list", [{"type": "p", "text": "补页"}])]}
+    findings = []
+    assert guardrail._check_todo_markers(docs, findings) == {"P0": 1, "P1": 1, "P2": 1, "P3": 0}
+    assert {finding.get("matched") for finding in findings} == {
+        "【待经办核对】", "【有／无关联】", "【待报价】", "【待办-P4：处理】", "【待办-P2：】", None}
+    assert findings[-1]["rule"] == "todo_clearance_notice"
+
+
+def test_priority_markers_preserve_commitment_and_score_boundaries(equipment_tender):
+    docs = _equipment_bid()
+    marker = "【待办-P1：核查原件是否明确18个月质保期】"
+    docs["bid"].append(("service", [{"type": "heading", "text": "售后服务承诺（格式自拟）"},
+                                    {"type": "p", "text": marker},
+                                    {"type": "table", "rows": [["项目", "自评分"], ["维护", "【待办-P1：经办核算】"]]}]))
+    result = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
+    assert [f["rule"] for f in result["findings"]] == ["empty_shell_mandatory_self_draft"]
+    docs["bid"][-1][1].append({"type": "p", "text": "质保期内我方负责免费修复设备缺陷。" + marker})
+    assert guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")["passed"]
+
+
+def test_merged_sections_price_and_fine_navigation(semi_env, monkeypatch):
+    loaded = knowledge._knowledge()
+    monkeypatch.setattr(loaded, "_page_texts", [
+        "价格评分表\n序号 | 评审项目 | 评审标准 | 分值\n1 | 总报价 | 按报价公式评审 | 40",
+    ])
+    docs = _equipment_bid()
+    rows = docs["bid"][1][1][1]["rows"]
+    docs["bid"][1][1][0]["text"] = "详细评审导航表"
+    rows.extend([["价格", "", "", ""], ["总报价", "依公式", "40", "[[link:price|报价表]] 第 [[page:price]] 页"]])
+    docs["bid"].append(("price", [{"type": "heading", "text": "报价表"}]))
+    assert "价格" in guardrail._evaluation_sources(loaded)
+    assert guardrail.verify_semi_finished(None, docs, semi_env[2], "设备供货")["passed"]
+    rows[-1][-1] = "[[link:missing|报价表]] 第 [[page:price]] 页"
+    findings = guardrail.verify_semi_finished(None, docs, semi_env[2], "设备供货")["findings"]
+    assert {"review_navigation", "dangling_pageref", "missing_evaluation_index_table"} == {f["rule"] for f in findings}
+
+
+def test_coarse_review_links_require_alternative_child_bookmarks(semi_env):
+    rows = [["评审项目", "本稿对应位置与页码"],
+            *[[label, "[[link:proof|资格章]]（第 [[page:proof]] 页）"] for label in ("登记", "财务", "既往项目")]]
+    docs = {"bid": [("toc", [{"type": "toc"}]), ("index", [{"type": "table", "rows": rows}]),
+                    ("proof", [{"type": "heading", "text": "资格章"},
+                               {"type": "heading", "level": 2, "anchor": "finance", "text": "财务"},
+                               {"type": "heading", "level": 2, "anchor": "history", "text": "既往项目"}])],
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]}
+    finding, = guardrail.verify_semi_finished(None, docs, semi_env[2], "咨询投标")["findings"]
+    assert finding["rule"] == "review_navigation" and "3 个评审项目" in finding["issue"]
+    rows[-1][-1] = "[[link:history|既往项目]] 第 [[page:history]] 页"
+    assert guardrail.verify_semi_finished(None, docs, semi_env[2], "咨询投标")["passed"]

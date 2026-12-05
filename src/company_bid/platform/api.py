@@ -25,7 +25,7 @@ from ..observability import redact_payload
 from ..runtime import CheckpointInvalidError, ConfigurationChangedError, RuntimeContractError
 from ..models import Sha256
 from .auth import SESSION_COOKIE, SESSION_DURATION, LoginGate, PasswordVerifier, SessionSigner, canonical_username
-from .db import Conflict, Database, NotFound
+from .db import Conflict, Database, NotFound, ProjectDeleteConflict
 from .observe import PlatformObserver, span_identity
 from .store import StagedRun
 
@@ -186,6 +186,7 @@ def _project_view(row: dict) -> dict:
     return _public_fields(
         row, "project_id", "owner_user_id", "name", "status", "revision", "created_at", "updated_at",
         "latest_run_id", "latest_run_status", "latest_run_pipeline", "latest_published_run_id", "has_published_release",
+        "has_active_run",
     )
 
 
@@ -496,7 +497,11 @@ def create_app(
         project_id: OpaqueID, expected_revision: Annotated[int, Query(ge=0, le=2**63 - 1)],
         actor: dict = Depends(current_user),
     ):
-        db.delete_project(actor["user_id"], project_id, expected_revision=expected_revision)
+        try:
+            db.delete_project(actor["user_id"], project_id, expected_revision=expected_revision)
+        except ProjectDeleteConflict as error:
+            message = str(error)
+            return JSONResponse({"detail": message, "error": {"code": error.code, "message": message}}, status_code=409)
         return Response(status_code=204)
 
     @app.get("/projects/{project_id}/runs")

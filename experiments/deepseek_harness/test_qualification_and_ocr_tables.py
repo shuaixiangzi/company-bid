@@ -28,11 +28,11 @@ from experiments.deepseek_harness.test_knowledge import (
 def test_v6_blocks_affirmative_qualification_without_blocking_human_review(corpus, text, blocked):
     root, _ = corpus
     docs = {"bid": [("toc", [{"type": "toc"}]), ("qualifications", [{"type": "p", "text": text}])],
-            "issues": [("todo", [{"type": "p", "text": "P2 经办核对证书有效期。"}])]}
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "P2 经办核对证书有效期。"}])]}
 
     receipt = guardrail.verify_semi_finished(root / "manifest.json", docs, root, "资格核验测试")
 
-    assert receipt["version"] == "semi-finished-guardrail.v7"
+    assert receipt["version"] == "semi-finished-guardrail.v8"
     assert receipt["passed"] is not blocked
     assert bool([item for item in receipt["findings"] if item["rule"] == "overreach_qualification"]) is blocked
 

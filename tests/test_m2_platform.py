@@ -530,6 +530,53 @@ def test_project_list_reports_latest_run_separately_from_latest_publication(web)
                       {"expected_revision": second["revision"]})
     assert cancel.status_code in (200, 202)
     assert_summary("with_runs", latest=second["run_id"], run_status="cancelled", published=first["run_id"])
+    url = f"/projects/{project}"
+    revision = _view(client, url)["revision"]
+    assert admin.delete(url, params={"expected_revision": revision}).status_code == 404
+    deleted = client.delete(url, params={"expected_revision": revision})
+    assert deleted.status_code == 409
+    assert deleted.json()["error"] == {
+        "code": "project_has_published_release",
+        "message": "该项目已有正式出稿版本，需保留归档，不可删除。",
+    }
+    assert_summary("with_runs", latest=second["run_id"], run_status="cancelled", published=first["run_id"])
+
+
+def test_project_list_orders_by_rename_upload_and_latest_job_activity(web):
+    from docx import Document
+
+    db, _, _, stage, app = web
+    user, client = _login(app, db)
+    renamed, uploaded, generated = [_project(client) for _ in range(3)]
+
+    def assert_order(*project_ids):
+        assert [row["project_id"] for row in _view(client, "/projects")] == list(project_ids)
+
+    assert_order(generated, uploaded, renamed)
+    url = f"/projects/{renamed}"
+    edit = client.patch(url, json={"name": "Recently renamed", "expected_revision": _view(client, url)["revision"]})
+    assert edit.status_code == 200
+    assert_order(renamed, generated, uploaded)
+
+    document = Document()
+    document.add_paragraph("Deterministic tender fixture")
+    source = BytesIO()
+    document.save(source)
+    upload = client.post(f"/projects/{uploaded}/inputs", files={"file": ("tender.docx", source.getvalue())},
+                         data={"purpose": "tender"})
+    assert upload.status_code == 201
+    assert_order(uploaded, renamed, generated)
+
+    run = _request_run(client, generated, _fixture(stage, user["user_id"]))
+    assert_order(generated, uploaded, renamed)
+    with _schema(db) as connection:
+        # A newer upload can temporarily outrank the job, until the job's next update.
+        connection.execute("""UPDATE jobs SET updated_at = '2000-01-01T00:00:00Z'
+                              WHERE run_id = %s""", (run["run_id"],))
+    assert_order(uploaded, renamed, generated)
+    cancelled = _command(client, _run_route(generated, run["run_id"]) + "/cancel", {"expected_revision": run["revision"]})
+    assert cancelled.status_code == 200
+    assert_order(generated, uploaded, renamed)
 
 
 def test_superadmin_pause_resume_and_project_crud(web):
@@ -611,3 +658,91 @@ def test_canaries_remain_in_controlled_artifacts_only(web, capsys, caplog):
             assert re.fullmatch("[a-z_]+", name)
             values = "\n".join(str(row) for row in connection.execute(f'SELECT * FROM "{name}"'))
             assert all(marker not in values for marker in markers.values())
+
+
+def test_project_soft_delete_preserves_history_and_blocks_active_runs(web):
+    db, _, _, stage, app = web
+    owner_user, owner = _login(app, db, "member")
+    _, admin = _login(app, db, "superadmin")
+    project = _project(owner)
+    url = f"/projects/{project}"
+    fixture = _fixture(stage, owner_user["user_id"])
+    created = _command(owner, url + "/runs", {"fixture_id": fixture})
+    assert created.status_code == 201
+    run_id = created.json()["run_id"]
+    run_rev = created.json()["revision"]
+    proj_rev = _view(owner, url)["revision"]
+
+    # A cancelled latest run must not hide an older active job from the list or the delete check.
+    newer = _request_run(owner, project, _fixture(stage, owner_user["user_id"]))
+    newer_id = newer["run_id"]
+    cancelled_newer = _command(owner, f"{url}/runs/{newer_id}/cancel", {"expected_revision": newer["revision"]})
+    assert cancelled_newer.status_code == 200
+    for row in (_view(owner, url), _view(owner, "/projects")[0]):
+        assert row["latest_run_status"] == "cancelled" and row["has_active_run"] is True
+
+    # Superadmin viewing a member project cannot delete it; owner cannot delete while a job is active.
+    assert admin.delete(url, params={"expected_revision": proj_rev}).status_code == 404
+    blocked = owner.delete(url, params={"expected_revision": proj_rev})
+    assert blocked.status_code == 409
+    assert blocked.json()["error"] == {
+        "code": "project_has_active_run",
+        "message": "该项目当前有正在制作中的任务，请先取消制作或等待完成后再删除。",
+    }
+
+    # After cancelling the active job, soft-delete succeeds while preserving historical rows.
+    cancelled = _command(owner, f"{url}/runs/{run_id}/cancel", {"expected_revision": run_rev})
+    assert cancelled.status_code == 200
+    assert _view(owner, url)["has_active_run"] is False
+    removed = owner.delete(url, params={"expected_revision": proj_rev})
+    assert removed.status_code == 204
+    assert owner.get(url).status_code == 404
+    assert owner.get(url + "/runs").status_code == 404
+    assert admin.get(url).status_code == 404
+    assert all(item["project_id"] != project for item in _view(owner, "/projects"))
+    assert all(item["project_id"] != project for item in _view(admin, "/projects"))
+
+    with _schema(db) as connection:
+        row = connection.execute("SELECT deleted_at, deleted_by, revision FROM projects WHERE project_id = %s",
+                                 (project,)).fetchone()
+        assert row is not None and row["deleted_at"] is not None
+        assert row["deleted_by"] == owner_user["user_id"] and row["revision"] == proj_rev + 1
+        runs = connection.execute("SELECT run_id FROM generation_runs WHERE project_id = %s", (project,)).fetchall()
+        assert {r["run_id"] for r in runs} == {run_id, newer_id}
+        audit = connection.execute("SELECT action FROM audit_events WHERE project_id = %s AND action = 'project.deleted'",
+                                   (project,)).fetchone()
+        assert audit is not None
+
+
+def test_project_soft_delete_retains_failed_job_and_uploaded_source(web):
+    from docx import Document
+
+    db, _, path, stage, app = web
+    user, client = _login(app, db)
+    project = _project(client)
+    url = f"/projects/{project}"
+    document = Document()
+    document.add_paragraph("Archived source fixture")
+    source = BytesIO()
+    document.save(source)
+    upload = client.post(url + "/inputs", files={"file": ("tender.docx", source.getvalue())}, data={"purpose": "tender"})
+    assert upload.status_code == 201
+    run = _request_run(client, project, _fixture(stage, user["user_id"]))
+    claim = db.claim("fixture-failure", lease_seconds=30)
+    assert claim is not None and claim.run_id == run["run_id"]
+    db.fail(claim, "SIMULATED_TERMINAL_FAILURE")
+
+    row = _view(client, url)
+    assert row["latest_run_status"] == "failed" and row["has_published_release"] is False
+    stale = client.delete(url, params={"expected_revision": row["revision"] + 1})
+    assert stale.status_code == 409 and stale.json() == {"detail": "conflict"}
+    assert client.delete(url, params={"expected_revision": row["revision"]}).status_code == 204
+    assert client.get(url + "/inputs").status_code == 404
+
+    with _schema(db) as connection:
+        kept_source = connection.execute("""SELECT a.path FROM project_inputs i JOIN artifacts a USING (artifact_id)
+                                           WHERE i.project_id = %s AND i.input_id = %s""",
+                                         (project, upload.json()["input_id"])).fetchone()
+        assert (path / "store" / kept_source["path"]).read_bytes() == source.getvalue()
+        job = connection.execute("SELECT status, error_code FROM jobs WHERE run_id = %s", (run["run_id"],)).fetchone()
+        assert job == {"status": "failed", "error_code": "SIMULATED_TERMINAL_FAILURE"}

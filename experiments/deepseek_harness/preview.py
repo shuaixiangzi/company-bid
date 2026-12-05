@@ -12,11 +12,17 @@ import unicodedata
 from collections.abc import Iterable
 from io import BytesIO
 from pathlib import Path
+from zipfile import BadZipFile
 
 import pypdfium2 as pdfium
+from docx import Document
+from docx.oxml.ns import qn
 from pypdf import PageObject, PdfReader
 
-from draft import NAMES, SEMI_FINISHED_NAMES, _active_names
+if __package__:
+    from .draft import NAMES, SEMI_FINISHED_NAMES, _active_names, _field_instructions
+else:
+    from draft import NAMES, SEMI_FINISHED_NAMES, _active_names, _field_instructions
 
 
 _FIELD_ERROR_MESSAGES = (
@@ -26,6 +32,9 @@ _FIELD_ERROR_MESSAGES = (
     "Error! Bookmark not defined",
     "Error! Not a valid bookmark",
     "[[page:",
+    "[[link:",
+    "更新目录",
+    "更新页码",
 )
 # PDF extraction can insert spacing or line breaks between glyphs of a field result.
 _PDF_TEXT_GAP = r"[\s\u00ad\u200b\u2060\ufeff]*"
@@ -46,6 +55,50 @@ def _scan_field_errors(pages: Iterable[PageObject]) -> list[dict[str, int | str]
             snippet = " ".join(text[match.start():match.end() + 32].split())
             findings.append({"page": number, "snippet": snippet})
     return findings
+
+
+class PreviewError(RuntimeError):
+    """Failed WPS export or certification."""
+
+
+class WpsUnavailable(PreviewError):
+    """No registered WPS Writer COM implementation on this host."""
+
+
+def _wps_available():
+    if os.name != "nt":
+        return False
+    import winreg
+
+    for registry_view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"KWPS.Application\CLSID",
+                                access=winreg.KEY_READ | registry_view) as key:
+                if winreg.QueryValueEx(key, None)[0]:
+                    return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _refresh_state(path):
+    document = Document(path)
+    body = document.element.body
+    has_toc = any(re.match(r"\s*TOC(?:\s|$)", code, re.IGNORECASE) for code in _field_instructions(body))
+    toc_styles = {style.style_id for style in document.styles
+                  if re.fullmatch(r"(?:TOC|目录)\s*[1-9]", style.name, re.IGNORECASE)}
+    entries = 0
+    placeholder = False
+    for paragraph in body.iter(qn("w:p")):
+        text = "".join(paragraph.xpath(".//w:t/text()")).strip()
+        if not text:
+            continue
+        placeholder |= bool(_FIELD_ERROR_PATTERN.search(unicodedata.normalize("NFKC", text)))
+        styles = paragraph.xpath("./w:pPr/w:pStyle/@w:val")
+        toc_hyperlinks = paragraph.xpath("./w:hyperlink[starts-with(@w:anchor, '_Toc')]")
+        if has_toc and (toc_styles.intersection(styles) or toc_hyperlinks) and re.search(r"\d+\s*$", text):
+            entries += 1
+    return {"toc_entry_count": entries, "docx_field_placeholders": placeholder}
 
 
 def _role_filename(published, role):
@@ -95,6 +148,7 @@ def _export(src, work, source_hash, root):
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
              "-File", str(script), "-Folder", str(work)],
             cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=360,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired as error:
         _fail(root, b"WPS export timeout\n" + (error.stdout or b""))
@@ -124,6 +178,7 @@ def _export(src, work, source_hash, root):
         pdf_sha256=_hash(work / "pages.pdf"),
         refreshed_sha256=_hash(work / "refreshed.docx"),
         field_errors=field_errors,
+        **_refresh_state(work / "refreshed.docx"),
     )
     (work / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False), encoding="utf-8")
     (work / "source.docx").unlink()
@@ -154,6 +209,28 @@ def ensure(root, version, role):
     return dest
 
 
+def certify_delivery(root, version):
+    """Return the verified editable WPS copy of bid Word and its delivery metadata."""
+    proof = root.resolve() / "releases" / version / "wps" / "bid"
+    if not proof.is_dir() and not _wps_available():
+        raise WpsUnavailable("当前环境未安装支持 COM 的 WPS Writer")
+    try:
+        directory = ensure(root, version, "bid")
+        receipt = json.loads((directory / "receipt.json").read_bytes())
+        refreshed = directory / "refreshed.docx"
+        if (receipt.get("refresh_order") != "toc-repaginate-fields-repaginate"
+                or receipt.get("field_errors") != []
+                or receipt.get("docx_field_placeholders") is not False
+                or not receipt.get("toc_entry_count")):
+            raise PreviewError("WPS 刷新稿的目录未展开或仍有域错误")
+    except (OSError, ValueError, TypeError, KeyError, BadZipFile) as error:
+        raise PreviewError("WPS 刷新稿未通过发布认证") from error
+    return refreshed, {
+        "status": "refreshed",
+        **{key: receipt[key] for key in ("source_sha256", "refreshed_sha256", "pdf_sha256", "toc_entry_count", "field_errors")},
+    }
+
+
 def tool_specs():
     return [{"name":"draft_preview","description":"查看已发布版本某一份 Word 的 WPS 实页。view=summary 取页数和域错误，text/image 按物理页抽查。",
              "inputSchema":{"type":"object","properties":{"version":{"type":"string"},
@@ -176,6 +253,7 @@ def call(name,args):
             "pdf_sha256": receipt["pdf_sha256"],
             "field_errors_count": len(field_errors),
             "field_errors": field_errors[:5],
+            "toc_entry_count": receipt.get("toc_entry_count", 0),
         }
         return [{"type": "text", "text": json.dumps(summary, ensure_ascii=False)}]
     n=args.get("page",1)

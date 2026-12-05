@@ -55,7 +55,7 @@ def tool_specs() -> list[dict]:
          {"scope": _enum("all", "tender", "company"), **_PAGING}, ()),
         ("bid_tender_search", "搜索招标 PDF 原生文字、官方 OCR 转录及内嵌 DOCX 原文，返回物理页/块和短摘录。可用原词或空格分隔多个词。",
          {"query": _STRING, "scope": _enum("all", "pdf", "docx"), **_PAGING}, ("query",)),
-        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（每页从 1 起，行列从 0 起）；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
+        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
          {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
           "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
         ("bid_tender_docx", "查看官方随附 DOCX 的原序块和原生表。block 从 1 起；行列编号从 0 起。省略 source_id 默认首份 DOCX。",
@@ -270,7 +270,7 @@ def _pdf_grid(page, table):
     lefts = _edges(x for left, _, right, _ in table.cells for x in (left, right))
     tops = _edges(y for _, top, _, bottom in table.cells for y in (top, bottom))
     nrows, ncols = len(tops) - 1, len(lefts) - 1
-    if nrows < 2 or ncols < 2 or nrows * ncols > 4000:
+    if min(nrows, ncols) < 1 or not 2 <= nrows * ncols <= 4000:
         raise EvidenceError("未发现可确认的二维网格。")
     rows = [[""] * ncols for _ in range(nrows)]
     occupied = set()
@@ -289,7 +289,29 @@ def _pdf_grid(page, table):
     if len(occupied) != nrows * ncols:
         raise EvidenceError("原生表网格边界中断，请查图。")
     return {"rows": rows, "widths": [round(right - left, 3) for left, right in zip(lefts, lefts[1:])],
+            "row_heights_cm": [min(14.0, max(0.4, round((b - a) * 2.54 / 72, 3))) for a, b in zip(tops, tops[1:])],
             "merges": sorted(merges), "bbox": [round(edge, 3) for edge in table.bbox]}
+
+
+def _fillable_slots(grid, offset, count):
+    rows = grid["rows"]
+    merged = {(r, c): (r0, c0, r1, c1) for r0, c0, r1, c1 in grid["merges"]
+              for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)}
+
+    def label(r, c):
+        if r < 0 or c < 0:
+            return ""
+        r0, c0, *_ = merged.get((r, c), (r, c))
+        return rows[r0][c0].strip()
+
+    slots = []
+    for r in range(offset, offset + count):
+        for c, value in enumerate(rows[r]):
+            r0, c0, r1, c1 = merged.get((r, c), (r, c, r, c))
+            if (r, c) == (r0, c0) and not value.strip():
+                slots.append({"cell": [r, c], "range": [r, c, r1, c1],
+                              "left_label": label(r, c - 1), "above_label": label(r - 1, c)})
+    return slots
 
 
 def _docx_table(table):
@@ -521,19 +543,20 @@ class Knowledge:
             if _images_enabled():
                 return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop, source_id)]
             header["image_delivery"] = "当前模型使用文本工具。以下为本原页原生文字和已认证的 OCR 转录；网格使用 view=tables 或 table。"
+        grids = self._page_grids(page, source_id)
+        summaries = [{"table": index, "row_count": len(grid["rows"]), "column_count": len(grid["widths"]),
+                      "merges_count": len(grid["merges"])} for index, grid in enumerate(grids, 1)]
         if view == "tables":
-            grids = self._page_grids(page, source_id)
-            summaries = [
-                {"table": index, "bbox": grid["bbox"], "row_count": len(grid["rows"]),
-                 "column_count": len(grid["widths"])}
-                for index, grid in enumerate(grids, 1)
-            ]
-            if not grids and ocr_tables:
-                summaries = [{**shape, "source": _OFFICIAL_OCR} for shape in ocr_tables]
-            return [_text_block({**header, "tables": summaries})]
+            tables = [{**summary, "bbox": grid["bbox"]} for summary, grid in zip(summaries, grids)]
+            if not tables and ocr_tables:
+                tables = [{**shape, "source": _OFFICIAL_OCR} for shape in ocr_tables]
+            return [_text_block({**header, "tables": tables})]
         if view == "table":
             grid = self.tender_table(page, table, source_id)
-            return [_text_block({**header, "table": table, **self._grid_page(grid, rows_offset, limit or 12)})]
+            window = self._grid_page(grid, rows_offset, limit or 12)
+            slots = _fillable_slots(grid, rows_offset, len(window["rows"]))
+            return [_text_block({**header, "table": table, **window, "fillable_slots": slots})]
+        header["native_tables"] = summaries
         window = _text_window(text, text_offset, min(limit or 6000, 10000))
         if transcript is not None:
             provenance = _public(transcript, "rendered_png_sha256", "response_sha256")
@@ -548,7 +571,7 @@ class Knowledge:
     @staticmethod
     def _grid_page(grid, offset, limit):
         rows = _window(grid["rows"], offset, min(limit, 25))
-        return {**_public(grid, "widths", "merges", "bbox"), "rows": rows["items"],
+        return {**_public(grid, "widths", "merges", "bbox", "row_heights_cm"), "rows": rows["items"],
                 "rows_offset": offset, "total_rows": rows["total"], "next_rows_offset": rows["next_offset"]}
 
     @staticmethod

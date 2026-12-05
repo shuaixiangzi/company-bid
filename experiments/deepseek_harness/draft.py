@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import unicodedata
 from copy import deepcopy
 from importlib.metadata import version as installed_version
 from io import BytesIO
@@ -15,15 +16,22 @@ from zipfile import ZipFile
 from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION_START
 from docx.enum.table import WD_ROW_HEIGHT_RULE
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Cm, Pt
+from docx.shared import Cm, Pt, RGBColor
+from docx.text.run import Run
 from PIL import Image
 
 from company_bid.models import DocumentStyle
 from company_bid.rendering import (
     _base_document, _field, _font, _format_table, _geometry, _indent, _index_bookmark, _page_furniture, _plain,
 )
+
+if __package__:
+    from .guardrail import TODO_MARKER_RE
+else:
+    from guardrail import TODO_MARKER_RE
 
 NAMES = {"bid": "投标文件", "issues": "待补清单", "appendix": "办理与诊断附录"}
 SEMI_FINISHED_NAMES = {"bid": "投标文件", "issues": "待办与风险清单"}
@@ -36,7 +44,9 @@ def _is_semi_finished():
 def _active_names():
     return SEMI_FINISHED_NAMES if _is_semi_finished() else NAMES
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,38}\Z")
-REF = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
+_ANCHOR = r"[A-Za-z][A-Za-z0-9_]{0,38}"
+REF = re.compile(rf"\[\[page:(?P<page>{_ANCHOR})\]\]|\[\[link:(?P<link>{_ANCHOR})\|(?P<label>[^\[\]\r\n]+)\]\]")
+_INLINE_TEXT = re.compile(rf"{REF.pattern}|(?P<todo>{TODO_MARKER_RE.pattern})")
 TYPES = {"title","heading","p","break","toc","table","source_table","evidence","group","issued_form"}
 TEXT_BLOCKS = {"title", "heading", "p"}
 TABLE_BLOCKS = {"table", "source_table"}
@@ -45,14 +55,16 @@ GRAMMAR = (
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
     "证件粘贴位可用空字符串矩阵和 header_rows=0，min_row_height_cm 可设最小行高 0.3–6 厘米，内容较高时自动扩展。"
-    "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、header_rows，保留原件网格。"
+    "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、header_rows，保留原件网格及最小行高。"
+    "显式 min_row_height_cm 可覆盖 table/source_table 的最小行高。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合原件横表或内容较宽的表。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
     "issued_form 用 source_id 复制内嵌 Word 原生段表，仅允许 PAGE/NUMPAGES/PAGEREF/TOC 域；"
     "遇外部模板域时，用 bid_tender_docx 读取原字段后以 table 块按原列重排。"
     "任一块可给 anchor(字母开头的ASCII字母、数字、下划线，最长39)；"
-    "在同一件文档任何文本/表格中写 [[page:anchor]] 即显示真实页码。"
+    "在同一件文档正文或表格写 [[page:anchor]] 显示真实页码，[[link:anchor|显示文字]] 生成可点击内部链接。"
+    "【待办-P0：…】至【待办-P3：…】会自动红字加粗并黄色高亮。"
     "章 key 自动成为书签。sources 可附定位引用供主审回查。"
 )
 
@@ -81,7 +93,7 @@ def tool_specs():
                  "type":{"type":"string","enum":sorted(TYPES)},
                  "landscape":{"type":"boolean","description":"仅 table/source_table，使用 A4 横向页"},
                  "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
-                                      "description":"仅 table，最小行高（厘米），内容可撑高"}},
+                                      "description":"table/source_table 的显式最小行高（厘米），内容可撑高"}},
                  "required":["type"],"additionalProperties":True}},
              "sources":{"type":"array","items":text},"expected_revision":{"type":"integer"}},
              ("doc","key","order","blocks")),
@@ -134,8 +146,8 @@ def _check_block(block):
         raise ValueError("landscape 仅用于 table/source_table，取布尔值")
     if "min_row_height_cm" in block:
         height = block["min_row_height_cm"]
-        if kind != "table" or type(height) not in (int, float) or not 0.3 <= height <= 6:
-            raise ValueError("min_row_height_cm 仅用于 table，范围为 0.3–6 厘米")
+        if kind not in TABLE_BLOCKS or type(height) not in (int, float) or not 0.3 <= height <= 6:
+            raise ValueError("min_row_height_cm 仅用于 table/source_table，范围为 0.3–6 厘米")
     if kind in TEXT_BLOCKS:
         _check_text(block.get("text"))
     if kind=="heading" and block.get("level",1) not in (1,2,3):
@@ -157,12 +169,31 @@ def _check_block(block):
 
 
 def _add_text(p,text):
-    start=0
-    for match in REF.finditer(text):
-        p.add_run(text[start:match.start()])
-        _field(p,"PAGEREF "+match[1]+" \\h",placeholder="更新页码")
-        start=match.end()
-    p.add_run(text[start:])
+    start = 0
+    for match in _INLINE_TEXT.finditer(text):
+        if match.start() > start:
+            p.add_run(text[start:match.start()])
+        if anchor := match["page"]:
+            _field(p, f"PAGEREF {anchor} \\h", placeholder="更新页码")
+        elif anchor := match["link"]:
+            hyperlink = OxmlElement("w:hyperlink")
+            hyperlink.set(qn("w:anchor"), anchor)
+            # WPS preserves a visited-history link as an internal field when exporting PDF.
+            hyperlink.set(qn("w:history"), "1")
+            run = Run(OxmlElement("w:r"), p)
+            run.text = match["label"]
+            run.underline = True
+            run.font.color.rgb = RGBColor(0x05, 0x63, 0xC1)
+            hyperlink.append(run._r)
+            p._p.append(hyperlink)
+        else:
+            run = p.add_run(match["todo"])
+            run.bold = True
+            run.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+            run.font.highlight_color = WD_COLOR_INDEX.YELLOW
+        start = match.end()
+    if start < len(text):
+        p.add_run(text[start:])
 
 
 def _table(d,block,style):
@@ -193,7 +224,7 @@ def _table(d,block,style):
         form_field = "序号" not in label and any(field in label for field in (
             "姓名", "响应人名称", "投标人名称", "单位名称", "项目名称", "法定代表人",
         ))
-        key_value_form = (n == 2 and not list_header) or (source_table and len(rows) >= 2 and form_field)
+        key_value_form = (n == 2 and not list_header) or (source_table and (n == 1 or len(rows) == 1 or form_field))
         header_rows = 0 if key_value_form else 1
     t=d.add_table(rows=len(rows),cols=n)
     for i,row in enumerate(rows):
@@ -209,10 +240,19 @@ def _table(d,block,style):
         table_options["body_line_spacing"] = 1.0
     table_style = style.model_copy(update=table_options) if table_options else style
     _format_table(d,t,widths,table_style,header_rows=header_rows,tight_cells=wide or landscape)
+    heights = native.get("row_heights_cm", []) if source_table else []
     if "min_row_height_cm" in block:
-        for row in t.rows:
-            row.height = Cm(block["min_row_height_cm"])
-            row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        heights = [block["min_row_height_cm"]] * len(rows)
+    for row, height in zip(t.rows, heights):
+        row.height = Cm(height)
+        row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+    for i, row in enumerate(t.rows):
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                for link in paragraph.hyperlinks:
+                    for run in link.runs:
+                        _font(run, name=table_style.font_family, size=table_style.table_pt,
+                              bold=True if i < header_rows else None)
     for r,c,r2,c2 in options.get("merges",[]):
         if not(0<=r<=r2<len(rows) and 0<=c<=c2<n):
             raise ValueError("合并范围越界")
@@ -327,30 +367,79 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=False):
     return p
 
 
-def _cover_text(paragraph, block, style, project_title, *, compact_meta=False):
-    text = "".join(block["text"].split())
-    note = block["type"] == "p" and len(text) > 12 and any(label in text for label in ("说明：", "说明:"))
-    document_title = len(text) <= 12 and (
-        block["type"] == "title" or re.fullmatch(r"(?:投标|响应)文件(?:[（(][^）)]+[）)])?", text)
-    )
-    project_name = len(text) > 12 and (block["type"] == "title" or text == "".join(project_title.split()))
-    if document_title:
-        size, before, after = 36, 12, 10
-    elif project_name:
-        size, before, after = 20, 4, 8
-    elif note:
-        size, before, after = style.body_pt, 6, 0
-    else:
-        size, before, after = (min(15, style.cover_meta_pt) if compact_meta else style.cover_meta_pt), 0, 4
+_COVER_SIGNOFF = re.compile(
+    r"^(?:响应人|响应单位|投标人|投标单位|供应商|报价人|报价单位|法定代表人|法定代理人|"
+    r"委托代理人|授权代表|日期|[_＿]+年)|年.{0,5}月.{0,5}日$"
+)
+_COVER_FIELD = re.compile(r"^(?:项目编号|招标编号|采购编号|标段编号|标段号|标包号|包号|标段|标包)[：:]")
+
+
+def _cover_layout(blocks, style, project_title, section):
+    """Keep the issued line order while distributing the cover's three text groups."""
+    title = "".join(project_title.split())
+    lines = []
+    for index, block in enumerate(blocks):
+        if block["type"] not in TEXT_BLOCKS:
+            continue
+        raw = block["text"]
+        text = "".join(raw.split())
+        note = block["type"] == "p" and text.startswith(("说明：", "说明:"))
+        main = re.fullmatch(r"(?:投标|响应|报价|应答)文件(?:[（(][^）)]+[）)])?", text)
+        project = text == title or (block["type"] == "title" and not main and len(text) > 12)
+        if main or (block["type"] == "title" and not project and len(text) <= 12):
+            size, spacing, bold, group = 46, 1.15, True, "title"
+        elif project:
+            size, spacing, bold, group = 22, 1.3, True, "title"
+        elif note:
+            size, spacing, bold, group = style.body_pt, 1.15, False, "note"
+        else:
+            size, spacing, bold = 16, 1.5, False
+            group = "signoff" if _COVER_SIGNOFF.search(text) else "meta"
+            if _COVER_FIELD.search(text):
+                group = "meta"
+        lines.append((index, raw, size, spacing, bold, group))
+    if not lines:
+        return {}
+
+    width = section.page_width.pt - section.left_margin.pt - section.right_margin.pt
+    height = section.page_height.pt - section.top_margin.pt - section.bottom_margin.pt
+    line_heights = []
+    for _, text, size, spacing, _, _ in lines:
+        visible = REF.sub(lambda match: match["label"] or "00", text)
+        count = sum(max(1, int((sum(1 if unicodedata.east_asian_width(char) in "WF" else 0.58
+                                    for char in line) * size) // width) + 1) for line in visible.split("\n"))
+        line_heights.append(count * size * (spacing + 0.22))
+    free = max(0, height - sum(line_heights) - 38)
+    gaps = [0.0] * len(lines)
+    if lines[0][-1] == "title":
+        gaps[0] = min(64, free)
+    first_meta = next((i for i, line in enumerate(lines) if line[-1] == "meta"), None)
+    if first_meta is not None and first_meta > 0:
+        gaps[first_meta] = min(40, max(0, free - sum(gaps)))
+    first_signoff = next((i for i, line in enumerate(lines) if line[-1] == "signoff"), None)
+    if first_signoff is not None:
+        target = height * 0.56
+        before_signoff = sum(line_heights[:first_signoff]) + sum(gaps[:first_signoff])
+        gaps[first_signoff] = min(max(0, target - before_signoff), max(0, free - sum(gaps)))
+    return {
+        index: (size, spacing, bold, group == "note", gaps[i], 8 if group == "title" else 3)
+        for i, (index, _, size, spacing, bold, group) in enumerate(lines)
+    }
+
+
+def _cover_text(paragraph, block, style, layout):
+    size, spacing, bold, note, before, after = layout
     if not note:
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     elif "align" not in block:
         paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
     formatting = paragraph.paragraph_format
     formatting.space_before, formatting.space_after = Pt(before), Pt(after)
-    formatting.line_spacing = 1.15 if note else 1.3
+    formatting.line_spacing = spacing
+    formatting.keep_with_next = False
+    formatting.keep_together = True
     for run in paragraph.runs:
-        _font(run, name=style.font_family, size=size, bold=bool(document_title or project_name))
+        _font(run, name=style.font_family, size=size, bold=True if bold else None)
 
 
 def _landscape_table(block):
@@ -426,13 +515,7 @@ def _render(role,chapters,target,title,names=None):
         cover_chapter = key == "cover"
         previous_cover = cover_chapter
         toc_chapter = key == "toc" or any(b["type"] == "toc" for b in blocks)
-        compact_cover_meta = cover_chapter and any(
-            b["type"] == "p"
-            and len("".join(b.get("text", "").split())) >= 26
-            and not any(label in b.get("text", "") for label in ("说明：", "说明:"))
-            and "".join(b.get("text", "").split()) != "".join(title.split())
-            for b in blocks
-        )
+        cover_layout = _cover_layout(blocks, style, title, d.sections[-1]) if cover_chapter else {}
         for i,b in enumerate(blocks):
             kind = b["type"]
             wants_landscape = _block_wants_landscape(blocks, i)
@@ -452,8 +535,8 @@ def _render(role,chapters,target,title,names=None):
                     p.paragraph_format.keep_together = True
                 else:
                     p.paragraph_format.keep_with_next = True
-            if cover_chapter and kind in TEXT_BLOCKS and not toc_heading:
-                _cover_text(p, b, style, title, compact_meta=compact_cover_meta)
+            if i in cover_layout and not toc_heading:
+                _cover_text(p, b, style, cover_layout[i])
             elif not toc_heading and b.get("compact") and kind in TEXT_BLOCKS:
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(4)
@@ -471,7 +554,7 @@ def _render(role,chapters,target,title,names=None):
                 _index_bookmark(p,index,name)
                 anchors.add(name)
                 index+=1
-    targets = set()
+    targets = set(d.element.body.xpath(".//w:hyperlink/@w:anchor"))
     for instruction in _field_instructions(d.element.body):
         match = re.match(r'\s*PAGEREF\s+(?:"([^"]+)"|([^\s\\]+))', instruction, re.IGNORECASE)
         if match:

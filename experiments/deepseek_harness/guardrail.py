@@ -6,9 +6,38 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v7"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v8"
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
+_LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|[^\[\]\r\n]+\]\]")
+TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:][^】]{1,200}】")
+TODO_CLEAR_NOTICE = "定稿前请在《投标文件》中 Ctrl+F 搜索 【待办-P 并逐项处理清理至 0 处（正文已自动红字黄底高亮）"
+_MANUAL_TAG = re.compile(
+    r"【(?:待(?:办|报价|补|填|编|定|核|签|决策|确认|经办|采购人|澄清)|技术正文待编|可选补充"
+    r"|经办(?:提示|核对|据实|确认)|有\s*[/／]\s*无)[^【】]*(?:】|(?=【|$))"
+)
+
+
+def _check_todo_markers(docs, findings):
+    counts = dict.fromkeys(("P0", "P1", "P2", "P3"), 0)
+    for _, key, loc, raw, _ in _iter_doc_texts({"bid": docs.get("bid", [])}):
+        for tag in _MANUAL_TAG.finditer(raw):
+            if valid := TODO_MARKER_RE.fullmatch(tag[0]):
+                counts[valid["priority"]] += 1
+            else:
+                findings.append({"doc": "bid", "key": key, "location": loc, "rule": "nonstandard_todo_marker",
+                                 "matched": tag[0], "issue": f"人工处理标签 {tag[0]} 缺少规范优先级或事项。",
+                                 "action": "改用【待办-P0：事项】至【待办-P3：事项】，保留具体动作。"})
+    issues = docs.get("issues", [])
+    notice = " ".join(text for _, _, _, text, _ in _iter_doc_texts({"issues": issues}))
+    wording = re.sub(r"\s+", "", _norm(notice)).casefold()
+    if not all(term in wording for term in ("【待办-p", "ctrl+f", "清理至0处")):
+        findings.append({"doc": "issues", "key": issues[0][0] if issues else "issues", "location": "document",
+                         "rule": "todo_clearance_notice", "issue": "清单缺少投标文件定稿前的待办清零提示。",
+                         "action": TODO_CLEAR_NOTICE})
+    return counts
+
+
 _SEQ_HEAD_RE = re.compile(r"^\s*序号\s*(\d+)\s*[：:.\-、]?\s*$")
 _ATTACHMENT_SEQ_RE = re.compile(r"序号\s*:?\s*(\d{1,8})(?!\d|\s*[.、,~～—–－至到-]\s*\d)")
 _PERFORMANCE_TITLE_RE = re.compile(r"业绩|类似项目(?:合同|证明|原件)")
@@ -63,7 +92,7 @@ _OVERREACH_SCORE_PATTERNS = (
 
 _SELF_SCORE_COL_RE = re.compile(r"自评|自我评分|预估(?:得分|分)?|拟得分|预计得分")
 _PENDING_SCORE_CELL_RE = re.compile(
-    r"待核算|待经办|待定|待决策|待补|待编|待报价|待确认|待评委|不预估|不计分|暂不计|暂缓|留空|0\s*分?[（(]待|^\s*[-—/]*\s*$"
+    TODO_MARKER_RE.pattern + r"|待核算|待经办|待定|待决策|待补|待编|待报价|待确认|待评委|不预估|不计分|暂不计|暂缓|留空|0\s*分?[（(]待|^\s*[-—/]*\s*$"
 )
 _BARE_SCORE_CLAIM_RE = re.compile(
     r"^\s*\d+(?:\.\d+)?\s*(?:分)?\s*(?:[（(](?:满分|上限|待核实|目标)[^）)]*[）)])?\s*$"
@@ -298,12 +327,12 @@ def _check_toc_and_bookmarks(docs: dict, findings: list[dict]):
                     anchors.add(anc)
 
         for _, key, loc, text, _ in _iter_doc_texts({doc: chapters}):
-            for m in _REF_RE.finditer(text):
+            for m in (*_REF_RE.finditer(text), *_LINK_RE.finditer(text)):
                 target = m.group(1)
                 if target not in anchors:
                     findings.append({
                         "doc": doc, "key": key, "location": loc, "rule": "dangling_pageref",
-                        "issue": f"页码引用 [[page:{target}]] 在本文档中找不到对应章节或书签。",
+                        "issue": f"引用 {m[0]} 在本文档中找不到对应章节或书签。",
                         "action": f"修正书签名或在目标块补充 anchor=\"{target}\"。",
                     })
 
@@ -570,7 +599,7 @@ def _commitment_clause_lines(block, loaded_knowledge):
 
 
 def _commitment_substantive(line):
-    text = _norm(line)
+    text = _norm(TODO_MARKER_RE.sub("", line))
     if _COMMITMENT_NUMBER.match(text):
         # A drafting note in a numbered label does not qualify the duty after the colon.
         text = re.sub(r"\([^()]*\)(?=\s*:)", lambda m: "" if _COMMITMENT_SELF_DRAFT.search(m[0]) else m[0], text)
@@ -690,7 +719,7 @@ def _check_commitment_clauses(docs, loaded_knowledge, findings):
                 "issue": f"《{title}》为格式自拟承诺或声明，当前仅有说明、占位或签章栏，缺少实质草稿。",
                 "action": "通读原件技术要求及合同质量、质保、验收和履约条款，逐条起草原件明确的义务，另列可选待定槽并保留签章栏。",
             })
-        denied = dict.fromkeys(kind for line in lines for kind in _commitment_denied_clauses(line) if kind in known)
+        denied = dict.fromkeys(kind for line in lines for kind in _commitment_denied_clauses(TODO_MARKER_RE.sub("", line)) if kind in known)
         if denied:
             contradictions = "；".join(f"{evidence}明确载明“{value}”" for value, evidence in (known[kind] for kind in denied))
             findings.append({
@@ -715,7 +744,7 @@ def _check_template_parentheses(docs: dict, findings: list[dict]):
 
 def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, findings: list[dict]):
     for doc, key, loc, raw_text, ctx in _iter_doc_texts(docs):
-        text = _norm(raw_text)
+        text = _norm(TODO_MARKER_RE.sub("", raw_text))
         if not text:
             continue
 
@@ -743,7 +772,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     findings.append({
                         "doc": doc, "key": key, "location": loc, "rule": "overreach_score",
                         "matched": m.group(0), "issue": msg,
-                        "action": "删除自估分数与满分断言，仅保留招标评分规则并将本公司得分标为【待经办核算】。",
+                        "action": "删除自估分数与满分断言，仅保留招标评分规则并将本公司得分标为【待办-P1：经办核算】。",
                     })
                     break
 
@@ -760,7 +789,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                         "doc": doc, "key": key, "location": loc, "rule": "overreach_self_score_cell",
                         "matched": text[:60],
                         "issue": f"自评/预估列（“{col_header}”）写入了确定或预估分值“{text[:40]}”，违反半成品不替人算分原则。",
-                        "action": "将该自评单元格改为“【待经办核算】”（或“待报价/待决策/待编”），不在稿中预填得分。",
+                        "action": "将该自评单元格改为“【待办-P1：经办核算】”（或“待报价/待决策/待编”），不在稿中预填得分。",
                     })
 
             if _QUAL_STATUS_COL_RE.match(col_header) and _QUAL_SENSITIVE_ROW_RE.search(row_text):
@@ -779,7 +808,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     "doc": doc, "key": key, "location": loc, "rule": "unapproved_identity",
                     "matched": _UNILATERAL_MANUFACTURER_RE.search(text).group(0),
                     "issue": "缺少公司本次明确决定时，不得仅凭营业执照经营范围宣称“拟以制造商身份响应”。",
-                    "action": "改为“【待经办确认：以制造商还是代理商身份响应】”，并在待办清单列为 P0 决策项。",
+                    "action": "改为“【待办-P0：核实制造商或代理商响应身份】”，并在待办清单列为 P0 决策项。",
                 })
 
         if _SIMULTANEOUS_SATISFY_RE.search(text) and "能否同时满足" not in text and "是否同时满足" not in text:
@@ -789,7 +818,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     "doc": doc, "key": key, "location": loc, "rule": "unilateral_conflict_resolution",
                     "matched": m.group(0),
                     "issue": "招标条款存在冲突时，禁止自行宣称“两项同时满足”，须保留原文分歧并提请澄清。",
-                    "action": "将冲突条款正文响应改为【待采购人澄清后经办确认】，并在待办清单列明冲突原件物理页与澄清问句。",
+                    "action": "将冲突条款正文响应改为【待办-P3：采购人澄清后确认】，并在待办清单列明冲突原件物理页与澄清问句。",
                 })
 
         if doc == "bid" and _FIRST_BATCH_COMMIT_RE.search(text):
@@ -799,7 +828,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     "doc": doc, "key": key, "location": loc, "rule": "unapproved_delivery_commitment",
                     "matched": m.group(0),
                     "issue": "采购原件未写明“首批”交付划分且无公司授权决定，禁止在响应函/报价表/响应表中对外承诺首批交付时限。",
-                    "action": "保留招标两处原文物理页与口径冲突提示，交付期填位改标【待澄清后经办填写】。",
+                    "action": "保留招标两处原文物理页与口径冲突提示，交付期填位改标【待办-P3：澄清后填写】。",
                 })
 
         if doc == "bid" and (m := _NOTICE_DEADLINE_RE.search(text)):
@@ -809,7 +838,7 @@ def _check_overreach(docs: dict, tender_compact: str, auth_compact: str, finding
                     "doc": doc, "key": key, "location": loc, "rule": "unapproved_delivery_commitment",
                     "matched": m.group(0),
                     "issue": f"采购原件未出现“{m.group(0)}”的起算约定且无公司决定，禁止擅自新增交付时限承诺。",
-                    "action": "删除自行拟定的通知起算时限，改为引用原件分批要求并标【待澄清后确认】。",
+                    "action": "删除自行拟定的通知起算时限，改为引用原件分批要求并标【待办-P3：澄清后确认】。",
                 })
 
 
@@ -929,7 +958,9 @@ def _evaluation_dimension(line):
     if not match or text in {"评审表", "评分表"}:
         return None
     scope = re.sub(r"(?:部分|分项|标段|标|组)$", "", match["scope"])
-    if any(word in scope for word in ("价格", "报价", "初步", "初审", "资格", "符合性", "形式", "自评")):
+    if scope in {"价格", "报价", "投标价格", "投标报价"}:
+        return "价格"
+    if any(word in scope for word in ("初步", "初审", "资格", "符合性", "形式", "自评")):
         return "excluded"
     if any(word in scope for word in ("关于", "详见", "参见", "附见", "见下", "应附", "详见附件")):
         return None
@@ -1151,11 +1182,29 @@ def _evaluation_sources(loaded_knowledge):
     return tables
 
 
-def _evaluation_navigation(docs, loaded_knowledge, sources):
+def _navigation_parent_anchors(chapters):
+    parents = {}
+    for key, blocks in chapters:
+        parent = key
+        for block in blocks:
+            if block["type"] != "heading":
+                continue
+            level = block.get("level", 1)
+            if level == 1:
+                parent = block.get("anchor") or key
+            elif level == 2 and block.get("anchor"):
+                parents.setdefault(parent, set()).add(block["anchor"])
+                if parent != key:
+                    parents.setdefault(key, set()).add(block["anchor"])
+    return {target for target, children in parents.items() if len(children) >= 2}
+
+
+def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None):
     chapters = docs.get("bid", [])
     anchors = {key: (key, None) for key, blocks in chapters if not any(b["type"] == "toc" for b in blocks)}
     anchors.update({block["anchor"]: (key, index) for key, blocks in chapters for index, block in enumerate(blocks)
                     if block.get("anchor") and block["type"] != "toc"})
+    parents = _navigation_parent_anchors(chapters)
     linked = set()
     for key, blocks in chapters:
         scope = None
@@ -1168,7 +1217,7 @@ def _evaluation_navigation(docs, loaded_knowledge, sources):
                     scope = None
             if kind == "table":
                 rows = block.get("rows", [])
-            elif kind == "source_table" and any(_REF_RE.search(value or "") for _, _, value in block.get("fills", [])):
+            elif kind == "source_table" and any(_REF_RE.search(value or "") or _LINK_RE.search(value or "") for _, _, value in block.get("fills", [])):
                 try:
                     native = loaded_knowledge.tender_table(block["page"], block["table"], block.get("source_id"))
                 except (AttributeError, KeyError, ValueError):
@@ -1185,11 +1234,33 @@ def _evaluation_navigation(docs, loaded_knowledge, sources):
                                     if (found := _evaluation_navigation_dimension(cell))), scope)
                 dimension = next((col for col, label in enumerate(rows[offset])
                                   if _EVALUATION_DIMENSION_COL.fullmatch(_compact(label))), None)
+                broad_items = {}
+                section_scope = title_scope
                 for row in rows[offset + 1:]:
+                    cells = [value.strip() for value in row if value.strip()]
+                    if len(cells) == 1:
+                        section = cells[0]
+                        section_scope = (_evaluation_navigation_dimension(section) or
+                                         _evaluation_dimension(section + "评分表") or section_scope)
+                        continue
                     if max(item, position) >= len(row):
                         continue
-                    item_name = _compact(_evaluation_item_name(row[item]))
-                    row_scope = title_scope
+                    name = _evaluation_item_name(row[item])
+                    item_name = _compact(name)
+                    pages = set(_REF_RE.findall(row[position]))
+                    links = set(_LINK_RE.findall(row[position]))
+                    targets = links | pages
+                    if not item_name or not targets:
+                        continue
+                    if links and pages and links != pages:
+                        if findings is not None:
+                            findings.append({"doc": "bid", "key": key, "location": f"block:{index + 1}:{name}",
+                                             "rule": "review_navigation", "issue": f"《{name}》的跳转文字与页码目标不一致。",
+                                             "action": "将链接与对应页码指向同一实际子节书签。"})
+                        continue
+                    if len(targets) == 1 and targets <= parents:
+                        broad_items.setdefault(next(iter(targets)), set()).add(name)
+                    row_scope = section_scope
                     if dimension is not None and dimension < len(row) and _norm(row[dimension]):
                         row_scope = _evaluation_dimension(row[dimension] + "评分表")
                     elif dimension is None and row_scope not in sources and row_scope != "excluded":
@@ -1197,9 +1268,14 @@ def _evaluation_navigation(docs, loaded_knowledge, sources):
                         if len(matches) != 1:
                             continue
                         row_scope = matches[0]
-                    if any(anchors.get(ref) not in (None, (key, None), (key, index))
-                           for ref in _REF_RE.findall(row[position] or "")):
+                    if all(anchors.get(ref) not in (None, (key, None), (key, index)) for ref in targets):
                         linked.add((row_scope, item_name))
+                for target, names in broad_items.items():
+                    if findings is not None and len(names) >= 3:
+                        findings.append({"doc": "bid", "key": key, "location": f"block:{index + 1}:{target}",
+                                         "rule": "review_navigation", "matched": "、".join(sorted(names)),
+                                         "issue": f"{len(names)} 个评审项目均指向一级章 {target}，该章已有多个子节书签。",
+                                         "action": "将各项目的跳转链接与页码指向对应子节或证明材料。"})
     return linked
 
 
@@ -1207,9 +1283,7 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
     if loaded_knowledge is None:
         return
     sources = _evaluation_sources(loaded_knowledge)
-    if not sources:
-        return
-    covered = _evaluation_navigation(docs, loaded_knowledge, sources)
+    covered = _evaluation_navigation(docs, loaded_knowledge, sources, findings)
     chapters = docs.get("bid", [])
     toc_key = next((key for key, blocks in chapters if any(block["type"] == "toc" for block in blocks)), "toc")
     primary = getattr(loaded_knowledge, "pdf_row", {}).get("source_id")
@@ -1241,8 +1315,135 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
             "source_id": source_id, "pages": pages, "sources": positions,
             "issue": f"{origin}的{scope}评分项目缺少有效的本稿导航：{'、'.join(missing)}。",
             "action": "请在目录后补齐对应评审导航表，保留原件评分项目、标准与分值口径。"
-                      "逐项用 [[page:anchor]] 指向本稿实际位置，暂缓的技术项标记【技术正文待编】，不得代算得分。",
+                      "逐项用 [[link:anchor|子节名]] 与 [[page:anchor]] 指向本稿实际位置，暂缓的技术项标记【待办-P1：技术正文待编】，不得代算得分。",
         })
+
+
+_RESPONSE_FORMAT_HEADING = re.compile(
+    r"^(?:投标|响应|报价|应答|比选|申请|参选)文件[^。；]{0,18}格式(?:[^。；]{0,12})$"
+)
+_RESPONSE_PART = re.compile(r"^第\s*[0-9一二三四五六七八九十百]+\s*(?:章|篇|部分)\s*")
+_RESPONSE_NUMBERING = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十百]+\s*(?:章|节|篇|部分)\s*"
+    r"|[0-9]+(?:\.[0-9]+)*(?:\s+|[、.](?![0-9])\s*)"
+    r"|[一二三四五六七八九十百]+[、.]\s*|\([0-9一二三四五六七八九十百]+\)\s*)"
+)
+
+
+def _response_form_label(value):
+    return re.sub(r"[^\w\u4e00-\u9fff]|_", "", _norm(value)).casefold()
+
+
+def _response_form_heading(value):
+    text = _RESPONSE_NUMBERING.sub("", _norm(value).strip())
+    # A short editor note such as “（原件格式）” is not part of the issued heading.
+    text = re.sub(r"\s*\((?:原件|原表|招标文件|采购文件|续)[^()]*\)\s*$", "", text)
+    return _response_form_label(text)
+
+
+def _response_form_windows(docs):
+    windows = {}
+    for key, blocks in docs.get("bid", []):
+        for index, block in enumerate(blocks):
+            if block["type"] not in {"heading", "title"}:
+                continue
+            level = block.get("level", 1)
+            stop = next((end for end in range(index + 1, len(blocks))
+                         if blocks[end]["type"] in {"heading", "title"} and blocks[end].get("level", 1) <= level),
+                        len(blocks))
+            title = _response_form_heading(block.get("text", ""))
+            candidates = [item for item in blocks[index + 1:stop]
+                          if item["type"] in {"source_table", "issued_form", "table"}]
+            if title and candidates:
+                windows.setdefault(title, []).append((key, candidates))
+    return windows
+
+
+def _response_form_source_groups(loaded_knowledge, windows):
+    """Pair a source-page heading with the corresponding authored section."""
+    in_format = {}
+    previously_matched = {}
+    for source_id, page, text in loaded_knowledge.tender_pages():
+        lines = [line.strip() for line in _norm(text).splitlines() if line.strip()][:7]
+        section_index = next((index + 1 for index, line in enumerate(lines[:3])
+                              if _RESPONSE_FORMAT_HEADING.fullmatch(_response_form_heading(line))), 0)
+        if section_index:
+            in_format[source_id] = True
+            previously_matched.pop(source_id, None)
+        elif any(_RESPONSE_PART.match(line) and _response_form_heading(line) not in windows for line in lines[:2]):
+            in_format[source_id] = False
+            previously_matched.pop(source_id, None)
+        if not in_format.get(source_id):
+            continue
+
+        title = next((item for line in lines[section_index:] if (item := _response_form_heading(line)) in windows), None)
+        if title is not None:
+            previously_matched[source_id] = title
+        elif any(re.match(r"^(?:续表|接上页|上页续|表续)", line) for line in lines[:2]):
+            title = previously_matched.get(source_id)
+        if title is not None and len(windows[title]) == 1:
+            key, blocks = windows[title][0]
+            yield source_id, page, key, blocks
+
+
+def _preserves_response_form(native, rendered):
+    expected, actual = native["rows"], rendered.get("rows", [])
+    if not actual or len(actual[0]) != len(expected[0]):
+        return False
+    if min(len(expected), len(expected[0])) == 1 and len(actual) != len(expected):
+        return False
+    if not {tuple(box) for box in native.get("merges", ())} <= {tuple(box) for box in rendered.get("merges", ())}:
+        return False
+    # Blank rows and serial numbers can be filled or extended. Fixed cell
+    # labels must stay in their original column and relative row order.
+    remaining = iter(actual)
+    for row in expected:
+        labels = [(index, text) for index, item in enumerate(row)
+                  if (text := _response_form_label(item)) and not text.isdigit()]
+        if labels and not any(all(index < len(candidate) and text in _response_form_label(candidate[index])
+                                  for index, text in labels) for candidate in remaining):
+            return False
+    return True
+
+
+def _check_native_response_forms(loaded_knowledge, docs, findings):
+    read_grids = getattr(loaded_knowledge, "_page_grids", None)
+    if not callable(read_grids):
+        return
+    windows = _response_form_windows(docs)
+    if not windows:
+        return
+    main = (getattr(loaded_knowledge, "pdf_row", None) or {}).get("source_id")
+    consumed = set()
+    for source_id, page, key, blocks in _response_form_source_groups(loaded_knowledge, windows):
+        raw = [draft for draft in blocks if draft["type"] == "table"]
+        if not raw:
+            continue
+        for number, native in enumerate(read_grids(page, source_id), 1):
+            if any(item["type"] == "source_table" and item.get("source_id", main) == source_id
+                   and item.get("page") == page and item.get("table") == number for item in blocks):
+                continue
+            issued = [item for block in blocks if block["type"] == "issued_form"
+                      for item in getattr(loaded_knowledge, "docx_blocks", {}).get(block.get("source_id"), ())
+                      if item["type"] == "table"]
+            match = next((table for table in [*raw, *issued]
+                          if id(table) not in consumed and _preserves_response_form(native, table)), None)
+            if match is not None:
+                consumed.add(id(match))
+                continue
+            rows, columns = len(native["rows"]), len(native["rows"][0])
+            geometry = f"{rows}×{columns}"
+            shapes = [f"{len(table['rows'])}×{len(table['rows'][0])}"
+                      for table in raw if table.get("rows") and table["rows"][0]]
+            shape_summary = "、".join(shapes[:5]) + (f"等 {len(shapes)} 张" if len(shapes) > 5 else "")
+            location = f"tender:page:{page}:table:{number}" if source_id == main else f"tender:{source_id}:page:{page}:table:{number}"
+            origin = "招标原件" if source_id == main else "招标附件"
+            findings.append({
+                "doc": "bid", "key": key, "location": location, "rule": "native_response_form_replaced",
+                "severity": "mandatory_submission",
+                "issue": f"{origin}物理第 {page} 页表 {number} 为 {geometry} 的原生响应表，本稿手写表（{shape_summary or '空表'}）未保留原件列次、关键表头或粘贴框布局。",
+                "action": f"请用 source_table 复用物理第 {page} 页表 {number}，按 fillable_slots 只填原件允许的槽位；官方随附同一表式时可使用 issued_form。",
+            })
 
 
 def _canonical_amount(raw_num: str, unit: str | None) -> str | None:
@@ -1372,7 +1573,9 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
             "action": "请检查冻结来源清单、原件完整性及扫描页 OCR 记录后重新核验。",
         })
 
+    todo_counts = _check_todo_markers(docs, findings)
     _check_toc_and_bookmarks(docs, findings)
+    _check_native_response_forms(loaded_knowledge, docs, findings)
     _check_performance_sequence(docs, findings)
     _check_performance_attachment_order(docs, loaded_knowledge, findings)
     _check_template_parentheses(docs, findings)
@@ -1397,6 +1600,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
         "passed": not deduped,
         "version": GUARDRAIL_VERSION,
         "mode": "semi_finished",
+        "todo_marker_counts": todo_counts,
         "costs": {
             "new_requests": 0,
             "new_known_estimated_usd_peak_upper": "0",

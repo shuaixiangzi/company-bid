@@ -111,6 +111,9 @@ def test_offline_uses_the_live_publish_path_with_distinct_frozen_attachments(tmp
     stats = result["semi_finished_summary"]
     assert stats["priority_counts"] == dict.fromkeys(("P0", "P1", "P2", "P3"), 1) | {"P2": 2}
     assert stats["guardrail_status"] == "passed"
+    original = sha256(engine.store.read_bytes(result["files"]["bid_docx"])).hexdigest()
+    assert stats["bid_delivery"] == {"status": "offline_original", "source_sha256": original,
+                                     "delivered_sha256": original}
     assert stats["provider_calls"] == stats["ocr_calls"] == stats["claim_review_calls"] == stats["estimated_cost_usd"] == 0
     assert stats["unread_supplement_count"] == 1
     bid = Document(BytesIO(engine.store.read_bytes(result["files"]["bid_docx"])))
@@ -291,3 +294,57 @@ def test_standalone_budgeted_sdk_authenticates_settlement_without_forwarding_cre
         with pytest.raises(RuntimeError, match="could not be authenticated"):
             sdk["verify_platform_settlement"](args, tmp_path, env)
     assert json.loads((tmp_path / "settlement.private.json").read_bytes()) == summary
+
+
+@pytest.mark.parametrize("outcome", ["refreshed", "unavailable", "invalid", "changed"])
+def test_official_release_delivers_certified_bid_with_explicit_fallback(tmp_path, monkeypatch, outcome):
+    def json_file(path, value):
+        raw = json.dumps(value, ensure_ascii=False).encode()
+        path.write_bytes(raw)
+        return sha256(raw).hexdigest()
+
+    binding = {"schema": runner._SCHEMA, "manifest_sha256": "9" * 64}
+    version = runner.digest(binding)
+    release = tmp_path / "releases" / version
+    release.mkdir(parents=True)
+    reviews = tmp_path / "claim-receipts"
+    reviews.mkdir()
+    review = reviews / "review.json"
+    review_id = json_file(review, {"binding": binding, "review": {"passed": True}})
+    review.rename(reviews / (review_id + ".json"))
+    files = {}
+    for key, (_, name) in runner._DOCUMENTS.items():
+        (release / name).write_bytes(key.encode())
+        files[name] = sha256(key.encode()).hexdigest()
+    receipt = release / "receipt.json"
+    json_file(receipt, {"version": version, "binding": binding, "files": files, "claim_review_id": review_id})
+    result = {"content": [{"type": "text", "text": receipt.read_text("utf-8")}], "isError": False}
+    json_file(tmp_path / "tool-events.private.jsonl", {"tool": "draft_publish", "ok": True,
+              "result_sha256": sha256(json.dumps(result, ensure_ascii=False).encode()).hexdigest()})
+    preview = runner._harness_module("preview")
+    original = files["投标文件.docx"]
+    refreshed = tmp_path / "refreshed.docx"
+    refreshed.write_bytes(b"certified editable Word")
+    refreshed_hash = sha256(refreshed.read_bytes()).hexdigest()
+
+    def certify(root, selected):
+        assert root == tmp_path and selected == version
+        if outcome == "unavailable":
+            raise preview.WpsUnavailable()
+        if outcome == "invalid":
+            raise preview.PreviewError()
+        return refreshed, {"status": "refreshed", "source_sha256": original,
+                           "refreshed_sha256": refreshed_hash if outcome == "refreshed" else "0" * 64}
+
+    monkeypatch.setattr(preview, "certify_delivery", certify)
+    if outcome in {"changed", "invalid"}:
+        with pytest.raises(ProviderFailure, match="SEMI_FINISHED_REFRESH_INVALID"):
+            runner._official_release(tmp_path, binding["manifest_sha256"], backend="deepseek")
+        return
+    selected, docs, metadata = runner._official_release(tmp_path, binding["manifest_sha256"], backend="deepseek")
+    assert selected == version and docs["issues_docx"] == b"issues_docx"
+    assert metadata["source_sha256"] == original
+    if outcome == "refreshed":
+        assert docs["bid_docx"] == refreshed.read_bytes() and metadata["delivered_sha256"] == refreshed_hash
+    else:
+        assert docs["bid_docx"] == b"bid_docx" and metadata["status"] == "wps_unavailable_original"

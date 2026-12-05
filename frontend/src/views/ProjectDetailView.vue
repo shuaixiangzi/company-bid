@@ -37,6 +37,8 @@ const uploadingPurpose = ref<InputPurpose | null>(null);
 const draggingPurpose = ref<InputPurpose | null>(null);
 const uploadError = ref('');
 const deletingInput = ref(false);
+const showDeleteModal = ref(false);
+const deletingProject = ref(false);
 
 // Start run selection
 const selectedTenderId = ref<string>('');
@@ -108,6 +110,14 @@ const canStartRun = computed(
 const sortedRuns = computed(() =>
   [...runs.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
 );
+const hasActiveRun = computed(() =>
+  project.value?.has_active_run || runs.value.some((run) => ['queued', 'running', 'retry_wait'].includes(run.status)),
+);
+const deleteBlockedReason = computed(() => {
+  if (project.value?.has_published_release) return '已有正式出稿版本，需保留归档不可删除';
+  if (hasActiveRun.value) return '有任务正在制作中，请先取消制作或等待完成后再删除';
+  return '';
+});
 const modelResponseOrigins = computed(() => sortedRuns.value.filter(
   (run) => run.pipeline !== 'semi_finished_agent' && run.platform_budget !== null &&
     run.cursor >= 2 && ['succeeded', 'failed', 'paused_debug'].includes(run.status),
@@ -251,6 +261,24 @@ async function handleStartRun() {
   }
 }
 
+async function confirmDeleteProject() {
+  if (!project.value || !isOwner.value || deleteBlockedReason.value) return;
+  deletingProject.value = true;
+  try {
+    const name = project.value.name;
+    await api.deleteProject(project.value.project_id, project.value.revision);
+    showDeleteModal.value = false;
+    toast.success('项目已删除', `「${name}」已从项目列表移除。`);
+    await router.push('/projects');
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) showDeleteModal.value = false;
+    toast.error('删除项目失败', err instanceof ApiError ? err.message : '请稍后重试。');
+    await loadWorkspace();
+  } finally {
+    deletingProject.value = false;
+  }
+}
+
 onMounted(loadWorkspace);
 </script>
 
@@ -282,6 +310,18 @@ onMounted(loadWorkspace);
           <Icon name="diff" :size="15" />
           <span>对比最近两版</span>
         </RouterLink>
+        <button
+          v-if="isOwner && project"
+          type="button"
+          class="btn btn-danger-outline"
+          :disabled="inputActionsDisabled || deletingProject || Boolean(deleteBlockedReason)"
+          :title="deleteBlockedReason || '删除项目'"
+          :aria-label="deleteBlockedReason || '删除项目'"
+          @click="showDeleteModal = true"
+        >
+          <Icon name="trash" :size="15" />
+          <span>删除项目</span>
+        </button>
       </div>
     </div>
 
@@ -686,6 +726,49 @@ onMounted(loadWorkspace);
         </div>
       </div>
     </template>
+
+    <div v-if="showDeleteModal && project" class="modal-backdrop" @click.self="!deletingProject && (showDeleteModal = false)">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="card-title">删除项目</h3>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="deletingProject"
+            @click="showDeleteModal = false"
+          >
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+        <div class="modal-body stack-sm">
+          <div style="font-weight: 600; color: var(--ink-primary)">
+            确定要删除项目「{{ project.name }}」吗？
+          </div>
+          <div class="muted" style="font-size: 13px; line-height: 1.6">
+            删除后该项目将从工作台隐藏不再展示；历史上传文件、制作记录与费用台账会在后台安全归档保留，不会影响公司公共档案库。
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="deletingProject"
+            @click="showDeleteModal = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            :disabled="deletingProject"
+            @click="confirmDeleteProject"
+          >
+            <span v-if="deletingProject" class="spinner" />
+            <span>{{ deletingProject ? '删除中…' : '确认删除' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 

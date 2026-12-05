@@ -32,8 +32,22 @@ const renamingProject = ref<ProjectSummary | null>(null);
 const renameValue = ref('');
 const savingRename = ref(false);
 
+// Soft-delete modal
+const deletingProject = ref<ProjectSummary | null>(null);
+const submittingDelete = ref(false);
+
 function isMine(project: ProjectSummary): boolean {
   return project.owner_user_id === user.value?.user_id;
+}
+
+function hasActiveRun(project: ProjectSummary): boolean {
+  return project.has_active_run ?? ['queued', 'running', 'retry_wait'].includes(project.latest_run_status || '');
+}
+
+function deleteBlockedReason(project: ProjectSummary): string {
+  if (project.has_published_release) return '已有正式出稿版本，需保留归档不可删除';
+  if (hasActiveRun(project)) return '有任务正在制作中，请先取消制作或等待完成后再删除';
+  return '';
 }
 
 const scopedProjects = computed(() =>
@@ -137,16 +151,26 @@ async function handleRename() {
   }
 }
 
-async function handleDelete(project: ProjectSummary) {
-  if (!window.confirm(`确定删除空项目「${project.name}」吗？（已有上传文件或历史版本的项目不可删除）`)) {
-    return;
-  }
+function openDelete(project: ProjectSummary) {
+  if (!isMine(project) || deleteBlockedReason(project)) return;
+  deletingProject.value = project;
+}
+
+async function confirmDelete() {
+  const target = deletingProject.value;
+  if (!target) return;
+  submittingDelete.value = true;
   try {
-    await api.deleteProject(project.project_id, project.revision);
-    toast.success('空项目已删除');
+    await api.deleteProject(target.project_id, target.revision);
+    deletingProject.value = null;
+    toast.success('项目已删除', `「${target.name}」已从项目列表移除。`);
     await loadProjects();
   } catch (err) {
-    toast.error('无法删除该项目', err instanceof ApiError ? err.message : '已有输入或运行历史的项目须保留追溯。');
+    if (err instanceof ApiError && err.status === 409) deletingProject.value = null;
+    toast.error('删除项目失败', err instanceof ApiError ? err.message : '请稍后重试。');
+    await loadProjects();
+  } finally {
+    submittingDelete.value = false;
   }
 }
 
@@ -397,11 +421,13 @@ onMounted(loadProjects);
                     <Icon name="edit" :size="14" />
                   </button>
                   <button
-                    v-if="isMine(item) && !item.latest_run_id"
+                    v-if="isMine(item)"
                     type="button"
                     class="btn btn-ghost btn-sm"
-                    title="删除空项目"
-                    @click="handleDelete(item)"
+                    :disabled="Boolean(deleteBlockedReason(item))"
+                    :title="deleteBlockedReason(item) || '删除项目'"
+                    :aria-label="deleteBlockedReason(item) || '删除项目'"
+                    @click="openDelete(item)"
                   >
                     <Icon name="trash" :size="14" />
                   </button>
@@ -472,6 +498,50 @@ onMounted(loadProjects);
             </button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <!-- Delete Confirmation Modal -->
+    <div v-if="deletingProject" class="modal-backdrop" @click.self="!submittingDelete && (deletingProject = null)">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="card-title">删除项目</h3>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="submittingDelete"
+            @click="deletingProject = null"
+          >
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+        <div class="modal-body stack-sm">
+          <div style="font-weight: 600; color: var(--ink-primary)">
+            确定要删除项目「{{ deletingProject.name }}」吗？
+          </div>
+          <div class="muted" style="font-size: 13px; line-height: 1.6">
+            删除后该项目将从工作台隐藏不再展示；历史上传文件、制作记录与费用台账会在后台安全归档保留，不会影响公司公共档案库。
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="submittingDelete"
+            @click="deletingProject = null"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            :disabled="submittingDelete"
+            @click="confirmDelete"
+          >
+            <span v-if="submittingDelete" class="spinner" />
+            <span>{{ submittingDelete ? '删除中…' : '确认删除' }}</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>

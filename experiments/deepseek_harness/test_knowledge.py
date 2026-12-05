@@ -94,6 +94,13 @@ def test_original_pdf_and_official_word(corpus):
     assert [item["page"] for item in hits["items"]] == [1]
     native, _ = result("bid_tender_page", page=1)
     assert native["text_source"] == "native" and "Contract Conditions" in native["native"]["text"]
+    assert native["native_tables"] == [{"table": 1, "row_count": 2, "column_count": 2, "merges_count": 0}]
+    table, _ = result("bid_tender_page", page=1, view="table", rows_offset=1, limit=1)
+    assert table["row_heights_cm"] == pytest.approx([50 * 2.54 / 72] * 2, abs=.001)
+    assert table["fillable_slots"] == [
+        {"cell": [1, 0], "range": [1, 0, 1, 0], "left_label": "", "above_label": "Contract No."},
+        {"cell": [1, 1], "range": [1, 1, 1, 1], "left_label": "", "above_label": "Date"},
+    ]
     assert knowledge.tender_table(1, 1)["rows"][0] == ["Contract No.", "Date"]
     official, _ = result("bid_tender_docx", block=2)
     assert official["rows"][0] == ["Fee", ""]
@@ -227,12 +234,12 @@ def test_certified_tender_ocr_feeds_search_page_and_fixed_amount_guardrail(corpu
     assert image["page"] == page and blocks[0]["mimeType"] == "image/jpeg"
 
     docs = {"bid": [("toc", [{"type": "toc"}]), ("quote", [{"type": "p", "text": "待报价"}])],
-            "issues": [("todo", [{"type": "p", "text": "P1：填报单价。"}])]}
+            "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}, {"type": "p", "text": "P1：填报单价。"}])]}
     blocked = guardrail.verify_semi_finished(manifest_path, docs, root, "测试")
     finding, = [item for item in blocked["findings"] if item["rule"] == "missing_mandatory_fixed_amount"]
     assert finding["location"] == ("tender:page:2" if primary else "tender:T2:page:1")
     assert finding["matched"] == "34,608元"
-    docs["issues"][0][1][0]["text"] = "P0：固定暂估价 34608 元"
+    docs["issues"][0][1][1]["text"] = "P0：固定暂估价 34608 元"
     cleared = guardrail.verify_semi_finished(manifest_path, docs, root, "测试")
     assert cleared["passed"]
 
@@ -323,3 +330,35 @@ def test_freeze_blind_admits_pure_scan_only_with_bound_transcript(corpus, monkey
     monkeypatch.setenv("DSH_BID_MANIFEST", str(out / "manifest.private.local.json"))
     transcribed, _ = result("bid_tender_page", page=1)
     assert transcribed["ocr_transcription"]["text"] == _SCAN_AMOUNT_TEXT
+
+
+@pytest.mark.parametrize(("rows", "cols", "height", "expected_cm"), [
+    (1, 2, 420, 14.0), (2, 1, 8, 0.4), (1, 1, 10, None),
+])
+def test_native_one_dimensional_grid(rows, cols, height, expected_cm):
+    pdf = io.BytesIO()
+    canvas = Canvas(pdf, pagesize=(300, 800))
+    for col in range(cols + 1):
+        canvas.line(20 + 70 * col, 20, 20 + 70 * col, 20 + height * rows)
+    for row in range(rows + 1):
+        canvas.line(20, 20 + height * row, 20 + 70 * cols, 20 + height * row)
+    canvas.showPage()
+    canvas.save()
+    import pdfplumber
+
+    with pdfplumber.open(io.BytesIO(pdf.getvalue())) as document:
+        page = document.pages[0]
+        if expected_cm is None:
+            assert page.find_tables() == []
+        else:
+            candidate, = page.find_tables()
+            grid = knowledge._pdf_grid(page, candidate)
+            assert grid["rows"] == [[""] * cols for _ in range(rows)]
+            assert grid["row_heights_cm"] == [expected_cm] * rows
+
+
+def test_fillable_slots_exclude_merge_interiors_and_read_neighbor_owner():
+    grid = {"rows": [["负责岗位", "人员姓名", ""], ["", "", ""], ["", "", ""]],
+            "merges": [[0, 0, 2, 0], [0, 1, 0, 2], [1, 1, 2, 2]]}
+    assert knowledge._fillable_slots(grid, 1, 2) == [
+        {"cell": [1, 1], "range": [1, 1, 2, 2], "left_label": "负责岗位", "above_label": "人员姓名"}]

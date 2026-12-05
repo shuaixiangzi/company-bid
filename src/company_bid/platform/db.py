@@ -32,10 +32,14 @@ _PROJECT = """
     SELECT p.*, CASE WHEN latest.run_id IS NOT NULL THEN 'with_runs' ELSE 'without_runs' END AS status,
            latest.run_id AS latest_run_id, latest.status AS latest_run_status,
            latest.pipeline AS latest_run_pipeline, published.run_id AS latest_published_run_id,
-           published.run_id IS NOT NULL AS has_published_release
+           published.run_id IS NOT NULL AS has_published_release,
+           EXISTS (SELECT 1 FROM jobs j WHERE j.project_id = p.project_id
+                   AND j.status IN ('queued', 'running', 'retry_wait')) AS has_active_run,
+           GREATEST(p.updated_at, COALESCE(latest.updated_at, p.updated_at),
+                    COALESCE(latest_input.created_at, p.updated_at)) AS last_active_at
     FROM projects p
     LEFT JOIN LATERAL (
-        SELECT r.run_id, j.status, r.pipeline
+        SELECT r.run_id, j.status, r.pipeline, j.updated_at
         FROM generation_runs r JOIN jobs j USING (project_id, run_id)
         WHERE r.project_id = p.project_id
         ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1
@@ -47,6 +51,9 @@ _PROJECT = """
           AND EXISTS (SELECT 1 FROM run_results d WHERE d.run_id = r.run_id AND d.role = 'bid_docx')
         ORDER BY j.updated_at DESC, r.run_id DESC LIMIT 1
     ) published ON true
+    LEFT JOIN LATERAL (
+        SELECT max(i.created_at) AS created_at FROM project_inputs i WHERE i.project_id = p.project_id
+    ) latest_input ON true
 """
 _RUN = """
     SELECT r.run_id, r.project_id, r.parent_run_id, r.fork_from_node, r.config_hash,
@@ -87,6 +94,12 @@ class NotFound(RuntimeError):
 
 class Conflict(RuntimeError):
     pass
+
+
+class ProjectDeleteConflict(Conflict):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class LeaseLost(RuntimeError):
@@ -303,7 +316,7 @@ class Database:
         # Worker transactions acquire when inserting project-scoped artifacts.
         suffix = " FOR NO KEY UPDATE OF p" if write else ""
         query = "SELECT p.* FROM projects p" if write else _PROJECT
-        row = connection.execute(query + " WHERE p.project_id = %s AND (p.owner_user_id = %s OR %s)" + suffix,
+        row = connection.execute(query + " WHERE p.project_id = %s AND p.deleted_at IS NULL AND (p.owner_user_id = %s OR %s)" + suffix,
                                  (project_id, actor_id, superadmin and not write)).fetchone()
         if row is None:
             raise NotFound("Resource unavailable.")
@@ -323,12 +336,14 @@ class Database:
             return {
                 **row, "status": "without_runs", "latest_run_id": None, "latest_run_status": None,
                 "latest_run_pipeline": None, "latest_published_run_id": None, "has_published_release": False,
+                "has_active_run": False,
             }
 
     def list_projects(self, actor_id):
         with self._transaction() as connection:
             actor = self._actor(connection, actor_id)
-            return connection.execute(_PROJECT + " WHERE (p.owner_user_id = %s OR %s) ORDER BY p.created_at, p.project_id",
+            return connection.execute(_PROJECT + " WHERE p.deleted_at IS NULL AND (p.owner_user_id = %s OR %s)"
+                                      " ORDER BY last_active_at DESC, p.created_at DESC, p.project_id DESC",
                                       (actor_id, actor["role"] == "superadmin")).fetchall()
 
     def get_project(self, actor_id, project_id):
@@ -348,12 +363,19 @@ class Database:
         with self._transaction() as connection:
             project = self._project(connection, actor_id, project_id, write=True)
             _revision(project["revision"], expected_revision)
-            row = connection.execute("""DELETE FROM projects p WHERE project_id = %s
-                AND NOT EXISTS (SELECT 1 FROM generation_runs r WHERE r.project_id = p.project_id)
-                AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.project_id = p.project_id) RETURNING project_id""",
-                                     (project_id,)).fetchone()
+            # Use one snapshot for both checks: a Worker may finish an active
+            # job while deletion holds the project lock against new commands.
+            summary = connection.execute(_PROJECT + " WHERE p.project_id = %s", (project_id,)).fetchone()
+            if summary["has_published_release"]:
+                raise ProjectDeleteConflict("project_has_published_release", "该项目已有正式出稿版本，需保留归档，不可删除。")
+            if summary["has_active_run"]:
+                raise ProjectDeleteConflict("project_has_active_run", "该项目当前有正在制作中的任务，请先取消制作或等待完成后再删除。")
+            row = connection.execute("""UPDATE projects
+                SET deleted_at = clock_timestamp(), deleted_by = %s, revision = revision + 1, updated_at = clock_timestamp()
+                WHERE project_id = %s AND deleted_at IS NULL RETURNING project_id""",
+                                     (actor_id, project_id)).fetchone()
             if row is None:
-                raise Conflict("The project has retained inputs or run history.")
+                raise NotFound("Resource unavailable.")
             self._audit(connection, "project.deleted", actor_id=actor_id, project_id=project_id)
 
     @staticmethod

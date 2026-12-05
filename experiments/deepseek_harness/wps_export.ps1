@@ -4,8 +4,8 @@ $ErrorActionPreference = 'Stop'
 $scratch = $null
 $doc = $null
 $app = $null
-$ownsSettings = $false
 $ownsProcess = $false
+$documentClosed = $false
 $locked = $false
 $mutex = [Threading.Mutex]::new($false, 'Local\CompanyBidDeepSeekWpsPreview')
 $stage = 'wait_for_preview_slot'
@@ -30,19 +30,24 @@ try {
     $stage = 'connect_to_wps'
     $existingProcessIds = @(Get-Process -Name wps -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     $app = New-Object -ComObject KWPS.Application
-    if ($app.Documents.Count -ne 0) { throw 'WPS_INSTANCE_BUSY' }
-    $wasVisible = $app.Visible
-    $alerts = $app.DisplayAlerts
-    $ownsSettings = $true
-    $app.Visible = $false
-    $app.DisplayAlerts = 0
+    $canOwnProcess = $existingProcessIds.Count -eq 0 -and $app.Documents.Count -eq 0
 
-    $stage = 'open_read_only'
-    $doc = $app.Documents.Open($inputPath, $false, $true)
-    if (-not $doc.ReadOnly) { throw 'WPS did not open the source read-only' }
     try {
-        if (-not ('BidPreviewWindow' -as [type])) {
-            Add-Type @'
+        $stage = 'open_read_only'
+        $missing = [Type]::Missing
+        try {
+            # Visible is the twelfth Open argument. Do not change application-wide settings.
+            $doc = $app.Documents.Open($inputPath, $false, $true, $false, $missing, $missing,
+                                       $missing, $missing, $missing, $missing, $missing, $false)
+        } catch {
+            if ($null -ne $doc) { throw }
+            $doc = $app.Documents.Open($inputPath, $false, $true, $false)
+        }
+        if (-not $doc.ReadOnly) { throw 'WPS did not open the source read-only' }
+        if ($canOwnProcess) {
+            try {
+                if (-not ('BidPreviewWindow' -as [type])) {
+                    Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class BidPreviewWindow {
@@ -50,37 +55,44 @@ public static class BidPreviewWindow {
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 }
 '@
+                }
+                [uint32]$windowProcessId = 0
+                $handle = [IntPtr]::new([long]$doc.ActiveWindow.Hwnd)
+                [BidPreviewWindow]::GetWindowThreadProcessId($handle, [ref]$windowProcessId) | Out-Null
+                $owner = Get-Process -Id $windowProcessId -ErrorAction SilentlyContinue
+                $ownsProcess = $owner.ProcessName -eq 'wps' -and $windowProcessId -notin $existingProcessIds
+            } catch {}
         }
-        [uint32]$windowProcessId = 0
-        $handle = [IntPtr]::new([int]$app.ActiveWindow.Hwnd)
-        [BidPreviewWindow]::GetWindowThreadProcessId($handle, [ref]$windowProcessId) | Out-Null
-        $owner = Get-Process -Id $windowProcessId -ErrorAction SilentlyContinue
-        $ownsProcess = $owner.ProcessName -eq 'wps' -and $windowProcessId -notin $existingProcessIds
-    } catch {}
-    $stage = 'update_fields'
-    $doc.Fields.Update() | Out-Null
-    $doc.Repaginate()
-    foreach ($toc in $doc.TablesOfContents) { $toc.Update() }
-    $doc.Repaginate()
-    $pages = $doc.ComputeStatistics(2)
+        $stage = 'update_fields'
+        foreach ($toc in $doc.TablesOfContents) { $toc.Update() }
+        $doc.Repaginate()
+        $doc.Fields.Update() | Out-Null
+        $doc.Repaginate()
+        $pages = $doc.ComputeStatistics(2)
 
-    $stage = 'export_pdf'
-    [int]$pdfFormat = 17
-    $method = 'ExportAsFixedFormat'
-    try { $doc.ExportAsFixedFormat([ref]$pdfPath, [ref]$pdfFormat) }
-    catch { $fixedFormatError = $_.Exception.Message }
-    if (-not [IO.File]::Exists($pdfPath) -or ([IO.FileInfo]$pdfPath).Length -eq 0) {
-        $method = 'SaveAs2 PDF'
-        try { $doc.SaveAs2([ref]$pdfPath, [ref]$pdfFormat) }
-        catch { throw "Native PDF export failed. ExportAsFixedFormat: $fixedFormatError. SaveAs2: $($_.Exception.Message)" }
+        $stage = 'export_pdf'
+        [int]$pdfFormat = 17
+        $method = 'ExportAsFixedFormat'
+        try { $doc.ExportAsFixedFormat([ref]$pdfPath, [ref]$pdfFormat) }
+        catch { $fixedFormatError = $_.Exception.Message }
+        if (-not [IO.File]::Exists($pdfPath) -or ([IO.FileInfo]$pdfPath).Length -eq 0) {
+            $method = 'SaveAs2 PDF'
+            try { $doc.SaveAs2([ref]$pdfPath, [ref]$pdfFormat) }
+            catch { throw "Native PDF export failed. ExportAsFixedFormat: $fixedFormatError. SaveAs2: $($_.Exception.Message)" }
+        }
+        if (-not [IO.File]::Exists($pdfPath) -or ([IO.FileInfo]$pdfPath).Length -eq 0) { throw 'WPS did not write a PDF' }
+
+        $stage = 'save_refreshed_copy'
+        $doc.SaveAs2([ref]$copyPath)
+        $stage = 'close_without_saving'
+    } finally {
+        if ($doc) {
+            $doc.Close(0)
+            $documentClosed = $true
+            $doc = $null
+        }
     }
-    if (-not [IO.File]::Exists($pdfPath) -or ([IO.FileInfo]$pdfPath).Length -eq 0) { throw 'WPS did not write a PDF' }
 
-    $stage = 'save_refreshed_copy'
-    $doc.SaveAs2([ref]$copyPath)
-    $stage = 'close_without_saving'
-    $doc.Close(0)
-    $doc = $null
     if ((Get-FileHash -LiteralPath $inputPath).Hash.ToLowerInvariant() -ne $sourceHash) {
         throw 'WPS source changed during export'
     }
@@ -94,17 +106,16 @@ public static class BidPreviewWindow {
         pageCount = $pages
         method = $method
         source_sha256 = $sourceHash
-        document_closed_without_saving = $true
+        document_closed_without_saving = $documentClosed
+        refresh_order = 'toc-repaginate-fields-repaginate'
     } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $Folder 'engine.json')
 } catch {
     throw "WPS stage ${stage}: $($_.Exception.Message)"
 } finally {
     if ($doc) { try { $doc.Close(0) } catch {} }
-    if ($ownsSettings) {
-        try { $app.DisplayAlerts = $alerts } catch {}
-        try { $app.Visible = $wasVisible } catch {}
+    if ($ownsProcess) {
         try {
-            if ($ownsProcess -and -not $wasVisible -and $app.Documents.Count -eq 0 -and $app.Windows.Count -eq 0) {
+            if ($app.Documents.Count -eq 0 -and $app.Windows.Count -eq 0) {
                 $app.Quit()
             }
         } catch {}

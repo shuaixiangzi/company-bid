@@ -6,12 +6,16 @@ from pathlib import Path
 import pytest
 from docx import Document
 from docx.enum.section import WD_ORIENT
+from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_ROW_HEIGHT_RULE
+from docx.enum.text import WD_COLOR_INDEX
 from docx.oxml.ns import qn
+from docx.shared import RGBColor
 from PIL import Image
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import draft
+import preview
 
 
 def write(doc,key,blocks,order=1,**extra):
@@ -195,8 +199,88 @@ def test_editable_id_paste_grid_has_a_minimum_height_and_no_forced_header(tmp_pa
 
 
 @pytest.mark.parametrize("kind,value", [("table", 0.2), ("table", 6.1), ("table", True), ("table", "4"),
-                                        ("table", float("nan")), ("p", 3), ("source_table", 3)])
+                                        ("table", float("nan")), ("p", 3), ("source_table", 6.1)])
 def test_minimum_row_height_rejects_unsupported_values(kind, value):
     block = {"type": kind, "min_row_height_cm": value, "rows": [[""]], "text": "说明", "page": 1, "table": 1}
     with pytest.raises(ValueError, match="min_row_height_cm"):
         draft._check_block(block)
+
+
+@pytest.mark.parametrize("override,expected", [(None, [5.6, 2.3]), (3.5, [3.5, 3.5])])
+def test_source_table_inherits_physical_row_heights(tmp_path, monkeypatch, override, expected):
+    import knowledge
+
+    grid = {"rows": [["", ""], ["签章", ""]], "widths": [160, 160], "merges": [],
+            "row_heights_cm": [5.6, 2.3]}
+    monkeypatch.setattr(knowledge, "tender_table", lambda page, table: grid)
+    block = {"type": "source_table", "page": 1, "table": 1, "header_rows": 0}
+    if override is not None:
+        block["min_row_height_cm"] = override
+    draft._check_block(block)
+    path = tmp_path / "source-table.docx"
+    draft._render("bid", [("form", [block])], path, "证件证明")
+    [table] = Document(path).tables
+    assert [row.height_rule for row in table.rows] == [WD_ROW_HEIGHT_RULE.AT_LEAST] * 2
+    assert [round(row.height.cm, 2) for row in table.rows] == expected
+    assert not table._tbl.xpath(".//w:tblHeader")
+
+
+def test_internal_links_and_priority_markup_in_body_and_cells(tmp_path):
+    text = "查看 [[link:target|项目证明]]（第 [[page:target]] 页）【待办-P2：核签】。"
+    path = tmp_path / "linked.docx"
+    target = {"type": "heading", "text": "指定原件", "anchor": "target"}
+    draft._render("bid", [("cover", [{"type": "p", "text": "响应文件"}]),
+                          ("index", [{"type": "p", "text": text}, {"type": "table", "rows": [["字段", text]]}]),
+                          ("proof", [target])], path, "案例")
+    document = Document(path)
+    paragraph = next(p for p in document.paragraphs if p.text.startswith("查看"))
+    cell = document.tables[0].cell(0, 1).paragraphs[0]
+    for p in (paragraph, cell):
+        [link] = p.hyperlinks
+        assert link.fragment == "target" and link.text == "项目证明"
+        assert link.runs[0].underline and link.runs[0].font.color.rgb == RGBColor(0x05, 0x63, 0xC1)
+        assert list(draft._field_instructions(p._p)) == [" PAGEREF target \\h "]
+        marker = next(run for run in p.runs if run.text == "【待办-P2：核签】")
+        assert marker.bold and marker.font.highlight_color == WD_COLOR_INDEX.YELLOW
+        assert marker.font.color.rgb == RGBColor(0xC0, 0x00, 0x00)
+        assert p.runs[0].font.highlight_color is None
+    with pytest.raises(ValueError, match="本件缺书签 missing"):
+        draft._render("bid", [("index", [{"type": "p", "text": "[[link:missing|无此凭证]]"}])], path, "案例")
+
+
+def test_word_refresh_state_requires_a_real_toc_and_clean_fields(tmp_path):
+    document = Document()
+    document.styles.add_style("TOC 1", WD_STYLE_TYPE.PARAGRAPH)
+    draft._field(document.add_paragraph(), 'TOC \\o "1-3"', placeholder="更新目录")
+    path = tmp_path / "toc.docx"
+    document.save(path)
+    assert preview._refresh_state(path) == {"toc_entry_count": 0, "docx_field_placeholders": True}
+    toc = document.paragraphs[0]
+    toc.runs[-2].text = "第一项\t3"
+    toc.style = "TOC 1"
+    document.save(path)
+    assert preview._refresh_state(path) == {"toc_entry_count": 1, "docx_field_placeholders": False}
+
+
+def test_certify_delivery_rejects_unexpanded_or_unreliable_results(tmp_path, monkeypatch):
+    version = "a" * 64
+    proof = tmp_path / "releases" / version / "wps" / "bid"
+    monkeypatch.setattr(preview, "_wps_available", lambda: False)
+    with pytest.raises(preview.WpsUnavailable):
+        preview.certify_delivery(tmp_path, version)
+    proof.mkdir(parents=True)
+    monkeypatch.setattr(preview, "ensure", lambda root, version, role: proof)
+    info = {"source_sha256": "original", "refreshed_sha256": "refresh", "pdf_sha256": "pdf",
+            "refresh_order": "toc-repaginate-fields-repaginate", "field_errors": [],
+            "docx_field_placeholders": False, "toc_entry_count": 3}
+    receipt = proof / "receipt.json"
+    for invalid in ({"toc_entry_count": 0}, {"field_errors": [{"page": 3}]}, {"docx_field_placeholders": True},
+                    {"refresh_order": "fields-first"}):
+        receipt.write_text(json.dumps(info | invalid), encoding="utf-8")
+        with pytest.raises(preview.PreviewError):
+            preview.certify_delivery(tmp_path, version)
+    receipt.write_text(json.dumps(info), encoding="utf-8")
+    path, metadata = preview.certify_delivery(tmp_path, version)
+    assert path == proof / "refreshed.docx"
+    assert metadata == {"status": "refreshed", "source_sha256": "original", "refreshed_sha256": "refresh",
+                        "pdf_sha256": "pdf", "toc_entry_count": 3, "field_errors": []}

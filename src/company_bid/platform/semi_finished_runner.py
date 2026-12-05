@@ -63,11 +63,15 @@ def harness_dir() -> Path:
     raise ProviderFailure("SEMI_FINISHED_HARNESS_UNAVAILABLE")
 
 
-def package_index_class():
+def _harness_module(name):
     package = harness_dir()
     if find_spec("deepseek_harness") is None:
         sys.path.append(str(package.parent))
-    return import_module("deepseek_harness.package_index").PackageIndex
+    return import_module("deepseek_harness." + name)
+
+
+def package_index_class():
+    return _harness_module("package_index").PackageIndex
 
 
 def archive_summary(manifest, cards=None) -> dict:
@@ -308,7 +312,24 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str):
     docs = {role: (release / public_name).read_bytes() for role, (_, public_name) in _DOCUMENTS.items()}
     if any(sha256(docs[role]).hexdigest() != receipt["files"][name] for role, (_, name) in _DOCUMENTS.items()):
         raise ProviderFailure("SEMI_FINISHED_RELEASE_INVALID")
-    return release.name, docs
+    original = receipt["files"][_DOCUMENTS["bid_docx"][1]]
+    delivery = {"status": "offline_original", "source_sha256": original, "delivered_sha256": original}
+    if backend == "deepseek":
+        preview = _harness_module("preview")
+        try:
+            refreshed, certificate = preview.certify_delivery(output, release.name)
+        except preview.WpsUnavailable:
+            delivery["status"] = "wps_unavailable_original"
+        except preview.PreviewError as exc:
+            raise ProviderFailure("SEMI_FINISHED_REFRESH_INVALID") from exc
+        else:
+            blob = refreshed.read_bytes()
+            delivered = sha256(blob).hexdigest()
+            if certificate["source_sha256"] != original or certificate["refreshed_sha256"] != delivered:
+                raise ProviderFailure("SEMI_FINISHED_REFRESH_INVALID")
+            docs["bid_docx"] = blob
+            delivery = {**certificate, "delivered_sha256": delivered}
+    return release.name, docs, delivery
 
 
 from .semi_finished_checklist import extract_priority_details, priority_counts
@@ -427,7 +448,7 @@ def run_semi_finished(ctx, data) -> dict:
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
             detail="AI 写作与轻护栏已完成，正在封装并原子发布两件不可变 Word…",
         )
-        version, docs = _official_release(output, manifest["sha256"], backend=backend)
+        version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend)
     except (OSError, ValueError, KeyError, TypeError):
         raise ProviderFailure("SEMI_FINISHED_INPUT_OR_RELEASE_INVALID") from None
     guard()
@@ -435,7 +456,7 @@ def run_semi_finished(ctx, data) -> dict:
         store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed",
         detail="两件正式 Word 已完成封装与哈希校验。",
     )
-    stats = {"backend": backend, "version": version, "guardrail_status": "passed",
+    stats = {"backend": backend, "version": version, "guardrail_status": "passed", "bid_delivery": delivery,
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
              "ocr_page_fee_estimate_cny": str(PAGE_PRICE_CNY * ocr["ocr_calls"]), "claim_review_calls": 0,
              "unread_supplement_count": len(_json(Path(manifest["path"]))["unread_supplements"]),
@@ -453,6 +474,7 @@ def _offline_draft(harness, manifest, output, title):
     sys.path.insert(0, harness)
     os.environ.update(DSH_BID_MANIFEST=manifest, DSH_BID_OUTPUT=output, DSH_BID_PUBLISH_MODE="semi_finished")
     import draft
+    import guardrail
     import knowledge
 
     sources = knowledge._knowledge()
@@ -477,7 +499,7 @@ def _offline_draft(harness, manifest, output, title):
           *[para(("项目补充文件：" if row.get("role") == "project_supplement" else "采购随附文件：") + row["title"])
             for key, row in sources.pdf_rows.items() if key != sources.pdf_row["source_id"]],
           para("项目名称：" + title),
-          para("投标人：" + company), para("投标报价：【待填】　大小写金额及分项合计须一致。")])
+          para("投标人：" + company), para("投标报价：【待办-P1：填写报价】　大小写金额及分项合计须一致。")])
     facts = [row for row in sources.facts if row["fact_id"] in {
         "profile-company_name", "profile-legal_representative", "profile-registered_address",
         "profile-unified_social_credit_code", "profile-established_date",
@@ -495,7 +517,7 @@ def _offline_draft(harness, manifest, output, title):
                     official.append({"type": "table", **{k: block[k] for k in ("rows", "widths", "merges")}})
     if len(official) > 1:
         write("bid", "forms", 5, official)
-    write("bid", "technical", 6, [heading("技术方案"), para("【待补】技术正文由项目经办另行完成。")])
+    write("bid", "technical", 6, [heading("技术方案"), para("【待办-P1：技术正文待编】")])
     if sources.authorizations:
         write("bid", "decisions", 7, [heading("本次经办决定"),
                                       *[para(row["statement"]) for row in sources.authorizations]])
@@ -507,6 +529,7 @@ def _offline_draft(harness, manifest, output, title):
     ]
     if sources.unread_supplements:
         issues[2][1].append("本次补充资料中有无法原生读取的文件，须经办确认或转交可编辑 PDF、DOCX。")
+    write("issues", "intro", 0, [para(guardrail.TODO_CLEAR_NOTICE)])
     for i, (label, rows) in enumerate(issues, 1):
         write("issues", "p" + str(i - 1), i, [heading(label),
               {"type": "table", "rows": [["序号", "经办事项"], *[[str(j), item] for j, item in enumerate(rows, 1)]]}])
