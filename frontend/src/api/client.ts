@@ -13,6 +13,7 @@ import type {
   DeliverableFile,
   InputPurpose,
   LibraryHealth,
+  MaterialCategory,
   MaterialDetail,
   MaterialStatus,
   MaterialSummary,
@@ -228,10 +229,11 @@ export const api = {
   getMaterial(materialId: string): Promise<MaterialDetail> {
     return request<MaterialDetail>(`/company/materials/${materialId}`);
   },
-  materialFileUrl(materialId: string, opts?: { version?: number; download?: boolean }): string {
+  materialFileUrl(materialId: string, opts?: { version?: number; download?: boolean; thumb?: boolean }): string {
     const params = new URLSearchParams();
     if (opts?.version) params.set('version', String(opts.version));
     if (opts?.download) params.set('download', '1');
+    if (opts?.thumb && !opts?.download) params.set('thumb', '1');
     const query = params.toString();
     return `/company/materials/${materialId}/file${query ? `?${query}` : ''}`;
   },
@@ -281,6 +283,19 @@ export const api = {
     },
   ): Promise<{ group_key: string; total_count: number; updated_count: number; personnel_status: Record<string, string> }> {
     return request(`/company/personnel-groups/${encodeURIComponent(groupKey)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  renameMaterialGroup(
+    groupKey: string,
+    payload: {
+      group_title: string;
+      category?: MaterialCategory | null;
+      source_note?: string | null;
+    },
+  ): Promise<{ group_key: string; group_title: string; total_count: number; updated_count: number }> {
+    return request(`/company/material-groups/${encodeURIComponent(groupKey)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });

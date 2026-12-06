@@ -14,8 +14,8 @@ from starlette.concurrency import run_in_threadpool
 
 from ..models import Sha256
 from ..provider import ProviderFailure
-from .library_m3 import (BatchMaterialStatusRequest, GroupKey, Library, MaterialPatch, MaterialWrite,
-                         PersonnelGroupStatusRequest, ProfileWrite)
+from .library_m3 import (BatchMaterialStatusRequest, GroupKey, Library, MaterialGroupRenameRequest,
+                         MaterialPatch, MaterialWrite, PersonnelGroupStatusRequest, ProfileWrite)
 from .uploads import FILE_TYPES, LibraryProblem, stream_upload
 
 
@@ -101,18 +101,32 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     ):
         return library.update_personnel_group_status(actor["user_id"], group_key, body)
 
+    @router.patch("/company/material-groups/{group_key}")
+    def rename_material_group(
+        group_key: GroupKey,
+        body: MaterialGroupRenameRequest,
+        actor: dict = Depends(current_user),
+    ):
+        return library.rename_material_group(actor["user_id"], group_key, body)
+
     @router.get("/company/materials/{material_id}/file")
     def material_file(
         material_id: OpaqueId,
         version: int | None = Query(default=None, ge=1, le=2**31 - 1),
         download: bool = Query(default=False),
+        thumb: bool = Query(default=False),
         actor: dict = Depends(current_user),
     ):
-        path, media_type, filename = library.get_material_file(actor["user_id"], material_id, version=version)
+        if thumb and not download:
+            path, media_type, filename = library.get_material_thumbnail(actor["user_id"], material_id, version=version)
+            cache_control = "private, max-age=86400"
+        else:
+            path, media_type, filename = library.get_material_file(actor["user_id"], material_id, version=version)
+            cache_control = "private, max-age=300"
         disposition = "attachment" if download else "inline"
         headers = {
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=300",
+            "Cache-Control": cache_control,
             "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(filename)}",
         }
         return FileResponse(path, media_type=media_type, headers=headers)

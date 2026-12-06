@@ -66,17 +66,27 @@ STRUCTURED_FACT_LABELS = {
     "client_name": "业主/采购单位",
     "contract_amount_wan": "合同金额（万元）",
     "signed_year": "签订年份",
+    "service_start_date": "实际服务起始",
+    "service_end_date": "实际服务结束",
+    "project_manager_name": "项目经理姓名",
     "service_scope": "服务范围/专业",
+    "has_contract_stamp": "含合同签章",
+    "has_invoice": "含发票",
     "has_award_notice": "含中标通知书",
     "has_acceptance": "含验收报告",
     "person_name": "人员姓名",
+    "birth_month": "出生年月",
     "role_title": "岗位/专业角色",
     "certificate_name": "证书名称",
+    "registered_major": "注册专业",
     "certificate_level": "资质/职称等级",
     "certificate_no": "证书编号",
+    "initial_issue_date": "首次发证日期",
     "issuing_authority": "发证机关",
     "scope_summary": "许可/资质范围",
     "social_security_period": "社保时段",
+    "has_labor_contract": "含劳动合同",
+    "has_social_security": "含社保证明",
     "employment_status": "在职状态",
     "dispatch_status": "当前可派状态",
     "current_project": "当前在建/占用项目",
@@ -117,7 +127,7 @@ _COMPANY_TIMEZONE = timezone(timedelta(hours=8))
 def _clean_structured_facts(raw: dict | None) -> dict[str, str | int | float | bool | list[str]]:
     if not raw:
         return {}
-    if not isinstance(raw, dict) or len(raw) > 20:
+    if not isinstance(raw, dict) or len(raw) > 32:
         raise ValueError("Invalid structured_facts payload.")
     cleaned: dict[str, str | int | float | bool | list[str]] = {}
     for key, value in raw.items():
@@ -307,6 +317,13 @@ class PersonnelGroupStatusRequest(BaseModel):
         self.current_project = clean_personnel_field("current_project", self.current_project)
         self.available_after = clean_personnel_field("available_after", self.available_after)
         return self
+
+
+class MaterialGroupRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    group_title: ShortText
+    category: MaterialCategory | None = None
+    source_note: SourceNote | None = None
 
 
 @dataclass(frozen=True)
@@ -502,6 +519,47 @@ class Library:
             row = self._material(connection, material_id, version)
             path = self._checked_path(row)
             return path, row["media_type"], row["filename"]
+
+    def get_material_thumbnail(self, actor_id, material_id, version=None, *, max_edge: int = 240):
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            row = self._material(connection, material_id, version)
+            path = self._checked_path(row)
+            fmt = str(row["format"] or "").lower()
+            sha = str(row["sha256"] or "")
+            media_type = row["media_type"]
+            filename = row["filename"]
+        if fmt not in {"png", "jpeg", "jpg"} or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            return path, media_type, filename
+        edge = max(64, min(480, int(max_edge)))
+        thumb_dir = self.store.root / "thumbs" / sha[:2]
+        thumb_path = thumb_dir / f"{sha}_{edge}.jpg"
+        if thumb_path.is_file():
+            return thumb_path, "image/jpeg", f"{Path(filename).stem}_thumb.jpg"
+        try:
+            from PIL import Image, ImageOps
+
+            thumb_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = thumb_dir / f".tmp-{uuid4().hex}.jpg"
+            try:
+                with Image.open(path) as img:
+                    img = ImageOps.exif_transpose(img)
+                    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                        rgba = img.convert("RGBA")
+                        canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+                        canvas.paste(rgba, mask=rgba.split()[3])
+                        img = canvas
+                    elif img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    img.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                    img.save(tmp_path, format="JPEG", quality=75)
+                os.replace(tmp_path, thumb_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            return thumb_path, "image/jpeg", f"{Path(filename).stem}_thumb.jpg"
+        except Exception:
+            return path, media_type, filename
 
     def library_health(self, actor_id):
         with self.db._transaction() as connection:
@@ -819,6 +877,53 @@ class Library:
                 "total_count": total,
                 "updated_count": updated,
                 "personnel_status": {key: val for key, val in p_vals.items() if val is not None},
+            }
+
+    def rename_material_group(self, actor_id, group_key: str, request: MaterialGroupRenameRequest):
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            sql = _MATERIALS + """
+            WHERE v.group_key = %s
+              AND (%s::text IS NULL OR v.category = %s)
+              AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+            ORDER BY v.material_id
+            """
+            peers = connection.execute(sql, (group_key, request.category, request.category)).fetchall()
+            if not peers:
+                raise NotFound("Material group not found.")
+            updated = 0
+            for peer in peers:
+                if peer["group_title"] == request.group_title and request.source_note is None:
+                    continue
+                values = {key: peer[key] for key in MaterialWrite.model_fields if key in peer}
+                values["group_title"] = request.group_title
+                values = MaterialWrite.model_validate(values)
+                version = peer["version"] + 1
+                provenance = dict(peer["source_metadata"])
+                if request.source_note is not None:
+                    provenance["note"] = request.source_note
+                self._insert_material(connection, actor_id, peer["material_id"], version, peer["artifact_id"], values,
+                                      peer["filename"], peer["format"], provenance)
+                if peer["ingest_status"] == "succeeded":
+                    connection.execute(
+                        """INSERT INTO material_ingest_jobs
+                           (ingest_id, material_id, material_version, requested_by, status, reader_version, trace_id,
+                            finished_at, reused_from_ingest_id, result_artifact_id)
+                           SELECT %s, material_id, %s, %s, status, reader_version, trace_id,
+                                  clock_timestamp(), ingest_id, result_artifact_id
+                           FROM material_ingest_jobs WHERE ingest_id = %s""",
+                        (uuid4().hex, version, actor_id, peer["ingest_id"]),
+                    )
+                updated += 1
+            if updated > 0:
+                self.db._audit(connection, "company.material_group_renamed", actor_id=actor_id)
+                _sync_archive_embeddings(connection, self)
+            return {
+                "group_key": group_key,
+                "group_title": request.group_title,
+                "total_count": len(peers),
+                "updated_count": updated,
             }
 
     def batch_update_status(self, actor_id, request: BatchMaterialStatusRequest):

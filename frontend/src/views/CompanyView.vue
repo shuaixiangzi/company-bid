@@ -13,7 +13,6 @@ import type {
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import {
-  INGEST_STATUS_META,
   MATERIAL_CATEGORIES,
   MATERIAL_STATUS_META,
   PERSONNEL_FACT_KEYS,
@@ -21,15 +20,20 @@ import {
   PROFILE_FIELD_LIST,
   STRUCTURED_FACT_SCHEMAS,
   categoryLabel,
-  formatBytes,
   formatStructuredFactPills,
-  shortHash,
   validityBadge,
 } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
 import CompanyMaterialDetailModal from '@/components/CompanyMaterialDetailModal.vue';
 import CompanyMaterialPreviewModal from '@/components/CompanyMaterialPreviewModal.vue';
-import { collectStructuredFacts, makeAutoGroupKey, materialDisplayFacts, parsePages, parseTags, resetFactsObject } from '@/utils/materialFields';
+import {
+  collectStructuredFacts,
+  makeAutoGroupKey,
+  materialDisplayFacts,
+  parsePages,
+  parseTags,
+  resetFactsObject,
+} from '@/utils/materialFields';
 import { type MaterialPreview, materialPreview } from '@/utils/materialPreview';
 
 const { isSuperadmin } = useAuth();
@@ -38,6 +42,7 @@ const toast = useToast();
 const activeTab = ref<'materials' | 'profile'>('materials');
 const loading = ref(true);
 const loadError = ref('');
+const showHealthDrawer = ref(false);
 
 // Company profile state
 const profile = ref<CompanyProfile>({ revision: 0, fields: {}, sources: {} });
@@ -52,20 +57,28 @@ const materials = ref<MaterialSummary[]>([]);
 const filterCategory = ref<string>('all');
 const filterStatus = ref<string>('all');
 const personnelFilters = reactive({ employment_status: 'all', dispatch_status: 'all' });
-const showPersonnelFilters = computed(() => ['all', 'personnel_social_security'].includes(filterCategory.value));
+const showPersonnelFilters = computed(() => filterCategory.value === 'personnel_social_security');
 const searchText = ref('');
 const viewMode = ref<'grouped' | 'table'>('grouped');
-const collapsedGroups = reactive<Record<string, boolean>>({});
+// Collapsed by default to keep initial scan calm and avoid eager full-library thumbnail loading.
+const expandedGroups = reactive<Record<string, boolean>>({});
 
-// Batch selection state (superadmin)
+// Batch selection state (shown only on demand)
+const batchMode = ref(false);
 const selectedIds = ref<string[]>([]);
 const batchUpdating = ref(false);
+const showBatchBar = computed(() => isSuperadmin.value && (batchMode.value || selectedIds.value.length > 0));
 
 const previewTarget = ref<MaterialPreview | null>(null);
 const detailId = ref<string | null>(null);
-const queueingIngest = ref(false);
 
-// Upload modal (supports single or multi-file batch into same group)
+// Rename group modal
+const renameTarget = ref<MaterialGroupBucket | null>(null);
+const renameTitle = ref('');
+const renameError = ref('');
+const renamingGroup = ref(false);
+
+// Personnel package status modal
 const personnelStatusTarget = ref<MaterialGroupBucket | null>(null);
 const personnelStatusForm = reactive({
   employment_status: 'unknown',
@@ -76,40 +89,7 @@ const personnelStatusForm = reactive({
 const savingPersonnelStatus = ref(false);
 const personnelStatusError = ref('');
 
-function openPersonnelStatusModal(bucket: MaterialGroupBucket) {
-  personnelStatusTarget.value = bucket;
-  personnelStatusError.value = '';
-  const facts = bucket.mergedFacts || {};
-  personnelStatusForm.employment_status = String(facts.employment_status || 'unknown');
-  personnelStatusForm.dispatch_status = String(facts.dispatch_status || 'unknown');
-  personnelStatusForm.current_project = facts.current_project ? String(facts.current_project) : '';
-  personnelStatusForm.available_after = facts.available_after ? String(facts.available_after) : '';
-}
-
-async function handleSavePersonnelGroupStatus() {
-  const target = personnelStatusTarget.value;
-  if (!target || !isSuperadmin.value) return;
-  savingPersonnelStatus.value = true;
-  personnelStatusError.value = '';
-  try {
-    const res = await api.updatePersonnelGroupStatus(target.group_key, {
-      employment_status: personnelStatusForm.employment_status,
-      dispatch_status: personnelStatusForm.dispatch_status,
-      current_project: personnelStatusForm.current_project.trim() || null,
-      available_after: personnelStatusForm.available_after.trim() || null,
-    });
-    personnelStatusTarget.value = null;
-    toast.success(
-      `已更新「${target.group_title}」人员状态`,
-      `已同步到该人员整套 ${res.total_count} 件资料，向量索引已自动刷新。`,
-    );
-    await loadAll();
-  } catch (err) {
-    personnelStatusError.value = err instanceof ApiError ? err.message : '更新人员状态失败。';
-  } finally {
-    savingPersonnelStatus.value = false;
-  }
-}
+// Upload modal
 const showUploadModal = ref(false);
 const uploadFiles = ref<File[]>([]);
 const uploadDragging = ref(false);
@@ -131,20 +111,67 @@ const uploadForm = reactive({
 });
 const uploadFacts = reactive<Record<string, string | boolean>>({});
 
+const SHORT_CATEGORY_LABELS: Record<MaterialCategory, string> = {
+  business_license: '营业执照',
+  qualification_certificate: '资质证书',
+  personnel_social_security: '人员与社保',
+  performance_contract: '业绩合同',
+  financial_audit: '财务审计',
+  technical_reference: '参考方案',
+  other: '其他',
+};
+
 const PROFILE_SECTIONS: Array<{ key: 'identity' | 'contact' | 'banking'; title: string }> = [
   { key: 'identity', title: '主体证照与企业属性' },
   { key: 'contact', title: '投标常用联系信息' },
   { key: 'banking', title: '基本存款账户与开票信息' },
 ];
 
+interface MaterialGroupBucket {
+  compositeKey: string;
+  category: MaterialCategory;
+  group_key: string;
+  group_title: string;
+  items: MaterialSummary[];
+  mergedFacts: Record<string, StructuredFactValue>;
+  activeCount: number;
+  pendingCount: number;
+  inactiveCount: number;
+  expiringCount: number;
+  certSummary: string;
+  earliestValidThrough: string | null;
+  flags: {
+    stamp: boolean;
+    invoice: boolean;
+    acceptance: boolean;
+    social: boolean;
+    labor: boolean;
+  };
+}
+
+function shortCategoryLabel(cat: MaterialCategory): string {
+  return SHORT_CATEGORY_LABELS[cat] || categoryLabel(cat);
+}
+
 function isImageFormat(fmt: string): boolean {
   return fmt === 'png' || fmt === 'jpeg' || fmt === 'jpg';
 }
 
 function isExpiringOrExpired(item: MaterialSummary): boolean {
-  if (!item.valid_through) return false;
-  const badge = validityBadge(item.valid_through);
-  return badge !== null;
+  return Boolean(item.valid_through && validityBadge(item.valid_through));
+}
+
+function thumbUrl(item: MaterialSummary): string {
+  return api.materialFileUrl(item.material_id, { version: item.version, thumb: true });
+}
+
+function closeMenu(event: Event) {
+  const details = (event.target as HTMLElement | null)?.closest('details');
+  if (details) details.removeAttribute('open');
+}
+
+function toggleExpand(compositeKey: string) {
+  expandedGroups[compositeKey] = !expandedGroups[compositeKey];
 }
 
 const existingGroups = computed(() => {
@@ -182,12 +209,19 @@ const filteredMaterials = computed(() => {
       return false;
     }
     const facts = materialDisplayFacts(item);
-    if (showPersonnelFilters.value && Object.entries(personnelFilters).some(([key, value]) =>
-      value !== 'all' && (item.category !== 'personnel_social_security' || facts[key] !== value),
-    )) return false;
+    if (
+      showPersonnelFilters.value &&
+      Object.entries(personnelFilters).some(
+        ([key, value]) => value !== 'all' && (item.category !== 'personnel_social_security' || facts[key] !== value),
+      )
+    ) {
+      return false;
+    }
     if (!q) return true;
-    const factValues = [...Object.values(facts).map((v) => Array.isArray(v) ? v.join(' ') : String(v)),
-      ...formatStructuredFactPills(facts).map((pill) => pill.text)]
+    const factValues = [
+      ...Object.values(facts).map((v) => (Array.isArray(v) ? v.join(' ') : String(v))),
+      ...formatStructuredFactPills(facts).map((pill) => pill.text),
+    ]
       .join(' ')
       .toLowerCase();
     return (
@@ -201,16 +235,32 @@ const filteredMaterials = computed(() => {
   });
 });
 
-interface MaterialGroupBucket {
-  compositeKey: string;
-  category: MaterialCategory;
-  group_key: string;
-  group_title: string;
-  items: MaterialSummary[];
-  mergedFacts: Record<string, StructuredFactValue>;
-  activeCount: number;
-  pendingCount: number;
-  inactiveCount: number;
+function computeCertSummary(items: MaterialSummary[], merged: Record<string, StructuredFactValue>): string {
+  const tokens: string[] = [];
+  const pushUnique = (val: string) => {
+    const t = val.trim();
+    if (t && !tokens.includes(t)) tokens.push(t);
+  };
+  for (const item of items) {
+    const f = item.structured_facts || {};
+    const cname = typeof f.certificate_name === 'string' ? f.certificate_name : '';
+    const major = typeof f.registered_major === 'string' ? f.registered_major : '';
+    const level = typeof f.certificate_level === 'string' ? f.certificate_level : '';
+    if (cname) pushUnique(major ? `${cname}（${major}）` : cname);
+    else if (major) pushUnique(major);
+    if (level && !tokens.some((x) => x.includes(level))) pushUnique(level);
+  }
+  if (!tokens.length && typeof merged.role_title === 'string') {
+    pushUnique(merged.role_title);
+  }
+  if (!tokens.length) {
+    for (const item of items) {
+      const hint = String(item.structured_facts?.page_role || item.name || '').trim();
+      if (hint && hint.length <= 24) pushUnique(hint);
+      if (tokens.length >= 2) break;
+    }
+  }
+  return tokens.slice(0, 3).join(' · ') || '待补证书信息';
 }
 
 const groupedViewData = computed(() => {
@@ -234,6 +284,10 @@ const groupedViewData = computed(() => {
         activeCount: 0,
         pendingCount: 0,
         inactiveCount: 0,
+        expiringCount: 0,
+        certSummary: '',
+        earliestValidThrough: null,
+        flags: { stamp: false, invoice: false, acceptance: false, social: false, labor: false },
       };
       groupMap.set(compositeKey, bucket);
     }
@@ -241,22 +295,38 @@ const groupedViewData = computed(() => {
     if (item.group_title && bucket.group_title === bucket.group_key) {
       bucket.group_title = item.group_title;
     }
-    for (const [fk, fv] of Object.entries(item.structured_facts || {})) {
+    const sf = item.structured_facts || {};
+    for (const [fk, fv] of Object.entries(sf)) {
       if (fk === 'page_role') continue;
       if (bucket.mergedFacts[fk] === undefined && fv !== '' && fv !== false) {
         bucket.mergedFacts[fk] = fv;
       }
     }
+    const hint = `${String(sf.page_role || '')} ${item.name} ${item.filename}`;
+    if (sf.has_contract_stamp === true || /签章|盖章|签署/.test(hint)) bucket.flags.stamp = true;
+    if (sf.has_invoice === true || /发票/.test(hint)) bucket.flags.invoice = true;
+    if (sf.has_acceptance === true || /验收|交工|竣工/.test(hint)) bucket.flags.acceptance = true;
+    if (sf.has_social_security === true || Boolean(sf.social_security_period) || /社保|养老|缴费/.test(hint)) {
+      bucket.flags.social = true;
+    }
+    if (sf.has_labor_contract === true || /劳动合同|聘用/.test(hint)) bucket.flags.labor = true;
+
     if (item.status === 'active') bucket.activeCount += 1;
     else if (item.status === 'pending_review') bucket.pendingCount += 1;
     else bucket.inactiveCount += 1;
+    if (isExpiringOrExpired(item)) bucket.expiringCount += 1;
+    if (item.valid_through && (!bucket.earliestValidThrough || item.valid_through < bucket.earliestValidThrough)) {
+      bucket.earliestValidThrough = item.valid_through;
+    }
   }
   for (const bucket of groupMap.values()) {
-    if (bucket.category !== 'personnel_social_security') continue;
-    const facts = materialDisplayFacts(bucket.items.find((item) => item.status === 'active') ?? bucket.items[0]);
-    for (const key of PERSONNEL_FACT_KEYS) {
-      delete bucket.mergedFacts[key];
-      if (facts[key] != null) bucket.mergedFacts[key] = facts[key];
+    if (bucket.category === 'personnel_social_security') {
+      const facts = materialDisplayFacts(bucket.items.find((item) => item.status === 'active') ?? bucket.items[0]);
+      for (const key of PERSONNEL_FACT_KEYS) {
+        delete bucket.mergedFacts[key];
+        if (facts[key] != null) bucket.mergedFacts[key] = facts[key];
+      }
+      bucket.certSummary = computeCertSummary(bucket.items, bucket.mergedFacts);
     }
   }
   return {
@@ -264,6 +334,18 @@ const groupedViewData = computed(() => {
     standalone,
   };
 });
+
+const allExpanded = computed(() => {
+  const groups = groupedViewData.value.groups;
+  return groups.length > 0 && groups.every((g) => Boolean(expandedGroups[g.compositeKey]));
+});
+
+function toggleExpandAll() {
+  const next = !allExpanded.value;
+  for (const g of groupedViewData.value.groups) {
+    expandedGroups[g.compositeKey] = next;
+  }
+}
 
 const statusStats = computed(() => {
   if (health.value) return health.value.counts;
@@ -278,6 +360,49 @@ const statusStats = computed(() => {
   };
 });
 
+function categoryPackCount(category: MaterialCategory): number {
+  const seen = new Set<string>();
+  let standaloneCount = 0;
+  for (const m of materials.value) {
+    if (m.category !== category) continue;
+    if (m.group_key) seen.add(m.group_key);
+    else standaloneCount += 1;
+  }
+  return seen.size + standaloneCount;
+}
+
+function categoryDisplayCount(category: MaterialCategory): number {
+  if (viewMode.value === 'grouped') return categoryPackCount(category);
+  const bucket = health.value?.category_counts?.[category];
+  if (bucket) return bucket.active + bucket.pending_review + bucket.inactive;
+  return materials.value.filter((m) => m.category === category).length;
+}
+
+const totalPackCount = computed(() => {
+  const seen = new Set<string>();
+  let standaloneCount = 0;
+  for (const m of materials.value) {
+    if (m.group_key) seen.add(`${m.category}::${m.group_key}`);
+    else standaloneCount += 1;
+  }
+  return seen.size + standaloneCount;
+});
+
+const expiringCount = computed(() => statusStats.value.expired_active + statusStats.value.expiring_30d_active);
+
+const healthAttentionCount = computed(() => {
+  const warnChecks = (health.value?.readiness_checks || []).filter((c) => c.status !== 'ok').length;
+  return expiringCount.value + (statusStats.value.pending_review > 0 ? 1 : 0) + (expiringCount.value === 0 ? warnChecks : 0);
+});
+
+const healthPillLabel = computed(() => {
+  if (expiringCount.value > 0) return `${expiringCount.value} 项效期预警`;
+  if (statusStats.value.pending_review > 0) return `${statusStats.value.pending_review} 件待核对`;
+  const warnChecks = (health.value?.readiness_checks || []).filter((c) => c.status !== 'ok').length;
+  if (warnChecks > 0) return `${warnChecks} 项待补齐`;
+  return '档案齐备';
+});
+
 const selectedItems = computed(() => {
   const idSet = new Set(selectedIds.value);
   return materials.value.filter((m) => idSet.has(m.material_id));
@@ -289,10 +414,51 @@ const allFilteredSelected = computed(() => {
   return filteredMaterials.value.every((m) => idSet.has(m.material_id));
 });
 
-function categoryTotalCount(category: MaterialCategory): number {
-  const bucket = health.value?.category_counts?.[category];
-  if (bucket) return bucket.active + bucket.pending_review + bucket.inactive;
-  return materials.value.filter((m) => m.category === category).length;
+function concisePackFacts(bucket: MaterialGroupBucket): string[] {
+  const f = bucket.mergedFacts || {};
+  if (bucket.category === 'performance_contract') {
+    const out: string[] = [];
+    if (f.client_name) out.push(String(f.client_name));
+    if (f.signed_year) out.push(`${f.signed_year} 年`);
+    if (f.contract_amount_wan != null && f.contract_amount_wan !== '') out.push(`${f.contract_amount_wan} 万元`);
+    if (f.project_manager_name) out.push(`PM：${f.project_manager_name}`);
+    return out.slice(0, 3);
+  }
+  if (bucket.category === 'personnel_social_security') {
+    const out: string[] = [];
+    if (bucket.certSummary && bucket.certSummary !== '待补证书信息') out.push(bucket.certSummary);
+    if (f.current_project) out.push(`占用：${f.current_project}`);
+    if (f.available_after) out.push(`预计释放 ${f.available_after}`);
+    return out.slice(0, 3);
+  }
+  const hidden = new Set(['employment_status', 'dispatch_status', 'has_contract_stamp', 'has_invoice', 'has_acceptance', 'has_award_notice', 'has_social_security', 'has_labor_contract']);
+  return formatStructuredFactPills(f)
+    .filter((p) => !hidden.has(p.key))
+    .slice(0, 3)
+    .map((p) => p.text);
+}
+
+function personnelStatusTag(facts: Record<string, StructuredFactValue>): { label: string; tone: string } {
+  const emp = String(facts.employment_status || 'unknown');
+  const disp = String(facts.dispatch_status || 'unknown');
+  if (emp === 'resigned') return { label: '已离职', tone: 'muted' };
+  const empPrefix = emp === 'retired_rehire' ? '返聘 · ' : emp === 'active' ? '在职 · ' : '';
+  if (disp === 'available') return { label: `${empPrefix}可拟派`, tone: 'success' };
+  if (disp === 'assigned') return { label: `${empPrefix}在建占用`, tone: 'warning' };
+  if (disp === 'restricted') return { label: `${empPrefix}暂不可派`, tone: 'danger' };
+  if (emp === 'active') return { label: '在职 · 可派待维护', tone: 'muted' };
+  if (emp === 'retired_rehire') return { label: '退休返聘', tone: 'info' };
+  return { label: '状态待维护', tone: 'muted' };
+}
+
+function quickJumpCategory(cat: string) {
+  activeTab.value = 'materials';
+  filterCategory.value = cat;
+  filterStatus.value = 'all';
+  if (cat !== 'personnel_social_security') {
+    personnelFilters.employment_status = 'all';
+    personnelFilters.dispatch_status = 'all';
+  }
 }
 
 function syncProfileDraft(data: CompanyProfile) {
@@ -304,7 +470,12 @@ function syncProfileDraft(data: CompanyProfile) {
 watch(
   () => uploadForm.category,
   (nextCat) => {
-    uploadGroupPreset.value = '__new__';
+    if (uploadGroupPreset.value !== '__new__') {
+      const stillValid = existingGroups.value.some(
+        (g) => g.category === nextCat && g.group_key === uploadGroupPreset.value,
+      );
+      if (!stillValid) uploadGroupPreset.value = '__new__';
+    }
     resetFactsObject(uploadFacts, nextCat);
   },
 );
@@ -315,6 +486,13 @@ watch(uploadGroupPreset, (preset) => {
   if (found) {
     uploadForm.group_key = found.group_key;
     uploadForm.group_title = found.group_title;
+  }
+});
+
+watch(filterCategory, (next) => {
+  if (next !== 'personnel_social_security') {
+    personnelFilters.employment_status = 'all';
+    personnelFilters.dispatch_status = 'all';
   }
 });
 
@@ -343,13 +521,12 @@ async function loadAll() {
 }
 
 function handleReadinessClick(key: string) {
+  showHealthDrawer.value = false;
   if (key === 'profile_core') {
     activeTab.value = 'profile';
     return;
   }
-  activeTab.value = 'materials';
-  filterCategory.value = key;
-  filterStatus.value = 'all';
+  quickJumpCategory(key);
 }
 
 function toggleSelectAllFiltered() {
@@ -377,6 +554,11 @@ function toggleSelection(materialId: string) {
   }
 }
 
+function exitBatchMode() {
+  batchMode.value = false;
+  selectedIds.value = [];
+}
+
 async function handleBatchStatus(targetStatus: MaterialStatus, explicitItems?: MaterialSummary[]) {
   if (!isSuperadmin.value || batchUpdating.value) return;
   const targets = explicitItems || selectedItems.value;
@@ -388,13 +570,80 @@ async function handleBatchStatus(targetStatus: MaterialStatus, explicitItems?: M
       status: targetStatus,
     });
     const label = MATERIAL_STATUS_META[targetStatus].label;
-    toast.success(`批量更新成功（${res.updated_count} 份）`, `已全部设为「${label}」，新任务将使用最新快照。`);
+    toast.success(`已更新 ${res.updated_count} 份资料`, `当前状态：${label}`);
     selectedIds.value = [];
     await loadAll();
   } catch (err) {
     toast.error('批量更新状态失败', err instanceof ApiError ? err.message : '部分资料版本已变动，请刷新重试。');
   } finally {
     batchUpdating.value = false;
+  }
+}
+
+function openPersonnelStatusModal(bucket: MaterialGroupBucket) {
+  personnelStatusTarget.value = bucket;
+  personnelStatusError.value = '';
+  const facts = bucket.mergedFacts || {};
+  personnelStatusForm.employment_status = String(facts.employment_status || 'unknown');
+  personnelStatusForm.dispatch_status = String(facts.dispatch_status || 'unknown');
+  personnelStatusForm.current_project = facts.current_project ? String(facts.current_project) : '';
+  personnelStatusForm.available_after = facts.available_after ? String(facts.available_after) : '';
+}
+
+async function handleSavePersonnelGroupStatus() {
+  const target = personnelStatusTarget.value;
+  if (!target || !isSuperadmin.value) return;
+  savingPersonnelStatus.value = true;
+  personnelStatusError.value = '';
+  try {
+    const res = await api.updatePersonnelGroupStatus(target.group_key, {
+      employment_status: personnelStatusForm.employment_status,
+      dispatch_status: personnelStatusForm.dispatch_status,
+      current_project: personnelStatusForm.current_project.trim() || null,
+      available_after: personnelStatusForm.available_after.trim() || null,
+    });
+    personnelStatusTarget.value = null;
+    toast.success(`已更新「${target.group_title}」状态`, `已同步到整套 ${res.total_count} 件资料`);
+    await loadAll();
+  } catch (err) {
+    personnelStatusError.value = err instanceof ApiError ? err.message : '更新人员状态失败。';
+  } finally {
+    savingPersonnelStatus.value = false;
+  }
+}
+
+function openRenameModal(bucket: MaterialGroupBucket) {
+  renameTarget.value = bucket;
+  renameTitle.value = bucket.group_title;
+  renameError.value = '';
+}
+
+async function handleSaveRename() {
+  const target = renameTarget.value;
+  if (!target || !isSuperadmin.value) return;
+  const next = renameTitle.value.trim();
+  if (!next) {
+    renameError.value = '请填写新的套包名称。';
+    return;
+  }
+  if (next === target.group_title) {
+    renameTarget.value = null;
+    return;
+  }
+  renamingGroup.value = true;
+  renameError.value = '';
+  try {
+    const res = await api.renameMaterialGroup(target.group_key, {
+      group_title: next,
+      category: target.category,
+    });
+    renameTarget.value = null;
+    toast.success('套包名称已更新', `已同步到整套 ${res.total_count} 件资料`);
+    await loadAll();
+  } catch (err) {
+    renameError.value = err instanceof ApiError ? err.message : '重命名套包失败。';
+  } finally {
+    renamingGroup.value = false;
   }
 }
 
@@ -420,7 +669,7 @@ async function handleSaveProfile() {
 
   const missingSource = Object.keys(fields).some((k) => !sources[k]);
   if (missingSource && !note) {
-    toast.warning('请填写来源说明', '所有已填公司事实均需记录明确原件或人工核对来源。');
+    toast.warning('请填写来源说明', '新增或修改公司事实需记录原件或人工核对来源。');
     return;
   }
 
@@ -435,7 +684,7 @@ async function handleSaveProfile() {
     profile.value = updated;
     syncProfileDraft(updated);
     profileSourceNote.value = '';
-    toast.success('公司基础档案已保存', `当前生效修订号：v${updated.revision}`);
+    toast.success('公司基础档案已保存', `当前修订：v${updated.revision}`);
     await loadAll();
   } catch (err) {
     toast.error('保存档案失败', err instanceof ApiError ? err.message : '请刷新后重试。');
@@ -444,22 +693,26 @@ async function handleSaveProfile() {
   }
 }
 
-function openUploadModal(presetCategory?: MaterialCategory) {
+function openUploadModal(presetCategory?: MaterialCategory, presetGroup?: MaterialGroupBucket) {
   uploadFiles.value = [];
   uploadError.value = '';
   uploadProgressText.value = '';
-  uploadGroupPreset.value = '__new__';
+  const targetCat =
+    presetGroup?.category ||
+    presetCategory ||
+    (filterCategory.value !== 'all' ? (filterCategory.value as MaterialCategory) : 'business_license');
+  uploadForm.category = targetCat;
   uploadForm.name = '';
-  uploadForm.category = presetCategory || (filterCategory.value !== 'all' ? (filterCategory.value as MaterialCategory) : 'business_license');
   uploadForm.status = 'pending_review';
-  uploadForm.group_key = '';
-  uploadForm.group_title = '';
+  uploadForm.group_key = presetGroup?.group_key || '';
+  uploadForm.group_title = presetGroup?.group_title || '';
+  uploadGroupPreset.value = presetGroup?.group_key || '__new__';
   uploadForm.tagsText = '';
   uploadForm.valid_from = '';
   uploadForm.valid_through = '';
   uploadForm.pagesText = '';
   uploadForm.source_note = '';
-  resetFactsObject(uploadFacts, uploadForm.category);
+  resetFactsObject(uploadFacts, targetCat);
   showUploadModal.value = true;
 }
 
@@ -488,7 +741,7 @@ function onUploadDrop(event: DragEvent) {
 
 async function handleUploadMaterial() {
   if (!uploadFiles.value.length) {
-    uploadError.value = '请先选择要上传的原件文件（支持一次选择多个文件归入同一成套资料）。';
+    uploadError.value = '请先选择要上传的原件文件。';
     return;
   }
   const isBatch = uploadFiles.value.length > 1;
@@ -503,7 +756,7 @@ async function handleUploadMaterial() {
     groupKey = makeAutoGroupKey(uploadForm.category, groupTitle);
   }
   if (groupKey && !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(groupKey)) {
-    uploadError.value = '分组编号仅支持小写字母、数字、短横线或下划线（如 perf-jiuquan-2026）。';
+    uploadError.value = '分组编号仅支持小写字母、数字、短横线或下划线。';
     return;
   }
 
@@ -547,12 +800,12 @@ async function handleUploadMaterial() {
     showUploadModal.value = false;
     toast.success(
       isBatch ? `批量上传完成（${successCount} 份）` : '资料已上传入库',
-      groupTitle ? `已归入成套资料「${groupTitle}」` : undefined,
+      groupTitle ? `已归入「${groupTitle}」` : undefined,
     );
     await loadAll();
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '上传资料失败。';
-    uploadError.value = successCount > 0 ? `已成功上传 ${successCount} 份，后续文件失败：${msg}` : msg;
+    uploadError.value = successCount > 0 ? `已上传 ${successCount} 份，后续失败：${msg}` : msg;
     if (successCount > 0) await loadAll();
   } finally {
     uploading.value = false;
@@ -581,27 +834,10 @@ async function handleQuickToggleStatus(item: MaterialSummary) {
       expected_version: item.version,
       status: nextStatus,
     });
-    toast.success(
-      nextStatus === 'active' ? '已启用该公共资料' : '已停用该公共资料',
-      '新创建的标书任务将使用最新快照；历史任务不受影响。',
-    );
+    toast.success(nextStatus === 'active' ? '已启用资料' : '已停用资料');
     await loadAll();
   } catch (err) {
     toast.error('切换状态失败', err instanceof ApiError ? err.message : '请刷新重试。');
-  }
-}
-
-async function handleQueueIngest(materialId: string, version: number) {
-  if (!isSuperadmin.value) return;
-  queueingIngest.value = true;
-  try {
-    await api.queueMaterialIngest(materialId, version);
-    toast.success('已加入后台解析/OCR 队列', 'Worker 将异步读取原件并生成待核候选字段。');
-    await loadAll();
-  } catch (err) {
-    toast.error('触发解析入队失败', err instanceof ApiError ? err.message : '请稍后重试。');
-  } finally {
-    queueingIngest.value = false;
   }
 }
 
@@ -615,7 +851,7 @@ onMounted(loadAll);
         <div class="breadcrumb">标书制作工作台 / 公司档案中心</div>
         <h1 class="page-title">公司档案中心</h1>
         <p class="page-subtitle">
-          全员共用的公司业绩、人员证书、资质与财务审计成套资料库；制作标书时自动按签章、发票与社保齐全度优先匹配。
+          {{ profile.fields.company_name || '全员共用公共资料库' }} · 共 {{ totalPackCount }} 套（{{ statusStats.total }} 件原件）
         </p>
       </div>
       <div class="header-actions">
@@ -623,10 +859,6 @@ onMounted(loadAll);
           <Icon name="message" :size="15" />
           <span>档案智能助手</span>
         </RouterLink>
-        <button type="button" class="btn btn-secondary" @click="loadAll" :disabled="loading">
-          <Icon name="refresh" :size="15" />
-          <span>刷新</span>
-        </button>
         <button
           v-if="isSuperadmin"
           type="button"
@@ -635,7 +867,10 @@ onMounted(loadAll);
           @click="openUploadModal()"
         >
           <Icon name="upload" :size="15" />
-          <span>上传 / 批量入库</span>
+          <span>上传资料</span>
+        </button>
+        <button type="button" class="btn btn-ghost" title="刷新资料库" aria-label="刷新资料库" @click="loadAll" :disabled="loading">
+          <Icon name="refresh" :size="15" />
         </button>
       </div>
     </div>
@@ -645,156 +880,121 @@ onMounted(loadAll);
       <span>{{ loadError }}</span>
     </div>
 
-    <section v-if="!loadError" class="card" aria-labelledby="archive-summary-title">
-      <div class="card-header">
-        <div>
-          <h2 id="archive-summary-title" class="card-title">公司成套资料概览</h2>
-          <div v-if="archiveSummary?.archive_scope_note" class="subtle" style="font-size: 12px; margin-top: 2px">
-            {{ archiveSummary.archive_scope_note }}
-          </div>
-        </div>
-        <span v-if="archiveSummary" class="badge badge-info">已启用 {{ archiveSummary.total_groups }} 套资料</span>
-      </div>
-      <div v-if="archiveSummary" class="card-body">
-        <div class="grid-3">
-          <div class="kpi-tile">
-            <div class="kpi-label">
-              <span>公司业绩</span>
-              <span class="badge badge-muted">按项目归套</span>
-            </div>
-            <div class="kpi-value mono">{{ archiveSummary.performances.total }}</div>
-            <div class="kpi-sub">
-              含合同签章 <strong class="mono" style="color: var(--success)">{{ archiveSummary.performances.with_contract_stamp }}</strong> ·
-              含发票 <strong class="mono" style="color: var(--ink-primary)">{{ archiveSummary.performances.with_invoice }}</strong>
-            </div>
-          </div>
-          <div class="kpi-tile">
-            <div class="kpi-label">
-              <span>在册人员档案</span>
-              <span class="badge badge-success">含社保状态</span>
-            </div>
-            <div class="kpi-value mono">{{ archiveSummary.personnel.total }}</div>
-            <div class="kpi-sub">
-              含社保材料（日期待核）
-              <strong class="mono" style="color: var(--success)">
-                {{ archiveSummary.personnel.with_recent_social_security }} / {{ archiveSummary.personnel.total }}
-              </strong>
-            </div>
-          </div>
-          <div class="kpi-tile">
-            <div class="kpi-label">
-              <span>资质与财务审计</span>
-              <span class="badge badge-brand">原件核验</span>
-            </div>
-            <div class="kpi-value mono">
-              {{ archiveSummary.by_category.qualification_certificate ?? 0 }} /
-              {{ archiveSummary.by_category.financial_audit ?? 0 }}
-            </div>
-            <div class="kpi-sub">资质体系证书 / 年度财务审计报告</div>
-          </div>
-        </div>
-      </div>
-      <div v-else class="card-body subtle" role="status">
-        {{ loading ? '正在读取资料统计…' : '暂未获取资料统计，可刷新重试。' }}
-      </div>
-    </section>
-
-    <!-- Top KPI strip -->
-    <div class="grid-4">
-      <div class="kpi-tile">
-        <div class="kpi-label">公司档案修订</div>
-        <div class="kpi-value mono">v{{ profile.revision }}</div>
-        <div class="kpi-sub">
-          {{ profile.fields.company_name || '尚未填写公司名称' }}
-          <span v-if="health"> · 已填 {{ health.profile.filled_count }}/{{ health.profile.total_count }} 项</span>
-        </div>
-      </div>
-      <div class="kpi-tile">
-        <div class="kpi-label">全部文件与成套资料</div>
-        <div class="kpi-value mono">
-          {{ statusStats.total }}
-          <span class="subtle" style="font-size: 14px; font-weight: 500">
-            / {{ statusStats.groups }} 套
-          </span>
-        </div>
-        <div class="kpi-sub">全员共用 · 制作标书时自动锁定版本</div>
-      </div>
-      <div class="kpi-tile">
-        <div class="kpi-label">当前已启用</div>
-        <div class="kpi-value mono" style="color: var(--success)">{{ statusStats.active }}</div>
-        <div class="kpi-sub">做标书时会自动选用这些资料</div>
-      </div>
-      <div class="kpi-tile">
-        <div class="kpi-label">待核对 / 到期预警</div>
-        <div class="kpi-value mono">
-          <span style="color: var(--warning)">{{ statusStats.pending_review }}</span>
-          <span class="subtle" style="font-size: 15px"> / </span>
-          <span
-            :style="{
-              color:
-                statusStats.expired_active + statusStats.expiring_30d_active > 0
-                  ? 'var(--danger)'
-                  : 'var(--ink-muted)',
-            }"
-          >
-            {{ statusStats.expired_active + statusStats.expiring_30d_active }}
-          </span>
-        </div>
-        <div class="kpi-sub">待核对与已过期证照不自动参与匹配</div>
-      </div>
-    </div>
-
-    <!-- Readiness strip -->
-    <div v-if="health" class="card">
-      <div class="card-header" style="padding: 11px 18px">
-        <div style="display: flex; align-items: center; gap: 8px">
-          <Icon name="shield" :size="15" />
-          <span style="font-weight: 600; font-size: 13.5px">投标资料齐备度体检</span>
-          <span class="subtle" style="font-size: 12px">点击任一项快速定位</span>
-        </div>
+    <!-- Single compact overview strip (replaces 3 stacked KPI/readiness cards) -->
+    <div v-if="!loadError" class="archive-strip">
+      <div class="archive-strip-metrics">
         <button
-          v-if="statusStats.expired_active + statusStats.expiring_30d_active > 0"
           type="button"
-          class="btn btn-ghost btn-sm"
-          style="color: var(--danger)"
-          @click="activeTab = 'materials'; filterCategory = 'all'; filterStatus = 'expiring'"
+          class="archive-metric-btn"
+          :class="{ active: activeTab === 'materials' && filterCategory === 'all' }"
+          :title="`共 ${statusStats.total} 件原件，已启用 ${statusStats.active} 件`"
+          @click="quickJumpCategory('all')"
         >
-          查看 {{ statusStats.expired_active + statusStats.expiring_30d_active }} 项到期预警 →
+          <span class="archive-metric-num">{{ totalPackCount }}</span>
+          <span>全部成套</span>
+        </button>
+        <span class="archive-metric-sep" aria-hidden="true" />
+        <button
+          type="button"
+          class="archive-metric-btn"
+          :class="{ active: activeTab === 'materials' && filterCategory === 'performance_contract' }"
+          @click="quickJumpCategory('performance_contract')"
+        >
+          <span class="archive-metric-num">{{ archiveSummary?.performances.total ?? categoryPackCount('performance_contract') }}</span>
+          <span>业绩合同</span>
+        </button>
+        <span class="archive-metric-sep" aria-hidden="true" />
+        <button
+          type="button"
+          class="archive-metric-btn"
+          :class="{ active: activeTab === 'materials' && filterCategory === 'personnel_social_security' }"
+          @click="quickJumpCategory('personnel_social_security')"
+        >
+          <span class="archive-metric-num">{{ archiveSummary?.personnel.total ?? categoryPackCount('personnel_social_security') }}</span>
+          <span>在册人员</span>
+        </button>
+        <span class="archive-metric-sep" aria-hidden="true" />
+        <button
+          type="button"
+          class="archive-metric-btn"
+          :class="{ active: activeTab === 'materials' && filterCategory === 'qualification_certificate' }"
+          @click="quickJumpCategory('qualification_certificate')"
+        >
+          <span class="archive-metric-num">
+            {{ (archiveSummary?.by_category.qualification_certificate ?? categoryPackCount('qualification_certificate')) + (archiveSummary?.by_category.financial_audit ?? categoryPackCount('financial_audit')) }}
+          </span>
+          <span>资质与审计</span>
         </button>
       </div>
-      <div class="card-body" style="padding: 12px 18px 16px">
-        <div class="readiness-grid">
+
+      <button
+        v-if="health"
+        type="button"
+        class="archive-health-toggle"
+        :class="{
+          'has-danger': expiringCount > 0,
+          'has-alert': expiringCount === 0 && healthAttentionCount > 0,
+        }"
+        :aria-expanded="showHealthDrawer"
+        @click="showHealthDrawer = !showHealthDrawer"
+      >
+        <span
+          class="status-dot"
+          :class="{
+            danger: expiringCount > 0,
+            warning: expiringCount === 0 && healthAttentionCount > 0,
+          }"
+        />
+        <span>{{ healthPillLabel }}</span>
+        <span style="opacity: 0.65">{{ showHealthDrawer ? '▴' : '▾' }}</span>
+      </button>
+    </div>
+
+    <!-- Collapsible readiness & expiry drawer (collapsed by default) -->
+    <div v-if="health && showHealthDrawer" class="archive-health-drawer stack-sm">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+        <span style="font-size: 13px; font-weight: 600">投标资料齐备度体检</span>
+        <div style="display: flex; gap: 8px; align-items: center">
+          <span v-if="archiveSummary" class="subtle" style="font-size: 12px">
+            业绩含签章 {{ archiveSummary.performances.with_contract_stamp }}/{{ archiveSummary.performances.total }} ·
+            含发票 {{ archiveSummary.performances.with_invoice }}/{{ archiveSummary.performances.total }} ·
+            人员含社保 {{ archiveSummary.personnel.with_recent_social_security }}/{{ archiveSummary.personnel.total }}
+          </span>
           <button
-            v-for="check in health.readiness_checks"
-            :key="check.key"
+            v-if="expiringCount > 0"
             type="button"
-            class="readiness-card"
-            @click="handleReadinessClick(check.key)"
+            class="btn btn-ghost btn-sm"
+            style="color: var(--danger)"
+            @click="activeTab = 'materials'; filterCategory = 'all'; filterStatus = 'expiring'; showHealthDrawer = false"
           >
-            <span class="readiness-dot" :class="check.status" />
-            <div>
-              <div class="readiness-label">{{ check.label }}</div>
-              <div class="readiness-summary">{{ check.summary }}</div>
-            </div>
+            仅看效期预警 →
           </button>
         </div>
-
-        <div
-          v-if="health.expiring_items.length"
-          class="banner banner-warning"
-          style="margin-top: 12px; padding: 9px 13px"
+      </div>
+      <div class="readiness-grid">
+        <button
+          v-for="check in health.readiness_checks"
+          :key="check.key"
+          type="button"
+          class="readiness-card"
+          @click="handleReadinessClick(check.key)"
         >
-          <Icon name="clock" :size="15" />
-          <div style="font-size: 12.5px">
-            <strong>证照效期提醒：</strong>
-            <span v-for="(exp, idx) in health.expiring_items.slice(0, 4)" :key="exp.material_id">
-              <a href="#" @click.prevent="openDetail(exp.material_id)" style="font-weight: 600">
-                {{ exp.group_title || exp.name }}
-              </a>
-              （{{ exp.days_remaining < 0 ? `已过期 ${Math.abs(exp.days_remaining)} 天` : `剩 ${exp.days_remaining} 天` }}）
-              <span v-if="idx < Math.min(health.expiring_items.length, 4) - 1">；</span>
-            </span>
+          <span class="readiness-dot" :class="check.status" />
+          <div>
+            <div class="readiness-label">{{ check.label }}</div>
+            <div class="readiness-summary">{{ check.summary }}</div>
           </div>
+        </button>
+      </div>
+      <div v-if="health.expiring_items.length" class="banner banner-warning" style="padding: 8px 12px">
+        <Icon name="clock" :size="14" />
+        <div style="font-size: 12.5px">
+          <strong>效期提醒：</strong>
+          <span v-for="(exp, idx) in health.expiring_items.slice(0, 5)" :key="exp.material_id">
+            <a href="#" style="font-weight: 600" @click.prevent="openDetail(exp.material_id)">
+              {{ exp.group_title || exp.name }}
+            </a>（{{ exp.days_remaining < 0 ? `已过期 ${Math.abs(exp.days_remaining)} 天` : `剩 ${exp.days_remaining} 天` }}）<span v-if="idx < Math.min(health.expiring_items.length, 5) - 1">；</span>
+          </span>
         </div>
       </div>
     </div>
@@ -806,7 +1006,7 @@ onMounted(loadAll);
         :class="{ active: activeTab === 'materials' }"
         @click="activeTab = 'materials'"
       >
-        公共资料库（{{ materials.length }}）
+        公共资料库
       </button>
       <button
         type="button"
@@ -814,84 +1014,104 @@ onMounted(loadAll);
         :class="{ active: activeTab === 'profile' }"
         @click="activeTab = 'profile'"
       >
-        固定公司基础档案（v{{ profile.revision }}）
+        公司基础档案（v{{ profile.revision }}）
       </button>
     </div>
 
     <!-- Tab 1: Materials -->
     <div v-if="activeTab === 'materials'" class="card">
-      <div class="card-header" style="gap: 10px; flex-wrap: wrap">
-        <div class="chip-row">
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: filterCategory === 'all' }"
-            @click="filterCategory = 'all'"
-          >
-            全部分类（{{ materials.length }}）
-          </button>
-          <button
-            v-for="cat in MATERIAL_CATEGORIES"
-            :key="cat.value"
-            type="button"
-            class="chip"
-            :class="{ active: filterCategory === cat.value }"
-            @click="filterCategory = cat.value"
-          >
-            {{ cat.label }}（{{ categoryTotalCount(cat.value) }}）
-          </button>
+      <div class="archive-toolbar">
+        <div class="archive-toolbar-row">
+          <div class="chip-row">
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: filterCategory === 'all' }"
+              @click="filterCategory = 'all'"
+            >
+              全部 {{ viewMode === 'grouped' ? totalPackCount : materials.length }}
+            </button>
+            <button
+              v-for="cat in MATERIAL_CATEGORIES"
+              :key="cat.value"
+              type="button"
+              class="chip"
+              :class="{ active: filterCategory === cat.value }"
+              @click="filterCategory = cat.value"
+            >
+              {{ shortCategoryLabel(cat.value) }} {{ categoryDisplayCount(cat.value) }}
+            </button>
+          </div>
         </div>
 
-        <div class="filter-right" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-          <template v-if="showPersonnelFilters">
-            <select v-model="personnelFilters.employment_status" class="select" aria-label="在职状态筛选">
-              <option value="all">全部在职状态</option>
-              <option v-for="option in PERSONNEL_STATUS_OPTIONS.employment_status" :key="option.value" :value="option.value">{{ option.label }}</option>
+        <div class="archive-toolbar-row">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 240px">
+            <input
+              v-model="searchText"
+              type="search"
+              class="input"
+              style="width: 260px; max-width: 100%"
+              placeholder="搜名称、业主、人名、证书、专业…"
+            />
+            <template v-if="showPersonnelFilters">
+              <select v-model="personnelFilters.employment_status" class="select" aria-label="在职状态筛选">
+                <option value="all">全部在职</option>
+                <option v-for="option in PERSONNEL_STATUS_OPTIONS.employment_status" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+              <select v-model="personnelFilters.dispatch_status" class="select" aria-label="可派状态筛选">
+                <option value="all">全部可派</option>
+                <option v-for="option in PERSONNEL_STATUS_OPTIONS.dispatch_status" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </template>
+            <select v-model="filterStatus" class="select" style="width: 112px" aria-label="状态筛选">
+              <option value="all">全部状态</option>
+              <option value="active">已启用</option>
+              <option value="pending_review">待核对</option>
+              <option value="inactive">已停用</option>
+              <option value="expiring">效期预警</option>
             </select>
-            <select v-model="personnelFilters.dispatch_status" class="select" aria-label="可派状态筛选">
-              <option value="all">全部可派状态</option>
-              <option v-for="option in PERSONNEL_STATUS_OPTIONS.dispatch_status" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select>
-          </template>
-          <select v-model="filterStatus" class="select" style="width: 124px" aria-label="状态筛选">
-            <option value="all">全部状态</option>
-            <option value="active">已启用</option>
-            <option value="pending_review">待核对</option>
-            <option value="inactive">已停用</option>
-            <option value="expiring">效期预警</option>
-          </select>
-          <input
-            v-model="searchText"
-            type="search"
-            class="input"
-            style="width: 220px"
-            placeholder="搜名称、业主、人名、标签…"
-          />
-          <div class="view-toggle" role="group" aria-label="视图切换">
+          </div>
+
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
             <button
+              v-if="viewMode === 'grouped' && groupedViewData.groups.length"
               type="button"
-              :class="{ active: viewMode === 'grouped' }"
-              @click="viewMode = 'grouped'"
+              class="btn btn-ghost btn-sm"
+              @click="toggleExpandAll"
             >
-              按成套查看
+              {{ allExpanded ? '全部收起' : '展开全部' }}
             </button>
             <button
+              v-if="isSuperadmin && filteredMaterials.length"
               type="button"
-              :class="{ active: viewMode === 'table' }"
-              @click="viewMode = 'table'"
+              class="btn btn-sm"
+              :class="showBatchBar ? 'btn-secondary' : 'btn-ghost'"
+              @click="showBatchBar ? exitBatchMode() : (batchMode = true)"
             >
-              按单页查看
+              {{ showBatchBar ? '退出批量' : '批量管理' }}
             </button>
+            <div class="view-toggle" role="group" aria-label="视图切换">
+              <button type="button" :class="{ active: viewMode === 'grouped' }" @click="viewMode = 'grouped'">
+                成套
+              </button>
+              <button type="button" :class="{ active: viewMode === 'table' }" @click="viewMode = 'table'">
+                单页
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- Superadmin batch review bar -->
-      <div v-if="isSuperadmin && filteredMaterials.length" class="batch-bar">
+      <!-- On-demand batch bar (hidden until user enters batch mode or checks items) -->
+      <div v-if="showBatchBar && filteredMaterials.length" class="batch-bar">
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
           <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer">
             <input type="checkbox" :checked="allFilteredSelected" @change="toggleSelectAllFiltered" />
-            <span>全选当前（{{ filteredMaterials.length }}）</span>
+            <span>全选当前（{{ filteredMaterials.length }} 件）</span>
           </label>
           <button
             v-if="filteredMaterials.some((m) => m.status === 'pending_review')"
@@ -899,11 +1119,9 @@ onMounted(loadAll);
             class="btn btn-secondary btn-sm"
             @click="selectAllPendingFiltered"
           >
-            仅选待核对（{{ filteredMaterials.filter((m) => m.status === 'pending_review').length }}）
+            仅选待核（{{ filteredMaterials.filter((m) => m.status === 'pending_review').length }}）
           </button>
-          <span v-if="selectedItems.length" class="badge badge-brand">
-            已选 {{ selectedItems.length }} 份
-          </span>
+          <span v-if="selectedItems.length" class="badge badge-brand">已选 {{ selectedItems.length }} 件</span>
         </div>
         <div v-if="selectedItems.length" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
           <button
@@ -916,443 +1134,460 @@ onMounted(loadAll);
             <Icon name="check" :size="13" />
             <span>批量启用</span>
           </button>
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            :disabled="batchUpdating"
-            @click="handleBatchStatus('inactive')"
-          >
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="batchUpdating" @click="handleBatchStatus('inactive')">
             批量停用
           </button>
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            :disabled="batchUpdating"
-            @click="handleBatchStatus('pending_review')"
-          >
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="batchUpdating" @click="handleBatchStatus('pending_review')">
             置为待核
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" @click="selectedIds = []">清空选择</button>
+          <button type="button" class="btn btn-ghost btn-sm" @click="selectedIds = []">清空</button>
         </div>
       </div>
 
       <div v-if="loading" class="empty-state">
-        <span class="spinner" /> 正在加载公共资料…
+        <span class="spinner" /> 正在加载公司档案…
       </div>
       <div v-else-if="!filteredMaterials.length" class="empty-state">
-        暂无匹配的公共资料。{{ isSuperadmin ? '点击右上角「上传 / 批量入库」添加营业执照、资质、成套业绩或人员档案。' : '' }}
+        暂无匹配的资料。{{ isSuperadmin ? '可点击右上角「上传资料」或通过「档案智能助手」批量查重入库。' : '' }}
       </div>
 
-      <!-- Grouped Pack View -->
-      <div v-else-if="viewMode === 'grouped'" class="lib-group-list">
-        <div
-          v-for="bucket in groupedViewData.groups"
-          :key="bucket.compositeKey"
-          class="lib-group-card"
-        >
-          <div class="lib-group-head">
-            <div style="flex: 1; min-width: 220px">
-              <div class="lib-group-title-row">
-                <span class="badge badge-brand">{{ categoryLabel(bucket.category) }}</span>
-                <span class="lib-group-title">{{ bucket.group_title }}</span>
-                <span class="badge badge-muted mono">{{ bucket.items.length }} 件</span>
-                <span v-if="bucket.activeCount" class="badge badge-success">启用 {{ bucket.activeCount }}</span>
-                <span v-if="bucket.pendingCount" class="badge badge-warning">待核 {{ bucket.pendingCount }}</span>
-                <span v-if="bucket.inactiveCount" class="badge badge-muted">停用 {{ bucket.inactiveCount }}</span>
-              </div>
-              <div v-if="formatStructuredFactPills(bucket.mergedFacts).length" class="lib-fact-pills">
+      <!-- Dedicated View A: Personnel Roster -->
+      <div v-else-if="viewMode === 'grouped' && filterCategory === 'personnel_social_security' && groupedViewData.groups.length" class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>人员姓名</th>
+              <th style="width: 150px">在职 / 可派</th>
+              <th>核心证书与专业</th>
+              <th style="width: 150px">社保 / 合同</th>
+              <th style="text-align: right; width: 210px">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template v-for="bucket in groupedViewData.groups" :key="bucket.compositeKey">
+              <tr class="archive-roster-row" @click="toggleExpand(bucket.compositeKey)">
+                <td>
+                  <div style="font-weight: 600">{{ bucket.mergedFacts.person_name || bucket.group_title }}</div>
+                  <div v-if="bucket.mergedFacts.role_title || bucket.mergedFacts.birth_month" class="subtle" style="font-size: 12px">
+                    <span v-if="bucket.mergedFacts.role_title">{{ bucket.mergedFacts.role_title }}</span>
+                    <span v-if="bucket.mergedFacts.role_title && bucket.mergedFacts.birth_month"> · </span>
+                    <span v-if="bucket.mergedFacts.birth_month">{{ bucket.mergedFacts.birth_month }}</span>
+                  </div>
+                </td>
+                <td>
+                  <span class="badge" :class="`badge-${personnelStatusTag(bucket.mergedFacts).tone}`">
+                    {{ personnelStatusTag(bucket.mergedFacts).label }}
+                  </span>
+                  <div v-if="bucket.mergedFacts.current_project" class="subtle" style="font-size: 11.5px; margin-top: 3px">
+                    {{ bucket.mergedFacts.current_project }}
+                  </div>
+                  <div v-if="bucket.mergedFacts.available_after" class="subtle mono" style="font-size: 11px">
+                    释放 {{ bucket.mergedFacts.available_after }}
+                  </div>
+                </td>
+                <td>
+                  <div style="font-size: 13px">{{ bucket.certSummary }}</div>
+                  <div v-if="bucket.earliestValidThrough && validityBadge(bucket.earliestValidThrough)" style="margin-top: 3px">
+                    <span class="badge" :class="`badge-${validityBadge(bucket.earliestValidThrough)!.tone}`">
+                      {{ validityBadge(bucket.earliestValidThrough)!.label }}
+                    </span>
+                  </div>
+                </td>
+                <td title="据档案标注与页角色显示，定稿前请核对原件">
+                  <div class="archive-dot-row">
+                    <span class="archive-check-pill" :class="{ ok: bucket.flags.social }">
+                      {{ bucket.flags.social ? '✓ 社保' : '社保待补' }}
+                    </span>
+                    <span class="archive-check-pill" :class="{ ok: bucket.flags.labor }">
+                      {{ bucket.flags.labor ? '✓ 合同' : '合同待补' }}
+                    </span>
+                  </div>
+                </td>
+                <td style="text-align: right; white-space: nowrap" @click.stop>
+                  <div class="archive-pack-actions">
+                    <button
+                      v-if="isSuperadmin"
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      data-testid="edit-personnel-group-status-btn"
+                      @click="openPersonnelStatusModal(bucket)"
+                    >
+                      维护状态
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
+                      {{ bucket.items.length }} 件 {{ expandedGroups[bucket.compositeKey] ? '▴' : '▾' }}
+                    </button>
+                    <details v-if="isSuperadmin" class="archive-more-menu">
+                      <summary aria-label="更多操作">···</summary>
+                      <div class="archive-more-popover">
+                        <button type="button" @click="closeMenu($event); openUploadModal(bucket.category, bucket)">补传原件到此套</button>
+                        <button type="button" @click="closeMenu($event); openRenameModal(bucket)">重命名套包</button>
+                        <button v-if="bucket.activeCount < bucket.items.length" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('active', bucket.items)">整套启用</button>
+                        <button v-if="bucket.activeCount > 0" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('inactive', bucket.items)">整套停用</button>
+                      </div>
+                    </details>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="expandedGroups[bucket.compositeKey]" class="archive-table-expand">
+                <td colspan="5">
+                  <div class="archive-pack-items">
+                    <div v-for="item in bucket.items" :key="item.material_id" class="archive-page-row">
+                      <input
+                        v-if="showBatchBar"
+                        type="checkbox"
+                        :checked="selectedIds.includes(item.material_id)"
+                        @change="toggleSelection(item.material_id)"
+                      />
+                      <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
+                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                        <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+                      </button>
+                      <div class="archive-page-info">
+                        <span class="archive-page-name">{{ item.name }}</span>
+                        <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
+                        <span v-if="item.structured_facts?.certificate_no" class="subtle mono" style="font-size: 11.5px">{{ item.structured_facts.certificate_no }}</span>
+                      </div>
+                      <div class="archive-page-right">
+                        <span v-if="item.valid_through" class="subtle mono">至 {{ item.valid_through }}</span>
+                        <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
+                          {{ MATERIAL_STATUS_META[item.status].label }}
+                        </span>
+                        <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
+                        <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Dedicated View B: Performance Ledger -->
+      <div v-else-if="viewMode === 'grouped' && filterCategory === 'performance_contract' && groupedViewData.groups.length" class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>项目名称 / 业主</th>
+              <th style="width: 130px; text-align: right">年份 / 金额</th>
+              <th style="width: 195px">证明齐备度</th>
+              <th style="width: 88px">状态</th>
+              <th style="text-align: right; width: 130px">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template v-for="bucket in groupedViewData.groups" :key="bucket.compositeKey">
+              <tr class="archive-roster-row" @click="toggleExpand(bucket.compositeKey)">
+                <td>
+                  <div style="font-weight: 600">{{ bucket.group_title }}</div>
+                  <div class="subtle" style="font-size: 12px">
+                    <span v-if="bucket.mergedFacts.client_name">{{ bucket.mergedFacts.client_name }}</span>
+                    <span v-else>业主待补充</span>
+                    <span v-if="bucket.mergedFacts.project_manager_name"> · PM：{{ bucket.mergedFacts.project_manager_name }}</span>
+                    <span v-if="bucket.mergedFacts.service_start_date || bucket.mergedFacts.service_end_date" class="mono">
+                      · {{ bucket.mergedFacts.service_start_date || '?' }} ~ {{ bucket.mergedFacts.service_end_date || '?' }}
+                    </span>
+                  </div>
+                </td>
+                <td style="text-align: right; white-space: nowrap" class="mono">
+                  <div style="font-size: 13px; font-weight: 600">
+                    {{ bucket.mergedFacts.contract_amount_wan != null && bucket.mergedFacts.contract_amount_wan !== '' ? `${bucket.mergedFacts.contract_amount_wan} 万` : '—' }}
+                  </div>
+                  <div class="subtle" style="font-size: 11.5px">
+                    {{ bucket.mergedFacts.signed_year ? `${bucket.mergedFacts.signed_year} 年` : '年份待补' }}
+                  </div>
+                </td>
+                <td title="据档案标注与页角色显示，定稿前请核对原件">
+                  <div class="archive-dot-row">
+                    <span class="archive-check-pill" :class="{ ok: bucket.flags.stamp }">{{ bucket.flags.stamp ? '✓ 签章' : '签章' }}</span>
+                    <span class="archive-check-pill" :class="{ ok: bucket.flags.invoice }">{{ bucket.flags.invoice ? '✓ 发票' : '发票' }}</span>
+                    <span class="archive-check-pill" :class="{ ok: bucket.flags.acceptance }">{{ bucket.flags.acceptance ? '✓ 验收' : '验收' }}</span>
+                  </div>
+                </td>
+                <td>
+                  <span v-if="bucket.pendingCount" class="badge badge-warning">待核 {{ bucket.pendingCount }}</span>
+                  <span v-else-if="bucket.activeCount === 0" class="badge badge-muted">已停用</span>
+                  <span v-else class="subtle" style="font-size: 12.5px">已启用</span>
+                </td>
+                <td style="text-align: right; white-space: nowrap" @click.stop>
+                  <div class="archive-pack-actions">
+                    <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
+                      {{ bucket.items.length }} 件 {{ expandedGroups[bucket.compositeKey] ? '▴' : '▾' }}
+                    </button>
+                    <details v-if="isSuperadmin" class="archive-more-menu">
+                      <summary aria-label="更多操作">···</summary>
+                      <div class="archive-more-popover">
+                        <button type="button" @click="closeMenu($event); openUploadModal(bucket.category, bucket)">补传原件到此套</button>
+                        <button type="button" @click="closeMenu($event); openRenameModal(bucket)">重命名套包</button>
+                        <button v-if="bucket.activeCount < bucket.items.length" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('active', bucket.items)">整套启用</button>
+                        <button v-if="bucket.activeCount > 0" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('inactive', bucket.items)">整套停用</button>
+                      </div>
+                    </details>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="expandedGroups[bucket.compositeKey]" class="archive-table-expand">
+                <td colspan="5">
+                  <div class="archive-pack-items">
+                    <div v-for="item in bucket.items" :key="item.material_id" class="archive-page-row">
+                      <input
+                        v-if="showBatchBar"
+                        type="checkbox"
+                        :checked="selectedIds.includes(item.material_id)"
+                        @change="toggleSelection(item.material_id)"
+                      />
+                      <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
+                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                        <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+                      </button>
+                      <div class="archive-page-info">
+                        <span class="archive-page-name">{{ item.name }}</span>
+                        <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
+                      </div>
+                      <div class="archive-page-right">
+                        <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
+                          {{ MATERIAL_STATUS_META[item.status].label }}
+                        </span>
+                        <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
+                        <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Default Grouped View: Clean collapsible 2-line pack list -->
+      <div v-else-if="viewMode === 'grouped'" class="archive-pack-list">
+        <div v-for="bucket in groupedViewData.groups" :key="bucket.compositeKey" class="archive-pack-row">
+          <div class="archive-pack-head" @click="toggleExpand(bucket.compositeKey)">
+            <div class="archive-pack-main">
+              <div class="archive-pack-title-line">
+                <span v-if="filterCategory === 'all'" class="archive-cat-tag">{{ shortCategoryLabel(bucket.category) }}</span>
+                <span class="archive-pack-title">{{ bucket.group_title }}</span>
                 <span
-                  v-for="pill in formatStructuredFactPills(bucket.mergedFacts)"
-                  :key="pill.key"
-                  class="fact-pill"
+                  v-if="bucket.category === 'personnel_social_security'"
+                  class="badge"
+                  :class="`badge-${personnelStatusTag(bucket.mergedFacts).tone}`"
                 >
-                  {{ pill.text }}
+                  {{ personnelStatusTag(bucket.mergedFacts).label }}
+                </span>
+                <span v-if="bucket.expiringCount" class="badge badge-danger">效期预警</span>
+                <span v-else-if="bucket.pendingCount" class="badge badge-warning">待核 {{ bucket.pendingCount }}</span>
+                <span v-else-if="bucket.activeCount === 0" class="badge badge-muted">已停用</span>
+              </div>
+              <div class="archive-pack-meta">
+                <span class="mono">{{ bucket.items.length }} 件</span>
+                <span
+                  v-for="(seg, idx) in concisePackFacts(bucket)"
+                  :key="idx"
+                  class="archive-pack-meta-dot"
+                >
+                  {{ seg }}
+                </span>
+                <span v-if="bucket.earliestValidThrough && bucket.category !== 'performance_contract'" class="archive-pack-meta-dot mono">
+                  效期至 {{ bucket.earliestValidThrough }}
                 </span>
               </div>
             </div>
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+
+            <div class="archive-pack-actions" @click.stop>
               <button
                 v-if="isSuperadmin && bucket.category === 'personnel_social_security'"
                 type="button"
-                class="btn btn-primary btn-sm"
+                class="btn btn-secondary btn-sm"
                 data-testid="edit-personnel-group-status-btn"
                 @click="openPersonnelStatusModal(bucket)"
               >
-                维护人员状态
+                维护状态
               </button>
-              <button
-                v-if="isSuperadmin && bucket.activeCount < bucket.items.length"
-                type="button"
-                class="btn btn-secondary btn-sm"
-                :disabled="batchUpdating"
-                @click="handleBatchStatus('active', bucket.items)"
-              >
-                整套启用
+              <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
+                {{ expandedGroups[bucket.compositeKey] ? '收起 ▴' : '查看 ▾' }}
               </button>
-              <button
-                v-if="isSuperadmin && bucket.activeCount > 0"
-                type="button"
-                class="btn btn-ghost btn-sm"
-                :disabled="batchUpdating"
-                @click="handleBatchStatus('inactive', bucket.items)"
-              >
-                整套停用
-              </button>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                @click="collapsedGroups[bucket.compositeKey] = !collapsedGroups[bucket.compositeKey]"
-              >
-                {{ collapsedGroups[bucket.compositeKey] ? '展开明细' : '收起' }}
-              </button>
+              <details v-if="isSuperadmin" class="archive-more-menu">
+                <summary aria-label="更多操作">···</summary>
+                <div class="archive-more-popover">
+                  <button type="button" @click="closeMenu($event); openUploadModal(bucket.category, bucket)">补传原件到此套</button>
+                  <button type="button" @click="closeMenu($event); openRenameModal(bucket)">重命名套包</button>
+                  <button v-if="bucket.activeCount < bucket.items.length" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('active', bucket.items)">整套启用</button>
+                  <button v-if="bucket.activeCount > 0" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('inactive', bucket.items)">整套停用</button>
+                </div>
+              </details>
             </div>
           </div>
 
-          <div v-if="!collapsedGroups[bucket.compositeKey]" class="table-wrap">
-            <table class="table">
-              <tbody>
-                <tr v-for="item in bucket.items" :key="item.material_id">
-                  <td v-if="isSuperadmin" style="width: 34px; padding-right: 4px">
-                    <input
-                      type="checkbox"
-                      :checked="selectedIds.includes(item.material_id)"
-                      @change="toggleSelection(item.material_id)"
-                    />
-                  </td>
-                  <td style="width: 58px; padding-right: 4px">
-                    <button
-                      type="button"
-                      class="lib-thumb-btn"
-                      :title="`预览 ${item.name}`"
-                      @click="openPreview(item)"
-                    >
-                      <img
-                        v-if="isImageFormat(item.format)"
-                        :src="api.materialFileUrl(item.material_id, { version: item.version })"
-                        :alt="item.name"
-                        loading="lazy"
-                      />
-                      <span v-else class="mono" style="font-size: 11px; font-weight: 700">
-                        {{ item.format.toUpperCase() }}
-                      </span>
-                    </button>
-                  </td>
-                  <td>
-                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                      <span style="font-weight: 600">{{ item.name }}</span>
-                      <span v-if="item.structured_facts?.page_role" class="fact-pill">
-                        {{ item.structured_facts.page_role }}
-                      </span>
-                    </div>
-                    <div class="subtle" style="font-size: 12px">
-                      {{ item.filename }} · {{ formatBytes(item.size_bytes) }} ·
-                      <span class="mono">v{{ item.version }}</span> ·
-                      <span class="mono">{{ shortHash(item.sha256, 8) }}</span>
-                    </div>
-                  </td>
-                  <td style="width: 96px">
-                    <span class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                      {{ MATERIAL_STATUS_META[item.status].label }}
-                    </span>
-                  </td>
-                  <td style="width: 155px">
-                    <div v-if="item.valid_from || item.valid_through" class="mono" style="font-size: 12px">
-                      {{ item.valid_from || '起不限' }} ~ {{ item.valid_through || '长期' }}
-                    </div>
-                    <span v-else class="subtle" style="font-size: 12px">未标注效期</span>
-                    <div v-if="validityBadge(item.valid_through)" style="margin-top: 3px">
-                      <span class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
-                        {{ validityBadge(item.valid_through)!.label }}
-                      </span>
-                    </div>
-                  </td>
-                  <td style="width: 132px">
-                    <span
-                      v-if="item.ingest_status"
-                      class="badge"
-                      :class="`badge-${INGEST_STATUS_META[item.ingest_status]?.tone || 'muted'}`"
-                    >
-                      {{ INGEST_STATUS_META[item.ingest_status]?.label || item.ingest_status }}
-                    </span>
-                    <span v-else class="subtle" style="font-size: 12px">未识别</span>
-                  </td>
-                  <td style="text-align: right; white-space: nowrap">
-                    <div style="display: inline-flex; gap: 5px">
-                      <button type="button" class="btn btn-secondary btn-sm" @click="openPreview(item)">
-                        <Icon name="eye" :size="13" />
-                        <span>预览</span>
-                      </button>
-                      <button type="button" class="btn btn-secondary btn-sm" @click="openDetail(item.material_id)">
-                        详情
-                      </button>
-                      <button
-                        v-if="isSuperadmin"
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        @click="handleQuickToggleStatus(item)"
-                      >
-                        {{ item.status === 'active' ? '停用' : '启用' }}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <div v-if="expandedGroups[bucket.compositeKey]" class="archive-pack-items">
+            <div v-for="item in bucket.items" :key="item.material_id" class="archive-page-row">
+              <input
+                v-if="showBatchBar"
+                type="checkbox"
+                :checked="selectedIds.includes(item.material_id)"
+                @change="toggleSelection(item.material_id)"
+              />
+              <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
+                <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+              </button>
+              <div class="archive-page-info">
+                <span class="archive-page-name">{{ item.name }}</span>
+                <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
+              </div>
+              <div class="archive-page-right">
+                <span v-if="item.valid_through" class="subtle mono">至 {{ item.valid_through }}</span>
+                <span v-if="validityBadge(item.valid_through)" class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
+                  {{ validityBadge(item.valid_through)!.label }}
+                </span>
+                <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
+                  {{ MATERIAL_STATUS_META[item.status].label }}
+                </span>
+                <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
+                <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+                <button v-if="isSuperadmin" type="button" class="btn btn-ghost btn-sm" @click="handleQuickToggleStatus(item)">
+                  {{ item.status === 'active' ? '停用' : '启用' }}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <!-- Standalone ungrouped materials -->
-        <div v-if="groupedViewData.standalone.length" class="lib-group-card">
-          <div v-if="groupedViewData.groups.length" class="lib-group-head">
-            <div class="lib-group-title-row">
-              <span class="lib-group-title">独立单件资料</span>
-              <span class="badge badge-muted mono">{{ groupedViewData.standalone.length }} 件</span>
+        <!-- Standalone ungrouped materials (shown cleanly inline, same low density) -->
+        <div v-for="item in groupedViewData.standalone" :key="item.material_id" class="archive-pack-row">
+          <div class="archive-pack-head" @click="openPreview(item)">
+            <div style="display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0">
+              <input
+                v-if="showBatchBar"
+                type="checkbox"
+                :checked="selectedIds.includes(item.material_id)"
+                @click.stop
+                @change="toggleSelection(item.material_id)"
+              />
+              <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click.stop="openPreview(item)">
+                <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+              </button>
+              <div class="archive-pack-main">
+                <div class="archive-pack-title-line">
+                  <span v-if="filterCategory === 'all'" class="archive-cat-tag">{{ shortCategoryLabel(item.category) }}</span>
+                  <span class="archive-pack-title">{{ item.name }}</span>
+                  <span v-if="validityBadge(item.valid_through)" class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
+                    {{ validityBadge(item.valid_through)!.label }}
+                  </span>
+                  <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
+                    {{ MATERIAL_STATUS_META[item.status].label }}
+                  </span>
+                </div>
+                <div class="archive-pack-meta">
+                  <span>单件原件</span>
+                  <span v-if="item.valid_through" class="archive-pack-meta-dot mono">效期至 {{ item.valid_through }}</span>
+                  <span v-for="pill in formatStructuredFactPills(materialDisplayFacts(item)).slice(0, 2)" :key="pill.key" class="archive-pack-meta-dot">
+                    {{ pill.text }}
+                  </span>
+                </div>
+              </div>
             </div>
-          </div>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th v-if="isSuperadmin" style="width: 34px" />
-                  <th style="width: 58px">原件</th>
-                  <th>资料名称与关键信息</th>
-                  <th>分类</th>
-                  <th>启用状态</th>
-                  <th>有效期</th>
-                  <th>文字识别</th>
-                  <th style="text-align: right">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in groupedViewData.standalone" :key="item.material_id">
-                  <td v-if="isSuperadmin" style="padding-right: 4px">
-                    <input
-                      type="checkbox"
-                      :checked="selectedIds.includes(item.material_id)"
-                      @change="toggleSelection(item.material_id)"
-                    />
-                  </td>
-                  <td style="padding-right: 4px">
-                    <button type="button" class="lib-thumb-btn" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                      <img
-                        v-if="isImageFormat(item.format)"
-                        :src="api.materialFileUrl(item.material_id, { version: item.version })"
-                        :alt="item.name"
-                        loading="lazy"
-                      />
-                      <span v-else class="mono" style="font-size: 11px; font-weight: 700">
-                        {{ item.format.toUpperCase() }}
-                      </span>
-                    </button>
-                  </td>
-                  <td>
-                    <div style="font-weight: 600">{{ item.name }}</div>
-                    <div class="subtle" style="font-size: 12px">
-                      {{ item.filename }} · {{ formatBytes(item.size_bytes) }} ·
-                      <span class="mono">v{{ item.version }}</span> ·
-                      <span class="mono">{{ shortHash(item.sha256, 8) }}</span>
-                    </div>
-                    <div v-if="formatStructuredFactPills(materialDisplayFacts(item)).length" class="lib-fact-pills">
-                      <span
-                        v-for="pill in formatStructuredFactPills(materialDisplayFacts(item))"
-                        :key="pill.key"
-                        class="fact-pill"
-                      >
-                        {{ pill.text }}
-                      </span>
-                    </div>
-                    <div v-if="item.tags.length" class="chip-row" style="margin-top: 4px">
-                      <span v-for="tag in item.tags" :key="tag" class="badge badge-muted">{{ tag }}</span>
-                    </div>
-                  </td>
-                  <td><span class="badge badge-brand">{{ categoryLabel(item.category) }}</span></td>
-                  <td>
-                    <span class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                      {{ MATERIAL_STATUS_META[item.status].label }}
-                    </span>
-                  </td>
-                  <td>
-                    <div v-if="item.valid_from || item.valid_through" class="mono" style="font-size: 12px">
-                      {{ item.valid_from || '起不限' }} ~ {{ item.valid_through || '长期' }}
-                    </div>
-                    <span v-else class="subtle">未标注</span>
-                    <div v-if="validityBadge(item.valid_through)" style="margin-top: 4px">
-                      <span class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
-                        {{ validityBadge(item.valid_through)!.label }}
-                      </span>
-                    </div>
-                  </td>
-                  <td>
-                    <span
-                      v-if="item.ingest_status"
-                      class="badge"
-                      :class="`badge-${INGEST_STATUS_META[item.ingest_status]?.tone || 'muted'}`"
-                    >
-                      {{ INGEST_STATUS_META[item.ingest_status]?.label || item.ingest_status }}
-                    </span>
-                    <span v-else class="subtle">尚未识别文字</span>
-                    <div v-if="item.ingest_error_code" class="mono" style="font-size: 11px; color: var(--danger)">
-                      {{ item.ingest_error_code }}
-                    </div>
-                  </td>
-                  <td style="text-align: right; white-space: nowrap">
-                    <div style="display: inline-flex; gap: 5px">
-                      <button type="button" class="btn btn-secondary btn-sm" @click="openPreview(item)">
-                        <Icon name="eye" :size="13" />
-                        <span>预览</span>
-                      </button>
-                      <button type="button" class="btn btn-secondary btn-sm" @click="openDetail(item.material_id)">
-                        详情
-                      </button>
-                      <button
-                        v-if="isSuperadmin"
-                        type="button"
-                        class="btn btn-secondary btn-sm"
-                        @click="handleQueueIngest(item.material_id, item.version)"
-                        :disabled="queueingIngest"
-                      >
-                        识别文字
-                      </button>
-                      <button
-                        v-if="isSuperadmin"
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        @click="handleQuickToggleStatus(item)"
-                      >
-                        {{ item.status === 'active' ? '停用' : '启用' }}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            <div class="archive-pack-actions" @click.stop>
+              <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
+              <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+              <button v-if="isSuperadmin" type="button" class="btn btn-ghost btn-sm" @click="handleQuickToggleStatus(item)">
+                {{ item.status === 'active' ? '停用' : '启用' }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- Flat Table View -->
+      <!-- Flat Single-Page Table View (calm, 5 columns, technical fields inside Detail modal) -->
       <div v-else class="table-wrap">
         <table class="table">
           <thead>
             <tr>
-              <th v-if="isSuperadmin" style="width: 34px" />
-              <th style="width: 58px">原件</th>
-              <th>资料名称、所属成套资料与关键信息</th>
-              <th>分类</th>
-              <th>启用状态</th>
-              <th>有效期</th>
-              <th>文字识别</th>
-              <th style="text-align: right">操作</th>
+              <th v-if="showBatchBar" style="width: 34px" />
+              <th>资料名称与所属套包</th>
+              <th style="width: 108px">分类</th>
+              <th style="width: 130px">有效期</th>
+              <th style="width: 82px">状态</th>
+              <th style="text-align: right; width: 170px">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in filteredMaterials" :key="item.material_id">
-              <td v-if="isSuperadmin" style="padding-right: 4px">
-                <input
-                  type="checkbox"
-                  :checked="selectedIds.includes(item.material_id)"
-                  @change="toggleSelection(item.material_id)"
-                />
-              </td>
-              <td style="padding-right: 4px">
-                <button type="button" class="lib-thumb-btn" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                  <img
-                    v-if="isImageFormat(item.format)"
-                    :src="api.materialFileUrl(item.material_id, { version: item.version })"
-                    :alt="item.name"
-                    loading="lazy"
-                  />
-                  <span v-else class="mono" style="font-size: 11px; font-weight: 700">
-                    {{ item.format.toUpperCase() }}
-                  </span>
-                </button>
+              <td v-if="showBatchBar" style="padding-right: 4px">
+                <input type="checkbox" :checked="selectedIds.includes(item.material_id)" @change="toggleSelection(item.material_id)" />
               </td>
               <td>
-                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                  <span style="font-weight: 600">{{ item.name }}</span>
-                  <span v-if="item.group_title || item.group_key" class="badge badge-info">
-                    成套：{{ item.group_title || item.group_key }}
-                  </span>
-                </div>
-                <div class="subtle" style="font-size: 12px">
-                  {{ item.filename }} · {{ formatBytes(item.size_bytes) }} ·
-                  <span class="mono">v{{ item.version }}</span> ·
-                  <span class="mono">{{ shortHash(item.sha256, 8) }}</span>
-                </div>
-                <div v-if="formatStructuredFactPills(materialDisplayFacts(item)).length" class="lib-fact-pills">
-                  <span
-                    v-for="pill in formatStructuredFactPills(materialDisplayFacts(item))"
-                    :key="pill.key"
-                    class="fact-pill"
-                  >
-                    {{ pill.text }}
-                  </span>
-                </div>
-                <div v-if="item.tags.length" class="chip-row" style="margin-top: 4px">
-                  <span v-for="tag in item.tags" :key="tag" class="badge badge-muted">{{ tag }}</span>
+                <div style="display: flex; align-items: center; gap: 10px">
+                  <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
+                    <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                    <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+                  </button>
+                  <div style="min-width: 0">
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                      <span style="font-weight: 600">{{ item.name }}</span>
+                      <span v-if="item.structured_facts?.page_role" class="archive-page-role">{{ item.structured_facts.page_role }}</span>
+                    </div>
+                    <div v-if="item.group_title || item.group_key" class="subtle" style="font-size: 12px">
+                      {{ item.group_title || item.group_key }}
+                    </div>
+                  </div>
                 </div>
               </td>
-              <td><span class="badge badge-brand">{{ categoryLabel(item.category) }}</span></td>
-              <td>
-                <span class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
-                  {{ MATERIAL_STATUS_META[item.status].label }}
-                </span>
-              </td>
-              <td>
-                <div v-if="item.valid_from || item.valid_through" class="mono" style="font-size: 12px">
-                  {{ item.valid_from || '起不限' }} ~ {{ item.valid_through || '长期' }}
-                </div>
-                <span v-else class="subtle">未标注</span>
-                <div v-if="validityBadge(item.valid_through)" style="margin-top: 4px">
+              <td><span class="archive-cat-tag">{{ shortCategoryLabel(item.category) }}</span></td>
+              <td class="mono" style="font-size: 12px">
+                <span v-if="item.valid_through" class="subtle">至 {{ item.valid_through }}</span>
+                <span v-else class="subtle">—</span>
+                <div v-if="validityBadge(item.valid_through)" style="margin-top: 2px">
                   <span class="badge" :class="`badge-${validityBadge(item.valid_through)!.tone}`">
                     {{ validityBadge(item.valid_through)!.label }}
                   </span>
                 </div>
               </td>
               <td>
-                <span
-                  v-if="item.ingest_status"
-                  class="badge"
-                  :class="`badge-${INGEST_STATUS_META[item.ingest_status]?.tone || 'muted'}`"
-                >
-                  {{ INGEST_STATUS_META[item.ingest_status]?.label || item.ingest_status }}
+                <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
+                  {{ MATERIAL_STATUS_META[item.status].label }}
                 </span>
-                <span v-else class="subtle">尚未入库解析</span>
-                <div v-if="item.ingest_error_code" class="mono" style="font-size: 11px; color: var(--danger)">
-                  {{ item.ingest_error_code }}
-                </div>
+                <span v-else class="subtle" style="font-size: 12.5px">已启用</span>
               </td>
               <td style="text-align: right; white-space: nowrap">
-                <div style="display: inline-flex; gap: 5px">
-                  <button type="button" class="btn btn-secondary btn-sm" @click="openPreview(item)">
-                    <Icon name="eye" :size="13" />
-                    <span>预览</span>
-                  </button>
-                  <button type="button" class="btn btn-secondary btn-sm" @click="openDetail(item.material_id)">
-                    详情
-                  </button>
-                  <button
-                    v-if="isSuperadmin"
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    @click="handleQueueIngest(item.material_id, item.version)"
-                    :disabled="queueingIngest"
-                  >
-                    识别文字
-                  </button>
-                  <button
-                    v-if="isSuperadmin"
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    @click="handleQuickToggleStatus(item)"
-                  >
-                    {{ item.status === 'active' ? '停用' : '启用' }}
-                  </button>
-                </div>
+                <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
+                <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+                <button v-if="isSuperadmin" type="button" class="btn btn-ghost btn-sm" @click="handleQuickToggleStatus(item)">
+                  {{ item.status === 'active' ? '停用' : '启用' }}
+                </button>
               </td>
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <!-- Standalone ungrouped items appended below Roster/Ledger when in specialized category view -->
+      <div
+        v-if="viewMode === 'grouped' && (filterCategory === 'personnel_social_security' || filterCategory === 'performance_contract') && groupedViewData.groups.length && groupedViewData.standalone.length"
+        class="archive-pack-list"
+        style="border-top: 1px solid var(--border-hairline)"
+      >
+        <div style="padding: 8px 18px; font-size: 12px; color: var(--ink-muted); background: var(--bg-subtle)">
+          未归套单件（{{ groupedViewData.standalone.length }}）
+        </div>
+        <div v-for="item in groupedViewData.standalone" :key="item.material_id" class="archive-pack-row">
+          <div class="archive-pack-head" @click="openPreview(item)">
+            <div style="display: flex; align-items: center; gap: 10px">
+              <button type="button" class="archive-thumb-sm" @click.stop="openPreview(item)">
+                <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
+              </button>
+              <span class="archive-page-name">{{ item.name }}</span>
+            </div>
+            <div class="archive-pack-actions" @click.stop>
+              <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
+              <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1360,18 +1595,20 @@ onMounted(loadAll);
     <div v-else class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">固定公司基础档案</h2>
+          <h2 class="card-title">公司基础档案</h2>
           <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
-            所有已填写字段均记录来源，制作标书时自动填入对应位置，未填字段保留待补。
+            已填字段自动回填到标书基本情况表与落款，每次修改保留版本与来源记录。
           </div>
         </div>
-        <span class="badge badge-brand mono">修订 v{{ profile.revision }}</span>
+        <span class="badge badge-muted mono">
+          v{{ profile.revision }}<template v-if="health"> · 已填 {{ health.profile.filled_count }}/{{ health.profile.total_count }}</template>
+        </span>
       </div>
 
       <div class="card-body stack-md">
         <div v-if="!isSuperadmin" class="banner banner-info">
           <Icon name="shield" :size="16" />
-          <span>当前为成员只读视图，仅展示基础识别摘要。如需修改公司档案，请联系超级管理员。</span>
+          <span>当前为只读视图；如需修改公司基础档案，请联系管理员。</span>
         </div>
 
         <form v-if="isSuperadmin" class="stack-md" @submit.prevent="handleSaveProfile">
@@ -1385,9 +1622,7 @@ onMounted(loadAll);
               >
                 <label class="field-label" :for="`prof-${field.key}`">
                   {{ field.label }}
-                  <span v-if="field.core && !profileDraft[field.key]" style="color: var(--warning); font-weight: 500">
-                    （推荐填写）
-                  </span>
+                  <span v-if="field.core && !profileDraft[field.key]" style="color: var(--warning); font-weight: 500">（建议填写）</span>
                 </label>
                 <input
                   :id="`prof-${field.key}`"
@@ -1396,9 +1631,7 @@ onMounted(loadAll);
                   type="text"
                   :placeholder="field.placeholder"
                 />
-                <span v-if="profile.sources?.[field.key]" class="field-hint">
-                  当前来源：{{ profile.sources[field.key] }}
-                </span>
+                <span v-if="profile.sources?.[field.key]" class="field-hint">来源：{{ profile.sources[field.key] }}</span>
               </div>
             </div>
           </div>
@@ -1410,17 +1643,15 @@ onMounted(loadAll);
               v-model="profileSourceNote"
               class="input"
               type="text"
-              placeholder="例如：核对 2026 年营业执照副本、基本户开户许可证及财务纳税证明原件"
+              placeholder="例如：核对 2026 年营业执照副本及开户许可证原件"
             />
           </div>
 
           <div style="display: flex; justify-content: flex-end; gap: 10px">
-            <button type="button" class="btn btn-secondary" @click="syncProfileDraft(profile)">
-              还原未保存修改
-            </button>
+            <button type="button" class="btn btn-secondary" @click="syncProfileDraft(profile)">还原修改</button>
             <button type="submit" class="btn btn-primary" :disabled="savingProfile">
               <span v-if="savingProfile" class="spinner" />
-              <span>保存为修订 v{{ profile.revision + 1 }}</span>
+              <span>保存为 v{{ profile.revision + 1 }}</span>
             </button>
           </div>
         </form>
@@ -1428,25 +1659,27 @@ onMounted(loadAll);
         <div v-else class="grid-2">
           <div class="kpi-tile">
             <div class="kpi-label">公司名称</div>
-            <div style="font-size: 16px; font-weight: 600; margin-top: 6px">
-              {{ profile.fields.company_name || '尚未维护' }}
-            </div>
+            <div style="font-size: 16px; font-weight: 600; margin-top: 6px">{{ profile.fields.company_name || '尚未维护' }}</div>
           </div>
           <div class="kpi-tile">
             <div class="kpi-label">统一社会信用代码</div>
-            <div class="mono" style="font-size: 16px; font-weight: 600; margin-top: 6px">
-              {{ profile.fields.unified_social_credit_code || '尚未维护' }}
-            </div>
+            <div class="mono" style="font-size: 16px; font-weight: 600; margin-top: 6px">{{ profile.fields.unified_social_credit_code || '尚未维护' }}</div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Upload / Batch Upload Material Modal -->
+    <!-- Simplified Upload Modal (advanced facts & technical options folded cleanly) -->
     <div v-if="showUploadModal" class="modal-backdrop" @click.self="showUploadModal = false">
-      <div class="modal-panel wide">
+      <div class="modal-panel wide" role="dialog" aria-modal="true" aria-label="上传公司资料">
         <div class="modal-header">
-          <h3 class="card-title">上传公司公共资料（支持多文件归入同一成套资料）</h3>
+          <div>
+            <h3 class="card-title">上传公司资料</h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              多页扫描 PDF 或 ZIP 需自动拆页与 OCR 识别时，推荐直接拖入
+              <RouterLink to="/company/assistant" @click="showUploadModal = false">档案智能助手</RouterLink>
+            </div>
+          </div>
           <button type="button" class="btn btn-ghost btn-sm" @click="showUploadModal = false">
             <Icon name="x" :size="16" />
           </button>
@@ -1473,106 +1706,59 @@ onMounted(loadAll);
               style="display: none"
               @change="onUploadFileChange"
             />
-            <Icon name="upload" :size="24" />
+            <Icon name="upload" :size="22" />
             <div style="font-weight: 600; margin-top: 6px">
               {{
                 uploadFiles.length === 0
-                  ? '点击或拖拽上传原件文件（可一次多选整套合同/人员证件图）'
+                  ? '点击或拖拽原件文件（支持多选归入同一套包）'
                   : uploadFiles.length === 1
                     ? uploadFiles[0].name
-                    : `已选择 ${uploadFiles.length} 个文件`
+                    : `已选 ${uploadFiles.length} 个文件`
               }}
             </div>
-            <div class="subtle" style="font-size: 12px; margin-top: 4px">
+            <div class="subtle" style="font-size: 12px; margin-top: 3px">
               {{
-                uploadFiles.length === 1
-                  ? formatBytes(uploadFiles[0].size)
-                  : uploadFiles.length > 1
-                    ? uploadFiles.slice(0, 4).map((f) => f.name).join('、') + (uploadFiles.length > 4 ? ' 等' : '')
-                    : '支持未加密 PDF、DOCX、XLSX、PNG、JPG（拒绝宏与压缩包）'
+                uploadFiles.length > 1
+                  ? uploadFiles.slice(0, 4).map((f) => f.name).join('、') + (uploadFiles.length > 4 ? ' 等' : '')
+                  : '支持 PDF、DOCX、XLSX、PNG、JPG'
               }}
             </div>
           </div>
 
-          <div class="grid-3">
+          <div class="grid-2">
             <div class="field">
               <label class="field-label">资料分类 *</label>
               <select v-model="uploadForm.category" class="select">
-                <option v-for="c in MATERIAL_CATEGORIES" :key="c.value" :value="c.value">
-                  {{ c.label }}
+                <option v-for="c in MATERIAL_CATEGORIES" :key="c.value" :value="c.value">{{ c.label }}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label">{{ uploadFiles.length > 1 ? '单件命名' : '资料名称 *' }}</label>
+              <input v-if="uploadFiles.length <= 1" v-model="uploadForm.name" class="input" placeholder="例如：营业执照副本（2026）" />
+              <input v-else class="input" disabled value="自动采用各原件文件名" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label">归入已有套包（可选）</label>
+              <select v-model="uploadGroupPreset" class="select">
+                <option value="__new__">不选 / 新建成套资料</option>
+                <option v-for="g in matchingCategoryGroups" :key="g.group_key" :value="g.group_key">
+                  {{ g.group_title }}（{{ g.count }} 件）
                 </option>
               </select>
             </div>
             <div class="field">
-              <label class="field-label">{{ uploadFiles.length > 1 ? '单件命名方式' : '资料名称 *' }}</label>
-              <input
-                v-if="uploadFiles.length <= 1"
-                v-model="uploadForm.name"
-                class="input"
-                placeholder="例如：营业执照副本（2026）"
-              />
-              <input
-                v-else
-                class="input"
-                disabled
-                value="自动采用各原件文件名"
-              />
-            </div>
-            <div class="field">
-              <label class="field-label">初始状态</label>
-              <select v-model="uploadForm.status" class="select">
-                <option value="pending_review">待核对（推荐）</option>
-                <option value="active">立即启用</option>
-                <option value="inactive">暂不启用</option>
-              </select>
+              <label class="field-label">套包名称（留空为单件）</label>
+              <input v-model="uploadForm.group_title" class="input" placeholder="例如：2026 酒泉阴保合同 / 张胜国" />
             </div>
           </div>
 
-          <!-- Grouping block -->
-          <div class="profile-section-card stack-sm">
-            <div class="profile-section-title" style="margin-bottom: 4px">
-              成套资料分组（可选：把同一份业绩多页图或同一人多本证书归为一套管理）
-            </div>
-            <div class="grid-3">
-              <div class="field">
-                <label class="field-label">归入已有成套资料</label>
-                <select v-model="uploadGroupPreset" class="select">
-                  <option value="__new__">不选 / 新建成套资料</option>
-                  <option v-for="g in matchingCategoryGroups" :key="g.group_key" :value="g.group_key">
-                    {{ g.group_title }}（{{ g.count }} 件）
-                  </option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label">成套资料名称</label>
-                <input
-                  v-model="uploadForm.group_title"
-                  class="input"
-                  placeholder="例如：2025 酒泉阴保运维合同 / 张三-项目负责人"
-                />
-              </div>
-              <div class="field">
-                <label class="field-label">分组编号（留空自动生成）</label>
-                <input
-                  v-model="uploadForm.group_key"
-                  class="input mono"
-                  placeholder="例如：perf-jiuquan-2025"
-                />
-              </div>
-            </div>
-          </div>
-
-          <!-- Dynamic structured facts for chosen category -->
-          <div class="profile-section-card stack-sm">
-            <div class="profile-section-title" style="margin-bottom: 4px">
-              {{ categoryLabel(uploadForm.category) }} · 关键筛选信息（选填，方便做标书时精准查找）
-            </div>
+          <details class="fold-section">
+            <summary>{{ shortCategoryLabel(uploadForm.category) }} · 关键筛选信息（选填）</summary>
             <div class="grid-2">
-              <div
-                v-for="spec in STRUCTURED_FACT_SCHEMAS[uploadForm.category]"
-                :key="spec.key"
-                class="field"
-              >
+              <div v-for="spec in STRUCTURED_FACT_SCHEMAS[uploadForm.category]" :key="spec.key" class="field">
                 <label v-if="spec.kind === 'boolean'" class="checkbox-line" style="margin-top: 22px">
                   <input v-model="uploadFacts[spec.key]" type="checkbox" />
                   <span>{{ spec.label }}</span>
@@ -1595,59 +1781,108 @@ onMounted(loadAll);
                 </template>
               </div>
             </div>
-          </div>
+          </details>
 
-          <div class="grid-3">
-            <div class="field">
-              <label class="field-label">有效期起</label>
-              <input v-model="uploadForm.valid_from" class="input" type="date" />
+          <details class="fold-section">
+            <summary>有效期、初始状态与高级选项（选填）</summary>
+            <div class="stack-sm">
+              <div class="grid-3">
+                <div class="field">
+                  <label class="field-label">有效期起</label>
+                  <input v-model="uploadForm.valid_from" class="input" type="date" />
+                </div>
+                <div class="field">
+                  <label class="field-label">有效期至</label>
+                  <input v-model="uploadForm.valid_through" class="input" type="date" />
+                </div>
+                <div class="field">
+                  <label class="field-label">初始状态</label>
+                  <select v-model="uploadForm.status" class="select">
+                    <option value="pending_review">待核对（推荐）</option>
+                    <option value="active">立即启用</option>
+                    <option value="inactive">暂不启用</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label class="field-label">检索标签（逗号分隔）</label>
+                  <input v-model="uploadForm.tagsText" class="input" placeholder="例如：阴保, 国家管网" />
+                </div>
+                <div class="field">
+                  <label class="field-label">来源备注</label>
+                  <input v-model="uploadForm.source_note" class="input" placeholder="说明原件来源" />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label class="field-label">分组编号（留空自动生成）</label>
+                  <input v-model="uploadForm.group_key" class="input mono" placeholder="小写字母/数字/短横线" />
+                </div>
+                <div v-if="uploadFiles.length <= 1" class="field">
+                  <label class="field-label">PDF 选定物理页</label>
+                  <input v-model="uploadForm.pagesText" class="input" placeholder="如：1,2,3" />
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label class="field-label">有效期至</label>
-              <input v-model="uploadForm.valid_through" class="input" type="date" />
-            </div>
-            <div class="field">
-              <label class="field-label">检索标签（逗号分隔）</label>
-              <input v-model="uploadForm.tagsText" class="input" placeholder="例如：阴保, 壹级资质, 国家管网" />
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div v-if="uploadFiles.length <= 1" class="field">
-              <label class="field-label">PDF 选定物理页（可选）</label>
-              <input v-model="uploadForm.pagesText" class="input" placeholder="例如：1 或 1,2,3" />
-            </div>
-            <div class="field">
-              <label class="field-label">来源备注（可选）</label>
-              <input v-model="uploadForm.source_note" class="input" placeholder="说明文件来源或适用范围" />
-            </div>
-          </div>
+          </details>
         </div>
         <div class="modal-footer">
-          <span v-if="uploadProgressText" class="subtle" style="margin-right: auto; font-size: 12.5px">
-            {{ uploadProgressText }}
-          </span>
+          <span v-if="uploadProgressText" class="subtle" style="margin-right: auto; font-size: 12.5px">{{ uploadProgressText }}</span>
           <button type="button" class="btn btn-secondary" @click="showUploadModal = false">取消</button>
           <button type="button" class="btn btn-primary" :disabled="uploading" @click="handleUploadMaterial">
             <span v-if="uploading" class="spinner" />
-            <span>{{ uploading ? '上传处理中…' : uploadFiles.length > 1 ? `确认批量上传（${uploadFiles.length} 份）` : '确认上传' }}</span>
+            <span>{{ uploading ? '上传中…' : uploadFiles.length > 1 ? `批量上传（${uploadFiles.length} 份）` : '确认上传' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Rename Group Modal -->
+    <div v-if="renameTarget" class="modal-backdrop" @click.self="renameTarget = null">
+      <div class="modal-panel" style="max-width: 460px" role="dialog" aria-modal="true" aria-label="重命名套包">
+        <div class="modal-header">
+          <div>
+            <h3 class="card-title">重命名套包</h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              将同步更新该套包内全部 {{ renameTarget.items.length }} 件资料的名称
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" @click="renameTarget = null">
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+        <div class="modal-body stack-sm">
+          <div v-if="renameError" class="banner banner-danger" role="alert">{{ renameError }}</div>
+          <div class="field">
+            <label class="field-label" for="rename-group-input">套包名称</label>
+            <input
+              id="rename-group-input"
+              v-model="renameTitle"
+              class="input"
+              maxlength="200"
+              @keydown.enter.prevent="handleSaveRename"
+            />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="renameTarget = null">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="renamingGroup" @click="handleSaveRename">
+            <span v-if="renamingGroup" class="spinner" />
+            <span>保存</span>
           </button>
         </div>
       </div>
     </div>
 
     <!-- Personnel Package Status Modal -->
-    <div
-      v-if="personnelStatusTarget"
-      class="modal-backdrop"
-      @click.self="personnelStatusTarget = null"
-    >
-      <div class="modal-panel" style="max-width: 520px" role="dialog" aria-modal="true" aria-label="维护人员状态">
+    <div v-if="personnelStatusTarget" class="modal-backdrop" @click.self="personnelStatusTarget = null">
+      <div class="modal-panel" style="max-width: 500px" role="dialog" aria-modal="true" aria-label="维护人员状态">
         <div class="modal-header">
           <div>
             <h3 class="card-title">维护人员状态 · {{ personnelStatusTarget.group_title }}</h3>
             <div class="subtle" style="font-size: 12px; margin-top: 2px">
-              保存后将一次性同步到该人员整套 {{ personnelStatusTarget.items.length }} 件资料并刷新检索索引
+              同步到该人员整套 {{ personnelStatusTarget.items.length }} 件资料并刷新检索索引
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" @click="personnelStatusTarget = null">
@@ -1655,9 +1890,7 @@ onMounted(loadAll);
           </button>
         </div>
         <div class="modal-body stack-md">
-          <div v-if="personnelStatusError" class="banner banner-danger" role="alert">
-            {{ personnelStatusError }}
-          </div>
+          <div v-if="personnelStatusError" class="banner banner-danger" role="alert">{{ personnelStatusError }}</div>
           <div class="grid-2">
             <div class="field">
               <label class="field-label" for="group-emp-status">在职状态</label>
@@ -1684,36 +1917,26 @@ onMounted(loadAll);
                 v-model="personnelStatusForm.current_project"
                 class="input"
                 maxlength="200"
-                placeholder="在建占用时填写项目名称，清空则清除"
+                placeholder="在建占用时填写，清空则清除"
               />
             </div>
             <div class="field">
               <label class="field-label" for="group-avail-after">预计释放日期</label>
-              <input
-                id="group-avail-after"
-                v-model="personnelStatusForm.available_after"
-                class="input"
-                type="date"
-              />
+              <input id="group-avail-after" v-model="personnelStatusForm.available_after" class="input" type="date" />
             </div>
           </div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" @click="personnelStatusTarget = null">取消</button>
-          <button
-            type="button"
-            class="btn btn-primary"
-            :disabled="savingPersonnelStatus"
-            @click="handleSavePersonnelGroupStatus"
-          >
+          <button type="button" class="btn btn-primary" :disabled="savingPersonnelStatus" @click="handleSavePersonnelGroupStatus">
             <span v-if="savingPersonnelStatus" class="spinner" />
-            <span>{{ savingPersonnelStatus ? '正在同步整套…' : '保存并同步整套资料' }}</span>
+            <span>{{ savingPersonnelStatus ? '正在同步…' : '保存并同步' }}</span>
           </button>
         </div>
       </div>
     </div>
 
-    <!-- Online Preview Lightbox Modal -->
+    <!-- Detail & Preview Modals -->
     <CompanyMaterialDetailModal
       v-if="detailId"
       :material-id="detailId"

@@ -211,15 +211,13 @@ async function handleUploadNewVersion() {
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="field">
-          <label class="field-label">成套资料名称（可选）</label>
-          <input v-model="editForm.group_title" class="input" placeholder="留空表示独立单件" />
-        </div>
-        <div class="field">
-          <label class="field-label">分组编号（可选）</label>
-          <input v-model="editForm.group_key" class="input mono" placeholder="小写字母/数字/短横线" />
-        </div>
+      <div class="field">
+        <label class="field-label">所属成套资料（可选）</label>
+        <input v-model="editForm.group_title" class="input" placeholder="留空表示独立单件；新建名称时自动生成分组编号" />
+        <details class="fold-inline" style="margin-top: 6px">
+          <summary>高级：手动指定分组编号（{{ editForm.group_key || '自动' }}）</summary>
+          <input v-model="editForm.group_key" class="input mono" style="margin-top: 6px" placeholder="小写字母、数字、短横线或下划线" />
+        </details>
       </div>
 
       <div class="profile-section-card stack-sm">
