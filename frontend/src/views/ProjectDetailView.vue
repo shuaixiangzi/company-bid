@@ -17,6 +17,7 @@ import {
   shortHash,
 } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
+import ProjectConfirmationPanel from '@/components/ProjectConfirmationPanel.vue';
 import TenderEmbeddedFiles from '@/components/TenderEmbeddedFiles.vue';
 import TenderPageComposition from '@/components/TenderPageComposition.vue';
 
@@ -539,6 +540,15 @@ onMounted(loadWorkspace);
             </div>
           </div>
         </div>
+
+        <!-- Optional Pre-Run Confirmation Checklist (Dual-Entry: Picker + Assistant Drawer) -->
+        <ProjectConfirmationPanel
+          v-if="isSemiFinished"
+          :project-id="projectId"
+          :project-name="project.name"
+          mode="pre_run"
+          :can-edit="isOwner"
+        />
 
         <!-- Start Generation Action Bar -->
         <div class="card launch-card">

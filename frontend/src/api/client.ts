@@ -19,6 +19,8 @@ import type {
   MaterialSummary,
   NodeKey,
   PreWritingQuestionsResponse,
+  ProjectConfirmationPayload,
+  ProjectConfirmationResponse,
   ProjectInputItem,
   ProjectSummary,
   RunDetail,
@@ -562,6 +564,7 @@ export const api = {
     expectedRevision: number,
     idempotencyKey: string,
     allowDegraded = true,
+    applyConfirmation = false,
   ): Promise<RunSummary> {
     return request<RunSummary>(`/projects/${projectId}/runs/${runId}/republish`, {
       method: 'POST',
@@ -569,7 +572,20 @@ export const api = {
       body: JSON.stringify({
         expected_revision: expectedRevision,
         allow_degraded: allowDegraded,
+        ...(applyConfirmation ? { apply_confirmation: true } : {}),
       }),
+    });
+  },
+  getProjectConfirmation(projectId: string): Promise<ProjectConfirmationResponse> {
+    return request<ProjectConfirmationResponse>(`/projects/${projectId}/confirmation`);
+  },
+  saveProjectConfirmation(
+    projectId: string,
+    payload: ProjectConfirmationPayload & { expected_revision?: number },
+  ): Promise<ProjectConfirmationResponse> {
+    return request<ProjectConfirmationResponse>(`/projects/${projectId}/confirmation`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     });
   },
   getPreWritingQuestions(projectId: string, runId: string): Promise<PreWritingQuestionsResponse> {

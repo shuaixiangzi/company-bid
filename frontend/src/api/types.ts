@@ -520,11 +520,23 @@ export interface GuardrailWarningsSummary {
   items: GuardrailWarningItem[];
 }
 
+export interface ConfirmationAppliedSummary {
+  revision: number;
+  personnel_count: number;
+  performance_count: number;
+  param_count: number;
+  slot_fills: number;
+  mounted_groups: number;
+  skipped_unfrozen_groups?: string[];
+  warning_count: number;
+}
+
 export interface SemiFinishedSummary {
   guardrail_status: 'passed' | 'passed_with_warnings' | 'passed_with_high_risk_warnings' | 'blocked' | 'pending';
   guardrail_warnings?: GuardrailWarningsSummary | null;
   published_via?: 'strict' | 'degraded_fallback' | 'zero_cost_republish' | string;
   republished_from_run_id?: string | null;
+  confirmation_applied?: ConfirmationAppliedSummary | null;
   elapsed_seconds: number | null;
   estimated_cost_usd: number | string | null;
   priority_counts: Record<RiskPriority, number> | null;
@@ -721,4 +733,86 @@ export interface TeamNotification {
 export interface TeamNotificationsResponse {
   unread_count: number;
   items: TeamNotification[];
+}
+
+export interface ProjectPersonnelAssignment {
+  role: string;
+  group_key: string;
+  note?: string | null;
+}
+
+export interface ProjectBidParams {
+  package_no?: string | null;
+  package_name?: string | null;
+  authorized_rep?: string | null;
+  contact_phone?: string | null;
+  contact_email?: string | null;
+  postal_code?: string | null;
+  service_period_note?: string | null;
+  extra_note?: string | null;
+}
+
+export interface ProjectConfirmationPayload {
+  personnel_assignments: ProjectPersonnelAssignment[];
+  selected_performance_keys: string[];
+  bid_params: ProjectBidParams;
+}
+
+export interface ProjectConfirmationWarning {
+  severity: 'high' | 'warning' | 'info';
+  scope: 'personnel' | 'performance';
+  target_key: string;
+  target_label: string;
+  code: string;
+  message: string;
+}
+
+export interface ResolvedConfirmedPersonnel {
+  role: string;
+  group_key: string;
+  group_id: string;
+  title: string;
+  note?: string | null;
+  active_count: number;
+  employment_status: string;
+  dispatch_status: string;
+  employment_label: string;
+  dispatch_label: string;
+  current_project?: string | null;
+  available_after?: string | null;
+  certificates: string[];
+  registered_majors: string[];
+  certificate_levels: string[];
+  has_social_security: boolean;
+  has_labor_contract: boolean;
+  warnings: ProjectConfirmationWarning[];
+}
+
+export interface ResolvedConfirmedPerformance {
+  group_key: string;
+  group_id: string;
+  title: string;
+  active_count: number;
+  client_name?: string | null;
+  signed_year?: string | number | null;
+  contract_amount_wan?: number | string | null;
+  project_manager_name?: string | null;
+  has_contract_stamp: boolean;
+  has_invoice: boolean;
+  has_acceptance: boolean;
+  warnings: ProjectConfirmationWarning[];
+}
+
+export interface ProjectConfirmationResponse {
+  project_id: string;
+  revision: number;
+  updated_at: string | null;
+  can_edit: boolean;
+  role_presets: string[];
+  payload: ProjectConfirmationPayload;
+  resolved: {
+    personnel: ResolvedConfirmedPersonnel[];
+    performances: ResolvedConfirmedPerformance[];
+  };
+  warnings: ProjectConfirmationWarning[];
 }

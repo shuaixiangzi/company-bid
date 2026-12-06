@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Alert, Button, Card, Empty, Space, Tag } from 'ant-design-vue';
+import { Alert, Button, Card, Dropdown, Empty, Menu, Space, Tag } from 'ant-design-vue';
 import type { AssistantAction, AssistantCardOf } from '@/api/assistantTypes';
 import type { ArchiveSearchMatch } from '@/api/types';
 import Icon from '@/components/Icon.vue';
@@ -10,13 +10,28 @@ import { companySourceUrl, type MaterialPreview } from '@/utils/materialPreview'
 
 const DEFAULT_VISIBLE = 4;
 
-const props = defineProps<{ card: AssistantCardOf<'search_results'>; selected: string[]; disabled: boolean }>();
+const props = defineProps<{
+  card: AssistantCardOf<'search_results'>;
+  selected: string[];
+  disabled: boolean;
+  adoptable?: boolean;
+  adoptedPerformanceKeys?: string[];
+  adoptedPersonnelRoles?: Record<string, string[]>;
+  rolePresets?: string[];
+}>();
 const emit = defineEmits<{
   action: [action: AssistantAction];
   group: [group: ArchiveSearchMatch];
   preview: [target: MaterialPreview];
   attach: [];
+  adopt: [payload: { item: ArchiveSearchMatch; role?: string }];
 }>();
+
+const adoptRoles = computed(() =>
+  props.rolePresets?.length
+    ? props.rolePresets
+    : ['项目负责人（项目经理）', '技术负责人', '安全负责人（安全员）', '授权委托人', '现场施工/检测员'],
+);
 
 const expanded = ref(false);
 const matches = computed(() => props.card.payload.items);
@@ -166,24 +181,62 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
               </button>
               <Tag :bordered="false">{{ categoryLabel(item.category) }}</Tag>
             </div>
-            <Space v-if="selected.includes(item.group_key)" :size="6" align="center" wrap>
-              <Tag color="volcano">已选第 {{ selected.indexOf(item.group_key) + 1 }} 项</Tag>
-              <Button
-                size="small"
-                :aria-label="`上移 ${item.title}`"
-                :disabled="disabled || selected[0] === item.group_key"
-                @click="move(item.group_key, -1)"
-              >
-                上移
-              </Button>
-              <Button
-                size="small"
-                :aria-label="`下移 ${item.title}`"
-                :disabled="disabled || selected[selected.length - 1] === item.group_key"
-                @click="move(item.group_key, 1)"
-              >
-                下移
-              </Button>
+            <Space :size="6" align="center" wrap>
+              <template v-if="adoptable && item.category === 'performance_contract'">
+                <Button
+                  size="small"
+                  :type="adoptedPerformanceKeys?.includes(item.group_key) ? 'default' : 'primary'"
+                  data-testid="adopt-performance-btn"
+                  @click="emit('adopt', { item })"
+                >
+                  {{ adoptedPerformanceKeys?.includes(item.group_key) ? '✓ 已采纳到本项目' : '采纳到本项目' }}
+                </Button>
+              </template>
+              <template v-else-if="adoptable && item.category === 'personnel_social_security'">
+                <Dropdown :trigger="['click']" placement="bottomRight">
+                  <Button
+                    size="small"
+                    :type="(adoptedPersonnelRoles?.[item.group_key]?.length || 0) > 0 ? 'default' : 'primary'"
+                    data-testid="adopt-personnel-btn"
+                  >
+                    {{
+                      (adoptedPersonnelRoles?.[item.group_key]?.length || 0) > 0
+                        ? `✓ 已采纳（${adoptedPersonnelRoles?.[item.group_key]?.[0]}） ▾`
+                        : '采纳到本项目 ▾'
+                    }}
+                  </Button>
+                  <template #overlay>
+                    <Menu>
+                      <Menu.Item
+                        v-for="role in adoptRoles"
+                        :key="role"
+                        @click="emit('adopt', { item, role })"
+                      >
+                        {{ adoptedPersonnelRoles?.[item.group_key]?.includes(role) ? `✓ ${role}` : `设为：${role}` }}
+                      </Menu.Item>
+                    </Menu>
+                  </template>
+                </Dropdown>
+              </template>
+              <template v-if="selected.includes(item.group_key)">
+                <Tag color="volcano">已选第 {{ selected.indexOf(item.group_key) + 1 }} 项</Tag>
+                <Button
+                  size="small"
+                  :aria-label="`上移 ${item.title}`"
+                  :disabled="disabled || selected[0] === item.group_key"
+                  @click="move(item.group_key, -1)"
+                >
+                  上移
+                </Button>
+                <Button
+                  size="small"
+                  :aria-label="`下移 ${item.title}`"
+                  :disabled="disabled || selected[selected.length - 1] === item.group_key"
+                  @click="move(item.group_key, 1)"
+                >
+                  下移
+                </Button>
+              </template>
             </Space>
           </div>
 

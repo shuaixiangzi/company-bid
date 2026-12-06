@@ -76,10 +76,14 @@ function mergeMessagesInPlace(target: AssistantMessage[], incoming: AssistantMes
   }
 }
 
-export function useArchiveConversation() {
+export function useArchiveConversation(options?: { syncRoute?: boolean }) {
+  const syncRoute = options?.syncRoute !== false;
   const route = useRoute();
   const router = useRouter();
-  const threadId = computed(() => (typeof route.params.threadId === 'string' ? route.params.threadId : ''));
+  const localThreadId = ref('');
+  const threadId = computed(() =>
+    syncRoute ? (typeof route.params.threadId === 'string' ? route.params.threadId : '') : localThreadId.value,
+  );
   const threads = ref<AssistantThread[]>([]);
   const detail = ref<AssistantDetail | null>(null);
   const busy = ref(false);
@@ -270,7 +274,8 @@ export function useArchiveConversation() {
   async function makeThread() {
     const { thread } = await api.assistantCreate();
     placeThread(thread);
-    await router.push(threadRoute(thread.thread_id));
+    if (syncRoute) await router.push(threadRoute(thread.thread_id));
+    else localThreadId.value = thread.thread_id;
     return thread.thread_id;
   }
 
@@ -288,7 +293,9 @@ export function useArchiveConversation() {
   }
 
   async function select(id: string) {
-    if (id !== threadId.value) await router.push(threadRoute(id));
+    if (id === threadId.value) return;
+    if (syncRoute) await router.push(threadRoute(id));
+    else localThreadId.value = id;
   }
 
   async function rename(id: string, title: string) {
@@ -311,7 +318,10 @@ export function useArchiveConversation() {
     try {
       await api.assistantDelete(id);
       threads.value = threads.value.filter((thread) => thread.thread_id !== id);
-      if (threadId.value === id) await router.replace(baseRoute);
+      if (threadId.value === id) {
+        if (syncRoute) await router.replace(baseRoute);
+        else localThreadId.value = '';
+      }
     } catch (err) {
       error.value = messageOf(err, '无法删除对话。');
     } finally {

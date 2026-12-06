@@ -23,6 +23,10 @@ const props = defineProps<{
   answerDisabled: boolean;
   quietReceipt?: boolean;
   repeatCount?: number;
+  adoptable?: boolean;
+  adoptedPerformanceKeys?: string[];
+  adoptedPersonnelRoles?: Record<string, string[]>;
+  rolePresets?: string[];
 }>();
 
 const emit = defineEmits<{
@@ -31,6 +35,7 @@ const emit = defineEmits<{
   group: [group: ArchiveSearchMatch];
   preview: [target: MaterialPreviewTarget];
   attach: [];
+  adopt: [payload: { item: ArchiveSearchMatch; role?: string }];
 }>();
 
 const running = computed(() => props.message.turn_status === 'running');
@@ -232,10 +237,15 @@ const assistantAvatar = () => h('span', { class: 'assistant-avatar', 'aria-hidde
               :card="card"
               :selected="state.selected_group_keys"
               :disabled="disabled"
+              :adoptable="adoptable"
+              :adopted-performance-keys="adoptedPerformanceKeys"
+              :adopted-personnel-roles="adoptedPersonnelRoles"
+              :role-presets="rolePresets"
               @action="emit('action', $event)"
               @group="emit('group', $event)"
               @preview="emit('preview', $event)"
               @attach="emit('attach')"
+              @adopt="emit('adopt', $event)"
             />
             <TemplateMappingCard
               v-else-if="card.kind === 'template_mapping'"

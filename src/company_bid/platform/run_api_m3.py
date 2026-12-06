@@ -212,6 +212,7 @@ def result_view(db, engine, actor_id, row) -> dict:
             result["semi_finished_costs"] = _failure_costs(
                 db, engine.store, actor_id, row, snapshot, progress
             )
+        if row["status"] in {"failed", "succeeded"}:
             from .semi_finished_runner import locate_republishable_draft
 
             draft_info = locate_republishable_draft(engine.store.root, snapshot)
@@ -230,7 +231,7 @@ def result_view(db, engine, actor_id, row) -> dict:
     if pipeline == "semi_finished_agent":
         summary = node_output["semi_finished_summary"]
         fields = ("guardrail_status", "guardrail_warnings", "published_via", "republished_from_run_id",
-                  "priority_counts", "elapsed_seconds", "estimated_cost_usd", "version",
+                  "confirmation_applied", "priority_counts", "elapsed_seconds", "estimated_cost_usd", "version",
                   "provider_calls", "ocr_calls", "claim_review_calls", "known_usage_calls", "unknown_usage_calls",
                   "unread_supplement_count")
         projected = {**{k: summary[k] for k in fields if k in summary},

@@ -541,7 +541,13 @@ class Engine:
         executor, store = self._for_parent(parent_run_id)
         return store.publish(executor.repair(parent_run_id))
 
-    def stage_republish(self, parent_run_id: str, *, allow_degraded: bool = True) -> StagedRun:
+    def stage_republish(
+        self,
+        parent_run_id: str,
+        *,
+        allow_degraded: bool = True,
+        confirmation_snapshot: dict | None = None,
+    ) -> StagedRun:
         """Stage a zero-budget child run that re-verifies and publishes a saved semi-finished draft."""
         from .quotas import RunBudget
         from .semi_finished_runner import locate_republishable_draft
@@ -572,6 +578,7 @@ class Engine:
                 "parent_work_id": draft_info["work_id"],
                 "allow_degraded": bool(allow_degraded),
                 **({"project_title": draft_info["project_title"]} if draft_info.get("project_title") else {}),
+                **({"confirmation_snapshot": confirmation_snapshot} if confirmation_snapshot is not None else {}),
             },
         }
         run_id = self._executor(store, child_config).create_run(initial)

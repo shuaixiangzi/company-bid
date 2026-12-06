@@ -569,9 +569,13 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
     output = work / "draft"
     output.mkdir(parents=True, exist_ok=True)
     env = _environment(harness)
+    confirmation_snapshot = republish_cfg.get("confirmation_snapshot")
+    confirmation_applied = None
     write_milestone(
         store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
-        detail="正在复用历史草稿执行零费用护栏核验与重新排版（不调用 AI/OCR）…",
+        detail=("正在应用项目确认清单并执行零费用重新排版（不调用 AI/OCR）…"
+                if confirmation_snapshot
+                else "正在复用历史草稿执行零费用护栏核验与重新排版（不调用 AI/OCR）…"),
         record_event=True,
     )
     try:
@@ -581,6 +585,12 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
         child_manifest = work / "manifest.private.local.json"
         child_manifest.write_bytes(manifest_bytes)
         manifest_obj = json.loads(manifest_bytes.decode("utf-8-sig"))
+        if isinstance(confirmation_snapshot, dict):
+            from .project_confirmations import apply_confirmation_to_draft
+
+            confirmation_applied = apply_confirmation_to_draft(
+                output / "draft.sqlite", manifest_obj, confirmation_snapshot,
+            )
         title = (str(republish_cfg.get("project_title") or "").strip()
                  or str((data.get("project") or {}).get("name") or "").strip()
                  or str((manifest_obj.get("project") or {}).get("name") or "").strip()
@@ -641,6 +651,8 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
     }
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
+    if confirmation_applied is not None:
+        stats["confirmation_applied"] = confirmation_applied
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 

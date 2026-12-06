@@ -29,6 +29,7 @@ import {
   runStatusTone,
   shortHash,
 } from '@/utils/format';
+import ProjectConfirmationPanel from '@/components/ProjectConfirmationPanel.vue';
 import Icon from '@/components/Icon.vue';
 
 const route = useRoute();
@@ -637,17 +638,33 @@ async function handleResume() {
   }
 }
 
-async function handleRepublish() {
-  if (!run.value || !canRepublishDraft.value || republishing.value) return;
+const latestConfirmationRev = ref(0);
+
+async function handleRepublish(applyConfirmation = false) {
+  const allowed = applyConfirmation
+    ? Boolean(isOwner.value && isSemiFinished.value && run.value?.semi_finished_republish_available && ['failed', 'succeeded'].includes(run.value?.status || ''))
+    : canRepublishDraft.value;
+  if (!run.value || !allowed || republishing.value) return;
   const rev = run.value.revision;
   const pid = projectId.value;
   const rid = runId.value;
-  const key = republishKeys.forPayload('republish', { runId: rid, rev, allowDegraded: true });
+  const key = republishKeys.forPayload(applyConfirmation ? 'republish_confirm' : 'republish', {
+    runId: rid,
+    rev,
+    allowDegraded: true,
+    applyConfirmation,
+    ...(applyConfirmation ? { confirmationRev: latestConfirmationRev.value } : {}),
+  });
   republishing.value = true;
   try {
-    const child = await api.republishRun(pid, rid, rev, key, true);
+    const child = await api.republishRun(pid, rid, rev, key, true, applyConfirmation);
     republishKeys.reset();
-    toast.success('已创建零费用重发任务', '复用已保存草稿重新核验排版并刷新目录，不调用 AI/OCR（$0）。');
+    toast.success(
+      applyConfirmation ? '已创建应用清单的重发任务（$0）' : '已创建零费用重发任务',
+      applyConfirmation
+        ? '正在挂载选定人员/业绩原件、回填基础参数并重新刷新目录，不调用 AI/OCR。'
+        : '复用已保存草稿重新核验排版并刷新目录，不调用 AI/OCR（$0）。',
+    );
     if (projectId.value === pid && runId.value === rid) {
       await router.push(`/projects/${pid}/runs/${child.run_id}`);
     }
@@ -919,7 +936,7 @@ onBeforeUnmount(stopPolling);
           class="btn btn-primary"
           data-testid="republish-run-btn"
           :disabled="republishing"
-          @click="handleRepublish"
+          @click="handleRepublish(false)"
         >
           <span v-if="republishing" class="spinner" />
           <Icon v-else name="refresh" :size="15" />
@@ -1016,7 +1033,7 @@ onBeforeUnmount(stopPolling);
               type="button"
               class="btn btn-primary btn-sm"
               :disabled="republishing"
-              @click="handleRepublish"
+              @click="handleRepublish(false)"
             >
               <span v-if="republishing" class="spinner" />
               <span>基于现有草稿免费重发（$0）</span>
@@ -1400,6 +1417,9 @@ onBeforeUnmount(stopPolling);
             <span v-if="semiFinishedSummary?.published_via === 'zero_cost_republish'" class="badge badge-muted">
               历史草稿零费用重发（$0）
             </span>
+            <span v-if="semiFinishedSummary?.confirmation_applied" class="badge badge-info">
+              已应用确认清单 v{{ semiFinishedSummary.confirmation_applied.revision }}（新增挂载 {{ semiFinishedSummary.confirmation_applied.mounted_groups }} 套 · 回填 {{ semiFinishedSummary.confirmation_applied.slot_fills }} 处）
+            </span>
             <span v-if="run.backend" class="mono" style="font-size: 12px; color: var(--hero-muted)">
               {{ run.backend === 'offline' ? '本地离线模式' : 'AI 正式生成' }}
             </span>
@@ -1497,6 +1517,18 @@ onBeforeUnmount(stopPolling);
             </a>
           </div>
         </section>
+
+        <ProjectConfirmationPanel
+          v-if="isSemiFinished && project"
+          :project-id="projectId"
+          :project-name="project.name"
+          mode="post_run"
+          :can-edit="isOwner"
+          :can-apply-republish="Boolean(isOwner && run.semi_finished_republish_available)"
+          :republishing="republishing"
+          @saved="(s) => { latestConfirmationRev = s.revision; }"
+          @apply-republish="handleRepublish(true)"
+        />
 
         <!-- Legacy N0-N6 3-Doc Deliverables Card -->
         <div v-else class="card">

@@ -102,6 +102,7 @@ class StartRun(RequestBody):
     pipeline: Literal["automatic", "semi_finished_agent"] = "automatic"
     backend: Literal["offline", "deepseek"] | None = None
     project_decisions: ProjectDecisions | None = None
+    apply_project_confirmation: bool = True
     fixture_id: OpaqueID | None = None
     tender_input_id: OpaqueID | None = None
     tender_attachment_input_ids: list[OpaqueID] = Field(
@@ -161,6 +162,7 @@ class Rerun(RunCommand):
 
 class RepublishRun(RunCommand):
     allow_degraded: bool = True
+    apply_confirmation: bool = False
 
 
 _ERRORS = {
@@ -530,6 +532,20 @@ def create_app(
             return _run_result(request, previous)
         trace_id, span_id = getattr(request.state, "trace_ids", (None, None))
         if body.tender_input_id:
+            saved_confirmation = None
+            saved_materials: list[dict] = []
+            if body.pipeline == "semi_finished_agent" and body.apply_project_confirmation:
+                from .project_confirmations import ProjectConfirmationPayload, load_confirmation_record
+
+                with db._transaction() as check_conn:
+                    db._actor(check_conn, actor["user_id"])
+                    conf_row = load_confirmation_record(check_conn, project_id)
+                if conf_row is not None:
+                    parsed_conf = ProjectConfirmationPayload.model_validate(conf_row.get("payload_json") or {})
+                    if not parsed_conf.is_empty():
+                        saved_confirmation = parsed_conf
+                        saved_materials = library.materials(actor["user_id"])
+
             def stage_factory(connection):
                 frozen = library.freeze_for_run(connection, actor["user_id"], project_id,
                                                 body.tender_input_id, body.supplement_input_ids,
@@ -539,10 +555,23 @@ def create_app(
                 origin = (db._run(connection, project_id, body.reuse_model_responses_from_run_id)
                           if body.reuse_model_responses_from_run_id else None)
                 initial = frozen.initial_input
+                tender_sha = frozen.input_rows[0]["sha256"]
+                existing_decisions = None
                 if body.project_decisions is not None:
-                    if body.project_decisions.tender_sha256 != frozen.input_rows[0]["sha256"]:
+                    if body.project_decisions.tender_sha256 != tender_sha:
                         raise Conflict("Project decisions are bound to another tender.")
-                    reference = engine.store.put_json(uuid4().hex, "project-decisions", body.project_decisions.model_dump())
+                    existing_decisions = [row.model_dump() for row in body.project_decisions.decisions]
+                decisions_doc = None
+                if saved_confirmation is not None:
+                    from .project_confirmations import confirmation_to_decisions
+
+                    decisions_doc = confirmation_to_decisions(
+                        saved_confirmation, saved_materials, tender_sha, existing_decisions=existing_decisions,
+                    )
+                elif body.project_decisions is not None:
+                    decisions_doc = body.project_decisions.model_dump()
+                if decisions_doc is not None:
+                    reference = engine.store.put_json(uuid4().hex, "project-decisions", decisions_doc)
                     initial = {**initial, "platform_project_decisions": {
                         "sha256": reference["sha256"], "path": str(engine.store.resolve(reference["path"]))}}
                 recovery = None
@@ -655,10 +684,26 @@ def create_app(
         request: Request, project_id: OpaqueID, run_id: OpaqueID, body: RepublishRun, key: CommandKey,
         actor: dict = Depends(current_user),
     ):
-        return fork_command(
-            request, project_id, run_id, body, key, actor, "republish",
-            lambda: engine.stage_republish(run_id, allow_degraded=body.allow_degraded),
-        )
+        def _stage():
+            snapshot = None
+            if body.apply_confirmation:
+                from .project_confirmations import ProjectConfirmationPayload, get_project_confirmation
+
+                view = get_project_confirmation(db, library, actor, project_id)
+                parsed = ProjectConfirmationPayload.model_validate(view["payload"])
+                if parsed.is_empty():
+                    raise Conflict("项目确认清单为空，请先选择至少 1 项人员、业绩或投标参数。")
+                snapshot = {
+                    "revision": view["revision"],
+                    "payload": view["payload"],
+                    "resolved": view["resolved"],
+                    "warnings": view["warnings"],
+                }
+            return engine.stage_republish(
+                run_id, allow_degraded=body.allow_degraded, confirmation_snapshot=snapshot,
+            )
+
+        return fork_command(request, project_id, run_id, body, key, actor, "republish", _stage)
 
     @app.get("/projects/{project_id}/runs/{run_id}/artifacts")
     def artifacts(project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(current_user)):
@@ -702,9 +747,12 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="diagnostic"'},
         )
 
+    from .project_confirmations import install_project_confirmation_routes
+
     install_library_routes(app, library, current_user)
     install_chat_routes(app, library, current_user)
     install_notification_routes(app, db, current_user)
+    install_project_confirmation_routes(app, db, library, current_user, owned_project)
     register_pre_writing(app, db, engine, library, current_user, owned_project)
     install_web_routes(app, web_dist=web_dist)
     return app
