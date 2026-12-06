@@ -410,6 +410,25 @@ def _is_review_index_chapter(key, blocks):
     return bool(first and _REVIEW_INDEX_HEADING_RE.search(first.get("text") or ""))
 
 
+def _heading_stem(text):
+    cleaned = re.sub(r"[（(][^（）()]*[）)]", "", text or "")
+    return re.sub(r"[\s　:：—\-–_、，,。.；;]+", "", cleaned).strip()
+
+
+def _is_orphan_duplicate_heading(role, chapters, ch_index, blocks, block_index):
+    """Detect an empty trailing heading duplicated by the immediately following chapter's first heading."""
+    if role != "bid" or len(blocks) < 2 or block_index != len(blocks) - 1:
+        return False
+    block = blocks[block_index]
+    if block.get("type") != "heading":
+        return False
+    next_first = next((nxt[0] for _, nxt in chapters[ch_index + 1:] if nxt), None)
+    if not next_first or next_first.get("type") != "heading":
+        return False
+    stem = _heading_stem(block.get("text"))
+    return bool(stem) and stem == _heading_stem(next_first.get("text"))
+
+
 def _table(d,block,style):
     source_table = block["type"] == "source_table"
     options = block
@@ -1314,7 +1333,8 @@ def _render(role,chapters,target,title,names=None):
     previous_review_index = False
     previous_was_evidence = False
     has_previous_chapter = False
-    for key,blocks in chapters:
+    carried_anchors = []
+    for ch_index, (key, blocks) in enumerate(chapters):
         if not blocks:
             continue
         cover_break = (previous_cover and previous_break is None and blocks[0]["type"] != "break"
@@ -1357,12 +1377,21 @@ def _render(role,chapters,target,title,names=None):
         previous_cover = cover_chapter
         toc_chapter = key == "toc" or any(b["type"] == "toc" for b in blocks)
         previous_toc = toc_chapter
-        previous_review_index = _is_review_index_chapter(key, blocks) and not toc_chapter and not cover_chapter
+        is_review_index = _is_review_index_chapter(key, blocks) and not toc_chapter and not cover_chapter
+        previous_review_index = is_review_index
         has_previous_chapter = True
         after_toc_in_chapter = False
         cover_layout = _cover_layout(blocks, style, title, d.sections[-1]) if cover_chapter else {}
         for i,b in enumerate(blocks):
-            kind = b["type"]
+            if _is_orphan_duplicate_heading(role, chapters, ch_index, blocks, i):
+                orphan_anchor = b.get("anchor")
+                if orphan_anchor and orphan_anchor != key and orphan_anchor not in anchors and orphan_anchor not in carried_anchors:
+                    carried_anchors.append(orphan_anchor)
+                continue
+            render_block = ({**b, "type": "heading", "level": 1}
+                            if role == "bid" and is_review_index and i == 0 and b["type"] == "title"
+                            else b)
+            kind = render_block["type"]
             form_block, form_role = _response_form_for_position(blocks, i)
             original = None
             native = None
@@ -1424,7 +1453,7 @@ def _render(role,chapters,target,title,names=None):
             toc_heading = toc_chapter and kind == "heading" and "".join(b["text"].split()) == "目录"
             if page_break and kind not in TEXT_BLOCKS and not evidence:
                 d.add_page_break()
-            p=_block(d,b,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
+            p=_block(d,render_block,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
                      original_form=original if form_role == "self" else None,
                      native_form=native if form_role == "self" else None)
             previous_break = p if kind == "break" else None
@@ -1450,8 +1479,14 @@ def _render(role,chapters,target,title,names=None):
             if page_break and kind in TEXT_BLOCKS:
                 p.paragraph_format.page_break_before=True
             names_here=[key] if i==0 else []
-            if b.get("anchor") and b["anchor"] not in names_here:
-                names_here.append(b["anchor"])
+            if i == 0 and carried_anchors:
+                for carried in carried_anchors:
+                    if carried not in names_here:
+                        names_here.append(carried)
+                carried_anchors.clear()
+            anchor = b.get("anchor")
+            if anchor and anchor not in names_here and not (i > 0 and anchor == key):
+                names_here.append(anchor)
             for name in names_here:
                 if name in anchors:
                     raise ValueError("书签重名 "+name)

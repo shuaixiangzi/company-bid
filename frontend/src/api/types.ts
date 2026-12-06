@@ -457,9 +457,16 @@ export interface SemiFinishedProgress {
   recent_events: SemiFinishedProgressEvent[];
   updated_at?: string | null;
   refresh_error_reason?: string | null;
+  publish_failure_reason?: string | null;
   ocr_source_title?: string | null;
   ocr_page?: number | null;
-  last_publish_outcome?: { kind: 'passed' | 'guardrail_rejected' | 'tool_error'; review_id?: string; time?: string } | null;
+  last_publish_outcome?: {
+    kind: 'passed' | 'guardrail_rejected' | 'tool_error';
+    review_id?: string;
+    hard_count?: number;
+    soft_count?: number;
+    time?: string;
+  } | null;
 }
 
 export interface SemiFinishedCosts {

@@ -37,6 +37,7 @@ def run(manifest, output, mode="semi-finished"):
     output.mkdir(exist_ok=True,parents=True)
     import knowledge
     tools = {spec["name"]:(module,spec) for module in (knowledge,draft,preview) for spec in module.tool_specs()}
+    passed_publishes = 0
     for line in sys.stdin.buffer:
         request={}
         try:
@@ -66,7 +67,20 @@ def run(manifest, output, mode="semi-finished"):
                     content=tools[name][0].call(name,args)
                     result={"content":content,"isError":False}
                     if name == "draft_publish":
-                        publish_outcome = {"kind": "passed"}
+                        passed_publishes += 1
+                        publish_outcome = {"kind": "passed", "pass_index": passed_publishes}
+                        if passed_publishes >= 2 and content and content[0].get("type") == "text":
+                            try:
+                                payload = json.loads(content[0]["text"])
+                                if isinstance(payload, dict):
+                                    payload["post_pass_notice"] = (
+                                        f"本次会话已严格通过 {passed_publishes} 次发布；"
+                                        "除非存在域错误或严重缺页，请勿继续重复润色发布，立即输出简短交付摘要结束。"
+                                    )
+                                    content = [{**content[0], "text": json.dumps(payload, ensure_ascii=False)}, *content[1:]]
+                                    result = {"content": content, "isError": False}
+                            except (TypeError, ValueError):
+                                pass
                 except Exception as exc:
                     # Do not disclose host paths in tool output.
                     message=str(exc)

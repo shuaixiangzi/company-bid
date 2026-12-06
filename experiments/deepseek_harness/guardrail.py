@@ -1395,7 +1395,9 @@ _EVALUATION_SEPARATOR = re.compile(r"\t+|[|│¦]| {2,}")
 _EVALUATION_ROW_NUMBER = re.compile(r"(?:\d+(?:[.．]\d+)*|[一二三四五六七八九十]+)[、.．)）]?")
 _EVALUATION_TOTAL = re.compile(r"(?:合计|总计|小计|总分|总得分|说明|备注)(?:[：:].*)?")
 _EVALUATION_DIMENSION_COL = re.compile(r"(?:评审|评分|评价)?(?:维度|类别|部分)")
-_EVALUATION_NAV_TITLE = re.compile(r"(?P<scope>[\u4e00-\u9fffA-Za-z]{0,14}?)(?:详细)?(?:评审|评分|评价)?表?(?:导航|索引|对照)表?")
+_EVALUATION_NAV_TITLE = re.compile(
+    r"(?P<scope>[\u4e00-\u9fffA-Za-z]{0,14}?)(?:详细)?(?:评审|评分|评价)?(?:标准|细则|一览)?表?(?:逐项|逐条|汇总|分项|全量)?(?:导航|索引|对照)表?"
+)
 _EVALUATION_HEADING_NUMBER = re.compile(r"^(?:\d+(?:\.\d+)*[.、\s]+|[一二三四五六七八九十]+[、.])")
 _EVALUATION_TABLE_PREFIX = re.compile(
     r"^(?:附表|表|附件)(?:\d+(?:[-.．之]\d+)*|[一二三四五六七八九十]+(?:之[一二三四五六七八九十]+)?)"
@@ -1404,9 +1406,11 @@ _SUBSECTION_NUMBER = re.compile(r"^(?:(?:参见|详见|见|对应位置[:：]?)\
 _PRELIMINARY_SCOPE = "初步评审"
 _PRELIMINARY_TITLE = re.compile(
     r"(?:(?:初步|形式|资格|响应性|符合性)(?:评审|审查)|初评|初审)"
-    r"(?:(?:标准|细则|一览)?(?:(?:导航|索引|对照)?表(?:导航|索引|对照)?|(?:导航|索引|对照)))(?:[/／兼及]废标一览表)?|废标一览表"
+    r"(?:(?:标准|细则|一览)?(?:逐项|逐条|汇总|分项|全量)?(?:(?:导航|索引|对照)?表(?:导航|索引|对照)?|(?:导航|索引|对照)))"
+    r"(?:[/／兼及]废标一览表)?|废标一览表"
 )
 _PRELIMINARY_GROUP = re.compile(r"(?:初步|形式|资格|响应性|符合性)(?:评审|审查)(?:标准|要求)?")
+_PRELIMINARY_NAV_KEYWORDS = ("初步", "初审", "初评", "形式", "资格", "响应性", "符合性")
 
 
 def _evaluation_dimension(line):
@@ -1436,7 +1440,12 @@ def _evaluation_navigation_dimension(line):
         return dimension
     stripped = _EVALUATION_TABLE_PREFIX.sub("", _compact(text))
     if match := _EVALUATION_NAV_TITLE.fullmatch(stripped):
-        return _evaluation_dimension(match["scope"] + "详细评分表")
+        raw_scope = re.sub(r"(?:逐项|逐条|汇总|分项|全量)$", "", match["scope"])
+        if "自评" in stripped or "自评" in raw_scope:
+            return "excluded"
+        if any(word in raw_scope for word in _PRELIMINARY_NAV_KEYWORDS):
+            return _PRELIMINARY_SCOPE
+        return _evaluation_dimension(raw_scope + "详细评分表")
     return dimension
 
 

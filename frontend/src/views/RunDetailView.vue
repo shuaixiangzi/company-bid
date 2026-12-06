@@ -240,7 +240,7 @@ const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_SDK_PROVIDER_QUOTA: '模型接口账户额度或余额不足，请联系管理员检查账户后重试。',
   SEMI_FINISHED_SDK_CREDENTIAL_UNAVAILABLE: '未检测到可用的模型接口密钥，请联系管理员检查配置。',
   SEMI_FINISHED_SDK_CALL_LIMIT: '本次制作交互轮次已达上限，任务已安全停止。',
-  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，仍存在红线阻断项未能自动消解。请查看最近一次发稿结果，或在调整后尝试基于草稿免费重发。',
+  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，且未能自动保底出稿。请查看最近一次发稿结果与重发日志，或在调整后尝试基于草稿免费重发。',
   SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR: '发稿或 Word 排版工具发生内部异常，任务已提前安全停止以节省费用；修复后可点击“基于现有草稿免费重发（$0）”。',
   SEMI_FINISHED_REPUBLISH_HARD_BLOCKED: '历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。',
   SEMI_FINISHED_REPUBLISH_SOURCE_INVALID: '未找到有效的历史冻结草稿或来源清单，无法重发。',
@@ -267,7 +267,23 @@ const refreshMessages: Record<string, string> = {
 const semiFinishedErrorDetail = computed(() => {
   const code = run.value?.error_code;
   const reason = semiProgress.value?.refresh_error_reason;
-  return (reason && refreshMessages[reason]) || (code && semiFinishedErrorMessages[code]) || '请根据下方制作进度和错误记录定位停止环节。';
+  if (reason && refreshMessages[reason]) return refreshMessages[reason];
+  const pubReason = semiProgress.value?.publish_failure_reason;
+  if (code === 'SEMI_FINISHED_SDK_PUBLISH_LIMIT') {
+    if (pubReason === 'hard_blocked') {
+      return '已达到发稿尝试上限，仍存在红线阻断项未能自动消解。请查看最近一次发稿结果，或在调整后尝试基于草稿免费重发。';
+    }
+    if (pubReason && pubReason !== 'failed' && pubReason !== 'soft_blocked') {
+      return `草稿无红线阻断，但自动保底渲染失败（${pubReason}）。修复后可点击“基于现有草稿免费重发（$0）”。`;
+    }
+    if (semiProgress.value?.last_publish_outcome?.hard_count === 0) {
+      return '已达到发稿尝试上限（最近一次发稿无红线阻断项），但自动保底出稿未成功。请查看重发日志，修复后可点击“基于现有草稿免费重发（$0）”。';
+    }
+  }
+  if (code === 'SEMI_FINISHED_REPUBLISH_FAILED' && pubReason && pubReason !== 'failed' && pubReason !== 'soft_blocked' && pubReason !== 'hard_blocked') {
+    return `基于历史草稿重发渲染失败（${pubReason}），请查看调试日志排查。`;
+  }
+  return (code && semiFinishedErrorMessages[code]) || '请根据下方制作进度和错误记录定位停止环节。';
 });
 const failureCosts = computed(() => run.value?.semi_finished_costs);
 const ocrFeesLabel = computed(() => {

@@ -1531,3 +1531,12 @@ def test_guardrail_tiers_and_degraded_publish_pinning(semi_env, monkeypatch):
     with pytest.raises(draft.GuardrailRejected) as hard_err:
         draft.publish_current("红线测试", allow_degraded=True)
     assert hard_err.value.hard_count == 1 and hard_err.value.degradable is False
+
+
+def test_preliminary_and_detailed_navigation_titles_with_zhuxiang_modifier():
+    assert guardrail._evaluation_navigation_dimension("表1 初步评审（废标一览表）逐项导航") == "初步评审"
+    assert guardrail._evaluation_navigation_dimension("表1 资格审查标准逐条对照表") == "初步评审"
+    assert guardrail._evaluation_navigation_dimension("表2 初步评审与否决项汇总导航") == "初步评审"
+    assert guardrail._evaluation_navigation_dimension("表2 详细评审（综合评价法，总分100分）逐项导航") == "详细评审"
+    assert guardrail._evaluation_navigation_dimension("技术评分逐项导航表") == "技术"
+    assert guardrail._evaluation_navigation_dimension("自评分逐项导航表") == "excluded"

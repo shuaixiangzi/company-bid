@@ -884,3 +884,44 @@ def test_word_image_compression_shrinks_large_scans_and_keeps_small_images():
     t_raw = tiny_buf.getvalue()
     t_out, tw, th = draft._prepare_word_image(t_raw)
     assert t_out == t_raw and (tw, th) == (300, 400)
+
+
+def test_same_chapter_key_anchor_dedup_review_index_toc_and_orphan_heading(tmp_path):
+    chapters = [
+        ("cover", [{"type": "title", "text": "响应文件"}]),
+        ("toc", [{"type": "heading", "text": "目录"}, {"type": "toc"}]),
+        ("index", [{"type": "title", "text": "评审索引"}, {"type": "p", "text": "详见 [[link:ch6|第六章]] 与 [[link:ch7_proof|业绩证明]]"}]),
+        ("ch6", [
+            {"type": "heading", "level": 1, "text": "六、施工方案"},
+            {"type": "heading", "level": 2, "text": "6.0 技术响应概述", "anchor": "ch6"},
+            {"type": "p", "text": "正文"},
+        ]),
+        ("ch7_perf", [
+            {"type": "heading", "level": 1, "text": "七、业绩文件"},
+            {"type": "p", "text": "业绩汇总表说明"},
+            {"type": "heading", "level": 2, "text": "7.3 业绩证明材料（按序号严格递增、同项目连续排放）", "anchor": "ch7_proof"},
+        ]),
+        ("ch7_perf_mount", [
+            {"type": "heading", "level": 2, "text": "7.3 业绩证明材料（按序号递增、同项目连续排放）"},
+            {"type": "p", "text": "序号1 合同扫描件"},
+        ]),
+    ]
+    out = tmp_path / "phase1-render.docx"
+    draft._render("bid", chapters, out, "测试")
+    doc = Document(out)
+    by_text = [p.text for p in doc.paragraphs if p.text]
+    assert sum("7.3 业绩证明材料" in t for t in by_text) == 1
+    assert "7.3 业绩证明材料（按序号递增、同项目连续排放）" in by_text
+    idx_para = next(p for p in doc.paragraphs if p.text == "评审索引")
+    assert idx_para.style.name == "Heading 1"
+    bm_names = doc.element.body.xpath(".//w:bookmarkStart/@w:name")
+    assert bm_names.count("ch6") == 1
+    assert "ch7_proof" in bm_names
+
+    # Cross-chapter duplicate anchor must still fail loudly.
+    dup_out = tmp_path / "cross-dup.docx"
+    with pytest.raises(ValueError, match="书签重名 shared"):
+        draft._render("bid", [
+            ("c1", [{"type": "heading", "text": "一", "anchor": "shared"}]),
+            ("c2", [{"type": "heading", "text": "二", "anchor": "shared"}]),
+        ], dup_out, "测试")

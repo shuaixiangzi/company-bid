@@ -21,6 +21,20 @@ _REFRESH_ERROR_REASONS = {
     "toc_not_expanded", "field_errors_remaining", "wps_activation_failed",
     "wps_export_failed", "wps_receipt_invalid", "wps_unavailable",
 }
+_SAFE_PUBLISH_FAILURE_RE = re.compile(
+    r"^(?:hard_blocked|soft_blocked|failed|"
+    r"(?:(?:bid|issues)\s*出稿失败[：:])?"
+    r"(?:书签重名\s+[A-Za-z0-9_.-]{1,64}"
+    r"|本件缺书签\s+[A-Za-z0-9_.,\s-]{1,120}"
+    r"|填表坐标超界[：:]\s*\d+\s*,\s*\d+"
+    r"|Word ZIP 无效"
+    r"|证据组为空"
+    r"|该原表含外部部件[，,]需使用原表工具逐表装配"
+    r"|发布回执完整性校验失败"
+    r"|缺少冻结来源清单[，,]无法独立核验"
+    r"|审查期间草稿或来源已改变[，,]请重新发布当前稿"
+    r"|渲染或排版校验异常))$"
+)
 _STAGE_NAMES = {
     1: "解析招标要求",
     2: "查找公司业绩与资质",
@@ -130,6 +144,16 @@ def _safe_refresh_reason(value):
     return value if isinstance(value, str) and value in _REFRESH_ERROR_REASONS else None
 
 
+def safe_publish_failure_reason(value: object) -> str | None:
+    """Allow only fixed status tokens or known structural Word render errors (no tender text or paths)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 160 or any(ch in "/\\" or category(ch).startswith("C") for ch in cleaned):
+        return None
+    return cleaned if _SAFE_PUBLISH_FAILURE_RE.fullmatch(cleaned) else None
+
+
 def write_milestone(
     store_root: Path,
     run_id: str,
@@ -144,6 +168,7 @@ def write_milestone(
     ocr_source_title: str | None = None,
     ocr_page: int | None = None,
     refresh_error_reason: str | None = None,
+    publish_failure_reason: str | None = None,
     record_event: bool = True,
 ) -> None:
     """Best-effort atomic write of safe structural progress metadata."""
@@ -190,6 +215,10 @@ def write_milestone(
                 payload[key] = source
         if safe_reason := _safe_refresh_reason(refresh_error_reason):
             payload["refresh_error_reason"] = safe_reason
+        if safe_pub_reason := safe_publish_failure_reason(publish_failure_reason):
+            payload["publish_failure_reason"] = safe_pub_reason
+        elif current_phase == "failed" and (prev_pub_reason := safe_publish_failure_reason(existing.get("publish_failure_reason"))):
+            payload["publish_failure_reason"] = prev_pub_reason
         atomic_json(path, payload)
     except Exception:
         # Progress telemetry must never fail or interrupt a real run.
@@ -354,7 +383,13 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
                 push(ts, 4, "通过发稿前自动合规检查")
             elif isinstance(review_id, str) and _REVIEW_ID.fullmatch(review_id):
                 stats["publish_blocks"] += 1
-                stats["last_publish_outcome"] = {"kind": "guardrail_rejected", "review_id": review_id, "time": ts}
+                last_out = {"kind": "guardrail_rejected", "review_id": review_id, "time": ts}
+                if isinstance(outcome, dict):
+                    for count_key in ("hard_count", "soft_count"):
+                        val = outcome.get(count_key)
+                        if type(val) is int and val >= 0:
+                            last_out[count_key] = val
+                stats["last_publish_outcome"] = last_out
                 detail = f"发稿检查退回（第 {stats['publish_blocks']} 轮），正在修订…"
                 push(ts, 4, detail)
             elif kind == "tool_error":
@@ -505,6 +540,7 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
         "ocr_source_title": _safe_source_title(saved.get("ocr_source_title")),
         "ocr_page": _positive_page(saved.get("ocr_page")),
         "refresh_error_reason": _safe_refresh_reason(saved.get("refresh_error_reason")),
+        "publish_failure_reason": safe_publish_failure_reason(saved.get("publish_failure_reason")),
         "last_publish_outcome": tool_stats["last_publish_outcome"],
         "updated_at": max(tool_stats["last_time"] or "", saved.get("updated_at") or "") or None,
     }

@@ -519,6 +519,27 @@ def _try_host_publish(ctx, harness: Path, manifest_path: str, output: Path, titl
     return None
 
 
+def _read_host_publish_failure(output: Path) -> tuple[str, str | None]:
+    """Return (status, safe_structural_error) recorded by the isolated republish subprocess."""
+    from .semi_finished_progress import safe_publish_failure_reason
+
+    result_file = output / "host-publish-result.private.json"
+    if not result_file.is_file():
+        return "failed", None
+    try:
+        payload = _json(result_file)
+    except (OSError, ValueError):
+        return "failed", None
+    status = str(payload.get("status") or "failed")
+    if status == "hard_blocked":
+        return "hard_blocked", "hard_blocked"
+    if status == "soft_blocked":
+        return "soft_blocked", "soft_blocked"
+    if status == "render_error":
+        return "render_error", safe_publish_failure_reason(payload.get("error")) or "渲染或排版校验异常"
+    return "failed", None
+
+
 def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, store, guard, deadline: float, started: float) -> dict:
     from .semi_finished_progress import write_milestone
 
@@ -569,11 +590,20 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
             allow_degraded=allow_degraded,
         )
         if not published or not published.get("version"):
-            result_file = output / "host-publish-result.private.json"
-            if result_file.is_file() and _json(result_file).get("status") == "hard_blocked":
+            fail_status, fail_reason = _read_host_publish_failure(output)
+            if fail_status == "hard_blocked":
                 write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
-                                detail="历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。")
+                                detail="历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。",
+                                publish_failure_reason="hard_blocked")
                 raise ProviderFailure("SEMI_FINISHED_REPUBLISH_HARD_BLOCKED")
+            if fail_status == "render_error":
+                write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                                detail=f"历史草稿无红线阻断，但 Word 渲染失败：{fail_reason}。",
+                                publish_failure_reason=fail_reason)
+            else:
+                write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                                detail="基于历史草稿重发失败，请查看调试日志排查。",
+                                publish_failure_reason="failed")
             raise ProviderFailure("SEMI_FINISHED_REPUBLISH_FAILED")
         write_milestone(
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
@@ -748,6 +778,28 @@ def run_semi_finished(ctx, data) -> dict:
                     ctx, harness, manifest["path"], output, title, env, work, guard, deadline, allow_degraded=True,
                 )
                 if not fallback or not fallback.get("version"):
+                    fail_status, fail_reason = _read_host_publish_failure(output)
+                    if fail_status == "hard_blocked":
+                        write_milestone(
+                            store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                            detail="发稿自动修订已达上限，仍存在红线阻断项未能自动消解。",
+                            publish_failure_reason="hard_blocked",
+                            record_event=True,
+                        )
+                    elif fail_status == "render_error":
+                        write_milestone(
+                            store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                            detail=f"草稿无红线阻断，但自动保底渲染失败：{fail_reason}。",
+                            publish_failure_reason=fail_reason,
+                            record_event=True,
+                        )
+                    else:
+                        write_milestone(
+                            store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                            detail="发稿自动修订已达上限，自动保底出稿未成功，请查看重发日志。",
+                            publish_failure_reason="failed",
+                            record_event=True,
+                        )
                     raise
                 money = exc.summary
                 host_published_version = fallback["version"]
@@ -944,6 +996,16 @@ def _republish_draft(harness, manifest, output, allow_degraded_flag, title):
             "tier_counts": exc.tier_counts,
         }, ensure_ascii=False), encoding="utf-8")
         sys.exit(2)
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raw_message = str(exc).strip()
+        safe_message = (raw_message if raw_message and len(raw_message) <= 160
+                        and not any(tok in raw_message for tok in (":\\", ":/", "Traceback", "\n", "\r"))
+                        else "渲染或排版校验异常")
+        result_path.write_text(json.dumps({
+            "status": "render_error",
+            "error": safe_message,
+        }, ensure_ascii=False), encoding="utf-8")
+        sys.exit(3)
     result_path.write_text(json.dumps({
         "status": "published",
         "version": receipt["version"],

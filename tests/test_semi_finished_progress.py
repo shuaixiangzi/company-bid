@@ -194,3 +194,54 @@ def test_office_progress_counts_successful_unique_blocks_and_worksheets(tmp_path
     done = read_live_progress(tmp_path, run_id, snap, status="succeeded")
     assert done["counts"]["tender_docx_blocks_read"] == 7
     assert done["counts"]["tender_xlsx_sheets_read"] == 3
+
+
+def test_publish_failure_reason_sanitization_and_hard_count_forwarding(tmp_path):
+    import json
+    from company_bid.platform import semi_finished_progress as sp
+    from company_bid.platform.semi_finished_runner import _read_host_publish_failure
+
+    assert sp.safe_publish_failure_reason("bid 出稿失败：书签重名 ch6") == "bid 出稿失败：书签重名 ch6"
+    assert sp.safe_publish_failure_reason("hard_blocked") == "hard_blocked"
+    assert sp.safe_publish_failure_reason("渲染或排版校验异常") == "渲染或排版校验异常"
+    assert sp.safe_publish_failure_reason(r"C:\secret\tender.docx") is None
+    assert sp.safe_publish_failure_reason("某保密招标项目报价文本") is None
+    assert sp.safe_publish_failure_reason("bid 出稿失败：书签重名 ch6\nTraceback") is None
+
+    out_dir = tmp_path / "draft"
+    out_dir.mkdir()
+    (out_dir / "host-publish-result.private.json").write_text(
+        json.dumps({"status": "render_error", "error": "bid 出稿失败：书签重名 ch6"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert _read_host_publish_failure(out_dir) == ("render_error", "bid 出稿失败：书签重名 ch6")
+
+    (out_dir / "host-publish-result.private.json").write_text(
+        json.dumps({"status": "render_error", "error": "泄漏正文或路径 F:\\x"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert _read_host_publish_failure(out_dir) == ("render_error", "渲染或排版校验异常")
+
+    run_id = "run-phase1-err"
+    work_dir = tmp_path / "dsh" / "abcdef0123456789abcdef01"
+    (work_dir / "draft").mkdir(parents=True)
+    rid = "a" * 64
+    (work_dir / "draft" / "tool-events.private.jsonl").write_text(
+        json.dumps({
+            "time": 1700000001.0,
+            "tool": "draft_publish",
+            "ok": False,
+            "arguments": {},
+            "publish_outcome": {"kind": "guardrail_rejected", "review_id": rid, "hard_count": 0, "soft_count": 1},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    sp.write_milestone(
+        tmp_path, run_id, stage=4, work_id=work_dir.name, phase="failed",
+        detail="草稿无红线阻断，但自动保底渲染失败：bid 出稿失败：书签重名 ch6。",
+        publish_failure_reason="bid 出稿失败：书签重名 ch6",
+    )
+    prog = sp.read_live_progress(tmp_path, run_id, status="failed", snapshot={})
+    assert prog["publish_failure_reason"] == "bid 出稿失败：书签重名 ch6"
+    assert prog["last_publish_outcome"]["hard_count"] == 0
+    assert prog["last_publish_outcome"]["soft_count"] == 1
