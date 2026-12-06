@@ -66,6 +66,50 @@ const detailId = ref<string | null>(null);
 const queueingIngest = ref(false);
 
 // Upload modal (supports single or multi-file batch into same group)
+const personnelStatusTarget = ref<MaterialGroupBucket | null>(null);
+const personnelStatusForm = reactive({
+  employment_status: 'unknown',
+  dispatch_status: 'unknown',
+  current_project: '',
+  available_after: '',
+});
+const savingPersonnelStatus = ref(false);
+const personnelStatusError = ref('');
+
+function openPersonnelStatusModal(bucket: MaterialGroupBucket) {
+  personnelStatusTarget.value = bucket;
+  personnelStatusError.value = '';
+  const facts = bucket.mergedFacts || {};
+  personnelStatusForm.employment_status = String(facts.employment_status || 'unknown');
+  personnelStatusForm.dispatch_status = String(facts.dispatch_status || 'unknown');
+  personnelStatusForm.current_project = facts.current_project ? String(facts.current_project) : '';
+  personnelStatusForm.available_after = facts.available_after ? String(facts.available_after) : '';
+}
+
+async function handleSavePersonnelGroupStatus() {
+  const target = personnelStatusTarget.value;
+  if (!target || !isSuperadmin.value) return;
+  savingPersonnelStatus.value = true;
+  personnelStatusError.value = '';
+  try {
+    const res = await api.updatePersonnelGroupStatus(target.group_key, {
+      employment_status: personnelStatusForm.employment_status,
+      dispatch_status: personnelStatusForm.dispatch_status,
+      current_project: personnelStatusForm.current_project.trim() || null,
+      available_after: personnelStatusForm.available_after.trim() || null,
+    });
+    personnelStatusTarget.value = null;
+    toast.success(
+      `已更新「${target.group_title}」人员状态`,
+      `已同步到该人员整套 ${res.total_count} 件资料，向量索引已自动刷新。`,
+    );
+    await loadAll();
+  } catch (err) {
+    personnelStatusError.value = err instanceof ApiError ? err.message : '更新人员状态失败。';
+  } finally {
+    savingPersonnelStatus.value = false;
+  }
+}
 const showUploadModal = ref(false);
 const uploadFiles = ref<File[]>([]);
 const uploadDragging = ref(false);
@@ -427,7 +471,7 @@ function pickUploadFiles(list: FileList | null) {
   if (picked.length === 1 && !uploadForm.name.trim()) {
     uploadForm.name = picked[0].name.replace(/\.[^.]+$/, '');
   } else if (picked.length > 1 && !uploadForm.group_title.trim()) {
-    uploadForm.group_title = picked[0].name.replace(/\.[^.]+$/, '').replace(/[_-]?\d+$/, '') || '新建资料套包';
+    uploadForm.group_title = picked[0].name.replace(/\.[^.]+$/, '').replace(/[_-]?\d+$/, '') || '新建成套资料';
   }
 }
 
@@ -444,7 +488,7 @@ function onUploadDrop(event: DragEvent) {
 
 async function handleUploadMaterial() {
   if (!uploadFiles.value.length) {
-    uploadError.value = '请先选择要上传的原件文件（支持一次选择多个文件归入同一套包）。';
+    uploadError.value = '请先选择要上传的原件文件（支持一次选择多个文件归入同一成套资料）。';
     return;
   }
   const isBatch = uploadFiles.value.length > 1;
@@ -459,7 +503,7 @@ async function handleUploadMaterial() {
     groupKey = makeAutoGroupKey(uploadForm.category, groupTitle);
   }
   if (groupKey && !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(groupKey)) {
-    uploadError.value = '套包编码仅支持小写字母、数字、短横线或下划线（如 perf-jiuquan-2026）。';
+    uploadError.value = '分组编号仅支持小写字母、数字、短横线或下划线（如 perf-jiuquan-2026）。';
     return;
   }
 
@@ -503,7 +547,7 @@ async function handleUploadMaterial() {
     showUploadModal.value = false;
     toast.success(
       isBatch ? `批量上传完成（${successCount} 份）` : '资料已上传入库',
-      groupTitle ? `已归入套包「${groupTitle}」` : undefined,
+      groupTitle ? `已归入成套资料「${groupTitle}」` : undefined,
     );
     await loadAll();
   } catch (err) {
@@ -571,7 +615,7 @@ onMounted(loadAll);
         <div class="breadcrumb">标书制作工作台 / 公司档案中心</div>
         <h1 class="page-title">公司档案中心</h1>
         <p class="page-subtitle">
-          全员共享的套包级业绩、人员证照与财务审计档案库；发起标书制作时自动按签章、发票与社保齐全度优先匹配。
+          全员共用的公司业绩、人员证书、资质与财务审计成套资料库；制作标书时自动按签章、发票与社保齐全度优先匹配。
         </p>
       </div>
       <div class="header-actions">
@@ -604,19 +648,19 @@ onMounted(loadAll);
     <section v-if="!loadError" class="card" aria-labelledby="archive-summary-title">
       <div class="card-header">
         <div>
-          <h2 id="archive-summary-title" class="card-title">公司档案套包概览</h2>
+          <h2 id="archive-summary-title" class="card-title">公司成套资料概览</h2>
           <div v-if="archiveSummary?.archive_scope_note" class="subtle" style="font-size: 12px; margin-top: 2px">
             {{ archiveSummary.archive_scope_note }}
           </div>
         </div>
-        <span v-if="archiveSummary" class="badge badge-info">已启用 {{ archiveSummary.total_groups }} 个套包</span>
+        <span v-if="archiveSummary" class="badge badge-info">已启用 {{ archiveSummary.total_groups }} 套资料</span>
       </div>
       <div v-if="archiveSummary" class="card-body">
         <div class="grid-3">
           <div class="kpi-tile">
             <div class="kpi-label">
-              <span>业绩套包总数</span>
-              <span class="badge badge-muted">套包级索引</span>
+              <span>公司业绩</span>
+              <span class="badge badge-muted">按项目归套</span>
             </div>
             <div class="kpi-value mono">{{ archiveSummary.performances.total }}</div>
             <div class="kpi-sub">
@@ -627,7 +671,7 @@ onMounted(loadAll);
           <div class="kpi-tile">
             <div class="kpi-label">
               <span>在册人员档案</span>
-              <span class="badge badge-success">社保联动</span>
+              <span class="badge badge-success">含社保状态</span>
             </div>
             <div class="kpi-value mono">{{ archiveSummary.personnel.total }}</div>
             <div class="kpi-sub">
@@ -639,7 +683,7 @@ onMounted(loadAll);
           </div>
           <div class="kpi-tile">
             <div class="kpi-label">
-              <span>资质与财务审计套包</span>
+              <span>资质与财务审计</span>
               <span class="badge badge-brand">原件核验</span>
             </div>
             <div class="kpi-value mono">
@@ -651,7 +695,7 @@ onMounted(loadAll);
         </div>
       </div>
       <div v-else class="card-body subtle" role="status">
-        {{ loading ? '正在读取套包统计…' : '暂未获取套包统计，可刷新重试。' }}
+        {{ loading ? '正在读取资料统计…' : '暂未获取资料统计，可刷新重试。' }}
       </div>
     </section>
 
@@ -666,19 +710,19 @@ onMounted(loadAll);
         </div>
       </div>
       <div class="kpi-tile">
-        <div class="kpi-label">公共资料与套包</div>
+        <div class="kpi-label">全部文件与成套资料</div>
         <div class="kpi-value mono">
           {{ statusStats.total }}
           <span class="subtle" style="font-size: 14px; font-weight: 500">
-            / {{ statusStats.groups }} 套包
+            / {{ statusStats.groups }} 套
           </span>
         </div>
-        <div class="kpi-sub">跨项目共享 · 按 run 不可变冻结</div>
+        <div class="kpi-sub">全员共用 · 制作标书时自动锁定版本</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">当前已启用</div>
         <div class="kpi-value mono" style="color: var(--success)">{{ statusStats.active }}</div>
-        <div class="kpi-sub">新建标书自动纳入候选池</div>
+        <div class="kpi-sub">做标书时会自动选用这些资料</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">待核对 / 到期预警</div>
@@ -821,7 +865,7 @@ onMounted(loadAll);
             type="search"
             class="input"
             style="width: 220px"
-            placeholder="搜名称、套包、业主、人名、标签…"
+            placeholder="搜名称、业主、人名、标签…"
           />
           <div class="view-toggle" role="group" aria-label="视图切换">
             <button
@@ -829,14 +873,14 @@ onMounted(loadAll);
               :class="{ active: viewMode === 'grouped' }"
               @click="viewMode = 'grouped'"
             >
-              套包聚合
+              按成套查看
             </button>
             <button
               type="button"
               :class="{ active: viewMode === 'table' }"
               @click="viewMode = 'table'"
             >
-              平铺列表
+              按单页查看
             </button>
           </div>
         </div>
@@ -896,7 +940,7 @@ onMounted(loadAll);
         <span class="spinner" /> 正在加载公共资料…
       </div>
       <div v-else-if="!filteredMaterials.length" class="empty-state">
-        暂无匹配的公共资料。{{ isSuperadmin ? '点击右上角「上传 / 批量入库」添加营业执照、资质、业绩套包或人员档案。' : '' }}
+        暂无匹配的公共资料。{{ isSuperadmin ? '点击右上角「上传 / 批量入库」添加营业执照、资质、成套业绩或人员档案。' : '' }}
       </div>
 
       <!-- Grouped Pack View -->
@@ -928,13 +972,22 @@ onMounted(loadAll);
             </div>
             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
               <button
+                v-if="isSuperadmin && bucket.category === 'personnel_social_security'"
+                type="button"
+                class="btn btn-primary btn-sm"
+                data-testid="edit-personnel-group-status-btn"
+                @click="openPersonnelStatusModal(bucket)"
+              >
+                维护人员状态
+              </button>
+              <button
                 v-if="isSuperadmin && bucket.activeCount < bucket.items.length"
                 type="button"
                 class="btn btn-secondary btn-sm"
                 :disabled="batchUpdating"
                 @click="handleBatchStatus('active', bucket.items)"
               >
-                整包启用
+                整套启用
               </button>
               <button
                 v-if="isSuperadmin && bucket.activeCount > 0"
@@ -943,7 +996,7 @@ onMounted(loadAll);
                 :disabled="batchUpdating"
                 @click="handleBatchStatus('inactive', bucket.items)"
               >
-                整包停用
+                整套停用
               </button>
               <button
                 type="button"
@@ -1021,7 +1074,7 @@ onMounted(loadAll);
                     >
                       {{ INGEST_STATUS_META[item.ingest_status]?.label || item.ingest_status }}
                     </span>
-                    <span v-else class="subtle" style="font-size: 12px">未解析</span>
+                    <span v-else class="subtle" style="font-size: 12px">未识别</span>
                   </td>
                   <td style="text-align: right; white-space: nowrap">
                     <div style="display: inline-flex; gap: 5px">
@@ -1062,11 +1115,11 @@ onMounted(loadAll);
                 <tr>
                   <th v-if="isSuperadmin" style="width: 34px" />
                   <th style="width: 58px">原件</th>
-                  <th>资料名称与结构化信息</th>
+                  <th>资料名称与关键信息</th>
                   <th>分类</th>
                   <th>启用状态</th>
                   <th>有效期</th>
-                  <th>解析状态</th>
+                  <th>文字识别</th>
                   <th style="text-align: right">操作</th>
                 </tr>
               </thead>
@@ -1137,7 +1190,7 @@ onMounted(loadAll);
                     >
                       {{ INGEST_STATUS_META[item.ingest_status]?.label || item.ingest_status }}
                     </span>
-                    <span v-else class="subtle">尚未入库解析</span>
+                    <span v-else class="subtle">尚未识别文字</span>
                     <div v-if="item.ingest_error_code" class="mono" style="font-size: 11px; color: var(--danger)">
                       {{ item.ingest_error_code }}
                     </div>
@@ -1158,7 +1211,7 @@ onMounted(loadAll);
                         @click="handleQueueIngest(item.material_id, item.version)"
                         :disabled="queueingIngest"
                       >
-                        解析
+                        识别文字
                       </button>
                       <button
                         v-if="isSuperadmin"
@@ -1184,11 +1237,11 @@ onMounted(loadAll);
             <tr>
               <th v-if="isSuperadmin" style="width: 34px" />
               <th style="width: 58px">原件</th>
-              <th>资料名称、套包与关键字段</th>
+              <th>资料名称、所属成套资料与关键信息</th>
               <th>分类</th>
               <th>启用状态</th>
               <th>有效期</th>
-              <th>解析状态</th>
+              <th>文字识别</th>
               <th style="text-align: right">操作</th>
             </tr>
           </thead>
@@ -1218,7 +1271,7 @@ onMounted(loadAll);
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                   <span style="font-weight: 600">{{ item.name }}</span>
                   <span v-if="item.group_title || item.group_key" class="badge badge-info">
-                    套包：{{ item.group_title || item.group_key }}
+                    成套：{{ item.group_title || item.group_key }}
                   </span>
                 </div>
                 <div class="subtle" style="font-size: 12px">
@@ -1285,7 +1338,7 @@ onMounted(loadAll);
                     @click="handleQueueIngest(item.material_id, item.version)"
                     :disabled="queueingIngest"
                   >
-                    解析入库
+                    识别文字
                   </button>
                   <button
                     v-if="isSuperadmin"
@@ -1309,7 +1362,7 @@ onMounted(loadAll);
         <div>
           <h2 class="card-title">固定公司基础档案</h2>
           <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
-            所有已填写字段均带有来源留痕，生成标书时按冻结修订号填充明确槽位，未填字段自动保留待补。
+            所有已填写字段均记录来源，制作标书时自动填入对应位置，未填字段保留待补。
           </div>
         </div>
         <span class="badge badge-brand mono">修订 v{{ profile.revision }}</span>
@@ -1393,7 +1446,7 @@ onMounted(loadAll);
     <div v-if="showUploadModal" class="modal-backdrop" @click.self="showUploadModal = false">
       <div class="modal-panel wide">
         <div class="modal-header">
-          <h3 class="card-title">上传公司公共资料（支持同套包多文件批量上传）</h3>
+          <h3 class="card-title">上传公司公共资料（支持多文件归入同一成套资料）</h3>
           <button type="button" class="btn btn-ghost btn-sm" @click="showUploadModal = false">
             <Icon name="x" :size="16" />
           </button>
@@ -1478,20 +1531,20 @@ onMounted(loadAll);
           <!-- Grouping block -->
           <div class="profile-section-card stack-sm">
             <div class="profile-section-title" style="margin-bottom: 4px">
-              套包分组（可选：用于把同一份业绩多页图或同一人多本证书打包管理）
+              成套资料分组（可选：把同一份业绩多页图或同一人多本证书归为一套管理）
             </div>
             <div class="grid-3">
               <div class="field">
-                <label class="field-label">归入已有套包</label>
+                <label class="field-label">归入已有成套资料</label>
                 <select v-model="uploadGroupPreset" class="select">
-                  <option value="__new__">不选 / 新建套包</option>
+                  <option value="__new__">不选 / 新建成套资料</option>
                   <option v-for="g in matchingCategoryGroups" :key="g.group_key" :value="g.group_key">
                     {{ g.group_title }}（{{ g.count }} 件）
                   </option>
                 </select>
               </div>
               <div class="field">
-                <label class="field-label">套包展示名称</label>
+                <label class="field-label">成套资料名称</label>
                 <input
                   v-model="uploadForm.group_title"
                   class="input"
@@ -1499,7 +1552,7 @@ onMounted(loadAll);
                 />
               </div>
               <div class="field">
-                <label class="field-label">套包编码（留空自动生成）</label>
+                <label class="field-label">分组编号（留空自动生成）</label>
                 <input
                   v-model="uploadForm.group_key"
                   class="input mono"
@@ -1512,7 +1565,7 @@ onMounted(loadAll);
           <!-- Dynamic structured facts for chosen category -->
           <div class="profile-section-card stack-sm">
             <div class="profile-section-title" style="margin-bottom: 4px">
-              {{ categoryLabel(uploadForm.category) }} · 结构化筛选字段（选填，供标书精准筛选）
+              {{ categoryLabel(uploadForm.category) }} · 关键筛选信息（选填，方便做标书时精准查找）
             </div>
             <div class="grid-2">
               <div
@@ -1578,6 +1631,83 @@ onMounted(loadAll);
           <button type="button" class="btn btn-primary" :disabled="uploading" @click="handleUploadMaterial">
             <span v-if="uploading" class="spinner" />
             <span>{{ uploading ? '上传处理中…' : uploadFiles.length > 1 ? `确认批量上传（${uploadFiles.length} 份）` : '确认上传' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Personnel Package Status Modal -->
+    <div
+      v-if="personnelStatusTarget"
+      class="modal-backdrop"
+      @click.self="personnelStatusTarget = null"
+    >
+      <div class="modal-panel" style="max-width: 520px" role="dialog" aria-modal="true" aria-label="维护人员状态">
+        <div class="modal-header">
+          <div>
+            <h3 class="card-title">维护人员状态 · {{ personnelStatusTarget.group_title }}</h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              保存后将一次性同步到该人员整套 {{ personnelStatusTarget.items.length }} 件资料并刷新检索索引
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" @click="personnelStatusTarget = null">
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+        <div class="modal-body stack-md">
+          <div v-if="personnelStatusError" class="banner banner-danger" role="alert">
+            {{ personnelStatusError }}
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="group-emp-status">在职状态</label>
+              <select id="group-emp-status" v-model="personnelStatusForm.employment_status" class="select">
+                <option v-for="opt in PERSONNEL_STATUS_OPTIONS.employment_status" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="group-disp-status">当前可派状态</label>
+              <select id="group-disp-status" v-model="personnelStatusForm.dispatch_status" class="select">
+                <option v-for="opt in PERSONNEL_STATUS_OPTIONS.dispatch_status" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="group-curr-proj">当前在建 / 占用项目</label>
+              <input
+                id="group-curr-proj"
+                v-model="personnelStatusForm.current_project"
+                class="input"
+                maxlength="200"
+                placeholder="在建占用时填写项目名称，清空则清除"
+              />
+            </div>
+            <div class="field">
+              <label class="field-label" for="group-avail-after">预计释放日期</label>
+              <input
+                id="group-avail-after"
+                v-model="personnelStatusForm.available_after"
+                class="input"
+                type="date"
+              />
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="personnelStatusTarget = null">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingPersonnelStatus"
+            @click="handleSavePersonnelGroupStatus"
+          >
+            <span v-if="savingPersonnelStatus" class="spinner" />
+            <span>{{ savingPersonnelStatus ? '正在同步整套…' : '保存并同步整套资料' }}</span>
           </button>
         </div>
       </div>

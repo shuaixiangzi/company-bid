@@ -5,7 +5,7 @@ import type { MaterialCategory, MaterialDetail, MaterialStatus } from '@/api/typ
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import { MATERIAL_CATEGORIES, STRUCTURED_FACT_SCHEMAS, categoryLabel } from '@/utils/format';
-import { collectStructuredFacts, makeAutoGroupKey, parsePages, parseTags, resetFactsObject } from '@/utils/materialFields';
+import { collectStructuredFacts, makeAutoGroupKey, materialDisplayFacts, parsePages, parseTags, resetFactsObject } from '@/utils/materialFields';
 
 const props = defineProps<{ material: MaterialDetail }>();
 const emit = defineEmits<{ updated: [] }>();
@@ -41,7 +41,7 @@ watch(() => props.material, detail => {
     editForm.valid_through = detail.valid_through || '';
     editForm.pagesText = detail.selection?.pages?.join(', ') || '';
     editForm.source_note = '';
-    resetFactsObject(editFacts, detail.category, detail.structured_facts);
+    resetFactsObject(editFacts, detail.category, materialDisplayFacts(detail));
     newVersionFile.value = null;
 }, { immediate: true });
 
@@ -67,7 +67,7 @@ async function handleSaveMaterialEdit() {
     nextGroupKey = makeAutoGroupKey(editForm.category, nextGroupTitle);
   }
   if (nextGroupKey && !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(nextGroupKey)) {
-    detailError.value = '套包编码仅支持小写字母、数字、短横线或下划线。';
+    detailError.value = '分组编号仅支持小写字母、数字、短横线或下划线。';
     return;
   }
   const nextFacts = collectStructuredFacts(editFacts, editForm.category);
@@ -125,7 +125,7 @@ async function handleQueueIngest(materialId: string, version: number) {
   queueingIngest.value = true;
   try {
     await api.queueMaterialIngest(materialId, version);
-    toast.success('已加入后台解析/OCR 队列', 'Worker 将异步读取原件并生成待核候选字段。');
+    toast.success('已开始文字识别', '系统会在后台读取原件并整理关键信息。');
     emit('updated');
   } catch (err) {
     toast.error('触发解析入队失败', err instanceof ApiError ? err.message : '请稍后重试。');
@@ -177,14 +177,14 @@ async function handleUploadNewVersion() {
   <!-- Metadata Edit Form (Superadmin) -->
   <div class="card" style="box-shadow: none">
     <div class="card-header">
-      <span style="font-weight: 600">维护资料属性、套包与结构化字段（将保存为 v{{ material.version + 1 }}）</span>
+      <span style="font-weight: 600">编辑资料信息与所属成套资料（将保存为 v{{ material.version + 1 }}）</span>
       <button
         type="button"
         class="btn btn-secondary btn-sm"
         @click="handleQueueIngest(material.material_id, material.version)"
         :disabled="queueingIngest"
       >
-        触发解析/OCR
+        识别文字
       </button>
     </div>
     <div class="card-body stack-md">
@@ -213,18 +213,25 @@ async function handleUploadNewVersion() {
 
       <div class="grid-2">
         <div class="field">
-          <label class="field-label">套包名称（可选）</label>
+          <label class="field-label">成套资料名称（可选）</label>
           <input v-model="editForm.group_title" class="input" placeholder="留空表示独立单件" />
         </div>
         <div class="field">
-          <label class="field-label">套包编码（可选）</label>
+          <label class="field-label">分组编号（可选）</label>
           <input v-model="editForm.group_key" class="input mono" placeholder="小写字母/数字/短横线" />
         </div>
       </div>
 
       <div class="profile-section-card stack-sm">
         <div class="profile-section-title" style="margin-bottom: 4px">
-          {{ categoryLabel(editForm.category) }} · 结构化筛选字段
+          {{ categoryLabel(editForm.category) }} · 关键筛选信息
+        </div>
+        <div
+          v-if="editForm.category === 'personnel_social_security' && editForm.group_key"
+          class="subtle"
+          style="font-size: 12px; margin-bottom: 6px"
+        >
+          提示：在职状态、可派状态与在建项目属于该人员整套资料属性，保存后将自动同步到同套全部原件。
         </div>
         <div class="grid-2">
           <div

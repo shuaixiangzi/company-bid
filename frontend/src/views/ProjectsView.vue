@@ -193,8 +193,8 @@ onMounted(loadProjects);
         <p class="page-subtitle">
           {{
             isSuperadmin
-              ? '部门主管可统筹查阅全员投标项目与出稿状态；项目文件上传与写操作仍严格按负责人隔离。'
-              : '管理本人负责的投标项目、招标原件与不可变历史版本，快速交付商务两件套。'
+              ? '管理员可统一查看全员投标项目与出稿状态；项目文件上传与修改仍按各自负责人隔离。'
+              : '管理本人负责的投标项目、招标文件与历史版本，快速生成投标文件初稿与待办清单。'
           }}
         </p>
       </div>
@@ -228,7 +228,7 @@ onMounted(loadProjects);
       <div class="kpi-tile clickable" @click="statusFilter = 'published'">
         <div class="kpi-label">
           <span>已有出稿版本</span>
-          <span class="badge badge-success">不可变留档</span>
+          <span class="badge badge-success">永久留档</span>
         </div>
         <div class="kpi-value num" style="color: var(--success)">{{ stageCounts.published }}</div>
         <div class="kpi-sub">通过「最新交付」查看和下载已发布文件</div>
@@ -236,7 +236,7 @@ onMounted(loadProjects);
 
       <div class="kpi-tile clickable" @click="router.push('/company')">
         <div class="kpi-label">
-          <span>公司档案套包</span>
+          <span>公司成套资料</span>
           <span class="badge badge-info">全员共用</span>
         </div>
         <div class="kpi-value num">{{ archiveSummary ? archiveSummary.total_groups : '—' }}</div>
@@ -357,7 +357,7 @@ onMounted(loadProjects);
         <div style="font-weight: 700; color: var(--ink-primary); margin-bottom: 6px; font-size: 15px">
           暂无匹配的投标项目
         </div>
-        <div style="margin-bottom: 16px">点击“新建标书项目”，上传招标原件即可启动商务半成品制作。</div>
+        <div style="margin-bottom: 16px">点击“新建标书项目”，上传招标文件即可开始制作投标文件初稿。</div>
         <button type="button" class="btn btn-primary" @click="showCreateModal = true">
           <Icon name="plus" :size="15" />
           <span>立即新建项目</span>
@@ -474,7 +474,7 @@ onMounted(loadProjects);
                 placeholder="例如：2026年东部管网管道外腐蚀成因分析技术服务"
                 autofocus
               />
-              <span class="field-hint">创建后即可上传招标原件（PDF）及本项目私有补充资料。</span>
+              <span class="field-hint">创建后即可上传招标文件（PDF、DOCX 或官方 XLSX 附件）及本项目专用补充资料。</span>
             </div>
           </div>
           <div class="modal-footer">

@@ -1,68 +1,353 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
+import { computed, h, nextTick, onMounted, onUpdated, ref, type VNode } from 'vue';
+import { Button, Divider, Flex, Space, Tooltip } from 'ant-design-vue';
+import { FileCard, Sender, SenderHeader, Suggestion, type SenderRef } from 'ant-design-x-vue';
 import Icon from '@/components/Icon.vue';
-import { formatBytes } from '@/utils/format';
+
+export interface ChooseFilesOptions {
+  accept?: string;
+  afterPickPrompt?: string;
+  selectToken?: string;
+}
+
+const DEFAULT_ACCEPT = '.pdf,.png,.jpg,.jpeg,.zip,.docx';
+const DEFAULT_PLACEHOLDER = '直接用大白话描述你的需求（输入 / 可唤起快捷指令，或拖入 / Ctrl+V 粘贴原件与参考 Word）…';
 
 const props = defineProps<{ content: string; files: File[]; running: boolean; waiting: boolean; disabled: boolean }>();
 const emit = defineEmits<{
-  'update:content': [text: string]; picked: [files: File[]]; remove: [index: number]; send: []; stop: [];
+  'update:content': [text: string];
+  picked: [files: File[]];
+  remove: [index: number];
+  send: [];
+  stop: [];
 }>();
+
 const picker = ref<HTMLInputElement | null>(null);
-const editor = ref<HTMLTextAreaElement | null>(null);
-let composing = false;
-function setComposition(active: boolean) {
-  composing = active;
+const senderRef = ref<SenderRef | null>(null);
+const pickerAccept = ref(DEFAULT_ACCEPT);
+const customPlaceholder = ref('');
+const pulseFocus = ref(false);
+const suggestionOpen = ref(false);
+let pendingPick: { prompt?: string; selectToken?: string } | null = null;
+
+const placeholderText = computed(() => customPlaceholder.value || DEFAULT_PLACEHOLDER);
+const canSend = computed(() => !props.running && !props.waiting && !props.disabled && !!(props.content.trim() || props.files.length));
+
+const slashItems: Array<{ label: string; value: string; icon?: VNode; extra?: string }> = [
+  {
+    label: '全库缺件与到期体检',
+    value: 'audit',
+    icon: h(Icon, { name: 'shield', size: 14 }),
+    extra: '立即盘点',
+  },
+  {
+    label: '按标书条件筛业绩',
+    value: 'search_perf',
+    icon: h(Icon, { name: 'library', size: 14 }),
+    extra: '自由条件',
+  },
+  {
+    label: '筛项目经理与人员证书',
+    value: 'search_person',
+    icon: h(Icon, { name: 'library', size: 14 }),
+    extra: '证书与社保',
+  },
+  {
+    label: '成套资料查重入库',
+    value: 'intake',
+    icon: h(Icon, { name: 'upload', size: 14 }),
+    extra: '选 PDF/图片/ZIP',
+  },
+  {
+    label: '按参考 Word 填表',
+    value: 'template',
+    icon: h(Icon, { name: 'file', size: 14 }),
+    extra: '选 .docx 模板',
+  },
+];
+
+function textareaElement(): HTMLTextAreaElement | null {
+  const root = senderRef.value?.nativeElement;
+  return root ? root.querySelector('textarea') : null;
 }
 
-function pick(event: Event) {
-  const input = event.target as HTMLInputElement;
-  emit('picked', Array.from(input.files ?? []));
-  input.value = '';
+function syncTextareaAttrs() {
+  const el = textareaElement();
+  if (!el) return;
+  if (el.getAttribute('data-testid') !== 'assistant-composer-input') {
+    el.setAttribute('data-testid', 'assistant-composer-input');
+  }
+  if (el.getAttribute('aria-label') !== '消息') {
+    el.setAttribute('aria-label', '消息');
+  }
 }
 
-function onKey(event: KeyboardEvent) {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229 || composing) return;
-  event.preventDefault();
-  if (!props.running && !props.waiting && !props.disabled && (props.content.trim() || props.files.length)) emit('send');
-}
+onMounted(syncTextareaAttrs);
+onUpdated(syncTextareaAttrs);
 
-watch(() => props.content, async () => {
+async function focusAndSelect(token?: string) {
   await nextTick();
-  if (!editor.value) return;
-  editor.value.style.height = 'auto';
-  editor.value.style.height = `${Math.min(editor.value.scrollHeight, 140)}px`;
-});
+  const el = textareaElement();
+  if (!el) {
+    senderRef.value?.focus({ cursor: 'end' });
+    return;
+  }
+  el.focus();
+  if (token) {
+    const start = el.value.indexOf(token);
+    if (start >= 0) {
+      el.setSelectionRange(start, start + token.length);
+      return;
+    }
+  }
+  const end = el.value.length;
+  el.setSelectionRange(end, end);
+}
 
-defineExpose({ focus: () => editor.value?.focus(), chooseFiles: () => picker.value?.click() });
+async function focusWithHint(hint?: string) {
+  pendingPick = null;
+  if (hint) customPlaceholder.value = hint;
+  pulseFocus.value = true;
+  await focusAndSelect();
+  setTimeout(() => {
+    pulseFocus.value = false;
+  }, 1100);
+}
+
+async function prefill(text: string, selectToken?: string) {
+  pendingPick = null;
+  customPlaceholder.value = '';
+  emit('update:content', text);
+  await focusAndSelect(selectToken);
+}
+
+async function chooseFiles(options?: ChooseFilesOptions) {
+  pickerAccept.value = options?.accept || DEFAULT_ACCEPT;
+  pendingPick = options?.afterPickPrompt
+    ? { prompt: options.afterPickPrompt, selectToken: options.selectToken }
+    : null;
+  await nextTick();
+  picker.value?.click();
+}
+
+function onPickerCancel() {
+  pendingPick = null;
+  pickerAccept.value = DEFAULT_ACCEPT;
+}
+
+async function pick(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const chosen = Array.from(input.files ?? []);
+  input.value = '';
+  const pending = pendingPick;
+  pendingPick = null;
+  pickerAccept.value = DEFAULT_ACCEPT;
+  if (!chosen.length) return;
+  emit('picked', chosen);
+  if (pending?.prompt && !props.content.trim()) {
+    emit('update:content', pending.prompt);
+    await focusAndSelect(pending.selectToken);
+  } else {
+    await focusAndSelect();
+  }
+}
+
+function handleChange(next: string, onTrigger?: (info?: string | false) => void) {
+  if (next && customPlaceholder.value) customPlaceholder.value = '';
+  if (next === '/') {
+    onTrigger?.('slash');
+  } else {
+    onTrigger?.(false);
+  }
+  emit('update:content', next);
+}
+
+async function handleSelectSuggestion(value: string) {
+  if (value === 'audit') {
+    emit('update:content', '请盘点全库缺件和证照到期情况。');
+    await nextTick();
+    handleSubmit();
+    return;
+  }
+  if (value === 'search_perf') {
+    emit('update:content', '');
+    await focusWithHint('例如：帮我找近三年 100 万以上带合同签章和验收证明的巡检业绩…');
+    return;
+  }
+  if (value === 'search_person') {
+    emit('update:content', '');
+    await focusWithHint('例如：对比现有项目经理人选，看谁的证书和近半年社保最齐全…');
+    return;
+  }
+  if (value === 'intake') {
+    emit('update:content', '');
+    await chooseFiles({
+      accept: '.pdf,.png,.jpg,.jpeg,.zip',
+      afterPickPrompt: '帮我把这些资料查重拆页，先报 OCR 费用再整理入库草案。',
+    });
+    return;
+  }
+  if (value === 'template') {
+    emit('update:content', '');
+    await chooseFiles({
+      accept: '.docx',
+      afterPickPrompt: '请解析我上传的参考 Word 表格，并从公司档案中查找【请填写要填入的业绩或人员条件】填入该表。',
+      selectToken: '【请填写要填入的业绩或人员条件】',
+    });
+  }
+}
+
+function handleSubmit() {
+  if (!canSend.value || suggestionOpen.value) return;
+  customPlaceholder.value = '';
+  emit('send');
+}
+
+function handlePasteFile(fileList: FileList) {
+  const list = Array.from(fileList);
+  if (list.length) emit('picked', list);
+}
+
+defineExpose({
+  focus: () => focusAndSelect(),
+  focusWithHint,
+  prefill,
+  chooseFiles,
+});
 </script>
 
 <template>
   <div class="assistant-composer">
-    <form class="assistant-composer-inner" @submit.prevent="emit('send')">
-      <ul v-if="files.length" class="assistant-attachments">
-        <li v-for="(file, index) in files" :key="`${file.name}:${index}`" class="assistant-file-chip" :class="{ reference: /\.docx$/i.test(file.name) }">
-          <Icon name="file" :size="14" /><span>{{ file.name }}</span><span class="mono">{{ formatBytes(file.size) }}</span>
-          <button type="button" class="assistant-remove" :aria-label="`移除 ${file.name}`" @click="emit('remove', index)"><Icon name="x" :size="13" /></button>
-        </li>
-      </ul>
-      <div class="assistant-composer-box">
-        <input ref="picker" type="file" hidden multiple accept=".pdf,.png,.jpg,.jpeg,.zip,.docx" data-testid="assistant-composer-files" @change="pick" />
-        <button type="button" class="btn btn-secondary btn-sm assistant-add-files" title="添加成套资料或参考 Word" @click="picker?.click()">
-          <Icon name="attachment" :size="15" /><span>添加文件</span>
-        </button>
-        <textarea ref="editor" :value="content" class="assistant-composer-input" rows="1" maxlength="4000" aria-label="消息" data-testid="assistant-composer-input"
-          placeholder="描述你的需求，或拖入成套原件与参考 Word…" @input="emit('update:content', ($event.target as HTMLTextAreaElement).value)"
-          @keydown="onKey" @compositionstart="setComposition(true)" @compositionend="setComposition(false)" />
-        <button v-if="running || waiting" type="button" class="btn btn-secondary assistant-stop" data-testid="assistant-stop-btn" @click="emit('stop')">
-          <Icon name="stop" :size="14" /> 停止生成
-        </button>
-        <button v-else type="submit" class="btn btn-primary" data-testid="assistant-send-btn"
-          :disabled="disabled || (!content.trim() && !files.length)">发送</button>
+    <div class="assistant-composer-inner">
+      <input
+        ref="picker"
+        type="file"
+        hidden
+        multiple
+        :accept="pickerAccept"
+        data-testid="assistant-composer-files"
+        @change="pick"
+        @cancel="onPickerCancel"
+      />
+
+      <Suggestion
+        :items="() => slashItems"
+        :on-select="handleSelectSuggestion"
+        :on-open-change="(open) => { suggestionOpen = open; }"
+        block
+      >
+        <template #default="slotProps">
+          <Sender
+            ref="senderRef"
+            :value="content"
+            :loading="running || waiting"
+            :disabled="disabled"
+            :send-disabled="!canSend"
+            :placeholder="placeholderText"
+            :auto-size="{ minRows: 2, maxRows: 6 }"
+            :suffix="false"
+            submit-type="enter"
+            class="assistant-ax-sender"
+            :class="{ 'pulse-focus': pulseFocus }"
+            :styles="{
+              content: { padding: '12px 14px 4px' },
+              input: { fontSize: '14px', lineHeight: '1.62', padding: 0 },
+              footer: { padding: '6px 12px 10px' },
+            }"
+            :on-change="(next) => handleChange(next, slotProps?.onTrigger)"
+            :on-key-down="(event) => slotProps?.onKeyDown(event)"
+            :on-submit="handleSubmit"
+            :on-cancel="() => emit('stop')"
+            :on-paste-file="handlePasteFile"
+          >
+            <template #header>
+              <SenderHeader
+                :open="files.length > 0"
+                :closable="false"
+                :styles="{ header: { display: 'none' }, content: { padding: '10px 12px 6px' } }"
+              >
+                <ul class="assistant-file-cards">
+                  <li v-for="(file, index) in files" :key="`${file.name}:${index}`" class="assistant-file-card-item">
+                    <FileCard
+                      size="small"
+                      type="file"
+                      :name="file.name"
+                      :byte="file.size"
+                      :description="/\.docx$/i.test(file.name) ? '参考 Word 模板' : '待处理原件'"
+                      :styles="{
+                        file: {
+                          background: /\.docx$/i.test(file.name) ? 'var(--info-soft)' : 'var(--bg-surface)',
+                          borderColor: /\.docx$/i.test(file.name) ? 'var(--info-border)' : 'var(--border-hairline)',
+                          paddingRight: '28px',
+                        },
+                      }"
+                    />
+                    <button
+                      type="button"
+                      class="assistant-file-card-remove"
+                      :aria-label="`移除 ${file.name}`"
+                      @click="emit('remove', index)"
+                    >
+                      <Icon name="x" :size="12" />
+                    </button>
+                  </li>
+                </ul>
+              </SenderHeader>
+            </template>
+
+            <template #footer="{ info }">
+              <Flex justify="space-between" align="center" gap="small" wrap="wrap" class="assistant-sender-footer">
+                <Space :size="4" align="center" wrap>
+                  <Tooltip title="上传成套原件（PDF / 图片 / ZIP）或参考 Word（.docx）">
+                    <Button
+                      type="text"
+                      size="small"
+                      class="assistant-sender-tool"
+                      :disabled="disabled"
+                      @click="chooseFiles()"
+                    >
+                      <template #icon><Icon name="attachment" :size="15" /></template>
+                      <span class="assistant-tool-label">添加文件</span>
+                    </Button>
+                  </Tooltip>
+                  <Divider type="vertical" class="assistant-footer-divider" />
+                  <span v-if="waiting" class="assistant-footer-status" role="status">
+                    请先在上方提问卡片提交回答，或点击右侧停止按钮取消提问
+                  </span>
+                  <span v-else class="assistant-footer-note">
+                    输入 <code>/</code> 快捷指令 · 支持拖拽与 Ctrl+V 粘贴截图
+                  </span>
+                </Space>
+
+                <Space :size="8" align="center">
+                  <span class="assistant-footer-shortcut">Enter 发送 · Shift+Enter 换行</span>
+                  <Tooltip v-if="running || waiting" title="停止生成">
+                    <component
+                      :is="info.components.LoadingButton"
+                      data-testid="assistant-stop-btn"
+                      aria-label="停止生成"
+                    />
+                  </Tooltip>
+                  <Tooltip v-else :title="canSend ? '发送（Enter）' : '请输入消息或添加文件'">
+                    <component
+                      :is="info.components.SendButton"
+                      type="primary"
+                      shape="circle"
+                      data-testid="assistant-send-btn"
+                      aria-label="发送"
+                      :disabled="!canSend"
+                    />
+                  </Tooltip>
+                </Space>
+              </Flex>
+            </template>
+          </Sender>
+        </template>
+      </Suggestion>
+
+      <div class="assistant-composer-footnote">
+        扫描页估费确认后才发起官网 OCR · 核对原件后写入档案库
       </div>
-      <div class="assistant-composer-hint">
-        <span v-if="waiting" role="status">请先在提问卡片提交回答，或取消提问。</span>
-        <span v-else>扫描页估费确认后识别 · 核对原件后写入档案</span><span>Enter 发送 · Shift+Enter 换行</span>
-      </div>
-    </form>
+    </div>
   </div>
 </template>

@@ -44,7 +44,7 @@ function avatarChar(name: string): string {
         </div>
         <div class="rail-brand-text">
           <div class="rail-brand-title">标书制作工作台</div>
-          <div class="rail-brand-sub">商务半成品生产系统</div>
+          <div class="rail-brand-sub">投标文件初稿辅助系统</div>
         </div>
         <button type="button" class="rail-collapse-btn" data-testid="rail-collapse-btn"
           :aria-label="railToggleLabel" :title="railToggleLabel" :aria-expanded="!railCollapsed" @click="toggleRail">
@@ -53,14 +53,14 @@ function avatarChar(name: string): string {
       </div>
 
       <nav class="rail-nav" aria-label="主导航">
-        <div class="rail-section-label">标书作业</div>
+        <div class="rail-section-label">标书制作</div>
         <RouterLink to="/projects" class="rail-link" :class="{ active: isActive('/projects') }"
           :aria-label="projectLinkLabel" :title="projectLinkLabel">
           <Icon name="folder" :size="17" />
           <span>{{ projectLinkLabel }}</span>
         </RouterLink>
 
-        <div class="rail-section-label">公司基础库</div>
+        <div class="rail-section-label">公司资料库</div>
         <RouterLink to="/company" class="rail-link" :class="{ active: route.path === '/company' }"
           aria-label="公司档案中心" title="公司档案中心">
           <Icon name="library" :size="17" />
@@ -73,7 +73,7 @@ function avatarChar(name: string): string {
         </RouterLink>
 
         <template v-if="isSuperadmin">
-          <div class="rail-section-label">系统维护（超管）</div>
+          <div class="rail-section-label">系统管理</div>
           <RouterLink to="/debug" class="rail-link" :class="{ active: isActive('/debug') }"
             aria-label="运行日志与调试" title="运行日志与调试">
             <Icon name="terminal" :size="17" />
@@ -88,7 +88,7 @@ function avatarChar(name: string): string {
             <div class="user-avatar" aria-hidden="true">{{ avatarChar(user.username) }}</div>
             <div class="user-card-text">
               <div class="user-name">{{ user.username }}</div>
-              <div class="user-role">{{ user.role === 'superadmin' ? '超级管理员 · 全员可见' : '编标经办 · 仅本人项目' }}</div>
+              <div class="user-role">{{ user.role === 'superadmin' ? '管理员 · 可查看全员项目' : '经办人 · 仅本人项目' }}</div>
             </div>
           </div>
           <button

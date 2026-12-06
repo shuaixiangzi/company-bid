@@ -196,7 +196,7 @@ async function searchAndExport(page) {
   const modal = page.getByTestId('company-material-detail');
   await modal.getByText(south + '合同首页', { exact: true }).waitFor();
   await modal.getByRole('button', { name: '查看详情' }).click();
-  await modal.getByRole('heading', { name: /不可变版本历史/ }).waitFor();
+  await modal.getByRole('heading', { name: /历史版本记录/ }).waitFor();
   await modal.getByRole('button', { name: '放大原件' }).click();
   const preview = page.getByTestId('company-material-preview');
   const original = preview.getByRole('img', { name: south + '合同首页' });
@@ -323,7 +323,7 @@ async function intake(page) {
   const group = draftCard.getByTestId('archive-intake-group');
   await group.waitFor();
   assert.equal(await group.getByLabel('入库方式').inputValue(), 'create_new');
-  assert.equal(await group.getByLabel('套包分类').inputValue(), 'personnel_social_security');
+  assert.equal(await group.getByLabel('资料分类').inputValue(), 'personnel_social_security');
   const item = group.getByTestId('archive-intake-item');
   const image = item.getByRole('img', { name: /原件预览/ });
   await image.waitFor();
@@ -332,7 +332,7 @@ async function intake(page) {
   const imageResponse = await page.request.get(base + imageUrl);
   assert.equal(imageResponse.status(), 200);
   assert.equal(imageResponse.headers()['x-content-type-options'], 'nosniff');
-  await group.getByLabel('套包名称').fill('Edge 测试人员套包');
+  await group.getByLabel('成套资料名称').fill('Edge 测试人员套包');
   await item.getByLabel('资料名称').fill('人工核对社保证明');
   await item.getByLabel('页面角色').selectOption('社保证明');
   await item.getByLabel('人员姓名').fill('张测试');
@@ -343,8 +343,8 @@ async function intake(page) {
   await include.check();
   await action(page, route, 'patch_draft', () => draftCard.getByRole('button', { name: '保存草稿改动' }).click());
   await page.reload();
-  await group.getByLabel('套包名称').waitFor();
-  assert.equal(await group.getByLabel('套包名称').inputValue(), 'Edge 测试人员套包');
+  await group.getByLabel('成套资料名称').waitFor();
+  assert.equal(await group.getByLabel('成套资料名称').inputValue(), 'Edge 测试人员套包');
   assert.equal(await item.getByLabel('人员姓名').inputValue(), '张测试');
   assert.equal(await draftCard.getByLabel('我已对照原件核验所填事实').isChecked(), false);
   await image.scrollIntoViewIfNeeded();

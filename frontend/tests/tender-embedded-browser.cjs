@@ -147,8 +147,8 @@ async function main() {
 
   try {
     await page.goto(base + '/app' + project);
-    await page.getByText('商务半成品（快速两件套）', { exact: true }).waitFor();
-    await page.getByText(/DeepSeek 正式生成 · 投标文件和待办与风险清单/).waitFor();
+    await page.getByText('投标文件初稿（推荐）', { exact: true }).waitFor();
+    await page.getByText(/AI 正式生成 · 同步输出《投标文件》初稿和《待办与风险清单》/).waitFor();
     assert.equal(await page.getByLabel('执行方式').count(), 0);
     assert.equal(await page.locator('input[name="pipeline"]').count(), 0);
     assert.equal(await page.getByTestId('stop-after-node').count(), 0);

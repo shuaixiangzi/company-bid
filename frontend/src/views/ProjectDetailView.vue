@@ -214,7 +214,7 @@ async function handleDeleteInput(item: ProjectInputItem) {
     toast.success('文件已移除', item.filename);
     await loadWorkspace();
   } catch (err) {
-    toast.error('无法删除该文件', err instanceof ApiError ? err.message : '该文件已被历史版本冻结。');
+    toast.error('无法删除该文件', err instanceof ApiError ? err.message : '该文件已被历史版本使用，需保留记录。');
   } finally {
     deletingInput.value = false;
   }
@@ -245,14 +245,14 @@ async function handleStartRun() {
     const created = await api.startRun(projectId.value, payload, key);
     startKeyTracker.reset();
     toast.success(
-      '标书制作任务已入队',
+      '已加入标书制作队列',
       payload.pipeline === 'semi_finished_agent'
-        ? '完成后可下载投标文件和待办与风险清单。'
+        ? '完成后可下载《投标文件》初稿与《待办与风险清单》。'
         : payload.pause_before_writing
-          ? '将在 N3 完成后暂停并提示填写项目核对信息。'
+          ? '将在规划完成后暂停并提示填写项目核对信息。'
           : payload.stop_after_node
-            ? `将在 ${payload.stop_after_node} 完成后暂停，可在进度页断点续跑。`
-            : '后台独立 Worker 将自动完成 N0～N6 并发布三份 Word。',
+            ? `将在 ${payload.stop_after_node} 完成后暂停，可在进度页继续运行。`
+            : '后台将自动完成全部步骤并生成 Word 文件。',
     );
     await router.push(`/projects/${projectId.value}/runs/${created.run_id}`);
   } catch (err) {
@@ -294,8 +294,8 @@ onMounted(loadWorkspace);
         </div>
         <h1 class="page-title">{{ project?.name || '项目详情' }}</h1>
         <p v-if="project" class="page-subtitle">
-          <span>修订 v{{ project.revision }} · 创建于 {{ formatTime(project.created_at) }}</span>
-          <span v-if="isSuperadmin" class="mono"> · ID {{ shortHash(project.project_id, 12) }}</span>
+          <span>创建于 {{ formatTime(project.created_at) }}</span>
+          <span v-if="isSuperadmin" class="mono"> · 修订 v{{ project.revision }} · ID {{ shortHash(project.project_id, 12) }}</span>
         </p>
       </div>
       <div class="header-actions">
@@ -377,7 +377,7 @@ onMounted(loadWorkspace);
                 />
                 <Icon name="upload" :size="22" />
                 <div style="font-weight: 600; margin-top: 6px">
-                  {{ uploadingPurpose === 'tender' ? '正在校验并冻结原件…' : '点击或拖拽上传招标文件' }}
+                  {{ uploadingPurpose === 'tender' ? '正在上传并检查文件…' : '点击或拖拽上传招标文件' }}
                 </div>
                 <div class="subtle" style="font-size: 12px; margin-top: 3px">
                   PDF / DOCX 可设为主件或招标附件。XLSX 仅作官方招标附件。请上传未加密的原件。
@@ -405,7 +405,7 @@ onMounted(loadWorkspace);
                   <div class="file-row-info">
                     <div class="file-row-name">{{ item.filename }}</div>
                     <div class="file-row-meta mono">
-                      {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }} · SHA {{ shortHash(item.sha256, 8) }}
+                      {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
                     </div>
                     <div v-if="tenderInputs.length === 1 && selectedTender" class="tender-roles">
                       <span class="badge badge-brand">当前招标主件</span>
@@ -521,7 +521,7 @@ onMounted(loadWorkspace);
                   <div class="file-row-info">
                     <div class="file-row-name">{{ item.filename }}</div>
                     <div class="file-row-meta mono">
-                      {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }} · SHA {{ shortHash(item.sha256, 8) }}
+                      {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
                     </div>
                   </div>
                   <button
@@ -544,19 +544,19 @@ onMounted(loadWorkspace);
         <div class="card launch-card">
           <div class="card-body launch-row">
             <div class="stack-sm" style="flex: 1; min-width: 260px">
-              <div style="font-weight: 600; font-size: 15px">发起新版本标书制作</div>
+              <div style="font-weight: 600; font-size: 15px">开始制作新版标书</div>
               <div class="muted" style="font-size: 13px">
-                发起后自动冻结当前公司档案及已启用公共资料快照；后台异步执行，关闭页面不影响生成。
+                开始制作时会锁定当前文件与公司资料，后续修改档案不影响已生成的标书；后台自动制作，关闭页面不受影响。
               </div>
               <div class="launch-summary">
                 <div>
-                  <strong>{{ isSemiFinished ? '商务半成品（快速两件套）' : '旧版全节点流水线（N0～N6）' }}</strong>
+                  <strong>{{ isSemiFinished ? '投标文件初稿（推荐）' : '旧版全流程模式（N0～N6）' }}</strong>
                   <div class="subtle">
                     <template v-if="isSemiFinished">
-                      {{ semiFinishedBackend === 'offline' ? '本地离线校验（不调用外部模型）' : 'DeepSeek 正式生成' }} · 投标文件和待办与风险清单（技术正文留人工编写）
+                      {{ semiFinishedBackend === 'offline' ? '本地离线校验（不调用外部模型）' : 'AI 正式生成' }} · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案留待人工编写）
                     </template>
                     <template v-else>
-                      早期架构调试兼容模式（按 N0～N6 执行）
+                      早期老版本调试兼容模式（按 N0～N6 执行）
                     </template>
                   </div>
                 </div>
@@ -570,13 +570,13 @@ onMounted(loadWorkspace);
                 >{{ isSuperadmin ? (showModeOptions ? '收起高级选项' : '运维与高级选项') : (showModeOptions ? '收起选项' : '切换制作模式') }}</button>
               </div>
               <fieldset v-if="showModeOptions" class="launch-modes" :disabled="inputActionsDisabled">
-                <legend class="field-label">高级模式选择（日常制标保持默认「商务半成品」即可）</legend>
+                <legend class="field-label">高级模式选择（日常制标保持默认「投标文件初稿」即可）</legend>
                 <div class="grid-2">
                   <label class="launch-mode" :class="{ selected: isSemiFinished }">
                     <input v-model="selectedPipeline" type="radio" name="pipeline" value="semi_finished_agent" />
                     <span>
-                      <strong>商务半成品（推荐 · 正式两件套）</strong>
-                      <small>自动生成《投标文件》商务半成品与《待办与风险清单》，技术正文留人工编写。</small>
+                      <strong>投标文件初稿（推荐）</strong>
+                      <small>自动生成《投标文件》初稿与《待办与风险清单》，技术方案留待人工编写。</small>
                     </span>
                   </label>
                   <label class="launch-mode" :class="{ selected: !isSemiFinished }">
@@ -592,7 +592,7 @@ onMounted(loadWorkspace);
                 <span>执行方式</span>
                 <select v-model="selectedBackend" class="select" :disabled="inputActionsDisabled">
                   <option value="offline">本地离线校验（不调用外部模型）</option>
-                  <option value="deepseek">DeepSeek 正式生成</option>
+                  <option value="deepseek">AI 正式生成（DeepSeek）</option>
                 </select>
               </label>
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
@@ -640,7 +640,7 @@ onMounted(loadWorkspace);
             >
               <span v-if="startingRun" class="spinner" />
               <Icon v-else name="play" :size="16" />
-              <span>{{ startingRun ? '正在入队…' : '开始制作标书' }}</span>
+              <span>{{ startingRun ? '正在启动…' : '开始制作标书' }}</span>
             </button>
           </div>
         </div>
@@ -649,23 +649,23 @@ onMounted(loadWorkspace);
       <!-- Immutable Version History -->
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">历史生成版本（共 {{ sortedRuns.length }} 版 · 不可变留档）</h2>
-          <span class="subtle" style="font-size: 12px">每次重跑均生成独立版本，旧版 Word 下载字节永不覆写</span>
+          <h2 class="card-title">历史版本（共 {{ sortedRuns.length }} 版 · 永久保留）</h2>
+          <span class="subtle" style="font-size: 12px">每次重新制作都会单独保存，不会覆盖旧版 Word 文件</span>
         </div>
 
         <div v-if="!sortedRuns.length" class="empty-state">
-          该项目尚未发起过标书制作。上传招标文件后点击上方“开始制作标书”即可创建第 1 版。
+          该项目尚未制作过标书。上传招标文件后点击上方“开始制作标书”即可创建第 1 版。
         </div>
 
         <div v-else class="table-wrap">
           <table class="table">
             <thead>
               <tr>
-                <th>版本标识</th>
-                <th>版本谱系</th>
+                <th>版本</th>
+                <th>来源</th>
                 <th>状态</th>
-                <th>当前节点</th>
-                <th>执行耗时</th>
+                <th>当前阶段</th>
+                <th>用时</th>
                 <th>创建时间</th>
                 <th style="text-align: right">操作</th>
               </tr>
@@ -680,17 +680,17 @@ onMounted(loadWorkspace);
                 <td>
                   <div style="font-weight: 600">
                     第 {{ sortedRuns.length - idx }} 版
-                    <span class="mono subtle" style="font-weight: 400; font-size: 12px">
+                    <span v-if="isSuperadmin" class="mono subtle" style="font-weight: 400; font-size: 12px">
                       · {{ shortHash(r.run_id, 10) }}
                     </span>
                   </div>
-                  <div v-if="r.pipeline === 'semi_finished_agent'" class="subtle">商务半成品</div>
+                  <div v-if="r.pipeline === 'semi_finished_agent'" class="subtle">投标文件初稿</div>
                 </td>
                 <td>
                   <span v-if="r.parent_run_id" class="badge badge-info">
-                    派生自 {{ shortHash(r.parent_run_id, 8) }} · 自 {{ r.fork_from_node }} 起
+                    基于历史版本续作{{ isSuperadmin ? `（${shortHash(r.parent_run_id, 8)} · ${r.fork_from_node}）` : '' }}
                   </span>
-                  <span v-else class="subtle">全新冷启动</span>
+                  <span v-else class="subtle">新建制作</span>
                 </td>
                 <td>
                   <span class="badge" :class="`badge-${runStatusTone(r.status)}`">
@@ -700,7 +700,7 @@ onMounted(loadWorkspace);
                     {{ r.error_code }}
                   </div>
                 </td>
-                <td class="mono">{{ r.current_node || '已完成' }}</td>
+                <td class="mono">{{ r.pipeline === 'semi_finished_agent' ? (r.status === 'succeeded' ? '已完成' : runStatusLabel(r.status)) : (r.current_node || '已完成') }}</td>
                 <td class="mono">{{ formatSeconds(r.execution_seconds) }}</td>
                 <td class="mono">{{ formatTime(r.created_at) }}</td>
                 <td style="text-align: right; white-space: nowrap" @click.stop>

@@ -49,11 +49,13 @@ const loadError = ref('');
 const cancelling = ref(false);
 const resuming = ref(false);
 const rerunning = ref(false);
+const republishing = ref(false);
 const rerunNode = ref<NodeKey>('N4');
 const showRerunModal = ref(false);
 const cancelKeys = new IdempotentKeyTracker();
 const resumeKeys = new IdempotentKeyTracker();
 const rerunKeys = new IdempotentKeyTracker();
+const republishKeys = new IdempotentKeyTracker();
 const answerKeys = new IdempotentKeyTracker();
 
 // Pre-writing review state
@@ -90,11 +92,11 @@ const semiProgress = computed(() => run.value?.semi_finished_progress ?? null);
 const isSemiFinished = computed(() => run.value?.pipeline === 'semi_finished_agent' || Boolean(semiFinishedSummary.value));
 
 const semiStageMeta = [
-  { id: 1, code: '01 · 原件冻结', name: '招标解析与审标' },
-  { id: 2, code: '02 · 档案匹配', name: '公司套包检索' },
-  { id: 3, code: '03 · 正文装配', name: '两件套编写填槽' },
-  { id: 4, code: '04 · 零越界核查', name: '确定性轻护栏' },
-  { id: 5, code: '05 · 不可变归档', name: '两件套原子发布' },
+  { id: 1, code: '01 · 读取文件', name: '解析招标要求' },
+  { id: 2, code: '02 · 匹配资料', name: '查找公司业绩与资质' },
+  { id: 3, code: '03 · 编写标书', name: '生成投标文件与待办' },
+  { id: 4, code: '04 · 发稿检查', name: '自动合规核查' },
+  { id: 5, code: '05 · 生成完成', name: '导出 Word 文件' },
 ];
 
 const nativeTenderProgress = computed(() => {
@@ -142,7 +144,7 @@ const semiSteps = computed(() => {
         hint = [pdfHint, ...nativeTenderProgress.value.map(({ label, value, unit }) => `${label} ${value} ${unit}`)]
           .filter(Boolean).join(' · ');
       } else if (step.id === 2 && c.company_searches > 0) {
-        hint = `已检索 ${c.company_searches} 次`;
+        hint = `已查找 ${c.company_searches} 次`;
       } else if (step.id === 3 && (c.bid_chapters > 0 || c.issues_chapters > 0)) {
         hint = `初稿 ${c.bid_chapters} 章 · 待办 ${c.issues_chapters} 部分`;
       } else if (step.id === 4 && (c.guardrail_passes || c.guardrail_blocks || c.publish_tool_errors)) {
@@ -152,7 +154,7 @@ const semiSteps = computed(() => {
           c.publish_tool_errors && `装配异常 ${c.publish_tool_errors} 次`,
         ].filter(Boolean).join(' · ');
       } else if (step.id === 5 && status === 'succeeded') {
-        hint = '两件 Word 已发布';
+        hint = '两份 Word 已就绪';
       }
     }
     return { ...step, state, hint };
@@ -195,12 +197,40 @@ function formatEventClock(iso: string): string {
   return dt.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 const priorityItems: { key: RiskPriority; label: string; badgeClass: string; colorVar: string; actionHint: string }[] = [
-  { key: 'P0', label: '否决红线', badgeClass: 'badge-danger', colorVar: 'var(--danger)', actionHint: '须优先逐项核销并补齐原件，缺项存在废标风险' },
-  { key: 'P1', label: '报价与决策', badgeClass: 'badge-warning', colorVar: 'var(--warning)', actionHint: '由商务/造价负责人填入最终报价、安全费与拟派人选' },
-  { key: 'P2', label: '补件与签章', badgeClass: 'badge-info', colorVar: 'var(--info)', actionHint: '补扫合同签章页、审计附注、人员社保及逐页用印' },
-  { key: 'P3', label: '冲突与澄清', badgeClass: 'badge-muted', colorVar: 'var(--ink-secondary)', actionHint: '核对招标原文分歧点，定稿前在 WPS 更新自动目录' },
+  { key: 'P0', label: '废标红线', badgeClass: 'badge-danger', colorVar: 'var(--danger)', actionHint: '须最先逐项核对并补齐原件，缺项存在废标风险' },
+  { key: 'P1', label: '报价与决策', badgeClass: 'badge-warning', colorVar: 'var(--warning)', actionHint: '由商务/造价负责人填入最终报价、费用与拟派人选' },
+  { key: 'P2', label: '补件与签章', badgeClass: 'badge-info', colorVar: 'var(--info)', actionHint: '补扫合同签章页、审计附注、人员社保及逐页盖章' },
+  { key: 'P3', label: '冲突与澄清', badgeClass: 'badge-muted', colorVar: 'var(--ink-secondary)', actionHint: '核对招标原文分歧点，定稿前在 Word/WPS 更新自动目录' },
 ];
-const guardrailLabels = { passed: '已通过', blocked: '需修改', pending: '待检查' };
+const guardrailLabels: Record<string, string> = {
+  passed: '已通过',
+  passed_with_warnings: '已出稿（含提示待核）',
+  passed_with_high_risk_warnings: '已出稿（含 P0 高危项）',
+  blocked: '需修改',
+  pending: '待检查',
+};
+const isDegradedDelivery = computed(() => {
+  const status = semiFinishedSummary.value?.guardrail_status;
+  return status === 'passed_with_warnings' || status === 'passed_with_high_risk_warnings';
+});
+const isHighRiskDegraded = computed(
+  () => semiFinishedSummary.value?.guardrail_status === 'passed_with_high_risk_warnings',
+);
+const guardrailWarningItems = computed(
+  () => semiFinishedSummary.value?.guardrail_warnings?.items ?? [],
+);
+const guardrailWarningCounts = computed(
+  () => semiFinishedSummary.value?.guardrail_warnings?.tier_counts ?? {},
+);
+const canRepublishDraft = computed(
+  () =>
+    Boolean(
+      isOwner.value &&
+        isSemiFinished.value &&
+        run.value?.status === 'failed' &&
+        run.value?.semi_finished_republish_available,
+    ),
+);
 const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED: OCR_RECOVERY_REQUIRED_MESSAGE,
   SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID: '历史 OCR 的原始回执、账本或页图未通过校验。请联系管理员核对历史运行的原件与受控证据。',
@@ -210,7 +240,12 @@ const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_SDK_PROVIDER_QUOTA: '模型接口账户额度或余额不足，请联系管理员检查账户后重试。',
   SEMI_FINISHED_SDK_CREDENTIAL_UNAVAILABLE: '未检测到可用的模型接口密钥，请联系管理员检查配置。',
   SEMI_FINISHED_SDK_CALL_LIMIT: '本次制作交互轮次已达上限，任务已安全停止。',
-  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，请查看最近一次发稿结果。',
+  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，仍存在红线阻断项未能自动消解。请查看最近一次发稿结果，或在调整后尝试基于草稿免费重发。',
+  SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR: '发稿或 Word 排版工具发生内部异常，任务已提前安全停止以节省费用；修复后可点击“基于现有草稿免费重发（$0）”。',
+  SEMI_FINISHED_REPUBLISH_HARD_BLOCKED: '历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。',
+  SEMI_FINISHED_REPUBLISH_SOURCE_INVALID: '未找到有效的历史冻结草稿或来源清单，无法重发。',
+  SEMI_FINISHED_REPUBLISH_FAILED: '基于历史草稿重发失败，请查看调试日志排查。',
+  SEMI_FINISHED_SDK_CONTEXT_LIMIT: '本轮标书内容与工具上下文已达到单次模型上下文保护上限，任务已安全停止。',
   SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED: '制作前的 WPS 检查失败，请检查服务的运行账号和 WPS 安装。',
   SEMI_FINISHED_REFRESH_INVALID: 'Word 自动目录与页码刷新校验未通过，请查看日志排查后重试。',
   SEMI_FINISHED_TIME_LIMIT: '本次制作已超过单次最长耗时限制，请稍后重试。',
@@ -551,7 +586,7 @@ async function handleCancel() {
   try {
     await api.cancelRun(projectId.value, runId.value, rev, key);
     cancelKeys.reset();
-    toast.info('已提交取消指令', '任务将在当前安全点终止并释放并发槽位。');
+    toast.info('已提交取消指令', '任务将在当前步骤安全停止。');
     await fetchRun(true);
   } catch (err) {
     toast.error('取消失败', err instanceof ApiError ? err.message : '请刷新状态后重试。');
@@ -583,6 +618,27 @@ async function handleResume() {
     toast.error('断点续跑失败', err instanceof ApiError ? err.message : '请刷新重试。');
   } finally {
     resuming.value = false;
+  }
+}
+
+async function handleRepublish() {
+  if (!run.value || !canRepublishDraft.value || republishing.value) return;
+  const rev = run.value.revision;
+  const pid = projectId.value;
+  const rid = runId.value;
+  const key = republishKeys.forPayload('republish', { runId: rid, rev, allowDegraded: true });
+  republishing.value = true;
+  try {
+    const child = await api.republishRun(pid, rid, rev, key, true);
+    republishKeys.reset();
+    toast.success('已创建零费用重发任务', '复用已保存草稿重新核验排版并刷新目录，不调用 AI/OCR（$0）。');
+    if (projectId.value === pid && runId.value === rid) {
+      await router.push(`/projects/${pid}/runs/${child.run_id}`);
+    }
+  } catch (err) {
+    toast.error('免费重发失败', err instanceof ApiError ? err.message : '请刷新重试。');
+  } finally {
+    republishing.value = false;
   }
 }
 
@@ -807,7 +863,7 @@ onBeforeUnmount(stopPolling);
           <span class="mono">版本 {{ shortHash(runId, 10) }}</span>
         </div>
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-          <h1 class="page-title">{{ isSemiFinished ? '两件套交付与经办销项' : '制作进度与交付结果' }}</h1>
+          <h1 class="page-title">{{ isSemiFinished ? '投标文件初稿制作与下载' : '制作进度与交付结果' }}</h1>
           <span v-if="run" class="badge" :class="`badge-${runStatusTone(run.status)}`">
             <span v-if="isActiveRunStatus(run.status)" class="spinner" style="width: 11px; height: 11px" />
             <span>{{ runStatusLabel(run.status, run.pause_reason) }}</span>
@@ -821,8 +877,8 @@ onBeforeUnmount(stopPolling);
           </RouterLink>
         </div>
         <p v-if="run" class="page-subtitle">
-          <span>创建于 {{ formatTime(run.created_at) }} · 修订 v{{ run.revision }}</span>
-          <span v-if="isSuperadmin" class="mono"> · Run {{ run.run_id }}</span>
+          <span>创建于 {{ formatTime(run.created_at) }}</span>
+          <span v-if="isSuperadmin" class="mono"> · 修订 v{{ run.revision }} · Run {{ run.run_id }}</span>
         </p>
       </div>
 
@@ -840,6 +896,18 @@ onBeforeUnmount(stopPolling);
           @click="handleCancel"
         >
           {{ run.cancel_requested_at ? '取消中…' : '取消任务' }}
+        </button>
+        <button
+          v-if="canRepublishDraft"
+          type="button"
+          class="btn btn-primary"
+          data-testid="republish-run-btn"
+          :disabled="republishing"
+          @click="handleRepublish"
+        >
+          <span v-if="republishing" class="spinner" />
+          <Icon v-else name="refresh" :size="15" />
+          <span>基于现有草稿免费重发（$0）</span>
         </button>
         <button
           v-if="isOwner && !isSemiFinished && run.status === 'failed'"
@@ -886,7 +954,7 @@ onBeforeUnmount(stopPolling);
       <div v-if="run.wait_reason" class="banner banner-warning">
         <Icon name="clock" :size="16" />
         <div>
-          <div style="font-weight: 600">后台队列调度中（关闭浏览器不影响执行）</div>
+          <div style="font-weight: 600">排队等待制作中（关闭页面不影响进度）</div>
           <div>{{ WAIT_REASON_LABELS[run.wait_reason] || run.wait_reason }}</div>
         </div>
       </div>
@@ -894,12 +962,12 @@ onBeforeUnmount(stopPolling);
         <span class="spinner" />
         <div>
           <div v-if="isSemiFinished" style="font-weight: 600">
-            {{ semiProgress?.detail || (run.status === 'queued' ? '商务半成品等待后台 Worker 开始' : '后台 Worker 正在制作商务半成品') }}
+            {{ semiProgress?.detail || (run.status === 'queued' ? '任务已排队，马上开始制作投标文件初稿' : '正在为您制作投标文件初稿') }}
           </div>
           <div v-else style="font-weight: 600">
-            后台独立 Worker 正在执行 {{ run.current_node ? NODE_META[run.current_node]?.label : '' }}
+            正在执行 {{ run.current_node ? NODE_META[run.current_node]?.label : '' }}
           </div>
-          <div>页面每 2 秒自动同步实时进度；您可以随时离开或刷新页面，任务状态保存在 PostgreSQL 中不会丢失。</div>
+          <div>页面会自动刷新进度；你可以随时离开或关闭页面，后台会继续制作。</div>
         </div>
       </div>
 
@@ -927,6 +995,21 @@ onBeforeUnmount(stopPolling);
           <div v-if="semiProgress?.stage === 1 && semiProgress.ocr_source_title && semiProgress.ocr_page">
             扫描来源《{{ semiProgress.ocr_source_title }}》物理第 {{ semiProgress.ocr_page }} 页
           </div>
+          <div v-if="canRepublishDraft" style="margin-top: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="republishing"
+              @click="handleRepublish"
+            >
+              <span v-if="republishing" class="spinner" />
+              <span>基于现有草稿免费重发（$0）</span>
+            </button>
+            <span style="font-size: 12px; opacity: 0.9">
+              已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
+              {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；不调用 AI/OCR，若无红线阻断将自动带警示出稿。
+            </span>
+          </div>
         </div>
       </div>
 
@@ -941,13 +1024,13 @@ onBeforeUnmount(stopPolling);
       <section v-if="isSemiFinished && run.status !== 'succeeded'" class="card" aria-labelledby="semi-finished-run-title">
         <div class="card-header">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-            <h2 id="semi-finished-run-title" class="card-title">商务半成品执行态势</h2>
+            <h2 id="semi-finished-run-title" class="card-title">当前制作进度</h2>
             <span v-if="semiProgress" class="badge badge-brand">
               当前：0{{ semiProgress.stage }} · {{ semiProgress.stage_name }}
             </span>
           </div>
           <span v-if="run.backend" class="badge badge-muted">
-            {{ run.backend === 'offline' ? '本地离线模式' : 'DeepSeek 正式生成' }}
+            {{ run.backend === 'offline' ? '本地离线模式' : 'AI 正式生成' }}
           </span>
         </div>
         <div class="card-body stack-md">
@@ -997,17 +1080,17 @@ onBeforeUnmount(stopPolling);
                 {{ label }} <strong>{{ value }}</strong> {{ unit }}
               </span>
               <span v-if="semiProgress.counts.company_searches > 0" class="live-pill">
-                档案检索 <strong>{{ semiProgress.counts.company_searches }}</strong> 次
+                查找公司资料 <strong>{{ semiProgress.counts.company_searches }}</strong> 次
               </span>
               <span v-if="semiProgress.counts.bid_chapters > 0 || semiProgress.counts.issues_chapters > 0" class="live-pill">
-                已落稿 主稿 <strong>{{ semiProgress.counts.bid_chapters }}</strong> 章 / 待办 <strong>{{ semiProgress.counts.issues_chapters }}</strong> 章
+                已编写 投标文件 <strong>{{ semiProgress.counts.bid_chapters }}</strong> 章 / 待办清单 <strong>{{ semiProgress.counts.issues_chapters }}</strong> 部分
               </span>
-              <span v-if="semiProgress.counts.model_calls > 0" class="live-pill">
-                模型交互 <strong>{{ semiProgress.counts.model_calls }}</strong> 轮
+              <span v-if="isSuperadmin && semiProgress.counts.model_calls > 0" class="live-pill">
+                AI 处理 <strong>{{ semiProgress.counts.model_calls }}</strong> 轮
               </span>
             </div>
             <div v-if="semiProgress.recent_events.length" class="live-feed">
-              <div class="live-feed-label">实时作业动态（最近 {{ semiProgress.recent_events.length }} 步）</div>
+              <div class="live-feed-label">最新进展（最近 {{ semiProgress.recent_events.length }} 步）</div>
               <ul class="live-feed-list">
                 <li v-for="(ev, idx) in [...semiProgress.recent_events].reverse()" :key="idx" class="live-feed-item">
                   <span class="mono live-feed-time">{{ formatEventClock(ev.time) }}</span>
@@ -1020,7 +1103,7 @@ onBeforeUnmount(stopPolling);
 
           <div :class="isSuperadmin ? 'grid-3' : 'grid-2'">
             <div class="kpi-tile">
-              <div class="kpi-label">执行耗时</div>
+              <div class="kpi-label">已用时间</div>
               <div class="kpi-value mono">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</div>
             </div>
             <div v-if="isSuperadmin || failureCosts" class="kpi-tile">
@@ -1286,21 +1369,41 @@ onBeforeUnmount(stopPolling);
         <!-- W1 Deep Walnut Delivery Hero for Semi-Finished 2-Doc Handoff -->
         <section v-if="isSemiFinished" class="delivery-hero" aria-labelledby="semi-finished-delivery-title">
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px">
-            <span class="badge badge-success">正式两件套已原子发布</span>
-            <span v-if="run.backend" class="mono" style="font-size: 12px; color: var(--hero-muted)">
-              {{ run.backend === 'offline' ? '本地离线模式' : 'DeepSeek 正式生成' }}
+            <span
+              class="badge"
+              :class="isHighRiskDegraded ? 'badge-danger' : isDegradedDelivery ? 'badge-warning' : 'badge-success'"
+            >
+              {{
+                isHighRiskDegraded
+                  ? '带 P0 高危警示保底出稿，可下载'
+                  : isDegradedDelivery
+                    ? '带提示保底出稿，可下载'
+                    : '投标文件初稿已生成，可下载'
+              }}
             </span>
-            <span class="mono" style="font-size: 12px; color: var(--hero-muted)">
-              · 回执 {{ shortHash(run.run_id, 12) }}
+            <span v-if="semiFinishedSummary?.published_via === 'zero_cost_republish'" class="badge badge-muted">
+              历史草稿零费用重发（$0）
+            </span>
+            <span v-if="run.backend" class="mono" style="font-size: 12px; color: var(--hero-muted)">
+              {{ run.backend === 'offline' ? '本地离线模式' : 'AI 正式生成' }}
+            </span>
+            <span v-if="isSuperadmin" class="mono" style="font-size: 12px; color: var(--hero-muted)">
+              · 编号 {{ shortHash(run.run_id, 12) }}
             </span>
           </div>
           <h2 id="semi-finished-delivery-title" style="margin: 0; font-size: 19px; font-weight: 700; line-height: 1.35; color: var(--hero-ink)">
-            已按招标原表与公司规范完成组装，请下载后对照待办清单线下补齐定稿
+            {{
+              isHighRiskDegraded
+                ? '已保底生成可编辑初稿，存在未自动消解的官方原表/高危项，请先处理清单顶部 P0 警示'
+                : isDegradedDelivery
+                  ? '已保底生成可编辑初稿，部分格式或评审索引提示待人工复核（已置顶写入待办清单）'
+                  : '已按招标文件原表与公司规范整理完成，请下载后对照待办清单补齐定稿'
+            }}
           </h2>
           <div class="delivery-hero-meta">
-            <span>耗时 <strong class="mono" style="color: var(--hero-ink)">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</strong></span>
+            <span>用时 <strong class="mono" style="color: var(--hero-ink)">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</strong></span>
             <span>·</span>
-            <span>轻护栏 <strong style="color: var(--hero-ink)">{{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '已通过' }}</strong></span>
+            <span>发稿检查 <strong style="color: var(--hero-ink)">{{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '已通过' }}</strong></span>
             <template v-for="{ label, value, unit } in nativeTenderProgress" :key="label">
               <span>·</span>
               <span>{{ label }} <strong class="mono" style="color: var(--hero-ink)">{{ value }}</strong> {{ unit }}</span>
@@ -1309,6 +1412,41 @@ onBeforeUnmount(stopPolling);
               <span>·</span>
               <span>估算费用 <strong class="mono" style="color: var(--hero-ink)">{{ costLabel }}</strong></span>
             </template>
+          </div>
+
+          <div
+            v-if="isDegradedDelivery"
+            class="banner"
+            :class="isHighRiskDegraded ? 'banner-danger' : 'banner-warning'"
+            style="margin-top: 12px"
+            data-testid="degraded-guardrail-banner"
+          >
+            <Icon name="alert" :size="16" />
+            <div style="min-width: 0; flex: 1">
+              <div style="font-weight: 600">
+                <template v-if="isHighRiskDegraded">
+                  存在 {{ guardrailWarningCounts.soft_high_risk ?? 0 }} 项 P0 废标高危未消解项（如官方原表缺失/手写替代）
+                  <template v-if="(guardrailWarningCounts.soft_warning ?? 0) > 0">
+                    ，另含 {{ guardrailWarningCounts.soft_warning }} 项软性提示
+                  </template>
+                </template>
+                <template v-else>
+                  存在 {{ guardrailWarningCounts.soft_warning ?? guardrailWarningItems.length }} 项未自动消解的软性格式/索引提示
+                </template>
+              </div>
+              <div style="font-size: 12px; margin-top: 2px">
+                所有项目已置顶写入《待办与风险清单.docx》首章，无红线阻断（越权承诺、断链、模板键残留等均为 0），可放心下载线下修改。
+              </div>
+              <ul v-if="guardrailWarningItems.length" style="margin: 6px 0 0 18px; padding: 0; font-size: 12px; line-height: 1.55">
+                <li v-for="(item, idx) in guardrailWarningItems.slice(0, 6)" :key="idx">
+                  <strong>[{{ item.tier === 'soft_high_risk' ? 'P0 高危' : '提示' }}]</strong>
+                  {{ item.issue }}
+                </li>
+                <li v-if="guardrailWarningItems.length > 6" style="opacity: 0.8">
+                  其余 {{ guardrailWarningItems.length - 6 }} 项请打开《待办与风险清单.docx》首章查看完整明细。
+                </li>
+              </ul>
+            </div>
           </div>
 
           <div class="delivery-downloads">
@@ -1330,12 +1468,12 @@ onBeforeUnmount(stopPolling);
                   <div class="dl-card-sub">
                     {{
                       file.role === 'issues_docx'
-                        ? 'P0–P3 分级经办销项、缺件定位与待澄清清单'
-                        : '可编辑商务正文、招标原表、规范宋体与自动目录'
+                        ? '按紧急程度分类列出缺件、待填报价、人选与待澄清事项'
+                        : '可编辑投标文件初稿、招标原表、标准宋体排版与自动目录'
                     }}
                   </div>
                   <div class="mono" style="font-size: 11px; opacity: 0.72; margin-top: 4px">
-                    {{ formatBytes(file.size_bytes) }} · SHA {{ shortHash(file.sha256, 12) }}
+                    {{ formatBytes(file.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(file.sha256, 12) }}</template>
                   </div>
                 </div>
               </div>
@@ -1397,18 +1535,18 @@ onBeforeUnmount(stopPolling);
         <section v-if="isSemiFinished" class="card" aria-labelledby="semi-finished-priority-title">
           <div class="card-header">
             <div>
-              <h2 id="semi-finished-priority-title" class="card-title">待办与风险概览 · 经办人线下销项</h2>
+              <h2 id="semi-finished-priority-title" class="card-title">经办待办清单（下载后对照逐项核对）</h2>
               <div class="subtle" style="font-size: 12px; margin-top: 2px">
-                点击任意 P0～P3 卡片或下方分组即可展开查看全部明细并逐条核销；勾选进度保存在本机浏览器
+                点击任意 P0～P3 卡片或下方分组即可展开明细并逐条打勾；勾选记录自动保存在本机浏览器
               </div>
             </div>
             <div class="handoff-progress">
               <span class="mono" style="font-size: 12px; font-weight: 600; color: var(--ink-primary)">
                 <template v-if="hasPriorityDetails && totalDetailItems > 0">
-                  已核销 {{ doneDetailItems }} / {{ totalDetailItems }} 项
+                  已完成 {{ doneDetailItems }} / {{ totalDetailItems }} 项
                 </template>
                 <template v-else>
-                  已核销 {{ handoffDoneCount }} / 4 阶段
+                  已完成 {{ handoffDoneCount }} / 4 类
                 </template>
               </span>
               <div class="handoff-track">
@@ -1459,7 +1597,7 @@ onBeforeUnmount(stopPolling);
               />
               <label class="checkbox-line" style="margin: 0; font-size: 12.5px">
                 <input v-model="priorityOnlyPending" type="checkbox" />
-                <span>仅看未核销</span>
+                <span>仅看未完成</span>
               </label>
               <button
                 type="button"
@@ -1491,7 +1629,7 @@ onBeforeUnmount(stopPolling);
                       class="mono subtle"
                       style="font-size: 12px"
                     >
-                      已核 {{ priorityDoneCount(priority.key) }} / {{ priorityDetails?.sections[priority.key]?.items.length }} 项
+                      已完成 {{ priorityDoneCount(priority.key) }} / {{ priorityDetails?.sections[priority.key]?.items.length }} 项
                     </span>
                     <span v-else class="mono subtle" style="font-size: 12px">0 项</span>
                     <button
@@ -1500,7 +1638,7 @@ onBeforeUnmount(stopPolling);
                       class="btn btn-ghost btn-sm"
                       @click.stop="toggleAllInPriority(priority.key)"
                     >
-                      {{ priorityDoneCount(priority.key) === priorityDetails?.sections[priority.key]?.items.length ? '取消本组全选' : '本组全部核销' }}
+                      {{ priorityDoneCount(priority.key) === priorityDetails?.sections[priority.key]?.items.length ? '取消本组全选' : '全部标为已完成' }}
                     </button>
                     <button
                       type="button"

@@ -11,6 +11,24 @@ export interface MaterialPreview {
   downloadUrl?: string;
 }
 
+export interface MaterialFileReference {
+  materialId: string;
+  version?: number;
+  sourceUrl: string;
+}
+
+export type MaterialPreviewTarget = MaterialPreview | MaterialFileReference;
+
+export function materialFileReference(href: string): MaterialFileReference | undefined {
+  const origin = window.location.origin;
+  const path = href.startsWith(origin + '/') ? href.slice(origin.length) : href;
+  const match = /^\/company\/materials\/([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/file(?:\?version=([1-9]\d{0,9}))?$/.exec(path);
+  if (!match) return undefined;
+  const version = match[2] ? Number(match[2]) : undefined;
+  if (version !== undefined && version > 2147483647) return undefined;
+  return { materialId: match[1], version, sourceUrl: path };
+}
+
 export function companySourceUrl(value: string): string | undefined {
   if (!value.startsWith('/company/') || /[\\\s]/.test(value)) return undefined;
   const url = new URL(value, window.location.origin);

@@ -495,8 +495,29 @@ export interface PriorityDetails {
   sections: Record<RiskPriority, PriorityDetailSection>;
 }
 
+export interface GuardrailWarningItem {
+  tier: 'soft_high_risk' | 'soft_warning' | 'hard';
+  rule: string;
+  doc: string;
+  key: string;
+  issue: string;
+  action: string;
+}
+
+export interface GuardrailWarningsSummary {
+  tier_counts: {
+    hard?: number;
+    soft_high_risk?: number;
+    soft_warning?: number;
+  };
+  items: GuardrailWarningItem[];
+}
+
 export interface SemiFinishedSummary {
-  guardrail_status: 'passed' | 'blocked' | 'pending';
+  guardrail_status: 'passed' | 'passed_with_warnings' | 'passed_with_high_risk_warnings' | 'blocked' | 'pending';
+  guardrail_warnings?: GuardrailWarningsSummary | null;
+  published_via?: 'strict' | 'degraded_fallback' | 'zero_cost_republish' | string;
+  republished_from_run_id?: string | null;
   elapsed_seconds: number | null;
   estimated_cost_usd: number | string | null;
   priority_counts: Record<RiskPriority, number> | null;
@@ -537,6 +558,11 @@ export interface RunDetail extends RunSummary {
   semi_finished_summary?: SemiFinishedSummary;
   semi_finished_progress?: SemiFinishedProgress;
   semi_finished_costs?: SemiFinishedCosts;
+  semi_finished_republish_available?: boolean;
+  semi_finished_republish_draft?: {
+    bid_chapters: number;
+    issues_chapters: number;
+  };
 }
 
 export type PreWritingPersonFields = Record<string, string | string[]>;

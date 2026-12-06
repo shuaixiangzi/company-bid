@@ -78,7 +78,7 @@ watch(() => props.active, async visible => {
           <div v-if="loading" class="empty-state" role="status"><span class="spinner" /> 正在加载资料详情…</div>
           <div v-else-if="error" class="banner banner-danger" role="alert">{{ error }}</div>
           <template v-else-if="detail">
-            <div class="banner banner-warning"><Icon name="shield" :size="16" /> 入库、结构化标注与 OCR 结果供核对。采用资料前请查阅原件。</div>
+            <div class="banner banner-warning"><Icon name="shield" :size="16" /> 录入信息与文字识别结果仅供参考，正式使用前请核对原件。</div>
             <button v-if="imageFormat(detail.format)" type="button" class="preview-stage material-zoom" aria-label="放大原件" @click="emit('preview', materialPreview(detail))">
               <img :src="materialPreview(detail).sourceUrl" :alt="detail.name" />
             </button>
@@ -93,19 +93,19 @@ watch(() => props.active, async visible => {
               <span v-for="fact in detailFacts" :key="fact.key" class="badge badge-muted">{{ fact.text }}</span>
             </div>
             <CompanyMaterialEditor v-if="editable && isSuperadmin" :material="detail" @updated="refresh" />
-            <details v-if="detail.source_provenance && Object.keys(detail.source_provenance).length" class="card material-details">
-              <summary>来源溯源元数据</summary><pre class="code-block">{{ JSON.stringify(detail.source_provenance, null, 2) }}</pre>
+            <details v-if="isSuperadmin && detail.source_provenance && Object.keys(detail.source_provenance).length" class="card material-details">
+              <summary>文件来源记录</summary><pre class="code-block">{{ JSON.stringify(detail.source_provenance, null, 2) }}</pre>
             </details>
-            <details v-if="detail.candidate_fields?.length" class="card material-details">
-              <summary>后台解析候选字段</summary><pre class="code-block">{{ JSON.stringify(detail.candidate_fields, null, 2) }}</pre>
+            <details v-if="isSuperadmin && detail.candidate_fields?.length" class="card material-details">
+              <summary>系统识别候选信息</summary><pre class="code-block">{{ JSON.stringify(detail.candidate_fields, null, 2) }}</pre>
             </details>
             <section class="card">
-              <header class="card-header"><h4 class="card-title">不可变版本历史（共 {{ detail.versions.length }} 版）</h4></header>
+              <header class="card-header"><h4 class="card-title">历史版本记录（共 {{ detail.versions.length }} 版）</h4></header>
               <div class="table-wrap"><table class="table">
-                <thead><tr><th>版本</th><th>状态</th><th>套包</th><th>文件名</th><th>SHA-256</th><th>时间</th></tr></thead>
+                <thead><tr><th>版本</th><th>状态</th><th>成套资料</th><th>文件名</th><th v-if="isSuperadmin">校验码</th><th>时间</th></tr></thead>
                 <tbody><tr v-for="version in detail.versions" :key="version.version">
                   <td class="mono">v{{ version.version }}</td><td><span class="badge" :class="`badge-${MATERIAL_STATUS_META[version.status].tone}`">{{ MATERIAL_STATUS_META[version.status].label }}</span></td>
-                  <td>{{ version.group_title || version.group_key || '—' }}</td><td>{{ version.filename }}</td><td class="mono">{{ shortHash(version.sha256, 12) }}</td><td class="mono">{{ formatTime(version.created_at) }}</td>
+                  <td>{{ version.group_title || version.group_key || '—' }}</td><td>{{ version.filename }}</td><td v-if="isSuperadmin" class="mono">{{ shortHash(version.sha256, 12) }}</td><td class="mono">{{ formatTime(version.created_at) }}</td>
                 </tr></tbody>
               </table></div>
             </section>

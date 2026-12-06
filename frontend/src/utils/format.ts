@@ -176,10 +176,10 @@ export const MATERIAL_STATUS_META: Record<MaterialStatus, { label: string; tone:
 };
 
 export const INGEST_STATUS_META: Record<string, { label: string; tone: string }> = {
-  queued: { label: '排队解析', tone: 'info' },
-  running: { label: '解析/OCR中', tone: 'info' },
-  succeeded: { label: '解析完成（待核）', tone: 'success' },
-  failed: { label: '解析失败', tone: 'danger' },
+  queued: { label: '排队识别', tone: 'info' },
+  running: { label: '正在识别文字', tone: 'info' },
+  succeeded: { label: '已识别（待核对）', tone: 'success' },
+  failed: { label: '识别失败', tone: 'danger' },
 };
 
 export const NODE_META: Record<NodeKey, { label: string; short: string }> = {
@@ -203,10 +203,10 @@ export const RUN_STATUS_META: Record<RunStatus, { label: string; tone: string }>
 };
 
 export const WAIT_REASON_LABELS: Record<string, string> = {
-  queued_active_run_slot: '正在排队等待全局运行并发槽位（最多同时 3 个活跃任务）',
-  waiting_model_slot: '正在排队等待模型调用并发槽位（全局限流保护中）',
-  waiting_ocr_slot: '正在排队等待 OCR 识别并发槽位',
-  waiting_render_slot: '正在排队等待 Word 渲染槽位',
+  queued_active_run_slot: '当前同时制作的任务较多，正在排队等候（最多同时处理 3 个）',
+  waiting_model_slot: '正在排队等待 AI 处理，请稍候',
+  waiting_ocr_slot: '正在排队等待扫描页文字识别，请稍候',
+  waiting_render_slot: '正在排队生成 Word 文件，请稍候',
 };
 
 export const RISK_TYPE_LABELS: Record<string, string> = {

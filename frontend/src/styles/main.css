@@ -1440,9 +1440,11 @@ textarea {
 .rail-collapsed .rail-link span,
 .rail-collapsed .user-card-text { display: none; }
 .rail-collapsed .rail-link { justify-content: center; padding-inline: 0; }
+.rail-collapsed .rail-link.active::before { left: 3px; top: 9px; bottom: 9px; border-radius: 3px; }
 .rail-collapsed .user-card { flex-direction: column; padding: 6px 0; gap: 4px; }
 .assistant-shell { height: 100dvh; min-height: 0; overflow: hidden; }
-.assistant-shell .main-area { display: flex; min-height: 0; max-width: none; padding: 26px 22px; overflow: hidden; }
+.assistant-shell .rail { height: 100%; }
+.assistant-shell .main-area { display: flex; flex-direction: column; height: 100%; min-height: 0; max-width: none; padding: 18px 22px; overflow: hidden; }
 @media (max-width: 960px) {
   .assistant-shell .rail { display: none; }
   .assistant-shell .main-area { padding: 0; }

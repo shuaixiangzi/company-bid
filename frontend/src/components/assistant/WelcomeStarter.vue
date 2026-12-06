@@ -1,24 +1,126 @@
 <script setup lang="ts">
+import { computed, h } from 'vue';
+import { Prompts, Welcome, type PromptProps } from 'ant-design-x-vue';
 import Icon from '@/components/Icon.vue';
-const emit = defineEmits<{ start: [text: string, attach: boolean] }>();
-const starters = [
-  { title: '成套资料查重入库', detail: '拖入 PDF、图片或 ZIP，免费拆页查重，先报识别费用。', tag: '成套原件', tone: 'brand', text: '帮我把附件查重拆页，先报 OCR 费用再核对入库。', attach: true },
-  { title: '按标书条件筛业绩与人员', detail: '按年份、金额和所需证明筛查，随时打开原件核对。', tag: '组合筛查', tone: 'info', text: '帮我查近五年巡检业绩，并列出可核对的证明。', attach: false },
-  { title: '全库缺件与到期体检', detail: '查找未标注的发票、验收和临近到期的证照。', tag: '档案体检', tone: 'warning', text: '请盘点全库缺件和证照到期情况。', attach: false },
-  { title: '按参考 Word 填表', detail: '拖入参考 .docx，保留原表版式并确认列映射。', tag: 'Word 导出', tone: 'success', text: '用这份参考 Word 填写当前工作篮的档案。', attach: true },
+
+export interface StarterAction {
+  mode: 'send' | 'focus' | 'attach';
+  text?: string;
+  placeholder?: string;
+  accept?: string;
+  selectToken?: string;
+}
+
+const emit = defineEmits<{ start: [action: StarterAction] }>();
+
+const starterDefs: Array<{
+  key: string;
+  title: string;
+  detail: string;
+  tag: string;
+  tone: 'brand' | 'info' | 'warning' | 'success';
+  icon: 'upload' | 'library' | 'shield' | 'file';
+  action: StarterAction;
+}> = [
+  {
+    key: 'intake',
+    title: '成套资料查重入库',
+    detail: '选择或拖入 PDF、图片、ZIP；免费拆页查重，先报扫描页 OCR 费用再确认识别。',
+    tag: '选原件入库',
+    tone: 'brand',
+    icon: 'upload',
+    action: {
+      mode: 'attach',
+      accept: '.pdf,.png,.jpg,.jpeg,.zip',
+      text: '帮我把这些资料查重拆页，先报 OCR 费用再整理入库草案。',
+    },
+  },
+  {
+    key: 'search',
+    title: '按标书条件筛业绩与人员',
+    detail: '聚焦输入框，直接用大白话描述你的年份、金额、证明或人员证书要求即可自由提问。',
+    tag: '自由提问',
+    tone: 'info',
+    icon: 'library',
+    action: {
+      mode: 'focus',
+      placeholder: '直接用大白话描述标书条件，例如：找近三年 100 万以上带验收的巡检业绩，再对比最稳的项目经理人选…',
+    },
+  },
+  {
+    key: 'audit',
+    title: '全库缺件与到期体检',
+    detail: '无需补充条件，点击立即盘点全库未标注证明的业绩与临近到期的证照、社保。',
+    tag: '一键发起',
+    tone: 'warning',
+    icon: 'shield',
+    action: {
+      mode: 'send',
+      text: '请盘点全库缺件和证照到期情况。',
+    },
+  },
+  {
+    key: 'template',
+    title: '按参考 Word 填表',
+    detail: '选择参考 .docx 表格模板，选好后补充要填入的业绩/人员要求，保留原版式导出。',
+    tag: '选模板导表',
+    tone: 'success',
+    icon: 'file',
+    action: {
+      mode: 'attach',
+      accept: '.docx',
+      text: '请解析我上传的参考 Word 表格，并从公司档案中查找【请填写要填入的业绩或人员条件】填入该表。',
+      selectToken: '【请填写要填入的业绩或人员条件】',
+    },
+  },
 ];
+
+const byKey = new Map(starterDefs.map((item) => [item.key, item]));
+
+const promptItems = computed<PromptProps[]>(() =>
+  starterDefs.map((item) => ({
+    key: item.key,
+    icon: h('span', { class: `assistant-prompt-icon tone-${item.tone}` }, [h(Icon, { name: item.icon, size: 16 })]),
+    label: h('span', { class: 'assistant-starter-heading' }, [
+      h('strong', item.title),
+      h('span', { class: `badge badge-${item.tone}` }, item.tag),
+    ]),
+    description: item.detail,
+  })),
+);
+
+function handleItemClick(info: { data: PromptProps }) {
+  const matched = byKey.get(info.data.key);
+  if (matched) emit('start', matched.action);
+}
 </script>
 
 <template>
   <section class="assistant-welcome">
-    <span class="assistant-emblem"><Icon name="message" :size="27" /></span>
-    <h1>公司档案智能助手</h1>
-    <p>从原件入库、组合查档到 Word 摘录，按对话继续核对与办理。</p>
-    <div class="assistant-starters">
-      <button v-for="item in starters" :key="item.title" type="button" class="assistant-starter" @click="emit('start', item.text, item.attach)">
-        <span class="assistant-starter-heading"><strong>{{ item.title }}</strong><span class="badge" :class="`badge-${item.tone}`">{{ item.tag }}</span></span>
-        <span>{{ item.detail }}</span>
-      </button>
-    </div>
+    <Welcome
+      variant="borderless"
+      class="assistant-ax-welcome"
+      :icon="h('span', { class: 'assistant-emblem' }, [h(Icon, { name: 'message', size: 26 })])"
+      :title="h('h1', { class: 'assistant-welcome-h1' }, '公司档案智能助手')"
+      description="从成套原件入库、自由多轮查档到参考 Word 填表，像和资深标书助理一样直接对话办理。"
+    />
+    <Prompts
+      :items="promptItems"
+      wrap
+      class="assistant-ax-prompts"
+      :styles="{
+        list: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px', width: '100%' },
+        item: {
+          flex: 'none',
+          width: '100%',
+          margin: 0,
+          padding: '15px 17px',
+          borderRadius: '11px',
+          borderColor: 'var(--border-hairline)',
+          background: 'var(--bg-surface)',
+        },
+      }"
+      :on-item-click="handleItemClick"
+    />
   </section>
 </template>

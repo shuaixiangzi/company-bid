@@ -270,6 +270,21 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  updatePersonnelGroupStatus(
+    groupKey: string,
+    payload: {
+      employment_status: string;
+      dispatch_status: string;
+      current_project?: string | null;
+      available_after?: string | null;
+      source_note?: string | null;
+    },
+  ): Promise<{ group_key: string; total_count: number; updated_count: number; personnel_status: Record<string, string> }> {
+    return request(`/company/personnel-groups/${encodeURIComponent(groupKey)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
   queueMaterialIngest(materialId: string, version?: number): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/company/materials/${materialId}/ingest`, {
       method: 'POST',
@@ -509,6 +524,22 @@ export const api = {
       method: 'POST',
       headers: { 'Idempotency-Key': idempotencyKey },
       body: JSON.stringify({ expected_revision: expectedRevision }),
+    });
+  },
+  republishRun(
+    projectId: string,
+    runId: string,
+    expectedRevision: number,
+    idempotencyKey: string,
+    allowDegraded = true,
+  ): Promise<RunSummary> {
+    return request<RunSummary>(`/projects/${projectId}/runs/${runId}/republish`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({
+        expected_revision: expectedRevision,
+        allow_degraded: allowDegraded,
+      }),
     });
   },
   getPreWritingQuestions(projectId: string, runId: string): Promise<PreWritingQuestionsResponse> {
