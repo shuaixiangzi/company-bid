@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { Dropdown, Input, Menu, MenuItem, Segmented, Select } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   CompanyArchiveSummary,
@@ -121,6 +122,29 @@ const SHORT_CATEGORY_LABELS: Record<MaterialCategory, string> = {
   other: '其他',
 };
 
+const statusFilterOptions = [
+  { value: 'all', label: '全部状态' },
+  { value: 'active', label: '已启用' },
+  { value: 'pending_review', label: '待核对' },
+  { value: 'inactive', label: '已停用' },
+  { value: 'expiring', label: '效期预警' },
+];
+
+const employmentFilterOptions = [
+  { value: 'all', label: '全部在职' },
+  ...PERSONNEL_STATUS_OPTIONS.employment_status,
+];
+
+const dispatchFilterOptions = [
+  { value: 'all', label: '全部可派' },
+  ...PERSONNEL_STATUS_OPTIONS.dispatch_status,
+];
+
+const viewModeOptions = [
+  { value: 'grouped', label: '成套' },
+  { value: 'table', label: '单页' },
+];
+
 const PROFILE_SECTIONS: Array<{ key: 'identity' | 'contact' | 'banking'; title: string }> = [
   { key: 'identity', title: '主体证照与企业属性' },
   { key: 'contact', title: '投标常用联系信息' },
@@ -163,11 +187,6 @@ function isExpiringOrExpired(item: MaterialSummary): boolean {
 
 function thumbUrl(item: MaterialSummary): string {
   return api.materialFileUrl(item.material_id, { version: item.version, thumb: true });
-}
-
-function closeMenu(event: Event) {
-  const details = (event.target as HTMLElement | null)?.closest('details');
-  if (details) details.removeAttribute('open');
 }
 
 function toggleExpand(compositeKey: string) {
@@ -1045,38 +1064,36 @@ onMounted(loadAll);
         </div>
 
         <div class="archive-toolbar-row">
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 240px">
-            <input
-              v-model="searchText"
-              type="search"
-              class="input"
+          <div class="archive-filter-controls">
+            <Input
+              v-model:value="searchText"
+              allow-clear
               style="width: 260px; max-width: 100%"
               placeholder="搜名称、业主、人名、证书、专业…"
             />
             <template v-if="showPersonnelFilters">
-              <select v-model="personnelFilters.employment_status" class="select" aria-label="在职状态筛选">
-                <option value="all">全部在职</option>
-                <option v-for="option in PERSONNEL_STATUS_OPTIONS.employment_status" :key="option.value" :value="option.value">
-                  {{ option.label }}
-                </option>
-              </select>
-              <select v-model="personnelFilters.dispatch_status" class="select" aria-label="可派状态筛选">
-                <option value="all">全部可派</option>
-                <option v-for="option in PERSONNEL_STATUS_OPTIONS.dispatch_status" :key="option.value" :value="option.value">
-                  {{ option.label }}
-                </option>
-              </select>
+              <Select
+                v-model:value="personnelFilters.employment_status"
+                :options="employmentFilterOptions"
+                style="width: 132px"
+                aria-label="在职状态筛选"
+              />
+              <Select
+                v-model:value="personnelFilters.dispatch_status"
+                :options="dispatchFilterOptions"
+                style="width: 132px"
+                aria-label="可派状态筛选"
+              />
             </template>
-            <select v-model="filterStatus" class="select" style="width: 112px" aria-label="状态筛选">
-              <option value="all">全部状态</option>
-              <option value="active">已启用</option>
-              <option value="pending_review">待核对</option>
-              <option value="inactive">已停用</option>
-              <option value="expiring">效期预警</option>
-            </select>
+            <Select
+              v-model:value="filterStatus"
+              :options="statusFilterOptions"
+              style="width: 116px"
+              aria-label="状态筛选"
+            />
           </div>
 
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0">
             <button
               v-if="viewMode === 'grouped' && groupedViewData.groups.length"
               type="button"
@@ -1094,14 +1111,13 @@ onMounted(loadAll);
             >
               {{ showBatchBar ? '退出批量' : '批量管理' }}
             </button>
-            <div class="view-toggle" role="group" aria-label="视图切换">
-              <button type="button" :class="{ active: viewMode === 'grouped' }" @click="viewMode = 'grouped'">
-                成套
-              </button>
-              <button type="button" :class="{ active: viewMode === 'table' }" @click="viewMode = 'table'">
-                单页
-              </button>
-            </div>
+            <Segmented
+              :value="viewMode"
+              :options="viewModeOptions"
+              size="small"
+              aria-label="视图切换"
+              @update:value="(val) => (viewMode = val as 'grouped' | 'table')"
+            />
           </div>
         </div>
       </div>
@@ -1159,8 +1175,8 @@ onMounted(loadAll);
               <th>人员姓名</th>
               <th style="width: 150px">在职 / 可派</th>
               <th>核心证书与专业</th>
-              <th style="width: 150px">社保 / 合同</th>
-              <th style="text-align: right; width: 210px">操作</th>
+              <th style="width: 184px">社保 / 合同</th>
+              <th style="text-align: right; width: 205px">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -1217,15 +1233,31 @@ onMounted(loadAll);
                     <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
                       {{ bucket.items.length }} 件 {{ expandedGroups[bucket.compositeKey] ? '▴' : '▾' }}
                     </button>
-                    <details v-if="isSuperadmin" class="archive-more-menu">
-                      <summary aria-label="更多操作">···</summary>
-                      <div class="archive-more-popover">
-                        <button type="button" @click="closeMenu($event); openUploadModal(bucket.category, bucket)">补传原件到此套</button>
-                        <button type="button" @click="closeMenu($event); openRenameModal(bucket)">重命名套包</button>
-                        <button v-if="bucket.activeCount < bucket.items.length" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('active', bucket.items)">整套启用</button>
-                        <button v-if="bucket.activeCount > 0" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('inactive', bucket.items)">整套停用</button>
-                      </div>
-                    </details>
+                    <Dropdown v-if="isSuperadmin" :trigger="['click']" placement="bottomRight">
+                      <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
+                      <template #overlay>
+                        <Menu>
+                          <MenuItem key="upload" @click="openUploadModal(bucket.category, bucket)">补传原件到此套</MenuItem>
+                          <MenuItem key="rename" @click="openRenameModal(bucket)">重命名套包</MenuItem>
+                          <MenuItem
+                            v-if="bucket.activeCount < bucket.items.length"
+                            key="enable"
+                            :disabled="batchUpdating"
+                            @click="handleBatchStatus('active', bucket.items)"
+                          >
+                            整套启用
+                          </MenuItem>
+                          <MenuItem
+                            v-if="bucket.activeCount > 0"
+                            key="disable"
+                            :disabled="batchUpdating"
+                            @click="handleBatchStatus('inactive', bucket.items)"
+                          >
+                            整套停用
+                          </MenuItem>
+                        </Menu>
+                      </template>
+                    </Dropdown>
                   </div>
                 </td>
               </tr>
@@ -1272,7 +1304,7 @@ onMounted(loadAll);
             <tr>
               <th>项目名称 / 业主</th>
               <th style="width: 130px; text-align: right">年份 / 金额</th>
-              <th style="width: 195px">证明齐备度</th>
+              <th style="width: 215px">证明齐备度</th>
               <th style="width: 88px">状态</th>
               <th style="text-align: right; width: 130px">操作</th>
             </tr>
@@ -1316,15 +1348,31 @@ onMounted(loadAll);
                     <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
                       {{ bucket.items.length }} 件 {{ expandedGroups[bucket.compositeKey] ? '▴' : '▾' }}
                     </button>
-                    <details v-if="isSuperadmin" class="archive-more-menu">
-                      <summary aria-label="更多操作">···</summary>
-                      <div class="archive-more-popover">
-                        <button type="button" @click="closeMenu($event); openUploadModal(bucket.category, bucket)">补传原件到此套</button>
-                        <button type="button" @click="closeMenu($event); openRenameModal(bucket)">重命名套包</button>
-                        <button v-if="bucket.activeCount < bucket.items.length" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('active', bucket.items)">整套启用</button>
-                        <button v-if="bucket.activeCount > 0" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('inactive', bucket.items)">整套停用</button>
-                      </div>
-                    </details>
+                    <Dropdown v-if="isSuperadmin" :trigger="['click']" placement="bottomRight">
+                      <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
+                      <template #overlay>
+                        <Menu>
+                          <MenuItem key="upload" @click="openUploadModal(bucket.category, bucket)">补传原件到此套</MenuItem>
+                          <MenuItem key="rename" @click="openRenameModal(bucket)">重命名套包</MenuItem>
+                          <MenuItem
+                            v-if="bucket.activeCount < bucket.items.length"
+                            key="enable"
+                            :disabled="batchUpdating"
+                            @click="handleBatchStatus('active', bucket.items)"
+                          >
+                            整套启用
+                          </MenuItem>
+                          <MenuItem
+                            v-if="bucket.activeCount > 0"
+                            key="disable"
+                            :disabled="batchUpdating"
+                            @click="handleBatchStatus('inactive', bucket.items)"
+                          >
+                            整套停用
+                          </MenuItem>
+                        </Menu>
+                      </template>
+                    </Dropdown>
                   </div>
                 </td>
               </tr>
@@ -1409,15 +1457,31 @@ onMounted(loadAll);
               <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
                 {{ expandedGroups[bucket.compositeKey] ? '收起 ▴' : '查看 ▾' }}
               </button>
-              <details v-if="isSuperadmin" class="archive-more-menu">
-                <summary aria-label="更多操作">···</summary>
-                <div class="archive-more-popover">
-                  <button type="button" @click="closeMenu($event); openUploadModal(bucket.category, bucket)">补传原件到此套</button>
-                  <button type="button" @click="closeMenu($event); openRenameModal(bucket)">重命名套包</button>
-                  <button v-if="bucket.activeCount < bucket.items.length" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('active', bucket.items)">整套启用</button>
-                  <button v-if="bucket.activeCount > 0" type="button" :disabled="batchUpdating" @click="closeMenu($event); handleBatchStatus('inactive', bucket.items)">整套停用</button>
-                </div>
-              </details>
+              <Dropdown v-if="isSuperadmin" :trigger="['click']" placement="bottomRight">
+                <button type="button" class="archive-more-trigger" aria-label="更多操作">···</button>
+                <template #overlay>
+                  <Menu>
+                    <MenuItem key="upload" @click="openUploadModal(bucket.category, bucket)">补传原件到此套</MenuItem>
+                    <MenuItem key="rename" @click="openRenameModal(bucket)">重命名套包</MenuItem>
+                    <MenuItem
+                      v-if="bucket.activeCount < bucket.items.length"
+                      key="enable"
+                      :disabled="batchUpdating"
+                      @click="handleBatchStatus('active', bucket.items)"
+                    >
+                      整套启用
+                    </MenuItem>
+                    <MenuItem
+                      v-if="bucket.activeCount > 0"
+                      key="disable"
+                      :disabled="batchUpdating"
+                      @click="handleBatchStatus('inactive', bucket.items)"
+                    >
+                      整套停用
+                    </MenuItem>
+                  </Menu>
+                </template>
+              </Dropdown>
             </div>
           </div>
 

@@ -13,39 +13,8 @@ import WelcomeStarter, { type StarterAction } from '@/components/assistant/Welco
 import Icon from '@/components/Icon.vue';
 import { useArchiveConversation } from '@/composables/useArchiveConversation';
 import type { MaterialPreviewTarget } from '@/utils/materialPreview';
+import { w1Theme } from '@/styles/w1Theme';
 import '@/styles/assistant.css';
-
-const w1Theme = {
-  token: {
-    colorPrimary: '#c2532d',
-    colorPrimaryHover: '#a64120',
-    colorPrimaryActive: '#9e3e1d',
-    colorPrimaryBg: '#fcf0eb',
-    colorPrimaryBgHover: '#f9e3d8',
-    colorPrimaryBorder: '#f1c9ba',
-    colorBgContainer: '#fffdf9',
-    colorBgElevated: '#fffdf9',
-    colorBgLayout: '#f5f1ea',
-    colorFillAlter: '#faf6f0',
-    colorFillTertiary: '#f2ece1',
-    colorBorder: '#e5ddd0',
-    colorBorderSecondary: '#ebe3d7',
-    colorText: '#241b14',
-    colorTextSecondary: '#52453a',
-    colorTextTertiary: '#847566',
-    colorTextQuaternary: '#b0a293',
-    colorSuccess: '#226644',
-    colorWarning: '#a35508',
-    colorError: '#b42318',
-    colorInfo: '#1f5f5b',
-    borderRadius: 10,
-    borderRadiusLG: 14,
-    borderRadiusSM: 7,
-    fontFamily:
-      "'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', 'Noto Sans SC', system-ui, -apple-system, sans-serif",
-    fontSize: 14,
-  },
-};
 
 const chat = useArchiveConversation();
 const {

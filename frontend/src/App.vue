@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
+import { ConfigProvider } from 'ant-design-vue';
+import antdZhCN from 'ant-design-vue/es/locale/zh_CN';
 import AppShell from '@/components/AppShell.vue';
 import { useAuth } from '@/stores/auth';
+import { w1Theme } from '@/styles/w1Theme';
 
 const route = useRoute();
 const { initialized } = useAuth();
@@ -10,16 +13,18 @@ const isPublicPage = computed(() => Boolean(route.meta.public));
 </script>
 
 <template>
-  <div v-if="!initialized" class="boot-screen">
-    <div class="boot-card">
-      <span class="spinner" />
-      <span>正在验证登录会话…</span>
+  <ConfigProvider :theme="w1Theme" :locale="antdZhCN">
+    <div v-if="!initialized" class="boot-screen">
+      <div class="boot-card">
+        <span class="spinner" />
+        <span>正在验证登录会话…</span>
+      </div>
     </div>
-  </div>
-  <RouterView v-else-if="isPublicPage" />
-  <AppShell v-else>
-    <RouterView :key="route.name === 'project-detail' ? route.path : undefined" />
-  </AppShell>
+    <RouterView v-else-if="isPublicPage" />
+    <AppShell v-else>
+      <RouterView :key="route.name === 'project-detail' ? route.path : undefined" />
+    </AppShell>
+  </ConfigProvider>
 </template>
 
 <style scoped>

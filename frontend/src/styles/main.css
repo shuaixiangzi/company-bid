@@ -773,6 +773,11 @@ textarea {
   border-bottom: 1px solid var(--border-hairline);
   margin-bottom: 18px;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab-btn {
@@ -1561,6 +1566,38 @@ textarea {
   gap: 10px;
   flex-wrap: wrap;
 }
+.archive-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.archive-filter-controls .select {
+  width: auto;
+}
+.archive-more-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+.archive-more-trigger:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--ink-primary);
+}
 .archive-pack-list {
   display: flex;
   flex-direction: column;
@@ -1696,7 +1733,8 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 .archive-check-pill {
   display: inline-flex;
