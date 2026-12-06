@@ -39,6 +39,9 @@ _ACTION_RECEIPTS = {
     "commit_draft": "已按核对结果写入档案库。", "toggle_selection": "已更新工作篮。",
     "select_all_search": "已更新工作篮。", "clear_selection": "已清空工作篮。", "reorder_selection": "已调整工作篮顺序。",
     "patch_template_mapping": "已保存列映射与导出设置。", "export_word": "Word 已生成，可从卡片下载。",
+    "export_zip": "原件 ZIP 压缩包已生成，可从卡片下载。",
+    "confirm_mutation": "已按确认卡更新公司公共档案，并同步发送团队通知。",
+    "cancel_mutation": "已取消本次变更，公司档案未改动。",
 }
 
 
@@ -73,7 +76,8 @@ class Reply(RequestData):
 
 class Action(RequestData):
     action: Literal["confirm_ocr", "prepare_draft", "reject_ocr", "patch_draft", "commit_draft", "toggle_selection",
-                    "select_all_search", "clear_selection", "reorder_selection", "patch_template_mapping", "export_word"]
+                    "select_all_search", "clear_selection", "reorder_selection", "patch_template_mapping",
+                    "export_word", "export_zip", "confirm_mutation", "cancel_mutation"]
     card_id: Annotated[str, StringConstraints(max_length=120)] | None = None
     payload: dict = Field(default_factory=dict)
 
@@ -271,8 +275,8 @@ class ChatService:
         try:
             _, assistant, _ = await asyncio.to_thread(self.store.begin, user_id, thread_id)
             try:
-                await asyncio.to_thread(apply_action, self.library, user_id, thread_id, body.action, body.payload,
-                                        expected_message_id=assistant["message_id"], card_id=body.card_id)
+                outcome = await asyncio.to_thread(apply_action, self.library, user_id, thread_id, body.action, body.payload,
+                                                  expected_message_id=assistant["message_id"], card_id=body.card_id)
             except (ArchiveAssistantError, LibraryProblem) as exc:
                 await asyncio.to_thread(self.store.finish, user_id, thread_id, assistant["message_id"], "error",
                                         error={"code": exc.code, "message": exc.message},
@@ -282,8 +286,9 @@ class ChatService:
                 await asyncio.to_thread(self.store.finish, user_id, thread_id, assistant["message_id"], "error",
                                         error={"code": "assistant_action_failed", "message": "操作中断，请核对当前对话状态。"})
                 raise
+            receipt = outcome.get("receipt") if isinstance(outcome, dict) and isinstance(outcome.get("receipt"), str) else None
             await asyncio.to_thread(self.store.finish, user_id, thread_id, assistant["message_id"], "completed",
-                                    content=_ACTION_RECEIPTS[body.action])
+                                    content=receipt or _ACTION_RECEIPTS[body.action])
             return await asyncio.to_thread(self.store.detail, user_id, thread_id)
         finally:
             lease.close()
@@ -439,7 +444,10 @@ def install_chat_routes(app, library, current_user):
     def export(export_id: OpaqueId, actor: dict = Depends(current_user)):
         user_id = actor["user_id"]
         ref = store.export(user_id, export_id)
-        path = _scope(library, user_id, ref["thread_id"]) / "exports" / (export_id + ".docx")
-        return _download(library, ref, path, ref["filename"], _TYPES["docx"])
+        is_zip = ref.get("mode") == "zip"
+        ext = ".zip" if is_zip else ".docx"
+        media_type = _TYPES["zip"] if is_zip else _TYPES["docx"]
+        path = _scope(library, user_id, ref["thread_id"]) / "exports" / (export_id + ext)
+        return _download(library, ref, path, ref["filename"], media_type)
 
     app.include_router(router)

@@ -19,7 +19,7 @@ const starterDefs: Array<{
   detail: string;
   tag: string;
   tone: 'brand' | 'info' | 'warning' | 'success';
-  icon: 'upload' | 'library' | 'shield' | 'file';
+  icon: 'upload' | 'library' | 'shield' | 'file' | 'edit' | 'diff';
   action: StarterAction;
 }> = [
   {
@@ -71,6 +71,30 @@ const starterDefs: Array<{
       accept: '.docx',
       text: '请解析我上传的参考 Word 表格，并从公司档案中查找【请填写要填入的业绩或人员条件】填入该表。',
       selectToken: '【请填写要填入的业绩或人员条件】',
+    },
+  },
+  {
+    key: 'personnel_status',
+    title: '维护人员在建 / 可派状态',
+    detail: '用自然语言批量更新在职、在建占用项目或预计释放日期，生成确认卡核对后生效并通知全员。',
+    tag: '确认卡变更',
+    tone: 'warning',
+    icon: 'edit',
+    action: {
+      mode: 'focus',
+      placeholder: '例如：把姜刚的状态改为可拟派，清空在建项目；或把张三设为在建占用“酒泉项目”，预计 2027-03-01 释放…',
+    },
+  },
+  {
+    key: 'checklist_compare',
+    title: '粘贴招标条件逐项对账',
+    detail: '直接粘贴招标资格/评分要求段落，助手逐条对照公司业绩、人员与证照原件并标出缺口。',
+    tag: '条件对账',
+    tone: 'info',
+    icon: 'diff',
+    action: {
+      mode: 'focus',
+      placeholder: '把招标文件中的业绩要求、项目经理/安全员要求或资质条款粘贴在这里，帮你逐条核对库内原件…',
     },
   },
 ];

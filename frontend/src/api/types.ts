@@ -693,3 +693,32 @@ export interface RunDiagnostics {
   observability: Record<string, unknown>;
   artifacts: DiagnosticArtifact[];
 }
+
+export type TeamNotificationSeverity = 'info' | 'warning' | 'high';
+export type TeamNotificationChannel = 'web' | 'assistant' | 'system';
+
+export interface TeamNotificationChange {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface TeamNotification {
+  notification_id: string;
+  event_type: string;
+  severity: TeamNotificationSeverity;
+  title: string;
+  summary: string;
+  changes: TeamNotificationChange[];
+  target_kind: string;
+  target_key: string | null;
+  actor_username: string;
+  source_channel: TeamNotificationChannel;
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface TeamNotificationsResponse {
+  unread_count: number;
+  items: TeamNotification[];
+}

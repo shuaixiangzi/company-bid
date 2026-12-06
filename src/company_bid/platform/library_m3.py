@@ -23,6 +23,7 @@ from ..intake import IntakeManifest
 from ..reading import READER_VERSION
 from ..storage import ArtifactIntegrityError, LocalStore, _sync_directory, digest
 from .db import Conflict, Database, NotFound
+from .notifications import dispatch_webhook_async, record_team_notification
 from .pdf_embedded import embedded_files
 from .tender_embedded_intake import ORIGINS_KEY, TenderEmbeddedOrigin, child_source_id
 from .uploads import (CHUNK_BYTES, FILE_TYPES, MAIN_TENDER_FORMATS, OTHER_FORMATS, TENDER_FORMATS, IncomingFile, LibraryProblem,
@@ -122,6 +123,24 @@ LEFT JOIN LATERAL (
 """
 _EXACT_CATEGORY_CAPTIONS = {"business_license": "营业执照"}
 _COMPANY_TIMEZONE = timezone(timedelta(hours=8))
+_STATUS_LABELS_ZH = {"active": "已启用", "inactive": "已停用", "pending_review": "待核对"}
+_EMP_LABELS_ZH = {"active": "在职", "retired_rehire": "退休返聘", "resigned": "已离职", "unknown": "未维护"}
+_DISP_LABELS_ZH = {"available": "可拟派", "assigned": "在建占用", "restricted": "暂不可派", "unknown": "未维护"}
+_SENSITIVE_FACT_KEYS = frozenset({
+    "certificate_no", "registered_major", "certificate_level", "initial_issue_date",
+    "employment_status", "dispatch_status", "current_project", "available_after",
+    "contract_amount_wan", "project_manager_name", "service_start_date", "service_end_date",
+})
+
+
+def _fmt_fact_val(key: str, value):
+    if key == "employment_status":
+        return _EMP_LABELS_ZH.get(str(value or "unknown"), str(value or "未维护"))
+    if key == "dispatch_status":
+        return _DISP_LABELS_ZH.get(str(value or "unknown"), str(value or "未维护"))
+    if value is None or value == "":
+        return "（空）"
+    return value
 
 
 def _clean_structured_facts(raw: dict | None) -> dict[str, str | int | float | bool | list[str]]:
@@ -414,8 +433,10 @@ class Library:
             raise NotFound()
 
     def _admin(self, connection, actor_id):
-        if self.db._actor(connection, actor_id, lock=True)["role"] != "superadmin":
+        actor = self.db._actor(connection, actor_id, lock=True)
+        if actor["role"] != "superadmin":
             raise NotFound()
+        return actor
 
     @staticmethod
     def _company(connection, *, write=False):
@@ -472,12 +493,15 @@ class Library:
             raise LibraryProblem("source_integrity_failed") from exc
         return value, ref
 
-    def put_profile(self, actor_id, value: ProfileWrite):
+    def put_profile(self, actor_id, value: ProfileWrite, *, source_channel: str = "web"):
+        notice = None
         with self.db._transaction() as connection:
-            self._admin(connection, actor_id)
+            actor = self._admin(connection, actor_id)
             head = self._company(connection, write=True)
             if value.expected_revision is not None and head["revision"] != value.expected_revision:
                 raise Conflict("The company profile was changed.")
+            prev_profile, _ = self._profile_from_head(connection, head)
+            prev_fields = prev_profile.get("fields") or {}
             revision = head["revision"] + 1
             document = {"revision": revision, "fields": value.fields,
                         "sources": {key: value.sources.get(key, value.source_note) for key in value.fields}}
@@ -488,7 +512,27 @@ class Library:
             connection.execute("UPDATE company_profile SET revision = %s, profile_artifact_id = %s WHERE singleton",
                                (revision, reference))
             self.db._audit(connection, "company.profile_revised", actor_id=actor_id)
-            return document
+            diffs = [
+                {"field": PROFILE_LABELS.get(k, k), "before": prev_fields.get(k), "after": value.fields.get(k)}
+                for k in sorted(set(prev_fields) | set(value.fields))
+                if prev_fields.get(k) != value.fields.get(k)
+            ]
+            if diffs:
+                notice = record_team_notification(
+                    connection,
+                    event_type="company.profile_updated",
+                    severity="high",
+                    title=f"公司基础档案已修订至 v{revision}",
+                    summary=f"变更 {len(diffs)} 项核心字段" + (f"（来源：{value.source_note}）" if value.source_note else ""),
+                    changes=diffs,
+                    target_kind="company_profile",
+                    target_key=f"v{revision}",
+                    actor_user_id=actor_id,
+                    actor_username=actor["username"],
+                    source_channel=source_channel,
+                )
+        dispatch_webhook_async(notice)
+        return document
 
     @staticmethod
     def _material(connection, material_id, version=None):
@@ -727,11 +771,13 @@ class Library:
             return
         raise LibraryProblem("material_selection_invalid")
 
-    def add_material(self, actor_id, incoming, values, *, material_id=None, source_metadata=None, import_key=None):
+    def add_material(self, actor_id, incoming, values, *, material_id=None, source_metadata=None, import_key=None,
+                     source_channel: str = "web"):
         format = detect_type(incoming, OTHER_FORMATS)
         self._check_selection(incoming.temporary, format, values.selection)
+        notice = None
         with self.db._transaction() as connection:
-            self._admin(connection, actor_id)
+            actor = self._admin(connection, actor_id)
             self._company(connection, write=True)
             if import_key:
                 imported = connection.execute("SELECT * FROM company_snapshot_imports WHERE origin_key = %s",
@@ -759,11 +805,31 @@ class Library:
                 )
             self.db._audit(connection, "company.material_version_added", actor_id=actor_id)
             _sync_archive_embeddings(connection, self)
-            return _material_view(self._material(connection, material_id, version), detail=True), True
+            if previous is not None:
+                notice = record_team_notification(
+                    connection,
+                    event_type="company.material_version_replaced",
+                    severity="warning",
+                    title=f"已替换原件：{values.name}（v{version}）",
+                    summary=f"所属套包：{values.group_title or '独立单件'}；旧版本 v{previous['version']} 已保留可追溯。",
+                    changes=[
+                        {"field": "版本", "before": f"v{previous['version']}", "after": f"v{version}"},
+                        {"field": "原件文件", "before": previous["filename"], "after": incoming.filename},
+                    ],
+                    target_kind="material",
+                    target_key=material_id,
+                    actor_user_id=actor_id,
+                    actor_username=actor["username"],
+                    source_channel=source_channel,
+                )
+            view = _material_view(self._material(connection, material_id, version), detail=True)
+        dispatch_webhook_async(notice)
+        return view, True
 
-    def edit_material(self, actor_id, material_id, patch: MaterialPatch):
+    def edit_material(self, actor_id, material_id, patch: MaterialPatch, *, source_channel: str = "web"):
+        notice = None
         with self.db._transaction() as connection:
-            self._admin(connection, actor_id)
+            actor = self._admin(connection, actor_id)
             self._company(connection, write=True)
             previous = self._material(connection, material_id)
             if patch.expected_version is not None and previous["version"] != patch.expected_version:
@@ -803,13 +869,55 @@ class Library:
                 )
             self.db._audit(connection, "company.material_version_changed", actor_id=actor_id)
             _sync_archive_embeddings(connection, self)
+            diffs = []
+            sensitive = False
+            if previous["status"] != values.status:
+                diffs.append({"field": "启用状态", "before": _STATUS_LABELS_ZH.get(previous["status"], previous["status"]),
+                              "after": _STATUS_LABELS_ZH.get(values.status, values.status)})
+                if values.status == "inactive":
+                    sensitive = True
+            if previous["valid_through"] != values.valid_through:
+                diffs.append({"field": "有效期至", "before": previous["valid_through"], "after": values.valid_through})
+                sensitive = True
+            if previous["valid_from"] != values.valid_from:
+                diffs.append({"field": "有效期起", "before": previous["valid_from"], "after": values.valid_from})
+            if previous["name"] != values.name:
+                diffs.append({"field": "资料名称", "before": previous["name"], "after": values.name})
+            if previous["group_title"] != values.group_title:
+                diffs.append({"field": "所属套包", "before": previous["group_title"], "after": values.group_title})
+            old_f = previous.get("structured_facts") or {}
+            new_f = values.structured_facts or {}
+            for fk in sorted(set(old_f) | set(new_f)):
+                if old_f.get(fk) != new_f.get(fk):
+                    diffs.append({"field": STRUCTURED_FACT_LABELS.get(fk, fk),
+                                  "before": _fmt_fact_val(fk, old_f.get(fk)),
+                                  "after": _fmt_fact_val(fk, new_f.get(fk))})
+                    if fk in _SENSITIVE_FACT_KEYS:
+                        sensitive = True
+            if diffs and (sensitive or source_channel == "assistant"):
+                sev = "high" if new_f.get("employment_status") == "resigned" and old_f.get("employment_status") != "resigned" else ("warning" if sensitive else "info")
+                notice = record_team_notification(
+                    connection,
+                    event_type="company.material_updated",
+                    severity=sev,
+                    title=f"资料关键信息已修改：{values.name}（v{version}）",
+                    summary=f"所属套包：{values.group_title or '独立单件'}；变更 {len(diffs)} 项。",
+                    changes=diffs,
+                    target_kind="material",
+                    target_key=material_id,
+                    actor_user_id=actor_id,
+                    actor_username=actor["username"],
+                    source_channel=source_channel,
+                )
             head = self._material(connection, material_id, version)
             status = None
             if head["category"] == "personnel_social_security" and head["status"] == "active":
                 from .archive_index import active_material_rows, archive_personnel_statuses
                 peers = [row for row in active_material_rows(connection) if row["category"] == "personnel_social_security"]
                 status = archive_personnel_statuses(connection, peers).get(f"library-image-{material_id}-{version}")
-            return _material_view(head, detail=True, personnel_status=status)
+            view = _material_view(head, detail=True, personnel_status=status)
+        dispatch_webhook_async(notice)
+        return view
 
     def _sync_personnel_group_peers(
         self, connection, actor_id, group_key: str, personnel_values: dict[str, str | None],
@@ -859,10 +967,22 @@ class Library:
             updated += 1
         return len(peers), updated
 
-    def update_personnel_group_status(self, actor_id, group_key: str, request: PersonnelGroupStatusRequest):
+    def update_personnel_group_status(self, actor_id, group_key: str, request: PersonnelGroupStatusRequest,
+                                      *, source_channel: str = "web"):
+        notice = None
         with self.db._transaction() as connection:
-            self._admin(connection, actor_id)
+            actor = self._admin(connection, actor_id)
             self._company(connection, write=True)
+            sample = connection.execute(
+                """SELECT v.group_title, v.title, v.structured_facts
+                   FROM company_material_versions v
+                   WHERE v.category = 'personnel_social_security' AND v.group_key = %s
+                     AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+                   ORDER BY (v.availability = 'active') DESC, v.material_id LIMIT 1""",
+                (group_key,),
+            ).fetchone()
+            prev_facts = dict((sample or {}).get("structured_facts") or {})
+            label = (sample or {}).get("group_title") or prev_facts.get("person_name") or group_key
             p_vals = {key: getattr(request, key) for key in PERSONNEL_FIELDS}
             total, updated = self._sync_personnel_group_peers(
                 connection, actor_id, group_key, p_vals, source_note=request.source_note,
@@ -872,16 +992,41 @@ class Library:
             if updated > 0:
                 self.db._audit(connection, "company.personnel_group_status_changed", actor_id=actor_id)
                 _sync_archive_embeddings(connection, self)
-            return {
+                diffs = [
+                    {"field": STRUCTURED_FACT_LABELS.get(k, k),
+                     "before": _fmt_fact_val(k, prev_facts.get(k)),
+                     "after": _fmt_fact_val(k, p_vals.get(k))}
+                    for k in PERSONNEL_FIELDS
+                    if _fmt_fact_val(k, prev_facts.get(k)) != _fmt_fact_val(k, p_vals.get(k))
+                ]
+                sev = "high" if p_vals.get("employment_status") == "resigned" else "warning"
+                notice = record_team_notification(
+                    connection,
+                    event_type="company.personnel_status_changed",
+                    severity=sev,
+                    title=f"人员状态变更：{label}",
+                    summary=f"已同步整套 {total} 件资料（{_fmt_fact_val('employment_status', p_vals.get('employment_status'))} · {_fmt_fact_val('dispatch_status', p_vals.get('dispatch_status'))}）。",
+                    changes=diffs,
+                    target_kind="personnel_group",
+                    target_key=group_key,
+                    actor_user_id=actor_id,
+                    actor_username=actor["username"],
+                    source_channel=source_channel,
+                )
+            payload = {
                 "group_key": group_key,
                 "total_count": total,
                 "updated_count": updated,
                 "personnel_status": {key: val for key, val in p_vals.items() if val is not None},
             }
+        dispatch_webhook_async(notice)
+        return payload
 
-    def rename_material_group(self, actor_id, group_key: str, request: MaterialGroupRenameRequest):
+    def rename_material_group(self, actor_id, group_key: str, request: MaterialGroupRenameRequest,
+                              *, source_channel: str = "web"):
+        notice = None
         with self.db._transaction() as connection:
-            self._admin(connection, actor_id)
+            actor = self._admin(connection, actor_id)
             self._company(connection, write=True)
             sql = _MATERIALS + """
             WHERE v.group_key = %s
@@ -892,6 +1037,7 @@ class Library:
             peers = connection.execute(sql, (group_key, request.category, request.category)).fetchall()
             if not peers:
                 raise NotFound("Material group not found.")
+            old_title = peers[0]["group_title"] or group_key
             updated = 0
             for peer in peers:
                 if peer["group_title"] == request.group_title and request.source_note is None:
@@ -919,19 +1065,36 @@ class Library:
             if updated > 0:
                 self.db._audit(connection, "company.material_group_renamed", actor_id=actor_id)
                 _sync_archive_embeddings(connection, self)
-            return {
+                notice = record_team_notification(
+                    connection,
+                    event_type="company.material_group_renamed",
+                    severity="info",
+                    title=f"套包已重命名：{request.group_title}",
+                    summary=f"已同步更新整套 {len(peers)} 件资料。",
+                    changes=[{"field": "套包名称", "before": old_title, "after": request.group_title}],
+                    target_kind="material_group",
+                    target_key=group_key,
+                    actor_user_id=actor_id,
+                    actor_username=actor["username"],
+                    source_channel=source_channel,
+                )
+            payload = {
                 "group_key": group_key,
                 "group_title": request.group_title,
                 "total_count": len(peers),
                 "updated_count": updated,
             }
+        dispatch_webhook_async(notice)
+        return payload
 
-    def batch_update_status(self, actor_id, request: BatchMaterialStatusRequest):
+    def batch_update_status(self, actor_id, request: BatchMaterialStatusRequest, *, source_channel: str = "web"):
+        notice = None
         with self.db._transaction() as connection:
-            self._admin(connection, actor_id)
+            actor = self._admin(connection, actor_id)
             self._company(connection, write=True)
             updated = []
             changed = False
+            affected_labels: list[str] = []
             for item in request.items:
                 previous = self._material(connection, item.material_id)
                 if previous["version"] != item.expected_version:
@@ -942,11 +1105,31 @@ class Library:
                 version = self._append_status_version(connection, actor_id, previous, request.status,
                                                       source_note=request.source_note)
                 changed = True
+                lbl = previous["group_title"] or previous["name"]
+                if lbl not in affected_labels:
+                    affected_labels.append(lbl)
                 updated.append(_material_view(self._material(connection, item.material_id, version)))
             self.db._audit(connection, "company.material_batch_status_changed", actor_id=actor_id)
             if changed:
                 _sync_archive_embeddings(connection, self)
-            return {"updated_count": len(updated), "materials": updated}
+                st_label = _STATUS_LABELS_ZH.get(request.status, request.status)
+                sample_names = "、".join(affected_labels[:3]) + (f" 等 {len(affected_labels)} 项" if len(affected_labels) > 3 else "")
+                notice = record_team_notification(
+                    connection,
+                    event_type="company.material_status_changed",
+                    severity="warning" if request.status == "inactive" else "info",
+                    title=f"批量{st_label} {len(updated)} 份公共资料",
+                    summary=f"涉及：{sample_names}",
+                    changes=[{"field": "状态", "before": "原状态", "after": st_label}],
+                    target_kind="company_archive",
+                    target_key=request.status,
+                    actor_user_id=actor_id,
+                    actor_username=actor["username"],
+                    source_channel=source_channel,
+                )
+            payload = {"updated_count": len(updated), "materials": updated}
+        dispatch_webhook_async(notice)
+        return payload
 
     def _append_status_version(self, connection, actor_id, previous, status, *, source_note=None):
         values = {key: previous[key] for key in MaterialWrite.model_fields if key in previous}

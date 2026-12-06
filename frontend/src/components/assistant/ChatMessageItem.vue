@@ -14,6 +14,7 @@ import IntakeDraftCard from './cards/IntakeDraftCard.vue';
 import SearchResultsCard from './cards/SearchResultsCard.vue';
 import TemplateMappingCard from './cards/TemplateMappingCard.vue';
 import WordDownloadCard from './cards/WordDownloadCard.vue';
+import MutationProposalCard from './cards/MutationProposalCard.vue';
 
 const props = defineProps<{
   message: AssistantMessage;
@@ -244,6 +245,12 @@ const assistantAvatar = () => h('span', { class: 'assistant-avatar', 'aria-hidde
               @action="emit('action', $event)"
             />
             <WordDownloadCard v-else-if="card.kind === 'word_download'" :payload="card.payload" />
+            <MutationProposalCard
+              v-else-if="card.kind === 'mutation_proposal'"
+              :card="card"
+              :disabled="disabled"
+              @action="emit('action', $event)"
+            />
             <Alert
               v-else-if="card.kind === 'intake_receipt'"
               type="success"

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { Alert, Button, Spin, Tag } from 'ant-design-vue';
+import { Alert, Button, Drawer, Empty, Input, Space, Spin, Tag } from 'ant-design-vue';
 import antdZhCN from 'ant-design-vue/es/locale/zh_CN';
 import { XProvider } from 'ant-design-x-vue';
+import type { AssistantAction } from '@/api/assistantTypes';
+import { api } from '@/api/client';
 import type { ArchiveSearchMatch } from '@/api/types';
 import CompanyMaterialDetailModal from '@/components/CompanyMaterialDetailModal.vue';
 import CompanyMaterialPreviewModal from '@/components/CompanyMaterialPreviewModal.vue';
@@ -40,6 +42,10 @@ const title = ref('');
 const titleInput = ref<HTMLInputElement | null>(null);
 const pendingRename = ref('');
 const drawer = ref(false);
+const basketOpen = ref(false);
+const basketTitle = ref('');
+const groupCatalogCache = ref<Record<string, { title: string; category: string; count: number }>>({});
+const catalogLoaded = ref(false);
 const dragDepth = ref(0);
 const group = ref<ArchiveSearchMatch | null>(null);
 const materialId = ref<string | null>(null);
@@ -132,9 +138,125 @@ watch(
   },
 );
 
+const CATEGORY_LABELS: Record<string, string> = {
+  business_license: '营业执照',
+  qualification_certificate: '资质证书',
+  personnel_social_security: '人员与社保',
+  performance_contract: '业绩合同',
+  financial_audit: '财务审计',
+  technical_reference: '技术参考',
+  other: '其他资料',
+};
+
+const basketMetaByKey = computed(() => {
+  const map: Record<string, { title: string; category: string; count?: number }> = { ...groupCatalogCache.value };
+  for (const msg of messages.value) {
+    for (const card of msg.cards) {
+      if (card.kind === 'search_results') {
+        for (const item of card.payload.items) {
+          map[item.group_key] = {
+            title: item.title,
+            category: item.category,
+            count: item.materials?.length,
+          };
+        }
+      }
+    }
+  }
+  return map;
+});
+
+const basketItems = computed(() =>
+  selected.value.map((key, index) => {
+    const info = basketMetaByKey.value[key];
+    return {
+      group_key: key,
+      index,
+      title: info?.title || key,
+      categoryLabel: info?.category ? (CATEGORY_LABELS[info.category] || info.category) : '',
+      count: info?.count,
+    };
+  }),
+);
+
+async function ensureCatalogTitles() {
+  if (catalogLoaded.value) return;
+  const missing = selected.value.some((k) => !basketMetaByKey.value[k]);
+  if (!missing) return;
+  try {
+    const rows = await api.listMaterials();
+    const next: Record<string, { title: string; category: string; count: number }> = {};
+    for (const row of rows) {
+      if (!row.group_key) continue;
+      const prev = next[row.group_key];
+      if (prev) {
+        prev.count += 1;
+      } else {
+        next[row.group_key] = {
+          title: row.group_title || row.name || row.group_key,
+          category: row.category,
+          count: 1,
+        };
+      }
+    }
+    groupCatalogCache.value = next;
+    catalogLoaded.value = true;
+  } catch {
+    // Non-fatal: fallback to raw group_key labels.
+  }
+}
+
+function openBasket() {
+  basketOpen.value = true;
+  void ensureCatalogTitles();
+}
+
+async function handleAssistantAction(req: AssistantAction) {
+  await chat.action(req);
+  if (req.action === 'confirm_mutation') {
+    window.dispatchEvent(new Event('company-bid:notifications-refresh'));
+  }
+}
+
+async function moveBasketItem(index: number, delta: -1 | 1) {
+  const nextIndex = index + delta;
+  if (nextIndex < 0 || nextIndex >= selected.value.length) return;
+  const next = [...selected.value];
+  const [moved] = next.splice(index, 1);
+  next.splice(nextIndex, 0, moved);
+  await handleAssistantAction({ action: 'reorder_selection', payload: { group_keys: next } });
+}
+
+async function removeBasketItem(groupKey: string) {
+  await handleAssistantAction({ action: 'toggle_selection', payload: { group_key: groupKey } });
+}
+
+async function clearBasket() {
+  await handleAssistantAction({ action: 'clear_selection', payload: {} });
+}
+
+async function exportBasketWord() {
+  const trimmed = basketTitle.value.trim();
+  await handleAssistantAction({
+    action: 'export_word',
+    payload: { mode: 'default', ...(trimmed ? { title: trimmed } : {}) },
+  });
+  basketOpen.value = false;
+}
+
+async function exportBasketZip() {
+  const trimmed = basketTitle.value.trim();
+  await handleAssistantAction({
+    action: 'export_zip',
+    payload: trimmed ? { title: trimmed } : {},
+  });
+  basketOpen.value = false;
+}
+
 watch(threadId, () => {
   dragDepth.value = 0;
   drawer.value = false;
+  basketOpen.value = false;
   isNearBottom.value = true;
   hasUnreadBelow.value = false;
   closeMaterial();
@@ -299,9 +421,18 @@ function drop(event: DragEvent) {
             <strong v-else class="assistant-topbar-label">档案智能助手</strong>
           </div>
           <div class="assistant-row assistant-topbar-status">
-            <Tag v-if="selected.length" color="volcano" :bordered="false" data-testid="assistant-basket">
-              已选资料 {{ selected.length }} 套
-            </Tag>
+            <button
+              v-if="selected.length"
+              type="button"
+              class="assistant-basket-trigger"
+              data-testid="assistant-basket"
+              title="查看并管理导出工作篮"
+              @click="openBasket"
+            >
+              <Tag color="volcano" :bordered="false" style="margin: 0; cursor: pointer;">
+                已选资料 {{ selected.length }} 套 ▾
+              </Tag>
+            </button>
             <Tag
               :color="waiting || pendingOcr ? 'warning' : running ? 'processing' : detail?.thread.status === 'error' ? 'error' : 'default'"
               :bordered="false"
@@ -346,7 +477,7 @@ function drop(event: DragEvent) {
                 :state="detail.state"
                 :disabled="busy || actionBusy || running || waiting"
                 :answer-disabled="busy || !waiting"
-                @action="chat.action"
+                @action="handleAssistantAction"
                 @answer="chat.answer"
                 @group="selectGroup"
                 @preview="preview = $event"
@@ -396,6 +527,204 @@ function drop(event: DragEvent) {
         @close="preview = null"
         @detail="openMaterialFromPreview"
       />
+
+      <Drawer
+        v-model:open="basketOpen"
+        title="导出工作篮"
+        :width="430"
+        placement="right"
+        data-testid="assistant-basket-drawer"
+      >
+        <template #extra>
+          <Button
+            v-if="selected.length"
+            type="link"
+            size="small"
+            danger
+            :disabled="busy || actionBusy || running || waiting"
+            @click="clearBasket"
+          >
+            清空
+          </Button>
+        </template>
+
+        <div v-if="!basketItems.length" style="padding: 36px 0;">
+          <Empty description="当前工作篮为空，可在检索结果卡片中勾选套包，或让助手帮你加入工作篮。" />
+        </div>
+        <div v-else class="basket-drawer-body">
+          <div class="basket-title-box">
+            <label class="basket-title-label" for="basket-export-title">导出文件标题（选填）</label>
+            <Input
+              id="basket-export-title"
+              v-model:value="basketTitle"
+              placeholder="默认：公司档案摘录 / 公司档案原件打包"
+              :maxlength="120"
+              allow-clear
+            />
+          </div>
+
+          <p class="basket-hint">共 {{ basketItems.length }} 套，按以下顺序导出 Word 摘录或原件 ZIP（含缺件说明清单）。</p>
+
+          <ul class="basket-list">
+            <li v-for="item in basketItems" :key="item.group_key" class="basket-row">
+              <span class="basket-seq">{{ String(item.index + 1).padStart(2, '0') }}</span>
+              <div class="basket-row-main">
+                <div class="basket-row-title" :title="item.title">{{ item.title }}</div>
+                <Space :size="4" wrap class="basket-row-meta">
+                  <Tag v-if="item.categoryLabel" :bordered="false" style="margin: 0; font-size: 11px;">
+                    {{ item.categoryLabel }}
+                  </Tag>
+                  <span v-if="item.count">{{ item.count }} 件原件</span>
+                </Space>
+              </div>
+              <div class="basket-row-ops">
+                <Button
+                  type="text"
+                  size="small"
+                  title="上移"
+                  aria-label="上移"
+                  :disabled="item.index === 0 || busy || actionBusy || running || waiting"
+                  @click="moveBasketItem(item.index, -1)"
+                >
+                  <template #icon><Icon name="arrow-up" :size="13" /></template>
+                </Button>
+                <Button
+                  type="text"
+                  size="small"
+                  title="下移"
+                  aria-label="下移"
+                  :disabled="item.index === basketItems.length - 1 || busy || actionBusy || running || waiting"
+                  @click="moveBasketItem(item.index, 1)"
+                >
+                  <template #icon><Icon name="arrow-down" :size="13" /></template>
+                </Button>
+                <Button
+                  type="text"
+                  size="small"
+                  danger
+                  title="移出工作篮"
+                  aria-label="移出工作篮"
+                  :disabled="busy || actionBusy || running || waiting"
+                  @click="removeBasketItem(item.group_key)"
+                >
+                  <template #icon><Icon name="x" :size="13" /></template>
+                </Button>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <template v-if="basketItems.length" #footer>
+          <div class="basket-drawer-footer">
+            <Button
+              :disabled="busy || actionBusy || running || waiting"
+              :loading="actionBusy"
+              @click="exportBasketWord"
+            >
+              <template #icon><Icon name="file" :size="14" /></template>
+              导出 Word 摘录
+            </Button>
+            <Button
+              type="primary"
+              :disabled="busy || actionBusy || running || waiting"
+              :loading="actionBusy"
+              data-testid="basket-export-zip-btn"
+              @click="exportBasketZip"
+            >
+              <template #icon><Icon name="package" :size="14" /></template>
+              打包原件 ZIP
+            </Button>
+          </div>
+        </template>
+      </Drawer>
     </section>
   </XProvider>
 </template>
+
+<style scoped>
+.assistant-basket-trigger {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+}
+.assistant-basket-trigger:hover {
+  opacity: 0.88;
+}
+.basket-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.basket-title-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.basket-title-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-secondary, #544b42);
+}
+.basket-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-muted, #7a7066);
+}
+.basket-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.basket-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline, #e6ded3);
+  background: #fffdf9;
+}
+.basket-seq {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #9e3d1d;
+  background: #f9ede7;
+  padding: 2px 6px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+.basket-row-main {
+  flex: 1;
+  min-width: 0;
+}
+.basket-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-primary, #1f1b16);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.basket-row-meta {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--ink-muted, #7a7066);
+}
+.basket-row-ops {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.basket-drawer-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+</style>

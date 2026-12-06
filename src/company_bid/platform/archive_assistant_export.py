@@ -107,6 +107,8 @@ class SearchPlan(_Body):
     min_amount_wan: float | None = Field(None, ge=0, allow_inf_nan=False)
     min_title: Literal["初级", "中级", "高级", "正高"] | None = None
     min_cp_level: Literal["CP1", "CP2", "CP3", "CP4"] | None = None
+    registered_major: Keyword | None = None
+    project_manager_name: Keyword | None = None
     employment_status: EmploymentStatus | None = None
     dispatch_status: DispatchStatus | None = None
     filter_mode: FilterMode = "include_unknown"
@@ -409,7 +411,9 @@ def _matched_packages(packages, index, plan):
     person_flags = {"has_social_security": "require_social_security", "has_labor_contract": "require_labor_contract"}
     has_year = plan.year_from is not None or plan.year_to is not None
     wants_personnel = any(value is not None for value in (plan.employment_status, plan.dispatch_status,
-                                                           plan.min_title, plan.min_cp_level)) or plan.dispatch_filter == "available_only"
+                                                           plan.min_title, plan.min_cp_level,
+                                                           plan.registered_major)) or plan.dispatch_filter == "available_only"
+    wants_performance = plan.min_amount_wan is not None or plan.project_manager_name is not None
     by_id = {package.group_id: package for package in packages.values()}
     counts = {"confirmed_total": 0, "needs_verification_total": 0, "excluded_count": 0}
     results = []
@@ -423,7 +427,7 @@ def _matched_packages(packages, index, plan):
             **base, min_year=plan.year_from, max_year=plan.year_to, min_amount_wan=plan.min_amount_wan,
             limit=len(index.performances), **{arg: flag in flags for flag, arg in perf_flags.items()},
         ))
-    if requested("personnel_social_security") and not (flags & perf_flags.keys() or has_year or plan.min_amount_wan is not None):
+    if requested("personnel_social_security") and not (flags & perf_flags.keys() or has_year or wants_performance):
         results.append(index.search_personnel(
             **base, min_title=plan.min_title, min_cp_level=plan.min_cp_level, employment_status=plan.employment_status,
             dispatch_status=plan.dispatch_status, dispatch_filter=plan.dispatch_filter, include_resigned=plan.include_resigned,
@@ -436,7 +440,7 @@ def _matched_packages(packages, index, plan):
             counts[key] += result[key]
         matches.extend((by_id[card["group_id"]], card, order) for order, card in enumerate(result["items"]))
 
-    if not (flags or wants_personnel or plan.min_amount_wan is not None):
+    if not (flags or wants_personnel or wants_performance):
         general = [package for package in packages.values() if requested(package.category)
                    and package.category not in {"performance_contract", "personnel_social_security"}]
         texts = [" ".join([package.title, *(row["name"] for row in package.materials),
@@ -451,6 +455,46 @@ def _matched_packages(packages, index, plan):
                 continue
             matches.append((package, {"match_tier": "confirmed", "unverified_conditions": [], "relevance": scores.get(pos, 0)}, 0))
             counts["confirmed_total"] += 1
+
+    def _norm_text(raw):
+        return unicodedata.normalize("NFKC", str(raw or "")).casefold()
+
+    def _package_contains(package, fact_keys, needle):
+        parts = [package.title]
+        for key in fact_keys:
+            if package.facts.get(key):
+                parts.append(str(package.facts[key]))
+        for row in package.materials:
+            parts.append(str(row.get("name") or ""))
+            sf = row.get("structured_facts") or {}
+            for key in fact_keys:
+                val = sf.get(key)
+                if val:
+                    parts.append(" ".join(str(x) for x in val) if isinstance(val, list) else str(val))
+        return needle in _norm_text(" ".join(parts))
+
+    if plan.registered_major is not None or plan.project_manager_name is not None:
+        major_needle = _norm_text(plan.registered_major) if plan.registered_major else None
+        pm_needle = _norm_text(plan.project_manager_name) if plan.project_manager_name else None
+        kept = []
+        for entry in matches:
+            package, match, _order = entry
+            ok = True
+            if major_needle and not _package_contains(
+                package, ("registered_major", "certificate_name", "certificate", "role_title", "scope_summary"), major_needle
+            ):
+                ok = False
+            if pm_needle and not _package_contains(
+                package, ("project_manager_name", "person_name", "remarks"), pm_needle
+            ):
+                ok = False
+            if ok:
+                kept.append(entry)
+            else:
+                tier_key = "confirmed_total" if match.get("match_tier") == "confirmed" else "needs_verification_total"
+                counts[tier_key] = max(0, counts[tier_key] - 1)
+                counts["excluded_count"] += 1
+        matches = kept
 
     def rank(entry):
         package, match, order = entry
@@ -478,6 +522,10 @@ def _match_result(package, plan, match=None):
             reasons.append("档案标注年份符合筛选")
         if plan.require_flags:
             reasons.append("档案标注有所选凭证")
+        if plan.registered_major:
+            reasons.append(f"专业命中“{plan.registered_major}”")
+        if plan.project_manager_name:
+            reasons.append(f"项目经理命中“{plan.project_manager_name}”")
     return {
         "group_id": package.group_id, "group_key": package.group_key, "category": package.category, "title": package.title,
         "match_reason": "、".join(reasons) if reasons else "档案分类命中",

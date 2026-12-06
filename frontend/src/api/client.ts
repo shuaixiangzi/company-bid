@@ -26,6 +26,7 @@ import type {
   RunPipeline,
   RunSummary,
   SemiFinishedBackend,
+  TeamNotificationsResponse,
   TenderEmbeddedFile,
   TenderEmbeddedSelection,
   TenderPageComposition,
@@ -377,6 +378,20 @@ export const api = {
   },
   assistantAction(id: string, action: AssistantAction): Promise<AssistantDetail> {
     return request(`${assistantThread(id)}/actions`, { method: 'POST', body: JSON.stringify(action) });
+  },
+
+  listNotifications(params?: { limit?: number; unread_only?: boolean }): Promise<TeamNotificationsResponse> {
+    const query = new URLSearchParams();
+    if (params?.limit) query.set('limit', String(params.limit));
+    if (params?.unread_only) query.set('unread_only', 'true');
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return request<TeamNotificationsResponse>(`/notifications${suffix}`);
+  },
+  markNotificationsRead(payload: { notification_ids?: string[]; all?: boolean }): Promise<{ unread_count: number }> {
+    return request<{ unread_count: number }>('/notifications/read', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
   assistantCancel(id: string): Promise<AssistantDetail> {
     return request(`${assistantThread(id)}/cancel`, { method: 'POST' });

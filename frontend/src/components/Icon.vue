@@ -24,6 +24,10 @@ defineProps<{
     | 'attachment'
     | 'chevron-left'
     | 'chevron-right'
+    | 'arrow-up'
+    | 'arrow-down'
+    | 'bell'
+    | 'package'
     | 'stop'
     | 'x';
   size?: number;
@@ -131,6 +135,24 @@ defineProps<{
     </template>
     <template v-else-if="name === 'chevron-right'">
       <polyline points="9 18 15 12 9 6" />
+    </template>
+    <template v-else-if="name === 'arrow-up'">
+      <line x1="12" y1="19" x2="12" y2="5" />
+      <polyline points="5 12 12 5 19 12" />
+    </template>
+    <template v-else-if="name === 'arrow-down'">
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <polyline points="19 12 12 19 5 12" />
+    </template>
+    <template v-else-if="name === 'bell'">
+      <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+      <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+    </template>
+    <template v-else-if="name === 'package'">
+      <path d="M16.5 9.4 7.55 4.24" />
+      <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+      <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+      <line x1="12" y1="22.08" x2="12" y2="12" />
     </template>
     <template v-else-if="name === 'stop'">
       <rect x="6" y="6" width="12" height="12" rx="2" />

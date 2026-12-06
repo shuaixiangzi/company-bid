@@ -1,27 +1,47 @@
 """Account-bound archive tools. Only the authenticated HTTP surface issues approvals."""
 
+import calendar
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from functools import partial
 from hashlib import sha256
 import os
+from pathlib import Path
+import re
 from urllib.parse import unquote
 from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from pydantic import ValidationError
 
+from ..archive_personnel import PERSONNEL_FIELDS, personnel_fields
 from . import archive_assistant_chat_intake as intake
 from .archive_assistant_export import (ExportRequest, SearchPlan, _catalog, _download, _inspect_template,
                                       _match_result, _matched_packages, _selection)
 from .archive_assistant_provider import ArchiveAssistantError
-from .archive_assistant_tool_schema import TOOLS, Mapping, Selection, Word
+from .archive_assistant_tool_schema import TOOLS, ExportZip, Mapping, Selection, Word
 from .archive_assistant_word import FIELD_LABELS
 from .archive_index import company_archive_summary
-from .library_m3 import _COMPANY_TIMEZONE
+from .db import Conflict, NotFound
+from .library_m3 import (BatchMaterialStatusItem, BatchMaterialStatusRequest, CORE_PROFILE_KEYS,
+                         MaterialGroupRenameRequest, MaterialPatch, PROFILE_LABELS,
+                         PersonnelGroupStatusRequest, ProfileWrite, STRUCTURED_FACT_LABELS,
+                         _COMPANY_TIMEZONE, _SENSITIVE_FACT_KEYS, _STATUS_LABELS_ZH, _fmt_fact_val)
+from .uploads import CHUNK_BYTES, safe_filename
 
 
 _MAX_TOOL_QUOTE_PAGES = 60
+_MAX_PENDING_MUTATIONS = 30
+_CAT_LABELS_ZH = {
+    "business_license": "营业执照",
+    "qualification_certificate": "资质证书",
+    "personnel_social_security": "人员与社保",
+    "performance_contract": "业绩合同与验收",
+    "financial_audit": "财务审计",
+    "technical_reference": "技术参考",
+    "other": "其他资料",
+}
 
 
 @dataclass
@@ -168,11 +188,494 @@ def _detail(ctx, keys):
     return {"items": results}
 
 
+def _parse_available_date(raw: str | None) -> date | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d{4}-\d{2}", text):
+        try:
+            year, month = int(text[:4]), int(text[5:7])
+            return date(year, month, calendar.monthrange(year, month)[1])
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_optional_iso_date(raw: str | None, field_label: str) -> date | None:
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        intake.fail("invalid_date", f"{field_label}格式无效，请使用 YYYY-MM-DD。", 422)
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        intake.fail("invalid_date", f"{field_label}日期不存在：{text}。", 422)
+
+
+def _display_val(value) -> str:
+    if value is None or value == "":
+        return "（空）"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "、".join(str(item) for item in value) if value else "（空）"
+    return str(value)
+
+
+def _safe_zip_segment(raw: str | None, *, fallback: str, limit: int = 60) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', "_", str(raw or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        cleaned = fallback
+    return cleaned[:limit].rstrip(" .") or fallback
+
+
+def _get_profile(ctx):
+    profile = ctx.library.profile(ctx.user)
+    fields = dict(profile.get("fields") or {})
+    missing_core = [key for key in CORE_PROFILE_KEYS if not fields.get(key)]
+    return {
+        "revision": profile.get("revision", 0),
+        "fields": fields,
+        "field_labels": PROFILE_LABELS,
+        "missing_core_keys": missing_core,
+        "missing_core_labels": [PROFILE_LABELS.get(key, key) for key in missing_core],
+    }
+
+
+def _save_proposal(ctx, proposal: dict, card_payload: dict) -> dict:
+    proposal.setdefault("status", "pending")
+    pending = ctx.state.setdefault("pending_mutations", {})
+    pending[proposal["proposal_id"]] = proposal
+    while len(pending) > _MAX_PENDING_MUTATIONS:
+        oldest = next((k for k, v in pending.items() if v.get("status") != "pending"), next(iter(pending)))
+        pending.pop(oldest, None)
+    ctx.card("mutation_proposal", card_payload, "mutation-" + proposal["proposal_id"], False)
+    return {
+        **card_payload,
+        "pending_confirmation": True,
+        "instruction": "仅已生成待确认变更卡，尚未写入档案库；请提示用户核对旧值与新值并点击卡片上的「确认执行」。",
+    }
+
+
+def _propose_personnel_status(ctx, args):
+    keys = [item.group_key for item in args.items]
+    if len(set(keys)) != len(keys):
+        intake.fail("duplicate_personnel_group", "同一次人员状态变更中不能重复指定同一套包。", 422)
+    rows = ctx.library.materials(ctx.user)
+    by_group: dict[str, list[dict]] = {}
+    for row in rows:
+        if row.get("category") == "personnel_social_security" and row.get("group_key"):
+            by_group.setdefault(row["group_key"], []).append(row)
+    planned = []
+    diffs = []
+    has_resigned = False
+    for item in args.items:
+        peers = by_group.get(item.group_key)
+        if not peers:
+            intake.fail("personnel_group_not_found", f"未找到人员档案套包（{item.group_key}），请先检索确认。", 404)
+        sample = sorted(peers, key=lambda r: (r.get("status") != "active", r.get("material_id", "")))[0]
+        current = personnel_fields([r.get("structured_facts") or {} for r in peers])
+        label = sample.get("group_title") or current.get("person_name") or item.group_key
+        emp = item.employment_status if item.employment_status is not None else (current.get("employment_status") or "unknown")
+        disp = item.dispatch_status if item.dispatch_status is not None else (current.get("dispatch_status") or "unknown")
+        if item.current_project is not None:
+            proj = item.current_project.strip() or None
+        else:
+            proj = current.get("current_project")
+        if item.available_after is not None:
+            avail = item.available_after.strip() or None
+        else:
+            avail = current.get("available_after")
+        try:
+            req = PersonnelGroupStatusRequest(
+                employment_status=emp,
+                dispatch_status=disp,
+                current_project=proj,
+                available_after=avail,
+                source_note=args.source_note,
+            )
+        except ValidationError as exc:
+            raise ArchiveAssistantError(422, "invalid_personnel_status", f"{label} 的状态参数无效，请核对日期与选项。") from exc
+        next_vals = {k: getattr(req, k) for k in PERSONNEL_FIELDS}
+        item_diffs = []
+        for field_key in PERSONNEL_FIELDS:
+            before_str = _display_val(_fmt_fact_val(field_key, current.get(field_key)))
+            after_str = _display_val(_fmt_fact_val(field_key, next_vals.get(field_key)))
+            if before_str != after_str:
+                item_diffs.append({
+                    "target": label,
+                    "field": STRUCTURED_FACT_LABELS.get(field_key, field_key),
+                    "before": before_str,
+                    "after": after_str,
+                })
+        if item_diffs or args.source_note:
+            if next_vals.get("employment_status") == "resigned" and current.get("employment_status") != "resigned":
+                has_resigned = True
+            planned.append({
+                "group_key": item.group_key,
+                "label": label,
+                "total_count": len(peers),
+                "request": req.model_dump(mode="json"),
+            })
+            diffs.extend(item_diffs)
+    if not diffs:
+        intake.fail("mutation_no_change", "所提人员状态与当前档案一致，无需修改。", 422)
+    pid = uuid4().hex
+    labels = [entry["label"] for entry in planned]
+    title = (f"变更人员状态：{labels[0]}" if len(labels) == 1
+             else f"批量变更 {len(labels)} 位人员状态")
+    summary = (f"涉及：{'、'.join(labels[:4])}{' 等' if len(labels) > 4 else ''}；"
+               f"将同步整套 {sum(e['total_count'] for e in planned)} 件资料。")
+    card_payload = {
+        "proposal_id": pid,
+        "kind": "personnel_status",
+        "title": title,
+        "summary": summary,
+        "severity": "high" if has_resigned else "warning",
+        "target_count": len(planned),
+        "diffs": diffs,
+        "source_note": args.source_note,
+        "status": "pending",
+    }
+    return _save_proposal(ctx, {
+        "proposal_id": pid,
+        "kind": "personnel_status",
+        "status": "pending",
+        "items": planned,
+        "card": card_payload,
+    }, card_payload)
+
+
+def _propose_group_action(ctx, args):
+    rows = ctx.library.materials(ctx.user)
+    peers = [
+        r for r in rows
+        if r.get("group_key") == args.group_key and (not args.category or r.get("category") == args.category)
+    ]
+    if not peers:
+        intake.fail("archive_group_not_found", f"未找到套包（{args.group_key}），请先检索确认。", 404)
+    old_title = peers[0].get("group_title") or args.group_key
+    pid = uuid4().hex
+    if args.operation == "rename":
+        if not args.group_title:
+            intake.fail("group_title_required", "重命名套包必须提供新的 group_title。", 422)
+        if old_title == args.group_title:
+            intake.fail("mutation_no_change", "新套包名称与当前一致，无需修改。", 422)
+        req = MaterialGroupRenameRequest(group_title=args.group_title, category=args.category, source_note=args.source_note)
+        card_payload = {
+            "proposal_id": pid,
+            "kind": "group_action",
+            "title": f"重命名套包：{old_title}",
+            "summary": f"将同步更新整套 {len(peers)} 件资料的套包名称。",
+            "severity": "info",
+            "target_count": len(peers),
+            "diffs": [{"target": old_title, "field": "套包名称", "before": old_title, "after": args.group_title}],
+            "source_note": args.source_note,
+            "status": "pending",
+        }
+        return _save_proposal(ctx, {
+            "proposal_id": pid,
+            "kind": "group_action",
+            "operation": "rename",
+            "group_key": args.group_key,
+            "request": req.model_dump(mode="json"),
+            "card": card_payload,
+        }, card_payload)
+
+    target_status = "active" if args.operation == "activate" else "inactive"
+    to_change = [r for r in peers if r.get("status") != target_status]
+    if not to_change:
+        st_zh = _STATUS_LABELS_ZH.get(target_status, target_status)
+        intake.fail("mutation_no_change", f"套包「{old_title}」内全部 {len(peers)} 件资料均已为{st_zh}状态。", 422)
+    req = BatchMaterialStatusRequest(
+        items=[BatchMaterialStatusItem(material_id=r["material_id"], expected_version=r["version"]) for r in to_change],
+        status=target_status,
+        source_note=args.source_note,
+    )
+    action_zh = "启用" if target_status == "active" else "停用"
+    diffs = [
+        {
+            "target": r["name"],
+            "field": "启用状态",
+            "before": _STATUS_LABELS_ZH.get(r["status"], r["status"]),
+            "after": _STATUS_LABELS_ZH.get(target_status, target_status),
+        }
+        for r in to_change[:20]
+    ]
+    if len(to_change) > 20:
+        diffs.append({"target": f"其余 {len(to_change) - 20} 件", "field": "启用状态", "before": "原状态",
+                      "after": _STATUS_LABELS_ZH.get(target_status, target_status)})
+    card_payload = {
+        "proposal_id": pid,
+        "kind": "group_action",
+        "title": f"{action_zh}套包：{old_title}",
+        "summary": f"将{action_zh}该套包内 {len(to_change)}/{len(peers)} 件资料（生成新版本，历史原件保留）。",
+        "severity": "warning" if target_status == "inactive" else "info",
+        "target_count": len(to_change),
+        "diffs": diffs,
+        "source_note": args.source_note,
+        "status": "pending",
+    }
+    return _save_proposal(ctx, {
+        "proposal_id": pid,
+        "kind": "group_action",
+        "operation": args.operation,
+        "group_key": args.group_key,
+        "request": req.model_dump(mode="json"),
+        "card": card_payload,
+    }, card_payload)
+
+
+def _propose_material_edit(ctx, args):
+    try:
+        row = ctx.library.material(ctx.user, args.material_id)
+    except NotFound:
+        intake.fail("material_not_found", f"未找到资料（{args.material_id}）。", 404)
+    patch_data: dict = {"expected_version": row["version"]}
+    diffs = []
+    sensitive = False
+    resigned_hit = False
+    if args.name is not None and args.name != row["name"]:
+        patch_data["name"] = args.name
+        diffs.append({"field": "资料名称", "before": _display_val(row["name"]), "after": args.name})
+    if args.status is not None and args.status != row["status"]:
+        patch_data["status"] = args.status
+        diffs.append({
+            "field": "启用状态",
+            "before": _STATUS_LABELS_ZH.get(row["status"], row["status"]),
+            "after": _STATUS_LABELS_ZH.get(args.status, args.status),
+        })
+        if args.status == "inactive":
+            sensitive = True
+    prev_from = row.get("valid_from")
+    prev_through = row.get("valid_through")
+    if isinstance(prev_from, str):
+        prev_from = date.fromisoformat(prev_from)
+    if isinstance(prev_through, str):
+        prev_through = date.fromisoformat(prev_through)
+    next_from = prev_from
+    next_through = prev_through
+    if args.valid_from is not None:
+        next_from = _parse_optional_iso_date(args.valid_from, "有效期起")
+        if next_from != prev_from:
+            patch_data["valid_from"] = next_from.isoformat() if next_from else None
+            diffs.append({"field": "有效期起", "before": _display_val(prev_from), "after": _display_val(next_from)})
+    if args.valid_through is not None:
+        next_through = _parse_optional_iso_date(args.valid_through, "有效期至")
+        if next_through != prev_through:
+            patch_data["valid_through"] = next_through.isoformat() if next_through else None
+            diffs.append({"field": "有效期至", "before": _display_val(prev_through), "after": _display_val(next_through)})
+            sensitive = True
+    if next_from and next_through and next_from > next_through:
+        intake.fail("invalid_validity_period", "有效期起不能晚于有效期至。", 422)
+    if args.structured_facts is not None:
+        unknown = set(args.structured_facts) - set(STRUCTURED_FACT_LABELS)
+        if unknown:
+            intake.fail("unsupported_fact_key", f"不支持的结构化字段：{', '.join(sorted(unknown))}。", 422)
+        old_facts = dict(row.get("structured_facts") or {})
+        merged = dict(old_facts)
+        for fk, fv in args.structured_facts.items():
+            if fv is None or (isinstance(fv, str) and not fv.strip()):
+                merged.pop(fk, None)
+            else:
+                merged[fk] = fv
+        try:
+            validated = MaterialPatch.model_validate({"expected_version": row["version"], "structured_facts": merged})
+        except ValidationError as exc:
+            raise ArchiveAssistantError(422, "invalid_structured_facts", "结构化字段取值不符合规范，请检查格式与长度。") from exc
+        cleaned = validated.structured_facts or {}
+        fact_changed = False
+        for fk in sorted(set(old_facts) | set(cleaned)):
+            if old_facts.get(fk) != cleaned.get(fk):
+                fact_changed = True
+                diffs.append({
+                    "field": STRUCTURED_FACT_LABELS.get(fk, fk),
+                    "before": _display_val(_fmt_fact_val(fk, old_facts.get(fk))),
+                    "after": _display_val(_fmt_fact_val(fk, cleaned.get(fk))),
+                })
+                if fk in _SENSITIVE_FACT_KEYS:
+                    sensitive = True
+                if fk == "employment_status" and cleaned.get(fk) == "resigned" and old_facts.get(fk) != "resigned":
+                    resigned_hit = True
+        if fact_changed:
+            patch_data["structured_facts"] = cleaned
+    if args.source_note is not None:
+        patch_data["source_note"] = args.source_note
+    if not diffs:
+        intake.fail("mutation_no_change", "所提资料字段与当前版本一致，无需修改。", 422)
+    try:
+        MaterialPatch.model_validate(patch_data)
+    except ValidationError as exc:
+        raise ArchiveAssistantError(422, "invalid_material_patch", "资料修改参数无效。") from exc
+    pid = uuid4().hex
+    severity = "high" if resigned_hit else ("warning" if sensitive else "info")
+    card_payload = {
+        "proposal_id": pid,
+        "kind": "material_edit",
+        "title": f"修改资料：{row['name']}（当前 v{row['version']}）",
+        "summary": f"所属套包：{row.get('group_title') or '独立单件'}；共 {len(diffs)} 处字段变更，确认后生成 v{row['version'] + 1}。",
+        "severity": severity,
+        "target_count": 1,
+        "diffs": diffs,
+        "source_note": args.source_note,
+        "status": "pending",
+    }
+    return _save_proposal(ctx, {
+        "proposal_id": pid,
+        "kind": "material_edit",
+        "material_id": args.material_id,
+        "patch": patch_data,
+        "card": card_payload,
+    }, card_payload)
+
+
+def _propose_profile_update(ctx, args):
+    unknown = set(args.fields) - set(PROFILE_LABELS)
+    if unknown:
+        intake.fail("unsupported_profile_field", f"不支持的公司基础档案字段：{', '.join(sorted(unknown))}。", 422)
+    profile = ctx.library.profile(ctx.user)
+    prev_fields = dict(profile.get("fields") or {})
+    prev_sources = dict(profile.get("sources") or {})
+    next_fields = {**prev_fields, **args.fields}
+    next_sources = {key: prev_sources.get(key, args.source_note) for key in next_fields}
+    for key in args.fields:
+        next_sources[key] = args.source_note
+    diffs = [
+        {
+            "field": PROFILE_LABELS.get(key, key),
+            "before": _display_val(prev_fields.get(key)),
+            "after": _display_val(args.fields[key]),
+        }
+        for key in sorted(args.fields)
+        if prev_fields.get(key) != args.fields[key]
+    ]
+    if not diffs:
+        intake.fail("mutation_no_change", "所提公司基础档案字段与当前版本一致，无需修改。", 422)
+    revision = profile.get("revision", 0)
+    try:
+        req = ProfileWrite(
+            expected_revision=revision,
+            fields=next_fields,
+            sources=next_sources,
+            source_note=args.source_note,
+        )
+    except ValidationError as exc:
+        raise ArchiveAssistantError(422, "invalid_profile_update", "公司基础档案修改参数无效。") from exc
+    pid = uuid4().hex
+    card_payload = {
+        "proposal_id": pid,
+        "kind": "profile_update",
+        "title": f"修改公司基础档案（v{revision} → v{revision + 1}）",
+        "summary": f"高敏感变更：共修改 {len(diffs)} 项公司核心信息，确认后立即向全员推送变更通知。",
+        "severity": "high",
+        "target_count": len(diffs),
+        "diffs": diffs,
+        "source_note": args.source_note,
+        "status": "pending",
+    }
+    return _save_proposal(ctx, {
+        "proposal_id": pid,
+        "kind": "profile_update",
+        "request": req.model_dump(mode="json"),
+        "card": card_payload,
+    }, card_payload)
+
+
+def _lookup_proposal(ctx, payload, *, card_id):
+    pid = payload.get("proposal_id")
+    if not pid and isinstance(card_id, str) and card_id.startswith("mutation-"):
+        pid = card_id[len("mutation-"):]
+    if not isinstance(pid, str) or not pid:
+        intake.fail("proposal_required", "缺少待确认的变更编号。", 422)
+    pending = ctx.state.get("pending_mutations") or {}
+    proposal = pending.get(pid)
+    if not proposal:
+        intake.fail("mutation_not_found", "该变更提案已过期或不存在，请重新发起。", 404)
+    if proposal.get("status") != "pending":
+        intake.fail("mutation_already_resolved", "该变更提案已处理，不能重复执行。", 409)
+    return pid, proposal
+
+
+def _cancel_mutation(ctx, payload, *, card_id):
+    pid, proposal = _lookup_proposal(ctx, payload, card_id=card_id)
+    proposal["status"] = "cancelled"
+    receipt = "已取消本次变更，公司档案未改动。"
+    card = {**proposal["card"], "status": "cancelled", "receipt": receipt}
+    proposal["card"] = card
+    ctx.card("mutation_proposal", card, "mutation-" + pid, True)
+    return {"proposal_id": pid, "status": "cancelled", "receipt": receipt}
+
+
+def _confirm_mutation(ctx, payload, *, card_id):
+    pid, proposal = _lookup_proposal(ctx, payload, card_id=card_id)
+    require_admin = getattr(ctx.library, "require_admin", None)
+    if callable(require_admin):
+        try:
+            require_admin(ctx.user)
+        except NotFound as exc:
+            raise ArchiveAssistantError(403, "assistant_admin_required", "仅管理员账号可修改公司公共档案。") from exc
+    kind = proposal["kind"]
+    try:
+        if kind == "personnel_status":
+            total_updated = 0
+            for item in proposal["items"]:
+                req = PersonnelGroupStatusRequest.model_validate(item["request"])
+                res = ctx.library.update_personnel_group_status(ctx.user, item["group_key"], req, source_channel="assistant")
+                total_updated += int((res or {}).get("updated_count", item.get("total_count", 0)))
+            receipt = f"已更新 {len(proposal['items'])} 位人员状态（同步 {total_updated} 件资料），并已推送团队通知。"
+        elif kind == "group_action":
+            op = proposal["operation"]
+            if op == "rename":
+                req = MaterialGroupRenameRequest.model_validate(proposal["request"])
+                res = ctx.library.rename_material_group(ctx.user, proposal["group_key"], req, source_channel="assistant")
+                receipt = f"已重命名套包为「{req.group_title}」（更新 {res.get('updated_count', 0)} 件资料），并已推送团队通知。"
+            else:
+                req = BatchMaterialStatusRequest.model_validate(proposal["request"])
+                res = ctx.library.batch_update_status(ctx.user, req, source_channel="assistant")
+                verb = "启用" if op == "activate" else "停用"
+                receipt = f"已{verb}套包内 {res.get('updated_count', len(req.items))} 件资料，并已推送团队通知。"
+        elif kind == "material_edit":
+            patch = MaterialPatch.model_validate(proposal["patch"])
+            res = ctx.library.edit_material(ctx.user, proposal["material_id"], patch, source_channel="assistant")
+            ver = (res or {}).get("version")
+            receipt = f"已保存资料修改{f'（新版本 v{ver}）' if ver else ''}，并已推送团队通知。"
+        elif kind == "profile_update":
+            req = ProfileWrite.model_validate(proposal["request"])
+            res = ctx.library.put_profile(ctx.user, req, source_channel="assistant")
+            rev = (res or {}).get("revision")
+            receipt = f"已更新公司基础档案{f'（v{rev}）' if rev else ''}，并已向全员推送高敏感变更通知。"
+        else:
+            intake.fail("unknown_mutation_kind", "不支持的变更类型。", 422)
+    except Conflict as exc:
+        raise ArchiveAssistantError(409, "archive_conflict", "目标资料在确认前已被他人修改，请重新生成确认卡。") from exc
+    except NotFound as exc:
+        raise ArchiveAssistantError(404, "archive_target_not_found", "目标档案记录已不存在，请刷新后重试。") from exc
+    proposal["status"] = "applied"
+    card = {**proposal["card"], "status": "applied", "receipt": receipt, "notified_team": True}
+    proposal["card"] = card
+    ctx.card("mutation_proposal", card, "mutation-" + pid, True)
+    return {"proposal_id": pid, "status": "applied", "receipt": receipt, "notified_team": True}
+
+
 def _audit(ctx, args):
     packages, _ = _catalog(ctx.library, ctx.user)
     today = datetime.now(_COMPANY_TIMEZONE).date()
-    flags = {"contract_stamp": ("has_contract_stamp", "合同签章"), "invoice": ("has_invoice", "发票"),
-             "acceptance": ("has_acceptance", "验收"), "social_security": ("has_social_security", "社保")}
+    flags = {
+        "contract_stamp": ("has_contract_stamp", "合同签章"),
+        "invoice": ("has_invoice", "发票"),
+        "acceptance": ("has_acceptance", "验收"),
+        "social_security": ("has_social_security", "社保"),
+        "labor_contract": ("has_labor_contract", "劳动合同"),
+    }
     items = []
     for p in packages.values():
         if args.category and p.category != args.category:
@@ -187,6 +690,20 @@ def _audit(ctx, args):
                     days = (row["valid_through"] - today).days
                     if days <= args.within_days:
                         issues.append((0 if days < 0 else 1, f"{row['name']}有效期至 {row['valid_through']}"))
+        if (not args.risks or "dispatch" in args.risks) and p.category == "personnel_social_security":
+            p_status = personnel_fields([row.get("structured_facts") or {} for row in p.materials])
+            if p_status.get("employment_status") != "resigned" and p_status.get("dispatch_status") == "assigned":
+                avail = p_status.get("available_after")
+                proj = p_status.get("current_project")
+                avail_date = _parse_available_date(avail)
+                if avail_date is not None and avail_date < today:
+                    issues.append((1, f"在建占用已过预计释放日期 {avail}，请核对是否可改为可拟派"))
+                if not proj and not avail:
+                    issues.append((2, "已标记在建占用，但未填写当前项目与预计释放日期"))
+                elif not proj:
+                    issues.append((2, "已标记在建占用，但未填写当前项目名称"))
+                elif not avail:
+                    issues.append((2, "已标记在建占用，但未填写预计释放日期"))
         if issues:
             items.append({"priority": min(i for i, _ in issues), "group_key": p.group_key, "title": p.title,
                           "issues": [s for _, s in sorted(issues)]})
@@ -272,6 +789,83 @@ def _word(ctx, args):
                     "download_url": f"/company/assistant/chat/exports/{eid}/download"})
 
 
+def _export_zip(ctx, title: str | None = None):
+    if not ctx.keys():
+        intake.fail("selection_required", "请先选择需要打包的套包。")
+    packages, _ = _catalog(ctx.library, ctx.user)
+    selected = _selection(packages, ctx.keys())
+    display_title = (title or "公司档案原件打包").strip() or "公司档案原件打包"
+    stem = re.sub(r"\.zip$", "", safe_filename(display_title), flags=re.IGNORECASE).strip(" .") or "公司档案原件打包"
+    filename = f"{stem[:120]}.zip"
+    eid = uuid4().hex
+    key = f"assistant-chat/{ctx.user}/{ctx.thread}/exports/{eid}.zip"
+    path = ctx.library.store.resolve(key)
+    path.parent.mkdir(exist_ok=True, parents=True)
+    today_str = datetime.now(_COMPANY_TIMEZONE).strftime("%Y-%m-%d %H:%M")
+    manifest_lines = [
+        f"标题：{display_title}",
+        f"导出时间：{today_str}",
+        f"套包数量：{len(selected)} 套",
+        "",
+        "说明：本压缩包按工作篮顺序导出公司公共档案已启用的原始文件；缺件与待核项均如实保留，请结合原件核对。",
+        "=" * 64,
+        "",
+    ]
+    file_count = 0
+    try:
+        with ZipFile(path, "w", compression=ZIP_DEFLATED, allowZip64=True) as zf:
+            for idx, pkg in enumerate(selected, 1):
+                folder = f"{idx:02d}_{_safe_zip_segment(pkg.title, fallback=pkg.group_key)}"
+                cat_zh = _CAT_LABELS_ZH.get(pkg.category, pkg.category)
+                manifest_lines.append(f"[{idx:02d}] {pkg.title}  （分类：{cat_zh} | 标识：{pkg.group_key}）")
+                manifest_lines.append(f"     目录：{folder}/")
+                used_names: set[str] = set()
+                for row in pkg.materials:
+                    src_path = ctx.library._checked_path(row)
+                    orig = safe_filename(row.get("filename") or row.get("name") or src_path.name)
+                    orig_p = Path(orig)
+                    base_name = _safe_zip_segment(orig_p.stem, fallback=row.get("material_id", "file")[:8], limit=80)
+                    ext = orig_p.suffix if orig_p.suffix else src_path.suffix
+                    candidate = f"{base_name}{ext}"
+                    seq = 2
+                    while candidate.casefold() in used_names:
+                        candidate = f"{base_name}_{seq}{ext}"
+                        seq += 1
+                    used_names.add(candidate.casefold())
+                    zf.write(src_path, f"{folder}/{candidate}")
+                    file_count += 1
+                    valid_str = f" | 有效期至 {row['valid_through']}" if row.get("valid_through") else ""
+                    manifest_lines.append(f"     - {candidate}  （{row.get('name', candidate)} · v{row.get('version', 1)}{valid_str}）")
+                if pkg.known_gaps:
+                    manifest_lines.append(f"     ⚠ 已知缺件/待核：{'；'.join(pkg.known_gaps)}")
+                else:
+                    manifest_lines.append("     ✓ 当前套包无系统标注缺件提示（仍请人工核对原件）。")
+                manifest_lines.append("")
+            manifest_lines.insert(3, f"原件总数：{file_count} 件")
+            zf.writestr("00_资料清单与缺件说明.txt", ("\r\n".join(manifest_lines)).encode("utf-8-sig"))
+        with path.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        with path.open("rb") as stream:
+            checksum = sha256()
+            size_bytes = 0
+            while chunk := stream.read(CHUNK_BYTES):
+                checksum.update(chunk)
+                size_bytes += len(chunk)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    meta = {"export_id": eid, "filename": filename, "group_count": len(selected), "mode": "zip"}
+    ctx.store.add_export(ctx.conn, ctx.row, **meta, storage_key=key,
+                         sha256=checksum.hexdigest(), size_bytes=size_bytes)
+    return ctx.card("word_download", {
+        **meta,
+        "file_count": file_count,
+        "size_bytes": size_bytes,
+        "include_gap_note": True,
+        "download_url": f"/company/assistant/chat/exports/{eid}/download",
+    })
+
+
 def _quote_card(ctx):
     result = ctx.state["ocr_quote"]
     return ctx.card("ocr_quote", result, "quote-" + result["session_id"],
@@ -308,6 +902,8 @@ def _receipt_card(ctx, result):
 def _run(ctx, name, args):
     if name == "archive_overview":
         return _overview(ctx)
+    if name == "archive_get_company_profile":
+        return _get_profile(ctx)
     if name == "archive_search":
         return _search(ctx, args)
     if name == "archive_show_results_card":
@@ -318,6 +914,16 @@ def _run(ctx, name, args):
         return _audit(ctx, args)
     if name == "archive_manage_selection":
         return _select(ctx, args.operation, args.group_keys)
+    if name == "archive_propose_personnel_status":
+        return _propose_personnel_status(ctx, args)
+    if name == "archive_propose_group_action":
+        return _propose_group_action(ctx, args)
+    if name == "archive_propose_material_edit":
+        return _propose_material_edit(ctx, args)
+    if name == "archive_propose_profile_update":
+        return _propose_profile_update(ctx, args)
+    if name == "archive_export_zip":
+        return _export_zip(ctx, args.title)
     if name == "intake_inspect_uploads":
         previous_quote, previous_draft = ctx.state.get("ocr_quote"), ctx.state.get("draft")
         result = intake.inspect(ctx, args.attachment_ids)
@@ -397,6 +1003,13 @@ def _action(ctx, action, payload, *, card_id):
                 not template or card_id != "mapping-" + template["template_id"]):
             intake.fail("template_changed", "参考 Word 已变更，请重新核对。")
         return _word(ctx, export)
+    if action == "export_zip":
+        export = ExportZip.model_validate(payload)
+        return _export_zip(ctx, export.title)
+    if action == "confirm_mutation":
+        return _confirm_mutation(ctx, payload, card_id=card_id)
+    if action == "cancel_mutation":
+        return _cancel_mutation(ctx, payload, card_id=card_id)
     intake.fail("unknown_action", "不支持该操作。", 422)
 
 

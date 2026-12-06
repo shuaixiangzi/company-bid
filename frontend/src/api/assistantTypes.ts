@@ -76,10 +76,33 @@ export type TemplateMappingPayload = ArchiveExportTemplate & TemplateSettings & 
 export interface WordDownloadPayload {
   export_id: string;
   filename: string;
-  mode: ArchiveExportRequest['mode'];
+  mode: ArchiveExportRequest['mode'] | 'zip';
   group_count: number;
+  file_count?: number;
+  size_bytes?: number;
   include_gap_note: boolean;
   download_url: string;
+}
+
+export interface MutationDiffItem {
+  target?: string;
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface MutationProposalPayload {
+  proposal_id: string;
+  kind: 'personnel_status' | 'group_action' | 'material_edit' | 'profile_update';
+  title: string;
+  summary: string;
+  severity: 'info' | 'warning' | 'high';
+  target_count: number;
+  diffs: MutationDiffItem[];
+  source_note?: string | null;
+  status: 'pending' | 'applied' | 'cancelled';
+  receipt?: string;
+  notified_team?: boolean;
 }
 
 interface CardPayloads {
@@ -90,6 +113,7 @@ interface CardPayloads {
   template_mapping: TemplateMappingPayload;
   word_download: WordDownloadPayload;
   intake_receipt: ArchiveIntakeReceipt;
+  mutation_proposal: MutationProposalPayload;
 }
 export type AssistantCardOf<K extends keyof CardPayloads> = { card_id: string; kind: K; payload: CardPayloads[K]; resolved: boolean };
 export type AssistantCard = { [K in keyof CardPayloads]: AssistantCardOf<K> }[keyof CardPayloads];
@@ -132,6 +156,9 @@ interface ActionPayloads {
   reorder_selection: { group_keys: string[] };
   patch_template_mapping: TemplateSettings & { template_id: string };
   export_word: { mode: ArchiveExportRequest['mode']; title?: string; attachment_mode?: ArchiveExportRequest['attachment_mode']; include_gap_note?: boolean };
+  export_zip: { title?: string };
+  confirm_mutation: { proposal_id: string };
+  cancel_mutation: { proposal_id: string };
 }
 export type AssistantAction = { [K in keyof ActionPayloads]: { action: K; card_id?: string; payload: ActionPayloads[K] } }[keyof ActionPayloads];
 

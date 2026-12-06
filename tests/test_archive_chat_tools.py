@@ -22,7 +22,7 @@ from test_bulk_archive_ingest import archive_db
 
 def test_mcp_allowlist_and_question_binding():
     tools = dispatch(None, None, None, "tools/list", {})["tools"]
-    assert len({t["name"] for t in tools}) == len(tools) == 12
+    assert len({t["name"] for t in tools}) == len(tools) == 19
     assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
     state = {"active_intake_session_id": "batch", "ocr_quote": {"message": "发现 1 页扫描页，预计 OCR 费用约 ¥0.01，点确认开始识别",
                                                                 "pending_ocr_pages": 1}}

@@ -326,6 +326,7 @@ def create_app(
 ) -> FastAPI:
     from .archive_assistant_chat import install_chat_routes
     from .library_api import install_library_routes
+    from .notifications import install_notification_routes
     from .library_m3 import Library
     from .run_api_m3 import register_pre_writing, result_view
     from .web import install_web_routes
@@ -703,6 +704,7 @@ def create_app(
 
     install_library_routes(app, library, current_user)
     install_chat_routes(app, library, current_user)
+    install_notification_routes(app, db, current_user)
     register_pre_writing(app, db, engine, library, current_user, owned_project)
     install_web_routes(app, web_dist=web_dist)
     return app

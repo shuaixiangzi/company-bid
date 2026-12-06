@@ -20,11 +20,18 @@ from .archive_assistant_sdk import HarnessSdkProcess, runtime_error, sdk_termina
 _IDS = re.compile(r"[a-f0-9]{32}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _LABELS = {
-    "archive_overview": "读取档案概况", "archive_search": "检索公司档案", "archive_show_results_card": "展示资料套表卡片",
+    "archive_overview": "读取档案概况", "archive_get_company_profile": "读取公司基础档案",
+    "archive_search": "检索公司档案", "archive_show_results_card": "展示资料套表卡片",
     "archive_get_group_detail": "核对套包原件",
-    "archive_audit_gaps": "检查档案缺件与有效期", "archive_manage_selection": "调整工作篮", "intake_inspect_uploads": "预检上传资料",
+    "archive_audit_gaps": "检查档案缺件与有效期", "archive_manage_selection": "调整工作篮",
+    "archive_propose_personnel_status": "起草人员状态变更卡",
+    "archive_propose_group_action": "起草套包管理变更卡",
+    "archive_propose_material_edit": "起草资料信息修改卡",
+    "archive_propose_profile_update": "起草基础档案修改卡",
+    "intake_inspect_uploads": "预检上传资料",
     "intake_run_ocr_and_draft": "识别资料并整理草案", "intake_update_draft": "更新入库草案", "intake_commit_draft": "写入已确认资料",
-    "word_inspect_template": "读取参考 Word 表格", "word_update_template_mapping": "更新参考表映射", "word_export_docx": "生成 Word",
+    "word_inspect_template": "读取参考 Word 表格", "word_update_template_mapping": "更新参考表映射",
+    "word_export_docx": "生成 Word", "archive_export_zip": "打包原件 ZIP",
     "ask_user_question": "等待用户确认",
 }
 _EVENTS = {"turn/start", "step/start", "tool/call", "tool/result", "assistant/message", "step/end", "turn/end",
@@ -154,7 +161,10 @@ _FLAG_LABELS = {
 _DISPATCH_FILTER_LABELS = {"prefer_available": "可派优先", "available_only": "仅可拟派", "all": "不限在建"}
 _EMP_STATUS_LABELS = {"active": "在职", "retired_rehire": "退休返聘", "resigned": "已离职", "unknown": "状态未标注"}
 _DISP_STATUS_LABELS = {"available": "可拟派", "assigned": "在建占用", "restricted": "暂不可派", "unknown": "可派未标注"}
-_RISK_LABELS = {"contract_stamp": "合同签章", "invoice": "发票", "acceptance": "验收", "social_security": "社保", "expiry": "到期"}
+_RISK_LABELS = {
+    "contract_stamp": "合同签章", "invoice": "发票", "acceptance": "验收",
+    "social_security": "社保", "labor_contract": "劳动合同", "expiry": "到期", "dispatch": "在建释放",
+}
 
 
 def _trim(text, limit=160):
@@ -192,6 +202,10 @@ def _search_plan_brief(plan):
         parts.append(f"截至{y_to}年")
     if plan.get("min_amount_wan") is not None:
         parts.append(f"≥{plan['min_amount_wan']}万元")
+    if plan.get("registered_major"):
+        parts.append(f"专业“{plan['registered_major']}”")
+    if plan.get("project_manager_name"):
+        parts.append(f"项目经理“{plan['project_manager_name']}”")
     flags = [_FLAG_LABELS.get(f, f) for f in (plan.get("require_flags") or []) if isinstance(f, str)]
     if flags:
         parts.append("含" + "、".join(flags[:3]))
@@ -217,6 +231,21 @@ def _call_summary(tool, raw_args):
         return f"条件：{brief}" if brief else "检索全部在用档案"
     if tool == "archive_overview":
         return "统计在用档案分类数量与库健康概况"
+    if tool == "archive_get_company_profile":
+        return "查看公司基础档案字段与核心缺项"
+    if tool == "archive_propose_personnel_status":
+        items = args.get("items") or []
+        return f"整理 {len(items)} 位人员的状态变更确认卡（待确认）" if items else "整理人员状态变更确认卡"
+    if tool == "archive_propose_group_action":
+        op = {"activate": "启用", "deactivate": "停用", "rename": "重命名"}.get(args.get("operation"), "调整")
+        return f"准备套包{op}确认卡（待确认）"
+    if tool == "archive_propose_material_edit":
+        return "整理单份资料信息修改确认卡（待确认）"
+    if tool == "archive_propose_profile_update":
+        fields = args.get("fields") or {}
+        return f"整理公司基础档案 {len(fields)} 项修改确认卡（待确认）"
+    if tool == "archive_export_zip":
+        return "打包工作篮原件与缺件清单为 ZIP"
     if tool == "archive_get_group_detail":
         keys = args.get("group_keys") or []
         return f"核对 {len(keys)} 套档案的原件页与字段" if keys else "核对套包原件详情"
@@ -311,10 +340,23 @@ def _result_summary(tool, value, call_hint=None):
         created = value.get("created_count")
         if type(created) is int:
             return f"已入库新增 {created} 页"
+    if tool == "archive_get_company_profile":
+        fields = value.get("fields") or {}
+        missing = value.get("missing_core_keys") or []
+        return f"已填 {len(fields)} 项" + (f"（缺 {len(missing)} 项核心）" if missing else "（核心齐全）")
+    if tool in {"archive_propose_personnel_status", "archive_propose_group_action",
+                "archive_propose_material_edit", "archive_propose_profile_update"}:
+        diffs = value.get("diffs") or []
+        return f"已生成待确认变更卡（{len(diffs)} 处改动，等待点击确认）"
     if tool == "word_export_docx":
         count = value.get("group_count")
         if type(count) is int:
             return f"已导出 {count} 套到 Word"
+    if tool == "archive_export_zip":
+        count = value.get("group_count")
+        files = value.get("file_count")
+        if type(count) is int:
+            return f"已打包 {count} 套（{files} 件原件）为 ZIP" if type(files) is int else f"已打包 {count} 套为 ZIP"
     return call_hint
 
 

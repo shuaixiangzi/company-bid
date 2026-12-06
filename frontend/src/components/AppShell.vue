@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import Icon from './Icon.vue';
+import NotificationBell from './NotificationBell.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -83,6 +84,7 @@ function avatarChar(name: string): string {
       </nav>
 
       <div class="rail-footer" v-if="user">
+        <NotificationBell :collapsed="railCollapsed" />
         <div class="user-card" :title="user.username">
           <div class="user-card-left">
             <div class="user-avatar" aria-hidden="true">{{ avatarChar(user.username) }}</div>
