@@ -212,6 +212,15 @@ def result_view(db, engine, actor_id, row) -> dict:
             result["semi_finished_costs"] = _failure_costs(
                 db, engine.store, actor_id, row, snapshot, progress
             )
+            from .semi_finished_runner import locate_republishable_draft
+
+            draft_info = locate_republishable_draft(engine.store.root, snapshot)
+            result["semi_finished_republish_available"] = draft_info is not None
+            if draft_info is not None:
+                result["semi_finished_republish_draft"] = {
+                    "bid_chapters": draft_info["bid_chapters"],
+                    "issues_chapters": draft_info["issues_chapters"],
+                }
     if row["status"] != "succeeded" or pipeline not in {"automatic", "semi_finished_agent"}:
         return result
     node_output = engine.store.read_json(snapshot["nodes"][-1]["output_ref"])["data"]
@@ -220,7 +229,8 @@ def result_view(db, engine, actor_id, row) -> dict:
              for file in db.list_artifacts(actor_id, row["project_id"], row["run_id"]) if file["role"] in _DELIVERY_NAMES]
     if pipeline == "semi_finished_agent":
         summary = node_output["semi_finished_summary"]
-        fields = ("guardrail_status", "priority_counts", "elapsed_seconds", "estimated_cost_usd", "version",
+        fields = ("guardrail_status", "guardrail_warnings", "published_via", "republished_from_run_id",
+                  "priority_counts", "elapsed_seconds", "estimated_cost_usd", "version",
                   "provider_calls", "ocr_calls", "claim_review_calls", "known_usage_calls", "unknown_usage_calls",
                   "unread_supplement_count")
         projected = {**{k: summary[k] for k in fields if k in summary},

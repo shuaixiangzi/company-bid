@@ -20,7 +20,8 @@ from .archive_assistant_sdk import HarnessSdkProcess, runtime_error, sdk_termina
 _IDS = re.compile(r"[a-f0-9]{32}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _LABELS = {
-    "archive_overview": "读取档案概况", "archive_search": "检索公司档案", "archive_get_group_detail": "核对套包原件",
+    "archive_overview": "读取档案概况", "archive_search": "检索公司档案", "archive_show_results_card": "展示资料套表卡片",
+    "archive_get_group_detail": "核对套包原件",
     "archive_audit_gaps": "检查档案缺件与有效期", "archive_manage_selection": "调整工作篮", "intake_inspect_uploads": "预检上传资料",
     "intake_run_ocr_and_draft": "识别资料并整理草案", "intake_update_draft": "更新入库草案", "intake_commit_draft": "写入已确认资料",
     "word_inspect_template": "读取参考 Word 表格", "word_update_template_mapping": "更新参考表映射", "word_export_docx": "生成 Word",
@@ -133,15 +134,188 @@ def _tool_event(call_id, tool, status, **extra):
     return {"tool_call_id": call_id, "tool": tool, "label": _LABELS[tool], "status": status, **extra}
 
 
-def _result_summary(tool, value):
-    fields = {"archive_search": ("total", "命中 {} 套"), "archive_audit_gaps": ("total", "{} 套需核对"),
-              "intake_inspect_uploads": ("pending_ocr_pages", "{} 页待识别"),
-              "word_export_docx": ("group_count", "已导出 {} 套"), "intake_commit_draft": ("created_count", "新增 {} 页")}
-    if tool not in fields or not isinstance(value, dict):
-        return None
-    field, pattern = fields[tool]
-    n = value.get(field)
-    return pattern.format(n) if type(n) is int and n >= 0 else None
+_CATEGORY_LABELS = {
+    "business_license": "营业执照",
+    "qualification_certificate": "资质证书",
+    "personnel_social_security": "人员与社保",
+    "performance_contract": "业绩合同与验收",
+    "financial_audit": "财务审计",
+    "technical_reference": "技术参考",
+    "other": "其他资料",
+}
+_FLAG_LABELS = {
+    "has_contract_stamp": "合同签章页",
+    "has_invoice": "发票",
+    "has_acceptance": "验收报告",
+    "has_award_notice": "中标通知书",
+    "has_social_security": "社保证明",
+    "has_labor_contract": "劳动合同",
+}
+_DISPATCH_FILTER_LABELS = {"prefer_available": "可派优先", "available_only": "仅可拟派", "all": "不限在建"}
+_EMP_STATUS_LABELS = {"active": "在职", "retired_rehire": "退休返聘", "resigned": "已离职", "unknown": "状态未标注"}
+_DISP_STATUS_LABELS = {"available": "可拟派", "assigned": "在建占用", "restricted": "暂不可派", "unknown": "可派未标注"}
+_RISK_LABELS = {"contract_stamp": "合同签章", "invoice": "发票", "acceptance": "验收", "social_security": "社保", "expiry": "到期"}
+
+
+def _trim(text, limit=160):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _parse_args(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        with suppress(ValueError, TypeError):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+    return {}
+
+
+def _search_plan_brief(plan):
+    if not isinstance(plan, dict):
+        return ""
+    parts = []
+    cats = [_CATEGORY_LABELS.get(c, c) for c in (plan.get("categories") or []) if isinstance(c, str)]
+    if cats:
+        parts.append("、".join(cats[:2]) + ("等" if len(cats) > 2 else ""))
+    kws = [str(k).strip() for k in (plan.get("keywords") or []) if str(k).strip()]
+    if kws:
+        parts.append(f"关键词“{'、'.join(kws[:3])}{'等' if len(kws) > 3 else ''}”")
+    y_from, y_to = plan.get("year_from"), plan.get("year_to")
+    if y_from is not None and y_to is not None:
+        parts.append(f"{y_from}–{y_to}年")
+    elif y_from is not None:
+        parts.append(f"{y_from}年起")
+    elif y_to is not None:
+        parts.append(f"截至{y_to}年")
+    if plan.get("min_amount_wan") is not None:
+        parts.append(f"≥{plan['min_amount_wan']}万元")
+    flags = [_FLAG_LABELS.get(f, f) for f in (plan.get("require_flags") or []) if isinstance(f, str)]
+    if flags:
+        parts.append("含" + "、".join(flags[:3]))
+    if plan.get("filter_mode") == "strict":
+        parts.append("严格模式")
+    if plan.get("employment_status") in _EMP_STATUS_LABELS:
+        parts.append(_EMP_STATUS_LABELS[plan["employment_status"]])
+    if plan.get("dispatch_status") in _DISP_STATUS_LABELS:
+        parts.append(_DISP_STATUS_LABELS[plan["dispatch_status"]])
+    elif plan.get("dispatch_filter") in _DISPATCH_FILTER_LABELS and (
+        "personnel_social_security" in (plan.get("categories") or []) or plan.get("dispatch_filter") != "prefer_available"
+    ):
+        parts.append(_DISPATCH_FILTER_LABELS[plan["dispatch_filter"]])
+    if plan.get("include_resigned"):
+        parts.append("含离职档案")
+    return _trim(" · ".join(parts), 96)
+
+
+def _call_summary(tool, raw_args):
+    args = _parse_args(raw_args)
+    if tool == "archive_search":
+        brief = _search_plan_brief(args)
+        return f"条件：{brief}" if brief else "检索全部在用档案"
+    if tool == "archive_overview":
+        return "统计在用档案分类数量与库健康概况"
+    if tool == "archive_get_group_detail":
+        keys = args.get("group_keys") or []
+        return f"核对 {len(keys)} 套档案的原件页与字段" if keys else "核对套包原件详情"
+    if tool == "archive_show_results_card":
+        keys = args.get("group_keys") or []
+        return f"准备展示指定 {len(keys)} 套资料卡片" if keys else "准备展示最近一次检索的资料套表卡片"
+    if tool == "archive_audit_gaps":
+        cat = _CATEGORY_LABELS.get(args.get("category") or "", "")
+        risks = [_RISK_LABELS.get(r, r) for r in (args.get("risks") or []) if isinstance(r, str)]
+        parts = [p for p in (cat, "、".join(risks) if risks else "缺件与临期") if p]
+        return _trim("检查：" + " · ".join(parts), 96)
+    if tool == "archive_manage_selection":
+        op = {"add": "加入工作篮", "remove": "移出工作篮", "set": "设为工作篮", "reorder": "调整顺序", "clear": "清空工作篮"}.get(
+            args.get("operation"), "更新工作篮")
+        keys = args.get("group_keys") or []
+        return f"{op}（{len(keys)} 套）" if keys else op
+    if tool == "intake_inspect_uploads":
+        return "拆页、查重并估算扫描页 OCR 费用"
+    if tool == "intake_run_ocr_and_draft":
+        return "读取原件并整理入库核对草案"
+    if tool == "intake_commit_draft":
+        return "写入已确认的档案草案"
+    if tool == "word_inspect_template":
+        return "解析参考 Word 原生表格结构"
+    if tool == "word_export_docx":
+        return "按参考表格式生成 Word" if args.get("mode") == "template" else "按公司默认格式生成 Word"
+    return None
+
+
+def _result_summary(tool, value, call_hint=None):
+    if not isinstance(value, dict):
+        return call_hint
+    if tool == "archive_search":
+        total = value.get("total")
+        if type(total) is not int or total < 0:
+            return call_hint
+        plan_brief = _search_plan_brief(value.get("plan"))
+        items = value.get("items") or []
+        sources = {item.get("match_source") for item in items if isinstance(item, dict) and item.get("match_source")}
+        mode = ("语义+字面混合检索" if sources & {"lexical+semantic", "semantic"}
+                else "字面检索" if "lexical" in sources else "结构化筛选")
+        details = []
+        confirmed, pending, excluded = value.get("confirmed_total"), value.get("needs_verification_total"), value.get("excluded_count")
+        if type(confirmed) is int and type(pending) is int and (pending > 0 or (type(excluded) is int and excluded > 0)):
+            parts = [f"确认 {confirmed}"]
+            if pending > 0:
+                parts.append(f"待核 {pending}")
+            if type(excluded) is int and excluded > 0:
+                parts.append(f"排除 {excluded}")
+            details.append(" / ".join(parts))
+        warn_count = sum(1 for item in items if isinstance(item, dict) and item.get("dispatch_warning"))
+        if warn_count:
+            details.append(f"含在建警示 {warn_count}")
+        details.append(mode)
+        if value.get("card_shown"):
+            details.append("已展示套表卡片")
+        outcome = f"命中 {total} 套（{' · '.join(details)}）"
+        return _trim(f"{plan_brief} → {outcome}" if plan_brief else outcome, 160)
+    if tool == "archive_overview":
+        total = value.get("total_groups")
+        cats = value.get("categories") or {}
+        if type(total) is int:
+            perf = cats.get("performance_contract", 0)
+            pers = cats.get("personnel_social_security", 0)
+            return f"共 {total} 套在用档案（业绩 {perf} · 人员 {pers}）"
+    if tool == "archive_get_group_detail":
+        items = value.get("items") or []
+        if isinstance(items, list):
+            pages = sum(len(item.get("materials") or []) for item in items if isinstance(item, dict))
+            return f"已核对 {len(items)} 套原件（共 {pages} 页）"
+    if tool == "archive_show_results_card":
+        total = value.get("total")
+        if type(total) is int:
+            return f"已在底部展示 {total} 套资料卡片"
+    if tool == "archive_manage_selection":
+        keys = value.get("selected_group_keys")
+        if isinstance(keys, list):
+            return f"工作篮当前已选 {len(keys)} 套"
+    if tool == "archive_audit_gaps":
+        total = value.get("total")
+        if type(total) is int:
+            return f"发现 {total} 套存在缺件或临期提示"
+    if tool == "intake_inspect_uploads":
+        pending = value.get("pending_ocr_pages")
+        if type(pending) is int:
+            return f"{pending} 页待识别 OCR" if pending > 0 else "无需付费 OCR（均为原生文字）"
+    if tool == "intake_run_ocr_and_draft":
+        groups = value.get("groups")
+        if isinstance(groups, list):
+            return f"已整理 {len(groups)} 组入库核对草案"
+    if tool == "intake_commit_draft":
+        created = value.get("created_count")
+        if type(created) is int:
+            return f"已入库新增 {created} 页"
+    if tool == "word_export_docx":
+        count = value.get("group_count")
+        if type(count) is int:
+            return f"已导出 {count} 套到 Word"
+    return call_hint
 
 
 def _attachment_context(attachments, state):
@@ -395,19 +569,24 @@ class ArchiveAssistantRuntime:
             turn.tool_count += 1
             if turn.tool_count > self.max_tool_steps:
                 raise runtime_error("assistant_turn_tool_limit", "本轮已达到工具调用上限。")
-            turn.opened[call_id] = name, time.monotonic()
-            await turn.emit("tool_start", _tool_event(call_id, name, "running"))
+            call_hint = _call_summary(name, data.get("arguments"))
+            if call_hint:
+                call_hint = sdk.redact(call_hint)
+            turn.opened[call_id] = name, time.monotonic(), call_hint
+            await turn.emit("tool_start", _tool_event(call_id, name, "running", summary=call_hint))
         elif kind == "tool/result":
             message = data["message"]
             call_id = message.get("toolCallId")
             if call_id in turn.opened:
-                name, started = turn.opened.pop(call_id)
+                name, started, call_hint = turn.opened.pop(call_id)
                 status = "error" if message.get("isError") else "completed"
                 blocks = message.get("content") or []
-                summary = None
+                summary = call_hint
                 if status == "completed" and len(blocks) == 1 and blocks[0].get("type") == "text":
                     with suppress(ValueError, TypeError):
-                        summary = _result_summary(name, json.loads(blocks[0]["text"]))
+                        summary = _result_summary(name, json.loads(blocks[0]["text"]), call_hint)
+                if summary:
+                    summary = sdk.redact(summary)
                 await turn.emit("tool_end", _tool_event(call_id, name, status, summary=summary,
                                                         elapsed_ms=round((time.monotonic() - started) * 1000)))
         elif kind == "assistant/message":
@@ -439,7 +618,8 @@ class ArchiveAssistantRuntime:
             if turn.tool_count > self.max_tool_steps:
                 raise runtime_error("assistant_turn_tool_limit", "本轮已达到工具调用上限。")
             call_id, started = uuid4().hex, time.monotonic()
-            await turn.emit("tool_start", _tool_event(call_id, name, "running"))
+            call_hint = _call_summary(name, args)
+            await turn.emit("tool_start", _tool_event(call_id, name, "running", summary=call_hint))
             try:
                 if self.offline_tool is None:
                     result = await asyncio.to_thread(invoke_tool, self.library, *key, name, args)
@@ -448,9 +628,10 @@ class ArchiveAssistantRuntime:
                 else:
                     result = await asyncio.to_thread(self.offline_tool, *key, name, args)
             except ArchiveAssistantError:
-                await turn.emit("tool_end", _tool_event(call_id, name, "error", elapsed_ms=round((time.monotonic() - started) * 1000)))
+                await turn.emit("tool_end", _tool_event(call_id, name, "error", summary=call_hint,
+                                                        elapsed_ms=round((time.monotonic() - started) * 1000)))
                 raise
-            await turn.emit("tool_end", _tool_event(call_id, name, "completed", summary=_result_summary(name, result),
+            await turn.emit("tool_end", _tool_event(call_id, name, "completed", summary=_result_summary(name, result, call_hint),
                                                     elapsed_ms=round((time.monotonic() - started) * 1000)))
             return result
 
@@ -512,5 +693,5 @@ class ArchiveAssistantRuntime:
                     return
                 categories = {"业绩档案": ["performance_contract"], "人员档案": ["personnel_social_security"], "全部档案": []}
                 plan = plan.model_copy(update={"categories": categories[selected], "keywords": []})
-            await tool("archive_search", plan.model_dump())
+            await tool("archive_search", {**plan.model_dump(), "show_card": True})
             await text("已按本轮筛选条件检索，请核对命中档案的原件。")

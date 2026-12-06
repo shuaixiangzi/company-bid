@@ -3,17 +3,83 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import hashlib
+import json
 import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v10"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v11"
+
+SOFT_HIGH_RISK_RULES = frozenset({
+    "missing_native_docx_response_form",
+    "native_response_form_replaced",
+    "missing_issued_form_signature",
+    "missing_official_xlsx_commercial_term",
+})
+SOFT_WARNING_RULES = frozenset({
+    "missing_evaluation_index_table",
+    "review_navigation",
+    "nonstandard_todo_marker",
+    "todo_clearance_notice",
+    "cover_handling_note",
+    "stale_field_refresh_note",
+    "empty_shell_mandatory_self_draft",
+    "template_parenthesis_truncation",
+    "performance_sequence_mismatch",
+    "performance_attachment_order",
+    "missing_gap_in_checklist",
+    "unread_ocr_page_missing_in_checklist",
+    "checklist_bloated",
+    "empty_checklist",
+})
+
+
+def rule_tier(rule: str | None) -> str:
+    """Classify a guardrail rule into hard, soft_high_risk, or soft_warning (fail-closed)."""
+    if rule in SOFT_HIGH_RISK_RULES:
+        return "soft_high_risk"
+    if rule in SOFT_WARNING_RULES:
+        return "soft_warning"
+    return "hard"
+
+
+def summarize_tiers(findings: list[dict]) -> dict:
+    """Group findings by tier and report whether degraded semi-finished publish is permitted."""
+    buckets = {"hard": [], "soft_high_risk": [], "soft_warning": []}
+    for item in findings:
+        buckets[rule_tier(item.get("rule"))].append(item)
+    counts = {key: len(value) for key, value in buckets.items()}
+    return {
+        **buckets,
+        "counts": counts,
+        "degradable": counts["hard"] == 0 and bool(findings),
+    }
+
+
+def findings_signature(findings: list[dict]) -> str:
+    """Stable digest of unresolved findings for stagnation detection."""
+    rows = sorted(
+        [
+            str(item.get("rule") or ""),
+            str(item.get("doc") or ""),
+            str(item.get("key") or ""),
+            str(item.get("location") or ""),
+            str(item.get("dimension") or ""),
+            str(item.get("matched") or ""),
+        ]
+        for item in findings
+    )
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|(?P<label>[^\[\]\r\n]+)\]\]")
 TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:](?=[^【】]*[^\s【】])[^【】]{1,200}】")
 TODO_CLEAR_NOTICE = "定稿前请在《投标文件》中 Ctrl+F 搜索 【待办-P 并逐项处理清理至 0 处（正文已自动红字黄底高亮）"
-_TODO_SEARCH_LITERAL = re.compile(r"Ctrl\s*\+\s*F\s*搜索\s*【待办-P(?=\s|$)", re.I)
+_TODO_SEARCH_LITERAL = re.compile(
+    r"(?:Ctrl\s*\+\s*F\s*|搜索\s*|检索\s*|查找\s*)[“\"「']?\s*【待办-P[”\"」']?(?=\s|并|标签|标记|应|清零|逐项|[，。；,.;]|$)",
+    re.I,
+)
 _MANUAL_TAG = re.compile(
     r"【(?:待(?:办|报价|补|填|编|定|核|签|决策|确认|经办|采购人|澄清)|技术正文待编|可选补充"
     r"|经办(?:提示|核对|据实|确认)|有\s*[/／]\s*无)[^【】]*(?:】|(?=【|$))"
@@ -25,8 +91,7 @@ def _check_todo_markers(docs, findings):
     for doc, key, loc, raw, _ in _iter_doc_texts(docs):
         if doc not in {"bid", "issues"}:
             continue
-        if doc == "issues":
-            raw = _TODO_SEARCH_LITERAL.sub("", raw)
+        raw = _TODO_SEARCH_LITERAL.sub("", raw)
         for tag in _MANUAL_TAG.finditer(raw):
             if valid := TODO_MARKER_RE.fullmatch(tag[0]):
                 if doc == "bid":
@@ -1323,27 +1388,31 @@ _EVALUATION_ITEM = re.compile(r"(?:(?:评审|评分|评价|评标|评估|考核|
 _EVALUATION_STANDARD = re.compile(r"(?:(?:评审|评分|评价|评标|计分|打分|审查)?(?:标准|细则|规则|办法|依据)(?:及说明)?|评审要求)")
 _EVALUATION_SCORE = re.compile(r"(?:标准分(?:值)?|分数|分值|满分|最高分(?:值)?|权重(?:分值|占比)?|得分|分)")
 _EVALUATION_POSITION = re.compile(
-    r"(?:本稿|本册|本文|投标文件|响应文件)?(?:中的?)?(?:对应|所在|响应|证明材料|评审)?"
-    r"(?:位置(?:与|及)?页码|页码(?:与|及)?位置|位置|页码|导航|索引|章节(?:与|及)?页码)"
+    r"(?:本稿|本册|本文|本文件|投标文件|响应文件)?(?:中的?)?(?:对应|所在|响应|证明材料|评审)?"
+    r"(?:位置(?:与|及)?页码|页码(?:与|及)?位置|位置|页码|导航|索引|章节(?:与|及)?页码|正文章节|正文|章节)"
 )
 _EVALUATION_SEPARATOR = re.compile(r"\t+|[|│¦]| {2,}")
 _EVALUATION_ROW_NUMBER = re.compile(r"(?:\d+(?:[.．]\d+)*|[一二三四五六七八九十]+)[、.．)）]?")
 _EVALUATION_TOTAL = re.compile(r"(?:合计|总计|小计|总分|总得分|说明|备注)(?:[：:].*)?")
 _EVALUATION_DIMENSION_COL = re.compile(r"(?:评审|评分|评价)?(?:维度|类别|部分)")
-_EVALUATION_NAV_TITLE = re.compile(r"(?P<scope>[\u4e00-\u9fffA-Za-z]{0,14}?)(?:详细)?(?:评审|评分|评价)?(?:导航|索引|对照)表?")
+_EVALUATION_NAV_TITLE = re.compile(r"(?P<scope>[\u4e00-\u9fffA-Za-z]{0,14}?)(?:详细)?(?:评审|评分|评价)?表?(?:导航|索引|对照)表?")
 _EVALUATION_HEADING_NUMBER = re.compile(r"^(?:\d+(?:\.\d+)*[.、\s]+|[一二三四五六七八九十]+[、.])")
+_EVALUATION_TABLE_PREFIX = re.compile(
+    r"^(?:附表|表|附件)(?:\d+(?:[-.．之]\d+)*|[一二三四五六七八九十]+(?:之[一二三四五六七八九十]+)?)"
+)
 _SUBSECTION_NUMBER = re.compile(r"^(?:(?:参见|详见|见|对应位置[:：]?)\s*)?(?:第\s*)?(\d+\.\d+)(?!\d|\.\d)")
 _PRELIMINARY_SCOPE = "初步评审"
 _PRELIMINARY_TITLE = re.compile(
     r"(?:(?:初步|形式|资格|响应性|符合性)(?:评审|审查)|初评|初审)"
-    r"(?:标准|细则|导航|索引|对照|一览)?表(?:[/／兼及]废标一览表)?|废标一览表"
+    r"(?:(?:标准|细则|一览)?(?:(?:导航|索引|对照)?表(?:导航|索引|对照)?|(?:导航|索引|对照)))(?:[/／兼及]废标一览表)?|废标一览表"
 )
 _PRELIMINARY_GROUP = re.compile(r"(?:初步|形式|资格|响应性|符合性)(?:评审|审查)(?:标准|要求)?")
 
 
 def _evaluation_dimension(line):
-    text = _compact(_EVALUATION_HEADING_NUMBER.sub("", _norm(line)))
-    text = re.sub(r"^(?:附表|表|附件)\d+", "", text)
+    cleaned = re.sub(r"\([^()]*\)", "", _norm(line))
+    text = _compact(_EVALUATION_HEADING_NUMBER.sub("", cleaned))
+    text = _EVALUATION_TABLE_PREFIX.sub("", text)
     if _PRELIMINARY_TITLE.fullmatch(text):
         return _PRELIMINARY_SCOPE
     match = _EVALUATION_TITLE.fullmatch(text)
@@ -1360,11 +1429,13 @@ def _evaluation_dimension(line):
 
 
 def _evaluation_navigation_dimension(line):
-    text = _EVALUATION_HEADING_NUMBER.sub("", _norm(line))
+    cleaned = re.sub(r"\([^()]*\)", "", _norm(line))
+    text = _EVALUATION_HEADING_NUMBER.sub("", cleaned)
     dimension = _evaluation_dimension(text)
     if dimension == _PRELIMINARY_SCOPE:
         return dimension
-    if match := _EVALUATION_NAV_TITLE.fullmatch(_compact(text)):
+    stripped = _EVALUATION_TABLE_PREFIX.sub("", _compact(text))
+    if match := _EVALUATION_NAV_TITLE.fullmatch(stripped):
         return _evaluation_dimension(match["scope"] + "详细评分表")
     return dimension
 
@@ -1397,13 +1468,53 @@ def _evaluation_columns(rows, *, navigation=False, preliminary=False):
                         and _norm(tail[item + 1]) for tail in rows[index + 1:]):
                     columns[0] = item + 1
             return index, columns
+    if navigation:
+        for index, row in enumerate(rows[:6]):
+            labels = [_compact(re.sub(r"\([^()]*\)$", "", _norm(value))) for value in row]
+            item = next((c for c, label in enumerate(labels) if _EVALUATION_ITEM.fullmatch(label)), None)
+            if item is None:
+                continue
+            ref_counts = {}
+            for tail in rows[index + 1:]:
+                for c, cell in enumerate(tail):
+                    if c == item:
+                        continue
+                    text = str(cell or "")
+                    if _LINK_RE.search(text) or _REF_RE.search(text):
+                        ref_counts[c] = ref_counts.get(c, 0) + 1
+            if ref_counts:
+                best_col = max(ref_counts, key=lambda c: (ref_counts[c], c))
+                return index, [item, best_col]
+    return None
+
+
+def _banner_section_text(row):
+    cells = [str(value or "").strip() for value in row if str(value or "").strip()]
+    if not cells:
+        return None
+    if len(cells) == 1 or len(set(cells)) == 1:
+        return cells[0]
+    if any(_LINK_RE.search(cell) or _REF_RE.search(cell) for cell in cells):
+        return None
+    first = cells[0]
+    tail = set(cells[1:])
+    if len(tail) == 1:
+        repeated = next(iter(tail))
+        if repeated in first and (
+            _evaluation_navigation_dimension(first)
+            or _evaluation_dimension(repeated + "表")
+            or _evaluation_dimension(repeated + "评分表")
+        ):
+            return first
     return None
 
 
 def _evaluation_item_name(value):
     name = re.sub(r"\s+", "", _norm(value))
     name = re.sub(r"\((?:满分|最高|标准分)?\d+(?:\.\d+)?分\)$", "", name)
-    return re.sub(r"^(?:\(\d+\)|\d+[.、]|[一二三四五六七八九十]+[、.])", "", name)
+    name = re.sub(r"^(?:\(\d+\)|\d+[.、]|[一二三四五六七八九十]+[、.])", "", name)
+    name = re.sub(r"^(?:初步|形式|资格|响应性|符合性)(?:评审|审查)(?:标准|要求)?[—–\-:：·/／]+(?=.{2,})", "", name)
+    return name
 
 
 def _evaluation_items(rows, columns):
@@ -1721,9 +1832,7 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                 broad_items = {}
                 section_scope = title_scope
                 for row_index, row in enumerate(rows[offset + 1:], offset + 2):
-                    cells = [value.strip() for value in row if value.strip()]
-                    if len(cells) == 1:
-                        section = cells[0]
+                    if (section := _banner_section_text(row)) is not None:
                         dimension_title = _evaluation_navigation_dimension(section)
                         dimension_label = _evaluation_dimension(section + "表") or _evaluation_dimension(section + "评分表")
                         if dimension_title or (not scopes_by_item.get(_compact(section)) and (
@@ -1772,12 +1881,32 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
     return linked
 
 
+def _skipped_navigation_hints(docs):
+    hints = []
+    for key, blocks in docs.get("bid", []):
+        for index, block in enumerate(blocks):
+            if block.get("type") != "table":
+                continue
+            rows = block.get("rows") or []
+            if len(rows) < 2 or _evaluation_columns(rows, navigation=True) is not None:
+                continue
+            first_row = [str(cell or "").strip() for cell in rows[0]]
+            has_item = any(_EVALUATION_ITEM.fullmatch(_compact(re.sub(r"\([^()]*\)$", "", _norm(c)))) for c in first_row)
+            has_ref = any(_LINK_RE.search(str(c or "")) or _REF_RE.search(str(c or "")) for r in rows[1:] for c in r)
+            if has_item or (key in {"toc", "review_index", "index", "review"} and has_ref):
+                hints.append(f"{key} 第 {index + 1} 块表（表头：{' / '.join(first_row[:8])}）")
+                if len(hints) >= 3:
+                    return hints
+    return hints
+
+
 def _check_evaluation_index(docs, loaded_knowledge, findings):
     if loaded_knowledge is None:
         return
     sources = _evaluation_sources(loaded_knowledge)
     rejected = set()
     linked = _evaluation_navigation(docs, loaded_knowledge, sources, findings, rejected=rejected)
+    skipped_hints = _skipped_navigation_hints(docs)
     chapters = docs.get("bid", [])
     toc_key = next((key for key, blocks in chapters if any(block["type"] == "toc" for block in blocks)), "toc")
     primary = _main_source_id(loaded_knowledge)
@@ -1803,6 +1932,11 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
                else " XLSX 单元格 " + "、".join(source["cells"]))
             for source in positions
         )
+        hint_text = (
+            f" 诊断：已跳过未识别到标准列头或双链接的候选表：{'；'.join(skipped_hints)}。"
+            "推荐使用表头：序号 | 评审项目 | 评审标准 | 标准分 | 本稿对应位置与页码。"
+            if skipped_hints else ""
+        )
         findings.append({
             "doc": "bid", "key": toc_key, "location": f"{ref}:{unit}:{number}",
             "rule": "missing_evaluation_index_table", "severity": "review_navigation",
@@ -1810,7 +1944,8 @@ def _check_evaluation_index(docs, loaded_knowledge, findings):
             "source_id": source_id, "pages": pages, "sources": positions,
             "issue": f"{origin}的{scope}项目缺少有效的本稿导航：{'、'.join(missing)}。",
             "action": "请在目录后补齐对应评审导航表，保留原件评分项目、标准与分值口径。"
-                      "逐项用 [[link:anchor|子节名]] 与 [[page:anchor]] 指向本稿实际位置，暂缓的技术项标记【待办-P1：技术正文待编】，不得代算得分。",
+                      "逐项用 [[link:anchor|子节名]] 与 [[page:anchor]] 指向本稿实际位置，暂缓的技术项标记【待办-P1：技术正文待编】，不得代算得分。"
+                      + hint_text,
         })
 
 
@@ -2400,12 +2535,16 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
             seen.add(sig)
             deduped.append(item)
 
+    tiers = summarize_tiers(deduped)
     units_by_doc = {role: sum(len(blocks) for _, blocks in chapters) for role, chapters in docs.items()}
     return {
         "passed": not deduped,
         "version": GUARDRAIL_VERSION,
         "mode": "semi_finished",
         "todo_marker_counts": todo_counts,
+        "tier_counts": tiers["counts"],
+        "degradable": tiers["degradable"],
+        "findings_signature": findings_signature(deduped),
         "costs": {
             "new_requests": 0,
             "new_known_estimated_usd_peak_upper": "0",

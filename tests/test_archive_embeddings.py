@@ -152,3 +152,69 @@ def test_014_sync_cache_and_frozen_mcp(actors, monkeypatch):
     with db._transaction() as conn:
         rows = archive_index.PostgresArchiveVectorStore(conn).fingerprints(backend.model_id)
         assert list(rows) == [staff_gid]
+
+
+def test_personnel_status_updates_sync_entire_package_and_preserve_page_roles(actors, monkeypatch):
+    db, _, _, (_, admin), (_, member) = actors
+    backend = RecordingEmbedder()
+    monkeypatch.setattr(archive_index, "get_embedding_backend", lambda: backend)
+    monkeypatch.setattr("company_bid.platform.library_m3.get_embedding_backend", lambda: backend)
+
+    p1 = _source(admin, key="staff-sync", title="张工·全套", name="张工-身份证",
+                 data=_png("blue"), category="personnel_social_security",
+                 facts={"person_name": "张工", "page_role": "身份证"})
+    p2 = _source(admin, key="staff-sync", title="张工·全套", name="张工-职称证",
+                 data=_png("green"), category="personnel_social_security",
+                 facts={"person_name": "张工", "page_role": "高级职称证", "certificate_level": "高级工程师"})
+
+    # 1) Group-level endpoint updates ALL pages atomically while preserving per-page fields
+    forbidden = member.patch("/company/personnel-groups/staff-sync/status", json={
+        "employment_status": "active", "dispatch_status": "assigned", "current_project": "西部管道项目",
+    })
+    assert forbidden.status_code == 404
+    missing = admin.patch("/company/personnel-groups/not-exist/status", json={
+        "employment_status": "active", "dispatch_status": "available",
+    })
+    assert missing.status_code == 404
+
+    resp = admin.patch("/company/personnel-groups/staff-sync/status", json={
+        "employment_status": "active",
+        "dispatch_status": "assigned",
+        "current_project": "西部管道改造项目",
+        "available_after": "2027-06-30",
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["total_count"] == 2 and resp.json()["updated_count"] == 2
+
+    d1 = admin.get(f"/company/materials/{p1['material_id']}").json()
+    d2 = admin.get(f"/company/materials/{p2['material_id']}").json()
+    for d, role in ((d1, "身份证"), (d2, "高级职称证")):
+        assert d["structured_facts"]["page_role"] == role
+        assert d["structured_facts"]["employment_status"] == "active"
+        assert d["structured_facts"]["dispatch_status"] == "assigned"
+        assert d["structured_facts"]["current_project"] == "西部管道改造项目"
+        assert d["structured_facts"]["available_after"] == "2027-06-30"
+        assert d["personnel_status"]["dispatch_status"] == "assigned"
+    assert d2["structured_facts"]["certificate_level"] == "高级工程师"
+
+    # 2) Single-material edit on p1 automatically syncs p2 (including clearing current_project/available_after)
+    r_single = admin.patch(f"/company/materials/{p1['material_id']}", json={
+        "expected_version": d1["version"],
+        "structured_facts": {
+            "person_name": "张工",
+            "page_role": "身份证",
+            "employment_status": "active",
+            "dispatch_status": "available",
+        },
+    })
+    assert r_single.status_code == 200, r_single.text
+    d1_after = admin.get(f"/company/materials/{p1['material_id']}").json()
+    d2_after = admin.get(f"/company/materials/{p2['material_id']}").json()
+    for d in (d1_after, d2_after):
+        assert d["structured_facts"]["employment_status"] == "active"
+        assert d["structured_facts"]["dispatch_status"] == "available"
+        assert "current_project" not in d["structured_facts"]
+        assert "available_after" not in d["structured_facts"]
+        assert d["personnel_status"]["dispatch_status"] == "available"
+    assert d2_after["structured_facts"]["page_role"] == "高级职称证"
+    assert d2_after["structured_facts"]["certificate_level"] == "高级工程师"

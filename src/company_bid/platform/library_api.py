@@ -14,7 +14,8 @@ from starlette.concurrency import run_in_threadpool
 
 from ..models import Sha256
 from ..provider import ProviderFailure
-from .library_m3 import BatchMaterialStatusRequest, Library, MaterialPatch, MaterialWrite, ProfileWrite
+from .library_m3 import (BatchMaterialStatusRequest, GroupKey, Library, MaterialPatch, MaterialWrite,
+                         PersonnelGroupStatusRequest, ProfileWrite)
 from .uploads import FILE_TYPES, LibraryProblem, stream_upload
 
 
@@ -91,6 +92,14 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     @router.post("/company/materials/batch-status")
     def batch_material_status(body: BatchMaterialStatusRequest, actor: dict = Depends(current_user)):
         return library.batch_update_status(actor["user_id"], body)
+
+    @router.patch("/company/personnel-groups/{group_key}/status")
+    def update_personnel_group_status(
+        group_key: GroupKey,
+        body: PersonnelGroupStatusRequest,
+        actor: dict = Depends(current_user),
+    ):
+        return library.update_personnel_group_status(actor["user_id"], group_key, body)
 
     @router.get("/company/materials/{material_id}/file")
     def material_file(

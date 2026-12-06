@@ -56,7 +56,7 @@ TABLE_BLOCKS = {"table", "source_table"}
 GRAMMAR = (
     "逐章写入。blocks 是对象数组，每块 type 如下。title/heading/p 用 text，heading 可用 level 1–3，"
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
-    "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows。"
+    "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows，分组横幅行可用 merges 跨列合并。"
     "证件粘贴位可用空字符串矩阵和 header_rows=0，min_row_height_cm 可设最小行高 0.3–6 厘米，内容较高时自动扩展。"
     "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、header_rows，保留原件网格及最小行高。"
     "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；按 bid_tender_docx 的 fillable_slots 零基坐标填槽，禁止覆盖固定文字和改动几何。"
@@ -322,6 +322,94 @@ def _keep_short_fixed_table(table, section):
                 paragraph.paragraph_format.keep_with_next = True
 
 
+_SERIAL_HEADER = {"序号", "编号", "序"}
+_PURE_SERIAL_CELL = re.compile(r"(?:\d+(?:[.．]\d+)*|[一二三四五六七八九十]+)[、.．)）]?")
+_SUMMARY_CELL = re.compile(r"(?:合计|总计|小计|总分|总得分)")
+_CHAPTER_HEADING_RE = re.compile(r"^第[一二三四五六七八九十\d]+章(?:\s|$|[：:、.])")
+_SUBSECTION_HEADING_RE = re.compile(r"^\d+\.\d+(?:\.\d+)*(?:\s|$|[：:、.])")
+_REVIEW_INDEX_HEADING_RE = re.compile(r"(?:评审|评分|评标)(?:索引|导航|对照)")
+_WIDE_PORTRAIT_MARGIN_CM = 2.0
+_MIN_PORTRAIT_MARGIN_CM = 1.5
+_TWIPS_PER_CM = 1440.0 / 2.54
+_EMU_PER_CM = 360000.0
+
+
+def _auto_group_banner_rows(rows, header_rows, explicit_merges):
+    """Detect unmerged full-width section banner rows inside multi-column data tables."""
+    if not rows or len(rows[0]) < 3 or header_rows <= 0:
+        return []
+    body = rows[header_rows:]
+    if not any(any((cell or "").strip() for cell in row[1:]) for row in body):
+        return []
+    merged_rows = {r for r0, _, r1, _ in explicit_merges for r in range(r0, r1 + 1)}
+    serial_first = (rows[0][0] or "").strip() in _SERIAL_HEADER
+    banners = []
+    for idx in range(header_rows, len(rows)):
+        if idx in merged_rows:
+            continue
+        row = rows[idx]
+        first = (row[0] or "").strip()
+        if not first or any((cell or "").strip() for cell in row[1:]):
+            continue
+        if _PURE_SERIAL_CELL.fullmatch(first) or _SUMMARY_CELL.fullmatch(first):
+            continue
+        if len(first) >= 4 or (serial_first and len(first) >= 2):
+            banners.append(idx)
+    return banners
+
+
+def _docx_table_width_cm(source_table):
+    """Return (width_cm, is_percent) for a Word table element."""
+    tbl_w = source_table.find(f"./{qn('w:tblPr')}/{qn('w:tblW')}")
+    w_type = tbl_w.get(qn("w:type")) if tbl_w is not None else None
+    grid = source_table.find(qn("w:tblGrid"))
+    grid_cols = [
+        int(col.get(qn("w:w"))) / _TWIPS_PER_CM
+        for col in (grid.findall(qn("w:gridCol")) if grid is not None else ())
+        if (col.get(qn("w:w")) or "").isdigit()
+    ]
+    grid_sum = sum(grid_cols)
+    if w_type == "dxa" and (tbl_w.get(qn("w:w")) or "").isdigit():
+        explicit = int(tbl_w.get(qn("w:w"))) / _TWIPS_PER_CM
+        if explicit > 0:
+            return (max(explicit, grid_sum) if grid_sum else explicit), False
+    if grid_sum > 0:
+        return grid_sum, w_type == "pct"
+    return None, w_type == "pct"
+
+
+def _portrait_a4_geometry(default_geometry, source_section, table_width_cm, is_percent):
+    """Return unified A4 portrait geometry only when a source table exceeds default text width."""
+    a4_w, a4_h, def_l, def_r, def_t, def_b, _ = default_geometry
+    default_text_cm = (a4_w - def_l - def_r) / _EMU_PER_CM
+    if table_width_cm is not None and table_width_cm <= default_text_cm + 0.05:
+        return None
+    src_geom = _issued_form_geometry(source_section) if source_section is not None else None
+    src_lr_cm = min(src_geom[2], src_geom[3]) / _EMU_PER_CM if src_geom is not None else _WIDE_PORTRAIT_MARGIN_CM
+    if table_width_cm is None or is_percent or table_width_cm <= (a4_w / _EMU_PER_CM) - 2 * _WIDE_PORTRAIT_MARGIN_CM + 0.05:
+        lr_cm = max(_MIN_PORTRAIT_MARGIN_CM, min(_WIDE_PORTRAIT_MARGIN_CM, round(src_lr_cm, 1)))
+    else:
+        needed_cm = ((a4_w / _EMU_PER_CM) - table_width_cm) / 2.0
+        lr_cm = max(_MIN_PORTRAIT_MARGIN_CM, min(_WIDE_PORTRAIT_MARGIN_CM, int(needed_cm * 10) / 10.0))
+    tb_cm = min(def_t / _EMU_PER_CM, _WIDE_PORTRAIT_MARGIN_CM)
+    lr, tb = Cm(lr_cm), Cm(tb_cm)
+    return (a4_w, a4_h, lr, lr, tb, tb, 0)
+
+
+def _is_top_level_chapter_heading(block):
+    if block.get("type") != "heading" or block.get("level", 1) != 1:
+        return False
+    text = (block.get("text") or "").strip()
+    return not _SUBSECTION_HEADING_RE.match(text)
+
+
+def _is_review_index_chapter(key, blocks):
+    if key in {"review_index", "review", "index", "navigation", "eval_index"}:
+        return True
+    first = next((b for b in blocks if b.get("type") in {"heading", "title"}), None)
+    return bool(first and _REVIEW_INDEX_HEADING_RE.search(first.get("text") or ""))
+
+
 def _table(d,block,style):
     source_table = block["type"] == "source_table"
     options = block
@@ -379,21 +467,109 @@ def _table(d,block,style):
                     for run in link.runs:
                         _font(run, name=table_style.font_family, size=table_style.table_pt,
                               bold=True if i < header_rows else None)
-    for r,c,r2,c2 in options.get("merges",[]):
+    explicit_merges = list(options.get("merges", []))
+    auto_banners = [] if source_table else _auto_group_banner_rows(rows, header_rows, explicit_merges)
+    for r,c,r2,c2 in explicit_merges:
         if not(0<=r<=r2<len(rows) and 0<=c<=c2<n):
             raise ValueError("合并范围越界")
-        t.cell(r,c).merge(t.cell(r2,c2))
+        if not source_table:
+            lead = (rows[r][c] or "").strip()
+            if lead:
+                covered = [(rr, cc) for rr in range(r, r2 + 1) for cc in range(c, c2 + 1) if (rr, cc) != (r, c)]
+                tail_vals = [(rows[rr][cc] or "").strip() for rr, cc in covered if (rows[rr][cc] or "").strip()]
+                repeated_sub = (
+                    r == r2 and len(tail_vals) >= 1 and len(set(tail_vals)) == 1
+                    and tail_vals[0] in lead and not REF.search(tail_vals[0])
+                )
+                for rr, cc in covered:
+                    val = (rows[rr][cc] or "").strip()
+                    if val and not REF.search(val) and (val == lead or repeated_sub):
+                        t.cell(rr, cc).text = ""
+        merged = t.cell(r,c).merge(t.cell(r2,c2))
+        if not source_table:
+            for extra in list(merged.paragraphs[1:]):
+                if not extra.text.strip():
+                    extra._p.getparent().remove(extra._p)
+            if r == r2 and c == 0 and c2 == n - 1 and r >= header_rows and len(merged.paragraphs) == 1:
+                banner_p = merged.paragraphs[0]
+                banner_p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                banner_p.paragraph_format.keep_with_next = True
+                for run in banner_p.runs:
+                    _font(run, name=table_style.font_family, size=table_style.table_pt, bold=True)
+    for r in auto_banners:
+        merged = t.cell(r, 0).merge(t.cell(r, n - 1))
+        for extra in list(merged.paragraphs[1:]):
+            if not extra.text.strip():
+                extra._p.getparent().remove(extra._p)
+        banner_p = merged.paragraphs[0]
+        banner_p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        banner_p.paragraph_format.keep_with_next = True
+        for run in banner_p.runs:
+            _font(run, name=table_style.font_family, size=table_style.table_pt, bold=True)
     _keep_rows_whole(t._tbl)
     if source_table:
         _keep_short_fixed_table(t, d.sections[-1])
     return t.cell(0,0).paragraphs[0]
 
 
+_WORD_IMAGE_MAX_EDGE_PX = 1800
+_WORD_IMAGE_JPEG_QUALITY = 82
+_WORD_IMAGE_MIN_SAVING_RATIO = 0.85
+
+
+def _prepare_word_image(data: bytes) -> tuple[bytes, int, int]:
+    """Compress embedded Word scan copies without mutating frozen archive originals.
+
+    Uses max 1800px long edge (~223 DPI at 20.5cm print height) and 4:4:4 JPEG (q=82)
+    so red official seals and fine contract digits stay sharp while cutting ~80% bloat.
+    """
+    with Image.open(BytesIO(data)) as img:
+        orig_w, orig_h = img.size
+        needs_resize = max(orig_w, orig_h) > _WORD_IMAGE_MAX_EDGE_PX
+        # Skip tiny icons/line-art that don't need downscaling.
+        if not needs_resize and len(data) < 64 * 1024:
+            return data, orig_w, orig_h
+        if img.mode == "L":
+            prepared = img.copy()
+        elif img.mode in {"RGBA", "LA"} or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+            canvas.paste(rgba, mask=rgba.getchannel("A"))
+            prepared = canvas
+        else:
+            prepared = img.convert("RGB")
+        if needs_resize:
+            prepared.thumbnail((_WORD_IMAGE_MAX_EDGE_PX, _WORD_IMAGE_MAX_EDGE_PX), Image.Resampling.LANCZOS)
+        out_w, out_h = prepared.size
+        save_kwargs = {"format": "JPEG", "quality": _WORD_IMAGE_JPEG_QUALITY, "optimize": True}
+        if prepared.mode == "RGB":
+            save_kwargs["subsampling"] = 0
+        try:
+            buf = BytesIO()
+            prepared.save(buf, **save_kwargs)
+        except OSError:
+            # High-entropy scans can exceed libjpeg's in-memory MAXBLOCK with optimize=True.
+            try:
+                buf = BytesIO()
+                prepared.save(buf, **{**save_kwargs, "optimize": False})
+            except OSError:
+                return data, orig_w, orig_h
+        candidate = buf.getvalue()
+        if len(candidate) <= len(data) * _WORD_IMAGE_MIN_SAVING_RATIO:
+            return candidate, out_w, out_h
+        if needs_resize:
+            png_buf = BytesIO()
+            prepared.save(png_buf, format="PNG", optimize=True)
+            resized_png = png_buf.getvalue()
+            if len(resized_png) < len(data):
+                return resized_png, out_w, out_h
+        return data, orig_w, orig_h
+
+
 def _picture(d,item,caption,*,page_break_before=False,max_height_cm=20.0):
     import knowledge
-    data,_=knowledge.evidence_image(item)
-    with Image.open(BytesIO(data)) as img:
-        w,h=img.size
+    raw,_=knowledge.evidence_image(item)
+    data, w, h = _prepare_word_image(raw)
     if caption:
         label=d.add_paragraph()
         _add_text(label, caption)
@@ -644,6 +820,17 @@ def _keep_form_tables_separate(body):
             table.addprevious(_form_table_separator())
 
 
+_EXTERNAL_REL_ATTRS = (qn("r:id"), qn("r:embed"), qn("r:link"))
+_P_SECT_PR = f"./{qn('w:pPr')}/{qn('w:sectPr')}"
+
+
+def _has_external_rel(element):
+    return any(
+        isinstance(node.tag, str) and any(attr in node.attrib for attr in _EXTERNAL_REL_ATTRS)
+        for node in element.iter()
+    )
+
+
 def _copy_form_styles(document, source, body):
     """Isolate inherited source formatting from the main document's styles."""
     original = source.styles.element
@@ -664,7 +851,7 @@ def _copy_form_styles(document, source, body):
             return alias
         installed.add(alias)
         copy = deepcopy(styles[key])
-        if copy.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
+        if _has_external_rel(copy):
             raise ValueError("该原表样式含外部部件，需使用原表工具逐表装配")
         copy.set(style_id, alias)
         copy.set(qn("w:customStyle"), "1")
@@ -741,7 +928,7 @@ def _docx_table_block(source_id, block):
 def _prepared_docx_table(block, original, native):
     _check_block(block)
     source_table = original.element.body[native["body_index"]]
-    if source_table.tag != qn("w:tbl") or source_table.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
+    if source_table.tag != qn("w:tbl") or _has_external_rel(source_table):
         raise ValueError("该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
     copy = deepcopy(source_table)
     allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
@@ -769,7 +956,7 @@ def _prepared_issued_form(block, original):
     _check_block(block)
     body = deepcopy(original.element.body)
     for element in body:
-        if element.tag != qn("w:sectPr") and element.xpath("descendant-or-self::*[@r:id or @r:embed or @r:link]"):
+        if element.tag != qn("w:sectPr") and _has_external_rel(element):
             raise ValueError("该原表含外部部件，需使用原表工具逐表装配")
     _flatten_form_fields(body, _form_replacements(block))
     _keep_rows_whole(body)
@@ -1000,24 +1187,34 @@ _DOC_GRID = qn("w:docGrid")
 
 
 def _response_form_for_position(blocks, index):
+    """Return (form_block, role) where role is 'self', 'intro', or 'trailing'."""
     block = blocks[index]
     kind = block["type"]
     if kind in {"source_table", "issued_form"}:
-        return block
+        return block, "self"
     if kind not in {"heading", "p"} or (kind == "p" and not _short_table_note(block)):
-        return None
+        return None, None
     next_index = index + 1
     if kind == "heading":
         while next_index < len(blocks) and blocks[next_index]["type"] == "heading":
             if blocks[next_index].get("page_break_before"):
-                return None
+                return None, None
             next_index += 1
         if next_index < len(blocks) and _short_table_note(blocks[next_index]):
             next_index += 1
     if (next_index < len(blocks) and blocks[next_index]["type"] in {"source_table", "issued_form"}
             and not blocks[next_index].get("page_break_before")):
-        return blocks[next_index]
-    return None
+        return blocks[next_index], "intro"
+    if kind == "p":
+        prev_index = index - 1
+        total_chars = len(block["text"])
+        while prev_index >= 0 and _short_table_note(blocks[prev_index]) and total_chars <= 260:
+            total_chars += len(blocks[prev_index]["text"])
+            prev_index -= 1
+        if (prev_index >= 0 and total_chars <= 260
+                and blocks[prev_index]["type"] in {"source_table", "issued_form"}):
+            return blocks[prev_index], "trailing"
+    return None, None
 
 
 def _uses_word_geometry(block):
@@ -1027,8 +1224,8 @@ def _uses_word_geometry(block):
 def _word_source_section(document, native):
     if native is not None:
         for element in list(document.element.body)[native["body_index"] + 1:]:
-            if (sections := element.xpath("./w:pPr/w:sectPr")):
-                return Section(sections[0], document.part)
+            if (section := element.find(_P_SECT_PR)) is not None:
+                return Section(section, document.part)
     return document.sections[-1]
 
 
@@ -1093,10 +1290,30 @@ def _render(role,chapters,target,title,names=None):
     landscape = False
     form_layout = None
     default_grid = deepcopy(d.sections[0]._sectPr.find(_DOC_GRID))
+    default_geometry = _geometry_values(d.sections[0])
+    default_grid_key = tuple(sorted(default_grid.attrib.items())) if default_grid is not None else None
     forms = {}
     word_tables = {}
+
+    def _load_word_form(block):
+        source_id = block["source_id"]
+        if source_id not in forms:
+            forms[source_id] = _issued_form_document(source_id)
+        orig = forms[source_id]
+        nat = None
+        if "block" in block:
+            ref = (source_id, block["block"])
+            if ref not in word_tables:
+                word_tables[ref] = _docx_table_block(*ref)
+            nat = word_tables[ref]
+        return orig, nat
+
     previous_break = None
     previous_cover = False
+    previous_toc = False
+    previous_review_index = False
+    previous_was_evidence = False
+    has_previous_chapter = False
     for key,blocks in chapters:
         if not blocks:
             continue
@@ -1105,32 +1322,73 @@ def _render(role,chapters,target,title,names=None):
         cover_break_before_evidence = cover_break and blocks[0]["type"] in {"evidence", "group"}
         if cover_break and not cover_break_before_evidence:
             previous_break = d.add_page_break()
+        toc_break = (previous_toc and previous_break is None and blocks[0]["type"] != "break"
+                     and not blocks[0].get("page_break_before"))
+        chapter_break = (
+            role == "bid" and has_previous_chapter and previous_break is None
+            and blocks[0]["type"] != "break" and not blocks[0].get("page_break_before")
+            and (previous_review_index or _is_top_level_chapter_heading(blocks[0]))
+        )
+        # Apply portrait A4 wide-table margins to the entire chapter instead of splitting
+        # before/after each embedded source_table, and never leak US Letter into an A4 bid.
+        chapter_portrait_geometry = None
+        for candidate in blocks:
+            if not _uses_word_geometry(candidate):
+                continue
+            cand_orig, cand_nat = _load_word_form(candidate)
+            cand_sec = _word_source_section(cand_orig, cand_nat)
+            cand_geom = _issued_form_geometry(cand_sec)
+            if cand_geom is not None and cand_geom[0] > cand_geom[1]:
+                continue
+            if candidate["type"] == "source_table" and cand_nat is not None:
+                src_tbl = cand_orig.element.body[cand_nat["body_index"]]
+                tbl_w_cm, is_pct = _docx_table_width_cm(src_tbl)
+                port_geom = _portrait_a4_geometry(default_geometry, cand_sec, tbl_w_cm, is_pct)
+            else:
+                port_geom = _portrait_a4_geometry(default_geometry, cand_sec, None, False)
+            if port_geom is not None and (
+                chapter_portrait_geometry is None or port_geom[2] < chapter_portrait_geometry[2]
+            ):
+                chapter_portrait_geometry = port_geom
+        chapter_portrait_layout = (
+            (chapter_portrait_geometry, default_grid_key) if chapter_portrait_geometry is not None else None
+        )
         cover_chapter = key == "cover"
         previous_cover = cover_chapter
         toc_chapter = key == "toc" or any(b["type"] == "toc" for b in blocks)
+        previous_toc = toc_chapter
+        previous_review_index = _is_review_index_chapter(key, blocks) and not toc_chapter and not cover_chapter
+        has_previous_chapter = True
+        after_toc_in_chapter = False
         cover_layout = _cover_layout(blocks, style, title, d.sections[-1]) if cover_chapter else {}
         for i,b in enumerate(blocks):
             kind = b["type"]
-            form_block = _response_form_for_position(blocks, i)
+            form_block, form_role = _response_form_for_position(blocks, i)
             original = None
             native = None
+            source_geometry = None
+            source_grid = None
             if form_block and _uses_word_geometry(form_block):
-                source_id = form_block["source_id"]
-                if source_id not in forms:
-                    forms[source_id] = _issued_form_document(source_id)
-                original = forms[source_id]
-                if "block" in form_block:
-                    ref = (source_id, form_block["block"])
-                    if ref not in word_tables:
-                        word_tables[ref] = _docx_table_block(*ref)
-                    native = word_tables[ref]
-            source_section = _word_source_section(original, native) if original is not None else None
-            desired_geometry = _issued_form_geometry(source_section) if source_section is not None else None
-            grid = source_section._sectPr.find(_DOC_GRID) if desired_geometry is not None else default_grid
-            desired_layout = (desired_geometry, tuple(sorted(grid.attrib.items())) if grid is not None else None)
-            desired_layout = desired_layout if desired_geometry is not None else None
-            wants_landscape = (desired_geometry[0] > desired_geometry[1] if desired_geometry is not None
-                               else _block_wants_landscape(blocks, i))
+                original, native = _load_word_form(form_block)
+                source_section = _word_source_section(original, native)
+                source_geometry = _issued_form_geometry(source_section)
+                if source_geometry is not None and source_geometry[0] > source_geometry[1]:
+                    source_grid = source_section._sectPr.find(_DOC_GRID)
+            if source_geometry is not None and source_geometry[0] > source_geometry[1]:
+                desired_geometry = source_geometry
+                grid = source_grid
+                desired_layout = (desired_geometry, tuple(sorted(grid.attrib.items())) if grid is not None else None)
+                wants_landscape = True
+            elif _block_wants_landscape(blocks, i):
+                desired_geometry = None
+                grid = default_grid
+                desired_layout = None
+                wants_landscape = True
+            else:
+                desired_geometry = chapter_portrait_geometry
+                grid = default_grid
+                desired_layout = chapter_portrait_layout
+                wants_landscape = False
             section_started = kind != "break" and (wants_landscape != landscape or desired_layout != form_layout)
             if section_started:
                 _table_section(d, style, wants_landscape, previous_break)
@@ -1141,17 +1399,41 @@ def _render(role,chapters,target,title,names=None):
                         setattr(section, attribute, value)
                 landscape = wants_landscape
                 form_layout = desired_layout
-            page_break = (b.get("page_break_before") or i == 0 and cover_break_before_evidence) and not section_started
+            same_chapter_toc_break = (after_toc_in_chapter and previous_break is None
+                                      and kind in {"heading", "table", "source_table", "issued_form"}
+                                      and not b.get("page_break_before"))
+            after_evidence_heading_break = (
+                role == "bid" and previous_was_evidence and kind == "heading"
+                and previous_break is None and not b.get("page_break_before")
+            )
+            inline_chapter_break = (
+                role == "bid" and i > 0 and kind == "heading" and b.get("level", 1) == 1
+                and bool(_CHAPTER_HEADING_RE.match((b.get("text") or "").strip()))
+                and previous_break is None and not b.get("page_break_before")
+            )
+            page_break = (b.get("page_break_before")
+                          or i == 0 and (cover_break_before_evidence or toc_break or chapter_break)
+                          or same_chapter_toc_break
+                          or after_evidence_heading_break
+                          or inline_chapter_break) and not section_started
+            if kind == "toc":
+                after_toc_in_chapter = True
+            elif kind == "break" or page_break or section_started or same_chapter_toc_break:
+                after_toc_in_chapter = False
             evidence = kind in {"evidence", "group"}
             toc_heading = toc_chapter and kind == "heading" and "".join(b["text"].split()) == "目录"
             if page_break and kind not in TEXT_BLOCKS and not evidence:
                 d.add_page_break()
             p=_block(d,b,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
-                     original_form=original,native_form=native)
+                     original_form=original if form_role == "self" else None,
+                     native_form=native if form_role == "self" else None)
             previous_break = p if kind == "break" else None
-            if kind in {"heading", "p"} and form_block:
+            previous_was_evidence = evidence
+            if kind in {"heading", "p"} and form_role == "intro":
                 p.paragraph_format.keep_together = True
                 p.paragraph_format.keep_with_next = True
+            elif kind == "p" and form_role == "trailing" and wants_landscape:
+                p.paragraph_format.keep_together = True
             elif kind in {"heading", "p"} and wants_landscape:
                 if kind == "p" and i > 0 and _landscape_table(blocks[i - 1]):
                     p.paragraph_format.keep_together = True
@@ -1322,22 +1604,90 @@ def _save_review(root, binding, result):
     return review_id
 
 
+def _guardrail_module():
+    if __package__:
+        from . import guardrail
+        return guardrail
+    import guardrail
+    return guardrail
+
+
 class GuardrailRejected(ValueError):
     """A published review exists and can be located by its immutable ID."""
 
     def __init__(self, review_id, limit):
         self.review_id = review_id
+        record = _review_record(review_id)["review"]
+        findings = record.get("findings", [])
+        guardrail = _guardrail_module()
+        tiers = guardrail.summarize_tiers(findings)
+        self.tier_counts = record.get("tier_counts") or tiers["counts"]
+        self.hard_count = int(self.tier_counts.get("hard", 0))
+        self.soft_count = int(self.tier_counts.get("soft_high_risk", 0)) + int(self.tier_counts.get("soft_warning", 0))
+        self.degradable = self.hard_count == 0 and bool(findings)
+        self.signature = record.get("findings_signature") or guardrail.findings_signature(findings)
         brief = _show_findings({"review_id": review_id, "limit": limit})
+        brief["tier_counts"] = self.tier_counts
         super().__init__("核验未通过，文档尚未发布。可按 review_id 调用 draft_review_findings 查阅全部原因。"
                          + _encode(brief))
 
 
-def _publish(db, args):
+def _degraded_issues_chapter(tiers):
+    blocks = [{"type": "heading", "level": 1, "text": "发稿检查未自动消解项（需人工复核）"}]
+    high = tiers["soft_high_risk"]
+    warn = tiers["soft_warning"]
+    if high:
+        blocks.append({
+            "type": "p",
+            "text": f"【待办-P0：本次为带高危警示保底出稿，共 {len(high)} 项官方原表或关键商业条款未自动消解，关联废标风险，定稿前务必逐项核对并补齐原表！】",
+        })
+        rows = [["序号", "级别", "规则", "章节/位置", "问题说明", "建议处理"]]
+        for idx, item in enumerate(high, 1):
+            loc = f"{item.get('key') or ''} ({item.get('location') or ''})".strip()
+            rows.append([str(idx), "P0 高危", str(item.get("rule") or ""), loc,
+                         str(item.get("issue") or ""), str(item.get("action") or "")])
+        blocks.append({"type": "table", "rows": rows, "header_rows": 1})
+    if warn:
+        blocks.append({
+            "type": "p",
+            "text": f"【待办-P2：另有 {len(warn)} 项软性格式或评审索引提示未在自动修订轮次内消解，请人工复核确认。】",
+        })
+        rows = [["序号", "级别", "规则", "章节/位置", "问题说明", "建议处理"]]
+        for idx, item in enumerate(warn, 1):
+            loc = f"{item.get('key') or ''} ({item.get('location') or ''})".strip()
+            rows.append([str(idx), "软性提示", str(item.get("rule") or ""), loc,
+                         str(item.get("issue") or ""), str(item.get("action") or "")])
+        blocks.append({"type": "table", "rows": rows, "header_rows": 1})
+    return ("guardrail_unresolved", blocks)
+
+
+def _unresolved_summary(tiers):
+    guardrail = _guardrail_module()
+    return {
+        "tier_counts": dict(tiers["counts"]),
+        "items": [
+            {
+                "tier": guardrail.rule_tier(item.get("rule")),
+                "rule": str(item.get("rule") or ""),
+                "doc": str(item.get("doc") or ""),
+                "key": str(item.get("key") or ""),
+                "issue": str(item.get("issue") or "")[:300],
+                "action": str(item.get("action") or "")[:300],
+            }
+            for item in [*tiers["soft_high_risk"], *tiers["soft_warning"]][:30]
+        ],
+    }
+
+
+def _publish(db, args, *, allow_degraded=False):
     active = _active_names()
     title = _check_text(args["project_title"]).strip()
     if not title:
         raise ValueError("缺少项目名称")
     docs = _documents(db)
+    if allow_degraded and _is_semi_finished() and docs.get("bid") and not docs.get("issues"):
+        guardrail = _guardrail_module()
+        docs["issues"] = [("auto_intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]
     if not all(docs.values()):
         missing = "、".join(active[r] for r, ch in docs.items() if not ch)
         raise ValueError(f"需先保存全部文档章节后才能发布（缺少：{missing}）")
@@ -1352,18 +1702,30 @@ def _publish(db, args):
     base=root/"releases"
     base.mkdir(exist_ok=True)
     dest=base/version
+    degraded_mode = False
+    unresolved = None
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         stage=Path(tmp)/"package"
         if _is_semi_finished():
             result = _review_release(manifest, docs, root, title)
             review_id = _save_review(root, binding, result)
+            render_docs = docs
             if not result["passed"]:
-                raise GuardrailRejected(review_id, 12)
+                guardrail = _guardrail_module()
+                tiers = guardrail.summarize_tiers(result.get("findings", []))
+                if not (allow_degraded and tiers["degradable"]):
+                    raise GuardrailRejected(review_id, 12)
+                degraded_mode = True
+                unresolved = _unresolved_summary(tiers)
+                render_docs = {
+                    **docs,
+                    "issues": [_degraded_issues_chapter(tiers), *docs["issues"]],
+                }
             if not dest.exists():
                 stage.mkdir()
                 for role in active:
                     try:
-                        _render(role,docs[role],stage/(active[role]+".docx"),title,names=active)
+                        _render(role,render_docs[role],stage/(active[role]+".docx"),title,names=active)
                     except (KeyError,ValueError,IndexError,TypeError) as exc:
                         raise ValueError(f"{role} 出稿失败：{exc}") from exc
         else:
@@ -1379,21 +1741,45 @@ def _publish(db, args):
             if not result["passed"]:
                 raise GuardrailRejected(review_id, 6)
         db.execute("BEGIN IMMEDIATE")
-        if docs != _documents(db) or binding["manifest_sha256"] != hashlib.sha256(manifest.read_bytes()).hexdigest():
+        current_docs = _documents(db)
+        if allow_degraded and _is_semi_finished() and current_docs.get("bid") and not current_docs.get("issues"):
+            guardrail = _guardrail_module()
+            current_docs["issues"] = [("auto_intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]
+        if docs != current_docs or binding["manifest_sha256"] != hashlib.sha256(manifest.read_bytes()).hexdigest():
             raise ValueError("审查期间草稿或来源已改变，请重新发布当前稿")
         if not dest.exists():
             files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in stage.glob("*.docx")}
-            (stage / "receipt.json").write_text(_encode({"version":version,"files":files,
-                                                        "claim_review_id": review_id, "binding": binding}),encoding="utf-8")
+            payload = {"version": version, "files": files, "claim_review_id": review_id, "binding": binding}
+            if degraded_mode:
+                payload["guardrail_mode"] = "degraded_with_warnings"
+                payload["unresolved_summary"] = unresolved
+            (stage / "receipt.json").write_text(_encode(payload), encoding="utf-8")
             stage.rename(dest)
     receipt = json.loads((dest/"receipt.json").read_bytes())
     recorded = _review_record(receipt["claim_review_id"])
+    review_ok = bool(recorded["review"].get("passed"))
+    if not review_ok and allow_degraded and receipt.get("guardrail_mode") == "degraded_with_warnings":
+        tiers = _guardrail_module().summarize_tiers(recorded["review"].get("findings", []))
+        review_ok = bool(tiers["degradable"])
     if (receipt.get("binding") != binding or receipt.get("version") != version
-            or recorded["binding"] != binding or not recorded["review"]["passed"]
+            or recorded["binding"] != binding or not review_ok
             or any(receipt["files"].get(name + ".docx") != hashlib.sha256((dest / (name + ".docx")).read_bytes()).hexdigest()
                    for name in active.values())):
         raise ValueError("发布回执完整性校验失败")
     return receipt
+
+
+def publish_current(project_title: str, *, allow_degraded: bool = True) -> dict:
+    """Zero-LLM host-side publish of the current frozen draft.sqlite (with optional soft-warning degradation)."""
+    db = sqlite3.connect(_folder() / "draft.sqlite", timeout=120)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,PRIMARY KEY(role,key))")
+        db.execute("BEGIN IMMEDIATE")
+        receipt = _publish(db, {"project_title": project_title}, allow_degraded=allow_degraded)
+        db.commit()
+        return receipt
+    finally:
+        db.close()
 
 
 def call(name,args):

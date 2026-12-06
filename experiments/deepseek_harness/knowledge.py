@@ -860,7 +860,46 @@ class Knowledge:
                       for row in self.unread_supplements)
         groups = [{**_public(row, "group_id", "title", "category"), "image_count": len(row["evidence_ids"])}
                   for row in self.groups.values() if row["group_id"] not in self._departed_groups]
-        return _window({"all": tender + groups, "tender": tender, "company": groups}[scope], offset, limit)
+        page = _window({"all": tender + groups, "tender": tender, "company": groups}[scope], offset, limit)
+        if scope in {"all", "tender"} and offset == 0:
+            preflight = self._writing_preflight()
+            if preflight:
+                page["writing_preflight"] = preflight
+        return page
+
+    def _writing_preflight(self):
+        """Deterministic list of mandatory response forms and scoring items for turn-1 planning."""
+        try:
+            if __package__:
+                from . import guardrail
+            else:
+                import guardrail
+            issued = dict(guardrail.word_response_attachments(self))
+            docx_by_source = {}
+            for sid, block_no in guardrail.word_response_tables(self):
+                if sid not in issued:
+                    docx_by_source.setdefault(sid, []).append(block_no)
+            eval_sources = guardrail._evaluation_sources(self)
+        except Exception:
+            return None
+        info = {}
+        if issued:
+            info["required_issued_forms"] = [
+                {"source_id": sid, "title": self.docx_rows[sid]["title"]}
+                for sid in issued if sid in self.docx_rows
+            ]
+        if docx_by_source:
+            info["required_docx_response_tables"] = [
+                {"source_id": sid, "title": self.docx_rows[sid]["title"], "blocks": sorted(blocks)}
+                for sid, blocks in docx_by_source.items() if sid in self.docx_rows
+            ]
+        if eval_sources:
+            info["evaluation_dimensions"] = [
+                {"dimension": dim, "item_count": len(tbl["items"]), "items": list(tbl["items"].values())[:25]}
+                for dim, tbl in eval_sources.items()
+            ]
+            info["recommended_index_headers"] = ["序号", "评审项目", "评审标准", "标准分", "本稿对应位置与页码"]
+        return info or None
 
     def _tender_search(self, query, scope="all", offset=0, limit=12):
         terms = _terms(query)

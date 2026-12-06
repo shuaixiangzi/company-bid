@@ -14,7 +14,11 @@ export const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 52
 const inputPrice = 300;
 const cachedPrice = 6;
 const outputPrice = 1200;
-const localInputLimit = 256_000;
+// DeepSeek Flash official context window is 1,048,576 tokens (minus 32,768 max output).
+// Keep a generous safety margin below 1M so large multi-attachment tenders can finish
+// or trigger SDK compaction while cost_limit continues to enforce MAX_PLATFORM_SDK_USD.
+export const LOCAL_INPUT_LIMIT = 960_000;
+const localInputLimit = LOCAL_INPUT_LIMIT;
 const outputLimit = 32_768;
 const initialFrameAllowance = 4096;
 const extensionFrameAllowance = 2048;
@@ -184,7 +188,24 @@ export function startPlatformMeter(config, ledger) {
         const reservations = readRows(reserveFile);
         if (reservations.length >= maxCalls) stop('call_limit');
         const publishes = readRows(toolsFile).filter(row => row.tool === 'draft_publish');
-        if (publishes.length >= 4 && publishes.slice(-4).every(row => !row.ok)) stop('publish_limit');
+        const lastPublish = publishes.length ? publishes[publishes.length - 1] : null;
+        if (lastPublish && !lastPublish.ok && lastPublish.publish_outcome?.kind === 'tool_error'
+            && lastPublish.publish_outcome?.internal_error === true) {
+            stop('publish_internal_error');
+        }
+        const maxPublishAttempts = Number.isInteger(config.max_publish_attempts) && config.max_publish_attempts >= 1
+            ? config.max_publish_attempts : 6;
+        if (publishes.length >= maxPublishAttempts && publishes.slice(-maxPublishAttempts).every(row => !row.ok)) {
+            stop('publish_limit');
+        }
+        if (publishes.length >= 3) {
+            const recent = publishes.slice(-2);
+            const sigA = recent[0]?.publish_outcome?.finding_signature;
+            const sigB = recent[1]?.publish_outcome?.finding_signature;
+            if (!recent[0].ok && !recent[1].ok && typeof sigA === 'string' && sigA.length > 0 && sigA === sigB) {
+                stop('publish_limit');
+            }
+        }
         let body;
         try { body = JSON.parse(init?.body); } catch { stop('invalid_request'); }
         if (body?.model !== 'deepseek-flash' || !positive(body.max_tokens) || !Array.isArray(body.messages)) {

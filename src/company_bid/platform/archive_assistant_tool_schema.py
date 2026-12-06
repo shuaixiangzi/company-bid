@@ -15,6 +15,11 @@ class Args(BaseModel):
 
 class Search(SearchPlan):
     """Archive candidate filters with the same defaults as the HTTP search plan."""
+    show_card: bool = False
+
+
+class ShowResultsCard(Args):
+    group_keys: list[GroupKey] = Field(default_factory=list, max_length=50)
 
 
 class Detail(Args):
@@ -83,7 +88,8 @@ class Word(Args):
 # Confirmation and verification flags are deliberately absent from every model tool.
 TOOLS = {
     "archive_overview": (Args, "查看公司资料数量、分类和健康摘要，以及当前工作篮。"),
-    "archive_search": (Search, "按主题、年份、金额、证明标记与人员状态检索在用套包。默认保留待核候选、优先可拟派。仅明确查询离职档案时设 include_resigned。"),
+    "archive_search": (Search, "按主题、年份、金额、证明标记与人员状态检索在用套包。默认保留待核候选、优先可拟派。仅明确查询离职档案时设 include_resigned。show_card 默认为 false（只返回检索结果供文字回复，绝不向页面推送底部资料套表卡片）；仅当用户明确要求打开/展示资料套表、勾选卡片、挑选加入工作篮或批量勾选导出 Word 时，才设 show_card=true。"),
+    "archive_show_results_card": (ShowResultsCard, "在页面底部展示可供勾选、排序和预览原件的资料套表卡片。仅当用户明确要求查看资料套表、勾选卡片、加入工作篮挑选或批量勾选导出 Word 时调用；group_keys 留空时展示最近一次检索结果，传入时仅展示指定套包。"),
     "archive_get_group_detail": (Detail, "按 group_keys 核对套包每页的原件、版本、有效期、字段与核验状态。"),
     "archive_audit_gaps": (Audit, "按紧急程度列出已到期、临近到期及档案未标注指定凭证的套包。"),
     "archive_manage_selection": (Selection, "设置、追加、移出、重排或清空本对话导出工作篮。"),

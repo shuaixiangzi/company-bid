@@ -371,3 +371,116 @@ def test_export_action_from_previous_reference_card_cannot_use_new_template(chat
                                                   "payload": {"mode": "template"}})
     assert old.status_code == 409 and old.json()["error"]["code"] == "template_changed"
     assert valid.status_code == 409 and valid.json()["error"]["code"] == "selection_required"
+
+
+def test_archive_search_hides_results_card_by_default_and_shows_only_on_request(chat, archive_db):
+    library, app, member, _, _, user_id = chat
+    _, admin_id, _ = archive_db
+    from company_bid.platform.library_m3 import MaterialWrite
+    from company_bid.platform.uploads import IncomingFile
+
+    raw = _png()
+    path = library.store.root / "seed-perf.png"
+    path.write_bytes(raw)
+    incoming = IncomingFile(temporary=path, filename="合同首页.png", sha256=sha256(raw).hexdigest(), size_bytes=len(raw))
+    library.add_material(admin_id, incoming, MaterialWrite(
+        name="阴保整改合同首页", category="performance_contract", status="active",
+        group_key="perf-card-optin", group_title="西部管道阴保整改项目",
+        structured_facts={"client_name": "国家管网", "signed_year": "2024", "contract_amount_wan": 80},
+    ))
+
+    url = _thread(member)
+    thread_id = url.rsplit("/", 1)[-1]
+    store = app.state.archive_assistant_chat.store
+
+    # Default archive_search (show_card omitted -> False) must NOT push a search_results card.
+    lease = store.acquire_turn(user_id, thread_id)
+    try:
+        _, run, _ = store.begin(user_id, thread_id, content="找阴保整改合同")
+        res = invoke_tool(library, user_id, thread_id, "archive_search", {"keywords": ["阴保整改"]})
+        store.finish(user_id, thread_id, run["message_id"], "completed")
+    finally:
+        lease.close()
+    assert res["total"] == 1 and res["card_shown"] is False
+    detail = member.get(url).json()
+    assert not any(card["kind"] == "search_results" for m in detail["messages"] for card in m["cards"])
+
+    # On-demand archive_show_results_card reuses last_search and pushes the card cleanly.
+    lease = store.acquire_turn(user_id, thread_id)
+    try:
+        _, run, _ = store.begin(user_id, thread_id, content="把资料套表发给我")
+        shown = invoke_tool(library, user_id, thread_id, "archive_show_results_card", {})
+        store.finish(user_id, thread_id, run["message_id"], "completed")
+    finally:
+        lease.close()
+    assert shown["card_shown"] is True and shown["total"] == 1
+    detail = member.get(url).json()
+    cards = [card for m in detail["messages"] for card in m["cards"] if card["kind"] == "search_results"]
+    assert len(cards) == 1
+    assert cards[0]["payload"]["items"][0]["group_key"] == "perf-card-optin"
+    assert "show_card" not in cards[0]["payload"]["plan"]
+
+    # Explicit archive_search(show_card=True) also pushes the card without leaking show_card into plan.
+    lease = store.acquire_turn(user_id, thread_id)
+    try:
+        _, run, _ = store.begin(user_id, thread_id, content="找阴保整改合同并给我资料套表")
+        explicit = invoke_tool(library, user_id, thread_id, "archive_search", {"keywords": ["阴保整改"], "show_card": True})
+        store.finish(user_id, thread_id, run["message_id"], "completed")
+    finally:
+        lease.close()
+    assert explicit["card_shown"] is True
+    detail = member.get(url).json()
+    cards = [card for m in detail["messages"] for card in m["cards"] if card["kind"] == "search_results"]
+    assert len(cards) == 2 and "show_card" not in cards[-1]["payload"]["plan"]
+
+
+def test_tool_step_summaries_expose_search_criteria_hybrid_mode_and_tristate():
+    from company_bid.platform.archive_assistant_runtime import _call_summary, _result_summary
+
+    call_hint = _call_summary("archive_search", json.dumps({
+        "categories": ["performance_contract"],
+        "keywords": ["管道外防腐", "排流整改"],
+        "min_amount_wan": 50,
+        "require_flags": ["has_invoice"],
+    }, ensure_ascii=False))
+    assert "业绩合同与验收" in call_hint
+    assert "管道外防腐、排流整改" in call_hint
+    assert "≥50万元" in call_hint
+    assert "含发票" in call_hint
+
+    done_summary = _result_summary("archive_search", {
+        "plan": {
+            "categories": ["performance_contract"],
+            "keywords": ["管道外防腐"],
+            "min_amount_wan": 50,
+        },
+        "total": 6,
+        "confirmed_total": 2,
+        "needs_verification_total": 4,
+        "excluded_count": 5,
+        "card_shown": False,
+        "items": [{"match_source": "lexical+semantic"}, {"match_source": "lexical"}],
+    }, call_hint)
+    assert "命中 6 套" in done_summary
+    assert "确认 2 / 待核 4 / 排除 5" in done_summary
+    assert "语义+字面混合检索" in done_summary
+    assert "已展示套表卡片" not in done_summary
+
+    pers_summary = _result_summary("archive_search", {
+        "plan": {"categories": ["personnel_social_security"], "dispatch_filter": "prefer_available"},
+        "total": 3,
+        "confirmed_total": 3,
+        "needs_verification_total": 0,
+        "excluded_count": 1,
+        "items": [{"match_source": "semantic", "dispatch_warning": "当前在建：XX项目"}],
+    })
+    assert "含在建警示 1" in pers_summary
+    assert "语义+字面混合检索" in pers_summary
+
+    assert "业绩 12" in _result_summary("archive_overview", {
+        "total_groups": 31, "categories": {"performance_contract": 12, "personnel_social_security": 8},
+    })
+    assert "2 套原件（共 5 页）" in _result_summary("archive_get_group_detail", {
+        "items": [{"materials": [1, 2]}, {"materials": [3, 4, 5]}],
+    })
+    assert "已在底部展示 4 套" in _result_summary("archive_show_results_card", {"total": 4})

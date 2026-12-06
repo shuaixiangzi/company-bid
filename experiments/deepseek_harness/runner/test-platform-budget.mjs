@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readRows, startPlatformMeter } from './budget-v3.mjs';
+import { LOCAL_INPUT_LIMIT, readRows, startPlatformMeter } from './budget-v3.mjs';
 
 const url = 'https://api.deepseek.com/anthropic/v1/messages';
 const init = { body: JSON.stringify({ model: 'deepseek-flash', max_tokens: 200, messages: [] }) };
@@ -115,9 +115,9 @@ for (const withPrefix of [false, true]) {
         meter(fixture.directory, fixture.ledger);
         const base = withPrefix ? [userText('原招标书')] : [];
         if (withPrefix) await request(requestBody(base));
-        const oversized = requestBody([...base, userText('标书'.repeat(43000))]);
-        assert.ok(JSON.stringify(oversized).length < 256000);
-        assert.ok(Buffer.byteLength(JSON.stringify(oversized), 'utf8') > 256000);
+        const oversized = requestBody([...base, userText('标书'.repeat(161000))]);
+        assert.ok(JSON.stringify(oversized).length < LOCAL_INPUT_LIMIT);
+        assert.ok(Buffer.byteLength(JSON.stringify(oversized), 'utf8') > LOCAL_INPUT_LIMIT);
         await assert.rejects(request(oversized), /stopped by its budget/);
         assert.equal(fixture.reservations().length, withPrefix ? 1 : 0);
         const summary = fixture.summary();
@@ -126,6 +126,33 @@ for (const withPrefix of [false, true]) {
         assert.equal(summary.budget_stop_reason, 'input_context_limit');
     });
 }
+
+test('allows large cached-prefix sessions above 256k tokens within the 1M Flash window and budget cap', async t => {
+    const fixture = isolated(t);
+    let calls = 0;
+    const largeUsage = { input_tokens: 200, output_tokens: 150, cache_read_input_tokens: 260_000 };
+    globalThis.fetch = async (_url, payload) => {
+        const start = dispatchReceipt(payload, ++calls);
+        fixture.append('provider-calls.jsonl', start);
+        fixture.append('provider-calls.jsonl', { ...terminal(start), usage: largeUsage });
+        return new Response();
+    };
+    meter(fixture.directory, fixture.ledger);
+    const largeBase = [userText('标书'.repeat(45000))];
+    await request(requestBody(largeBase));
+    await request(requestBody([...largeBase, userText('最终发稿确认')]));
+    completedTurnTrace(fixture);
+    assert.equal(calls, 2);
+    const reservations = fixture.reservations();
+    assert.equal(reservations.length, 2);
+    assert.ok(reservations[0].input_bound > 256_000 && reservations[0].input_bound < LOCAL_INPUT_LIMIT);
+    assert.ok(reservations[1].input_bound > 256_000 && reservations[1].input_bound < LOCAL_INPUT_LIMIT);
+    const summary = fixture.summary();
+    assert.equal(summary.reconciled, true);
+    assert.equal(summary.budget_stop_reason, null);
+    assert.equal(summary.provider_calls, 2);
+    assert.ok(summary.maximum_admission_usd <= 1.0);
+});
 
 test('non-retryable unknown usage stops the next provider dispatch immediately', async t => {
     const fixture = isolated(t);
@@ -305,4 +332,50 @@ test('requires an SDK prompt receipt and a single completed turn', t => {
     assert.equal(fixture.summary().completed_turn, true);
     trace('turn/start', { turn: 2 });
     assert.equal(fixture.summary().completed_turn, false);
+});
+
+test('stops immediately on internal publish tool_error without letting the model retry', async t => {
+    const fixture = isolated(t);
+    knownWire(fixture);
+    meter(fixture.directory, fixture.ledger);
+    fixture.append('tool-events.private.jsonl', {
+        tool: 'draft_publish', ok: false, publish_outcome: { kind: 'tool_error', internal_error: true },
+    });
+    await assert.rejects(fetch(url, init), /stopped by its budget/);
+    assert.equal(fixture.summary().budget_stop_reason, 'publish_internal_error');
+});
+
+test('stops early on stagnant identical finding_signature after 3 publish attempts', async t => {
+    const fixture = isolated(t);
+    knownWire(fixture);
+    meter(fixture.directory, fixture.ledger);
+    fixture.append('tool-events.private.jsonl', {
+        tool: 'draft_publish', ok: false, publish_outcome: { kind: 'guardrail_rejected', finding_signature: 'sig-1' },
+    });
+    fixture.append('tool-events.private.jsonl', {
+        tool: 'draft_publish', ok: false, publish_outcome: { kind: 'guardrail_rejected', finding_signature: 'sig-2' },
+    });
+    await fetch(url, init);
+    fixture.append('tool-events.private.jsonl', {
+        tool: 'draft_publish', ok: false, publish_outcome: { kind: 'guardrail_rejected', finding_signature: 'sig-2' },
+    });
+    await assert.rejects(fetch(url, init), /stopped by its budget/);
+    assert.equal(fixture.summary().budget_stop_reason, 'publish_limit');
+});
+
+test('allows up to 6 distinct guardrail_rejected attempts before hitting publish_limit', async t => {
+    const fixture = isolated(t);
+    knownWire(fixture);
+    meter(fixture.directory, fixture.ledger);
+    for (let i = 1; i <= 5; i++) {
+        fixture.append('tool-events.private.jsonl', {
+            tool: 'draft_publish', ok: false, publish_outcome: { kind: 'guardrail_rejected', finding_signature: `sig-${i}` },
+        });
+    }
+    await fetch(url, init);
+    fixture.append('tool-events.private.jsonl', {
+        tool: 'draft_publish', ok: false, publish_outcome: { kind: 'guardrail_rejected', finding_signature: 'sig-6' },
+    });
+    await assert.rejects(fetch(url, init), /stopped by its budget/);
+    assert.equal(fixture.summary().budget_stop_reason, 'publish_limit');
 });

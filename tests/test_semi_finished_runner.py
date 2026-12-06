@@ -260,6 +260,8 @@ def test_sdk_accepts_bounded_transient_retry_under_one_dollar_ceiling(tmp_path, 
         ("wall_clock", "SEMI_FINISHED_TIME_LIMIT"),
         ("transient_retry_limit", "SEMI_FINISHED_SDK_RETRY_EXHAUSTED"),
         ("publish_limit", "SEMI_FINISHED_SDK_PUBLISH_LIMIT"),
+        ("publish_internal_error", "SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR"),
+        ("input_context_limit", "SEMI_FINISHED_SDK_CONTEXT_LIMIT"),
     ]
     for state in ("unreconciled", "unknown_usage", "known_usage", "in_flight")
 ] + [
@@ -521,3 +523,82 @@ def test_official_release_requires_certified_bid(tmp_path, monkeypatch, outcome)
     assert selected == version and docs["issues_docx"] == b"issues_docx"
     assert metadata["source_sha256"] == original
     assert docs["bid_docx"] == refreshed.read_bytes() and metadata["delivered_sha256"] == refreshed_hash
+
+
+def test_official_release_accepts_verified_degraded_release_and_blocks_hard_findings(tmp_path):
+    from company_bid.platform import semi_finished_runner as runner
+
+    def json_file(path: Path, payload: dict) -> str:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        path.write_bytes(raw)
+        return sha256(raw).hexdigest()
+
+    def build_release(root: Path, findings: list[dict], *, mode: str):
+        binding = {"schema": runner._SCHEMA, "manifest_sha256": "b" * 64, "content_sha256": sha256(mode.encode()).hexdigest()}
+        version = runner.digest(binding)
+        release = root / "releases" / version
+        release.mkdir(parents=True)
+        reviews = root / "claim-receipts"
+        reviews.mkdir(exist_ok=True)
+        review_tmp = reviews / "tmp.json"
+        review_id = json_file(review_tmp, {"binding": binding, "review": {"passed": False, "findings": findings}})
+        review_tmp.rename(reviews / (review_id + ".json"))
+        files = {}
+        for key, (_, name) in runner._DOCUMENTS.items():
+            (release / name).write_bytes(key.encode())
+            files[name] = sha256(key.encode()).hexdigest()
+        json_file(release / "receipt.json", {
+            "version": version, "binding": binding, "files": files, "claim_review_id": review_id,
+            "guardrail_mode": mode,
+            "unresolved_summary": {
+                "tier_counts": runner._harness_module("guardrail").summarize_tiers(findings)["counts"],
+                "items": findings,
+            },
+        })
+        return version, binding["manifest_sha256"]
+
+    soft_root = tmp_path / "soft"
+    soft_findings = [{"rule": "missing_native_docx_response_form", "issue": "缺原表", "action": "补原表"}]
+    ver, msha = build_release(soft_root, soft_findings, mode="degraded_with_warnings")
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_RELEASE_INVALID"):
+        runner._official_release(soft_root, msha, backend="offline", host_published_version=ver, allow_degraded=False)
+    selected, docs, _ = runner._official_release(soft_root, msha, backend="offline", host_published_version=ver, allow_degraded=True)
+    assert selected == ver and docs["bid_docx"] == b"bid_docx"
+    status, warn = runner._release_guardrail_meta(soft_root, ver)
+    assert status == "passed_with_high_risk_warnings" and warn["tier_counts"]["soft_high_risk"] == 1
+
+    hard_root = tmp_path / "hard"
+    hard_findings = [{"rule": "overreach_qualification", "issue": "越权", "action": "改待核"}]
+    hver, hmsha = build_release(hard_root, hard_findings, mode="degraded_with_warnings")
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_RELEASE_INVALID"):
+        runner._official_release(hard_root, hmsha, backend="offline", host_published_version=hver, allow_degraded=True)
+
+
+def test_locate_republishable_draft_reads_frozen_sqlite_safely(tmp_path):
+    import sqlite3
+    from company_bid.platform import semi_finished_runner as runner
+
+    run_id = "r" * 32
+    attempt_id = "a1"
+    work_id = runner.digest([run_id, attempt_id])[:24]
+    work = tmp_path / "dsh" / work_id
+    (work / "draft").mkdir(parents=True)
+    (work / "manifest.private.local.json").write_text("{}", encoding="utf-8")
+    con = sqlite3.connect(str(work / "draft" / "draft.sqlite"))
+    con.execute("CREATE TABLE chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,PRIMARY KEY(role,key))")
+    con.execute("INSERT INTO chapters VALUES ('bid','cover',1,'{}',1)")
+    con.execute("INSERT INTO chapters VALUES ('bid','toc',2,'{}',1)")
+    con.execute("INSERT INTO chapters VALUES ('issues','p0',1,'{}',1)")
+    con.commit()
+    con.close()
+    (work / "draft" / "tool-events.private.jsonl").write_text(
+        json.dumps({"tool": "draft_publish", "arguments": {"project_title": "巡检项目响应文件"}}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    snapshot = {
+        "run_id": run_id,
+        "execution_config": {"pipeline": "semi_finished_agent"},
+        "nodes": [{"key": "SEMI_FINISHED", "attempts": [{"attempt_id": attempt_id}]}],
+    }
+    found = runner.locate_republishable_draft(tmp_path, snapshot)
+    assert found == {"work_id": work_id, "bid_chapters": 2, "issues_chapters": 1, "project_title": "巡检项目响应文件"}

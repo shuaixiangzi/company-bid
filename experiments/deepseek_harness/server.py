@@ -75,8 +75,18 @@ def run(manifest, output, mode="semi-finished"):
                     safe=known_error and not any(x in message for x in (":\\",":/","Traceback"))
                     result={"isError":True,"content":[{"type":"text","text":message if safe else type(exc).__name__}]}
                     if name == "draft_publish":
-                        publish_outcome = ({"kind": "guardrail_rejected", "review_id": exc.review_id}
-                                           if isinstance(exc, draft.GuardrailRejected) else {"kind": "tool_error"})
+                        if isinstance(exc, draft.GuardrailRejected):
+                            publish_outcome = {
+                                "kind": "guardrail_rejected",
+                                "review_id": exc.review_id,
+                                "finding_signature": exc.signature,
+                                "hard_count": exc.hard_count,
+                                "soft_count": exc.soft_count,
+                            }
+                        elif not known_error:
+                            publish_outcome = {"kind": "tool_error", "internal_error": True}
+                        else:
+                            publish_outcome = {"kind": "tool_error"}
                 audit={"time":time.time(),"id":request["id"],"tool":name,"arguments":args,
                        "ok":not result["isError"],"seconds":round(time.monotonic()-start,3),
                        "result_chars":[len(x.get("text",x.get("data",""))) for x in result["content"]],

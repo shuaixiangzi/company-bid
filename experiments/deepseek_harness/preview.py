@@ -211,7 +211,7 @@ def _field_result_texts(body):
     states = []
     for element in body.iter(field_char, simple_field, text_node):
         if element.tag == simple_field:
-            text = "".join(element.xpath(".//w:t/text()"))
+            text = "".join(node.text for node in element.iter(text_node) if node.text)
             if text:
                 yield text
         elif element.tag == field_char:

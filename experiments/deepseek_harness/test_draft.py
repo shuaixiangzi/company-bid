@@ -634,3 +634,253 @@ def test_certify_delivery_rejects_unexpanded_or_unreliable_results(tmp_path, mon
     assert path == proof / "refreshed.docx"
     assert metadata == {"status": "refreshed", "source_sha256": "original", "refreshed_sha256": "refresh",
                         "pdf_sha256": "pdf", "toc_entry_count": 3, "field_errors": []}
+
+
+def test_plain_lxml_body_and_simple_field_elements_do_not_raise_xpath_error(tmp_path, monkeypatch):
+    # w:bookmarkEnd, w:sdt, and w:fldSimple are plain lxml._Element (not python-docx BaseOxmlElement),
+    # so calling .xpath() with w:/r: prefixes without namespaces raises XPathEvalError.
+    original = Document()
+    table = original.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "字段"
+    body = original.element.body
+    sect_pr = body.find(qn("w:sectPr"))
+    bookmark_end = OxmlElement("w:bookmarkEnd")
+    bookmark_end.set(qn("w:id"), "0")
+    sdt = OxmlElement("w:sdt")
+    sdt_content = OxmlElement("w:sdtContent")
+    sdt.append(sdt_content)
+    sect_pr.addprevious(bookmark_end)
+    sect_pr.addprevious(sdt)
+
+    _embed_form(original, monkeypatch)
+    native = {"body_index": 0, "fillable_slots": [{"row": 0, "column": 1}]}
+    monkeypatch.setattr(draft, "_docx_table_block", lambda source_id, block: native)
+    out = tmp_path / "plain-xml-source.docx"
+    draft._render(
+        "bid",
+        [("form", [
+            {"type": "source_table", "source_id": "word-form", "block": 1, "fills": [[0, 1, "已核"]]},
+            {"type": "issued_form", "source_id": "word-form"},
+        ])],
+        out,
+        "测试",
+    )
+    assert len(Document(out).tables) == 2
+
+    # External relationship inside a plain lxml w:sdt child must still be rejected cleanly (not XPathEvalError).
+    rel_node = OxmlElement("w:hyperlink")
+    rel_node.set(qn("r:id"), "rId9")
+    sdt_content.append(rel_node)
+    with pytest.raises(ValueError, match="外部部件"):
+        draft._prepared_issued_form({"type": "issued_form", "source_id": "word-form"}, original)
+
+    # w:fldSimple inside preview._refresh_state must read cached text without XPathEvalError.
+    doc = Document()
+    fld = OxmlElement("w:fldSimple")
+    fld.set(qn("w:instr"), " PAGE ")
+    run = OxmlElement("w:r")
+    txt = OxmlElement("w:t")
+    txt.text = "更新页码"
+    run.append(txt)
+    fld.append(run)
+    doc.add_paragraph()._p.append(fld)
+    fld_path = tmp_path / "simple-field.docx"
+    doc.save(fld_path)
+    assert preview._refresh_state(fld_path) == {"toc_entry_count": 0, "docx_field_placeholders": True}
+
+
+def test_auto_group_banner_rows_merge_without_touching_blank_forms(tmp_path):
+    block = {
+        "type": "table",
+        "rows": [
+            ["序号", "评审项目", "评审标准", "分值"],
+            ["（一）价格部分（原件第25页）", "", "", ""],
+            ["1", "总报价", "依报价公式", "30"],
+            ["（二）商务部分（原件第25—26页）", "", "", ""],
+            ["1", "企业业绩", "至少1项", "12"],
+            ["合计", "", "", ""],
+        ],
+    }
+    blank_form = {
+        "type": "table",
+        "rows": [
+            ["序号", "名称", "说明"],
+            ["资质类别一", "", ""],
+            ["资质类别二", "", ""],
+        ],
+    }
+    out = tmp_path / "banners.docx"
+    draft._render("bid", [("idx", [block, blank_form])], out, "测试")
+    tbl, untouched = Document(out).tables
+    for banner_row in (1, 3):
+        tc = tbl.rows[banner_row].cells[0]._tc
+        assert tc.xpath("./w:tcPr/w:gridSpan/@w:val") == ["4"]
+        assert len(tbl.rows[banner_row].cells[0].paragraphs) == 1
+        p = tbl.rows[banner_row].cells[0].paragraphs[0]
+        assert p.paragraph_format.keep_with_next is True
+        assert all(run.bold for run in p.runs if run.text)
+    assert tbl.rows[5].cells[0]._tc.xpath("./w:tcPr/w:gridSpan/@w:val") == []
+    assert untouched.rows[1].cells[0]._tc.xpath("./w:tcPr/w:gridSpan/@w:val") == []
+
+    # Explicit horizontal merge drops repeated placeholder text inside covered cells (no stacked lines).
+    explicit_dup = {
+        "type": "table",
+        "rows": [
+            ["序号", "评审项目", "评审标准", "标准分", "对应正文"],
+            ["商务部分详细评分表（商务评审合计20分）", "商务部分", "商务部分", "商务部分", "商务部分"],
+            ["技术部分", "技术部分", "技术部分", "技术部分", "技术部分"],
+            ["1", "企业业绩", "至少1项", "12", "见第8章"],
+        ],
+        "merges": [[1, 0, 1, 4], [2, 0, 2, 4]],
+    }
+    out_dup = tmp_path / "explicit-dup.docx"
+    draft._render("bid", [("idx", [explicit_dup])], out_dup, "测试")
+    dtbl = Document(out_dup).tables[0]
+    assert [p.text for p in dtbl.rows[1].cells[0].paragraphs] == ["商务部分详细评分表（商务评审合计20分）"]
+    assert [p.text for p in dtbl.rows[2].cells[0].paragraphs] == ["技术部分"]
+    assert dtbl.rows[1].cells[0].paragraphs[0].paragraph_format.keep_with_next is True
+    assert all(r.bold for r in dtbl.rows[1].cells[0].paragraphs[0].runs if r.text)
+
+
+def test_top_level_bid_chapters_review_index_and_post_evidence_headings_break_cleanly(tmp_path, monkeypatch):
+    import knowledge
+
+    payload = BytesIO()
+    with Image.new("RGB", (300, 500), "white") as img:
+        img.save(payload, format="PNG")
+    monkeypatch.setattr(knowledge, "evidence_image", lambda _k: (payload.getvalue(), "image/png"))
+
+    chapters = [
+        ("cover", [{"type": "title", "text": "响应文件"}]),
+        ("toc", [{"type": "heading", "text": "目　录"}, {"type": "toc"}]),
+        ("review_index", [{"type": "heading", "text": "评审索引"}, {"type": "p", "text": "表尾说明"}]),
+        ("ch1", [{"type": "heading", "level": 1, "text": "第1章　授权书"}, {"type": "p", "text": "正文"}]),
+        ("ch2", [{"type": "heading", "level": 1, "text": "第2章　资格审查"},
+                 {"type": "evidence", "evidence_id": "img-1", "caption": "图1 执照"},
+                 {"type": "heading", "level": 2, "text": "2.2　业绩材料"},
+                 {"type": "p", "text": "业绩说明"},
+                 {"type": "heading", "level": 2, "text": "2.3　财务材料"}]),
+        ("ch2_cont", [{"type": "heading", "level": 2, "text": "2.4　信誉材料"}]),
+    ]
+    out = tmp_path / "chapters.docx"
+    draft._render("bid", chapters, out, "测试")
+    by_text = {p.text: p for p in Document(out).paragraphs if p.text}
+    assert by_text["评审索引"].paragraph_format.page_break_before is True
+    assert by_text["第1章　授权书"].paragraph_format.page_break_before is True
+    assert by_text["第2章　资格审查"].paragraph_format.page_break_before is True
+    assert by_text["2.2　业绩材料"].paragraph_format.page_break_before is True
+    assert by_text["2.3　财务材料"].paragraph_format.page_break_before is None
+    assert by_text["2.4　信誉材料"].paragraph_format.page_break_before is None
+
+    issues_out = tmp_path / "issues.docx"
+    draft._render("issues", [
+        ("p0", [{"type": "heading", "level": 1, "text": "P0 项"}, {"type": "p", "text": "a"}]),
+        ("p1", [{"type": "heading", "level": 1, "text": "P1 项"}, {"type": "p", "text": "b"}]),
+    ], issues_out, "测试")
+    issues_by_text = {p.text: p for p in Document(issues_out).paragraphs if p.text}
+    assert issues_by_text["P1 项"].paragraph_format.page_break_before is None
+
+
+def test_portrait_source_table_keeps_whole_chapter_in_one_a4_section_and_drops_letter(tmp_path, monkeypatch):
+    from docx.shared import Cm
+
+    # Source DOCX uses US Letter paper (21.59x27.94cm) with two tables: wide (16.4cm) and narrow (15.0cm).
+    original = Document()
+    sec = original.sections[0]
+    sec.page_width, sec.page_height = Cm(21.59), Cm(27.94)
+    sec.left_margin = sec.right_margin = Cm(3.17)
+    wide_tbl = original.add_table(rows=1, cols=2)
+    for col in wide_tbl._tbl.find(qn("w:tblGrid")).findall(qn("w:gridCol")):
+        col.set(qn("w:w"), str(int(8.2 * 567)))
+    wide_tbl.cell(0, 0).text = "宽表"
+    narrow_tbl = original.add_table(rows=1, cols=2)
+    for col in narrow_tbl._tbl.find(qn("w:tblGrid")).findall(qn("w:gridCol")):
+        col.set(qn("w:w"), str(int(7.5 * 567)))
+    narrow_tbl.cell(0, 0).text = "窄表"
+
+    land = Document()
+    lsec = land.sections[0]
+    lsec.orientation = WD_ORIENT.LANDSCAPE
+    lsec.page_width, lsec.page_height = Cm(29.7), Cm(21.0)
+    land.add_paragraph("开标一览表")
+    land_buf = BytesIO()
+    land.save(land_buf)
+    orig_buf = BytesIO()
+    original.save(orig_buf)
+    import knowledge
+    monkeypatch.setattr(knowledge, "tender_docx_bytes", lambda sid: orig_buf.getvalue() if sid == "main" else land_buf.getvalue())
+    monkeypatch.setattr(draft, "_docx_table_block", lambda sid, blk: {
+        "body_index": 0 if blk == 1 else 1,
+        "fillable_slots": [{"row": 0, "column": 1}],
+    })
+
+    out = tmp_path / "a4-chapter.docx"
+    draft._render("bid", [
+        ("intro", [{"type": "heading", "text": "评审索引"}, {"type": "p", "text": "索引"}]),
+        ("ch_wide", [
+            {"type": "heading", "text": "第1章　授权书"},
+            {"type": "p", "text": "委托正文第一段"},
+            {"type": "p", "text": "委托正文第二段"},
+            {"type": "source_table", "source_id": "main", "block": 1, "fills": [[0, 1, "已核"]]},
+            {"type": "p", "text": "响应人：公司（盖章）"},
+            {"type": "p", "text": "注：落款必须紧跟表尾，不可拆到下一页。"},
+        ]),
+        ("ch_narrow", [
+            {"type": "heading", "text": "第2章　报价表"},
+            {"type": "source_table", "source_id": "main", "block": 2, "fills": [[0, 1, "100"]]},
+            {"type": "p", "text": "注：报价有效。"},
+        ]),
+        ("ch_land", [
+            {"type": "heading", "text": "第3章　开标一览表"},
+            {"type": "issued_form", "source_id": "land"},
+            {"type": "p", "text": "【待办-P1：核对金额】"},
+            {"type": "p", "text": "【待办-P2：电子签章】"},
+        ]),
+    ], out, "测试")
+    doc = Document(out)
+    # Only 4 sections total: default A4 (intro) -> wide A4 2.0cm (all of ch_wide) -> default A4 (ch_narrow) -> landscape A4 (all of ch_land incl. trailing todos).
+    assert len(doc.sections) == 4
+    assert [round(s.page_width.cm, 1) for s in doc.sections] == [21.0, 21.0, 21.0, 29.7]
+    assert [round(s.page_height.cm, 1) for s in doc.sections] == [29.7, 29.7, 29.7, 21.0]
+    assert round(doc.sections[1].left_margin.cm, 1) == 2.0
+    assert round(doc.sections[2].left_margin.cm, 1) == 2.5
+    body = list(doc.element.body)
+    breaks = [i for i, el in enumerate(body) if el.find(draft._P_SECT_PR) is not None]
+    by_text = {p.text: p for p in doc.paragraphs if p.text}
+    assert breaks[0] < body.index(by_text["第1章　授权书"]._p) < body.index(doc.tables[0]._tbl) < body.index(by_text["注：落款必须紧跟表尾，不可拆到下一页。"]._p) < breaks[1]
+    assert body.index(by_text["【待办-P2：电子签章】"]._p) > breaks[2]
+    assert by_text["响应人：公司（盖章）"].paragraph_format.keep_with_next is not True
+
+
+def test_word_image_compression_shrinks_large_scans_and_keeps_small_images():
+    import random
+
+    # Noisy oversized RGBA scan (2400x1600) shrinks dramatically to <=1800px RGB JPEG over white.
+    rng = random.Random(42)
+    raw_pixels = bytes(rng.getrandbits(8) for _ in range(1200 * 800 * 3))
+    noisy = Image.frombytes("RGB", (1200, 800), raw_pixels).resize((2400, 1600)).convert("RGBA")
+    big_buf = BytesIO()
+    noisy.save(big_buf, format="PNG")
+    big_bytes = big_buf.getvalue()
+    out_bytes, w, h = draft._prepare_word_image(big_bytes)
+    assert max(w, h) == 1800 and round(w / h, 2) == 1.5
+    assert len(out_bytes) < len(big_bytes) * 0.5
+    with Image.open(BytesIO(out_bytes)) as result:
+        assert result.format == "JPEG" and result.mode == "RGB"
+
+    # Grayscale scan stays single-channel "L".
+    gray = Image.frombytes("L", (1000, 1400), bytes(rng.getrandbits(8) for _ in range(1000 * 1400)))
+    gray_buf = BytesIO()
+    gray.save(gray_buf, format="PNG")
+    g_out, gw, gh = draft._prepare_word_image(gray_buf.getvalue())
+    assert (gw, gh) == (1000, 1400) and len(g_out) < len(gray_buf.getvalue())
+    with Image.open(BytesIO(g_out)) as g_res:
+        assert g_res.format == "JPEG" and g_res.mode == "L"
+
+    # Small flat PNG stays untouched.
+    tiny = Image.new("RGB", (300, 400), "white")
+    tiny_buf = BytesIO()
+    tiny.save(tiny_buf, format="PNG")
+    t_raw = tiny_buf.getvalue()
+    t_out, tw, th = draft._prepare_word_image(t_raw)
+    assert t_out == t_raw and (tw, th) == (300, 400)

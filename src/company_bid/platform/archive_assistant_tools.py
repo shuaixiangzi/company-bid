@@ -114,11 +114,44 @@ def _search(ctx, args):
     packages, index = _catalog(ctx.library, ctx.user)
     matches, stats = _matched_packages(packages, index, args)
     items = [_match_result(package, args, match) for package, match in matches[:args.target_count or 20]]
-    result = {"plan": args.model_dump(exclude_none=True), "items": items, "total": len(matches), **stats}
-    ctx.state["last_search"] = {"group_keys": [item["group_key"] for item in items], "plan": result["plan"]}
+    plan_payload = args.model_dump(exclude={"show_card"}, exclude_none=True)
+    result = {"plan": plan_payload, "items": items, "total": len(matches), **stats}
+    ctx.state["last_search"] = {"group_keys": [item["group_key"] for item in items], "plan": plan_payload}
+    if args.show_card:
+        ctx.card("search_results", result)
+    return {**result, "card_shown": bool(args.show_card),
+            "items": [{k: v for k, v in item.items() if k not in {"materials", "page_roles"}}
+                      for item in items], "selected_group_keys": ctx.keys()}
+
+
+def _show_results_card(ctx, keys):
+    packages, index = _catalog(ctx.library, ctx.user)
+    last = ctx.state.get("last_search") or {}
+    if keys:
+        selected = _selection(packages, keys)
+        plan = SearchPlan()
+        items = [_match_result(package, plan) for package in selected]
+        result = {"plan": plan.model_dump(exclude_none=True), "items": items, "total": len(items)}
+    else:
+        saved_keys = last.get("group_keys") or []
+        if not saved_keys:
+            intake.fail("search_required", "当前对话还没有可展示的检索结果，请先按条件检索档案。", 422)
+        try:
+            plan = SearchPlan.model_validate(last.get("plan") or {})
+        except ValidationError:
+            plan = SearchPlan()
+        matches, stats = _matched_packages(packages, index, plan)
+        by_key = {package.group_key: (package, match) for package, match in matches}
+        ordered = [by_key[key] for key in saved_keys if key in by_key]
+        if not ordered:
+            ordered = [(packages[key], None) for key in saved_keys if key in packages]
+        if not ordered:
+            intake.fail("archive_group_unavailable", "最近一次检索的套包已停用或发生变化，请重新检索。", 409)
+        items = [_match_result(package, plan, match) for package, match in ordered]
+        result = {"plan": plan.model_dump(exclude_none=True), "items": items, "total": len(items), **stats}
     ctx.card("search_results", result)
-    return {**result, "items": [{k: v for k, v in item.items() if k not in {"materials", "page_roles"}}
-                                for item in items], "selected_group_keys": ctx.keys()}
+    return {"card_shown": True, "total": result["total"], "group_keys": [item["group_key"] for item in result["items"]],
+            "selected_group_keys": ctx.keys()}
 
 
 def _detail(ctx, keys):
@@ -277,6 +310,8 @@ def _run(ctx, name, args):
         return _overview(ctx)
     if name == "archive_search":
         return _search(ctx, args)
+    if name == "archive_show_results_card":
+        return _show_results_card(ctx, args.group_keys)
     if name == "archive_get_group_detail":
         return _detail(ctx, args.group_keys)
     if name == "archive_audit_gaps":

@@ -159,6 +159,10 @@ class Rerun(RunCommand):
     from_node: NodeKey
 
 
+class RepublishRun(RunCommand):
+    allow_degraded: bool = True
+
+
 _ERRORS = {
     400: "invalid_request",
     401: "authentication_required",
@@ -644,6 +648,16 @@ def create_app(
             )
         except RuntimeContractError:
             return _problem(409, "repair_unavailable")
+
+    @app.post("/projects/{project_id}/runs/{run_id}/republish", status_code=201)
+    def republish(
+        request: Request, project_id: OpaqueID, run_id: OpaqueID, body: RepublishRun, key: CommandKey,
+        actor: dict = Depends(current_user),
+    ):
+        return fork_command(
+            request, project_id, run_id, body, key, actor, "republish",
+            lambda: engine.stage_republish(run_id, allow_degraded=body.allow_degraded),
+        )
 
     @app.get("/projects/{project_id}/runs/{run_id}/artifacts")
     def artifacts(project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(current_user)):

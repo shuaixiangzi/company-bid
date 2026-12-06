@@ -541,6 +541,46 @@ class Engine:
         executor, store = self._for_parent(parent_run_id)
         return store.publish(executor.repair(parent_run_id))
 
+    def stage_republish(self, parent_run_id: str, *, allow_degraded: bool = True) -> StagedRun:
+        """Stage a zero-budget child run that re-verifies and publishes a saved semi-finished draft."""
+        from .quotas import RunBudget
+        from .semi_finished_runner import locate_republishable_draft
+
+        store = StagingStore(self.store.root, self.db, parent_run_id=parent_run_id)
+        parent = store.read_state(parent_run_id)
+        config = dict(parent.get("execution_config") or {})
+        if config.get("pipeline") != "semi_finished_agent":
+            raise Conflict("仅半成品写标任务支持基于草稿零费用重发。")
+        if parent.get("status") not in {"failed", "succeeded"}:
+            raise Conflict("请等待当前任务结束后再基于草稿重发。")
+        draft_info = locate_republishable_draft(self.store.root, parent)
+        if draft_info is None:
+            raise Conflict("未找到可恢复的历史草稿（draft.sqlite），无法重发。")
+        initial_ref = parent.get("initial_input_ref")
+        if not initial_ref:
+            raise Conflict("历史任务缺少初始输入绑定，无法重发。")
+        initial = store.read_json(initial_ref)
+        if digest(initial) != parent.get("initial_input_hash"):
+            raise Conflict("历史任务初始输入校验不一致，无法重发。")
+        base_budget = RunBudget.from_dict(config["platform_budget"]) if "platform_budget" in config else RunBudget()
+        zero_budget = replace(base_budget, max_model_calls=0, max_ocr_pages=0, max_estimated_usd=Decimal("0"))
+        child_config = {
+            **config,
+            "platform_budget": zero_budget.as_dict(),
+            "semi_finished_republish": {
+                "parent_run_id": parent_run_id,
+                "parent_work_id": draft_info["work_id"],
+                "allow_degraded": bool(allow_degraded),
+                **({"project_title": draft_info["project_title"]} if draft_info.get("project_title") else {}),
+            },
+        }
+        run_id = self._executor(store, child_config).create_run(initial)
+        child = store.read_state(run_id)
+        child.update(parent_run_id=parent_run_id, fork_from_node="SEMI_FINISHED",
+                     fork_reason="semi_finished_republish")
+        store.write_state(child)
+        return store.publish(run_id)
+
     def pre_writing_questions(self, run_id: str) -> dict:
         executor, _ = self._for_parent(run_id)
         return review_form(executor, run_id)

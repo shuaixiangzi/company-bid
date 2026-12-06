@@ -533,7 +533,7 @@ class Database:
                 if cursor >= len(manifest) or cursor > parent["cursor"] or manifest[cursor]["key"] != fork_at:
                     raise Conflict("The selected fork prefix is unavailable.")
                 reason = state.get("fork_reason")
-                if reason in {"execution_budget_recovery", "render_reissue"}:
+                if reason in {"execution_budget_recovery", "render_reissue", "semi_finished_republish"}:
                     cutoff = RunBudget.from_dict(config["platform_budget"])
                     if cutoff.max_model_calls or cutoff.max_ocr_pages or cutoff.max_estimated_usd:
                         raise Conflict("This child requires a zero-dispatch budget.")

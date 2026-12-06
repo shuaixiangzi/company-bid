@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import sqlite3
 import subprocess
 import sys
 import time
@@ -49,8 +50,16 @@ _SDK_BOUNDED_STOP_ERRORS = {
     "in_flight_at_deadline": "SEMI_FINISHED_TIME_LIMIT",
     "transient_retry_limit": "SEMI_FINISHED_SDK_RETRY_EXHAUSTED",
     "publish_limit": "SEMI_FINISHED_SDK_PUBLISH_LIMIT",
-    "input_context_limit": "SEMI_FINISHED_SDK_LEDGER_INVALID",
+    "publish_internal_error": "SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR",
+    "input_context_limit": "SEMI_FINISHED_SDK_CONTEXT_LIMIT",
 }
+_WORK_ID_RE = re.compile(r"[0-9a-f]{24}\Z")
+
+
+class _PublishLimitSettled(ProviderFailure):
+    def __init__(self, summary: dict):
+        super().__init__("SEMI_FINISHED_SDK_PUBLISH_LIMIT")
+        self.summary = summary
 
 
 class RefreshFailure(ProviderFailure):
@@ -298,10 +307,14 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
         bounded_error = _SDK_BOUNDED_STOP_ERRORS.get(stop_reason) if isinstance(stop_reason, str) else None
         if bounds_ok and bounded_error and summary["reconciled"] is True and unknown_calls == 0 and quota:
             quota.db.settle_sdk_budget(ctx.executor.store.claim, cost)
+            if stop_reason == "publish_limit":
+                raise _PublishLimitSettled(summary)
             raise ProviderFailure(bounded_error)
         _reserve_after_failure(session, work)
         if bounds_ok:
             if bounded_error:
+                if stop_reason == "publish_limit" and summary["reconciled"] is True and unknown_calls == 0:
+                    raise _PublishLimitSettled(summary)
                 raise ProviderFailure(bounded_error)
             if not stop_reason and not summary.get("completed_turn") and turn_error:
                 if turn_error == "MALFORMED_RESPONSE":
@@ -322,12 +335,30 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     return summary
 
 
-def _official_release(output: Path, manifest_sha256: str, *, backend: str, refresh_offline=False):
+def _release_guardrail_meta(output: Path, version: str) -> tuple[str, dict | None]:
+    receipt = _json(output / "releases" / version / "receipt.json")
+    if receipt.get("guardrail_mode") != "degraded_with_warnings":
+        return "passed", None
+    unresolved = receipt.get("unresolved_summary") or {}
+    counts = unresolved.get("tier_counts") or {}
+    high = int(counts.get("soft_high_risk", 0))
+    status = "passed_with_high_risk_warnings" if high > 0 else "passed_with_warnings"
+    return status, unresolved
+
+
+def _official_release(output: Path, manifest_sha256: str, *, backend: str, refresh_offline=False,
+                      host_published_version: str | None = None, allow_degraded: bool = False):
     releases = output / "releases"
     directories = [path for path in releases.iterdir() if path.is_dir() and _RELEASE.fullmatch(path.name)]
     if not directories:
         raise ProviderFailure("SEMI_FINISHED_RELEASE_MISSING")
-    if backend == "offline":
+    if host_published_version is not None:
+        if not _RELEASE.fullmatch(host_published_version):
+            raise ProviderFailure("SEMI_FINISHED_RELEASE_INVALID")
+        release = releases / host_published_version
+        if not release.is_dir():
+            raise ProviderFailure("SEMI_FINISHED_RELEASE_INVALID")
+    elif backend == "offline":
         if len(directories) != 1:
             raise ProviderFailure("SEMI_FINISHED_RELEASE_INVALID")
         release = directories[0]
@@ -357,8 +388,13 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str, refre
         raise ProviderFailure("SEMI_FINISHED_RELEASE_INVALID")
     review_file = output / "claim-receipts" / (review_id + ".json")
     review = _json(review_file)
-    if (_hash(review_file) != review_id or review.get("binding") != binding
-            or review.get("review", {}).get("passed") is not True):
+    review_body = review.get("review", {})
+    review_passed = review_body.get("passed") is True
+    if not review_passed and allow_degraded and receipt.get("guardrail_mode") == "degraded_with_warnings":
+        guardrail = _harness_module("guardrail")
+        tiers = guardrail.summarize_tiers(review_body.get("findings", []))
+        review_passed = bool(tiers["degradable"])
+    if _hash(review_file) != review_id or review.get("binding") != binding or not review_passed:
         raise ProviderFailure("SEMI_FINISHED_RELEASE_INVALID")
     docs = {role: (release / public_name).read_bytes() for role, (_, public_name) in _DOCUMENTS.items()}
     if any(sha256(docs[role]).hexdigest() != receipt["files"][name] for role, (_, name) in _DOCUMENTS.items()):
@@ -383,6 +419,200 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str, refre
 
 
 from .semi_finished_checklist import extract_priority_details, priority_counts
+
+
+def locate_republishable_draft(store_root: Path, snapshot: dict) -> dict | None:
+    """Return safe metadata for a parent semi-finished run's frozen draft.sqlite, if recoverable."""
+    if snapshot.get("execution_config", {}).get("pipeline") != "semi_finished_agent":
+        return None
+    run_id = snapshot.get("run_id") or ""
+    candidates = []
+    nodes = snapshot.get("nodes") or []
+    if nodes:
+        for attempt in reversed(nodes[-1].get("attempts") or []):
+            attempt_id = attempt.get("attempt_id")
+            if attempt_id:
+                candidates.append(digest([run_id, attempt_id])[:24])
+    progress_file = store_root / "runs" / run_id / "semi-finished-progress.json"
+    if progress_file.is_file():
+        try:
+            wid = _json(progress_file).get("work_id")
+            if isinstance(wid, str) and _WORK_ID_RE.fullmatch(wid) and wid not in candidates:
+                candidates.append(wid)
+        except (OSError, ValueError, TypeError):
+            pass
+    for work_id in candidates:
+        if not _WORK_ID_RE.fullmatch(work_id):
+            continue
+        work = store_root / "dsh" / work_id
+        db_path = work / "draft" / "draft.sqlite"
+        manifest_path = work / "manifest.private.local.json"
+        if not (db_path.is_file() and manifest_path.is_file()):
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+            try:
+                counts = dict(conn.execute("SELECT role, COUNT(*) FROM chapters GROUP BY role").fetchall())
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+        bid_count = int(counts.get("bid", 0))
+        issues_count = int(counts.get("issues", 0))
+        if bid_count < 1:
+            continue
+        last_title = None
+        events_path = work / "draft" / "tool-events.private.jsonl"
+        if events_path.is_file():
+            try:
+                for line in reversed(events_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+                    row = json.loads(line)
+                    if row.get("tool") == "draft_publish":
+                        t = (row.get("arguments") or {}).get("project_title")
+                        if isinstance(t, str) and t.strip():
+                            last_title = t.strip()
+                            break
+            except (OSError, ValueError, TypeError):
+                pass
+        return {
+            "work_id": work_id,
+            "bid_chapters": bid_count,
+            "issues_chapters": issues_count,
+            "project_title": last_title,
+        }
+    return None
+
+
+def _copy_sqlite_readonly(source: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    src_conn = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+    try:
+        dst_conn = sqlite3.connect(str(dest))
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+
+
+def _try_host_publish(ctx, harness: Path, manifest_path: str, output: Path, title: str,
+                      env: dict, work: Path, guard, deadline: float, *, allow_degraded: bool) -> dict | None:
+    result_file = output / "host-publish-result.private.json"
+    if result_file.exists():
+        result_file.unlink()
+    command = [
+        sys.executable, "-B", "-m", __name__, "republish",
+        str(harness), manifest_path, str(output), "1" if allow_degraded else "0",
+    ]
+    sub_env = {**env, "COMPANY_BID_OFFLINE_PROJECT_TITLE": title}
+    with work_slot("render", ctx=ctx):
+        code = run_process(
+            command, cwd=work, env=sub_env,
+            stdout_path=work / "republish-stdout.private.log",
+            stderr_path=work / "republish-stderr.private.log",
+            guard=guard, deadline=deadline, gated=True,
+        )
+    if code == 0 and result_file.is_file():
+        return _json(result_file)
+    return None
+
+
+def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, store, guard, deadline: float, started: float) -> dict:
+    from .semi_finished_progress import write_milestone
+
+    parent_run_id = str(republish_cfg.get("parent_run_id") or "")
+    parent_work_id = str(republish_cfg.get("parent_work_id") or "")
+    allow_degraded = bool(republish_cfg.get("allow_degraded", True))
+    if not _WORK_ID_RE.fullmatch(parent_work_id):
+        raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
+    parent_work = store.root / "dsh" / parent_work_id
+    parent_db = parent_work / "draft" / "draft.sqlite"
+    parent_manifest = parent_work / "manifest.private.local.json"
+    if not (parent_db.is_file() and parent_manifest.is_file()):
+        raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
+    if backend == "deepseek":
+        preview = _harness_module("preview")
+        try:
+            preview.preflight_wps()
+        except preview.PreviewError as exc:
+            write_milestone(store.root, ctx.run_id, stage=1, phase="failed",
+                            detail="WPS 刷域前置检查未通过，已停止重发。",
+                            refresh_error_reason=exc.refresh_error_reason)
+            raise RefreshFailure("SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED", exc.refresh_error_reason) from exc
+        guard()
+    package_index_class()
+    work = _work_directory(ctx)
+    work_id = work.name
+    output = work / "draft"
+    output.mkdir(parents=True, exist_ok=True)
+    env = _environment(harness)
+    write_milestone(
+        store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
+        detail="正在复用历史草稿执行零费用护栏核验与重新排版（不调用 AI/OCR）…",
+        record_event=True,
+    )
+    try:
+        _copy_sqlite_readonly(parent_db, output / "draft.sqlite")
+        manifest_bytes = parent_manifest.read_bytes()
+        manifest_sha = sha256(manifest_bytes).hexdigest()
+        child_manifest = work / "manifest.private.local.json"
+        child_manifest.write_bytes(manifest_bytes)
+        manifest_obj = json.loads(manifest_bytes.decode("utf-8-sig"))
+        title = (str(republish_cfg.get("project_title") or "").strip()
+                 or str((data.get("project") or {}).get("name") or "").strip()
+                 or str((manifest_obj.get("project") or {}).get("name") or "").strip()
+                 or "投标文件")
+        published = _try_host_publish(
+            ctx, harness, str(child_manifest), output, title, env, work, guard, deadline,
+            allow_degraded=allow_degraded,
+        )
+        if not published or not published.get("version"):
+            result_file = output / "host-publish-result.private.json"
+            if result_file.is_file() and _json(result_file).get("status") == "hard_blocked":
+                write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                                detail="历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。")
+                raise ProviderFailure("SEMI_FINISHED_REPUBLISH_HARD_BLOCKED")
+            raise ProviderFailure("SEMI_FINISHED_REPUBLISH_FAILED")
+        write_milestone(
+            store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
+            detail="护栏核验与 Word 渲染已完成，正在刷新目录与页码…",
+            record_event=True,
+        )
+        version, docs, delivery = _official_release(
+            output, manifest_sha, backend=backend,
+            host_published_version=published["version"], allow_degraded=allow_degraded,
+        )
+        guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
+    except RefreshFailure as exc:
+        write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
+                        detail="WPS 刷域未通过，未发布 Word 文件。", refresh_error_reason=exc.reason)
+        raise
+    except ProviderFailure:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        raise ProviderFailure("SEMI_FINISHED_REPUBLISH_FAILED") from None
+    guard()
+    done_detail = ("已从历史草稿零费用重新出稿并校验通过。" if guardrail_status == "passed"
+                   else "已从历史草稿零费用带警示保底出稿，请优先处理《待办与风险清单》顶部未消解项。")
+    write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed", detail=done_detail)
+    stats = {
+        "backend": backend, "version": version, "guardrail_status": guardrail_status,
+        "bid_delivery": delivery, "published_via": "zero_cost_republish",
+        "republished_from_run_id": parent_run_id,
+        "ocr_calls": 0, "ocr_reserved_upper_usd": "0", "ocr_page_fee_estimate_cny": "0",
+        "claim_review_calls": 0,
+        "unread_supplement_count": len(manifest_obj.get("unread_supplements") or []),
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "priority_counts": priority_counts(docs["issues_docx"]),
+        "provider_calls": 0, "known_usage_calls": 0, "unknown_usage_calls": 0,
+        "estimated_cost_usd": 0, "known_usage_cost_estimate_usd": 0, "unknown_reserved_usd": 0,
+    }
+    if guardrail_warnings is not None:
+        stats["guardrail_warnings"] = guardrail_warnings
+    refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
+    return {"files": refs, "semi_finished_summary": stats}
 
 
 def run_semi_finished(ctx, data) -> dict:
@@ -410,6 +640,8 @@ def run_semi_finished(ctx, data) -> dict:
 
     guard()
     harness = harness_dir()
+    if republish_cfg := config.get("semi_finished_republish"):
+        return _run_republish(ctx, data, republish_cfg, backend, harness, store, guard, deadline, started)
     from .semi_finished_progress import write_milestone
 
     credential = None
@@ -494,6 +726,8 @@ def run_semi_finished(ctx, data) -> dict:
                     "project_ocr_total": ocr["project_ocr_total"], "ocr_total": ocr["project_ocr_total"],
                     "ocr_cache_hits": ocr["ocr_cache_hits"] + ocr["simulated_ocr_cache_hits"]},
         )
+        host_published_version = None
+        published_via = "strict"
         if backend == "deepseek":
             guard()
             sdk_deadline = min(deadline, time.monotonic() + _SDK_MAX_SECONDS)
@@ -501,8 +735,23 @@ def run_semi_finished(ctx, data) -> dict:
             def sdk_guard():
                 guard(sdk_deadline)
 
-            money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
-                                credential=credential, ocr_reserved=ocr_reserved)
+            try:
+                money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
+                                    credential=credential, ocr_reserved=ocr_reserved)
+            except _PublishLimitSettled as exc:
+                write_milestone(
+                    store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
+                    detail="发稿自动修订已达上限，正在检查是否可无红线带警示保底出稿…",
+                    record_event=True,
+                )
+                fallback = _try_host_publish(
+                    ctx, harness, manifest["path"], output, title, env, work, guard, deadline, allow_degraded=True,
+                )
+                if not fallback or not fallback.get("version"):
+                    raise
+                money = exc.summary
+                host_published_version = fallback["version"]
+                published_via = "degraded_fallback" if fallback.get("guardrail_mode") == "degraded_with_warnings" else "strict"
         else:
             write_milestone(
                 store.root, ctx.run_id, stage=3, work_id=work_id, phase="offline_draft",
@@ -519,12 +768,19 @@ def run_semi_finished(ctx, data) -> dict:
                      "known_usage_cost_estimate_usd": 0, "unknown_reserved_usd": 0}
         write_milestone(
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
-            detail="内容编写与发稿检查已完成，正在导出最终 Word 文件…",
+            detail=("内容编写已完成（无红线阻断项），正在带警示保底导出 Word 文件…"
+                    if published_via == "degraded_fallback"
+                    else "内容编写与发稿检查已完成，正在导出最终 Word 文件…"),
         )
         if backend == "offline" and ocr.get("main_tender_format") == "docx":
             version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend, refresh_offline=True)
         else:
-            version, docs, delivery = _official_release(output, manifest["sha256"], backend=backend)
+            version, docs, delivery = _official_release(
+                output, manifest["sha256"], backend=backend,
+                host_published_version=host_published_version,
+                allow_degraded=host_published_version is not None,
+            )
+        guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:
         write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
                         detail="WPS 刷域未通过，未发布 Word 文件。", refresh_error_reason=exc.reason)
@@ -534,11 +790,13 @@ def run_semi_finished(ctx, data) -> dict:
     guard()
     write_milestone(
         store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed",
-        detail="两份 Word 文件已生成并校验完成。",
+        detail=("两份 Word 文件已带警示保底生成，请优先复核《待办与风险清单》顶部未消解项。"
+                if guardrail_status != "passed" else "两份 Word 文件已生成并校验完成。"),
         counts=({"tender_docx_blocks_read": native_counts["tender_docx_blocks_total"],
                  "tender_xlsx_sheets_read": native_counts["tender_xlsx_sheets_total"]} if backend == "offline" else None),
     )
-    stats = {"backend": backend, "version": version, "guardrail_status": "passed", "bid_delivery": delivery,
+    stats = {"backend": backend, "version": version, "guardrail_status": guardrail_status, "bid_delivery": delivery,
+             "published_via": published_via,
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
              "ocr_page_fee_estimate_cny": str(PAGE_PRICE_CNY * ocr["ocr_calls"]), "claim_review_calls": 0,
              "unread_supplement_count": len(_json(Path(manifest["path"]))["unread_supplements"]),
@@ -546,6 +804,8 @@ def run_semi_finished(ctx, data) -> dict:
              "priority_counts": priority_counts(docs["issues_docx"]),
              **{key: money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
                                              "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")}}
+    if guardrail_warnings is not None:
+        stats["guardrail_warnings"] = guardrail_warnings
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 
@@ -668,12 +928,38 @@ def _offline_draft(harness, manifest, output, title):
     draft.call("draft_publish", {"project_title": title})
 
 
+def _republish_draft(harness, manifest, output, allow_degraded_flag, title):
+    sys.path.insert(0, harness)
+    os.environ.update(DSH_BID_MANIFEST=manifest, DSH_BID_OUTPUT=output, DSH_BID_PUBLISH_MODE="semi_finished")
+    import draft
+
+    result_path = Path(output) / "host-publish-result.private.json"
+    allow_degraded = allow_degraded_flag == "1"
+    try:
+        receipt = draft.publish_current(title, allow_degraded=allow_degraded)
+    except draft.GuardrailRejected as exc:
+        result_path.write_text(json.dumps({
+            "status": "hard_blocked" if exc.hard_count > 0 else "soft_blocked",
+            "review_id": exc.review_id,
+            "tier_counts": exc.tier_counts,
+        }, ensure_ascii=False), encoding="utf-8")
+        sys.exit(2)
+    result_path.write_text(json.dumps({
+        "status": "published",
+        "version": receipt["version"],
+        "guardrail_mode": receipt.get("guardrail_mode", "strict"),
+        "claim_review_id": receipt["claim_review_id"],
+    }, ensure_ascii=False), encoding="utf-8")
+
+
 if __name__ == "__main__":
     if not wait_for_parent():
         sys.exit(1)
     mode, *arguments = sys.argv[1:]
     if mode == "offline":
         _offline_draft(*arguments, os.environ["COMPANY_BID_OFFLINE_PROJECT_TITLE"])
+    elif mode == "republish":
+        _republish_draft(*arguments, os.environ["COMPANY_BID_OFFLINE_PROJECT_TITLE"])
     elif mode == "sdk":
         sys.argv = arguments
         runpy.run_path(arguments[0], run_name="__main__")

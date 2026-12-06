@@ -195,7 +195,7 @@ def test_detailed_evaluation_navigation_requires_each_item_and_live_target(equip
         docs["bid"][2][1][1]["rows"][-1][-1] = "第90页"
     review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
     assert review["passed"] == (not missing)
-    assert review["version"] == "semi-finished-guardrail.v10"
+    assert review["version"] == "semi-finished-guardrail.v11"
     findings = review["findings"]
     expected_rule = "review_navigation" if defect == "static_page" else "missing_evaluation_index_table"
     assert all(f["rule"] == expected_rule and f["severity"] == "review_navigation" for f in findings)
@@ -797,6 +797,31 @@ def test_cover_has_exactly_one_page_boundary_before_contents(tmp_path, boundary)
         assert paragraphs[last_cover + 1]._p.xpath(".//w:br[@w:type='page']")
 
 
+@pytest.mark.parametrize("boundary", ["implicit", "explicit_break", "explicit_flag", "toc_ends_with_break", "same_chapter"])
+def test_toc_has_exactly_one_page_boundary_before_review_or_body(tmp_path, boundary):
+    contents = [{"type": "title", "text": "目　录"}, {"type": "toc"}]
+    review_heading = {"type": "heading", "text": "评审索引表"}
+    review = [review_heading, {"type": "p", "text": "按招标文件评审条款建立索引。"}]
+    if boundary == "explicit_break":
+        review.insert(0, {"type": "break"})
+    elif boundary == "explicit_flag":
+        review_heading["page_break_before"] = True
+    elif boundary == "toc_ends_with_break":
+        contents.append({"type": "break"})
+    chapters = [("toc", contents + review)] if boundary == "same_chapter" else [("toc", contents), ("review_index", review)]
+    target = tmp_path / "toc-boundary.docx"
+    draft._render("bid", chapters, target, "测试")
+    paragraphs = Document(target).paragraphs
+    review_idx = next(i for i, p in enumerate(paragraphs) if p.text == "评审索引表")
+    boundaries = sum(len(p._p.xpath(".//w:br[@w:type='page']")) for p in paragraphs)
+    boundaries += sum(p.paragraph_format.page_break_before is True for p in paragraphs)
+    assert boundaries == 1
+    if boundary in {"implicit", "explicit_flag", "same_chapter"}:
+        assert paragraphs[review_idx].paragraph_format.page_break_before is True
+    else:
+        assert paragraphs[review_idx - 1]._p.xpath(".//w:br[@w:type='page']")
+
+
 @pytest.mark.parametrize("text,statement,blocked", [
     ("日期：2031 年 5 月", "", True),
     ("2031年5月8日", "", True),
@@ -1370,3 +1395,139 @@ def test_coarse_review_links_require_alternative_child_bookmarks(semi_env):
     assert finding["rule"] == "review_navigation" and "3 个评审项目" in finding["issue"]
     rows[-1][-1] = "[[link:history|既往项目]] 第 [[page:history]] 页"
     assert guardrail.verify_semi_finished(None, docs, semi_env[2], "咨询投标")["passed"]
+
+
+def test_chinese_table_prefixes_benwenjian_header_and_preliminary_group_prefix(semi_env, monkeypatch):
+    loaded = knowledge._knowledge()
+    monkeypatch.setattr(loaded, "_page_texts", [
+        "附表1 初步评审表\n序号 | 评审项目 | 评审标准\n1 | 响应人名称 | 与营业执照一致\n2 | 营业执照 | 有效执照",
+        "价格评分表\n序号 | 评审项目 | 评审标准 | 分值\n1 | 总报价 | 依报价公式 | 30\n"
+        "商务评分表\n序号 | 评审项目 | 评审标准 | 分值\n1 | 投标单位业绩 | 至少1项 | 12",
+    ])
+    monkeypatch.setattr(loaded, "_page_grids", lambda number, source_id=None: [])
+    docs = {
+        "bid": [
+            ("toc", [
+                {"type": "heading", "text": "目　录"},
+                {"type": "toc"},
+                {"type": "p", "text": "表一、初步评审（形式、资格、响应性）索引"},
+                {"type": "table", "rows": [
+                    ["序号", "评审项目", "评审标准", "本文件对应位置"],
+                    ["1", "形式评审—响应人名称", "与营业执照一致", "[[link:company|公司基本情况]]（第 [[page:company]] 页）"],
+                    ["2", "资格评审—营业执照", "有效执照", "[[link:license|营业执照]]（第 [[page:license]] 页）"],
+                ]},
+                {"type": "p", "text": "表二之一、价格部分详细评分表"},
+                {"type": "table", "rows": [
+                    ["序号", "评审项目", "评审标准", "标准分", "本文件对应位置"],
+                    ["1", "总报价", "依报价公式", "30", "[[link:price|报价表]]（第 [[page:price]] 页）"],
+                ]},
+                {"type": "p", "text": "表二之二、商务部分（满分12分）评审索引"},
+                {"type": "table", "rows": [
+                    ["序号", "评审项目", "评审标准", "标准分", "本文件对应位置"],
+                    ["1", "投标单位业绩", "至少1项", "12", "[[link:perf|业绩材料]]（第 [[page:perf]] 页）"],
+                ]},
+            ]),
+            ("company", [{"type": "heading", "text": "公司基本情况"}, {"type": "heading", "level": 2, "anchor": "license", "text": "营业执照"}]),
+            ("price", [{"type": "heading", "text": "报价表"}]),
+            ("perf", [{"type": "heading", "text": "业绩材料"}]),
+        ],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    res = guardrail.verify_semi_finished(None, docs, semi_env[2], "巡检投标")
+    assert res["passed"], res["findings"]
+    assert guardrail._evaluation_navigation_dimension("表1 初步评审表（废标一览表）对照") == "初步评审"
+    assert guardrail._evaluation_navigation_dimension("表2 详细评审表（价格／商务／技术）对照") == "详细评审"
+    docs["bid"][0][1][-1]["rows"][1][-1] = "见第 8 页"
+    bad = guardrail.verify_semi_finished(None, docs, semi_env[2], "巡检投标")
+    assert not bad["passed"] and any(f["rule"] == "review_navigation" for f in bad["findings"])
+
+
+def test_structural_eval_column_repeated_banner_and_quoted_todo_literal(semi_env, monkeypatch):
+    loaded = knowledge._knowledge()
+    monkeypatch.setattr(loaded, "_page_texts", [
+        "价格评分表\n序号 | 评审项目 | 评审标准 | 分值\n1 | 总报价 | 依报价公式 | 30\n"
+        "商务评分表\n序号 | 评审项目 | 评审标准 | 分值\n1 | 投标单位业绩 | 至少1项 | 12",
+    ])
+    monkeypatch.setattr(loaded, "_page_grids", lambda number, source_id=None: [])
+    # Non-standard column header "详见处" and repeated-label banner row are recognized structurally.
+    docs = {
+        "bid": [
+            ("toc", [
+                {"type": "heading", "text": "目　录"},
+                {"type": "toc"},
+                {"type": "p", "text": "定稿前检索“【待办-P”应清零。"},
+                {"type": "heading", "level": 2, "text": "表2　详细评审索引（价格、商务）"},
+                {"type": "table", "rows": [
+                    ["序号", "评审项目", "评审标准", "标准分", "详见处"],
+                    ["价格部分详细评分表（价格评审合计30分）", "价格部分", "价格部分", "价格部分", "价格部分"],
+                    ["1", "总报价", "依报价公式", "30", "[[link:price|报价表]]（第 [[page:price]] 页）"],
+                    ["商务部分详细评分表（商务评审合计12分）", "商务部分", "商务部分", "商务部分", "商务部分"],
+                    ["2", "投标单位业绩", "至少1项", "12", "[[link:perf|业绩材料]]（第 [[page:perf]] 页）"],
+                ]},
+            ]),
+            ("price", [{"type": "heading", "text": "报价表"}]),
+            ("perf", [{"type": "heading", "text": "业绩材料"}]),
+        ],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    res = guardrail.verify_semi_finished(None, docs, semi_env[2], "巡检投标")
+    assert res["passed"], res["findings"]
+    assert res["tier_counts"] == {"hard": 0, "soft_high_risk": 0, "soft_warning": 0}
+    assert res["degradable"] is False
+
+    # When a table has non-standard header AND zero refs, diagnostic hint names the skipped table header.
+    docs["bid"][0][1][-1]["rows"][2][-1] = "见第 4 页"
+    docs["bid"][0][1][-1]["rows"][4][-1] = "见第 9 页"
+    skipped = guardrail.verify_semi_finished(None, docs, semi_env[2], "巡检投标")
+    assert not skipped["passed"]
+    assert any("详见处" in f["action"] for f in skipped["findings"] if f["rule"] == "missing_evaluation_index_table")
+
+    # Preflight summary is exposed on bid_sources_list(scope="tender").
+    sources = json.loads(knowledge.call("bid_sources_list", {"scope": "tender"})[0]["text"])
+    dims = [row["dimension"] for row in sources["writing_preflight"]["evaluation_dimensions"]]
+    assert "价格" in dims and "商务" in dims
+
+
+def test_guardrail_tiers_and_degraded_publish_pinning(semi_env, monkeypatch):
+    assert guardrail.rule_tier("overreach_qualification") == "hard"
+    assert guardrail.rule_tier("unknown_future_rule") == "hard"
+    assert guardrail.rule_tier("missing_native_docx_response_form") == "soft_high_risk"
+    assert guardrail.rule_tier("missing_evaluation_index_table") == "soft_warning"
+
+    monkeypatch.setenv("DSH_BID_PUBLISH_MODE", "semi_finished")
+    draft.call("draft_write", {"doc": "bid", "key": "cover", "order": 1, "blocks": [{"type": "title", "text": "投标文件"}]})
+    draft.call("draft_write", {"doc": "bid", "key": "toc", "order": 2, "blocks": [{"type": "toc"}]})
+    draft.call("draft_write", {"doc": "issues", "key": "todo", "order": 1, "blocks": [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}]})
+
+    soft_review = {
+        "passed": False,
+        "findings": [
+            {"doc": "bid", "key": "cover", "location": "tender:block:3", "rule": "missing_native_docx_response_form",
+             "issue": "原表未装配", "action": "补齐原表"},
+            {"doc": "bid", "key": "toc", "location": "tender:page:1", "rule": "missing_evaluation_index_table",
+             "issue": "缺少导航", "action": "补齐导航"},
+        ],
+    }
+    monkeypatch.setattr(draft, "_review_release", lambda *args: soft_review)
+    with pytest.raises(draft.GuardrailRejected) as strict_err:
+        draft.call("draft_publish", {"project_title": "降级测试"})
+    assert strict_err.value.hard_count == 0 and strict_err.value.soft_count == 2 and strict_err.value.degradable is True
+
+    receipt = draft.publish_current("降级测试", allow_degraded=True)
+    assert receipt["guardrail_mode"] == "degraded_with_warnings"
+    assert receipt["unresolved_summary"]["tier_counts"] == {"hard": 0, "soft_high_risk": 1, "soft_warning": 1}
+    issues_docx = Document(semi_env[2] / "releases" / receipt["version"] / "待办与风险清单.docx")
+    assert "发稿检查未自动消解项" in issues_docx.paragraphs[0].text
+    assert any("【待办-P0：" in p.text for p in issues_docx.paragraphs)
+
+    hard_review = {
+        "passed": False,
+        "findings": [
+            {"doc": "bid", "key": "cover", "location": "block:1", "rule": "overreach_qualification",
+             "issue": "越权宣称满足资格", "action": "改为待核"},
+        ],
+    }
+    monkeypatch.setattr(draft, "_review_release", lambda *args: hard_review)
+    with pytest.raises(draft.GuardrailRejected) as hard_err:
+        draft.publish_current("红线测试", allow_degraded=True)
+    assert hard_err.value.hard_count == 1 and hard_err.value.degradable is False

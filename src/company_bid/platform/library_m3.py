@@ -16,7 +16,8 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from pypdf import PdfReader
 
-from ..archive_personnel import PERSONNEL_FIELDS, clean_personnel_field, personnel_fields
+from ..archive_personnel import (DispatchStatus, EmploymentStatus, PERSONNEL_FIELDS,
+                                 clean_personnel_field, personnel_fields)
 from ..embeddings import get_embedding_backend
 from ..intake import IntakeManifest
 from ..reading import READER_VERSION
@@ -288,6 +289,23 @@ class BatchMaterialStatusRequest(BaseModel):
         ids = [item.material_id for item in self.items]
         if len(set(ids)) != len(ids):
             raise ValueError("Duplicate material_id in batch status update.")
+        return self
+
+
+class PersonnelGroupStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    employment_status: EmploymentStatus = "unknown"
+    dispatch_status: DispatchStatus = "unknown"
+    current_project: str | None = None
+    available_after: str | None = None
+    source_note: SourceNote | None = None
+
+    @model_validator(mode="after")
+    def clean_fields(self):
+        self.employment_status = clean_personnel_field("employment_status", self.employment_status) or "unknown"
+        self.dispatch_status = clean_personnel_field("dispatch_status", self.dispatch_status) or "unknown"
+        self.current_project = clean_personnel_field("current_project", self.current_project)
+        self.available_after = clean_personnel_field("available_after", self.available_after)
         return self
 
 
@@ -717,9 +735,91 @@ class Library:
                        FROM material_ingest_jobs WHERE ingest_id = %s""",
                     (uuid4().hex, version, actor_id, previous["ingest_id"]),
                 )
+            if (values.category == "personnel_social_security" and values.group_key
+                    and "structured_facts" in patch.model_fields_set):
+                p_vals = {key: values.structured_facts.get(key) for key in PERSONNEL_FIELDS}
+                peer_note = values.source_note if "source_note" in patch.model_fields_set else None
+                self._sync_personnel_group_peers(
+                    connection, actor_id, values.group_key, p_vals,
+                    exclude_material_id=material_id, source_note=peer_note,
+                )
             self.db._audit(connection, "company.material_version_changed", actor_id=actor_id)
             _sync_archive_embeddings(connection, self)
-            return _material_view(self._material(connection, material_id, version), detail=True)
+            head = self._material(connection, material_id, version)
+            status = None
+            if head["category"] == "personnel_social_security" and head["status"] == "active":
+                from .archive_index import active_material_rows, archive_personnel_statuses
+                peers = [row for row in active_material_rows(connection) if row["category"] == "personnel_social_security"]
+                status = archive_personnel_statuses(connection, peers).get(f"library-image-{material_id}-{version}")
+            return _material_view(head, detail=True, personnel_status=status)
+
+    def _sync_personnel_group_peers(
+        self, connection, actor_id, group_key: str, personnel_values: dict[str, str | None],
+        *, exclude_material_id: str | None = None, source_note: str | None = None,
+    ) -> tuple[int, int]:
+        peers = connection.execute(
+            _MATERIALS + """
+            WHERE v.category = 'personnel_social_security' AND v.group_key = %s
+              AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+            ORDER BY v.material_id
+            """,
+            (group_key,),
+        ).fetchall()
+        updated = 0
+        for peer in peers:
+            if exclude_material_id and peer["material_id"] == exclude_material_id:
+                continue
+            current_facts = dict(peer["structured_facts"] or {})
+            next_facts = dict(current_facts)
+            for key in PERSONNEL_FIELDS:
+                val = personnel_values.get(key)
+                if val is not None:
+                    next_facts[key] = val
+                else:
+                    next_facts.pop(key, None)
+            if next_facts == current_facts and source_note is None:
+                continue
+            values = {key: peer[key] for key in MaterialWrite.model_fields if key in peer}
+            values["structured_facts"] = next_facts
+            values = MaterialWrite.model_validate(values)
+            version = peer["version"] + 1
+            provenance = dict(peer["source_metadata"])
+            if source_note is not None:
+                provenance["note"] = source_note
+            self._insert_material(connection, actor_id, peer["material_id"], version, peer["artifact_id"], values,
+                                  peer["filename"], peer["format"], provenance)
+            if peer["ingest_status"] == "succeeded":
+                connection.execute(
+                    """INSERT INTO material_ingest_jobs
+                       (ingest_id, material_id, material_version, requested_by, status, reader_version, trace_id,
+                        finished_at, reused_from_ingest_id, result_artifact_id)
+                       SELECT %s, material_id, %s, %s, status, reader_version, trace_id,
+                              clock_timestamp(), ingest_id, result_artifact_id
+                       FROM material_ingest_jobs WHERE ingest_id = %s""",
+                    (uuid4().hex, version, actor_id, peer["ingest_id"]),
+                )
+            updated += 1
+        return len(peers), updated
+
+    def update_personnel_group_status(self, actor_id, group_key: str, request: PersonnelGroupStatusRequest):
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            p_vals = {key: getattr(request, key) for key in PERSONNEL_FIELDS}
+            total, updated = self._sync_personnel_group_peers(
+                connection, actor_id, group_key, p_vals, source_note=request.source_note,
+            )
+            if total == 0:
+                raise NotFound("Personnel group not found.")
+            if updated > 0:
+                self.db._audit(connection, "company.personnel_group_status_changed", actor_id=actor_id)
+                _sync_archive_embeddings(connection, self)
+            return {
+                "group_key": group_key,
+                "total_count": total,
+                "updated_count": updated,
+                "personnel_status": {key: val for key, val in p_vals.items() if val is not None},
+            }
 
     def batch_update_status(self, actor_id, request: BatchMaterialStatusRequest):
         with self.db._transaction() as connection:
@@ -1124,7 +1224,7 @@ class Library:
             (run_id, project_id, parent_id),
         )
         if extra_input_ids:
-            project = connection.execute("SELECT * FROM projects WHERE project_id = %s", (project_id,)).fetchone()
+            project = connection.execute("SELECT * FROM projects WHERE project_id = %s AND deleted_at IS NULL", (project_id,)).fetchone()
             for input_id in extra_input_ids:
                 row = Library._input(connection, project, input_id, purpose="supplement")
                 _bind_input(connection, project_id, run_id, row)
