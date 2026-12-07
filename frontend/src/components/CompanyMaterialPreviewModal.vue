@@ -78,7 +78,7 @@ onMounted(() => closeButton.value?.focus());
 <style scoped>
 .preview-header { flex-wrap: wrap; gap: 8px 14px; }
 .preview-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.preview-stage { background: var(--ink-primary); padding: 16px; }
-.preview-stage img { max-height: 66vh; max-width: 100%; object-fit: contain; }
+.preview-stage { background: #ede7dc; padding: 16px; }
+.preview-stage img { max-height: 66vh; max-width: 100%; object-fit: contain; background: #ffffff; box-shadow: 0 6px 20px rgba(36, 27, 20, 0.14); }
 .preview-stage iframe { min-height: 60vh; width: 100%; }
 </style>
