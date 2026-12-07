@@ -62,6 +62,9 @@ export type IntakeDraftPayload = Omit<ArchiveIntakeAnalysis, 'groups'> & {
 };
 export interface SearchResultsPayload {
   plan: ArchiveSearchPlan & { min_amount_wan?: number | null };
+  active_filters?: Array<{ key: string; label: string }>;
+  retrieval_mode?: string;
+  low_confidence_hint?: string | null;
   items: ArchiveSearchMatch[];
   total: number;
 }

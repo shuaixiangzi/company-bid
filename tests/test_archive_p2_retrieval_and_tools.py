@@ -1,0 +1,379 @@
+"""Unit & integration tests for P2 multi-vector MaxSim, DashScope client + fallback,
+4-stage precision retrieval, SQL aggregation, and page-text drill-down assistant tools.
+
+All pytest cases here are strictly offline (zero external network calls).
+"""
+
+from __future__ import annotations
+
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+import pytest
+from psycopg import errors
+
+from company_bid.archive_vector_cache import ContiguousVectorCache, VectorEntry, upsert_archive_vectors_pg
+from company_bid.dashscope_retrieval import (
+    DashScopeError,
+    DashScopeRetrievalClient,
+    pack_vector,
+    unpack_vector,
+)
+from company_bid.platform.archive_assistant_chat_store import ChatStore
+from company_bid.platform.archive_assistant_tools import invoke_tool
+from company_bid.platform.archive_entities import entity_id_for, record_verified_page_ocr
+from company_bid.platform.archive_retrieval import (
+    aggregate_archive_entities,
+    read_archive_page_text,
+    search_archive_entities,
+    sync_entity_multi_vectors,
+)
+from company_bid.platform.library_m3 import Library, MaterialWrite
+from company_bid.platform.uploads import IncomingFile
+from test_archive_assistant_export import _png, _source, actors  # noqa: F401
+from test_archive_assistant_intake import pdf
+from test_m2_platform import platform, web  # noqa: F401
+
+
+def _unit_vec(dim: int, hot_idx: int, extra: dict[int, float] | None = None) -> np.ndarray:
+    v = np.zeros((dim,), dtype=np.float32)
+    v[hot_idx] = 1.0
+    for k, val in (extra or {}).items():
+        v[k] = val
+    return v / np.linalg.norm(v)
+
+
+def test_p2_compact_vector_quantization_and_mmap_maxsim(tmp_path):
+    rng = np.random.default_rng(42)
+    raw = rng.standard_normal(512).astype(np.float32)
+    raw /= np.linalg.norm(raw)
+
+    for dtype, max_err in (("f32", 1e-6), ("f16", 2e-3), ("sq8", 8e-3)):
+        packed = pack_vector(raw, dtype=dtype)
+        restored = unpack_vector(packed, 512, dtype=dtype)
+        assert restored.shape == (512,)
+        assert float(np.max(np.abs(restored - raw))) < max_err
+        assert float(np.dot(restored, raw)) > 0.999
+
+    cache = ContiguousVectorCache("dashscope/text-embedding-v4@512", 512, cache_dir=tmp_path)
+    # Contract A has generic main vector (dim 0) + 18th late sub-item matching dim 18 (AC mitigation)
+    cache.upsert_entries([
+        VectorEntry("ent-a", "entity_main", "main", _unit_vec(512, 0), snippet="年度综合维保主合同"),
+        VectorEntry("ent-a", "contract_sub_item", "sub-18", _unit_vec(512, 18), snippet="高压输电走廊交流干扰排流治理", source_pages=(42, 43)),
+        VectorEntry("ent-b", "entity_main", "main", _unit_vec(512, 1), snippet="普通储罐喷砂防腐合同"),
+    ])
+    assert cache.active_count == 3
+
+    # Query aligned with sub-item #18 -> MaxSim ranks ent-a #1 with exact sub-item snippet & pages!
+    hits = cache.search_maxsim(_unit_vec(512, 18), top_k=5)
+    assert hits[0].entity_id == "ent-a"
+    assert hits[0].granularity == "contract_sub_item"
+    assert hits[0].source_pages == (42, 43)
+    assert "交流干扰排流" in hits[0].snippet
+
+    # Persist mmap & reload cleanly
+    cache.save_mmap(tmp_path)
+    reloaded = ContiguousVectorCache.load_mmap("dashscope/text-embedding-v4@512", 512, tmp_path)
+    assert reloaded is not None and reloaded.active_count == 3
+    hits2 = reloaded.search_maxsim(_unit_vec(512, 18), top_k=5)
+    assert hits2[0].entity_id == "ent-a" and hits2[0].source_pages == (42, 43)
+
+    # Soft-delete removes entity immediately without rebuilding matrix
+    assert reloaded.soft_delete_entity("ent-a") == 2
+    assert reloaded.active_count == 1
+    hits3 = reloaded.search_maxsim(_unit_vec(512, 18), top_k=5)
+    assert all(h.entity_id != "ent-a" for h in hits3)
+
+
+def test_p2_dashscope_client_batching_rerank_timeout_and_ledger():
+    calls = []
+
+    def fake_transport(url, payload, headers, timeout):
+        assert headers["Authorization"] == "Bearer sk-fake-dashscope"
+        calls.append((url, payload, timeout))
+        if "embeddings" in url:
+            n = len(payload["input"])
+            assert n <= 10
+            return {
+                "data": [{"index": i, "embedding": [1.0] + [0.0] * 63} for i in range(n)],
+                "usage": {"total_tokens": n * 20},
+            }
+        # Rerank endpoint
+        n = len(payload["input"]["documents"])
+        return {
+            "output": {
+                "results": [
+                    {"index": n - 1 - i, "relevance_score": round(0.95 - i * 0.2, 4)}
+                    for i in range(n)
+                ]
+            },
+            "usage": {"total_tokens": 120},
+        }
+
+    client = DashScopeRetrievalClient(api_key="sk-fake-dashscope", dimensions=64, transport=fake_transport)
+    vecs = client.encode_documents([f"文档{i}" for i in range(13)])
+    assert len(vecs) == 13
+    assert [len(c[1]["input"]) for c in calls] == [10, 3]
+    rr = client.rerank("测试查询", ["低相关", "高相关"])
+    assert rr[0].index == 1 and rr[0].relevance_score == pytest.approx(0.95)
+    assert len(client.usage_records) == 3
+    assert all(r.status == "ok" and r.estimated_cny > 0 for r in client.usage_records)
+
+    # Timeout raises DashScopeError(is_timeout=True) and logs degraded ledger record
+    def timeout_transport(url, payload, headers, timeout):
+        raise DashScopeError("DASHSCOPE_TIMEOUT", "timeout", is_timeout=True)
+
+    slow_client = DashScopeRetrievalClient(api_key="sk-fake", dimensions=64, transport=timeout_transport)
+    with pytest.raises(DashScopeError) as exc_info:
+        slow_client.embed_query("超时查询")
+    assert exc_info.value.is_timeout is True
+    assert slow_client.usage_records[-1].status == "timeout"
+    assert slow_client.usage_records[-1].degraded is True
+
+
+def test_p2_four_stage_retrieval_degradation_aggregate_and_page_text_tools(actors, tmp_path):
+    db, store_root, _, (admin_user, admin), (member_user, member) = actors
+    library = Library(db, store_root / "store")
+    db.migrate()
+
+    with db._transaction() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = %s",
+            ("018_archive_multi_vectors.sql",),
+        ).fetchone()
+        # Verify archive_vectors byte-length check constraint for f16
+        with pytest.raises(errors.CheckViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO archive_vectors
+                   (entity_id, granularity, item_key, model_id, content_sha256, dimensions, storage_dtype, vector_bytes)
+                   VALUES ('e1','entity_main','main','m1',%s,64,'f16',%s)""",
+                ("0" * 64, b"\x00" * 10),
+            )
+
+    # Seed realistic comprehensive contract (PDF with native text + 2 sub-items), another contract,
+    # an active engineer, a resigned engineer, and a technical_reference!
+    pdf_path = pdf(
+        tmp_path,
+        "西部综合合同.pdf",
+        [
+            ["技术服务合同", "合同编号：HT-2025-CP88", "甲方：国家管网西部管道公司"],
+            ["第二页 质保期24个月，总里程186公里，高压输电走廊交流干扰排流治理"],
+        ],
+    )
+    pdf_bytes = pdf_path.read_bytes()
+    m_comp, _ = library.add_material(
+        admin_user["user_id"],
+        IncomingFile(pdf_path, pdf_path.name, sha256(pdf_bytes).hexdigest(), len(pdf_bytes)),
+        MaterialWrite(
+            name="西部综合合同.pdf",
+            category="performance_contract",
+            status="active",
+            group_key="west-cp88",
+            group_title="国家管网西部管道2025年度综合维保合同",
+            structured_facts={
+                "client_name": "国家管网西部管道公司",
+                "signed_year": 2025,
+                "contract_amount_wan": 480,
+                "has_contract_stamp": True,
+                "has_acceptance": True,
+                "service_scope": "站场常规巡检及综合运维",
+                "remarks": "合同编号 HT-2025-CP88",
+                "sub_items": [
+                    {"discipline_tag": "储罐场站", "title_or_summary": "储罐区常规防腐涂层修补", "amount_wan": 200, "source_pages": [1]},
+                    {"discipline_tag": "阴极保护", "title_or_summary": "高压输电走廊交流干扰排流治理及固态去耦合器安装", "amount_wan": 280, "source_pages": [2]},
+                ],
+            },
+        ),
+    )
+    _source(
+        admin,
+        key="tank-2024",
+        title="华东储罐喷砂涂装合同",
+        name="首页.png",
+        data=_png("blue"),
+        category="performance_contract",
+        facts={
+            "client_name": "中石化华东管道储运分公司",
+            "signed_year": 2024,
+            "contract_amount_wan": 120,
+            "has_contract_stamp": True,
+            "service_scope": "地上储罐外壁喷砂除锈与漆膜涂装",
+            "remarks": "合同编号 HT-2024-TK01",
+        },
+    )
+    _source(
+        admin,
+        key="eng-active",
+        title="张照东 · 人员资质",
+        name="CP2证书.png",
+        data=_png("green"),
+        category="personnel_social_security",
+        facts={
+            "person_name": "张照东",
+            "certificate_name": "AMPP CP2",
+            "certificate_level": "CP2",
+            "certificate_no": "AMPP-208905",
+            "employment_status": "active",
+            "dispatch_status": "available",
+            "has_social_security": True,
+            "has_labor_contract": True,
+        },
+    )
+    _source(
+        admin,
+        key="eng-resigned",
+        title="离职员工 · 人员资质",
+        name="CP3证书.png",
+        data=_png("red"),
+        category="personnel_social_security",
+        facts={
+            "person_name": "李离职",
+            "certificate_name": "AMPP CP3",
+            "certificate_level": "CP3",
+            "employment_status": "resigned",
+            "dispatch_status": "restricted",
+        },
+    )
+    _source(
+        admin,
+        key="tech-ref-1",
+        title="交流干扰排流施工工艺方案（技术参考）",
+        name="方案.png",
+        data=_png("gray"),
+        category="technical_reference",
+        facts={"service_scope": "高压输电走廊交流干扰排流治理施工工艺参考"},
+    )
+
+    comp_eid = entity_id_for("performance_contract", "west-cp88")
+    tank_eid = entity_id_for("performance_contract", "tank-2024")
+    eng_eid = entity_id_for("personnel_social_security", "eng-active")
+
+    # Deterministic mock DashScope client: maps AC-mitigation sub-item to axis 5, tank to axis 9
+    def _vec_for_text(t: str) -> list[float]:
+        if any(k in t for k in ("交流干扰", "固态去耦合", "高压输电", "强电诱导")):
+            return _unit_vec(64, 5).tolist()
+        if any(k in t for k in ("储罐", "喷砂", "漆膜", "涂装")):
+            return _unit_vec(64, 9).tolist()
+        if any(k in t for k in ("食堂", "幼儿园", "CT机")):
+            return _unit_vec(64, 30).tolist()
+        return _unit_vec(64, 1).tolist()
+
+    def mock_dashscope_transport(url, payload, headers, timeout):
+        if "embeddings" in url:
+            texts = payload["input"]
+            return {
+                "data": [{"index": i, "embedding": _vec_for_text(txt)} for i, txt in enumerate(texts)],
+                "usage": {"total_tokens": len(texts) * 30},
+            }
+        q = payload["input"]["query"]
+        docs = payload["input"]["documents"]
+        results = []
+        for idx, doc in enumerate(docs):
+            if "食堂" in q:
+                sc = 0.12  # Out-of-domain negative -> below 0.45 threshold!
+            elif "强电诱导" in q and "交流干扰" in doc:
+                sc = 0.91
+            elif "喷砂" in q and "喷砂" in doc:
+                sc = 0.88
+            else:
+                sc = 0.25
+            results.append({"index": idx, "relevance_score": sc})
+        return {"output": {"results": results}, "usage": {"total_tokens": 150}}
+
+    ds_client = DashScopeRetrievalClient(api_key="sk-test", dimensions=64, transport=mock_dashscope_transport)
+    ds_cache = ContiguousVectorCache(ds_client.model_id, 64)
+
+    with db._transaction() as conn:
+        sync_res = sync_entity_multi_vectors(conn, embedder=ds_client, storage_dtype="f16", cache=ds_cache)
+        assert sync_res["encoded"] >= 5  # 4 active entities + 2 sub-items (plus tech_ref)
+
+        # 1) L2 Exact pass-through by contract_code & cert_no
+        ex1 = search_archive_entities(
+            conn, query="HT-2025-CP88", provider_mode="dashscope",
+            dashscope_client=ds_client, dashscope_cache=ds_cache,
+        )
+        assert ex1["items"][0]["entity_id"] == comp_eid
+        assert ex1["items"][0]["match_reason"] == "exact_passthrough"
+
+        ex2 = search_archive_entities(
+            conn, query="AMPP-208905", category="personnel_social_security", provider_mode="local",
+        )
+        assert ex2["items"][0]["entity_id"] == eng_eid
+        assert ex2["items"][0]["match_reason"] == "exact_passthrough"
+
+        # 2) L3 + L4 Cross-term semantic query hitting buried comprehensive sub-item + qwen3-rerank!
+        # Also verifies technical_reference is NEVER returned in qualification search!
+        cross = search_archive_entities(
+            conn, query="输电线路强电诱导电压排流治理", category="performance_contract",
+            provider_mode="dashscope", dashscope_client=ds_client, dashscope_cache=ds_cache,
+        )
+        assert cross["retrieval_mode"] == "online_rerank"
+        assert cross["low_confidence"] is False
+        assert cross["items"][0]["entity_id"] == comp_eid
+        assert cross["items"][0]["matched_sub_item"] is not None
+        assert cross["items"][0]["matched_sub_item"]["source_pages"] == [2]
+        assert all(it["category"] != "technical_reference" for it in cross["items"])
+
+        # 3) Out-of-domain negative rejection
+        neg = search_archive_entities(
+            conn, query="单位职工食堂配餐服务", category="performance_contract",
+            provider_mode="dashscope", dashscope_client=ds_client, dashscope_cache=ds_cache,
+        )
+        assert neg["low_confidence"] is True
+        assert neg["low_confidence_hint"]
+
+        # 4) Timeout graceful degradation -> retrieval_mode = 'degraded_local' + ledger recorded
+        def fail_timeout(url, payload, headers, timeout):
+            raise DashScopeError("DASHSCOPE_TIMEOUT", "timed out", is_timeout=True)
+
+        bad_ds = DashScopeRetrievalClient(api_key="sk-test", dimensions=64, transport=fail_timeout)
+        deg = search_archive_entities(
+            conn, query="喷砂", category="performance_contract",
+            provider_mode="dashscope", dashscope_client=bad_ds, dashscope_cache=ds_cache,
+        )
+        assert deg["retrieval_mode"] == "degraded_local"
+        assert deg["degraded_reason"] == "DASHSCOPE_TIMEOUT"
+        assert deg["items"][0]["entity_id"] == tank_eid
+        ledger_rows = conn.execute("SELECT operation, status, degraded FROM dashscope_retrieval_ledger").fetchall()
+        assert any(r["status"] == "ok" for r in ledger_rows)
+        assert any(r["status"] == "timeout" and r["degraded"] for r in ledger_rows)
+
+        # 5) Resigned personnel default isolation
+        pers_default = search_archive_entities(conn, category="personnel_social_security", provider_mode="local")
+        assert [p["person_name"] for p in pers_default["items"]] == ["张照东"]
+        pers_all = search_archive_entities(conn, category="personnel_social_security", include_resigned=True, provider_mode="local")
+        assert len(pers_all["items"]) == 2
+
+    # 6) New assistant tools: archive_read_page_text & archive_aggregate via invoke_tool
+    store = ChatStore(library)
+    thread = store.create(member_user["user_id"], "P2 助手工具验证")["thread_id"]
+    store.begin(member_user["user_id"], thread, content="查统计与合同明细")
+
+    agg_year = invoke_tool(library, member_user["user_id"], thread, "archive_aggregate", {
+        "group_by": "year", "category": "performance_contract",
+    })
+    assert agg_year["total_entities"] == 2
+    assert agg_year["grand_total_amount_wan"] == pytest.approx(600.0)
+    by_yr = {b["bucket"]: b for b in agg_year["buckets"]}
+    assert by_yr["2025"]["entity_count"] == 1 and by_yr["2025"]["total_amount_wan"] == pytest.approx(480.0)
+    assert by_yr["2024"]["entity_count"] == 1 and by_yr["2024"]["total_amount_wan"] == pytest.approx(120.0)
+
+    # Resigned staff excluded from default aggregate
+    agg_disp = invoke_tool(library, member_user["user_id"], thread, "archive_aggregate", {
+        "group_by": "dispatch_status", "category": "personnel_social_security",
+    })
+    assert agg_disp["total_entities"] == 1
+
+    # Read page 2 native PDF text with paging (offset/limit)
+    p2_a = invoke_tool(library, member_user["user_id"], thread, "archive_read_page_text", {
+        "group_key": "west-cp88", "category": "performance_contract", "page_no": 2, "offset": 0, "limit": 100,
+    })
+    assert p2_a["text_source"] == "native_text"
+    assert "质保期24个月" in p2_a["text"] and "186公里" in p2_a["text"]
+
+    # Also verify HTTP /company/entities/aggregate endpoint
+    http_agg = member.get("/company/entities/aggregate?group_by=owner&category=performance_contract")
+    assert http_agg.status_code == 200
+    assert http_agg.json()["grand_total_amount_wan"] == pytest.approx(600.0)

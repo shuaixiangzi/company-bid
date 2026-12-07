@@ -460,6 +460,8 @@ class Knowledge:
                 raise EvidenceError("冻结 XLSX 来源同时登记为正式招标和项目补充。")
             self.groups = _by_id(manifest["groups"], "group_id")
             self.evidence = _by_id(manifest["evidence"], "evidence_id")
+            self.frozen_catalog_revision = manifest.get("frozen_catalog_revision")
+            self._light_archive_search = None
             self.company = manifest.get("company")
             self.facts = _json_bytes(manifest["facts"])
             self.authorizations = []
@@ -1020,10 +1022,28 @@ class Knowledge:
     def _archive_summary(self):
         return self.package_index.summary()
 
+    def bind_light_archive_search(self, callback):
+        """Bind a revision-isolated archive search callback (frozen_catalog_revision) for light snapshots."""
+        self._light_archive_search = callback
+
     def _search_performances(self, **kwargs):
+        if self._light_archive_search is not None and self.frozen_catalog_revision is not None:
+            return self._light_archive_search(
+                category="performance_contract",
+                revision=self.frozen_catalog_revision,
+                include_technical_reference=False,
+                **kwargs,
+            )
         return self.package_index.search_performances(**kwargs)
 
     def _search_personnel(self, **kwargs):
+        if self._light_archive_search is not None and self.frozen_catalog_revision is not None:
+            return self._light_archive_search(
+                category="personnel_social_security",
+                revision=self.frozen_catalog_revision,
+                include_technical_reference=False,
+                **kwargs,
+            )
         return self.package_index.search_personnel(**kwargs)
 
     def _company_evidence(self, evidence_id, view="both", crop=None, text_offset=0, limit=None):

@@ -24,6 +24,8 @@ _LABELS = {
     "archive_overview": "读取档案概况", "archive_get_company_profile": "读取公司基础档案",
     "archive_search": "检索公司档案", "archive_show_results_card": "展示资料套表卡片",
     "archive_get_group_detail": "核对套包原件",
+    "archive_read_page_text": "读取原件页正文",
+    "archive_aggregate": "汇总统计公司档案",
     "archive_audit_gaps": "检查档案缺件与有效期", "archive_manage_selection": "调整工作篮",
     "archive_propose_personnel_status": "起草人员状态变更卡",
     "archive_propose_group_action": "起草套包管理变更卡",

@@ -143,10 +143,25 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
       </template>
 
       <div class="assistant-card-body-inner">
-        <div v-if="tags.length" class="assistant-interpreted" data-testid="archive-interpreted-plan">
+        <div v-if="tags.length || card.payload.active_filters?.length" class="assistant-interpreted" data-testid="archive-interpreted-plan">
           <strong>筛选条件</strong>
           <Tag v-for="tag in tags" :key="tag" color="cyan" :bordered="false">{{ tag }}</Tag>
+          <Tag
+            v-if="card.payload.retrieval_mode === 'degraded_local'"
+            color="orange"
+            :bordered="false"
+          >
+            本地降级检索
+          </Tag>
         </div>
+
+        <Alert
+          v-if="card.payload.low_confidence_hint"
+          type="info"
+          show-icon
+          :message="card.payload.low_confidence_hint"
+          style="margin-bottom: 8px"
+        />
 
         <Empty
           v-if="!matches.length"
@@ -242,6 +257,18 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
 
           <div class="assistant-match-details">
             <div v-if="item.match_reason" class="field-hint">{{ item.match_reason }}</div>
+            <div
+              v-if="item.matched_sub_item"
+              class="field-hint"
+              style="padding: 4px 8px; border-left: 2px solid #1677ff; background: rgba(22, 119, 255, 0.05); margin: 4px 0"
+              data-testid="archive-matched-sub-item"
+            >
+              <strong>命中分项：</strong>
+              <span>{{ item.matched_sub_item.snippet }}</span>
+              <span v-if="item.matched_sub_item.source_pages?.length" class="subtle">
+                （原件第 {{ item.matched_sub_item.source_pages.join('、') }} 页）
+              </span>
+            </div>
             <div v-if="Object.keys(item.facts).length" class="assistant-row">
               <span v-for="(value, key) in item.facts" :key="key" class="assistant-fact-pill">
                 {{ archiveFactLabel(key) }}

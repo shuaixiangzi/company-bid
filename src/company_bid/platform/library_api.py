@@ -137,6 +137,39 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             page_size=page_size,
         )
 
+    @router.get("/company/entities/aggregate")
+    def aggregate_entities(
+        group_by: str = Query(...),
+        category: str | None = Query(default=None),
+        status: str = Query(default="active"),
+        year_from: int | None = Query(default=None, ge=1950, le=2100),
+        year_to: int | None = Query(default=None, ge=1950, le=2100),
+        amount_min: float | None = Query(default=None, ge=0),
+        amount_max: float | None = Query(default=None, ge=0),
+        include_resigned: bool = Query(default=False),
+        limit: int = Query(default=50, ge=1, le=200),
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_retrieval import ALLOWED_GROUP_BY, aggregate_archive_entities
+
+        if group_by not in ALLOWED_GROUP_BY:
+            raise LibraryProblem("upload_invalid_metadata")
+        with library.db._transaction() as conn:
+            library.db._actor(conn, actor["user_id"])
+            library._company(conn)
+            return aggregate_archive_entities(
+                conn,
+                group_by=group_by,
+                category=category,
+                status=status,
+                year_from=year_from,
+                year_to=year_to,
+                amount_min=amount_min,
+                amount_max=amount_max,
+                include_resigned=include_resigned,
+                limit=limit,
+            )
+
     @router.get("/company/entities/{entity_id}/pages")
     def entity_pages(
         entity_id: str,

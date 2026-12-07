@@ -337,6 +337,14 @@ export interface ArchiveSearchPlan {
   target_count: number | null;
 }
 
+export interface ArchiveMatchedSubItem {
+  sub_item_id: string;
+  snippet: string;
+  source_pages: number[];
+  discipline_tag?: string | null;
+  score?: number;
+}
+
 export interface ArchiveSearchMatch {
   group_id: string;
   group_key: string;
@@ -347,6 +355,7 @@ export interface ArchiveSearchMatch {
   page_roles: Record<string, boolean>;
   known_gaps: string[];
   materials: Array<{ material_id: string; name: string; page_role: string; format: string; file_url: string }>;
+  matched_sub_item?: ArchiveMatchedSubItem | null;
 }
 
 export interface ArchiveSearchResult {

@@ -311,6 +311,10 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
                 "unread_supplements": unread_supplements,
                 "company": intake["company"], "facts": write_json_binding(work, "facts.private.json", facts),
                 "ocr": write_json_binding(work, "ocr.private.json", [])}
+    snapshot_meta = data.get("platform_library_snapshot") or {}
+    if snapshot_meta.get("frozen_catalog_revision") is not None:
+        manifest["frozen_catalog_revision"] = snapshot_meta["frozen_catalog_revision"]
+        manifest["snapshot_mode"] = snapshot_meta.get("snapshot_mode", "full")
     if scans:
         manifest["tender_ocr"] = write_json_binding(work, "tender-ocr.private.json",
             sorted(scans, key=lambda item: (item["source_id"], item["page"])))

@@ -1,0 +1,1084 @@
+"""Four-stage precision archive retrieval engine, controlled SQL aggregation, and page-text drill-down (P2).
+
+Pipeline:
+  L1: PostgreSQL hard filter + three-state semantics (confirmed / needs_verification / excluded)
+      with SCD Type 2 `revision` support and resigned-personnel default isolation.
+  L2: Exact pass-through on contract_code, certificate_no, person_name, exact owner/title.
+  L3: Dual-path union recall: lexical Top-25 (pg_trgm + contract_sub_items) ∪ vector MaxSim Top-35
+      (entity_main + contract_sub_item, NO bigram RRF poisoning!).
+  L4: DashScope qwen3-rerank precision ranking (2.5s timeout, low-confidence negative rejection)
+      with automatic graceful fallback to local bge-small-zh-v1.5 + lexical (`degraded_local`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from decimal import Decimal
+import hashlib
+import logging
+import re
+import time
+import unicodedata
+
+import numpy as np
+
+from ..archive_vector_cache import ContiguousVectorCache, MaxSimHit, VectorEntry, upsert_archive_vectors_pg
+from ..dashscope_retrieval import (
+    DashScopeError,
+    DashScopeRetrievalClient,
+    DashScopeUsageRecord,
+    record_dashscope_ledger_pg,
+    retrieval_provider_mode,
+)
+from ..embeddings import EmbeddingBackend, get_embedding_backend
+from .archive_entities import (
+    FLAG_ACCEPTANCE,
+    FLAG_AWARD_NOTICE,
+    FLAG_CONTRACT_STAMP,
+    FLAG_INVOICE,
+    FLAG_LABOR_CONTRACT,
+    FLAG_SOCIAL_SECURITY,
+    current_catalog_revision,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+# Proven threshold right in the middle of Exp 1 qwen3-rerank gap (pos_min=0.7124 vs neg_max=0.3218)
+DEFAULT_RERANK_LOW_CONFIDENCE_THRESHOLD = 0.45
+
+_CATEGORY_LABELS_ZH = {
+    "business_license": "营业执照",
+    "qualification_certificate": "资质与体系证书",
+    "personnel_social_security": "人员与资质档案",
+    "performance_contract": "业绩合同与验收",
+    "financial_audit": "财务审计报告",
+    "technical_reference": "技术方案与参考素材",
+    "other": "其他资料",
+}
+_EMP_LABELS_ZH = {
+    "active": "在职",
+    "resigned": "已离职",
+    "retired_rehire": "退休返聘",
+    "external": "外聘/合作",
+    "unknown": "在职状态待核",
+}
+_DISP_LABELS_ZH = {
+    "available": "可拟派",
+    "assigned": "在建占用",
+    "restricted": "暂不可派",
+    "unknown": "可派状态待核",
+}
+_FLAG_LABELS_ZH = {
+    "require_contract_stamp": "含合同签章",
+    "require_acceptance": "含验收证明",
+    "require_invoice": "含发票",
+    "require_award_notice": "含中标通知书",
+    "require_social_security": "含社保证明",
+    "require_labor_contract": "含劳动合同",
+}
+_TITLE_ORDER = {"初级": 1, "助理": 1, "中级": 2, "副高": 3, "高级": 3, "正高": 4}
+_CP_ORDER = {"CP1": 1, "CPL1": 1, "CP2": 2, "CPL2": 2, "CP3": 3, "CPL3": 3, "CP4": 4, "CPL4": 4}
+_CODE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-_/\.]{3,63}$")
+
+
+def _norm(value: object) -> str:
+    return unicodedata.normalize("NFKC", str(value or "")).strip()
+
+
+def _text_sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Clean multi-granularity embedding text builders (no title*2, no contract code noise)
+# ---------------------------------------------------------------------------
+
+def build_entity_main_text(entity: dict) -> str:
+    """Build clean embedding passage for entity_main (strips contract code & duplicate title)."""
+    parts: list[str] = []
+    tags = entity.get("discipline_tags") or []
+    if tags:
+        parts.append("专业：" + "、".join(str(t) for t in tags[:8]))
+    title = _norm(entity.get("title"))
+    if title:
+        parts.append(title)
+    client = _norm(entity.get("client_name"))
+    if client and client not in title:
+        parts.append(f"业主：{client}")
+    sf = entity.get("structured_facts") or {}
+    if scope := _norm(sf.get("service_scope")):
+        parts.append(f"服务范围：{scope[:300]}")
+    if cert := _norm(sf.get("certificate_name")):
+        parts.append(f"证书：{cert[:160]}")
+    if major := _norm(sf.get("major") or sf.get("registered_major")):
+        parts.append(f"专业方向：{major[:80]}")
+    if lvl := _norm(sf.get("certificate_level") or sf.get("title_level") or sf.get("cp_level")):
+        parts.append(f"等级：{lvl}")
+    summary = _norm(entity.get("summary_text"))
+    if summary and title and summary.startswith(title):
+        summary = summary[len(title):].lstrip(" |｜：:")
+    # Strip contract code tokens from semantic embedding text (handled by L2 exact pass-through)
+    code = _norm(entity.get("contract_code"))
+    text = " | ".join(p for p in parts if p)
+    if summary and summary[:60] not in text:
+        text = f"{text} | {summary[:240]}" if text else summary[:240]
+    if code:
+        text = text.replace(code, "").strip()
+    return text[:1200]
+
+
+def build_sub_item_text(entity: dict, sub_item: dict) -> str:
+    """Build focused short embedding passage for one comprehensive-contract sub-item."""
+    parts: list[str] = []
+    if disc := _norm(sub_item.get("discipline_tag")):
+        parts.append(f"专业：{disc}")
+    summary = _norm(sub_item.get("title_or_summary"))
+    if summary:
+        parts.append(summary)
+    params = sub_item.get("key_params") or {}
+    if isinstance(params, dict) and params:
+        p_txt = " ".join(f"{k}:{v}" for k, v in list(params.items())[:8])
+        if p_txt:
+            parts.append(p_txt)
+    if client := _norm(entity.get("client_name")):
+        parts.append(f"业主：{client}")
+    return " | ".join(parts)[:600]
+
+
+def sync_entity_multi_vectors(
+    connection,
+    entity_ids: Sequence[str] | None = None,
+    *,
+    embedder: EmbeddingBackend | DashScopeRetrievalClient,
+    storage_dtype: str = "f16",
+    cache: ContiguousVectorCache | None = None,
+) -> dict[str, int]:
+    """Encode entity_main + contract_sub_item vectors for specified (or all active) entities."""
+    if entity_ids is not None:
+        ids = list(dict.fromkeys(entity_ids))
+        if not ids:
+            return {"encoded": 0, "unchanged": 0, "deactivated": 0}
+        entities = connection.execute(
+            """SELECT entity_id, category, title, status, summary_text, contract_code,
+                      client_name, discipline_tags, structured_facts
+                 FROM archive_entities
+                WHERE to_rev IS NULL AND entity_id = ANY(%s)""",
+            (ids,),
+        ).fetchall()
+        sub_rows = connection.execute(
+            """SELECT sub_item_id, entity_id, discipline_tag, title_or_summary, key_params, source_pages
+                 FROM contract_sub_items
+                WHERE to_rev IS NULL AND entity_id = ANY(%s)
+                ORDER BY entity_id, position""",
+            (ids,),
+        ).fetchall()
+    else:
+        entities = connection.execute(
+            """SELECT entity_id, category, title, status, summary_text, contract_code,
+                      client_name, discipline_tags, structured_facts
+                 FROM archive_entities
+                WHERE to_rev IS NULL AND status = 'active'""",
+        ).fetchall()
+        sub_rows = connection.execute(
+            """SELECT sub_item_id, entity_id, discipline_tag, title_or_summary, key_params, source_pages
+                 FROM contract_sub_items
+                WHERE to_rev IS NULL
+                ORDER BY entity_id, position""",
+        ).fetchall()
+
+    subs_by_entity: dict[str, list[dict]] = {}
+    for s in sub_rows:
+        subs_by_entity.setdefault(s["entity_id"], []).append(s)
+
+    target_items: list[tuple[str, str, str, str, str, tuple[int, ...]]] = []
+    inactive_eids: list[str] = []
+    for ent in entities:
+        eid = ent["entity_id"]
+        if ent["status"] != "active":
+            inactive_eids.append(eid)
+            continue
+        main_text = build_entity_main_text(ent)
+        if main_text:
+            target_items.append((eid, "entity_main", "main", main_text, _text_sha(main_text), ()))
+        for sub in subs_by_entity.get(eid, ()):
+            sub_text = build_sub_item_text(ent, sub)
+            if sub_text:
+                pages = tuple(int(p) for p in (sub.get("source_pages") or ()))
+                target_items.append((eid, "contract_sub_item", sub["sub_item_id"], sub_text, _text_sha(sub_text), pages))
+
+    deactivated = 0
+    if inactive_eids:
+        deactivated = connection.execute(
+            """UPDATE archive_vectors SET is_active = false, updated_at = clock_timestamp()
+                WHERE model_id = %s AND entity_id = ANY(%s) AND is_active""",
+            (embedder.model_id, inactive_eids),
+        ).rowcount
+        if cache is not None:
+            for eid in inactive_eids:
+                cache.soft_delete_entity(eid)
+
+    if not target_items:
+        return {"encoded": 0, "unchanged": 0, "deactivated": deactivated}
+
+    touched_eids = sorted({t[0] for t in target_items})
+    existing = {
+        (r["entity_id"], r["granularity"], r["item_key"]): (r["content_sha256"], r["is_active"])
+        for r in connection.execute(
+            """SELECT entity_id, granularity, item_key, content_sha256, is_active
+                 FROM archive_vectors
+                WHERE model_id = %s AND entity_id = ANY(%s)""",
+            (embedder.model_id, touched_eids),
+        ).fetchall()
+    }
+
+    pending = [
+        item for item in target_items
+        if existing.get((item[0], item[1], item[2])) != (item[4], True)
+    ]
+    if not pending:
+        return {"encoded": 0, "unchanged": len(target_items), "deactivated": deactivated}
+
+    vectors = embedder.encode_documents([item[3] for item in pending])
+    entries: list[VectorEntry] = []
+    for (eid, gran, ikey, text, sha, pages), vec in zip(pending, vectors, strict=True):
+        entries.append(VectorEntry(
+            entity_id=eid,
+            granularity=gran,
+            item_key=ikey,
+            vector=np.asarray(vec, dtype=np.float32),
+            snippet=text[:400],
+            source_pages=pages,
+            content_sha256=sha,
+        ))
+    upsert_archive_vectors_pg(connection, embedder.model_id, embedder.dimensions, entries, storage_dtype=storage_dtype)
+    if cache is not None:
+        cache.upsert_entries(entries)
+    return {"encoded": len(entries), "unchanged": len(target_items) - len(entries), "deactivated": deactivated}
+
+
+# ---------------------------------------------------------------------------
+# Transparent active_filters chips
+# ---------------------------------------------------------------------------
+
+def build_active_filter_chips(
+    *,
+    category: str | None = None,
+    sub_type: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    amount_min: float | None = None,
+    amount_max: float | None = None,
+    discipline_tag: str | None = None,
+    employment_status: str | None = None,
+    dispatch_status: str | None = None,
+    include_resigned: bool = False,
+    min_title: str | None = None,
+    min_cp_level: str | None = None,
+    require_flags: Sequence[str] = (),
+    filter_mode: str = "prefer_confirmed",
+) -> list[dict[str, str]]:
+    chips: list[dict[str, str]] = []
+    if category:
+        chips.append({"key": "category", "label": f"分类：{_CATEGORY_LABELS_ZH.get(category, category)}"})
+    if sub_type:
+        chips.append({"key": "sub_type", "label": f"子类：{sub_type}"})
+    if year_from is not None and year_to is not None:
+        chips.append({"key": "year_range", "label": f"年份：{year_from}–{year_to}"})
+    elif year_from is not None:
+        chips.append({"key": "year_from", "label": f"年份 ≥ {year_from}"})
+    elif year_to is not None:
+        chips.append({"key": "year_to", "label": f"年份 ≤ {year_to}"})
+    if amount_min is not None and amount_max is not None:
+        chips.append({"key": "amount_range", "label": f"金额：{amount_min:g}–{amount_max:g}万元"})
+    elif amount_min is not None:
+        chips.append({"key": "amount_min", "label": f"金额 ≥ {amount_min:g}万元"})
+    elif amount_max is not None:
+        chips.append({"key": "amount_max", "label": f"金额 ≤ {amount_max:g}万元"})
+    if discipline_tag:
+        chips.append({"key": "discipline_tag", "label": f"专业：{discipline_tag}"})
+    if employment_status:
+        chips.append({"key": "employment_status", "label": f"在职：{_EMP_LABELS_ZH.get(employment_status, employment_status)}"})
+    elif include_resigned:
+        chips.append({"key": "include_resigned", "label": "包含已离职人员"})
+    if dispatch_status:
+        chips.append({"key": "dispatch_status", "label": f"可派：{_DISP_LABELS_ZH.get(dispatch_status, dispatch_status)}"})
+    if min_title:
+        chips.append({"key": "min_title", "label": f"职称 ≥ {min_title}"})
+    if min_cp_level:
+        chips.append({"key": "min_cp_level", "label": f"阴保认证 ≥ {min_cp_level}"})
+    for flag in require_flags:
+        chips.append({"key": flag, "label": _FLAG_LABELS_ZH.get(flag, flag)})
+    if filter_mode == "strict":
+        chips.append({"key": "filter_mode", "label": "仅显示已核实满足条件"})
+    return chips
+
+
+# ---------------------------------------------------------------------------
+# Three-state evaluation helper (preserves confirmed / needs_verification / excluded)
+# ---------------------------------------------------------------------------
+
+def _evaluate_three_state(
+    ent: dict,
+    *,
+    year_from: int | None,
+    year_to: int | None,
+    amount_min: float | None,
+    amount_max: float | None,
+    min_title: str | None,
+    min_cp_level: str | None,
+    require_flags: set[str],
+    filter_mode: str,
+) -> tuple[str, list[str]]:
+    """Return ('confirmed' | 'needs_verification' | 'excluded', unverified_conditions)."""
+    unverified: list[str] = []
+    yr = ent.get("sign_year")
+    amt = float(ent["amount_wan"]) if ent.get("amount_wan") is not None else None
+    mask = int(ent.get("evidence_flags_mask") or 0)
+    sf = ent.get("structured_facts") or {}
+
+    if year_from is not None:
+        if yr is None:
+            unverified.append(f"签署年份待核（要求≥{year_from}）")
+        elif yr < year_from:
+            return "excluded", []
+    if year_to is not None:
+        if yr is None:
+            unverified.append(f"签署年份待核（要求≤{year_to}）")
+        elif yr > year_to:
+            return "excluded", []
+    if amount_min is not None:
+        if amt is None:
+            unverified.append(f"合同金额待核（要求≥{amount_min:g}万元）")
+        elif amt < amount_min:
+            return "excluded", []
+    if amount_max is not None:
+        if amt is None:
+            unverified.append(f"合同金额待核（要求≤{amount_max:g}万元）")
+        elif amt > amount_max:
+            return "excluded", []
+
+    flag_bits = {
+        "require_contract_stamp": (FLAG_CONTRACT_STAMP, "has_contract_stamp", "合同签章页待核"),
+        "require_acceptance": (FLAG_ACCEPTANCE, "has_acceptance", "验收证明待核"),
+        "require_invoice": (FLAG_INVOICE, "has_invoice", "发票待核"),
+        "require_award_notice": (FLAG_AWARD_NOTICE, "has_award_notice", "中标通知书待核"),
+        "require_social_security": (FLAG_SOCIAL_SECURITY, "has_social_security", "社保证明待核"),
+        "require_labor_contract": (FLAG_LABOR_CONTRACT, "has_labor_contract", "劳动合同待核"),
+    }
+    for req_key in require_flags:
+        if req_key not in flag_bits:
+            continue
+        bit, sf_key, msg = flag_bits[req_key]
+        if mask & bit:
+            continue
+        if sf.get(sf_key) is False:
+            return "excluded", []
+        unverified.append(msg)
+
+    if min_title:
+        req_rank = _TITLE_ORDER.get(min_title, 0)
+        raw_t = _norm(sf.get("title_level") or sf.get("certificate_level"))
+        actual_rank = next((r for k, r in _TITLE_ORDER.items() if k in raw_t), 0)
+        if actual_rank == 0:
+            unverified.append(f"职称等级待核（要求≥{min_title}）")
+        elif actual_rank < req_rank:
+            return "excluded", []
+
+    if min_cp_level:
+        req_rank = _CP_ORDER.get(min_cp_level.upper(), 0)
+        raw_cp = _norm(sf.get("cp_level") or sf.get("certificate_level") or ent.get("search_text")).upper()
+        matched = [r for k, r in _CP_ORDER.items() if re.search(rf"(?<![A-Z0-9]){k}(?![A-Z0-9])", raw_cp)]
+        actual_rank = max(matched) if matched else 0
+        if actual_rank == 0:
+            unverified.append(f"阴保认证等级待核（要求≥{min_cp_level}）")
+        elif actual_rank < req_rank:
+            return "excluded", []
+
+    if unverified:
+        return ("excluded", []) if filter_mode == "strict" else ("needs_verification", unverified)
+    return "confirmed", []
+
+
+# ---------------------------------------------------------------------------
+# Four-Stage Precision Retrieval Engine
+# ---------------------------------------------------------------------------
+
+def search_archive_entities(
+    connection,
+    *,
+    query: str = "",
+    revision: int | None = None,
+    category: str | None = None,
+    sub_type: str | None = None,
+    status: str = "active",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    amount_min: float | None = None,
+    amount_max: float | None = None,
+    discipline_tag: str | None = None,
+    employment_status: str | None = None,
+    dispatch_status: str | None = None,
+    include_resigned: bool = False,
+    include_technical_reference: bool = False,
+    min_title: str | None = None,
+    min_cp_level: str | None = None,
+    require_flags: Sequence[str] = (),
+    filter_mode: str = "prefer_confirmed",
+    limit: int = 20,
+    lexical_top_k: int = 25,
+    semantic_top_k: int = 35,
+    rerank_threshold: float = DEFAULT_RERANK_LOW_CONFIDENCE_THRESHOLD,
+    provider_mode: str | None = None,
+    dashscope_client: DashScopeRetrievalClient | None = None,
+    dashscope_cache: ContiguousVectorCache | None = None,
+    local_embedder: EmbeddingBackend | None = None,
+    local_cache: ContiguousVectorCache | None = None,
+    use_rerank: bool = True,
+) -> dict:
+    """Execute the 4-stage precision retrieval pipeline over archive_entities + multi-vectors."""
+    t_start = time.perf_counter()
+    q = _norm(query)
+    limit = max(1, min(100, int(limit)))
+    req_flag_set = set(require_flags or ())
+    mode = (provider_mode or retrieval_provider_mode()).lower()
+
+    active_filters = build_active_filter_chips(
+        category=category, sub_type=sub_type, year_from=year_from, year_to=year_to,
+        amount_min=amount_min, amount_max=amount_max, discipline_tag=discipline_tag,
+        employment_status=employment_status, dispatch_status=dispatch_status,
+        include_resigned=include_resigned, min_title=min_title, min_cp_level=min_cp_level,
+        require_flags=sorted(req_flag_set), filter_mode=filter_mode,
+    )
+
+    # ---- L1: SQL Hard Filter (fast B-tree / GIN pre-filter preserving unknown values in prefer_confirmed) ----
+    where: list[str] = []
+    params: list[object] = []
+    if revision is None:
+        where.append("to_rev IS NULL")
+    else:
+        where.append("from_rev <= %s AND (to_rev IS NULL OR to_rev > %s)")
+        params.extend([int(revision), int(revision)])
+    if status:
+        where.append("status = %s")
+        params.append(status)
+    if category:
+        where.append("category = %s")
+        params.append(category)
+    elif not include_technical_reference:
+        where.append("category <> 'technical_reference'")
+    if sub_type:
+        where.append("sub_type = %s")
+        params.append(sub_type)
+    if discipline_tag:
+        where.append("discipline_tags @> ARRAY[%s]::text[]")
+        params.append(discipline_tag)
+    if employment_status:
+        where.append("employment_status = %s")
+        params.append(employment_status)
+    elif not include_resigned:
+        where.append("(category <> 'personnel_social_security' OR COALESCE(employment_status, 'unknown') <> 'resigned')")
+    if dispatch_status:
+        where.append("dispatch_status = %s")
+        params.append(dispatch_status)
+    # In strict mode push year/amount bounds directly into SQL; in prefer_confirmed keep NULLs as needs_verification!
+    if year_from is not None:
+        where.append("sign_year >= %s" if filter_mode == "strict" else "(sign_year IS NULL OR sign_year >= %s)")
+        params.append(int(year_from))
+    if year_to is not None:
+        where.append("sign_year <= %s" if filter_mode == "strict" else "(sign_year IS NULL OR sign_year <= %s)")
+        params.append(int(year_to))
+    if amount_min is not None:
+        where.append("amount_wan >= %s" if filter_mode == "strict" else "(amount_wan IS NULL OR amount_wan >= %s)")
+        params.append(Decimal(str(amount_min)))
+    if amount_max is not None:
+        where.append("amount_wan <= %s" if filter_mode == "strict" else "(amount_wan IS NULL OR amount_wan <= %s)")
+        params.append(Decimal(str(amount_max)))
+
+    where_sql = " AND ".join(where)
+    base_cols = """entity_id, group_key, category, sub_type, title, status, verification_status,
+                   summary_text, search_text, contract_code, client_name, sign_year, amount_wan,
+                   person_name, employment_status, dispatch_status, discipline_tags, structured_facts,
+                   evidence_flags_mask, missing_flags, page_count, valid_from, valid_through"""
+
+    # No free-text query -> pure L1 structured filter + deterministic sort
+    if not q:
+        rows = connection.execute(
+            f"""SELECT {base_cols} FROM archive_entities
+                 WHERE {where_sql}
+                 ORDER BY sign_year DESC NULLS LAST, amount_wan DESC NULLS LAST, entity_id ASC
+                 LIMIT %s""",
+            (*params, max(limit * 4, 200)),
+        ).fetchall()
+        return _finalize_results(
+            rows, query=q, active_filters=active_filters,
+            year_from=year_from, year_to=year_to, amount_min=amount_min, amount_max=amount_max,
+            min_title=min_title, min_cp_level=min_cp_level, req_flag_set=req_flag_set,
+            filter_mode=filter_mode, limit=limit,
+            retrieval_mode="structured_filter", degraded_reason=None,
+            low_confidence=False, low_confidence_hint=None,
+            exact_ids=set(), maxsim_by_eid={}, rerank_scores={},
+            elapsed_ms=(time.perf_counter() - t_start) * 1000,
+            catalog_revision=current_catalog_revision(connection) if revision is None else int(revision),
+        )
+
+    # ---- L2: Exact Pass-Through (contract_code, cert_no, person_name, exact owner/title) ----
+    exact_rows = connection.execute(
+        f"""SELECT {base_cols} FROM archive_entities
+             WHERE {where_sql}
+               AND (
+                   lower(contract_code) = lower(%s)
+                   OR person_name = %s
+                   OR lower(client_name) = lower(%s)
+                   OR lower(title) = lower(%s)
+                   OR entity_id IN (
+                       SELECT entity_id FROM personnel_certificates
+                        WHERE lower(cert_no) = lower(%s) AND is_active
+                   )
+               )
+             LIMIT 25""",
+        (*params, q, q, q, q, q),
+    ).fetchall()
+    exact_ids = {r["entity_id"] for r in exact_rows}
+    candidates_by_eid: dict[str, dict] = {r["entity_id"]: dict(r) for r in exact_rows}
+
+    # ---- L3a: Lexical Recall Top-K (pg_trgm ILIKE + contract_sub_items ILIKE) ----
+    esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    like = f"%{esc}%"
+    lexical_rows = connection.execute(
+        f"""SELECT {base_cols} FROM archive_entities
+             WHERE {where_sql}
+               AND (search_text ILIKE %s ESCAPE '\\' OR title ILIKE %s ESCAPE '\\')
+             ORDER BY (lower(COALESCE(contract_code, '')) = lower(%s)) DESC,
+                      (title ILIKE %s ESCAPE '\\') DESC,
+                      sign_year DESC NULLS LAST, amount_wan DESC NULLS LAST
+             LIMIT %s""",
+        (*params, like, like, q, like, lexical_top_k),
+    ).fetchall()
+    lexical_order: list[str] = []
+    for r in lexical_rows:
+        eid = r["entity_id"]
+        lexical_order.append(eid)
+        candidates_by_eid.setdefault(eid, dict(r))
+
+    # Also lexical-match comprehensive contract sub-items directly!
+    sub_lex_hits: dict[str, dict] = {}
+    sub_rows = connection.execute(
+        """SELECT s.sub_item_id, s.entity_id, s.title_or_summary, s.source_pages, s.discipline_tag
+             FROM contract_sub_items s
+            WHERE s.to_rev IS NULL AND s.title_or_summary ILIKE %s ESCAPE '\\'
+            LIMIT %s""",
+        (like, lexical_top_k),
+    ).fetchall()
+    if sub_rows:
+        sub_eids = sorted({r["entity_id"] for r in sub_rows if r["entity_id"] not in candidates_by_eid})
+        for sr in sub_rows:
+            sub_lex_hits.setdefault(sr["entity_id"], {
+                "sub_item_id": sr["sub_item_id"],
+                "snippet": sr["title_or_summary"],
+                "source_pages": list(sr.get("source_pages") or ()),
+                "discipline_tag": sr.get("discipline_tag"),
+            })
+        if sub_eids:
+            fetched_sub_ents = connection.execute(
+                f"SELECT {base_cols} FROM archive_entities WHERE {where_sql} AND entity_id = ANY(%s)",
+                (*params, sub_eids),
+            ).fetchall()
+            for r in fetched_sub_ents:
+                eid = r["entity_id"]
+                candidates_by_eid.setdefault(eid, dict(r))
+                if eid not in lexical_order:
+                    lexical_order.append(eid)
+
+    # Also pg_trgm similarity recall when exact ILIKE returned fewer than lexical_top_k
+    if len(lexical_order) < lexical_top_k and len(q) >= 3 and not _CODE_PATTERN.match(q):
+        try:
+            sim_rows = connection.execute(
+                f"""SELECT {base_cols}, similarity(search_text, %s) AS sim_score
+                      FROM archive_entities
+                     WHERE {where_sql} AND search_text %% %s
+                     ORDER BY sim_score DESC
+                     LIMIT %s""",
+                (q, *params, q, lexical_top_k),
+            ).fetchall()
+            for r in sim_rows:
+                eid = r["entity_id"]
+                candidates_by_eid.setdefault(eid, dict(r))
+                if eid not in lexical_order:
+                    lexical_order.append(eid)
+        except Exception:
+            pass
+
+    # ---- L3b: Semantic Multi-Vector MaxSim Top-35 (DashScope v4 with automatic local bge-small fallback) ----
+    retrieval_mode = "lexical_only"
+    degraded_reason: str | None = None
+    maxsim_hits: list[MaxSimHit] = []
+    used_dashscope = False
+
+    # Pre-compute allowed entity set only if strict L1 filters narrow scope; otherwise search full matrix & filter after!
+    has_l1_filter = any(x is not None for x in (category, sub_type, year_from, year_to, amount_min, amount_max, discipline_tag, employment_status, dispatch_status)) or revision is not None
+    allowed_ids: set[str] | None = None
+    if has_l1_filter:
+        allowed_rows = connection.execute(
+            f"SELECT entity_id FROM archive_entities WHERE {where_sql}",
+            tuple(params),
+        ).fetchall()
+        allowed_ids = {r["entity_id"] for r in allowed_rows}
+
+    if mode in {"dashscope", "hybrid"} and dashscope_client is not None and dashscope_client.configured and dashscope_cache is not None and dashscope_cache.active_count > 0:
+        try:
+            qvec = dashscope_client.embed_query(q)
+            if dashscope_client.usage_records:
+                record_dashscope_ledger_pg(connection, dashscope_client.usage_records[-1])
+            maxsim_hits = dashscope_cache.search_maxsim(qvec, allowed_entity_ids=allowed_ids, top_k=semantic_top_k)
+            used_dashscope = True
+            retrieval_mode = "dashscope_vector"
+        except DashScopeError as exc:
+            degraded_reason = exc.code
+            if dashscope_client.usage_records:
+                record_dashscope_ledger_pg(connection, dashscope_client.usage_records[-1])
+            _LOGGER.warning("DashScope query embedding failed (%s); falling back to local vector/lexical.", exc.code)
+
+    if not used_dashscope:
+        loc_emb = local_embedder if local_embedder is not None else (get_embedding_backend() if local_cache is not None else None)
+        if loc_emb is not None and local_cache is not None and local_cache.active_count > 0:
+            try:
+                qvec = loc_emb.embed_query(q)
+                maxsim_hits = local_cache.search_maxsim(qvec, allowed_entity_ids=allowed_ids, top_k=semantic_top_k)
+                retrieval_mode = "degraded_local" if degraded_reason else "local_hybrid"
+            except Exception as exc:
+                degraded_reason = degraded_reason or type(exc).__name__
+                retrieval_mode = "degraded_local"
+        elif degraded_reason:
+            retrieval_mode = "degraded_local"
+
+    maxsim_by_eid: dict[str, MaxSimHit] = {h.entity_id: h for h in maxsim_hits}
+    missing_sem_eids = [h.entity_id for h in maxsim_hits if h.entity_id not in candidates_by_eid]
+    if missing_sem_eids:
+        sem_rows = connection.execute(
+            f"SELECT {base_cols} FROM archive_entities WHERE {where_sql} AND entity_id = ANY(%s)",
+            (*params, missing_sem_eids),
+        ).fetchall()
+        for r in sem_rows:
+            candidates_by_eid[r["entity_id"]] = dict(r)
+
+    # Build deduplicated candidate union (L2 exact + L3a lexical Top-25 + L3b semantic MaxSim Top-35, cap <=32 for fast rerank)
+    union_order: list[str] = []
+    for eid in [*exact_ids, *lexical_order[:lexical_top_k], *(h.entity_id for h in maxsim_hits[:semantic_top_k])]:
+        if eid in candidates_by_eid and eid not in union_order:
+            union_order.append(eid)
+            if len(union_order) >= 32:
+                break
+
+    # ---- L4: qwen3-rerank Cross-Encoder Precision Ranking + Low-Confidence Rejection ----
+    rerank_scores: dict[str, float] = {}
+    low_confidence = False
+    low_confidence_hint: str | None = None
+
+    if (
+        use_rerank
+        and union_order
+        and mode in {"dashscope", "hybrid"}
+        and dashscope_client is not None
+        and dashscope_client.configured
+        and degraded_reason is None
+    ):
+        passages: list[str] = []
+        for eid in union_order:
+            ent = candidates_by_eid[eid]
+            hit = maxsim_by_eid.get(eid)
+            sub_hit = sub_lex_hits.get(eid)
+            if hit is not None and hit.granularity == "contract_sub_item" and hit.snippet:
+                passages.append(f"{ent['title'][:100]}｜命中分项：{hit.snippet[:160]}")
+            elif sub_hit is not None:
+                passages.append(f"{ent['title'][:100]}｜命中分项：{sub_hit['snippet'][:160]}")
+            else:
+                passages.append(f"{ent['title'][:100]}｜{(ent.get('summary_text') or '')[:160]}")
+        try:
+            rr_hits = dashscope_client.rerank(q, passages, top_n=len(union_order))
+            if dashscope_client.usage_records:
+                record_dashscope_ledger_pg(connection, dashscope_client.usage_records[-1])
+            for rh in rr_hits:
+                rerank_scores[union_order[rh.index]] = rh.relevance_score
+            retrieval_mode = "online_rerank"
+            top_rr = max(rerank_scores.values()) if rerank_scores else 0.0
+            if not exact_ids and top_rr < rerank_threshold:
+                low_confidence = True
+                low_confidence_hint = "库内暂无高相关匹配业绩/档案，请核对关键词或人工复核原件。"
+        except DashScopeError as exc:
+            degraded_reason = exc.code
+            if dashscope_client.usage_records:
+                record_dashscope_ledger_pg(connection, dashscope_client.usage_records[-1])
+            retrieval_mode = "degraded_local"
+            _LOGGER.warning("DashScope qwen3-rerank failed (%s); keeping local/lexical order.", exc.code)
+
+    # Order candidates cleanly: exact pass-through first, then rerank score (online) or semantic+lexical score (local)
+    lex_rank = {eid: idx for idx, eid in enumerate(lexical_order)}
+    q_cf = q.casefold()
+
+    def _sort_key(eid: str):
+        is_exact = 1 if eid in exact_ids else 0
+        if eid in rerank_scores:
+            return (-is_exact, -rerank_scores[eid], eid)
+        ent = candidates_by_eid[eid]
+        owner_match = 1 if (q_cf and len(q_cf) >= 2 and q_cf in _norm(ent.get("client_name")).casefold()) else 0
+        sem = maxsim_by_eid[eid].score if eid in maxsim_by_eid else 0.0
+        lex_boost = 0.25 / (1.0 + lex_rank[eid]) if eid in lex_rank else 0.0
+        return (-is_exact, -owner_match, -(sem + lex_boost), eid)
+
+    ordered_rows = [candidates_by_eid[eid] for eid in sorted(union_order, key=_sort_key)]
+    # Attach sub_lex_hits where maxsim didn't already carry a sub-item hit
+    for eid, sh in sub_lex_hits.items():
+        if eid not in maxsim_by_eid or maxsim_by_eid[eid].granularity != "contract_sub_item":
+            maxsim_by_eid[eid] = MaxSimHit(
+                entity_id=eid,
+                score=maxsim_by_eid[eid].score if eid in maxsim_by_eid else 0.5,
+                granularity="contract_sub_item",
+                item_key=sh["sub_item_id"],
+                snippet=sh["snippet"],
+                source_pages=tuple(sh["source_pages"]),
+            )
+
+    return _finalize_results(
+        ordered_rows, query=q, active_filters=active_filters,
+        year_from=year_from, year_to=year_to, amount_min=amount_min, amount_max=amount_max,
+        min_title=min_title, min_cp_level=min_cp_level, req_flag_set=req_flag_set,
+        filter_mode=filter_mode, limit=limit,
+        retrieval_mode=retrieval_mode, degraded_reason=degraded_reason,
+        low_confidence=low_confidence, low_confidence_hint=low_confidence_hint,
+        exact_ids=exact_ids, maxsim_by_eid=maxsim_by_eid, rerank_scores=rerank_scores,
+        elapsed_ms=(time.perf_counter() - t_start) * 1000,
+        catalog_revision=current_catalog_revision(connection) if revision is None else int(revision),
+    )
+
+
+def _finalize_results(
+    rows: list[dict],
+    *,
+    query: str,
+    active_filters: list[dict[str, str]],
+    year_from: int | None,
+    year_to: int | None,
+    amount_min: float | None,
+    amount_max: float | None,
+    min_title: str | None,
+    min_cp_level: str | None,
+    req_flag_set: set[str],
+    filter_mode: str,
+    limit: int,
+    retrieval_mode: str,
+    degraded_reason: str | None,
+    low_confidence: bool,
+    low_confidence_hint: str | None,
+    exact_ids: set[str],
+    maxsim_by_eid: dict[str, MaxSimHit],
+    rerank_scores: dict[str, float],
+    elapsed_ms: float,
+    catalog_revision: int,
+) -> dict:
+    confirmed: list[dict] = []
+    needs_ver: list[dict] = []
+    excluded = 0
+
+    for ent in rows:
+        tier, unverified = _evaluate_three_state(
+            ent,
+            year_from=year_from, year_to=year_to, amount_min=amount_min, amount_max=amount_max,
+            min_title=min_title, min_cp_level=min_cp_level, require_flags=req_flag_set,
+            filter_mode=filter_mode,
+        )
+        if tier == "excluded":
+            excluded += 1
+            continue
+        eid = ent["entity_id"]
+        hit = maxsim_by_eid.get(eid)
+        matched_sub = None
+        if hit is not None and hit.granularity == "contract_sub_item" and hit.snippet:
+            matched_sub = {
+                "sub_item_id": hit.item_key,
+                "snippet": hit.snippet,
+                "source_pages": list(hit.source_pages),
+                "score": round(hit.score, 4),
+            }
+        rr = rerank_scores.get(eid)
+        item = {
+            "entity_id": eid,
+            "group_key": ent["group_key"],
+            "category": ent["category"],
+            "sub_type": ent["sub_type"],
+            "title": ent["title"],
+            "summary_text": ent["summary_text"],
+            "contract_code": ent["contract_code"],
+            "client_name": ent["client_name"],
+            "sign_year": ent["sign_year"],
+            "amount_wan": float(ent["amount_wan"]) if ent.get("amount_wan") is not None else None,
+            "person_name": ent["person_name"],
+            "employment_status": ent["employment_status"],
+            "dispatch_status": ent["dispatch_status"],
+            "discipline_tags": list(ent.get("discipline_tags") or ()),
+            "missing_flags": list(ent.get("missing_flags") or ()),
+            "page_count": int(ent.get("page_count") or 0),
+            "match_tier": tier,
+            "unverified_conditions": unverified,
+            "match_reason": "exact_passthrough" if eid in exact_ids else (
+                "rerank" if rr is not None else ("vector_maxsim" if hit is not None else "lexical")
+            ),
+            "relevance_score": round(rr, 4) if rr is not None else (round(hit.score, 4) if hit is not None else 0.0),
+            "matched_sub_item": matched_sub,
+            "confidence_tier": "low" if (low_confidence and eid not in exact_ids) else "normal",
+        }
+        if tier == "confirmed":
+            confirmed.append(item)
+        else:
+            needs_ver.append(item)
+
+    merged = confirmed + needs_ver
+    return {
+        "query": query,
+        "retrieval_mode": retrieval_mode,
+        "degraded_reason": degraded_reason,
+        "low_confidence": low_confidence,
+        "low_confidence_hint": low_confidence_hint,
+        "active_filters": active_filters,
+        "confirmed_total": len(confirmed),
+        "needs_verification_total": len(needs_ver),
+        "excluded_count": excluded,
+        "total_matched": len(merged),
+        "elapsed_ms": round(elapsed_ms, 2),
+        "catalog_revision": catalog_revision,
+        "items": merged[:limit],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Controlled SQL Aggregation (0-error statistics at 10k+ scale)
+# ---------------------------------------------------------------------------
+
+ALLOWED_GROUP_BY = frozenset({
+    "year", "owner", "category", "sub_type", "discipline_tag",
+    "missing_flag", "dispatch_status", "employment_status",
+})
+
+
+def aggregate_archive_entities(
+    connection,
+    *,
+    group_by: str,
+    category: str | None = None,
+    status: str = "active",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    amount_min: float | None = None,
+    amount_max: float | None = None,
+    include_resigned: bool = False,
+    include_technical_reference: bool = False,
+    revision: int | None = None,
+    limit: int = 50,
+) -> dict:
+    """Zero-error controlled read-only SQL GROUP BY over archive_entities."""
+    if group_by not in ALLOWED_GROUP_BY:
+        raise ValueError(f"Unsupported group_by: {group_by}")
+    limit = max(1, min(200, int(limit)))
+
+    where: list[str] = []
+    params: list[object] = []
+    if revision is None:
+        where.append("to_rev IS NULL")
+    else:
+        where.append("from_rev <= %s AND (to_rev IS NULL OR to_rev > %s)")
+        params.extend([int(revision), int(revision)])
+    if status:
+        where.append("status = %s")
+        params.append(status)
+    if category:
+        where.append("category = %s")
+        params.append(category)
+    elif not include_technical_reference:
+        where.append("category <> 'technical_reference'")
+    if year_from is not None:
+        where.append("sign_year >= %s")
+        params.append(int(year_from))
+    if year_to is not None:
+        where.append("sign_year <= %s")
+        params.append(int(year_to))
+    if amount_min is not None:
+        where.append("amount_wan >= %s")
+        params.append(Decimal(str(amount_min)))
+    if amount_max is not None:
+        where.append("amount_wan <= %s")
+        params.append(Decimal(str(amount_max)))
+    if not include_resigned:
+        where.append("(category <> 'personnel_social_security' OR COALESCE(employment_status, 'unknown') <> 'resigned')")
+
+    where_sql = " AND ".join(where)
+    totals = connection.execute(
+        f"""SELECT count(*) AS total_entities,
+                   COALESCE(sum(amount_wan), 0) AS total_amount_wan,
+                   count(*) FILTER (WHERE 'contract_stamp' = ANY(missing_flags)) AS missing_stamp_count,
+                   count(*) FILTER (WHERE 'acceptance' = ANY(missing_flags)) AS missing_acceptance_count,
+                   count(*) FILTER (WHERE 'invoice' = ANY(missing_flags)) AS missing_invoice_count
+              FROM archive_entities WHERE {where_sql}""",
+        tuple(params),
+    ).fetchone()
+
+    if group_by in {"discipline_tag", "missing_flag"}:
+        arr_col = "discipline_tags" if group_by == "discipline_tag" else "missing_flags"
+        rows = connection.execute(
+            f"""SELECT tag AS bucket,
+                       count(*) AS entity_count,
+                       COALESCE(sum(amount_wan), 0) AS total_amount_wan,
+                       count(*) FILTER (WHERE array_length(missing_flags, 1) > 0) AS with_missing_count
+                  FROM archive_entities, LATERAL unnest({arr_col}) AS tag
+                 WHERE {where_sql}
+                 GROUP BY tag
+                 ORDER BY entity_count DESC, bucket ASC
+                 LIMIT %s""",
+            (*params, limit),
+        ).fetchall()
+    else:
+        col_map = {
+            "year": "COALESCE(sign_year::text, '未知年份')",
+            "owner": "COALESCE(NULLIF(client_name, ''), '未知业主')",
+            "category": "category",
+            "sub_type": "COALESCE(NULLIF(sub_type, ''), '未细分')",
+            "dispatch_status": "COALESCE(NULLIF(dispatch_status, ''), 'unknown')",
+            "employment_status": "COALESCE(NULLIF(employment_status, ''), 'unknown')",
+        }
+        expr = col_map[group_by]
+        order_sql = "bucket DESC" if group_by == "year" else "entity_count DESC, total_amount_wan DESC, bucket ASC"
+        rows = connection.execute(
+            f"""SELECT {expr} AS bucket,
+                       count(*) AS entity_count,
+                       COALESCE(sum(amount_wan), 0) AS total_amount_wan,
+                       count(*) FILTER (WHERE array_length(missing_flags, 1) > 0) AS with_missing_count
+                  FROM archive_entities
+                 WHERE {where_sql}
+                 GROUP BY {expr}
+                 ORDER BY {order_sql}
+                 LIMIT %s""",
+            (*params, limit),
+        ).fetchall()
+
+    buckets = [
+        {
+            "bucket": str(r["bucket"]),
+            "entity_count": int(r["entity_count"]),
+            "total_amount_wan": round(float(r["total_amount_wan"] or 0), 4),
+            "with_missing_count": int(r["with_missing_count"]),
+        }
+        for r in rows
+    ]
+    return {
+        "group_by": group_by,
+        "total_entities": int(totals["total_entities"]),
+        "grand_total_amount_wan": round(float(totals["total_amount_wan"] or 0), 4),
+        "missing_stamp_count": int(totals["missing_stamp_count"]),
+        "missing_acceptance_count": int(totals["missing_acceptance_count"]),
+        "missing_invoice_count": int(totals["missing_invoice_count"]),
+        "buckets": buckets,
+        "active_filters": build_active_filter_chips(
+            category=category, year_from=year_from, year_to=year_to,
+            amount_min=amount_min, amount_max=amount_max, include_resigned=include_resigned,
+        ),
+        "catalog_revision": current_catalog_revision(connection) if revision is None else int(revision),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Read-only Page Text Drill-Down (native text + certified OCR)
+# ---------------------------------------------------------------------------
+
+def read_archive_page_text(
+    connection,
+    *,
+    entity_id: str | None = None,
+    group_key: str | None = None,
+    category: str | None = None,
+    page_no: int = 1,
+    offset: int = 0,
+    limit: int = 2000,
+) -> dict | None:
+    """Read native PDF text and/or once-verified OCR text for a specific page of an archive entity."""
+    page_no = max(1, int(page_no))
+    offset = max(0, int(offset))
+    limit = max(100, min(6000, int(limit)))
+
+    if entity_id:
+        ent = connection.execute(
+            "SELECT entity_id, group_key, category, title, status FROM archive_entities WHERE entity_id = %s AND to_rev IS NULL",
+            (entity_id,),
+        ).fetchone()
+    elif group_key:
+        ent = connection.execute(
+            """SELECT entity_id, group_key, category, title, status
+                 FROM archive_entities
+                WHERE group_key = %s AND (%s::text IS NULL OR category = %s) AND to_rev IS NULL
+                ORDER BY (status = 'active') DESC LIMIT 1""",
+            (group_key, category, category),
+        ).fetchone()
+    else:
+        return None
+    if ent is None:
+        return None
+
+    pages = connection.execute(
+        """SELECT p.page_id, p.document_id, p.page_no, p.page_role, p.native_text, p.image_sha256,
+                  d.original_filename, d.file_format, o.cleaned_text AS ocr_text
+             FROM archive_pages p
+             JOIN archive_documents d ON d.document_id = p.document_id
+             LEFT JOIN archive_page_ocr o ON o.image_sha256 = p.image_sha256
+            WHERE p.entity_id = %s AND p.status <> 'inactive'
+            ORDER BY d.original_filename ASC, p.page_no ASC, p.page_id ASC""",
+        (ent["entity_id"],),
+    ).fetchall()
+    total_pages = len(pages)
+    if total_pages == 0 or page_no > total_pages:
+        return {
+            "entity_id": ent["entity_id"],
+            "group_key": ent["group_key"],
+            "title": ent["title"],
+            "page_no": page_no,
+            "total_pages": total_pages,
+            "page_role": "",
+            "original_filename": "",
+            "text_source": "none",
+            "text": "",
+            "offset": offset,
+            "total_chars": 0,
+            "has_more": False,
+            "next_offset": None,
+        }
+
+    pg = pages[page_no - 1]
+    native = (pg.get("native_text") or "").strip()
+    ocr = (pg.get("ocr_text") or "").strip()
+    if ocr and native and ocr != native:
+        combined = f"[原生文本]\n{native}\n\n[已认证OCR]\n{ocr}"
+        source = "both"
+    elif ocr:
+        combined = ocr
+        source = "certified_ocr"
+    elif native:
+        combined = native
+        source = "native_text"
+    else:
+        combined = ""
+        source = "none"
+
+    sliced = combined[offset:offset + limit]
+    has_more = (offset + len(sliced)) < len(combined)
+    return {
+        "entity_id": ent["entity_id"],
+        "group_key": ent["group_key"],
+        "title": ent["title"],
+        "page_no": page_no,
+        "total_pages": total_pages,
+        "page_role": pg.get("page_role") or "",
+        "original_filename": pg.get("original_filename") or "",
+        "file_format": pg.get("file_format") or "",
+        "text_source": source,
+        "text": sliced,
+        "offset": offset,
+        "total_chars": len(combined),
+        "has_more": has_more,
+        "next_offset": (offset + len(sliced)) if has_more else None,
+    }

@@ -132,11 +132,57 @@ def _overview(ctx):
 
 
 def _search(ctx, args):
+    from .archive_retrieval import build_active_filter_chips
+
     packages, index = _catalog(ctx.library, ctx.user)
     matches, stats = _matched_packages(packages, index, args)
     items = [_match_result(package, args, match) for package, match in matches[:args.target_count or 20]]
     plan_payload = args.model_dump(exclude={"show_card"}, exclude_none=True)
-    result = {"plan": plan_payload, "items": items, "total": len(matches), **stats}
+    active_filters = build_active_filter_chips(
+        category=args.categories[0] if len(args.categories) == 1 else None,
+        year_from=args.year_from,
+        year_to=args.year_to,
+        amount_min=args.min_amount_wan,
+        employment_status=args.employment_status,
+        dispatch_status=args.dispatch_status,
+        include_resigned=args.include_resigned,
+        min_title=args.min_title,
+        min_cp_level=args.min_cp_level,
+        require_flags=args.require_flags,
+        filter_mode=args.filter_mode,
+    )
+    # Attach matched comprehensive-contract sub-item snippet & page refs when keywords hit sub-items.
+    if args.keywords and items:
+        gkeys = [item["group_key"] for item in items if item.get("category") == "performance_contract"]
+        if gkeys:
+            try:
+                eids = [f"library-group-performance_contract-{gk}" for gk in gkeys]
+                kw_lower = [k.casefold() for k in args.keywords if k]
+                with ctx.library.db._transaction() as conn:
+                    subs = conn.execute(
+                        """SELECT entity_id, sub_item_id, title_or_summary, source_pages, discipline_tag
+                             FROM contract_sub_items
+                            WHERE to_rev IS NULL AND entity_id = ANY(%s)
+                            ORDER BY entity_id, position""",
+                        (eids,),
+                    ).fetchall()
+                by_eid: dict[str, dict] = {}
+                for s in subs:
+                    txt = (s["title_or_summary"] or "").casefold()
+                    if any(k in txt for k in kw_lower):
+                        by_eid.setdefault(s["entity_id"], {
+                            "sub_item_id": s["sub_item_id"],
+                            "snippet": s["title_or_summary"],
+                            "source_pages": list(s.get("source_pages") or ()),
+                            "discipline_tag": s.get("discipline_tag"),
+                        })
+                for item in items:
+                    eid = f"library-group-performance_contract-{item['group_key']}"
+                    if eid in by_eid:
+                        item["matched_sub_item"] = by_eid[eid]
+            except Exception:
+                pass
+    result = {"plan": plan_payload, "active_filters": active_filters, "items": items, "total": len(matches), **stats}
     ctx.state["last_search"] = {"group_keys": [item["group_key"] for item in items], "plan": plan_payload}
     if args.show_card:
         ctx.card("search_results", result)
@@ -187,6 +233,48 @@ def _detail(ctx, keys):
             item["verification_status"] = row["source_metadata"].get("verification_status", "pending_review")
         results.append(entry)
     return {"items": results}
+
+
+def _read_page_text(ctx, args):
+    from .archive_retrieval import read_archive_page_text
+
+    if not args.entity_id and not args.group_key:
+        intake.fail("archive_target_required", "请提供 entity_id 或 group_key 以定位要读取的原件套包。", 422)
+    with ctx.library.db._transaction() as conn:
+        ctx.library.db._actor(conn, ctx.user)
+        ctx.library._company(conn)
+        result = read_archive_page_text(
+            conn,
+            entity_id=args.entity_id,
+            group_key=args.group_key,
+            category=args.category,
+            page_no=args.page_no,
+            offset=args.offset,
+            limit=args.limit,
+        )
+    if result is None:
+        intake.fail("archive_entity_not_found", "未找到对应套包或档案主档，请先检索确认。", 404)
+    return result
+
+
+def _aggregate(ctx, args):
+    from .archive_retrieval import aggregate_archive_entities
+
+    with ctx.library.db._transaction() as conn:
+        ctx.library.db._actor(conn, ctx.user)
+        ctx.library._company(conn)
+        return aggregate_archive_entities(
+            conn,
+            group_by=args.group_by,
+            category=args.category,
+            status=args.status or "active",
+            year_from=args.year_from,
+            year_to=args.year_to,
+            amount_min=args.amount_min,
+            amount_max=args.amount_max,
+            include_resigned=args.include_resigned,
+            limit=args.limit,
+        )
 
 
 def _parse_available_date(raw: str | None) -> date | None:
@@ -957,6 +1045,10 @@ def _run(ctx, name, args):
         return _show_results_card(ctx, args.group_keys)
     if name == "archive_get_group_detail":
         return _detail(ctx, args.group_keys)
+    if name == "archive_read_page_text":
+        return _read_page_text(ctx, args)
+    if name == "archive_aggregate":
+        return _aggregate(ctx, args)
     if name == "archive_audit_gaps":
         return _audit(ctx, args)
     if name == "archive_manage_selection":
