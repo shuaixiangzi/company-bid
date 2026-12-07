@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Dropdown, Input, Menu, MenuItem, Segmented, Select } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
+  ArchiveEntityPagesResponse,
+  ArchiveEntitySummary,
   CompanyArchiveSummary,
   CompanyProfile,
   LibraryHealth,
@@ -79,7 +81,29 @@ onBeforeUnmount(() => {
   clearTimeout(searchDebounceTimer);
 });
 
-const viewMode = ref<'grouped' | 'table'>('grouped');
+const viewMode = ref<'grouped' | 'table' | 'entities'>('grouped');
+const LARGE_ARCHIVE_THRESHOLD = 500;
+const entityItems = ref<ArchiveEntitySummary[]>([]);
+const entityTotal = ref(0);
+const entityPage = ref(1);
+const entityPageSize = ref(50);
+const entityLoading = ref(false);
+const entityExpanded = reactive<Record<string, boolean>>({});
+const entityPagesCache = reactive<Record<string, ArchiveEntityPagesResponse | undefined>>({});
+const entityPagesLoading = reactive<Record<string, boolean>>({});
+const MISSING_FLAG_LABELS: Record<string, string> = {
+  expired: '已过期',
+  contract_stamp: '缺签章',
+  acceptance: '缺验收',
+  invoice: '缺发票',
+  amount_wan: '缺金额',
+  signed_year: '缺年份',
+  client_name: '缺业主',
+  social_security: '缺社保',
+  labor_contract: '缺劳动合同',
+  person_name: '缺姓名',
+  valid_through: '缺效期',
+};
 // Collapsed by default to keep initial scan calm and avoid eager full-library thumbnail loading.
 const expandedGroups = reactive<Record<string, boolean>>({});
 
@@ -162,6 +186,7 @@ const dispatchFilterOptions = [
 const viewModeOptions = [
   { value: 'grouped', label: '成套' },
   { value: 'table', label: '单页' },
+  { value: 'entities', label: '分页主档' },
 ];
 
 const PROFILE_SECTIONS: Array<{ key: 'identity' | 'contact' | 'banking'; title: string }> = [
@@ -470,10 +495,62 @@ const visibleGroups = computed(() => groupedViewData.value.groups.slice(0, visib
 const remainingGroups = computed(() => Math.max(0, groupedViewData.value.groups.length - visibleGroupCount.value));
 const selectedIdSet = computed(() => new Set(selectedIds.value));
 
-function switchViewMode(next: 'grouped' | 'table') {
+function switchViewMode(next: 'grouped' | 'table' | 'entities') {
   if (viewMode.value === next) return;
   exitBatchMode();
   viewMode.value = next;
+  if (next === 'entities') {
+    entityPage.value = 1;
+    void loadEntities();
+  } else if (!materials.value.length && (health.value?.counts.total || 0) <= LARGE_ARCHIVE_THRESHOLD) {
+    void api.listMaterials().then((mats) => {
+      materials.value = mats;
+    }).catch(() => {});
+  }
+}
+
+async function loadEntities(targetPage = entityPage.value) {
+  entityLoading.value = true;
+  try {
+    const resp = await api.listArchiveEntities({
+      category: filterCategory.value === 'all' ? undefined : filterCategory.value,
+      status: filterStatus.value === 'all' ? undefined : filterStatus.value,
+      keyword: debouncedSearch.value.trim() || undefined,
+      employment_status:
+        filterCategory.value === 'personnel_social_security' && personnelFilters.employment_status !== 'all'
+          ? personnelFilters.employment_status
+          : undefined,
+      dispatch_status:
+        filterCategory.value === 'personnel_social_security' && personnelFilters.dispatch_status !== 'all'
+          ? personnelFilters.dispatch_status
+          : undefined,
+      include_resigned: personnelFilters.employment_status === 'resigned',
+      page: targetPage,
+      page_size: entityPageSize.value,
+    });
+    entityItems.value = resp.items;
+    entityTotal.value = resp.total;
+    entityPage.value = resp.page;
+  } catch (err) {
+    toast.error(err instanceof ApiError ? err.message : '加载分页主档失败。');
+  } finally {
+    entityLoading.value = false;
+  }
+}
+
+async function toggleEntityExpand(entityId: string) {
+  const next = !entityExpanded[entityId];
+  entityExpanded[entityId] = next;
+  if (next && !entityPagesCache[entityId] && !entityPagesLoading[entityId]) {
+    entityPagesLoading[entityId] = true;
+    try {
+      entityPagesCache[entityId] = await api.getArchiveEntityPages(entityId, { page: 1, page_size: 50 });
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : '加载套包页明细失败。');
+    } finally {
+      entityPagesLoading[entityId] = false;
+    }
+  }
 }
 
 const expiringCount = computed(() => statusStats.value.expired_active + statusStats.value.expiring_30d_active);
@@ -583,23 +660,43 @@ watch(filterCategory, (next) => {
   }
 });
 
+watch(
+  [filterCategory, filterStatus, debouncedSearch, () => personnelFilters.employment_status, () => personnelFilters.dispatch_status],
+  () => {
+    if (viewMode.value === 'entities') {
+      entityPage.value = 1;
+      void loadEntities(1);
+    }
+  },
+);
+
 async function loadAll() {
   loading.value = true;
   loadError.value = '';
   try {
-    const [prof, mats, libHealth, archive] = await Promise.all([
+    const [prof, libHealth, archive] = await Promise.all([
       api.getCompanyProfile(),
-      api.listMaterials(),
       api.getLibraryHealth(),
       api.getCompanyArchiveSummary().catch(() => null),
     ]);
     profile.value = prof;
     syncProfileDraft(prof);
-    materials.value = mats;
     health.value = libHealth;
     archiveSummary.value = archive;
-    const validIds = new Set(mats.map((m) => m.material_id));
-    selectedIds.value = selectedIds.value.filter((id) => validIds.has(id));
+    if ((libHealth.counts.total || 0) > LARGE_ARCHIVE_THRESHOLD) {
+      viewMode.value = 'entities';
+      materials.value = [];
+      selectedIds.value = [];
+      await loadEntities(1);
+    } else {
+      const mats = await api.listMaterials();
+      materials.value = mats;
+      const validIds = new Set(mats.map((m) => m.material_id));
+      selectedIds.value = selectedIds.value.filter((id) => validIds.has(id));
+      if (viewMode.value === 'entities') {
+        await loadEntities(entityPage.value);
+      }
+    }
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载公司资料库失败。';
   } finally {
@@ -1262,7 +1359,7 @@ onMounted(loadAll);
               :options="viewModeOptions"
               size="small"
               aria-label="视图切换"
-              @update:value="(val) => switchViewMode(val as 'grouped' | 'table')"
+              @update:value="(val) => switchViewMode(val as 'grouped' | 'table' | 'entities')"
             />
           </div>
         </div>
@@ -1306,9 +1403,120 @@ onMounted(loadAll);
         </div>
       </div>
 
-      <div v-if="loading" class="empty-state">
+      <div v-if="loading || (viewMode === 'entities' && entityLoading)" class="empty-state">
         <span class="spinner" /> 正在加载公司档案…
       </div>
+
+      <!-- Server-side Paginated Entity View (scales to 10k+ contracts / lazy page expansion) -->
+      <div v-else-if="viewMode === 'entities'">
+        <div v-if="!entityItems.length" class="empty-state">
+          暂无匹配的档案主档。
+        </div>
+        <div v-else class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>套包/主档名称</th>
+                <th style="width: 145px">类别 / 子类</th>
+                <th style="width: 185px">核心事实</th>
+                <th style="width: 165px">可检索度 / 缺件</th>
+                <th style="width: 82px; text-align: right">页数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="ent in entityItems" :key="ent.entity_id">
+                <tr class="archive-roster-row" @click="toggleEntityExpand(ent.entity_id)">
+                  <td>
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                      <span style="font-weight: 600">{{ ent.title }}</span>
+                      <span v-if="ent.contract_code" class="badge badge-muted mono">{{ ent.contract_code }}</span>
+                      <span v-if="ent.status !== 'active'" class="badge badge-warning">
+                        {{ MATERIAL_STATUS_META[ent.status]?.label || ent.status }}
+                      </span>
+                    </div>
+                    <div v-if="ent.summary_text" class="subtle" style="font-size: 12px; margin-top: 2px">
+                      {{ ent.summary_text.slice(0, 140) }}
+                    </div>
+                  </td>
+                  <td>
+                    <div style="font-size: 12.5px; font-weight: 500">{{ categoryLabel(ent.category) }}</div>
+                    <div v-if="ent.sub_type_label" class="subtle" style="font-size: 11.5px">{{ ent.sub_type_label }}</div>
+                  </td>
+                  <td style="font-size: 12.5px">
+                    <div v-if="ent.client_name">{{ ent.client_name }}</div>
+                    <div v-if="ent.sign_year || ent.amount_wan != null" class="subtle">
+                      <span v-if="ent.sign_year">{{ ent.sign_year }}年</span>
+                      <span v-if="ent.sign_year && ent.amount_wan != null"> · </span>
+                      <span v-if="ent.amount_wan != null">{{ ent.amount_wan }}万元</span>
+                    </div>
+                    <div v-if="ent.person_name" class="subtle">{{ ent.person_name }}</div>
+                  </td>
+                  <td>
+                    <div v-if="!ent.missing_flags.length" class="badge badge-success">关键字段完整</div>
+                    <div v-else style="display: flex; gap: 4px; flex-wrap: wrap">
+                      <span v-for="mf in ent.missing_flags.slice(0, 4)" :key="mf" class="badge badge-warning">
+                        {{ MISSING_FLAG_LABELS[mf] || mf }}
+                      </span>
+                    </div>
+                  </td>
+                  <td style="text-align: right" class="mono">
+                    {{ ent.page_count }} 页
+                  </td>
+                </tr>
+                <tr v-if="entityExpanded[ent.entity_id]">
+                  <td colspan="5" style="background: var(--surface-subtle, #fafbfc); padding: 10px 14px">
+                    <div v-if="entityPagesLoading[ent.entity_id]" class="subtle">
+                      <span class="spinner" /> 正在按需加载页明细…
+                    </div>
+                    <div v-else-if="entityPagesCache[ent.entity_id]">
+                      <div v-if="entityPagesCache[ent.entity_id]!.sub_items.length" style="margin-bottom: 8px">
+                        <strong style="font-size: 12px">综合合同分项（{{ entityPagesCache[ent.entity_id]!.sub_items.length }}）：</strong>
+                        <ul style="margin: 4px 0 0 16px; padding: 0; font-size: 12px">
+                          <li v-for="si in entityPagesCache[ent.entity_id]!.sub_items" :key="si.sub_item_id">
+                            <span v-if="si.discipline_tag" class="badge badge-brand" style="margin-right: 4px">{{ si.discipline_tag }}</span>
+                            {{ si.title_or_summary }}
+                            <span v-if="si.amount_wan != null" class="subtle">（{{ si.amount_wan }}万元）</span>
+                          </li>
+                        </ul>
+                      </div>
+                      <div style="display: flex; flex-wrap: wrap; gap: 6px">
+                        <span
+                          v-for="pg in entityPagesCache[ent.entity_id]!.items"
+                          :key="pg.page_id"
+                          class="badge badge-muted"
+                          style="cursor: pointer"
+                          @click.stop="pg.material_id && openDetail(pg.material_id)"
+                        >
+                          p{{ pg.page_no }} · {{ pg.page_role || pg.original_filename }}
+                          <template v-if="pg.has_native_text"> [原文]</template>
+                          <template v-if="pg.has_ocr_text"> [OCR]</template>
+                        </span>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; font-size: 12.5px">
+            <span class="subtle">共 {{ entityTotal }} 个主档 · 第 {{ entityPage }} 页</span>
+            <div style="display: flex; gap: 8px">
+              <button type="button" class="btn btn-ghost btn-sm" :disabled="entityPage <= 1" @click="loadEntities(entityPage - 1)">
+                上一页
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :disabled="entityPage * entityPageSize >= entityTotal"
+                @click="loadEntities(entityPage + 1)"
+              >
+                下一页
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div v-else-if="!filteredMaterials.length" class="empty-state">
         暂无匹配的资料。{{ isSuperadmin ? '可点击右上角「上传资料」或通过「档案智能助手」批量查重入库。' : '' }}
       </div>

@@ -150,13 +150,55 @@ def _fmt_fact_val(key: str, value):
     return value
 
 
-def _clean_structured_facts(raw: dict | None) -> dict[str, str | int | float | bool | list[str]]:
+def _clean_sub_items(raw_items: object) -> list[dict]:
+    if not isinstance(raw_items, list) or len(raw_items) > 64:
+        raise ValueError("Invalid sub_items list.")
+    out: list[dict] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid sub_items entry.")
+        summary = str(entry.get("title_or_summary") or entry.get("summary") or entry.get("title") or "").strip()
+        if not summary or len(summary) > 600 or re.search(r"[\x00-\x1f\x7f]", summary):
+            raise ValueError("Invalid sub_item title_or_summary.")
+        item: dict = {"title_or_summary": summary}
+        if disc := str(entry.get("discipline_tag") or "").strip():
+            if len(disc) > 64 or re.search(r"[\x00-\x1f\x7f]", disc):
+                raise ValueError("Invalid sub_item discipline_tag.")
+            item["discipline_tag"] = disc
+        amt = entry.get("amount_wan")
+        if amt is not None and amt != "":
+            if isinstance(amt, bool) or not isinstance(amt, (int, float)):
+                raise ValueError("Invalid sub_item amount_wan.")
+            if isinstance(amt, float) and (amt != amt or amt in (float("inf"), float("-inf"))) or amt < 0:
+                raise ValueError("Invalid sub_item amount_wan.")
+            item["amount_wan"] = amt
+        pages = entry.get("source_pages")
+        if pages is not None:
+            if not isinstance(pages, list) or any(type(p) is not int or p < 1 or p > 10000 for p in pages):
+                raise ValueError("Invalid sub_item source_pages.")
+            item["source_pages"] = list(dict.fromkeys(pages))[:32]
+        if quote := str(entry.get("source_quote") or "").strip():
+            item["source_quote"] = re.sub(r"[\x00-\x1f\x7f]", " ", quote)[:400]
+        params = entry.get("key_params")
+        if isinstance(params, dict) and len(params) <= 16:
+            item["key_params"] = {str(k)[:40]: str(v)[:120] for k, v in params.items() if v is not None}
+        out.append(item)
+    return out
+
+
+def _clean_structured_facts(raw: dict | None) -> dict[str, object]:
     if not raw:
         return {}
     if not isinstance(raw, dict) or len(raw) > 32:
         raise ValueError("Invalid structured_facts payload.")
-    cleaned: dict[str, str | int | float | bool | list[str]] = {}
+    cleaned: dict[str, object] = {}
     for key, value in raw.items():
+        if key == "sub_items":
+            if value is not None:
+                items = _clean_sub_items(value)
+                if items:
+                    cleaned["sub_items"] = items
+            continue
         if key not in STRUCTURED_FACT_LABELS:
             raise ValueError(f"Unsupported structured fact key: {key}")
         if value is None:
@@ -228,6 +270,30 @@ def _sync_archive_embeddings(connection, library):
     from .archive_index import sync_current_archive_embeddings
 
     sync_current_archive_embeddings(connection, library=library)
+
+
+def _sync_archive_targets(connection, library, targets, *, actor_id=None, reason: str = "material_changed"):
+    """O(group_size) sync of archive_entities + outbox (+ scoped embeddings unless async mode)."""
+    from .archive_entities import async_index_enabled, sync_entity_from_materials
+    from .archive_index import sync_scoped_archive_embeddings
+
+    deduped = list(dict.fromkeys(targets))
+    if not deduped:
+        return
+    store = getattr(library, "store", None)
+    for cat, gkey, mid in deduped:
+        sync_entity_from_materials(
+            connection,
+            category=cat,
+            group_key=gkey,
+            material_id=mid,
+            actor_id=actor_id,
+            store=store,
+            reason=reason,
+            enqueue_outbox=True,
+        )
+    if not async_index_enabled():
+        sync_scoped_archive_embeddings(connection, deduped, library=library, mark_outbox_done=True)
 
 
 class ProfileWrite(BaseModel):
@@ -365,21 +431,37 @@ class FrozenLibrary:
     profile_artifact_id: str
     material_rows: tuple[dict, ...]
     input_rows: tuple[dict, ...]
+    frozen_catalog_revision: int = 0
+    snapshot_mode: str = "full"
+    entity_count: int = 0
 
     def persist(self, connection, project_id: str, run_id: str) -> None:
+        from .archive_entities import freeze_run_archive_revision
+
         connection.execute(
             """INSERT INTO run_company_snapshots (project_id, run_id, profile_revision, profile_artifact_id)
                VALUES (%s, %s, %s, %s)""",
             (project_id, run_id, self.profile_revision, self.profile_artifact_id),
         )
-        for row in self.material_rows:
-            capture = row["ingest_artifact_id"]
-            connection.execute(
+        freeze_run_archive_revision(
+            connection,
+            project_id=project_id,
+            run_id=run_id,
+            profile_revision=self.profile_revision,
+            snapshot_mode=self.snapshot_mode,
+            frozen_catalog_revision=self.frozen_catalog_revision,
+            entity_count=self.entity_count,
+        )
+        if self.material_rows:
+            connection.cursor().executemany(
                 """INSERT INTO run_company_materials
                    (run_id, material_id, material_version, artifact_id, ingest_id, ingest_artifact_id)
                    VALUES (%s, %s, %s, %s, %s, %s)""",
-                (run_id, row["material_id"], row["version"], row["artifact_id"], row["ingest_id"] if capture else None,
-                 capture),
+                [
+                    (run_id, row["material_id"], row["version"], row["artifact_id"],
+                     row["ingest_id"] if row["ingest_artifact_id"] else None, row["ingest_artifact_id"])
+                    for row in self.material_rows
+                ],
             )
         for row in self.input_rows:
             _bind_input(connection, project_id, run_id, row)
@@ -464,7 +546,8 @@ class Library:
     def _publish_original(self, incoming: IncomingFile, format: str, *, parent: str):
         identifier = uuid4().hex
         suffix, media_type = FILE_TYPES[format]
-        path = self.store.resolve(f"library-objects/{parent}/{identifier}{suffix}")
+        sha = incoming.sha256.lower()
+        path = self.store.resolve(f"library-objects/{parent}/{sha[:2]}/{sha[2:4]}/{identifier}{suffix}")
         path.parent.mkdir(parents=True, exist_ok=True)
         os.link(incoming.temporary, path)
         _sync_directory(path.parent)
@@ -560,20 +643,103 @@ class Library:
             raise NotFound()
         return row
 
-    def materials(self, actor_id):
+    def materials(self, actor_id, *, limit: int | None = None, offset: int = 0):
         from .archive_index import archive_personnel_statuses
 
         with self.db._transaction() as connection:
             self.db._actor(connection, actor_id)
             self._company(connection)
-            rows = connection.execute(_MATERIALS + """
+            sql = _MATERIALS + """
                 WHERE v.version = (SELECT max(n.version) FROM company_material_versions n
                                    WHERE n.material_id = v.material_id)
                 ORDER BY v.category, COALESCE(v.group_title, v.title), v.group_key NULLS LAST, v.title, v.material_id
-            """).fetchall()
+            """
+            params: tuple = ()
+            if limit is not None:
+                sql += " LIMIT %s OFFSET %s"
+                params = (max(1, min(2000, int(limit))), max(0, int(offset)))
+            rows = connection.execute(sql, params).fetchall()
             statuses = archive_personnel_statuses(connection, rows)
             return [_material_view(row, personnel_status=statuses.get(f"library-image-{row['material_id']}-{row['version']}"))
                     for row in rows]
+
+    def materials_by_group(self, actor_id, *, group_keys=None, category=None, material_id=None, name=None):
+        """Targeted O(group_size) lookup for assistant mutation proposals (avoids full-library scan)."""
+        from .archive_index import archive_personnel_statuses
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            clauses = [
+                "v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)"
+            ]
+            params: list[object] = []
+            if group_keys is not None:
+                keys = list(dict.fromkeys(k for k in group_keys if k))
+                if not keys:
+                    return []
+                clauses.append("v.group_key = ANY(%s)")
+                params.append(keys)
+            if category:
+                clauses.append("v.category = %s")
+                params.append(category)
+            if material_id:
+                clauses.append("v.material_id = %s")
+                params.append(material_id)
+            if name is not None:
+                clauses.append("v.group_key IS NULL AND v.title = %s")
+                params.append(name)
+            sql = _MATERIALS + " WHERE " + " AND ".join(clauses) + " ORDER BY v.material_id"
+            rows = connection.execute(sql, tuple(params)).fetchall()
+            statuses = archive_personnel_statuses(connection, rows)
+            return [_material_view(row, personnel_status=statuses.get(f"library-image-{row['material_id']}-{row['version']}"))
+                    for row in rows]
+
+    def entities(self, actor_id, **filters):
+        from .archive_entities import query_entities
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            return query_entities(connection, **filters)
+
+    def entity_pages(self, actor_id, entity_id: str, *, page: int = 1, page_size: int = 50, include_text: bool = False):
+        from .archive_entities import get_entity_pages
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            result = get_entity_pages(connection, entity_id, page=page, page_size=page_size, include_text=include_text)
+        if result["entity"] is None:
+            raise NotFound()
+        return result
+
+    def get_entity_document_page_preview(self, actor_id, entity_id: str, document_id: str, page_no: int, *, max_edge: int = 1200):
+        from .archive_entities import render_pdf_page_preview
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            doc = connection.execute(
+                """SELECT document_id, entity_id, original_filename, file_format, sha256, size_bytes, storage_path, page_count
+                     FROM archive_documents
+                    WHERE entity_id = %s AND document_id = %s""",
+                (entity_id, document_id),
+            ).fetchone()
+        if doc is None:
+            raise NotFound()
+        ref = {"path": doc["storage_path"], "sha256": doc["sha256"], "size_bytes": doc["size_bytes"]}
+        path = self._checked_path(ref)
+        if doc["file_format"] == "pdf":
+            if not (1 <= page_no <= int(doc["page_count"])):
+                raise NotFound()
+            preview_path, media_type = render_pdf_page_preview(
+                self.store.root, path, doc["sha256"], page_no, max_edge=max_edge
+            )
+            ext = "webp" if media_type == "image/webp" else "jpg"
+            return preview_path, media_type, f"{Path(doc['original_filename']).stem}_p{page_no}.{ext}"
+        _, media_type = FILE_TYPES[doc["file_format"]]
+        return path, media_type, doc["original_filename"]
 
     def get_material_file(self, actor_id, material_id, version=None):
         with self.db._transaction() as connection:
@@ -832,7 +998,10 @@ class Library:
                     (import_key, incoming.sha256, material_id, version),
                 )
             self.db._audit(connection, "company.material_version_added", actor_id=actor_id)
-            _sync_archive_embeddings(connection, self)
+            targets = [(values.category, values.group_key, material_id)]
+            if previous is not None and (previous["category"] != values.category or previous["group_key"] != values.group_key):
+                targets.append((previous["category"], previous["group_key"], material_id))
+            _sync_archive_targets(connection, self, targets, actor_id=actor_id, reason="material_added")
             if previous is not None:
                 notice = record_team_notification(
                     connection,
@@ -896,7 +1065,10 @@ class Library:
                     exclude_material_id=material_id, source_note=peer_note,
                 )
             self.db._audit(connection, "company.material_version_changed", actor_id=actor_id)
-            _sync_archive_embeddings(connection, self)
+            targets = [(values.category, values.group_key, material_id)]
+            if previous["category"] != values.category or previous["group_key"] != values.group_key:
+                targets.append((previous["category"], previous["group_key"], material_id))
+            _sync_archive_targets(connection, self, targets, actor_id=actor_id, reason="material_edited")
             diffs = []
             sensitive = False
             if previous["status"] != values.status:
@@ -1019,7 +1191,10 @@ class Library:
                 raise NotFound("Personnel group not found.")
             if updated > 0:
                 self.db._audit(connection, "company.personnel_group_status_changed", actor_id=actor_id)
-                _sync_archive_embeddings(connection, self)
+                _sync_archive_targets(
+                    connection, self, [("personnel_social_security", group_key, None)],
+                    actor_id=actor_id, reason="personnel_status_changed",
+                )
                 diffs = [
                     {"field": STRUCTURED_FACT_LABELS.get(k, k),
                      "before": _fmt_fact_val(k, prev_facts.get(k)),
@@ -1092,7 +1267,10 @@ class Library:
                 updated += 1
             if updated > 0:
                 self.db._audit(connection, "company.material_group_renamed", actor_id=actor_id)
-                _sync_archive_embeddings(connection, self)
+                rename_targets = sorted({(peer["category"], group_key, None) for peer in peers})
+                _sync_archive_targets(
+                    connection, self, rename_targets, actor_id=actor_id, reason="group_renamed",
+                )
                 notice = record_team_notification(
                     connection,
                     event_type="company.material_group_renamed",
@@ -1123,6 +1301,7 @@ class Library:
             updated = []
             changed = False
             affected_labels: list[str] = []
+            batch_targets: list[tuple[str, str | None, str | None]] = []
             for item in request.items:
                 previous = self._material(connection, item.material_id)
                 if previous["version"] != item.expected_version:
@@ -1133,13 +1312,14 @@ class Library:
                 version = self._append_status_version(connection, actor_id, previous, request.status,
                                                       source_note=request.source_note)
                 changed = True
+                batch_targets.append((previous["category"], previous["group_key"], item.material_id))
                 lbl = previous["group_title"] or previous["name"]
                 if lbl not in affected_labels:
                     affected_labels.append(lbl)
                 updated.append(_material_view(self._material(connection, item.material_id, version)))
             self.db._audit(connection, "company.material_batch_status_changed", actor_id=actor_id)
             if changed:
-                _sync_archive_embeddings(connection, self)
+                _sync_archive_targets(connection, self, batch_targets, actor_id=actor_id, reason="batch_status_changed")
                 st_label = _STATUS_LABELS_ZH.get(request.status, request.status)
                 sample_names = "、".join(affected_labels[:3]) + (f" 等 {len(affected_labels)} 项" if len(affected_labels) > 3 else "")
                 notice = record_team_notification(
@@ -1331,7 +1511,9 @@ class Library:
 
     def freeze_for_run(self, connection, actor_id, project_id, tender_input_id, supplement_input_ids=(), *,
                        tender_attachment_input_ids=(), tender_embedded_files=(), with_archive_cards=False,
-                       pipeline="automatic"):
+                       pipeline="automatic", light_snapshot: bool | None = None):
+        from .archive_entities import cached_page_ocr_texts, current_catalog_revision, light_snapshot_threshold
+
         project = self.db._project(connection, actor_id, project_id, write=True)
         input_ids = (tender_input_id, *tender_attachment_input_ids, *supplement_input_ids)
         if len(set(input_ids)) != len(input_ids):
@@ -1356,6 +1538,32 @@ class Library:
         if reference is None:
             reference = self.store.put_json(uuid4().hex, "company-profile-unset", profile)
             _register(connection, "company_profile", reference)
+
+        frozen_catalog_rev = current_catalog_revision(connection)
+        entity_count = int(connection.execute(
+            "SELECT count(*) AS n FROM archive_entities WHERE to_rev IS NULL AND status = 'active'"
+        ).fetchone()["n"])
+        use_light = bool(light_snapshot) if light_snapshot is not None else (entity_count > light_snapshot_threshold())
+
+        if use_light:
+            manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, [],
+                                      readable_supplement_formats=TENDER_FORMATS if semi_finished else MAIN_TENDER_FORMATS,
+                                      archive_facts=semi_finished)
+            return FrozenLibrary(
+                {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
+                 "platform_library_snapshot": {
+                     "snapshot_mode": "light",
+                     "profile_revision": head["revision"],
+                     "frozen_catalog_revision": frozen_catalog_rev,
+                     "entity_count": entity_count,
+                     "material_versions": [],
+                 }},
+                head["revision"], reference["artifact_id"], (), (tender, *tender_attachments, *supplements),
+                frozen_catalog_revision=frozen_catalog_rev,
+                snapshot_mode="light",
+                entity_count=entity_count,
+            )
+
         materials = connection.execute(_MATERIALS + """
             WHERE v.availability = 'active' AND
               v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
@@ -1369,7 +1577,13 @@ class Library:
         if with_archive_cards or semi_finished:
             from .archive_index import archive_documents, archive_overrides, frozen_archive_vectors, package_hashes
 
-            groups, evidence = archive_documents(materials, embedding_library=self if semi_finished and get_embedding_backend() else None)
+            perf_shas = [r["sha256"] for r in materials if r["category"] == "performance_contract" and r["format"] == "png"]
+            ocr_by_sha = cached_page_ocr_texts(connection, perf_shas) if (semi_finished and perf_shas) else None
+            groups, evidence = archive_documents(
+                materials,
+                embedding_library=self if semi_finished and get_embedding_backend() else None,
+                ocr_by_sha=ocr_by_sha or None,
+            )
             archive_cards = archive_overrides(connection, package_hashes(groups, evidence))
             if semi_finished and (vectors := frozen_archive_vectors(connection, groups, evidence, archive_cards)):
                 ref = self.store.put_json(uuid4().hex, "archive-embeddings.private", vectors)
@@ -1378,10 +1592,18 @@ class Library:
             {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
              **({"platform_archive_cards": archive_cards} if archive_cards else {}),
              **({"platform_archive_embeddings": vector_binding} if vector_binding else {}),
-             "platform_library_snapshot": {"profile_revision": head["revision"],
+             "platform_library_snapshot": {
+                 "snapshot_mode": "full",
+                 "profile_revision": head["revision"],
+                 "frozen_catalog_revision": frozen_catalog_rev,
+                 "entity_count": entity_count,
                  "material_versions": [{key: row[key] for key in ("material_id", "version", "sha256", "ingest_status",
-                                                                  "ingest_error_code")} for row in materials]}},
+                                                                  "ingest_error_code")} for row in materials],
+             }},
             head["revision"], reference["artifact_id"], tuple(materials), (tender, *tender_attachments, *supplements),
+            frozen_catalog_revision=frozen_catalog_rev,
+            snapshot_mode="full",
+            entity_count=entity_count,
         )
 
     def _manifest(self, project, profile, reference, tender, tender_attachments, supplements, materials, *,
@@ -1524,6 +1746,14 @@ class Library:
             """INSERT INTO run_company_snapshots (project_id, run_id, profile_revision, profile_artifact_id)
                SELECT project_id, %s, profile_revision, profile_artifact_id
                FROM run_company_snapshots WHERE project_id = %s AND run_id = %s""",
+            (run_id, project_id, parent_id),
+        )
+        connection.execute(
+            """INSERT INTO run_archive_revisions
+               (run_id, project_id, frozen_catalog_revision, profile_revision, snapshot_mode, entity_count)
+               SELECT %s, project_id, frozen_catalog_revision, profile_revision, snapshot_mode, entity_count
+               FROM run_archive_revisions WHERE project_id = %s AND run_id = %s
+               ON CONFLICT (run_id) DO NOTHING""",
             (run_id, project_id, parent_id),
         )
         connection.execute(

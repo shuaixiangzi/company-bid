@@ -35,6 +35,28 @@ def verified_path(source, root: Path) -> Path:
     return path
 
 
+def verified_path_lazy(source, root: Path) -> Path:
+    """Fast O(1) stat/containment check for unused archive images at run startup.
+
+    Full SHA-256 verification runs lazily when an image is actually read, OCR'd,
+    embedded into Word, or exported (or during standalone integrity audits).
+    """
+    try:
+        path = Path(source["path"]).resolve(strict=True)
+    except OSError as exc:
+        raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY") from exc
+    if not path.is_file() or not path.is_relative_to(root.resolve()):
+        raise ProviderFailure("SEMI_FINISHED_SOURCE_OUTSIDE_STORE")
+    expected_size = source.get("size_bytes")
+    if isinstance(expected_size, int) and expected_size >= 0:
+        try:
+            if path.stat().st_size != expected_size:
+                raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
+        except OSError as exc:
+            raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY") from exc
+    return path
+
+
 def write_json_binding(work: Path, name: str, value) -> dict:
     return write_binding(work, name, json_bytes(value))
 
@@ -269,9 +291,11 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         sources.extend(converted["sources"])
         attachments.extend(converted["attachments"])
     group_rows, image_rows = proof_groups(sources, attachments)
+    eager_hash = os.environ.get("COMPANY_BID_EAGER_ARCHIVE_HASH", "").strip().lower() in {"1", "true", "yes"}
+    check_image = verified_path if eager_hash else verified_path_lazy
     for image in image_rows:
         guard()
-        verified_path(image, root)
+        check_image(image, root)
 
     # Facts submitted to the profile are claims with an explicit source,
     # distinct from a model inference or an imported historical archive card.

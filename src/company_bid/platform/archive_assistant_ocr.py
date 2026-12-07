@@ -125,9 +125,44 @@ def lookup(library, png_path, image_sha, backend):
         raise _integrity() from None
 
 
+def _persist_verified_ocr_best_effort(library, *, image_sha256, mode, engine_fingerprint, call_id,
+                                      request_sha256, response_sha256, text_sha256, cleaned_text):
+    db = getattr(library, "db", None)
+    if db is None or not hasattr(db, "_transaction"):
+        return
+    try:
+        from .archive_entities import record_verified_page_ocr
+
+        with db._transaction() as conn:
+            record_verified_page_ocr(
+                conn,
+                image_sha256=image_sha256,
+                mode=mode,
+                engine_fingerprint=engine_fingerprint,
+                call_id=call_id,
+                request_sha256=request_sha256,
+                response_sha256=response_sha256,
+                text_sha256=text_sha256,
+                cleaned_text=cleaned_text,
+            )
+    except Exception:
+        pass
+
+
 def certified_archive_excerpt(library, material):
     """Reuse an existing official, image-bound response for search without dispatching OCR."""
     image_sha = material["sha256"]
+    db = getattr(library, "db", None)
+    if db is not None and hasattr(db, "_transaction"):
+        try:
+            from .archive_entities import cached_page_ocr_texts
+
+            with db._transaction() as conn:
+                cached = cached_page_ocr_texts(conn, [image_sha], official_only=True).get(image_sha)
+                if cached:
+                    return cached[:1200]
+        except Exception:
+            pass
     metadata = material.get("source_metadata") or {}
     reused_tender = metadata.get("basis") == "archive_assistant_intake" and metadata.get("ocr_status") == "cached"
     official_receipt = (_directory(library, image_sha, "deepseek") / "success.json").is_file()
@@ -136,9 +171,42 @@ def certified_archive_excerpt(library, material):
     try:
         image, width, height = _image(library._checked_path(material), image_sha)
         text = _hit(library, image, image_sha, width, height, "deepseek") if official_receipt else None
+        mode = "deepseek"
         if text is None and reused_tender:
             text = _previous_tender(library, image, image_sha)
-        return text[:1200] if text else None
+            mode = "tender_reuse"
+        if text:
+            folder = _directory(library, image_sha, "deepseek")
+            rec_path = folder / "success.json"
+            intent_path = folder / "intent.json"
+            if official_receipt and rec_path.is_file() and intent_path.is_file():
+                rec = tender_ocr._json(rec_path.read_bytes())
+                intent = tender_ocr._json(intent_path.read_bytes())
+                _persist_verified_ocr_best_effort(
+                    library,
+                    image_sha256=image_sha,
+                    mode=mode,
+                    engine_fingerprint=str(intent.get("engine") or "unknown"),
+                    call_id=str(rec.get("call_id") or "unknown"),
+                    request_sha256=intent.get("request_sha256"),
+                    response_sha256=(rec.get("raw_response") or {}).get("sha256"),
+                    text_sha256=str(rec.get("text_sha256") or digest(text)),
+                    cleaned_text=text,
+                )
+            elif mode == "tender_reuse":
+                _persist_verified_ocr_best_effort(
+                    library,
+                    image_sha256=image_sha,
+                    mode="tender_reuse",
+                    engine_fingerprint="tender_reuse",
+                    call_id="tender_reuse",
+                    request_sha256=None,
+                    response_sha256=None,
+                    text_sha256=digest(text),
+                    cleaned_text=text,
+                )
+            return text[:1200]
+        return None
     except (ArchiveAssistantError, StorageError, KeyError, TypeError, ValueError, OSError, ProviderFailure,
             MaterialOCRQualityFailure, official.MaterialDeepSeekOCRFailure) as exc:
         _LOGGER.warning("Archive search omitted an unverified OCR excerpt (%s).", type(exc).__name__)
@@ -204,8 +272,20 @@ def read_page(library, png_path, image_sha, backend):
                 if echo or status != 200 or pages != 1:
                     raise official.MaterialDeepSeekOCRFailure("MATERIAL_OCR_RESPONSE_INVALID")
                 text = _parsed(raw, image_sha, width, height, call_id)
+                text_sha = digest(text)
                 atomic_json(folder / "success.json", {"call_id": call_id, "intent_sha256": digest(intent),
-                            "raw_response": ref, "text_sha256": digest(text)})
+                            "raw_response": ref, "text_sha256": text_sha})
+                _persist_verified_ocr_best_effort(
+                    library,
+                    image_sha256=image_sha,
+                    mode=backend,
+                    engine_fingerprint=intent["engine"],
+                    call_id=call_id,
+                    request_sha256=intent["request_sha256"],
+                    response_sha256=ref.get("sha256"),
+                    text_sha256=text_sha,
+                    cleaned_text=text,
+                )
                 state = "completed"
                 return _result(text, "recognized" if live else "simulated", called=1)
             except (official.MaterialDeepSeekOCRFailure, MaterialOCRQualityFailure, ProviderFailure, ValueError) as exc:

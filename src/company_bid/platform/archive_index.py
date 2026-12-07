@@ -37,7 +37,8 @@ def group_id(category: str, key: str) -> str:
     return f"library-group-{category}-{key}"
 
 
-def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outside_validity=False, embedding_library=None):
+def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outside_validity=False,
+                      embedding_library=None, ocr_by_sha=None):
     """Map supported current or frozen library rows to one package per group."""
     today = datetime.now(_COMPANY_TIMEZONE).date()
     grouped = defaultdict(list)
@@ -73,11 +74,15 @@ def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outsi
                 "page_role": facts.get("page_role") or "", "page_index": position,
                 "structured_facts": facts,
             }
-            if embedding_library and first["category"] == "performance_contract" and row["format"] == "png":
-                from .archive_assistant_ocr import certified_archive_excerpt
+            if first["category"] == "performance_contract" and row["format"] == "png":
+                cached_text = ocr_by_sha.get(row["sha256"]) if ocr_by_sha is not None else None
+                if cached_text:
+                    document["certified_ocr_excerpt"] = {"image_sha256": row["sha256"], "text": cached_text[:1200]}
+                elif embedding_library and (ocr_by_sha is None or row["sha256"] not in ocr_by_sha):
+                    from .archive_assistant_ocr import certified_archive_excerpt
 
-                if text := certified_archive_excerpt(embedding_library, row):
-                    document["certified_ocr_excerpt"] = {"image_sha256": row["sha256"], "text": text}
+                    if text := certified_archive_excerpt(embedding_library, row):
+                        document["certified_ocr_excerpt"] = {"image_sha256": row["sha256"], "text": text}
             evidence[eid] = document
             group["evidence_ids"].append(eid)
         groups[gid] = group
@@ -203,11 +208,145 @@ def sync_current_archive_embeddings(connection, *, rows=None, library=None):
     embedder = get_embedding_backend()
     if embedder is None:
         return {"encoded": 0, "unchanged": 0, "removed": 0, "status": "bm25"}
-    groups, evidence = archive_documents(active_material_rows(connection) if rows is None else rows,
+    resolved_rows = active_material_rows(connection) if rows is None else rows
+    ocr_by_sha = None
+    perf_shas = [r["sha256"] for r in resolved_rows if r["category"] == "performance_contract" and r["format"] == "png"]
+    if perf_shas:
+        try:
+            from .archive_entities import cached_page_ocr_texts
+
+            ocr_by_sha = cached_page_ocr_texts(connection, perf_shas) or None
+        except Exception:
+            ocr_by_sha = None
+    groups, evidence = archive_documents(resolved_rows,
                                          formats=ARCHIVE_SEARCH_FORMATS, include_outside_validity=True,
-                                         embedding_library=library)
+                                         embedding_library=library, ocr_by_sha=ocr_by_sha)
     overrides = archive_overrides(connection, package_hashes(groups, evidence))
     return sync_archive_embeddings(connection, groups, evidence, overrides, embedder)
+
+
+def sync_scoped_archive_embeddings(connection, targets, *, library=None, embedder: EmbeddingBackend | None = None,
+                                   mark_outbox_done: bool = True):
+    """O(group_size) incremental embedding sync for specific mutated (category, group_key, material_id) targets."""
+    backend = get_embedding_backend() if embedder is None else embedder
+    if backend is None:
+        return {"encoded": 0, "unchanged": 0, "removed": 0, "status": "bm25"}
+    if not targets:
+        return {"encoded": 0, "unchanged": 0, "removed": 0, "status": "ready"}
+
+    group_pairs: list[tuple[str, str]] = []
+    material_ids: set[str] = set()
+    stale_exact_gids: set[str] = set()
+    entity_ids: set[str] = set()
+    for cat, gkey, mid in targets:
+        if cat and gkey:
+            group_pairs.append((cat, gkey))
+            gid = group_id(cat, gkey)
+            stale_exact_gids.add(gid)
+            entity_ids.add(gid)
+        if mid:
+            material_ids.add(mid)
+            if not gkey:
+                entity_ids.add(f"library-single-{mid}")
+
+    rows_by_mid: dict[str, dict] = {}
+    for cat, gkey in sorted(set(group_pairs)):
+        for row in active_material_rows(connection, category=cat, group_key=gkey):
+            rows_by_mid[row["material_id"]] = row
+            material_ids.add(row["material_id"])
+    if material_ids:
+        extra = connection.execute(
+            _MATERIALS + """
+            WHERE v.material_id = ANY(%s)
+              AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+            ORDER BY v.material_id
+            """,
+            (sorted(material_ids),),
+        ).fetchall()
+        for row in extra:
+            if row["status"] == "active":
+                rows_by_mid[row["material_id"]] = row
+            if row["group_key"]:
+                stale_exact_gids.add(group_id(row["category"], row["group_key"]))
+                if (row["category"], row["group_key"]) not in group_pairs:
+                    for peer in active_material_rows(connection, category=row["category"], group_key=row["group_key"]):
+                        rows_by_mid[peer["material_id"]] = peer
+                        material_ids.add(peer["material_id"])
+
+    scoped_rows = list(rows_by_mid.values())
+    ocr_by_sha = None
+    perf_shas = [r["sha256"] for r in scoped_rows if r["category"] == "performance_contract" and r["format"] == "png"]
+    if perf_shas:
+        try:
+            from .archive_entities import cached_page_ocr_texts
+
+            ocr_by_sha = cached_page_ocr_texts(connection, perf_shas) or None
+        except Exception:
+            ocr_by_sha = None
+
+    groups, evidence = archive_documents(
+        scoped_rows, formats=ARCHIVE_SEARCH_FORMATS, include_outside_validity=True,
+        embedding_library=library, ocr_by_sha=ocr_by_sha,
+    )
+    overrides = archive_overrides(connection, package_hashes(groups, evidence))
+    index = package_index(groups, evidence, overrides, build_lexical=False)
+    inputs = _embedding_inputs(groups, evidence, index)
+
+    store = PostgresArchiveVectorStore(connection)
+    saved_rows = store.read(backend.model_id, list(inputs)) if inputs else {}
+    pending = [
+        (gid, fp, text)
+        for gid, (fp, text) in inputs.items()
+        if gid not in saved_rows or saved_rows[gid][0] != fp or saved_rows[gid][1] != backend.dimensions
+    ]
+    writes = {}
+    if pending:
+        try:
+            vectors = backend.encode_documents([text for _, _, text in pending])
+            for (gid, fp, _), vector in zip(pending, vectors, strict=True):
+                if len(vector) != backend.dimensions or not math.isclose(math.hypot(*vector), 1.0, abs_tol=1e-4):
+                    raise ValueError("Invalid archive embedding dimensions or norm.")
+                writes[gid] = fp, backend.dimensions, struct.pack(f"<{backend.dimensions}f", *vector)
+        except Exception as exc:
+            _LOGGER.warning("Scoped archive embedding failed (%s); changed packages use BM25.", type(exc).__name__)
+            return {"encoded": 0, "unchanged": len(inputs) - len(pending), "removed": 0, "status": "embedding_failed"}
+        store.upsert(backend.model_id, writes)
+
+    # Remove stale embeddings ONLY for these mutated group_ids / material_ids (never scanning unrelated groups).
+    removed = 0
+    obsolete_gids = sorted(gid for gid in stale_exact_gids if gid not in inputs)
+    if obsolete_gids:
+        removed += connection.execute(
+            "DELETE FROM company_archive_embeddings WHERE group_id = ANY(%s)",
+            (obsolete_gids,),
+        ).rowcount
+    if material_ids:
+        patterns = [f"library-image-{mid}-%" for mid in sorted(material_ids)]
+        keep = list(inputs)
+        if keep:
+            removed += connection.execute(
+                """DELETE FROM company_archive_embeddings
+                    WHERE group_id LIKE ANY(%s) AND NOT (group_id = ANY(%s))""",
+                (patterns, keep),
+            ).rowcount
+        else:
+            removed += connection.execute(
+                "DELETE FROM company_archive_embeddings WHERE group_id LIKE ANY(%s)",
+                (patterns,),
+            ).rowcount
+
+    if mark_outbox_done and entity_ids:
+        try:
+            connection.execute(
+                """UPDATE archive_index_outbox
+                      SET status = 'done', processed_at = clock_timestamp(), last_error = NULL
+                    WHERE entity_id = ANY(%s) AND status = 'pending'""",
+                (sorted(entity_ids),),
+            )
+        except Exception:
+            pass
+
+    return {"encoded": len(writes), "unchanged": len(inputs) - len(writes), "removed": removed, "status": "ready"}
 
 
 def current_archive_vectors(connection, groups, evidence, index, backend: EmbeddingBackend):

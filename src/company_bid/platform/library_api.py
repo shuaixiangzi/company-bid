@@ -86,8 +86,86 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
         return summarize(library, actor["user_id"])
 
     @router.get("/company/materials")
-    def materials(actor: dict = Depends(current_user)):
-        return library.materials(actor["user_id"])
+    def materials(
+        limit: int | None = Query(default=None, ge=1, le=2000),
+        offset: int = Query(default=0, ge=0),
+        actor: dict = Depends(current_user),
+    ):
+        return library.materials(actor["user_id"], limit=limit, offset=offset)
+
+    @router.get("/company/entities")
+    def entities(
+        category: str | None = Query(default=None),
+        sub_type: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        missing_flag: str | None = Query(default=None),
+        year_from: int | None = Query(default=None, ge=1950, le=2100),
+        year_to: int | None = Query(default=None, ge=1950, le=2100),
+        amount_min: float | None = Query(default=None, ge=0),
+        amount_max: float | None = Query(default=None, ge=0),
+        keyword: str | None = Query(default=None, max_length=200),
+        discipline_tag: str | None = Query(default=None, max_length=64),
+        employment_status: str | None = Query(default=None),
+        dispatch_status: str | None = Query(default=None),
+        include_resigned: bool = Query(default=False),
+        include_technical_reference: bool = Query(default=True),
+        revision: int | None = Query(default=None, ge=0),
+        sort_by: str = Query(default="updated_desc"),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=50, ge=1, le=200),
+        actor: dict = Depends(current_user),
+    ):
+        return library.entities(
+            actor["user_id"],
+            revision=revision,
+            category=category,
+            sub_type=sub_type,
+            status=status,
+            missing_flag=missing_flag,
+            year_from=year_from,
+            year_to=year_to,
+            amount_min=amount_min,
+            amount_max=amount_max,
+            keyword=keyword,
+            discipline_tag=discipline_tag,
+            employment_status=employment_status,
+            dispatch_status=dispatch_status,
+            include_resigned=include_resigned,
+            include_technical_reference=include_technical_reference,
+            sort_by=sort_by,
+            page=page,
+            page_size=page_size,
+        )
+
+    @router.get("/company/entities/{entity_id}/pages")
+    def entity_pages(
+        entity_id: str,
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=50, ge=1, le=200),
+        include_text: bool = Query(default=False),
+        actor: dict = Depends(current_user),
+    ):
+        return library.entity_pages(
+            actor["user_id"], entity_id, page=page, page_size=page_size, include_text=include_text
+        )
+
+    @router.get("/company/entities/{entity_id}/documents/{document_id}/pages/{page_no}/preview")
+    def entity_document_page_preview(
+        entity_id: str,
+        document_id: str,
+        page_no: int,
+        max_edge: int = Query(default=1200, ge=128, le=2400),
+        actor: dict = Depends(current_user),
+    ):
+        path, media_type, filename = library.get_entity_document_page_preview(
+            actor["user_id"], entity_id, document_id, page_no, max_edge=max_edge
+        )
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=86400",
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
+        }
+        return FileResponse(path, media_type=media_type, headers=headers)
 
     @router.post("/company/materials/batch-status")
     def batch_material_status(body: BatchMaterialStatusRequest, actor: dict = Depends(current_user)):

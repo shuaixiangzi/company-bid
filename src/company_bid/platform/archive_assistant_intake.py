@@ -784,14 +784,53 @@ def analyze_session(library, actor_id, session_id, body, *, chat_thread_id=None)
             _check_plan_pages(plan, pages_list, rejected_plan)
             atomic_json(proposed_plan, plan.model_dump(mode="json"))
         groups, existing = _draft(session_id, state["pages"], reads, existing_rows, plan)
-        result = {"session_id": session_id, "existing_groups": existing, "groups": groups,
+        # Bound draft.json & state_json size at 10k+ scale: keep all groups when <=50,
+        # otherwise keep referenced targets + top-20 similar candidate groups.
+        existing_total = len(existing)
+        if existing_total > 50:
+            referenced = {(g["category"], g["target_group_key"]) for g in groups if g.get("target_group_key")}
+            draft_hints = _compact(" ".join(
+                f"{g.get('group_title', '')} " + " ".join(it.get("name", "") for it in g.get("items", []))
+                for g in groups
+            ))
+            kept_existing = [opt for opt in existing if (opt["category"], opt["group_key"]) in referenced]
+            kept_keys = {(opt["category"], opt["group_key"]) for opt in kept_existing}
+            others = [opt for opt in existing if (opt["category"], opt["group_key"]) not in kept_keys]
+            others.sort(key=lambda opt: (_compact(opt["group_title"]) not in draft_hints, opt["category"], opt["group_title"]))
+            kept_existing.extend(others[:20])
+            existing_out = kept_existing
+        else:
+            existing_out = existing
+        result = {"session_id": session_id, "existing_groups": existing_out,
+                  "existing_groups_total": existing_total,
+                  "existing_groups_truncated": len(existing_out) < existing_total,
+                  "groups": groups,
                   "page_roles": PAGE_ROLES, "fact_labels": {key: label for key, label in STRUCTURED_FACT_LABELS.items()
                                                               if key != "page_role"},
                   "ocr_summary": {"ocr_calls": sum(read["called"] for read in reads.values()) if mode == "deepseek" else 0,
                                   "ocr_cache_hits": sum(read["ocr_status"] == "cached" for read in reads.values()),
                                   "ocr_failed_pages": sum(read["ocr_status"] == "failed" for read in reads.values()),
                                   "estimated_ocr_cny": state["summary"]["estimated_ocr_cny"]}}
-        atomic_json(root / "analysis-material-versions.json", {row["material_id"]: row["version"] for row in existing_rows})
+        # Record only versions of deactivation candidates & targeted personnel groups (not all 100k archive rows).
+        deact_ids = {
+            entry["material_id"]
+            for g in groups
+            for entry in g.get("suggested_deactivate_material_ids", [])
+            if isinstance(entry, dict) and entry.get("material_id")
+        }
+        target_pers_keys = {
+            g["target_group_key"]
+            for g in groups
+            if g.get("category") == "personnel_social_security" and g.get("target_group_key")
+        }
+        tracked_versions = {
+            row["material_id"]: row["version"]
+            for row in existing_rows
+            if row["material_id"] in deact_ids
+            or (row.get("category") == "personnel_social_security" and row.get("group_key") in target_pers_keys)
+            or len(existing_rows) <= 200
+        }
+        atomic_json(root / "analysis-material-versions.json", tracked_versions)
         atomic_json(saved, result)
         return result
 

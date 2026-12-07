@@ -1,6 +1,8 @@
 import type {
   ArchiveExportRequest,
   ArchiveExportTemplate,
+  ArchiveEntityListResponse,
+  ArchiveEntityPagesResponse,
   ArchiveIntakeAnalysis,
   ArchiveIntakeGroupInput,
   ArchiveIntakeReceipt,
@@ -226,8 +228,53 @@ export const api = {
   getLibraryHealth(): Promise<LibraryHealth> {
     return request<LibraryHealth>('/company/library/health');
   },
-  listMaterials(): Promise<MaterialSummary[]> {
-    return request<MaterialSummary[]>('/company/materials');
+  listMaterials(opts?: { limit?: number; offset?: number }): Promise<MaterialSummary[]> {
+    const params = new URLSearchParams();
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    if (opts?.offset) params.set('offset', String(opts.offset));
+    const q = params.toString();
+    return request<MaterialSummary[]>(`/company/materials${q ? `?${q}` : ''}`);
+  },
+  listArchiveEntities(params?: {
+    category?: string;
+    sub_type?: string;
+    status?: string;
+    missing_flag?: string;
+    year_from?: number;
+    year_to?: number;
+    amount_min?: number;
+    amount_max?: number;
+    keyword?: string;
+    discipline_tag?: string;
+    employment_status?: string;
+    dispatch_status?: string;
+    include_resigned?: boolean;
+    sort_by?: string;
+    page?: number;
+    page_size?: number;
+  }): Promise<ArchiveEntityListResponse> {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    }
+    const q = qs.toString();
+    return request<ArchiveEntityListResponse>(`/company/entities${q ? `?${q}` : ''}`);
+  },
+  getArchiveEntityPages(
+    entityId: string,
+    opts?: { page?: number; page_size?: number; include_text?: boolean },
+  ): Promise<ArchiveEntityPagesResponse> {
+    const qs = new URLSearchParams();
+    if (opts?.page) qs.set('page', String(opts.page));
+    if (opts?.page_size) qs.set('page_size', String(opts.page_size));
+    if (opts?.include_text) qs.set('include_text', '1');
+    const q = qs.toString();
+    return request<ArchiveEntityPagesResponse>(
+      `/company/entities/${encodeURIComponent(entityId)}/pages${q ? `?${q}` : ''}`,
+    );
+  },
+  entityDocumentPagePreviewUrl(entityId: string, documentId: string, pageNo: number, maxEdge = 1200): string {
+    return `/company/entities/${encodeURIComponent(entityId)}/documents/${encodeURIComponent(documentId)}/pages/${pageNo}/preview?max_edge=${maxEdge}`;
   },
   getMaterial(materialId: string): Promise<MaterialDetail> {
     return request<MaterialDetail>(`/company/materials/${materialId}`);

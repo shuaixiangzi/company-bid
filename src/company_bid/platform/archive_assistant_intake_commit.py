@@ -228,12 +228,22 @@ def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, 
                 provenance["deactivated_material_ids"].append(row["material_id"])
         result["group_keys"] = list(dict.fromkeys(result["group_keys"]))
         result["groups"] = list(group_summaries.values())
+        from .archive_entities import async_index_enabled, sync_entity_from_materials
+        from .archive_index import sync_scoped_archive_embeddings
+
+        touched_targets = sorted({(group.category, key, None) for group, key, _ in prepared})
+        for cat, gkey, mid in touched_targets:
+            sync_entity_from_materials(
+                connection, category=cat, group_key=gkey, material_id=mid,
+                actor_id=actor_id, store=library.store, reason="assistant_intake_commit", enqueue_outbox=True,
+            )
         fresh_active = active_material_rows(connection)
         archive_groups, evidence = archive_documents(fresh_active)
         bindings = package_hashes(archive_groups, evidence)
         if reviewed_pages:
             _update_overrides(connection, actor_id, _card_reviews(bindings, reviewed_pages, fresh_active), bindings)
-        sync_current_archive_embeddings(connection, rows=fresh_active, library=library)
+        if not async_index_enabled():
+            sync_scoped_archive_embeddings(connection, touched_targets, library=library, mark_outbox_done=True)
         result["archive_summary"] = package_index(archive_groups, evidence, archive_overrides(connection, bindings)).summary()
         connection.execute("INSERT INTO company_assistant_intake_commits (session_id, actor_id, receipt) VALUES (%s,%s,%s)",
                            (session_id, actor_id, Jsonb(result)))

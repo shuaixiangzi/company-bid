@@ -271,7 +271,7 @@ def _propose_personnel_status(ctx, args):
     keys = [item.group_key for item in args.items]
     if len(set(keys)) != len(keys):
         intake.fail("duplicate_personnel_group", "同一次人员状态变更中不能重复指定同一套包。", 422)
-    rows = ctx.library.materials(ctx.user)
+    rows = ctx.library.materials_by_group(ctx.user, group_keys=keys, category="personnel_social_security")
     by_group: dict[str, list[dict]] = {}
     for row in rows:
         if row.get("category") == "personnel_social_security" and row.get("group_key"):
@@ -357,20 +357,21 @@ def _propose_personnel_status(ctx, args):
 
 
 def _propose_group_action(ctx, args):
-    rows = ctx.library.materials(ctx.user)
-    peers = [
-        r for r in rows
-        if r.get("group_key") == args.group_key and (not args.category or r.get("category") == args.category)
-    ]
+    peers = ctx.library.materials_by_group(
+        ctx.user, group_keys=[args.group_key], category=args.category or None
+    )
     is_standalone = False
     if not peers:
         raw_key = args.group_key
         stripped_key = raw_key[7:] if raw_key.startswith("single:") else raw_key
-        peers = [
-            r for r in rows
-            if (r.get("material_id") == stripped_key or (not r.get("group_key") and r.get("name") == raw_key))
-            and (not args.category or r.get("category") == args.category)
-        ]
+        if re.fullmatch(r"[0-9a-f]{32}", stripped_key):
+            peers = ctx.library.materials_by_group(
+                ctx.user, material_id=stripped_key, category=args.category or None
+            )
+        if not peers:
+            peers = ctx.library.materials_by_group(
+                ctx.user, name=raw_key, category=args.category or None
+            )
         is_standalone = bool(peers)
     if not peers:
         intake.fail("archive_group_not_found", f"未找到套包或资料（{args.group_key}），请先检索确认。", 404)

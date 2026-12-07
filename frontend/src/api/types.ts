@@ -141,6 +141,93 @@ export interface MaterialDetail extends MaterialSummary {
   candidate_fields?: Array<Record<string, unknown>>;
 }
 
+export interface ArchiveEntitySummary {
+  entity_id: string;
+  group_key: string | null;
+  category: MaterialCategory;
+  sub_type: string | null;
+  sub_type_label: string;
+  title: string;
+  status: MaterialStatus;
+  verification_status: string;
+  summary_text: string;
+  contract_code: string | null;
+  client_name: string | null;
+  sign_year: number | null;
+  amount_wan: number | null;
+  person_name: string | null;
+  employment_status: string | null;
+  dispatch_status: string | null;
+  discipline_tags: string[];
+  structured_facts: Record<string, StructuredFactValue>;
+  evidence_flags_mask: number;
+  missing_flags: string[];
+  page_count: number;
+  valid_from: string | null;
+  valid_through: string | null;
+  from_rev: number;
+  to_rev: number | null;
+  updated_at: string | null;
+}
+
+export interface ArchiveEntityListResponse {
+  items: ArchiveEntitySummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
+  catalog_revision: number;
+}
+
+export interface ArchiveEntityPageItem {
+  page_id: string;
+  document_id: string;
+  material_id: string | null;
+  material_version: number | null;
+  page_no: number;
+  page_role: string;
+  image_sha256: string | null;
+  status: MaterialStatus;
+  original_filename: string;
+  file_format: string;
+  document_sha256: string;
+  size_bytes: number;
+  document_page_count: number;
+  doc_purpose: string;
+  has_native_text?: boolean;
+  has_ocr_text?: boolean;
+  native_text?: string;
+  ocr_text?: string | null;
+}
+
+export interface ArchiveContractSubItem {
+  sub_item_id: string;
+  position: number;
+  discipline_tag: string | null;
+  title_or_summary: string;
+  amount_wan: number | null;
+  key_params: Record<string, unknown>;
+  source_pages: number[];
+  source_quote: string | null;
+}
+
+export interface ArchiveEntityPagesResponse {
+  entity: {
+    entity_id: string;
+    group_key: string | null;
+    category: MaterialCategory;
+    title: string;
+    status: MaterialStatus;
+    page_count: number;
+  };
+  items: ArchiveEntityPageItem[];
+  sub_items: ArchiveContractSubItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
+}
+
 export type ArchiveIntakeOcrStatus = 'native' | 'cached' | 'pending' | 'simulated' | 'recognized' | 'failed';
 export type ArchiveIntakeAction = 'append_existing' | 'create_new';
 

@@ -92,10 +92,21 @@ def _scope(library, user_id, thread_id):
 
 def _stage_files(library, scratch, scope, form, complete):
     content = form.get("content", "")
+    purpose_raw = str(form.get("attachment_purpose", "auto") or "auto").strip().lower()
+    if purpose_raw not in {"auto", "archive_original", "export_template"}:
+        raise ArchiveAssistantError(422, "assistant_message_invalid", "附件用途参数无效。")
     files = form.getlist("files")
     if (not complete or not isinstance(content, str) or len(content) > MAX_CONTENT or "\0" in content
             or (not content.strip() and not files) or any(not isinstance(item, UploadFile) for item in files)):
         raise ArchiveAssistantError(422, "assistant_message_invalid", "请填写消息或添加受支持的附件。")
+    wants_archive_docx = (
+        purpose_raw == "archive_original"
+        or (
+            purpose_raw == "auto"
+            and any(k in content for k in ("入库", "归档", "录入", "技术方案", "参考资料"))
+            and not any(k in content for k in ("模板", "套用", "导出", "填表"))
+        )
+    )
     staged, size = [], 0
     for upload in files:
         incoming = _store_original(upload.file, upload.filename or "", scratch,
@@ -108,8 +119,14 @@ def _stage_files(library, scratch, scope, form, complete):
             format = detect_type(incoming, FORMATS | {"docx"})
         attachment_id = incoming.temporary.name
         target = scope / "attachments" / attachment_id
+        if format == "docx":
+            doc_purpose = "archive_original" if wants_archive_docx else "export_template"
+            kind = "intake_source" if purpose_raw == "archive_original" else "reference_docx"
+        else:
+            doc_purpose = "archive_original"
+            kind = "intake_source"
         staged.append((incoming.temporary, target, {"attachment_id": attachment_id, "filename": incoming.filename,
-            "format": format, "kind": "reference_docx" if format == "docx" else "intake_source",
+            "format": format, "kind": kind, "doc_purpose": doc_purpose,
             "storage_key": target.relative_to(library.store.root).as_posix(), "sha256": incoming.sha256,
             "size_bytes": incoming.size_bytes}))
     return content.strip(), staged

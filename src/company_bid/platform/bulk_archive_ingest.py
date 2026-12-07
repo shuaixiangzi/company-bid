@@ -148,6 +148,7 @@ class ArchivePage:
     group_key: str
     group_title: str
     role: str
+    native_text: str = ""
 
     @property
     def import_key(self):
@@ -249,7 +250,9 @@ def _stage_file(path, source, stage, category, key, title, limit):
         for index in range(count):
             with closing(document[index]) as page:
                 with closing(page.get_textpage()) as text:
-                    native = text.get_text_range(0, min(text.count_chars(), 1600))
+                    total_chars = text.count_chars()
+                    native_full = text.get_text_range(0, min(total_chars, 8000)) if total_chars > 0 else ""
+                    native = native_full[:1600]
                 width, height = page.get_size()
                 if not 0 < width <= 14_400 or not 0 < height <= 14_400:
                     raise BulkArchiveError("invalid_pdf_page_dimensions")
@@ -261,7 +264,7 @@ def _stage_file(path, source, stage, category, key, title, limit):
                         incoming = _stage_bytes(stage, filename, buffer.getvalue(), limit)
             roles = _page_role(category, native, path.stem if count == 1 else None)
             pages.append(ArchivePage(incoming, "png", original, format, relative_name, index + 1,
-                                     count, category, key, title, roles))
+                                     count, category, key, title, roles, native_full.strip()))
     return pages
 
 
@@ -270,12 +273,20 @@ def _archive_object(library, connection, incoming, format, known):
         return known[incoming.sha256]
     suffix, media_type = FILE_TYPES[format]
     artifact_id = _sha(f"bulk-archive-object-v1\0{incoming.sha256}".encode())[:32]
-    relative = f"library-objects/archive/{incoming.sha256}{suffix}"
+    sha = incoming.sha256.lower()
+    sharded_rel = f"library-objects/{sha[:2]}/{sha[2:4]}/{sha}{suffix}"
+    legacy_rel = f"library-objects/archive/{sha}{suffix}"
+    current = connection.execute("SELECT * FROM artifacts WHERE artifact_id = %s", (artifact_id,)).fetchone()
+    if current is not None:
+        relative = current["path"] if current["path"] in {sharded_rel, legacy_rel} else sharded_rel
+    elif library.store.resolve(legacy_rel).exists():
+        relative = legacy_rel
+    else:
+        relative = sharded_rel
     reference = {"artifact_id": artifact_id, "path": relative, "sha256": incoming.sha256,
                  "size_bytes": incoming.size_bytes, "media_type": media_type}
     target = library.store.resolve(relative)
     target.parent.mkdir(parents=True, exist_ok=True)
-    current = connection.execute("SELECT * FROM artifacts WHERE artifact_id = %s", (artifact_id,)).fetchone()
     if current is None:
         if target.exists():
             library._checked_path(reference)
@@ -325,7 +336,8 @@ def _write_pages(library, connection, actor_id, pages):
                       "original": original, "source_relative_name": page.relative_name,
                       "source_page": page.position, "source_page_count": page.total,
                       "page_sha256": page.page.sha256,
-                      "role_basis": "native_page_heading_or_filename", "page_role": page.role}
+                      "role_basis": "native_page_heading_or_filename", "page_role": page.role,
+                      **({"native_text": page.native_text} if page.native_text else {})}
         material_id = uuid4().hex
         library._insert_material(connection, actor_id, material_id, 1, image["artifact_id"], material,
                                  page.page.filename, page.format, provenance)
@@ -445,7 +457,20 @@ def bulk_archive_ingest(library, actor_id, source_directory, report_directory, *
             reviewed = _update_overrides(connection, actor_id, overrides, bindings)
             applied = archive_overrides(connection, bindings)
             if created or reviewed:
-                sync_current_archive_embeddings(connection, library=library)
+                from .archive_entities import async_index_enabled, sync_entity_from_materials
+                from .archive_index import sync_scoped_archive_embeddings
+
+                touched = sorted({(page.category, page.group_key, None) for page in pages.values()})
+                for cat, gkey, mid in touched:
+                    sync_entity_from_materials(
+                        connection, category=cat, group_key=gkey, material_id=mid,
+                        actor_id=actor_id, store=library.store, reason="bulk_archive_ingest", enqueue_outbox=True,
+                    )
+                if not async_index_enabled():
+                    if reviewed:
+                        sync_current_archive_embeddings(connection, library=library)
+                    else:
+                        sync_scoped_archive_embeddings(connection, touched, library=library, mark_outbox_done=True)
                 library.db._audit(connection, "company.archive_batch_imported", actor_id=actor_id)
     index = package_index(groups, evidence, applied)
     counts = {"source_files": input_count, "scanned_groups": len(scanned), "unique_pages": len(pages),
