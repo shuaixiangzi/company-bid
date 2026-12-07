@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { Alert, Button, Checkbox, Empty, Input, Select, Space, Spin, Tabs, Tag } from 'ant-design-vue';
+import { Alert, Button, Checkbox, Empty, Input, Select, Space, Spin, Tabs, Tag, Tooltip } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   ArchiveSearchMatch,
@@ -35,12 +35,14 @@ const props = withDefaults(
     mode: 'pre_run' | 'post_run';
     canEdit: boolean;
     canApplyRepublish?: boolean;
+    supportsAiRevise?: boolean;
     republishing?: boolean;
     defaultExpanded?: boolean;
   }>(),
   {
     projectName: '',
     canApplyRepublish: false,
+    supportsAiRevise: false,
     republishing: false,
     defaultExpanded: false,
   },
@@ -48,7 +50,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   saved: [summary: { revision: number; personnelCount: number; performanceCount: number; paramCount: number }];
-  applyRepublish: [];
+  applyRepublish: [mode: 'fast' | 'ai_revise'];
 }>();
 
 const toast = useToast();
@@ -693,7 +695,11 @@ async function save(silent = false): Promise<boolean> {
   }
 }
 
-async function saveAndRepublish() {
+const preferAiRevise = computed(
+  () => props.supportsAiRevise && (assignedPersonnelCount.value > 0 || selectedPerfKeys.value.length > 0),
+);
+
+async function saveAndRepublish(mode: 'fast' | 'ai_revise' = 'fast') {
   if (isEmptySelection.value) {
     toast.info('请先至少选择 1 项人员、业绩或填写基础参数');
     return;
@@ -702,7 +708,7 @@ async function saveAndRepublish() {
     const ok = await save(true);
     if (!ok) return;
   }
-  emit('applyRepublish');
+  emit('applyRepublish', mode);
 }
 
 function filterStaffOption(input: string, option?: Record<string, unknown>) {
@@ -726,7 +732,7 @@ onMounted(loadConfirmation);
         <div>
           <div class="pcp-title-row">
             <h2 class="card-title" style="margin: 0">
-              {{ mode === 'pre_run' ? '3. 项目确认清单（可选 · 开跑前预填）' : '项目确认清单（人选 / 业绩 / 参数 · $0 重发）' }}
+              {{ mode === 'pre_run' ? '3. 项目确认清单（可选 · 开跑前预填）' : '项目确认清单（人选 / 业绩 / 参数 · 局部修订出稿）' }}
             </h2>
             <Tag :bordered="false" style="margin: 0; font-size: 11.5px">系统直选 + 助手采纳</Tag>
             <Tag v-if="isDirty" color="orange" :bordered="false" style="margin: 0; font-size: 11.5px">未保存</Tag>
@@ -773,7 +779,7 @@ onMounted(loadConfirmation);
             若你对拟派人选、业绩或包号已有数，可直接下方筛选（<strong>$0 秒选</strong>），或点右上角让档案助手帮你挑并一键采纳；开跑时将自动作为经办预选写入冻结清单。留空也可直接开始制作。
           </template>
           <template v-else>
-            可对照上方《待办与风险清单》在此确定人选、业绩与基础参数，点击<strong>「保存并应用到新版 Word（$0）」</strong>后，系统将在不调用 AI/OCR 的前提下自动挂载冻结原件、回填明确空槽并生成不可变子版本。
+            变更人员或业绩后，推荐使用<strong>「AI 精准修订并出稿」</strong>：复用现有草稿与已识别 OCR（免重跑招标 OCR），AI 仅核看变更人员的原图证号并联动修订复杂简历表、正文叙述与 P0/P1/P2 待办（常规约 US$ 0.02–0.06，单次上限 US$ 0.20）。若仅微调基础参数或简单汇总表，也可选<strong>「快速同步（$0）」</strong>。
           </template>
         </p>
 
@@ -1035,7 +1041,7 @@ onMounted(loadConfirmation);
               保存后发起「开始制作新版标书」将自动携带本次预选清单。
             </template>
             <template v-else>
-              应用重发会创建不可变子版本，保留当前父版本与所有费用记录（不调用 AI / OCR）。
+              均会创建不可变子版本，保留当前父版本与历史费用记录；AI 精准修订免重跑招标 OCR，单次预算上限 US$ 0.20。
             </template>
           </span>
           <Space :size="8" wrap>
@@ -1047,17 +1053,35 @@ onMounted(loadConfirmation);
             >
               {{ isDirty ? '保存清单' : '已保存' }}
             </Button>
-            <Button
-              v-if="mode === 'post_run' && canApplyRepublish"
-              type="primary"
-              :disabled="isEmptySelection || saving || republishing"
-              :loading="republishing"
-              data-testid="apply-confirmation-republish-btn"
-              @click="saveAndRepublish"
-            >
-              <template #icon><Icon name="refresh" :size="14" /></template>
-              保存并生成新版 Word（$0）
-            </Button>
+            <template v-if="mode === 'post_run' && canApplyRepublish">
+              <Tooltip title="不调用 AI/OCR，确定性原地替换汇总表、原件挂载块与空白参数槽（约 30～40 秒）">
+                <Button
+                  :type="preferAiRevise ? 'default' : 'primary'"
+                  :disabled="isEmptySelection || saving || republishing"
+                  :loading="republishing"
+                  data-testid="apply-confirmation-republish-btn"
+                  @click="saveAndRepublish('fast')"
+                >
+                  <template #icon><Icon name="refresh" :size="14" /></template>
+                  快速同步（$0）
+                </Button>
+              </Tooltip>
+              <Tooltip
+                v-if="supportsAiRevise"
+                title="复用现有草稿与招标 OCR，仅核看变更人员/业绩原图并精准修订受影响章节、复杂简历表、正文叙述与待办清单（常规约 US$ 0.02–0.06，上限 US$ 0.20）"
+              >
+                <Button
+                  :type="preferAiRevise ? 'primary' : 'default'"
+                  :disabled="isEmptySelection || saving || republishing"
+                  :loading="republishing"
+                  data-testid="apply-confirmation-ai-revise-btn"
+                  @click="saveAndRepublish('ai_revise')"
+                >
+                  <template #icon><Icon name="edit" :size="14" /></template>
+                  AI 精准修订并出稿（推荐）
+                </Button>
+              </Tooltip>
+            </template>
           </Space>
         </footer>
       </template>

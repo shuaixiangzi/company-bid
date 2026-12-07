@@ -521,16 +521,22 @@ export interface GuardrailWarningsSummary {
 }
 
 export interface ConfirmationAppliedSummary {
+  mode?: 'fast' | 'ai_revise';
   revision: number;
   personnel_count: number;
   performance_count: number;
   param_count: number;
   swapped_roles?: number;
+  added_roles?: number;
+  removed_roles?: number;
+  new_performances?: number;
+  affected_chapters?: string[];
+  unfrozen_groups?: string[];
   table_updates?: number;
   group_swaps?: number;
   text_updates?: number;
-  slot_fills: number;
-  mounted_groups: number;
+  slot_fills?: number;
+  mounted_groups?: number;
   skipped_unfrozen_groups?: string[];
   warning_count: number;
 }
@@ -538,7 +544,7 @@ export interface ConfirmationAppliedSummary {
 export interface SemiFinishedSummary {
   guardrail_status: 'passed' | 'passed_with_warnings' | 'passed_with_high_risk_warnings' | 'blocked' | 'pending';
   guardrail_warnings?: GuardrailWarningsSummary | null;
-  published_via?: 'strict' | 'degraded_fallback' | 'zero_cost_republish' | string;
+  published_via?: 'strict' | 'degraded_fallback' | 'zero_cost_republish' | 'ai_confirmation_revise' | string;
   republished_from_run_id?: string | null;
   confirmation_applied?: ConfirmationAppliedSummary | null;
   elapsed_seconds: number | null;

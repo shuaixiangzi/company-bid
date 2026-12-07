@@ -163,6 +163,13 @@ class Rerun(RunCommand):
 class RepublishRun(RunCommand):
     allow_degraded: bool = True
     apply_confirmation: bool = False
+    revision_mode: Literal["fast", "ai_revise"] = "fast"
+
+    @model_validator(mode="after")
+    def validate_revision_mode(self):
+        if self.revision_mode == "ai_revise" and not self.apply_confirmation:
+            raise ValueError("AI 精准修订需要启用 apply_confirmation。")
+        return self
 
 
 _ERRORS = {
@@ -700,7 +707,10 @@ def create_app(
                     "warnings": view["warnings"],
                 }
             return engine.stage_republish(
-                run_id, allow_degraded=body.allow_degraded, confirmation_snapshot=snapshot,
+                run_id,
+                allow_degraded=body.allow_degraded,
+                confirmation_snapshot=snapshot,
+                revision_mode=body.revision_mode,
             )
 
         return fork_command(request, project_id, run_id, body, key, actor, "republish", _stage)

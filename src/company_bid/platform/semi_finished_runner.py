@@ -29,7 +29,7 @@ from ..material_deepseek_ocr import PAGE_PRICE_CNY
 from ..provider import ProviderFailure
 from ..storage import _sync_directory, digest
 from .quotas import RunBudget, work_slot
-from .semi_finished_inputs import freeze_inputs, proof_groups, verified_cards, write_json_binding
+from .semi_finished_inputs import freeze_inputs, proof_groups, verified_cards, write_binding, write_json_binding
 from .semi_finished_process import run_process, wait_for_parent
 from .store import DOCX_MEDIA_TYPE
 from .tender_ocr import ocr_run_reserve
@@ -229,7 +229,8 @@ def _verify_sdk_configuration(ctx):
     return sdk
 
 
-def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline, *, credential=None, ocr_reserved=Decimal(0)):
+def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline, *,
+                credential=None, ocr_reserved=Decimal(0), prompt_path: Path | None = None):
     cost_ceiling = min(SDK_MAX_ESTIMATED_USD, budget.max_estimated_usd - ocr_reserved)
     if budget.max_model_calls < 1 or cost_ceiling <= 0:
         raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
@@ -247,13 +248,14 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     session_id = "platform-" + uuid4().hex
     sdk_output = work / "sdk"
     session = sdk_output / "sessions" / session_id
+    selected_prompt = prompt_path if prompt_path is not None else (harness / "business-semi-finished.zh.md")
     command = [sys.executable, "-B", "-m", __name__, "sdk", str(harness / "runner/run_sdk.py"),
                "--engine", str(sdk_output), "--node", sdk["node"], "--cli", sdk["cli"], "--key-env", _KEY_ENV,
                "--mcp-command", sys.executable, "--mcp-arg=-B", f"--mcp-arg={harness / 'server.py'}",
                "--mcp-arg=--manifest", f"--mcp-arg={manifest['path']}",
                "--mcp-arg=--output", f"--mcp-arg={output}", "--mcp-arg=--mode", "--mcp-arg=semi-finished",
                "--session-id", session_id, "--effort", "low", "--platform-budget", meter["path"],
-               "--prompt", str(harness / "business-semi-finished.zh.md")]
+               "--prompt", str(selected_prompt)]
     # The shared model slot prevents a separate platform model job from
     # bypassing configured concurrency while this bounded SDK turn runs.
     quota = getattr(ctx.executor.store, "quota", None)
@@ -652,7 +654,151 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
     if confirmation_applied is not None:
-        stats["confirmation_applied"] = confirmation_applied
+        stats["confirmation_applied"] = {**confirmation_applied, "mode": "fast"}
+    refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
+    return {"files": refs, "semi_finished_summary": stats}
+
+
+def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store, budget, guard, deadline: float, started: float) -> dict:
+    """Bounded surgical AI revision on an existing frozen ``draft.sqlite`` (zero tender OCR)."""
+    if backend != "deepseek":
+        return _run_republish(ctx, data, revise_cfg, backend, harness, store, guard, deadline, started)
+    from .semi_finished_progress import write_milestone
+    from .semi_finished_revise import prepare_ai_revision_workspace, rebuild_manifest_with_confirmation
+
+    parent_run_id = str(revise_cfg.get("parent_run_id") or "")
+    parent_work_id = str(revise_cfg.get("parent_work_id") or "")
+    allow_degraded = bool(revise_cfg.get("allow_degraded", True))
+    snapshot = revise_cfg.get("confirmation_snapshot")
+    if not _WORK_ID_RE.fullmatch(parent_work_id) or not isinstance(snapshot, dict):
+        raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
+    parent_work = store.root / "dsh" / parent_work_id
+    parent_db = parent_work / "draft" / "draft.sqlite"
+    parent_manifest = parent_work / "manifest.private.local.json"
+    if not (parent_db.is_file() and parent_manifest.is_file()):
+        raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
+    if budget.max_model_calls < 1 or budget.max_estimated_usd <= 0:
+        raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
+    _verify_sdk_configuration(ctx)
+    credential = _credential()
+    preview = _harness_module("preview")
+    try:
+        preview.preflight_wps()
+    except preview.PreviewError as exc:
+        write_milestone(store.root, ctx.run_id, stage=1, phase="failed",
+                        detail="WPS 刷域前置检查未通过，已停止精准修订。",
+                        refresh_error_reason=exc.refresh_error_reason)
+        raise RefreshFailure("SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED", exc.refresh_error_reason) from exc
+    guard()
+    package_index_class()
+    work = _work_directory(ctx)
+    work_id = work.name
+    output = work / "draft"
+    output.mkdir(parents=True, exist_ok=True)
+    env = _environment(harness)
+    host_published_version = None
+    published_via = "ai_confirmation_revise"
+    try:
+        _copy_sqlite_readonly(parent_db, output / "draft.sqlite")
+        parent_manifest_obj = json.loads(parent_manifest.read_bytes().decode("utf-8-sig"))
+        title = (str(revise_cfg.get("project_title") or "").strip()
+                 or str((data.get("project") or {}).get("name") or "").strip()
+                 or str((parent_manifest_obj.get("project") or {}).get("name") or "").strip()
+                 or "投标文件")
+        prompt_text, revise_meta = prepare_ai_revision_workspace(
+            output / "draft.sqlite", parent_manifest_obj, snapshot, project_title=title,
+        )
+        prompt_binding = write_binding(work, "revision-prompt.private.md", prompt_text.encode("utf-8"))
+        manifest, child_manifest_obj = rebuild_manifest_with_confirmation(work, parent_manifest_obj, snapshot)
+        affected_cnt = len(revise_meta.get("affected_chapters") or [])
+        write_milestone(
+            store.root, ctx.run_id, stage=3, work_id=work_id, phase="sdk_running",
+            detail=(
+                f"正在复用历史草稿执行 AI 精准修订（免重跑招标 OCR，重点核验变更人员原图与 {affected_cnt} 个受影响章节，"
+                f"预算上限 US$ {budget.max_estimated_usd}）…"
+            ),
+            record_event=True,
+        )
+        guard()
+        sdk_deadline = min(deadline, time.monotonic() + budget.max_execution_seconds)
+
+        def sdk_guard():
+            guard(sdk_deadline)
+
+        try:
+            money = _sdk_runner(
+                ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
+                credential=credential, ocr_reserved=Decimal(0), prompt_path=Path(prompt_binding["path"]),
+            )
+        except _PublishLimitSettled as exc:
+            write_milestone(
+                store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
+                detail="精准修订自动发稿已达上限，正在检查是否可无红线带警示保底出稿…",
+                record_event=True,
+            )
+            fallback = _try_host_publish(
+                ctx, harness, manifest["path"], output, title, env, work, guard, deadline,
+                allow_degraded=allow_degraded,
+            )
+            if not fallback or not fallback.get("version"):
+                fail_status, fail_reason = _read_host_publish_failure(output)
+                if fail_status == "hard_blocked":
+                    write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                                    detail="精准修订已达上限，仍存在红线阻断项未能自动消解。",
+                                    publish_failure_reason="hard_blocked", record_event=True)
+                elif fail_status == "render_error":
+                    write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                                    detail=f"精准修订草稿无红线阻断，但渲染失败：{fail_reason}。",
+                                    publish_failure_reason=fail_reason, record_event=True)
+                else:
+                    write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                                    detail="精准修订发稿未成功，可查看日志或尝试基于现有草稿免费重发。",
+                                    publish_failure_reason="failed", record_event=True)
+                raise
+            money = exc.summary
+            host_published_version = fallback["version"]
+            if fallback.get("guardrail_mode") == "degraded_with_warnings":
+                published_via = "degraded_fallback"
+
+        write_milestone(
+            store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
+            detail="AI 精准修订与发稿核验已完成，正在刷新 Word 目录与页码…",
+            record_event=True,
+        )
+        version, docs, delivery = _official_release(
+            output, manifest["sha256"], backend=backend,
+            host_published_version=host_published_version,
+            allow_degraded=host_published_version is not None and allow_degraded,
+        )
+        guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
+    except RefreshFailure as exc:
+        write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
+                        detail="WPS 刷域未通过，未发布 Word 文件。", refresh_error_reason=exc.reason)
+        raise
+    except ProviderFailure:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        raise ProviderFailure("SEMI_FINISHED_INPUT_OR_RELEASE_INVALID") from None
+    guard()
+    done_detail = ("AI 精准修订已完成并通过发稿校验（已保留未变动章节与历史版本）。"
+                   if guardrail_status == "passed"
+                   else "AI 精准修订已带警示保底出稿，请优先核对《待办与风险清单》顶部提示。")
+    write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed", detail=done_detail)
+    stats = {
+        "backend": backend, "version": version, "guardrail_status": guardrail_status,
+        "bid_delivery": delivery, "published_via": published_via,
+        "republished_from_run_id": parent_run_id,
+        "confirmation_applied": {**revise_meta, "mode": "ai_revise"},
+        "ocr_calls": 0, "ocr_reserved_upper_usd": "0", "ocr_page_fee_estimate_cny": "0",
+        "claim_review_calls": 0,
+        "unread_supplement_count": len(child_manifest_obj.get("unread_supplements") or []),
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "priority_counts": priority_counts(docs["issues_docx"]),
+        **{key: money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
+                                       "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")},
+    }
+    if guardrail_warnings is not None:
+        stats["guardrail_warnings"] = guardrail_warnings
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 
@@ -682,6 +828,8 @@ def run_semi_finished(ctx, data) -> dict:
 
     guard()
     harness = harness_dir()
+    if revise_cfg := config.get("semi_finished_revise"):
+        return _run_revise(ctx, data, revise_cfg, backend, harness, store, budget, guard, deadline, started)
     if republish_cfg := config.get("semi_finished_republish"):
         return _run_republish(ctx, data, republish_cfg, backend, harness, store, guard, deadline, started)
     from .semi_finished_progress import write_milestone

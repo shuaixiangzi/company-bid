@@ -547,18 +547,26 @@ class Engine:
         *,
         allow_degraded: bool = True,
         confirmation_snapshot: dict | None = None,
+        revision_mode: str = "fast",
     ) -> StagedRun:
-        """Stage a zero-budget child run that re-verifies and publishes a saved semi-finished draft."""
+        """Stage a child run from a saved semi-finished draft (zero-cost sync or bounded AI revision)."""
         from .quotas import RunBudget
-        from .semi_finished_runner import locate_republishable_draft
+        from .semi_finished_revise import (
+            REVISE_MAX_ESTIMATED_USD,
+            REVISE_MAX_EXECUTION_SECONDS,
+            REVISE_MAX_MODEL_CALLS,
+        )
+        from .semi_finished_runner import locate_republishable_draft, sdk_configuration
 
+        if revision_mode not in {"fast", "ai_revise"}:
+            raise Conflict("不支持的修订模式。")
         store = StagingStore(self.store.root, self.db, parent_run_id=parent_run_id)
         parent = store.read_state(parent_run_id)
         config = dict(parent.get("execution_config") or {})
         if config.get("pipeline") != "semi_finished_agent":
-            raise Conflict("仅半成品写标任务支持基于草稿零费用重发。")
+            raise Conflict("仅半成品写标任务支持基于草稿重发或修订。")
         if parent.get("status") not in {"failed", "succeeded"}:
-            raise Conflict("请等待当前任务结束后再基于草稿重发。")
+            raise Conflict("请等待当前任务结束后再基于草稿重发或修订。")
         draft_info = locate_republishable_draft(self.store.root, parent)
         if draft_info is None:
             raise Conflict("未找到可恢复的历史草稿（draft.sqlite），无法重发。")
@@ -568,23 +576,51 @@ class Engine:
         initial = store.read_json(initial_ref)
         if digest(initial) != parent.get("initial_input_hash"):
             raise Conflict("历史任务初始输入校验不一致，无法重发。")
-        base_budget = RunBudget.from_dict(config["platform_budget"]) if "platform_budget" in config else RunBudget()
-        zero_budget = replace(base_budget, max_model_calls=0, max_ocr_pages=0, max_estimated_usd=Decimal("0"))
-        child_config = {
-            **config,
-            "platform_budget": zero_budget.as_dict(),
-            "semi_finished_republish": {
-                "parent_run_id": parent_run_id,
-                "parent_work_id": draft_info["work_id"],
-                "allow_degraded": bool(allow_degraded),
-                **({"project_title": draft_info["project_title"]} if draft_info.get("project_title") else {}),
-                **({"confirmation_snapshot": confirmation_snapshot} if confirmation_snapshot is not None else {}),
-            },
+
+        config.pop("semi_finished_republish", None)
+        config.pop("semi_finished_revise", None)
+        parent_backend = config.get("platform_model_backend", "offline")
+        use_ai_revise = (
+            revision_mode == "ai_revise"
+            and confirmation_snapshot is not None
+            and parent_backend == "deepseek"
+        )
+        common_payload = {
+            "parent_run_id": parent_run_id,
+            "parent_work_id": draft_info["work_id"],
+            "allow_degraded": bool(allow_degraded),
+            **({"project_title": draft_info["project_title"]} if draft_info.get("project_title") else {}),
+            **({"confirmation_snapshot": confirmation_snapshot} if confirmation_snapshot is not None else {}),
         }
+        if use_ai_revise:
+            env_budget = RunBudget.from_environment()
+            revise_budget = replace(
+                env_budget,
+                max_model_calls=min(env_budget.max_model_calls, REVISE_MAX_MODEL_CALLS),
+                max_ocr_pages=0,
+                max_estimated_usd=min(env_budget.max_estimated_usd, Decimal(REVISE_MAX_ESTIMATED_USD)),
+                max_execution_seconds=min(env_budget.max_execution_seconds, REVISE_MAX_EXECUTION_SECONDS),
+            )
+            child_config = {
+                **config,
+                "platform_budget": revise_budget.as_dict(),
+                "semi_finished_sdk": config.get("semi_finished_sdk") or sdk_configuration(),
+                "semi_finished_revise": common_payload,
+            }
+            fork_reason = "semi_finished_revise"
+        else:
+            base_budget = RunBudget.from_dict(config["platform_budget"]) if "platform_budget" in config else RunBudget()
+            zero_budget = replace(base_budget, max_model_calls=0, max_ocr_pages=0, max_estimated_usd=Decimal("0"))
+            child_config = {
+                **config,
+                "platform_budget": zero_budget.as_dict(),
+                "semi_finished_republish": common_payload,
+            }
+            fork_reason = "semi_finished_republish"
         run_id = self._executor(store, child_config).create_run(initial)
         child = store.read_state(run_id)
         child.update(parent_run_id=parent_run_id, fork_from_node="SEMI_FINISHED",
-                     fork_reason="semi_finished_republish")
+                     fork_reason=fork_reason)
         store.write_state(child)
         return store.publish(run_id)
 

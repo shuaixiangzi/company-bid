@@ -565,6 +565,7 @@ export const api = {
     idempotencyKey: string,
     allowDegraded = true,
     applyConfirmation = false,
+    revisionMode: 'fast' | 'ai_revise' = 'fast',
   ): Promise<RunSummary> {
     return request<RunSummary>(`/projects/${projectId}/runs/${runId}/republish`, {
       method: 'POST',
@@ -573,6 +574,7 @@ export const api = {
         expected_revision: expectedRevision,
         allow_degraded: allowDegraded,
         ...(applyConfirmation ? { apply_confirmation: true } : {}),
+        ...(applyConfirmation && revisionMode === 'ai_revise' ? { revision_mode: 'ai_revise' } : {}),
       }),
     });
   },

@@ -640,7 +640,7 @@ async function handleResume() {
 
 const latestConfirmationRev = ref(0);
 
-async function handleRepublish(applyConfirmation = false) {
+async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' | 'ai_revise' = 'fast') {
   const allowed = applyConfirmation
     ? Boolean(isOwner.value && isSemiFinished.value && run.value?.semi_finished_republish_available && ['failed', 'succeeded'].includes(run.value?.status || ''))
     : canRepublishDraft.value;
@@ -648,28 +648,38 @@ async function handleRepublish(applyConfirmation = false) {
   const rev = run.value.revision;
   const pid = projectId.value;
   const rid = runId.value;
-  const key = republishKeys.forPayload(applyConfirmation ? 'republish_confirm' : 'republish', {
-    runId: rid,
-    rev,
-    allowDegraded: true,
-    applyConfirmation,
-    ...(applyConfirmation ? { confirmationRev: latestConfirmationRev.value } : {}),
-  });
+  const isAiRevise = applyConfirmation && revisionMode === 'ai_revise';
+  const key = republishKeys.forPayload(
+    isAiRevise ? 'republish_ai_revise' : applyConfirmation ? 'republish_confirm' : 'republish',
+    {
+      runId: rid,
+      rev,
+      allowDegraded: true,
+      applyConfirmation,
+      ...(applyConfirmation ? { revisionMode, confirmationRev: latestConfirmationRev.value } : {}),
+    },
+  );
   republishing.value = true;
   try {
-    const child = await api.republishRun(pid, rid, rev, key, true, applyConfirmation);
+    const child = await api.republishRun(pid, rid, rev, key, true, applyConfirmation, revisionMode);
     republishKeys.reset();
     toast.success(
-      applyConfirmation ? '已创建应用清单的重发任务（$0）' : '已创建零费用重发任务',
-      applyConfirmation
-        ? '正在挂载选定人员/业绩原件、回填基础参数并重新刷新目录，不调用 AI/OCR。'
-        : '复用已保存草稿重新核验排版并刷新目录，不调用 AI/OCR（$0）。',
+      isAiRevise
+        ? '已创建 AI 精准修订任务'
+        : applyConfirmation
+          ? '已创建快速同步重发任务（$0）'
+          : '已创建零费用重发任务',
+      isAiRevise
+        ? '复用现有草稿与招标 OCR，仅核看变更原图并精准修订受影响章节与待办清单（单次上限 US$ 0.20）。'
+        : applyConfirmation
+          ? '正在原地替换选定人员/业绩、回填基础参数并重新刷新目录，不调用 AI/OCR。'
+          : '复用已保存草稿重新核验排版并刷新目录，不调用 AI/OCR（$0）。',
     );
     if (projectId.value === pid && runId.value === rid) {
       await router.push(`/projects/${pid}/runs/${child.run_id}`);
     }
   } catch (err) {
-    toast.error('免费重发失败', err instanceof ApiError ? err.message : '请刷新重试。');
+    toast.error(isAiRevise ? '发起 AI 精准修订失败' : '免费重发失败', err instanceof ApiError ? err.message : '请刷新重试。');
   } finally {
     republishing.value = false;
   }
@@ -1417,22 +1427,36 @@ onBeforeUnmount(stopPolling);
             <span v-if="semiFinishedSummary?.published_via === 'zero_cost_republish'" class="badge badge-muted">
               历史草稿零费用重发（$0）
             </span>
+            <span v-else-if="semiFinishedSummary?.published_via === 'ai_confirmation_revise'" class="badge badge-brand">
+              AI 精准修订出稿（0 OCR）
+            </span>
             <span v-if="semiFinishedSummary?.confirmation_applied" class="badge badge-info">
               已应用确认清单 v{{ semiFinishedSummary.confirmation_applied.revision }}（{{
-                [
-                  semiFinishedSummary.confirmation_applied.swapped_roles
-                    ? `原地替换 ${semiFinishedSummary.confirmation_applied.swapped_roles} 岗`
-                    : '',
-                  semiFinishedSummary.confirmation_applied.group_swaps
-                    ? `替换原件 ${semiFinishedSummary.confirmation_applied.group_swaps} 套`
-                    : '',
-                  semiFinishedSummary.confirmation_applied.mounted_groups
-                    ? `补充挂载 ${semiFinishedSummary.confirmation_applied.mounted_groups} 套`
-                    : '',
-                  semiFinishedSummary.confirmation_applied.slot_fills
-                    ? `回填 ${semiFinishedSummary.confirmation_applied.slot_fills} 处`
-                    : '',
-                ].filter(Boolean).join(' · ') || '已同步核对'
+                (semiFinishedSummary.confirmation_applied.mode === 'ai_revise'
+                  ? [
+                      'AI 核图修订',
+                      semiFinishedSummary.confirmation_applied.swapped_roles
+                        ? `换岗 ${semiFinishedSummary.confirmation_applied.swapped_roles} 项`
+                        : '',
+                      semiFinishedSummary.confirmation_applied.affected_chapters?.length
+                        ? `核修 ${semiFinishedSummary.confirmation_applied.affected_chapters.length} 章`
+                        : '',
+                    ]
+                  : [
+                      semiFinishedSummary.confirmation_applied.swapped_roles
+                        ? `原地替换 ${semiFinishedSummary.confirmation_applied.swapped_roles} 岗`
+                        : '',
+                      semiFinishedSummary.confirmation_applied.group_swaps
+                        ? `替换原件 ${semiFinishedSummary.confirmation_applied.group_swaps} 套`
+                        : '',
+                      semiFinishedSummary.confirmation_applied.mounted_groups
+                        ? `补充挂载 ${semiFinishedSummary.confirmation_applied.mounted_groups} 套`
+                        : '',
+                      semiFinishedSummary.confirmation_applied.slot_fills
+                        ? `回填 ${semiFinishedSummary.confirmation_applied.slot_fills} 处`
+                        : '',
+                    ]
+                ).filter(Boolean).join(' · ') || '已同步核对'
               }}）
             </span>
             <span v-if="run.backend" class="mono" style="font-size: 12px; color: var(--hero-muted)">
@@ -1540,9 +1564,10 @@ onBeforeUnmount(stopPolling);
           mode="post_run"
           :can-edit="isOwner"
           :can-apply-republish="Boolean(isOwner && run.semi_finished_republish_available)"
+          :supports-ai-revise="run.backend === 'deepseek'"
           :republishing="republishing"
           @saved="(s) => { latestConfirmationRev = s.revision; }"
-          @apply-republish="handleRepublish(true)"
+          @apply-republish="(m) => handleRepublish(true, m)"
         />
 
         <!-- Legacy N0-N6 3-Doc Deliverables Card -->
