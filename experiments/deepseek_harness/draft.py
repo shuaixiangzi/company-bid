@@ -62,7 +62,7 @@ GRAMMAR = (
     "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；按 bid_tender_docx 的 fillable_slots 零基坐标填槽，禁止覆盖固定文字和改动几何。"
     "显式 min_row_height_cm 可覆盖 table/source_table 的最小行高。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
-    "table/source_table 可用布尔 landscape=true 切换至 A4 横向页，适合原件横表或内容较宽的表。"
+    "table/source_table 可用布尔 landscape=true/false 控制 A4 横向页（≥7 列且内容拥挤的多列宽表默认自动切 A4 横向页，表后自动恢复竖向）。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
     "issued_form 用 source_id 复制内嵌 Word 原生段表，保留 PAGE/NUMPAGES/PAGEREF/TOC 域；"
     "其余域保留实际显示文字，模板键和空域转为红黄待办；可选 replacements 按域名或按文档顺序从 1 开始的待办域序号写入已核事实。"
@@ -429,7 +429,7 @@ def _is_orphan_duplicate_heading(role, chapters, ch_index, blocks, block_index):
     return bool(stem) and stem == _heading_stem(next_first.get("text"))
 
 
-def _table(d,block,style):
+def _table(d,block,style,*,force_landscape=None):
     source_table = block["type"] == "source_table"
     options = block
     if source_table:
@@ -467,7 +467,7 @@ def _table(d,block,style):
     widths = options.get("widths") or (_wide_table_weights(rows) if wide and not source_table else [1] * n)
     if len(widths)!=n or not all(isinstance(x,(int,float)) and x>0 for x in widths):
         raise ValueError("列宽数量或数值无效")
-    landscape = _landscape_table(block)
+    landscape = _landscape_table(block) if force_landscape is None else bool(force_landscape)
     table_options = {"table_pt": 9} if wide else {}
     if landscape:
         table_options["body_line_spacing"] = 1.0
@@ -1000,10 +1000,65 @@ def rendered_form_paragraph_texts(block, *, docx_bytes, native=None):
     return list(_rendered_paragraphs(body))
 
 
+def _scale_docx_table_to_section(tbl_elem, section):
+    """Proportionally expand a portrait-width copied DOCX table to fill an A4 landscape section."""
+    if section.orientation != WD_ORIENT.LANDSCAPE:
+        return
+    usable_twips = int(round((section.page_width.pt - section.left_margin.pt - section.right_margin.pt) * 20))
+    if usable_twips <= 0:
+        return
+    grid = tbl_elem.find(qn("w:tblGrid"))
+    if grid is None:
+        return
+    grid_cols = grid.findall(qn("w:gridCol"))
+    raw_widths = [int(col.get(qn("w:w"))) for col in grid_cols if (col.get(qn("w:w")) or "").isdigit()]
+    if len(raw_widths) != len(grid_cols) or not raw_widths:
+        return
+    total_raw = sum(raw_widths)
+    if total_raw <= 0 or total_raw >= usable_twips * 0.85:
+        return
+    scale = usable_twips / total_raw
+    scaled = [max(240, int(round(w * scale))) for w in raw_widths]
+    diff = usable_twips - sum(scaled)
+    if diff != 0:
+        scaled[-1] = max(240, scaled[-1] + diff)
+    for col, new_w in zip(grid_cols, scaled):
+        col.set(qn("w:w"), str(new_w))
+    tbl_pr = tbl_elem.find(qn("w:tblPr"))
+    if tbl_pr is not None:
+        tbl_w = tbl_pr.find(qn("w:tblW"))
+        if tbl_w is not None and tbl_w.get(qn("w:type")) != "pct":
+            tbl_w.set(qn("w:w"), str(usable_twips))
+            tbl_w.set(qn("w:type"), "dxa")
+    for tr in tbl_elem.findall(qn("w:tr")):
+        tr_pr = tr.find(qn("w:trPr"))
+        cursor = 0
+        if tr_pr is not None:
+            gb = tr_pr.find(qn("w:gridBefore"))
+            if gb is not None and (gb.get(qn("w:val")) or "").isdigit():
+                cursor = int(gb.get(qn("w:val")))
+        for tc in tr.findall(qn("w:tc")):
+            tc_pr = tc.find(qn("w:tcPr"))
+            span = 1
+            if tc_pr is not None:
+                gs = tc_pr.find(qn("w:gridSpan"))
+                if gs is not None and (gs.get(qn("w:val")) or "").isdigit():
+                    span = max(1, int(gs.get(qn("w:val"))))
+            if cursor + span <= len(scaled):
+                cell_w = sum(scaled[cursor:cursor + span])
+                if tc_pr is not None:
+                    tc_w = tc_pr.find(qn("w:tcW"))
+                    if tc_w is not None and tc_w.get(qn("w:type")) != "pct":
+                        tc_w.set(qn("w:w"), str(cell_w))
+                        tc_w.set(qn("w:type"), "dxa")
+            cursor += span
+
+
 def _copy_docx_table(document, block, original, native):
     copy = _prepared_docx_table(block, original, native)
     _copy_form_styles(document, original, copy)
     _keep_form_table_line_height(document, original)
+    _scale_docx_table_to_section(copy, document.sections[-1])
     end = document.element.body.sectPr
     if (previous := end.getprevious()) is not None and previous.tag == copy.tag:
         end.addprevious(_form_table_separator())
@@ -1039,7 +1094,7 @@ def _keep_form_table_line_height(document, source):
             successor.addprevious(deepcopy(original))
 
 
-def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form=None,native_form=None):
+def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form=None,native_form=None,force_landscape=None):
     kind=b["type"]
     if kind == "source_table" and "block" in b:
         _check_block(b)
@@ -1047,7 +1102,7 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form
         native = native_form if native_form is not None else _docx_table_block(b["source_id"], b["block"])
         return _copy_docx_table(d, b, original, native)
     if kind in TABLE_BLOCKS:
-        return _table(d,b,style)
+        return _table(d,b,style,force_landscape=force_landscape)
     if kind=="evidence":
         return _picture(d,b["evidence_id"],b.get("caption",""),page_break_before=evidence_page_break,
                         max_height_cm=20.5 if evidence_page_break else 18.5)
@@ -1172,6 +1227,42 @@ def _cover_text(paragraph, block, style, layout):
         _font(run, name=style.font_family, size=size, bold=True if bold else None)
 
 
+_AUTO_LANDSCAPE_MIN_COLS = 7
+_AUTO_LANDSCAPE_MIN_CJK_WIDTH = 55.0
+_AUTO_LANDSCAPE_COL_CAP = 16.0
+
+
+def _cjk_cell_width(text) -> float:
+    visible = REF.sub(lambda match: match["label"] or "999", str(text or ""))
+    return max(
+        (sum(1.0 if unicodedata.east_asian_width(ch) in {"W", "F"} else 0.55 for ch in line.strip())
+         for line in visible.splitlines()),
+        default=0.0,
+    )
+
+
+def _rows_want_auto_landscape(rows) -> bool:
+    """Return True for genuinely crowded >=7-column multi-column list tables (never merged KV forms or sparse tables)."""
+    if not isinstance(rows, list) or len(rows) < 2 or not isinstance(rows[0], list):
+        return False
+    ncols = len(rows[0])
+    if ncols < _AUTO_LANDSCAPE_MIN_COLS:
+        return False
+    # Reject key-value forms built on merged grid columns (e.g. 公司基本情况表 with 2-4 visible cells per header row)
+    header_density = max(
+        (sum(1 for cell in row if str(cell or "").strip()) for row in rows[:2] if isinstance(row, list)),
+        default=0,
+    )
+    if header_density < _AUTO_LANDSCAPE_MIN_COLS:
+        return False
+    col_max = [
+        max((_cjk_cell_width(row[c]) for row in rows if isinstance(row, list) and c < len(row)), default=0.0)
+        for c in range(ncols)
+    ]
+    capped_sum = sum(min(w, _AUTO_LANDSCAPE_COL_CAP) for w in col_max)
+    return capped_sum >= _AUTO_LANDSCAPE_MIN_CJK_WIDTH
+
+
 def _landscape_table(block):
     return block["type"] in TABLE_BLOCKS and block.get("landscape") is True
 
@@ -1181,22 +1272,34 @@ def _short_table_note(block):
             and 0 < len(block["text"]) <= 260 and not REF.search(block["text"]))
 
 
-def _block_wants_landscape(blocks, index):
+def _block_wants_landscape(blocks, index, *, is_landscape=_landscape_table):
     block = blocks[index]
     kind = block["type"]
     if kind in TABLE_BLOCKS:
-        return _landscape_table(block)
+        return is_landscape(block)
     if kind == "heading":
         next_index = index + 1
         while next_index < len(blocks) and blocks[next_index]["type"] == "heading":
             next_index += 1
         if next_index < len(blocks) and _short_table_note(blocks[next_index]):
             next_index += 1
-        return next_index < len(blocks) and _landscape_table(blocks[next_index])
+        return next_index < len(blocks) and is_landscape(blocks[next_index])
     if kind == "p" and index > 0 and _short_table_note(block):
         previous = blocks[index - 1]
-        return _landscape_table(previous) or (previous["type"] == "heading" and index + 1 < len(blocks)
-                                              and _landscape_table(blocks[index + 1]))
+        if is_landscape(previous):
+            return True
+        if previous["type"] == "heading" and index + 1 < len(blocks) and is_landscape(blocks[index + 1]):
+            return True
+        # Pull a short table title/caption after a break or intro paragraph onto the landscape table page
+        if (previous["type"] == "break" and index + 1 < len(blocks) and is_landscape(blocks[index + 1])):
+            return True
+        if (previous["type"] == "p" and len(block["text"]) <= 80
+                and index + 1 < len(blocks) and is_landscape(blocks[index + 1])):
+            return True
+        # Bridge two consecutive short notes/captions between two back-to-back landscape tables
+        if (_short_table_note(previous) and index >= 2 and is_landscape(blocks[index - 2])
+                and index + 1 < len(blocks) and is_landscape(blocks[index + 1])):
+            return True
     return False
 
 
@@ -1349,11 +1452,57 @@ def _render(role,chapters,target,title,names=None):
             and blocks[0]["type"] != "break" and not blocks[0].get("page_break_before")
             and (previous_review_index or _is_top_level_chapter_heading(blocks[0]))
         )
+        def _load_pdf_table_rows(block):
+            try:
+                import knowledge
+                locator = {"source_id": block["source_id"]} if "source_id" in block else {}
+                native_pdf = knowledge.tender_table(block["page"], block["table"], **locator)
+            except Exception:
+                return None
+            rows = deepcopy(native_pdf["rows"])
+            for r_i, c_i, text in block.get("fills", []):
+                if 0 <= r_i < len(rows) and 0 <= c_i < len(rows[r_i]):
+                    rows[r_i][c_i] = text
+            return rows
+
+        effective_landscape_cache = {}
+
+        def _effective_landscape(blk):
+            if blk["type"] not in TABLE_BLOCKS:
+                return False
+            if "landscape" in blk:
+                return blk["landscape"] is True
+            bid_id = id(blk)
+            if bid_id in effective_landscape_cache:
+                return effective_landscape_cache[bid_id]
+            result = False
+            if blk["type"] == "table":
+                result = _rows_want_auto_landscape(blk.get("rows"))
+            elif "block" in blk:
+                try:
+                    _orig, nat = _load_word_form(blk)
+                except Exception:
+                    nat = None
+                if nat is not None and nat.get("rows"):
+                    rows = deepcopy(nat["rows"])
+                    for r_i, c_i, text in blk.get("fills", []):
+                        if 0 <= r_i < len(rows) and 0 <= c_i < len(rows[r_i]):
+                            rows[r_i][c_i] = text
+                    result = _rows_want_auto_landscape(rows)
+            else:
+                rows = _load_pdf_table_rows(blk)
+                if rows is not None:
+                    result = _rows_want_auto_landscape(rows)
+            effective_landscape_cache[bid_id] = result
+            return result
+
         # Apply portrait A4 wide-table margins to the entire chapter instead of splitting
         # before/after each embedded source_table, and never leak US Letter into an A4 bid.
         chapter_portrait_geometry = None
         for candidate in blocks:
             if not _uses_word_geometry(candidate):
+                continue
+            if candidate["type"] == "source_table" and _effective_landscape(candidate):
                 continue
             cand_orig, cand_nat = _load_word_form(candidate)
             cand_sec = _word_source_section(cand_orig, cand_nat)
@@ -1408,7 +1557,7 @@ def _render(role,chapters,target,title,names=None):
                 grid = source_grid
                 desired_layout = (desired_geometry, tuple(sorted(grid.attrib.items())) if grid is not None else None)
                 wants_landscape = True
-            elif _block_wants_landscape(blocks, i):
+            elif _block_wants_landscape(blocks, i, is_landscape=_effective_landscape):
                 desired_geometry = None
                 grid = default_grid
                 desired_layout = None
@@ -1455,7 +1604,8 @@ def _render(role,chapters,target,title,names=None):
                 d.add_page_break()
             p=_block(d,render_block,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
                      original_form=original if form_role == "self" else None,
-                     native_form=native if form_role == "self" else None)
+                     native_form=native if form_role == "self" else None,
+                     force_landscape=wants_landscape if kind in TABLE_BLOCKS else None)
             previous_break = p if kind == "break" else None
             previous_was_evidence = evidence
             if kind in {"heading", "p"} and form_role == "intro":
@@ -1464,7 +1614,7 @@ def _render(role,chapters,target,title,names=None):
             elif kind == "p" and form_role == "trailing" and wants_landscape:
                 p.paragraph_format.keep_together = True
             elif kind in {"heading", "p"} and wants_landscape:
-                if kind == "p" and i > 0 and _landscape_table(blocks[i - 1]):
+                if kind == "p" and i > 0 and _effective_landscape(blocks[i - 1]):
                     p.paragraph_format.keep_together = True
                 else:
                     p.paragraph_format.keep_with_next = True
