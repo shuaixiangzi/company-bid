@@ -16,6 +16,8 @@ SOFT_HIGH_RISK_RULES = frozenset({
     "native_response_form_replaced",
     "missing_issued_form_signature",
     "missing_official_xlsx_commercial_term",
+    "prescribed_response_order",
+    "prescribed_response_number_mismatch",
 })
 SOFT_WARNING_RULES = frozenset({
     "missing_evaluation_index_table",
@@ -32,6 +34,7 @@ SOFT_WARNING_RULES = frozenset({
     "unread_ocr_page_missing_in_checklist",
     "checklist_bloated",
     "empty_checklist",
+    "continuation_chapter_h1",
 })
 
 
@@ -2485,6 +2488,697 @@ def _check_mandatory_fixed_amounts(docs: dict, loaded_knowledge, findings: list[
             })
 
 
+_CN_NUM_MAP = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CONTINUATION_H1_RE = re.compile(
+    r"[（(]\s*续(?:[一二三四五六七八九十百\d]+)?\s*[）)]|[\s—–\-:：]续[一二三四五六七八九十百\d]*$"
+)
+_PREAMBLE_H1_RE = re.compile(
+    r"^(?:目录|投标文件目录|响应文件目录|报价文件目录|(?:评审|评标|评分)(?:索引|导航|对照))"
+)
+_SUB_ITEM_H1_RE = re.compile(r"^(?:\d+\.\d+(?:\.\d+)*\b|\([0-9一二三四五六七八九十百]+\))")
+_NON_FORMAT_CHAPTER_KW = (
+    "合同条款", "合同协议", "合同格式", "评标办法", "评审办法",
+    "技术标准", "招标人要求", "采购人要求", "工程量清单",
+    "投标人须知", "响应人须知", "招标公告", "采购公告",
+)
+_NOISE_PRESCRIBED_TITLE_RE = re.compile(
+    r"^(?:目录|投标文件目录|响应文件目录|报价文件目录|(?:评审|评标|评分)(?:索引|导航)|"
+    r"封面|总则|说明|注|附件\d*)$|"
+    r"(?:响应文件|投标文件|报价文件)的?(?:组成|编制|封面格式|密封|递交)"
+)
+_CLAUSE_SENTENCE_RE = re.compile(
+    r"应当|不得|必须|严禁|我方|我公司|本公司|本人|采购文件如有|招标文件如有|"
+    r"本页无正文|未被列入|在[“\"「]|按照.*规定|参加.*活动|具有良好的|具有履行|"
+    r"有依法缴纳|不存在同其他|与(?:采购人|招标人)不存在|没有重大|承诺提供"
+)
+_PACKAGE_WRAPPER_TITLES = frozenset({"价格文件", "商务文件", "技术文件", "资格文件", "商务部分", "技术部分", "价格部分"})
+_EXPLICIT_FORMAT_HINT_RE = re.compile(r"\((?:(?:响应|投标|报价|应答)文件)?格式\s*([0-9]+|[一二三四五六七八九十]+)\)")
+_BID_LEADING_NUM_RE = re.compile(
+    r"^(?:第\s*([0-9]+|[一二三四五六七八九十百]+)\s*(?:章|部分|篇)\s*|"
+    r"([一二三四五六七八九十百]+)\s*[、.．]\s*|"
+    r"([0-9]{1,2})\s*(?:[.．、]\s*(?![0-9])|\s+))"
+)
+_TOC_DOT_LEADER_RE = re.compile(r"(?:\.{4,}|…{2,}|\t\s*\d+\s*$)")
+_PAGE_NOISE_LINE_RE = re.compile(r"^(?:[-—–\s]*\d{1,4}[-—–\s]*|第\s*\d+\s*页|[<>|·•]+)$")
+
+
+def _parse_cn_or_arabic_num(token: str) -> int | None:
+    raw = str(token or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        val = int(raw)
+        return val if 1 <= val <= 99 else None
+    if raw in _CN_NUM_MAP and _CN_NUM_MAP[raw] > 0:
+        return _CN_NUM_MAP[raw]
+    if "十" in raw:
+        parts = raw.split("十", 1)
+        tens = _CN_NUM_MAP.get(parts[0], 1 if parts[0] == "" else None)
+        ones = _CN_NUM_MAP.get(parts[1], 0 if parts[1] == "" else None)
+        if tens is not None and ones is not None:
+            val = tens * 10 + ones
+            return val if 1 <= val <= 99 else None
+    return None
+
+
+def _is_response_format_section_start(line: str) -> tuple[bool, int | None]:
+    text = _norm(line).strip()
+    if not text or len(text) > 32:
+        return False, None
+    if text.startswith("(") or text.endswith((";", ",", "、", "。", ":")):
+        return False, None
+    if _TOC_DOT_LEADER_RE.search(text):
+        return False, None
+    # Reject decimal sub-clauses like "1.2 响应文件封面格式"
+    if re.match(r"^\d+\.\d+", text):
+        return False, None
+    if not _RESPONSE_FORMAT_HEADING.fullmatch(_response_form_heading(text)):
+        return False, None
+    part_match = re.match(r"^第\s*([0-9一二三四五六七八九十百]+)\s*(?:章|篇|部分)\s*", text)
+    chap_num = _parse_cn_or_arabic_num(part_match[1]) if part_match else None
+    return True, chap_num
+
+
+def _is_response_format_section_end(line: str, start_chap_num: int | None) -> bool:
+    text = _norm(line).strip()
+    if not text or len(text) > 40 or _TOC_DOT_LEADER_RE.search(text):
+        return False
+    part_match = re.match(r"^第\s*([0-9一二三四五六七八九十百]+)\s*(?:章|篇|部分)\s*(.*)$", text)
+    if not part_match:
+        return False
+    chap_num = _parse_cn_or_arabic_num(part_match[1])
+    rest = part_match[2].strip()
+    if start_chap_num is not None and chap_num is not None and chap_num > start_chap_num:
+        return True
+    if any(kw in rest for kw in _NON_FORMAT_CHAPTER_KW):
+        return True
+    return False
+
+
+def _clean_prescribed_title(raw: str) -> str:
+    text = _norm(raw).strip()
+    # Strip TOC dot-leaders and trailing page numbers (e.g. "1. 法人代表授权书........33")
+    text = re.sub(r"(?:\.{2,}|…+)\s*\d*\s*$", "", text).strip()
+    text = re.sub(r"\t+\s*\d+\s*$", "", text).strip()
+    return text
+
+
+def _parse_prescribed_item_line(line: str, *, allow_chapter: bool = False) -> tuple[str, int, str] | None:
+    text = _clean_prescribed_title(line)
+    if not text or len(text) > 55:
+        return None
+    if text.endswith((";", ",", "。", ":")):
+        return None
+    if "。" in text or ";" in text:
+        return None
+    style = None
+    num = None
+    title = ""
+    if m := re.match(r"^([一二三四五六七八九十百]+)\s*[、.．]\s*(.+)$", text):
+        style, num, title = "cn_dun", _parse_cn_or_arabic_num(m[1]), m[2].strip()
+    elif m := re.match(r"^(?:(?:响应|投标|报价|应答)文件)?格式\s*([0-9]+|[一二三四五六七八九十]+)\s*[:：、.\s]\s*(.+)$", text):
+        style, num, title = "format_tag", _parse_cn_or_arabic_num(m[1]), m[2].strip()
+    elif m := re.match(r"^([0-9]{1,2})\s*(?:[.．、]\s*(?![0-9])|\s+)(.+)$", text):
+        style, num, title = "arabic", _parse_cn_or_arabic_num(m[1]), m[2].strip()
+    elif allow_chapter and (m := re.match(r"^第\s*([0-9一二三四五六七八九十百]+)\s*(?:章|节)\s*(.+)$", text)):
+        style, num, title = "cn_chapter", _parse_cn_or_arabic_num(m[1]), m[2].strip()
+    else:
+        return None
+
+    if num is None or not title or len(title) > 36:
+        return None
+    if title.startswith(("(", "年", "月", "日")):
+        return None
+    if _CLAUSE_SENTENCE_RE.search(title):
+        return None
+    compact_title = _compact(title)
+    if not compact_title or compact_title.isdigit() or _NOISE_PRESCRIBED_TITLE_RE.search(compact_title):
+        return None
+    return style, num, title
+
+
+def _order_title_key(value: str) -> str:
+    text = _norm(value).strip()
+    text = _RESPONSE_NUMBERING.sub("", text)
+    text = re.sub(r"^(?:(?:响应|投标|报价|应答)文件)?格式\s*[0-9一二三四五六七八九十]+\s*[:：、.\s]*", "", text)
+    # Strip trailing editor/template annotations in parentheses (possibly multiple)
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(r"\s*\([^()]{0,28}\)\s*$", "", text).strip()
+    key = _response_form_label(text)
+    key = key.replace("法人代表人", "法定代表人").replace("法人代表", "法定代表人")
+    key = key.replace("偏差表", "偏离表").replace("资格审查资料", "资格审查材料")
+    return key
+
+
+def _top_non_noise_lines(text: str, limit: int = 4) -> list[str]:
+    raw_lines = [ln.strip() for ln in _norm(text).splitlines() if ln.strip()]
+    cleaned = [ln for ln in raw_lines if not _PAGE_NOISE_LINE_RE.fullmatch(ln)]
+    # Repair PDF-split Chinese numeral heading: e.g. line[0]='、资格审查材料', line[1]='六'
+    if len(cleaned) >= 2 and cleaned[0].startswith(("、", ".")) and _parse_cn_or_arabic_num(cleaned[1]) is not None:
+        cleaned = [f"{cleaned[1]}{cleaned[0]}", *cleaned[2:]]
+    return cleaned[:limit]
+
+
+def _assemble_prescribed_sequence(toc_items: list[dict], heading_items: list[dict]) -> list[dict]:
+    """Build a monotone ordered prescribed list from TOC and/or page/section headings."""
+    if toc_items:
+        dominant_style = toc_items[0]["style"]
+        ordered = []
+        by_num = {}
+        for item in toc_items:
+            entry = {
+                "printed_num": item["printed_num"],
+                "title": item["title"],
+                "aliases": [item["title"]],
+                "norm_aliases": {item["norm"]},
+                "location": item["location"],
+                "source_id": item["source_id"],
+                "style": item["style"],
+            }
+            ordered.append(entry)
+            by_num.setdefault(item["printed_num"], []).append(entry)
+        last_num = ordered[-1]["printed_num"]
+        for item in heading_items:
+            if item["style"] != dominant_style:
+                continue
+            num = item["printed_num"]
+            if num in by_num:
+                # Merge alternate wording for the same numbered format (e.g. 分项报价表 vs 分项报价明细表)
+                for target in by_num[num]:
+                    if item["norm"] not in target["norm_aliases"] and (
+                        len(target["norm_aliases"]) < 3
+                    ):
+                        # Only enrich if same printed number and not a completely unrelated sub-form
+                        existing = next(iter(target["norm_aliases"]))
+                        if (
+                            existing[:2] == item["norm"][:2]
+                            or existing[-2:] == item["norm"][-2:]
+                            or existing in item["norm"]
+                            or item["norm"] in existing
+                        ):
+                            target["aliases"].append(item["title"])
+                            target["norm_aliases"].add(item["norm"])
+            elif last_num < num <= last_num + 2:
+                # Capture trailing formats omitted from the tender's own mini-TOC (e.g. 11 承诺函)
+                entry = {
+                    "printed_num": num,
+                    "title": item["title"],
+                    "aliases": [item["title"]],
+                    "norm_aliases": {item["norm"]},
+                    "location": item["location"],
+                    "source_id": item["source_id"],
+                    "style": item["style"],
+                }
+                ordered.append(entry)
+                by_num.setdefault(num, []).append(entry)
+                last_num = num
+        result = ordered
+    else:
+        # Pick the dominant style that actually starts at 1
+        by_style: dict[str, list[dict]] = {}
+        for item in heading_items:
+            by_style.setdefault(item["style"], []).append(item)
+        best: list[dict] = []
+        for style, items in by_style.items():
+            start_idx = next((idx for idx, it in enumerate(items) if it["printed_num"] == 1), None)
+            if start_idx is None:
+                continue
+            seq: list[dict] = []
+            seen_keys: set[tuple[int, str]] = set()
+            prev_num = 0
+            for it in items[start_idx:]:
+                num = it["printed_num"]
+                if prev_num == 0:
+                    if num != 1:
+                        continue
+                elif num < prev_num or num > prev_num + 2:
+                    continue
+                sig = (num, it["norm"])
+                if sig in seen_keys:
+                    continue
+                seen_keys.add(sig)
+                seq.append({
+                    "printed_num": num,
+                    "title": it["title"],
+                    "aliases": [it["title"]],
+                    "norm_aliases": {it["norm"]},
+                    "location": it["location"],
+                    "source_id": it["source_id"],
+                    "style": style,
+                })
+                prev_num = num
+            if len(seq) > len(best):
+                best = seq
+        result = best
+
+    if len(result) < 3:
+        return []
+    # Reject pure package-wrapper lists like ["价格文件", "商务文件", "技术文件"]
+    if all(next(iter(item["norm_aliases"])) in _PACKAGE_WRAPPER_TITLES for item in result):
+        return []
+    for idx, item in enumerate(result, 1):
+        item["seq"] = idx
+    return result
+
+
+def _extract_prescribed_response_items(loaded_knowledge) -> list[dict]:
+    """Extract the tender's prescribed ordered response-format directory (PDF or DOCX)."""
+    if loaded_knowledge is None:
+        return []
+    primary = _main_source_id(loaded_knowledge)
+
+    # 1. Try PDF sources
+    pdf_by_source: dict[str, list[tuple[int, str]]] = {}
+    for source_id, page, text in loaded_knowledge.tender_pages():
+        pdf_by_source.setdefault(source_id, []).append((page, text))
+
+    for source_id, pages in pdf_by_source.items():
+        # Find the response-format section span; if multiple starts exist (e.g. mention then real chapter),
+        # keep the section that yields the richest prescribed sequence.
+        section_pages: list[tuple[int, str]] = []
+        in_format = False
+        start_chap_num = None
+        candidates_sections: list[list[tuple[int, str]]] = []
+        for page, text in pages:
+            top = _top_non_noise_lines(text, limit=4)
+            started = False
+            for ln in top[:3]:
+                ok, chap_num = _is_response_format_section_start(ln)
+                if ok:
+                    if section_pages:
+                        candidates_sections.append(section_pages)
+                    section_pages = [(page, text)]
+                    in_format = True
+                    start_chap_num = chap_num
+                    started = True
+                    break
+            if started:
+                continue
+            if in_format:
+                if any(_is_response_format_section_end(ln, start_chap_num) for ln in top[:2]):
+                    candidates_sections.append(section_pages)
+                    section_pages = []
+                    in_format = False
+                    start_chap_num = None
+                    continue
+                section_pages.append((page, text))
+        if section_pages:
+            candidates_sections.append(section_pages)
+
+        best_pdf_result: list[dict] = []
+        for sec in candidates_sections:
+            toc_items: list[dict] = []
+            heading_items: list[dict] = []
+            toc_page_no = None
+            for page, text in sec:
+                lines = [ln.strip() for ln in _norm(text).splitlines() if ln.strip()]
+                top = _top_non_noise_lines(text, limit=4)
+                loc = f"tender:page:{page}" if source_id == primary else f"tender:{source_id}:page:{page}"
+                # Check explicit response TOC page (e.g. "目 录" followed by >=3 numbered items)
+                if not toc_items and top and re.fullmatch(r"目\s*录(?:[(（][^()（）]{0,16}[)）])?", top[0]):
+                    parsed_toc: list[dict] = []
+                    toc_style = None
+                    for ln in lines[1:]:
+                        if _PAGE_NOISE_LINE_RE.fullmatch(ln):
+                            continue
+                        parsed = _parse_prescribed_item_line(ln)
+                        if not parsed:
+                            continue
+                        st, num, title = parsed
+                        if toc_style is None:
+                            if num != 1:
+                                continue
+                            toc_style = st
+                        elif st != toc_style:
+                            continue
+                        norm = _order_title_key(title)
+                        if norm:
+                            parsed_toc.append({
+                                "style": st, "printed_num": num, "title": title,
+                                "norm": norm, "location": loc, "source_id": source_id,
+                            })
+                    if len(parsed_toc) >= 3:
+                        toc_items = parsed_toc
+                        toc_page_no = page
+                        continue
+                # Skip the section opener page if it just lists composition clauses, and skip the TOC page
+                if page == toc_page_no:
+                    continue
+                for ln in top[:3]:
+                    if _is_response_format_section_start(ln)[0]:
+                        continue
+                    parsed = _parse_prescribed_item_line(ln)
+                    if parsed:
+                        st, num, title = parsed
+                        norm = _order_title_key(title)
+                        if norm:
+                            heading_items.append({
+                                "style": st, "printed_num": num, "title": title,
+                                "norm": norm, "location": loc, "source_id": source_id,
+                            })
+                        break
+            assembled = _assemble_prescribed_sequence(toc_items, heading_items)
+            if len(assembled) > len(best_pdf_result):
+                best_pdf_result = assembled
+        if best_pdf_result:
+            return best_pdf_result
+
+    # 2. Try DOCX sources
+    for source_id, _source, blocks in _official_docx(loaded_knowledge):
+        # Find the LAST body response-format heading (skips full-document TOC entry at the front)
+        start_idx = None
+        start_chap_num = None
+        for idx, blk in enumerate(blocks):
+            if blk.get("type") != "paragraph":
+                continue
+            for ln in _norm(blk.get("text", "")).splitlines():
+                ok, chap_num = _is_response_format_section_start(ln)
+                if ok:
+                    start_idx = idx
+                    start_chap_num = chap_num
+        if start_idx is None:
+            continue
+
+        sec_paras: list[tuple[int, str, str]] = []
+        for blk in blocks[start_idx + 1:]:
+            if blk.get("type") != "paragraph":
+                continue
+            text = _norm(blk.get("text", "")).strip()
+            if not text:
+                continue
+            first_ln = text.splitlines()[0].strip()
+            if _is_response_format_section_end(first_ln, start_chap_num):
+                break
+            sec_paras.append((blk.get("block", 0), str(blk.get("style") or ""), first_ln))
+
+        toc_items = []
+        heading_items = []
+        # Check for an explicit "目 录" followed by consecutive numbered paragraphs
+        for p_idx, (bnum, _style, ln) in enumerate(sec_paras):
+            if re.fullmatch(r"目\s*录(?:[(（][^()（）]{0,16}[)）])?", ln):
+                parsed_toc = []
+                toc_style = None
+                prev_num = 0
+                for sub_bnum, _sub_style, sub_ln in sec_paras[p_idx + 1:p_idx + 35]:
+                    parsed = _parse_prescribed_item_line(sub_ln)
+                    if not parsed:
+                        if parsed_toc:
+                            break
+                        continue
+                    st, num, title = parsed
+                    if toc_style is None:
+                        if num != 1:
+                            continue
+                        toc_style = st
+                    elif st != toc_style or num < prev_num or num > prev_num + 2:
+                        break
+                    norm = _order_title_key(title)
+                    if norm:
+                        parsed_toc.append({
+                            "style": st, "printed_num": num, "title": title,
+                            "norm": norm, "location": f"tender:{source_id}:block:{sub_bnum}",
+                            "source_id": source_id,
+                        })
+                        prev_num = num
+                if len(parsed_toc) >= 3:
+                    toc_items = parsed_toc
+                    break
+
+        for bnum, style, ln in sec_paras:
+            parsed = _parse_prescribed_item_line(ln)
+            if not parsed:
+                continue
+            st, num, title = parsed
+            # For DOCX body paragraphs, prefer cn_dun / format_tag or styled headings to skip numbered prose
+            if st == "arabic" and not ("Heading" in style or "标题" in style):
+                continue
+            norm = _order_title_key(title)
+            if norm:
+                heading_items.append({
+                    "style": st, "printed_num": num, "title": title,
+                    "norm": norm, "location": f"tender:{source_id}:block:{bnum}",
+                    "source_id": source_id,
+                })
+
+        assembled = _assemble_prescribed_sequence(toc_items, heading_items)
+        if assembled:
+            return assembled
+
+    return []
+
+
+def _extract_bid_leading_num(raw_text: str) -> int | None:
+    text = _norm(raw_text).strip()
+    if _SUB_ITEM_H1_RE.match(text):
+        return None
+    m = _BID_LEADING_NUM_RE.match(text)
+    if not m:
+        return None
+    token = m[1] or m[2] or m[3]
+    return _parse_cn_or_arabic_num(token)
+
+
+def _match_bid_h1_to_prescribed(raw_text: str, prescribed: list[dict]) -> list[dict]:
+    """Match a bid Heading 1 to one or more prescribed items (supports merged adjacent items)."""
+    norm_text = _norm(raw_text).strip()
+    bid_key = _order_title_key(norm_text)
+    if not bid_key:
+        return []
+
+    # 1. Exact alias match
+    exact = [item for item in prescribed if bid_key in item["norm_aliases"]]
+    if exact:
+        return exact[:1]
+
+    # 2. Explicit parenthetical format tag hint like "（响应文件格式1）"
+    hint_match = _EXPLICIT_FORMAT_HINT_RE.search(norm_text)
+    if hint_match:
+        hint_num = _parse_cn_or_arabic_num(hint_match[1])
+        hint_items = [item for item in prescribed if item["printed_num"] == hint_num]
+        if len(hint_items) == 1:
+            aliases = hint_items[0]["norm_aliases"]
+            if any(
+                (len(a) >= 2 and (a in bid_key or bid_key in a))
+                or (len(set(a) & set(bid_key)) >= min(3, len(a)))
+                for a in aliases
+            ):
+                return hint_items
+
+    # 3. Containment match (len >= 3) with subsumption pruning so "分项报价明细表" doesn't also match "报价表"
+    matched_pairs: list[tuple[dict, str]] = []
+    for item in prescribed:
+        best_alias = ""
+        for alias in item["norm_aliases"]:
+            if len(alias) < 3 or len(bid_key) < 3:
+                continue
+            # Avoid matching generic "其他资料"/"其他材料" to unrelated titles
+            if alias in {"其他资料", "其他材料"} and "其他" not in bid_key:
+                continue
+            if alias in bid_key or bid_key in alias:
+                if len(alias) > len(best_alias):
+                    best_alias = alias
+        if best_alias:
+            matched_pairs.append((item, best_alias))
+
+    if len(matched_pairs) > 1:
+        pruned = [
+            (item, alias)
+            for item, alias in matched_pairs
+            if not any(
+                other_item is not item and alias != other_alias and alias in other_alias
+                for other_item, other_alias in matched_pairs
+            )
+        ]
+        if pruned:
+            matched_pairs = pruned
+
+    return [item for item, _ in matched_pairs]
+
+
+def _check_prescribed_response_order(docs, loaded_knowledge, findings):
+    """Check Heading 1 hierarchy against continuation pollution and the tender's prescribed chapter order."""
+    bid_chapters = docs.get("bid", [])
+    if not bid_chapters:
+        return
+
+    toc_keys = {key for key, blocks in bid_chapters if any(b.get("type") == "toc" for b in blocks)}
+    h1_entries: list[dict] = []
+    for key, blocks in bid_chapters:
+        if key == "cover" or key in toc_keys:
+            continue
+        for index, block in enumerate(blocks):
+            if block.get("type") == "heading" and block.get("level", 1) == 1:
+                raw = str(block.get("text") or "").strip()
+                if raw:
+                    h1_entries.append({"key": key, "index": index, "raw": raw})
+
+    if not h1_entries:
+        return
+
+    # 1. Always flag continuation Heading 1 pollution (e.g. "第10章 资格审查材料（续一）")
+    non_cont_entries: list[dict] = []
+    for entry in h1_entries:
+        if _CONTINUATION_H1_RE.search(entry["raw"]):
+            findings.append({
+                "doc": "bid",
+                "key": entry["key"],
+                "location": f"block:{entry['index'] + 1}",
+                "rule": "continuation_chapter_h1",
+                "matched": entry["raw"],
+                "issue": f"一级标题《{entry['raw']}》使用“续/续一”拆分章节，会在 Word 自动目录中产生重复一级章。",
+                "action": "大章拆分为多次 draft_write 写入时，仅首段写 level: 1 一级标题；后续续段删除“（续）”一级标题，直接从 level: 2 二级子标题开始编写。",
+            })
+        else:
+            non_cont_entries.append(entry)
+
+    # 2. Check against the tender's prescribed response-format directory (if present)
+    prescribed = _extract_prescribed_response_items(loaded_knowledge)
+    if len(prescribed) < 3:
+        return
+
+    # Official attached DOCX/XLSX stems (e.g. 开标一览表) are allowed as standalone chapters when mounted
+    official_attach_keys: set[str] = set()
+    primary = _main_source_id(loaded_knowledge)
+    for source_id, source, _blocks in _official_docx(loaded_knowledge):
+        if source_id != primary:
+            stem = _order_title_key(re.sub(r"\.docx$", "", str(source.get("title") or ""), flags=re.I))
+            if len(stem) >= 3:
+                official_attach_keys.add(stem)
+
+    body_entries = [
+        entry for entry in non_cont_entries
+        if not _PREAMBLE_H1_RE.match(_compact(entry["raw"]))
+    ]
+    if not body_entries:
+        return
+
+    matched_rows: list[tuple[dict, list[dict]]] = []
+    for entry in body_entries:
+        matches = _match_bid_h1_to_prescribed(entry["raw"], prescribed)
+        matched_rows.append((entry, matches))
+
+    matched_prescribed_seqs = {item["seq"] for _, matches in matched_rows for item in matches}
+    if len(matched_prescribed_seqs) < max(2, len(prescribed) // 3):
+        return
+
+    item1 = prescribed[0]
+    first_item1_pos = next(
+        (idx for idx, (_, matches) in enumerate(matched_rows) if any(m["seq"] == 1 for m in matches)),
+        None,
+    )
+    first_matched_pos = next((idx for idx, (_, matches) in enumerate(matched_rows) if matches), None)
+    last_matched_pos = next(
+        (idx for idx in range(len(matched_rows) - 1, -1, -1) if matched_rows[idx][1]),
+        None,
+    )
+
+    # 2A. Leading unprescribed chapters before Prescribed Item #1
+    leading_cutoff = first_item1_pos if first_item1_pos is not None else first_matched_pos
+    if leading_cutoff is not None and leading_cutoff > 0:
+        extras = [
+            entry for entry, matches in matched_rows[:leading_cutoff]
+            if not matches
+            and not _SUB_ITEM_H1_RE.match(_norm(entry["raw"]).strip())
+            and not any(k in _order_title_key(entry["raw"]) for k in official_attach_keys)
+        ]
+        if extras:
+            extra_titles = "、".join(f"《{e['raw']}》" for e in extras[:5])
+            findings.append({
+                "doc": "bid",
+                "key": extras[0]["key"],
+                "location": f"block:{extras[0]['index'] + 1}",
+                "rule": "prescribed_response_order",
+                "matched": extra_titles,
+                "issue": (
+                    f"在采购文件指定响应目录第 1 项《{item1['printed_num']} {item1['title']}》（{item1['location']}）"
+                    f"之前插入了 {len(extras)} 个未规定的前置一级章：{extra_titles}，导致整本标书章节结构与招标原件不一致。"
+                ),
+                "action": (
+                    f"目录与评审索引之后，正文第 1 章必须直接从《{item1['printed_num']} {item1['title']}》开始；"
+                    "严禁在指定目录第 1 项前自造《响应函》《报价说明》《合同条款响应》《编制说明》等一级章。"
+                    "请删除多余前置章，将确需保留的报价或商务说明并入对应指定章作为二级子节，或移至末尾《其他资料（如有）》，并恢复官方章号。"
+                ),
+            })
+
+    # 2B. Out-of-order prescribed chapters
+    prev_seq = 0
+    prev_title = ""
+    out_of_order: list[str] = []
+    first_ooo_entry = None
+    for entry, matches in matched_rows:
+        if not matches:
+            continue
+        cur_min_seq = min(m["seq"] for m in matches)
+        cur_max_seq = max(m["seq"] for m in matches)
+        if cur_min_seq < prev_seq:
+            if first_ooo_entry is None:
+                first_ooo_entry = entry
+            out_of_order.append(f"《{entry['raw']}》（应在《{prev_title}》之前）")
+        else:
+            prev_seq = max(prev_seq, cur_max_seq)
+            prev_title = entry["raw"]
+    if out_of_order and first_ooo_entry is not None:
+        expected_preview = " → ".join(f"{it['printed_num']} {it['title']}" for it in prescribed[:8])
+        if len(prescribed) > 8:
+            expected_preview += f" …（共 {len(prescribed)} 项）"
+        findings.append({
+            "doc": "bid",
+            "key": first_ooo_entry["key"],
+            "location": f"block:{first_ooo_entry['index'] + 1}",
+            "rule": "prescribed_response_order",
+            "matched": "、".join(out_of_order[:4]),
+            "issue": f"指定响应章次序与采购文件不一致：{'；'.join(out_of_order[:4])}。",
+            "action": f"请严格按采购文件指定响应目录次序重排各章：{expected_preview}。",
+        })
+
+    # 2C. Unprescribed chapters interleaved between prescribed chapters
+    if first_matched_pos is not None and last_matched_pos is not None and last_matched_pos > first_matched_pos:
+        interleaved = [
+            entry for entry, matches in matched_rows[first_matched_pos + 1:last_matched_pos]
+            if not matches
+            and not _SUB_ITEM_H1_RE.match(_norm(entry["raw"]).strip())
+            and not any(k in _order_title_key(entry["raw"]) for k in official_attach_keys)
+        ]
+        if interleaved:
+            titles = "、".join(f"《{e['raw']}》" for e in interleaved[:5])
+            findings.append({
+                "doc": "bid",
+                "key": interleaved[0]["key"],
+                "location": f"block:{interleaved[0]['index'] + 1}",
+                "rule": "prescribed_response_order",
+                "matched": titles,
+                "issue": f"在采购文件指定响应章之间插入了未规定的自编一级章：{titles}。",
+                "action": "自编内容不得插在指定项之间；请将其并入对应指定章作为二级子节，或移至全部指定章之后的《其他资料（如有）》中。",
+            })
+
+    # 2D. Shifted official chapter numbers (e.g. "第4章 法人代表授权书（响应文件格式1）")
+    shifted: list[tuple[dict, int, int]] = []
+    for entry, matches in matched_rows:
+        if not matches:
+            continue
+        bid_num = _extract_bid_leading_num(entry["raw"])
+        if bid_num is None:
+            continue
+        allowed = {m["printed_num"] for m in matches} | {m["seq"] for m in matches}
+        if bid_num not in allowed:
+            shifted.append((entry, bid_num, matches[0]["printed_num"]))
+    if shifted:
+        summary = "、".join(f"《{e['raw']}》（官方为 {exp}）" for e, _got, exp in shifted[:5])
+        if len(shifted) > 5:
+            summary += f" 等共 {len(shifted)} 章"
+        findings.append({
+            "doc": "bid",
+            "key": shifted[0][0]["key"],
+            "location": f"block:{shifted[0][0]['index'] + 1}",
+            "rule": "prescribed_response_number_mismatch",
+            "matched": summary,
+            "issue": f"指定响应章编号与采购文件指定目录顺延错位：{summary}。",
+            "action": "请删除多余前置或插队章，并按采购文件指定响应目录恢复每章的官方编号与标题。",
+        })
+
+
 def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     """Run deterministic zero-cost guardrail checks on semi-finished business docs."""
     if __package__:
@@ -2518,6 +3212,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
 
     todo_counts = _check_todo_markers(docs, findings)
     _check_toc_and_bookmarks(docs, findings)
+    _check_prescribed_response_order(docs, loaded_knowledge, findings)
     _check_native_response_forms(loaded_knowledge, docs, findings)
     _check_docx_response_tables(loaded_knowledge, docs, findings)
     _check_performance_sequence(docs, findings)
