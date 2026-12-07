@@ -463,8 +463,7 @@ function drop(event: DragEvent) {
           @scroll.passive="onStreamScroll"
         >
           <div class="assistant-chat-column">
-            <Alert v-if="error" type="error" show-icon role="alert" :message="error" />
-            <Alert v-else-if="disconnected" type="warning" show-icon role="status" message="正在恢复实时连接…" />
+            <Alert v-if="disconnected" type="warning" show-icon role="status" message="正在恢复实时连接…" />
             <div v-if="loading" class="assistant-working" role="status"><Spin size="small" /> 正在加载对话…</div>
             <WelcomeStarter v-else-if="!messages.length && (!threadId || detail)" @start="startScenario" />
             <template v-if="detail">
@@ -497,6 +496,10 @@ function drop(event: DragEvent) {
         >
           <span>{{ hasUnreadBelow ? '↓ 有新回复' : '↓ 回到最新消息' }}</span>
         </button>
+
+        <div v-if="error" class="assistant-inline-error">
+          <Alert type="error" show-icon closable role="alert" :message="error" @close="error = ''" />
+        </div>
 
         <ChatComposer
           ref="composer"
@@ -653,6 +656,12 @@ function drop(event: DragEvent) {
 }
 .assistant-basket-trigger:hover {
   opacity: 0.88;
+}
+.assistant-inline-error {
+  padding: 6px 20px 0;
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
 }
 .basket-drawer-body {
   display: flex;

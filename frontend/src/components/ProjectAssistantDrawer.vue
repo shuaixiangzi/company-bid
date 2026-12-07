@@ -174,8 +174,7 @@ function openMaterialFromPreview(id: string) {
         </div>
 
         <div ref="stream" class="pad-stream">
-          <Alert v-if="error" type="error" show-icon :message="error" style="margin-bottom: 10px" />
-          <Alert v-else-if="disconnected" type="warning" show-icon message="正在恢复实时连接…" style="margin-bottom: 10px" />
+          <Alert v-if="disconnected" type="warning" show-icon message="正在恢复实时连接…" style="margin-bottom: 10px" />
           <div v-if="loading" class="pad-loading"><Spin size="small" /> <span>正在加载对话…</span></div>
 
           <div v-else-if="!messages.length" class="pad-empty">
@@ -216,6 +215,10 @@ function openMaterialFromPreview(id: string) {
               @adopt="emit('adopt', $event)"
             />
           </template>
+        </div>
+
+        <div v-if="error" style="padding: 6px 14px 0; background: #fffdf9;">
+          <Alert type="error" show-icon closable role="alert" :message="error" @close="error = ''" />
         </div>
 
         <div class="pad-composer-wrap">

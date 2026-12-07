@@ -439,6 +439,11 @@ class Library:
         return actor
 
     @staticmethod
+    def _actor_username(actor: dict, actor_id: str) -> str:
+        name = actor.get("username") if isinstance(actor, dict) else None
+        return str(name) if name else str(actor_id)[:8]
+
+    @staticmethod
     def _company(connection, *, write=False):
         return connection.execute("SELECT * FROM company_profile WHERE singleton "
                                   + ("FOR UPDATE" if write else "FOR SHARE")).fetchone()
@@ -528,7 +533,7 @@ class Library:
                     target_kind="company_profile",
                     target_key=f"v{revision}",
                     actor_user_id=actor_id,
-                    actor_username=actor["username"],
+                    actor_username=self._actor_username(actor, actor_id),
                     source_channel=source_channel,
                 )
         dispatch_webhook_async(notice)
@@ -819,7 +824,7 @@ class Library:
                     target_kind="material",
                     target_key=material_id,
                     actor_user_id=actor_id,
-                    actor_username=actor["username"],
+                    actor_username=self._actor_username(actor, actor_id),
                     source_channel=source_channel,
                 )
             view = _material_view(self._material(connection, material_id, version), detail=True)
@@ -906,7 +911,7 @@ class Library:
                     target_kind="material",
                     target_key=material_id,
                     actor_user_id=actor_id,
-                    actor_username=actor["username"],
+                    actor_username=self._actor_username(actor, actor_id),
                     source_channel=source_channel,
                 )
             head = self._material(connection, material_id, version)
@@ -1010,7 +1015,7 @@ class Library:
                     target_kind="personnel_group",
                     target_key=group_key,
                     actor_user_id=actor_id,
-                    actor_username=actor["username"],
+                    actor_username=self._actor_username(actor, actor_id),
                     source_channel=source_channel,
                 )
             payload = {
@@ -1075,7 +1080,7 @@ class Library:
                     target_kind="material_group",
                     target_key=group_key,
                     actor_user_id=actor_id,
-                    actor_username=actor["username"],
+                    actor_username=self._actor_username(actor, actor_id),
                     source_channel=source_channel,
                 )
             payload = {
@@ -1124,7 +1129,7 @@ class Library:
                     target_kind="company_archive",
                     target_key=request.status,
                     actor_user_id=actor_id,
-                    actor_username=actor["username"],
+                    actor_username=self._actor_username(actor, actor_id),
                     source_channel=source_channel,
                 )
             payload = {"updated_count": len(updated), "materials": updated}

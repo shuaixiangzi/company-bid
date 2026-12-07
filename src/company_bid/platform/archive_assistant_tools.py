@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
 from hashlib import sha256
+import logging
 import os
 from pathlib import Path
 import re
@@ -659,6 +660,11 @@ def _confirm_mutation(ctx, payload, *, card_id):
         raise ArchiveAssistantError(409, "archive_conflict", "目标资料在确认前已被他人修改，请重新生成确认卡。") from exc
     except NotFound as exc:
         raise ArchiveAssistantError(404, "archive_target_not_found", "目标档案记录已不存在，请刷新后重试。") from exc
+    except (ArchiveAssistantError, ValidationError):
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Archive assistant mutation execution failed (kind=%s)", kind)
+        raise ArchiveAssistantError(500, "archive_mutation_failed", "执行档案写入时发生内部错误，请查看服务端日志。") from exc
     proposal["status"] = "applied"
     card = {**proposal["card"], "status": "applied", "receipt": receipt, "notified_team": True}
     proposal["card"] = card

@@ -313,7 +313,7 @@ class Database:
     @staticmethod
     def _actor(connection, actor_id, *, lock=False):
         suffix = " FOR SHARE" if lock else ""
-        actor = connection.execute("SELECT user_id, role FROM users WHERE user_id = %s AND active" + suffix, (actor_id,)).fetchone()
+        actor = connection.execute("SELECT user_id, username, role FROM users WHERE user_id = %s AND active" + suffix, (actor_id,)).fetchone()
         if actor is None:
             raise NotFound("Resource unavailable.")
         return actor

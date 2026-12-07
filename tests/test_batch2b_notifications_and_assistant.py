@@ -601,3 +601,39 @@ def test_matched_packages_filters_registered_major_and_project_manager():
     perf_hits, perf_counts = _matched_packages(pkgs, _MiniIndex(), SearchPlan(project_manager_name="朱桂伟"))
     assert [p.group_key for p, _ in perf_hits] == ["perf_1"]
     assert perf_counts == {"confirmed_total": 1, "needs_verification_total": 0, "excluded_count": 1}
+
+
+def test_actor_query_includes_username_and_internal_error_not_masked_as_422(tmp_path):
+    from company_bid.platform.db import Database
+    from company_bid.platform.library_m3 import Library
+
+    captured_sql: list[str] = []
+
+    class _FakeCursor:
+        def fetchone(self):
+            return {"user_id": "1" * 32, "username": "admin", "role": "superadmin"}
+
+    class _FakeConn:
+        def execute(self, sql, params=()):
+            captured_sql.append(sql)
+            return _FakeCursor()
+
+    actor = Database._actor(_FakeConn(), "1" * 32, lock=True)
+    assert "username" in captured_sql[0]
+    assert actor["username"] == "admin"
+    assert Library._actor_username({"user_id": "1" * 32, "role": "superadmin"}, "abcdef12" + "0" * 24) == "abcdef12"
+    assert Library._actor_username({"username": "alice"}, "1" * 32) == "alice"
+
+    ctx, lib, _ = _make_ctx(tmp_path)
+    proposed = tools._run(ctx, "archive_propose_personnel_status", ProposePersonnelStatus.model_validate({
+        "items": [{"group_key": "person_jiang_gang", "dispatch_status": "available"}],
+    }))
+
+    def _boom(*_args, **_kwargs):
+        raise KeyError("unexpected_internal_key")
+
+    lib.update_personnel_group_status = _boom
+    with pytest.raises(ArchiveAssistantError) as exc_info:
+        tools._action(ctx, "confirm_mutation", {"proposal_id": proposed["proposal_id"]}, card_id=None)
+    assert exc_info.value.status == 500
+    assert exc_info.value.code == "archive_mutation_failed"
