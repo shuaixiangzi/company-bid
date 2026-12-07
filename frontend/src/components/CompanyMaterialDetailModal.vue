@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { api, ApiError } from '@/api/client';
-import type { ArchiveSearchMatch, MaterialDetail } from '@/api/types';
+import type { ArchiveSearchMatch, MaterialDetail, MaterialStatus } from '@/api/types';
 import Icon from '@/components/Icon.vue';
 import CompanyMaterialEditor from '@/components/CompanyMaterialEditor.vue';
 import { useAuth } from '@/stores/auth';
+import { useToast } from '@/stores/toast';
 import { MATERIAL_STATUS_META, PERSONNEL_FACT_KEYS, categoryLabel, formatStructuredFactPills, formatTime, shortHash } from '@/utils/format';
 import { materialDisplayFacts } from '@/utils/materialFields';
 import { companySourceUrl, imageFormat, materialPreview, type MaterialPreview } from '@/utils/materialPreview';
@@ -12,7 +13,9 @@ import { companySourceUrl, imageFormat, materialPreview, type MaterialPreview } 
 const props = withDefaults(defineProps<{ materialId?: string | null; group?: ArchiveSearchMatch | null; editable?: boolean; active?: boolean }>(), { active: true });
 const emit = defineEmits<{ close: []; select: [materialId: string]; preview: [target: MaterialPreview]; updated: [] }>();
 const { isSuperadmin } = useAuth();
+const toast = useToast();
 const detail = ref<MaterialDetail | null>(null);
+const statusUpdating = ref(false);
 const detailFacts = computed(() => detail.value ? formatStructuredFactPills(materialDisplayFacts(detail.value)) : []);
 const groupPersonnelFacts = computed(() => {
   const facts = props.group?.facts ?? {};
@@ -55,6 +58,32 @@ function refresh() {
   void load();
 }
 
+async function quickUpdateStatus(nextStatus: MaterialStatus) {
+  const target = detail.value;
+  if (!target || !isSuperadmin.value || statusUpdating.value) return;
+  statusUpdating.value = true;
+  try {
+    await api.patchMaterial(target.material_id, {
+      expected_version: target.version,
+      status: nextStatus,
+    });
+    toast.success(
+      nextStatus === 'active'
+        ? target.status === 'pending_review'
+          ? '已核对通过并启用'
+          : '已启用资料'
+        : nextStatus === 'inactive'
+          ? '已停用资料'
+          : '已标记为待核对',
+    );
+    refresh();
+  } catch (err) {
+    toast.error('更新状态失败', err instanceof ApiError ? err.message : '请稍后重试。');
+  } finally {
+    statusUpdating.value = false;
+  }
+}
+
 watch(() => props.materialId, load, { immediate: true });
 watch(() => props.active, async visible => {
   if (visible) { await nextTick(); closeButton.value?.focus(); }
@@ -66,10 +95,34 @@ watch(() => props.active, async visible => {
     <div v-show="active" class="modal-backdrop" @click.self="emit('close')" @keydown.esc.stop="emit('close')">
       <section class="modal-panel wide" role="dialog" aria-modal="true" aria-label="资料详情" data-testid="company-material-detail">
         <header class="modal-header material-head">
-          <div><h3 class="card-title">{{ detail ? `${detail.name}（v${detail.version}）` : materialId ? '资料详情' : group?.title }}</h3>
+          <div>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <h3 class="card-title">{{ detail ? `${detail.name}（v${detail.version}）` : materialId ? '资料详情' : group?.title }}</h3>
+              <span v-if="detail" class="badge" :class="`badge-${MATERIAL_STATUS_META[detail.status].tone}`">
+                {{ MATERIAL_STATUS_META[detail.status].label }}
+              </span>
+            </div>
             <div v-if="group && !materialId" class="field-hint">{{ categoryLabel(group.category) }} · 共 {{ group.materials.length }} 份原件</div>
           </div>
           <div class="material-actions">
+            <button
+              v-if="detail && editable && isSuperadmin && detail.status === 'inactive'"
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="statusUpdating"
+              @click="quickUpdateStatus('active')"
+            >
+              重新启用
+            </button>
+            <button
+              v-if="detail && editable && isSuperadmin && detail.status === 'active'"
+              type="button"
+              class="btn btn-ghost btn-sm"
+              :disabled="statusUpdating"
+              @click="quickUpdateStatus('inactive')"
+            >
+              停用
+            </button>
             <a v-if="detail" class="btn btn-secondary btn-sm" :href="materialPreview(detail).downloadUrl"><Icon name="download" :size="14" /> 下载原件</a>
             <button ref="closeButton" type="button" class="btn btn-ghost btn-sm" aria-label="关闭" @click="emit('close')"><Icon name="x" :size="16" /></button>
           </div>
@@ -78,7 +131,34 @@ watch(() => props.active, async visible => {
           <div v-if="loading" class="empty-state" role="status"><span class="spinner" /> 正在加载资料详情…</div>
           <div v-else-if="error" class="banner banner-danger" role="alert">{{ error }}</div>
           <template v-else-if="detail">
-            <div class="banner banner-warning"><Icon name="shield" :size="16" /> 录入信息与文字识别结果仅供参考，正式使用前请核对原件。</div>
+            <div
+              v-if="editable && isSuperadmin && detail.status === 'pending_review'"
+              class="banner banner-warning material-review-bar"
+            >
+              <div style="display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px">
+                <Icon name="shield" :size="16" />
+                <span><strong>当前待核对：</strong>核对下方原件无误后可直接启用；如需补填证号、效期或社保标记，可在下方编辑保存。</span>
+              </div>
+              <div class="material-actions">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="statusUpdating"
+                  @click="quickUpdateStatus('active')"
+                >
+                  {{ statusUpdating ? '处理中…' : '核对通过并启用' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="statusUpdating"
+                  @click="quickUpdateStatus('inactive')"
+                >
+                  暂不启用
+                </button>
+              </div>
+            </div>
+            <div v-else class="banner banner-warning"><Icon name="shield" :size="16" /> 录入信息与文字识别结果仅供参考，正式使用前请核对原件。</div>
             <button v-if="imageFormat(detail.format)" type="button" class="preview-stage material-zoom" aria-label="放大原件" @click="emit('preview', materialPreview(detail))">
               <img :src="materialPreview(detail).sourceUrl" :alt="detail.name" />
             </button>
@@ -131,6 +211,7 @@ watch(() => props.active, async visible => {
 
 <style scoped>
 .material-head, .material-actions, .material-entry { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.material-review-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .material-entry { justify-content: space-between; padding: 10px 12px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); border-radius: var(--radius-md); }
 .material-zoom { border: 1px solid var(--border-hairline); width: 100%; cursor: zoom-in; }
 .material-zoom img { max-height: 330px; max-width: 100%; object-fit: contain; }

@@ -416,7 +416,6 @@ const healthAttentionCount = computed(() => {
 
 const healthPillLabel = computed(() => {
   if (expiringCount.value > 0) return `${expiringCount.value} 项效期预警`;
-  if (statusStats.value.pending_review > 0) return `${statusStats.value.pending_review} 件待核对`;
   const warnChecks = (health.value?.readiness_checks || []).filter((c) => c.status !== 'ok').length;
   if (warnChecks > 0) return `${warnChecks} 项待补齐`;
   return '档案齐备';
@@ -845,19 +844,51 @@ function openDetailFromPreview(materialId: string) {
   openDetail(materialId);
 }
 
+const togglingId = ref<string | null>(null);
+
+function quickStatusLabel(status: MaterialStatus): string {
+  if (status === 'pending_review') return '核对启用';
+  return status === 'active' ? '停用' : '启用';
+}
+
+const previewMaterial = computed(() => {
+  const id = previewTarget.value?.materialId;
+  return id ? materials.value.find((m) => m.material_id === id) || null : null;
+});
+
 async function handleQuickToggleStatus(item: MaterialSummary) {
-  if (!isSuperadmin.value) return;
+  if (!isSuperadmin.value || togglingId.value) return;
+  const wasPending = item.status === 'pending_review';
   const nextStatus: MaterialStatus = item.status === 'active' ? 'inactive' : 'active';
+  togglingId.value = item.material_id;
   try {
     await api.patchMaterial(item.material_id, {
       expected_version: item.version,
       status: nextStatus,
     });
-    toast.success(nextStatus === 'active' ? '已启用资料' : '已停用资料');
+    toast.success(
+      wasPending ? '已核对并启用资料' : nextStatus === 'active' ? '已启用资料' : '已停用资料',
+    );
     await loadAll();
   } catch (err) {
     toast.error('切换状态失败', err instanceof ApiError ? err.message : '请刷新重试。');
+  } finally {
+    togglingId.value = null;
   }
+}
+
+async function handleApproveFromPreview() {
+  const item = previewMaterial.value;
+  if (!item || item.status !== 'pending_review') return;
+  await handleQuickToggleStatus(item);
+}
+
+function jumpToPendingReview() {
+  activeTab.value = 'materials';
+  filterCategory.value = 'all';
+  filterStatus.value = 'pending_review';
+  viewMode.value = 'table';
+  showHealthDrawer.value = false;
 }
 
 onMounted(loadAll);
@@ -946,27 +977,39 @@ onMounted(loadAll);
         </button>
       </div>
 
-      <button
-        v-if="health"
-        type="button"
-        class="archive-health-toggle"
-        :class="{
-          'has-danger': expiringCount > 0,
-          'has-alert': expiringCount === 0 && healthAttentionCount > 0,
-        }"
-        :aria-expanded="showHealthDrawer"
-        @click="showHealthDrawer = !showHealthDrawer"
-      >
-        <span
-          class="status-dot"
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+        <button
+          v-if="statusStats.pending_review > 0"
+          type="button"
+          class="archive-health-toggle has-alert"
+          title="切换到待核对清单逐件核验并启用"
+          @click="jumpToPendingReview"
+        >
+          <span class="status-dot warning" />
+          <span>{{ statusStats.pending_review }} 件待核对 →</span>
+        </button>
+        <button
+          v-if="health"
+          type="button"
+          class="archive-health-toggle"
           :class="{
-            danger: expiringCount > 0,
-            warning: expiringCount === 0 && healthAttentionCount > 0,
+            'has-danger': expiringCount > 0,
+            'has-alert': expiringCount === 0 && healthAttentionCount > 0,
           }"
-        />
-        <span>{{ healthPillLabel }}</span>
-        <span style="opacity: 0.65">{{ showHealthDrawer ? '▴' : '▾' }}</span>
-      </button>
+          :aria-expanded="showHealthDrawer"
+          @click="showHealthDrawer = !showHealthDrawer"
+        >
+          <span
+            class="status-dot"
+            :class="{
+              danger: expiringCount > 0,
+              warning: expiringCount === 0 && healthAttentionCount > 0,
+            }"
+          />
+          <span>{{ healthPillLabel }}</span>
+          <span style="opacity: 0.65">{{ showHealthDrawer ? '▴' : '▾' }}</span>
+        </button>
+      </div>
     </div>
 
     <!-- Collapsible readiness & expiry drawer (collapsed by default) -->
@@ -979,6 +1022,15 @@ onMounted(loadAll);
             含发票 {{ archiveSummary.performances.with_invoice }}/{{ archiveSummary.performances.total }} ·
             人员含社保 {{ archiveSummary.personnel.with_recent_social_security }}/{{ archiveSummary.personnel.total }}
           </span>
+          <button
+            v-if="statusStats.pending_review > 0"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            style="color: var(--warning)"
+            @click="jumpToPendingReview"
+          >
+            仅看待核对（{{ statusStats.pending_review }}） →
+          </button>
           <button
             v-if="expiringCount > 0"
             type="button"
@@ -1183,7 +1235,11 @@ onMounted(loadAll);
             <template v-for="bucket in groupedViewData.groups" :key="bucket.compositeKey">
               <tr class="archive-roster-row" @click="toggleExpand(bucket.compositeKey)">
                 <td>
-                  <div style="font-weight: 600">{{ bucket.mergedFacts.person_name || bucket.group_title }}</div>
+                  <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                    <span style="font-weight: 600">{{ bucket.mergedFacts.person_name || bucket.group_title }}</span>
+                    <span v-if="bucket.pendingCount" class="badge badge-warning">待核 {{ bucket.pendingCount }}</span>
+                    <span v-else-if="bucket.activeCount === 0" class="badge badge-muted">已停用</span>
+                  </div>
                   <div v-if="bucket.mergedFacts.role_title || bucket.mergedFacts.birth_month" class="subtle" style="font-size: 12px">
                     <span v-if="bucket.mergedFacts.role_title">{{ bucket.mergedFacts.role_title }}</span>
                     <span v-if="bucket.mergedFacts.role_title && bucket.mergedFacts.birth_month"> · </span>
@@ -1245,7 +1301,7 @@ onMounted(loadAll);
                             :disabled="batchUpdating"
                             @click="handleBatchStatus('active', bucket.items)"
                           >
-                            整套启用
+                            {{ bucket.pendingCount ? `整套核对启用（${bucket.pendingCount} 件待核）` : '整套启用' }}
                           </MenuItem>
                           <MenuItem
                             v-if="bucket.activeCount > 0"
@@ -1287,6 +1343,16 @@ onMounted(loadAll);
                         </span>
                         <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
                         <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+                        <button
+                          v-if="isSuperadmin"
+                          type="button"
+                          class="btn btn-sm"
+                          :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
+                          :disabled="togglingId === item.material_id"
+                          @click="handleQuickToggleStatus(item)"
+                        >
+                          {{ quickStatusLabel(item.status) }}
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1360,7 +1426,7 @@ onMounted(loadAll);
                             :disabled="batchUpdating"
                             @click="handleBatchStatus('active', bucket.items)"
                           >
-                            整套启用
+                            {{ bucket.pendingCount ? `整套核对启用（${bucket.pendingCount} 件待核）` : '整套启用' }}
                           </MenuItem>
                           <MenuItem
                             v-if="bucket.activeCount > 0"
@@ -1400,6 +1466,16 @@ onMounted(loadAll);
                         </span>
                         <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
                         <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+                        <button
+                          v-if="isSuperadmin"
+                          type="button"
+                          class="btn btn-sm"
+                          :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
+                          :disabled="togglingId === item.material_id"
+                          @click="handleQuickToggleStatus(item)"
+                        >
+                          {{ quickStatusLabel(item.status) }}
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1469,7 +1545,7 @@ onMounted(loadAll);
                       :disabled="batchUpdating"
                       @click="handleBatchStatus('active', bucket.items)"
                     >
-                      整套启用
+                      {{ bucket.pendingCount ? `整套核对启用（${bucket.pendingCount} 件待核）` : '整套启用' }}
                     </MenuItem>
                     <MenuItem
                       v-if="bucket.activeCount > 0"
@@ -1511,8 +1587,15 @@ onMounted(loadAll);
                 </span>
                 <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
                 <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-                <button v-if="isSuperadmin" type="button" class="btn btn-ghost btn-sm" @click="handleQuickToggleStatus(item)">
-                  {{ item.status === 'active' ? '停用' : '启用' }}
+                <button
+                  v-if="isSuperadmin"
+                  type="button"
+                  class="btn btn-sm"
+                  :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
+                  :disabled="togglingId === item.material_id"
+                  @click="handleQuickToggleStatus(item)"
+                >
+                  {{ quickStatusLabel(item.status) }}
                 </button>
               </div>
             </div>
@@ -1557,8 +1640,15 @@ onMounted(loadAll);
             <div class="archive-pack-actions" @click.stop>
               <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
               <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-              <button v-if="isSuperadmin" type="button" class="btn btn-ghost btn-sm" @click="handleQuickToggleStatus(item)">
-                {{ item.status === 'active' ? '停用' : '启用' }}
+              <button
+                v-if="isSuperadmin"
+                type="button"
+                class="btn btn-sm"
+                :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
+                :disabled="togglingId === item.material_id"
+                @click="handleQuickToggleStatus(item)"
+              >
+                {{ quickStatusLabel(item.status) }}
               </button>
             </div>
           </div>
@@ -1575,7 +1665,7 @@ onMounted(loadAll);
               <th style="width: 108px">分类</th>
               <th style="width: 130px">有效期</th>
               <th style="width: 82px">状态</th>
-              <th style="text-align: right; width: 170px">操作</th>
+              <th style="text-align: right; width: 196px">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -1619,8 +1709,15 @@ onMounted(loadAll);
               <td style="text-align: right; white-space: nowrap">
                 <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
                 <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
-                <button v-if="isSuperadmin" type="button" class="btn btn-ghost btn-sm" @click="handleQuickToggleStatus(item)">
-                  {{ item.status === 'active' ? '停用' : '启用' }}
+                <button
+                  v-if="isSuperadmin"
+                  type="button"
+                  class="btn btn-sm"
+                  :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
+                  :disabled="togglingId === item.material_id"
+                  @click="handleQuickToggleStatus(item)"
+                >
+                  {{ quickStatusLabel(item.status) }}
                 </button>
               </td>
             </tr>
@@ -1647,8 +1744,21 @@ onMounted(loadAll);
               <span class="archive-page-name">{{ item.name }}</span>
             </div>
             <div class="archive-pack-actions" @click.stop>
+              <span v-if="item.status !== 'active'" class="badge" :class="`badge-${MATERIAL_STATUS_META[item.status].tone}`">
+                {{ MATERIAL_STATUS_META[item.status].label }}
+              </span>
               <button type="button" class="btn btn-ghost btn-sm" @click="openPreview(item)">预览</button>
               <button type="button" class="btn btn-ghost btn-sm" @click="openDetail(item.material_id)">详情</button>
+              <button
+                v-if="isSuperadmin"
+                type="button"
+                class="btn btn-sm"
+                :class="item.status === 'pending_review' ? 'btn-primary' : 'btn-ghost'"
+                :disabled="togglingId === item.material_id"
+                @click="handleQuickToggleStatus(item)"
+              >
+                {{ quickStatusLabel(item.status) }}
+              </button>
             </div>
           </div>
         </div>
@@ -2014,8 +2124,11 @@ onMounted(loadAll);
     <CompanyMaterialPreviewModal
       v-if="previewTarget"
       :target="previewTarget"
+      :can-approve="Boolean(isSuperadmin && previewMaterial?.status === 'pending_review')"
+      :approving="Boolean(previewMaterial && togglingId === previewMaterial.material_id)"
       @close="previewTarget = null"
       @detail="openDetailFromPreview"
+      @approve="handleApproveFromPreview"
     />
   </div>
 </template>

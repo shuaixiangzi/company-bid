@@ -4,8 +4,8 @@ import { api, ApiError } from '@/api/client';
 import Icon from '@/components/Icon.vue';
 import { companySourceUrl, imageFormat, materialFileReference, materialPreview, type MaterialPreview, type MaterialPreviewTarget } from '@/utils/materialPreview';
 
-const props = defineProps<{ target: MaterialPreviewTarget }>();
-const emit = defineEmits<{ close: []; detail: [materialId: string] }>();
+const props = defineProps<{ target: MaterialPreviewTarget; canApprove?: boolean; approving?: boolean }>();
+const emit = defineEmits<{ close: []; detail: [materialId: string]; approve: [] }>();
 const file = ref<MaterialPreview>();
 const error = ref('');
 const source = computed(() => companySourceUrl(file.value?.sourceUrl ?? props.target.sourceUrl));
@@ -46,6 +46,15 @@ onMounted(() => closeButton.value?.focus());
         <header class="modal-header preview-header">
           <div><h3 class="card-title">{{ file?.name || '原件预览' }}</h3><div v-if="file?.description" class="field-hint">{{ file.description }}</div></div>
           <div class="preview-actions">
+            <button
+              v-if="canApprove"
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="approving"
+              @click="emit('approve')"
+            >
+              {{ approving ? '启用中…' : '核对通过并启用' }}
+            </button>
             <a v-if="source" class="btn btn-secondary btn-sm" :href="source" target="_blank" rel="noopener">在新标签页打开原件</a>
             <a v-if="download" class="btn btn-secondary btn-sm" :href="download"><Icon name="download" :size="14" /> 下载原件</a>
             <button v-if="target.materialId" type="button" class="btn btn-ghost btn-sm" @click="emit('detail', target.materialId)">查看资料详情</button>
