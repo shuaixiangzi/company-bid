@@ -200,7 +200,7 @@ def read_page(library, png_path, image_sha, backend):
                 pages = official.returned_billable_pages(status, payload, "rich_layout_recognition")
                 if live and pages is not None:
                     amount = Decimal(".000225") * pages
-                    evidence.update(returned_pages=pages, page_fee_cny=str(official.PAGE_PRICE_CNY * pages))
+                    evidence.update(currency="CNY", returned_pages=pages, page_fee_cny=str(official.PAGE_PRICE_CNY * pages))
                 if echo or status != 200 or pages != 1:
                     raise official.MaterialDeepSeekOCRFailure("MATERIAL_OCR_RESPONSE_INVALID")
                 text = _parsed(raw, image_sha, width, height, call_id)

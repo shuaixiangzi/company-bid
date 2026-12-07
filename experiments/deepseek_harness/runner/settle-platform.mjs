@@ -9,6 +9,12 @@ import {
     readRows,
 } from './budget-v3.mjs';
 import { settledUsage } from './settled-usage.mjs';
+import {
+    CNY_NANOS,
+    DEEPSEEK_PRICING_SOURCE,
+    deepseekFlashCostNanosCny,
+    peakUsdNanosToPeakCnyNanos,
+} from './deepseek-pricing.mjs';
 
 const [directory] = process.argv.slice(2);
 const rows = name => readRows(path.join(directory, name), { complete: true });
@@ -27,6 +33,17 @@ let unknownNanos = 0;
 let unstartedNanos = 0;
 let occupiedNanos = 0;
 let maxAdmissionNanos = 0;
+let knownCnyNanos = 0;
+let peakListCnyNanos = 0;
+let offPeakSavedCnyNanos = 0;
+let cacheSavedCnyNanos = 0;
+let unknownCnyNanos = 0;
+let unstartedCnyNanos = 0;
+let peakCalls = 0;
+let offPeakCalls = 0;
+let cacheHitTokens = 0;
+let cacheMissTokens = 0;
+let outputTokens = 0;
 let overReservation = false;
 let priorMismatch = false;
 let unbilledTransient = 0;
@@ -40,6 +57,7 @@ for (const { reservation, start, end } of pairs) {
     if (!start) {
         unstarted++;
         unstartedNanos += reserved;
+        unstartedCnyNanos += peakUsdNanosToPeakCnyNanos(reserved);
         continue;
     }
     const usage = settledUsage(end, trace, wire);
@@ -48,6 +66,16 @@ for (const { reservation, start, end } of pairs) {
         const cost = peakCost(usage);
         knownNanos += cost;
         occupiedNanos += cost;
+        const cny = deepseekFlashCostNanosCny(usage, start?.started_ms ?? end?.started_ms ?? end?.at);
+        knownCnyNanos += cny.actualNanos;
+        peakListCnyNanos += cny.peakNanos;
+        offPeakSavedCnyNanos += cny.offPeakSavedNanos;
+        cacheSavedCnyNanos += cny.cacheSavedNanos;
+        if (cny.tier === 'off_peak') offPeakCalls++;
+        else peakCalls++;
+        cacheHitTokens += cny.hit;
+        cacheMissTokens += cny.miss;
+        outputTokens += cny.out;
         if (exceedsReservation(usage, reservation)) overReservation = true;
     } else {
         const kind = classifyUnsettled(end);
@@ -59,6 +87,7 @@ for (const { reservation, start, end } of pairs) {
             else if (kind === 'ambiguous_transient') ambiguousTransient++;
             else nonRetryableUnknown++;
             unknownNanos += reserved;
+            unknownCnyNanos += peakUsdNanosToPeakCnyNanos(reserved);
             occupiedNanos += reserved;
         }
     }
@@ -95,6 +124,22 @@ process.stdout.write(JSON.stringify({
     in_flight_calls: inFlight,
     unreserved_calls: unreserved,
     unstarted_reservations: unstarted,
+    currency: 'CNY',
+    pricing_source: DEEPSEEK_PRICING_SOURCE,
+    pricing_basis: 'deepseek_official_cny_with_discounts',
+    estimated_cost_cny: (knownCnyNanos + unknownCnyNanos + unstartedCnyNanos) / CNY_NANOS,
+    known_usage_cost_cny: knownCnyNanos / CNY_NANOS,
+    peak_list_cost_cny: peakListCnyNanos / CNY_NANOS,
+    off_peak_saved_cny: offPeakSavedCnyNanos / CNY_NANOS,
+    cache_saved_cny: cacheSavedCnyNanos / CNY_NANOS,
+    unknown_reserved_cny: unknownCnyNanos / CNY_NANOS,
+    unstarted_reserved_cny: unstartedCnyNanos / CNY_NANOS,
+    maximum_admission_cny: peakUsdNanosToPeakCnyNanos(maxAdmissionNanos) / CNY_NANOS,
+    peak_calls: peakCalls,
+    off_peak_calls: offPeakCalls,
+    cache_hit_tokens: cacheHitTokens,
+    cache_miss_tokens: cacheMissTokens,
+    output_tokens: outputTokens,
     estimated_cost_usd: (knownNanos + unknownNanos + unstartedNanos) / nanos,
     known_usage_cost_estimate_usd: knownNanos / nanos,
     unknown_reserved_usd: unknownNanos / nanos,

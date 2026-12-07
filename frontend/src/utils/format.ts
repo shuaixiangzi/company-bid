@@ -307,11 +307,23 @@ export function shortHash(value: string | null | undefined, len = 10): string {
   return value.length <= len ? value : value.slice(0, len);
 }
 
-export function formatUsd(value: number | string | null | undefined): string {
+export function formatCny(value: number | string | null | undefined): string {
   if (value == null || value === '') return '-';
   const num = typeof value === 'number' ? value : Number(value);
-  if (Number.isNaN(num)) return String(value);
-  return `$${num.toFixed(6)}`;
+  if (!Number.isFinite(num) || num < 0) return String(value);
+  if (num === 0) return '¥0.00';
+  if (num < 0.01) {
+    const raw = num.toFixed(6).replace(/0+$/, '');
+    const parts = raw.split('.');
+    return `¥${parts[0]}.${(parts[1] || '').padEnd(4, '0')}`;
+  }
+  const raw = num.toFixed(4).replace(/0+$/, '');
+  const parts = raw.split('.');
+  return `¥${parts[0]}.${(parts[1] || '').padEnd(2, '0')}`;
+}
+
+export function formatUsd(value: number | string | null | undefined): string {
+  return formatCny(value);
 }
 
 export function validityBadge(validThrough: string | null): { label: string; tone: string } | null {

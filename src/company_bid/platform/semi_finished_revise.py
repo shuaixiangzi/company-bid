@@ -40,9 +40,10 @@ from .project_confirmations import (
 from .semi_finished_inputs import write_binding, write_json_binding
 
 
-# Tight default caps for surgical confirmation revision (typical run: ~$0.02–$0.06, 1–3 min).
+# Tight default caps for surgical confirmation revision (DeepSeek Flash: ~¥0.10–¥0.40, off-peak 50% less, 1–3 min).
 REVISE_MAX_MODEL_CALLS = 32
 REVISE_MAX_ESTIMATED_USD = "0.20"
+REVISE_MAX_ESTIMATED_CNY = "1.33"
 REVISE_MAX_EXECUTION_SECONDS = 420
 
 _PERSONNEL_ROSTER_HINTS = (

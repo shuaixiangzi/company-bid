@@ -8,6 +8,12 @@ import re
 from fastapi import Depends, Request
 from pydantic import Field, JsonValue, model_validator
 
+from ..deepseek_pricing import (
+    DEEPSEEK_PRICING_SOURCE,
+    OCR_PAGE_PRICE_CNY,
+    legacy_usd_to_peak_cny,
+    recalculate_run_cny,
+)
 from ..project_review import UPLOAD_ALIAS
 from ..provider import ProviderFailure
 from ..storage import ArtifactIntegrityError
@@ -176,9 +182,46 @@ def _failure_costs(db, store, actor_id, row, snapshot, progress):
     model = sdk["settled_usd"] if sdk else 0
     if not sdk and (progress or {}).get("counts", {}).get("model_calls"):
         model = None
-    return {"model_settled_usd": str(model) if model is not None else None,
-            "ocr_billed_pages": pages, "ocr_estimated_cny": str(cny), "ocr_reserved_usd": str(reserve),
-            "ocr_unconfirmed_calls": unresolved}
+    recalc = recalculate_run_cny(store.root, row["run_id"], snapshot)
+    ocr_reserved_cny = OCR_PAGE_PRICE_CNY * len(calls)
+    if recalc is not None and model is not None:
+        model_cny = Decimal(recalc["known_usage_cost_cny"])
+        model_peak_cny = Decimal(recalc["peak_list_cost_cny"])
+        off_peak_saved_cny = Decimal(recalc["off_peak_saved_cny"])
+        cache_saved_cny = Decimal(recalc["cache_saved_cny"])
+        peak_calls = recalc["peak_calls"]
+        off_peak_calls = recalc["off_peak_calls"]
+        pricing_basis = recalc["pricing_basis"]
+    elif model is not None:
+        model_cny = legacy_usd_to_peak_cny(model) or Decimal(0)
+        model_peak_cny = model_cny
+        off_peak_saved_cny = Decimal(0)
+        cache_saved_cny = Decimal(0)
+        peak_calls = off_peak_calls = 0
+        pricing_basis = "deepseek_official_cny_zero" if model_cny == 0 else "legacy_peak_conversion"
+    else:
+        model_cny = model_peak_cny = off_peak_saved_cny = cache_saved_cny = None
+        peak_calls = off_peak_calls = 0
+        pricing_basis = "unsettled"
+    total_settled_cny = (model_cny + cny) if model_cny is not None else None
+    return {
+        "currency": "CNY",
+        "pricing_source": DEEPSEEK_PRICING_SOURCE,
+        "pricing_basis": pricing_basis,
+        "model_settled_usd": str(model) if model is not None else None,
+        "model_settled_cny": str(model_cny) if model_cny is not None else None,
+        "model_peak_cny": str(model_peak_cny) if model_peak_cny is not None else None,
+        "off_peak_saved_cny": str(off_peak_saved_cny) if off_peak_saved_cny is not None else None,
+        "cache_saved_cny": str(cache_saved_cny) if cache_saved_cny is not None else None,
+        "peak_calls": peak_calls,
+        "off_peak_calls": off_peak_calls,
+        "ocr_billed_pages": pages,
+        "ocr_estimated_cny": str(cny),
+        "ocr_reserved_cny": str(ocr_reserved_cny),
+        "ocr_reserved_usd": str(reserve),
+        "ocr_unconfirmed_calls": unresolved,
+        "total_settled_cny": str(total_settled_cny) if total_settled_cny is not None else None,
+    }
 
 
 def result_view(db, engine, actor_id, row) -> dict:
@@ -233,9 +276,51 @@ def result_view(db, engine, actor_id, row) -> dict:
         fields = ("guardrail_status", "guardrail_warnings", "published_via", "republished_from_run_id",
                   "confirmation_applied", "priority_counts", "elapsed_seconds", "estimated_cost_usd", "version",
                   "provider_calls", "ocr_calls", "claim_review_calls", "known_usage_calls", "unknown_usage_calls",
-                  "unread_supplement_count")
+                  "unread_supplement_count", "currency", "pricing_source", "pricing_basis",
+                  "estimated_cost_cny", "known_usage_cost_cny", "peak_list_cost_cny",
+                  "off_peak_saved_cny", "cache_saved_cny", "peak_calls", "off_peak_calls",
+                  "cache_hit_tokens", "cache_miss_tokens", "output_tokens",
+                  "ocr_page_fee_estimate_cny", "total_cost_cny")
         projected = {**{k: summary[k] for k in fields if k in summary},
                      "model_calls": summary["provider_calls"], "files": files}
+        ocr_cny = Decimal(str(summary.get("ocr_page_fee_estimate_cny") or "0"))
+        if projected.get("estimated_cost_cny") is None:
+            recalc = recalculate_run_cny(engine.store.root, row["run_id"], snapshot)
+            if recalc is not None:
+                est_cny = Decimal(recalc["known_usage_cost_cny"])
+                projected.update({
+                    "currency": "CNY",
+                    "pricing_source": recalc["pricing_source"],
+                    "pricing_basis": recalc["pricing_basis"],
+                    "estimated_cost_cny": round(float(est_cny), 9),
+                    "known_usage_cost_cny": round(float(est_cny), 9),
+                    "peak_list_cost_cny": round(float(Decimal(recalc["peak_list_cost_cny"])), 9),
+                    "off_peak_saved_cny": round(float(Decimal(recalc["off_peak_saved_cny"])), 9),
+                    "cache_saved_cny": round(float(Decimal(recalc["cache_saved_cny"])), 9),
+                    "peak_calls": recalc["peak_calls"],
+                    "off_peak_calls": recalc["off_peak_calls"],
+                    "cache_hit_tokens": recalc["cache_hit_tokens"],
+                    "cache_miss_tokens": recalc["cache_miss_tokens"],
+                    "output_tokens": recalc["output_tokens"],
+                    "ocr_page_fee_estimate_cny": str(ocr_cny),
+                    "total_cost_cny": round(float(est_cny + ocr_cny), 9),
+                })
+            else:
+                est_cny = legacy_usd_to_peak_cny(summary.get("estimated_cost_usd", 0)) or Decimal(0)
+                projected.update({
+                    "currency": "CNY",
+                    "pricing_source": DEEPSEEK_PRICING_SOURCE,
+                    "pricing_basis": "deepseek_official_cny_zero" if est_cny == 0 else "legacy_peak_conversion",
+                    "estimated_cost_cny": round(float(est_cny), 9),
+                    "known_usage_cost_cny": round(float(est_cny), 9),
+                    "peak_list_cost_cny": round(float(est_cny), 9),
+                    "off_peak_saved_cny": 0,
+                    "cache_saved_cny": 0,
+                    "peak_calls": 0,
+                    "off_peak_calls": 0,
+                    "ocr_page_fee_estimate_cny": str(ocr_cny),
+                    "total_cost_cny": round(float(est_cny + ocr_cny), 9),
+                })
         issues_ref = (node_output.get("files") or {}).get("issues_docx")
         if issues_ref is not None:
             try:

@@ -19,7 +19,7 @@ import {
   formatBytes,
   formatDurationMs,
   formatTime,
-  formatUsd,
+  formatCny,
   runStatusLabel,
   runStatusTone,
   shortHash,
@@ -91,36 +91,48 @@ const filteredNodeAttempts = computed(() => {
 
 const callStats = computed(() => {
   const rows = primaryDiag.value?.provider_call_attempts || [];
+  const billing = primaryDiag.value?.billing_cny;
   let modelCalls = 0;
   let ocrCalls = 0;
   let ocrPages = 0;
   let inputTokens = 0;
   let outputTokens = 0;
-  let knownUsd = 0;
-  let upperUsd = 0;
+  let knownCny = 0;
+  let upperCny = 0;
   let simulatedCount = 0;
   for (const row of rows) {
     if (row.call_kind === 'ocr') {
       ocrCalls += 1;
-      ocrPages += Number(row.ocr_pages || 0);
+      ocrPages += Number(row.ocr_pages || 1);
     } else {
       modelCalls += 1;
     }
     if (row.simulated) simulatedCount += 1;
     inputTokens += Number(row.input_tokens || 0);
     outputTokens += Number(row.output_tokens || 0);
-    knownUsd += Number(row.known_usage_cost_estimate_usd || 0);
-    upperUsd += Number(row.estimated_upper_usd || 0);
+    knownCny += Number(row.known_usage_cost_cny ?? ((Number(row.known_usage_cost_estimate_usd || 0) * 20) / 3));
+    upperCny += Number(row.estimated_upper_cny ?? ((Number(row.estimated_upper_usd || 0) * 20) / 3));
   }
+  const billingTotalCny = billing ? Number(billing.total_cost_cny || 0) : knownCny;
+  const billingUpperCny = billing ? Number(billing.estimated_upper_cny || upperCny) : upperCny;
+  const peakCalls = billing?.peak_calls ?? 0;
+  const offPeakCalls = billing?.off_peak_calls ?? 0;
+  const offPeakSavedCny = Number(billing?.off_peak_saved_cny || 0);
+  const cacheSavedCny = Number(billing?.cache_saved_cny || 0);
+  const sdkModelCalls = peakCalls + offPeakCalls;
   return {
-    total: rows.length,
-    modelCalls,
+    total: rows.length || (sdkModelCalls + ocrCalls),
+    modelCalls: modelCalls || sdkModelCalls,
     ocrCalls,
     ocrPages,
-    inputTokens,
-    outputTokens,
-    knownUsd,
-    upperUsd,
+    inputTokens: inputTokens || ((billing?.cache_hit_tokens ?? 0) + (billing?.cache_miss_tokens ?? 0)),
+    outputTokens: outputTokens || (billing?.output_tokens ?? 0),
+    knownCny: billingTotalCny,
+    upperCny: billingUpperCny,
+    peakCalls,
+    offPeakCalls,
+    offPeakSavedCny,
+    cacheSavedCny,
     simulatedCount,
   };
 });
@@ -187,18 +199,23 @@ const versionDiff = computed(() => {
     };
   });
 
-  const sumUsd = (d: RunDiagnostics) =>
-    d.provider_call_attempts.reduce((acc, r) => acc + Number(r.known_usage_cost_estimate_usd || 0), 0);
+  const sumCny = (d: RunDiagnostics) => {
+    if (d.billing_cny) return Number(d.billing_cny.total_cost_cny || 0);
+    return d.provider_call_attempts.reduce(
+      (acc, r) => acc + Number(r.known_usage_cost_cny ?? ((Number(r.known_usage_cost_estimate_usd || 0) * 20) / 3)),
+      0,
+    );
+  };
 
   return {
     nodeRows,
     addedInA,
     removedInA,
     fileRows,
-    aCalls: primaryDiag.value.provider_call_attempts.length,
-    bCalls: compareDiag.value.provider_call_attempts.length,
-    aUsd: sumUsd(primaryDiag.value),
-    bUsd: sumUsd(compareDiag.value),
+    aCalls: primaryDiag.value.provider_call_attempts.length || ((primaryDiag.value.billing_cny?.peak_calls ?? 0) + (primaryDiag.value.billing_cny?.off_peak_calls ?? 0)),
+    bCalls: compareDiag.value.provider_call_attempts.length || ((compareDiag.value.billing_cny?.peak_calls ?? 0) + (compareDiag.value.billing_cny?.off_peak_calls ?? 0)),
+    aCny: sumCny(primaryDiag.value),
+    bCny: sumCny(compareDiag.value),
   };
 });
 
@@ -524,10 +541,17 @@ onMounted(loadProjects);
               <div class="kpi-sub">模型 {{ callStats.modelCalls }} 笔 · OCR {{ callStats.ocrCalls }} 笔（{{ callStats.ocrPages }} 页）</div>
             </div>
             <div class="kpi-tile">
-              <div class="kpi-label">费用估算（USD）</div>
-              <div class="kpi-value mono">{{ formatUsd(callStats.knownUsd) }}</div>
+              <div class="kpi-label">DeepSeek 费用（人民币）</div>
+              <div class="kpi-value mono">{{ formatCny(callStats.knownCny) }}</div>
               <div class="kpi-sub">
-                保守预留 {{ formatUsd(callStats.upperUsd) }}
+                <template v-if="callStats.offPeakCalls > 0 || callStats.peakCalls > 0">
+                  空闲5折 {{ callStats.offPeakCalls }} / 高峰 {{ callStats.peakCalls }}
+                  <template v-if="callStats.offPeakSavedCny > 0"> · 峰谷省 {{ formatCny(callStats.offPeakSavedCny) }}</template>
+                  <template v-if="callStats.cacheSavedCny > 0"> · 缓存省 {{ formatCny(callStats.cacheSavedCny) }}</template>
+                </template>
+                <template v-else>
+                  峰值预留 {{ formatCny(callStats.upperCny) }}
+                </template>
                 {{ callStats.simulatedCount > 0 ? `· 含 ${callStats.simulatedCount} 笔离线模拟` : '' }}
               </div>
             </div>
@@ -777,8 +801,8 @@ onMounted(loadProjects);
                 <th>类型</th>
                 <th>传输状态</th>
                 <th>Tokens (入/出)</th>
-                <th>实算估算</th>
-                <th>保守上界</th>
+                <th>实结估算（¥）</th>
+                <th>峰值预留（¥）</th>
                 <th>响应 SHA-256</th>
               </tr>
             </thead>
@@ -791,8 +815,12 @@ onMounted(loadProjects);
                 </td>
                 <td class="mono">{{ call.transport_status || call.settlement_status }}</td>
                 <td class="mono">{{ call.input_tokens ?? '-' }} / {{ call.output_tokens ?? '-' }}</td>
-                <td class="mono">{{ formatUsd(call.known_usage_cost_estimate_usd) }}</td>
-                <td class="mono">{{ formatUsd(call.estimated_upper_usd) }}</td>
+                <td class="mono">
+                  {{ formatCny(call.known_usage_cost_cny ?? (call.known_usage_cost_estimate_usd != null ? (Number(call.known_usage_cost_estimate_usd) * 20) / 3 : null)) }}
+                  <span v-if="call.pricing_tier === 'off_peak'" class="badge badge-success" style="margin-left: 4px">空闲5折</span>
+                  <span v-else-if="call.pricing_tier === 'peak'" class="badge badge-muted" style="margin-left: 4px">高峰</span>
+                </td>
+                <td class="mono">{{ formatCny(call.estimated_upper_cny ?? ((Number(call.estimated_upper_usd || 0) * 20) / 3)) }}</td>
                 <td class="mono">{{ shortHash(call.response_sha256, 12) }}</td>
               </tr>
             </tbody>
@@ -866,7 +894,7 @@ onMounted(loadProjects);
               <div class="mono" style="font-weight: 700; margin-top: 4px">{{ primaryRun.run_id }}</div>
               <div class="subtle" style="font-size: 12.5px; margin-top: 6px">
                 状态：{{ runStatusLabel(primaryRun.status, primaryRun.pause_reason) }} · 耗时 {{ formatDurationMs(primaryRun.duration_ms) }} ·
-                调用 {{ versionDiff.aCalls }} 笔 · 估算 {{ formatUsd(versionDiff.aUsd) }}
+                调用 {{ versionDiff.aCalls }} 笔 · 估算 {{ formatCny(versionDiff.aCny) }}
               </div>
             </div>
             <div class="card card-body">
@@ -874,7 +902,7 @@ onMounted(loadProjects);
               <div class="mono" style="font-weight: 700; margin-top: 4px">{{ compareRun.run_id }}</div>
               <div class="subtle" style="font-size: 12.5px; margin-top: 6px">
                 状态：{{ runStatusLabel(compareRun.status, compareRun.pause_reason) }} · 耗时 {{ formatDurationMs(compareRun.duration_ms) }} ·
-                调用 {{ versionDiff.bCalls }} 笔 · 估算 {{ formatUsd(versionDiff.bUsd) }}
+                调用 {{ versionDiff.bCalls }} 笔 · 估算 {{ formatCny(versionDiff.bCny) }}
               </div>
             </div>
           </div>

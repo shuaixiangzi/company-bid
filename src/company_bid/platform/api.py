@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from time import monotonic
 from typing import Annotated, Literal
@@ -737,7 +738,101 @@ def create_app(
 
     @app.get("/projects/{project_id}/runs/{run_id}/diagnostics")
     def diagnostics(project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(administrator)):
+        from ..deepseek_pricing import (
+            DEEPSEEK_DEFAULT_MODEL,
+            DEEPSEEK_PRICING_SOURCE,
+            DEEPSEEK_PROVIDER_NAME,
+            OCR_PAGE_PRICE_CNY,
+            OFF_PEAK_MULTIPLIER,
+            legacy_usd_to_peak_cny,
+            pricing_tier_at,
+            recalculate_run_cny,
+        )
+
         report = db.get_diagnostics(actor["user_id"], project_id, run_id)
+        ocr_calls = 0
+        ocr_cny = Decimal(0)
+        attempt_known_cny = Decimal(0)
+        attempt_peak_cny = Decimal(0)
+        attempt_upper_cny = Decimal(0)
+        attempt_peak_calls = 0
+        attempt_off_peak_calls = 0
+        for row in report.get("provider_call_attempts") or ():
+            if row.get("call_kind") == "ocr":
+                ocr_calls += 1
+                row["currency"] = "CNY"
+                row["pricing_tier"] = "flat_ocr"
+                row["estimated_upper_cny"] = str(OCR_PAGE_PRICE_CNY)
+                if row.get("transport_status") == "response_received":
+                    row["known_usage_cost_cny"] = str(OCR_PAGE_PRICE_CNY)
+                    ocr_cny += OCR_PAGE_PRICE_CNY
+                else:
+                    row["known_usage_cost_cny"] = None
+                attempt_upper_cny += OCR_PAGE_PRICE_CNY
+            else:
+                tier = pricing_tier_at(row.get("reserved_at"))
+                mult = OFF_PEAK_MULTIPLIER if tier == "off_peak" else Decimal("1")
+                peak_known = legacy_usd_to_peak_cny(row.get("known_usage_cost_estimate_usd"))
+                actual_known = (peak_known * mult) if peak_known is not None else None
+                upper_cny = legacy_usd_to_peak_cny(row.get("estimated_upper_usd")) or Decimal(0)
+                row["currency"] = "CNY"
+                row["pricing_tier"] = tier
+                row["known_usage_cost_cny"] = str(actual_known) if actual_known is not None else None
+                row["estimated_upper_cny"] = str(upper_cny)
+                attempt_upper_cny += upper_cny
+                if actual_known is not None and peak_known is not None:
+                    attempt_known_cny += actual_known
+                    attempt_peak_cny += peak_known
+                    if tier == "off_peak":
+                        attempt_off_peak_calls += 1
+                    else:
+                        attempt_peak_calls += 1
+
+        sdk_recalc = recalculate_run_cny(engine.store.root, run_id)
+        if sdk_recalc is not None:
+            model_cny = Decimal(sdk_recalc["known_usage_cost_cny"])
+            peak_cny = Decimal(sdk_recalc["peak_list_cost_cny"])
+            report["billing_cny"] = {
+                "currency": "CNY",
+                "provider": DEEPSEEK_PROVIDER_NAME,
+                "model": DEEPSEEK_DEFAULT_MODEL,
+                "pricing_source": sdk_recalc["pricing_source"],
+                "pricing_basis": sdk_recalc["pricing_basis"],
+                "known_usage_cost_cny": sdk_recalc["known_usage_cost_cny"],
+                "peak_list_cost_cny": sdk_recalc["peak_list_cost_cny"],
+                "off_peak_saved_cny": sdk_recalc["off_peak_saved_cny"],
+                "cache_saved_cny": sdk_recalc["cache_saved_cny"],
+                "estimated_upper_cny": str(max(peak_cny, attempt_upper_cny)),
+                "peak_calls": sdk_recalc["peak_calls"],
+                "off_peak_calls": sdk_recalc["off_peak_calls"],
+                "cache_hit_tokens": sdk_recalc["cache_hit_tokens"],
+                "cache_miss_tokens": sdk_recalc["cache_miss_tokens"],
+                "output_tokens": sdk_recalc["output_tokens"],
+                "ocr_calls": ocr_calls,
+                "ocr_estimated_cny": str(ocr_cny),
+                "total_cost_cny": str(model_cny + ocr_cny),
+            }
+        else:
+            report["billing_cny"] = {
+                "currency": "CNY",
+                "provider": DEEPSEEK_PROVIDER_NAME,
+                "model": DEEPSEEK_DEFAULT_MODEL,
+                "pricing_source": DEEPSEEK_PRICING_SOURCE,
+                "pricing_basis": "deepseek_official_cny_with_discounts" if (attempt_peak_calls + attempt_off_peak_calls) else "deepseek_official_cny_zero",
+                "known_usage_cost_cny": str(attempt_known_cny),
+                "peak_list_cost_cny": str(attempt_peak_cny),
+                "off_peak_saved_cny": str(attempt_peak_cny - attempt_known_cny),
+                "cache_saved_cny": "0",
+                "estimated_upper_cny": str(attempt_upper_cny),
+                "peak_calls": attempt_peak_calls,
+                "off_peak_calls": attempt_off_peak_calls,
+                "cache_hit_tokens": 0,
+                "cache_miss_tokens": 0,
+                "output_tokens": 0,
+                "ocr_calls": ocr_calls,
+                "ocr_estimated_cny": str(ocr_cny),
+                "total_cost_cny": str(attempt_known_cny + ocr_cny),
+            }
         report["observability"] = observer.health() if observer is not None else {"events": "disabled", "spans": "disabled"}
         report["artifacts"] = [
             _artifact_view(row) for row in db.list_artifacts(actor["user_id"], project_id, run_id, diagnostic=True)

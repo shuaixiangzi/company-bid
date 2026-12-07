@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from .. import provider
+from ..deepseek_pricing import DEEPSEEK_PRICING_SOURCE, deepseek_cost_cny
 from ..storage import json_bytes
 from .quotas import standalone_slot
 from .semi_finished_runner import _credential
@@ -76,7 +77,7 @@ def finish(library, call_id, state, amount, evidence):
 
 
 def model_cost(usage):
-    """Published peak USD price, separated from any supplier-reported invoice."""
+    """Published peak USD price, kept for SQLite reservation ceiling compatibility."""
     names = ("prompt_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "completion_tokens")
     counts = [usage.get(name) for name in names]
     if not all(type(n) is int and n >= 0 for n in counts):
@@ -85,6 +86,11 @@ def model_cost(usage):
     if total != hit + miss:
         return None
     return (hit * Decimal(".006") + miss * Decimal(".30") + output * Decimal("1.20")) / 1_000_000
+
+
+def model_cost_cny(usage, *, at=None, model=provider.DEEPSEEK_DIRECT_MODEL):
+    """Exact DeepSeek RMB cost including peak/off-peak 50% discount and cache-hit discount."""
+    return deepseek_cost_cny(usage, model=model, at=at)
 
 
 def json_call(library, operation, payload, instructions, schema, *, max_tokens=4000):
@@ -113,6 +119,7 @@ def json_call(library, operation, payload, instructions, schema, *, max_tokens=4
     with standalone_slot(library.db, "model"):
         admit(library, call_id, operation, upper, evidence)
         amount, state = None, "transport_unknown"
+        started_at = datetime.now(timezone.utc)
         try:
             try:
                 raw = provider.http_request(config.endpoint, request, secret, config.timeout_seconds)
@@ -135,6 +142,17 @@ def json_call(library, operation, payload, instructions, schema, *, max_tokens=4
             if amount is None or amount > upper:
                 raise ArchiveAssistantError(502, "assistant_usage_unreconciled", "官网用量未能核清，请检查调用记录。")
             evidence["usage"] = usage
+            cny = model_cost_cny(usage, at=started_at, model=config.model)
+            if cny is not None:
+                evidence["billing_cny"] = {
+                    "currency": "CNY",
+                    "pricing_source": DEEPSEEK_PRICING_SOURCE,
+                    "pricing_tier": cny["pricing_tier"],
+                    "actual_cost_cny": str(cny["actual_cost_cny"]),
+                    "peak_cost_cny": str(cny["peak_cost_cny"]),
+                    "off_peak_saved_cny": str(cny["off_peak_saved_cny"]),
+                    "cache_saved_cny": str(cny["cache_saved_cny"]),
+                }
             choices = response["choices"]
             if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
                     or choices[0].get("finish_reason") != "stop" or not isinstance(choices[0].get("message"), dict)

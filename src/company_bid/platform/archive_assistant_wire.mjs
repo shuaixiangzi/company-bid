@@ -9,6 +9,59 @@ const defaultLimit = 150_000_000n
 const inputPrice = 300n
 const cachePrice = 6n
 const outputPrice = 1200n
+// Official DeepSeek Flash RMB rates in nano-CNY/token:
+// Peak: ¥2.00 miss / ¥0.04 hit / ¥8.00 out; Off-peak (50% discount): ¥1.00 / ¥0.02 / ¥4.00.
+const peakInputCny = 2000n
+const peakCacheCny = 40n
+const peakOutputCny = 8000n
+const offPeakInputCny = 1000n
+const offPeakCacheCny = 20n
+const offPeakOutputCny = 4000n
+const cnHolidays = new Set([
+  '2026-01-01', '2026-01-02', '2026-01-03',
+  '2026-02-15', '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-21', '2026-02-22', '2026-02-23',
+  '2026-04-04', '2026-04-05', '2026-04-06',
+  '2026-05-01', '2026-05-02', '2026-05-03', '2026-05-04', '2026-05-05',
+  '2026-06-19', '2026-06-20', '2026-06-21',
+  '2026-09-25', '2026-09-26', '2026-09-27',
+  '2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04', '2026-10-05', '2026-10-06', '2026-10-07',
+  '2027-01-01', '2027-01-02', '2027-01-03',
+  '2027-02-05', '2027-02-06', '2027-02-07', '2027-02-08', '2027-02-09', '2027-02-10', '2027-02-11', '2027-02-12', '2027-02-13',
+  '2027-04-03', '2027-04-04', '2027-04-05',
+  '2027-05-01', '2027-05-02', '2027-05-03', '2027-05-04', '2027-05-05',
+  '2027-06-09', '2027-09-15',
+  '2027-10-01', '2027-10-02', '2027-10-03', '2027-10-04', '2027-10-05', '2027-10-06', '2027-10-07',
+])
+const beijingTierAt = ms => {
+  if (!Number.isFinite(ms) || ms <= 0) return 'peak'
+  const bj = new Date(ms + 8 * 3600 * 1000)
+  const day = bj.getUTCDay()
+  if (day === 0 || day === 6) return 'off_peak'
+  const iso = bj.toISOString().slice(0, 10)
+  const extra = (process.env.COMPANY_BID_DEEPSEEK_HOLIDAYS || '').split(',').map(s => s.trim()).filter(Boolean)
+  if (cnHolidays.has(iso) || extra.includes(iso)) return 'off_peak'
+  const hour = bj.getUTCHours()
+  return ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18)) ? 'peak' : 'off_peak'
+}
+const tokenCostCny = (usage, startedMs) => {
+  const miss = BigInt(usage.input_tokens + usage.cache_creation_input_tokens)
+  const hit = BigInt(usage.cache_read_input_tokens)
+  const out = BigInt(usage.output_tokens)
+  const tier = beijingTierAt(startedMs)
+  const peak = miss * peakInputCny + hit * peakCacheCny + out * peakOutputCny
+  const actual = tier === 'off_peak'
+    ? miss * offPeakInputCny + hit * offPeakCacheCny + out * offPeakOutputCny
+    : peak
+  const cacheSaved = hit * (tier === 'off_peak' ? (offPeakInputCny - offPeakCacheCny) : (peakInputCny - peakCacheCny))
+  return {
+    currency: 'CNY',
+    pricing_tier: tier,
+    settled_cny: asUsd(actual),
+    peak_cny: asUsd(peak),
+    off_peak_saved_cny: asUsd(peak - actual),
+    cache_saved_cny: asUsd(cacheSaved),
+  }
+}
 const tokenLimit = 256_000
 const outputLimit = 8192
 const official = 'https://api.deepseek.com/anthropic/v1/messages'
@@ -246,6 +299,9 @@ export function installArchiveWire({ ledger, policy, trace, protocol, cap: limit
       record({ phase: 'started', ...reservation })
       const finalize = (state, amount = null) => {
         if (state !== 'completed') failed = true
+        if (state === 'completed' && reservation.usage) {
+          Object.assign(reservation, tokenCostCny(reservation.usage, reservation.started_ms))
+        }
         finish(ledger, reservation, state, amount)
         record({ phase: state, ...reservation, charged_upper_usd: amount === null ? null : asUsd(amount) })
       }

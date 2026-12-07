@@ -480,11 +480,22 @@ export interface SemiFinishedProgress {
 }
 
 export interface SemiFinishedCosts {
+  currency?: 'CNY';
+  pricing_source?: string;
+  pricing_basis?: string;
   model_settled_usd: string | null;
+  model_settled_cny?: string | null;
+  model_peak_cny?: string | null;
+  off_peak_saved_cny?: string | null;
+  cache_saved_cny?: string | null;
+  peak_calls?: number;
+  off_peak_calls?: number;
   ocr_billed_pages: number;
   ocr_estimated_cny: string;
+  ocr_reserved_cny?: string;
   ocr_reserved_usd: string;
   ocr_unconfirmed_calls: number;
+  total_settled_cny?: string | null;
 }
 
 export interface PriorityDetailField {
@@ -559,6 +570,21 @@ export interface SemiFinishedSummary {
   confirmation_applied?: ConfirmationAppliedSummary | null;
   elapsed_seconds: number | null;
   estimated_cost_usd: number | string | null;
+  currency?: 'CNY';
+  pricing_source?: string;
+  pricing_basis?: string;
+  estimated_cost_cny?: number | string | null;
+  known_usage_cost_cny?: number | string | null;
+  peak_list_cost_cny?: number | string | null;
+  off_peak_saved_cny?: number | string | null;
+  cache_saved_cny?: number | string | null;
+  peak_calls?: number;
+  off_peak_calls?: number;
+  cache_hit_tokens?: number;
+  cache_miss_tokens?: number;
+  output_tokens?: number;
+  ocr_page_fee_estimate_cny?: string | number | null;
+  total_cost_cny?: number | string | null;
   priority_counts: Record<RiskPriority, number> | null;
   priority_details?: PriorityDetails | null;
   files: DeliverableFile[];
@@ -704,8 +730,12 @@ export interface ProviderCallAttemptRow {
   unit_attempt_id: string | null;
   reserved_at: string;
   estimated_upper_usd: number | string;
+  estimated_upper_cny?: number | string;
   settlement_status: string;
   known_usage_cost_estimate_usd: number | string | null;
+  known_usage_cost_cny?: number | string | null;
+  currency?: 'CNY';
+  pricing_tier?: 'peak' | 'off_peak' | 'flat_ocr' | string;
   input_tokens: number | null;
   output_tokens: number | null;
   total_tokens: number | null;
@@ -717,11 +747,33 @@ export interface ProviderCallAttemptRow {
   ocr_pages?: number | null;
 }
 
+export interface DiagnosticsBillingCny {
+  currency: 'CNY';
+  provider: string;
+  model: string;
+  pricing_source: string;
+  pricing_basis: string;
+  known_usage_cost_cny: string;
+  peak_list_cost_cny: string;
+  off_peak_saved_cny: string;
+  cache_saved_cny: string;
+  estimated_upper_cny: string;
+  peak_calls: number;
+  off_peak_calls: number;
+  cache_hit_tokens: number;
+  cache_miss_tokens: number;
+  output_tokens: number;
+  ocr_calls: number;
+  ocr_estimated_cny: string;
+  total_cost_cny: string;
+}
+
 export interface RunDiagnostics {
   job_attempts: JobAttemptRow[];
   node_attempts: NodeAttemptRow[];
   node_checkpoints: NodeCheckpointRow[];
   provider_call_attempts: ProviderCallAttemptRow[];
+  billing_cny?: DiagnosticsBillingCny;
   observability: Record<string, unknown>;
   artifacts: DiagnosticArtifact[];
 }

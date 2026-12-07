@@ -25,6 +25,7 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
+from ..deepseek_pricing import DEEPSEEK_PRICING_SOURCE, deepseek_cost_cny, legacy_usd_to_peak_cny
 from ..material_deepseek_ocr import PAGE_PRICE_CNY
 from ..provider import ProviderFailure
 from ..storage import _sync_directory, digest
@@ -335,6 +336,40 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     if quota:
         quota.db.settle_sdk_budget(ctx.executor.store.claim, cost)
     return summary
+
+
+def _cny_money_summary(money: dict, *, ocr_cny: Decimal = Decimal(0)) -> dict:
+    """Project authoritative DeepSeek RMB cost & discount fields onto run summaries."""
+    if "estimated_cost_cny" in money and money["estimated_cost_cny"] is not None:
+        est_cny = Decimal(str(money["estimated_cost_cny"]))
+        known_cny = Decimal(str(money.get("known_usage_cost_cny", est_cny)))
+        peak_cny = Decimal(str(money.get("peak_list_cost_cny", known_cny)))
+        off_saved = Decimal(str(money.get("off_peak_saved_cny", 0)))
+        cache_saved = Decimal(str(money.get("cache_saved_cny", 0)))
+        basis = str(money.get("pricing_basis") or "deepseek_official_cny_with_discounts")
+    else:
+        est_cny = legacy_usd_to_peak_cny(money.get("estimated_cost_usd", 0)) or Decimal(0)
+        known_cny = legacy_usd_to_peak_cny(money.get("known_usage_cost_estimate_usd", 0)) or Decimal(0)
+        peak_cny = known_cny
+        off_saved = Decimal(0)
+        cache_saved = Decimal(0)
+        basis = "deepseek_official_cny_zero" if est_cny == 0 else "legacy_peak_conversion"
+    return {
+        "currency": "CNY",
+        "pricing_source": str(money.get("pricing_source") or DEEPSEEK_PRICING_SOURCE),
+        "pricing_basis": basis,
+        "estimated_cost_cny": round(float(est_cny), 9),
+        "known_usage_cost_cny": round(float(known_cny), 9),
+        "peak_list_cost_cny": round(float(peak_cny), 9),
+        "off_peak_saved_cny": round(float(off_saved), 9),
+        "cache_saved_cny": round(float(cache_saved), 9),
+        "peak_calls": int(money.get("peak_calls", 0)),
+        "off_peak_calls": int(money.get("off_peak_calls", 0)),
+        "cache_hit_tokens": int(money.get("cache_hit_tokens", 0)),
+        "cache_miss_tokens": int(money.get("cache_miss_tokens", 0)),
+        "output_tokens": int(money.get("output_tokens", 0)),
+        "total_cost_cny": round(float(est_cny + ocr_cny), 9),
+    }
 
 
 def _release_guardrail_meta(output: Path, version: str) -> tuple[str, dict | None]:
@@ -650,6 +685,7 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
         "priority_counts": priority_counts(docs["issues_docx"]),
         "provider_calls": 0, "known_usage_calls": 0, "unknown_usage_calls": 0,
         "estimated_cost_usd": 0, "known_usage_cost_estimate_usd": 0, "unknown_reserved_usd": 0,
+        **_cny_money_summary({"estimated_cost_cny": 0, "known_usage_cost_cny": 0, "pricing_basis": "deepseek_official_cny_zero"}),
     }
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
@@ -796,6 +832,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
         "priority_counts": priority_counts(docs["issues_docx"]),
         **{key: money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
                                        "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")},
+        **_cny_money_summary(money),
     }
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
@@ -1007,15 +1044,17 @@ def run_semi_finished(ctx, data) -> dict:
         counts=({"tender_docx_blocks_read": native_counts["tender_docx_blocks_total"],
                  "tender_xlsx_sheets_read": native_counts["tender_xlsx_sheets_total"]} if backend == "offline" else None),
     )
+    ocr_fee_cny = PAGE_PRICE_CNY * ocr["ocr_calls"]
     stats = {"backend": backend, "version": version, "guardrail_status": guardrail_status, "bid_delivery": delivery,
              "published_via": published_via,
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
-             "ocr_page_fee_estimate_cny": str(PAGE_PRICE_CNY * ocr["ocr_calls"]), "claim_review_calls": 0,
+             "ocr_page_fee_estimate_cny": str(ocr_fee_cny), "claim_review_calls": 0,
              "unread_supplement_count": len(_json(Path(manifest["path"]))["unread_supplements"]),
              "elapsed_seconds": round(time.monotonic() - started, 3),
              "priority_counts": priority_counts(docs["issues_docx"]),
              **{key: money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
-                                             "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")}}
+                                             "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")},
+             **_cny_money_summary(money, ocr_cny=ocr_fee_cny)}
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
