@@ -58,8 +58,8 @@ GRAMMAR = (
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows，分组横幅行可用 merges 跨列合并。"
     "证件粘贴位可用空字符串矩阵和 header_rows=0，min_row_height_cm 可设最小行高 0.3–6 厘米，内容较高时自动扩展。"
-    "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、header_rows，保留原件网格及最小行高。"
-    "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；按 bid_tender_docx 的 fillable_slots 零基坐标填槽，禁止覆盖固定文字和改动几何。"
+    "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、append_rows([[各列文本]])、header_rows，保留原件网格及最小行高。"
+    "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；按 bid_tender_docx 的 fillable_slots 零基坐标填槽，行数超出原表空白行时直接用 append_rows 克隆原表数据行追加（自动跨页重复原表头，勿另建样式不一致的普通 table 续表），禁止覆盖固定文字和改动几何。"
     "显式 min_row_height_cm 可覆盖 table/source_table 的最小行高。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true/false 控制 A4 横向页（≥7 列且内容拥挤的多列宽表默认自动切 A4 横向页，表后自动恢复竖向）。"
@@ -97,6 +97,8 @@ def tool_specs():
              "order":{"type":"integer"},"blocks":{"type":"array","items":{"type":"object","properties":{
                  "type":{"type":"string","enum":sorted(TYPES)},
                  "landscape":{"type":"boolean","description":"仅 table/source_table，使用 A4 横向页"},
+                 "append_rows":{"type":"array","items":{"type":"array","items":text},
+                                "description":"仅 source_table，在原件空白数据行填满后按原表行模板追加行（保持原件字体、列宽与跨页重复表头）"},
                  "replacements":{"type":"object","additionalProperties":text,
                                  "description":"仅 issued_form，键为原表域名或从 1 开始的待办域序号，值为已核事实"},
                  "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
@@ -175,6 +177,10 @@ def _check_block(block):
         if kind != "issued_form":
             raise ValueError("replacements 仅用于 issued_form")
         _form_replacements(block)
+    if "append_rows" in block:
+        if kind != "source_table":
+            raise ValueError("append_rows 仅用于 source_table")
+        _append_rows(block)
     if kind == "source_table":
         if "block" in block:
             if (not _check_text(block.get("source_id")) or type(block["block"]) is not int or block["block"] < 1
@@ -183,6 +189,25 @@ def _check_block(block):
             _docx_fills(block)
         elif not all(isinstance(block.get(k), int) and block[k] > 0 for k in ("page", "table")):
             raise ValueError("page、table 从 1 开始")
+
+
+def _append_rows(block):
+    extra = block.get("append_rows", [])
+    if not isinstance(extra, list):
+        raise ValueError("source_table.append_rows 必须是二维字符串数组")
+    if not extra:
+        return []
+    expected = None
+    cleaned = []
+    for row in extra:
+        if not isinstance(row, list) or not row:
+            raise ValueError("append_rows 的每一行必须是非空字符串数组")
+        if expected is None:
+            expected = len(row)
+        elif len(row) != expected:
+            raise ValueError("append_rows 的每行列数必须一致")
+        cleaned.append([_check_text(cell) for cell in row])
+    return cleaned
 
 
 def _docx_fills(block):
@@ -442,7 +467,25 @@ def _table(d,block,style,*,force_landscape=None):
             if not (0<=i<len(rows) and 0<=j<len(rows[i])):
                 raise ValueError(f"填表坐标超界：{i},{j}")
             rows[i][j]=_check_text(text)
+        extra_rows = _append_rows(block)
         options = {**native, **block}
+        if extra_rows:
+            ncols_pdf = len(rows[0])
+            if len(extra_rows[0]) != ncols_pdf:
+                raise ValueError(f"PDF 原表 append_rows 列数（{len(extra_rows[0])}）与原表（{ncols_pdf}）不一致")
+            summary_tail = len(rows) >= 3 and _is_summary_row_cells(rows[-1])
+            insert_at = len(rows) - 1 if summary_tail else len(rows)
+            rows = rows[:insert_at] + extra_rows + rows[insert_at:]
+            if summary_tail and options.get("merges"):
+                delta = len(extra_rows)
+                options["merges"] = [
+                    [r0 + (delta if r0 >= insert_at else 0), c0, r1 + (delta if r1 >= insert_at else 0), c1]
+                    for r0, c0, r1, c1 in options["merges"]
+                ]
+            if native.get("row_heights_cm"):
+                h_src = list(native["row_heights_cm"])
+                tpl_h = h_src[insert_at - 1] if 0 < insert_at <= len(h_src) else h_src[-1]
+                options["row_heights_cm"] = h_src[:insert_at] + [tpl_h] * len(extra_rows) + h_src[insert_at:]
     else:
         template_rows = rows = block["rows"]
     n=len(rows[0])
@@ -473,7 +516,7 @@ def _table(d,block,style,*,force_landscape=None):
         table_options["body_line_spacing"] = 1.0
     table_style = style.model_copy(update=table_options) if table_options else style
     _format_table(d,t,widths,table_style,header_rows=header_rows,tight_cells=wide or landscape)
-    heights = native.get("row_heights_cm", []) if source_table else []
+    heights = options.get("row_heights_cm", []) if source_table else []
     if "min_row_height_cm" in block:
         heights = [block["min_row_height_cm"]] * len(rows)
     for row, height in zip(t.rows, heights):
@@ -944,6 +987,72 @@ def _docx_table_block(source_id, block):
     return knowledge.docx_table_block(source_id, block)
 
 
+_FOOTER_NOTE_CELL = re.compile(r"^(?:备注|注|说明)\s*[:：]?$")
+
+
+def _is_summary_row_cells(cells) -> bool:
+    first = next((str(c or "").strip() for c in cells if str(c or "").strip()), "")
+    if not first:
+        return False
+    compact = re.sub(r"\s+", "", first)
+    return bool(_SUMMARY_CELL.search(compact) or _FOOTER_NOTE_CELL.fullmatch(compact))
+
+
+def _docx_append_target(tbl_elem, expected_cols: int) -> tuple[int, int] | None:
+    """Return (template_row_idx, insert_before_idx) if tbl_elem can safely clone a data row for expected_cols."""
+    trs = tbl_elem.findall(qn("w:tr"))
+    if len(trs) < 2:
+        return None
+    last_texts = ["".join(tc.itertext()).strip() for tc in trs[-1].findall(qn("w:tc"))]
+    if len(trs) >= 3 and _is_summary_row_cells(last_texts):
+        tpl_idx, ins_idx = len(trs) - 2, len(trs) - 1
+    else:
+        tpl_idx, ins_idx = len(trs) - 1, len(trs)
+    if tpl_idx < 1:
+        return None
+    tpl_tr = trs[tpl_idx]
+    tcs = tpl_tr.findall(qn("w:tc"))
+    if len(tcs) != expected_cols:
+        return None
+    # Never clone a row participating in vertical merges or nested tables
+    if tpl_tr.xpath(".//w:vMerge | .//w:tbl"):
+        return None
+    return tpl_idx, ins_idx
+
+
+def _ensure_docx_tbl_header(tr_elem):
+    tr_pr = tr_elem.get_or_add_trPr()
+    if tr_pr.find(qn("w:tblHeader")) is None:
+        hdr = OxmlElement("w:tblHeader")
+        tr_pr.insert_element_before(
+            hdr, "w:tblCellSpacing", "w:jc", "w:hidden", "w:ins", "w:del", "w:trPrChange",
+        )
+
+
+def _clear_cloned_tr_for_fill(tr_elem):
+    for tc in tr_elem.findall(qn("w:tc")):
+        ps = tc.findall(qn("w:p"))
+        if not ps:
+            p = OxmlElement("w:p")
+            tc.append(p)
+            ps = [p]
+        first_p = ps[0]
+        for extra_p in ps[1:]:
+            tc.remove(extra_p)
+        p_pr = first_p.find(qn("w:pPr"))
+        # Preserve run formatting from template row onto paragraph default rPr when missing
+        if p_pr is None or p_pr.find(qn("w:rPr")) is None:
+            tpl_rpr = first_p.find(f".//{qn('w:r')}/{qn('w:rPr')}")
+            if tpl_rpr is not None:
+                if p_pr is None:
+                    p_pr = OxmlElement("w:pPr")
+                    first_p.insert(0, p_pr)
+                p_pr.append(deepcopy(tpl_rpr))
+        for child in list(first_p):
+            if child.tag != qn("w:pPr"):
+                first_p.remove(child)
+
+
 def _prepared_docx_table(block, original, native):
     _check_block(block)
     source_table = original.element.body[native["body_index"]]
@@ -954,6 +1063,7 @@ def _prepared_docx_table(block, original, native):
     fills = _docx_fills(block)
     if not fills.keys() <= allowed:
         raise ValueError("DOCX 原表只能填写 fillable_slots，固定文字和合并占位不得改写")
+    extra_rows = _append_rows(block)
     table = Table(copy, original)
     fill_cells = {}
     for (row, column), text in fills.items():
@@ -961,13 +1071,35 @@ def _prepared_docx_table(block, original, native):
         cell = source_row.cells[column - source_row.grid_cols_before]
         fill_cells[cell._tc] = (cell, text)
     _flatten_form_fields(copy, filled_cells=fill_cells)
-    _keep_rows_whole(copy)
     _keep_form_tables_separate(copy)
     for cell, text in fill_cells.values():
         if (any(value.strip() for value in _rendered_paragraphs(cell._tc))
                 or any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict")):
             raise ValueError("DOCX 原表填槽含原文或图表，无法安全写入")
         _add_text(cell.paragraphs[0], text)
+    if extra_rows:
+        target = _docx_append_target(source_table, len(extra_rows[0]))
+        if target is None:
+            raise ValueError("DOCX 原表 append_rows 列数与数据行模板不一致，或末行含纵向合并无法追加")
+        tpl_idx, ins_idx = target
+        src_tpl_tr = source_table.findall(qn("w:tr"))[tpl_idx]
+        copy_trs = copy.findall(qn("w:tr"))
+        anchor_tr = copy_trs[ins_idx] if ins_idx < len(copy_trs) else None
+        _ensure_docx_tbl_header(copy_trs[0])
+        for row_vals in extra_rows:
+            new_tr = deepcopy(src_tpl_tr)
+            _clear_cloned_tr_for_fill(new_tr)
+            if anchor_tr is not None:
+                anchor_tr.addprevious(new_tr)
+            else:
+                copy.append(new_tr)
+        # Populate appended rows via python-docx Table wrapper so _add_text handles TODO & link highlights
+        expanded_table = Table(copy, original)
+        for offset, row_vals in enumerate(extra_rows):
+            row_obj = expanded_table.rows[ins_idx + offset]
+            for c_idx, val in enumerate(row_vals):
+                _add_text(row_obj.cells[c_idx].paragraphs[0], val)
+    _keep_rows_whole(copy)
     return copy
 
 
@@ -1430,6 +1562,94 @@ def _render(role,chapters,target,title,names=None):
             nat = word_tables[ref]
         return orig, nat
 
+    def _norm_hdr_cell(value):
+        return re.sub(r"[\s　]+", "", unicodedata.normalize("NFKC", str(value or ""))).casefold()
+
+    def _headers_match(src_hdr, cont_hdr):
+        if len(src_hdr) != len(cont_hdr) or len(src_hdr) < 3:
+            return False
+        s_norm = [_norm_hdr_cell(c) for c in src_hdr]
+        c_norm = [_norm_hdr_cell(c) for c in cont_hdr]
+        if sum(1 for c in s_norm if c) < 3:
+            return False
+        matched = sum(1 for a, b in zip(s_norm, c_norm) if a and a == b)
+        return matched >= max(3, len(s_norm) - 1)
+
+    def _is_continuation_bridge(blk):
+        if blk.get("anchor"):
+            return False
+        if blk["type"] == "break":
+            return True
+        if blk["type"] == "p":
+            txt = (blk.get("text") or "").strip()
+            if 0 < len(txt) <= 80 and not REF.search(txt) and any(
+                k in txt for k in ("续表", "续）", "续)", "与上表", "同上表", "接上表", "下接")
+            ):
+                return True
+        return False
+
+    def _merge_adjacent_source_continuations(raw_blocks):
+        """Absorb matching adjacent continuation `table` blocks into the preceding `source_table` as append_rows."""
+        merged = []
+        idx = 0
+        total = len(raw_blocks)
+        while idx < total:
+            blk = raw_blocks[idx]
+            if blk["type"] != "source_table":
+                merged.append(blk)
+                idx += 1
+                continue
+            src_rows = None
+            docx_tbl_el = None
+            if "block" in blk:
+                try:
+                    orig_doc, nat_tbl = _load_word_form(blk)
+                    src_rows = nat_tbl.get("rows")
+                    docx_tbl_el = orig_doc.element.body[nat_tbl["body_index"]]
+                except Exception:
+                    src_rows = None
+            else:
+                try:
+                    import knowledge
+                    locator = {"source_id": blk["source_id"]} if "source_id" in blk else {}
+                    src_rows = knowledge.tender_table(blk["page"], blk["table"], **locator).get("rows")
+                except Exception:
+                    src_rows = None
+            if not src_rows or len(src_rows) < 2 or not src_rows[0]:
+                merged.append(blk)
+                idx += 1
+                continue
+            ncols = len(src_rows[0])
+            if docx_tbl_el is not None and _docx_append_target(docx_tbl_el, ncols) is None:
+                merged.append(blk)
+                idx += 1
+                continue
+
+            cur = blk
+            extra = list(cur.get("append_rows", []))
+            scan = idx + 1
+            while scan < total:
+                probe = scan
+                bridges = 0
+                while probe < total and bridges < 2 and _is_continuation_bridge(raw_blocks[probe]):
+                    probe += 1
+                    bridges += 1
+                if probe >= total:
+                    break
+                nxt = raw_blocks[probe]
+                if (nxt["type"] == "table" and not nxt.get("anchor") and not nxt.get("merges")
+                        and isinstance(nxt.get("rows"), list) and len(nxt["rows"]) >= 2
+                        and _headers_match(src_rows[0], nxt["rows"][0])):
+                    extra.extend(nxt["rows"][1:])
+                    scan = probe + 1
+                else:
+                    break
+            if scan > idx + 1:
+                cur = {**cur, "append_rows": extra}
+            merged.append(cur)
+            idx = scan
+        return merged
+
     previous_break = None
     previous_cover = False
     previous_toc = False
@@ -1437,9 +1657,10 @@ def _render(role,chapters,target,title,names=None):
     previous_was_evidence = False
     has_previous_chapter = False
     carried_anchors = []
-    for ch_index, (key, blocks) in enumerate(chapters):
-        if not blocks:
+    for ch_index, (key, raw_blocks) in enumerate(chapters):
+        if not raw_blocks:
             continue
+        blocks = _merge_adjacent_source_continuations(raw_blocks)
         cover_break = (previous_cover and previous_break is None and blocks[0]["type"] != "break"
                        and not blocks[0].get("page_break_before"))
         cover_break_before_evidence = cover_break and blocks[0]["type"] in {"evidence", "group"}
@@ -1463,6 +1684,8 @@ def _render(role,chapters,target,title,names=None):
             for r_i, c_i, text in block.get("fills", []):
                 if 0 <= r_i < len(rows) and 0 <= c_i < len(rows[r_i]):
                     rows[r_i][c_i] = text
+            if block.get("append_rows"):
+                rows.extend(block["append_rows"])
             return rows
 
         effective_landscape_cache = {}
@@ -1488,6 +1711,8 @@ def _render(role,chapters,target,title,names=None):
                     for r_i, c_i, text in blk.get("fills", []):
                         if 0 <= r_i < len(rows) and 0 <= c_i < len(rows[r_i]):
                             rows[r_i][c_i] = text
+                    if blk.get("append_rows"):
+                        rows.extend(blk["append_rows"])
                     result = _rows_want_auto_landscape(rows)
             else:
                 rows = _load_pdf_table_rows(blk)

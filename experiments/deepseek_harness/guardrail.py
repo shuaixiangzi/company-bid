@@ -405,6 +405,15 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                                 "row_index": r0 + 1,
                                 "col_index": c0 + 1,
                             }
+                    for a_idx, a_row in enumerate(block.get("append_rows", []), 1):
+                        if isinstance(a_row, list):
+                            for c_idx, val in enumerate(a_row, 1):
+                                yield doc, key, f"block:{b_idx}:append:{a_idx}:col:{c_idx}", val or "", {
+                                    "type": "source_fill",
+                                    "block": block,
+                                    "row_index": a_idx,
+                                    "col_index": c_idx,
+                                }
 
 
 def _visible_text(text):
@@ -845,6 +854,9 @@ def _commitment_clause_lines(block, loaded_knowledge):
             rows = [list(row) for row in _read_source_table(loaded_knowledge, block)["rows"]]
             for row, column, value in block.get("fills", []):
                 rows[row][column] = value
+            for extra_row in block.get("append_rows", []):
+                if isinstance(extra_row, list):
+                    rows.append([str(c or "") for c in extra_row])
         except (AttributeError, IndexError, KeyError, ValueError):
             return []  # Rendering handles invalid table references.
         return ["\t".join(row) for row in rows]
@@ -1830,6 +1842,9 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                 for row, col, value in block.get("fills", []):
                     if 0 <= row < len(rows) and 0 <= col < len(rows[row]):
                         rows[row][col] = value
+                for extra_row in block.get("append_rows", []):
+                    if isinstance(extra_row, list):
+                        rows.append([str(c or "") for c in extra_row])
             else:
                 continue
             header = _evaluation_columns(rows, navigation=True)
@@ -2197,6 +2212,13 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                 fills = [(row, col) for row, col, _ in block.get("fills", [])]
                 if len(fills) != len(set(fills)) or not set(fills) <= allowed:
                     raise ValueError()
+                extra_rows = block.get("append_rows", [])
+                if extra_rows:
+                    expected_cols = len(native["rows"][0]) if native.get("rows") else 0
+                    if not isinstance(extra_rows, list) or any(
+                        not isinstance(r, list) or len(r) != expected_cols for r in extra_rows
+                    ):
+                        raise ValueError()
             except (AttributeError, KeyError, TypeError, ValueError):
                 findings.append({
                     "doc": "bid", "key": key, "location": f"block:{index}",

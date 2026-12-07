@@ -173,3 +173,80 @@ def test_portrait_docx_source_table_auto_scales_to_landscape_width(tmp_path, mon
     grid_sum_twips = sum(int(col.get(qn("w:w"))) for col in tbl_el.find(qn("w:tblGrid")).findall(qn("w:gridCol")))
     grid_sum_cm = grid_sum_twips / 567.0
     assert grid_sum_cm > 22.0, f"Expected landscape-scaled table > 22cm, got {grid_sum_cm:.2f}cm"
+
+    # Now test explicit append_rows AND adjacent matching continuation table auto-merge on the same DOCX source_table!
+    cont_rows = [
+        headers,
+        ["4", "长庆油田分公司第三输油处2025年阴极保护系统检测与维护项目", "【待办-P2：核填项目负责人】",
+         "中国石油天然气股份有限公司长庆油田分公司第三输油处", "【待办-P2：核填服务地点】",
+         "【待办-P2：核填实际服务起止日期】", "27.136", "【待办-P1：经办确认后填写】"],
+        ["5", "江西省天然气投资有限公司全线阴保有效性评价项目", "【待办-P2：核填项目负责人】",
+         "江西省天然气投资有限公司", "【待办-P2：核填服务地点】",
+         "【待办-P2：核填实际服务起止日期】", "62.289611", "【待办-P1：经办确认后填写】"],
+    ]
+    blocks_with_cont = [
+        {"type": "p", "text": "前序竖向段落"},
+        {"type": "heading", "level": 2, "text": "7.2 业绩材料"},
+        {"type": "source_table", "source_id": "D1", "block": 1, "fills": fills},
+        {"type": "break"},
+        {"type": "p", "text": "响应人业绩统计表（续表，与上表栏头一致）"},
+        {"type": "table", "rows": cont_rows},
+        {"type": "p", "text": "表后说明"},
+        {"type": "p", "text": "后续正文", "page_break_before": True},
+    ]
+    out_merged = tmp_path / "docx-merged-cont.docx"
+    draft._render("bid", [("ch7_perf", blocks_with_cont)], out_merged, "测试")
+    merged_doc = Document(out_merged)
+    # Continuation table was absorbed into the single official source_table -> only ONE table total with 5 rows (3 template + 2 appended)
+    assert len(merged_doc.tables) == 1
+    assert len(merged_doc.tables[0].rows) == 5
+    assert merged_doc.tables[0].cell(3, 0).text == "4"
+    assert merged_doc.tables[0].cell(4, 6).text == "62.289611"
+    # Repeating header row (<w:tblHeader/>) enabled on row 0
+    assert merged_doc.tables[0]._tbl.findall(qn("w:tr"))[0].find(f"./{qn('w:trPr')}/{qn('w:tblHeader')}") is not None
+    # No duplicate "续表" caption paragraph left behind
+    assert not any("续表" in p.text for p in merged_doc.paragraphs)
+    # Landscape section wraps the unified table cleanly
+    assert [s.orientation for s in merged_doc.sections] == [WD_ORIENT.PORTRAIT, WD_ORIENT.LANDSCAPE, WD_ORIENT.PORTRAIT]
+
+
+def test_source_table_append_rows_before_summary_row_and_guardrail_scans_appended_todos(tmp_path, monkeypatch):
+    import sys
+    from experiments.deepseek_harness import guardrail
+
+    # 1. PDF source_table with trailing "合计" summary row & merge -> append_rows inserts BEFORE "合计" and shifts merge!
+    native = {
+        "rows": [
+            ["序号", "名称", "金额"],
+            ["1", "", ""],
+            ["合计", "", ""],
+        ],
+        "merges": [[2, 0, 2, 1]],
+        "row_heights_cm": [1.0, 0.9, 1.0],
+    }
+    monkeypatch.setattr(knowledge, "tender_table", lambda page, table, **kw: native)
+    if "knowledge" in sys.modules:
+        monkeypatch.setattr(sys.modules["knowledge"], "tender_table", lambda page, table, **kw: native)
+    block = {
+        "type": "source_table",
+        "page": 1,
+        "table": 1,
+        "fills": [[1, 1, "项目一"], [1, 2, "100"]],
+        "append_rows": [["2", "项目二", "【待办-P1：核填金额】"], ["3", "项目三", "200"]],
+    }
+    draft._check_block(block)
+    out = tmp_path / "pdf-append.docx"
+    draft._render("bid", [("quote", [block])], out, "测试")
+    doc = Document(out)
+    tbl = doc.tables[0]
+    assert len(tbl.rows) == 5
+    assert [tbl.cell(i, 0).text for i in range(5)] == ["序号", "1", "2", "3", "合计"]
+    # Guardrail TODO scanner must inspect append_rows!
+    findings = []
+    counts = guardrail._check_todo_markers(
+        {"bid": [("quote", [block])], "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])]},
+        findings,
+    )
+    assert counts["P1"] == 1
+    assert findings == []
+
