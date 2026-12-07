@@ -410,3 +410,139 @@ def test_blind4_offline_republish_replay_with_confirmation_passes_strict_guardra
         assert receipt.get("guardrail_mode", "strict") == "strict"
     finally:
         knowledge._loaded.cache_clear()
+
+
+def test_in_place_role_swap_mutual_swap_and_consecutive_republish(tmp_path: Path):
+    db_path = tmp_path / "draft.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE chapters (role TEXT, key TEXT, position INTEGER, body TEXT, rev INTEGER, PRIMARY KEY (role, key))")
+    ch2 = {
+        "blocks": [
+            {"type": "source_table", "block": 10, "fills": [[1, 1, "王力志"], [2, 1, "【待办-P2：核填邮政编码】"]]},
+            {"type": "p", "text": "过往业绩：合同金额 300 万元，业主某管网公司，项目经理王力志。"},
+            {"type": "p", "text": "安全负责人拟派王力志（依据：library-group-personnel_social_security-g021，二级建造师证书）。"},
+        ],
+        "sources": [],
+    }
+    ch7 = {
+        "blocks": [
+            {
+                "type": "table",
+                "header_rows": 1,
+                "rows": [
+                    ["序号", "拟任岗位", "姓名", "证书情况（按档案转录）", "备注"],
+                    ["1", "项目负责人（项目经理）", "付春辉", "CP2 证书", "经办预选【待办-P1：经办确认】"],
+                    ["2", "安全负责人（安全员）", "王力志", "二级建造师注册证书", "经办预选【待办-P1：经办确认】"],
+                ],
+            },
+            {"type": "group", "group_id": "library-group-personnel_social_security-g016", "caption": "7.5-1 付春辉（拟派项目负责人）：CP2 证书（库内 2 页）"},
+            {"type": "group", "group_id": "library-group-personnel_social_security-g021", "caption": "7.5-2 王力志（拟派安全负责人）：二级建造师证书（库内 3 页）"},
+        ],
+        "sources": [],
+    }
+    stale_pack = {"blocks": [{"type": "heading", "level": 1, "text": "旧附录"}], "sources": []}
+    issues = {
+        "blocks": [
+            {"type": "table", "rows": [["套包", "待核"], ["付春辉、王力志（g016、g021）", "补社保"]]},
+        ],
+        "sources": [],
+    }
+    conn.execute("INSERT INTO chapters VALUES ('bid', 'ch2', 1, ?, 1)", (json.dumps(ch2, ensure_ascii=False),))
+    conn.execute("INSERT INTO chapters VALUES ('bid', 'ch7', 2, ?, 1)", (json.dumps(ch7, ensure_ascii=False),))
+    conn.execute("INSERT INTO chapters VALUES ('bid', 'confirmed_pack', 3, ?, 1)", (json.dumps(stale_pack, ensure_ascii=False),))
+    conn.execute("INSERT INTO chapters VALUES ('issues', 'p2', 1, ?, 1)", (json.dumps(issues, ensure_ascii=False),))
+    conn.commit()
+    conn.close()
+
+    manifest = {
+        "groups": [
+            {"group_id": "library-group-personnel_social_security-g016", "category": "personnel_social_security", "title": "付春辉 · 人员资质", "evidence_ids": ["e1", "e2"]},
+            {"group_id": "library-group-personnel_social_security-g021", "category": "personnel_social_security", "title": "王力志 · 人员资质", "evidence_ids": ["e3", "e4", "e5"]},
+            {"group_id": "library-group-personnel_social_security-g020", "category": "personnel_social_security", "title": "孙善飞 · 人员资质", "evidence_ids": ["e6", "e7", "e8"]},
+        ],
+        "evidence": [
+            {"group_id": "library-group-personnel_social_security-g016", "category": "personnel_social_security", "structured_facts": {"person_name": "付春辉", "certificate_name": "AMPP NACE CP2 证书"}},
+            {"group_id": "library-group-personnel_social_security-g020", "category": "personnel_social_security", "structured_facts": {"person_name": "孙善飞", "certificate_name": "安全考核合格证书", "certificate_level": "C3 类"}},
+            {"group_id": "library-group-personnel_social_security-g020", "category": "personnel_social_security", "structured_facts": {"person_name": "孙善飞", "certificate_name": "山东省中级职称证书"}},
+        ],
+    }
+
+    snap_v2 = {
+        "revision": 2,
+        "payload": {
+            "personnel_assignments": [
+                {"role": "项目负责人（项目经理）", "group_key": "g016"},
+                {"role": "安全负责人（安全员）", "group_key": "g020"},
+            ],
+            "selected_performance_keys": [],
+            "bid_params": {},
+        },
+        "resolved": {
+            "personnel": [
+                {"role": "项目负责人（项目经理）", "group_key": "g016", "group_id": "library-group-personnel_social_security-g016", "title": "付春辉 · 人员资质", "person_name": "付春辉", "employment_label": "在职", "dispatch_label": "可拟派"},
+                {"role": "安全负责人（安全员）", "group_key": "g020", "group_id": "library-group-personnel_social_security-g020", "title": "孙善飞 · 人员资质", "person_name": "孙善飞", "employment_label": "在职", "dispatch_label": "可拟派"},
+            ],
+            "performances": [],
+        },
+        "warnings": [],
+    }
+    res_v2 = pc.apply_confirmation_to_draft(db_path, manifest, snap_v2)
+    assert res_v2["swapped_roles"] == 1
+    assert res_v2["table_updates"] == 1
+    assert res_v2["group_swaps"] == 1
+    assert res_v2["mounted_groups"] == 0
+
+    conn = sqlite3.connect(str(db_path))
+    # Stale confirmed_pack auto-removed since all groups live cleanly inside ch7
+    assert conn.execute("SELECT key FROM chapters WHERE role='bid' AND key='confirmed_pack'").fetchone() is None
+    ch7_after = json.loads(conn.execute("SELECT body FROM chapters WHERE role='bid' AND key='ch7'").fetchone()[0])["blocks"]
+    assert ch7_after[0]["rows"][2][2] == "孙善飞"
+    assert "安全考核合格证书" in ch7_after[0]["rows"][2][3]
+    assert "二级建造师" not in ch7_after[0]["rows"][2][3]
+    assert ch7_after[2]["group_id"] == "library-group-personnel_social_security-g020"
+    assert ch7_after[2]["caption"].startswith("7.5-2 孙善飞（拟派安全负责人）：")
+    ch2_after = json.loads(conn.execute("SELECT body FROM chapters WHERE role='bid' AND key='ch2'").fetchone()[0])["blocks"]
+    assert ch2_after[0]["fills"][0][2] == "孙善飞"
+    assert "王力志" in ch2_after[1]["text"]  # historical performance prose preserved!
+    assert "孙善飞" in ch2_after[2]["text"] and "g020" in ch2_after[2]["text"]
+    p2_after = json.loads(conn.execute("SELECT body FROM chapters WHERE role='issues' AND key='p2'").fetchone()[0])["blocks"]
+    assert "孙善飞" in p2_after[0]["rows"][1][0] and "g020" in p2_after[0]["rows"][1][0]
+    summary_body = json.loads(conn.execute("SELECT body FROM chapters WHERE role='issues' AND key='confirmed_summary'").fetchone()[0])
+    assert any("请人工复核该段附带的证书/编号描述" in b.get("text", "") for b in summary_body["blocks"])
+    conn.close()
+
+    # Now mutual swap: 付春辉 <-> 孙善飞 (neither is unique_out, must swap by role cleanly without wiping prose!)
+    snap_v3 = {
+        "revision": 3,
+        "payload": {
+            "personnel_assignments": [
+                {"role": "项目负责人（项目经理）", "group_key": "g020"},
+                {"role": "安全负责人（安全员）", "group_key": "g016"},
+            ],
+            "selected_performance_keys": [],
+            "bid_params": {"postal_code": "266000"},
+        },
+        "resolved": {
+            "personnel": [
+                {"role": "项目负责人（项目经理）", "group_key": "g020", "group_id": "library-group-personnel_social_security-g020", "title": "孙善飞 · 人员资质", "person_name": "孙善飞", "employment_label": "在职", "dispatch_label": "可拟派"},
+                {"role": "安全负责人（安全员）", "group_key": "g016", "group_id": "library-group-personnel_social_security-g016", "title": "付春辉 · 人员资质", "person_name": "付春辉", "employment_label": "在职", "dispatch_label": "可拟派"},
+            ],
+            "performances": [],
+        },
+        "warnings": [],
+    }
+    res_v3 = pc.apply_confirmation_to_draft(db_path, manifest, snap_v3)
+    assert res_v3["swapped_roles"] == 2
+    assert res_v3["table_updates"] == 2
+    assert res_v3["group_swaps"] == 2
+    assert res_v3["slot_fills"] == 1  # source_table postal_code placeholder filled!
+
+    conn = sqlite3.connect(str(db_path))
+    ch7_v3 = json.loads(conn.execute("SELECT body FROM chapters WHERE role='bid' AND key='ch7'").fetchone()[0])["blocks"]
+    assert ch7_v3[0]["rows"][1][2] == "孙善飞"
+    assert ch7_v3[0]["rows"][2][2] == "付春辉"
+    assert ch7_v3[1]["group_id"] == "library-group-personnel_social_security-g020"
+    assert ch7_v3[2]["group_id"] == "library-group-personnel_social_security-g016"
+    ch2_v3 = json.loads(conn.execute("SELECT body FROM chapters WHERE role='bid' AND key='ch2'").fetchone()[0])["blocks"]
+    assert ch2_v3[0]["fills"][1][2] == "266000"
+    conn.close()

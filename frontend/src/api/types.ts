@@ -525,6 +525,10 @@ export interface ConfirmationAppliedSummary {
   personnel_count: number;
   performance_count: number;
   param_count: number;
+  swapped_roles?: number;
+  table_updates?: number;
+  group_swaps?: number;
+  text_updates?: number;
   slot_fills: number;
   mounted_groups: number;
   skipped_unfrozen_groups?: string[];

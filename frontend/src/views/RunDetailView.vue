@@ -1418,7 +1418,22 @@ onBeforeUnmount(stopPolling);
               历史草稿零费用重发（$0）
             </span>
             <span v-if="semiFinishedSummary?.confirmation_applied" class="badge badge-info">
-              已应用确认清单 v{{ semiFinishedSummary.confirmation_applied.revision }}（新增挂载 {{ semiFinishedSummary.confirmation_applied.mounted_groups }} 套 · 回填 {{ semiFinishedSummary.confirmation_applied.slot_fills }} 处）
+              已应用确认清单 v{{ semiFinishedSummary.confirmation_applied.revision }}（{{
+                [
+                  semiFinishedSummary.confirmation_applied.swapped_roles
+                    ? `原地替换 ${semiFinishedSummary.confirmation_applied.swapped_roles} 岗`
+                    : '',
+                  semiFinishedSummary.confirmation_applied.group_swaps
+                    ? `替换原件 ${semiFinishedSummary.confirmation_applied.group_swaps} 套`
+                    : '',
+                  semiFinishedSummary.confirmation_applied.mounted_groups
+                    ? `补充挂载 ${semiFinishedSummary.confirmation_applied.mounted_groups} 套`
+                    : '',
+                  semiFinishedSummary.confirmation_applied.slot_fills
+                    ? `回填 ${semiFinishedSummary.confirmation_applied.slot_fills} 处`
+                    : '',
+                ].filter(Boolean).join(' · ') || '已同步核对'
+              }}）
             </span>
             <span v-if="run.backend" class="mono" style="font-size: 12px; color: var(--hero-muted)">
               {{ run.backend === 'offline' ? '本地离线模式' : 'AI 正式生成' }}

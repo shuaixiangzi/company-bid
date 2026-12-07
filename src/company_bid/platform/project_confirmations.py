@@ -309,11 +309,14 @@ def evaluate_confirmation(
             if not has_lc:
                 _add_pw("info", "missing_labor_contract", f"「{title}」档案未标注劳动合同，请核对原件。")
 
+        person_name_fact = _first_fact(target_rows, "person_name")
+        short_name = _short_person_name(str(person_name_fact) if person_name_fact else str(title))
         resolved_personnel.append({
             "role": assign.role,
             "group_key": assign.group_key,
             "group_id": f"library-group-personnel_social_security-{assign.group_key}",
             "title": title,
+            "person_name": short_name,
             "note": assign.note,
             "active_count": len(active_rows),
             "employment_status": p_status.get("employment_status") or "unknown",
@@ -466,6 +469,234 @@ def confirmation_to_decisions(
     return {"tender_sha256": tender_sha256, "decisions": decisions}
 
 
+_ROLE_HEADER_KEYWORDS = ("拟任岗位", "拟派岗位", "岗位", "职务", "角色", "拟担任")
+_NAME_HEADER_KEYWORDS = ("姓名", "人员姓名", "拟派人员", "拟任人员", "人选")
+_CERT_HEADER_KEYWORDS = ("证书", "资质", "执业", "资格", "职称")
+_NOTE_HEADER_KEYWORDS = ("备注", "说明")
+
+_AUTH_PERSON_RE = re.compile(
+    r"【([^】]+)】拟选「([^」]+)」（档案套包\s+(library-group-personnel_social_security-([a-z0-9][a-z0-9_-]*))）"
+)
+_CAPTION_PREFIX_RE = re.compile(r"^((?:[0-9]+(?:\.[0-9]+)*-[0-9]+|序号\s*[0-9]+|[0-9]+[\.、]))\s*")
+_PERF_CONTEXT_HINTS = ("合同金额", "业主", "采购单位", "验收报告", "中标通知书", "签订年份")
+_CERT_PROSE_HINTS = ("Cert", "证书", "职称", "建造师", "编号", "CP1", "CP2", "CP3", "CP4")
+
+_ROLE_CANON_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pm", ("项目负责人", "项目经理")),
+    ("tech", ("技术负责人", "总工", "技术主管")),
+    ("safety", ("安全负责人", "安全员", "专职安全员", "专职安全生产管理人员", "HSE负责人")),
+    ("auth_rep", ("授权委托人", "委托代理人", "授权代表")),
+    ("quality", ("质量负责人", "质检员", "质量主管")),
+)
+
+
+def _short_person_name(raw: str | None) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = re.split(r"\s*[·•|/]\s*", text, maxsplit=1)[0].strip()
+    text = re.sub(r"[（(][^）)]*(?:人员|资质|档案|社保|证件)[^）)]*[）)]$", "", text).strip()
+    return text or str(raw or "").strip()
+
+
+def _short_role_label(role: str) -> str:
+    text = str(role or "").strip()
+    return re.sub(r"[（(][^）)]*[）)]$", "", text).strip() or text
+
+
+def _normalize_role(role: str) -> str:
+    compact = re.sub(r"[\s:：*()（）【】\[\]_/、·-]+", "", str(role or ""))
+    return compact.casefold()
+
+
+def _role_canon(role: str) -> str | None:
+    compact = _normalize_role(role)
+    if not compact:
+        return None
+    for canon, aliases in _ROLE_CANON_GROUPS:
+        if any(alias.casefold() in compact for alias in aliases):
+            return canon
+    return None
+
+
+def _caption_matches_role(caption: str, role: str) -> bool:
+    head = re.split(r"[:：]", str(caption or ""), maxsplit=1)[0]
+    m = re.search(r"[（(]([^）)]*)[）)]", head)
+    if m and _roles_match(m.group(1), role):
+        return True
+    return _roles_match(head, role)
+
+
+def _roles_match(role_a: str, role_b: str) -> bool:
+    na, nb = _normalize_role(role_a), _normalize_role(role_b)
+    if not na or not nb:
+        return False
+    if na == nb or na in nb or nb in na:
+        return True
+    ca, cb = _role_canon(role_a), _role_canon(role_b)
+    return ca is not None and ca == cb
+
+
+def _manifest_person_facts(manifest_obj: dict[str, Any], group_id: str, resolved_entry: dict[str, Any]) -> dict[str, Any]:
+    """Build strictly source-bound person facts from frozen manifest evidence + resolved snapshot."""
+    evidence_rows = [
+        e for e in (manifest_obj.get("evidence") or [])
+        if isinstance(e, dict) and e.get("group_id") == group_id
+    ]
+    group_row = next(
+        (g for g in (manifest_obj.get("groups") or []) if isinstance(g, dict) and g.get("group_id") == group_id),
+        None,
+    )
+    page_count = len((group_row or {}).get("evidence_ids") or evidence_rows) or int(resolved_entry.get("active_count") or 0)
+    certs: list[str] = []
+    majors: list[str] = []
+    person_name = str(resolved_entry.get("person_name") or "").strip()
+    has_ss = bool(resolved_entry.get("has_social_security"))
+    has_lc = bool(resolved_entry.get("has_labor_contract"))
+
+    for ev in evidence_rows:
+        sf = ev.get("structured_facts") or {}
+        if not isinstance(sf, dict):
+            continue
+        if not person_name and sf.get("person_name"):
+            person_name = _short_person_name(str(sf["person_name"]))
+        cn = sf.get("certificate_name")
+        if isinstance(cn, str) and cn.strip():
+            label = cn.strip()
+            lvl = str(sf.get("certificate_level") or "").strip()
+            if lvl and lvl not in label and any(tok in label for tok in ("安全生产考核", "注册", "C类", "B类")):
+                label = f"{label}（{lvl}）"
+            if label not in certs:
+                certs.append(label)
+        rm = sf.get("registered_major")
+        if isinstance(rm, str) and rm.strip() and rm.strip() not in majors:
+            majors.append(rm.strip())
+        pr = str(sf.get("page_role") or "")
+        if sf.get("has_social_security") is True or "社保" in pr:
+            has_ss = True
+        if sf.get("has_labor_contract") is True or "劳动合同" in pr:
+            has_lc = True
+
+    for cn in (resolved_entry.get("certificates") or []):
+        s = str(cn).strip()
+        if s and not any(s in existing for existing in certs):
+            certs.append(s)
+    for rm in (resolved_entry.get("registered_majors") or []):
+        s = str(rm).strip()
+        if s and s not in majors:
+            majors.append(s)
+    if not person_name:
+        person_name = _short_person_name(resolved_entry.get("title") or (group_row or {}).get("title") or resolved_entry.get("group_key"))
+
+    cert_text = "；".join(certs) if certs else "档案未标注，请核对原件"
+    if majors:
+        cert_text += f"（注册专业：{'、'.join(majors)}）"
+    missing_docs = [lbl for ok, lbl in ((has_ss, "社保缴费证明"), (has_lc, "劳动合同")) if not ok]
+    missing_suffix = f"；本次库内未见{'、'.join(missing_docs)}" if missing_docs else ""
+    return {
+        "person_name": person_name,
+        "certs": certs,
+        "majors": majors,
+        "cert_text": cert_text,
+        "page_count": page_count,
+        "missing_suffix": missing_suffix,
+    }
+
+
+def _prior_role_assignments(manifest_obj: dict[str, Any], prev_meta: dict[str, Any] | None) -> list[dict[str, str]]:
+    """Recover previous (role, group_key, group_id, person_name) from prior confirmed_summary or frozen authorizations."""
+    if isinstance(prev_meta, dict) and isinstance(prev_meta.get("role_assignments"), list) and prev_meta["role_assignments"]:
+        out = []
+        for entry in prev_meta["role_assignments"]:
+            if isinstance(entry, dict) and entry.get("role") and entry.get("group_id"):
+                out.append({
+                    "role": str(entry["role"]),
+                    "group_key": str(entry.get("group_key") or ""),
+                    "group_id": str(entry["group_id"]),
+                    "person_name": _short_person_name(entry.get("person_name") or entry.get("title")),
+                })
+        if out:
+            return out
+
+    auth_ref = manifest_obj.get("authorizations")
+    auth_rows: list[dict[str, Any]] = []
+    if isinstance(auth_ref, list):
+        auth_rows = auth_ref
+    elif isinstance(auth_ref, dict) and isinstance(auth_ref.get("path"), str):
+        try:
+            loaded = json.loads(Path(auth_ref["path"]).read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, list):
+                auth_rows = loaded
+        except (OSError, ValueError, TypeError):
+            auth_rows = []
+    out = []
+    for row in auth_rows:
+        if not isinstance(row, dict):
+            continue
+        stmt = str(row.get("statement") or "")
+        m = _AUTH_PERSON_RE.search(stmt)
+        if m:
+            role_txt, title_txt, gid, gk = m.groups()
+            out.append({
+                "role": role_txt.strip(),
+                "group_key": gk.strip(),
+                "group_id": gid.strip(),
+                "person_name": _short_person_name(title_txt),
+            })
+    return out
+
+
+def _detect_personnel_table_cols(header_row: list[Any]) -> tuple[int, int, int | None, int | None] | None:
+    role_col = name_col = cert_col = note_col = None
+    for idx, cell in enumerate(header_row):
+        if not isinstance(cell, str):
+            continue
+        lbl = re.sub(r"[\s:：*()（）【】]+", "", cell)
+        if not lbl or len(lbl) > 20:
+            continue
+        if role_col is None and any(kw in lbl for kw in _ROLE_HEADER_KEYWORDS):
+            role_col = idx
+        elif name_col is None and any(kw in lbl for kw in _NAME_HEADER_KEYWORDS):
+            name_col = idx
+        elif cert_col is None and any(kw in lbl for kw in _CERT_HEADER_KEYWORDS):
+            cert_col = idx
+        elif note_col is None and any(kw in lbl for kw in _NOTE_HEADER_KEYWORDS):
+            note_col = idx
+    if role_col is None or name_col is None or role_col == name_col:
+        return None
+    return role_col, name_col, cert_col, note_col
+
+
+def _build_group_caption(old_caption: str, role: str, facts: dict[str, Any]) -> str:
+    prefix_match = _CAPTION_PREFIX_RE.match(old_caption.strip())
+    prefix = f"{prefix_match.group(1)} " if prefix_match else ""
+    short_role = _short_role_label(role)
+    certs_brief = "、".join(facts["certs"][:4]) if facts["certs"] else "档案证明原件"
+    page_txt = f"库内 {facts['page_count']} 页{facts['missing_suffix']}" if facts["page_count"] else "原件请核对"
+    return f"{prefix}{facts['person_name']}（拟派{short_role}）：{certs_brief}（{page_txt}）"
+
+
+def _fill_source_table_placeholders(fills: list[Any], param_values: dict[str, str]) -> int:
+    if not param_values or not isinstance(fills, list):
+        return 0
+    active_pairs = [(k, v, _SLOT_LABEL_KEYWORDS[k]) for k, v in param_values.items() if k in _SLOT_LABEL_KEYWORDS and v]
+    if not active_pairs:
+        return 0
+    filled = 0
+    for item in fills:
+        if not isinstance(item, list) or len(item) < 3 or not isinstance(item[2], str):
+            continue
+        cell_text = item[2].strip()
+        if not _BLANK_CELL_RE.fullmatch(cell_text) or not cell_text.startswith("【"):
+            continue
+        for _key, val, keywords in active_pairs:
+            if any(kw in cell_text for kw in keywords):
+                item[2] = val
+                filled += 1
+                break
+    return filled
+
+
 def _conservative_slot_fill(blocks: list[dict[str, Any]], param_values: dict[str, str]) -> int:
     """Fill ONLY explicit empty/placeholder slots whose adjacent label unambiguously matches a confirmed param."""
     if not param_values:
@@ -478,7 +709,9 @@ def _conservative_slot_fill(blocks: list[dict[str, Any]], param_values: dict[str
         if not isinstance(block, dict):
             continue
         btype = block.get("type")
-        if btype == "table" and isinstance(block.get("rows"), list):
+        if btype == "source_table" and isinstance(block.get("fills"), list):
+            filled += _fill_source_table_placeholders(block["fills"], param_values)
+        elif btype == "table" and isinstance(block.get("rows"), list):
             rows = block["rows"]
             for row in rows:
                 if not isinstance(row, list) or len(row) < 2:
@@ -530,8 +763,11 @@ def apply_confirmation_to_draft(
 ) -> dict[str, Any]:
     """Deterministically apply a frozen confirmation snapshot to a copied ``draft.sqlite`` ($0).
 
-    Idempotent: re-running replaces only the synthetic ``confirmed_pack`` (bid) and
-    ``confirmed_summary`` (issues) chapters while preserving all prior drafted chapters.
+    Performs universal in-place role/person synchronization across drafted personnel summary
+    tables, mounted evidence ``group`` blocks, official DOCX ``source_table`` fills, and safe
+    prose/checklist references using strictly frozen archive facts. Appends a compact
+    ``confirmed_pack`` chapter only when unmounted groups, unfrozen notices, or explicit bid
+    parameters still need an appendix slot. Fully idempotent across repeated republishes.
     """
     payload = ProjectConfirmationPayload.model_validate(snapshot.get("payload") or {})
     resolved = snapshot.get("resolved") or {}
@@ -539,157 +775,445 @@ def apply_confirmation_to_draft(
     perf_list = resolved.get("performances") or []
     warnings = snapshot.get("warnings") or []
     revision = int(snapshot.get("revision") or 1)
-    frozen_group_ids = {g["group_id"] for g in (manifest_obj.get("groups") or []) if isinstance(g, dict) and g.get("group_id")}
+    frozen_group_ids = {
+        g["group_id"] for g in (manifest_obj.get("groups") or []) if isinstance(g, dict) and g.get("group_id")
+    }
+    group_by_name: dict[str, tuple[str, str]] = {}
+    for g in (manifest_obj.get("groups") or []):
+        if isinstance(g, dict) and g.get("category") == "personnel_social_security" and g.get("group_id"):
+            gid = str(g["group_id"])
+            gk = gid.removeprefix("library-group-personnel_social_security-")
+            sname = _short_person_name(g.get("title"))
+            if sname:
+                group_by_name[sname] = (gk, gid)
+    for ev in (manifest_obj.get("evidence") or []):
+        if isinstance(ev, dict) and ev.get("category") == "personnel_social_security" and ev.get("group_id"):
+            sf = ev.get("structured_facts") or {}
+            if isinstance(sf, dict) and sf.get("person_name"):
+                gid = str(ev["group_id"])
+                gk = gid.removeprefix("library-group-personnel_social_security-")
+                group_by_name[_short_person_name(sf["person_name"])] = (gk, gid)
+
+    enriched_pers: list[dict[str, Any]] = []
+    for p in pers_list:
+        facts = _manifest_person_facts(manifest_obj, p["group_id"], p)
+        enriched_pers.append({**p, "person_name": facts["person_name"], "_facts": facts})
 
     param_map = {k: v for k, _lbl, v in payload.bid_params.filled_items()}
-    # If authorized_rep param wasn't entered manually, use assigned 授权委托人 title if unique.
     if "authorized_rep" not in param_map:
-        reps = [p["title"] for p in pers_list if "授权" in str(p.get("role") or "") or "委托代理" in str(p.get("role") or "")]
+        reps = [
+            p["person_name"] for p in enriched_pers
+            if "授权" in str(p.get("role") or "") or "委托代理" in str(p.get("role") or "")
+        ]
         if len(reps) == 1 and reps[0]:
             param_map["authorized_rep"] = reps[0]
 
     conn = sqlite3.connect(str(db_path))
     try:
         rows = conn.execute("SELECT role, key, position, body, rev FROM chapters ORDER BY role, position").fetchall()
-        already_mounted: set[str] = set()
-        slot_fills = 0
         max_bid_pos = 0
         max_issues_pos = 0
         existing_bid_pack = None
         existing_issues_pack = None
+        prev_meta = None
+        parsed_chapters: list[dict[str, Any]] = []
 
         for role, key, pos, body_raw, rev in rows:
             body = json.loads(body_raw)
-            blocks = body.get("blocks") if isinstance(body, dict) else None
+            if role == "bid" and key == "confirmed_pack":
+                existing_bid_pack = (pos, rev)
+                continue
+            if role == "issues" and key == "confirmed_summary":
+                existing_issues_pack = (pos, rev)
+                if isinstance(body, dict) and isinstance(body.get("confirmation_meta"), dict):
+                    prev_meta = body["confirmation_meta"]
+                continue
             if role == "bid":
-                if key == "confirmed_pack":
-                    existing_bid_pack = (pos, rev)
-                    continue
                 max_bid_pos = max(max_bid_pos, int(pos))
-                if isinstance(blocks, list):
-                    for blk in blocks:
-                        if isinstance(blk, dict) and blk.get("type") == "group" and blk.get("group_id"):
-                            already_mounted.add(str(blk["group_id"]))
-                    changed = _conservative_slot_fill(blocks, param_map)
-                    if changed:
-                        slot_fills += changed
-                        conn.execute(
-                            "UPDATE chapters SET body = ?, rev = ? WHERE role = 'bid' AND key = ?",
-                            (json.dumps(body, ensure_ascii=False), int(rev) + 1, key),
-                        )
             elif role == "issues":
-                if key == "confirmed_summary":
-                    existing_issues_pack = (pos, rev)
-                    continue
                 max_issues_pos = max(max_issues_pos, int(pos))
-
-        mounted_groups: list[str] = []
-        skipped_unfrozen: list[str] = []
-        bid_blocks: list[dict[str, Any]] = [
-            {"type": "heading", "level": 1, "text": "经办确认人选、业绩与补充原件", "page_break_before": True},
-            {
-                "type": "p",
-                "text": (
-                    f"本章由系统按项目确认清单（修订 v{revision}）以零费用方式自动汇编，"
-                    "仅引用公司公共档案库冻结原件与经办人显式输入；未标注字段仍待人工核对原件补齐。"
-                ),
-            },
-        ]
-
-        filled_params = payload.bid_params.filled_items()
-        if filled_params:
-            bid_blocks.append({"type": "heading", "level": 2, "text": "一、经办确认的投标基础参数"})
-            bid_blocks.append({
-                "type": "table",
-                "rows": [["参数项", "经办确认值"], *[[label, val] for _k, label, val in filled_params]],
+            parsed_chapters.append({
+                "role": role, "key": key, "position": int(pos), "body": body, "rev": int(rev), "dirty": False,
             })
 
-        if pers_list:
-            bid_blocks.append({"type": "heading", "level": 2, "text": "二、拟派人员确认清单"})
-            p_rows = [["序号", "拟派岗位", "姓名 / 套包", "档案状态", "证书与专业（档案标注）", "原件挂载情况"]]
-            pers_to_mount: list[dict[str, Any]] = []
-            for idx, p in enumerate(pers_list, 1):
-                gid = p["group_id"]
-                if gid in already_mounted:
-                    mount_txt = "已在正文对应章节挂载"
-                elif gid in frozen_group_ids:
-                    if gid not in mounted_groups:
-                        mounted_groups.append(gid)
-                        pers_to_mount.append(p)
-                    mount_txt = "已随本章附后挂载"
-                else:
-                    skipped_unfrozen.append(f"人员「{p['title']}」({p['group_key']})")
-                    mount_txt = "父版快照未收录，需新跑或线下补插"
-                certs_parts = []
-                if p.get("certificates"):
-                    certs_parts.append("、".join(p["certificates"][:3]))
-                if p.get("registered_majors"):
-                    certs_parts.append("专业：" + "、".join(p["registered_majors"][:2]))
-                cert_summary = "；".join(certs_parts) if certs_parts else "档案未标注"
-                st_txt = f"{p.get('employment_label', '未维护')} · {p.get('dispatch_label', '未维护')}"
-                if p.get("note"):
-                    st_txt += f"（{p['note']}）"
-                p_rows.append([str(idx), p["role"], p["title"], st_txt, cert_summary, mount_txt])
-            bid_blocks.append({"type": "table", "rows": p_rows})
-            for p in pers_to_mount:
-                bid_blocks.append({"type": "heading", "level": 3, "text": f"【{p['role']}】{p['title']} — 人员证明原件"})
-                bid_blocks.append({"type": "group", "group_id": p["group_id"], "caption": f"【{p['role']}】{p['title']}"})
+        # Discover prior role holders from previous confirmed_summary meta, frozen authorizations, and body tables.
+        prior_list = _prior_role_assignments(manifest_obj, prev_meta)
+        role_table_holders: list[dict[str, str]] = []
+        for ch in parsed_chapters:
+            if ch["role"] != "bid":
+                continue
+            blocks = ch["body"].get("blocks") if isinstance(ch["body"], dict) else None
+            if not isinstance(blocks, list):
+                continue
+            for blk in blocks:
+                if not isinstance(blk, dict) or blk.get("type") != "table" or not isinstance(blk.get("rows"), list):
+                    continue
+                trows = blk["rows"]
+                if len(trows) < 2 or not isinstance(trows[0], list):
+                    continue
+                cols = _detect_personnel_table_cols(trows[0])
+                if cols is None:
+                    continue
+                r_col, n_col, _c_col, _note_col = cols
+                for rdata in trows[1:]:
+                    if not isinstance(rdata, list) or max(r_col, n_col) >= len(rdata):
+                        continue
+                    r_txt = str(rdata[r_col] or "").strip()
+                    n_txt = _short_person_name(str(rdata[n_col] or "").strip())
+                    if not r_txt or not n_txt or _BLANK_CELL_RE.fullmatch(n_txt):
+                        continue
+                    gk, gid = group_by_name.get(n_txt, ("", ""))
+                    role_table_holders.append({"role": r_txt, "group_key": gk, "group_id": gid, "person_name": n_txt})
 
-        if perf_list:
-            bid_blocks.append({"type": "heading", "level": 2, "text": "三、选定业绩确认清单"})
-            f_rows = [["序号", "业绩项目名称", "业主 / 采购单位", "年份", "金额（万元）", "项目经理", "原件挂载情况"]]
-            perf_to_mount: list[dict[str, Any]] = []
-            for idx, f in enumerate(perf_list, 1):
-                gid = f["group_id"]
-                if gid in already_mounted:
-                    mount_txt = "已在正文对应章节挂载"
-                elif gid in frozen_group_ids:
-                    if gid not in mounted_groups:
-                        mounted_groups.append(gid)
-                        perf_to_mount.append(f)
-                    mount_txt = "已随本章附后挂载"
-                else:
-                    skipped_unfrozen.append(f"业绩「{f['title']}」({f['group_key']})")
-                    mount_txt = "父版快照未收录，需新跑或线下补插"
-                amt = str(f["contract_amount_wan"]) if f.get("contract_amount_wan") is not None else "待核"
-                f_rows.append([
-                    str(idx),
-                    f["title"],
-                    str(f.get("client_name") or "待核"),
-                    str(f.get("signed_year") or "待核"),
-                    amt,
-                    str(f.get("project_manager_name") or "待核"),
-                    mount_txt,
-                ])
-            bid_blocks.append({"type": "table", "rows": f_rows})
-            for f in perf_to_mount:
-                bid_blocks.append({"type": "heading", "level": 3, "text": f"【选定业绩】{f['title']} — 业绩证明原件"})
-                bid_blocks.append({"type": "group", "group_id": f["group_id"], "caption": f"【选定业绩】{f['title']}"})
+        new_group_ids = {p["group_id"] for p in enriched_pers}
+        new_person_names = {p["person_name"] for p in enriched_pers if p["person_name"]}
+
+        swaps: list[dict[str, Any]] = []
+        used_prior_idx: set[int] = set()
+        for new_p in enriched_pers:
+            old_match = None
+            # Prefer matching live table holder first (handles upgrading a draft where confirmed_pack was previously appended).
+            for cand in role_table_holders:
+                if _roles_match(cand["role"], new_p["role"]) and cand["person_name"] != new_p["person_name"]:
+                    old_match = cand
+                    break
+            if old_match is None:
+                for pi, cand in enumerate(prior_list):
+                    if pi in used_prior_idx:
+                        continue
+                    if _roles_match(cand["role"], new_p["role"]):
+                        used_prior_idx.add(pi)
+                        if cand["group_id"] != new_p["group_id"] or cand["person_name"] != new_p["person_name"]:
+                            old_match = cand
+                        break
+            if old_match is not None and (old_match.get("group_id") != new_p["group_id"] or old_match.get("person_name") != new_p["person_name"]):
+                old_gid = old_match.get("group_id") or ""
+                old_name = old_match.get("person_name") or ""
+                old_gk = old_match.get("group_key") or (old_gid.removeprefix("library-group-personnel_social_security-") if old_gid else "")
+                unique_out = (
+                    (not old_gid or old_gid not in new_group_ids)
+                    and (not old_name or old_name not in new_person_names)
+                )
+                swaps.append({
+                    "role": new_p["role"],
+                    "old_group_id": old_gid,
+                    "old_group_key": old_gk,
+                    "old_name": old_name,
+                    "new": new_p,
+                    "unique_out": unique_out,
+                })
+
+        slot_fills = 0
+        table_updates = 0
+        group_swaps = 0
+        text_updates = 0
+        prose_review_notes: list[str] = []
+        skipped_unfrozen: list[str] = []
+
+        # Step 1: Apply in-place personnel swaps and conservative parameter slot fills across bid chapters.
+        for ch in parsed_chapters:
+            blocks = ch["body"].get("blocks") if isinstance(ch["body"], dict) else None
+            if not isinstance(blocks, list):
+                continue
+            if ch["role"] == "bid":
+                filled_now = _conservative_slot_fill(blocks, param_map)
+                if filled_now:
+                    slot_fills += filled_now
+                    ch["dirty"] = True
+
+                # In-place update personnel summary tables for every assigned role that changed or was blank.
+                for blk in blocks:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "table" and isinstance(blk.get("rows"), list) and len(blk["rows"]) >= 2:
+                        cols = _detect_personnel_table_cols(blk["rows"][0])
+                        if cols is None:
+                            continue
+                        r_col, n_col, c_col, note_col = cols
+                        for rdata in blk["rows"][1:]:
+                            if not isinstance(rdata, list) or max(r_col, n_col) >= len(rdata):
+                                continue
+                            cell_role = str(rdata[r_col] or "").strip()
+                            cell_name = _short_person_name(str(rdata[n_col] or "").strip())
+                            if not cell_role:
+                                continue
+                            matched_new = None
+                            for p in enriched_pers:
+                                if _roles_match(cell_role, p["role"]):
+                                    matched_new = p
+                                    break
+                            if matched_new is None:
+                                continue
+                            if cell_name == matched_new["person_name"]:
+                                continue
+                            rdata[n_col] = matched_new["person_name"]
+                            facts = matched_new["_facts"]
+                            if c_col is not None and c_col < len(rdata):
+                                rdata[c_col] = facts["cert_text"]
+                            if note_col is not None and note_col < len(rdata):
+                                cur_note = str(rdata[note_col] or "")
+                                extra = f"（{matched_new['note']}）" if matched_new.get("note") else ""
+                                if "经办预选" in cur_note:
+                                    rdata[note_col] = cur_note.replace("经办预选", f"经办确认{extra}", 1)
+                                elif extra and matched_new["note"] not in cur_note:
+                                    rdata[note_col] = (cur_note + extra).strip()
+                            table_updates += 1
+                            ch["dirty"] = True
+
+                    elif btype == "group" and blk.get("group_id") and swaps:
+                        gid = str(blk["group_id"])
+                        cap = str(blk.get("caption") or "")
+                        for sw in swaps:
+                            if not sw["old_group_id"] or gid != sw["old_group_id"]:
+                                continue
+                            if not sw["unique_out"] and not _caption_matches_role(cap, sw["role"]):
+                                continue
+                            new_p = sw["new"]
+                            if new_p["group_id"] in frozen_group_ids:
+                                blk["group_id"] = new_p["group_id"]
+                                blk["caption"] = _build_group_caption(cap, sw["role"], new_p["_facts"])
+                                group_swaps += 1
+                                ch["dirty"] = True
+                            else:
+                                blk.clear()
+                                blk["type"] = "p"
+                                blk["text"] = (
+                                    f"【待办-P2：原拟派{_short_role_label(sw['role'])}{sw['old_name']}已更换为"
+                                    f"{new_p['person_name']}，新套包（{new_p['group_key']}）未在父版快照内，"
+                                    "请发起全新生成或线下补插原件】"
+                                )
+                                skipped_unfrozen.append(f"人员「{new_p['person_name']}」({new_p['group_key']})")
+                                group_swaps += 1
+                                ch["dirty"] = True
+                            break
+
+                    elif btype == "source_table" and isinstance(blk.get("fills"), list) and swaps:
+                        for fitem in blk["fills"]:
+                            if not isinstance(fitem, list) or len(fitem) < 3 or not isinstance(fitem[2], str):
+                                continue
+                            txt = fitem[2]
+                            for sw in swaps:
+                                if not sw["unique_out"] or len(sw["old_name"]) < 2:
+                                    continue
+                                if sw["old_name"] in txt:
+                                    fitem[2] = txt.replace(sw["old_name"], sw["new"]["person_name"])
+                                    txt = fitem[2]
+                                    text_updates += 1
+                                    ch["dirty"] = True
+
+                    elif btype == "p" and isinstance(blk.get("text"), str) and swaps:
+                        txt = blk["text"]
+                        if any(h in txt for h in _PERF_CONTEXT_HINTS):
+                            continue
+                        orig = txt
+                        for sw in swaps:
+                            if not sw["unique_out"] or len(sw["old_name"]) < 2:
+                                continue
+                            touched = False
+                            if sw["old_group_id"] and sw["old_group_id"] in txt:
+                                txt = txt.replace(sw["old_group_id"], sw["new"]["group_id"])
+                                touched = True
+                            if sw["old_group_key"]:
+                                updated_gk = re.sub(
+                                    rf"(?<![A-Za-z0-9_-]){re.escape(sw['old_group_key'])}(?![A-Za-z0-9_-])",
+                                    sw["new"]["group_key"],
+                                    txt,
+                                )
+                                if updated_gk != txt:
+                                    txt = updated_gk
+                                    touched = True
+                            if sw["old_name"] in txt:
+                                txt = txt.replace(sw["old_name"], sw["new"]["person_name"])
+                                touched = True
+                            if touched and any(h in orig for h in _CERT_PROSE_HINTS):
+                                note = f"正文 {ch['key']} 段落已将「{sw['old_name']}」同步为「{sw['new']['person_name']}」，请人工复核该段附带的证书/编号描述。"
+                                if note not in prose_review_notes:
+                                    prose_review_notes.append(note)
+                        if txt != orig:
+                            blk["text"] = txt
+                            text_updates += 1
+                            ch["dirty"] = True
+
+            elif ch["role"] == "issues" and swaps:
+                for blk in blocks:
+                    if not isinstance(blk, dict):
+                        continue
+                    targets = []
+                    if blk.get("type") == "p" and isinstance(blk.get("text"), str):
+                        targets.append(("p", blk, None))
+                    elif blk.get("type") == "table" and isinstance(blk.get("rows"), list):
+                        for rdata in blk["rows"]:
+                            if isinstance(rdata, list):
+                                for ci, val in enumerate(rdata):
+                                    if isinstance(val, str):
+                                        targets.append(("cell", rdata, ci))
+                    for kind_t, container, ci in targets:
+                        orig = container["text"] if kind_t == "p" else container[ci]
+                        txt = orig
+                        for sw in swaps:
+                            if not sw["unique_out"] or len(sw["old_name"]) < 2:
+                                continue
+                            if sw["old_group_id"] and sw["old_group_id"] in txt:
+                                txt = txt.replace(sw["old_group_id"], sw["new"]["group_id"])
+                            if sw["old_group_key"]:
+                                txt = re.sub(
+                                    rf"(?<![A-Za-z0-9_-]){re.escape(sw['old_group_key'])}(?![A-Za-z0-9_-])",
+                                    sw["new"]["group_key"],
+                                    txt,
+                                )
+                            if sw["old_name"] in txt:
+                                txt = txt.replace(sw["old_name"], sw["new"]["person_name"])
+                        if txt != orig:
+                            if kind_t == "p":
+                                container["text"] = txt
+                            else:
+                                container[ci] = txt
+                            text_updates += 1
+                            ch["dirty"] = True
+
+        # Persist modified body/issues chapters and compute mounted groups AFTER in-place swaps.
+        already_mounted: set[str] = set()
+        for ch in parsed_chapters:
+            if ch["dirty"]:
+                conn.execute(
+                    "UPDATE chapters SET body = ?, rev = ? WHERE role = ? AND key = ?",
+                    (json.dumps(ch["body"], ensure_ascii=False), ch["rev"] + 1, ch["role"], ch["key"]),
+                )
+            if ch["role"] == "bid":
+                for blk in (ch["body"].get("blocks") or []):
+                    if isinstance(blk, dict) and blk.get("type") == "group" and blk.get("group_id"):
+                        already_mounted.add(str(blk["group_id"]))
+
+        mounted_groups: list[str] = []
+        pers_to_mount: list[dict[str, Any]] = []
+        perf_to_mount: list[dict[str, Any]] = []
+        for p in enriched_pers:
+            gid = p["group_id"]
+            if gid in already_mounted:
+                continue
+            if gid in frozen_group_ids:
+                if gid not in mounted_groups:
+                    mounted_groups.append(gid)
+                    pers_to_mount.append(p)
+            else:
+                tag = f"人员「{p['person_name']}」({p['group_key']})"
+                if tag not in skipped_unfrozen:
+                    skipped_unfrozen.append(tag)
+        for f in perf_list:
+            gid = f["group_id"]
+            if gid in already_mounted:
+                continue
+            if gid in frozen_group_ids:
+                if gid not in mounted_groups:
+                    mounted_groups.append(gid)
+                    perf_to_mount.append(f)
+            else:
+                tag = f"业绩「{f['title']}」({f['group_key']})"
+                if tag not in skipped_unfrozen:
+                    skipped_unfrozen.append(tag)
+
+        filled_params = payload.bid_params.filled_items()
+        need_bid_appendix = bool(mounted_groups or skipped_unfrozen or filled_params)
 
         if not payload.is_empty():
-            bid_body = json.dumps({"blocks": bid_blocks, "sources": []}, ensure_ascii=False)
-            if existing_bid_pack is not None:
-                conn.execute(
-                    "UPDATE chapters SET body = ?, rev = ? WHERE role = 'bid' AND key = 'confirmed_pack'",
-                    (bid_body, int(existing_bid_pack[1]) + 1),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO chapters (role, key, position, body, rev) VALUES ('bid', 'confirmed_pack', ?, ?, 1)",
-                    (max_bid_pos + 1, bid_body),
-                )
+            if need_bid_appendix:
+                bid_blocks: list[dict[str, Any]] = [
+                    {"type": "heading", "level": 1, "text": "经办确认人选、业绩与补充原件", "page_break_before": True},
+                    {
+                        "type": "p",
+                        "text": (
+                            f"本章由系统按项目确认清单（修订 v{revision}）以零费用方式自动汇编，"
+                            "仅补充正文尚未挂载的冻结原件与经办显式输入参数；已在正文对应章节原地替换/挂载的套包不重复贴图。"
+                        ),
+                    },
+                ]
+                if filled_params:
+                    bid_blocks.append({"type": "heading", "level": 2, "text": "一、经办确认的投标基础参数"})
+                    bid_blocks.append({
+                        "type": "table",
+                        "rows": [["参数项", "经办确认值"], *[[label, val] for _k, label, val in filled_params]],
+                    })
+                if enriched_pers:
+                    bid_blocks.append({"type": "heading", "level": 2, "text": "二、拟派人员确认清单"})
+                    p_rows = [["序号", "拟派岗位", "姓名", "档案状态", "证书与专业（档案标注）", "原件挂载情况"]]
+                    for idx, p in enumerate(enriched_pers, 1):
+                        gid = p["group_id"]
+                        if gid in already_mounted:
+                            mount_txt = "已在正文对应章节挂载"
+                        elif gid in frozen_group_ids:
+                            mount_txt = "已随本章附后挂载"
+                        else:
+                            mount_txt = "父版快照未收录，需新跑或线下补插"
+                        st_txt = f"{p.get('employment_label', '未维护')} · {p.get('dispatch_label', '未维护')}"
+                        if p.get("note"):
+                            st_txt += f"（{p['note']}）"
+                        p_rows.append([str(idx), p["role"], p["person_name"], st_txt, p["_facts"]["cert_text"], mount_txt])
+                    bid_blocks.append({"type": "table", "rows": p_rows})
+                    for p in pers_to_mount:
+                        bid_blocks.append({"type": "heading", "level": 3, "text": f"【{p['role']}】{p['person_name']} — 人员证明原件"})
+                        bid_blocks.append({
+                            "type": "group",
+                            "group_id": p["group_id"],
+                            "caption": _build_group_caption("", p["role"], p["_facts"]),
+                        })
+                if perf_list:
+                    bid_blocks.append({"type": "heading", "level": 2, "text": "三、选定业绩确认清单"})
+                    f_rows = [["序号", "业绩项目名称", "业主 / 采购单位", "年份", "金额（万元）", "项目经理", "原件挂载情况"]]
+                    for idx, f in enumerate(perf_list, 1):
+                        gid = f["group_id"]
+                        mount_txt = (
+                            "已在正文对应章节挂载" if gid in already_mounted
+                            else ("已随本章附后挂载" if gid in frozen_group_ids else "父版快照未收录，需新跑或线下补插")
+                        )
+                        amt = str(f["contract_amount_wan"]) if f.get("contract_amount_wan") is not None else "待核"
+                        f_rows.append([
+                            str(idx),
+                            f["title"],
+                            str(f.get("client_name") or "待核"),
+                            str(f.get("signed_year") or "待核"),
+                            amt,
+                            str(f.get("project_manager_name") or "待核"),
+                            mount_txt,
+                        ])
+                    bid_blocks.append({"type": "table", "rows": f_rows})
+                    for f in perf_to_mount:
+                        bid_blocks.append({"type": "heading", "level": 3, "text": f"【选定业绩】{f['title']} — 业绩证明原件"})
+                        bid_blocks.append({"type": "group", "group_id": f["group_id"], "caption": f"【选定业绩】{f['title']}"})
+                bid_body = json.dumps({"blocks": bid_blocks, "sources": []}, ensure_ascii=False)
+                if existing_bid_pack is not None:
+                    conn.execute(
+                        "UPDATE chapters SET body = ?, rev = ? WHERE role = 'bid' AND key = 'confirmed_pack'",
+                        (bid_body, int(existing_bid_pack[1]) + 1),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO chapters (role, key, position, body, rev) VALUES ('bid', 'confirmed_pack', ?, ?, 1)",
+                        (max_bid_pos + 1, bid_body),
+                    )
+            elif existing_bid_pack is not None:
+                # All selected groups were cleanly swapped/mounted in-place inside body chapters.
+                conn.execute("DELETE FROM chapters WHERE role = 'bid' AND key = 'confirmed_pack'")
 
+            swap_desc = [f"{sw['role']}：{sw['old_name']} → {sw['new']['person_name']}" for sw in swaps]
             issue_blocks: list[dict[str, Any]] = [
                 {"type": "heading", "level": 1, "text": f"经办确认清单应用记录（修订 v{revision} · 零费用重发）"},
                 {
                     "type": "p",
                     "text": (
-                        f"已应用经办确认清单：拟派人员 {len(pers_list)} 项、选定业绩 {len(perf_list)} 项、"
-                        f"基础参数 {len(filled_params)} 项；自动回填明确空白槽位 {slot_fills} 处，"
-                        f"新增挂载冻结原件套包 {len(mounted_groups)} 套。"
+                        f"已应用经办确认清单：拟派人员 {len(enriched_pers)} 项、选定业绩 {len(perf_list)} 项、"
+                        f"基础参数 {len(filled_params)} 项；原地更新人员表 {table_updates} 行、替换原件挂载 {group_swaps} 处、"
+                        f"同步文本引用 {text_updates} 处、回填空白槽位 {slot_fills} 处，文末补充挂载 {len(mounted_groups)} 套。"
                     ),
                 },
             ]
+            if swap_desc:
+                issue_blocks.append({
+                    "type": "p",
+                    "text": "本次岗位人选原地替换：" + "；".join(swap_desc) + "。",
+                })
+            for note in prose_review_notes:
+                issue_blocks.append({"type": "p", "text": f"【待办-P2：{note}】"})
             if skipped_unfrozen:
                 issue_blocks.append({
                     "type": "p",
@@ -707,7 +1231,22 @@ def apply_confirmation_to_draft(
                 })
             else:
                 issue_blocks.append({"type": "p", "text": "当前所选人员与业绩无系统检测到的在建/过期/缺标提示（仍请人工核对原件与签章）。"})
-            issues_body = json.dumps({"blocks": issue_blocks, "sources": []}, ensure_ascii=False)
+            confirmation_meta = {
+                "revision": revision,
+                "role_assignments": [
+                    {
+                        "role": p["role"],
+                        "group_key": p["group_key"],
+                        "group_id": p["group_id"],
+                        "person_name": p["person_name"],
+                    }
+                    for p in enriched_pers
+                ],
+            }
+            issues_body = json.dumps(
+                {"blocks": issue_blocks, "sources": [], "confirmation_meta": confirmation_meta},
+                ensure_ascii=False,
+            )
             if existing_issues_pack is not None:
                 conn.execute(
                     "UPDATE chapters SET body = ?, rev = ? WHERE role = 'issues' AND key = 'confirmed_summary'",
@@ -724,9 +1263,13 @@ def apply_confirmation_to_draft(
 
     return {
         "revision": revision,
-        "personnel_count": len(pers_list),
+        "personnel_count": len(enriched_pers),
         "performance_count": len(perf_list),
         "param_count": len(filled_params),
+        "swapped_roles": len(swaps),
+        "table_updates": table_updates,
+        "group_swaps": group_swaps,
+        "text_updates": text_updates,
         "slot_fills": slot_fills,
         "mounted_groups": len(mounted_groups),
         "skipped_unfrozen_groups": skipped_unfrozen,
