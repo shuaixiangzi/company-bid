@@ -1,7 +1,6 @@
 """Chat intake reuses the immutable Wave G source, OCR, draft and commit records."""
 
 from contextlib import ExitStack
-from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -74,10 +73,12 @@ def inspect(ctx, ids):
                     duplicates.append({"page_id": page["page_id"], "material_id": item["material_id"],
                                        "group_key": item["group_key"], "basis": "sha256" if exact else "title"})
         quote["duplicates"] = duplicates
-        # Display a nonzero upper estimate at cent precision, retain the underlying page estimate.
+        dup_pages = len({item["page_id"] for item in duplicates})
+        dup_note = f"（发现 {dup_pages} 页疑似重复，请核对）" if dup_pages else ""
         if n := quote["pending_ocr_pages"]:
-            price = Decimal(quote["estimated_ocr_cny"]).quantize(Decimal(".01"), rounding=ROUND_CEILING)
-            quote["message"] = f"发现 {n} 页扫描页，预计 OCR 费用约 ¥{price:.2f}，点确认开始识别"
+            quote["message"] = f"已完成预检查重：共 {len(pages)} 页，含 {n} 页待识别扫描页，可直接识别并生成草案{dup_note}。"
+        elif dup_note:
+            quote["message"] = f"原件已完成预检查重{dup_note}，可以开始生成录入草案。"
         for page in quote["pages"]:
             page["preview_url"] = preview(ctx, sid, page["page_id"])
         atomic_json(work / "session.json", {"actor_id": ctx.user, "chat_thread_id": ctx.thread, "backend": mode,
@@ -105,10 +106,7 @@ def draft(ctx):
     sid = require_session(ctx)
     if ctx.state.get("draft"):
         return ctx.state["draft"]
-    confirmed = sid in ctx.state.get("ocr_confirmed_sessions", [])
-    if ctx.state["ocr_quote"]["pending_ocr_pages"] and not confirmed:
-        fail("OCR_CONFIRMATION_REQUIRED", ctx.state["ocr_quote"]["message"])
-    result = analyze_session(ctx.library, ctx.user, sid, Analyze(confirm_ocr=confirmed), chat_thread_id=ctx.thread)
+    result = analyze_session(ctx.library, ctx.user, sid, Analyze(confirm_ocr=True), chat_thread_id=ctx.thread)
     ctx.state["ocr_confirmed_sessions"] = [s for s in ctx.state.get("ocr_confirmed_sessions", []) if s != sid]
     for group in result["groups"]:
         for page in group["items"]:

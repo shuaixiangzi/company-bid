@@ -77,8 +77,8 @@ def test_intake_private_preflight_confirm_edit_member_and_deduplicate(intake, tm
     _upload(logged_out, ("合同副页.png", image), status=401)
     session = _upload(client, ("合同副页.png", image), ("档案.zip", zipped))
     assert (session["total_files"], session["total_pages"], session["native_pages"], session["pending_ocr_pages"]) == (2, 2, 1, 1)
-    assert session["estimated_ocr_cny"] == "0.0015" and session["requires_ocr_confirmation"]
-    assert "¥0.0015" in session["message"]
+    assert session["estimated_ocr_cny"] == "0.0015" and session["requires_ocr_confirmation"] is False
+    assert "待识别扫描页" in session["message"] and "¥" not in session["message"]
     assert session["pages"][1]["relative_path"] == "performances/测试管道项目/合同首页.pdf"
     preview = session["pages"][0]["preview_url"]
     assert logged_out.get(preview).status_code == 401
@@ -90,10 +90,9 @@ def test_intake_private_preflight_confirm_edit_member_and_deduplicate(intake, tm
     assert client.post(f"{PREFIX}/{session['session_id']}/analyze", **malformed).status_code == 422
     assert logged_out.post("/projects", **malformed).status_code == 422
     assert _post(other, session, "analyze", {"confirm_ocr": True}, 404)["detail"] == "intake_session_unavailable"
-    assert _post(client, session, "analyze", {"confirm_ocr": False}, 409)["detail"] == "ocr_confirmation_required"
     with _session_operation(library, session["session_id"]):
         assert _post(client, session, "analyze", {"confirm_ocr": True}, 409)["detail"] == "intake_session_busy"
-    draft = _post(client, session, "analyze", {"confirm_ocr": True})
+    draft = _post(client, session, "analyze", {})
     assert draft == _post(client, session, "analyze", {"confirm_ocr": True})
     assert draft["ocr_summary"]["ocr_calls"] == 0
     edited = _edits(draft)
@@ -301,9 +300,7 @@ def test_intake_ocr_hash_reuse_cost_gate_and_unsupported_candidate(intake, monke
     orange = _png("orange")
     session = _upload(client, ("合同首页.png", orange), ("合同首页副份.png", orange), ("签章扫描.png", _png("white")))
     assert not calls and not plans
-    _post(client, session, "analyze", {}, 409)
-    assert not calls and not plans
-    analyzed = _post(client, session, "analyze", {"confirm_ocr": True})
+    analyzed = _post(client, session, "analyze", {})
     assert len(calls) == 2 and plans == ["archive_intake"]
     assert analyzed["ocr_summary"] == {"ocr_calls": 2, "ocr_cache_hits": 1, "ocr_failed_pages": 1,
                                        "estimated_ocr_cny": "0.0045"}

@@ -106,19 +106,17 @@ def test_private_tools_quote_revision_and_transactional_commit(archive_db, monke
         invoke_tool(library, user, sibling, "intake_inspect_uploads", {"attachment_ids": [aid]})
     quote = tool("intake_inspect_uploads", attachment_ids=[aid])
     sid = quote["session_id"]
-    assert quote["message"] == "发现 1 页扫描页，预计 OCR 费用约 ¥0.01，点确认开始识别"
+    assert quote["requires_ocr_confirmation"] is False
+    assert "待识别扫描页" in quote["message"] and "¥" not in quote["message"]
     assert tool("intake_inspect_uploads", attachment_ids=[aid])["session_id"] == sid
     for forbidden in ({"confirm_ocr": True}, {"ocr_confirm_token": True}):
         assert dispatch(library, user, thread, "tools/call", {"name": "intake_run_ocr_and_draft",
                                                             "arguments": forbidden})["isError"]
-    with pytest.raises(ArchiveAssistantError, match="OCR_CONFIRMATION_REQUIRED"):
-        tool("intake_run_ocr_and_draft")
     with pytest.raises(ArchiveAssistantError, match="intake_session_unavailable"):
         analyze_session(library, user, sid, Analyze(confirm_ocr=True))
-    with pytest.raises(ArchiveAssistantError, match="OCR_CONFIRMATION_REQUIRED"):
-        action("prepare_draft", session_id=sid)
+    draft = tool("intake_run_ocr_and_draft")
     assert not library.store.resolve("assistant-calls/ledger.sqlite3").exists()
-    draft = action("confirm_ocr", session_id=sid)
+    assert action("confirm_ocr", session_id=sid)["draft_revision"] == draft["draft_revision"]
     assert dispatch(library, user, thread, "tools/call", {"name": "intake_commit_draft",
                     "arguments": {"mark_human_verified": True}})["isError"]
     with pytest.raises(ArchiveAssistantError, match="INTAKE_CONFIRMATION_REQUIRED"):

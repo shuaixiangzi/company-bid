@@ -157,3 +157,26 @@ def test_prepare_values_merges_same_title_create_new_groups():
     k1, _ = _prepare_values(g1, [it1], {}, pages, shared)
     k2, _ = _prepare_values(g2, [it2], {}, pages, shared)
     assert k1 == k2 and k1.startswith("assist-")
+
+
+def test_preflight_does_not_require_ocr_fee_confirmation(tmp_path: Path, monkeypatch):
+    p = tmp_path / "pages" / ("1" * 32 + ".png")
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"fake")
+    pages = [{
+        "page_id": "1" * 32,
+        "filename": "扫描件.png",
+        "physical_page": 1,
+        "relative_path": "扫描件.png",
+        "needs_ocr": True,
+        "image_sha256": "a" * 64,
+        "image_size": 4,
+    }]
+    monkeypatch.setattr(intake, "_image_path", lambda _lib, _root, _page: p)
+    monkeypatch.setattr(intake.ocr, "lookup", lambda *_args, **_kw: None)
+    summary = intake._preflight(SimpleNamespace(), tmp_path, "s" * 32, "deepseek", 1, pages)
+    assert summary["pending_ocr_pages"] == 1
+    assert summary["requires_ocr_confirmation"] is False
+    assert "¥" not in summary["message"]
+    assert summary["estimated_ocr_cny"] == "0.0015"
+    assert intake.Analyze().confirm_ocr is True

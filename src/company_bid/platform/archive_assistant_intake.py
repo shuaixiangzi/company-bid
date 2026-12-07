@@ -87,7 +87,7 @@ class IntakeData(BaseModel):
 
 
 class Analyze(IntakeData):
-    confirm_ocr: bool = Field(default=False, strict=True)
+    confirm_ocr: bool = Field(default=True, strict=True)
     instruction: Instruction | None = None
 
 
@@ -174,8 +174,9 @@ def _preflight(library, root, session_id, mode, total_files, pages):
     estimate = str(pending * PAGE_FEE)
     return {"session_id": session_id, "total_files": total_files, "total_pages": len(pages),
             "native_pages": statuses.count("native"), "cached_ocr_pages": statuses.count("cached"),
-            "pending_ocr_pages": pending, "estimated_ocr_cny": estimate, "requires_ocr_confirmation": bool(pending),
-            "message": f"发现 {pending} 页扫描页，预计 OCR 费用约 ¥{estimate}，点确认开始识别" if pending else "原件已完成预检，可以开始生成录入草案。",
+            "pending_ocr_pages": pending, "estimated_ocr_cny": estimate, "requires_ocr_confirmation": False,
+            "message": (f"已完成预检：共 {len(pages)} 页，含 {pending} 页待识别扫描页，可直接识别并生成录入草案。"
+                        if pending else "原件已完成预检，可以开始生成录入草案。"),
             "pages": [_public_page(session_id, page, status) for page, status in zip(pages, statuses, strict=True)]}
 
 
@@ -207,8 +208,6 @@ def _read_pages(library, root, pages, mode, confirm):
         else:
             pending.append((path, image_sha))
             repeated[image_sha] = None
-    if pending and not confirm:
-        raise ArchiveAssistantError(409, "ocr_confirmation_required", "请确认预计识别费用后再开始 OCR。")
     for path, image_sha in pending:
         repeated[image_sha] = ocr.read_page(library, path, image_sha, mode)
     used = set()
@@ -533,8 +532,6 @@ def analyze_session(library, actor_id, session_id, body, *, chat_thread_id=None)
         mode = state["backend"]
         if mode != provider.backend():
             raise ArchiveAssistantError(409, "intake_backend_changed", "识别配置已变更，请重新预检原件后继续。")
-        if state["summary"]["requires_ocr_confirmation"] and not body.confirm_ocr:
-            raise ArchiveAssistantError(409, "ocr_confirmation_required", "请确认预计识别费用后再开始 OCR。")
         plan_intent = root / "plan-intent.json"
         proposed_plan = root / "proposed-plan.json"
         rejected_plan = root / "plan-rejected.json"

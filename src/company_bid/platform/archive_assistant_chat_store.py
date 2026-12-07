@@ -46,7 +46,8 @@ def thread_summary(row):
     quote = state.get("ocr_quote") or {}
     return {**{key: row[key] for key in ("thread_id", "title", "status", "created_at", "updated_at")},
             "selected_count": len(state.get("selected_group_keys") or []),
-            "pending_ocr": bool(quote.get("pending_ocr_pages") and quote.get("session_id") == state.get("active_intake_session_id")
+            "pending_ocr": bool(quote.get("requires_ocr_confirmation") and quote.get("pending_ocr_pages")
+                                and quote.get("session_id") == state.get("active_intake_session_id")
                                 and not state.get("draft") and not state.get("ocr_declined"))}
 
 

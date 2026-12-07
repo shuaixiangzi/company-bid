@@ -58,14 +58,20 @@ def test_offline_question_can_suspend_answer_and_stop(monkeypatch, tmp_path):
     asyncio.run(scenario())
 
 
-def test_offline_uses_current_attachment_ids_and_leaves_scan_for_confirmation(monkeypatch, tmp_path):
+def test_offline_uses_current_attachment_ids_and_auto_runs_ocr_draft(monkeypatch, tmp_path):
     monkeypatch.setenv("COMPANY_BID_PLATFORM_BACKEND", "offline")
     calls, events = [], []
 
     async def invoke(user, thread, name, arguments):
         calls.append((name, arguments))
-        assert name == "intake_inspect_uploads"
-        return {"pending_ocr_pages": 1, "message": "发现 1 页扫描页，预计 OCR 费用约 ¥0.0015，点确认开始识别"}
+        if name == "intake_inspect_uploads":
+            return {
+                "pending_ocr_pages": 1,
+                "requires_ocr_confirmation": False,
+                "message": "已完成预检查重：共 1 页，含 1 页待识别扫描页，可直接识别并生成草案。",
+            }
+        assert name == "intake_run_ocr_and_draft"
+        return {"session_id": "s" * 32, "draft_revision": "r1", "groups": []}
 
     async def emit(kind, data):
         events.append((kind, data))
@@ -74,9 +80,12 @@ def test_offline_uses_current_attachment_ids_and_leaves_scan_for_confirmation(mo
         manager = runtime.ArchiveAssistantRuntime(SimpleNamespace(store=LocalStore(tmp_path)), offline_tool=invoke)
         attachment = {"attachment_id": "c" * 32, "filename": "工程合同.pdf", "kind": "intake_source"}
         await manager.run_turn(USER, THREAD, "入库", [attachment], emit)
-        assert calls == [("intake_inspect_uploads", {"attachment_ids": [attachment["attachment_id"]]})]
-        assert [kind for kind, _ in events] == ["tool_start", "tool_end", "assistant_segment"]
-        assert "¥0.0015" in events[-1][1]["text"]
+        assert calls == [
+            ("intake_inspect_uploads", {"attachment_ids": [attachment["attachment_id"]]}),
+            ("intake_run_ocr_and_draft", {}),
+        ]
+        assert [kind for kind, _ in events] == ["tool_start", "tool_end", "tool_start", "tool_end", "assistant_segment"]
+        assert "核对" in events[-1][1]["text"]
         await manager.close()
 
     asyncio.run(scenario())

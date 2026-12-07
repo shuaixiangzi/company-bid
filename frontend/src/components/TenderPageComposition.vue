@@ -40,10 +40,10 @@ onUnmounted(() => controller.abort());
     <Icon name="file" :size="15" />
     <div>
       <strong>检测到 {{ composition.image_only_pages_count }}/{{ composition.total_pages }} 页为扫描图</strong>
-      <span v-if="composition.cached_ocr_pages_count"> · 已识别过 {{ composition.cached_ocr_pages_count }} 页（免重复识别）</span>
-      <div v-if="usesTenderOcr && uncachedPages">开始制作时，将自动识别这 {{ uncachedPages }} 页扫描图里的文字（识别过的页面下次免费复用）。</div>
-      <div v-else-if="usesTenderOcr">这些扫描页此前已识别过，本次制作将免费直接复用。</div>
-      <div v-else>正式制作时会自动识别扫描页文字，并免费复用已识别页面。</div>
+      <span v-if="composition.cached_ocr_pages_count"> · 已识别过 {{ composition.cached_ocr_pages_count }} 页（将复用缓存）</span>
+      <div v-if="usesTenderOcr && uncachedPages">开始制作时，将自动识别这 {{ uncachedPages }} 页扫描图里的文字（已识别页后续自动复用缓存）。</div>
+      <div v-else-if="usesTenderOcr">这些扫描页此前已识别过，本次制作将直接复用缓存。</div>
+      <div v-else>正式制作时会自动识别扫描页文字，并复用已识别页面缓存。</div>
     </div>
   </div>
 </template>

@@ -290,8 +290,9 @@ const failureCosts = computed(() => run.value?.semi_finished_costs);
 const ocrFeesLabel = computed(() => {
   const fees = failureCosts.value;
   if (!fees) return '';
-  const pending = fees.ocr_unconfirmed_calls ? ` · 另有 ${fees.ocr_unconfirmed_calls} 次请求费用待核` : '';
-  return `OCR 已确认 ${fees.ocr_billed_pages} 页，估算 ¥${fees.ocr_estimated_cny} · 美元预留 US$ ${fees.ocr_reserved_usd}${pending}`;
+  if (!fees.ocr_billed_pages && !fees.ocr_unconfirmed_calls) return '';
+  const pending = fees.ocr_unconfirmed_calls ? `（${fees.ocr_unconfirmed_calls} 页待核）` : '';
+  return `扫描页识别 ${fees.ocr_billed_pages} 页${pending}`;
 });
 const costLabel = computed(() => {
   const raw = failureCosts.value ? failureCosts.value.model_settled_usd : semiFinishedSummary.value?.estimated_cost_usd;
@@ -670,10 +671,10 @@ async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' |
           ? '已创建快速同步重发任务（$0）'
           : '已创建零费用重发任务',
       isAiRevise
-        ? '复用现有草稿与招标 OCR，仅核看变更原图并精准修订受影响章节与待办清单（单次上限 US$ 0.20）。'
+        ? '复用现有草稿与已解析招标文件，仅核看变更原图并精准修订受影响章节与待办清单（单次上限 US$ 0.20）。'
         : applyConfirmation
-          ? '正在原地替换选定人员/业绩、回填基础参数并重新刷新目录，不调用 AI/OCR。'
-          : '复用已保存草稿重新核验排版并刷新目录，不调用 AI/OCR（$0）。',
+          ? '正在原地替换选定人员/业绩、回填基础参数并重新刷新目录，不调用 AI。'
+          : '复用已保存草稿重新核验排版并刷新目录，不调用 AI（$0）。',
     );
     if (projectId.value === pid && runId.value === rid) {
       await router.push(`/projects/${pid}/runs/${child.run_id}`);
@@ -1034,7 +1035,7 @@ onBeforeUnmount(stopPolling);
             该请求有历史调用记录，当前无法认证可用的成功响应。该请求没有再次发送。
           </div>
           <div v-else>已完成的前置节点检查点已安全保存。处理原因后可点击右上角“断点续跑”继续。</div>
-          <div v-if="failureCosts">模型费用（已结算估算）{{ costLabel }} · {{ ocrFeesLabel }}</div>
+          <div v-if="failureCosts">模型费用（已结算估算）{{ costLabel }}<template v-if="ocrFeesLabel"> · {{ ocrFeesLabel }}</template></div>
           <div v-if="semiProgress?.stage === 1 && semiProgress.ocr_source_title && semiProgress.ocr_page">
             扫描来源《{{ semiProgress.ocr_source_title }}》物理第 {{ semiProgress.ocr_page }} 页
           </div>
@@ -1050,7 +1051,7 @@ onBeforeUnmount(stopPolling);
             </button>
             <span style="font-size: 12px; opacity: 0.9">
               已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
-              {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；不调用 AI/OCR，若无红线阻断将自动带警示出稿。
+              {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；不调用 AI，若无红线阻断将自动带警示出稿。
             </span>
           </div>
         </div>
@@ -1152,7 +1153,7 @@ onBeforeUnmount(stopPolling);
             <div v-if="isSuperadmin || failureCosts" class="kpi-tile">
               <div class="kpi-label">{{ failureCosts ? '已结算模型费用（估算）' : '估算费用' }}</div>
               <div class="kpi-value mono">{{ costLabel }}</div>
-              <div v-if="failureCosts" class="kpi-sub">{{ ocrFeesLabel }}</div>
+              <div v-if="ocrFeesLabel" class="kpi-sub">{{ ocrFeesLabel }}</div>
             </div>
             <div class="kpi-tile">
               <div class="kpi-label">发稿自动检查</div>
@@ -1428,7 +1429,7 @@ onBeforeUnmount(stopPolling);
               历史草稿零费用重发（$0）
             </span>
             <span v-else-if="semiFinishedSummary?.published_via === 'ai_confirmation_revise'" class="badge badge-brand">
-              AI 精准修订出稿（0 OCR）
+              AI 精准修订出稿
             </span>
             <span v-if="semiFinishedSummary?.confirmation_applied" class="badge badge-info">
               已应用确认清单 v{{ semiFinishedSummary.confirmation_applied.revision }}（{{

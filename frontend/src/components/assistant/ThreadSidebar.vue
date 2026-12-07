@@ -66,7 +66,7 @@ const conversationItems = computed<Conversation[]>(() =>
             h('span', { class: 'assistant-thread-meta' }, [
               h('span', formatTime(thread.updated_at)),
               isPendingOcr
-                ? h('span', { class: 'thread-state-waiting_question' }, '待确认 OCR')
+                ? h('span', { class: 'thread-state-waiting_question' }, '待生成草案')
                 : h('span', { class: `thread-state-${thread.status}` }, labels[thread.status]),
             ]),
           ],

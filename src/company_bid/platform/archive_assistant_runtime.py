@@ -263,7 +263,7 @@ def _call_summary(tool, raw_args):
         keys = args.get("group_keys") or []
         return f"{op}（{len(keys)} 套）" if keys else op
     if tool == "intake_inspect_uploads":
-        return "拆页、查重并估算扫描页 OCR 费用"
+        return "拆页与查重预检"
     if tool == "intake_run_ocr_and_draft":
         return "读取原件并整理入库核对草案"
     if tool == "intake_commit_draft":
@@ -692,11 +692,11 @@ class ArchiveAssistantRuntime:
         query = content.strip()
         if sources:
             quote = await tool("intake_inspect_uploads", {"attachment_ids": sources})
-            if quote.get("pending_ocr_pages"):
+            if quote.get("requires_ocr_confirmation"):
                 await text(quote["message"])
             else:
                 await tool("intake_run_ocr_and_draft", {})
-                await text("资料已整理，请核对原件和入库草案。")
+                await text("资料已识别并整理，请核对原件和入库草案。")
         if templates:
             template = await tool("word_inspect_template", {"attachment_id": templates[0]})
             tables = template.get("tables", [])

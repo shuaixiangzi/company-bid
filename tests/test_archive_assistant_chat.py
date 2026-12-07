@@ -225,28 +225,24 @@ def test_offline_chat_intake_confirm_review_commit_question_and_word(chat):
     quote, = [card["payload"] for item in ready["messages"] for card in item["cards"] if card["kind"] == "ocr_quote"]
     sid = quote["session_id"]
     preview = quote["pages"][0]["preview_url"]
-    assert quote["pending_ocr_pages"] == 1
-    assert ready["thread"]["pending_ocr"] is True
+    assert quote["pending_ocr_pages"] == 1 and quote["requires_ocr_confirmation"] is False
+    assert ready["thread"]["pending_ocr"] is False
     listed = member.get(PREFIX + "/threads").json()["threads"]
-    assert next(row for row in listed if row["thread_id"] == ready["thread"]["thread_id"])["pending_ocr"] is True
+    assert next(row for row in listed if row["thread_id"] == ready["thread"]["thread_id"])["pending_ocr"] is False
     assert member.get(preview).status_code == 200 and admin.get(preview).status_code == 404
     another = _thread(member)
     assert member.get(preview.replace(url, another, 1)).status_code == 404
     action = url + "/actions"
-    blocked = member.post(action, json={"action": "prepare_draft", "payload": {"session_id": sid}})
-    assert blocked.status_code == 409, blocked.text
-    declined = member.get(url).json()
-    assert declined["thread"]["status"] == "idle" and declined["thread"]["pending_ocr"] is True
-    assert declined["messages"][-1]["turn_status"] == "error" and declined["messages"][-1]["content"] == ""
-    assert any(event == "error" and data["code"] == "OCR_CONFIRMATION_REQUIRED" for _, event, data in _events(member, url))
     with library.db._transaction() as connection:
         assert connection.execute("SELECT count(*) AS n FROM company_material_versions").fetchone()["n"] == 0
 
-    confirmed = member.post(action, json={"action": "confirm_ocr", "payload": {"session_id": sid}})
-    assert confirmed.status_code == 200, confirmed.text
-    assert confirmed.json()["thread"]["pending_ocr"] is False
-    draft, = [card["payload"] for item in confirmed.json()["messages"] for card in item["cards"] if card["kind"] == "intake_draft"]
+    draft, = [card["payload"] for item in ready["messages"] for card in item["cards"] if card["kind"] == "intake_draft"]
     assert draft["ocr_summary"]["ocr_calls"] == 0
+    bad_commit = member.post(action, json={"action": "commit_draft", "payload": {"session_id": sid}})
+    assert bad_commit.status_code == 409, bad_commit.text
+    declined = member.get(url).json()
+    assert declined["thread"]["status"] == "idle"
+    assert declined["messages"][-1]["turn_status"] == "error" and declined["messages"][-1]["content"] == ""
     group, = draft["groups"]
     fields = ("page_id", "include", "name", "page_role", "structured_facts", "valid_from", "valid_through")
     groups = [{**{name: group[name] for name in ("draft_group_id", "action", "target_group_key", "group_title", "category")},

@@ -108,7 +108,7 @@ const status = computed(() =>
     : running.value
       ? '正在处理'
       : pendingOcr.value
-        ? '待确认 OCR'
+        ? '待生成草案'
         : detail.value?.thread.status === 'error'
           ? '本轮出错'
           : '就绪',

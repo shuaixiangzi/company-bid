@@ -47,7 +47,7 @@ export class ApiError extends Error {
   }
 }
 
-export const OCR_RECOVERY_REQUIRED_MESSAGE = '这些招标原件有历史 OCR 购买记录，本项目未能核实全部来源。已暂停识别以避免重复计费。请联系管理员核对原件版本、历史任务和 OCR 账本。';
+export const OCR_RECOVERY_REQUIRED_MESSAGE = '这些招标原件有历史扫描识别记录，本项目未能核实全部来源，已暂停自动识别。请联系管理员核对原件版本与历史记录。';
 
 const ERROR_MESSAGES: Record<string, string> = {
   SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED: OCR_RECOVERY_REQUIRED_MESSAGE,

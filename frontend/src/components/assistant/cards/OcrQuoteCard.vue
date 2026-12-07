@@ -15,7 +15,7 @@ const kpis = computed(() => [
   { label: '文件数', value: payload.value.total_files, tone: '' },
   { label: '总页数', value: payload.value.total_pages, tone: '' },
   { label: '可直接读取', value: payload.value.native_pages, tone: payload.value.native_pages > 0 ? 'success' : '' },
-  { label: '已识别（免费）', value: payload.value.cached_ocr_pages, tone: payload.value.cached_ocr_pages > 0 ? 'success' : '' },
+  { label: '已识别复用', value: payload.value.cached_ocr_pages, tone: payload.value.cached_ocr_pages > 0 ? 'success' : '' },
   { label: '待识别扫描页', value: payload.value.pending_ocr_pages, tone: payload.value.pending_ocr_pages > 0 ? 'warning' : '' },
 ]);
 
@@ -42,11 +42,11 @@ function act(action: 'confirm_ocr' | 'reject_ocr') {
   <section class="assistant-card-shell" data-testid="assistant-ocr-quote-card">
     <Card size="small" class="assistant-ax-card">
       <template #title>
-        <span class="assistant-card-heading">文件预检与扫描页识别费用确认</span>
+        <span class="assistant-card-heading">文件预检与查重结果</span>
       </template>
       <template #extra>
-        <Tag :color="card.resolved ? 'success' : 'warning'">
-          {{ card.resolved ? '报价已处理' : payload.requires_ocr_confirmation ? '等待确认' : '预检完成' }}
+        <Tag :color="card.resolved ? 'success' : 'processing'">
+          {{ card.resolved ? '已处理' : '预检完成' }}
         </Tag>
       </template>
 
@@ -72,12 +72,12 @@ function act(action: 'confirm_ocr' | 'reject_ocr') {
         </div>
 
         <Alert
-          v-if="payload.requires_ocr_confirmation"
-          type="warning"
+          v-if="payload.pending_ocr_pages > 0 || (payload.duplicates && payload.duplicates.length > 0)"
+          type="info"
           show-icon
           data-testid="archive-ocr-quote"
           :message="payload.message"
-          description="文字清晰的页面和此前已识别过的扫描页均免费跳过，仅在确认后识别新的扫描页。"
+          description="文字清晰的页面和此前已识别过的扫描页会自动复用缓存，仅识别新的扫描页。"
         />
 
         <div class="assistant-thumbs">
@@ -107,9 +107,9 @@ function act(action: 'confirm_ocr' | 'reject_ocr') {
       </div>
 
       <footer v-if="!card.resolved" class="assistant-card-foot">
-        <Button size="small" :disabled="disabled" @click="act('reject_ocr')">暂不识别</Button>
+        <Button size="small" :disabled="disabled" @click="act('reject_ocr')">暂不处理</Button>
         <Button type="primary" size="small" :disabled="disabled" @click="act('confirm_ocr')">
-          {{ payload.requires_ocr_confirmation ? '确认开始识别' : '生成入库草案' }}
+          {{ payload.pending_ocr_pages > 0 ? '开始识别并生成草案' : '生成入库草案' }}
         </Button>
       </footer>
     </Card>

@@ -25,14 +25,14 @@ const starterDefs: Array<{
   {
     key: 'intake',
     title: '成套资料查重入库',
-    detail: '选择或拖入 PDF、图片、ZIP；免费拆页查重，先报扫描页 OCR 费用再确认识别。',
+    detail: '选择或拖入 PDF、图片、ZIP；自动拆页查重并识别扫描页，整理成入库草案供核对。',
     tag: '选原件入库',
     tone: 'brand',
     icon: 'upload',
     action: {
       mode: 'attach',
       accept: '.pdf,.png,.jpg,.jpeg,.zip',
-      text: '帮我把这些资料查重拆页，先报 OCR 费用再整理入库草案。',
+      text: '帮我把这些资料查重拆页并识别，整理成入库草案。',
     },
   },
   {

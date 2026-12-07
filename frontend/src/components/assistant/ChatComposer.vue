@@ -183,7 +183,7 @@ async function handleSelectSuggestion(value: string) {
     emit('update:content', '');
     await chooseFiles({
       accept: '.pdf,.png,.jpg,.jpeg,.zip',
-      afterPickPrompt: '帮我把这些资料查重拆页，先报 OCR 费用再整理入库草案。',
+      afterPickPrompt: '帮我把这些资料查重拆页并识别，整理成入库草案。',
     });
     return;
   }
@@ -346,7 +346,7 @@ defineExpose({
       </Suggestion>
 
       <div class="assistant-composer-footnote">
-        扫描页估费确认后才发起官网 OCR · 核对原件后写入档案库
+        自动拆页查重与扫描页识别 · 核对原件后写入档案库
       </div>
     </div>
   </div>

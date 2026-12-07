@@ -714,7 +714,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
         write_milestone(
             store.root, ctx.run_id, stage=3, work_id=work_id, phase="sdk_running",
             detail=(
-                f"正在复用历史草稿执行 AI 精准修订（免重跑招标 OCR，重点核验变更人员原图与 {affected_cnt} 个受影响章节，"
+                f"正在复用历史草稿执行 AI 精准修订（复用已解析招标文件，重点核验变更人员原图与 {affected_cnt} 个受影响章节，"
                 f"预算上限 US$ {budget.max_estimated_usd}）…"
             ),
             record_event=True,
