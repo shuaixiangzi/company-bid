@@ -11,6 +11,8 @@ import logging
 import math
 from pathlib import Path
 import struct
+from threading import RLock
+from weakref import WeakKeyDictionary
 
 from ..archive_personnel import personnel_fields
 from ..embeddings import EmbeddingBackend, VectorStoreAdapter, get_embedding_backend
@@ -236,13 +238,36 @@ def archive_catalog_version(connection, model_id):
     return (row["revision"], row["review_revision"], row["embedding_updated_at"], model_id)
 
 
+_SUMMARY_LOCK = RLock()
+_SUMMARY_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+
+
 def company_archive_summary(library, actor_id):
+    today = datetime.now(_COMPANY_TIMEZONE).date()
     with library.db._transaction() as connection:
         library.db._actor(connection, actor_id)
         library._company(connection)
+        version = None
+        try:
+            row = connection.execute("""SELECT revision,
+                (SELECT max(revision) FROM company_archive_card_overrides) AS review_revision
+                FROM company_archive_catalog_version WHERE singleton FOR SHARE""").fetchone()
+            if row is not None:
+                version = (row["revision"], row["review_revision"], today)
+        except Exception:
+            version = None
+        if version is not None:
+            with _SUMMARY_LOCK:
+                cached = _SUMMARY_CACHE.get(library)
+                if cached is not None and cached[0] == version:
+                    return cached[1]
         groups, evidence = archive_documents(active_material_rows(connection))
         overrides = archive_overrides(connection, package_hashes(groups, evidence))
-    return package_index(groups, evidence, overrides).summary()
+    summary = package_index(groups, evidence, overrides, build_lexical=False).summary()
+    if version is not None:
+        with _SUMMARY_LOCK:
+            _SUMMARY_CACHE[library] = (version, summary)
+    return summary
 
 
 def main(argv=None):

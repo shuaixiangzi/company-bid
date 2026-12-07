@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
+from pathlib import Path
 from threading import Lock
 from typing import Annotated, Literal
 from urllib.parse import quote
@@ -22,7 +23,9 @@ from zipfile import BadZipFile
 import pypdfium2 as pdfium
 from docx import Document
 from docx.opc.exceptions import PackageNotFoundError
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from lxml.etree import XMLSyntaxError
 from PIL import UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
@@ -669,26 +672,47 @@ def _proof_pages(library, selected, mode):
                 raise ArchiveAssistantError(409, "source_integrity_failed", "所选证明原件无法读取或与已登记的文件不一致。") from exc
 
 
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _download(library, actor_id, body):
     packages, _ = _catalog(library, actor_id)
     selected = _selection(packages, body.group_keys)
     rows = [ExportRow(seq, package.title, package.category, package.facts, package.known_gaps)
             for seq, package in enumerate(selected, 1)]
     document, fields = _template(library, actor_id, body) if body.mode == "template" else (None, None)
+    library.temporary_root.mkdir(parents=True, exist_ok=True)
+    tmp_path = library.temporary_root / f"export-{uuid4().hex}.docx"
     try:
-        with closing(_proof_pages(library, selected, body.attachment_mode)) as pictures:
-            content = render_docx(body.title, rows, template=document, table_index=body.table_index, mappings=fields,
-                                  pictures=pictures, include_gap_note=body.include_gap_note)
-    except (UnidentifiedImageError, BadZipFile) as exc:
-        raise ArchiveAssistantError(409, "archive_export_unreadable", "有原件图无法嵌入 Word，请核对档案原件。") from exc
-    with library.db._transaction() as connection:
-        library.db._actor(connection, actor_id, lock=True)
-        library.db._audit(connection, "company.assistant.export_docx", actor_id=actor_id)
+        try:
+            with closing(_proof_pages(library, selected, body.attachment_mode)) as pictures:
+                render_docx(body.title, rows, template=document, table_index=body.table_index, mappings=fields,
+                            pictures=pictures, include_gap_note=body.include_gap_note, output_path=tmp_path)
+        except (UnidentifiedImageError, BadZipFile) as exc:
+            raise ArchiveAssistantError(409, "archive_export_unreadable", "有原件图无法嵌入 Word，请核对档案原件。") from exc
+        with library.db._transaction() as connection:
+            library.db._actor(connection, actor_id, lock=True)
+            library.db._audit(connection, "company.assistant.export_docx", actor_id=actor_id)
+    except BaseException:
+        _unlink_quiet(tmp_path)
+        raise
     filename = re.sub(r'[\\/:*?"<>|]', "_", body.title).rstrip(" .") or "公司档案"
     if not filename.lower().endswith(".docx"):
         filename += ".docx"
-    return Response(content, media_type=_DOCX_TYPE, headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
-                    "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+    return FileResponse(
+        tmp_path,
+        media_type=_DOCX_TYPE,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+        background=BackgroundTask(_unlink_quiet, tmp_path),
+    )
 
 
 def install_export_routes(app, library, current_user):

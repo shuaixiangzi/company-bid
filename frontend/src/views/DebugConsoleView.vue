@@ -390,6 +390,8 @@ async function runDebugCommand(action: 'step' | 'resume' | 'rerun' | 'repair' | 
   }
 }
 
+const MAX_ARTIFACT_PREVIEW_CHARS = 262_144;
+
 async function openArtifactPreview(artifact: DiagnosticArtifact) {
   if (!selectedProjectId.value || !selectedRunId.value) return;
   previewArtifact.value = artifact;
@@ -397,8 +399,20 @@ async function openArtifactPreview(artifact: DiagnosticArtifact) {
   previewLoading.value = true;
   try {
     const raw = await api.fetchDiagnosticText(selectedProjectId.value, selectedRunId.value, artifact.artifact_id);
+    if (raw.length > MAX_ARTIFACT_PREVIEW_CHARS) {
+      const kb = Math.round(raw.length / 1024);
+      previewContent.value =
+        `[预览已截断：原内容约 ${kb} KB，为避免浏览器卡顿仅展示前 256 KB；请点击上方下载按钮查看完整文件]\n\n` +
+        raw.slice(0, MAX_ARTIFACT_PREVIEW_CHARS) +
+        '\n\n…（后续内容已截断）';
+      return;
+    }
     try {
-      previewContent.value = JSON.stringify(JSON.parse(raw), null, 2);
+      const formatted = JSON.stringify(JSON.parse(raw), null, 2);
+      previewContent.value =
+        formatted.length > MAX_ARTIFACT_PREVIEW_CHARS
+          ? formatted.slice(0, MAX_ARTIFACT_PREVIEW_CHARS) + '\n\n…（格式化内容超过 256 KB 已截断，请下载查看完整文件）'
+          : formatted;
     } catch {
       previewContent.value = raw;
     }

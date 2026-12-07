@@ -1,15 +1,36 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { Alert, Button, Card, Space, Statistic, Tag } from 'ant-design-vue';
 import type { AssistantAction, AssistantCardOf } from '@/api/assistantTypes';
 import type { ArchiveIntakePage } from '@/api/types';
-import { companySourceUrl, type MaterialPreview } from '@/utils/materialPreview';
+import { companySourceUrl, companyThumbUrl, type MaterialPreview } from '@/utils/materialPreview';
 
+const PAGE_BATCH = 24;
 const props = defineProps<{ card: AssistantCardOf<'ocr_quote'>; disabled: boolean }>();
 const emit = defineEmits<{ action: [request: AssistantAction]; preview: [target: MaterialPreview] }>();
 
 const payload = computed(() => props.card.payload);
 const duplicates = computed(() => new Map(payload.value.duplicates?.map((candidate) => [candidate.page_id, candidate.basis])));
+const thumbsExpanded = ref(!props.card.resolved);
+const visibleCount = ref(PAGE_BATCH);
+
+watch(
+  () => props.card.resolved,
+  (resolved) => {
+    if (resolved) thumbsExpanded.value = false;
+  },
+);
+
+watch(
+  () => payload.value.session_id,
+  () => {
+    visibleCount.value = PAGE_BATCH;
+    thumbsExpanded.value = !props.card.resolved;
+  },
+);
+
+const visiblePages = computed(() => payload.value.pages.slice(0, visibleCount.value));
+const remainingPages = computed(() => Math.max(0, payload.value.pages.length - visibleCount.value));
 
 const kpis = computed(() => [
   { label: '文件数', value: payload.value.total_files, tone: '' },
@@ -80,30 +101,54 @@ function act(action: 'confirm_ocr' | 'reject_ocr') {
           description="文字清晰的页面和此前已识别过的扫描页会自动复用缓存，仅识别新的扫描页。"
         />
 
-        <div class="assistant-thumbs">
-          <article v-for="page in payload.pages" :key="page.page_id" class="assistant-thumb">
-            <button
-              type="button"
-              class="assistant-thumb-image"
-              :aria-label="`预览 ${page.filename} 第 ${page.physical_page} 页`"
-              @click="open(page)"
-            >
-              <img :src="companySourceUrl(page.preview_url)" :alt="page.filename" loading="lazy" />
-            </button>
-            <div class="assistant-thumb-detail">
-              <span :title="page.relative_path || page.filename">{{ page.relative_path || page.filename }}</span>
-              <Space :size="4" wrap align="center">
-                <span class="mono">P{{ page.physical_page }}</span>
-                <Tag :color="page.ocr_status === 'pending' ? 'warning' : 'default'" :bordered="false">
-                  {{ statuses[page.ocr_status] }}
-                </Tag>
-                <Tag v-if="duplicates.has(page.page_id)" color="cyan" :bordered="false">
-                  {{ duplicates.get(page.page_id) === 'sha256' ? '库内同图' : '同名待核' }}
-                </Tag>
-              </Space>
-            </div>
-          </article>
+        <div v-if="payload.pages.length && card.resolved && !thumbsExpanded">
+          <Button size="small" @click="thumbsExpanded = true">
+            展开预检缩略图（共 {{ payload.pages.length }} 页）
+          </Button>
         </div>
+
+        <template v-else-if="payload.pages.length">
+          <div v-if="card.resolved" style="display: flex; justify-content: flex-end">
+            <Button size="small" type="text" @click="thumbsExpanded = false">收起缩略图</Button>
+          </div>
+          <div class="assistant-thumbs">
+            <article v-for="page in visiblePages" :key="page.page_id" class="assistant-thumb">
+              <button
+                type="button"
+                class="assistant-thumb-image"
+                :aria-label="`预览 ${page.filename} 第 ${page.physical_page} 页`"
+                @click="open(page)"
+              >
+                <img
+                  :src="companyThumbUrl(page.preview_url)"
+                  :alt="page.filename"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </button>
+              <div class="assistant-thumb-detail">
+                <span :title="page.relative_path || page.filename">{{ page.relative_path || page.filename }}</span>
+                <Space :size="4" wrap align="center">
+                  <span class="mono">P{{ page.physical_page }}</span>
+                  <Tag :color="page.ocr_status === 'pending' ? 'warning' : 'default'" :bordered="false">
+                    {{ statuses[page.ocr_status] }}
+                  </Tag>
+                  <Tag v-if="duplicates.has(page.page_id)" color="cyan" :bordered="false">
+                    {{ duplicates.get(page.page_id) === 'sha256' ? '库内同图' : '同名待核' }}
+                  </Tag>
+                </Space>
+              </div>
+            </article>
+          </div>
+          <div v-if="remainingPages > 0" style="display: flex; gap: 8px; justify-content: center">
+            <Button size="small" @click="visibleCount += PAGE_BATCH">
+              再显示 {{ Math.min(PAGE_BATCH, remainingPages) }} 页（剩余 {{ remainingPages }} 页）
+            </Button>
+            <Button size="small" type="text" @click="visibleCount = payload.pages.length">
+              展开全部 {{ payload.pages.length }} 页
+            </Button>
+          </div>
+        </template>
       </div>
 
       <footer v-if="!card.resolved" class="assistant-card-foot">

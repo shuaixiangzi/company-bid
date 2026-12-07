@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import Icon from '@/components/Icon.vue';
 
 const props = defineProps<{
@@ -22,24 +22,43 @@ const stageTransform = computed(() => ({
   '--sheen-y': `${sheenY.value}%`,
 }));
 
+let moveRaf = 0;
+
 function handlePointerMove(e: PointerEvent) {
-  const el = stageRef.value;
-  if (!el) return;
-  const rect = el.getBoundingClientRect();
-  const nx = (e.clientX - rect.left) / rect.width;
-  const ny = (e.clientY - rect.top) / rect.height;
-  tiltY.value = (nx - 0.5) * 6.5;
-  tiltX.value = (0.5 - ny) * 5.2;
-  sheenX.value = Math.round(nx * 100);
-  sheenY.value = Math.round(ny * 100);
+  if (moveRaf) return;
+  const clientX = e.clientX;
+  const clientY = e.clientY;
+  moveRaf = window.requestAnimationFrame(() => {
+    moveRaf = 0;
+    const el = stageRef.value;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const nx = (clientX - rect.left) / rect.width;
+    const ny = (clientY - rect.top) / rect.height;
+    tiltY.value = (nx - 0.5) * 6.5;
+    tiltX.value = (0.5 - ny) * 5.2;
+    sheenX.value = Math.round(nx * 100);
+    sheenY.value = Math.round(ny * 100);
+  });
 }
 
 function handlePointerLeave() {
+  if (moveRaf) {
+    window.cancelAnimationFrame(moveRaf);
+    moveRaf = 0;
+  }
   tiltX.value = 0;
   tiltY.value = 0;
   sheenX.value = 50;
   sheenY.value = 30;
 }
+
+onBeforeUnmount(() => {
+  if (moveRaf) {
+    window.cancelAnimationFrame(moveRaf);
+    moveRaf = 0;
+  }
+});
 
 const isOutputActive = computed(() => props.activePillar === 0);
 const isArchiveActive = computed(() => props.activePillar === 1);
@@ -253,13 +272,11 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
   position: relative;
   border-radius: 18px;
   padding: 14px 17px 12px;
-  background: linear-gradient(155deg, rgba(35, 25, 19, 0.76) 0%, rgba(20, 15, 11, 0.86) 100%);
+  background: linear-gradient(155deg, rgba(33, 24, 18, 0.92) 0%, rgba(19, 14, 10, 0.96) 100%);
   border: 1px solid rgba(244, 206, 166, 0.14);
   box-shadow:
     0 24px 56px rgba(0, 0, 0, 0.45),
     inset 0 1px 0 rgba(255, 240, 220, 0.12);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.25s ease;
   overflow: hidden;
   transform-style: preserve-3d;

@@ -589,10 +589,19 @@ function stopPolling() {
 
 function schedulePolling() {
   stopPolling();
+  if (typeof document !== 'undefined' && document.hidden) return;
   if (run.value && isActiveRunStatus(run.value.status)) {
     pollTimer = window.setTimeout(() => {
       void fetchRun(true);
     }, 2000);
+  }
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    stopPolling();
+  } else if (run.value && isActiveRunStatus(run.value.status)) {
+    void fetchRun(true);
   }
 }
 
@@ -962,8 +971,12 @@ watch(selectedPaymentInputId, () => Object.assign(paymentDraft, { person_name: '
 onMounted(() => {
   loadHandoffChecks(runId.value);
   void fetchRun(false);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 });
-onBeforeUnmount(stopPolling);
+onBeforeUnmount(() => {
+  stopPolling();
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
+});
 </script>
 
 <template>

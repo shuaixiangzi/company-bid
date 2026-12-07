@@ -1,12 +1,13 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { bindUnauthorizedRedirect, useAuth } from '@/stores/auth';
-import LoginView from '@/views/LoginView.vue';
-import ProjectsView from '@/views/ProjectsView.vue';
-import ProjectDetailView from '@/views/ProjectDetailView.vue';
-import RunDetailView from '@/views/RunDetailView.vue';
-import CompanyView from '@/views/CompanyView.vue';
-import ArchiveAssistantView from '@/views/ArchiveAssistantView.vue';
-import DebugConsoleView from '@/views/DebugConsoleView.vue';
+
+const LoginView = () => import('@/views/LoginView.vue');
+const ProjectsView = () => import('@/views/ProjectsView.vue');
+const ProjectDetailView = () => import('@/views/ProjectDetailView.vue');
+const RunDetailView = () => import('@/views/RunDetailView.vue');
+const CompanyView = () => import('@/views/CompanyView.vue');
+const ArchiveAssistantView = () => import('@/views/ArchiveAssistantView.vue');
+const DebugConsoleView = () => import('@/views/DebugConsoleView.vue');
 
 const router = createRouter({
   history: createWebHistory('/app/'),

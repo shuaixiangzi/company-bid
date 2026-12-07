@@ -12,7 +12,8 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
-from ..observability import append_json, utc_now
+from ..observability import utc_now
+from ..storage import json_bytes
 
 
 _logger = logging.getLogger(__name__)
@@ -66,7 +67,11 @@ class PlatformObserver:
     def _write(self, filename: str, value: dict, *, failure: str) -> bool:
         with self._lock:
             try:
-                append_json(self._directory / filename, value)
+                path = self._directory / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("ab") as handle:
+                    handle.write(json_bytes(value) + b"\n")
+                    handle.flush()
             except Exception:
                 self._mark_failure(failure)
                 return False

@@ -50,6 +50,7 @@ const spotY = ref(18);
 const portalHovered = ref(false);
 
 let cycleTimer: number | null = null;
+let portalRaf = 0;
 
 function selectPillar(index: number) {
   activePillar.value = index;
@@ -61,15 +62,25 @@ function resumePillarCycle() {
 }
 
 function handlePortalMove(e: PointerEvent) {
-  const card = portalCardRef.value;
-  if (!card) return;
-  const rect = card.getBoundingClientRect();
-  spotX.value = Math.round(((e.clientX - rect.left) / rect.width) * 100);
-  spotY.value = Math.round(((e.clientY - rect.top) / rect.height) * 100);
-  portalHovered.value = true;
+  if (portalRaf) return;
+  const clientX = e.clientX;
+  const clientY = e.clientY;
+  portalRaf = window.requestAnimationFrame(() => {
+    portalRaf = 0;
+    const card = portalCardRef.value;
+    if (!card) return;
+    const rect = card.getBoundingClientRect();
+    spotX.value = Math.round(((clientX - rect.left) / rect.width) * 100);
+    spotY.value = Math.round(((clientY - rect.top) / rect.height) * 100);
+    portalHovered.value = true;
+  });
 }
 
 function handlePortalLeave() {
+  if (portalRaf) {
+    window.cancelAnimationFrame(portalRaf);
+    portalRaf = 0;
+  }
   portalHovered.value = false;
 }
 
@@ -113,6 +124,10 @@ onBeforeUnmount(() => {
   if (cycleTimer !== null) {
     window.clearInterval(cycleTimer);
     cycleTimer = null;
+  }
+  if (portalRaf) {
+    window.cancelAnimationFrame(portalRaf);
+    portalRaf = 0;
   }
 });
 </script>
@@ -443,11 +458,10 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 6px 12px;
   border-radius: 999px;
-  background: rgba(255, 242, 224, 0.055);
-  border: 1px solid rgba(242, 202, 160, 0.16);
+  background: rgba(34, 24, 18, 0.82);
+  border: 1px solid rgba(242, 202, 160, 0.18);
   font-size: 11.5px;
   color: #dec9b2;
-  backdrop-filter: blur(10px);
 }
 
 .env-dot {
@@ -502,9 +516,8 @@ onBeforeUnmount(() => {
   position: relative;
   border-radius: 13px;
   padding: 11px 13px 12px;
-  background: rgba(24, 17, 13, 0.62);
-  border: 1px solid rgba(244, 208, 170, 0.11);
-  backdrop-filter: blur(12px);
+  background: rgba(24, 17, 13, 0.82);
+  border: 1px solid rgba(244, 208, 170, 0.12);
   cursor: pointer;
   transition:
     border-color 0.24s ease,
@@ -596,15 +609,14 @@ onBeforeUnmount(() => {
 
 .portal-aura {
   position: absolute;
-  inset: -26px -22px;
-  border-radius: 34px;
+  inset: -44px -40px;
+  border-radius: 44px;
   background: radial-gradient(
-    ellipse 76% 68% at 50% 42%,
-    rgba(218, 96, 46, 0.24) 0%,
-    rgba(232, 174, 102, 0.11) 46%,
-    transparent 76%
+    ellipse 72% 64% at 50% 44%,
+    rgba(218, 96, 46, 0.2) 0%,
+    rgba(232, 174, 102, 0.08) 44%,
+    transparent 74%
   );
-  filter: blur(28px);
   pointer-events: none;
   z-index: 0;
 }
@@ -615,14 +627,12 @@ onBeforeUnmount(() => {
   width: 100%;
   border-radius: 22px;
   padding: 34px 34px 28px;
-  background: linear-gradient(160deg, rgba(31, 22, 17, 0.84) 0%, rgba(18, 13, 10, 0.92) 100%);
+  background: linear-gradient(160deg, rgba(30, 21, 16, 0.94) 0%, rgba(17, 12, 9, 0.97) 100%);
   border: 1px solid rgba(246, 208, 168, 0.16);
   box-shadow:
     0 32px 72px rgba(0, 0, 0, 0.58),
     0 8px 24px rgba(0, 0, 0, 0.35),
     inset 0 1px 0 rgba(255, 240, 220, 0.14);
-  backdrop-filter: blur(26px) saturate(135%);
-  -webkit-backdrop-filter: blur(26px) saturate(135%);
   overflow: hidden;
   transition: border-color 0.28s ease, box-shadow 0.28s ease;
 }

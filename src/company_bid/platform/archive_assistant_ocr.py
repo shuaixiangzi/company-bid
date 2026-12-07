@@ -138,7 +138,7 @@ def certified_archive_excerpt(library, material):
         text = _hit(library, image, image_sha, width, height, "deepseek") if official_receipt else None
         if text is None and reused_tender:
             text = _previous_tender(library, image, image_sha)
-        return text[:600] if text else None
+        return text[:1200] if text else None
     except (ArchiveAssistantError, StorageError, KeyError, TypeError, ValueError, OSError, ProviderFailure,
             MaterialOCRQualityFailure, official.MaterialDeepSeekOCRFailure) as exc:
         _LOGGER.warning("Archive search omitted an unverified OCR excerpt (%s).", type(exc).__name__)

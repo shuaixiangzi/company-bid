@@ -35,6 +35,14 @@ export function companySourceUrl(value: string): string | undefined {
   return url.origin === window.location.origin && url.pathname.startsWith('/company/') ? url.pathname + url.search : undefined;
 }
 
+export function companyThumbUrl(value: string): string | undefined {
+  const safe = companySourceUrl(value);
+  if (!safe) return undefined;
+  const url = new URL(safe, window.location.origin);
+  url.searchParams.set('thumb', '1');
+  return url.pathname + url.search;
+}
+
 export function materialPreview(item: Pick<MaterialSummary, 'name' | 'format' | 'material_id' | 'version' | 'filename' | 'size_bytes' | 'sha256'>): MaterialPreview {
   return {
     name: item.name,

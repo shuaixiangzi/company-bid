@@ -398,7 +398,7 @@ class ArchiveAssistantRuntime:
     def __init__(self, library, *, offline_tool=None, timeout_seconds=180, idle_seconds=None, max_processes=None, max_tool_steps=12):
         self.library, self.offline_tool = library, offline_tool
         if idle_seconds is None:
-            idle_seconds = int(os.environ.get("COMPANY_BID_ASSISTANT_IDLE_SECONDS", "120"))
+            idle_seconds = int(os.environ.get("COMPANY_BID_ASSISTANT_IDLE_SECONDS", "45"))
         if max_processes is None:
             max_processes = int(os.environ.get("COMPANY_BID_ASSISTANT_MAX_PROCESSES", "2"))
         self.timeout, self.idle = timeout_seconds, idle_seconds

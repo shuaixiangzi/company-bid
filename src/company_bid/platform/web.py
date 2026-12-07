@@ -64,9 +64,10 @@ def install_web_routes(app: FastAPI, *, web_dist: Path | None = None) -> bool:
         return False
     index_file = dist_root / "index.html"
 
-    def _file_response(path: Path) -> Response:
+    def _file_response(path: Path, *, immutable: bool = False) -> Response:
         media_type = _MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
-        return FileResponse(path, media_type=media_type)
+        cache_control = "public, max-age=31536000, immutable" if immutable else "no-cache"
+        return FileResponse(path, media_type=media_type, headers={"Cache-Control": cache_control})
 
     @app.get("/", include_in_schema=False)
     def web_root_redirect():
@@ -83,7 +84,7 @@ def install_web_routes(app: FastAPI, *, web_dist: Path | None = None) -> bool:
             target = _safe_asset(dist_root, asset_path)
             if target is None:
                 return JSONResponse({"detail": "not_found"}, status_code=404)
-            return _file_response(target)
+            return _file_response(target, immutable=True)
         target = _safe_asset(dist_root, asset_path)
         if target is not None and target.suffix.lower() in _MIME_TYPES:
             return _file_response(target)

@@ -6,10 +6,12 @@ status labels. Never returns tender text, tool arguments, host paths, or credent
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import re
+from threading import Lock
 from unicodedata import category
 from pathlib import Path
 
@@ -227,6 +229,31 @@ def write_milestone(
         return
 
 
+_WIRE_COST_LOCK = Lock()
+_WIRE_COST_CACHE: OrderedDict[tuple[str, int, int], dict | None] = OrderedDict()
+_TOOL_EVENTS_LOCK = Lock()
+_TOOL_EVENTS_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_PROGRESS_CACHE_LIMIT = 24
+
+
+def _cached_recalculate_session_cny(wire_file: Path) -> dict | None:
+    try:
+        stat = wire_file.stat()
+    except OSError:
+        return None
+    key = (str(wire_file), stat.st_mtime_ns, stat.st_size)
+    with _WIRE_COST_LOCK:
+        if key in _WIRE_COST_CACHE:
+            _WIRE_COST_CACHE.move_to_end(key)
+            return _WIRE_COST_CACHE[key]
+    value = recalculate_session_cny(wire_file)
+    with _WIRE_COST_LOCK:
+        _WIRE_COST_CACHE[key] = value
+        while len(_WIRE_COST_CACHE) > _PROGRESS_CACHE_LIMIT:
+            _WIRE_COST_CACHE.popitem(last=False)
+    return value
+
+
 def _read_live_cost(work_dir: Path | None, saved_counts: dict) -> dict | None:
     """Compute safe, real-time discounted RMB accrual from completed wire calls & OCR pages."""
     ocr_done = max(0, int(saved_counts.get("ocr_done", 0)))
@@ -241,7 +268,7 @@ def _read_live_cost(work_dir: Path | None, saved_counts: dict) -> dict | None:
             if sess_dir.is_dir():
                 wire_files = sorted(sess_dir.glob("*/provider-calls.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
                 if wire_files:
-                    recalc = recalculate_session_cny(wire_files[0])
+                    recalc = _cached_recalculate_session_cny(wire_files[0])
         except OSError:
             recalc = None
 
@@ -327,8 +354,19 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
     }
     docx_windows: dict[tuple[str, int], set[tuple[int, int]]] = {}
     try:
-        if not events_file.is_file():
-            return stats
+        stat = events_file.stat()
+    except OSError:
+        return stats
+    cache_key = (
+        str(events_file), stat.st_mtime_ns, stat.st_size,
+        docx_default_source_id, docx_default_total, xlsx_default_source_id,
+    )
+    with _TOOL_EVENTS_LOCK:
+        cached = _TOOL_EVENTS_CACHE.get(cache_key)
+        if cached is not None:
+            _TOOL_EVENTS_CACHE.move_to_end(cache_key)
+            return cached
+    try:
         lines = events_file.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
         return stats
@@ -472,6 +510,10 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
             stats["last_stage"] = max(stats["last_stage"], 4)
             stats["last_detail"] = detail
 
+    with _TOOL_EVENTS_LOCK:
+        _TOOL_EVENTS_CACHE[cache_key] = stats
+        while len(_TOOL_EVENTS_CACHE) > _PROGRESS_CACHE_LIMIT:
+            _TOOL_EVENTS_CACHE.popitem(last=False)
     return stats
 
 

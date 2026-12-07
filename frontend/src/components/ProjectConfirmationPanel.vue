@@ -299,6 +299,10 @@ const performancePacks = computed<PerformancePack[]>(() => {
 
 const performanceByKey = computed(() => new Map(performancePacks.value.map((p) => [p.group_key, p])));
 
+const PERF_PAGE_SIZE = 30;
+const visiblePerfCount = ref(PERF_PAGE_SIZE);
+const selectedPerfKeySet = computed(() => new Set(selectedPerfKeys.value));
+
 const filteredPerformancePacks = computed(() => {
   const q = perfQuery.value.trim().toLowerCase();
   const minYear = new Date().getFullYear() - 3;
@@ -312,10 +316,16 @@ const filteredPerformancePacks = computed(() => {
   });
 });
 
-function staffOptionsFor(currentKey: string) {
-  return personnelPacks.value
+watch([perfQuery, perfFilterStamp, perfFilterInvoice, perfFilterAcceptance, perfFilterRecent3y], () => {
+  visiblePerfCount.value = PERF_PAGE_SIZE;
+});
+
+const visiblePerformancePacks = computed(() => filteredPerformancePacks.value.slice(0, visiblePerfCount.value));
+const remainingPerformancePacks = computed(() => Math.max(0, filteredPerformancePacks.value.length - visiblePerfCount.value));
+
+const baseStaffOptions = computed(() =>
+  personnelPacks.value
     .filter((p) => {
-      if (p.group_key === currentKey) return true;
       if (p.activeCount === 0) return false;
       if (!showResignedStaff.value && p.employmentStatus === 'resigned') return false;
       if (onlyAvailableStaff.value && p.dispatchStatus !== 'available') return false;
@@ -325,7 +335,18 @@ function staffOptionsFor(currentKey: string) {
       value: p.group_key,
       label: p.title,
       pack: p,
-    }));
+    })),
+);
+
+const baseStaffOptionSet = computed(() => new Set(baseStaffOptions.value.map((o) => o.value)));
+
+function staffOptionsFor(currentKey: string) {
+  if (!currentKey || baseStaffOptionSet.value.has(currentKey)) {
+    return baseStaffOptions.value;
+  }
+  const current = personnelByKey.value.get(currentKey);
+  if (!current) return baseStaffOptions.value;
+  return [{ value: current.group_key, label: current.title, pack: current }, ...baseStaffOptions.value];
 }
 
 function dispatchBadge(pack: PersonnelPack): { color: string; text: string } {
@@ -938,13 +959,13 @@ onMounted(loadConfirmation);
             </div>
             <div v-else class="pcp-perf-list">
               <label
-                v-for="item in filteredPerformancePacks"
+                v-for="item in visiblePerformancePacks"
                 :key="item.group_key"
                 class="pcp-perf-row"
-                :class="{ checked: selectedPerfKeys.includes(item.group_key) }"
+                :class="{ checked: selectedPerfKeySet.has(item.group_key) }"
               >
                 <Checkbox
-                  :checked="selectedPerfKeys.includes(item.group_key)"
+                  :checked="selectedPerfKeySet.has(item.group_key)"
                   :disabled="!canEdit"
                   @change="togglePerformance(item.group_key)"
                 />
@@ -970,6 +991,17 @@ onMounted(loadConfirmation);
                   </Tag>
                 </Space>
               </label>
+              <div
+                v-if="remainingPerformancePacks > 0"
+                style="display: flex; justify-content: center; gap: 8px; padding: 10px 0 4px"
+              >
+                <Button size="small" @click="visiblePerfCount += PERF_PAGE_SIZE">
+                  加载更多业绩（剩余 {{ remainingPerformancePacks }} 项）
+                </Button>
+                <Button size="small" type="text" @click="visiblePerfCount = filteredPerformancePacks.length">
+                  显示全部 {{ filteredPerformancePacks.length }} 项
+                </Button>
+              </div>
             </div>
           </Tabs.TabPane>
 

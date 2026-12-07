@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -355,7 +355,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app):
-        db.enable_pool(max_size=8, idle_seconds=120.0)
+        if hasattr(db, "enable_pool"):
+            db.enable_pool(max_size=16, idle_seconds=120.0)
         try:
             yield
         finally:
@@ -366,7 +367,8 @@ def create_app(
                     if observer is not None:
                         await run_in_threadpool(observer.close)
                 finally:
-                    await run_in_threadpool(db.close)
+                    if hasattr(db, "close"):
+                        await run_in_threadpool(db.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.add_middleware(_BoundedRequestBody)
@@ -390,7 +392,7 @@ def create_app(
             except Exception:
                 return _problem(500)
 
-        if observer is None:
+        if observer is None or request.url.path.startswith("/app/assets/"):
             response = await handle()
         else:
             with observer.api_span(request_id) as span:
@@ -407,7 +409,7 @@ def create_app(
                     run=request.state.run,
                 )
         response.headers["X-Request-ID"] = str(request_id)
-        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Cache-Control", "no-store")
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
@@ -735,10 +737,10 @@ def create_app(
         request.state.run = {"project_id": project_id, "run_id": run_id, "artifact_id": row["artifact_id"],
                              "artifact_role": row["role"]}
         filename = quote(name, safe="")
-        return Response(
-            engine.store.read_bytes(row), media_type=_DOCX,
-            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
-        )
+        headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"}
+        if hasattr(engine.store, "verify_path"):
+            return FileResponse(engine.store.verify_path(row), media_type=_DOCX, headers=headers)
+        return Response(engine.store.read_bytes(row), media_type=_DOCX, headers=headers)
 
     @app.get("/projects/{project_id}/runs/{run_id}/diagnostics")
     def diagnostics(project_id: OpaqueID, run_id: OpaqueID, actor: dict = Depends(administrator)):
@@ -851,10 +853,10 @@ def create_app(
         row = db.get_artifact(actor["user_id"], project_id, run_id, artifact_id, diagnostic=True)
         request.state.run = {"project_id": project_id, "run_id": run_id, "artifact_id": row["artifact_id"],
                              "artifact_role": "diagnostic"}
-        return Response(
-            engine.store.read_bytes(row), media_type="application/octet-stream",
-            headers={"Content-Disposition": 'attachment; filename="diagnostic"'},
-        )
+        headers = {"Content-Disposition": 'attachment; filename="diagnostic"'}
+        if hasattr(engine.store, "verify_path"):
+            return FileResponse(engine.store.verify_path(row), media_type="application/octet-stream", headers=headers)
+        return Response(engine.store.read_bytes(row), media_type="application/octet-stream", headers=headers)
 
     from .project_confirmations import install_project_confirmation_routes
 

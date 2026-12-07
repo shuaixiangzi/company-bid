@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import { Button, Space, Tag } from 'ant-design-vue';
 import type { ArchiveIntakeItem, MaterialCategory } from '@/api/types';
 import { STRUCTURED_FACT_SCHEMAS } from '@/utils/format';
-import { companySourceUrl, type MaterialPreview } from '@/utils/materialPreview';
+import { companySourceUrl, companyThumbUrl, type MaterialPreview } from '@/utils/materialPreview';
 
 const props = defineProps<{
   item: ArchiveIntakeItem;
@@ -34,6 +34,7 @@ const fields = computed(() => {
 });
 
 const source = computed(() => companySourceUrl(props.item.preview_url));
+const thumbSource = computed(() => companyThumbUrl(props.item.preview_url));
 const statuses = {
   native: '可直接读取',
   cached: '已识别（免费）',
@@ -80,7 +81,7 @@ function changeFact(key: string, kind: string, event: Event) {
   <article class="assistant-draft-page" :class="{ excluded: !item.include }" data-testid="archive-intake-item">
     <div class="assistant-draft-image">
       <button type="button" class="assistant-thumb-image" :aria-label="`预览 ${item.filename}`" @click="preview">
-        <img :src="source" :alt="`${item.filename} 原件预览`" loading="lazy" />
+        <img :src="thumbSource" :alt="`${item.filename} 原件预览`" loading="lazy" decoding="async" />
       </button>
       <Button size="small" block @click="preview">放大核对</Button>
     </div>

@@ -133,3 +133,96 @@ def test_frozen_archive_vector_load_checks_bytes_model_and_source(tmp_path, monk
     body["vectors"][gid]["source_sha256"] = ["0" * 64]
     with pytest.raises(knowledge.EvidenceError):
         knowledge._archive_vectors(save(), groups, evidence)
+
+
+def test_ocr_summary_prioritizes_scope_skips_noise_and_cleans_boilerplate():
+    cover_sha, stamp_sha, invoice_sha, scope_sha, accept_sha = (
+        "a" * 64, "b" * 64, "c" * 64, "d" * 64, "e" * 64,
+    )
+    groups = {
+        "perf-1": {
+            "group_id": "perf-1",
+            "category": "performance_contract",
+            "title": "2025年某分公司维保合同",
+            "evidence_ids": ["p1_cover", "p2_stamp", "p3_invoice", "p4_accept", "p5_scope"],
+        },
+        "perf-mixed": {
+            "group_id": "perf-mixed",
+            "category": "performance_contract",
+            "title": "2025年站场简式合同",
+            "evidence_ids": ["m1_combined", "m2_unlabeled_invoice"],
+        },
+    }
+    long_cover_padding = "合同封面通用条款说明" * 70
+    evidence = {
+        "p1_cover": {
+            "evidence_id": "p1_cover", "group_id": "perf-1", "sha256": cover_sha,
+            "page_role": "合同封面", "description": "合同封面",
+            "certified_ocr_excerpt": {"image_sha256": cover_sha, "text": f"封面抬头 {long_cover_padding}"},
+        },
+        "p2_stamp": {
+            "evidence_id": "p2_stamp", "group_id": "perf-1", "sha256": stamp_sha,
+            "page_role": "合同签章页", "description": "合同签章页",
+            "certified_ocr_excerpt": {"image_sha256": stamp_sha, "text": "以下无正文 合同专用章 签字盖章页"},
+        },
+        "p3_invoice": {
+            "evidence_id": "p3_invoice", "group_id": "perf-1", "sha256": invoice_sha,
+            "page_role": "发票", "description": "增值税专用发票",
+            "certified_ocr_excerpt": {"image_sha256": invoice_sha, "text": "增值税专用发票 购买方纳税人识别号 91110000"},
+        },
+        "p4_accept": {
+            "evidence_id": "p4_accept", "group_id": "perf-1", "sha256": accept_sha,
+            "page_role": "验收报告", "description": "竣工验收报告",
+            "certified_ocr_excerpt": {"image_sha256": accept_sha, "text": "验收结论：阴极保护测试桩与排流站运行正常。"},
+        },
+        "p5_scope": {
+            "evidence_id": "p5_scope", "group_id": "perf-1", "sha256": scope_sha,
+            "page_role": "合同范围", "description": "合同范围页",
+            "certified_ocr_excerpt": {
+                "image_sha256": scope_sha,
+                "text": (
+                    "根据《中华人民共和国民法典》及相关法律法规，遵循平等自愿原则，双方协商一致，签订本合同。\n"
+                    "甲方开户银行：中国工商银行某支行\n"
+                    "乙方银行账号：622202000000123456\n"
+                    "法定代表人：张某\n"
+                    "第 2 页 共 10 页\n"
+                    "第一条 服务内容：长输管道智能恒电位仪改造与杂散电流排流监测。\n"
+                    "（本页无正文）\n"
+                ),
+            },
+        },
+        "m1_combined": {
+            "evidence_id": "m1_combined", "group_id": "perf-mixed", "sha256": "f" * 64,
+            "page_role": "合同范围、合同签章页", "description": "合同范围与签章同页",
+            "certified_ocr_excerpt": {
+                "image_sha256": "f" * 64,
+                "text": "工程内容：站场埋地钢质管道外防腐层检测与补口修复。\n以下无正文",
+            },
+        },
+        "m2_unlabeled_invoice": {
+            "evidence_id": "m2_unlabeled_invoice", "group_id": "perf-mixed", "sha256": "9" * 64,
+            "page_role": "", "description": "扫描件第2页",
+            "certified_ocr_excerpt": {
+                "image_sha256": "9" * 64,
+                "text": "增值税专用发票 开票日期 2025年05月01日 价税合计 100000",
+            },
+        },
+    }
+
+    index = PackageIndex(groups, evidence)
+    docs = index.embedding_documents()
+    perf_doc = docs["perf-1"]
+    assert "长输管道智能恒电位仪改造与杂散电流排流监测" in perf_doc
+    assert "阴极保护测试桩与排流站运行正常" in perf_doc
+    assert perf_doc.index("长输管道智能恒电位仪改造") < perf_doc.index("阴极保护测试桩与排流站运行正常")
+    assert "民法典" not in perf_doc
+    assert "中国工商银行" not in perf_doc
+    assert "622202000000123456" not in perf_doc
+    assert "法定代表人" not in perf_doc
+    assert "增值税专用发票" not in perf_doc
+    assert "合同专用章" not in perf_doc
+
+    mixed_doc = docs["perf-mixed"]
+    assert "站场埋地钢质管道外防腐层检测与补口修复" in mixed_doc
+    assert "增值税专用发票" not in mixed_doc
+    assert "以下无正文" not in mixed_doc

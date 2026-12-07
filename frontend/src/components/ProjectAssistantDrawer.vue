@@ -15,7 +15,7 @@ import { w1Theme } from '@/styles/w1Theme';
 import type { MaterialPreviewTarget } from '@/utils/materialPreview';
 import '@/styles/assistant.css';
 
-defineProps<{
+const props = defineProps<{
   open: boolean;
   projectName?: string;
   adoptedPerformanceKeys: string[];
@@ -29,7 +29,7 @@ const emit = defineEmits<{
   adoptKeys: [groupKeys: string[]];
 }>();
 
-const chat = useArchiveConversation({ syncRoute: false });
+const chat = useArchiveConversation({ syncRoute: false, active: () => props.open });
 const {
   threadId,
   threads,

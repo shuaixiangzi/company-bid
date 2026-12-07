@@ -289,7 +289,7 @@ def _append_image(document, caption, content):
     paragraph.runs[0].add_picture(BytesIO(content), width=picture_width, height=picture_height)
 
 
-def render_docx(title, rows, *, template, table_index, mappings, pictures, include_gap_note):
+def render_docx(title, rows, *, template, table_index, mappings, pictures, include_gap_note, output_path=None):
     if template is None:
         document = _default_document(title, rows)
     else:
@@ -303,6 +303,12 @@ def render_docx(title, rows, *, template, table_index, mappings, pictures, inclu
             if row.known_gaps:
                 note = "；".join(row.known_gaps)
                 _paragraph(document, f"{row.seq} {row.title}　{note}", 12)
+    if output_path is not None:
+        document.save(str(output_path))
+        with ZipFile(output_path) as package:
+            if "word/document.xml" not in package.namelist() or package.testzip() is not None:
+                raise ArchiveAssistantError(500, "archive_export_invalid", "生成的 Word 压缩包未通过完整性校验。")
+        return None
     output = BytesIO()
     document.save(output)
     with ZipFile(output) as package:

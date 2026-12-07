@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 import re
+from threading import Lock
 
 from fastapi import Depends, Request
 from pydantic import Field, JsonValue, model_validator
@@ -22,6 +25,33 @@ from .api import (CommandKey, OpaqueID, RequestBody, Revision, _DELIVERY_NAMES, 
 from .db import Conflict
 from .engine import PRE_WRITING
 from .store import SnapshotStore
+
+
+_PRIORITY_CACHE_LOCK = Lock()
+_PRIORITY_CACHE: OrderedDict[tuple[str, str, str, int], dict] = OrderedDict()
+_PRIORITY_CACHE_LIMIT = 64
+
+
+def _cached_priority_details(store, issues_ref: dict) -> dict:
+    from .semi_finished_checklist import extract_priority_details
+
+    key = (
+        str(getattr(store, "root", "")),
+        str(issues_ref.get("path") or ""),
+        str(issues_ref.get("sha256") or ""),
+        int(issues_ref.get("size_bytes") or 0),
+    )
+    with _PRIORITY_CACHE_LOCK:
+        cached = _PRIORITY_CACHE.get(key)
+        if cached is not None:
+            _PRIORITY_CACHE.move_to_end(key)
+            return deepcopy(cached)
+    details = extract_priority_details(store.read_bytes(issues_ref))
+    with _PRIORITY_CACHE_LOCK:
+        _PRIORITY_CACHE[key] = deepcopy(details)
+        while len(_PRIORITY_CACHE) > _PRIORITY_CACHE_LIMIT:
+            _PRIORITY_CACHE.popitem(last=False)
+    return details
 
 
 class PreWritingSubmission(RequestBody):
@@ -324,9 +354,7 @@ def result_view(db, engine, actor_id, row) -> dict:
         issues_ref = (node_output.get("files") or {}).get("issues_docx")
         if issues_ref is not None:
             try:
-                from .semi_finished_checklist import extract_priority_details
-
-                details = extract_priority_details(engine.store.read_bytes(issues_ref))
+                details = _cached_priority_details(engine.store, issues_ref)
                 projected["priority_details"] = details
                 projected["priority_counts"] = details["counts"]
             except Exception:

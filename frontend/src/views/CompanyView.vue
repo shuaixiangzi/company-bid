@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Dropdown, Input, Menu, MenuItem, Segmented, Select } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
@@ -60,6 +60,24 @@ const filterStatus = ref<string>('all');
 const personnelFilters = reactive({ employment_status: 'all', dispatch_status: 'all' });
 const showPersonnelFilters = computed(() => filterCategory.value === 'personnel_social_security');
 const searchText = ref('');
+const debouncedSearch = ref('');
+let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+const TABLE_PAGE_SIZE = 50;
+const GROUP_PAGE_SIZE = 40;
+const visibleTableCount = ref(TABLE_PAGE_SIZE);
+const visibleGroupCount = ref(GROUP_PAGE_SIZE);
+
+watch(searchText, (val) => {
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    debouncedSearch.value = val;
+  }, 180);
+});
+
+onBeforeUnmount(() => {
+  clearTimeout(searchDebounceTimer);
+});
+
 const viewMode = ref<'grouped' | 'table'>('grouped');
 // Collapsed by default to keep initial scan calm and avoid eager full-library thumbnail loading.
 const expandedGroups = reactive<Record<string, boolean>>({});
@@ -218,8 +236,27 @@ const matchingCategoryGroups = computed(() =>
   existingGroups.value.filter((g) => g.category === uploadForm.category),
 );
 
+const materialSearchMeta = computed(() => {
+  const map = new Map<string, { facts: Record<string, StructuredFactValue>; blob: string }>();
+  for (const item of materials.value) {
+    const facts = materialDisplayFacts(item);
+    const parts = [
+      item.name,
+      item.filename,
+      item.group_title || '',
+      item.group_key || '',
+      ...item.tags,
+      ...Object.values(facts).map((v) => (Array.isArray(v) ? v.join(' ') : String(v))),
+      ...formatStructuredFactPills(facts).map((pill) => pill.text),
+    ];
+    map.set(item.material_id, { facts, blob: parts.join(' ').toLowerCase() });
+  }
+  return map;
+});
+
 const filteredMaterials = computed(() => {
-  const q = searchText.value.trim().toLowerCase();
+  const q = debouncedSearch.value.trim().toLowerCase();
+  const metaMap = materialSearchMeta.value;
   return materials.value.filter((item) => {
     if (filterCategory.value !== 'all' && item.category !== filterCategory.value) return false;
     if (filterStatus.value === 'expiring') {
@@ -227,7 +264,8 @@ const filteredMaterials = computed(() => {
     } else if (filterStatus.value !== 'all' && item.status !== filterStatus.value) {
       return false;
     }
-    const facts = materialDisplayFacts(item);
+    const meta = metaMap.get(item.material_id);
+    const facts = meta ? meta.facts : materialDisplayFacts(item);
     if (
       showPersonnelFilters.value &&
       Object.entries(personnelFilters).some(
@@ -237,22 +275,20 @@ const filteredMaterials = computed(() => {
       return false;
     }
     if (!q) return true;
-    const factValues = [
-      ...Object.values(facts).map((v) => (Array.isArray(v) ? v.join(' ') : String(v))),
-      ...formatStructuredFactPills(facts).map((pill) => pill.text),
-    ]
-      .join(' ')
-      .toLowerCase();
-    return (
-      item.name.toLowerCase().includes(q) ||
-      item.filename.toLowerCase().includes(q) ||
-      (item.group_title || '').toLowerCase().includes(q) ||
-      (item.group_key || '').toLowerCase().includes(q) ||
-      item.tags.some((t) => t.toLowerCase().includes(q)) ||
-      factValues.includes(q)
-    );
+    return (meta ? meta.blob : '').includes(q);
   });
 });
+
+watch(
+  [filterCategory, filterStatus, debouncedSearch, viewMode, () => personnelFilters.employment_status, () => personnelFilters.dispatch_status],
+  () => {
+    visibleTableCount.value = TABLE_PAGE_SIZE;
+    visibleGroupCount.value = GROUP_PAGE_SIZE;
+  },
+);
+
+const visibleTableMaterials = computed(() => filteredMaterials.value.slice(0, visibleTableCount.value));
+const remainingTableMaterials = computed(() => Math.max(0, filteredMaterials.value.length - visibleTableCount.value));
 
 function computeCertSummary(items: MaterialSummary[], merged: Record<string, StructuredFactValue>): string {
   const tokens: string[] = [];
@@ -355,13 +391,13 @@ const groupedViewData = computed(() => {
 });
 
 const allExpanded = computed(() => {
-  const groups = groupedViewData.value.groups;
+  const groups = visibleGroups.value;
   return groups.length > 0 && groups.every((g) => Boolean(expandedGroups[g.compositeKey]));
 });
 
 function toggleExpandAll() {
   const next = !allExpanded.value;
-  for (const g of groupedViewData.value.groups) {
+  for (const g of visibleGroups.value) {
     expandedGroups[g.compositeKey] = next;
   }
 }
@@ -402,16 +438,36 @@ const activePackCount = computed(() =>
   countPacks(materials.value.filter((m) => m.status === 'active')),
 );
 
+const categoryPackCounts = computed(() => {
+  const counts: Record<string, number> = {};
+  const scoped = statusScopedMaterials.value;
+  for (const cat of MATERIAL_CATEGORIES) {
+    counts[cat.value] = countPacks(scoped, cat.value);
+  }
+  return counts;
+});
+
 function categoryPackCount(category: MaterialCategory): number {
-  return countPacks(statusScopedMaterials.value, category);
+  return categoryPackCounts.value[category] || 0;
 }
 
+const categoryDisplayCounts = computed(() => {
+  if (viewMode.value === 'grouped') return categoryPackCounts.value;
+  const counts: Record<string, number> = {};
+  for (const m of statusScopedMaterials.value) {
+    counts[m.category] = (counts[m.category] || 0) + 1;
+  }
+  return counts;
+});
+
 function categoryDisplayCount(category: MaterialCategory): number {
-  if (viewMode.value === 'grouped') return categoryPackCount(category);
-  return statusScopedMaterials.value.filter((m) => m.category === category).length;
+  return categoryDisplayCounts.value[category] || 0;
 }
 
 const totalPackCount = computed(() => countPacks(statusScopedMaterials.value));
+const visibleGroups = computed(() => groupedViewData.value.groups.slice(0, visibleGroupCount.value));
+const remainingGroups = computed(() => Math.max(0, groupedViewData.value.groups.length - visibleGroupCount.value));
+const selectedIdSet = computed(() => new Set(selectedIds.value));
 
 function switchViewMode(next: 'grouped' | 'table') {
   if (viewMode.value === next) return;
@@ -1244,7 +1300,7 @@ onMounted(loadAll);
             </tr>
           </thead>
           <tbody>
-            <template v-for="bucket in groupedViewData.groups" :key="bucket.compositeKey">
+            <template v-for="bucket in visibleGroups" :key="bucket.compositeKey">
               <tr class="archive-roster-row" @click="toggleExpand(bucket.compositeKey)">
                 <td>
                   <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
@@ -1340,7 +1396,7 @@ onMounted(loadAll);
                         @change="toggleSelection(item.material_id)"
                       />
                       <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" decoding="async" />
                         <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
                       </button>
                       <div class="archive-page-info">
@@ -1388,7 +1444,7 @@ onMounted(loadAll);
             </tr>
           </thead>
           <tbody>
-            <template v-for="bucket in groupedViewData.groups" :key="bucket.compositeKey">
+            <template v-for="bucket in visibleGroups" :key="bucket.compositeKey">
               <tr class="archive-roster-row" @click="toggleExpand(bucket.compositeKey)">
                 <td>
                   <div style="font-weight: 600">{{ bucket.group_title }}</div>
@@ -1465,7 +1521,7 @@ onMounted(loadAll);
                         @change="toggleSelection(item.material_id)"
                       />
                       <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                        <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" decoding="async" />
                         <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
                       </button>
                       <div class="archive-page-info">
@@ -1500,7 +1556,7 @@ onMounted(loadAll);
 
       <!-- Default Grouped View: Clean collapsible 2-line pack list -->
       <div v-else-if="viewMode === 'grouped'" class="archive-pack-list">
-        <div v-for="bucket in groupedViewData.groups" :key="bucket.compositeKey" class="archive-pack-row">
+        <div v-for="bucket in visibleGroups" :key="bucket.compositeKey" class="archive-pack-row">
           <div class="archive-pack-head" @click="toggleExpand(bucket.compositeKey)">
             <div class="archive-pack-main">
               <div class="archive-pack-title-line">
@@ -1681,14 +1737,14 @@ onMounted(loadAll);
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in filteredMaterials" :key="item.material_id">
+            <tr v-for="item in visibleTableMaterials" :key="item.material_id">
               <td v-if="showBatchBar" style="padding-right: 4px">
-                <input type="checkbox" :checked="selectedIds.includes(item.material_id)" @change="toggleSelection(item.material_id)" />
+                <input type="checkbox" :checked="selectedIdSet.has(item.material_id)" @change="toggleSelection(item.material_id)" />
               </td>
               <td>
                 <div style="display: flex; align-items: center; gap: 10px">
                   <button type="button" class="archive-thumb-sm" :title="`预览 ${item.name}`" @click="openPreview(item)">
-                    <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" />
+                    <img v-if="isImageFormat(item.format)" :src="thumbUrl(item)" :alt="item.name" loading="lazy" decoding="async" />
                     <span v-else class="mono" style="font-size: 10px; font-weight: 700">{{ item.format.toUpperCase() }}</span>
                   </button>
                   <div style="min-width: 0">
@@ -1735,6 +1791,29 @@ onMounted(loadAll);
             </tr>
           </tbody>
         </table>
+        <div
+          v-if="remainingTableMaterials > 0"
+          style="display: flex; justify-content: center; gap: 8px; padding: 12px; border-top: 1px solid var(--border-hairline)"
+        >
+          <button type="button" class="btn btn-secondary btn-sm" @click="visibleTableCount += TABLE_PAGE_SIZE">
+            加载更多（剩余 {{ remainingTableMaterials }} 件）
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" @click="visibleTableCount = filteredMaterials.length">
+            显示全部 {{ filteredMaterials.length }} 件
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="viewMode === 'grouped' && remainingGroups > 0"
+        style="display: flex; justify-content: center; gap: 8px; padding: 12px; border-top: 1px solid var(--border-hairline)"
+      >
+        <button type="button" class="btn btn-secondary btn-sm" @click="visibleGroupCount += GROUP_PAGE_SIZE">
+          加载更多套包（剩余 {{ remainingGroups }} 套）
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" @click="visibleGroupCount = groupedViewData.groups.length">
+          显示全部 {{ groupedViewData.groups.length }} 套
+        </button>
       </div>
 
       <!-- Standalone ungrouped items appended below Roster/Ledger when in specialized category view -->

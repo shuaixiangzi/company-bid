@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Alert, Button, Card, Space, Tag } from 'ant-design-vue';
+import { Alert, Button, Card, Select, Space, Tag } from 'ant-design-vue';
 import type { AssistantAction, AssistantCardOf, AssistantDraftGroup } from '@/api/assistantTypes';
 import type { ArchiveIntakeGroupInput, MaterialCategory } from '@/api/types';
 import { MATERIAL_CATEGORIES, categoryLabel } from '@/utils/format';
 import type { MaterialPreview } from '@/utils/materialPreview';
 import IntakeDraftPage from './IntakeDraftPage.vue';
 
+const GROUP_BATCH = 12;
 type Editable = AssistantDraftGroup & { deactivate_material_ids: string[] };
 const props = defineProps<{ card: AssistantCardOf<'intake_draft'>; disabled: boolean }>();
 const emit = defineEmits<{ action: [request: AssistantAction]; preview: [target: MaterialPreview] }>();
@@ -15,6 +16,24 @@ const payload = computed(() => props.card.payload);
 const groups = ref<Editable[]>([]);
 const verified = ref(false);
 const error = ref('');
+const detailsExpanded = ref(!props.card.resolved);
+const visibleGroupCount = ref(GROUP_BATCH);
+const totalPagesCount = computed(() => groups.value.reduce((sum, g) => sum + g.items.length, 0));
+const existingGroupOptions = computed(() =>
+  payload.value.existing_groups.map((entry) => ({
+    value: targetKey(entry.category, entry.group_key),
+    label: `${entry.group_title} · ${categoryLabel(entry.category)}`,
+  })),
+);
+const visibleGroups = computed(() => groups.value.slice(0, visibleGroupCount.value));
+const remainingGroups = computed(() => Math.max(0, groups.value.length - visibleGroupCount.value));
+
+watch(
+  () => props.card.resolved,
+  (resolved) => {
+    if (resolved) detailsExpanded.value = false;
+  },
+);
 const included = computed(() => groups.value.filter((group) => group.items.some((item) => item.include)).length);
 const unclassifiedCount = computed(
   () => groups.value.filter((group) => group.items.some((item) => item.include) && group.category === 'other').length,
@@ -43,7 +62,11 @@ watch(
       deactivate_material_ids: group.deactivate_material_ids || [],
     }));
     error.value = '';
-    if (!previous || previous[0] !== session) verified.value = false;
+    if (!previous || previous[0] !== session) {
+      verified.value = false;
+      visibleGroupCount.value = GROUP_BATCH;
+      detailsExpanded.value = !props.card.resolved;
+    }
   },
   { immediate: true },
 );
@@ -138,9 +161,19 @@ function save(commit = false) {
           </Tag>
         </template>
 
-        <div class="assistant-card-body-inner">
+        <div v-if="card.resolved && !detailsExpanded" class="assistant-card-body-inner">
+          <Space align="center" wrap>
+            <span class="field-hint">本次草案共 {{ groups.length }} 套资料、{{ totalPagesCount }} 页。</span>
+            <Button size="small" @click="detailsExpanded = true">展开查看明细</Button>
+          </Space>
+        </div>
+
+        <div v-else class="assistant-card-body-inner">
+          <div v-if="card.resolved" style="display: flex; justify-content: flex-end">
+            <Button size="small" type="text" @click="detailsExpanded = false">收起草案明细</Button>
+          </div>
           <article
-            v-for="(group, index) in groups"
+            v-for="(group, index) in visibleGroups"
             :key="group.draft_group_id"
             class="assistant-draft-group"
             data-testid="archive-intake-group"
@@ -167,21 +200,17 @@ function save(commit = false) {
 
                 <label v-if="group.action === 'append_existing'" class="field">
                   <span class="field-label">已有成套资料</span>
-                  <select
-                    class="ax-select filled"
+                  <Select
+                    size="small"
+                    show-search
+                    option-filter-prop="label"
+                    placeholder="请选择或输入名称搜索"
                     :disabled="!canEdit"
-                    :value="targetKey(group.category, group.target_group_key)"
-                    @change="selectTarget(group, ($event.target as HTMLSelectElement).value)"
-                  >
-                    <option value="">请选择</option>
-                    <option
-                      v-for="entry in payload.existing_groups"
-                      :key="targetKey(entry.category, entry.group_key)"
-                      :value="targetKey(entry.category, entry.group_key)"
-                    >
-                      {{ entry.group_title }} · {{ categoryLabel(entry.category) }}
-                    </option>
-                  </select>
+                    :value="targetKey(group.category, group.target_group_key) || undefined"
+                    :options="existingGroupOptions"
+                    style="width: 100%"
+                    @change="(val) => selectTarget(group, typeof val === 'string' ? val : '')"
+                  />
                 </label>
 
                 <template v-else>
@@ -243,6 +272,15 @@ function save(commit = false) {
               />
             </div>
           </article>
+
+          <div v-if="remainingGroups > 0" style="display: flex; gap: 8px; justify-content: center">
+            <Button size="small" @click="visibleGroupCount += GROUP_BATCH">
+              再展开 {{ Math.min(GROUP_BATCH, remainingGroups) }} 套资料（剩余 {{ remainingGroups }} 套）
+            </Button>
+            <Button size="small" type="text" @click="visibleGroupCount = groups.length">
+              展开全部 {{ groups.length }} 套
+            </Button>
+          </div>
 
           <Alert
             v-if="canEdit && unclassifiedCount > 0"

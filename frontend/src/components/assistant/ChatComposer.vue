@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onMounted, onUpdated, ref, type VNode } from 'vue';
+import { computed, h, nextTick, onMounted, ref, watch, type VNode } from 'vue';
 import { Button, Divider, Flex, Space, Tooltip } from 'ant-design-vue';
 import { FileCard, Sender, SenderHeader, Suggestion, type SenderRef } from 'ant-design-x-vue';
 import Icon from '@/components/Icon.vue';
@@ -83,7 +83,9 @@ function syncTextareaAttrs() {
 }
 
 onMounted(syncTextareaAttrs);
-onUpdated(syncTextareaAttrs);
+watch(senderRef, () => {
+  void nextTick(syncTextareaAttrs);
+});
 
 async function focusAndSelect(token?: string) {
   await nextTick();

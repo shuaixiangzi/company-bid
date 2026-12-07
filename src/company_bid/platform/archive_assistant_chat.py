@@ -20,7 +20,7 @@ from starlette.datastructures import UploadFile
 
 from ..storage import _sync_directory
 from .archive_assistant_chat_store import BUSY, PREFIX, ChatStore, public_attachment
-from .archive_assistant_intake import _image_path, _session_path
+from .archive_assistant_intake import _image_path, _session_page_lookup, _session_path, preview_image_response
 from .archive_assistant_intake_sources import FORMATS, MAX_ARCHIVE_BYTES, _store_original, multipart
 from .archive_assistant_provider import ArchiveAssistantError
 from .db import NotFound
@@ -178,6 +178,11 @@ class ChatService:
         self.store = ChatStore(library)
         self.turns = {}
         self._runtime = None
+        self._waiters: dict[str, set[asyncio.Event]] = {}
+
+    def _notify(self, thread_id: str) -> None:
+        for waiter in list(self._waiters.get(thread_id) or ()):
+            waiter.set()
 
     @property
     def runtime(self):
@@ -215,6 +220,7 @@ class ChatService:
             attachments = [item for _, _, item in staged]
             user, assistant, state = await asyncio.to_thread(self.store.begin, user_id, thread_id, content=content,
                                                               attachments=attachments, approve_text=approve_text)
+            self._notify(thread_id)
             accepted = True
             run = ActiveTurn(lease, assistant["message_id"])
             self.turns[user_id, thread_id] = run
@@ -236,6 +242,7 @@ class ChatService:
             async def emit(kind, payload):
                 await asyncio.to_thread(self.store.runtime_event, user_id, thread_id, run.message_id, kind, payload,
                                         bind_question=bind_approval_question)
+                self._notify(thread_id)
 
             try:
                 await self.runtime.run_turn(user_id, thread_id, content, attachments, emit, state=state)
@@ -250,6 +257,7 @@ class ChatService:
         finally:
             try:
                 await asyncio.to_thread(self.store.finish, user_id, thread_id, run.message_id, status, error=error)
+                self._notify(thread_id)
             finally:
                 self._close_turn(user_id, thread_id, run)
 
@@ -274,6 +282,7 @@ class ChatService:
         lease = await asyncio.to_thread(self.store.acquire_turn, user_id, thread_id)
         try:
             _, assistant, _ = await asyncio.to_thread(self.store.begin, user_id, thread_id)
+            self._notify(thread_id)
             try:
                 outcome = await asyncio.to_thread(apply_action, self.library, user_id, thread_id, body.action, body.payload,
                                                   expected_message_id=assistant["message_id"], card_id=body.card_id)
@@ -281,14 +290,17 @@ class ChatService:
                 await asyncio.to_thread(self.store.finish, user_id, thread_id, assistant["message_id"], "error",
                                         error={"code": exc.code, "message": exc.message},
                                         recoverable=400 <= exc.status < 500)
+                self._notify(thread_id)
                 raise
             except Exception:
                 await asyncio.to_thread(self.store.finish, user_id, thread_id, assistant["message_id"], "error",
                                         error={"code": "assistant_action_failed", "message": "操作中断，请核对当前对话状态。"})
+                self._notify(thread_id)
                 raise
             receipt = outcome.get("receipt") if isinstance(outcome, dict) and isinstance(outcome.get("receipt"), str) else None
             await asyncio.to_thread(self.store.finish, user_id, thread_id, assistant["message_id"], "completed",
                                     content=receipt or _ACTION_RECEIPTS[body.action])
+            self._notify(thread_id)
             return await asyncio.to_thread(self.store.detail, user_id, thread_id)
         finally:
             lease.close()
@@ -302,6 +314,7 @@ class ChatService:
             raise ArchiveAssistantError(409, "assistant_question_stale", "该问题已经处理或失效。")
         result = body.model_dump(exclude_none=True)
         await asyncio.to_thread(self.store.answer, user_id, thread_id, request_id, result, approve_question)
+        self._notify(thread_id)
         await self.runtime.answer(user_id, thread_id, request_id, result)
         return await asyncio.to_thread(self.store.detail, user_id, thread_id)
 
@@ -320,6 +333,7 @@ class ChatService:
         with suppress(asyncio.CancelledError):
             await run.task
         await asyncio.to_thread(self.store.finish, user_id, thread_id, run.message_id, "stopped")
+        self._notify(thread_id)
         self._close_turn(user_id, thread_id, run)
 
     async def delete(self, user_id, thread_id):
@@ -398,21 +412,33 @@ def install_chat_routes(app, library, current_user):
         async def stream():
             nonlocal cursor
             heartbeat = monotonic()
-            while True:
-                try:
-                    batch = await asyncio.to_thread(store.events_after, user_id, thread_id, cursor)
-                except NotFound:
-                    return
-                for item in batch:
-                    cursor = item["id"]
-                    data = json.dumps(item["data"], ensure_ascii=False, separators=(",", ":"))
-                    yield f"id: {cursor}\nevent: {item['event']}\ndata: {data}\n\n"
-                if once or await request.is_disconnected():
-                    return
-                if monotonic() - heartbeat >= 10:
-                    yield ": keepalive\n\n"
-                    heartbeat = monotonic()
-                await asyncio.sleep(0.2)
+            waiter = asyncio.Event()
+            service._waiters.setdefault(thread_id, set()).add(waiter)
+            try:
+                while True:
+                    waiter.clear()
+                    try:
+                        batch = await asyncio.to_thread(store.events_after, user_id, thread_id, cursor)
+                    except NotFound:
+                        return
+                    for item in batch:
+                        cursor = item["id"]
+                        data = json.dumps(item["data"], ensure_ascii=False, separators=(",", ":"))
+                        yield f"id: {cursor}\nevent: {item['event']}\ndata: {data}\n\n"
+                    if once or await request.is_disconnected():
+                        return
+                    if monotonic() - heartbeat >= 10:
+                        yield ": keepalive\n\n"
+                        heartbeat = monotonic()
+                    timeout = 0.25 if ((user_id, thread_id) in service.turns or batch) else 2.0
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(waiter.wait(), timeout=timeout)
+            finally:
+                waiters = service._waiters.get(thread_id)
+                if waiters is not None:
+                    waiters.discard(waiter)
+                    if not waiters:
+                        service._waiters.pop(thread_id, None)
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
@@ -427,18 +453,23 @@ def install_chat_routes(app, library, current_user):
         return _download(library, ref, path, ref["filename"], _TYPES[ref["format"]])
 
     @router.get("/threads/{thread_id}/intake/{session_id}/pages/{page_id}/image")
-    def preview(thread_id: OpaqueId, session_id: OpaqueId, page_id: OpaqueId, actor: dict = Depends(current_user)):
+    def preview(
+        thread_id: OpaqueId,
+        session_id: OpaqueId,
+        page_id: OpaqueId,
+        thumb: bool = Query(default=False),
+        actor: dict = Depends(current_user),
+    ):
         user_id = actor["user_id"]
-        row = store.thread(user_id, thread_id)
-        if session_id not in row["state_json"].get("owned_intake_sessions", []):
+        if not store.owns_intake_session(user_id, thread_id, session_id):
             raise NotFound()
-        root, state = _session_path(library, user_id, session_id)
-        if state.get("chat_thread_id") != thread_id:
-            raise NotFound()
-        page = next((item for item in state["pages"] if item["page_id"] == page_id), None)
-        if page is None:
-            raise NotFound()
-        return FileResponse(_image_path(library, root, page), media_type="image/png")
+        try:
+            root, page = _session_page_lookup(library, user_id, session_id, page_id, chat_thread_id=thread_id)
+        except ArchiveAssistantError as exc:
+            if exc.status == 404:
+                raise NotFound() from None
+            raise
+        return preview_image_response(library, root, page, thumb=thumb)
 
     @router.get("/exports/{export_id}/download")
     def export(export_id: OpaqueId, actor: dict = Depends(current_user)):

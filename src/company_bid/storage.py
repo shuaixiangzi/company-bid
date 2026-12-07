@@ -212,20 +212,42 @@ class LocalStore:
     def put_json(self, run_id: str, name: str, value: Any) -> dict:
         return self.put_bytes(run_id, name + ".json", json_bytes(value), "application/json")
 
-    def read_bytes(self, reference: dict) -> bytes:
+    def _resolve_reference(self, reference: dict) -> Path:
         if (not isinstance(reference, dict) or not isinstance(reference.get("path"), str) or not reference["path"]
                 or not isinstance(reference.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", reference["sha256"])
                 or not isinstance(reference.get("size_bytes"), int) or isinstance(reference["size_bytes"], bool)
                 or reference["size_bytes"] < 0):
             raise ArtifactIntegrityError("An immutable artifact reference is invalid.", reference=reference, reason="invalid_ref")
         try:
-            target = self.resolve(reference["path"])
+            return self.resolve(reference["path"])
         except (ArtifactIntegrityError, TypeError, ValueError) as exc:
             raise ArtifactIntegrityError("An immutable artifact reference is invalid.", reference=reference, reason="invalid_ref") from exc
         except FileNotFoundError as exc:
             raise ArtifactIntegrityError("An immutable artifact is missing.", reference=reference, reason="missing") from exc
         except OSError as exc:
             raise ArtifactIntegrityError("An immutable artifact is unreadable.", reference=reference, reason="unreadable") from exc
+
+    def verify_path(self, reference: dict) -> Path:
+        target = self._resolve_reference(reference)
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with target.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    total += len(chunk)
+                    hasher.update(chunk)
+        except FileNotFoundError as exc:
+            raise ArtifactIntegrityError("An immutable artifact is missing.", reference=reference, reason="missing") from exc
+        except OSError as exc:
+            raise ArtifactIntegrityError("An immutable artifact is unreadable.", reference=reference, reason="unreadable") from exc
+        if total != reference["size_bytes"]:
+            raise ArtifactIntegrityError("An immutable artifact size has changed.", reference=reference, reason="size_mismatch")
+        if hasher.hexdigest() != reference["sha256"]:
+            raise ArtifactIntegrityError("An immutable artifact hash has changed.", reference=reference, reason="hash_mismatch")
+        return target
+
+    def read_bytes(self, reference: dict) -> bytes:
+        target = self._resolve_reference(reference)
         try:
             content = target.read_bytes()
         except FileNotFoundError as exc:

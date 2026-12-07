@@ -566,40 +566,50 @@ class Library:
         with self.db._transaction() as connection:
             self.db._actor(connection, actor_id)
             row = self._material(connection, material_id, version)
-            path = self._checked_path(row)
-            return path, row["media_type"], row["filename"]
+        path = self._checked_path(row)
+        return path, row["media_type"], row["filename"]
 
     def get_material_thumbnail(self, actor_id, material_id, version=None, *, max_edge: int = 240):
         with self.db._transaction() as connection:
             self.db._actor(connection, actor_id)
             row = self._material(connection, material_id, version)
-            path = self._checked_path(row)
             fmt = str(row["format"] or "").lower()
             sha = str(row["sha256"] or "")
             media_type = row["media_type"]
             filename = row["filename"]
         if fmt not in {"png", "jpeg", "jpg"} or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            path = self._checked_path(row)
             return path, media_type, filename
         edge = max(64, min(480, int(max_edge)))
         thumb_dir = self.store.root / "thumbs" / sha[:2]
         thumb_path = thumb_dir / f"{sha}_{edge}.jpg"
-        if thumb_path.is_file():
-            return thumb_path, "image/jpeg", f"{Path(filename).stem}_thumb.jpg"
         try:
+            if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+                return thumb_path, "image/jpeg", f"{Path(filename).stem}_thumb.jpg"
+        except OSError:
+            pass
+        path = self._checked_path(row)
+        try:
+            from contextlib import ExitStack
             from PIL import Image, ImageOps
 
             thumb_dir.mkdir(parents=True, exist_ok=True)
             tmp_path = thumb_dir / f".tmp-{uuid4().hex}.jpg"
             try:
-                with Image.open(path) as img:
-                    img = ImageOps.exif_transpose(img)
+                with ExitStack() as stack:
+                    opened = stack.enter_context(Image.open(path))
+                    oriented = ImageOps.exif_transpose(opened)
+                    if oriented is not opened:
+                        stack.enter_context(oriented)
+                    img = oriented
                     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                        rgba = img.convert("RGBA")
-                        canvas = Image.new("RGB", rgba.size, (255, 255, 255))
-                        canvas.paste(rgba, mask=rgba.split()[3])
+                        rgba = stack.enter_context(img.convert("RGBA"))
+                        alpha = stack.enter_context(rgba.getchannel("A"))
+                        canvas = stack.enter_context(Image.new("RGB", rgba.size, (255, 255, 255)))
+                        canvas.paste(rgba, mask=alpha)
                         img = canvas
                     elif img.mode not in ("RGB", "L"):
-                        img = img.convert("RGB")
+                        img = stack.enter_context(img.convert("RGB"))
                     img.thumbnail((edge, edge), Image.Resampling.LANCZOS)
                     img.save(tmp_path, format="JPEG", quality=75)
                 os.replace(tmp_path, thumb_path)

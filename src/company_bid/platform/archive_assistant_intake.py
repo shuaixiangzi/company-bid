@@ -1,19 +1,21 @@
 """Private intake sessions and a single bounded, source-checked analysis."""
 
-from collections import Counter, defaultdict
-from contextlib import contextmanager
+from collections import Counter, OrderedDict, defaultdict
+from contextlib import ExitStack, contextmanager
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Annotated, Literal
 from uuid import uuid4
 import json
 import re
 import unicodedata
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
@@ -148,6 +150,117 @@ def checked_session_file(library, root, relative, expected_sha, size):
         raise ArchiveAssistantError(409, "intake_source_integrity_failed", "受控原件或预览的来源校验失败。")
     return library._checked_path({"path": path.relative_to(library.store.root).as_posix(),
                                   "sha256": expected_sha, "size_bytes": size})
+
+
+_SESSION_META_LOCK = Lock()
+_SESSION_META_CACHE: OrderedDict[tuple[str, int, int], dict] = OrderedDict()
+_SESSION_META_LIMIT = 24
+
+
+def _session_page_lookup(library, actor_id, session_id, page_id, *, chat_thread_id=None):
+    root = library.store.resolve(f"assistant-intake/{session_id}")
+    session_file = root / "session.json"
+    try:
+        stat = session_file.stat()
+    except FileNotFoundError:
+        raise ArchiveAssistantError(404, "intake_session_unavailable", "该录入会话不可用。") from None
+    cache_key = (str(session_file), stat.st_mtime_ns, stat.st_size)
+    with _SESSION_META_LOCK:
+        cached = _SESSION_META_CACHE.get(cache_key)
+        if cached is not None:
+            _SESSION_META_CACHE.move_to_end(cache_key)
+    if cached is None:
+        try:
+            state = json.loads(session_file.read_bytes())
+        except (FileNotFoundError, ValueError):
+            state = {}
+        pages = {}
+        for item in state.get("pages") or ():
+            pid = item.get("page_id")
+            if isinstance(pid, str):
+                pages[pid] = {
+                    "page_id": pid,
+                    "image_sha256": item.get("image_sha256"),
+                    "image_size": item.get("image_size"),
+                }
+        cached = {
+            "actor_id": state.get("actor_id"),
+            "chat_thread_id": state.get("chat_thread_id"),
+            "pages": pages,
+        }
+        with _SESSION_META_LOCK:
+            _SESSION_META_CACHE[cache_key] = cached
+            while len(_SESSION_META_CACHE) > _SESSION_META_LIMIT:
+                _SESSION_META_CACHE.popitem(last=False)
+    if cached["actor_id"] != actor_id:
+        raise ArchiveAssistantError(404, "intake_session_unavailable", "该录入会话不可用。")
+    if chat_thread_id is not None and cached["chat_thread_id"] != chat_thread_id:
+        raise ArchiveAssistantError(404, "intake_session_unavailable", "该录入会话不可用。")
+    page = cached["pages"].get(page_id)
+    if page is None:
+        raise ArchiveAssistantError(404, "intake_page_unavailable", "该录入页面不可用。")
+    return root, page
+
+
+def preview_image_response(library, root, page, *, thumb: bool = False, max_edge: int = 320):
+    if thumb:
+        sha = str(page.get("image_sha256") or "")
+        if re.fullmatch(r"[0-9a-f]{64}", sha):
+            edge = max(64, min(480, int(max_edge)))
+            thumb_dir = library.store.root / "thumbs" / sha[:2]
+            thumb_path = thumb_dir / f"{sha}_{edge}.jpg"
+            try:
+                if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+                    return FileResponse(
+                        thumb_path,
+                        media_type="image/jpeg",
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"},
+                    )
+            except OSError:
+                pass
+            source_path = _image_path(library, root, page)
+            try:
+                from PIL import Image, ImageOps
+
+                thumb_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = thumb_dir / f".tmp-{uuid4().hex}.jpg"
+                try:
+                    with ExitStack() as stack:
+                        opened = stack.enter_context(Image.open(source_path))
+                        oriented = ImageOps.exif_transpose(opened)
+                        if oriented is not opened:
+                            stack.enter_context(oriented)
+                        img = oriented
+                        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                            rgba = stack.enter_context(img.convert("RGBA"))
+                            alpha = stack.enter_context(rgba.getchannel("A"))
+                            canvas = stack.enter_context(Image.new("RGB", rgba.size, (255, 255, 255)))
+                            canvas.paste(rgba, mask=alpha)
+                            img = canvas
+                        elif img.mode not in ("RGB", "L"):
+                            img = stack.enter_context(img.convert("RGB"))
+                        img.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                        img.save(tmp_path, format="JPEG", quality=75)
+                    os.replace(tmp_path, thumb_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                return FileResponse(
+                    thumb_path,
+                    media_type="image/jpeg",
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"},
+                )
+            except Exception:
+                return FileResponse(
+                    source_path,
+                    media_type="image/png",
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"},
+                )
+    return FileResponse(
+        _image_path(library, root, page),
+        media_type="image/png",
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"},
+    )
 
 
 def _image_path(library, root, page):
@@ -622,13 +735,14 @@ def install_intake_routes(app, library, current_user):
         return summary
 
     @router.get("/{session_id}/pages/{page_id}/image")
-    def preview(session_id: OpaqueId, page_id: OpaqueId, actor: dict = Depends(current_user)):
-        root, state = _session_path(library, actor["user_id"], session_id)
-        page = next((page for page in state["pages"] if page["page_id"] == page_id), None)
-        if page is None:
-            raise ArchiveAssistantError(404, "intake_page_unavailable", "该录入页面不可用。")
-        return FileResponse(_image_path(library, root, page), media_type="image/png",
-                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+    def preview(
+        session_id: OpaqueId,
+        page_id: OpaqueId,
+        thumb: bool = Query(default=False),
+        actor: dict = Depends(current_user),
+    ):
+        root, page = _session_page_lookup(library, actor["user_id"], session_id, page_id)
+        return preview_image_response(library, root, page, thumb=thumb)
 
     @router.post("/{session_id}/analyze")
     def analyze(session_id: OpaqueId, body: Analyze, actor: dict = Depends(current_user)):

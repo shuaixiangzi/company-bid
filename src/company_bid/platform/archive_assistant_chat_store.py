@@ -93,6 +93,20 @@ class ChatStore:
             self.db._actor(connection, user_id)
             return self._read(connection, user_id, thread_id)
 
+    def owns_intake_session(self, user_id, thread_id, session_id) -> bool:
+        with self.db._transaction() as connection:
+            self.db._actor(connection, user_id)
+            row = connection.execute(
+                """SELECT (jsonb_typeof(state_json->'owned_intake_sessions') = 'array'
+                           AND (state_json->'owned_intake_sessions') @> %s) AS owned
+                   FROM archive_assistant_threads
+                   WHERE owner_user_id = %s AND thread_id = %s""",
+                (Jsonb([session_id]), user_id, thread_id),
+            ).fetchone()
+            if row is None:
+                raise NotFound()
+            return bool(row["owned"])
+
     def acquire_turn(self, user_id, thread_id):
         self.thread(user_id, thread_id)
         connection = self.db.connect()
@@ -116,7 +130,22 @@ class ChatStore:
     def list(self, user_id):
         with self.db._transaction() as connection:
             self.db._actor(connection, user_id)
-            rows = connection.execute("""SELECT * FROM archive_assistant_threads WHERE owner_user_id = %s
+            rows = connection.execute("""SELECT thread_id, title, status, created_at, updated_at,
+                jsonb_build_object(
+                    'selected_group_keys', state_json->'selected_group_keys',
+                    'active_intake_session_id', state_json->'active_intake_session_id',
+                    'ocr_quote', CASE WHEN jsonb_typeof(state_json->'ocr_quote') = 'object'
+                                      THEN jsonb_build_object(
+                                          'requires_ocr_confirmation', state_json->'ocr_quote'->'requires_ocr_confirmation',
+                                          'pending_ocr_pages', state_json->'ocr_quote'->'pending_ocr_pages',
+                                          'session_id', state_json->'ocr_quote'->'session_id'
+                                      ) ELSE NULL END,
+                    'draft', CASE WHEN state_json->'draft' IS NOT NULL
+                                       AND state_json->'draft' NOT IN ('null'::jsonb, '{}'::jsonb, '[]'::jsonb, '""'::jsonb, 'false'::jsonb, '0'::jsonb)
+                                  THEN 'true'::jsonb ELSE 'false'::jsonb END,
+                    'ocr_declined', state_json->'ocr_declined'
+                ) AS state_json
+                FROM archive_assistant_threads WHERE owner_user_id = %s
                 ORDER BY updated_at DESC, thread_id""", (user_id,)).fetchall()
         for index, row in enumerate(rows):
             if row["status"] in BUSY:
@@ -270,7 +299,9 @@ class ChatStore:
         with self.db._transaction() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             row = self._read(connection, user_id, thread_id)
-            messages = connection.execute("SELECT * FROM archive_assistant_messages WHERE thread_id = %s ORDER BY seq",
+            messages = connection.execute("""SELECT message_id, thread_id, seq, role, content,
+                attachments_json, tool_steps_json, cards_json, turn_status, created_at
+                FROM archive_assistant_messages WHERE thread_id = %s ORDER BY seq""",
                                           (thread_id,)).fetchall()
             return self._detail_view(row, messages)
 
@@ -282,7 +313,14 @@ class ChatStore:
     def events_after(self, user_id, thread_id, cursor):
         with self.db._transaction() as connection:
             self.db._actor(connection, user_id)
-            self._read(connection, user_id, thread_id)
+            head = connection.execute(
+                "SELECT event_cursor FROM archive_assistant_threads WHERE owner_user_id = %s AND thread_id = %s",
+                (user_id, thread_id),
+            ).fetchone()
+            if head is None:
+                raise NotFound()
+            if head["event_cursor"] <= cursor:
+                return []
             messages = connection.execute("""SELECT events_json FROM archive_assistant_messages
                 WHERE thread_id = %s AND last_event_id > %s""", (thread_id, cursor))
             return sorted((event for message in messages for event in message["events_json"] if event["id"] > cursor),

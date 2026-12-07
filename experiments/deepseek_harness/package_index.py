@@ -397,17 +397,102 @@ def _normalized_vector(vector):
     return [value / norm for value in vector] if norm and math.isfinite(norm) else None
 
 
-def _ocr_summary(pages, ocr_by_sha):
-    summaries = []
-    for page in pages:
+_OCR_ROLE_PRIORITY = {
+    "scope": 0,
+    "acceptance": 1,
+    "user_proof": 1,
+    "cover": 2,
+    "award_notice": 3,
+    "amount": 3,
+}
+_OCR_NOISE_ONLY_ROLES = frozenset({"contract_stamp", "invoice"})
+_OCR_SUMMARY_MAX_CHARS = 600
+_OCR_PAGE_NUM_LINE_RE = re.compile(
+    r"^[-—–\s]*(?:第\s*\d+\s*页(?:\s*[/／共]\s*\d+\s*页)?|\d+\s*/\s*\d+)[-—–\s]*$"
+)
+_OCR_FILLER_LINE_RE = re.compile(
+    r"^[（(\[]?(?:以下无正文|本页无正文|此页无正文|本页为(?:合同)?签(?:字|署)盖章页|签(?:字|署)盖章页|合同专用章)[）)\]]?[。.]?$"
+)
+_OCR_ADMIN_LINE_RE = re.compile(
+    r"^(?:(?:甲方|乙方|发包人|承包人|委托方|受托方|采购人|供应商)\s*)?"
+    r"(?:开户(?:银行|行)|银行账号|基本账号|账号|税号|纳税人识别号|统一社会信用代码|"
+    r"邮政编码|邮编|传真|联系电话|电话|通讯地址|联系地址|住所|注册地址|"
+    r"法定代表人|委托代理人|授权代表|签约代表|签订地点|签约地点)\s*[:：]"
+)
+_OCR_LEGAL_PREAMBLE_RE = re.compile(
+    r"(?:根据|依照|依据)《中华人民共和国(?:民法典|合同法|招标投标法|建筑法)》"
+    r"[^。\n]{0,200}?(?:签订本合同|订立本合同|达成如下协议|协商一致)[。：:,，]?"
+)
+
+
+def _clean_ocr_for_embedding(text: str) -> str:
+    """Deterministically strip contract legal boilerplate and pure admin/seal lines."""
+    cleaned = _OCR_LEGAL_PREAMBLE_RE.sub("", _norm(text))
+    kept: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        if _OCR_PAGE_NUM_LINE_RE.fullmatch(line) or _OCR_FILLER_LINE_RE.fullmatch(line):
+            continue
+        if _OCR_ADMIN_LINE_RE.match(line):
+            continue
+        kept.append(line)
+    return " ".join(kept)
+
+
+def _ocr_page_priority(page: dict, text: str, role_by_eid: dict[str, set[str]]) -> int | None:
+    """Return selection priority (0 = highest) or None to skip pure stamp/invoice noise pages."""
+    eid = page.get("evidence_id")
+    roles = set(role_by_eid.get(eid, ())) if eid else set()
+    if not roles:
+        roles = _classify_performance_page(_extract_page_role_text(page), text)
+    if not roles:
+        return 4
+    useful = [prio for role, prio in _OCR_ROLE_PRIORITY.items() if role in roles]
+    if useful:
+        return min(useful)
+    if roles <= _OCR_NOISE_ONLY_ROLES:
+        return None
+    return 4
+
+
+def _ocr_summary(pages, ocr_by_sha, *, page_role_map: dict[str, list[str]] | None = None):
+    role_by_eid: dict[str, set[str]] = {}
+    for role, eids in (page_role_map or {}).items():
+        for eid in eids or ():
+            role_by_eid.setdefault(eid, set()).add(role)
+
+    ranked: list[tuple[int, int, str]] = []
+    for idx, page in enumerate(pages):
         digest = page.get("sha256")
         excerpt = page.get("certified_ocr_excerpt", {})
         text = ocr_by_sha.get(digest, "")
         if not text and excerpt.get("image_sha256") == digest:
             text = excerpt.get("text", "")
-        if text:
-            summaries.append(text[:600])
-    return " ".join(summaries)[:600]
+        if not text:
+            continue
+        priority = _ocr_page_priority(page, text, role_by_eid)
+        if priority is None:
+            continue
+        cleaned = _clean_ocr_for_embedding(text)
+        if cleaned:
+            ranked.append((priority, idx, cleaned[:_OCR_SUMMARY_MAX_CHARS]))
+
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    parts: list[str] = []
+    remaining = _OCR_SUMMARY_MAX_CHARS
+    for _, _, snippet in ranked:
+        if remaining <= 0:
+            break
+        sep = 1 if parts else 0
+        if remaining <= sep:
+            break
+        take = snippet[:remaining - sep].strip()
+        if take:
+            parts.append(take)
+            remaining -= len(take) + sep
+    return " ".join(parts)
 
 
 def _tokenize(text: str) -> Counter:
@@ -473,7 +558,8 @@ class PackageIndex:
             self.cards[gid] = card
             if card["kind"] == "performance":
                 self.performances.append(card)
-                self._embedding_texts[gid] = f"{self._perf_searchable_text(card)} {_ocr_summary(pages, certified)}".strip()
+                ocr_part = _ocr_summary(pages, certified, page_role_map=card.get("page_role_map"))
+                self._embedding_texts[gid] = f"{self._perf_searchable_text(card)} {ocr_part}".strip()
             elif card["kind"] == "personnel":
                 self.personnel.append(card)
                 self._embedding_texts[gid] = self._pers_searchable_text(card)

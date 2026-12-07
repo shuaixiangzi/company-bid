@@ -39,6 +39,15 @@ const SILENT_CARD_ACTIONS = new Set<AssistantAction['action']>([
   'reject_ocr',
 ]);
 
+function shallowEqualJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length === 0 && b.length === 0) return true;
+    if (a.length !== b.length) return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function mergeMessagesInPlace(target: AssistantMessage[], incoming: AssistantMessage[]) {
   const existingById = new Map(target.map((msg) => [msg.message_id, msg]));
   const nextIds = new Set(incoming.map((msg) => msg.message_id));
@@ -56,13 +65,13 @@ function mergeMessagesInPlace(target: AssistantMessage[], incoming: AssistantMes
     if (current) {
       if (current.content !== src.content) current.content = src.content;
       if (current.turn_status !== src.turn_status) current.turn_status = src.turn_status;
-      if (JSON.stringify(current.tool_steps) !== JSON.stringify(src.tool_steps)) {
+      if (!shallowEqualJson(current.tool_steps, src.tool_steps)) {
         current.tool_steps = src.tool_steps;
       }
-      if (JSON.stringify(current.cards) !== JSON.stringify(src.cards)) {
+      if (!shallowEqualJson(current.cards, src.cards)) {
         current.cards = src.cards;
       }
-      if (JSON.stringify(current.attachments) !== JSON.stringify(src.attachments)) {
+      if (!shallowEqualJson(current.attachments, src.attachments)) {
         current.attachments = src.attachments;
       }
       const actualIdx = target.indexOf(current);
@@ -76,8 +85,10 @@ function mergeMessagesInPlace(target: AssistantMessage[], incoming: AssistantMes
   }
 }
 
-export function useArchiveConversation(options?: { syncRoute?: boolean }) {
+export function useArchiveConversation(options?: { syncRoute?: boolean; active?: () => boolean }) {
   const syncRoute = options?.syncRoute !== false;
+  const isActive = computed(() => (options?.active ? options.active() : true));
+  const pageVisible = ref(typeof document === 'undefined' ? true : !document.hidden);
   const route = useRoute();
   const router = useRouter();
   const localThreadId = ref('');
@@ -96,9 +107,13 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
   const scrollSignal = ref<{ seq: number; kind: ScrollIntentKind }>({ seq: 0, kind: 'none' });
   const running = computed(() => detail.value?.thread.status === 'running');
   const waiting = computed(() => detail.value?.thread.status === 'waiting_question');
+  const shouldStream = computed(
+    () => !!threadId.value && isActive.value && pageVisible.value && (running.value || waiting.value),
+  );
   const selected = computed(() => detail.value?.state.selected_group_keys ?? []);
 
   let stream: EventSource | null = null;
+  let streamThreadId = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   let generation = 0;
@@ -142,6 +157,8 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
   function closeStream() {
     stream?.close();
     stream = null;
+    streamThreadId = '';
+    disconnected.value = false;
     clearTimeout(timer);
     timer = undefined;
   }
@@ -232,11 +249,22 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
   }
 
   function subscribe(id: string, cursor: number) {
+    if (stream && streamThreadId === id) return;
     closeStream();
     const next = new EventSource(api.assistantEvents(id, cursor));
     stream = next;
+    streamThreadId = id;
     next.onopen = () => {
       if (stream === next) disconnected.value = false;
+    };
+    next.onerror = () => {
+      if (stream !== next) return;
+      if (!shouldStream.value || disposed) {
+        closeStream();
+        return;
+      }
+      disconnected.value = true;
+      queueRefresh(id, 'none');
     };
     for (const kind of eventNames) {
       next.addEventListener(kind, (event) => {
@@ -244,6 +272,41 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
       });
     }
   }
+
+  function syncStream() {
+    if (disposed || !shouldStream.value) {
+      if (stream) closeStream();
+      return;
+    }
+    const id = threadId.value;
+    if (!id || !detail.value || detail.value.thread.thread_id !== id) return;
+    subscribe(id, detail.value.event_cursor);
+  }
+
+  function onVisibilityChange() {
+    pageVisible.value = !document.hidden;
+  }
+
+  watch(shouldStream, (activeNow, wasActive) => {
+    if (!activeNow) {
+      closeStream();
+      return;
+    }
+    syncStream();
+    if (!wasActive && threadId.value) {
+      queueRefresh(threadId.value, 'none');
+    }
+  });
+
+  watch([isActive, pageVisible], ([activeNow, visibleNow], [wasActive, wasVisible]) => {
+    if ((!activeNow || !visibleNow) && stream) {
+      closeStream();
+      return;
+    }
+    if (activeNow && visibleNow && (!wasActive || !wasVisible) && threadId.value && !disposed) {
+      void refresh(threadId.value, generation, 'none').then(() => syncStream());
+    }
+  });
 
   watch(
     threadId,
@@ -260,16 +323,24 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
       const value = await refresh(id, nextGeneration, 'load');
       if (generation !== nextGeneration || disposed) return;
       loading.value = false;
-      if (value) subscribe(id, value.event_cursor);
+      if (value) syncStream();
     },
     { immediate: true },
   );
 
-  onMounted(refreshThreads);
+  onMounted(() => {
+    void refreshThreads();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+  });
   onBeforeUnmount(() => {
     disposed = true;
     generation++;
     closeStream();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
   });
 
   async function makeThread() {
@@ -368,6 +439,7 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
       }
       emitScroll('send');
       await refresh(id, generation, 'none');
+      syncStream();
     } catch (err) {
       if (!id || threadId.value === id) {
         error.value = messageOf(err, '无法发送消息。');

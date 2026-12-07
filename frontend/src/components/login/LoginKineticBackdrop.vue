@@ -21,6 +21,7 @@ interface SignalPulse {
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 
+const FRAME_INTERVAL_MS = 42;
 let rafId = 0;
 let nodes: StarNode[] = [];
 let pulses: SignalPulse[] = [];
@@ -31,10 +32,51 @@ let reducedMotion = false;
 let pointer = { x: -9999, y: -9999, active: false };
 let smoothPointer = { x: -9999, y: -9999 };
 let lastTime = 0;
+let lastDraw = 0;
 let cleanupFns: Array<() => void> = [];
+let haloSprites: Record<StarNode['hue'], HTMLCanvasElement> | null = null;
+let pulseSprite: HTMLCanvasElement | null = null;
+
+function createGlowSprite(size: number, stops: Array<[number, string]>): HTMLCanvasElement {
+  const sprite = document.createElement('canvas');
+  sprite.width = size;
+  sprite.height = size;
+  const sctx = sprite.getContext('2d');
+  if (sctx) {
+    const half = size / 2;
+    const grad = sctx.createRadialGradient(half, half, 0, half, half, half);
+    for (const [offset, color] of stops) grad.addColorStop(offset, color);
+    sctx.fillStyle = grad;
+    sctx.fillRect(0, 0, size, size);
+  }
+  return sprite;
+}
+
+function ensureSprites() {
+  if (haloSprites && pulseSprite) return;
+  haloSprites = {
+    copper: createGlowSprite(32, [
+      [0, 'rgba(232, 114, 62, 0.72)'],
+      [1, 'rgba(232, 114, 62, 0)'],
+    ]),
+    gold: createGlowSprite(32, [
+      [0, 'rgba(238, 191, 122, 0.72)'],
+      [1, 'rgba(238, 191, 122, 0)'],
+    ]),
+    ivory: createGlowSprite(32, [
+      [0, 'rgba(255, 246, 234, 0.72)'],
+      [1, 'rgba(255, 246, 234, 0)'],
+    ]),
+  };
+  pulseSprite = createGlowSprite(24, [
+    [0, 'rgba(255, 232, 196, 0.92)'],
+    [0.45, 'rgba(232, 118, 62, 0.45)'],
+    [1, 'rgba(232, 118, 62, 0)'],
+  ]);
+}
 
 function seededNodes(w: number, h: number): StarNode[] {
-  const count = Math.min(54, Math.max(28, Math.round((w * h) / 36000)));
+  const count = Math.min(32, Math.max(18, Math.round((w * h) / 56000)));
   const hues: Array<'copper' | 'gold' | 'ivory'> = ['copper', 'gold', 'ivory', 'copper', 'gold'];
   const list: StarNode[] = [];
   for (let i = 0; i < count; i += 1) {
@@ -66,7 +108,7 @@ function resizeCanvas() {
   if (!canvas) return;
   width = window.innerWidth;
   height = window.innerHeight;
-  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  dpr = 1;
   canvas.width = Math.floor(width * dpr);
   canvas.height = Math.floor(height * dpr);
   canvas.style.width = `${width}px`;
@@ -117,12 +159,19 @@ function drawPerspectiveFloor(ctx: CanvasRenderingContext2D, t: number) {
 }
 
 function drawFrame(now: number) {
+  if (!reducedMotion && lastDraw && now - lastDraw < FRAME_INTERVAL_MS) {
+    rafId = window.requestAnimationFrame(drawFrame);
+    return;
+  }
+  lastDraw = now;
+
   const canvas = canvasRef.value;
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  const dt = lastTime ? Math.min(34, now - lastTime) : 16;
+  ensureSprites();
+  const dt = lastTime ? Math.min(50, now - lastTime) : FRAME_INTERVAL_MS;
   lastTime = now;
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -251,19 +300,14 @@ function drawFrame(now: number) {
     }
     const px = a.x + dx * p.progress;
     const py = a.y + dy * p.progress;
-    const glow = ctx.createRadialGradient(px, py, 0, px, py, 9);
-    glow.addColorStop(0, 'rgba(255, 232, 196, 0.92)');
-    glow.addColorStop(0.45, 'rgba(232, 118, 62, 0.45)');
-    glow.addColorStop(1, 'rgba(232, 118, 62, 0)');
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(px, py, 9, 0, Math.PI * 2);
-    ctx.fill();
+    if (pulseSprite) {
+      ctx.drawImage(pulseSprite, px - 9, py - 9, 18, 18);
+    }
 
     p.progress += p.speed * (dt / 16);
   }
 
-  // Render luminous nodes
+  // Render luminous nodes using cached offscreen sprites
   for (const node of nodes) {
     const twinkle = reducedMotion ? 0.78 : 0.62 + 0.38 * Math.sin(now * 0.0014 + node.phase);
     let proxBoost = 0;
@@ -273,13 +317,14 @@ function drawFrame(now: number) {
     }
 
     const r = node.radius + proxBoost * 1.6;
-    const halo = ctx.createRadialGradient(node.x, node.y, 0, node.x, node.y, r * 4.2);
-    halo.addColorStop(0, nodeColor(node.hue, (0.48 + proxBoost * 0.4) * twinkle));
-    halo.addColorStop(1, nodeColor(node.hue, 0));
-    ctx.fillStyle = halo;
-    ctx.beginPath();
-    ctx.arc(node.x, node.y, r * 4.2, 0, Math.PI * 2);
-    ctx.fill();
+    const sprite = haloSprites?.[node.hue];
+    if (sprite) {
+      const haloR = r * 4.2;
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, (0.65 + proxBoost * 0.4) * twinkle);
+      ctx.drawImage(sprite, node.x - haloR, node.y - haloR, haloR * 2, haloR * 2);
+      ctx.restore();
+    }
 
     ctx.fillStyle = nodeColor(node.hue, Math.min(0.95, (0.68 + proxBoost * 0.35) * twinkle));
     ctx.beginPath();
@@ -382,17 +427,6 @@ onBeforeUnmount(() => {
     <!-- Diagonal sculptural light beam -->
     <div class="meridian-beam" />
 
-    <!-- Inline SVG micro film-grain & architectural corner brackets (zero network requests) -->
-    <svg class="grain-layer" width="100%" height="100%" preserveAspectRatio="none">
-      <defs>
-        <filter id="login-obsidian-grain" x="0%" y="0%" width="100%" height="100%">
-          <feTurbulence type="fractalNoise" baseFrequency="0.82" numOctaves="3" stitchTiles="stitch" />
-          <feColorMatrix type="saturate" values="0" />
-        </filter>
-      </defs>
-      <rect width="100%" height="100%" filter="url(#login-obsidian-grain)" opacity="0.042" />
-    </svg>
-
     <div class="stage-frame-corners">
       <span class="corner tl" />
       <span class="corner tr" />
@@ -416,34 +450,32 @@ onBeforeUnmount(() => {
 .aurora-orb {
   position: absolute;
   border-radius: 999px;
-  filter: blur(88px);
-  will-change: transform, opacity;
 }
 
 .orb-copper {
-  width: 640px;
-  height: 540px;
-  top: -140px;
-  left: -80px;
-  background: radial-gradient(circle, rgba(214, 91, 44, 0.34) 0%, rgba(168, 62, 26, 0.12) 48%, transparent 72%);
+  width: 760px;
+  height: 660px;
+  top: -190px;
+  left: -130px;
+  background: radial-gradient(circle, rgba(214, 91, 44, 0.26) 0%, rgba(168, 62, 26, 0.1) 42%, transparent 72%);
   animation: orbFloatA 18s ease-in-out infinite alternate;
 }
 
 .orb-champagne {
-  width: 620px;
-  height: 620px;
-  top: 8%;
-  right: 2%;
-  background: radial-gradient(circle, rgba(238, 182, 110, 0.26) 0%, rgba(206, 112, 54, 0.11) 50%, transparent 74%);
+  width: 740px;
+  height: 740px;
+  top: 4%;
+  right: -2%;
+  background: radial-gradient(circle, rgba(238, 182, 110, 0.2) 0%, rgba(206, 112, 54, 0.08) 44%, transparent 74%);
   animation: orbFloatB 22s ease-in-out infinite alternate;
 }
 
 .orb-ember {
-  width: 680px;
-  height: 400px;
-  bottom: -160px;
-  left: 28%;
-  background: radial-gradient(circle, rgba(198, 78, 36, 0.24) 0%, rgba(124, 46, 20, 0.08) 54%, transparent 75%);
+  width: 800px;
+  height: 500px;
+  bottom: -200px;
+  left: 24%;
+  background: radial-gradient(circle, rgba(198, 78, 36, 0.19) 0%, rgba(124, 46, 20, 0.06) 46%, transparent 75%);
   animation: orbFloatC 20s ease-in-out infinite alternate;
 }
 
