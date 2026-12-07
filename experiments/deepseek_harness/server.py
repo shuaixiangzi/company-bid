@@ -61,26 +61,23 @@ def run(manifest, output, mode="semi-finished"):
                 args=params.get("arguments",{})
                 start=time.monotonic()
                 publish_outcome = None
+                raw_result = None
                 try:
                     if name not in tools:
                         raise ValueError("未知工具")
                     content=tools[name][0].call(name,args)
-                    result={"content":content,"isError":False}
+                    raw_result={"content":content,"isError":False}
+                    result=raw_result
                     if name == "draft_publish":
                         passed_publishes += 1
                         publish_outcome = {"kind": "passed", "pass_index": passed_publishes}
                         if passed_publishes >= 2 and content and content[0].get("type") == "text":
-                            try:
-                                payload = json.loads(content[0]["text"])
-                                if isinstance(payload, dict):
-                                    payload["post_pass_notice"] = (
-                                        f"本次会话已严格通过 {passed_publishes} 次发布；"
-                                        "除非存在域错误或严重缺页，请勿继续重复润色发布，立即输出简短交付摘要结束。"
-                                    )
-                                    content = [{**content[0], "text": json.dumps(payload, ensure_ascii=False)}, *content[1:]]
-                                    result = {"content": content, "isError": False}
-                            except (TypeError, ValueError):
-                                pass
+                            # Keep content[0] byte-identical to receipt.json so result_sha256 still binds cleanly.
+                            notice = (
+                                f"[post_pass_notice] 本次会话已严格通过 {passed_publishes} 次发布；"
+                                "除非存在域错误或严重缺页，请勿继续重复润色发布，立即输出简短交付摘要结束。"
+                            )
+                            result = {"content": [*content, {"type": "text", "text": notice}], "isError": False}
                 except Exception as exc:
                     # Do not disclose host paths in tool output.
                     message=str(exc)
@@ -88,6 +85,7 @@ def run(manifest, output, mode="semi-finished"):
                                                 draft.GuardrailRejected)
                     safe=known_error and not any(x in message for x in (":\\",":/","Traceback"))
                     result={"isError":True,"content":[{"type":"text","text":message if safe else type(exc).__name__}]}
+                    raw_result=result
                     if name == "draft_publish":
                         if isinstance(exc, draft.GuardrailRejected):
                             publish_outcome = {
@@ -101,10 +99,15 @@ def run(manifest, output, mode="semi-finished"):
                             publish_outcome = {"kind": "tool_error", "internal_error": True}
                         else:
                             publish_outcome = {"kind": "tool_error"}
+                canonical_digest = hashlib.sha256(json.dumps(raw_result, ensure_ascii=False).encode()).hexdigest()
+                wire_digest = (canonical_digest if result is raw_result
+                               else hashlib.sha256(json.dumps(result, ensure_ascii=False).encode()).hexdigest())
                 audit={"time":time.time(),"id":request["id"],"tool":name,"arguments":args,
                        "ok":not result["isError"],"seconds":round(time.monotonic()-start,3),
-                       "result_chars":[len(x.get("text",x.get("data",""))) for x in result["content"]],
-                       "result_sha256":hashlib.sha256(json.dumps(result,ensure_ascii=False).encode()).hexdigest()}
+                       "result_chars":[len(x.get("text",x.get("data",""))) for x in raw_result["content"]],
+                       "result_sha256":canonical_digest}
+                if wire_digest != canonical_digest:
+                    audit["wire_result_sha256"] = wire_digest
                 if publish_outcome is not None:
                     audit["publish_outcome"] = publish_outcome
                 if name == "bid_tender_docx":

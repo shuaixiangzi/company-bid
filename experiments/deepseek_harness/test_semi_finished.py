@@ -1540,3 +1540,45 @@ def test_preliminary_and_detailed_navigation_titles_with_zhuxiang_modifier():
     assert guardrail._evaluation_navigation_dimension("表2 详细评审（综合评价法，总分100分）逐项导航") == "详细评审"
     assert guardrail._evaluation_navigation_dimension("技术评分逐项导航表") == "技术"
     assert guardrail._evaluation_navigation_dimension("自评分逐项导航表") == "excluded"
+
+
+def test_server_second_passed_publish_preserves_receipt_sha256_binding(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import server
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    out_dir = tmp_path / "draft"
+    receipt_1 = json.dumps({"version": "a" * 64, "files": {"bid": "1"}}, ensure_ascii=False)
+    receipt_2 = json.dumps({"version": "b" * 64, "files": {"bid": "2"}}, ensure_ascii=False)
+    receipts = iter([receipt_1, receipt_2])
+
+    monkeypatch.setattr(server.draft, "call", lambda name, args: [{"type": "text", "text": next(receipts)}])
+    req_lines = "".join(
+        json.dumps({"jsonrpc": "2.0", "id": idx, "method": "tools/call",
+                    "params": {"name": "draft_publish", "arguments": {"project_title": f"p{idx}"}}}) + "\n"
+        for idx in (1, 2)
+    ).encode("utf-8")
+    out_buf = io.BytesIO()
+    fake_in = type("_In", (), {"buffer": io.BytesIO(req_lines)})()
+    fake_out = type("_Out", (), {"buffer": out_buf})()
+    monkeypatch.setattr(server.sys, "stdin", fake_in)
+    monkeypatch.setattr(server.sys, "stdout", fake_out)
+
+    server.run(manifest, out_dir, mode="semi-finished")
+
+    responses = [json.loads(line)["result"] for line in out_buf.getvalue().decode("utf-8").splitlines()]
+    assert len(responses) == 2
+    assert responses[0]["content"] == [{"type": "text", "text": receipt_1}]
+    assert responses[1]["content"][0] == {"type": "text", "text": receipt_2}
+    assert len(responses[1]["content"]) == 2
+    assert "post_pass_notice" in responses[1]["content"][1]["text"]
+
+    events = [json.loads(line) for line in (out_dir / "tool-events.private.jsonl").read_text(encoding="utf-8").splitlines()]
+    expected_1 = hashlib.sha256(json.dumps({"content": [{"type": "text", "text": receipt_1}], "isError": False}, ensure_ascii=False).encode()).hexdigest()
+    expected_2 = hashlib.sha256(json.dumps({"content": [{"type": "text", "text": receipt_2}], "isError": False}, ensure_ascii=False).encode()).hexdigest()
+    assert events[0]["result_sha256"] == expected_1
+    assert "wire_result_sha256" not in events[0]
+    assert events[1]["result_sha256"] == expected_2
+    assert events[1]["wire_result_sha256"] != expected_2
