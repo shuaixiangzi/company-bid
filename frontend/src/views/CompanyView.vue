@@ -196,7 +196,7 @@ function toggleExpand(compositeKey: string) {
 const existingGroups = computed(() => {
   const map = new Map<string, { category: MaterialCategory; group_key: string; group_title: string; count: number }>();
   for (const item of materials.value) {
-    if (!item.group_key) continue;
+    if (!item.group_key || item.status === 'inactive') continue;
     const composite = `${item.category}::${item.group_key}`;
     const existing = map.get(composite);
     if (existing) {
@@ -379,33 +379,45 @@ const statusStats = computed(() => {
   };
 });
 
-function categoryPackCount(category: MaterialCategory): number {
+const statusScopedMaterials = computed(() =>
+  materials.value.filter((item) => {
+    if (filterStatus.value === 'expiring') return isExpiringOrExpired(item);
+    if (filterStatus.value !== 'all') return item.status === filterStatus.value;
+    return true;
+  }),
+);
+
+function countPacks(list: MaterialSummary[], category?: MaterialCategory): number {
   const seen = new Set<string>();
   let standaloneCount = 0;
-  for (const m of materials.value) {
-    if (m.category !== category) continue;
-    if (m.group_key) seen.add(m.group_key);
-    else standaloneCount += 1;
-  }
-  return seen.size + standaloneCount;
-}
-
-function categoryDisplayCount(category: MaterialCategory): number {
-  if (viewMode.value === 'grouped') return categoryPackCount(category);
-  const bucket = health.value?.category_counts?.[category];
-  if (bucket) return bucket.active + bucket.pending_review + bucket.inactive;
-  return materials.value.filter((m) => m.category === category).length;
-}
-
-const totalPackCount = computed(() => {
-  const seen = new Set<string>();
-  let standaloneCount = 0;
-  for (const m of materials.value) {
+  for (const m of list) {
+    if (category && m.category !== category) continue;
     if (m.group_key) seen.add(`${m.category}::${m.group_key}`);
     else standaloneCount += 1;
   }
   return seen.size + standaloneCount;
-});
+}
+
+const activePackCount = computed(() =>
+  countPacks(materials.value.filter((m) => m.status === 'active')),
+);
+
+function categoryPackCount(category: MaterialCategory): number {
+  return countPacks(statusScopedMaterials.value, category);
+}
+
+function categoryDisplayCount(category: MaterialCategory): number {
+  if (viewMode.value === 'grouped') return categoryPackCount(category);
+  return statusScopedMaterials.value.filter((m) => m.category === category).length;
+}
+
+const totalPackCount = computed(() => countPacks(statusScopedMaterials.value));
+
+function switchViewMode(next: 'grouped' | 'table') {
+  if (viewMode.value === next) return;
+  exitBatchMode();
+  viewMode.value = next;
+}
 
 const expiringCount = computed(() => statusStats.value.expired_active + statusStats.value.expiring_30d_active);
 
@@ -901,7 +913,7 @@ onMounted(loadAll);
         <div class="breadcrumb">标书制作工作台 / 公司档案中心</div>
         <h1 class="page-title">公司档案中心</h1>
         <p class="page-subtitle">
-          {{ profile.fields.company_name || '全员共用公共资料库' }} · 共 {{ totalPackCount }} 套（{{ statusStats.total }} 件原件）
+          {{ profile.fields.company_name || '全员共用公共资料库' }} · 在用 {{ activePackCount }} 套（{{ statusStats.active }} 件已启用<template v-if="statusStats.pending_review > 0"> · {{ statusStats.pending_review }} 件待核</template><template v-if="statusStats.inactive > 0"> · {{ statusStats.inactive }} 件已停用</template>）
         </p>
       </div>
       <div class="header-actions">
@@ -940,8 +952,8 @@ onMounted(loadAll);
           :title="`共 ${statusStats.total} 件原件，已启用 ${statusStats.active} 件`"
           @click="quickJumpCategory('all')"
         >
-          <span class="archive-metric-num">{{ totalPackCount }}</span>
-          <span>全部成套</span>
+          <span class="archive-metric-num">{{ activePackCount }}</span>
+          <span>在用成套</span>
         </button>
         <span class="archive-metric-sep" aria-hidden="true" />
         <button
@@ -1100,7 +1112,7 @@ onMounted(loadAll);
               :class="{ active: filterCategory === 'all' }"
               @click="filterCategory = 'all'"
             >
-              全部 {{ viewMode === 'grouped' ? totalPackCount : materials.length }}
+              全部 {{ viewMode === 'grouped' ? totalPackCount : statusScopedMaterials.length }}
             </button>
             <button
               v-for="cat in MATERIAL_CATEGORIES"
@@ -1168,7 +1180,7 @@ onMounted(loadAll);
               :options="viewModeOptions"
               size="small"
               aria-label="视图切换"
-              @update:value="(val) => (viewMode = val as 'grouped' | 'table')"
+              @update:value="(val) => switchViewMode(val as 'grouped' | 'table')"
             />
           </div>
         </div>

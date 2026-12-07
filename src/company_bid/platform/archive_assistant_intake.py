@@ -190,10 +190,11 @@ def _session_operation(library, session_id):
         yield
 
 
-def _read_pages(library, root, pages, mode, confirm):
+def _read_pages(library, root, pages, mode, confirm, *, skip_sha256s=None):
     results = {}
     repeated = {}
     pending = []
+    skipped = set(skip_sha256s or ())
     for page in pages:
         page_id, image_sha = page["page_id"], page["image_sha256"]
         if not page["needs_ocr"]:
@@ -205,6 +206,9 @@ def _read_pages(library, root, pages, mode, confirm):
         cached = ocr.lookup(library, path, image_sha, mode)
         if cached is not None:
             repeated[image_sha] = {"text": cached, "ocr_status": "cached", "ocr_error_code": None, "called": 0}
+        elif page.get("source_sha256") in skipped or image_sha in skipped:
+            # Active library exact SHA-256 duplicate: skip external OCR and default unchecked in draft.
+            repeated[image_sha] = {"text": "", "ocr_status": "cached", "ocr_error_code": None, "called": 0, "duplicate_skipped": True}
         else:
             pending.append((path, image_sha))
             repeated[image_sha] = None
@@ -399,6 +403,10 @@ def _draft(session_id, pages, reads, existing_rows, plan=None):
             for item in group.items:
                 plans[item.page_id] = group, item
     existing = target_groups(existing_rows)
+    active_by_sha = {}
+    for row in existing_rows:
+        if row.get("sha256") and row["sha256"] not in active_by_sha:
+            active_by_sha[row["sha256"]] = row
     readings = {}
     source_entries = defaultdict(list)
     for page in pages:
@@ -451,18 +459,27 @@ def _draft(session_id, pages, reads, existing_rows, plan=None):
         valid_from, valid_through = _validity(text)
         filename = page["filename"] if page["source_pages"] == 1 else f"{page['filename'][:165]} · 第{page['physical_page']:03d}页"
         name = edits.name if edits and _has_text(edits.name, text + "\n" + page["filename"]) else _label(filename)
-        item = {**_public_page(session_id, page, read["ocr_status"]), "name": name, "include": True,
+        exact_dup = active_by_sha.get(page.get("source_sha256")) or active_by_sha.get(page.get("image_sha256"))
+        if exact_dup is not None:
+            if category == "other" and exact_dup.get("category"):
+                category = exact_dup["category"]
+            if target is None and exact_dup.get("group_key"):
+                target = existing.get((category, exact_dup["group_key"]))
+        item = {**_public_page(session_id, page, read["ocr_status"]), "name": name, "include": exact_dup is None,
                 "page_role": role, "structured_facts": facts, "ocr_error_code": read["ocr_error_code"],
-                "valid_from": valid_from, "valid_through": valid_through}
+                "valid_from": valid_from, "valid_through": valid_through,
+                **({"duplicate_skipped": True} if exact_dup is not None else {})}
         grouped[(category, target["group_key"] if target else None, target["group_title"] if target else title)].append(item)
     output = []
     for (category, target, title), items in grouped.items():
         warnings = []
+        if any(item.get("duplicate_skipped") for item in items):
+            warnings.append("命中库内已启用同图，已默认取消勾选跳过（避免重复入库；如需强行收录可手动勾选）。")
         if any(item["ocr_status"] == "failed" for item in items):
             warnings.append("部分扫描页识别失败，请对照原图核对并手工填写。")
-        if any(not item["page_role"] for item in items):
+        if any(not item["page_role"] and item.get("include", True) for item in items):
             warnings.append("有页面的资料角色待核，请对照原件选择。")
-        if category == "other":
+        if category == "other" and any(item.get("include", True) for item in items):
             warnings.append("资料类别待核，请对照原件选择分类。")
         if category == "performance_contract" and not any("合同签章页" in item["page_role"] for item in items):
             warnings.append("本批新增页未识别到合同签章页，请核对整套资料。")
@@ -539,16 +556,17 @@ def analyze_session(library, actor_id, session_id, body, *, chat_thread_id=None)
             raise _model_page_error()
         if plan_intent.exists() and not proposed_plan.exists():
             raise ArchiveAssistantError(409, "intake_analysis_interrupted", "草案已尝试生成，请核对受控回执或重新上传。")
-        read_path = root / "readings.json"
-        if read_path.exists():
-            reads = json.loads(read_path.read_bytes())
-        else:
-            reads = _read_pages(library, root, state["pages"], mode, body.confirm_ocr)
-            atomic_json(read_path, reads)
         with library.db._transaction() as connection:
             library.db._actor(connection, actor_id)
             library._company(connection)
             existing_rows = active_material_rows(connection)
+        active_shas = {row["sha256"] for row in existing_rows if row.get("sha256")}
+        read_path = root / "readings.json"
+        if read_path.exists():
+            reads = json.loads(read_path.read_bytes())
+        else:
+            reads = _read_pages(library, root, state["pages"], mode, body.confirm_ocr, skip_sha256s=active_shas)
+            atomic_json(read_path, reads)
         plan = None
         if proposed_plan.exists():
             plan = Plan.model_validate_json(proposed_plan.read_bytes())

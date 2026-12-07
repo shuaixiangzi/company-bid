@@ -355,14 +355,18 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app):
+        db.enable_pool(max_size=8, idle_seconds=120.0)
         try:
             yield
         finally:
             try:
                 await _app.state.archive_assistant_chat.close()
             finally:
-                if observer is not None:
-                    await run_in_threadpool(observer.close)
+                try:
+                    if observer is not None:
+                        await run_in_threadpool(observer.close)
+                finally:
+                    await run_in_threadpool(db.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.add_middleware(_BoundedRequestBody)

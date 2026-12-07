@@ -213,8 +213,28 @@ watch(() => props.active, async visible => {
 .material-head, .material-actions, .material-entry { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .material-review-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .material-entry { justify-content: space-between; padding: 10px 12px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); border-radius: var(--radius-md); }
-.material-zoom { border: 1px solid var(--border-hairline); width: 100%; cursor: zoom-in; }
-.material-zoom img { max-height: 330px; max-width: 100%; object-fit: contain; }
+.material-zoom {
+  border: 1px solid var(--border-hairline);
+  width: 100%;
+  flex-shrink: 0;
+  min-height: 220px;
+  max-height: 360px;
+  overflow: hidden;
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: zoom-in;
+  appearance: none;
+}
+.material-zoom img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-height: 330px;
+  max-width: 100%;
+  object-fit: contain;
+}
 .preview-stage iframe { min-height: 350px; width: 100%; }
 .material-details { padding: 12px 16px; }
 .material-details summary { cursor: pointer; font-weight: 600; }

@@ -127,10 +127,18 @@ def inspect_tables(document):
     return result
 
 
+_PENDING_HEADER_HINTS = (
+    "联系电话", "电话", "手机", "传真", "邮箱", "电子邮箱", "联系地址", "通信地址",
+    "联系人", "页码", "不可替换", "是否可替换", "备注",
+)
+
+
 def suggest_field(header: str) -> ArchiveField:
     normalized = re.sub(r"\s+", "", unicodedata.normalize("NFKC", header).casefold())
     bare = re.sub(r"\([^)]*\)", "", normalized).strip("：:/、")
     if not bare:
+        return "blank_pending"
+    if any(hint in bare for hint in _PENDING_HEADER_HINTS):
         return "blank_pending"
     matches = ((len(alias), field) for field, aliases in _FIELD_ALIASES.items() for alias in aliases
                if bare == alias or len(alias) >= 3 and alias in bare)

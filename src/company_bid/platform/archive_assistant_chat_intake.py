@@ -65,6 +65,7 @@ def inspect(ctx, ids):
         with ctx.library.db._transaction() as connection:
             known = active_material_rows(connection)
         duplicates = []
+        exact_dup_page_ids = set()
         for page in pages:
             title = Path(page["filename"]).stem.casefold()
             for item in known:
@@ -72,9 +73,21 @@ def inspect(ctx, ids):
                 if exact or title in {str(item[k] or "").casefold() for k in ("name", "group_title")}:
                     duplicates.append({"page_id": page["page_id"], "material_id": item["material_id"],
                                        "group_key": item["group_key"], "basis": "sha256" if exact else "title"})
+                    if exact:
+                        exact_dup_page_ids.add(page["page_id"])
+        if exact_dup_page_ids:
+            for qp in quote["pages"]:
+                if qp["page_id"] in exact_dup_page_ids and qp["ocr_status"] == "pending":
+                    qp["ocr_status"] = "cached"
+            pending_count = sum(1 for qp in quote["pages"] if qp["ocr_status"] == "pending")
+            cached_count = sum(1 for qp in quote["pages"] if qp["ocr_status"] == "cached")
+            quote["pending_ocr_pages"] = pending_count
+            quote["cached_ocr_pages"] = cached_count
+            quote["estimated_ocr_cny"] = str(pending_count * provider.Decimal("0.0015"))
         quote["duplicates"] = duplicates
         dup_pages = len({item["page_id"] for item in duplicates})
-        dup_note = f"（发现 {dup_pages} 页疑似重复，请核对）" if dup_pages else ""
+        exact_note = f"（其中 {len(exact_dup_page_ids)} 页命中库内同图将自动跳过识别与勾选）" if exact_dup_page_ids else ""
+        dup_note = f"（发现 {dup_pages} 页疑似重复{exact_note}，请核对）" if dup_pages else ""
         if n := quote["pending_ocr_pages"]:
             quote["message"] = f"已完成预检查重：共 {len(pages)} 页，含 {n} 页待识别扫描页，可直接识别并生成草案{dup_note}。"
         elif dup_note:

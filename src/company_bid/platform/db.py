@@ -9,11 +9,14 @@ from decimal import Decimal
 from hashlib import sha256
 from importlib.resources import files
 import math
+import queue
 import re
+import time
 from uuid import uuid4
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -252,6 +255,34 @@ class Database:
                 raise ValueError("Invalid provider transport ceiling.")
         self.provider_ceiling = provider_ceiling
         self.run_transport_ceiling = run_transport_ceiling
+        self._pool: queue.LifoQueue | None = None
+        self._pool_idle_seconds = 120.0
+        self._pool_closed = False
+
+    def enable_pool(self, max_size: int = 8, idle_seconds: float = 120.0):
+        """Enable bounded LIFO connection reuse for short ``_transaction()`` calls."""
+        if max_size < 1:
+            return
+        self._pool_idle_seconds = float(idle_seconds)
+        self._pool_closed = False
+        if self._pool is None:
+            self._pool = queue.LifoQueue(maxsize=max_size)
+
+    def close(self):
+        """Drain and close all pooled PostgreSQL connections cleanly."""
+        self._pool_closed = True
+        pool = self._pool
+        if pool is None:
+            return
+        while True:
+            try:
+                _, connection = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                connection.close()
+            except Exception:
+                pass
 
     def connect(self):
         connection = psycopg.connect(self._dsn, dbname=self.database_name, row_factory=dict_row, autocommit=True)
@@ -263,10 +294,62 @@ class Database:
             raise
         return connection
 
+    def _checkout(self):
+        pool = self._pool
+        if pool is None or self._pool_closed:
+            return self.connect(), False
+        now = time.monotonic()
+        while True:
+            try:
+                stored_at, connection = pool.get_nowait()
+            except queue.Empty:
+                return self.connect(), True
+            stale = (now - stored_at) > self._pool_idle_seconds
+            bad = connection.closed or getattr(connection, "broken", False) or connection.info.transaction_status != TransactionStatus.IDLE
+            if stale or bad:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+                continue
+            return connection, True
+
+    def _checkin(self, connection, pooled: bool):
+        pool = self._pool
+        if not pooled or pool is None or self._pool_closed:
+            try:
+                connection.close()
+            except Exception:
+                pass
+            return
+        try:
+            if connection.closed or getattr(connection, "broken", False):
+                connection.close()
+                return
+            if connection.info.transaction_status != TransactionStatus.IDLE:
+                connection.rollback()
+            pool.put_nowait((time.monotonic(), connection))
+        except Exception:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
     @contextmanager
     def _transaction(self):
-        with self.connect() as connection:
+        connection, pooled = self._checkout()
+        try:
             yield connection
+            connection.commit()
+        except BaseException:
+            try:
+                if not connection.closed:
+                    connection.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._checkin(connection, pooled)
 
     def migrate(self):
         directory = files(__package__).joinpath("migrations")

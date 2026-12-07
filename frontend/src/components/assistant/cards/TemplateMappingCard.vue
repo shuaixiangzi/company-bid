@@ -38,6 +38,19 @@ watch(
   { immediate: true },
 );
 
+function selectTable(tableIndex: number) {
+  if (!canEdit.value || settings.value.table_index === tableIndex) return;
+  settings.value.table_index = tableIndex;
+  chooseTable();
+}
+
+function mappedColumnCount(tableIndex: number): number {
+  const fields = tableIndex === settings.value.table_index
+    ? settings.value.fields
+    : (payload.value.column_mappings.find((item) => item.table_index === tableIndex)?.fields ?? []);
+  return fields.filter((f) => f && f !== 'blank_pending').length;
+}
+
 function chooseTable() {
   const fields = payload.value.column_mappings.find((item) => item.table_index === settings.value.table_index)?.fields;
   settings.value.fields = Array.from(
@@ -88,7 +101,25 @@ function exportWord() {
         </template>
 
         <div class="assistant-card-body-inner">
-          <label class="field">
+          <div v-if="payload.tables.length > 1" class="assistant-table-tabs" role="tablist" aria-label="参考模板表格列表">
+            <button
+              v-for="table in payload.tables"
+              :key="table.table_index"
+              type="button"
+              role="tab"
+              class="assistant-table-tab"
+              :class="{ active: settings.table_index === table.table_index }"
+              :aria-selected="settings.table_index === table.table_index"
+              :disabled="!canEdit"
+              @click="selectTable(table.table_index)"
+            >
+              <span>表格 {{ table.table_index + 1 }}</span>
+              <span class="assistant-table-tab-meta">
+                {{ table.row_count }}×{{ table.column_count }} · 已映 {{ mappedColumnCount(table.table_index) }} 列
+              </span>
+            </button>
+          </div>
+          <label v-else class="field">
             <span class="field-label">目标表格</span>
             <select v-model="settings.table_index" class="ax-select" :disabled="!canEdit" @change="chooseTable">
               <option v-for="table in payload.tables" :key="table.table_index" :value="table.table_index">
@@ -165,3 +196,39 @@ function exportWord() {
     </form>
   </section>
 </template>
+
+<style scoped>
+.assistant-table-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.assistant-table-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline, #e5ddd0);
+  background: #faf6f0;
+  color: #52453a;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.assistant-table-tab:hover:not(:disabled) {
+  border-color: #d6a48e;
+  color: #241b14;
+}
+.assistant-table-tab.active {
+  background: #fcf0eb;
+  border-color: #c2532d;
+  color: #9e3e1d;
+  font-weight: 600;
+}
+.assistant-table-tab-meta {
+  font-size: 11.5px;
+  opacity: 0.78;
+}
+</style>

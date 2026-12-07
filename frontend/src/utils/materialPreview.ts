@@ -47,5 +47,5 @@ export function materialPreview(item: Pick<MaterialSummary, 'name' | 'format' | 
 }
 
 export function imageFormat(format: string): boolean {
-  return ['png', 'jpg', 'jpeg'].includes(format);
+  return ['png', 'jpg', 'jpeg'].includes((format || '').toLowerCase());
 }

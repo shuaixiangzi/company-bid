@@ -362,11 +362,23 @@ def _propose_group_action(ctx, args):
         r for r in rows
         if r.get("group_key") == args.group_key and (not args.category or r.get("category") == args.category)
     ]
+    is_standalone = False
     if not peers:
-        intake.fail("archive_group_not_found", f"未找到套包（{args.group_key}），请先检索确认。", 404)
-    old_title = peers[0].get("group_title") or args.group_key
+        raw_key = args.group_key
+        stripped_key = raw_key[7:] if raw_key.startswith("single:") else raw_key
+        peers = [
+            r for r in rows
+            if (r.get("material_id") == stripped_key or (not r.get("group_key") and r.get("name") == raw_key))
+            and (not args.category or r.get("category") == args.category)
+        ]
+        is_standalone = bool(peers)
+    if not peers:
+        intake.fail("archive_group_not_found", f"未找到套包或资料（{args.group_key}），请先检索确认。", 404)
+    old_title = peers[0].get("group_title") or peers[0].get("name") or args.group_key
     pid = uuid4().hex
     if args.operation == "rename":
+        if is_standalone:
+            intake.fail("standalone_rename_use_material_edit", "该资料为独立单件（未成套），请改用 archive_propose_material_edit 修改名称。", 422)
         if not args.group_title:
             intake.fail("group_title_required", "重命名套包必须提供新的 group_title。", 422)
         if old_title == args.group_title:
@@ -826,16 +838,24 @@ def _export_zip(ctx, title: str | None = None):
                 manifest_lines.append(f"[{idx:02d}] {pkg.title}  （分类：{cat_zh} | 标识：{pkg.group_key}）")
                 manifest_lines.append(f"     目录：{folder}/")
                 used_names: set[str] = set()
-                for row in pkg.materials:
+                for file_idx, row in enumerate(pkg.materials, 1):
                     src_path = ctx.library._checked_path(row)
-                    orig = safe_filename(row.get("filename") or row.get("name") or src_path.name)
-                    orig_p = Path(orig)
-                    base_name = _safe_zip_segment(orig_p.stem, fallback=row.get("material_id", "file")[:8], limit=80)
-                    ext = orig_p.suffix if orig_p.suffix else src_path.suffix
-                    candidate = f"{base_name}{ext}"
+                    raw_fn = safe_filename(row.get("filename") or src_path.name)
+                    raw_p = Path(raw_fn)
+                    ext = raw_p.suffix if raw_p.suffix else src_path.suffix
+                    looks_hashed = bool(re.fullmatch(r"[0-9a-f]{16,}(?:[-_][a-z]+)?", raw_p.stem, re.IGNORECASE))
+                    display_label = str(row.get("name") or "").strip()
+                    page_role = str((row.get("structured_facts") or {}).get("page_role") or row.get("page_role") or "").strip()
+                    if looks_hashed and display_label:
+                        preferred = f"{display_label}_{page_role}" if (page_role and page_role not in display_label) else display_label
+                    else:
+                        preferred = raw_p.stem or display_label
+                    base_name = _safe_zip_segment(preferred, fallback=row.get("material_id", "file")[:8], limit=80)
+                    numbered_base = base_name if re.match(r"^\d{2}_", base_name) else f"{file_idx:02d}_{base_name}"
+                    candidate = f"{numbered_base}{ext}"
                     seq = 2
                     while candidate.casefold() in used_names:
-                        candidate = f"{base_name}_{seq}{ext}"
+                        candidate = f"{numbered_base}_{seq}{ext}"
                         seq += 1
                     used_names.add(candidate.casefold())
                     zf.write(src_path, f"{folder}/{candidate}")

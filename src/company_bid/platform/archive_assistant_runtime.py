@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import re
 import sqlite3
 import time
@@ -394,8 +395,12 @@ def _attachment_context(attachments, state):
 class ArchiveAssistantRuntime:
     """Serialize each owner/thread, while allowing separate chats to run independently."""
 
-    def __init__(self, library, *, offline_tool=None, timeout_seconds=180, idle_seconds=600, max_processes=6, max_tool_steps=12):
+    def __init__(self, library, *, offline_tool=None, timeout_seconds=180, idle_seconds=None, max_processes=None, max_tool_steps=12):
         self.library, self.offline_tool = library, offline_tool
+        if idle_seconds is None:
+            idle_seconds = int(os.environ.get("COMPANY_BID_ASSISTANT_IDLE_SECONDS", "120"))
+        if max_processes is None:
+            max_processes = int(os.environ.get("COMPANY_BID_ASSISTANT_MAX_PROCESSES", "2"))
         self.timeout, self.idle = timeout_seconds, idle_seconds
         self.max_processes, self.max_tool_steps = max_processes, max_tool_steps
         if self.timeout <= 0 or self.idle <= 0 or not 1 <= max_processes <= 6 or not 1 <= max_tool_steps <= 12:

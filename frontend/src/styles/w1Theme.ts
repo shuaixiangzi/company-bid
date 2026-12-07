@@ -115,5 +115,13 @@ export const w1Theme = {
       colorErrorBg: '#fdf2f1',
       colorErrorBorder: '#f5c6c2',
     },
+    Segmented: {
+      trackBg: '#ece4d7',
+      itemColor: '#52453a',
+      itemHoverColor: '#241b14',
+      itemHoverBg: 'rgba(36, 27, 20, 0.06)',
+      itemSelectedBg: '#fffdf9',
+      itemSelectedColor: '#241b14',
+    },
   },
 };

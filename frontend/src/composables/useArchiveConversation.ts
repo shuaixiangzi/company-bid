@@ -102,6 +102,7 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   let generation = 0;
+  let selectionQueue: Promise<void> = Promise.resolve();
 
   function emitScroll(kind: ScrollIntentKind) {
     if (kind === 'none') return;
@@ -404,9 +405,37 @@ export function useArchiveConversation(options?: { syncRoute?: boolean }) {
 
   function action(request: AssistantAction) {
     if (running.value || waiting.value) return;
+    if (request.action === 'toggle_selection') {
+      const id = threadId.value;
+      const groupKey = typeof request.payload?.group_key === 'string' ? request.payload.group_key : '';
+      if (!id || !groupKey || busy.value || disposed) return;
+      // Optimistically toggle selection locally so rapid multi-clicks never drop or freeze checkboxes.
+      if (detail.value?.state) {
+        const current = detail.value.state.selected_group_keys ?? [];
+        detail.value.state.selected_group_keys = current.includes(groupKey)
+          ? current.filter((k) => k !== groupKey)
+          : [...current, groupKey];
+      }
+      selectionQueue = selectionQueue.then(async () => {
+        if (threadId.value !== id || disposed) return;
+        try {
+          const value = await api.assistantAction(id, request);
+          if (threadId.value !== id || disposed) return;
+          accept(value, 'none');
+        } catch (err) {
+          if (threadId.value !== id || disposed) return;
+          error.value = messageOf(err, '更新工作篮失败，请重试。');
+          await refresh(id, generation, 'none');
+        }
+      });
+      return selectionQueue;
+    }
     const prior = new Set(detail.value?.messages.flatMap((message) => message.cards.map((card) => card.card_id)));
     const scrollKind: ScrollIntentKind = SILENT_CARD_ACTIONS.has(request.action) ? 'none' : 'stream';
-    return perform((id) => api.assistantAction(id, request), {
+    return perform(async (id) => {
+      await selectionQueue;
+      return api.assistantAction(id, request);
+    }, {
       cardAction: true,
       scrollKind,
       onSuccess: (value) => {

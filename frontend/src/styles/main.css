@@ -1377,6 +1377,23 @@ textarea {
   margin: 0 0 12px;
 }
 
+/* Crisp warm-paper contrast for Ant Design Vue Segmented toggle (e.g., 成套 / 单页) */
+.ant-segmented {
+  background: #ece4d7;
+  color: #52453a;
+}
+.ant-segmented .ant-segmented-item {
+  color: #52453a;
+}
+.ant-segmented .ant-segmented-item:hover:not(.ant-segmented-item-selected):not(.ant-segmented-item-disabled) {
+  color: #241b14;
+}
+.ant-segmented .ant-segmented-item-selected {
+  background: #fffdf9;
+  color: #241b14;
+  font-weight: 600;
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
