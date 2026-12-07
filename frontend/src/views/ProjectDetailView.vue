@@ -11,7 +11,6 @@ import {
   formatBytes,
   formatSeconds,
   formatTime,
-  NODE_META,
   runStatusLabel,
   runStatusTone,
   shortHash,
@@ -48,11 +47,9 @@ const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
 const selectedPipeline = ref<RunPipeline>('semi_finished_agent');
 const selectedBackend = ref<SemiFinishedBackend>('deepseek');
-const showModeOptions = ref(false);
 const selectedModelResponseOrigin = ref('');
 const pauseBeforeWriting = ref(false);
 const stopAfterNode = ref<NodeKey | ''>('');
-const pauseNodes: NodeKey[] = ['N0', 'N1', 'N2', 'N3', 'N4', 'N5'];
 const startingRun = ref(false);
 const startKeyTracker = new IdempotentKeyTracker();
 
@@ -560,86 +557,15 @@ onMounted(loadWorkspace);
               </div>
               <div class="launch-summary">
                 <div>
-                  <strong>{{ isSemiFinished ? '投标文件初稿（推荐）' : '旧版全流程模式（N0～N6）' }}</strong>
+                  <strong>投标文件初稿</strong>
                   <div class="subtle">
-                    <template v-if="isSemiFinished">
-                      {{ semiFinishedBackend === 'offline' ? '本地离线校验（不调用外部模型）' : 'AI 正式生成' }} · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案留待人工编写）
-                    </template>
-                    <template v-else>
-                      早期老版本调试兼容模式（按 N0～N6 执行）
-                    </template>
+                    DeepSeek 正式生成 · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案留待人工编写）
                   </div>
                 </div>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  data-testid="toggle-advanced-options"
-                  :aria-expanded="showModeOptions"
-                  :disabled="inputActionsDisabled"
-                  @click="showModeOptions = !showModeOptions"
-                >{{ isSuperadmin ? (showModeOptions ? '收起高级选项' : '运维与高级选项') : (showModeOptions ? '收起选项' : '切换制作模式') }}</button>
               </div>
-              <fieldset v-if="showModeOptions" class="launch-modes" :disabled="inputActionsDisabled">
-                <legend class="field-label">高级模式选择（日常制标保持默认「投标文件初稿」即可）</legend>
-                <div class="grid-2">
-                  <label class="launch-mode" :class="{ selected: isSemiFinished }">
-                    <input v-model="selectedPipeline" type="radio" name="pipeline" value="semi_finished_agent" />
-                    <span>
-                      <strong>投标文件初稿（推荐）</strong>
-                      <small>自动生成《投标文件》初稿与《待办与风险清单》，技术方案留待人工编写。</small>
-                    </span>
-                  </label>
-                  <label class="launch-mode" :class="{ selected: !isSemiFinished }">
-                    <input v-model="selectedPipeline" type="radio" name="pipeline" value="automatic" />
-                    <span>
-                      <strong>旧版 N0～N6 流水线（仅调试兼容）</strong>
-                      <small>早期老版本架构，仅用于历史任务核对与节点调试，日常制标无需选用。</small>
-                    </span>
-                  </label>
-                </div>
-              </fieldset>
-              <label v-if="showModeOptions && isSemiFinished && isSuperadmin" class="launch-backend">
-                <span>执行方式</span>
-                <select v-model="selectedBackend" class="select" :disabled="inputActionsDisabled">
-                  <option value="offline">本地离线校验（不调用外部模型）</option>
-                  <option value="deepseek">AI 正式生成（DeepSeek）</option>
-                </select>
-              </label>
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
                 本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方勾选。
               </div>
-              <label v-if="!isSemiFinished && isSuperadmin && modelResponseOrigins.length" class="checkbox-line">
-                <span>复用同一招标主件的模型响应</span>
-                <select
-                  v-model="selectedModelResponseOrigin"
-                  class="select"
-                  data-testid="model-response-origin"
-                  :disabled="inputActionsDisabled || !selectedTenderId"
-                >
-                  <option value="">不指定历史版本</option>
-                  <option v-for="run in modelResponseOrigins" :key="run.run_id" :value="run.run_id">
-                    {{ formatTime(run.created_at) }} · {{ runStatusLabel(run.status) }} · {{ shortHash(run.run_id, 8) }}
-                  </option>
-                </select>
-              </label>
-              <label v-if="!isSemiFinished" class="checkbox-line">
-                <input v-model="pauseBeforeWriting" type="checkbox" :disabled="inputActionsDisabled || !!stopAfterNode" />
-                <span>
-                  <strong>写标前核对项目信息</strong>（可选：在 N3 规划完成后暂停，补充拟派负责人/签署身份/社保凭证后再生成正文）
-                </span>
-              </label>
-              <label v-if="!isSemiFinished && isSuperadmin" class="checkbox-line">
-                <span>指定节点完成后暂停</span>
-                <select
-                  v-model="stopAfterNode"
-                  class="select"
-                  data-testid="stop-after-node"
-                  :disabled="inputActionsDisabled || pauseBeforeWriting"
-                >
-                  <option value="">默认执行全链</option>
-                  <option v-for="node in pauseNodes" :key="node" :value="node">{{ NODE_META[node].label }}</option>
-                </select>
-              </label>
             </div>
             <button
               type="button"
