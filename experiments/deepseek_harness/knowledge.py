@@ -56,8 +56,8 @@ def _enum(*values):
 def tool_specs() -> list[dict]:
     image_note = "当前会话发送图片块。" if _images_enabled() else "当前模型连接使用文本证据，image 返回文字入口和可用文字。"
     definitions = [
-        ("bid_sources_list", "分页枚举冻结目录。tender 列 PDF、DOCX 和 XLSX 及其来源角色；company 列公司原件组及原件页数。",
-         {"scope": _enum("all", "tender", "company"), **_PAGING}, ()),
+        ("bid_sources_list", "分页枚举冻结目录。tender 列 PDF、DOCX 和 XLSX 及其来源角色；company 列公司原件组及原件页数（优先排营业执照、资质/体系认证和审计报告，可传 category 精准筛选）。",
+         {"scope": _enum("all", "tender", "company"), "category": _STRING, **_PAGING}, ()),
         ("bid_tender_search", "搜索 PDF 原生文字/OCR、DOCX 块及 XLSX 单元格。结果标明来源角色、物理页、块或工作表和单元格。可用空格分隔多个词。",
          {"query": _STRING, "scope": _enum("all", "pdf", "docx", "xlsx"), **_PAGING}, ("query",)),
         ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
@@ -68,8 +68,8 @@ def tool_specs() -> list[dict]:
         ("bid_tender_xlsx", "查看 XLSX 工作表目录或按行列分页读取原生坐标、合并范围、缓存显示值和公式原文。没有缓存时不计算。传 cell 可单读某个长单元格。",
          {"source_id": _STRING, "sheet": _STRING, "rows_offset": _INT, "columns_offset": _INT,
           "columns_limit": {**_POS, "maximum": 40}, "cell": _STRING, **_PAGING}, ()),
-        ("bid_company_search", "搜索冻结公司原件的目录提示及逐图认证的官方 OCR 转录。目录匹配只用于导航。可通过目录和套包继续查看未命中的资料。",
-         {"query": _STRING, **_PAGING}, ("query",)),
+        ("bid_company_search", "搜索冻结公司原件的目录提示及逐图认证的官方 OCR 转录，可传 category（如 qualification_certificate）精准过滤。目录匹配只用于导航。可通过目录和套包继续查看未命中的资料。",
+         {"query": _STRING, "category": _STRING, **_PAGING}, ("query",)),
         ("bid_company_group", "按冻结组编号分页列出图像证据编号及原件页序。",
          {"group_id": _STRING, **_PAGING}, ("group_id",)),
         ("bid_company_evidence", "查看冻结公司证明图及可用的逐图认证官方 OCR。目录提示、OCR 和已核事实有不同来源；可分区裁剪原图。" + image_note,
@@ -78,7 +78,7 @@ def tool_specs() -> list[dict]:
           "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
         ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
-        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量，以及含合同签章页、发票或验收单的业绩数量。",
+        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部营业执照/资质/体系认证/财务审计清单（core_credentials），以及业绩和人员统计。",
          {}, ()),
         ("bid_company_search_performances", "按年份、金额和必备证明页检索业绩套包。默认保留待核项，strict 只返回档案标注符合全部筛选条件的候选。对照原图核验。",
          {"query": _STRING, "min_year": _INT, "max_year": _INT, "min_amount_wan": _NUM,
@@ -843,7 +843,7 @@ class Knowledge:
                 "next_rows_offset": end_row if end_row < selected["row_count"] else None,
                 "next_columns_offset": end_column if end_column < selected["column_count"] else None}
 
-    def _sources(self, scope="all", offset=0, limit=12):
+    def _sources(self, scope="all", category=None, offset=0, limit=12):
         tender = [{**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "pdf",
                    "physical_pages": len(self.pdf_texts[key])} for key, row in self.pdf_rows.items()]
         for source in tender:
@@ -858,8 +858,21 @@ class Knowledge:
         tender.extend({**_public(row, "source_id", "title", "sha256"), "role": "project_supplement",
                        "status": "项目补充资料待经办读取。原生 XLSX 工具仅用于正式招标附件。"}
                       for row in self.unread_supplements)
-        groups = [{**_public(row, "group_id", "title", "category"), "image_count": len(row["evidence_ids"])}
-                  for row in self.groups.values() if row["group_id"] not in self._departed_groups]
+        cat_priority = {
+            "business_license": 0,
+            "qualification_certificate": 1,
+            "financial_audit": 2,
+            "other": 3,
+            "personnel_social_security": 4,
+            "performance_contract": 5,
+        }
+        groups = [
+            {**_public(row, "group_id", "title", "category"), "image_count": len(row["evidence_ids"])}
+            for row in self.groups.values()
+            if row["group_id"] not in self._departed_groups
+            and (not category or row.get("category") == category)
+        ]
+        groups.sort(key=lambda item: cat_priority.get(item.get("category", ""), 9))
         page = _window({"all": tender + groups, "tender": tender, "company": groups}[scope], offset, limit)
         if scope in {"all", "tender"} and offset == 0:
             preflight = self._writing_preflight()
@@ -949,11 +962,21 @@ class Knowledge:
                 "catalog_hint": row.get("description", ""),
                 "ocr_available": any(match["text"].strip() for match in self._company_ocr_rows(row))}
 
-    def _company_search(self, query, offset=0, limit=12):
+    def _company_search(self, query, category=None, offset=0, limit=12):
         terms = _terms(query)
-        hits = []
-        for row in self.evidence.values():
+        cat_priority = {
+            "business_license": 0,
+            "qualification_certificate": 1,
+            "financial_audit": 2,
+            "other": 3,
+            "performance_contract": 4,
+            "personnel_social_security": 5,
+        }
+        ranked = []
+        for idx, row in enumerate(self.evidence.values()):
             if row["group_id"] in self._departed_groups:
+                continue
+            if category and row.get("category") != category:
                 continue
             header = self._evidence_header(row)
             catalog = " ".join(str(header[key]) for key in ("title", "category", "catalog_hint") if key in header)
@@ -962,7 +985,14 @@ class Knowledge:
             if (excerpt := _snippet(catalog, terms)) is not None:
                 fragments.append({"origin": "catalog_hint", "excerpt": excerpt})
             if fragments:
-                hits.append({**_public(header, "evidence_id", "group_id", "title", "page_index"), "matches": fragments})
+                title_lower = str(header.get("title") or "").casefold()
+                title_hits = sum(1 for term in terms if term in title_lower)
+                ranked.append((
+                    (cat_priority.get(row.get("category", ""), 9), 0 if title_hits else 1, -title_hits, idx),
+                    {**_public(header, "evidence_id", "group_id", "title", "category", "page_index"), "matches": fragments},
+                ))
+        ranked.sort(key=lambda item: item[0])
+        hits = [item[1] for item in ranked]
         return _window(hits, offset, limit)
 
     def evidence_group(self, group_id):

@@ -622,8 +622,28 @@ class PackageIndex:
                     perf_roles[k] += 1
         pers_with_ss = sum(1 for p in self.personnel if p["has_recent_social_security"])
         pers_with_labor = sum(1 for p in self.personnel if p["has_labor_contract"])
+        cat_order = {"business_license": 0, "qualification_certificate": 1, "financial_audit": 2, "other": 3}
+        core_cards = sorted(
+            (c for c in self.others if c["category"] in cat_order),
+            key=lambda c: (cat_order.get(c["category"], 9), c["group_id"]),
+        )
+        core_credentials = []
+        for card in core_cards[:40]:
+            item = {
+                "group_id": card["group_id"],
+                "category": card["category"],
+                "title": card["title"],
+                "page_count": card["page_count"],
+                "evidence_ids": card["evidence_ids"][:4],
+            }
+            if card.get("level"):
+                item["level"] = card["level"]
+            if card.get("valid_until"):
+                item["valid_until"] = card["valid_until"]
+            core_credentials.append(item)
         scope_note = (
-            f"当前已入库档案收录 {len(self.performances)} 份业绩和 {len(self.personnel)} 名人员。"
+            f"当前已入库档案收录 {len(self.performances)} 份业绩和 {len(self.personnel)} 名人员，"
+            f"另有 {len(core_cards)} 项营业执照、资质/体系认证及财务审计（已列于 core_credentials，宣称任一证照“库内未见”前须先核对此清单）。"
             "请按本标条件筛选并核对原件，在《待办与风险清单》写明未命中的条件及所缺材料。"
         )
         return {
@@ -631,6 +651,8 @@ class PackageIndex:
             "total_groups": len(self.cards),
             "by_category": dict(sorted(by_cat.items())),
             "by_verification_status": dict(sorted(by_status.items())),
+            "core_credentials_total": len(core_cards),
+            "core_credentials": core_credentials,
             "performances": {
                 "total": len(self.performances),
                 "with_contract_stamp": perf_roles["has_contract_stamp"],

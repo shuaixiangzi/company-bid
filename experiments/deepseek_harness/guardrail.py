@@ -18,6 +18,7 @@ SOFT_HIGH_RISK_RULES = frozenset({
     "missing_official_xlsx_commercial_term",
     "prescribed_response_order",
     "prescribed_response_number_mismatch",
+    "archive_credential_falsely_reported_missing",
 })
 SOFT_WARNING_RULES = frozenset({
     "missing_evaluation_index_table",
@@ -3179,6 +3180,142 @@ def _check_prescribed_response_order(docs, loaded_knowledge, findings):
         })
 
 
+_ARCHIVE_ABSENCE_RE = re.compile(
+    r"(?:本次)?(?:档案库|资料库|公司库|库内|公司档案|档案)(?:中)?(?:均)?(?:未见|未收录|暂无|无此|无该|未入库|未查询到)"
+    r"|(?:本次库内|库内|档案库|资料库)未(?:能)?(?:查见|找到|检索到)"
+)
+_POSITIVE_PRESENCE_RE = re.compile(r"(?:已见|已有|已附|已挂载|已提供|已收录|库内有|已上传)")
+_SUB_CLAUSE_SPLIT_RE = re.compile(r"[。；;\r\n]+|(?=[，,]\s*(?:但|而|不过|其余|上述|另|唯独|仅))")
+_CERT_LEVEL_TAIL_RE = re.compile(r"(?:特级|壹级|一级|贰级|二级|叁级|三级|甲级|乙级|丙级|[A-Z]\d类)$")
+_CERT_SUFFIX_RE = re.compile(r"(?:认证证书|资格证书|资质证书|安全证书|许可证|登记证|证书|扫描件|原件|副本)$")
+_AUDIT_SUBPAGE_GAP_RE = re.compile(r"附注|执业证书|审计机构|审计单位|会计师|签章|盖章|营业执照")
+_ISO_SYSTEM_SIGNATURES = (
+    (("9001", "质量管理体系"), lambda text: "9001" in text or ("质量" in text and "管理体系" in text)),
+    (("14001", "环境管理体系"), lambda text: "14001" in text or ("环境" in text and "管理体系" in text)),
+    (("45001", "18001", "职业健康安全"), lambda text: "45001" in text or "18001" in text or "职业健康安全" in text),
+    (("27001", "信息安全管理体系"), lambda text: "27001" in text or "信息安全管理体系" in text),
+)
+
+
+def _credential_matches_absence_clause(card: dict, clause_compact: str) -> bool:
+    """Return True when an archive-absence clause unambiguously names this unmounted company credential."""
+    cat = card.get("category", "")
+    title_compact = _compact(card.get("title", "")).casefold()
+    clause = clause_compact.casefold()
+    if not title_compact or not clause:
+        return False
+
+    if cat == "business_license":
+        if "营业执照" not in clause:
+            return False
+        if any(k in clause for k in ("审计机构营业执照", "会计师事务所营业执照", "分包商营业执照", "第三方营业执照")):
+            return False
+        return True
+
+    if cat == "financial_audit":
+        if _AUDIT_SUBPAGE_GAP_RE.search(clause):
+            return False
+        if not any(k in clause for k in ("审计报告", "财务报告", "财务审计", "审计")):
+            return False
+        years = re.findall(r"20\d{2}", title_compact)
+        return bool(years) and any(y in clause for y in years)
+
+    if cat == "qualification_certificate":
+        # 1. Standard management-system certifications (ISO 9001 / 14001 / 45001 / 27001)
+        for card_markers, clause_pred in _ISO_SYSTEM_SIGNATURES:
+            if any(m in title_compact for m in card_markers):
+                if clause_pred(clause):
+                    return True
+                return False
+
+        # 2. General certificate core-title matching (preserve type qualifiers like 资质/资格/设计/施工/安全)
+        base = re.sub(r"(?:扫描件|原件|副本|证书)$", "", title_compact)
+        base = _CERT_LEVEL_TAIL_RE.sub("", base)
+        if len(base) >= 4 and base in clause:
+            return True
+        stripped = _CERT_SUFFIX_RE.sub("", title_compact)
+        stripped = _CERT_LEVEL_TAIL_RE.sub("", stripped)
+        if len(stripped) >= 4 and stripped in clause:
+            qualifiers = [q for q in ("设计", "施工", "安全", "资质", "资格", "许可", "认证") if q in title_compact]
+            if not qualifiers:
+                return True
+            if all(
+                re.search(re.escape(stripped) + r"[^、,，及和与/／]{0,8}" + re.escape(q), clause)
+                for q in qualifiers
+            ):
+                return True
+    return False
+
+
+def _check_missed_archive_credentials(docs: dict, loaded_knowledge, findings: list[dict]):
+    """Reject drafts that claim a company license/qualification/audit is absent from archive when it actually exists."""
+    if loaded_knowledge is None:
+        return
+    pkg_idx = getattr(loaded_knowledge, "package_index", None)
+    if pkg_idx is None:
+        return
+
+    mounted_groups: set[str] = set()
+    for _key, blocks in docs.get("bid", []):
+        for block in blocks:
+            btype = block.get("type")
+            if btype == "group" and block.get("group_id"):
+                mounted_groups.add(block["group_id"])
+            elif btype == "evidence" and (eid := block.get("evidence_id")) in loaded_knowledge.evidence:
+                mounted_groups.add(loaded_knowledge.evidence[eid]["group_id"])
+
+    unmounted = [
+        card for card in getattr(pkg_idx, "others", [])
+        if card.get("category") in {"business_license", "qualification_certificate", "financial_audit"}
+        and card.get("group_id") not in mounted_groups
+    ]
+    if not unmounted:
+        return
+
+    reported_groups: set[str] = set()
+    for doc in ("bid", "issues"):
+        for _, key, loc, raw, _ in _iter_doc_texts({doc: docs.get(doc, [])}):
+            if not _ARCHIVE_ABSENCE_RE.search(raw):
+                continue
+            for sub in _SUB_CLAUSE_SPLIT_RE.split(raw):
+                sub_clean = sub.strip(" ，,、:：")
+                if not sub_clean or not _ARCHIVE_ABSENCE_RE.search(sub_clean):
+                    continue
+                # Strip parenthetical "已见..." aside inside the same clause
+                sub_neg = re.sub(r"[（(][^（）()]{0,40}(?:已见|已有|已附|已挂载)[^（）()]{0,40}[）)]", "", sub_clean)
+                if _POSITIVE_PRESENCE_RE.search(sub_neg):
+                    # Split around the negative phrase so only the absent items are checked
+                    parts = re.split(r"[，,](?=[^，,]*(?:未见|未收录|暂无|无此|无该|未入库|未查询到))", sub_neg)
+                    sub_neg = " ".join(p for p in parts if _ARCHIVE_ABSENCE_RE.search(p) and not _POSITIVE_PRESENCE_RE.search(p))
+                    if not sub_neg:
+                        continue
+                clause_compact = _compact(sub_neg)
+                matched = [
+                    card for card in unmounted
+                    if card["group_id"] not in reported_groups
+                    and _credential_matches_absence_clause(card, clause_compact)
+                ]
+                if not matched:
+                    continue
+                for card in matched:
+                    reported_groups.add(card["group_id"])
+                summary = "、".join(f"《{c['title']}》（group_id={c['group_id']}）" for c in matched[:6])
+                findings.append({
+                    "doc": doc,
+                    "key": key,
+                    "location": loc,
+                    "rule": "archive_credential_falsely_reported_missing",
+                    "matched": "、".join(c["title"] for c in matched[:6]),
+                    "issue": (
+                        f"正文称相关证照“库内未见/未收录”，但冻结公司档案库中实际收录了以下未挂载原件：{summary}。"
+                    ),
+                    "action": (
+                        "请先查看 bid_company_archive_summary 返回的 core_credentials 清单（或调用 bid_sources_list(scope='company', category='qualification_certificate')），"
+                        "用 bid_company_evidence 核看上述原图后按本标要求以 group 挂载到资质/评审章节，并删除错误的“库内未见”表述（仅保留库内确实缺失的证书待办）。"
+                    ),
+                })
+
+
 def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     """Run deterministic zero-cost guardrail checks on semi-finished business docs."""
     if __package__:
@@ -3224,6 +3361,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     _check_submission_text(docs, loaded_knowledge, authorizations, tender_compact, findings)
     _check_cover_dates(docs, loaded_knowledge, authorizations, findings)
     _check_evidence_and_gaps(docs, loaded_knowledge, findings)
+    _check_missed_archive_credentials(docs, loaded_knowledge, findings)
     _check_unread_ocr_pages(docs, loaded_knowledge, findings)
     _check_mandatory_fixed_amounts(docs, loaded_knowledge, findings)
     _check_xlsx_commercial_coverage(docs, loaded_knowledge, findings)
