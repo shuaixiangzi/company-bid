@@ -287,14 +287,23 @@ const semiFinishedErrorDetail = computed(() => {
   return (code && semiFinishedErrorMessages[code]) || '请根据下方制作进度和错误记录定位停止环节。';
 });
 const failureCosts = computed(() => run.value?.semi_finished_costs);
+const liveCost = computed(() => semiProgress.value?.live_cost ?? null);
 const ocrFeesLabel = computed(() => {
   const fees = failureCosts.value;
-  if (!fees) return '';
-  if (!fees.ocr_billed_pages && !fees.ocr_unconfirmed_calls) return '';
-  const pending = fees.ocr_unconfirmed_calls ? `（${fees.ocr_unconfirmed_calls} 页待核）` : '';
-  const ocrCny = Number(fees.ocr_estimated_cny || 0);
-  const feeText = ocrCny > 0 ? ` ¥${ocrCny.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}` : '';
-  return `DeepSeek OCR ${fees.ocr_billed_pages} 页${feeText}${pending}`;
+  if (fees) {
+    if (!fees.ocr_billed_pages && !fees.ocr_unconfirmed_calls) return '';
+    const pending = fees.ocr_unconfirmed_calls ? `（${fees.ocr_unconfirmed_calls} 页待核）` : '';
+    const ocrCny = Number(fees.ocr_estimated_cny || 0);
+    const feeText = ocrCny > 0 ? ` ¥${ocrCny.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}` : '';
+    return `DeepSeek OCR ${fees.ocr_billed_pages} 页${feeText}${pending}`;
+  }
+  const live = liveCost.value;
+  if (live && live.ocr_billed_pages) {
+    const ocrCny = Number(live.ocr_estimated_cny || 0);
+    const feeText = ocrCny > 0 ? ` ¥${ocrCny.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}` : '';
+    return `DeepSeek OCR ${live.ocr_billed_pages} 页${feeText}`;
+  }
+  return '';
 });
 const formatRmbValue = (num: number): string => {
   if (!Number.isFinite(num) || num < 0) return '—';
@@ -316,14 +325,24 @@ const costLabel = computed(() => {
     return formatRmbValue((Number(failureCosts.value.model_settled_usd) * 20) / 3);
   }
   const s = semiFinishedSummary.value;
-  const rawCny = s?.total_cost_cny ?? s?.estimated_cost_cny;
-  if (rawCny != null && rawCny !== '') return formatRmbValue(Number(rawCny));
-  const rawUsd = s?.estimated_cost_usd;
-  if (rawUsd == null || rawUsd === '') return '—';
-  return formatRmbValue((Number(rawUsd) * 20) / 3);
+  if (s) {
+    const rawCny = s.total_cost_cny ?? s.estimated_cost_cny;
+    if (rawCny != null && rawCny !== '') return formatRmbValue(Number(rawCny));
+    const rawUsd = s.estimated_cost_usd;
+    if (rawUsd != null && rawUsd !== '') return formatRmbValue((Number(rawUsd) * 20) / 3);
+  }
+  const live = liveCost.value;
+  if (live) {
+    const rawCny = live.total_cost_cny ?? live.estimated_cost_cny;
+    if (rawCny != null) return formatRmbValue(Number(rawCny));
+  }
+  if (run.value?.status === 'running' || run.value?.status === 'queued') {
+    return '计费中…';
+  }
+  return '—';
 });
 const costDiscountNote = computed(() => {
-  const src = failureCosts.value || semiFinishedSummary.value;
+  const src = failureCosts.value || semiFinishedSummary.value || liveCost.value;
   if (!src) return '';
   const parts: string[] = [];
   const offCalls = Number(src.off_peak_calls || 0);
@@ -1203,7 +1222,9 @@ onBeforeUnmount(stopPolling);
               <div class="kpi-value mono">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</div>
             </div>
             <div v-if="isSuperadmin || failureCosts" class="kpi-tile">
-              <div class="kpi-label">{{ failureCosts ? 'DeepSeek 已结算费用（人民币）' : 'DeepSeek 估算费用（人民币）' }}</div>
+              <div class="kpi-label">
+                {{ failureCosts ? 'DeepSeek 已结算费用（人民币）' : (!semiFinishedSummary && liveCost ? 'DeepSeek 实时累计费用（人民币）' : 'DeepSeek 估算费用（人民币）') }}
+              </div>
               <div class="kpi-value mono">{{ costLabel }}</div>
               <div v-if="costDiscountNote" class="kpi-sub">{{ costDiscountNote }}</div>
               <div v-if="ocrFeesLabel" class="kpi-sub">{{ ocrFeesLabel }}</div>

@@ -245,3 +245,45 @@ def test_publish_failure_reason_sanitization_and_hard_count_forwarding(tmp_path)
     assert prog["publish_failure_reason"] == "bid 出稿失败：书签重名 ch6"
     assert prog["last_publish_outcome"]["hard_count"] == 0
     assert prog["last_publish_outcome"]["soft_count"] == 1
+
+
+def test_live_progress_and_recalculate_run_cny_resolve_work_id_during_running(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from company_bid.deepseek_pricing import recalculate_run_cny
+    from company_bid.platform import semi_finished_progress as sp
+
+    run_id = "25e842deded34bb38e6220c48393a0d4"
+    work_id = "ec2548ecdbb1098b0cffa648"
+    sess_dir = tmp_path / "dsh" / work_id / "sdk" / "sessions" / "platform-demo"
+    sess_dir.mkdir(parents=True)
+    off_peak_ms = int(datetime(2026, 12, 7, 13, 35, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+    (sess_dir / "provider-calls.jsonl").write_text(
+        json.dumps({
+            "phase": "completed",
+            "model": "deepseek-flash",
+            "started_ms": off_peak_ms,
+            "usage": {"input_tokens": 100_000, "cache_read_input_tokens": 500_000, "cache_creation_input_tokens": 0, "output_tokens": 10_000},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    sp.write_milestone(
+        tmp_path, run_id, stage=3, work_id=work_id, phase="sdk_running",
+        detail="正在撰写投标文件",
+        counts={"ocr_done": 5, "ocr_cache_hits": 2},
+    )
+
+    recalc = recalculate_run_cny(tmp_path, run_id, {})
+    assert recalc is not None
+    assert recalc["off_peak_calls"] == 1
+    assert Decimal(recalc["known_usage_cost_cny"]) == Decimal("0.15")
+
+    live = sp.read_live_progress(tmp_path, run_id, {}, status="running")
+    cost = live["live_cost"]
+    assert cost is not None
+    assert cost["known_usage_calls"] == 1
+    assert cost["off_peak_calls"] == 1
+    assert cost["ocr_billed_pages"] == 3
+    assert Decimal(str(cost["estimated_cost_cny"])) == Decimal("0.15")
+    assert Decimal(str(cost["total_cost_cny"])) == Decimal("0.1545")
+

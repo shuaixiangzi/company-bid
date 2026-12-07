@@ -7,11 +7,13 @@ status labels. Never returns tender text, tool arguments, host paths, or credent
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import re
 from unicodedata import category
 from pathlib import Path
 
+from ..deepseek_pricing import OCR_PAGE_PRICE_CNY, recalculate_session_cny
 from ..storage import atomic_json, digest
 
 _FILENAME = "semi-finished-progress.json"
@@ -223,6 +225,65 @@ def write_milestone(
     except Exception:
         # Progress telemetry must never fail or interrupt a real run.
         return
+
+
+def _read_live_cost(work_dir: Path | None, saved_counts: dict) -> dict | None:
+    """Compute safe, real-time discounted RMB accrual from completed wire calls & OCR pages."""
+    ocr_done = max(0, int(saved_counts.get("ocr_done", 0)))
+    ocr_cache = max(0, int(saved_counts.get("ocr_cache_hits", 0)))
+    ocr_billed = max(0, ocr_done - ocr_cache)
+    ocr_cny = OCR_PAGE_PRICE_CNY * ocr_billed
+
+    recalc = None
+    if work_dir is not None:
+        sess_dir = work_dir / "sdk" / "sessions"
+        try:
+            if sess_dir.is_dir():
+                wire_files = sorted(sess_dir.glob("*/provider-calls.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if wire_files:
+                    recalc = recalculate_session_cny(wire_files[0])
+        except OSError:
+            recalc = None
+
+    if recalc is None and ocr_billed == 0:
+        return None
+    if recalc is None:
+        return {
+            "currency": "CNY",
+            "pricing_basis": "deepseek_official_cny_with_discounts",
+            "known_usage_calls": 0,
+            "estimated_cost_cny": 0.0,
+            "ocr_billed_pages": ocr_billed,
+            "ocr_estimated_cny": str(ocr_cny),
+            "total_cost_cny": round(float(ocr_cny), 9),
+            "peak_list_cost_cny": 0.0,
+            "off_peak_saved_cny": 0.0,
+            "cache_saved_cny": 0.0,
+            "peak_calls": 0,
+            "off_peak_calls": 0,
+            "cache_hit_tokens": 0,
+            "cache_miss_tokens": 0,
+            "output_tokens": 0,
+        }
+    model_cny = Decimal(recalc["known_usage_cost_cny"])
+    return {
+        "currency": "CNY",
+        "pricing_source": recalc["pricing_source"],
+        "pricing_basis": recalc["pricing_basis"],
+        "known_usage_calls": recalc["known_usage_calls"],
+        "estimated_cost_cny": round(float(model_cny), 9),
+        "ocr_billed_pages": ocr_billed,
+        "ocr_estimated_cny": str(ocr_cny),
+        "total_cost_cny": round(float(model_cny + ocr_cny), 9),
+        "peak_list_cost_cny": round(float(Decimal(recalc["peak_list_cost_cny"])), 9),
+        "off_peak_saved_cny": round(float(Decimal(recalc["off_peak_saved_cny"])), 9),
+        "cache_saved_cny": round(float(Decimal(recalc["cache_saved_cny"])), 9),
+        "peak_calls": recalc["peak_calls"],
+        "off_peak_calls": recalc["off_peak_calls"],
+        "cache_hit_tokens": recalc["cache_hit_tokens"],
+        "cache_miss_tokens": recalc["cache_miss_tokens"],
+        "output_tokens": recalc["output_tokens"],
+    }
 
 
 def _count_reservations(work_dir: Path) -> int:
@@ -537,6 +598,7 @@ def read_live_progress(store_root: Path, run_id: str, snapshot: dict, *, status:
         "detail": detail,
         "counts": counts,
         "recent_events": recent_events,
+        "live_cost": _read_live_cost(work_dir, saved_counts),
         "ocr_source_title": _safe_source_title(saved.get("ocr_source_title")),
         "ocr_page": _positive_page(saved.get("ocr_page")),
         "refresh_error_reason": _safe_refresh_reason(saved.get("refresh_error_reason")),

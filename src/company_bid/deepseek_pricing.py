@@ -335,12 +335,37 @@ def _find_run_provider_calls(store_root: Path, run_id: str, snapshot: dict[str, 
                             candidates.append(full)
     if candidates:
         return candidates[0]
-    # Standard semi-finished layout: <store_root>/dsh/<run_id[:24]>/sdk/sessions/*/provider-calls.jsonl
-    short_dir = store_root / "dsh" / run_id[:24] / "sdk" / "sessions"
-    if short_dir.is_dir():
-        found = sorted(short_dir.glob("*/provider-calls.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
-        if found:
-            return found[0]
+
+    # Resolve work_id via semi-finished-progress.json or deterministic digest([run_id, attempt_id])[:24]
+    work_ids: list[str] = []
+    progress_file = store_root / "runs" / run_id / "semi-finished-progress.json"
+    if progress_file.is_file():
+        try:
+            saved = json.loads(progress_file.read_text(encoding="utf-8"))
+            wid = saved.get("work_id")
+            if isinstance(wid, str) and wid and all(ch in "0123456789abcdef" for ch in wid.lower()):
+                work_ids.append(wid)
+        except (OSError, ValueError):
+            pass
+    if isinstance(snapshot, dict):
+        try:
+            from .storage import digest as _storage_digest
+            for node in snapshot.get("nodes") or ():
+                if node.get("key") == "SEMI_FINISHED":
+                    for attempt in reversed(node.get("attempts") or ()):
+                        aid = attempt.get("attempt_id")
+                        if isinstance(aid, str) and aid:
+                            work_ids.append(_storage_digest([run_id, aid])[:24])
+        except Exception:
+            pass
+    work_ids.append(run_id[:24])
+
+    for wid in dict.fromkeys(work_ids):
+        sess_dir = store_root / "dsh" / wid / "sdk" / "sessions"
+        if sess_dir.is_dir():
+            found = sorted(sess_dir.glob("*/provider-calls.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
+            if found:
+                return found[0]
     return None
 
 

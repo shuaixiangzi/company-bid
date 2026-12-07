@@ -459,12 +459,32 @@ export interface SemiFinishedProgressEvent {
   text: string;
 }
 
+export interface SemiFinishedLiveCost {
+  currency?: 'CNY';
+  pricing_source?: string;
+  pricing_basis?: string;
+  known_usage_calls: number;
+  estimated_cost_cny: number;
+  ocr_billed_pages?: number;
+  ocr_estimated_cny?: string;
+  total_cost_cny: number;
+  peak_list_cost_cny?: number;
+  off_peak_saved_cny?: number;
+  cache_saved_cny?: number;
+  peak_calls?: number;
+  off_peak_calls?: number;
+  cache_hit_tokens?: number;
+  cache_miss_tokens?: number;
+  output_tokens?: number;
+}
+
 export interface SemiFinishedProgress {
   stage: number;
   stage_name: string;
   detail: string;
   counts: SemiFinishedProgressCounts;
   recent_events: SemiFinishedProgressEvent[];
+  live_cost?: SemiFinishedLiveCost | null;
   updated_at?: string | null;
   refresh_error_reason?: string | null;
   publish_failure_reason?: string | null;
