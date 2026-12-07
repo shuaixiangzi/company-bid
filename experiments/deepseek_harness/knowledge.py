@@ -1056,11 +1056,32 @@ def _loaded(manifest_path, manifest_sha256):
     return loaded
 
 
+_MANIFEST_STAT_CACHE: dict[str, tuple[int, int, int, str]] = {}
+
+
+def _manifest_digest(path: str) -> str:
+    file_path = Path(path)
+    try:
+        stat = file_path.stat()
+    except OSError:
+        return hashlib.sha256(file_path.read_bytes()).hexdigest()
+    key = str(file_path)
+    sig = (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
+    cached = _MANIFEST_STAT_CACHE.get(key)
+    if cached is not None and cached[:3] == sig:
+        return cached[3]
+    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    if len(_MANIFEST_STAT_CACHE) > 8:
+        _MANIFEST_STAT_CACHE.clear()
+    _MANIFEST_STAT_CACHE[key] = (*sig, digest)
+    return digest
+
+
 def _knowledge(manifest_path=None):
     path = str(manifest_path) if manifest_path is not None else os.environ.get("DSH_BID_MANIFEST")
     if not path:
         raise EvidenceError("本次运行未配置冻结证据清单。")
-    return _loaded(path, hashlib.sha256(Path(path).read_bytes()).hexdigest())
+    return _loaded(path, _manifest_digest(path))
 
 
 def tender_table(page: int, table: int, source_id=None) -> dict:

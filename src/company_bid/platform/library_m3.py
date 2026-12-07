@@ -16,6 +16,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from pypdf import PdfReader
 
+from ..archive_fact_verifier import as_optional_bool
 from ..archive_personnel import (DispatchStatus, EmploymentStatus, PERSONNEL_FIELDS,
                                  clean_personnel_field, personnel_fields)
 from ..embeddings import get_embedding_backend
@@ -133,6 +134,12 @@ _SENSITIVE_FACT_KEYS = frozenset({
 })
 
 
+_BOOL_FACT_KEYS = frozenset({
+    "has_contract_stamp", "has_invoice", "has_award_notice",
+    "has_acceptance", "has_labor_contract", "has_social_security",
+})
+
+
 def _fmt_fact_val(key: str, value):
     if key == "employment_status":
         return _EMP_LABELS_ZH.get(str(value or "unknown"), str(value or "未维护"))
@@ -157,6 +164,8 @@ def _clean_structured_facts(raw: dict | None) -> dict[str, str | int | float | b
         if key in PERSONNEL_FIELDS:
             if (text := clean_personnel_field(key, value)) is not None:
                 cleaned[key] = text
+        elif key in _BOOL_FACT_KEYS and (coerced := as_optional_bool(value)) is not None:
+            cleaned[key] = coerced
         elif isinstance(value, bool):
             cleaned[key] = value
         elif isinstance(value, (int, float)):
@@ -199,7 +208,11 @@ def _structured_facts_summary(facts: dict | None, group_title: str | None = None
             if key not in facts:
                 continue
             val = facts[key]
-            if isinstance(val, bool):
+            if key == "employment_status":
+                text = _EMP_LABELS_ZH.get(str(val), str(val))
+            elif key == "dispatch_status":
+                text = _DISP_LABELS_ZH.get(str(val), str(val))
+            elif isinstance(val, bool):
                 text = "是" if val else "否"
             elif isinstance(val, list):
                 text = "、".join(str(x) for x in val)

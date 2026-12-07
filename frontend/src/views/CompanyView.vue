@@ -36,6 +36,7 @@ import {
   resetFactsObject,
 } from '@/utils/materialFields';
 import { type MaterialPreview, materialPreview } from '@/utils/materialPreview';
+import { inferFilenameHints, mergePerFileHints } from '@/utils/filenameHints';
 
 const { isSuperadmin } = useAuth();
 const toast = useToast();
@@ -807,10 +808,28 @@ function pickUploadFiles(list: FileList | null) {
   const picked = Array.from(list);
   uploadFiles.value = picked;
   uploadError.value = '';
-  if (picked.length === 1 && !uploadForm.name.trim()) {
-    uploadForm.name = picked[0].name.replace(/\.[^.]+$/, '');
-  } else if (picked.length > 1 && !uploadForm.group_title.trim()) {
-    uploadForm.group_title = picked[0].name.replace(/\.[^.]+$/, '').replace(/[_-]?\d+$/, '') || '新建成套资料';
+  if (picked.length === 1) {
+    if (!uploadForm.name.trim()) {
+      uploadForm.name = picked[0].name.replace(/\.[^.]+$/, '');
+    }
+    const hints = inferFilenameHints(picked[0].name, uploadForm.category);
+    if (hints.valid_through && !uploadForm.valid_through) {
+      uploadForm.valid_through = hints.valid_through;
+    }
+    for (const [k, v] of Object.entries(hints)) {
+      if (k === 'valid_through' || v === undefined) continue;
+      if (uploadFacts[k] === '' || uploadFacts[k] === undefined || uploadFacts[k] === null || uploadFacts[k] === false) {
+        uploadFacts[k] = v;
+      }
+    }
+  } else if (picked.length > 1) {
+    const firstHints = inferFilenameHints(picked[0].name, uploadForm.category);
+    if (uploadForm.category === 'personnel_social_security' && firstHints.person_name) {
+      if (!uploadFacts.person_name) uploadFacts.person_name = firstHints.person_name;
+      if (!uploadForm.group_title.trim()) uploadForm.group_title = `${firstHints.person_name} · 人员资质`;
+    } else if (!uploadForm.group_title.trim()) {
+      uploadForm.group_title = picked[0].name.replace(/\.[^.]+$/, '').replace(/[_-]?\d+$/, '') || '新建成套资料';
+    }
   }
 }
 
@@ -860,18 +879,25 @@ async function handleUploadMaterial() {
       const displayName = isBatch
         ? file.name.replace(/\.[^.]+$/, '') || `${groupTitle || '资料'}-${i + 1}`
         : uploadForm.name.trim();
+      const perFile = isBatch
+        ? mergePerFileHints(structuredFacts, file, uploadForm.category)
+        : { facts: structuredFacts, validThrough: undefined, appliedKeys: [] as string[] };
       const metadata: Record<string, unknown> = {
         name: displayName.slice(0, 200),
         category: uploadForm.category,
         status: uploadForm.status,
         tags,
-        structured_facts: structuredFacts,
+        structured_facts: perFile.facts,
       };
       if (groupKey) metadata.group_key = groupKey;
       if (groupTitle) metadata.group_title = groupTitle;
       if (uploadForm.valid_from) metadata.valid_from = uploadForm.valid_from;
-      if (uploadForm.valid_through) metadata.valid_through = uploadForm.valid_through;
-      if (uploadForm.source_note.trim()) metadata.source_note = uploadForm.source_note.trim();
+      const effectiveValidThrough = uploadForm.valid_through || perFile.validThrough;
+      if (effectiveValidThrough) metadata.valid_through = effectiveValidThrough;
+      const effectiveNote =
+        uploadForm.source_note.trim() ||
+        (perFile.appliedKeys.length > 0 ? '含文件名自动预填候选（待核对原件）' : '');
+      if (effectiveNote) metadata.source_note = effectiveNote;
       if (pages) {
         metadata.selection = {
           pages,

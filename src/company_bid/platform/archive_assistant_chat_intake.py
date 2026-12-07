@@ -66,15 +66,38 @@ def inspect(ctx, ids):
             known = active_material_rows(connection)
         duplicates = []
         exact_dup_page_ids = set()
+        by_sha: dict[str, list[dict]] = {}
+        by_title: dict[str, list[dict]] = {}
+        for item in known:
+            if sha := item.get("sha256"):
+                by_sha.setdefault(sha, []).append(item)
+            for key_name in ("name", "group_title"):
+                label = str(item.get(key_name) or "").casefold()
+                if label:
+                    bucket = by_title.setdefault(label, [])
+                    if not bucket or bucket[-1]["material_id"] != item["material_id"]:
+                        bucket.append(item)
         for page in pages:
             title = Path(page["filename"]).stem.casefold()
-            for item in known:
-                exact = item["sha256"] in (page["source_sha256"], page["image_sha256"])
-                if exact or title in {str(item[k] or "").casefold() for k in ("name", "group_title")}:
-                    duplicates.append({"page_id": page["page_id"], "material_id": item["material_id"],
-                                       "group_key": item["group_key"], "basis": "sha256" if exact else "title"})
-                    if exact:
-                        exact_dup_page_ids.add(page["page_id"])
+            page_shas = {s for s in (page.get("source_sha256"), page.get("image_sha256")) if s}
+            seen_material_ids: set[str] = set()
+            for sha in page_shas:
+                for item in by_sha.get(sha, ()):
+                    mid = item["material_id"]
+                    if mid in seen_material_ids:
+                        continue
+                    seen_material_ids.add(mid)
+                    duplicates.append({"page_id": page["page_id"], "material_id": mid,
+                                       "group_key": item["group_key"], "basis": "sha256"})
+                    exact_dup_page_ids.add(page["page_id"])
+            if title:
+                for item in by_title.get(title, ()):
+                    mid = item["material_id"]
+                    if mid in seen_material_ids:
+                        continue
+                    seen_material_ids.add(mid)
+                    duplicates.append({"page_id": page["page_id"], "material_id": mid,
+                                       "group_key": item["group_key"], "basis": "title"})
         if exact_dup_page_ids:
             for qp in quote["pages"]:
                 if qp["page_id"] in exact_dup_page_ids and qp["ocr_status"] == "pending":

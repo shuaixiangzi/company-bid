@@ -122,8 +122,11 @@ def test_intake_private_preflight_confirm_edit_member_and_deduplicate(intake, tm
     assert duplicate["cached_ocr_pages"] == 1 and duplicate["pending_ocr_pages"] == 0
     replayed = _post(client, duplicate, "analyze", {"confirm_ocr": False})
     assert replayed["ocr_summary"]["ocr_cache_hits"] == 1 and replayed["ocr_summary"]["ocr_calls"] == 0
+    assert replayed["groups"][0]["items"][0]["duplicate_skipped"] is True
+    assert replayed["groups"][0]["items"][0]["include"] is False
     repeat = _edits(replayed)
     repeat["groups"][0].update(action="append_existing", target_group_key=group_key)
+    repeat["groups"][0]["items"][0]["include"] = True
     assert _post(client, duplicate, "commit", repeat)["reused_count"] == 1
     with library.db._transaction() as conn:
         audits = conn.execute("SELECT actor_id, provenance FROM audit_events WHERE action = 'company.assistant.intake_commit'").fetchall()

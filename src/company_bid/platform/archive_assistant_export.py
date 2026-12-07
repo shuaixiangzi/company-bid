@@ -425,16 +425,24 @@ def _matched_packages(packages, index, plan):
     def requested(category):
         return not plan.categories or category in plan.categories
 
+    needs_full_scan = (
+        plan.registered_major is not None
+        or plan.project_manager_name is not None
+        or plan.sort_by != "relevance"
+    )
+    perf_limit = len(index.performances) if needs_full_scan else min(len(index.performances), max(plan.target_count or 50, 200))
+    pers_limit = len(index.personnel) if needs_full_scan else min(len(index.personnel), max(plan.target_count or 50, 200))
+
     if requested("performance_contract") and not (flags & person_flags.keys() or wants_personnel):
         results.append(index.search_performances(
             **base, min_year=plan.year_from, max_year=plan.year_to, min_amount_wan=plan.min_amount_wan,
-            limit=len(index.performances), **{arg: flag in flags for flag, arg in perf_flags.items()},
+            limit=perf_limit, **{arg: flag in flags for flag, arg in perf_flags.items()},
         ))
     if requested("personnel_social_security") and not (flags & perf_flags.keys() or has_year or wants_performance):
         results.append(index.search_personnel(
             **base, min_title=plan.min_title, min_cp_level=plan.min_cp_level, employment_status=plan.employment_status,
             dispatch_status=plan.dispatch_status, dispatch_filter=plan.dispatch_filter, include_resigned=plan.include_resigned,
-            limit=len(index.personnel), **{arg: flag in flags for flag, arg in person_flags.items()},
+            limit=pers_limit, **{arg: flag in flags for flag, arg in person_flags.items()},
         ))
 
     matches = []

@@ -796,13 +796,33 @@ def _word(ctx, args):
     key = f"assistant-chat/{ctx.user}/{ctx.thread}/exports/{eid}.docx"
     path = ctx.library.store.resolve(key)
     path.parent.mkdir(exist_ok=True, parents=True)
-    with path.open("xb") as output:
-        output.write(response.body)
-        output.flush()
-        os.fsync(output.fileno())
+    src_path = getattr(response, "path", None)
+    hasher = sha256()
+    size_bytes = 0
+    try:
+        with path.open("xb") as output:
+            if src_path is not None:
+                with Path(src_path).open("rb") as src:
+                    while chunk := src.read(65536):
+                        output.write(chunk)
+                        hasher.update(chunk)
+                        size_bytes += len(chunk)
+            else:
+                body_bytes = response.body
+                output.write(body_bytes)
+                hasher.update(body_bytes)
+                size_bytes = len(body_bytes)
+            output.flush()
+            os.fsync(output.fileno())
+    finally:
+        if src_path is not None:
+            try:
+                Path(src_path).unlink(missing_ok=True)
+            except OSError:
+                pass
     meta = {"export_id": eid, "filename": filename, "group_count": len(ctx.keys()), "mode": body.mode}
     ctx.store.add_export(ctx.conn, ctx.row, **meta, storage_key=key,
-                         sha256=sha256(response.body).hexdigest(), size_bytes=len(response.body))
+                         sha256=hasher.hexdigest(), size_bytes=size_bytes)
     return ctx.card("word_download", {**meta, "include_gap_note": body.include_gap_note,
                     "download_url": f"/company/assistant/chat/exports/{eid}/download"})
 

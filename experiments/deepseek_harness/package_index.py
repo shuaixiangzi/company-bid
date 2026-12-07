@@ -13,6 +13,7 @@ import re
 import struct
 import unicodedata
 
+from company_bid.archive_fact_verifier import as_truthy_bool
 from company_bid.archive_personnel import (
     DispatchFilter, DispatchStatus, EmploymentStatus, FilterMode, PERSONNEL_GAPS, personnel_fields,
 )
@@ -169,8 +170,8 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict[str
                 role_map[role].append(eid)
 
     page_roles = {f"has_{k}": bool(v) for k, v in role_map.items()}
-    for flag in ("has_award_notice", "has_acceptance"):
-        page_roles[flag] |= any(value is True for value in _values(facts, flag))
+    for flag in ("has_award_notice", "has_acceptance", "has_contract_stamp", "has_invoice"):
+        page_roles[flag] |= any(as_truthy_bool(value) for value in _values(facts, flag))
     pm_names = sorted(set(_PM_ATTEST_RE.findall(joined_ocr)))
 
     known_gaps = []
@@ -221,7 +222,10 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
             if label and label not in certs:
                 certs.append(label)
 
-    certs = list(dict.fromkeys([*certs, *(name for name in _values(facts, "certificate_name") if isinstance(name, str))]))
+    certs = list(dict.fromkeys([
+        *(_norm(c) for c in certs if _norm(c)),
+        *(_norm(name) for name in _values(facts, "certificate_name") if isinstance(name, str) and _norm(name)),
+    ]))
     levels = [f"职称等级:{value}" for value in _values(facts, "certificate_level") if isinstance(value, str)]
     joined_all += "\n" + "\n".join([*certs, *levels])
     # Extract highest title & CP level conservatively from descriptions/OCR
@@ -243,8 +247,14 @@ def _build_personnel_card(group: dict, pages: list[dict], ocr_by_sha: dict[str, 
             cp_level = code
 
     page_role_texts = [_extract_page_role_text(p) for p in pages]
-    has_labor = any("劳动合同" in t for t in page_role_texts)
-    has_ss = any(any(k in t for k in ("社保", "社会保险", "参保证明", "缴费证明")) for t in page_role_texts)
+    has_labor = (
+        any("劳动合同" in t for t in page_role_texts)
+        or any(as_truthy_bool(v) for v in _values(facts, "has_labor_contract"))
+    )
+    has_ss = (
+        any(any(k in t for k in ("社保", "社会保险", "参保证明", "缴费证明")) for t in page_role_texts)
+        or any(as_truthy_bool(v) for v in _values(facts, "has_social_security"))
+    )
 
     known_gaps = ["按本标要求核对原图证书是否需补盖公章", "档案岗位仅作历史参考，本标实际拟派岗位须经办确认"]
 
@@ -519,8 +529,8 @@ class PackageIndex:
                  ocr_rows: list[dict] | None = None,
                  verified_cards: dict[str, dict] | None = None,
                  vectors: dict[str, list[float] | bytes] | None = None,
-                 embed_query: Callable[[str], list[float]] | None = None, *, min_cosine: float = 0.48,
-                 build_lexical: bool = True):
+                 embed_query: Callable[[str], list[float]] | None = None, *, min_cosine: float = 0.15,
+                 semantic_top_k: int = 80, build_lexical: bool = True):
         ocr_by_sha: dict[str, list[str]] = {}
         certified_ocr: dict[str, list[str]] = {}
         for row in ocr_rows or []:
@@ -534,6 +544,7 @@ class PackageIndex:
         overlays = verified_cards or {}
 
         self.min_cosine = min_cosine
+        self.semantic_top_k = max(1, int(semantic_top_k))
         self.cards: dict[str, dict] = {}
         self._embedding_texts: dict[str, str] = {}
         self.performances: list[dict] = []
@@ -559,7 +570,7 @@ class PackageIndex:
             if card["kind"] == "performance":
                 self.performances.append(card)
                 ocr_part = _ocr_summary(pages, certified, page_role_map=card.get("page_role_map"))
-                self._embedding_texts[gid] = f"{self._perf_searchable_text(card)} {ocr_part}".strip()
+                self._embedding_texts[gid] = f"{self._perf_embedding_text(card)} {ocr_part}".strip()
             elif card["kind"] == "personnel":
                 self.personnel.append(card)
                 self._embedding_texts[gid] = self._pers_searchable_text(card)
@@ -603,6 +614,19 @@ class PackageIndex:
                 dim: ([pos for pos, _ in rows], np.asarray([row for _, row in rows], dtype=np.float32)
                       if np is not None else [row for _, row in rows]) for dim, rows in by_dim.items()
             }
+
+    @staticmethod
+    def _perf_embedding_text(card: dict) -> str:
+        """Clean semantic text without duplicated title or contract-code noise (kept in BM25)."""
+        title = _norm(card.get("title"))
+        scope = _norm(card.get("scope_summary"))
+        note = re.sub(r"合同编号\s*[:：]?\s*[A-Za-z0-9\-_/]+", "", _norm(card.get("note"))).strip(" ，。,.;；")
+        parts = [title] if title else []
+        if scope and scope != title:
+            parts.append(scope)
+        if note:
+            parts.append(note)
+        return " ".join(parts)
 
     @staticmethod
     def _perf_searchable_text(card: dict) -> str:
@@ -676,7 +700,11 @@ class PackageIndex:
             import numpy as np
 
             scores = np.einsum("ij,j->i", matrix, np.asarray(vector, dtype=np.float32))
-        return {pos: float(score) for pos, score in zip(positions, scores) if score >= self.min_cosine}
+        hits = [(pos, float(score)) for pos, score in zip(positions, scores) if score >= self.min_cosine]
+        if len(hits) > self.semantic_top_k:
+            hits.sort(key=lambda item: (-item[1], cards[item[0]]["group_id"]))
+            hits = hits[:self.semantic_top_k]
+        return dict(hits)
 
     @staticmethod
     def _bm25_score(query_text: str, raw_text: str, doc_tf: Counter, doc_len: int, avg_len: float, idf: dict[str, float]) -> float:
