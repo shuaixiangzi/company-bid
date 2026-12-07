@@ -36,11 +36,35 @@ FactValue = str | int | float | bool | list[str] | None
 Action = Literal["append_existing", "create_new"]
 PAGE_ROLES = sorted({"营业执照", *(role for roles in ROLE_NAMES.values() for role in roles)})
 _CATEGORY_HINTS = (
-    ("personnel_social_security", ("社会保险", "社保", "劳动合同", "人员", "职业证书", "职称证书")),
+    ("personnel_social_security", (
+        "社会保险", "社保", "参保证明", "参保明细", "劳动合同", "人员", "职业证书",
+        "职称证书", "中级职称", "高级职称", "初级职称", "毕业证", "学位证", "学历",
+        "建造师", "安全员", "安全生产考核", "资料员", "施工员", "预算员", "质量员",
+        "ampp", "nace", "cp2", "cp3", "cpl2", "cpl3",
+        "bachelor of", "master of", "diploma", "certified technician", "cathodic protection level",
+    )),
     ("financial_audit", ("审计", "财务报表")),
     ("business_license", ("营业执照",)),
+    ("technical_reference", ("接线图", "示意图", "流程图", "布极", "技术参考", "施工工艺")),
     ("qualification_certificate", ("资质", "许可证", "证书")),
-    ("performance_contract", ("业绩", "合同", "发票", "中标通知", "成交通知", "验收")),
+    ("performance_contract", ("业绩", "合同", "发票", "中标通知", "成交通知", "验收", "用户证明", "双方签章", "签章页", "签署页")),
+)
+_ENGLISH_MONTHS = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+_NON_PERSON_STEMS = frozenset({
+    "人员", "社保", "历史", "毕业证", "毕业证书", "学位证", "学位证书", "职称证", "职称证书",
+    "中级职称", "高级职称", "初级职称", "职业证书", "资格证书", "培训证书", "劳动合同",
+    "社会保险", "参保证明", "参保明细", "缴费证明", "资料员", "施工员", "预算员", "质量员",
+    "安全员", "技术员", "项目经理", "营业执照", "开户许可", "资质证书", "合同", "业绩",
+    "附件", "扫描", "原件", "副本", "正面", "反面", "人员资质", "阴极保护",
+})
+_PERF_FILENAME_PREFIX_RE = re.compile(
+    r"^(?:[Pp]?\d{1,3}[_\-\s·]+)?([\u4e00-\u9fffA-Za-z0-9（）()]{3,48}?)"
+    r"[_\-\s·]+(?:合同封面|合同首页|合同范围|合同金额|合同价款|合同签章|双方签章|签章页|签署页|用户证明|验收报告|验收证明|中标通知|发票|核心\d+页)"
 )
 _TEXT_FIELDS = {
     "client_name": "采购人|业主|委托方|甲方",
@@ -221,6 +245,13 @@ def _text_candidates(text, role):
         match = re.search(rf"(?:^|\n)\s*(?:{names})\s*[:：]\s*([^\r\n]{{1,200}})", text)
         if match:
             facts[key] = _label(match[1])
+    if "certificate_no" not in facts:
+        cert_match = re.search(
+            r"(?:^|\n)\s*Cert(?:ificate)?\s*No\.?\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9\-/]{2,39})\b",
+            text, re.I,
+        )
+        if cert_match:
+            facts["certificate_no"] = _label(cert_match[1])
     for key, labels in (("signed_year", "签订日期|签署日期"), ("audit_year", "审计年度|报告年度")):
         match = re.search(rf"(?:{labels})\s*[:：]?\s*(19\d{{2}}|20\d{{2}})(?!\d)", text)
         if match:
@@ -262,6 +293,15 @@ def _validity(text):
     intervals = {(parsed(values[:3]), parsed(values[3:])) for values in ranges}
     ends = {parsed(values) for values in re.findall(
         rf"(?:^|\n)\s*(?:有效期至|有效期限至|有效截止日期)\s*[:：]?\s*{_PRINTED_DATE}", text)}
+    month_pat = "|".join(sorted(_ENGLISH_MONTHS, key=len, reverse=True))
+    for mon, day, year in re.findall(
+        rf"(?:^|\n)\s*(?:Expires|Valid\s+Through|Date\s+of\s+Expiry)\s*[:：]?\s*[\r\n\s]*({month_pat})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b",
+        text, re.I,
+    ):
+        m_num = _ENGLISH_MONTHS.get(mon.casefold())
+        if m_num:
+            ends.add(parsed((year, m_num, day)))
+    ends.discard(None)
     if len(intervals) == 1:
         start, end = next(iter(intervals))
         if start and end and start <= end and (not ends or ends == {end}):
@@ -271,11 +311,21 @@ def _validity(text):
     return None, None
 
 
+def _person_name_from_stem(stem: str) -> str | None:
+    parts = [p.strip() for p in re.split(r"[_\-\s·]+", unicodedata.normalize("NFKC", stem)) if p.strip()]
+    if parts and re.fullmatch(r"[A-Za-z]?\d{1,3}", parts[0]):
+        parts = parts[1:]
+    if parts and re.fullmatch(r"[\u4e00-\u9fff]{2,4}", parts[0]) and parts[0] not in _NON_PERSON_STEMS:
+        if not any(tok in parts[0] for tok in ("证", "表", "图", "单", "页", "函", "章", "书")):
+            return parts[0]
+    return None
+
+
 def _source_guess(page, text):
     directories = page["relative_path"].split("/")[:-1]
     category = next((ARCHIVES[part.casefold()] for part in directories if part.casefold() in ARCHIVES), None)
     stem = Path(page["filename"]).stem
-    hints = " ".join((stem, *directories, text[:220]))
+    hints = " ".join((stem, *directories, text[:600])).casefold()
     if category is None:
         category = next((kind for kind, names in _CATEGORY_HINTS if any(name in hints for name in names)), "other")
     title = directories[-1] if directories and directories[-1].casefold() not in ARCHIVES else stem
@@ -284,6 +334,14 @@ def _source_guess(page, text):
     explicit = re.search(rf"(?:^|\n)\s*(?:{labels})\s*[:：]\s*([^\r\n]{{1,160}})", text) if labels else None
     if explicit and (title == stem or not directories):
         title = explicit[1]
+    if category == "personnel_social_security" and (title == stem or not directories):
+        person = _label(explicit[1]) if explicit else _person_name_from_stem(stem)
+        if person and re.fullmatch(r"[\u4e00-\u9fff]{2,4}", person):
+            title = f"{person} · 人员资质"
+    elif category == "performance_contract" and title == stem:
+        pm = _PERF_FILENAME_PREFIX_RE.match(unicodedata.normalize("NFKC", stem))
+        if pm:
+            title = pm[1].strip()
     return category, _label(title) or _label(page["filename"])
 
 
@@ -378,6 +436,16 @@ def _draft(session_id, pages, reads, existing_rows, plan=None):
         if target is None:
             matches = [group for (kind, _), group in existing.items()
                        if category == kind and _compact(title) == _compact(group["group_title"])]
+            if not matches and category == "personnel_social_security":
+                short_name = title.split("·", 1)[0].strip()
+                if re.fullmatch(r"[\u4e00-\u9fff]{2,4}", short_name):
+                    matches = [
+                        group for (kind, _), group in existing.items()
+                        if kind == category and (
+                            _compact(group["group_title"]) == _compact(short_name)
+                            or _compact(group["group_title"]).startswith(_compact(short_name) + "·")
+                        )
+                    ]
             target = matches[0] if len(matches) == 1 else None
         role = _role(category, page, text)
         facts = _supported_facts(text, role, edits.structured_facts if edits else {})

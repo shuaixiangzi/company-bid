@@ -219,11 +219,21 @@ export interface ArchiveIntakeAnalysis {
   groups: ArchiveIntakeGroup[];
 }
 
+export interface ArchiveIntakeReceiptGroup {
+  group_key: string;
+  category: MaterialCategory;
+  group_title: string;
+  action: 'append_existing' | 'create_new';
+  created_count: number;
+  reused_count: number;
+}
+
 export interface ArchiveIntakeReceipt {
   created_count: number;
   reused_count: number;
   deactivated_count: number;
   group_keys: string[];
+  groups?: ArchiveIntakeReceiptGroup[];
   archive_summary: CompanyArchiveSummary;
 }
 

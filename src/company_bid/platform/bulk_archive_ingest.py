@@ -43,16 +43,22 @@ ROLE_NAMES = {
     "performance_contract": {
         "合同首页": ("合同首页", "合同封面", "正文首页"),
         "合同范围": ("服务范围", "承包范围", "工程内容", "合同范围", "工作内容", "合同标的"),
-        "合同价款": ("合同金额", "合同价款", "合同总价"),
-        "合同签章页": ("合同签章页", "合同签署页", "合同签字盖章页", "以下为签署页", "以下无正文"),
+        "合同价款": ("合同金额", "合同价款", "合同总价", "合同含税总价", "含税总价"),
+        "合同签章页": ("合同签章页", "合同签署页", "合同签字盖章页", "双方签章", "签署页", "以下为签署页", "以下无正文"),
         "发票": ("电子发票", "增值税专用发票", "增值税普通发票", "发票"),
-        "验收报告": ("验收报告", "验收证明", "完工报告", "竣工验收", "交工验收"),
+        "验收报告": ("验收报告", "验收证明", "完工报告", "竣工验收", "交工验收", "用户证明"),
         "中标通知书": ("中标通知书", "成交通知书"),
     },
     "personnel_social_security": {
         "劳动合同": ("劳动合同",),
-        "社保证明": ("社保", "社会保险", "参保证明", "缴费证明"),
-        "职业证书": ("资格证书", "职称证书", "注册证书", "职业证书", "培训证书"),
+        "社保证明": ("社保", "社会保险", "参保证明", "参保明细", "缴费证明"),
+        "学历学位": ("毕业证书", "毕业证", "学位证书", "学位证", "Bachelor of", "Master of", "Diploma"),
+        "职业证书": (
+            "资格证书", "职称证书", "中级职称", "高级职称", "初级职称", "注册证书", "职业证书", "培训证书",
+            "建造师", "安全员", "安全生产考核", "资料员", "施工员", "预算员", "质量员",
+            "AMPP", "NACE", "CP2", "CP3", "CPL2", "CPL3",
+            "Certificate of Achievement", "Certificate of Qualification",
+        ),
     },
     "qualification_certificate": {"资质证书": ("证书", "资质"), "营业执照": ("营业执照",)},
     "financial_audit": {
@@ -158,18 +164,21 @@ def _text(value, size=200):
 
 def _page_role(category, native, filename=None):
     headings = [line.strip() for line in unicodedata.normalize("NFKC", native).splitlines() if line.strip()]
-    snippets = [NATIVE_HEADING_PREFIX.sub("", line) for line in headings[:6]
+    heading_limit = 12 if category == "personnel_social_security" else 6
+    snippets = [NATIVE_HEADING_PREFIX.sub("", line) for line in headings[:heading_limit]
                 if len(line) <= 110 and not NEGATIVE_ROLE.search(line)]
     label = unicodedata.normalize("NFKC", filename or "")
     label = label if not NEGATIVE_ROLE.search(label) else ""
+    label_cf = label.casefold()
     roles = set()
     for role, names in ROLE_NAMES[category].items():
-        if any(name in label for name in names):
+        names_cf = tuple(n.casefold() for n in names)
+        if any(name in label_cf for name in names_cf):
             roles.add(role)
         elif role == "发票":
             if any(INVOICE_HEADING.fullmatch(line) for line in snippets):
                 roles.add(role)
-        elif any(line.startswith(names) or role in ROLE_OUTSIDE_HEADING and any(name in line for name in names)
+        elif any(line.casefold().startswith(names_cf) or (role in ROLE_OUTSIDE_HEADING or category == "personnel_social_security") and any(name in line.casefold() for name in names_cf)
                  for line in snippets):
             roles.add(role)
     if "验收报告" in roles:

@@ -16,7 +16,24 @@ const groups = ref<Editable[]>([]);
 const verified = ref(false);
 const error = ref('');
 const included = computed(() => groups.value.filter((group) => group.items.some((item) => item.include)).length);
+const unclassifiedCount = computed(
+  () => groups.value.filter((group) => group.items.some((item) => item.include) && group.category === 'other').length,
+);
+const mergeableCreateCount = computed(
+  () => groups.value.filter((group) => group.items.some((item) => item.include) && group.action === 'create_new').length,
+);
 const canEdit = computed(() => !props.disabled && !props.card.resolved);
+
+function unifyIntoFirstPack() {
+  if (!canEdit.value) return;
+  const targets = groups.value.filter((group) => group.items.some((item) => item.include) && group.action === 'create_new');
+  if (targets.length < 2) return;
+  const first = targets[0];
+  for (const group of targets.slice(1)) {
+    group.category = first.category;
+    group.group_title = first.group_title;
+  }
+}
 
 watch(
   [() => payload.value.session_id, () => payload.value.draft_revision],
@@ -227,6 +244,13 @@ function save(commit = false) {
             </div>
           </article>
 
+          <Alert
+            v-if="canEdit && unclassifiedCount > 0"
+            type="warning"
+            show-icon
+            :message="`注意：仍有 ${unclassifiedCount} 套资料分类为「其他资料」，直接写入会归入档案中心的「其他」标签页；如需出现在人员/业绩/资质分类，请先在上方修改「资料分类」。`"
+          />
+
           <Alert v-if="error" type="error" show-icon role="alert" :message="error" />
         </div>
 
@@ -236,6 +260,15 @@ function save(commit = false) {
             我已对照原件核验所填事实
           </label>
           <Space :size="8" wrap>
+            <Button
+              v-if="mergeableCreateCount >= 2"
+              size="small"
+              :disabled="!canEdit"
+              title="将所有新建卡片的分类与套包名称统一为第 1 套，写入时自动合并为同一套包"
+              @click="unifyIntoFirstPack"
+            >
+              合并为第 1 套
+            </Button>
             <Button size="small" :disabled="!canEdit" @click="save()">保存草稿改动</Button>
             <Button type="primary" size="small" html-type="submit" :disabled="!canEdit || !included">
               确认写入档案库

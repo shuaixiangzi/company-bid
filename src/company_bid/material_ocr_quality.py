@@ -34,6 +34,7 @@ _REGION = re.compile(re.escape(_REF) + r"([^<>\r\n]{1,40})" + re.escape(_CLOSE_R
                      + r"\s*" + re.escape(_BOX) + r"([^<>]{1,500})" + re.escape(_CLOSE_BOX))
 _SPECIAL = re.compile(r"<\|[^<>]*\|>|<｜[^<>]*｜>")
 _CLOSED_TABLE = re.compile(r"<table\b[^>]*>.*?</table\s*>", re.I | re.S)
+_SAFE_ALIGN_WRAPPER = re.compile(r"<center>([^<>]*)</center>", re.I)
 _TABLE_TAG = re.compile(r"</?table\b", re.I)
 _BLANK_TABLE_ROW = re.compile(r"<tr(?:\s+[^<>]*)?>\s*(?:<(td|th)(?:\s+[^<>]*)?>[^<>]*</\1\s*>\s*)+</tr\s*>", re.I)
 _REPEATED_SPAN = re.compile(r"(.{24,160})\1{7}", re.S)
@@ -241,13 +242,22 @@ class _Table(HTMLParser):
                 "table_relationships": "machine_proposed_unverified", **({"caption": caption} if caption else {})}
 
 
+def _unwrap_safe_align(segment: str) -> str:
+    """Unwrap strictly balanced, attribute-free ``<center>...</center>`` text wrappers."""
+    while True:
+        updated, count = _SAFE_ALIGN_WRAPPER.subn(r"\1", segment)
+        if not count:
+            return updated
+        segment = updated
+
+
 def _content(text, region_index, tables, layout_findings, *, parser_options):
     if re.search(r"<!|<\?|<(?:script|style|iframe|img|svg)\b", text, re.I):
         raise MaterialOCRQualityFailure("MATERIAL_OCR_HTML_UNSAFE")
     pieces, position = [], 0
     for match in _CLOSED_TABLE.finditer(text):
         _require(len(tables) < 10, "MATERIAL_OCR_TABLE_LIMIT")
-        prefix = text[position:match.start()]
+        prefix = _unwrap_safe_align(text[position:match.start()])
         _require(not re.search(r"</?[A-Za-z][^>]*>|</?(?:table|tr|td|th|thead|tbody|tfoot)\b", prefix, re.I),
                  "MATERIAL_OCR_MARKUP_INVALID")
         pieces.append(prefix)
@@ -267,7 +277,7 @@ def _content(text, region_index, tables, layout_findings, *, parser_options):
             content.insert(0, table["caption"])
         pieces.append("\n".join(content))
         position = match.end()
-    suffix = text[position:]
+    suffix = _unwrap_safe_align(text[position:])
     _require(not re.search(r"</?[A-Za-z][^>]*>|</?(?:table|tr|td|th|thead|tbody|tfoot)\b", suffix, re.I),
              "MATERIAL_OCR_MARKUP_INVALID")
     pieces.append(suffix)

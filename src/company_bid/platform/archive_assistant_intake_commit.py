@@ -50,7 +50,7 @@ def _validate_selection(body, pages):
     return groups
 
 
-def _prepare_values(group, items, existing, pages):
+def _prepare_values(group, items, existing, pages, new_group_keys=None):
     if group.action == "append_existing":
         target = existing.get((group.category, group.target_group_key))
         if target is None:
@@ -59,7 +59,14 @@ def _prepare_values(group, items, existing, pages):
     else:
         if group.target_group_key or group.deactivate_material_ids:
             raise _error("intake_invalid_new_group", "只有归入已有套包时才可选择停用旧资料。")
-        key, title = "assist-" + uuid4().hex, group.group_title
+        title = group.group_title.strip()
+        merge_sig = (group.category, title.casefold())
+        if new_group_keys is not None and merge_sig in new_group_keys:
+            key = new_group_keys[merge_sig]
+        else:
+            key = "assist-" + uuid4().hex
+            if new_group_keys is not None:
+                new_group_keys[merge_sig] = key
     prepared = []
     for item in items:
         facts = {name: value for name, value in item.structured_facts.items() if name != "page_role"}
@@ -156,8 +163,9 @@ def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, 
         current = {row["material_id"]: row for row in active}
         existing = target_groups(active)
         prepared = []
+        new_group_keys = {}
         for group, items in groups:
-            key, values = _prepare_values(group, items, existing, pages)
+            key, values = _prepare_values(group, items, existing, pages, new_group_keys)
             prepared.append((group, key, values))
         latest = connection.execute(_MATERIALS + """
             WHERE v.group_key = ANY(%s) AND
@@ -174,11 +182,18 @@ def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, 
         known_objects = {}
         checked_originals = {}
         reviewed_pages = defaultdict(set)
-        result = {"created_count": 0, "reused_count": 0, "deactivated_count": 0, "group_keys": []}
+        result = {"created_count": 0, "reused_count": 0, "deactivated_count": 0, "group_keys": [], "groups": []}
+        group_summaries = {}
         provenance = {"schema_version": "bid.assistant-intake-commit-audit.v1", "session_id": session_id,
                       "pages": [], "deactivated_material_ids": []}
         for (group, key, views), old_rows in zip(prepared, deactivations, strict=True):
             result["group_keys"].append(key)
+            title = views[0][1].group_title or group.group_title
+            summary = group_summaries.setdefault(
+                (group.category, key),
+                {"group_key": key, "category": group.category, "group_title": title,
+                 "action": group.action, "created_count": 0, "reused_count": 0},
+            )
             for page, values in views:
                 identity = group.category, key, page["image_sha256"]
                 image_path = _image_path(library, root, page)
@@ -190,8 +205,10 @@ def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, 
                 if material is not None:
                     library._checked_path(material)
                     result["reused_count"] += 1
+                    summary["reused_count"] += 1
                 else:
                     result["created_count"] += 1
+                    summary["created_count"] += 1
                 disposition = "reused"
                 if material is None or material["status"] == "inactive":
                     disposition = "created" if material is None else "reactivated"
@@ -210,6 +227,7 @@ def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, 
                 result["deactivated_count"] += 1
                 provenance["deactivated_material_ids"].append(row["material_id"])
         result["group_keys"] = list(dict.fromkeys(result["group_keys"]))
+        result["groups"] = list(group_summaries.values())
         fresh_active = active_material_rows(connection)
         archive_groups, evidence = archive_documents(fresh_active)
         bindings = package_hashes(archive_groups, evidence)

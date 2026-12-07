@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, h, ref, watch } from 'vue';
+import { RouterLink } from 'vue-router';
 import { Alert, Tag } from 'ant-design-vue';
 import { ActionsCopy, Bubble, Think, ThoughtChain, type ThoughtChainItemType } from 'ant-design-x-vue';
 import type { AssistantAction, AssistantMessage, AssistantQuestionReply, AssistantState } from '@/api/assistantTypes';
 import type { ArchiveSearchMatch } from '@/api/types';
 import Icon from '@/components/Icon.vue';
-import { formatBytes } from '@/utils/format';
+import { categoryLabel, formatBytes } from '@/utils/format';
 import { companySourceUrl, type MaterialPreviewTarget } from '@/utils/materialPreview';
 import SafeMarkdown from './SafeMarkdown.vue';
 import AskUserQuestionCard from './cards/AskUserQuestionCard.vue';
@@ -268,7 +269,24 @@ const assistantAvatar = () => h('span', { class: 'assistant-avatar', 'aria-hidde
               role="status"
               data-testid="archive-intake-receipt"
               :message="`已写入档案库。新增 ${card.payload.created_count} 份，复用 ${card.payload.reused_count} 份，停用 ${card.payload.deactivated_count} 份。`"
-            />
+            >
+              <template #description>
+                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 2px">
+                  <Tag
+                    v-for="grp in card.payload.groups || []"
+                    :key="`${grp.category}:${grp.group_key}`"
+                    :color="grp.category === 'other' ? 'orange' : 'green'"
+                    :bordered="false"
+                    style="margin: 0"
+                  >
+                    {{ categoryLabel(grp.category) }} · {{ grp.group_title }}（{{ grp.created_count + grp.reused_count }} 件）
+                  </Tag>
+                  <RouterLink to="/company" style="font-size: 12.5px; font-weight: 600">
+                    前往公司档案中心查看 →
+                  </RouterLink>
+                </div>
+              </template>
+            </Alert>
           </template>
         </div>
       </template>
