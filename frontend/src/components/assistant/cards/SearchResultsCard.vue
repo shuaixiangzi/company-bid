@@ -4,7 +4,7 @@ import { Alert, Button, Card, Dropdown, Empty, Menu, Space, Tag } from 'ant-desi
 import type { AssistantAction, AssistantCardOf } from '@/api/assistantTypes';
 import type { ArchiveSearchMatch } from '@/api/types';
 import Icon from '@/components/Icon.vue';
-import { archiveFactLabel, archiveProofLabels } from '@/utils/archiveFields';
+import { archiveFactLabel, archiveFactValue, archiveProofLabels } from '@/utils/archiveFields';
 import { categoryLabel } from '@/utils/format';
 import { companySourceUrl, type MaterialPreview } from '@/utils/materialPreview';
 
@@ -245,9 +245,7 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
             <div v-if="Object.keys(item.facts).length" class="assistant-row">
               <span v-for="(value, key) in item.facts" :key="key" class="assistant-fact-pill">
                 {{ archiveFactLabel(key) }}
-                <strong>{{
-                  Array.isArray(value) ? value.join('、') : typeof value === 'boolean' ? (value ? '有' : '无') : value
-                }}</strong>
+                <strong>{{ archiveFactValue(key, value) }}</strong>
               </span>
             </div>
             <Alert

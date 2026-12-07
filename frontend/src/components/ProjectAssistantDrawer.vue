@@ -123,6 +123,8 @@ function openMaterialFromPreview(id: string) {
   <Drawer
     :open="open"
     :width="760"
+    :z-index="1000"
+    :keyboard="!(group || materialId || preview)"
     placement="right"
     :destroy-on-close="false"
     :body-style="{ padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#faf7f2' }"
@@ -231,24 +233,24 @@ function openMaterialFromPreview(id: string) {
           />
         </div>
       </div>
-
-      <CompanyMaterialDetailModal
-        v-if="group || materialId"
-        :group="group"
-        :material-id="materialId"
-        :active="!preview"
-        @close="closeMaterial"
-        @select="materialId = $event"
-        @preview="preview = $event"
-      />
-      <CompanyMaterialPreviewModal
-        v-if="preview"
-        :target="preview"
-        @close="preview = null"
-        @detail="openMaterialFromPreview"
-      />
     </XProvider>
   </Drawer>
+
+  <CompanyMaterialDetailModal
+    v-if="group || materialId"
+    :group="group"
+    :material-id="materialId"
+    :active="!preview"
+    @close="closeMaterial"
+    @select="materialId = $event"
+    @preview="preview = $event"
+  />
+  <CompanyMaterialPreviewModal
+    v-if="preview"
+    :target="preview"
+    @close="preview = null"
+    @detail="openMaterialFromPreview"
+  />
 </template>
 
 <style scoped>

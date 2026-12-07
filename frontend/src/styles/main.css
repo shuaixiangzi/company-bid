@@ -867,7 +867,7 @@ textarea {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  z-index: 90;
+  z-index: 1020;
 }
 
 .modal-panel {
@@ -1065,7 +1065,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  z-index: 120;
+  z-index: 1200;
   max-width: 390px;
 }
 
