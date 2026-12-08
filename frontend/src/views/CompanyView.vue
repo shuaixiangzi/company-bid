@@ -2720,30 +2720,41 @@ onMounted(loadAll);
 
     <!-- Contract Sub-Items Modal (view for all users, CRUD for superadmin) -->
     <div v-if="subItemsModal.open" class="modal-backdrop" @click.self="!subItemsModal.saving && (subItemsModal.open = false)">
-      <div class="modal" style="max-width: 780px; width: 92vw" data-testid="contract-sub-items-modal">
+      <div
+        class="modal-panel wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label="综合合同分项明细"
+        style="max-width: 780px"
+        data-testid="contract-sub-items-modal"
+      >
         <div class="modal-header">
           <div>
-            <h3 class="modal-title">综合合同分项明细</h3>
+            <h3 class="card-title">综合合同分项明细</h3>
             <div class="subtle" style="font-size: 12px; margin-top: 2px">{{ subItemsModal.title }}</div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" :disabled="subItemsModal.saving" @click="subItemsModal.open = false">
-            ✕
+            <Icon name="x" :size="16" />
           </button>
         </div>
-        <div class="modal-body" style="max-height: 62vh; overflow-y: auto">
+        <div class="modal-body stack-sm" style="max-height: 64vh; overflow-y: auto">
           <div v-if="subItemsModal.loading" class="empty-state">
             <span class="spinner" /> 正在加载分项…
           </div>
           <template v-else>
-            <div class="subtle" style="font-size: 12px; margin-bottom: 10px">
+            <div class="subtle" style="font-size: 12px; margin-bottom: 6px">
               每个分项会生成独立短向量（MaxSim 精确归并），只写“实际实施的内容”（避免写“不含某某服务”）。保存后保留历史版本快照，不改动旧标书运行。
             </div>
             <div v-if="!subItemsModal.rows.length" class="empty-state" style="padding: 20px">
               暂未录入综合合同分项。
             </div>
-            <div v-for="(row, idx) in subItemsModal.rows" :key="idx" style="border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px">
+            <div
+              v-for="(row, idx) in subItemsModal.rows"
+              :key="idx"
+              style="border: 1px solid var(--border); background: var(--surface-subtle, #fafbfc); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px"
+            >
               <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
-                <strong style="font-size: 12px">分项 #{{ idx + 1 }}</strong>
+                <strong style="font-size: 12.5px">分项 #{{ idx + 1 }}</strong>
                 <button
                   v-if="isSuperadmin"
                   type="button"
@@ -2754,31 +2765,41 @@ onMounted(loadAll);
                   删除
                 </button>
               </div>
-              <div class="grid-2" style="gap: 8px; margin-bottom: 6px">
-                <input
-                  v-model="row.discipline_tag"
-                  class="input"
-                  type="text"
-                  :disabled="!isSuperadmin"
-                  placeholder="专业标签（如：交流排流 / 深井阳极 / 外检测）"
-                />
-                <div style="display: flex; gap: 6px">
+              <div class="grid-2" style="gap: 8px; margin-bottom: 8px">
+                <div>
+                  <div class="subtle" style="font-size: 11px; margin-bottom: 3px">专业标签</div>
                   <input
-                    v-model="row.amount_wan"
+                    v-model="row.discipline_tag"
                     class="input"
                     type="text"
                     :disabled="!isSuperadmin"
-                    placeholder="金额（万元，选填）"
-                  />
-                  <input
-                    v-model="row.source_pages_text"
-                    class="input"
-                    type="text"
-                    :disabled="!isSuperadmin"
-                    placeholder="页码如 12,13"
+                    placeholder="如：交流排流 / 深井阳极 / 外检测"
                   />
                 </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px">
+                  <div>
+                    <div class="subtle" style="font-size: 11px; margin-bottom: 3px">分项金额（万元）</div>
+                    <input
+                      v-model="row.amount_wan"
+                      class="input"
+                      type="text"
+                      :disabled="!isSuperadmin"
+                      placeholder="选填"
+                    />
+                  </div>
+                  <div>
+                    <div class="subtle" style="font-size: 11px; margin-bottom: 3px">来源页码</div>
+                    <input
+                      v-model="row.source_pages_text"
+                      class="input"
+                      type="text"
+                      :disabled="!isSuperadmin"
+                      placeholder="如 12,13"
+                    />
+                  </div>
+                </div>
               </div>
+              <div class="subtle" style="font-size: 11px; margin-bottom: 3px">分项内容摘要</div>
               <textarea
                 v-model="row.title_or_summary"
                 class="input"
@@ -2787,9 +2808,11 @@ onMounted(loadAll);
                 placeholder="分项内容摘要（必填，例如：500kV高压输电走廊并行段固态去耦合器安装调试与锌带接地极施工）"
               />
             </div>
-            <button v-if="isSuperadmin" type="button" class="btn btn-secondary btn-sm" @click="addSubItemRow">
-              + 新增分项
-            </button>
+            <div>
+              <button v-if="isSuperadmin" type="button" class="btn btn-secondary btn-sm" @click="addSubItemRow">
+                + 新增分项
+              </button>
+            </div>
           </template>
         </div>
         <div class="modal-footer">
