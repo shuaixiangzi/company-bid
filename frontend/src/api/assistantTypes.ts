@@ -64,7 +64,10 @@ export interface SearchResultsPayload {
   plan: ArchiveSearchPlan & { min_amount_wan?: number | null };
   active_filters?: Array<{ key: string; label: string }>;
   retrieval_mode?: string;
+  low_confidence?: boolean;
   low_confidence_hint?: string | null;
+  relevant_total?: number | null;
+  scope_total?: number | null;
   items: ArchiveSearchMatch[];
   total: number;
 }

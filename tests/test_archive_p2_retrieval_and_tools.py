@@ -959,3 +959,158 @@ def test_p2_sub_items_crud_personnel_compliance_alerts_and_rerun_search(actors):
     assert len(cards_after) == 1
     assert cards_after[0]["card_id"] == search_card["card_id"]
     assert cards_after[0]["payload"]["total"] == 2
+
+
+def test_lazy_local_embedder_fallback_and_accurate_scope_counts(actors, monkeypatch):
+    """Online DashScope hybrid search must NOT eagerly load local bge-small;
+    rerank results must report true scope_total & relevant_total and trim low-conf filler.
+    """
+    from company_bid.platform import archive_assistant_runtime as rt_mod
+    from company_bid.platform import archive_retrieval as ret_mod
+
+    db, store_root, _, (admin_user, admin), (member_user, _member) = actors
+    library = Library(db, store_root / "store")
+    ret_mod.reset_hybrid_runtimes()
+
+    # Seed 10 active performance contracts (1 exact craft match + 9 unrelated)
+    _source(
+        admin,
+        key="lazy-hit",
+        title="西气东输500kV固态去耦合器交流排流治理项目",
+        name="首页.png",
+        data=_png("blue"),
+        category="performance_contract",
+        facts={"client_name": "国家管网西气东输", "signed_year": 2025, "contract_amount_wan": 580},
+    )
+    for i in range(9):
+        _source(
+            admin,
+            key=f"lazy-other-{i:02d}",
+            title=f"常规储罐防腐涂装维护项目-{i:02d}",
+            name="首页.png",
+            data=_png("gray"),
+            category="performance_contract",
+            facts={"client_name": "测试业主", "signed_year": 2024, "contract_amount_wan": 100 + i},
+        )
+
+    fail_ds = {"flag": False}
+    local_load_calls = {"count": 0}
+
+    def _vec(t: str) -> list[float]:
+        return _unit_vec(64, 5 if "固态去耦合器" in t or "排流" in t else 1).tolist()
+
+    def transport(url, payload, headers, timeout):
+        if fail_ds["flag"]:
+            raise DashScopeError("DASHSCOPE_TIMEOUT", "simulated timeout", is_timeout=True)
+        if "embeddings" in url:
+            inputs = payload["input"]
+            return {
+                "data": [{"index": i, "embedding": _vec(x)} for i, x in enumerate(inputs)],
+                "usage": {"total_tokens": len(inputs) * 10},
+            }
+        q = payload["input"]["query"]
+        docs = payload["input"]["documents"]
+        res = []
+        for idx, d in enumerate(docs):
+            if "定向钻" in q:
+                sc = 0.12
+            elif "固态去耦合器" in d:
+                sc = 0.92
+            else:
+                sc = 0.10
+            res.append({"index": idx, "relevance_score": sc})
+        return {"output": {"results": res}, "usage": {"total_tokens": 50}}
+
+    monkeypatch.setenv("COMPANY_BID_EMBEDDING_PROVIDER", "hybrid")
+    monkeypatch.setattr(
+        ret_mod,
+        "_create_dashscope_client",
+        lambda: DashScopeRetrievalClient(api_key="sk-lazy-test", dimensions=64, transport=transport),
+    )
+
+    try:
+        # Warm DashScope vectors in DB first
+        ds_client = ret_mod._create_dashscope_client()
+        with db._transaction() as conn:
+            ret_mod.sync_entity_multi_vectors(conn, embedder=ds_client, storage_dtype="f16")
+        ret_mod.reset_hybrid_runtimes()
+
+        def spy_local_backend():
+            local_load_calls["count"] += 1
+            return None
+
+        monkeypatch.setattr(ret_mod, "get_embedding_backend", spy_local_backend)
+
+        # 1) Online positive search: local_embedder MUST NOT be loaded!
+        hit = ret_mod.search_entities_with_runtime(
+            library,
+            member_user["user_id"],
+            query="500kV固态去耦合器交流排流",
+            categories=["performance_contract"],
+            provider_mode="hybrid",
+        )
+        assert local_load_calls["count"] == 0
+        assert hit["retrieval_mode"] == "online_rerank"
+        assert hit["low_confidence"] is False
+        assert hit["scope_total"] == 10
+        assert hit["relevant_total"] == 1
+        assert hit["items"][0]["group_key"] == "lazy-hit"
+
+        # Step summary displays 语义精排 and relevant vs candidate counts
+        summary_hit = rt_mod._result_summary(
+            "archive_search",
+            {
+                "plan": {"categories": ["performance_contract"], "keywords": ["固态去耦合器"]},
+                "retrieval_mode": "online_rerank",
+                "total": hit["total_matched"],
+                "relevant_total": hit["relevant_total"],
+                "scope_total": hit["scope_total"],
+                "low_confidence": False,
+                "items": hit["items"],
+            },
+        )
+        assert "语义精排" in summary_hit and "高相关 1 套" in summary_hit
+
+        # 2) Online out-of-domain negative search: low_confidence trims tail to <=5 & reports true scope_total=10
+        neg = ret_mod.search_entities_with_runtime(
+            library,
+            member_user["user_id"],
+            query="水平定向钻穿越施工",
+            categories=["performance_contract"],
+            provider_mode="hybrid",
+        )
+        assert local_load_calls["count"] == 0
+        assert neg["low_confidence"] is True
+        assert neg["relevant_total"] == 0
+        assert neg["scope_total"] == 10
+        assert len(neg["items"]) <= 5
+
+        summary_neg = rt_mod._result_summary(
+            "archive_search",
+            {
+                "plan": {"categories": ["performance_contract"], "keywords": ["定向钻"]},
+                "retrieval_mode": "online_rerank",
+                "total": neg["total_matched"],
+                "relevant_total": 0,
+                "scope_total": 10,
+                "low_confidence": True,
+                "items": neg["items"],
+            },
+        )
+        assert "暂无高相关命中" in summary_neg and "扫描 10 套在用档案" in summary_neg and "语义精排" in summary_neg
+
+        # 3) Simulated DashScope timeout: lazy fallback MUST now invoke get_embedding_backend()!
+        fail_ds["flag"] = True
+        deg = ret_mod.search_entities_with_runtime(
+            library,
+            member_user["user_id"],
+            query="固态去耦合器",
+            categories=["performance_contract"],
+            provider_mode="hybrid",
+        )
+        assert local_load_calls["count"] == 1
+        assert deg["retrieval_mode"] == "degraded_local"
+        assert deg["degraded_reason"] == "DASHSCOPE_TIMEOUT"
+    finally:
+        ret_mod.reset_hybrid_runtimes()
+

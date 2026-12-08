@@ -287,9 +287,20 @@ def _result_summary(tool, value, call_hint=None):
             return call_hint
         plan_brief = _search_plan_brief(value.get("plan"))
         items = value.get("items") or []
+        rmode = value.get("retrieval_mode")
         sources = {item.get("match_source") for item in items if isinstance(item, dict) and item.get("match_source")}
-        mode = ("语义+字面混合检索" if sources & {"lexical+semantic", "semantic"}
-                else "字面检索" if "lexical" in sources else "结构化筛选")
+        mode = {
+            "online_rerank": "语义精排",
+            "dashscope_vector": "百炼语义检索",
+            "degraded_local": "本地降级检索",
+            "local_hybrid": "本地混合检索",
+            "structured_filter": "结构化筛选",
+        }.get(rmode) or (
+            "语义精排" if "rerank" in sources
+            else "语义+字面混合检索" if sources & {"lexical+semantic", "semantic", "vector_maxsim"}
+            else "字面检索" if "lexical" in sources
+            else "结构化筛选"
+        )
         details = []
         confirmed, pending, excluded = value.get("confirmed_total"), value.get("needs_verification_total"), value.get("excluded_count")
         if type(confirmed) is int and type(pending) is int and (pending > 0 or (type(excluded) is int and excluded > 0)):
@@ -305,7 +316,15 @@ def _result_summary(tool, value, call_hint=None):
         details.append(mode)
         if value.get("card_shown"):
             details.append("已展示套表卡片")
-        outcome = f"命中 {total} 套（{' · '.join(details)}）"
+        scope_total = value.get("scope_total")
+        relevant_total = value.get("relevant_total")
+        if value.get("low_confidence"):
+            scope_note = f"扫描 {scope_total} 套在用档案 · " if type(scope_total) is int and scope_total > 0 else ""
+            outcome = f"暂无高相关命中（{scope_note}{' · '.join(details)}）"
+        elif rmode == "online_rerank" and type(relevant_total) is int and 0 < relevant_total < total:
+            outcome = f"高相关 {relevant_total} 套 / 候选 {total} 套（{' · '.join(details)}）"
+        else:
+            outcome = f"命中 {total} 套（{' · '.join(details)}）"
         return _trim(f"{plan_brief} → {outcome}" if plan_brief else outcome, 160)
     if tool == "archive_overview":
         total = value.get("total_groups")

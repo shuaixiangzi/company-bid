@@ -534,6 +534,16 @@
 .assistant-table-wrap .table th {
   padding: 9px 13px;
 }
+.assistant-table-wrap .table th {
+  white-space: nowrap;
+}
+.assistant-table-wrap .table td {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.assistant-table-wrap .table td:first-child {
+  white-space: nowrap;
+}
 
 .assistant-working {
   display: flex;
@@ -778,6 +788,10 @@
 .assistant-fact-pill {
   background: var(--bg-subtle);
   color: var(--ink-secondary);
+}
+.assistant-fact-label {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .assistant-fact-pill strong {
   color: var(--ink-primary);

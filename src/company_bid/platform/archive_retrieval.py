@@ -438,6 +438,7 @@ def search_archive_entities(
     dashscope_cache: ContiguousVectorCache | None = None,
     local_embedder: EmbeddingBackend | None = None,
     local_cache: ContiguousVectorCache | None = None,
+    local_fallback_loader=None,
     use_rerank: bool = True,
 ) -> dict:
     """Execute the 4-stage precision retrieval pipeline over archive_entities + multi-vectors."""
@@ -513,6 +514,11 @@ def search_archive_entities(
 
     # No free-text query -> pure L1 structured filter + deterministic sort
     if not q:
+        scope_row = connection.execute(
+            f"SELECT count(*) AS n FROM archive_entities WHERE {where_sql}",
+            tuple(params),
+        ).fetchone()
+        scope_total = int(scope_row["n"]) if scope_row else 0
         rows = connection.execute(
             f"""SELECT {base_cols} FROM archive_entities
                  WHERE {where_sql}
@@ -530,6 +536,8 @@ def search_archive_entities(
             exact_ids=set(), maxsim_by_eid={}, rerank_scores={},
             elapsed_ms=(time.perf_counter() - t_start) * 1000,
             catalog_revision=current_catalog_revision(connection) if revision is None else int(revision),
+            scope_total=scope_total,
+            rerank_threshold=rerank_threshold,
         )
 
     # ---- L2: Exact Pass-Through (contract_code, cert_no, person_name, exact owner/title) ----
@@ -635,6 +643,13 @@ def search_archive_entities(
             tuple(params),
         ).fetchall()
         allowed_ids = {r["entity_id"] for r in allowed_rows}
+        scope_total = len(allowed_ids)
+    else:
+        scope_row = connection.execute(
+            f"SELECT count(*) AS n FROM archive_entities WHERE {where_sql}",
+            tuple(params),
+        ).fetchone()
+        scope_total = int(scope_row["n"]) if scope_row else 0
 
     if mode in {"dashscope", "hybrid"} and dashscope_client is not None and dashscope_client.configured and dashscope_cache is not None and dashscope_cache.active_count > 0:
         try:
@@ -651,11 +666,16 @@ def search_archive_entities(
             _LOGGER.warning("DashScope query embedding failed (%s); falling back to local vector/lexical.", exc.code)
 
     if not used_dashscope:
-        loc_emb = local_embedder if local_embedder is not None else (get_embedding_backend() if local_cache is not None else None)
-        if loc_emb is not None and local_cache is not None and local_cache.active_count > 0:
+        loc_emb = local_embedder
+        loc_cache = local_cache
+        if loc_emb is None and local_fallback_loader is not None:
+            loc_emb, loc_cache = local_fallback_loader()
+        elif loc_emb is None and loc_cache is not None:
+            loc_emb = get_embedding_backend()
+        if loc_emb is not None and loc_cache is not None and loc_cache.active_count > 0:
             try:
                 qvec = loc_emb.embed_query(q)
-                maxsim_hits = local_cache.search_maxsim(qvec, allowed_entity_ids=allowed_ids, top_k=semantic_top_k)
+                maxsim_hits = loc_cache.search_maxsim(qvec, allowed_entity_ids=allowed_ids, top_k=semantic_top_k)
                 retrieval_mode = "degraded_local" if degraded_reason else "local_hybrid"
             except Exception as exc:
                 degraded_reason = degraded_reason or type(exc).__name__
@@ -760,6 +780,8 @@ def search_archive_entities(
         exact_ids=exact_ids, maxsim_by_eid=maxsim_by_eid, rerank_scores=rerank_scores,
         elapsed_ms=(time.perf_counter() - t_start) * 1000,
         catalog_revision=current_catalog_revision(connection) if revision is None else int(revision),
+        scope_total=scope_total,
+        rerank_threshold=rerank_threshold,
     )
 
 
@@ -786,6 +808,8 @@ def _finalize_results(
     rerank_scores: dict[str, float],
     elapsed_ms: float,
     catalog_revision: int,
+    scope_total: int | None = None,
+    rerank_threshold: float = DEFAULT_RERANK_LOW_CONFIDENCE_THRESHOLD,
 ) -> dict:
     confirmed: list[dict] = []
     needs_ver: list[dict] = []
@@ -844,6 +868,38 @@ def _finalize_results(
             needs_ver.append(item)
 
     merged = confirmed + needs_ver
+    candidate_pool_size = len(merged)
+
+    # Trim low-relevance vector-recall filler after online cross-encoder rerank so
+    # callers & UI don't mistake the internal 32-item rerank pool for total matches.
+    if retrieval_mode == "online_rerank":
+        if low_confidence:
+            relevant_total = 0
+            merged = merged[:5]
+        else:
+            high_rel = [
+                it for it in merged
+                if it["match_reason"] == "exact_passthrough" or it["relevance_score"] >= rerank_threshold
+            ]
+            relevant_total = len(high_rel)
+            # Keep all high-confidence items plus modest near-miss context (>=0.25, or up to 8 total)
+            min_keep = max(relevant_total, min(len(merged), 8))
+            kept: list[dict] = []
+            for idx, it in enumerate(merged):
+                if (
+                    it["match_reason"] == "exact_passthrough"
+                    or it["relevance_score"] >= 0.25
+                    or idx < min_keep
+                ):
+                    kept.append(it)
+            merged = kept
+        confirmed_total = sum(1 for it in merged if it["match_tier"] == "confirmed")
+        needs_ver_total = len(merged) - confirmed_total
+    else:
+        relevant_total = 0 if low_confidence else len(merged)
+        confirmed_total = len(confirmed)
+        needs_ver_total = len(needs_ver)
+
     return {
         "query": query,
         "retrieval_mode": retrieval_mode,
@@ -851,10 +907,13 @@ def _finalize_results(
         "low_confidence": low_confidence,
         "low_confidence_hint": low_confidence_hint,
         "active_filters": active_filters,
-        "confirmed_total": len(confirmed),
-        "needs_verification_total": len(needs_ver),
+        "confirmed_total": confirmed_total,
+        "needs_verification_total": needs_ver_total,
         "excluded_count": excluded,
         "total_matched": len(merged),
+        "relevant_total": relevant_total,
+        "scope_total": scope_total,
+        "candidate_pool_size": candidate_pool_size,
         "elapsed_ms": round(elapsed_ms, 2),
         "catalog_revision": catalog_revision,
         "items": merged[:limit],
@@ -1269,20 +1328,32 @@ def search_entities_with_runtime(library, actor_id: str, **kwargs) -> dict:
     mode = (kwargs.pop("provider_mode", None) or retrieval_provider_mode()).lower()
     rt = get_hybrid_runtime(library)
     ds_client = rt.dashscope_client() if mode in {"hybrid", "dashscope"} else None
-    local_emb = get_embedding_backend()
+    use_online = ds_client is not None and ds_client.configured
     with library.db._transaction() as conn:
         library.db._actor(conn, actor_id)
         library._company(conn)
         ds_cache = (
             rt.vector_cache(conn, ds_client.model_id, ds_client.dimensions)
-            if (ds_client is not None and ds_client.configured)
+            if use_online
             else None
         )
-        loc_cache = (
-            rt.vector_cache(conn, local_emb.model_id, local_emb.dimensions)
-            if local_emb is not None
-            else None
-        )
+
+        def _load_local_fallback():
+            emb = get_embedding_backend()
+            if emb is None:
+                return None, None
+            return emb, rt.vector_cache(conn, emb.model_id, emb.dimensions)
+
+        if use_online and ds_cache is not None and ds_cache.active_count > 0:
+            # Lazily load local bge-small ONLY if online DashScope fails/degrades,
+            # avoiding ~12-14s PyTorch cold start on every fresh MCP subprocess!
+            local_emb = None
+            loc_cache = None
+            fallback_loader = _load_local_fallback
+        else:
+            local_emb, loc_cache = _load_local_fallback()
+            fallback_loader = None
+
         return search_archive_entities(
             conn,
             provider_mode=mode,
@@ -1290,6 +1361,7 @@ def search_entities_with_runtime(library, actor_id: str, **kwargs) -> dict:
             dashscope_cache=ds_cache,
             local_embedder=local_emb,
             local_cache=loc_cache,
+            local_fallback_loader=fallback_loader,
             **kwargs,
         )
 
@@ -1438,6 +1510,8 @@ def hybrid_search_for_plan(library, actor_id: str, packages: dict, plan) -> tupl
         "low_confidence": bool(raw.get("low_confidence")),
         "low_confidence_hint": raw.get("low_confidence_hint"),
         "active_filters": raw.get("active_filters") or [],
+        "relevant_total": raw.get("relevant_total"),
+        "scope_total": raw.get("scope_total"),
         "elapsed_ms": raw.get("elapsed_ms"),
     }
     return pairs, counts, meta

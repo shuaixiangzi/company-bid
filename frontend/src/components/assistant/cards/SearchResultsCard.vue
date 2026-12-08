@@ -48,6 +48,23 @@ const visibleMatches = computed(() => {
 
 const hiddenCount = computed(() => Math.max(0, matches.value.length - visibleMatches.value.length));
 
+const resultsHeading = computed(() => {
+  const payload = props.card.payload;
+  const shown = matches.value.length;
+  const total = typeof payload.total === 'number' ? payload.total : shown;
+  const relevant = typeof payload.relevant_total === 'number' ? payload.relevant_total : null;
+  if (payload.low_confidence) {
+    return shown > 0 ? `暂无高相关匹配（展示 ${shown} 套相近参考）` : '暂无匹配资料';
+  }
+  if (total > shown) {
+    return `找到 ${total} 套资料（展示前 ${shown} 套）`;
+  }
+  if (payload.retrieval_mode === 'online_rerank' && relevant != null && relevant > 0 && relevant < shown) {
+    return `找到 ${relevant} 套高相关资料（共 ${shown} 套含相近参考）`;
+  }
+  return `找到 ${shown} 套可用成套资料`;
+});
+
 interface FilterChip {
   id: string;
   label: string;
@@ -281,7 +298,7 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
     <Card size="small" class="assistant-ax-card">
       <template #title>
         <Space :size="8" wrap align="center">
-          <span class="assistant-card-heading">找到 {{ card.payload.total }} 套可用成套资料</span>
+          <span class="assistant-card-heading">{{ resultsHeading }}</span>
           <Tag color="volcano" :bordered="false">已选 {{ selected.length }} 套</Tag>
         </Space>
       </template>
@@ -457,7 +474,7 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
             </div>
             <div v-if="Object.keys(item.facts).length" class="assistant-row">
               <span v-for="(value, key) in item.facts" :key="key" class="assistant-fact-pill">
-                {{ archiveFactLabel(key) }}
+                <span class="assistant-fact-label">{{ archiveFactLabel(key) }}</span>
                 <strong>{{ archiveFactValue(key, value) }}</strong>
               </span>
             </div>
