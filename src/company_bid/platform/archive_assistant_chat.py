@@ -38,6 +38,7 @@ _ACTION_RECEIPTS = {
     "patch_draft": "草案改动已保存。",
     "commit_draft": "已按核对结果写入档案库。", "toggle_selection": "已更新工作篮。",
     "select_all_search": "已更新工作篮。", "clear_selection": "已清空工作篮。", "reorder_selection": "已调整工作篮顺序。",
+    "rerun_search": "已按调整后的筛选条件重新检索。",
     "patch_template_mapping": "已保存列映射与导出设置。", "export_word": "Word 已生成，可从卡片下载。",
     "export_zip": "原件 ZIP 压缩包已生成，可从卡片下载。",
     "confirm_mutation": "已按确认卡更新公司公共档案，并同步发送团队通知。",
@@ -76,8 +77,8 @@ class Reply(RequestData):
 
 class Action(RequestData):
     action: Literal["confirm_ocr", "prepare_draft", "reject_ocr", "patch_draft", "commit_draft", "toggle_selection",
-                    "select_all_search", "clear_selection", "reorder_selection", "patch_template_mapping",
-                    "export_word", "export_zip", "confirm_mutation", "cancel_mutation"]
+                    "select_all_search", "clear_selection", "reorder_selection", "rerun_search",
+                    "patch_template_mapping", "export_word", "export_zip", "confirm_mutation", "cancel_mutation"]
     card_id: Annotated[str, StringConstraints(max_length=120)] | None = None
     payload: dict = Field(default_factory=dict)
 

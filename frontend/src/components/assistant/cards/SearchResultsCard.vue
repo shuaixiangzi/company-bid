@@ -48,28 +48,197 @@ const visibleMatches = computed(() => {
 
 const hiddenCount = computed(() => Math.max(0, matches.value.length - visibleMatches.value.length));
 
-const tags = computed(() => {
-  const plan = props.card.payload.plan;
-  return [
-    ...plan.categories.map(categoryLabel),
-    ...plan.keywords,
-    ...plan.require_flags.map((flag) => `须有${archiveProofLabels[flag] || flag}`),
-    plan.year_from && plan.year_to
-      ? `${plan.year_from}–${plan.year_to} 年`
-      : plan.year_from
-        ? `${plan.year_from} 年起`
-        : plan.year_to
-          ? `截至 ${plan.year_to} 年`
-          : '',
-    plan.min_amount_wan != null ? `金额至少 ${plan.min_amount_wan} 万元` : '',
-    {
-      relevance: '按相关度排序',
-      year_desc: '年份从新到旧',
-      amount_desc: '金额从高到低',
-      title_asc: '按标题排序',
-    }[plan.sort_by],
-  ].filter(Boolean);
+interface FilterChip {
+  id: string;
+  label: string;
+  removable: boolean;
+  applyRemove?: (plan: Record<string, unknown>) => void;
+}
+
+const EMP_LABELS: Record<string, string> = {
+  active: '仅在职',
+  resigned: '已离职',
+  retired_rehire: '退休返聘',
+  external: '外部人员',
+  unknown: '在职待核',
+};
+const DISP_LABELS: Record<string, string> = {
+  available: '仅可拟派',
+  assigned: '在建占用',
+  restricted: '暂不可派',
+  unknown: '档期待核',
+};
+
+const filterChips = computed<FilterChip[]>(() => {
+  const plan = props.card.payload.plan as unknown as Record<string, unknown>;
+  const out: FilterChip[] = [];
+  const categories = Array.isArray(plan.categories) ? (plan.categories as string[]) : [];
+  for (const cat of categories) {
+    out.push({
+      id: `cat:${cat}`,
+      label: categoryLabel(cat as Parameters<typeof categoryLabel>[0]),
+      removable: true,
+      applyRemove: (next) => {
+        next.categories = categories.filter((c) => c !== cat);
+      },
+    });
+  }
+  const keywords = Array.isArray(plan.keywords) ? (plan.keywords as string[]) : [];
+  for (const kw of keywords) {
+    out.push({
+      id: `kw:${kw}`,
+      label: kw,
+      removable: true,
+      applyRemove: (next) => {
+        next.keywords = keywords.filter((k) => k !== kw);
+      },
+    });
+  }
+  const reqFlags = Array.isArray(plan.require_flags) ? (plan.require_flags as string[]) : [];
+  for (const flag of reqFlags) {
+    out.push({
+      id: `flag:${flag}`,
+      label: `须有${archiveProofLabels[flag] || flag}`,
+      removable: true,
+      applyRemove: (next) => {
+        next.require_flags = reqFlags.filter((f) => f !== flag);
+      },
+    });
+  }
+  const yf = typeof plan.year_from === 'number' ? plan.year_from : null;
+  const yt = typeof plan.year_to === 'number' ? plan.year_to : null;
+  if (yf != null || yt != null) {
+    out.push({
+      id: 'years',
+      label: yf && yt ? `${yf}–${yt} 年` : yf ? `${yf} 年起` : `截至 ${yt} 年`,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.year_from;
+        delete next.year_to;
+      },
+    });
+  }
+  if (plan.min_amount_wan != null) {
+    out.push({
+      id: 'min_amount_wan',
+      label: `金额至少 ${plan.min_amount_wan} 万元`,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.min_amount_wan;
+      },
+    });
+  }
+  if (typeof plan.min_title === 'string' && plan.min_title) {
+    out.push({
+      id: 'min_title',
+      label: `职称 ≥ ${plan.min_title}`,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.min_title;
+      },
+    });
+  }
+  if (typeof plan.min_cp_level === 'string' && plan.min_cp_level) {
+    out.push({
+      id: 'min_cp_level',
+      label: `阴保等级 ≥ ${plan.min_cp_level}`,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.min_cp_level;
+      },
+    });
+  }
+  if (typeof plan.employment_status === 'string' && plan.employment_status) {
+    out.push({
+      id: 'employment_status',
+      label: EMP_LABELS[plan.employment_status] || plan.employment_status,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.employment_status;
+      },
+    });
+  }
+  if (typeof plan.dispatch_status === 'string' && plan.dispatch_status) {
+    out.push({
+      id: 'dispatch_status',
+      label: DISP_LABELS[plan.dispatch_status] || plan.dispatch_status,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.dispatch_status;
+      },
+    });
+  } else if (plan.dispatch_filter === 'available_only') {
+    out.push({
+      id: 'dispatch_filter',
+      label: '仅可拟派',
+      removable: true,
+      applyRemove: (next) => {
+        next.dispatch_filter = 'prefer_available';
+      },
+    });
+  }
+  if (plan.include_resigned === true) {
+    out.push({
+      id: 'include_resigned',
+      label: '含已离职',
+      removable: true,
+      applyRemove: (next) => {
+        next.include_resigned = false;
+      },
+    });
+  }
+  if (plan.filter_mode === 'strict') {
+    out.push({
+      id: 'filter_mode',
+      label: '严格模式（不含待核）',
+      removable: true,
+      applyRemove: (next) => {
+        next.filter_mode = 'include_unknown';
+      },
+    });
+  }
+  if (typeof plan.registered_major === 'string' && plan.registered_major) {
+    out.push({
+      id: 'registered_major',
+      label: `专业：${plan.registered_major}`,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.registered_major;
+      },
+    });
+  }
+  if (typeof plan.project_manager_name === 'string' && plan.project_manager_name) {
+    out.push({
+      id: 'project_manager_name',
+      label: `项目经理：${plan.project_manager_name}`,
+      removable: true,
+      applyRemove: (next) => {
+        delete next.project_manager_name;
+      },
+    });
+  }
+  const sortLabel = {
+    relevance: '按相关度排序',
+    year_desc: '年份从新到旧',
+    amount_desc: '金额从高到低',
+    title_asc: '按标题排序',
+  }[String(plan.sort_by || '')];
+  if (sortLabel) {
+    out.push({ id: `sort:${plan.sort_by}`, label: sortLabel, removable: false });
+  }
+  return out;
 });
+
+function removeFilterChip(chip: FilterChip) {
+  if (props.disabled || !chip.removable || !chip.applyRemove) return;
+  const nextPlan = JSON.parse(JSON.stringify(props.card.payload.plan || {})) as Record<string, unknown>;
+  chip.applyRemove(nextPlan);
+  emit('action', {
+    action: 'rerun_search',
+    card_id: props.card.card_id,
+    payload: { plan: nextPlan },
+  });
+}
 
 const allSelected = computed(() => matches.value.every((match) => props.selected.includes(match.group_key)));
 
@@ -143,11 +312,28 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
       </template>
 
       <div class="assistant-card-body-inner">
-        <div v-if="tags.length || card.payload.active_filters?.length" class="assistant-interpreted" data-testid="archive-interpreted-plan">
+        <div v-if="filterChips.length || card.payload.active_filters?.length" class="assistant-interpreted" data-testid="archive-interpreted-plan">
           <strong>筛选条件</strong>
-          <Tag v-for="tag in tags" :key="tag" color="cyan" :bordered="false">{{ tag }}</Tag>
           <Tag
-            v-if="card.payload.retrieval_mode === 'degraded_local'"
+            v-for="chip in filterChips"
+            :key="chip.id"
+            :color="chip.removable ? 'cyan' : 'default'"
+            :bordered="false"
+            :closable="chip.removable && !disabled"
+            :data-testid="`filter-chip-${chip.id}`"
+            @close.prevent="removeFilterChip(chip)"
+          >
+            {{ chip.label }}
+          </Tag>
+          <Tag
+            v-if="card.payload.retrieval_mode === 'online_rerank'"
+            color="blue"
+            :bordered="false"
+          >
+            语义精排
+          </Tag>
+          <Tag
+            v-else-if="card.payload.retrieval_mode === 'degraded_local'"
             color="orange"
             :bordered="false"
           >

@@ -782,3 +782,180 @@ def test_p2_harness_light_search_isolation_outbox_recovery_health_and_integrity(
             target_file.write_bytes(raw_bytes)
     finally:
         ret_mod.reset_hybrid_runtimes()
+
+
+def test_p2_sub_items_crud_personnel_compliance_alerts_and_rerun_search(actors):
+    """Verify:
+    1) PUT /company/entities/{id}/sub-items (admin-only SCD2 replace preserving prior revision);
+    2) GET /company/personnel/compliance-alerts (expired/30/60/90d certs, daterange SS gap/stale/missing, resigned excluded);
+    3) Assistant `rerun_search` card action removes a filter chip and updates the card in place (zero LLM call).
+    """
+    from datetime import date, timedelta
+    from company_bid.platform.archive_entities import personnel_compliance_alerts
+    from psycopg.types.range import Range
+
+    db, store_root, _, (admin_user, admin), (member_user, member) = actors
+    library = Library(db, store_root / "store")
+
+    # 1) Sub-items SCD2 CRUD
+    _source(
+        admin,
+        key="sub-edit-perf",
+        title="华北油气综合维保总包",
+        name="首页.png",
+        data=_png("blue"),
+        category="performance_contract",
+        facts={"client_name": "中石化华北油气", "signed_year": 2025, "contract_amount_wan": 1200},
+    )
+    eid = entity_id_for("performance_contract", "sub-edit-perf")
+    # Non-admin rejected
+    assert member.put(f"/company/entities/{eid}/sub-items", json={"sub_items": []}).status_code in {403, 404}
+
+    r1 = admin.put(
+        f"/company/entities/{eid}/sub-items",
+        json={
+            "sub_items": [
+                {"discipline_tag": "交流排流", "title_or_summary": "500kV固态去耦合器安装调试", "amount_wan": 180.5, "source_pages": [12, 13]},
+                {"discipline_tag": "深井阳极", "title_or_summary": "储罐底板深井阳极钻孔施工", "amount_wan": 95, "source_pages": [21]},
+            ]
+        },
+    )
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["count"] == 2
+    rev1 = b1["revision"]
+
+    r2 = admin.put(
+        f"/company/entities/{eid}/sub-items",
+        json={"sub_items": [{"discipline_tag": "外检测", "title_or_summary": "PCM+ACVG全线外检测", "amount_wan": 210, "source_pages": [8]}]},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["count"] == 1
+    assert r2.json()["revision"] > rev1
+
+    # Old SCD2 revision still retains original 2 rows
+    with db._transaction() as conn:
+        old_cnt = conn.execute(
+            """SELECT count(*) AS n FROM contract_sub_items
+                WHERE entity_id = %s AND from_rev <= %s AND (to_rev IS NULL OR to_rev > %s)""",
+            (eid, rev1, rev1),
+        ).fetchone()["n"]
+        assert old_cnt == 2
+
+    pages_resp = member.get(f"/company/entities/{eid}/pages")
+    assert pages_resp.status_code == 200
+    assert len(pages_resp.json()["sub_items"]) == 1
+    assert pages_resp.json()["sub_items"][0]["discipline_tag"] == "外检测"
+
+    # 2) Personnel compliance alerts (cert expiry buckets + SS gap / stale / missing + resigned excluded)
+    ref = date(2026, 12, 8)
+    _source(
+        admin,
+        key="pa-gap",
+        title="张工 · 人员资质",
+        name="证.png",
+        data=_png("green"),
+        category="personnel_social_security",
+        facts={"person_name": "张工", "employment_status": "active", "dispatch_status": "available"},
+    )
+    _source(
+        admin,
+        key="pa-miss",
+        title="李工 · 人员资质",
+        name="证.png",
+        data=_png("red"),
+        category="personnel_social_security",
+        facts={"person_name": "李工", "employment_status": "active", "has_social_security": False},
+    )
+    _source(
+        admin,
+        key="pa-res",
+        title="离职王工 · 人员资质",
+        name="证.png",
+        data=_png("gray"),
+        category="personnel_social_security",
+        facts={"person_name": "离职王工", "employment_status": "resigned"},
+    )
+    eid_gap = entity_id_for("personnel_social_security", "pa-gap")
+    eid_miss = entity_id_for("personnel_social_security", "pa-miss")
+    eid_res = entity_id_for("personnel_social_security", "pa-res")
+    with db._transaction() as conn:
+        conn.execute(
+            """INSERT INTO personnel_certificates (cert_id, entity_id, person_name, cert_name, valid_through, is_active)
+               VALUES ('c-exp', %s, '张工', '注册安全工程师', %s, true),
+                      ('c-20',  %s, '张工', 'AMPP CP3', %s, true),
+                      ('c-50',  %s, '李工', '高处作业证', %s, true),
+                      ('c-80',  %s, '李工', '无损检测证', %s, true),
+                      ('c-res', %s, '离职王工', '已过期离职证', %s, true)""",
+            (
+                eid_gap, ref - timedelta(days=5),
+                eid_gap, ref + timedelta(days=20),
+                eid_miss, ref + timedelta(days=50),
+                eid_miss, ref + timedelta(days=80),
+                eid_res, ref - timedelta(days=10),
+            ),
+        )
+        # Gap between 2026-06-30 and 2026-08-01 (July missing = 31 days), and stale (ended 2026-09-30 -> 69d ago)
+        conn.execute(
+            """INSERT INTO personnel_social_security (record_id, entity_id, person_name, coverage_range, period_label, is_active)
+               VALUES ('ss-1', %s, '张工', %s, '2026-01至2026-06', true),
+                      ('ss-2', %s, '张工', %s, '2026-08至2026-09', true)""",
+            (
+                eid_gap, Range(date(2026, 1, 1), date(2026, 7, 1), "[)"),
+                eid_gap, Range(date(2026, 8, 1), date(2026, 10, 1), "[)"),
+            ),
+        )
+        rep = personnel_compliance_alerts(conn, window_days=90, ss_stale_days=60, today=ref)
+    s = rep["summary"]
+    assert s["total_personnel"] == 2  # resigned excluded!
+    assert s["expired_certs"] == 1
+    assert s["expiring_30"] == 1
+    assert s["expiring_60"] == 1
+    assert s["expiring_90"] == 1
+    assert s["ss_gap_count"] == 1
+    assert s["ss_stale_count"] == 1
+    assert s["ss_missing_count"] == 1
+    gap_item = next(x for x in rep["social_security_alerts"] if x["kind"] == "gap")
+    assert gap_item["gap_from"] == "2026-07-01" and gap_item["gap_to"] == "2026-07-31" and gap_item["gap_days"] == 31
+
+    http_alerts = member.get("/company/personnel/compliance-alerts?window_days=90")
+    assert http_alerts.status_code == 200
+    assert http_alerts.json()["summary"]["total_personnel"] == 2
+
+    # 3) Assistant `rerun_search` action updates existing search_results card in place
+    _source(
+        admin,
+        key="sub-edit-old",
+        title="华北油气早期维保合同",
+        name="旧首页.png",
+        data=_png("yellow"),
+        category="performance_contract",
+        facts={"client_name": "中石化华北油气", "signed_year": 2021, "contract_amount_wan": 400},
+    )
+    store = ChatStore(library)
+    th = store.create(member_user["user_id"], "删标签重查")["thread_id"]
+    _, assistant_msg, _ = store.begin(member_user["user_id"], th, content="查2025年业绩")
+    first = invoke_tool(library, member_user["user_id"], th, "archive_search", {
+        "categories": ["performance_contract"], "year_from": 2025, "show_card": True,
+    })
+    assert first["total"] == 1
+    store.finish(member_user["user_id"], th, assistant_msg["message_id"], "completed", content="已找到 1 套")
+    detail_before = store.detail(member_user["user_id"], th)
+    search_card = next(
+        c for m in detail_before["messages"] for c in m["cards"] if c["kind"] == "search_results"
+    )
+    # Remove year_from chip via real HTTP endpoint -> rerun_search updates the same card_id in place
+    rerun_resp = member.post(
+        f"/company/assistant/chat/threads/{th}/actions",
+        json={
+            "action": "rerun_search",
+            "card_id": search_card["card_id"],
+            "payload": {"plan": {"categories": ["performance_contract"], "keywords": []}},
+        },
+    )
+    assert rerun_resp.status_code == 200
+    detail_after = rerun_resp.json()
+    cards_after = [c for m in detail_after["messages"] for c in m["cards"] if c["kind"] == "search_results"]
+    assert len(cards_after) == 1
+    assert cards_after[0]["card_id"] == search_card["card_id"]
+    assert cards_after[0]["payload"]["total"] == 2

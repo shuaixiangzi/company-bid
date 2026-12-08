@@ -228,6 +228,66 @@ export interface ArchiveEntityPagesResponse {
   has_more: boolean;
 }
 
+export interface ContractSubItemInput {
+  sub_item_id?: string | null;
+  discipline_tag?: string | null;
+  title_or_summary: string;
+  amount_wan?: number | null;
+  source_pages?: number[];
+  source_quote?: string | null;
+}
+
+export interface PersonnelCertAlert {
+  entity_id: string;
+  group_key: string | null;
+  person_name: string;
+  employment_status: string;
+  cert_id: string | null;
+  cert_name: string;
+  cert_level: string | null;
+  cert_no: string | null;
+  valid_through: string;
+  days_remaining: number;
+  severity: 'expired' | 'expiring_30' | 'expiring_60' | 'expiring_90';
+  source_material_id: string | null;
+}
+
+export interface PersonnelSocialSecurityAlert {
+  entity_id: string;
+  group_key: string | null;
+  person_name: string;
+  kind: 'gap' | 'stale' | 'missing' | 'unrecorded';
+  severity: 'high' | 'warning' | 'info';
+  detail: string;
+  gap_from?: string;
+  gap_to?: string;
+  gap_days?: number;
+  days_since_end?: number;
+  latest_end: string | null;
+  source_material_id: string | null;
+}
+
+export interface PersonnelComplianceAlertsResponse {
+  as_of: string;
+  window_days: number;
+  ss_stale_days: number;
+  summary: {
+    total_personnel: number;
+    flagged_personnel: number;
+    healthy_personnel: number;
+    expired_certs: number;
+    expiring_30: number;
+    expiring_60: number;
+    expiring_90: number;
+    ss_gap_count: number;
+    ss_stale_count: number;
+    ss_missing_count: number;
+    ss_unrecorded_count: number;
+  };
+  cert_alerts: PersonnelCertAlert[];
+  social_security_alerts: PersonnelSocialSecurityAlert[];
+}
+
 export type ArchiveIntakeOcrStatus = 'native' | 'cached' | 'pending' | 'simulated' | 'recognized' | 'failed';
 export type ArchiveIntakeAction = 'append_existing' | 'create_new';
 

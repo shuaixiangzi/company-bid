@@ -1630,3 +1630,303 @@ def audit_archive_integrity(library, *, limit: int | None = None, batch_size: in
             except Exception as exc:
                 corrupted.append({"artifact_id": row["artifact_id"], "path": row["path"], "error": type(exc).__name__})
     return {"checked": checked, "ok": ok, "missing": missing, "corrupted": corrupted}
+
+
+def replace_contract_sub_items(
+    connection,
+    entity_id: str,
+    sub_items: list[dict],
+) -> dict:
+    """SCD Type 2 manual replace of a `performance_contract` entity's `contract_sub_items`.
+
+    Advances `company_archive_catalog_version` so historical `frozen_catalog_revision` snapshots
+    remain 100% immutable, and enqueues an outbox record for incremental multi-vector sync.
+    """
+    from .db import NotFound
+
+    ent = connection.execute(
+        """SELECT entity_id, category, group_key, title
+             FROM archive_entities
+            WHERE entity_id = %s AND to_rev IS NULL""",
+        (entity_id,),
+    ).fetchone()
+    if ent is None or ent["category"] != "performance_contract":
+        raise NotFound("Performance contract entity not found.")
+
+    rev = bump_catalog_revision(connection)
+    count = upsert_contract_sub_items(connection, entity_id, sub_items, revision=rev)
+    enqueue_entity_outbox(connection, entity_id, reason="sub_items_updated", revision=rev)
+
+    rows = connection.execute(
+        """SELECT sub_item_id, position, discipline_tag, title_or_summary,
+                  amount_wan::float8 AS amount_wan, key_params, source_pages, source_quote
+             FROM contract_sub_items
+            WHERE entity_id = %s AND to_rev IS NULL
+            ORDER BY position ASC""",
+        (entity_id,),
+    ).fetchall()
+    return {
+        "entity_id": entity_id,
+        "group_key": ent["group_key"],
+        "title": ent["title"],
+        "revision": rev,
+        "count": count,
+        "sub_items": [dict(r) for r in rows],
+    }
+
+
+def _merge_date_intervals(intervals: list[tuple[date, date]]) -> list[tuple[date, date]]:
+    """Merge overlapping or contiguous `[start, end_inclusive]` date ranges."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+    merged: list[list[date]] = [[ordered[0][0], ordered[0][1]]]
+    for start, end in ordered[1:]:
+        if start <= merged[-1][1] + timedelta(days=1):
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return [(a, b) for a, b in merged]
+
+
+def personnel_compliance_alerts(
+    connection,
+    *,
+    window_days: int = 90,
+    ss_stale_days: int = 60,
+    today: date | None = None,
+    include_resigned: bool = False,
+) -> dict:
+    """Compute certificate expiry (expired / 30 / 60 / 90d) and social-security gap/stale/missing alerts."""
+    ref_day = today or date.today()
+    win = max(1, min(365, int(window_days)))
+    stale_cap = max(1, min(365, int(ss_stale_days)))
+    cutoff = ref_day + timedelta(days=win)
+
+    emp_clause = "" if include_resigned else "AND COALESCE(employment_status, 'unknown') <> 'resigned'"
+    people = connection.execute(
+        f"""SELECT entity_id, group_key, title, person_name, employment_status, dispatch_status,
+                   evidence_flags_mask, missing_flags, structured_facts, valid_through
+              FROM archive_entities
+             WHERE to_rev IS NULL AND status = 'active'
+               AND category = 'personnel_social_security'
+               {emp_clause}
+             ORDER BY COALESCE(person_name, title) ASC, entity_id ASC"""
+    ).fetchall()
+
+    eids = [p["entity_id"] for p in people]
+    by_eid = {p["entity_id"]: p for p in people}
+
+    cert_rows = (
+        connection.execute(
+            """SELECT cert_id, entity_id, person_name, cert_name, cert_level, major, cert_no,
+                      valid_from, valid_through, source_material_id, source_pages
+                 FROM personnel_certificates
+                WHERE is_active AND entity_id = ANY(%s) AND valid_through IS NOT NULL
+                  AND valid_through <= %s
+                ORDER BY valid_through ASC, cert_name ASC""",
+            (eids, cutoff),
+        ).fetchall()
+        if eids
+        else []
+    )
+    ss_rows = (
+        connection.execute(
+            """SELECT record_id, entity_id, employer_name, coverage_range, period_label,
+                      source_material_id, lower(coverage_range) AS start_d, upper(coverage_range) AS end_d,
+                      lower_inc(coverage_range) AS lo_inc, upper_inc(coverage_range) AS hi_inc
+                 FROM personnel_social_security
+                WHERE is_active AND entity_id = ANY(%s)
+                ORDER BY entity_id ASC, lower(coverage_range) ASC""",
+            (eids,),
+        ).fetchall()
+        if eids
+        else []
+    )
+
+    cert_alerts: list[dict] = []
+    seen_cert_dates: set[tuple[str, date]] = set()
+    expired_certs = exp_30 = exp_60 = exp_90 = 0
+    flagged_people: set[str] = set()
+
+    def _bucket(days_rem: int) -> str:
+        nonlocal expired_certs, exp_30, exp_60, exp_90
+        if days_rem < 0:
+            expired_certs += 1
+            return "expired"
+        if days_rem <= 30:
+            exp_30 += 1
+            return "expiring_30"
+        if days_rem <= 60:
+            exp_60 += 1
+            return "expiring_60"
+        exp_90 += 1
+        return "expiring_90"
+
+    for c in cert_rows:
+        ent = by_eid.get(c["entity_id"])
+        if ent is None:
+            continue
+        vt: date = c["valid_through"]
+        days_rem = (vt - ref_day).days
+        seen_cert_dates.add((c["entity_id"], vt))
+        flagged_people.add(c["entity_id"])
+        cert_alerts.append({
+            "entity_id": c["entity_id"],
+            "group_key": ent["group_key"],
+            "person_name": ent["person_name"] or c["person_name"] or ent["title"],
+            "employment_status": ent["employment_status"] or "unknown",
+            "cert_id": c["cert_id"],
+            "cert_name": c["cert_name"],
+            "cert_level": c["cert_level"],
+            "cert_no": c["cert_no"],
+            "valid_through": vt.isoformat(),
+            "days_remaining": days_rem,
+            "severity": _bucket(days_rem),
+            "source_material_id": c["source_material_id"],
+        })
+
+    # Fallback: include entity-level `valid_through` when no individual cert row already captured that date
+    for ent in people:
+        vt = ent["valid_through"]
+        if vt is not None and vt <= cutoff and (ent["entity_id"], vt) not in seen_cert_dates:
+            days_rem = (vt - ref_day).days
+            flagged_people.add(ent["entity_id"])
+            cert_alerts.append({
+                "entity_id": ent["entity_id"],
+                "group_key": ent["group_key"],
+                "person_name": ent["person_name"] or ent["title"],
+                "employment_status": ent["employment_status"] or "unknown",
+                "cert_id": None,
+                "cert_name": "人员主档有效期",
+                "cert_level": None,
+                "cert_no": None,
+                "valid_through": vt.isoformat(),
+                "days_remaining": days_rem,
+                "severity": _bucket(days_rem),
+                "source_material_id": None,
+            })
+
+    cert_alerts.sort(key=lambda x: (x["days_remaining"], x["person_name"], x["cert_name"]))
+
+    ss_by_eid: dict[str, list[dict]] = defaultdict(list)
+    for r in ss_rows:
+        ss_by_eid[r["entity_id"]].append(r)
+
+    ss_alerts: list[dict] = []
+    ss_gap_count = ss_stale_count = ss_missing_count = ss_unrecorded_count = 0
+
+    for ent in people:
+        eid = ent["entity_id"]
+        pname = ent["person_name"] or ent["title"]
+        recs = ss_by_eid.get(eid) or []
+        if recs:
+            intervals: list[tuple[date, date]] = []
+            for r in recs:
+                s = r["start_d"]
+                e = r["end_d"]
+                if s is None or e is None:
+                    continue
+                if not r["lo_inc"]:
+                    s = s + timedelta(days=1)
+                if not r["hi_inc"]:
+                    e = e - timedelta(days=1)
+                if e >= s:
+                    intervals.append((s, e))
+            merged = _merge_date_intervals(intervals)
+            for idx in range(len(merged) - 1):
+                prev_end = merged[idx][1]
+                next_start = merged[idx + 1][0]
+                gap_start = prev_end + timedelta(days=1)
+                gap_end = next_start - timedelta(days=1)
+                gap_days = (gap_end - gap_start).days + 1
+                if gap_days >= 1:
+                    ss_gap_count += 1
+                    flagged_people.add(eid)
+                    ss_alerts.append({
+                        "entity_id": eid,
+                        "group_key": ent["group_key"],
+                        "person_name": pname,
+                        "kind": "gap",
+                        "severity": "high",
+                        "gap_from": gap_start.isoformat(),
+                        "gap_to": gap_end.isoformat(),
+                        "gap_days": gap_days,
+                        "detail": f"社保断档 {gap_days} 天（{gap_start.isoformat()} 至 {gap_end.isoformat()}）",
+                        "latest_end": merged[-1][1].isoformat(),
+                        "source_material_id": recs[-1]["source_material_id"],
+                    })
+            if merged:
+                latest_end = merged[-1][1]
+                days_since = (ref_day - latest_end).days
+                if days_since > stale_cap:
+                    ss_stale_count += 1
+                    flagged_people.add(eid)
+                    ss_alerts.append({
+                        "entity_id": eid,
+                        "group_key": ent["group_key"],
+                        "person_name": pname,
+                        "kind": "stale",
+                        "severity": "warning",
+                        "days_since_end": days_since,
+                        "latest_end": latest_end.isoformat(),
+                        "detail": f"最近社保记录截至 {latest_end.isoformat()}（已距今 {days_since} 天，请补充近月证明）",
+                        "source_material_id": recs[-1]["source_material_id"],
+                    })
+        else:
+            missing_set = set(ent["missing_flags"] or ())
+            sf = ent["structured_facts"] if isinstance(ent["structured_facts"], dict) else {}
+            has_ss_flag = bool(ent["evidence_flags_mask"] & FLAG_SOCIAL_SECURITY) or as_truthy_bool(
+                sf.get("has_social_security")
+            )
+            if "social_security" in missing_set or sf.get("has_social_security") is False:
+                ss_missing_count += 1
+                flagged_people.add(eid)
+                ss_alerts.append({
+                    "entity_id": eid,
+                    "group_key": ent["group_key"],
+                    "person_name": pname,
+                    "kind": "missing",
+                    "severity": "high",
+                    "detail": "明确缺少社保证明或标注断缴",
+                    "latest_end": None,
+                    "source_material_id": None,
+                })
+            elif not has_ss_flag:
+                ss_unrecorded_count += 1
+                flagged_people.add(eid)
+                ss_alerts.append({
+                    "entity_id": eid,
+                    "group_key": ent["group_key"],
+                    "person_name": pname,
+                    "kind": "unrecorded",
+                    "severity": "info",
+                    "detail": "档案未登记社保证明时段，请核对原件",
+                    "latest_end": None,
+                    "source_material_id": None,
+                })
+
+    kind_order = {"gap": 0, "missing": 1, "stale": 2, "unrecorded": 3}
+    ss_alerts.sort(key=lambda x: (kind_order.get(x["kind"], 9), x["person_name"]))
+
+    return {
+        "as_of": ref_day.isoformat(),
+        "window_days": win,
+        "ss_stale_days": stale_cap,
+        "summary": {
+            "total_personnel": len(people),
+            "flagged_personnel": len(flagged_people),
+            "healthy_personnel": max(0, len(people) - len(flagged_people)),
+            "expired_certs": expired_certs,
+            "expiring_30": exp_30,
+            "expiring_60": exp_60,
+            "expiring_90": exp_90,
+            "ss_gap_count": ss_gap_count,
+            "ss_stale_count": ss_stale_count,
+            "ss_missing_count": ss_missing_count,
+            "ss_unrecorded_count": ss_unrecorded_count,
+        },
+        "cert_alerts": cert_alerts,
+        "social_security_alerts": ss_alerts,
+    }

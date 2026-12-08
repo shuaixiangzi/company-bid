@@ -157,6 +157,7 @@ interface ActionPayloads {
   select_all_search: { group_keys: string[] };
   clear_selection: Record<string, never>;
   reorder_selection: { group_keys: string[] };
+  rerun_search: { plan: Record<string, unknown> };
   patch_template_mapping: TemplateSettings & { template_id: string };
   export_word: { mode: ArchiveExportRequest['mode']; title?: string; attachment_mode?: ArchiveExportRequest['attachment_mode']; include_gap_note?: boolean };
   export_zip: { title?: string };

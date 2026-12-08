@@ -43,6 +43,21 @@ _INPUT_SCHEMA = {
 
 class IngestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class ContractSubItemWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sub_item_id: str | None = Field(default=None, max_length=220)
+    discipline_tag: str | None = Field(default=None, max_length=64)
+    title_or_summary: str = Field(min_length=1, max_length=600)
+    amount_wan: float | None = Field(default=None, ge=0)
+    source_pages: list[int] = Field(default_factory=list, max_length=50)
+    source_quote: str | None = Field(default=None, max_length=400)
+
+
+class ContractSubItemsReplaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sub_items: list[ContractSubItemWrite] = Field(default_factory=list, max_length=100)
     version: int | None = Field(None, ge=1, le=2**31 - 1)
 
 
@@ -281,6 +296,49 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
         return library.entity_pages(
             actor["user_id"], entity_id, page=page, page_size=page_size, include_text=include_text
         )
+
+    @router.put("/company/entities/{entity_id}/sub-items")
+    def replace_entity_sub_items(
+        entity_id: str,
+        body: ContractSubItemsReplaceRequest,
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_entities import replace_contract_sub_items
+        from .archive_retrieval import sync_hybrid_multi_vectors_best_effort
+
+        library.require_admin(actor["user_id"])
+        cleaned = [item.model_dump() for item in body.sub_items if item.title_or_summary.strip()]
+        with library.db._transaction() as conn:
+            result = replace_contract_sub_items(conn, entity_id, cleaned)
+            hv = sync_hybrid_multi_vectors_best_effort(conn, library, [entity_id])
+            if hv.get("dashscope_ok", True):
+                conn.execute(
+                    """UPDATE archive_index_outbox
+                          SET status = 'done', processed_at = clock_timestamp(), last_error = NULL
+                        WHERE entity_id = %s AND status = 'pending'""",
+                    (entity_id,),
+                )
+            library.db._audit(conn, "company.archive.sub_items_update", actor_id=actor["user_id"])
+            return {**result, "vector_sync": hv}
+
+    @router.get("/company/personnel/compliance-alerts")
+    def personnel_alerts(
+        window_days: int = Query(default=90, ge=1, le=365),
+        ss_stale_days: int = Query(default=60, ge=1, le=365),
+        include_resigned: bool = Query(default=False),
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_entities import personnel_compliance_alerts
+
+        with library.db._transaction() as conn:
+            library.db._actor(conn, actor["user_id"])
+            library._company(conn)
+            return personnel_compliance_alerts(
+                conn,
+                window_days=window_days,
+                ss_stale_days=ss_stale_days,
+                include_resigned=include_resigned,
+            )
 
     @router.get("/company/entities/{entity_id}/documents/{document_id}/pages/{page_no}/preview")
     def entity_document_page_preview(

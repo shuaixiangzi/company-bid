@@ -131,7 +131,7 @@ def _overview(ctx):
             "selected_group_keys": ctx.keys()}
 
 
-def _search(ctx, args):
+def _search(ctx, args, *, card_identity=None):
     from .archive_retrieval import build_active_filter_chips, hybrid_search_for_plan
 
     packages, index = _catalog(ctx.library, ctx.user)
@@ -199,7 +199,7 @@ def _search(ctx, args):
         }
     ctx.state["last_search"] = {"group_keys": [item["group_key"] for item in items], "plan": plan_payload}
     if args.show_card:
-        ctx.card("search_results", result)
+        ctx.card("search_results", result, identity=card_identity)
     return {**result, "card_shown": bool(args.show_card),
             "items": [{k: v for k, v in item.items() if k not in {"materials", "page_roles"}}
                       for item in items], "selected_group_keys": ctx.keys()}
@@ -1144,6 +1144,15 @@ def _action(ctx, action, payload, *, card_id):
             keys, op = payload.get("group_keys", []), "clear" if action == "clear_selection" else "reorder"
         a = Selection(operation=op, group_keys=keys)
         return _select(ctx, a.operation, a.group_keys)
+    if action == "rerun_search":
+        raw_plan = payload.get("plan") if isinstance(payload.get("plan"), dict) else payload
+        if not isinstance(raw_plan, dict):
+            intake.fail("archive_arguments_invalid", "请提供有效的筛选条件。")
+        allowed_keys = set(TOOLS["archive_search"][0].model_fields) - {"show_card"}
+        clean_plan = {k: v for k, v in raw_plan.items() if k in allowed_keys and v is not None}
+        clean_plan["show_card"] = True
+        search_args = TOOLS["archive_search"][0].model_validate(clean_plan)
+        return _search(ctx, search_args, card_identity=card_id)
     if action == "patch_template_mapping":
         payload = dict(payload)
         if payload.pop("template_id", None) != (ctx.state.get("active_template") or {}).get("template_id"):

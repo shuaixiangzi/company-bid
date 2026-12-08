@@ -11,6 +11,7 @@ import type {
   MaterialCategory,
   MaterialStatus,
   MaterialSummary,
+  PersonnelComplianceAlertsResponse,
   StructuredFactValue,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
@@ -91,6 +92,159 @@ const entityLoading = ref(false);
 const entityExpanded = reactive<Record<string, boolean>>({});
 const entityPagesCache = reactive<Record<string, ArchiveEntityPagesResponse | undefined>>({});
 const entityPagesLoading = reactive<Record<string, boolean>>({});
+const personnelAlerts = ref<PersonnelComplianceAlertsResponse | null>(null);
+const showPersonnelAlertsDetail = ref(false);
+
+interface EditableSubItemRow {
+  sub_item_id: string | null;
+  discipline_tag: string;
+  title_or_summary: string;
+  amount_wan: string;
+  source_pages_text: string;
+  source_quote: string;
+}
+const subItemsModal = reactive<{
+  open: boolean;
+  entityId: string;
+  title: string;
+  loading: boolean;
+  saving: boolean;
+  rows: EditableSubItemRow[];
+}>({
+  open: false,
+  entityId: '',
+  title: '',
+  loading: false,
+  saving: false,
+  rows: [],
+});
+
+const personnelAlertUrgentCount = computed(() => {
+  const s = personnelAlerts.value?.summary;
+  if (!s) return 0;
+  return s.expired_certs + s.expiring_30 + s.expiring_60 + s.expiring_90 + s.ss_gap_count + s.ss_stale_count + s.ss_missing_count;
+});
+
+function entityIdForPerformanceBucket(bucket: { group_key: string | null; items: MaterialSummary[] }): string {
+  if (bucket.group_key) return `library-group-performance_contract-${bucket.group_key}`;
+  return `library-single-${bucket.items[0]?.material_id || ''}`;
+}
+
+async function openSubItemsModal(entityId: string, title: string) {
+  if (!entityId) return;
+  subItemsModal.open = true;
+  subItemsModal.entityId = entityId;
+  subItemsModal.title = title;
+  subItemsModal.loading = true;
+  subItemsModal.rows = [];
+  try {
+    const resp = await api.getArchiveEntityPages(entityId, { page: 1, page_size: 20 });
+    entityPagesCache[entityId] = resp;
+    subItemsModal.rows = resp.sub_items.map((si) => ({
+      sub_item_id: si.sub_item_id,
+      discipline_tag: si.discipline_tag || '',
+      title_or_summary: si.title_or_summary || '',
+      amount_wan: si.amount_wan != null ? String(si.amount_wan) : '',
+      source_pages_text: (si.source_pages || []).join(','),
+      source_quote: si.source_quote || '',
+    }));
+  } catch (err) {
+    toast.error(err instanceof ApiError ? err.message : '加载综合合同分项失败。');
+    subItemsModal.open = false;
+  } finally {
+    subItemsModal.loading = false;
+  }
+}
+
+function addSubItemRow() {
+  subItemsModal.rows.push({
+    sub_item_id: null,
+    discipline_tag: '',
+    title_or_summary: '',
+    amount_wan: '',
+    source_pages_text: '',
+    source_quote: '',
+  });
+}
+
+function removeSubItemRow(index: number) {
+  subItemsModal.rows.splice(index, 1);
+}
+
+function parsePageList(text: string): number[] {
+  const out: number[] = [];
+  for (const part of text.split(/[,，、\s]+/u)) {
+    const n = Number.parseInt(part.trim(), 10);
+    if (Number.isInteger(n) && n >= 1 && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+async function handleSaveSubItems() {
+  if (subItemsModal.saving || !subItemsModal.entityId) return;
+  let cleaned: Array<{
+    sub_item_id: string | null;
+    discipline_tag: string | null;
+    title_or_summary: string;
+    amount_wan: number | null;
+    source_pages: number[];
+    source_quote: string | null;
+  }>;
+  try {
+    cleaned = subItemsModal.rows
+      .map((row) => {
+        const summary = row.title_or_summary.trim();
+        if (!summary) return null;
+        const amtRaw = row.amount_wan.trim();
+        const amt = amtRaw === '' ? null : Number(amtRaw);
+        if (amt !== null && (!Number.isFinite(amt) || amt < 0)) {
+          throw new Error(`分项金额格式无效：${amtRaw}`);
+        }
+        return {
+          sub_item_id: row.sub_item_id || null,
+          discipline_tag: row.discipline_tag.trim() || null,
+          title_or_summary: summary,
+          amount_wan: amt,
+          source_pages: parsePageList(row.source_pages_text),
+          source_quote: row.source_quote.trim() || null,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '分项格式有误。');
+    return;
+  }
+
+  subItemsModal.saving = true;
+  try {
+    const res = await api.replaceArchiveEntitySubItems(subItemsModal.entityId, cleaned);
+    if (entityPagesCache[subItemsModal.entityId]) {
+      entityPagesCache[subItemsModal.entityId] = {
+        ...entityPagesCache[subItemsModal.entityId]!,
+        sub_items: res.sub_items,
+      };
+    }
+    toast.success(`已保存 ${res.count} 条综合合同分项并同步多粒度检索向量。`);
+    subItemsModal.open = false;
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存综合合同分项失败。');
+  } finally {
+    subItemsModal.saving = false;
+  }
+}
+
+function focusPersonFromAlert(personName: string, materialId: string | null) {
+  if (materialId) {
+    openDetail(materialId);
+    return;
+  }
+  activeTab.value = 'materials';
+  filterCategory.value = 'personnel_social_security';
+  filterStatus.value = 'active';
+  searchText.value = personName;
+  debouncedSearch.value = personName;
+  showHealthDrawer.value = false;
+}
 const MISSING_FLAG_LABELS: Record<string, string> = {
   expired: '已过期',
   contract_stamp: '缺签章',
@@ -674,15 +828,17 @@ async function loadAll() {
   loading.value = true;
   loadError.value = '';
   try {
-    const [prof, libHealth, archive] = await Promise.all([
+    const [prof, libHealth, archive, pAlerts] = await Promise.all([
       api.getCompanyProfile(),
       api.getLibraryHealth(),
       api.getCompanyArchiveSummary().catch(() => null),
+      api.getPersonnelComplianceAlerts({ window_days: 90, ss_stale_days: 60 }).catch(() => null),
     ]);
     profile.value = prof;
     syncProfileDraft(prof);
     health.value = libHealth;
     archiveSummary.value = archive;
+    personnelAlerts.value = pAlerts;
     if ((libHealth.counts.total || 0) > LARGE_ARCHIVE_THRESHOLD) {
       viewMode.value = 'entities';
       materials.value = [];
@@ -1259,6 +1415,29 @@ onMounted(loadAll);
           </span>
         </div>
       </div>
+      <div
+        v-if="personnelAlerts && personnelAlertUrgentCount > 0"
+        class="banner banner-info"
+        style="padding: 8px 12px; margin-top: 6px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px"
+      >
+        <div style="font-size: 12.5px">
+          <strong>人员合规预警（90天）：</strong>
+          <span v-if="personnelAlerts.summary.expired_certs">证照已过期 <b>{{ personnelAlerts.summary.expired_certs }}</b> 项；</span>
+          <span v-if="personnelAlerts.summary.expiring_30 + personnelAlerts.summary.expiring_60 + personnelAlerts.summary.expiring_90">
+            临期 <b>{{ personnelAlerts.summary.expiring_30 + personnelAlerts.summary.expiring_60 + personnelAlerts.summary.expiring_90 }}</b> 项；
+          </span>
+          <span v-if="personnelAlerts.summary.ss_gap_count">社保断档 <b>{{ personnelAlerts.summary.ss_gap_count }}</b> 处；</span>
+          <span v-if="personnelAlerts.summary.ss_stale_count">社保超期未更新 <b>{{ personnelAlerts.summary.ss_stale_count }}</b> 人；</span>
+          <span v-if="personnelAlerts.summary.ss_missing_count">明确缺社保 <b>{{ personnelAlerts.summary.ss_missing_count }}</b> 人</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          @click="quickJumpCategory('personnel_social_security'); showPersonnelAlertsDetail = true; showHealthDrawer = false"
+        >
+          查看人员预警明细 →
+        </button>
+      </div>
     </div>
 
     <div class="tabs">
@@ -1469,15 +1648,34 @@ onMounted(loadAll);
                       <span class="spinner" /> 正在按需加载页明细…
                     </div>
                     <div v-else-if="entityPagesCache[ent.entity_id]">
-                      <div v-if="entityPagesCache[ent.entity_id]!.sub_items.length" style="margin-bottom: 8px">
-                        <strong style="font-size: 12px">综合合同分项（{{ entityPagesCache[ent.entity_id]!.sub_items.length }}）：</strong>
-                        <ul style="margin: 4px 0 0 16px; padding: 0; font-size: 12px">
+                      <div
+                        v-if="entityPagesCache[ent.entity_id]!.sub_items.length || (isSuperadmin && ent.category === 'performance_contract')"
+                        style="margin-bottom: 8px"
+                      >
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                          <strong style="font-size: 12px">
+                            综合合同分项（{{ entityPagesCache[ent.entity_id]!.sub_items.length }}）：
+                          </strong>
+                          <button
+                            v-if="isSuperadmin && ent.category === 'performance_contract'"
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            @click.stop="openSubItemsModal(ent.entity_id, ent.title)"
+                          >
+                            {{ entityPagesCache[ent.entity_id]!.sub_items.length ? '编辑分项' : '+ 新增分项' }}
+                          </button>
+                        </div>
+                        <ul v-if="entityPagesCache[ent.entity_id]!.sub_items.length" style="margin: 4px 0 0 16px; padding: 0; font-size: 12px">
                           <li v-for="si in entityPagesCache[ent.entity_id]!.sub_items" :key="si.sub_item_id">
                             <span v-if="si.discipline_tag" class="badge badge-brand" style="margin-right: 4px">{{ si.discipline_tag }}</span>
                             {{ si.title_or_summary }}
                             <span v-if="si.amount_wan != null" class="subtle">（{{ si.amount_wan }}万元）</span>
+                            <span v-if="si.source_pages?.length" class="subtle mono"> [p{{ si.source_pages.join(',') }}]</span>
                           </li>
                         </ul>
+                        <div v-else class="subtle" style="font-size: 12px; margin-top: 2px">
+                          暂未拆分分项；若为综合合同，可维护子项明细以提升冷门专业检索命中率。
+                        </div>
                       </div>
                       <div style="display: flex; flex-wrap: wrap; gap: 6px">
                         <span
@@ -1523,6 +1721,83 @@ onMounted(loadAll);
 
       <!-- Dedicated View A: Personnel Roster -->
       <div v-else-if="viewMode === 'grouped' && filterCategory === 'personnel_social_security' && groupedViewData.groups.length" class="table-wrap">
+        <div
+          v-if="personnelAlerts && (personnelAlertUrgentCount > 0 || personnelAlerts.summary.ss_unrecorded_count > 0)"
+          data-testid="personnel-compliance-banner"
+          style="padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-subtle, #fafbfc)"
+        >
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px">
+              <strong>证照与社保合规提醒</strong>
+              <span class="subtle">（在职/返聘/外部共 {{ personnelAlerts.summary.total_personnel }} 人，截至 {{ personnelAlerts.as_of }}）</span>
+              <span v-if="personnelAlerts.summary.expired_certs" class="badge badge-danger">
+                证照已过期 {{ personnelAlerts.summary.expired_certs }}
+              </span>
+              <span v-if="personnelAlerts.summary.expiring_30" class="badge badge-warning">
+                30天内到期 {{ personnelAlerts.summary.expiring_30 }}
+              </span>
+              <span v-if="personnelAlerts.summary.expiring_60" class="badge badge-warning">
+                60天内到期 {{ personnelAlerts.summary.expiring_60 }}
+              </span>
+              <span v-if="personnelAlerts.summary.expiring_90" class="badge badge-info">
+                90天内到期 {{ personnelAlerts.summary.expiring_90 }}
+              </span>
+              <span v-if="personnelAlerts.summary.ss_gap_count" class="badge badge-danger">
+                社保断档 {{ personnelAlerts.summary.ss_gap_count }}
+              </span>
+              <span v-if="personnelAlerts.summary.ss_missing_count" class="badge badge-danger">
+                缺社保 {{ personnelAlerts.summary.ss_missing_count }}
+              </span>
+              <span v-if="personnelAlerts.summary.ss_stale_count" class="badge badge-warning">
+                社保超期未更新 {{ personnelAlerts.summary.ss_stale_count }}
+              </span>
+              <span v-if="personnelAlerts.summary.ss_unrecorded_count" class="badge badge-muted">
+                未登记时段 {{ personnelAlerts.summary.ss_unrecorded_count }}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              @click="showPersonnelAlertsDetail = !showPersonnelAlertsDetail"
+            >
+              {{ showPersonnelAlertsDetail ? '收起明细 ▴' : '展开明细 ▾' }}
+            </button>
+          </div>
+          <div v-if="showPersonnelAlertsDetail" style="margin-top: 8px; display: grid; gap: 8px; font-size: 12px">
+            <div v-if="personnelAlerts.cert_alerts.length">
+              <div style="font-weight: 600; margin-bottom: 4px">证照过期 / 临期（90天内）</div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px">
+                <button
+                  v-for="ca in personnelAlerts.cert_alerts.slice(0, 20)"
+                  :key="`${ca.entity_id}-${ca.cert_id || ca.valid_through}`"
+                  type="button"
+                  class="badge"
+                  :class="ca.severity === 'expired' ? 'badge-danger' : ca.severity === 'expiring_90' ? 'badge-info' : 'badge-warning'"
+                  style="cursor: pointer; border: 0"
+                  @click="focusPersonFromAlert(ca.person_name, ca.source_material_id)"
+                >
+                  {{ ca.person_name }} · {{ ca.cert_name }}（{{ ca.days_remaining < 0 ? `过期 ${Math.abs(ca.days_remaining)} 天` : `剩 ${ca.days_remaining} 天` }}，至 {{ ca.valid_through }}）
+                </button>
+              </div>
+            </div>
+            <div v-if="personnelAlerts.social_security_alerts.length">
+              <div style="font-weight: 600; margin-bottom: 4px">社保连续性与缺口</div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px">
+                <button
+                  v-for="(sa, idx) in personnelAlerts.social_security_alerts.slice(0, 24)"
+                  :key="`${sa.entity_id}-${sa.kind}-${idx}`"
+                  type="button"
+                  class="badge"
+                  :class="sa.severity === 'high' ? 'badge-danger' : sa.severity === 'warning' ? 'badge-warning' : 'badge-muted'"
+                  style="cursor: pointer; border: 0"
+                  @click="focusPersonFromAlert(sa.person_name, sa.source_material_id)"
+                >
+                  {{ sa.person_name }} · {{ sa.detail }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
         <table class="table">
           <thead>
             <tr>
@@ -1713,6 +1988,14 @@ onMounted(loadAll);
                 </td>
                 <td style="text-align: right; white-space: nowrap" @click.stop>
                   <div class="archive-pack-actions">
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      title="查看或维护综合合同子项明细（提升多粒度语义检索命中率）"
+                      @click="openSubItemsModal(entityIdForPerformanceBucket(bucket), bucket.group_title)"
+                    >
+                      分项
+                    </button>
                     <button type="button" class="btn btn-ghost btn-sm" @click="toggleExpand(bucket.compositeKey)">
                       {{ bucket.items.length }} 件 {{ expandedGroups[bucket.compositeKey] ? '▴' : '▾' }}
                     </button>
@@ -2430,6 +2713,92 @@ onMounted(loadAll);
           <button type="button" class="btn btn-primary" :disabled="savingPersonnelStatus" @click="handleSavePersonnelGroupStatus">
             <span v-if="savingPersonnelStatus" class="spinner" />
             <span>{{ savingPersonnelStatus ? '正在同步…' : '保存并同步' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Contract Sub-Items Modal (view for all users, CRUD for superadmin) -->
+    <div v-if="subItemsModal.open" class="modal-backdrop" @click.self="!subItemsModal.saving && (subItemsModal.open = false)">
+      <div class="modal" style="max-width: 780px; width: 92vw" data-testid="contract-sub-items-modal">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title">综合合同分项明细</h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">{{ subItemsModal.title }}</div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" :disabled="subItemsModal.saving" @click="subItemsModal.open = false">
+            ✕
+          </button>
+        </div>
+        <div class="modal-body" style="max-height: 62vh; overflow-y: auto">
+          <div v-if="subItemsModal.loading" class="empty-state">
+            <span class="spinner" /> 正在加载分项…
+          </div>
+          <template v-else>
+            <div class="subtle" style="font-size: 12px; margin-bottom: 10px">
+              每个分项会生成独立短向量（MaxSim 精确归并），只写“实际实施的内容”（避免写“不含某某服务”）。保存后保留历史版本快照，不改动旧标书运行。
+            </div>
+            <div v-if="!subItemsModal.rows.length" class="empty-state" style="padding: 20px">
+              暂未录入综合合同分项。
+            </div>
+            <div v-for="(row, idx) in subItemsModal.rows" :key="idx" style="border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px">
+              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
+                <strong style="font-size: 12px">分项 #{{ idx + 1 }}</strong>
+                <button
+                  v-if="isSuperadmin"
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  style="color: var(--danger)"
+                  @click="removeSubItemRow(idx)"
+                >
+                  删除
+                </button>
+              </div>
+              <div class="grid-2" style="gap: 8px; margin-bottom: 6px">
+                <input
+                  v-model="row.discipline_tag"
+                  class="input"
+                  type="text"
+                  :disabled="!isSuperadmin"
+                  placeholder="专业标签（如：交流排流 / 深井阳极 / 外检测）"
+                />
+                <div style="display: flex; gap: 6px">
+                  <input
+                    v-model="row.amount_wan"
+                    class="input"
+                    type="text"
+                    :disabled="!isSuperadmin"
+                    placeholder="金额（万元，选填）"
+                  />
+                  <input
+                    v-model="row.source_pages_text"
+                    class="input"
+                    type="text"
+                    :disabled="!isSuperadmin"
+                    placeholder="页码如 12,13"
+                  />
+                </div>
+              </div>
+              <textarea
+                v-model="row.title_or_summary"
+                class="input"
+                rows="2"
+                :disabled="!isSuperadmin"
+                placeholder="分项内容摘要（必填，例如：500kV高压输电走廊并行段固态去耦合器安装调试与锌带接地极施工）"
+              />
+            </div>
+            <button v-if="isSuperadmin" type="button" class="btn btn-secondary btn-sm" @click="addSubItemRow">
+              + 新增分项
+            </button>
+          </template>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" :disabled="subItemsModal.saving" @click="subItemsModal.open = false">
+            {{ isSuperadmin ? '取消' : '关闭' }}
+          </button>
+          <button v-if="isSuperadmin" type="button" class="btn btn-primary" :disabled="subItemsModal.loading || subItemsModal.saving" @click="handleSaveSubItems">
+            <span v-if="subItemsModal.saving" class="spinner" />
+            <span>{{ subItemsModal.saving ? '正在保存并同步向量…' : '保存分项' }}</span>
           </button>
         </div>
       </div>

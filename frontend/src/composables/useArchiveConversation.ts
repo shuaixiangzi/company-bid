@@ -34,6 +34,7 @@ const SILENT_CARD_ACTIONS = new Set<AssistantAction['action']>([
   'select_all_search',
   'clear_selection',
   'reorder_selection',
+  'rerun_search',
   'patch_template_mapping',
   'patch_draft',
   'reject_ocr',

@@ -3,6 +3,9 @@ import type {
   ArchiveExportTemplate,
   ArchiveEntityListResponse,
   ArchiveEntityPagesResponse,
+  ArchiveContractSubItem,
+  ContractSubItemInput,
+  PersonnelComplianceAlertsResponse,
   ArchiveIntakeAnalysis,
   ArchiveIntakeGroupInput,
   ArchiveIntakeReceipt,
@@ -275,6 +278,27 @@ export const api = {
   },
   entityDocumentPagePreviewUrl(entityId: string, documentId: string, pageNo: number, maxEdge = 1200): string {
     return `/company/entities/${encodeURIComponent(entityId)}/documents/${encodeURIComponent(documentId)}/pages/${pageNo}/preview?max_edge=${maxEdge}`;
+  },
+  replaceArchiveEntitySubItems(
+    entityId: string,
+    subItems: ContractSubItemInput[],
+  ): Promise<{ entity_id: string; revision: number; count: number; sub_items: ArchiveContractSubItem[] }> {
+    return request(`/company/entities/${encodeURIComponent(entityId)}/sub-items`, {
+      method: 'PUT',
+      body: JSON.stringify({ sub_items: subItems }),
+    });
+  },
+  getPersonnelComplianceAlerts(opts?: {
+    window_days?: number;
+    ss_stale_days?: number;
+    include_resigned?: boolean;
+  }): Promise<PersonnelComplianceAlertsResponse> {
+    const qs = new URLSearchParams();
+    if (opts?.window_days) qs.set('window_days', String(opts.window_days));
+    if (opts?.ss_stale_days) qs.set('ss_stale_days', String(opts.ss_stale_days));
+    if (opts?.include_resigned) qs.set('include_resigned', '1');
+    const q = qs.toString();
+    return request<PersonnelComplianceAlertsResponse>(`/company/personnel/compliance-alerts${q ? `?${q}` : ''}`);
   },
   getMaterial(materialId: string): Promise<MaterialDetail> {
     return request<MaterialDetail>(`/company/materials/${materialId}`);
