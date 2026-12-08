@@ -100,7 +100,8 @@ def profile_setup(args, cwd):
         command: {command}
         args: {arguments}
         cwd: {cwd}
-        env: !!js Object.assign({environment}, Object.fromEntries({dynamic_env}.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]])))
+        env: !!js |-
+          Object.assign({environment}, Object.fromEntries({dynamic_env}.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]])))
         startupTimeoutMs: 80000
         toolCallTimeoutMs: 1200000
         failOnStartupError: true

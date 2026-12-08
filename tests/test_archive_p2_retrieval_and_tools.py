@@ -1129,3 +1129,42 @@ def test_lazy_local_embedder_fallback_and_accurate_scope_counts(actors, monkeypa
     finally:
         ret_mod.reset_hybrid_runtimes()
 
+
+def test_harness_run_sdk_overlay_yaml_parses_cleanly_with_colon_spaces(tmp_path):
+    """Regression guard: `!!js` env expression in run_sdk.profile_setup must use a YAML block scalar
+    so JSON colons (`"PYTHONPATH": ...`) never trigger YAMLException in dsh-app-boot.
+    """
+    import importlib.util
+    from types import SimpleNamespace
+    import yaml
+
+    spec = importlib.util.spec_from_file_location(
+        "dsh_run_sdk_under_test",
+        Path(__file__).resolve().parents[1] / "experiments" / "deepseek_harness" / "runner" / "run_sdk.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    args = SimpleNamespace(
+        mcp_namespace="bid",
+        mcp_command=r"F:\company-bid\.local\m2-venv\Scripts\python.exe",
+        mcp_arg=["-B", r"F:\company-bid\experiments\deepseek_harness\server.py", "--mode", "semi-finished"],
+        platform_budget="meter.json",
+        enable_mcp_ocr=False,
+        enable_claim_review=False,
+        key_file=None,
+    )
+    raw = mod.profile_setup(args, tmp_path).decode("utf-8")
+
+    class _PatchLoader(yaml.SafeLoader):
+        pass
+
+    _PatchLoader.add_constructor("tag:yaml.org,2002:js", lambda loader, node: {"__jsExpr": loader.construct_scalar(node)})
+    parsed = yaml.load(raw, Loader=_PatchLoader)
+    assert isinstance(parsed, list)
+    insert = next(row["insert"][0] for row in parsed if isinstance(row, dict) and "insert" in row)
+    expr = insert["config"]["env"]["__jsExpr"]
+    assert "PYTHONPATH" in expr and "COMPANY_BID_EMBEDDING_PROVIDER" in expr
+    assert "sk-" not in raw
+
+
