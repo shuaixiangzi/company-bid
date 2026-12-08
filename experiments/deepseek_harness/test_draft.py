@@ -925,3 +925,47 @@ def test_same_chapter_key_anchor_dedup_review_index_toc_and_orphan_heading(tmp_p
             ("c1", [{"type": "heading", "text": "一", "anchor": "shared"}]),
             ("c2", [{"type": "heading", "text": "二", "anchor": "shared"}]),
         ], dup_out, "测试")
+
+
+def test_degraded_issues_chapter_sanitizes_ref_examples_and_avoids_key_collision(tmp_path):
+    tiers = {
+        "soft_high_risk": [
+            {
+                "rule": "missing_official_form",
+                "key": "ch5",
+                "location": "tender:page:18",
+                "issue": "原表未回填，示例 [[page:anchor]]",
+                "action": "请用 [[link:anchor|子节名]] 与 [[page:anchor]] 对照核验",
+            }
+        ],
+        "soft_warning": [
+            {
+                "rule": "missing_evaluation_index_table",
+                "key": "toc",
+                "location": "tender:page:36",
+                "issue": "招标原件物理页 36、37的详细评审项目缺少有效的本稿导航：业绩要求。",
+                "action": "逐项用 [[link:anchor|子节名]] 与 [[page:anchor]] 指向本稿实际位置，不得代算得分。",
+            }
+        ],
+    }
+    ch = draft._degraded_issues_chapter(tiers, existing_keys=["guardrail_unresolved", "issues_p0"])
+    assert ch[0] == "guardrail_unresolved_2"
+    out = tmp_path / "degraded-issues.docx"
+    draft._render(
+        "issues",
+        [ch, ("guardrail_unresolved", [{"type": "p", "text": "已有说明"}])],
+        out,
+        "测试项目",
+        names=draft.SEMI_FINISHED_NAMES,
+    )
+    doc = Document(out)
+    all_text = "\n".join(
+        cell.text
+        for table in doc.tables
+        for row in table.rows
+        for cell in row.cells
+    )
+    assert "[[link:" not in all_text and "[[page:" not in all_text
+    assert "[link:anchor|子节名]" in all_text and "[page:anchor]" in all_text
+    assert not doc.element.body.xpath(".//w:hyperlink")
+    assert not any("PAGEREF" in instr for instr in draft._field_instructions(doc.element.body))

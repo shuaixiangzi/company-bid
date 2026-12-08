@@ -2042,7 +2042,15 @@ class GuardrailRejected(ValueError):
                          + _encode(brief))
 
 
-def _degraded_issues_chapter(tiers):
+def _sanitize_degraded_text(text):
+    """Neutralize [[page:...]] / [[link:...|...]] examples inside guardrail diagnostic messages
+    so fallback rendering of `issues.docx` never turns doc examples into live Word PAGEREF/hyperlinks.
+    """
+    raw = str(text or "")
+    return REF.sub(lambda m: f"[{m.group(0)[2:-2]}]", raw)
+
+
+def _degraded_issues_chapter(tiers, existing_keys=()):
     blocks = [{"type": "heading", "level": 1, "text": "发稿检查未自动消解项（需人工复核）"}]
     high = tiers["soft_high_risk"]
     warn = tiers["soft_warning"]
@@ -2053,9 +2061,9 @@ def _degraded_issues_chapter(tiers):
         })
         rows = [["序号", "级别", "规则", "章节/位置", "问题说明", "建议处理"]]
         for idx, item in enumerate(high, 1):
-            loc = f"{item.get('key') or ''} ({item.get('location') or ''})".strip()
-            rows.append([str(idx), "P0 高危", str(item.get("rule") or ""), loc,
-                         str(item.get("issue") or ""), str(item.get("action") or "")])
+            loc = _sanitize_degraded_text(f"{item.get('key') or ''} ({item.get('location') or ''})".strip())
+            rows.append([str(idx), "P0 高危", _sanitize_degraded_text(item.get("rule")), loc,
+                         _sanitize_degraded_text(item.get("issue")), _sanitize_degraded_text(item.get("action"))])
         blocks.append({"type": "table", "rows": rows, "header_rows": 1})
     if warn:
         blocks.append({
@@ -2064,11 +2072,17 @@ def _degraded_issues_chapter(tiers):
         })
         rows = [["序号", "级别", "规则", "章节/位置", "问题说明", "建议处理"]]
         for idx, item in enumerate(warn, 1):
-            loc = f"{item.get('key') or ''} ({item.get('location') or ''})".strip()
-            rows.append([str(idx), "软性提示", str(item.get("rule") or ""), loc,
-                         str(item.get("issue") or ""), str(item.get("action") or "")])
+            loc = _sanitize_degraded_text(f"{item.get('key') or ''} ({item.get('location') or ''})".strip())
+            rows.append([str(idx), "软性提示", _sanitize_degraded_text(item.get("rule")), loc,
+                         _sanitize_degraded_text(item.get("issue")), _sanitize_degraded_text(item.get("action"))])
         blocks.append({"type": "table", "rows": rows, "header_rows": 1})
-    return ("guardrail_unresolved", blocks)
+    taken = set(existing_keys)
+    key = "guardrail_unresolved"
+    suffix = 2
+    while key in taken:
+        key = f"guardrail_unresolved_{suffix}"
+        suffix += 1
+    return (key, blocks)
 
 
 def _unresolved_summary(tiers):
@@ -2129,7 +2143,7 @@ def _publish(db, args, *, allow_degraded=False):
                 unresolved = _unresolved_summary(tiers)
                 render_docs = {
                     **docs,
-                    "issues": [_degraded_issues_chapter(tiers), *docs["issues"]],
+                    "issues": [_degraded_issues_chapter(tiers, existing_keys=(k for k, _ in docs["issues"])), *docs["issues"]],
                 }
             if not dest.exists():
                 stage.mkdir()
