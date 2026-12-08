@@ -1880,8 +1880,15 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                         continue
                     preliminary = row_scope == _PRELIMINARY_SCOPE
                     if row_scope not in sources and not preliminary:
-                        matches = scopes_by_item.get(item_name, [])
-                        row_scope = matches[0] if len(matches) == 1 else None
+                        if row_scope in {"商务", "技术", "价格"} and title_scope in sources and title_scope != _PRELIMINARY_SCOPE:
+                            row_scope = title_scope
+                        else:
+                            matches = scopes_by_item.get(item_name, [])
+                            if row_scope in {"商务", "技术", "价格"}:
+                                non_prelim = [s for s in matches if s != _PRELIMINARY_SCOPE]
+                                row_scope = non_prelim[0] if len(non_prelim) == 1 else (matches[0] if len(matches) == 1 else None)
+                            else:
+                                row_scope = matches[0] if len(matches) == 1 else None
                     col = len(row) - 1 if preliminary or row_scope == _PRELIMINARY_SCOPE else position
                     text = row[col] if col < len(row) else ""
                     if problem := _evaluation_row_problem(text, key, index, anchors, toc_anchors, parents, numbered):

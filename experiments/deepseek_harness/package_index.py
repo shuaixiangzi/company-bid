@@ -56,6 +56,42 @@ def _norm(text: str | None) -> str:
     return unicodedata.normalize("NFKC", text or "").strip()
 
 
+_CP_CERT_FAMILY = frozenset({"cp1", "cp2", "cp3", "cp4"})
+_TITLE_CERT_FAMILY = frozenset({
+    "初级", "中级", "高级", "正高",
+    "助理工程师", "工程师", "高级工程师", "正高级工程师",
+})
+
+
+def cert_keywords_match(haystack: str, req_certs: list[str] | tuple[str, ...]) -> bool:
+    """Match personnel certificate keywords with family-aware OR for mutually exclusive tiers.
+
+    Mutually exclusive CP grades (CP1..CP4) or title tiers (初级/中级/高级/正高) passed together
+    in `cert_keywords` (e.g. `['CP2', 'CP3', 'CP4']`) match if ANY tier in that family is present,
+    while distinct certificate requirements (e.g. `['CP3', '安全']` or `['建造师', '安全']`) still
+    require ALL families/keywords to match.
+    """
+    hay = _norm(haystack).casefold()
+    cp_reqs: list[str] = []
+    title_reqs: list[str] = []
+    other_reqs: list[str] = []
+    for raw in req_certs:
+        tok = _norm(raw).casefold()
+        if not tok:
+            continue
+        if tok in _CP_CERT_FAMILY:
+            cp_reqs.append(tok)
+        elif tok in _TITLE_CERT_FAMILY:
+            title_reqs.append(tok)
+        else:
+            other_reqs.append(tok)
+    if cp_reqs and not any(re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", hay) for k in cp_reqs):
+        return False
+    if title_reqs and not any(k in hay for k in title_reqs):
+        return False
+    return all(k in hay for k in other_reqs)
+
+
 def _one_value(values):
     distinct = set(values)
     return next(iter(distinct)) if len(distinct) == 1 else None
@@ -736,6 +772,10 @@ class PackageIndex:
                     perf_roles[k] += 1
         pers_with_ss = sum(1 for p in self.personnel if p["has_recent_social_security"])
         pers_with_labor = sum(1 for p in self.personnel if p["has_labor_contract"])
+        avail_pers = [
+            p for p in self.personnel
+            if p.get("employment_status") != "resigned" and p.get("dispatch_status") == "available"
+        ]
         cat_order = {"business_license": 0, "qualification_certificate": 1, "financial_audit": 2, "other": 3}
         core_cards = sorted(
             (c for c in self.others if c["category"] in cat_order),
@@ -743,21 +783,32 @@ class PackageIndex:
         )
         core_credentials = []
         for card in core_cards[:40]:
+            all_eids = card["evidence_ids"]
+            preview_eids = all_eids[:12]
             item = {
                 "group_id": card["group_id"],
                 "category": card["category"],
                 "title": card["title"],
                 "page_count": card["page_count"],
-                "evidence_ids": card["evidence_ids"][:4],
+                "evidence_ids": preview_eids,
             }
+            if len(all_eids) > len(preview_eids):
+                item["evidence_ids_truncated"] = True
+                item["evidence_ids_note"] = (
+                    f"套包库内实际共 {card['page_count']} 张影像，此处仅预览前 {len(preview_eids)} 个 ID；"
+                    "正文用 group_id 挂载时会自动附入全套，查其余页请调 bid_company_group。"
+                )
             if card.get("level"):
                 item["level"] = card["level"]
             if card.get("valid_until"):
                 item["valid_until"] = card["valid_until"]
             core_credentials.append(item)
         scope_note = (
-            f"当前已入库档案收录 {len(self.performances)} 份业绩和 {len(self.personnel)} 名人员，"
-            f"另有 {len(core_cards)} 项营业执照、资质/体系认证及财务审计（已列于 core_credentials，宣称任一证照“库内未见”前须先核对此清单）。"
+            f"当前已入库档案收录 {len(self.performances)} 份业绩和 {len(self.personnel)} 名人员"
+            f"（其中可拟派 {len(avail_pers)} 名，含高级/正高职称 "
+            f"{sum(1 for p in avail_pers if p.get('highest_title') in {'高级', '正高'})} 名），"
+            f"另有 {len(core_cards)} 项营业执照、资质/体系认证及财务审计（已列于 core_credentials，"
+            "各套包实际总页数以 page_count 为准，宣称任一证照“库内未见”或“缺页”前须核对此清单及 bid_company_group）。"
             "请按本标条件筛选并核对原件，在《待办与风险清单》写明未命中的条件及所缺材料。"
         )
         return {
@@ -776,6 +827,12 @@ class PackageIndex:
             },
             "personnel": {
                 "total": len(self.personnel),
+                "available_total": len(avail_pers),
+                "available_senior_title": sum(1 for p in avail_pers if p.get("highest_title") in {"高级", "正高"}),
+                "available_intermediate_title": sum(1 for p in avail_pers if p.get("highest_title") == "中级"),
+                "available_with_labor_and_ss": sum(
+                    1 for p in avail_pers if p["has_labor_contract"] and p["has_recent_social_security"]
+                ),
                 "with_recent_social_security": pers_with_ss,
                 "with_labor_contract": pers_with_labor,
             },
@@ -910,7 +967,7 @@ class PackageIndex:
                 return False, {}
             if req_certs:
                 certs = " ".join(chain(card["certificates"] or [], (card["cp_level"] or "", card["highest_title"] or "")))
-                if not all(key in certs.casefold() for key in req_certs):
+                if not cert_keywords_match(certs, req_certs):
                     return False, {}
             states = {}
             if title_floor:

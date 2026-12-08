@@ -1056,6 +1056,22 @@ def test_lazy_local_embedder_fallback_and_accurate_scope_counts(actors, monkeypa
         assert tool_hit["relevant_total"] == 1
         assert tool_hit["scope_total"] == 10
 
+        # 0b) Harness light archive search in hybrid mode MUST ALSO skip eager local bge-small load!
+        with db._transaction() as conn:
+            cur_rev = int(conn.execute("SELECT COALESCE(max(from_rev), 0) AS r FROM archive_entities").fetchone()["r"])
+        light_cb = ret_mod.build_harness_light_archive_search(
+            "", store_root / "store", library=library
+        )
+        light_hit = light_cb(
+            category="performance_contract",
+            revision=cur_rev,
+            query="固态去耦合器 交流排流",
+            limit=5,
+        )
+        assert local_load_calls["count"] == 0
+        assert light_hit["retrieval_mode"] == "online_rerank"
+        assert light_hit["items"] and "固态去耦合器" in light_hit["items"][0]["title"]
+
         # 1) Online positive search: local_embedder MUST NOT be loaded!
         hit = ret_mod.search_entities_with_runtime(
             library,
@@ -1166,5 +1182,17 @@ def test_harness_run_sdk_overlay_yaml_parses_cleanly_with_colon_spaces(tmp_path)
     expr = insert["config"]["env"]["__jsExpr"]
     assert "PYTHONPATH" in expr and "COMPANY_BID_EMBEDDING_PROVIDER" in expr
     assert "sk-" not in raw
+
+
+def test_archive_retrieval_cert_keywords_family_or_and_and():
+    from company_bid.platform import archive_retrieval as ret_mod
+
+    assert ret_mod._cert_keywords_match("AMPP CP2 阴极保护技术员", ["CP2", "CP3", "CP4"])
+    assert ret_mod._cert_keywords_match("AMPP CP4 阴极保护专家证", ["CP2", "CP3", "CP4"])
+    assert not ret_mod._cert_keywords_match("特种设备无损检测UT-II", ["CP2", "CP3", "CP4"])
+    assert ret_mod._cert_keywords_match("高级工程师 AMPP CP3 安全生产考核合格证", ["CP2", "CP3", "安全"])
+    assert not ret_mod._cert_keywords_match("高级工程师 AMPP CP3", ["CP2", "CP3", "安全"])
+    assert ret_mod._cert_keywords_match("山东省高级职称证书 二级建造师", ["中级", "高级", "建造师"])
+    assert not ret_mod._cert_keywords_match("山东省高级职称证书", ["中级", "高级", "建造师"])
 
 

@@ -1565,6 +1565,7 @@ def test_server_second_passed_publish_preserves_receipt_sha256_binding(tmp_path,
     fake_out = type("_Out", (), {"buffer": out_buf})()
     monkeypatch.setattr(server.sys, "stdin", fake_in)
     monkeypatch.setattr(server.sys, "stdout", fake_out)
+    monkeypatch.setenv("DSH_BID_PUBLISH_MODE", "legacy")
 
     server.run(manifest, out_dir, mode="semi-finished")
 
@@ -1582,3 +1583,86 @@ def test_server_second_passed_publish_preserves_receipt_sha256_binding(tmp_path,
     assert "wire_result_sha256" not in events[0]
     assert events[1]["result_sha256"] == expected_2
     assert events[1]["wire_result_sha256"] != expected_2
+
+
+def test_detailed_table_with_sub_banners_preserves_scope_for_same_named_preliminary_item():
+    # Regression for Nanchang run: '业绩要求' appears in both 初步评审 and 详细评审;
+    # a '（二）商务部分' banner inside '表2 详细评审表' must NOT drop '业绩要求' when
+    # sources only splits into {'初步评审', '详细评审'}.
+    sources = {
+        "初步评审": {"items": {"业绩要求": "业绩要求", "营业执照": "营业执照"}, "sources": {}},
+        "详细评审": {"items": {"业绩要求": "业绩要求", "响应人信誉": "响应人信誉"}, "sources": {}},
+    }
+    docs = {
+        "bid": [
+            ("index", [
+                {"type": "heading", "level": 1, "text": "评审索引"},
+                {"type": "heading", "level": 2, "text": "表1 初步评审表"},
+                {"type": "table", "rows": [
+                    ["序号", "评审项目", "评审标准", "标准分", "本稿对应位置与页码"],
+                    ["1", "营业执照", "有效营业执照", "—", "见 [[link:ch6_qual|6.1 营业执照]]（第 [[page:ch6_qual]] 页）"],
+                    ["2", "业绩要求", "至少1项", "—", "见 [[link:ch6_perf|6.3 业绩]]（第 [[page:ch6_perf]] 页）"],
+                ]},
+                {"type": "heading", "level": 2, "text": "表2 详细评审表（价格、商务、技术分节）"},
+                {"type": "table", "rows": [
+                    ["序号", "评审项目", "评审标准", "标准分", "本稿对应位置与页码"],
+                    ["（二）商务部分（权重30%）", "", "", "", ""],
+                    ["1", "业绩要求", "另行提供≥200万得20分", "60", "见 [[link:ch6_perf|6.3 业绩]]（第 [[page:ch6_perf]] 页）"],
+                    ["2", "响应人信誉", "无行政处罚", "5", "见 [[link:ch6_credit|6.7 信誉]]（第 [[page:ch6_credit]] 页）"],
+                ]},
+            ]),
+            ("ch6_qual", [{"type": "heading", "level": 2, "text": "6.1 营业执照"}]),
+            ("ch6_perf", [{"type": "heading", "level": 2, "text": "6.3 业绩"}]),
+            ("ch6_credit", [{"type": "heading", "level": 2, "text": "6.7 信誉"}]),
+        ]
+    }
+    findings = []
+    linked = guardrail._evaluation_navigation(docs, None, sources, findings)
+    assert findings == []
+    assert ("初步评审", "业绩要求") in linked
+    assert ("详细评审", "业绩要求") in linked
+    assert ("详细评审", "响应人信誉") in linked
+
+
+def test_cert_keywords_family_or_and_summary_audit_pages_and_personnel_counts():
+    import package_index
+
+    assert package_index.cert_keywords_match("AMPP NACE CP2 阴极保护技术证书", ["CP2", "CP3", "CP4"])
+    assert not package_index.cert_keywords_match("AMPP NACE CP1 阴极保护测试员", ["CP2", "CP3", "CP4"])
+    assert package_index.cert_keywords_match("高级工程师 AMPP CP3 安全生产考核合格证", ["CP2", "CP3", "安全"])
+    assert not package_index.cert_keywords_match("高级工程师 AMPP CP3", ["CP2", "CP3", "安全"])
+    assert package_index.cert_keywords_match("山东省中级职称证书", ["中级", "高级"])
+
+    # 8-page audit report must expose all 8 evidence_ids (no silent [:4] truncation);
+    # 15-page audit report slices to 12 and marks evidence_ids_truncated=True.
+    groups = {
+        "G-aud8": {"group_id": "G-aud8", "category": "financial_audit", "title": "2024审计", "evidence_ids": [f"E8-{i}" for i in range(8)]},
+        "G-aud15": {"group_id": "G-aud15", "category": "financial_audit", "title": "2025审计", "evidence_ids": [f"E15-{i}" for i in range(15)]},
+        "G-p1": {"group_id": "G-p1", "category": "personnel_social_security", "title": "高工甲 · 人员资质", "evidence_ids": ["EP1"]},
+        "G-p2": {"group_id": "G-p2", "category": "personnel_social_security", "title": "中工乙 · 人员资质", "evidence_ids": ["EP2"]},
+    }
+    evidence = {
+        **{f"E8-{i}": {"evidence_id": f"E8-{i}", "group_id": "G-aud8", "category": "financial_audit", "title": "审计", "description": ""} for i in range(8)},
+        **{f"E15-{i}": {"evidence_id": f"E15-{i}", "group_id": "G-aud15", "category": "financial_audit", "title": "审计", "description": ""} for i in range(15)},
+        "EP1": {"evidence_id": "EP1", "group_id": "G-p1", "category": "personnel_social_security", "title": "高工甲",
+                "description": "人员姓名：高工甲 | 证书名称：AMPP CP3 阴极保护技术证书 | 资质/职称等级：高级职称 | 页面/文件角色：劳动合同、社保证明",
+                "structured_facts": {"employment_status": "active", "dispatch_status": "available"}},
+        "EP2": {"evidence_id": "EP2", "group_id": "G-p2", "category": "personnel_social_security", "title": "中工乙",
+                "description": "人员姓名：中工乙 | 证书名称：AMPP CP2 阴极保护技术证书 | 资质/职称等级：中级职称",
+                "structured_facts": {"employment_status": "active", "dispatch_status": "available"}},
+    }
+    idx = package_index.PackageIndex(groups, evidence)
+    summary = idx.summary()
+    creds = {c["group_id"]: c for c in summary["core_credentials"]}
+    assert creds["G-aud8"]["page_count"] == 8 and len(creds["G-aud8"]["evidence_ids"]) == 8
+    assert "evidence_ids_truncated" not in creds["G-aud8"]
+    assert creds["G-aud15"]["page_count"] == 15 and len(creds["G-aud15"]["evidence_ids"]) == 12
+    assert creds["G-aud15"]["evidence_ids_truncated"] is True
+    assert summary["personnel"]["available_total"] == 2
+    assert summary["personnel"]["available_senior_title"] == 1
+    assert summary["personnel"]["available_intermediate_title"] == 1
+    assert summary["personnel"]["available_with_labor_and_ss"] == 1
+
+    # search_personnel with tiered CP cert_keywords returns both CP2 and CP3 holders
+    res = idx.search_personnel(cert_keywords=["CP2", "CP3", "CP4"])
+    assert {it["group_id"] for it in res["items"]} == {"G-p1", "G-p2"}

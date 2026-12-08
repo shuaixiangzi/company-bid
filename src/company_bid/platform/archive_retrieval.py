@@ -1576,6 +1576,36 @@ def _synthesize_harness_card(item: dict, *, fallback_card: dict | None = None) -
     return projected
 
 
+_CP_CERT_FAMILY = frozenset({"cp1", "cp2", "cp3", "cp4"})
+_TITLE_CERT_FAMILY = frozenset({
+    "初级", "中级", "高级", "正高",
+    "助理工程师", "工程师", "高级工程师", "正高级工程师",
+})
+
+
+def _cert_keywords_match(haystack: str, req_certs: Sequence[str]) -> bool:
+    """Match personnel certificate keywords with family-aware OR for mutually exclusive tiers."""
+    hay = _norm(haystack).casefold()
+    cp_reqs: list[str] = []
+    title_reqs: list[str] = []
+    other_reqs: list[str] = []
+    for raw in req_certs:
+        tok = _norm(raw).casefold()
+        if not tok:
+            continue
+        if tok in _CP_CERT_FAMILY:
+            cp_reqs.append(tok)
+        elif tok in _TITLE_CERT_FAMILY:
+            title_reqs.append(tok)
+        else:
+            other_reqs.append(tok)
+    if cp_reqs and not any(re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", hay) for k in cp_reqs):
+        return False
+    if title_reqs and not any(k in hay for k in title_reqs):
+        return False
+    return all(k in hay for k in other_reqs)
+
+
 def build_harness_light_archive_search(
     dsn: str,
     store_root: str | Path,
@@ -1678,17 +1708,29 @@ def build_harness_light_archive_search(
 
         with lib.db._transaction() as conn:
             ds_client = rt.dashscope_client() if mode in {"hybrid", "dashscope"} else None
-            local_emb = get_embedding_backend()
+            use_online = ds_client is not None and ds_client.configured
             ds_cache = (
                 rt.vector_cache(conn, ds_client.model_id, ds_client.dimensions)
-                if (ds_client is not None and ds_client.configured)
+                if use_online
                 else None
             )
-            loc_cache = (
-                rt.vector_cache(conn, local_emb.model_id, local_emb.dimensions)
-                if local_emb is not None
-                else None
-            )
+
+            def _load_local_fallback():
+                emb = get_embedding_backend()
+                if emb is None:
+                    return None, None
+                return emb, rt.vector_cache(conn, emb.model_id, emb.dimensions)
+
+            if use_online and ds_cache is not None and ds_cache.active_count > 0:
+                # Lazily load local bge-small ONLY if online DashScope fails/degrades,
+                # avoiding ~8-12s PyTorch cold start in fresh bid-generation MCP subprocesses.
+                local_emb = None
+                loc_cache = None
+                fallback_loader = _load_local_fallback
+            else:
+                local_emb, loc_cache = _load_local_fallback()
+                fallback_loader = None
+
             raw = search_archive_entities(
                 conn,
                 query=query,
@@ -1712,6 +1754,7 @@ def build_harness_light_archive_search(
                 dashscope_cache=ds_cache,
                 local_embedder=local_emb,
                 local_cache=loc_cache,
+                local_fallback_loader=fallback_loader,
             )
             if category == "personnel_social_security" and not include_resigned:
                 tot_row = conn.execute(
@@ -1753,21 +1796,29 @@ def build_harness_light_archive_search(
                              str(card.get("summary") or "")]
                         )
                     ).casefold()
-                    if not all(k in hay for k in req_certs):
+                    if not _cert_keywords_match(hay, req_certs):
                         excluded += 1
                         continue
             projected_all.append(card)
 
-        if category == "personnel_social_security" and dispatch_filter == "prefer_available" and not _norm(query):
+        if category == "personnel_social_security" and dispatch_filter == "prefer_available":
             d_rank = {"available": 0, "unknown": 1, "assigned": 2, "restricted": 2}
-            projected_all.sort(
-                key=lambda c: (
-                    c["match_tier"] != "confirmed",
-                    d_rank.get(str(c.get("dispatch_status") or "unknown"), 1),
-                    -len(c.get("pm_performance_groups") or ()),
-                    str(c.get("group_id") or ""),
+            if not _norm(query):
+                projected_all.sort(
+                    key=lambda c: (
+                        c["match_tier"] != "confirmed",
+                        d_rank.get(str(c.get("dispatch_status") or "unknown"), 1),
+                        -len(c.get("pm_performance_groups") or ()),
+                        str(c.get("group_id") or ""),
+                    )
                 )
-            )
+            else:
+                projected_all.sort(
+                    key=lambda c: (
+                        c["match_tier"] != "confirmed",
+                        d_rank.get(str(c.get("dispatch_status") or "unknown"), 1),
+                    )
+                )
 
         total = len(projected_all)
         needs_ver = sum(1 for c in projected_all if c["match_tier"] == "needs_verification")
