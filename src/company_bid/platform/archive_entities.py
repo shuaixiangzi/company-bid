@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -448,7 +449,7 @@ def record_verified_page_ocr(
     *,
     image_sha256: str,
     mode: str,
-    engine_fingerprint: str,
+    engine_fingerprint: str | dict,
     call_id: str,
     request_sha256: str | None,
     response_sha256: str | None,
@@ -456,6 +457,10 @@ def record_verified_page_ocr(
     cleaned_text: str,
 ) -> None:
     """Persist an authenticated OCR transcript once so index sync never re-reads PNGs/SQLite."""
+    if isinstance(engine_fingerprint, (dict, list)):
+        fp_str = json.dumps(engine_fingerprint, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    else:
+        fp_str = str(engine_fingerprint or "unknown")
     connection.execute(
         """INSERT INTO archive_page_ocr
            (image_sha256, mode, engine_fingerprint, call_id, request_sha256, response_sha256,
@@ -473,7 +478,7 @@ def record_verified_page_ocr(
                verified_at = clock_timestamp()
            WHERE archive_page_ocr.text_sha256 <> EXCLUDED.text_sha256
               OR (archive_page_ocr.mode <> 'deepseek' AND EXCLUDED.mode = 'deepseek')""",
-        (image_sha256, mode, engine_fingerprint, call_id, request_sha256, response_sha256,
+        (image_sha256, mode, fp_str, str(call_id or "unknown"), request_sha256, response_sha256,
          text_sha256, cleaned_text, len(cleaned_text)),
     )
 
@@ -1115,11 +1120,17 @@ def backfill_archive_entities(connection, *, library=None, enqueue_outbox: bool 
             exists = connection.execute("SELECT 1 FROM archive_page_ocr WHERE image_sha256 = %s", (sha,)).fetchone()
             if exists:
                 continue
-            text = certified_archive_excerpt(library, row)
+            text = None
+            try:
+                from .archive_assistant_ocr import _hit, _image
+
+                img_bytes, w, h = _image(library._checked_path(row), sha)
+                text = _hit(library, img_bytes, sha, w, h, "deepseek")
+            except Exception:
+                text = certified_archive_excerpt(library, row)
             if text:
-                import json as _json
-                rec = _json.loads(receipt_path.read_bytes())
-                intent = _json.loads((_directory(library, sha, "deepseek") / "intent.json").read_bytes())
+                rec = json.loads(receipt_path.read_bytes())
+                intent = json.loads((_directory(library, sha, "deepseek") / "intent.json").read_bytes())
                 record_verified_page_ocr(
                     connection,
                     image_sha256=sha,

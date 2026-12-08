@@ -300,7 +300,7 @@ def test_p1_entities_scd2_light_snapshot_pdf_preview_and_pagination(actors, tmp_
             conn,
             image_sha256=p_ss1["sha256"],
             mode="deepseek",
-            engine_fingerprint="test-engine",
+            engine_fingerprint={"adapter": "deepseek-ocr", "version": 1},
             call_id="a" * 32,
             request_sha256="b" * 64,
             response_sha256="c" * 64,

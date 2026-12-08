@@ -186,7 +186,7 @@ def certified_archive_excerpt(library, material):
                     library,
                     image_sha256=image_sha,
                     mode=mode,
-                    engine_fingerprint=str(intent.get("engine") or "unknown"),
+                    engine_fingerprint=intent.get("engine") or "unknown",
                     call_id=str(rec.get("call_id") or "unknown"),
                     request_sha256=intent.get("request_sha256"),
                     response_sha256=(rec.get("raw_response") or {}).get("sha256"),
