@@ -525,7 +525,15 @@ def _matched_packages(packages, index, plan):
 
 def _match_result(package, plan, match=None):
     match = match or {}
-    reasons = ["与检索主题相关"] if plan.keywords else []
+    source = match.get("match_source")
+    if source == "exact_passthrough":
+        reasons = ["精确直通命中"]
+    elif source == "rerank":
+        reasons = [f"语义精排命中（相关度 {float(match.get('relevance') or 0.0):.2f}）"]
+    elif source == "vector_maxsim":
+        reasons = ["多粒度语义命中"]
+    else:
+        reasons = ["与检索主题相关"] if plan.keywords else []
     if match.get("match_tier") == "needs_verification":
         reasons.append("筛选条件待核对原件")
     else:
@@ -542,7 +550,8 @@ def _match_result(package, plan, match=None):
         "match_reason": "、".join(reasons) if reasons else "档案分类命中",
         "facts": package.facts, "page_roles": package.page_roles, "known_gaps": package.known_gaps,
         **{key: match[key] for key in ("match_tier", "unverified_conditions", "dispatch_warning", "match_source",
-                                      "lexical_score", "semantic_score", "relevance") if key in match},
+                                      "lexical_score", "semantic_score", "relevance", "matched_sub_item",
+                                      "confidence_tier") if key in match},
         "materials": [{"material_id": row["material_id"], "name": row["name"], "format": row["format"],
                        "page_role": _page_role_label(row),
                        "file_url": f"/company/materials/{row['material_id']}/file?version={row['version']}"}
@@ -735,10 +744,18 @@ def install_export_routes(app, library, current_user):
         else:
             plan = _offline_plan(body.query)
         packages, index = _catalog(library, actor["user_id"])
-        matches, stats = _matched_packages(packages, index, plan)
+        from .archive_retrieval import hybrid_search_for_plan
+
+        hybrid = hybrid_search_for_plan(library, actor["user_id"], packages, plan)
+        meta: dict = {}
+        if hybrid is not None:
+            matches, stats, meta = hybrid
+        else:
+            matches, stats = _matched_packages(packages, index, plan)
+            meta = {"retrieval_mode": "local_hybrid" if plan.keywords else "structured_filter"}
         limit = min(body.limit, plan.target_count or body.limit)
         return {"interpreted_plan": plan.model_dump(), "total_matched": len(matches),
-                **stats, "matches": [_match_result(package, plan, match) for package, match in matches[:limit]]}
+                **stats, **meta, "matches": [_match_result(package, plan, match) for package, match in matches[:limit]]}
 
     @router.post("/export/inspect-template")
     async def inspect_template(request: Request, actor: dict = Depends(current_user)):

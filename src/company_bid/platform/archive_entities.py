@@ -1519,18 +1519,39 @@ def drain_archive_index_outbox(connection, *, library=None, limit: int = 100, em
             if matched_cat is None:
                 targets.append((None, None, None))
     outbox_ids = [item["outbox_id"] for item in claimed]
+    claimed_eids = [item["entity_id"] for item in claimed]
     try:
         res = sync_scoped_archive_embeddings(
             connection, targets, library=library, embedder=embedder, mark_outbox_done=False
         )
+        hv_ok = True
+        hv_encoded = 0
+        if library is not None and embedder is None:
+            from .archive_retrieval import sync_hybrid_multi_vectors_best_effort
+
+            hv = sync_hybrid_multi_vectors_best_effort(connection, library, claimed_eids)
+            hv_ok = bool(hv.get("dashscope_ok", True))
+            hv_encoded = int(hv.get("dashscope_encoded", 0))
+        if hv_ok:
+            connection.execute(
+                "UPDATE archive_index_outbox SET status = 'done', processed_at = clock_timestamp(), last_error = NULL WHERE outbox_id = ANY(%s)",
+                (outbox_ids,),
+            )
+            return {
+                "claimed": len(claimed),
+                "done": len(claimed),
+                "failed": 0,
+                "encoded": int(res.get("encoded", 0)) + hv_encoded,
+                "removed": int(res.get("removed", 0)),
+            }
         connection.execute(
-            "UPDATE archive_index_outbox SET status = 'done', processed_at = clock_timestamp(), last_error = NULL WHERE outbox_id = ANY(%s)",
+            "UPDATE archive_index_outbox SET status = 'failed', last_error = 'DASHSCOPE_DEFERRED' WHERE outbox_id = ANY(%s)",
             (outbox_ids,),
         )
         return {
             "claimed": len(claimed),
-            "done": len(claimed),
-            "failed": 0,
+            "done": 0,
+            "failed": len(claimed),
             "encoded": int(res.get("encoded", 0)),
             "removed": int(res.get("removed", 0)),
         }

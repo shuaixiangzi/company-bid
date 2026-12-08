@@ -230,20 +230,27 @@ def commit_session(library, actor_id, session_id, body, *, chat_thread_id=None, 
         result["groups"] = list(group_summaries.values())
         from .archive_entities import async_index_enabled, sync_entity_from_materials
         from .archive_index import sync_scoped_archive_embeddings
+        from .archive_retrieval import sync_hybrid_multi_vectors_best_effort
 
         touched_targets = sorted({(group.category, key, None) for group, key, _ in prepared})
+        touched_eids = []
         for cat, gkey, mid in touched_targets:
-            sync_entity_from_materials(
+            eid = sync_entity_from_materials(
                 connection, category=cat, group_key=gkey, material_id=mid,
                 actor_id=actor_id, store=library.store, reason="assistant_intake_commit", enqueue_outbox=True,
             )
+            if eid:
+                touched_eids.append(eid)
         fresh_active = active_material_rows(connection)
         archive_groups, evidence = archive_documents(fresh_active)
         bindings = package_hashes(archive_groups, evidence)
         if reviewed_pages:
             _update_overrides(connection, actor_id, _card_reviews(bindings, reviewed_pages, fresh_active), bindings)
         if not async_index_enabled():
-            sync_scoped_archive_embeddings(connection, touched_targets, library=library, mark_outbox_done=True)
+            hv = sync_hybrid_multi_vectors_best_effort(connection, library, touched_eids)
+            sync_scoped_archive_embeddings(
+                connection, touched_targets, library=library, mark_outbox_done=bool(hv.get("dashscope_ok", True))
+            )
         result["archive_summary"] = package_index(archive_groups, evidence, archive_overrides(connection, bindings)).summary()
         connection.execute("INSERT INTO company_assistant_intake_commits (session_id, actor_id, receipt) VALUES (%s,%s,%s)",
                            (session_id, actor_id, Jsonb(result)))

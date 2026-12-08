@@ -16,9 +16,12 @@ from collections.abc import Sequence
 from decimal import Decimal
 import hashlib
 import logging
+from pathlib import Path
 import re
+from threading import RLock
 import time
 import unicodedata
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -409,6 +412,7 @@ def search_archive_entities(
     query: str = "",
     revision: int | None = None,
     category: str | None = None,
+    categories: Sequence[str] | None = None,
     sub_type: str | None = None,
     status: str = "active",
     year_from: int | None = None,
@@ -461,9 +465,15 @@ def search_archive_entities(
     if status:
         where.append("status = %s")
         params.append(status)
-    if category:
+    cat_list = [c for c in (categories or ()) if c]
+    if category and not cat_list:
+        cat_list = [category]
+    if len(cat_list) == 1:
         where.append("category = %s")
-        params.append(category)
+        params.append(cat_list[0])
+    elif len(cat_list) > 1:
+        where.append("category = ANY(%s)")
+        params.append(cat_list)
     elif not include_technical_reference:
         where.append("category <> 'technical_reference'")
     if sub_type:
@@ -592,14 +602,15 @@ def search_archive_entities(
     # Also pg_trgm similarity recall when exact ILIKE returned fewer than lexical_top_k
     if len(lexical_order) < lexical_top_k and len(q) >= 3 and not _CODE_PATTERN.match(q):
         try:
-            sim_rows = connection.execute(
-                f"""SELECT {base_cols}, similarity(search_text, %s) AS sim_score
-                      FROM archive_entities
-                     WHERE {where_sql} AND search_text %% %s
-                     ORDER BY sim_score DESC
-                     LIMIT %s""",
-                (q, *params, q, lexical_top_k),
-            ).fetchall()
+            with connection.transaction():
+                sim_rows = connection.execute(
+                    f"""SELECT {base_cols}, similarity(search_text, %s) AS sim_score
+                          FROM archive_entities
+                         WHERE {where_sql} AND search_text %% %s
+                         ORDER BY sim_score DESC
+                         LIMIT %s""",
+                    (q, *params, q, lexical_top_k),
+                ).fetchall()
             for r in sim_rows:
                 eid = r["entity_id"]
                 candidates_by_eid.setdefault(eid, dict(r))
@@ -615,7 +626,7 @@ def search_archive_entities(
     used_dashscope = False
 
     # Pre-compute allowed entity set only if strict L1 filters narrow scope; otherwise search full matrix & filter after!
-    has_l1_filter = any(x is not None for x in (category, sub_type, year_from, year_to, amount_min, amount_max, discipline_tag, employment_status, dispatch_status)) or revision is not None
+    has_l1_filter = bool(cat_list) or any(x is not None for x in (sub_type, year_from, year_to, amount_min, amount_max, discipline_tag, employment_status, dispatch_status)) or revision is not None
     allowed_ids: set[str] | None = None
     if has_l1_filter:
         allowed_rows = connection.execute(
@@ -1082,3 +1093,350 @@ def read_archive_page_text(
         "has_more": has_more,
         "next_offset": (offset + len(sliced)) if has_more else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# Per-Library Hybrid Runtime Cache & Write/Search Bridges
+# ---------------------------------------------------------------------------
+
+_RUNTIME_LOCK = RLock()
+_RUNTIMES: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _create_dashscope_client() -> DashScopeRetrievalClient:
+    """Factory seam so tests can inject a mocked DashScopeRetrievalClient."""
+    return DashScopeRetrievalClient()
+
+
+class HybridRetrievalRuntime:
+    """Manages persistent HTTP Keep-Alive DashScope client & warm mmap/RAM vector caches per Library."""
+
+    def __init__(self, library):
+        self.library = library
+        self._lock = RLock()
+        store = getattr(library, "store", None)
+        self.cache_dir: Path | None = (Path(store.root) / "vector-cache") if store is not None else None
+        self._ds_client: DashScopeRetrievalClient | None = None
+        self._caches: dict[str, tuple[tuple, ContiguousVectorCache]] = {}
+
+    def dashscope_client(self) -> DashScopeRetrievalClient:
+        with self._lock:
+            if self._ds_client is None:
+                self._ds_client = _create_dashscope_client()
+            return self._ds_client
+
+    def close(self) -> None:
+        with self._lock:
+            if self._ds_client is not None:
+                self._ds_client.close()
+                self._ds_client = None
+            self._caches.clear()
+
+    @staticmethod
+    def _vector_stamp(connection, model_id: str) -> tuple:
+        row = connection.execute(
+            """SELECT count(*) AS n, max(updated_at) AS ts
+                 FROM archive_vectors
+                WHERE model_id = %s AND is_active""",
+            (model_id,),
+        ).fetchone()
+        return (int(row["n"] or 0), row["ts"]) if row else (0, None)
+
+    def vector_cache(self, connection, model_id: str, dimensions: int) -> ContiguousVectorCache:
+        stamp = self._vector_stamp(connection, model_id)
+        with self._lock:
+            cached = self._caches.get(model_id)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            # Try instant mmap reload when row count matches and cache isn't yet loaded
+            loaded: ContiguousVectorCache | None = None
+            if cached is None and stamp[0] > 0 and self.cache_dir is not None:
+                mm = ContiguousVectorCache.load_mmap(model_id, dimensions, self.cache_dir)
+                if mm is not None and mm.active_count == stamp[0]:
+                    loaded = mm
+            if loaded is None:
+                loaded = ContiguousVectorCache(model_id, dimensions, cache_dir=self.cache_dir)
+                if stamp[0] > 0:
+                    loaded.load_from_postgres(connection, only_active=True)
+                    if self.cache_dir is not None and loaded.active_count > 0:
+                        try:
+                            loaded.save_mmap(self.cache_dir)
+                        except OSError:
+                            pass
+            self._caches[model_id] = (stamp, loaded)
+            return loaded
+
+    def invalidate(self, model_id: str | None = None) -> None:
+        with self._lock:
+            if model_id is None:
+                self._caches.clear()
+            else:
+                self._caches.pop(model_id, None)
+
+
+def get_hybrid_runtime(library) -> HybridRetrievalRuntime:
+    with _RUNTIME_LOCK:
+        rt = _RUNTIMES.get(library)
+        if rt is None:
+            rt = HybridRetrievalRuntime(library)
+            _RUNTIMES[library] = rt
+        return rt
+
+
+def reset_hybrid_runtimes() -> None:
+    """Close and drop cached runtimes (useful for test isolation or clean shutdown)."""
+    with _RUNTIME_LOCK:
+        for rt in list(_RUNTIMES.values()):
+            rt.close()
+        _RUNTIMES.clear()
+
+
+def sync_hybrid_multi_vectors_best_effort(
+    connection,
+    library,
+    entity_ids: Sequence[str],
+    *,
+    storage_dtype: str = "f16",
+) -> dict[str, object]:
+    """Incrementally sync multi-granularity vectors (local bge-small + DashScope v4 in hybrid mode).
+
+    Never raises on DashScope transient failure/timeout so material edits/uploads are never blocked.
+    Returns `dashscope_ok=False` when DashScope failed so callers keep `archive_index_outbox` pending.
+    """
+    ids = list(dict.fromkeys(e for e in entity_ids if e))
+    mode = retrieval_provider_mode()
+    if not ids or mode not in {"hybrid", "dashscope"}:
+        return {"mode": mode, "dashscope_ok": True, "dashscope_encoded": 0, "local_encoded": 0}
+
+    rt = get_hybrid_runtime(library)
+    local_encoded = 0
+    ds_encoded = 0
+    dashscope_ok = True
+
+    # 1. Warm local bge-small multi-vectors (0 cost, keeps degraded_local fresh)
+    local_emb = get_embedding_backend()
+    if local_emb is not None and mode == "hybrid":
+        try:
+            with connection.transaction():
+                loc_res = sync_entity_multi_vectors(
+                    connection, ids, embedder=local_emb, storage_dtype=storage_dtype
+                )
+            local_encoded = int(loc_res.get("encoded", 0))
+            if local_encoded or loc_res.get("deactivated"):
+                rt.invalidate(local_emb.model_id)
+        except Exception as exc:
+            _LOGGER.warning("Local multi-vector sync skipped (%s).", type(exc).__name__)
+
+    # 2. Sync DashScope text-embedding-v4 multi-vectors (best-effort; never fail the caller's write tx)
+    ds_client = rt.dashscope_client()
+    if ds_client.configured:
+        before_idx = len(ds_client.usage_records)
+        try:
+            with connection.transaction():
+                ds_res = sync_entity_multi_vectors(
+                    connection, ids, embedder=ds_client, storage_dtype=storage_dtype
+                )
+            ds_encoded = int(ds_res.get("encoded", 0))
+            if ds_encoded or ds_res.get("deactivated"):
+                rt.invalidate(ds_client.model_id)
+        except DashScopeError as exc:
+            dashscope_ok = False
+            _LOGGER.warning(
+                "DashScope multi-vector sync deferred to outbox (%s); local fallback remains active.",
+                exc.code,
+            )
+        except Exception as exc:
+            dashscope_ok = False
+            _LOGGER.warning("DashScope multi-vector sync deferred to outbox (%s).", type(exc).__name__)
+        finally:
+            for rec in ds_client.usage_records[before_idx:]:
+                try:
+                    with connection.transaction():
+                        record_dashscope_ledger_pg(connection, rec)
+                except Exception:
+                    pass
+    return {
+        "mode": mode,
+        "dashscope_ok": dashscope_ok,
+        "dashscope_encoded": ds_encoded,
+        "local_encoded": local_encoded,
+    }
+
+
+def search_entities_with_runtime(library, actor_id: str, **kwargs) -> dict:
+    """Execute 4-stage retrieval using the library's persistent HybridRetrievalRuntime."""
+    mode = (kwargs.pop("provider_mode", None) or retrieval_provider_mode()).lower()
+    rt = get_hybrid_runtime(library)
+    ds_client = rt.dashscope_client() if mode in {"hybrid", "dashscope"} else None
+    local_emb = get_embedding_backend()
+    with library.db._transaction() as conn:
+        library.db._actor(conn, actor_id)
+        library._company(conn)
+        ds_cache = (
+            rt.vector_cache(conn, ds_client.model_id, ds_client.dimensions)
+            if (ds_client is not None and ds_client.configured)
+            else None
+        )
+        loc_cache = (
+            rt.vector_cache(conn, local_emb.model_id, local_emb.dimensions)
+            if local_emb is not None
+            else None
+        )
+        return search_archive_entities(
+            conn,
+            provider_mode=mode,
+            dashscope_client=ds_client,
+            dashscope_cache=ds_cache,
+            local_embedder=local_emb,
+            local_cache=loc_cache,
+            **kwargs,
+        )
+
+
+def hybrid_search_for_plan(library, actor_id: str, packages: dict, plan) -> tuple[list[tuple], dict, dict] | None:
+    """Bridge SearchPlan (HTTP /company/assistant/search & assistant archive_search) into 4-stage hybrid search.
+
+    Returns `(ordered_package_match_pairs, counts, meta)` when hybrid/dashscope mode is active and
+    the query carries free-text keywords; returns `None` for local mode or pure structured filter queries.
+    """
+    mode = retrieval_provider_mode()
+    query = " ".join(plan.keywords).strip()
+    if mode not in {"hybrid", "dashscope"} or not query:
+        return None
+
+    flag_map = {
+        "has_contract_stamp": "require_contract_stamp",
+        "has_invoice": "require_invoice",
+        "has_acceptance": "require_acceptance",
+        "has_award_notice": "require_award_notice",
+        "has_social_security": "require_social_security",
+        "has_labor_contract": "require_labor_contract",
+    }
+    req_flags = [flag_map[f] for f in (plan.require_flags or ()) if f in flag_map]
+    perf_only = bool(
+        {"has_contract_stamp", "has_invoice", "has_acceptance", "has_award_notice"} & set(plan.require_flags or ())
+        or plan.min_amount_wan is not None
+        or plan.project_manager_name is not None
+    )
+    pers_only = bool(
+        {"has_social_security", "has_labor_contract"} & set(plan.require_flags or ())
+        or any(v is not None for v in (plan.employment_status, plan.dispatch_status, plan.min_title, plan.min_cp_level, plan.registered_major))
+        or plan.dispatch_filter == "available_only"
+    )
+    if plan.categories:
+        cats = list(plan.categories)
+    elif pers_only and not perf_only:
+        cats = ["personnel_social_security"]
+    elif perf_only and not pers_only:
+        cats = ["performance_contract"]
+    else:
+        cats = []
+
+    dispatch_status = plan.dispatch_status
+    if plan.dispatch_filter == "available_only" and dispatch_status is None:
+        dispatch_status = "available"
+
+    raw = search_entities_with_runtime(
+        library,
+        actor_id,
+        query=query,
+        categories=cats or None,
+        year_from=plan.year_from,
+        year_to=plan.year_to,
+        amount_min=plan.min_amount_wan,
+        employment_status=plan.employment_status,
+        dispatch_status=dispatch_status,
+        include_resigned=plan.include_resigned,
+        include_technical_reference=("technical_reference" in cats),
+        min_title=plan.min_title,
+        min_cp_level=plan.min_cp_level,
+        require_flags=req_flags,
+        filter_mode=plan.filter_mode,
+        limit=max(int(plan.target_count or 20), 50),
+        provider_mode=mode,
+    )
+
+    # Index `packages` by both entity_id (`library-group-<cat>-<gkey>` / `library-single-<mid>`) and group_key
+    by_entity_id: dict[str, object] = {}
+    by_group_key: dict[str, object] = {}
+    for pkg in packages.values():
+        by_group_key[pkg.group_key] = pkg
+        if pkg.group_id.startswith("library-group-"):
+            by_entity_id[pkg.group_id] = pkg
+        elif pkg.group_key.startswith("single:"):
+            by_entity_id[f"library-single-{pkg.group_key[7:]}"] = pkg
+        elif pkg.materials:
+            by_entity_id[f"library-single-{pkg.materials[0]['material_id']}"] = pkg
+
+    def _pkg_contains(pkg, keys, needle: str) -> bool:
+        n = _norm(needle).casefold()
+        parts = [pkg.title]
+        for k in keys:
+            if pkg.facts.get(k):
+                parts.append(str(pkg.facts[k]))
+        for row in pkg.materials:
+            parts.append(str(row.get("name") or ""))
+            sf = row.get("structured_facts") or {}
+            for k in keys:
+                if sf.get(k):
+                    parts.append(str(sf[k]))
+        return n in _norm(" ".join(parts)).casefold()
+
+    pairs: list[tuple] = []
+    seen_gk: set[str] = set()
+    confirmed = 0
+    needs_ver = 0
+    excluded = int(raw.get("excluded_count", 0))
+
+    for item in raw.get("items", []):
+        pkg = by_entity_id.get(item["entity_id"]) or (
+            by_group_key.get(item["group_key"]) if item.get("group_key") else None
+        )
+        if pkg is None or pkg.group_key in seen_gk:
+            continue
+        if plan.registered_major and not _pkg_contains(pkg, ("major", "registered_major", "certificate_name", "service_scope"), plan.registered_major):
+            excluded += 1
+            continue
+        if plan.project_manager_name and not _pkg_contains(pkg, ("project_manager_name", "person_name", "remarks"), plan.project_manager_name):
+            excluded += 1
+            continue
+        seen_gk.add(pkg.group_key)
+        match_dict = {
+            "match_tier": item["match_tier"],
+            "unverified_conditions": list(item.get("unverified_conditions") or ()),
+            "match_source": item["match_reason"],
+            "relevance": float(item.get("relevance_score") or 0.0),
+            "sign_year": item.get("sign_year"),
+            "amount_wan": item.get("amount_wan"),
+            "dispatch_status": item.get("dispatch_status"),
+            "confidence_tier": item.get("confidence_tier", "normal"),
+        }
+        if item.get("matched_sub_item"):
+            match_dict["matched_sub_item"] = item["matched_sub_item"]
+        pairs.append((pkg, match_dict))
+        if item["match_tier"] == "confirmed":
+            confirmed += 1
+        else:
+            needs_ver += 1
+
+    if plan.sort_by == "year_desc":
+        pairs.sort(key=lambda pair: (pair[1]["match_tier"] != "confirmed", -(pair[1].get("sign_year") or 0), -pair[1]["relevance"], pair[0].title))
+    elif plan.sort_by == "amount_desc":
+        pairs.sort(key=lambda pair: (pair[1]["match_tier"] != "confirmed", -(pair[1].get("amount_wan") if pair[1].get("amount_wan") is not None else -1), -pair[1]["relevance"], pair[0].title))
+    elif plan.sort_by == "title_asc":
+        pairs.sort(key=lambda pair: (pair[1]["match_tier"] != "confirmed", pair[0].title, pair[0].group_id))
+
+    counts = {
+        "confirmed_total": confirmed,
+        "needs_verification_total": needs_ver,
+        "excluded_count": excluded,
+    }
+    meta = {
+        "retrieval_mode": raw["retrieval_mode"],
+        "degraded_reason": raw.get("degraded_reason"),
+        "low_confidence": bool(raw.get("low_confidence")),
+        "low_confidence_hint": raw.get("low_confidence_hint"),
+        "active_filters": raw.get("active_filters") or [],
+        "elapsed_ms": raw.get("elapsed_ms"),
+    }
+    return pairs, counts, meta

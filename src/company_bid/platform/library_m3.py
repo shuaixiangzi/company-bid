@@ -273,16 +273,18 @@ def _sync_archive_embeddings(connection, library):
 
 
 def _sync_archive_targets(connection, library, targets, *, actor_id=None, reason: str = "material_changed"):
-    """O(group_size) sync of archive_entities + outbox (+ scoped embeddings unless async mode)."""
+    """O(group_size) sync of archive_entities + outbox (+ scoped & hybrid multi-vectors unless async mode)."""
     from .archive_entities import async_index_enabled, sync_entity_from_materials
     from .archive_index import sync_scoped_archive_embeddings
+    from .archive_retrieval import sync_hybrid_multi_vectors_best_effort
 
     deduped = list(dict.fromkeys(targets))
     if not deduped:
         return
     store = getattr(library, "store", None)
+    synced_eids: list[str] = []
     for cat, gkey, mid in deduped:
-        sync_entity_from_materials(
+        eid = sync_entity_from_materials(
             connection,
             category=cat,
             group_key=gkey,
@@ -292,8 +294,13 @@ def _sync_archive_targets(connection, library, targets, *, actor_id=None, reason
             reason=reason,
             enqueue_outbox=True,
         )
+        if eid:
+            synced_eids.append(eid)
     if not async_index_enabled():
-        sync_scoped_archive_embeddings(connection, deduped, library=library, mark_outbox_done=True)
+        hv = sync_hybrid_multi_vectors_best_effort(connection, library, synced_eids)
+        sync_scoped_archive_embeddings(
+            connection, deduped, library=library, mark_outbox_done=bool(hv.get("dashscope_ok", True))
+        )
 
 
 class ProfileWrite(BaseModel):

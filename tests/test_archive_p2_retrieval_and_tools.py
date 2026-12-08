@@ -377,3 +377,152 @@ def test_p2_four_stage_retrieval_degradation_aggregate_and_page_text_tools(actor
     http_agg = member.get("/company/entities/aggregate?group_by=owner&category=performance_contract")
     assert http_agg.status_code == 200
     assert http_agg.json()["grand_total_amount_wan"] == pytest.approx(600.0)
+
+
+def test_p2_hybrid_mode_end_to_end_http_assistant_write_sync_and_timeout(actors, monkeypatch):
+    from company_bid.platform import archive_retrieval as ret_mod
+
+    db, store_root, _, (admin_user, admin), (member_user, member) = actors
+    library = Library(db, store_root / "store")
+    ret_mod.reset_hybrid_runtimes()
+
+    state = {"fail": False, "calls": 0}
+
+    def _vec(t: str) -> list[float]:
+        if any(k in t for k in ("排流", "交流干扰", "强电诱导")):
+            return _unit_vec(64, 7).tolist()
+        if any(k in t for k in ("喷砂", "涂装")):
+            return _unit_vec(64, 12).tolist()
+        return _unit_vec(64, 2).tolist()
+
+    def transport(url, payload, headers, timeout):
+        state["calls"] += 1
+        if state["fail"]:
+            raise DashScopeError("DASHSCOPE_TIMEOUT", "simulated timeout", is_timeout=True)
+        if "embeddings" in url:
+            inputs = payload["input"]
+            return {
+                "data": [{"index": i, "embedding": _vec(x)} for i, x in enumerate(inputs)],
+                "usage": {"total_tokens": len(inputs) * 15},
+            }
+        q = payload["input"]["query"]
+        docs = payload["input"]["documents"]
+        res = []
+        for i, d in enumerate(docs):
+            if "医院手术室" in q:
+                sc = 0.18
+            elif "强电诱导" in q and "交流干扰" in d:
+                sc = 0.93
+            else:
+                sc = 0.22
+            res.append({"index": i, "relevance_score": sc})
+        return {"output": {"results": res}, "usage": {"total_tokens": 80}}
+
+    monkeypatch.setenv("COMPANY_BID_EMBEDDING_PROVIDER", "hybrid")
+    monkeypatch.setenv("COMPANY_BID_EMBEDDING_DISABLED", "1")
+    monkeypatch.setattr(
+        ret_mod,
+        "_create_dashscope_client",
+        lambda: DashScopeRetrievalClient(api_key="sk-hybrid-test", dimensions=64, transport=transport),
+    )
+
+    try:
+        # 1) Write automatically syncs DashScope multi-vectors (entity_main + contract_sub_item)
+        _source(
+            admin,
+            key="hyb-comp",
+            title="西部综合运维合同",
+            name="合同首页.png",
+            data=_png("blue"),
+            category="performance_contract",
+            facts={
+                "client_name": "西部管道公司",
+                "signed_year": 2025,
+                "contract_amount_wan": 320,
+                "has_contract_stamp": True,
+                "service_scope": "常规巡检维护",
+                "sub_items": [
+                    {"discipline_tag": "阴极保护", "title_or_summary": "高压线路交流干扰排流治理", "source_pages": [9]},
+                ],
+            },
+        )
+        _source(
+            admin,
+            key="hyb-paint",
+            title="储罐喷砂涂装合同",
+            name="首页.png",
+            data=_png("green"),
+            category="performance_contract",
+            facts={"client_name": "华东管道", "signed_year": 2024, "contract_amount_wan": 80, "service_scope": "喷砂涂装"},
+        )
+        with db._transaction() as conn:
+            vcount = conn.execute(
+                "SELECT count(*) AS n FROM archive_vectors WHERE model_id = 'dashscope/text-embedding-v4@64' AND is_active"
+            ).fetchone()["n"]
+            assert vcount == 3  # 2 entity_main + 1 contract_sub_item
+
+        # 2) HTTP POST /company/assistant/search uses 4-stage online_rerank
+        r_http = member.post("/company/assistant/search", json={"query": "强电诱导电压排流"})
+        assert r_http.status_code == 200, r_http.text
+        hbody = r_http.json()
+        assert hbody["retrieval_mode"] == "online_rerank"
+        assert hbody["low_confidence"] is False
+        assert hbody["matches"][0]["group_key"] == "hyb-comp"
+        assert hbody["matches"][0]["matched_sub_item"]["source_pages"] == [9]
+
+        # 3) HTTP GET /company/entities/search works directly too
+        r_ent = member.get("/company/entities/search?query=强电诱导电压排流&category=performance_contract")
+        assert r_ent.status_code == 200
+        assert r_ent.json()["retrieval_mode"] == "online_rerank"
+        assert r_ent.json()["items"][0]["group_key"] == "hyb-comp"
+
+        # 4) Conversational assistant `archive_search` tool uses online_rerank & pushes low_confidence_hint
+        store = ChatStore(library)
+        thread = store.create(member_user["user_id"], "hybrid 检索验证")["thread_id"]
+        store.begin(member_user["user_id"], thread, content="查业绩")
+        res_pos = invoke_tool(library, member_user["user_id"], thread, "archive_search", {
+            "categories": ["performance_contract"], "keywords": ["强电诱导"], "show_card": True,
+        })
+        assert res_pos["retrieval_mode"] == "online_rerank"
+        assert res_pos["items"][0]["group_key"] == "hyb-comp"
+        assert res_pos["items"][0]["matched_sub_item"]["source_pages"] == [9]
+
+        res_neg = invoke_tool(library, member_user["user_id"], thread, "archive_search", {
+            "categories": ["performance_contract"], "keywords": ["医院手术室净化空调"],
+        })
+        assert res_neg["low_confidence"] is True and res_neg["low_confidence_hint"]
+
+        # 5) Pure structured query (no keywords) makes ZERO DashScope calls
+        calls_before = state["calls"]
+        res_struct = invoke_tool(library, member_user["user_id"], thread, "archive_search", {
+            "categories": ["performance_contract"], "year_from": 2025,
+        })
+        assert res_struct["retrieval_mode"] == "structured_filter"
+        assert state["calls"] == calls_before
+
+        # 6) DashScope timeout: material write STILL succeeds (outbox stays pending) & search degrades gracefully!
+        state["fail"] = True
+        _source(
+            admin,
+            key="hyb-during-outage",
+            title="断网期间录入合同",
+            name="首页.png",
+            data=_png("yellow"),
+            category="performance_contract",
+            facts={"client_name": "测试业主", "signed_year": 2025, "contract_amount_wan": 55, "service_scope": "阴保巡检"},
+        )
+        with db._transaction() as conn:
+            pending = conn.execute(
+                "SELECT entity_id FROM archive_index_outbox WHERE status = 'pending' AND entity_id = %s",
+                (entity_id_for("performance_contract", "hyb-during-outage"),),
+            ).fetchone()
+            assert pending is not None
+
+        res_deg = invoke_tool(library, member_user["user_id"], thread, "archive_search", {
+            "categories": ["performance_contract"], "keywords": ["喷砂"],
+        })
+        assert res_deg["retrieval_mode"] == "degraded_local"
+        assert res_deg["degraded_reason"] == "DASHSCOPE_TIMEOUT"
+        assert res_deg["items"][0]["group_key"] == "hyb-paint"
+    finally:
+        ret_mod.reset_hybrid_runtimes()

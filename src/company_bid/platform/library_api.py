@@ -137,6 +137,53 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             page_size=page_size,
         )
 
+    @router.get("/company/entities/search")
+    def search_entities(
+        query: str = Query(default="", max_length=300),
+        category: str | None = Query(default=None),
+        sub_type: str | None = Query(default=None),
+        status: str = Query(default="active"),
+        year_from: int | None = Query(default=None, ge=1950, le=2100),
+        year_to: int | None = Query(default=None, ge=1950, le=2100),
+        amount_min: float | None = Query(default=None, ge=0),
+        amount_max: float | None = Query(default=None, ge=0),
+        discipline_tag: str | None = Query(default=None, max_length=64),
+        employment_status: str | None = Query(default=None),
+        dispatch_status: str | None = Query(default=None),
+        include_resigned: bool = Query(default=False),
+        include_technical_reference: bool = Query(default=False),
+        min_title: str | None = Query(default=None),
+        min_cp_level: str | None = Query(default=None),
+        filter_mode: str = Query(default="prefer_confirmed"),
+        revision: int | None = Query(default=None, ge=0),
+        limit: int = Query(default=20, ge=1, le=100),
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_retrieval import search_entities_with_runtime
+
+        return search_entities_with_runtime(
+            library,
+            actor["user_id"],
+            query=query,
+            revision=revision,
+            category=category,
+            sub_type=sub_type,
+            status=status,
+            year_from=year_from,
+            year_to=year_to,
+            amount_min=amount_min,
+            amount_max=amount_max,
+            discipline_tag=discipline_tag,
+            employment_status=employment_status,
+            dispatch_status=dispatch_status,
+            include_resigned=include_resigned,
+            include_technical_reference=include_technical_reference,
+            min_title=min_title,
+            min_cp_level=min_cp_level,
+            filter_mode=filter_mode if filter_mode in {"strict", "prefer_confirmed"} else "prefer_confirmed",
+            limit=limit,
+        )
+
     @router.get("/company/entities/aggregate")
     def aggregate_entities(
         group_by: str = Query(...),
