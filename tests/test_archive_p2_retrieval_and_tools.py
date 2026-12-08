@@ -526,3 +526,259 @@ def test_p2_hybrid_mode_end_to_end_http_assistant_write_sync_and_timeout(actors,
         assert res_deg["items"][0]["group_key"] == "hyb-paint"
     finally:
         ret_mod.reset_hybrid_runtimes()
+
+
+def test_p2_sdk_and_harness_env_forwarding_without_secret_leak(tmp_path, monkeypatch):
+    """Ensure both archive_assistant_sdk and bid harness forward hybrid retrieval env vars
+    strictly in memory without ever writing raw DSN or DashScope API keys to YAML overlays."""
+    import runpy
+    from types import SimpleNamespace
+    from company_bid.platform import archive_assistant_sdk as asdk
+    from company_bid.platform import semi_finished_runner as sfr
+
+    fake_dsn = "host=127.0.0.1 port=5432 dbname=fake user=u password=SUPER_SECRET_PG_PASS"
+    fake_ds_key = "sk-dashscope-SUPER-SECRET-TEST-TOKEN"
+    fake_key_file = tmp_path / "dashscope.key"
+    fake_key_file.write_text("placeholder", encoding="utf-8")
+
+    monkeypatch.setenv("COMPANY_BID_EMBEDDING_PROVIDER", "hybrid")
+    monkeypatch.setenv("COMPANY_BID_DASHSCOPE_KEY_FILE", str(fake_key_file))
+    monkeypatch.setenv("COMPANY_BID_DASHSCOPE_API_KEY", fake_ds_key)
+    monkeypatch.setenv("COMPANY_BID_M2_DSN", fake_dsn)
+    monkeypatch.setenv("COMPANY_BID_M2_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("COMPANY_BID_HARNESS_LIGHT_SEARCH", "1")
+
+    # 1) Archive assistant SDK MCP_ENV + _setup forwarding & redaction
+    for var in ("COMPANY_BID_EMBEDDING_PROVIDER", "COMPANY_BID_DASHSCOPE_KEY_FILE", "COMPANY_BID_DASHSCOPE_API_KEY"):
+        assert var in asdk.MCP_ENV
+
+    monkeypatch.setattr(asdk, "sdk_configuration", lambda: {"node": str(tmp_path / "node.exe"), "cli": str(tmp_path / "bin.js")})
+    monkeypatch.setattr(asdk, "credential", lambda: "sk-deepseek-TEST")
+    fake_store = SimpleNamespace(root=tmp_path / "store", resolve=lambda rel: tmp_path / "store" / rel)
+    fake_lib = SimpleNamespace(db=SimpleNamespace(_dsn=fake_dsn), store=fake_store)
+    _cmd, _ws, env, secrets = asdk._setup(fake_lib, "a" * 32, "b" * 32, tmp_path / "chat-root")
+    assert env["COMPANY_BID_EMBEDDING_PROVIDER"] == "hybrid"
+    assert env["COMPANY_BID_DASHSCOPE_KEY_FILE"] == str(fake_key_file.resolve())
+    assert env["COMPANY_BID_DASHSCOPE_API_KEY"] == fake_ds_key
+    assert fake_ds_key in secrets
+    overlay_text = (tmp_path / "chat-root" / "archive-agent.cordis.patch.yml").read_text(encoding="utf-8")
+    assert "SUPER_SECRET_PG_PASS" not in overlay_text
+    assert fake_ds_key not in overlay_text
+
+    # 2) Bid harness semi_finished_runner._environment & run_sdk overlay / runtime_environment
+    h_env = sfr._environment(sfr.harness_dir())
+    assert h_env["COMPANY_BID_EMBEDDING_PROVIDER"] == "hybrid"
+    assert h_env["COMPANY_BID_DASHSCOPE_KEY_FILE"] == str(fake_key_file.resolve())
+    assert "COMPANY_BID_M2_DSN" not in h_env
+    assert "COMPANY_BID_DASHSCOPE_API_KEY" not in h_env
+
+    sdk_mod = runpy.run_path(str(sfr.harness_dir() / "runner/run_sdk.py"))
+    args = SimpleNamespace(
+        node=tmp_path / "node.exe",
+        platform_budget=tmp_path / "budget.json",
+        enable_mcp_ocr=False,
+        enable_claim_review=False,
+        mcp_namespace="bid",
+        mcp_command="python",
+        mcp_arg=["server.py"],
+    )
+    bid_overlay = sdk_mod["profile_setup"](args, tmp_path).decode("utf-8")
+    assert "COMPANY_BID_EMBEDDING_PROVIDER" in bid_overlay
+    assert "COMPANY_BID_M2_DSN" in bid_overlay
+    assert "SUPER_SECRET_PG_PASS" not in bid_overlay
+    assert fake_ds_key not in bid_overlay
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    rt_env = sdk_mod["runtime_environment"](args, run_dir, "sk-deepseek-TEST")
+    assert rt_env["COMPANY_BID_EMBEDDING_PROVIDER"] == "hybrid"
+    assert rt_env["COMPANY_BID_M2_DSN"] == fake_dsn
+    assert rt_env["COMPANY_BID_DASHSCOPE_API_KEY"] == fake_ds_key
+
+
+def test_p2_harness_light_search_isolation_outbox_recovery_health_and_integrity(actors, tmp_path, monkeypatch):
+    """Verify:
+    1) Harness light archive search callback enforces SCD Type 2 `frozen_catalog_revision` & excludes resigned/tech ref;
+    2) Admin-only `/company/archive/health`, `/outbox/drain` (auto-retrying DASHSCOPE_DEFERRED), `/integrity-audit`;
+    3) Worker.drain_archive_outbox_once honors role and throttle interval.
+    """
+    from types import SimpleNamespace
+    from company_bid.platform import archive_retrieval as ret_mod
+    from company_bid.platform.archive_entities import current_catalog_revision
+    from company_bid.platform.worker import Worker
+
+    db, store_root, _, (admin_user, admin), (member_user, member) = actors
+    library = Library(db, store_root / "store")
+    state = {"fail": False}
+
+    def fake_transport(url, payload, headers, timeout):
+        if state["fail"]:
+            raise DashScopeError("DASHSCOPE_TIMEOUT", "simulated timeout", is_timeout=True)
+        if "embeddings" in url:
+            inputs = payload["input"]
+            data = []
+            for idx, txt in enumerate(inputs):
+                v = np.full(512, 0.01, dtype=np.float32)
+                if any(k in txt for k in ("阴保", "排流", "强电", "防腐")):
+                    v[0] = 1.0
+                else:
+                    v[1] = 1.0
+                v /= float(np.linalg.norm(v))
+                data.append({"index": idx, "embedding": v.tolist()})
+            return {"data": data, "usage": {"total_tokens": len(inputs) * 8}}
+        docs = payload["input"]["documents"]
+        results = [
+            {"index": i, "relevance_score": 0.91 if ("排流" in d or "阴保" in d) else 0.15}
+            for i, d in enumerate(docs)
+        ]
+        results.sort(key=lambda r: -r["relevance_score"])
+        return {"output": {"results": results}, "usage": {"total_tokens": 120}}
+
+    monkeypatch.setenv("COMPANY_BID_EMBEDDING_PROVIDER", "hybrid")
+    monkeypatch.setenv("COMPANY_BID_DASHSCOPE_API_KEY", "sk-test-offline-mock")
+    monkeypatch.setattr(
+        ret_mod,
+        "_create_dashscope_client",
+        lambda: DashScopeRetrievalClient(api_key="sk-test-offline-mock", transport=fake_transport),
+    )
+    ret_mod.reset_hybrid_runtimes()
+
+    try:
+        r_before = _source(
+            admin,
+            key="iso-old",
+            title="西部管道高压交流排流治理项目",
+            name="合同首页.png",
+            data=_png("blue"),
+            category="performance_contract",
+            facts={
+                "client_name": "国家管网西部管道",
+                "signed_year": 2024,
+                "contract_amount_wan": 320,
+                "service_scope": "阴保有效性及交流排流治理",
+                "has_contract_stamp": True,
+            },
+        )
+        assert r_before["material_id"]
+        _source(
+            admin,
+            key="iso-tech",
+            title="高压交流排流治理技术规范参考手册",
+            name="规范.png",
+            data=_png("gray"),
+            category="technical_reference",
+            facts={"service_scope": "阴保排流技术参考"},
+        )
+        with db._transaction() as conn:
+            frozen_rev = current_catalog_revision(conn)
+
+        # Upload a NEW contract AFTER frozen_rev — must NOT appear when querying `revision=frozen_rev`
+        _source(
+            admin,
+            key="iso-after",
+            title="冻结后新增阴保排流合同",
+            name="新合同.png",
+            data=_png("green"),
+            category="performance_contract",
+            facts={
+                "client_name": "新增业主",
+                "signed_year": 2025,
+                "contract_amount_wan": 880,
+                "service_scope": "阴保交流排流",
+            },
+        )
+        with db._transaction() as conn:
+            latest_rev = current_catalog_revision(conn)
+        assert latest_rev > frozen_rev
+
+        cb = ret_mod.build_harness_light_archive_search(db._dsn, store_root / "store", library=library)
+        res_frozen = cb(
+            category="performance_contract",
+            revision=frozen_rev,
+            include_technical_reference=False,
+            query="强电排流",
+        )
+        assert res_frozen["retrieval_mode"] == "online_rerank"
+        assert res_frozen["frozen_catalog_revision"] == frozen_rev
+        gkeys_frozen = [item["group_key"] for item in res_frozen["items"]]
+        assert "iso-old" in gkeys_frozen
+        assert "iso-after" not in gkeys_frozen
+        assert "iso-tech" not in gkeys_frozen
+        assert res_frozen["total_in_archive"] == 1
+
+        res_latest = cb(
+            category="performance_contract",
+            revision=latest_rev,
+            include_technical_reference=False,
+            query="强电排流",
+        )
+        gkeys_latest = [item["group_key"] for item in res_latest["items"]]
+        assert {"iso-old", "iso-after"}.issubset(gkeys_latest)
+        assert "iso-tech" not in gkeys_latest
+
+        # RBAC: non-admin member is rejected (platform require_admin returns 404 non-disclosure)
+        assert member.get("/company/archive/health").status_code in {403, 404}
+        assert member.post("/company/archive/outbox/drain").status_code in {403, 404}
+        assert member.post("/company/archive/integrity-audit").status_code in {403, 404}
+
+        # Simulate outage write -> drain while still down (DASHSCOPE_DEFERRED) -> recover -> auto-retry to done
+        state["fail"] = True
+        _source(
+            admin,
+            key="iso-deferred",
+            title="断网延迟补向量合同",
+            name="首页.png",
+            data=_png("red"),
+            category="performance_contract",
+            facts={"client_name": "延迟业主", "signed_year": 2025, "contract_amount_wan": 120, "service_scope": "阴保检测"},
+        )
+        d1 = admin.post("/company/archive/outbox/drain?limit=20")
+        assert d1.status_code == 200
+        assert d1.json()["deferred"] >= 1
+
+        h_mid = admin.get("/company/archive/health")
+        assert h_mid.status_code == 200
+        hb = h_mid.json()
+        assert hb["provider_mode"] == "hybrid"
+        assert hb["dashscope_key_configured"] is True
+        assert hb["outbox"]["dashscope_deferred"] >= 1
+        assert hb["dashscope_ledger"]["totals"]["calls"] >= 1
+
+        # Recover DashScope: Worker generation role ignores outbox; admin drain retries DASHSCOPE_DEFERRED -> done
+        state["fail"] = False
+        fake_engine = SimpleNamespace(store=SimpleNamespace(root=store_root / "store"))
+        gen_worker = Worker(db, fake_engine, "w-gen", role="generation")
+        assert gen_worker.drain_archive_outbox_once(force=True) is None
+
+        all_worker = Worker(db, fake_engine, "w-all", role="all", outbox_interval_seconds=60.0)
+        w_res = all_worker.drain_archive_outbox_once()
+        assert w_res is not None and w_res["done"] >= 1
+        # Throttled second call within interval returns None
+        assert all_worker.drain_archive_outbox_once() is None
+
+        h_after = admin.get("/company/archive/health").json()
+        assert h_after["outbox"]["dashscope_deferred"] == 0
+        assert h_after["outbox"]["pending"] == 0
+
+        # Integrity audit: clean first, then detect a tampered artifact byte
+        ia_ok = admin.post("/company/archive/integrity-audit?limit=100")
+        assert ia_ok.status_code == 200
+        assert ia_ok.json()["checked"] >= 4
+        assert ia_ok.json()["missing_count"] == 0
+        assert ia_ok.json()["corrupted_count"] == 0
+
+        with db._transaction() as conn:
+            art = conn.execute(
+                "SELECT path FROM artifacts WHERE kind = 'public_material' ORDER BY artifact_id LIMIT 1"
+            ).fetchone()
+        target_file = library.store.resolve(art["path"])
+        raw_bytes = target_file.read_bytes()
+        target_file.write_bytes(raw_bytes[:-1] + bytes([raw_bytes[-1] ^ 0xFF]))
+        try:
+            ia_bad = admin.post("/company/archive/integrity-audit?limit=100")
+            assert ia_bad.status_code == 200
+            assert ia_bad.json()["corrupted_count"] == 1
+        finally:
+            target_file.write_bytes(raw_bytes)
+    finally:
+        ret_mod.reset_hybrid_runtimes()

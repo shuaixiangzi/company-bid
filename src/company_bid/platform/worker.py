@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from argparse import ArgumentParser
 from contextlib import contextmanager, nullcontext
 from decimal import Decimal, InvalidOperation
@@ -38,7 +39,8 @@ def _enqueue_trace(claim: Claim):
 class Worker:
     def __init__(self, db: Database, engine: Engine, worker_id: str, *,
                  lease_seconds: float = 30, heartbeat_seconds: float | None = None,
-                 role: str = "all"):
+                 role: str = "all", outbox_interval_seconds: float = 30.0,
+                 outbox_batch_size: int = 25):
         interval = lease_seconds / 3 if heartbeat_seconds is None else heartbeat_seconds
         if not 0 < interval < lease_seconds:
             raise ValueError("The heartbeat interval must be shorter than the positive lease duration.")
@@ -46,6 +48,10 @@ class Worker:
             raise ValueError("Worker role must be one of: all, generation, ingest.")
         self.db, self.engine, self.worker_id, self.role = db, engine, worker_id, role
         self.lease_seconds, self.heartbeat_seconds = lease_seconds, interval
+        self.outbox_interval_seconds = max(0.0, float(outbox_interval_seconds))
+        self.outbox_batch_size = max(1, int(outbox_batch_size))
+        self._last_outbox_check: float = 0.0
+        self._outbox_library = None
 
     @contextmanager
     def _heartbeat(self, claim: Claim, guard: LeaseGuard):
@@ -183,12 +189,41 @@ class Worker:
         except psycopg.Error:
             _process_event("worker.setup_persistence_uncertain", "DATABASE_UNAVAILABLE")
 
+    def drain_archive_outbox_once(self, *, force: bool = False, limit: int | None = None) -> dict[str, int] | None:
+        """Best-effort throttled drain of deferred/pending archive_index_outbox rows when idle."""
+        if self.role == "generation":
+            return None
+        if not force and self.outbox_interval_seconds <= 0:
+            return None
+        now = time.monotonic()
+        if not force and self._last_outbox_check and (now - self._last_outbox_check) < self.outbox_interval_seconds:
+            return None
+        self._last_outbox_check = now
+        try:
+            from .archive_entities import drain_archive_index_outbox
+            from .library_m3 import Library
+
+            if self._outbox_library is None:
+                self._outbox_library = Library(self.db, self.engine.store.root)
+            batch = self.outbox_batch_size if limit is None else max(1, int(limit))
+            with self.db._transaction() as conn:
+                return drain_archive_index_outbox(
+                    conn, library=self._outbox_library, limit=batch, retry_deferred=True
+                )
+        except psycopg.Error:
+            _process_event("worker.outbox_drain_failed", "DATABASE_UNAVAILABLE")
+            return None
+        except Exception as exc:
+            _process_event("worker.outbox_drain_failed", _safe_error(exc)["error_code"])
+            return None
+
     def run_forever(self, *, idle_seconds: float = 0.5, stop_event=None) -> None:
         idle = stop_event if stop_event is not None else Event()
         while not idle.is_set():
             try:
                 if self.run_once():
                     continue
+                self.drain_archive_outbox_once()
             except psycopg.Error:
                 _process_event("worker.poll_failed", "DATABASE_UNAVAILABLE")
             idle.wait(idle_seconds)

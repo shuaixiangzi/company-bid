@@ -1479,15 +1479,38 @@ def record_cited_evidence(
 # Incremental outbox worker helper & offline integrity audit
 # ---------------------------------------------------------------------------
 
-def drain_archive_index_outbox(connection, *, library=None, limit: int = 100, embedder=None) -> dict[str, int]:
-    """Claim pending outbox entries with SKIP LOCKED and incrementally sync only those entities."""
+def drain_archive_index_outbox(
+    connection,
+    *,
+    library=None,
+    limit: int = 100,
+    embedder=None,
+    retry_deferred: bool = True,
+    retry_failed: bool = False,
+    max_attempts: int = 5,
+) -> dict[str, int]:
+    """Claim pending (and bounded retryable deferred/failed) outbox entries with SKIP LOCKED."""
     from .archive_index import sync_scoped_archive_embeddings
 
+    cap_attempts = max(1, int(max_attempts))
+    if retry_failed:
+        predicate = "(status = 'pending' OR (status = 'failed' AND attempts < %s))"
+        claim_params: tuple[object, ...] = (cap_attempts, max(1, int(limit)))
+    elif retry_deferred:
+        predicate = (
+            "(status = 'pending' OR "
+            "(status = 'failed' AND last_error = 'DASHSCOPE_DEFERRED' AND attempts < %s))"
+        )
+        claim_params = (cap_attempts, max(1, int(limit)))
+    else:
+        predicate = "status = 'pending'"
+        claim_params = (max(1, int(limit)),)
+
     claimed = connection.execute(
-        """WITH picked AS (
+        f"""WITH picked AS (
                SELECT outbox_id, entity_id
                  FROM archive_index_outbox
-                WHERE status = 'pending'
+                WHERE {predicate}
                 ORDER BY outbox_id ASC
                 LIMIT %s
                 FOR UPDATE SKIP LOCKED
@@ -1497,10 +1520,10 @@ def drain_archive_index_outbox(connection, *, library=None, limit: int = 100, em
              FROM picked
             WHERE o.outbox_id = picked.outbox_id
         RETURNING o.outbox_id, o.entity_id""",
-        (max(1, int(limit)),),
+        claim_params,
     ).fetchall()
     if not claimed:
-        return {"claimed": 0, "done": 0, "failed": 0, "encoded": 0, "removed": 0}
+        return {"claimed": 0, "done": 0, "failed": 0, "deferred": 0, "encoded": 0, "removed": 0}
 
     targets: list[tuple[str | None, str | None, str | None]] = []
     for item in claimed:
@@ -1541,6 +1564,7 @@ def drain_archive_index_outbox(connection, *, library=None, limit: int = 100, em
                 "claimed": len(claimed),
                 "done": len(claimed),
                 "failed": 0,
+                "deferred": 0,
                 "encoded": int(res.get("encoded", 0)) + hv_encoded,
                 "removed": int(res.get("removed", 0)),
             }
@@ -1552,6 +1576,7 @@ def drain_archive_index_outbox(connection, *, library=None, limit: int = 100, em
             "claimed": len(claimed),
             "done": 0,
             "failed": len(claimed),
+            "deferred": len(claimed),
             "encoded": int(res.get("encoded", 0)),
             "removed": int(res.get("removed", 0)),
         }
@@ -1560,7 +1585,7 @@ def drain_archive_index_outbox(connection, *, library=None, limit: int = 100, em
             "UPDATE archive_index_outbox SET status = 'failed', last_error = %s WHERE outbox_id = ANY(%s)",
             (f"{type(exc).__name__}: {exc}"[:400], outbox_ids),
         )
-        return {"claimed": len(claimed), "done": 0, "failed": len(claimed), "encoded": 0, "removed": 0}
+        return {"claimed": len(claimed), "done": 0, "failed": len(claimed), "deferred": 0, "encoded": 0, "removed": 0}
 
 
 def audit_archive_integrity(library, *, limit: int | None = None, batch_size: int = 200) -> dict:

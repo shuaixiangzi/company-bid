@@ -16,9 +16,10 @@ from collections.abc import Sequence
 from decimal import Decimal
 import hashlib
 import logging
+import os
 from pathlib import Path
 import re
-from threading import RLock
+from threading import Lock, RLock
 import time
 import unicodedata
 from weakref import WeakKeyDictionary
@@ -1440,3 +1441,439 @@ def hybrid_search_for_plan(library, actor_id: str, packages: dict, plan) -> tupl
         "elapsed_ms": raw.get("elapsed_ms"),
     }
     return pairs, counts, meta
+
+
+def _synthesize_harness_card(item: dict, *, fallback_card: dict | None = None) -> dict:
+    """Project a search_archive_entities row into PackageIndex card shape."""
+    if fallback_card is not None:
+        base = {k: v for k, v in fallback_card.items() if k not in {"note", "verified_absent_roles"}}
+    else:
+        cat = item.get("category")
+        sf = item.get("structured_facts") if isinstance(item.get("structured_facts"), dict) else {}
+        missing = set(item.get("missing_flags") or ())
+        base = {
+            "group_id": item["entity_id"],
+            "group_key": item.get("group_key") or "",
+            "category": cat,
+            "title": item.get("title") or "",
+            "verification_status": item.get("verification_status") or "auto_indexed",
+            "summary": item.get("summary_text") or "",
+            "evidence_ids": [],
+            "page_count": int(item.get("page_count") or 0),
+        }
+        if cat == "performance_contract":
+            base.update({
+                "owner": item.get("client_name") or sf.get("client_name") or sf.get("owner") or "",
+                "contract_no": item.get("contract_no") or sf.get("contract_no") or "",
+                "sign_year": item.get("sign_year"),
+                "amount_wan": item.get("amount_wan"),
+                "page_roles": {
+                    "has_contract_stamp": (False if "contract_stamp" in missing else sf.get("has_contract_stamp")),
+                    "has_invoice": (False if "invoice" in missing else sf.get("has_invoice")),
+                    "has_acceptance": (False if "acceptance" in missing else sf.get("has_acceptance")),
+                    "has_award_notice": (False if "award_notice" in missing else sf.get("has_award_notice")),
+                },
+            })
+        elif cat == "personnel_social_security":
+            certs = item.get("certificates") or sf.get("certificates") or []
+            base.update({
+                "person_name": item.get("title") or sf.get("person_name") or "",
+                "employment_status": item.get("employment_status") or "unknown",
+                "dispatch_status": item.get("dispatch_status") or "unknown",
+                "highest_title": item.get("highest_title") or sf.get("highest_title") or "",
+                "cp_level": item.get("cp_level") or sf.get("cp_level") or "",
+                "certificates": list(certs) if isinstance(certs, (list, tuple)) else [],
+                "pm_performance_groups": list(sf.get("pm_performance_groups") or ()),
+                "has_recent_social_security": sf.get("has_social_security"),
+                "has_labor_contract": sf.get("has_labor_contract"),
+            })
+    projected = {
+        **base,
+        "match_tier": item["match_tier"],
+        "unverified_conditions": list(item.get("unverified_conditions") or ()),
+        "match_source": item.get("match_reason"),
+        "lexical_score": round(float(item.get("lexical_score") or 0.0), 4),
+        "semantic_score": item.get("semantic_score"),
+        "relevance": float(item.get("relevance_score") or 0.0),
+        "confidence_tier": item.get("confidence_tier", "normal"),
+    }
+    if item.get("matched_sub_item"):
+        projected["matched_sub_item"] = item["matched_sub_item"]
+    return projected
+
+
+def build_harness_light_archive_search(
+    dsn: str,
+    store_root: str | Path,
+    *,
+    fallback_index=None,
+    library=None,
+):
+    """Build a revision-isolated search callback for `deepseek_harness.knowledge.Knowledge`.
+
+    Every query executes against PostgreSQL `archive_entities` pinned strictly to the run's
+    `frozen_catalog_revision` (SCD Type 2), reusing the persistent `HybridRetrievalRuntime`
+    (`text-embedding-v4@512` MaxSim + `qwen3-rerank` with automatic local fallback).
+    """
+    from .db import Database
+    from .library_m3 import Library
+
+    state_lock = Lock()
+    holder: dict[str, object] = {"library": library, "owned_db": None}
+    root_path = Path(store_root)
+
+    perf_cards: dict[str, dict] = {}
+    pers_cards: dict[str, dict] = {}
+    if fallback_index is not None:
+        for c in getattr(fallback_index, "performances", ()) or ():
+            gid = c.get("group_id")
+            if gid:
+                perf_cards[gid] = c
+        for c in getattr(fallback_index, "personnel", ()) or ():
+            gid = c.get("group_id")
+            if gid:
+                pers_cards[gid] = c
+
+    def _get_library():
+        with state_lock:
+            lib = holder["library"]
+            if lib is None:
+                db = Database(dsn)
+                lib = Library(db, root_path)
+                holder["library"] = lib
+                holder["owned_db"] = db
+            return lib
+
+    def _callback(
+        *,
+        category: str,
+        revision: int,
+        include_technical_reference: bool = False,
+        query: str = "",
+        offset: int = 0,
+        limit: int = 12,
+        filter_mode: str = "include_unknown",
+        # performance_contract filters
+        min_year: int | None = None,
+        max_year: int | None = None,
+        min_amount_wan: float | None = None,
+        require_contract_stamp: bool = False,
+        require_invoice: bool = False,
+        require_acceptance: bool = False,
+        require_award_notice: bool = False,
+        only_verified: bool = False,
+        # personnel_social_security filters
+        cert_keywords: list[str] | None = None,
+        min_title: str | None = None,
+        min_cp_level: str | None = None,
+        require_social_security: bool = False,
+        require_labor_contract: bool = False,
+        only_pm_attested: bool = False,
+        dispatch_filter: str = "prefer_available",
+        include_resigned: bool = False,
+        employment_status: str | None = None,
+        dispatch_status: str | None = None,
+    ) -> dict:
+        lib = _get_library()
+        rev = int(revision)
+        off = max(0, int(offset))
+        lim = max(1, min(100, int(limit)))
+        mapped_mode = "strict" if filter_mode == "strict" else "prefer_confirmed"
+
+        req_flags: list[str] = []
+        if category == "performance_contract":
+            if require_contract_stamp:
+                req_flags.append("require_contract_stamp")
+            if require_invoice:
+                req_flags.append("require_invoice")
+            if require_acceptance:
+                req_flags.append("require_acceptance")
+            if require_award_notice:
+                req_flags.append("require_award_notice")
+        elif category == "personnel_social_security":
+            if require_social_security:
+                req_flags.append("require_social_security")
+            if require_labor_contract:
+                req_flags.append("require_labor_contract")
+            if dispatch_filter == "available_only" and dispatch_status is None:
+                dispatch_status = "available"
+
+        rt = get_hybrid_runtime(lib)
+        mode = retrieval_provider_mode()
+        fetch_cap = min(200, max(off + lim + 25, 60))
+
+        with lib.db._transaction() as conn:
+            ds_client = rt.dashscope_client() if mode in {"hybrid", "dashscope"} else None
+            local_emb = get_embedding_backend()
+            ds_cache = (
+                rt.vector_cache(conn, ds_client.model_id, ds_client.dimensions)
+                if (ds_client is not None and ds_client.configured)
+                else None
+            )
+            loc_cache = (
+                rt.vector_cache(conn, local_emb.model_id, local_emb.dimensions)
+                if local_emb is not None
+                else None
+            )
+            raw = search_archive_entities(
+                conn,
+                query=query,
+                category=category,
+                status="active",
+                year_from=min_year,
+                year_to=max_year,
+                amount_min=min_amount_wan,
+                employment_status=employment_status,
+                dispatch_status=dispatch_status,
+                include_resigned=include_resigned,
+                include_technical_reference=bool(include_technical_reference),
+                min_title=min_title,
+                min_cp_level=min_cp_level,
+                require_flags=req_flags,
+                filter_mode=mapped_mode,
+                revision=rev,
+                limit=fetch_cap,
+                provider_mode=mode,
+                dashscope_client=ds_client,
+                dashscope_cache=ds_cache,
+                local_embedder=local_emb,
+                local_cache=loc_cache,
+            )
+            if category == "personnel_social_security" and not include_resigned:
+                tot_row = conn.execute(
+                    """SELECT count(*) AS n FROM archive_entities
+                        WHERE category = %s AND status = 'active'
+                          AND from_rev <= %s AND (to_rev IS NULL OR to_rev > %s)
+                          AND COALESCE(employment_status, 'unknown') <> 'resigned'""",
+                    (category, rev, rev),
+                ).fetchone()
+            else:
+                tot_row = conn.execute(
+                    """SELECT count(*) AS n FROM archive_entities
+                        WHERE category = %s AND status = 'active'
+                          AND from_rev <= %s AND (to_rev IS NULL OR to_rev > %s)""",
+                    (category, rev, rev),
+                ).fetchone()
+            total_in_archive = int(tot_row["n"] or 0) if tot_row else 0
+
+        card_map = perf_cards if category == "performance_contract" else pers_cards
+        req_certs = [_norm(k).casefold() for k in (cert_keywords or ()) if _norm(k)]
+        excluded = int(raw.get("excluded_count", 0))
+        projected_all: list[dict] = []
+        for item in raw.get("items", []):
+            fb = card_map.get(item["entity_id"])
+            card = _synthesize_harness_card(item, fallback_card=fb)
+            if only_verified and card.get("verification_status") != "human_verified":
+                excluded += 1
+                continue
+            if category == "personnel_social_security":
+                if only_pm_attested and not card.get("pm_performance_groups"):
+                    excluded += 1
+                    continue
+                if req_certs:
+                    hay = _norm(
+                        " ".join(
+                            [*(str(x) for x in (card.get("certificates") or ())),
+                             str(card.get("cp_level") or ""),
+                             str(card.get("highest_title") or ""),
+                             str(card.get("summary") or "")]
+                        )
+                    ).casefold()
+                    if not all(k in hay for k in req_certs):
+                        excluded += 1
+                        continue
+            projected_all.append(card)
+
+        if category == "personnel_social_security" and dispatch_filter == "prefer_available" and not _norm(query):
+            d_rank = {"available": 0, "unknown": 1, "assigned": 2, "restricted": 2}
+            projected_all.sort(
+                key=lambda c: (
+                    c["match_tier"] != "confirmed",
+                    d_rank.get(str(c.get("dispatch_status") or "unknown"), 1),
+                    -len(c.get("pm_performance_groups") or ()),
+                    str(c.get("group_id") or ""),
+                )
+            )
+
+        total = len(projected_all)
+        needs_ver = sum(1 for c in projected_all if c["match_tier"] == "needs_verification")
+        window = projected_all[off:off + lim]
+        return {
+            "items": window,
+            "offset": off,
+            "total": total,
+            "total_in_archive": total_in_archive,
+            "next_offset": off + lim if off + lim < total else None,
+            "confirmed_total": total - needs_ver,
+            "needs_verification_total": needs_ver,
+            "excluded_count": excluded,
+            "retrieval_mode": raw["retrieval_mode"],
+            "degraded_reason": raw.get("degraded_reason"),
+            "low_confidence": bool(raw.get("low_confidence")),
+            "low_confidence_hint": raw.get("low_confidence_hint"),
+            "frozen_catalog_revision": rev,
+        }
+
+    def _close() -> None:
+        with state_lock:
+            lib = holder["library"]
+            db = holder["owned_db"]
+            holder["library"] = None
+            holder["owned_db"] = None
+        if lib is not None:
+            with _RUNTIME_LOCK:
+                rt = _RUNTIMES.pop(lib, None)
+            if rt is not None:
+                rt.close()
+        if db is not None and hasattr(db, "close"):
+            try:
+                db.close()
+            except Exception:
+                pass
+
+    _callback.close = _close  # type: ignore[attr-defined]
+    return _callback
+
+
+def archive_retrieval_health(connection, *, recent_limit: int = 20) -> dict:
+    """Read-only summary of archive entities, vector coverage, outbox queue and DashScope ledger."""
+    lim = max(1, min(100, int(recent_limit)))
+    cat_rows = connection.execute(
+        """SELECT category, count(*) AS cnt
+             FROM archive_entities
+            WHERE to_rev IS NULL AND status = 'active'
+            GROUP BY category
+            ORDER BY category"""
+    ).fetchall()
+    active_by_cat = {r["category"]: int(r["cnt"]) for r in cat_rows}
+    active_total = sum(active_by_cat.values())
+
+    rev_row = connection.execute(
+        "SELECT COALESCE(max(from_rev), 0) AS rev FROM archive_entities"
+    ).fetchone()
+    catalog_rev = int(rev_row["rev"] or 0) if rev_row else 0
+
+    vec_rows = connection.execute(
+        """SELECT v.model_id,
+                  v.dimensions,
+                  v.storage_dtype,
+                  count(*) AS slot_count,
+                  count(DISTINCT v.entity_id) FILTER (WHERE v.granularity = 'entity_main') AS main_entities,
+                  count(*) FILTER (WHERE v.granularity = 'contract_sub_item') AS sub_item_slots,
+                  COALESCE(sum(octet_length(v.vector_bytes)), 0) AS total_bytes,
+                  max(v.updated_at) AS last_updated_at
+             FROM archive_vectors v
+             JOIN archive_entities e
+               ON e.entity_id = v.entity_id AND e.to_rev IS NULL AND e.status = 'active'
+            WHERE v.is_active
+            GROUP BY v.model_id, v.dimensions, v.storage_dtype
+            ORDER BY v.model_id"""
+    ).fetchall()
+    vectors = [
+        {
+            "model_id": r["model_id"],
+            "dimensions": int(r["dimensions"]),
+            "storage_dtype": r["storage_dtype"],
+            "slot_count": int(r["slot_count"]),
+            "main_entities": int(r["main_entities"]),
+            "coverage_ratio": round(int(r["main_entities"]) / active_total, 4) if active_total else 1.0,
+            "sub_item_slots": int(r["sub_item_slots"]),
+            "total_bytes": int(r["total_bytes"]),
+            "last_updated_at": r["last_updated_at"].isoformat() if r["last_updated_at"] else None,
+        }
+        for r in vec_rows
+    ]
+
+    ob_rows = connection.execute(
+        """SELECT status, count(*) AS cnt,
+                  count(*) FILTER (WHERE last_error = 'DASHSCOPE_DEFERRED') AS dashscope_deferred
+             FROM archive_index_outbox
+            GROUP BY status"""
+    ).fetchall()
+    outbox_counts = {"pending": 0, "processing": 0, "failed": 0, "done": 0}
+    deferred_count = 0
+    for r in ob_rows:
+        outbox_counts[r["status"]] = int(r["cnt"])
+        deferred_count += int(r["dashscope_deferred"] or 0)
+
+    ledger_rows = connection.execute(
+        """SELECT operation, status, model_id,
+                  count(*) AS calls,
+                  COALESCE(sum(input_count), 0) AS input_count,
+                  COALESCE(sum(total_tokens), 0) AS total_tokens,
+                  COALESCE(sum(estimated_cny), 0)::float8 AS estimated_cny,
+                  COALESCE(avg(latency_ms), 0)::float8 AS avg_latency_ms
+             FROM dashscope_retrieval_ledger
+            GROUP BY operation, status, model_id
+            ORDER BY operation, status, model_id"""
+    ).fetchall()
+    ledger_by_op = [
+        {
+            "operation": r["operation"],
+            "status": r["status"],
+            "model_id": r["model_id"],
+            "calls": int(r["calls"]),
+            "input_count": int(r["input_count"]),
+            "total_tokens": int(r["total_tokens"]),
+            "estimated_cny": round(float(r["estimated_cny"]), 6),
+            "avg_latency_ms": round(float(r["avg_latency_ms"]), 1),
+        }
+        for r in ledger_rows
+    ]
+    tot_ledger = connection.execute(
+        """SELECT count(*) AS calls,
+                  COALESCE(sum(total_tokens), 0) AS total_tokens,
+                  COALESCE(sum(estimated_cny), 0)::float8 AS estimated_cny,
+                  count(*) FILTER (WHERE degraded OR status <> 'ok') AS degraded_or_error_calls
+             FROM dashscope_retrieval_ledger"""
+    ).fetchone()
+    recent_rows = connection.execute(
+        """SELECT call_id, operation, model_id, provider, input_count, total_tokens,
+                  estimated_cny::float8 AS estimated_cny, latency_ms, degraded, status,
+                  error_code, created_at
+             FROM dashscope_retrieval_ledger
+            ORDER BY call_id DESC
+            LIMIT %s""",
+        (lim,),
+    ).fetchall()
+    recent = [
+        {
+            "call_id": int(r["call_id"]),
+            "operation": r["operation"],
+            "model_id": r["model_id"],
+            "provider": r["provider"],
+            "input_count": int(r["input_count"]),
+            "total_tokens": int(r["total_tokens"]),
+            "estimated_cny": round(float(r["estimated_cny"]), 6),
+            "latency_ms": int(r["latency_ms"]),
+            "degraded": bool(r["degraded"]),
+            "status": r["status"],
+            "error_code": r["error_code"],
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+        }
+        for r in recent_rows
+    ]
+    return {
+        "provider_mode": retrieval_provider_mode(),
+        "dashscope_key_configured": bool(
+            os.environ.get("COMPANY_BID_DASHSCOPE_API_KEY")
+            or (
+                os.environ.get("COMPANY_BID_DASHSCOPE_KEY_FILE")
+                and Path(os.environ["COMPANY_BID_DASHSCOPE_KEY_FILE"]).is_file()
+            )
+        ),
+        "catalog_revision": catalog_rev,
+        "active_entities": {"total": active_total, "by_category": active_by_cat},
+        "vectors": vectors,
+        "outbox": {**outbox_counts, "dashscope_deferred": deferred_count},
+        "dashscope_ledger": {
+            "totals": {
+                "calls": int(tot_ledger["calls"] or 0) if tot_ledger else 0,
+                "total_tokens": int(tot_ledger["total_tokens"] or 0) if tot_ledger else 0,
+                "estimated_cny": round(float(tot_ledger["estimated_cny"] or 0.0), 6) if tot_ledger else 0.0,
+                "degraded_or_error_calls": int(tot_ledger["degraded_or_error_calls"] or 0) if tot_ledger else 0,
+            },
+            "by_operation": ledger_by_op,
+            "recent": recent,
+        },
+    }

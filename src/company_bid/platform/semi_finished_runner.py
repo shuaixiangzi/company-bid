@@ -152,8 +152,12 @@ def _environment(harness: Path) -> dict:
     from ..embeddings import EMBEDDING_ENV
 
     names = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "ProgramFiles",
-             "ProgramFiles(x86)", "ProgramW6432", "PATH", "LANG", "LC_ALL", *EMBEDDING_ENV)
+             "ProgramFiles(x86)", "ProgramW6432", "PATH", "LANG", "LC_ALL", *EMBEDDING_ENV,
+             "COMPANY_BID_EMBEDDING_PROVIDER", "COMPANY_BID_DASHSCOPE_KEY_FILE",
+             "COMPANY_BID_HARNESS_LIGHT_SEARCH")
     env = {key: os.environ[key] for key in names if key in os.environ}
+    if key_file := env.get("COMPANY_BID_DASHSCOPE_KEY_FILE"):
+        env["COMPANY_BID_DASHSCOPE_KEY_FILE"] = str(Path(key_file).resolve())
     # There is no inherited model tool, proxy, OCR, custom Node preload or
     # Python module path. The child can import our checked-out or installed code.
     env.update(PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[2]), str(harness.parent))),
@@ -260,12 +264,21 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     # The shared model slot prevents a separate platform model job from
     # bypassing configured concurrency while this bounded SDK turn runs.
     quota = getattr(ctx.executor.store, "quota", None)
+    sdk_env = {**env, _KEY_ENV: credential}
+    store_root = getattr(getattr(ctx.executor, "store", None), "root", None)
+    if store_root is not None:
+        sdk_env["COMPANY_BID_M2_ROOT"] = str(Path(store_root).resolve())
+    db_dsn = getattr(getattr(quota, "db", None), "_dsn", None) or os.environ.get("COMPANY_BID_M2_DSN")
+    if db_dsn:
+        sdk_env["COMPANY_BID_M2_DSN"] = db_dsn
+    if ds_key := os.environ.get("COMPANY_BID_DASHSCOPE_API_KEY"):
+        sdk_env["COMPANY_BID_DASHSCOPE_API_KEY"] = ds_key
     with work_slot("model", ctx=ctx, check=guard):
         _acquire_purchase_intent(ctx, guard)
         if quota:
             quota.db.reserve_sdk_budget(ctx.executor.store.claim, cost_ceiling)
         try:
-            returncode = run_process(command, cwd=work, env={**env, _KEY_ENV: credential},
+            returncode = run_process(command, cwd=work, env=sdk_env,
                                      stdout_path=work / "sdk-stdout.private.log", stderr_path=work / "sdk-stderr.private.log",
                                      guard=guard, deadline=deadline, gated=True)
         except Exception:

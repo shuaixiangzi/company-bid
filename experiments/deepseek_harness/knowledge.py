@@ -1068,11 +1068,33 @@ class Knowledge:
             return [_text_block(header), _image_block(ImageOps.exif_transpose(original), crop)]
 
 
+def _maybe_bind_light_archive_search(loaded: Knowledge) -> None:
+    """Auto-bind revision-isolated PostgreSQL hybrid search when launched by the platform."""
+    if loaded.frozen_catalog_revision is None:
+        return
+    dsn = os.environ.get("COMPANY_BID_M2_DSN")
+    root = os.environ.get("COMPANY_BID_M2_ROOT")
+    if not dsn or not root:
+        return
+    mode = os.environ.get("COMPANY_BID_EMBEDDING_PROVIDER", "local").strip().lower()
+    explicit = os.environ.get("COMPANY_BID_HARNESS_LIGHT_SEARCH", "").strip() == "1"
+    if mode not in {"hybrid", "dashscope"} and not explicit:
+        return
+    try:
+        from company_bid.platform.archive_retrieval import build_harness_light_archive_search
+    except ImportError:
+        return
+    loaded.bind_light_archive_search(
+        build_harness_light_archive_search(dsn, root, fallback_index=loaded.package_index)
+    )
+
+
 @lru_cache(maxsize=2)
 def _loaded(manifest_path, manifest_sha256):
     loaded = Knowledge(manifest_path)
     if hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest() != manifest_sha256:
         raise EvidenceError("载入时冻结清单已变化。")
+    _maybe_bind_light_archive_search(loaded)
     return loaded
 
 

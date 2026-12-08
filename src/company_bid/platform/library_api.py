@@ -217,6 +217,59 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
                 limit=limit,
             )
 
+    @router.get("/company/archive/health")
+    def archive_health(
+        recent_limit: int = Query(default=20, ge=1, le=100),
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_retrieval import archive_retrieval_health
+
+        library.require_admin(actor["user_id"])
+        with library.db._transaction() as conn:
+            return archive_retrieval_health(conn, recent_limit=recent_limit)
+
+    @router.post("/company/archive/outbox/drain")
+    def drain_archive_outbox(
+        limit: int = Query(default=50, ge=1, le=200),
+        retry_failed: bool = Query(default=False),
+        max_attempts: int = Query(default=5, ge=1, le=20),
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_entities import drain_archive_index_outbox
+
+        library.require_admin(actor["user_id"])
+        with library.db._transaction() as conn:
+            result = drain_archive_index_outbox(
+                conn,
+                library=library,
+                limit=limit,
+                retry_deferred=True,
+                retry_failed=retry_failed,
+                max_attempts=max_attempts,
+            )
+            library.db._audit(conn, "company.archive.outbox_drain", actor_id=actor["user_id"])
+            return result
+
+    @router.post("/company/archive/integrity-audit")
+    def archive_integrity_audit(
+        limit: int | None = Query(default=200, ge=1, le=10000),
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_entities import audit_archive_integrity
+
+        library.require_admin(actor["user_id"])
+        result = audit_archive_integrity(library, limit=limit)
+        with library.db._transaction() as conn:
+            library.db._audit(conn, "company.archive.integrity_audit", actor_id=actor["user_id"])
+        return {
+            "checked": result["checked"],
+            "ok": result["ok"],
+            "missing_count": len(result["missing"]),
+            "corrupted_count": len(result["corrupted"]),
+            "missing": result["missing"][:100],
+            "corrupted": result["corrupted"][:100],
+        }
+
     @router.get("/company/entities/{entity_id}/pages")
     def entity_pages(
         entity_id: str,

@@ -84,6 +84,14 @@ def main() -> None:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--plaintext-http", action="store_true", help="Allow the session cookie on loopback HTTP.")
+    health_cmd = actions.add_parser("archive-health", help="Print archive vector coverage, outbox and DashScope ledger.")
+    health_cmd.add_argument("--recent-limit", type=int, default=20)
+    drain_cmd = actions.add_parser("drain-archive-outbox", help="Drain pending/deferred archive index outbox items.")
+    drain_cmd.add_argument("--limit", type=int, default=100)
+    drain_cmd.add_argument("--retry-failed", action="store_true")
+    drain_cmd.add_argument("--max-attempts", type=int, default=5)
+    audit_cmd = actions.add_parser("audit-archive-integrity", help="Run low-priority SHA-256 disk integrity patrol.")
+    audit_cmd.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
     try:
         dsn = _required("COMPANY_BID_M2_DSN")
@@ -108,6 +116,36 @@ def main() -> None:
             except LibraryProblem as problem:
                 parser.exit(1, json.dumps({"error": problem.code, "message": problem.message}, ensure_ascii=False) + "\n")
             print(json.dumps(result, sort_keys=True))
+            return
+        if args.action == "archive-health":
+            from .archive_retrieval import archive_retrieval_health
+
+            with db._transaction() as conn:
+                print(json.dumps(archive_retrieval_health(conn, recent_limit=args.recent_limit), ensure_ascii=False, indent=2))
+            return
+        if args.action == "drain-archive-outbox":
+            from .archive_entities import drain_archive_index_outbox
+            from .library_m3 import Library
+
+            library = Library(db, Path(_required("COMPANY_BID_M2_ROOT")))
+            with db._transaction() as conn:
+                result = drain_archive_index_outbox(
+                    conn,
+                    library=library,
+                    limit=args.limit,
+                    retry_deferred=True,
+                    retry_failed=bool(args.retry_failed),
+                    max_attempts=args.max_attempts,
+                )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return
+        if args.action == "audit-archive-integrity":
+            from .archive_entities import audit_archive_integrity
+            from .library_m3 import Library
+
+            library = Library(db, Path(_required("COMPANY_BID_M2_ROOT")))
+            result = audit_archive_integrity(library, limit=args.limit)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return
         if args.plaintext_http and args.host not in {"localhost", "127.0.0.1", "::1"}:
             parser.error("--plaintext-http requires a loopback listen address.")

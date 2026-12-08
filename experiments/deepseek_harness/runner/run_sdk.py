@@ -32,6 +32,14 @@ DISABLED_ROWS = (
     "persistent-pwsh",
     "mcp-resources",
 )
+_HARNESS_RETRIEVAL_ENV = (
+    "COMPANY_BID_M2_DSN",
+    "COMPANY_BID_M2_ROOT",
+    "COMPANY_BID_EMBEDDING_PROVIDER",
+    "COMPANY_BID_DASHSCOPE_KEY_FILE",
+    "COMPANY_BID_DASHSCOPE_API_KEY",
+    "COMPANY_BID_HARNESS_LIGHT_SEARCH",
+)
 SYSTEM_PROMPT = "你是负责当前委托任务的助手。只使用当前会话提供的任务和工具。"
 
 
@@ -92,7 +100,7 @@ def profile_setup(args, cwd):
         command: {command}
         args: {arguments}
         cwd: {cwd}
-        env: {environment}
+        env: !!js Object.assign({environment}, Object.fromEntries({dynamic_env}.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]])))
         startupTimeoutMs: 80000
         toolCallTimeoutMs: 1200000
         failOnStartupError: true
@@ -104,6 +112,7 @@ def profile_setup(args, cwd):
         arguments=json.dumps(args.mcp_arg),
         cwd=json.dumps(str(cwd)),
         environment=json.dumps(mcp_environment),
+        dynamic_env=json.dumps(_HARNESS_RETRIEVAL_ENV),
     )
     return overlay.encode()
 
@@ -236,6 +245,9 @@ def runtime_environment(args, run_dir, api_key):
         DSH_COMPARISON_MCP_NAMESPACE=args.mcp_namespace,
         DEEPSEEK_API_KEY=api_key,
     )
+    for name in _HARNESS_RETRIEVAL_ENV:
+        if name in os.environ:
+            env[name] = os.environ[name]
     return env
 
 
@@ -245,7 +257,8 @@ def verify_platform_settlement(args, run_dir, env):
     stderr = run_dir / "settlement-stderr.private.log"
     script = Path(__file__).with_name("settle-platform.mjs")
     settlement_env = {name: value for name, value in env.items()
-                      if name not in ("DEEPSEEK_API_KEY", "BID_PLATFORM_BUDGET")}
+                      if name not in ("DEEPSEEK_API_KEY", "BID_PLATFORM_BUDGET",
+                                      "COMPANY_BID_M2_DSN", "COMPANY_BID_DASHSCOPE_API_KEY")}
     timeout = min(10, budget["deadline"] / 1000 - time.time())
     if timeout <= 0:
         raise RuntimeError("Platform SDK deadline elapsed before settlement")

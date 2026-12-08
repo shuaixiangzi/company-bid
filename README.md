@@ -29,7 +29,7 @@ N2 也会从原生资格章节和人员评分表列出逐项核对清单，保�
 
 档案助手每批可免费预检合计最多 500 页。已上传的标书可在原对话中要求重新预检；扫描页先显示 OCR 报价，确认后开始识别。
 
-档案助手沿用平台 PostgreSQL 与受控文件根目录，启动前运行现有数据库迁移至 `014_archive_embeddings_and_status.sql`。混合检索的本地模型、回填和离线评测见[档案检索说明](docs/23-company-archive-organization-guide.md#离线混合检索)。设置 `COMPANY_BID_PLATFORM_BACKEND=offline` 可离线使用确定性驱动。官网模式使用 `deepseek`、钉版 Harness 及既有 `COMPANY_BID_SEMI_FINISHED_NODE`、`COMPANY_BID_SEMI_FINISHED_DSH_CLI`、`COMPANY_BID_SEMI_FINISHED_KEY_FILE` 配置。用 `COMPANY_BID_ASSISTANT_MAX_USD` 设置模型与 OCR 的共享美元上限。识别和入库分两次确认。重启后从历史对话续聊，受控会话和账本随平台存储保留。
+档案助手沿用平台 PostgreSQL 与受控文件根目录，启动前运行现有数据库迁移至 `018_archive_multi_vectors.sql`。检索默认离线 `local`（`bge-small-zh-v1.5`），设置 `COMPANY_BID_EMBEDDING_PROVIDER=hybrid` 与 `COMPANY_BID_DASHSCOPE_KEY_FILE` 可启用阿里云百炼 `text-embedding-v4@512` 多粒度 MaxSim + `qwen3-rerank` 精排（超时自动降级本地），本机预览器 `.\.local\start-local-try.ps1` 在 `deepseek` 模式下检测到密钥文件会自动启用 `hybrid`；说明见[档案检索说明](docs/23-company-archive-organization-guide.md#离线混合检索)。超管可通过 `GET /company/archive/health`、`POST /company/archive/outbox/drain`、`POST /company/archive/integrity-audit`（或 `python -m company_bid.platform.admin` 对应子命令）查看百炼独立账本、补偿延迟向量队列及巡检原件完整性。设置 `COMPANY_BID_PLATFORM_BACKEND=offline` 可离线使用确定性驱动。官网模式使用 `deepseek`、钉版 Harness 及既有 `COMPANY_BID_SEMI_FINISHED_NODE`、`COMPANY_BID_SEMI_FINISHED_DSH_CLI`、`COMPANY_BID_SEMI_FINISHED_KEY_FILE` 配置。用 `COMPANY_BID_ASSISTANT_MAX_USD` 设置模型与 OCR 的共享美元上限。识别和入库分两次确认。重启后从历史对话续聊，受控会话和账本随平台存储保留。
 
 ## 阅读顺序
 
