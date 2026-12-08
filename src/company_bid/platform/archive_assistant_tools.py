@@ -134,7 +134,7 @@ def _overview(ctx):
 def _search(ctx, args, *, card_identity=None):
     from .archive_retrieval import build_active_filter_chips, hybrid_search_for_plan
 
-    packages, index = _catalog(ctx.library, ctx.user)
+    packages, index = _catalog(ctx.library, ctx.user, include_vectors=False)
     hybrid = hybrid_search_for_plan(ctx.library, ctx.user, packages, args)
     if hybrid is not None:
         matches, stats, meta = hybrid
@@ -142,6 +142,8 @@ def _search(ctx, args, *, card_identity=None):
         plan_payload = args.model_dump(exclude={"show_card"}, exclude_none=True)
         result = {"plan": plan_payload, **meta, "items": items, "total": len(matches), **stats}
     else:
+        if args.keywords:
+            packages, index = _catalog(ctx.library, ctx.user, include_vectors=True)
         matches, stats = _matched_packages(packages, index, args)
         items = [_match_result(package, args, match) for package, match in matches[:args.target_count or 20]]
         plan_payload = args.model_dump(exclude={"show_card"}, exclude_none=True)

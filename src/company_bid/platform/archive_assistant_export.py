@@ -286,23 +286,26 @@ def _archive_gaps(card, roles, rows, review):
     return list(dict.fromkeys(gaps))
 
 
-def _catalog(library, actor_id):
+def _catalog(library, actor_id, *, include_vectors: bool = False):
     with library.db._transaction() as connection:
         library.db._actor(connection, actor_id)
-        backend = get_embedding_backend()
+        backend = get_embedding_backend() if include_vectors else None
         library._company(connection)
         version = (*archive_catalog_version(connection, backend.model_id if backend else None),
                    datetime.now(_COMPANY_TIMEZONE).date())
+        base_version = (version[0], version[1], version[4])
         with _CATALOG_LOCK:
             cached = _CATALOG_CACHE.get(library)
-            if cached is not None and cached[0] == version:
-                return cached[1]
+            if cached is not None:
+                c_ver, c_base, c_has_vec, c_res = cached
+                if (not include_vectors and c_base == base_version) or (include_vectors and c_has_vec and c_ver == version):
+                    return c_res
             rows = active_material_rows(connection)
             groups, evidence = archive_documents(rows, formats=ARCHIVE_SEARCH_FORMATS, include_outside_validity=True,
                                                  embedding_library=library if backend is not None else None)
             reviews = archive_overrides(connection, package_hashes(groups, evidence))
             result = _build_catalog(connection, rows, groups, evidence, reviews, backend)
-            _CATALOG_CACHE[library] = version, result
+            _CATALOG_CACHE[library] = (version, base_version, backend is not None, result)
             return result
 
 
@@ -743,7 +746,7 @@ def install_export_routes(app, library, current_user):
                                      _SEARCH_INSTRUCTIONS, SearchPlan, max_tokens=800)
         else:
             plan = _offline_plan(body.query)
-        packages, index = _catalog(library, actor["user_id"])
+        packages, index = _catalog(library, actor["user_id"], include_vectors=False)
         from .archive_retrieval import hybrid_search_for_plan
 
         hybrid = hybrid_search_for_plan(library, actor["user_id"], packages, plan)
@@ -751,6 +754,8 @@ def install_export_routes(app, library, current_user):
         if hybrid is not None:
             matches, stats, meta = hybrid
         else:
+            if plan.keywords:
+                packages, index = _catalog(library, actor["user_id"], include_vectors=True)
             matches, stats = _matched_packages(packages, index, plan)
             meta = {"retrieval_mode": "local_hybrid" if plan.keywords else "structured_filter"}
         limit = min(body.limit, plan.target_count or body.limit)

@@ -1039,7 +1039,22 @@ def test_lazy_local_embedder_fallback_and_accurate_scope_counts(actors, monkeypa
             local_load_calls["count"] += 1
             return None
 
+        from company_bid.platform import archive_assistant_export as exp_mod
         monkeypatch.setattr(ret_mod, "get_embedding_backend", spy_local_backend)
+        monkeypatch.setattr(exp_mod, "get_embedding_backend", spy_local_backend)
+
+        # 0) Full assistant tool `archive_search` in hybrid mode MUST NOT load local bge-small via _catalog!
+        store = ChatStore(library)
+        th = store.create(member_user["user_id"], "懒加载测速")["thread_id"]
+        store.begin(member_user["user_id"], th, content="查固态去耦合器")
+        tool_hit = invoke_tool(library, member_user["user_id"], th, "archive_search", {
+            "categories": ["performance_contract"],
+            "keywords": ["固态去耦合器", "交流排流"],
+        })
+        assert local_load_calls["count"] == 0
+        assert tool_hit["retrieval_mode"] == "online_rerank"
+        assert tool_hit["relevant_total"] == 1
+        assert tool_hit["scope_total"] == 10
 
         # 1) Online positive search: local_embedder MUST NOT be loaded!
         hit = ret_mod.search_entities_with_runtime(
