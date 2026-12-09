@@ -34,6 +34,26 @@ const selectedAuditId = ref<string>('');
 const activeDetail = ref<FinalBidAuditDetail | null>(null);
 const activeTab = ref<'all' | 'blocker' | 'warning' | 'diff'>('all');
 const selectedCheckId = ref<string>('');
+const showAiPreview = ref(false);
+
+const AI_REVIEW_ROADMAP = [
+  {
+    title: '1. 跨项目串标 / 张冠李戴排查',
+    desc: '专门扫描补写技术方案时从旧标书复制遗留的旧项目名、旧业主、旧地名与错介质（例如输油标中混入“天然气”或外省管线名）。',
+  },
+  {
+    title: '2. 商务实质性条款前后矛盾复核',
+    desc: '将终稿投标函、偏差表、承诺书与正文中的服务期、质保期、交付份数、不分包条款逐项对齐招标原文，揪出前后打架。',
+  },
+  {
+    title: '3. 技术评分细则覆盖漏项排查',
+    desc: '对照招标详细技术评分表（重难点分析、HSE、应急预案、培训、外部协调等），检查《服务方案》是否遗漏得分细项。',
+  },
+  {
+    title: '4. 隐性多余/高风险承诺提醒',
+    desc: '识别招标未要求却因复制旧模板带入的“终身免费维护”“2 小时到场”“承担一切连带责任”等超范围高风险承诺。',
+  },
+];
 
 const DEFAULT_CHECK_CATALOG = [
   { check_id: 'todo_and_highlight', label: '待办标记与荧光高亮清零', desc: '全文（正文、表格、页眉页脚、文本框）扫描残留【待办】标签与黄色高亮底色' },
@@ -250,23 +270,57 @@ onMounted(() => {
           线下 Word 改完定稿后传回这里：30 秒自动查待办残留、报价大小写与最高限价/算术、日期与离职/过期证照，并自动用 WPS 刷完目录页码导出交标成品（同时归档与初稿的修改差异）。
         </div>
       </div>
-      <div v-if="audits.length" class="fba-version-strip">
+      <div class="fba-header-right">
         <button
-          v-for="item in audits.slice(0, 6)"
-          :key="item.audit_id"
           type="button"
-          class="fba-ver-pill"
-          :class="{ active: item.audit_id === selectedAuditId, [`tone-${item.overall_status}`]: true }"
-          @click="selectAudit(item.audit_id)"
+          class="fba-ai-preview-btn"
+          :class="{ active: showAiPreview }"
+          @click="showAiPreview = !showAiPreview"
         >
-          <span class="fba-ver-dot" />
-          <span>v{{ item.version_no }}</span>
-          <span class="fba-ver-count">{{ item.blocker_count > 0 ? `${item.blocker_count}红` : item.warning_count > 0 ? `${item.warning_count}醒` : '通过' }}</span>
+          <Icon name="message" :size="14" />
+          <span>AI 语义深度复核</span>
+          <span class="fba-soon-tag">即将上线</span>
         </button>
+        <div v-if="audits.length" class="fba-version-strip">
+          <button
+            v-for="item in audits.slice(0, 6)"
+            :key="item.audit_id"
+            type="button"
+            class="fba-ver-pill"
+            :class="{ active: item.audit_id === selectedAuditId, [`tone-${item.overall_status}`]: true }"
+            @click="selectAudit(item.audit_id)"
+          >
+            <span class="fba-ver-dot" />
+            <span>v{{ item.version_no }}</span>
+            <span class="fba-ver-count">{{ item.blocker_count > 0 ? `${item.blocker_count}红` : item.warning_count > 0 ? `${item.warning_count}醒` : '通过' }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
     <div class="card-body fba-body">
+      <!-- Upcoming AI Semantic Deep-Review Preview Drawer -->
+      <div v-if="showAiPreview" class="fba-ai-drawer">
+        <div class="fba-ai-drawer-head">
+          <div class="fba-ai-drawer-title">
+            <Icon name="message" :size="16" style="color: var(--accent)" />
+            <strong>AI 语义深度复核（按需单次调用 · 即将上线）</strong>
+            <span class="badge badge-info">独立于 8 项确定性红线 · 预计单次约 ¥0.03～0.08</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" @click="showAiPreview = false">
+            收起 ✕
+          </button>
+        </div>
+        <div class="fba-ai-drawer-sub">
+          用于捕捉纯规则查不出来的语义漏洞：仅在经办改完终稿、确定性红线清零后手动点击触发，不随每次上传自动扣费；结果单列为「AI 复核建议」供人工拍板，不替代确定性红线。
+        </div>
+        <div class="fba-ai-grid">
+          <div v-for="item in AI_REVIEW_ROADMAP" :key="item.title" class="fba-ai-item">
+            <div class="fba-ai-item-title">{{ item.title }}</div>
+            <div class="fba-ai-item-desc">{{ item.desc }}</div>
+          </div>
+        </div>
+      </div>
       <!-- Upload Zone -->
       <div v-if="canUpload" class="fba-upload-box" :class="{ 'is-dragover': dragOver }"
         @dragover.prevent="dragOver = true"
@@ -394,6 +448,16 @@ onMounted(() => {
             <a :href="fileUrl('source_docx')" class="btn btn-ghost btn-sm">
               <span>原上传稿</span>
             </a>
+            <button
+              type="button"
+              class="fba-ai-preview-btn sm"
+              :class="{ active: showAiPreview }"
+              @click="showAiPreview = !showAiPreview"
+            >
+              <Icon name="message" :size="13" />
+              <span>AI 语义复核</span>
+              <span class="fba-soon-tag">即将上线</span>
+            </button>
           </div>
         </div>
 
@@ -1047,5 +1111,94 @@ onMounted(() => {
 .fba-diff-table {
   width: 100%;
   font-size: 12.5px;
+}
+.fba-header-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.fba-ai-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  border: 1.5px dashed rgba(185, 92, 47, 0.55);
+  background: rgba(185, 92, 47, 0.05);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.fba-ai-preview-btn.sm {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.fba-ai-preview-btn:hover,
+.fba-ai-preview-btn.active {
+  border-color: var(--accent);
+  background: rgba(185, 92, 47, 0.11);
+}
+.fba-soon-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.fba-ai-drawer {
+  border: 1px dashed rgba(185, 92, 47, 0.45);
+  border-radius: 12px;
+  padding: 13px 15px;
+  background: rgba(185, 92, 47, 0.035);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fba-ai-drawer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fba-ai-drawer-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+.fba-ai-drawer-sub {
+  font-size: 12.2px;
+  color: var(--ink-secondary);
+  line-height: 1.55;
+}
+.fba-ai-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 9px;
+}
+.fba-ai-item {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.fba-ai-item-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+.fba-ai-item-desc {
+  margin-top: 4px;
+  font-size: 11.8px;
+  color: var(--ink-secondary);
+  line-height: 1.48;
 }
 </style>
