@@ -21,12 +21,14 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 import re
 import tempfile
 import unicodedata
 from typing import Callable
 from uuid import uuid4
+import zipfile
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -38,8 +40,15 @@ from .db import Database, NotFound
 from .semi_finished_runner import harness_dir
 from .store import DOCX_MEDIA_TYPE
 
+logger = logging.getLogger(__name__)
+
 PDF_MEDIA_TYPE = "application/pdf"
 AUDIT_SCHEMA_VERSION = "final_bid_audit.v1"
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+class FinalBidValidationError(ValueError):
+    """Explicit user-facing validation error for uploaded final bid files."""
 
 # ---------------------------------------------------------------------------
 # Regexes & Chinese Uppercase Amount Parser
@@ -270,7 +279,10 @@ def _extract_document_view(doc: Document) -> DocumentView:
             if p is None:
                 continue
             p_idx += 1
-            style_name = p.style.name if p.style else ""
+            try:
+                style_name = p.style.name if p.style else ""
+            except Exception:
+                style_name = ""
             text = _norm(p.text).strip()
             # Count inline drawings/pictures inside this paragraph
             pic_count = len(child.xpath(".//*[local-name()='blip']"))
@@ -299,9 +311,17 @@ def _extract_document_view(doc: Document) -> DocumentView:
             tbl_pics = len(child.xpath(".//*[local-name()='blip']"))
             for r_i, row in enumerate(tbl.rows, 1):
                 row_vals: list[str] = []
-                for c_i, cell in enumerate(row.cells, 1):
-                    tc_el = cell._tc
-                    txt = _norm(cell.text).strip()
+                try:
+                    cell_tcs = [cell._tc for cell in row.cells]
+                except Exception:
+                    cell_tcs = list(row._tr.findall(qn("w:tc")))
+                for c_i, tc_el in enumerate(cell_tcs, 1):
+                    txt = _norm(
+                        "\n".join(
+                            "".join(t.text for t in p_el.iter(qn("w:t")) if t.text)
+                            for p_el in tc_el.findall(qn("w:p"))
+                        )
+                    ).strip()
                     row_vals.append(txt)
                     if tc_el in seen_tc:
                         continue
@@ -321,12 +341,17 @@ def _extract_document_view(doc: Document) -> DocumentView:
             total_chars += tbl_chars
 
     extras: list[DocExtraText] = []
-    # Scan headers/footers
+    # Scan headers/footers (tolerant of linked/missing header parts)
     for s_i, sec in enumerate(doc.sections, 1):
-        for label, hf in (("页眉", sec.header), ("页脚", sec.footer)):
-            if hf is None:
+        for label, hf_attr in (("页眉", "header"), ("页脚", "footer")):
+            try:
+                hf = getattr(sec, hf_attr, None)
+                if hf is None or (s_i > 1 and getattr(hf, "is_linked_to_previous", False)):
+                    continue
+                hf_paras = list(hf.paragraphs)
+            except Exception:
                 continue
-            for p in hf.paragraphs:
+            for p in hf_paras:
                 txt = _norm(p.text).strip()
                 if txt:
                     has_y, _ = _paragraph_yellow_text(p._p)
@@ -338,18 +363,26 @@ def _extract_document_view(doc: Document) -> DocumentView:
             has_y, _ = _paragraph_yellow_text(txbx)
             extras.append(DocExtraText(f"文本框 {tb_i}", txt, has_y))
 
-    # Embedded image inspection (deduplicated by related part)
+    # Embedded image inspection (deduplicated by related part; skip external/dangling rels)
     images: list[DocImageInfo] = []
     seen_parts: set[str] = set()
     for rel in doc.part.rels.values():
         if "image" not in (rel.reltype or ""):
             continue
-        part = rel.target_part
+        if getattr(rel, "is_external", False):
+            continue
+        try:
+            part = rel.target_part
+        except Exception:
+            continue
         pname = str(getattr(part, "partname", ""))
         if not pname or pname in seen_parts:
             continue
         seen_parts.add(pname)
-        blob = getattr(part, "blob", b"")
+        try:
+            blob = getattr(part, "blob", b"")
+        except Exception:
+            continue
         if not blob:
             continue
         digest = hashlib.sha256(blob).hexdigest()
@@ -1246,25 +1279,31 @@ def _run_wps_refresh(raw_docx: bytes) -> dict:
 
         # Detect unexpected blank pages (neither text nor images)
         blank_pages: list[int] = []
-        with PdfReader(BytesIO(refreshed_pdf)) as reader:
-            for idx, page in enumerate(reader.pages, 1):
-                txt = (page.extract_text() or "").strip()
-                # Ignore lone header/footer page numbers like "第 12 页"
-                stripped = re.sub(r"第\s*\d+\s*页|^\d+$", "", txt).strip()
-                has_imgs = False
-                try:
-                    has_imgs = len(page.images) > 0
-                except Exception:
-                    has_imgs = True
-                if not stripped and not has_imgs:
-                    blank_pages.append(idx)
+        try:
+            with PdfReader(BytesIO(refreshed_pdf)) as reader:
+                for idx, page in enumerate(reader.pages, 1):
+                    txt = (page.extract_text() or "").strip()
+                    # Ignore lone header/footer page numbers like "第 12 页"
+                    stripped = re.sub(r"第\s*\d+\s*页|^\d+$", "", txt).strip()
+                    has_imgs = False
+                    try:
+                        has_imgs = len(page.images) > 0
+                    except Exception:
+                        has_imgs = True
+                    if not stripped and not has_imgs:
+                        blank_pages.append(idx)
+        except Exception:
+            blank_pages = []
 
         # Check whether the uploaded DOCX actually has a TOC field
-        doc_ref = Document(BytesIO(refreshed_docx))
-        has_toc = any(
-            re.match(r"\s*TOC(?:\s|$)", code, re.IGNORECASE)
-            for code in preview._field_instructions(doc_ref.element.body)
-        )
+        try:
+            doc_ref = Document(BytesIO(refreshed_docx))
+            has_toc = any(
+                re.match(r"\s*TOC(?:\s|$)", code, re.IGNORECASE)
+                for code in preview._field_instructions(doc_ref.element.body)
+            )
+        except Exception:
+            has_toc = bool(receipt.get("toc_entry_count"))
         return {
             "status": "refreshed",
             "error_reason": None,
@@ -1589,6 +1628,93 @@ def _store_immutable_bytes(store: LocalStore, relative_key: str, content: bytes)
     _sync_directory(target.parent)
 
 
+def _repair_docx_zip_bytes(raw_docx: bytes) -> bytes | None:
+    """Best-effort in-memory normalizer for WPS/legacy OOXML quirks (backslash rels, duplicate entries, NULL targets)."""
+    try:
+        entries: dict[str, bytes] = {}
+        changed = False
+        with zipfile.ZipFile(BytesIO(raw_docx), "r") as zin:
+            for info in zin.infolist():
+                norm_name = info.filename.replace("\\", "/").lstrip("/")
+                if norm_name != info.filename or norm_name in entries:
+                    changed = True
+                data = zin.read(info.filename)
+                if norm_name.endswith(".rels"):
+                    try:
+                        text = data.decode("utf-8")
+                    except UnicodeDecodeError:
+                        text = None
+                    if text is not None:
+                        # Strip dangling Target="NULL" rels and normalize backslash paths inside Target="..."
+                        fixed = re.sub(
+                            r'<Relationship\b[^>]*\bTarget="NULL"[^>]*/?>',
+                            "",
+                            text,
+                            flags=re.IGNORECASE,
+                        )
+                        fixed = re.sub(
+                            r'(Target=")([^"]*)(")',
+                            lambda m: m.group(1) + m.group(2).replace("\\", "/") + m.group(3),
+                            fixed,
+                        )
+                        if fixed != text:
+                            data = fixed.encode("utf-8")
+                            changed = True
+                entries[norm_name] = data
+        if not changed:
+            return None
+        out = BytesIO()
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for name, payload in entries.items():
+                zout.writestr(name, payload)
+        return out.getvalue()
+    except Exception:
+        return None
+
+
+def _load_docx_with_rescue(raw_docx: bytes, *, run_wps: bool) -> tuple[Document, dict | None]:
+    """Load uploaded DOCX with clear diagnostics, rels repair, and optional WPS normalization fallback."""
+    if not raw_docx or len(raw_docx) < 100:
+        raise FinalBidValidationError("上传的 Word 文件为空或已损坏")
+    if raw_docx.startswith(_OLE2_MAGIC):
+        if b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e" in raw_docx[:65536]:
+            raise FinalBidValidationError("该 Word 文件已设置打开密码加密，请取消密码并另存为未加密 .docx 后上传")
+        raise FinalBidValidationError(
+            "该文件实际为旧版二进制 .doc 格式（非标准 .docx），请在 WPS/Word 中「另存为 → Word 文档 (*.docx)」后再上传"
+        )
+    if not raw_docx.startswith(b"PK"):
+        raise FinalBidValidationError("该文件不是标准的 .docx 文档，请在 WPS/Word 中重新另存为 .docx 后上传")
+
+    last_exc: Exception | None = None
+    try:
+        return Document(BytesIO(raw_docx)), None
+    except Exception as exc:
+        last_exc = exc
+        logger.warning("python-docx direct load failed (%s: %s); trying in-memory rels repair", type(exc).__name__, exc)
+
+    repaired = _repair_docx_zip_bytes(raw_docx)
+    if repaired:
+        try:
+            return Document(BytesIO(repaired)), None
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("python-docx load after zip/rels repair failed (%s: %s)", type(exc).__name__, exc)
+
+    # Last rescue: if WPS refresh is enabled, let WPS open & normalize Strict OOXML / quirky WPS docx once
+    if run_wps:
+        wps_res = _run_wps_refresh(raw_docx)
+        if wps_res.get("status") == "refreshed" and wps_res.get("refreshed_docx_bytes"):
+            try:
+                return Document(BytesIO(wps_res["refreshed_docx_bytes"])), wps_res
+            except Exception as exc:
+                last_exc = exc
+
+    reason = f"{type(last_exc).__name__}: {str(last_exc)[:120]}" if last_exc else "未知结构错误"
+    raise FinalBidValidationError(
+        f"无法解析上传的 .docx 文件（{reason}）。请在 WPS/Word 中打开后选择「另存为标准 Word 文档 (*.docx)」再上传"
+    ) from last_exc
+
+
 def run_final_bid_audit(
     db: Database,
     store: LocalStore,
@@ -1604,12 +1730,7 @@ def run_final_bid_audit(
     notes: str = "",
 ) -> dict:
     """Validate uploaded final DOCX, run deterministic audit + optional WPS refresh, and persist."""
-    if not raw_docx or len(raw_docx) < 100:
-        raise ValueError("上传的 Word 文件为空或已损坏")
-    try:
-        doc = Document(BytesIO(raw_docx))
-    except Exception as exc:
-        raise ValueError("无法解析上传的 .docx 文件，请确认为标准 Word 文档") from exc
+    doc, precomputed_wps = _load_docx_with_rescue(raw_docx, run_wps=run_wps)
 
     safe_name = Path(filename or "终稿投标文件.docx").name[:240]
     if not safe_name.lower().endswith(".docx"):
@@ -1637,8 +1758,11 @@ def run_final_bid_audit(
     eff_deadline = bid_deadline or auto_facts["bid_deadline"]
     eff_deadline_src = "经办本次填报" if bid_deadline is not None else auto_facts["bid_deadline_source"]
 
-    # 3) Optional WPS refresh & delivery PDF export (outside DB transaction!)
-    wps_result = _run_wps_refresh(raw_docx) if run_wps else {"status": "skipped", "error_reason": None}
+    # 3) Optional WPS refresh & delivery PDF export (outside DB transaction; reuse if already run during rescue)
+    if precomputed_wps is not None:
+        wps_result = precomputed_wps
+    else:
+        wps_result = _run_wps_refresh(raw_docx) if run_wps else {"status": "skipped", "error_reason": None}
 
     # 4) Execute pluggable deterministic check suite
     ctx = AuditContext(
@@ -1791,7 +1915,7 @@ def load_final_bid_audit_file(
     elif kind == "refreshed_pdf":
         key, media, fname = row["refreshed_pdf_key"], PDF_MEDIA_TYPE, f"{stem}_v{ver}_交标成品.pdf"
     else:
-        raise ValueError("不支持的文件下载类型")
+        raise FinalBidValidationError("不支持的文件下载类型")
     if not key:
         raise NotFound("该版本尚未生成对应的 WPS 刷域成品文件")
     path = store.resolve(key)

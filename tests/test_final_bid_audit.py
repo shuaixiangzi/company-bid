@@ -377,3 +377,94 @@ def test_final_bid_audit_api_versioning_downloads_and_isolation(actors, monkeypa
         files={"file": ("x.docx", b2, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
     )
     assert denied.status_code == 404
+
+    # Real validation error message is surfaced directly (never erased to generic "invalid_request")
+    legacy_doc_bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 512
+    bad_resp = member.post(
+        f"/projects/{project_id}/final-audits",
+        data={"run_wps": "false"},
+        files={"file": ("4.29-【投标文件】.docx", legacy_doc_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert bad_resp.status_code == 422, bad_resp.text
+    err_body = bad_resp.json()
+    assert err_body["error"]["code"] == "final_audit_invalid_docx"
+    assert "旧版二进制 .doc" in err_body["error"]["message"]
+
+
+def test_external_image_relationship_does_not_crash_view():
+    """Manually edited Word/WPS bids with linked/external images must not raise ValueError on target_part."""
+    import zipfile
+
+    d = Document()
+    d.add_heading("一、投标函", level=1)
+    d.add_paragraph("报价：人民币（大写）壹佰万元整（￥1000000.00元）")
+    raw = _to_bytes(d)
+
+    # Inject an external image relationship into word/_rels/document.xml.rels
+    out = BytesIO()
+    with zipfile.ZipFile(BytesIO(raw), "r") as zin, zipfile.ZipFile(out, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "word/_rels/document.xml.rels":
+                xml = data.decode("utf-8")
+                ext_rel = (
+                    '<Relationship Id="rId999" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                    'Target="http://example.com/logo.png" TargetMode="External"/>'
+                )
+                xml = xml.replace("</Relationships>", ext_rel + "</Relationships>")
+                data = xml.encode("utf-8")
+            zout.writestr(info, data)
+
+    doc, _ = fba._load_docx_with_rescue(out.getvalue(), run_wps=False)
+    view = fba._extract_document_view(doc)
+    assert view.total_chars > 10
+
+
+def test_rels_backslash_and_null_target_repaired_in_memory():
+    """WPS/older Word docx with Target='NULL' or backslash rel paths should auto-repair and parse."""
+    import zipfile
+
+    d = Document()
+    d.add_paragraph("测试正文内容")
+    raw = _to_bytes(d)
+
+    out = BytesIO()
+    with zipfile.ZipFile(BytesIO(raw), "r") as zin, zipfile.ZipFile(out, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "word/_rels/document.xml.rels":
+                xml = data.decode("utf-8")
+                bad_rel = (
+                    '<Relationship Id="rId998" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                    'Target="NULL"/>'
+                )
+                xml = xml.replace("</Relationships>", bad_rel + "</Relationships>")
+                data = xml.encode("utf-8")
+            zout.writestr(info, data)
+
+    doc, wps = fba._load_docx_with_rescue(out.getvalue(), run_wps=False)
+    assert wps is None
+    assert "测试正文内容" in "\n".join(p.text for p in doc.paragraphs)
+
+
+def test_ole2_encrypted_and_legacy_doc_raise_clear_validation_error():
+    legacy = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 512
+    try:
+        fba._load_docx_with_rescue(legacy, run_wps=False)
+        assert False, "expected FinalBidValidationError"
+    except fba.FinalBidValidationError as exc:
+        assert "旧版二进制 .doc" in str(exc)
+
+    encrypted = (
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        + b"\x00" * 128
+        + b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e"
+        + b"\x00" * 256
+    )
+    try:
+        fba._load_docx_with_rescue(encrypted, run_wps=False)
+        assert False, "expected FinalBidValidationError"
+    except fba.FinalBidValidationError as exc:
+        assert "加密" in str(exc)

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal, InvalidOperation
+import logging
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path as ApiPath, Request
+from fastapi import APIRouter, Depends, FastAPI, Path as ApiPath, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from .final_bid_audit import (
+    FinalBidValidationError,
     get_final_bid_audit,
     list_final_bid_audits,
     load_final_bid_audit_file,
@@ -19,10 +21,19 @@ from .final_bid_audit import (
 )
 from .uploads import LibraryProblem, stream_upload
 
+logger = logging.getLogger(__name__)
+
 OpaqueId = Annotated[str, ApiPath(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 FileKind = Annotated[str, ApiPath(pattern=r"^(source_docx|refreshed_docx|refreshed_pdf)$")]
 
-_MAX_FINAL_BID_BYTES = 100 * 1024 * 1024  # 100 MiB for image-heavy final bids
+_MAX_FINAL_BID_BYTES = 200 * 1024 * 1024  # 200 MiB for image-heavy final bids
+
+
+def _error_json(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        {"detail": message, "error": {"code": code, "message": message}},
+        status_code=status,
+    )
 
 
 def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> None:
@@ -41,11 +52,11 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
                 request, library.temporary_root, fields=fields, max_bytes=max_bytes
             ) as (incoming, values):
                 if not incoming.filename.lower().endswith(".docx"):
-                    raise HTTPException(status_code=422, detail="仅支持上传 .docx 格式的 Word 终稿文件")
+                    return _error_json(422, "final_audit_invalid_ext", "仅支持上传 .docx 格式的 Word 终稿文件")
                 raw_docx = incoming.temporary.read_bytes()
                 filename = incoming.filename
         except LibraryProblem as exc:
-            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+            return _error_json(exc.status, exc.code, exc.message)
 
         source_run_id = (values.get("source_run_id") or "").strip() or None
         ceiling_wan: Decimal | None = None
@@ -55,16 +66,16 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
                 ceiling_wan = Decimal(raw_ceiling)
                 if ceiling_wan <= 0:
                     raise ValueError
-            except (InvalidOperation, ValueError) as exc:
-                raise HTTPException(status_code=422, detail="最高限价（万元）必须为正数") from exc
+            except (InvalidOperation, ValueError):
+                return _error_json(422, "final_audit_invalid_ceiling", "最高限价（万元）必须为正数")
 
         bid_deadline: date | None = None
         raw_deadline = (values.get("bid_deadline") or "").strip()
         if raw_deadline:
             try:
                 bid_deadline = date.fromisoformat(raw_deadline[:10])
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail="开标截止日期格式应为 YYYY-MM-DD") from exc
+            except ValueError:
+                return _error_json(422, "final_audit_invalid_deadline", "开标截止日期格式应为 YYYY-MM-DD")
 
         run_wps = (values.get("run_wps") or "true").strip().lower() not in {"0", "false", "no", "off"}
         notes = (values.get("notes") or "").strip()
@@ -84,8 +95,19 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
                 run_wps=run_wps,
                 notes=notes,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except FinalBidValidationError as exc:
+            return _error_json(422, "final_audit_invalid_docx", str(exc))
+        except Exception as exc:
+            from .db import NotFound
+
+            if isinstance(exc, NotFound):
+                raise
+            logger.exception("Unexpected error during final bid audit for project %s", project_id)
+            return _error_json(
+                500,
+                "final_audit_failed",
+                f"终稿体检处理异常（{type(exc).__name__}），请查看服务端日志或重试。",
+            )
 
     @router.get("/projects/{project_id}/final-audits")
     def list_audits(project_id: OpaqueId, actor: dict = Depends(current_user)):
@@ -106,8 +128,8 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
             blob, media_type, filename = load_final_bid_audit_file(
                 db, library.store, actor["user_id"], project_id, audit_id, kind
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except FinalBidValidationError as exc:
+            return _error_json(422, "final_audit_invalid_file_kind", str(exc))
         headers = {
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=300",
