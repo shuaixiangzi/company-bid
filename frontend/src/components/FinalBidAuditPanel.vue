@@ -105,8 +105,13 @@ function toggleCheckFilter(checkId: string) {
     return;
   }
   selectedCheckId.value = checkId;
-  if (activeTab.value === 'diff') activeTab.value = 'all';
+  activeTab.value = 'all';
 }
+
+const selectedCheckTotalFindings = computed(() => {
+  if (!selectedCheckId.value) return 0;
+  return allFindings.value.filter((f) => f.check_id === selectedCheckId.value).length;
+});
 
 const verdictMeta = computed(() => {
   const detail = activeDetail.value;
@@ -603,8 +608,14 @@ onMounted(() => {
         <div v-if="activeTab === 'all' || activeTab === 'blocker' || activeTab === 'warning'" class="fba-list">
           <div v-if="filteredFindings.length === 0" class="fba-empty-pass">
             <Icon name="check" :size="18" style="color: var(--success)" />
-            <span>
-              {{ selectedCheckId ? `「${selectedCheckLabel}」在当前分组下无异常（通过 OK）` : '当前分类下无任何异常项' }}
+            <span v-if="selectedCheckId && activeTab !== 'all' && selectedCheckTotalFindings > 0">
+              「{{ selectedCheckLabel }}」在「{{ activeTab === 'blocker' ? '红线阻断' : '人工提醒' }}」下无异常，另有 {{ selectedCheckTotalFindings }} 项位于其他分级。
+              <button type="button" class="btn btn-ghost btn-sm" style="margin-left: 6px" @click="activeTab = 'all'">
+                查看该项全部明细 →
+              </button>
+            </span>
+            <span v-else>
+              {{ selectedCheckId ? `「${selectedCheckLabel}」无异常（通过 OK）` : '当前分类下无任何异常项' }}
             </span>
           </div>
           <div

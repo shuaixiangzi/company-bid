@@ -419,8 +419,8 @@ onMounted(loadWorkspace);
           >
             <Icon name="play" :size="14" />
             <span>标书制作</span>
-            <span class="workspace-tab-pill" :class="selectedTender ? 'tone-success' : 'tone-muted'">
-              {{ selectedTender ? '已选招标主件' : '待上传招标文件' }}
+            <span class="workspace-tab-pill" :class="selectedTender ? 'tone-success' : tenderInputs.length > 0 ? 'tone-info' : 'tone-muted'">
+              {{ selectedTender ? '已选招标主件' : tenderInputs.length > 0 ? `已传 ${tenderInputs.length} 份原件` : '待上传招标文件' }}
             </span>
           </button>
 
