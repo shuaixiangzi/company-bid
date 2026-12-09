@@ -32,7 +32,19 @@ const dragOver = ref(false);
 const audits = ref<FinalBidAuditSummary[]>([]);
 const selectedAuditId = ref<string>('');
 const activeDetail = ref<FinalBidAuditDetail | null>(null);
-const activeTab = ref<'all' | 'blocker' | 'warning' | 'checks' | 'diff'>('all');
+const activeTab = ref<'all' | 'blocker' | 'warning' | 'diff'>('all');
+const selectedCheckId = ref<string>('');
+
+const DEFAULT_CHECK_CATALOG = [
+  { check_id: 'todo_and_highlight', label: '待办标记与荧光高亮清零', desc: '全文（正文、表格、页眉页脚、文本框）扫描残留【待办】标签与黄色高亮底色' },
+  { check_id: 'placeholders_and_refs', label: '未填占位符、日期槽与引用域', desc: '检查未渲染 [[page:]]/[[link:]]、书签域错、待核填占位及空白日期槽' },
+  { check_id: 'pricing_and_arithmetic', label: '报价大小写、三处一致、限价与算术', desc: '人民币大写↔小写精确换算、投标函/开标一览表/汇总表一致、最高限价红线与分项算术' },
+  { check_id: 'dates_and_deadline', label: '签署日期与开标截止逻辑', desc: '校验封面/投标函/授权书日期不晚于开标日、授权日期不晚于签署日及跨年旧日期' },
+  { check_id: 'archive_personnel_and_certs', label: '档案库人员状态与证照有效期反查', desc: '反查公司档案库拦截已离职人员、提示在建占用人员及开标日已过期/临期证照' },
+  { check_id: 'identity_consistency', label: '投标人主体与招标编号一致性', desc: '核对封面及前部章节公司全称与招标编号，防历史模板复制串号' },
+  { check_id: 'wps_and_layout', label: 'WPS 真实刷目录页码、空白页与图片清晰度', desc: 'WPS 自动刷目录及全本页码并导出交付 PDF，检出域错、意外空白页与模糊低清图' },
+  { check_id: 'draft_diff_and_p0', label: '初稿差异对比与核心贴图核查', desc: '对照系统初稿统计字数/图片/章节修改与待办清零率，核查信誉截图等节贴图情况' },
+];
 
 // Upload form controls
 const fileInput = ref<HTMLInputElement | null>(null);
@@ -48,10 +60,27 @@ const allFindings = computed<FinalBidAuditFinding[]>(() => report.value?.finding
 const blockerFindings = computed(() => allFindings.value.filter((f) => f.severity === 'blocker'));
 const warningFindings = computed(() => allFindings.value.filter((f) => f.severity === 'warning'));
 const filteredFindings = computed(() => {
-  if (activeTab.value === 'blocker') return blockerFindings.value;
-  if (activeTab.value === 'warning') return warningFindings.value;
-  return allFindings.value;
+  let base = allFindings.value;
+  if (activeTab.value === 'blocker') base = blockerFindings.value;
+  else if (activeTab.value === 'warning') base = warningFindings.value;
+  if (selectedCheckId.value) {
+    base = base.filter((f) => f.check_id === selectedCheckId.value);
+  }
+  return base;
 });
+const selectedCheckLabel = computed(() => {
+  if (!selectedCheckId.value) return '';
+  return report.value?.checks.find((c) => c.check_id === selectedCheckId.value)?.label ?? '';
+});
+
+function toggleCheckFilter(checkId: string) {
+  if (selectedCheckId.value === checkId) {
+    selectedCheckId.value = '';
+    return;
+  }
+  selectedCheckId.value = checkId;
+  if (activeTab.value === 'diff') activeTab.value = 'all';
+}
 
 const verdictMeta = computed(() => {
   const detail = activeDetail.value;
@@ -133,6 +162,7 @@ async function selectAudit(auditId: string) {
   loadingDetail.value = true;
   try {
     activeDetail.value = await api.getFinalBidAudit(props.projectId, auditId);
+    selectedCheckId.value = '';
     activeTab.value = activeDetail.value.blocker_count > 0 ? 'blocker' : 'all';
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '加载体检报告失败');
@@ -177,6 +207,7 @@ async function submitAudit() {
     notes.value = '';
     activeDetail.value = created;
     selectedAuditId.value = created.audit_id;
+    selectedCheckId.value = '';
     activeTab.value = created.blocker_count > 0 ? 'blocker' : 'all';
     const listRes = await api.listFinalBidAudits(props.projectId);
     audits.value = listRes.items || [];
@@ -442,6 +473,43 @@ onMounted(() => {
           </div>
         </div>
 
+        <!-- Always-visible 8-Check Matrix -->
+        <div class="fba-checklist-section">
+          <div class="fba-checklist-head">
+            <div class="fba-checklist-title">
+              <strong>逐项体检清单（{{ report.counts.checks_passed }} / {{ report.counts.checks_total }} 项通过）</strong>
+              <span class="subtle" style="font-size: 12px">点击任意一项可筛选下方对应明细</span>
+            </div>
+            <button
+              v-if="selectedCheckId"
+              type="button"
+              class="btn btn-ghost btn-sm"
+              @click="selectedCheckId = ''"
+            >
+              清除筛选：{{ selectedCheckLabel }} ✕
+            </button>
+          </div>
+          <div class="fba-checks-grid">
+            <button
+              v-for="(chk, idx) in report.checks"
+              :key="chk.check_id"
+              type="button"
+              class="fba-check-card is-clickable"
+              :class="[`st-${chk.status}`, { 'is-selected': selectedCheckId === chk.check_id }]"
+              @click="toggleCheckFilter(chk.check_id)"
+            >
+              <div class="fba-check-top">
+                <Icon :name="chk.status === 'pass' ? 'check' : 'alert'" :size="15" />
+                <strong>{{ idx + 1 }}. {{ chk.label }}</strong>
+                <span class="badge" :class="chk.status === 'pass' ? 'badge-success' : chk.status === 'fail' ? 'badge-danger' : 'badge-warning'">
+                  {{ chk.status === 'pass' ? '通过 OK' : chk.status === 'fail' ? `${chk.blocker_count} 阻断` : `${chk.warning_count} 提醒` }}
+                </span>
+              </div>
+              <div class="fba-check-summary">{{ chk.summary }}</div>
+            </button>
+          </div>
+        </div>
+
         <!-- Tabs -->
         <div class="fba-tabs">
           <button type="button" class="fba-tab" :class="{ active: activeTab === 'all' }" @click="activeTab = 'all'">
@@ -453,20 +521,23 @@ onMounted(() => {
           <button type="button" class="fba-tab" :class="{ active: activeTab === 'warning' }" @click="activeTab = 'warning'">
             人工提醒 ({{ warningFindings.length }})
           </button>
-          <button type="button" class="fba-tab" :class="{ active: activeTab === 'checks' }" @click="activeTab = 'checks'">
-            8 项核验总览
-          </button>
           <button type="button" class="fba-tab" :class="{ active: activeTab === 'diff' }" @click="activeTab = 'diff'">
             <Icon name="diff" :size="13" />
             <span>改稿对比（Diff）</span>
           </button>
+          <span v-if="selectedCheckId && activeTab !== 'diff'" class="fba-filter-chip">
+            当前仅看：{{ selectedCheckLabel }}
+            <button type="button" class="fba-chip-x" @click="selectedCheckId = ''">✕</button>
+          </span>
         </div>
 
         <!-- Tab: Findings -->
         <div v-if="activeTab === 'all' || activeTab === 'blocker' || activeTab === 'warning'" class="fba-list">
           <div v-if="filteredFindings.length === 0" class="fba-empty-pass">
             <Icon name="check" :size="18" style="color: var(--success)" />
-            <span>当前分类下无任何异常项</span>
+            <span>
+              {{ selectedCheckId ? `「${selectedCheckLabel}」在当前分组下无异常（通过 OK）` : '当前分类下无任何异常项' }}
+            </span>
           </div>
           <div
             v-for="(item, idx) in filteredFindings"
@@ -487,25 +558,6 @@ onMounted(() => {
             <div v-if="item.suggestion" class="fba-finding-suggest">
               <strong>建议处理：</strong>{{ item.suggestion }}
             </div>
-          </div>
-        </div>
-
-        <!-- Tab: 8 Checks Overview -->
-        <div v-else-if="activeTab === 'checks'" class="fba-checks-grid">
-          <div
-            v-for="chk in report.checks"
-            :key="chk.check_id"
-            class="fba-check-card"
-            :class="`st-${chk.status}`"
-          >
-            <div class="fba-check-top">
-              <Icon :name="chk.status === 'pass' ? 'check' : 'alert'" :size="15" />
-              <strong>{{ chk.label }}</strong>
-              <span class="badge" :class="chk.status === 'pass' ? 'badge-success' : chk.status === 'fail' ? 'badge-danger' : 'badge-warning'">
-                {{ chk.status === 'pass' ? '通过' : chk.status === 'fail' ? `${chk.blocker_count} 阻断` : `${chk.warning_count} 提醒` }}
-              </span>
-            </div>
-            <div class="fba-check-summary">{{ chk.summary }}</div>
           </div>
         </div>
 
@@ -546,8 +598,28 @@ onMounted(() => {
         </div>
       </template>
 
-      <div v-else-if="!canUpload" class="subtle" style="padding: 12px 0">
-        该项目暂未上传终稿体检记录。
+      <!-- Pre-upload 8-Check Preview -->
+      <div v-else class="fba-checklist-section">
+        <div class="fba-checklist-head">
+          <div class="fba-checklist-title">
+            <strong>上传终稿后将自动执行以下 8 项确定性体检</strong>
+            <span class="subtle" style="font-size: 12px">{{ canUpload ? '上传 .docx 后逐项展示「通过 OK / 阻断 / 提醒」' : '该项目暂未上传终稿体检记录' }}</span>
+          </div>
+        </div>
+        <div class="fba-checks-grid">
+          <div
+            v-for="(chk, idx) in DEFAULT_CHECK_CATALOG"
+            :key="chk.check_id"
+            class="fba-check-card st-pending"
+          >
+            <div class="fba-check-top">
+              <Icon name="shield" :size="14" style="color: var(--ink-secondary)" />
+              <strong>{{ idx + 1 }}. {{ chk.label }}</strong>
+              <span class="badge badge-muted">待体检</span>
+            </div>
+            <div class="fba-check-summary">{{ chk.desc }}</div>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -856,16 +928,67 @@ onMounted(() => {
   font-size: 12px;
   color: var(--ink-secondary);
 }
+.fba-checklist-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fba-checklist-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fba-checklist-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-primary);
+}
 .fba-checks-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 10px;
+  gap: 9px;
 }
 .fba-check-card {
   border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
   border-radius: 10px;
-  padding: 11px 13px;
+  padding: 10px 12px;
   background: var(--surface);
+  text-align: left;
+  width: 100%;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.fba-check-card.is-clickable {
+  cursor: pointer;
+}
+.fba-check-card.is-clickable:hover {
+  border-color: var(--accent);
+  background: var(--surface-2, #faf7f2);
+}
+.fba-check-card.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(185, 92, 47, 0.16);
+}
+.fba-check-card.st-pass {
+  border-left-color: var(--success);
+  background: rgba(22, 163, 74, 0.03);
+}
+.fba-check-card.st-fail {
+  border-left-color: var(--danger);
+  background: rgba(196, 59, 43, 0.035);
+}
+.fba-check-card.st-warning {
+  border-left-color: var(--warning);
+  background: rgba(202, 138, 4, 0.04);
+}
+.fba-check-card.st-pending {
+  border-left-color: var(--border);
+  background: var(--surface-2, #faf7f2);
 }
 .fba-check-card.st-pass .fba-check-top { color: var(--success); }
 .fba-check-card.st-fail .fba-check-top { color: var(--danger); }
@@ -874,17 +997,37 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .fba-check-top strong {
   color: var(--ink-primary);
   flex: 1;
+  line-height: 1.35;
 }
 .fba-check-summary {
-  margin-top: 6px;
-  font-size: 12px;
+  margin-top: 5px;
+  font-size: 11.8px;
   color: var(--ink-secondary);
-  line-height: 1.5;
+  line-height: 1.45;
+}
+.fba-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(185, 92, 47, 0.1);
+  color: var(--ink-primary);
+  font-size: 12px;
+}
+.fba-chip-x {
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
 }
 .fba-diff-summary-row {
   display: flex;
