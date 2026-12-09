@@ -17,6 +17,7 @@ import {
 } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
 import ProjectConfirmationPanel from '@/components/ProjectConfirmationPanel.vue';
+import FinalBidAuditPanel from '@/components/FinalBidAuditPanel.vue';
 import TenderEmbeddedFiles from '@/components/TenderEmbeddedFiles.vue';
 import TenderPageComposition from '@/components/TenderPageComposition.vue';
 
@@ -662,6 +663,12 @@ onMounted(loadWorkspace);
           </table>
         </div>
       </div>
+
+      <FinalBidAuditPanel
+        v-if="project"
+        :project-id="projectId"
+        :can-upload="isOwner"
+      />
     </template>
 
     <div v-if="showDeleteModal && project" class="modal-backdrop" @click.self="!deletingProject && (showDeleteModal = false)">

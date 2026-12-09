@@ -16,6 +16,8 @@ import type {
   CompanyArchiveSummary,
   CompanyProfile,
   DeliverableFile,
+  FinalBidAuditDetail,
+  FinalBidAuditSummary,
   InputPurpose,
   LibraryHealth,
   MaterialCategory,
@@ -699,5 +701,41 @@ export const api = {
       throw await parseError(response);
     }
     return response.text();
+  },
+  listFinalBidAudits(projectId: string): Promise<{ items: FinalBidAuditSummary[] }> {
+    return request<{ items: FinalBidAuditSummary[] }>(`/projects/${projectId}/final-audits`);
+  },
+  getFinalBidAudit(projectId: string, auditId: string): Promise<FinalBidAuditDetail> {
+    return request<FinalBidAuditDetail>(`/projects/${projectId}/final-audits/${auditId}`);
+  },
+  createFinalBidAudit(
+    projectId: string,
+    file: File,
+    options?: {
+      sourceRunId?: string | null;
+      ceilingWan?: string | null;
+      bidDeadline?: string | null;
+      runWps?: boolean;
+      notes?: string | null;
+    },
+  ): Promise<FinalBidAuditDetail> {
+    const form = new FormData();
+    if (options?.sourceRunId) form.append('source_run_id', options.sourceRunId);
+    if (options?.ceilingWan && options.ceilingWan.trim()) form.append('ceiling_wan', options.ceilingWan.trim());
+    if (options?.bidDeadline && options.bidDeadline.trim()) form.append('bid_deadline', options.bidDeadline.trim());
+    form.append('run_wps', options?.runWps === false ? 'false' : 'true');
+    if (options?.notes && options.notes.trim()) form.append('notes', options.notes.trim());
+    form.append('file', file, file.name);
+    return request<FinalBidAuditDetail>(`/projects/${projectId}/final-audits`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+  finalBidAuditFileUrl(
+    projectId: string,
+    auditId: string,
+    kind: 'source_docx' | 'refreshed_docx' | 'refreshed_pdf',
+  ): string {
+    return `/projects/${projectId}/final-audits/${auditId}/files/${kind}`;
   },
 };

@@ -46,7 +46,7 @@ CommandKey = Annotated[
 ]
 _MAX_REQUEST_SIZE = 16 * 1024
 _MAX_FIXTURE_SIZE = 1024 * 1024
-_UPLOAD_PATH = re.compile(r"/(?:projects/[^/]+/inputs|company/materials(?:/[^/]+/versions)?)$")
+_UPLOAD_PATH = re.compile(r"/(?:projects/[^/]+/(?:inputs|final-audits)|company/materials(?:/[^/]+/versions)?)$")
 _DELIVERY_NAMES = {
     "bid_docx": "投标文件.docx",
     "issues_docx": "待补清单.docx",
@@ -858,12 +858,14 @@ def create_app(
             return FileResponse(engine.store.verify_path(row), media_type="application/octet-stream", headers=headers)
         return Response(engine.store.read_bytes(row), media_type="application/octet-stream", headers=headers)
 
+    from .final_bid_audit_api import install_final_bid_audit_routes
     from .project_confirmations import install_project_confirmation_routes
 
     install_library_routes(app, library, current_user)
     install_chat_routes(app, library, current_user)
     install_notification_routes(app, db, current_user)
     install_project_confirmation_routes(app, db, library, current_user, owned_project)
+    install_final_bid_audit_routes(app, db, library, current_user)
     register_pre_writing(app, db, engine, library, current_user, owned_project)
     install_web_routes(app, web_dist=web_dist)
     return app

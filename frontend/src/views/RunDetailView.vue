@@ -30,6 +30,7 @@ import {
   shortHash,
 } from '@/utils/format';
 import ProjectConfirmationPanel from '@/components/ProjectConfirmationPanel.vue';
+import FinalBidAuditPanel from '@/components/FinalBidAuditPanel.vue';
 import Icon from '@/components/Icon.vue';
 
 const route = useRoute();
@@ -1706,6 +1707,13 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <FinalBidAuditPanel
+          v-if="project"
+          :project-id="projectId"
+          :source-run-id="runId"
+          :can-upload="isOwner"
+        />
 
         <!-- Semi-Finished P0-P3 Operational Handoff & Local Sign-Off Workspace -->
         <section v-if="isSemiFinished" class="card" aria-labelledby="semi-finished-priority-title">

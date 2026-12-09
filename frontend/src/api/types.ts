@@ -1064,3 +1064,150 @@ export interface ProjectConfirmationResponse {
   };
   warnings: ProjectConfirmationWarning[];
 }
+
+export type FinalBidAuditSeverity = 'blocker' | 'warning' | 'info';
+export type FinalBidAuditStatus = 'pass' | 'warning' | 'fail';
+
+export interface FinalBidAuditFinding {
+  check_id: string;
+  category: string;
+  severity: FinalBidAuditSeverity;
+  title: string;
+  location: string;
+  detail: string;
+  snippet: string;
+  suggestion: string;
+}
+
+export interface FinalBidAuditCheckItem {
+  check_id: string;
+  label: string;
+  category: string;
+  status: FinalBidAuditStatus;
+  blocker_count: number;
+  warning_count: number;
+  info_count: number;
+  summary: string;
+}
+
+export interface FinalBidAuditPricingSummary {
+  totals_found?: Array<{ source: string; location: string; yuan: number; wan: number }>;
+  canonical_total_yuan?: number | null;
+  canonical_total_wan?: number | null;
+  ceiling_yuan?: number | null;
+  ceiling_wan?: number | null;
+  ceiling_source?: string;
+  within_ceiling?: boolean | null;
+  uppercase_checked?: number;
+  uppercase_mismatches?: number;
+  cross_table_ok?: boolean;
+  arithmetic_tables_checked?: number;
+  arithmetic_errors?: number;
+}
+
+export interface FinalBidAuditDiffChapter {
+  chapter: string;
+  char_delta: number;
+  image_delta: number;
+  draft_todos: number;
+  final_todos: number;
+}
+
+export interface FinalBidAuditDiffSummary {
+  has_baseline_draft?: boolean;
+  final_stats?: {
+    chapters: number;
+    paragraphs: number;
+    tables: number;
+    images: number;
+    chars: number;
+    remaining_todos: number;
+  };
+  draft_stats?: {
+    chapters: number;
+    paragraphs: number;
+    tables: number;
+    images: number;
+    chars: number;
+    initial_todos: number;
+  };
+  deltas?: {
+    chars: number;
+    tables: number;
+    images_net: number;
+    images_added_unique: number;
+    images_removed_unique: number;
+    todos_cleared: number;
+    todo_clearance_ratio: number;
+  };
+  chapters_changed?: FinalBidAuditDiffChapter[];
+  chapters_added?: string[];
+}
+
+export interface FinalBidAuditReport {
+  schema_version: string;
+  overall_status: FinalBidAuditStatus;
+  counts: {
+    blocker: number;
+    warning: number;
+    info: number;
+    checks_total: number;
+    checks_passed: number;
+  };
+  context: {
+    filename: string;
+    project_name: string;
+    company_name: string;
+    ceiling_wan: number | null;
+    ceiling_source: string;
+    bid_deadline: string | null;
+    bid_deadline_source: string;
+    tender_code: string | null;
+  };
+  pricing: FinalBidAuditPricingSummary;
+  wps?: {
+    status: string;
+    error_reason?: string | null;
+    page_count?: number;
+    toc_entry_count?: number;
+    has_toc_field?: boolean;
+    field_errors?: Array<{ page: number; snippet: string }>;
+    docx_field_placeholders?: boolean;
+    blank_pages?: number[];
+  } | null;
+  checks: FinalBidAuditCheckItem[];
+  findings: FinalBidAuditFinding[];
+  diff_summary: FinalBidAuditDiffSummary;
+}
+
+export interface FinalBidAuditSummary {
+  audit_id: string;
+  project_id: string;
+  source_run_id: string | null;
+  version_no: number;
+  uploaded_by: string;
+  original_filename: string;
+  source_sha256: string;
+  source_size_bytes: number;
+  has_refreshed_docx: boolean;
+  refreshed_docx_bytes: number | null;
+  has_refreshed_pdf: boolean;
+  refreshed_pdf_bytes: number | null;
+  wps_status: 'refreshed' | 'unavailable' | 'failed' | 'skipped';
+  wps_error_reason: string | null;
+  page_count: number | null;
+  toc_entry_count: number | null;
+  overall_status: FinalBidAuditStatus;
+  blocker_count: number;
+  warning_count: number;
+  info_count: number;
+  ceiling_wan: number | null;
+  bid_deadline_date: string | null;
+  notes: string;
+  diff_summary: FinalBidAuditDiffSummary;
+  created_at: string | null;
+}
+
+export interface FinalBidAuditDetail extends FinalBidAuditSummary {
+  report: FinalBidAuditReport;
+}
