@@ -38,6 +38,7 @@ const props = withDefaults(
     supportsAiRevise?: boolean;
     republishing?: boolean;
     defaultExpanded?: boolean;
+    embedded?: boolean;
   }>(),
   {
     projectName: '',
@@ -45,17 +46,19 @@ const props = withDefaults(
     supportsAiRevise: false,
     republishing: false,
     defaultExpanded: false,
+    embedded: false,
   },
 );
 
 const emit = defineEmits<{
   saved: [summary: { revision: number; personnelCount: number; performanceCount: number; paramCount: number }];
+  summaryChange: [summary: { revision: number; personnelCount: number; performanceCount: number; paramCount: number; highWarnCount: number }];
   applyRepublish: [mode: 'fast' | 'ai_revise'];
 }>();
 
 const toast = useToast();
 
-const expanded = ref(props.defaultExpanded);
+const expanded = ref(props.defaultExpanded || props.embedded);
 const activeTab = ref<'personnel' | 'performances' | 'params'>('personnel');
 const assistantOpen = ref(false);
 const assistantMounted = ref(false);
@@ -535,6 +538,13 @@ async function loadConfirmation() {
     if (data.role_presets?.length) rolePresets.value = data.role_presets;
     serverWarnings.value = data.warnings || [];
     hydrateRows(data.payload);
+    emit('summaryChange', {
+      revision: data.revision,
+      personnelCount: assignedPersonnelCount.value,
+      performanceCount: selectedPerfKeys.value.length,
+      paramCount: filledParamCount.value,
+      highWarnCount: highWarnCount.value,
+    });
     if (expanded.value) await ensureMaterials();
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载项目确认清单失败。';
@@ -544,6 +554,7 @@ async function loadConfirmation() {
 }
 
 function toggleExpand() {
+  if (props.embedded) return;
   expanded.value = !expanded.value;
   if (expanded.value) void ensureMaterials();
 }
@@ -706,6 +717,13 @@ async function save(silent = false): Promise<boolean> {
       performanceCount: res.payload.selected_performance_keys.length,
       paramCount: filledParamCount.value,
     });
+    emit('summaryChange', {
+      revision: res.revision,
+      personnelCount: res.payload.personnel_assignments.length,
+      performanceCount: res.payload.selected_performance_keys.length,
+      paramCount: filledParamCount.value,
+      highWarnCount: highWarnCount.value,
+    });
     if (!silent) toast.success('项目确认清单已保存', `修订 v${res.revision}`);
     return true;
   } catch (err) {
@@ -744,16 +762,16 @@ onMounted(loadConfirmation);
 </script>
 
 <template>
-  <section class="pcp-card card" data-testid="project-confirmation-panel">
-    <div class="pcp-head" @click="toggleExpand">
+  <section class="pcp-card card" :class="{ 'is-embedded': embedded }" data-testid="project-confirmation-panel">
+    <div class="pcp-head" :class="{ 'is-static': embedded }" @click="toggleExpand">
       <div class="pcp-head-left">
-        <span class="pcp-chevron" :class="{ open: expanded }">
+        <span v-if="!embedded" class="pcp-chevron" :class="{ open: expanded }">
           <Icon name="chevron-right" :size="15" />
         </span>
         <div>
           <div class="pcp-title-row">
             <h2 class="card-title" style="margin: 0">
-              {{ mode === 'pre_run' ? '3. 项目确认清单（可选 · 开跑前预填）' : '项目确认清单（人选 / 业绩 / 参数 · 局部修订出稿）' }}
+              {{ mode === 'pre_run' ? '开跑前预选人选、业绩与基础参数' : '人选 / 业绩 / 参数局部修订' }}
             </h2>
             <Tag :bordered="false" style="margin: 0; font-size: 11.5px">系统直选 + 助手采纳</Tag>
             <Tag v-if="isDirty" color="orange" :bordered="false" style="margin: 0; font-size: 11.5px">未保存</Tag>
@@ -785,7 +803,7 @@ onMounted(loadConfirmation);
           <template #icon><Icon name="message" :size="13" /></template>
           档案助手辅助挑选
         </Button>
-        <Button size="small" type="text" @click="toggleExpand">
+        <Button v-if="!embedded" size="small" type="text" @click="toggleExpand">
           {{ expanded ? '收起' : '展开配置' }}
         </Button>
       </Space>
@@ -1150,6 +1168,12 @@ onMounted(loadConfirmation);
 }
 .pcp-head:hover {
   background: #fcf8f2;
+}
+.pcp-head.is-static {
+  cursor: default;
+}
+.pcp-head.is-static:hover {
+  background: #fffdf9;
 }
 .pcp-head-left {
   display: flex;

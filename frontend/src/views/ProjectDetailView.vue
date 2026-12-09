@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
-  InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend,
+  FinalBidAuditSummary, InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
@@ -53,6 +53,31 @@ const pauseBeforeWriting = ref(false);
 const stopAfterNode = ref<NodeKey | ''>('');
 const startingRun = ref(false);
 const startKeyTracker = new IdempotentKeyTracker();
+
+// Segmented project workspace tabs & optional preparation toggles
+type ProjectWorkspaceTab = 'create' | 'runs' | 'audit';
+function parseProjectTab(raw: unknown, fallback: ProjectWorkspaceTab = 'create'): ProjectWorkspaceTab {
+  if (raw === 'create' || raw === 'runs' || raw === 'audit') return raw;
+  return fallback;
+}
+const activeProjectTab = ref<ProjectWorkspaceTab>(parseProjectTab(route.query.tab, 'create'));
+const showSupplements = ref(false);
+const showPreRunConfirmation = ref(false);
+const preRunSummary = ref<{
+  revision: number;
+  personnelCount: number;
+  performanceCount: number;
+  paramCount: number;
+  highWarnCount: number;
+} | null>(null);
+const auditSummary = ref<{ count: number; latest: FinalBidAuditSummary | null }>({ count: 0, latest: null });
+
+function selectProjectTab(tab: ProjectWorkspaceTab) {
+  activeProjectTab.value = tab;
+  if (route.query.tab !== tab) {
+    void router.replace({ query: { ...route.query, tab } });
+  }
+}
 
 const isOwner = computed(
   () => project.value !== null && project.value.owner_user_id === user.value?.user_id,
@@ -109,9 +134,27 @@ const canStartRun = computed(
 const sortedRuns = computed(() =>
   [...runs.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
 );
+const latestRun = computed(() => sortedRuns.value[0] ?? null);
+const latestPublishedRun = computed(() => sortedRuns.value.find((r) => r.status === 'succeeded') ?? null);
 const hasActiveRun = computed(() =>
   project.value?.has_active_run || runs.value.some((run) => ['queued', 'running', 'retry_wait'].includes(run.status)),
 );
+const auditTabBadge = computed<{ text: string; tone: string }>(() => {
+  const latest = auditSummary.value.latest;
+  if (!latest) return { text: '未上传', tone: 'muted' };
+  if (latest.overall_status === 'fail') {
+    return { text: `v${latest.version_no} · ${latest.blocker_count}红`, tone: 'danger' };
+  }
+  if (latest.overall_status === 'warning') {
+    return { text: `v${latest.version_no} · ${latest.warning_count}醒`, tone: 'warning' };
+  }
+  return { text: `v${latest.version_no} · 通过`, tone: 'success' };
+});
+const preRunConfiguredCount = computed(() => {
+  const s = preRunSummary.value;
+  if (!s) return 0;
+  return s.personnelCount + s.performanceCount + s.paramCount;
+});
 const deleteBlockedReason = computed(() => {
   if (project.value?.has_published_release) return '已有正式出稿版本，需保留归档不可删除';
   if (hasActiveRun.value) return '有任务正在制作中，请先取消制作或等待完成后再删除';
@@ -135,6 +178,12 @@ async function loadWorkspace() {
     ]);
     runs.value = runList;
     inputs.value = inputList;
+    if (!owner && activeProjectTab.value === 'create') {
+      activeProjectTab.value = 'runs';
+    }
+    if (inputList.some((item) => item.purpose === 'supplement')) {
+      showSupplements.value = true;
+    }
     selectedSupplementIds.value = includedSupplementIds.value;
     if (!selectedTender.value) {
       selectPrimaryTender(primaryTenderInputs.value.length === 1 ? primaryTenderInputs.value[0].input_id : '');
@@ -279,6 +328,15 @@ async function confirmDeleteProject() {
   }
 }
 
+watch(projectId, () => {
+  activeProjectTab.value = parseProjectTab(route.query.tab, 'create');
+  showSupplements.value = false;
+  showPreRunConfirmation.value = false;
+  preRunSummary.value = null;
+  auditSummary.value = { count: 0, latest: null };
+  void loadWorkspace();
+});
+
 onMounted(loadWorkspace);
 </script>
 
@@ -298,6 +356,14 @@ onMounted(loadWorkspace);
         </p>
       </div>
       <div class="header-actions">
+        <RouterLink
+          v-if="latestPublishedRun"
+          :to="`/projects/${projectId}/runs/${latestPublishedRun.run_id}`"
+          class="btn btn-soft"
+        >
+          <Icon name="file" :size="15" />
+          <span>查看最新交付</span>
+        </RouterLink>
         <button type="button" class="btn btn-secondary" @click="loadWorkspace" :disabled="inputActionsDisabled">
           <Icon name="refresh" :size="15" />
           <span>刷新</span>
@@ -338,8 +404,62 @@ onMounted(loadWorkspace);
         </span>
       </div>
 
-      <!-- Owner Upload & Start Area -->
-      <template v-if="isOwner">
+      <!-- Segmented Project Workspace Tabs -->
+      <nav class="workspace-nav" aria-label="项目工作区切换" data-testid="project-workspace-tabs">
+        <div class="workspace-tabs" role="tablist">
+          <button
+            v-if="isOwner"
+            type="button"
+            role="tab"
+            class="workspace-tab"
+            :class="{ active: activeProjectTab === 'create' }"
+            :aria-selected="activeProjectTab === 'create'"
+            data-testid="project-tab-create"
+            @click="selectProjectTab('create')"
+          >
+            <Icon name="play" :size="14" />
+            <span>标书制作</span>
+            <span class="workspace-tab-pill" :class="selectedTender ? 'tone-success' : 'tone-muted'">
+              {{ selectedTender ? '已选招标主件' : '待上传招标文件' }}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="workspace-tab"
+            :class="{ active: activeProjectTab === 'runs' }"
+            :aria-selected="activeProjectTab === 'runs'"
+            data-testid="project-tab-runs"
+            @click="selectProjectTab('runs')"
+          >
+            <Icon name="clock" :size="14" />
+            <span>历史版本</span>
+            <span class="workspace-tab-pill" :class="hasActiveRun ? 'tone-info' : sortedRuns.length > 0 ? 'tone-success' : 'tone-muted'">
+              {{ hasActiveRun ? `制作中 · 共 ${sortedRuns.length} 版` : `共 ${sortedRuns.length} 版` }}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="workspace-tab"
+            :class="{ active: activeProjectTab === 'audit' }"
+            :aria-selected="activeProjectTab === 'audit'"
+            data-testid="project-tab-audit"
+            @click="selectProjectTab('audit')"
+          >
+            <Icon name="shield" :size="14" />
+            <span>终稿回传体检</span>
+            <span class="workspace-tab-pill" :class="`tone-${auditTabBadge.tone}`">
+              {{ auditTabBadge.text }}
+            </span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Tab 1: Owner Upload & Start Area (kept mounted with v-show for clean state & file inputs) -->
+      <div v-if="isOwner" v-show="activeProjectTab === 'create'" class="stack-md" role="tabpanel">
         <div v-if="uploadError" class="banner banner-danger" role="alert">
           <Icon name="alert" :size="16" />
           <div>
@@ -348,211 +468,261 @@ onMounted(loadWorkspace);
           </div>
         </div>
 
-        <div class="grid-2">
-          <!-- Tender Files -->
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">1. 招标文件原件</h2>
-              <span class="badge badge-brand">主件必选 · PDF / DOCX</span>
-            </div>
-            <div class="card-body stack-md">
-              <div
-                class="dropzone"
-                :class="{ dragging: draggingPurpose === 'tender' }"
-                @dragover.prevent="draggingPurpose = 'tender'"
-                @dragleave.prevent="draggingPurpose = null"
-                @drop.prevent="onDrop($event, 'tender')"
-                @click="($refs.tenderInput as HTMLInputElement)?.click()"
-              >
-                <input
-                  ref="tenderInput"
-                  type="file"
-                  name="tender-files"
-                  accept=".pdf,.docx,.xlsx"
-                  multiple
-                  :disabled="inputActionsDisabled"
-                  style="display: none"
-                  @change="onFileChange($event, 'tender')"
-                />
-                <Icon name="upload" :size="22" />
-                <div style="font-weight: 600; margin-top: 6px">
-                  {{ uploadingPurpose === 'tender' ? '正在上传并检查文件…' : '点击或拖拽上传招标文件' }}
-                </div>
-                <div class="subtle" style="font-size: 12px; margin-top: 3px">
-                  PDF / DOCX 可设为主件或招标附件。XLSX 仅作官方招标附件。请上传未加密的原件。
-                </div>
-              </div>
-
-              <div v-if="tenderInputs.length" class="stack-sm">
-                <div class="subtle" style="font-size: 12.5px">
-                  <template v-if="!primaryTenderInputs.length">
-                    请先上传 PDF 或 DOCX 主件。已上传的 XLSX 可勾选为招标附件。
-                  </template>
-                  <template v-else-if="tenderInputs.length === 1">
-                    已自动设为本次招标主件；若招标人另发了独立的技术规范或澄清文件，可继续上传到此处勾选为附件。
-                  </template>
-                  <template v-else>
-                    请指定 1 份作为招标主件，其余上传文件可按需勾选为额外招标附件（按列表顺序读取）。
-                  </template>
-                </div>
-                <div
-                  v-for="item in tenderInputs"
-                  :key="item.input_id"
-                  class="file-row tender-file-row"
-                  :class="{ selected: selectedTenderId === item.input_id || selectedTenderAttachmentIds.includes(item.input_id) }"
-                >
-                  <div class="file-row-info">
-                    <div class="file-row-name">{{ item.filename }}</div>
-                    <div class="file-row-meta mono">
-                      {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
-                    </div>
-                    <div v-if="tenderInputs.length === 1 && selectedTender" class="tender-roles">
-                      <span class="badge badge-brand">当前招标主件</span>
-                    </div>
-                    <div v-else class="tender-roles">
-                      <label class="checkbox-line" :class="{ 'role-muted': !isPrimaryTenderFormat(item.format) }">
-                        <input
-                          type="radio"
-                          name="selected-tender"
-                          :aria-label="`将 ${item.filename} 设为招标主件`"
-                          :value="item.input_id"
-                          :checked="selectedTenderId === item.input_id"
-                          :disabled="inputActionsDisabled || !isPrimaryTenderFormat(item.format)"
-                          @change="selectPrimaryTender(item.input_id)"
-                        />
-                        <span>{{ selectedTenderId === item.input_id ? '当前主件' : isPrimaryTenderFormat(item.format) ? '设为主件' : '仅作招标附件' }}</span>
-                      </label>
-                      <label
-                        class="checkbox-line"
-                        :class="{ 'role-muted': selectedTenderId === item.input_id }"
-                        :title="selectedTenderId === item.input_id ? '当前文件已设为主件，无需再勾为附件' : '勾选后作为额外招标附件与主件一并读取'"
-                      >
-                        <input
-                          v-model="selectedTenderAttachmentIds"
-                          type="checkbox"
-                          name="selected-tender-attachments"
-                          :aria-label="`将 ${item.filename} 加入招标附件`"
-                          :value="item.input_id"
-                          :disabled="inputActionsDisabled || selectedTenderId === item.input_id"
-                        />
-                        <span>{{ selectedTenderId === item.input_id ? '附件（主件无需再选）' : '作为额外附件读取' }}</span>
-                      </label>
-                    </div>
-                    <TenderPageComposition
-                      v-if="activeTenderPdfs.includes(item)"
-                      :project-id="projectId"
-                      :input-id="item.input_id"
-                      :uses-tender-ocr="isSemiFinished && semiFinishedBackend === 'deepseek'"
-                    />
-                    <TenderEmbeddedFiles
-                      v-if="activeTenderPdfs.includes(item)"
-                      :project-id="projectId"
-                      :parent-input-id="item.input_id"
-                      :selected="selectedEmbeddedByParent[item.input_id] || []"
-                      :already-selected="alreadySelectedHashes(item.input_id)"
-                      :disabled="inputActionsDisabled"
-                      @change="selectedEmbeddedByParent[item.input_id] = $event"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    title="移除未使用的原件"
-                    :disabled="inputActionsDisabled"
-                    @click.prevent="handleDeleteInput(item)"
-                  >
-                    <Icon name="trash" :size="14" />
-                  </button>
-                </div>
-              </div>
-              <div v-else class="subtle" style="font-size: 12.5px">尚未上传招标原件。</div>
-            </div>
+        <!-- Step 1: Primary Tender File Upload (single calm focus) -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">1. 上传招标文件原件</h2>
+            <span class="badge badge-brand">主件必选 · PDF / DOCX / 官方 XLSX 附件</span>
           </div>
-
-          <!-- Project Supplements -->
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">2. 本项目私有补充资料（可选）</h2>
-              <span class="badge badge-muted">仅本项目隔离</span>
+          <div class="card-body stack-md">
+            <div
+              class="dropzone"
+              :class="{ dragging: draggingPurpose === 'tender', 'dropzone-compact': tenderInputs.length > 0 }"
+              @dragover.prevent="draggingPurpose = 'tender'"
+              @dragleave.prevent="draggingPurpose = null"
+              @drop.prevent="onDrop($event, 'tender')"
+              @click="($refs.tenderInput as HTMLInputElement)?.click()"
+            >
+              <input
+                ref="tenderInput"
+                type="file"
+                name="tender-files"
+                accept=".pdf,.docx,.xlsx"
+                multiple
+                :disabled="inputActionsDisabled"
+                style="display: none"
+                @change="onFileChange($event, 'tender')"
+              />
+              <Icon name="upload" :size="tenderInputs.length > 0 ? 18 : 22" />
+              <div style="font-weight: 600; margin-top: 4px">
+                {{ uploadingPurpose === 'tender' ? '正在上传并检查文件…' : tenderInputs.length > 0 ? '继续上传招标附件或补充澄清文件' : '点击或拖拽上传招标文件' }}
+              </div>
+              <div class="subtle" style="font-size: 12px; margin-top: 2px">
+                PDF / DOCX 可设为主件或招标附件；XLSX 仅作官方招标附件。请上传未加密的原件。
+              </div>
             </div>
-            <div class="card-body stack-md">
+
+            <div v-if="tenderInputs.length" class="stack-sm">
+              <div class="subtle" style="font-size: 12.5px">
+                <template v-if="!primaryTenderInputs.length">
+                  请先上传 PDF 或 DOCX 主件。已上传的 XLSX 可勾选为招标附件。
+                </template>
+                <template v-else-if="tenderInputs.length === 1">
+                  已自动设为本次招标主件；若招标人另发了独立的技术规范或澄清文件，可继续上传到此处勾选为附件。
+                </template>
+                <template v-else>
+                  请指定 1 份作为招标主件，其余上传文件可按需勾选为额外招标附件（按列表顺序读取）。
+                </template>
+              </div>
               <div
-                class="dropzone"
-                :class="{ dragging: draggingPurpose === 'supplement' }"
-                @dragover.prevent="draggingPurpose = 'supplement'"
-                @dragleave.prevent="draggingPurpose = null"
-                @drop.prevent="onDrop($event, 'supplement')"
-                @click="($refs.suppInput as HTMLInputElement)?.click()"
+                v-for="item in tenderInputs"
+                :key="item.input_id"
+                class="file-row tender-file-row"
+                :class="{ selected: selectedTenderId === item.input_id || selectedTenderAttachmentIds.includes(item.input_id) }"
               >
-                <input
-                  ref="suppInput"
-                  type="file"
-                  name="supplement-files"
-                  accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg"
-                  multiple
-                  :disabled="inputActionsDisabled"
-                  style="display: none"
-                  @change="onFileChange($event, 'supplement')"
-                />
-                <Icon name="upload" :size="22" />
-                <div style="font-weight: 600; margin-top: 6px">
-                  {{ uploadingPurpose === 'supplement' ? '正在校验上传…' : '上传报价 XLSX、项目人选凭证或补充材料' }}
-                </div>
-                <div class="subtle" style="font-size: 12px; margin-top: 3px">
-                  严格随本项目隔离，绝不污染公司公共资料库或对其他成员可见
-                </div>
-              </div>
-
-              <div v-if="supplementInputs.length" class="stack-sm">
-                <label
-                  v-for="item in supplementInputs"
-                  :key="item.input_id"
-                  class="file-row"
-                  :class="{ selected: selectedSupplementIds.includes(item.input_id) }"
-                >
-                  <input
-                    v-model="selectedSupplementIds"
-                    type="checkbox"
-                    name="selected-supplements"
-                    :value="item.input_id"
-                    :disabled="inputActionsDisabled"
-                  />
-                  <div class="file-row-info">
-                    <div class="file-row-name">{{ item.filename }}</div>
-                    <div class="file-row-meta mono">
-                      {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
-                    </div>
+                <div class="file-row-info">
+                  <div class="file-row-name">{{ item.filename }}</div>
+                  <div class="file-row-meta mono">
+                    {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
                   </div>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    title="移除未使用的补充资料"
+                  <div v-if="tenderInputs.length === 1 && selectedTender" class="tender-roles">
+                    <span class="badge badge-brand">当前招标主件</span>
+                  </div>
+                  <div v-else class="tender-roles">
+                    <label class="checkbox-line" :class="{ 'role-muted': !isPrimaryTenderFormat(item.format) }">
+                      <input
+                        type="radio"
+                        name="selected-tender"
+                        :aria-label="`将 ${item.filename} 设为招标主件`"
+                        :value="item.input_id"
+                        :checked="selectedTenderId === item.input_id"
+                        :disabled="inputActionsDisabled || !isPrimaryTenderFormat(item.format)"
+                        @change="selectPrimaryTender(item.input_id)"
+                      />
+                      <span>{{ selectedTenderId === item.input_id ? '当前主件' : isPrimaryTenderFormat(item.format) ? '设为主件' : '仅作招标附件' }}</span>
+                    </label>
+                    <label
+                      class="checkbox-line"
+                      :class="{ 'role-muted': selectedTenderId === item.input_id }"
+                      :title="selectedTenderId === item.input_id ? '当前文件已设为主件，无需再勾为附件' : '勾选后作为额外招标附件与主件一并读取'"
+                    >
+                      <input
+                        v-model="selectedTenderAttachmentIds"
+                        type="checkbox"
+                        name="selected-tender-attachments"
+                        :aria-label="`将 ${item.filename} 加入招标附件`"
+                        :value="item.input_id"
+                        :disabled="inputActionsDisabled || selectedTenderId === item.input_id"
+                      />
+                      <span>{{ selectedTenderId === item.input_id ? '附件（主件无需再选）' : '作为额外附件读取' }}</span>
+                    </label>
+                  </div>
+                  <TenderPageComposition
+                    v-if="activeTenderPdfs.includes(item)"
+                    :project-id="projectId"
+                    :input-id="item.input_id"
+                    :uses-tender-ocr="isSemiFinished && semiFinishedBackend === 'deepseek'"
+                  />
+                  <TenderEmbeddedFiles
+                    v-if="activeTenderPdfs.includes(item)"
+                    :project-id="projectId"
+                    :parent-input-id="item.input_id"
+                    :selected="selectedEmbeddedByParent[item.input_id] || []"
+                    :already-selected="alreadySelectedHashes(item.input_id)"
                     :disabled="inputActionsDisabled"
-                    @click.prevent="handleDeleteInput(item)"
-                  >
-                    <Icon name="trash" :size="14" />
-                  </button>
-                </label>
+                    @change="selectedEmbeddedByParent[item.input_id] = $event"
+                  />
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  title="移除未使用的原件"
+                  :disabled="inputActionsDisabled"
+                  @click.prevent="handleDeleteInput(item)"
+                >
+                  <Icon name="trash" :size="14" />
+                </button>
               </div>
-              <div v-else class="subtle" style="font-size: 12.5px">暂无项目私有补充资料（可直接跳过，后续缺项将进入待补清单）。</div>
             </div>
+            <div v-else class="subtle" style="font-size: 12.5px">尚未上传招标原件。上传后即可直接点击下方「开始制作标书」。</div>
           </div>
         </div>
 
-        <!-- Optional Pre-Run Confirmation Checklist (Dual-Entry: Picker + Assistant Drawer) -->
-        <ProjectConfirmationPanel
-          v-if="isSemiFinished"
-          :project-id="projectId"
-          :project-name="project.name"
-          mode="pre_run"
-          :can-edit="isOwner"
-        />
+        <!-- Optional Preparations Strip (Supplements + Pre-Run Confirmation, collapsed by default for calm UX) -->
+        <div class="card prep-card">
+          <div class="prep-strip">
+            <div class="prep-strip-left">
+              <strong style="font-size: 13.5px; color: var(--ink-primary)">可选准备项</strong>
+              <span class="subtle" style="font-size: 12.5px">不配也能直接开跑，系统会自动从公司档案库检索匹配</span>
+            </div>
+            <div class="prep-strip-actions">
+              <button
+                type="button"
+                class="prep-toggle-btn"
+                :class="{ active: showSupplements }"
+                @click="showSupplements = !showSupplements"
+              >
+                <Icon name="upload" :size="13" />
+                <span>私有补充资料</span>
+                <span class="badge" :class="supplementInputs.length > 0 ? 'badge-info' : 'badge-muted'" style="font-size: 11px">
+                  {{ supplementInputs.length > 0 ? `${includedSupplementIds.length}/${supplementInputs.length} 份` : '可选' }}
+                </span>
+                <span class="prep-caret">{{ showSupplements ? '▴' : '▾' }}</span>
+              </button>
 
-        <!-- Start Generation Action Bar -->
+              <button
+                v-if="isSemiFinished"
+                type="button"
+                class="prep-toggle-btn"
+                :class="{ active: showPreRunConfirmation }"
+                @click="showPreRunConfirmation = !showPreRunConfirmation"
+              >
+                <Icon name="check" :size="13" />
+                <span>预选人选与业绩</span>
+                <span
+                  class="badge"
+                  :class="preRunSummary?.highWarnCount ? 'badge-danger' : preRunConfiguredCount > 0 ? 'badge-info' : 'badge-muted'"
+                  style="font-size: 11px"
+                >
+                  {{
+                    preRunSummary?.highWarnCount
+                      ? `${preRunSummary.highWarnCount} 高危`
+                      : preRunConfiguredCount > 0
+                        ? `${preRunSummary?.personnelCount ?? 0}人 · ${preRunSummary?.performanceCount ?? 0}业绩`
+                        : '可选'
+                  }}
+                </span>
+                <span class="prep-caret">{{ showPreRunConfirmation ? '▴' : '▾' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Collapsible Private Supplements (kept in DOM via v-show for browser automation) -->
+          <div v-show="showSupplements" class="prep-drawer-section">
+            <div class="prep-drawer-head">
+              <span style="font-weight: 600; font-size: 13px">本项目私有补充资料</span>
+              <span class="badge badge-muted">仅本项目隔离 · 不进入公司公共库</span>
+            </div>
+            <div
+              class="dropzone dropzone-compact"
+              :class="{ dragging: draggingPurpose === 'supplement' }"
+              @dragover.prevent="draggingPurpose = 'supplement'"
+              @dragleave.prevent="draggingPurpose = null"
+              @drop.prevent="onDrop($event, 'supplement')"
+              @click="($refs.suppInput as HTMLInputElement)?.click()"
+            >
+              <input
+                ref="suppInput"
+                type="file"
+                name="supplement-files"
+                accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg"
+                multiple
+                :disabled="inputActionsDisabled"
+                style="display: none"
+                @change="onFileChange($event, 'supplement')"
+              />
+              <Icon name="upload" :size="17" />
+              <div style="font-weight: 600; margin-top: 3px; font-size: 13px">
+                {{ uploadingPurpose === 'supplement' ? '正在校验上传…' : '上传报价 XLSX、项目人选凭证或补充材料' }}
+              </div>
+              <div class="subtle" style="font-size: 11.5px; margin-top: 2px">
+                严格随本项目隔离，绝不污染公司公共资料库或对其他成员可见
+              </div>
+            </div>
+
+            <div v-if="supplementInputs.length" class="stack-sm">
+              <label
+                v-for="item in supplementInputs"
+                :key="item.input_id"
+                class="file-row"
+                :class="{ selected: selectedSupplementIds.includes(item.input_id) }"
+              >
+                <input
+                  v-model="selectedSupplementIds"
+                  type="checkbox"
+                  name="selected-supplements"
+                  :value="item.input_id"
+                  :disabled="inputActionsDisabled"
+                />
+                <div class="file-row-info">
+                  <div class="file-row-name">{{ item.filename }}</div>
+                  <div class="file-row-meta mono">
+                    {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  title="移除未使用的补充资料"
+                  :disabled="inputActionsDisabled"
+                  @click.prevent="handleDeleteInput(item)"
+                >
+                  <Icon name="trash" :size="14" />
+                </button>
+              </label>
+            </div>
+            <div v-else class="subtle" style="font-size: 12px">暂无项目私有补充资料（可直接跳过，后续缺项将进入待补清单）。</div>
+          </div>
+
+          <!-- Collapsible Pre-Run Confirmation Checklist -->
+          <div v-if="isSemiFinished" v-show="showPreRunConfirmation" class="prep-drawer-section prep-drawer-flush">
+            <ProjectConfirmationPanel
+              :project-id="projectId"
+              :project-name="project.name"
+              mode="pre_run"
+              :can-edit="isOwner"
+              :default-expanded="true"
+              :embedded="true"
+              @summary-change="(s) => { preRunSummary = s; }"
+            />
+          </div>
+        </div>
+
+        <!-- Step 2: Start Generation Action Bar -->
         <div class="card launch-card">
           <div class="card-body launch-row">
             <div class="stack-sm" style="flex: 1; min-width: 260px">
-              <div style="font-weight: 600; font-size: 15px">开始制作新版标书</div>
+              <div style="font-weight: 600; font-size: 15px">2. 开始制作新版标书</div>
               <div class="muted" style="font-size: 13px">
                 开始制作时会锁定当前文件与公司资料，后续修改档案不影响已生成的标书；后台自动制作，关闭页面不受影响。
               </div>
@@ -565,7 +735,7 @@ onMounted(loadWorkspace);
                 </div>
               </div>
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
-                本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方勾选。
+                本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方可选准备项中勾选。
               </div>
             </div>
             <button
@@ -581,17 +751,41 @@ onMounted(loadWorkspace);
             </button>
           </div>
         </div>
-      </template>
 
-      <!-- Immutable Version History -->
-      <div class="card">
+        <!-- Subtle Shortcut to Existing Versions / Final Audit when project already has runs -->
+        <div v-if="latestRun" class="workspace-handoff-nudge">
+          <div>
+            <strong>该项目已有 {{ sortedRuns.length }} 版制作记录</strong>
+            <span style="margin-left: 8px">
+              最新：第 {{ sortedRuns.length }} 版 · {{ runStatusLabel(latestRun.status) }}（{{ formatTime(latestRun.created_at) }}）
+            </span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <RouterLink :to="`/projects/${projectId}/runs/${latestRun.run_id}`" class="btn btn-secondary btn-sm">
+              进入最新版本 →
+            </RouterLink>
+            <button type="button" class="btn btn-ghost btn-sm" @click="selectProjectTab('runs')">
+              查看全部历史版本
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="selectProjectTab('audit')">
+              去终稿回传体检
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Immutable Version History -->
+      <div v-show="activeProjectTab === 'runs'" class="card" role="tabpanel">
         <div class="card-header">
           <h2 class="card-title">历史版本（共 {{ sortedRuns.length }} 版 · 永久保留）</h2>
           <span class="subtle" style="font-size: 12px">每次重新制作都会单独保存，不会覆盖旧版 Word 文件</span>
         </div>
 
         <div v-if="!sortedRuns.length" class="empty-state">
-          该项目尚未制作过标书。上传招标文件后点击上方“开始制作标书”即可创建第 1 版。
+          <div style="margin-bottom: 12px">该项目尚未制作过标书。上传招标文件后即可创建第 1 版。</div>
+          <button v-if="isOwner" type="button" class="btn btn-primary btn-sm" @click="selectProjectTab('create')">
+            前往「标书制作」上传招标文件
+          </button>
         </div>
 
         <div v-else class="table-wrap">
@@ -664,11 +858,15 @@ onMounted(loadWorkspace);
         </div>
       </div>
 
-      <FinalBidAuditPanel
-        v-if="project"
-        :project-id="projectId"
-        :can-upload="isOwner"
-      />
+      <!-- Tab 3: Pre-Submission Final Bid Audit -->
+      <div v-show="activeProjectTab === 'audit'" role="tabpanel">
+        <FinalBidAuditPanel
+          :project-id="projectId"
+          :can-upload="isOwner"
+          :embedded="true"
+          @summary-change="(s) => { auditSummary = s; }"
+        />
+      </div>
     </template>
 
     <div v-if="showDeleteModal && project" class="modal-backdrop" @click.self="!deletingProject && (showDeleteModal = false)">
@@ -860,5 +1058,96 @@ onMounted(loadWorkspace);
 .role-muted {
   color: var(--ink-muted);
   cursor: not-allowed;
+}
+
+.dropzone-compact {
+  padding: 14px 16px;
+}
+
+.prep-card {
+  overflow: hidden;
+}
+
+.prep-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  flex-wrap: wrap;
+}
+
+.prep-strip-left {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.prep-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.prep-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.prep-toggle-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.prep-toggle-btn.active {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-weight: 600;
+}
+
+.prep-caret {
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.prep-drawer-section {
+  border-top: 1px solid var(--border-hairline);
+  padding: 14px 18px 16px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.prep-drawer-flush {
+  padding: 0;
+  background: var(--bg-surface);
+}
+
+.prep-drawer-flush :deep(.pcp-card) {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.prep-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 </style>

@@ -16,12 +16,18 @@ const props = withDefaults(
     sourceRunId?: string | null;
     canUpload: boolean;
     defaultExpanded?: boolean;
+    embedded?: boolean;
   }>(),
   {
     sourceRunId: null,
     defaultExpanded: true,
+    embedded: false,
   },
 );
+
+const emit = defineEmits<{
+  summaryChange: [summary: { count: number; latest: FinalBidAuditSummary | null }];
+}>();
 
 const toast = useToast();
 
@@ -160,6 +166,7 @@ async function loadAudits(selectId?: string) {
   try {
     const res = await api.listFinalBidAudits(props.projectId);
     audits.value = res.items || [];
+    emit('summaryChange', { count: audits.value.length, latest: audits.value[0] ?? null });
     const targetId = selectId || (audits.value[0]?.audit_id ?? '');
     if (targetId) {
       await selectAudit(targetId);
@@ -231,6 +238,7 @@ async function submitAudit() {
     activeTab.value = created.blocker_count > 0 ? 'blocker' : 'all';
     const listRes = await api.listFinalBidAudits(props.projectId);
     audits.value = listRes.items || [];
+    emit('summaryChange', { count: audits.value.length, latest: audits.value[0] ?? null });
     if (created.overall_status === 'pass') {
       toast.success(`第 v${created.version_no} 版终稿体检全部通过！`);
     } else if (created.overall_status === 'warning') {
@@ -258,16 +266,16 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="card fba-card" aria-labelledby="fba-title">
+  <section class="card fba-card" :class="{ 'is-embedded': embedded }" aria-labelledby="fba-title">
     <div class="card-header fba-header">
       <div class="fba-title-wrap">
         <div class="fba-title-row">
-          <Icon name="shield" :size="18" style="color: var(--accent)" />
+          <Icon name="shield" :size="17" style="color: var(--brand)" />
           <h2 id="fba-title" class="card-title">交标前终稿回传体检</h2>
-          <span class="badge badge-info">零 AI 费用 · 确定性红线核验 + WPS 刷目录出 PDF</span>
+          <span class="badge badge-info">零 AI 费用 · 8 项红线核验 + WPS 刷目录</span>
         </div>
         <div class="subtle fba-subtitle">
-          线下 Word 改完定稿后传回这里：30 秒自动查待办残留、报价大小写与最高限价/算术、日期与离职/过期证照，并自动用 WPS 刷完目录页码导出交标成品（同时归档与初稿的修改差异）。
+          线下 Word 定稿后回传，自动查待办残留、报价/限价与证照有效期，并用 WPS 刷全本目录页码导出交标 PDF。
         </div>
       </div>
       <div class="fba-header-right">
@@ -303,7 +311,7 @@ onMounted(() => {
       <div v-if="showAiPreview" class="fba-ai-drawer">
         <div class="fba-ai-drawer-head">
           <div class="fba-ai-drawer-title">
-            <Icon name="message" :size="16" style="color: var(--accent)" />
+            <Icon name="message" :size="15" style="color: var(--brand)" />
             <strong>AI 语义深度复核（按需单次调用 · 即将上线）</strong>
             <span class="badge badge-info">独立于 8 项确定性红线 · 预计单次约 ¥0.03～0.08</span>
           </div>
@@ -322,7 +330,10 @@ onMounted(() => {
         </div>
       </div>
       <!-- Upload Zone -->
-      <div v-if="canUpload" class="fba-upload-box" :class="{ 'is-dragover': dragOver }"
+      <div
+        v-if="canUpload"
+        class="fba-upload-box"
+        :class="{ 'is-dragover': dragOver, 'is-compact': audits.length > 0 && !pendingFile && !showAdvanced }"
         @dragover.prevent="dragOver = true"
         @dragleave.prevent="dragOver = false"
         @drop.prevent="onDrop"
@@ -337,7 +348,7 @@ onMounted(() => {
         <div class="fba-upload-main">
           <div class="fba-upload-left" @click="fileInput?.click()">
             <div class="fba-upload-icon">
-              <Icon name="upload" :size="20" />
+              <Icon name="upload" :size="audits.length > 0 && !pendingFile ? 16 : 20" />
             </div>
             <div>
               <div class="fba-upload-heading">
@@ -345,11 +356,14 @@ onMounted(() => {
                   已选择：<strong>{{ pendingFile.name }}</strong>
                   <span class="mono subtle" style="margin-left: 6px">{{ formatBytes(pendingFile.size) }}</span>
                 </template>
+                <template v-else-if="audits.length > 0">
+                  改完后可再次拖入或上传新定稿复检（将归档为 v{{ (audits[0]?.version_no ?? audits.length) + 1 }}）
+                </template>
                 <template v-else>
                   拖入或点击选择改完的终稿 Word（.docx）
                 </template>
               </div>
-              <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              <div v-if="audits.length === 0 || pendingFile" class="subtle" style="font-size: 12px; margin-top: 2px">
                 支持多次上传复检（v1 → v2 → v3），每次上传独立不可变归档，不会覆盖系统初稿
               </div>
             </div>
@@ -361,12 +375,12 @@ onMounted(() => {
               :disabled="uploading"
               @click="showAdvanced = !showAdvanced"
             >
-              {{ showAdvanced ? '收起限价/截止日参数' : '手动指定限价/开标日（可选）' }}
+              {{ showAdvanced ? '收起参数' : '限价/截止日参数' }}
             </button>
             <button
               v-if="!pendingFile"
               type="button"
-              class="btn btn-secondary"
+              class="btn btn-secondary btn-sm"
               :disabled="uploading"
               @click="fileInput?.click()"
             >
@@ -448,16 +462,6 @@ onMounted(() => {
             <a :href="fileUrl('source_docx')" class="btn btn-ghost btn-sm">
               <span>原上传稿</span>
             </a>
-            <button
-              type="button"
-              class="fba-ai-preview-btn sm"
-              :class="{ active: showAiPreview }"
-              @click="showAiPreview = !showAiPreview"
-            >
-              <Icon name="message" :size="13" />
-              <span>AI 语义复核</span>
-              <span class="fba-soon-tag">即将上线</span>
-            </button>
           </div>
         </div>
 
@@ -693,6 +697,9 @@ onMounted(() => {
 .fba-card {
   margin-top: 16px;
 }
+.fba-card.is-embedded {
+  margin-top: 0;
+}
 .fba-header {
   display: flex;
   flex-wrap: wrap;
@@ -708,8 +715,8 @@ onMounted(() => {
 }
 .fba-subtitle {
   font-size: 12.5px;
-  margin-top: 4px;
-  line-height: 1.5;
+  margin-top: 3px;
+  line-height: 1.48;
 }
 .fba-version-strip {
   display: flex;
@@ -722,16 +729,21 @@ onMounted(() => {
   gap: 6px;
   padding: 5px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
   color: var(--ink-secondary);
   font-size: 12px;
   cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.fba-ver-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
 }
 .fba-ver-pill.active {
-  border-color: var(--accent);
-  background: var(--accent-soft, rgba(185, 92, 47, 0.1));
-  color: var(--ink-primary);
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
   font-weight: 600;
 }
 .fba-ver-dot {
@@ -756,15 +768,21 @@ onMounted(() => {
   gap: 14px;
 }
 .fba-upload-box {
-  border: 1.5px dashed var(--border);
-  border-radius: 12px;
-  padding: 14px 16px;
-  background: var(--surface-2, #faf7f2);
-  transition: border-color 0.15s ease, background 0.15s ease;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 13px 16px;
+  background: var(--bg-subtle);
+  transition: border-color 0.15s ease, background 0.15s ease, padding 0.15s ease;
+}
+.fba-upload-box.is-compact {
+  padding: 9px 14px;
+  border-style: solid;
+  border-width: 1px;
+  border-color: var(--border-hairline);
 }
 .fba-upload-box.is-dragover {
-  border-color: var(--accent);
-  background: rgba(185, 92, 47, 0.06);
+  border-color: var(--brand);
+  background: var(--brand-soft);
 }
 .fba-upload-main {
   display: flex;
@@ -776,24 +794,29 @@ onMounted(() => {
 .fba-upload-left {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   cursor: pointer;
   flex: 1;
   min-width: 240px;
 }
 .fba-upload-icon {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
   display: grid;
   place-items: center;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  color: var(--accent);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--brand);
   flex-shrink: 0;
 }
+.fba-upload-box.is-compact .fba-upload-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+}
 .fba-upload-heading {
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--ink-primary);
 }
 .fba-upload-actions {
@@ -807,9 +830,9 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 14px;
-  margin-top: 12px;
+  margin-top: 11px;
   padding-top: 10px;
-  border-top: 1px dashed var(--border);
+  border-top: 1px dashed var(--border-hairline);
   font-size: 12.5px;
 }
 .fba-checkbox {
@@ -827,9 +850,9 @@ onMounted(() => {
 }
 .fba-inline-field input {
   padding: 4px 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: var(--surface);
+  background: var(--bg-surface);
   color: var(--ink-primary);
   font-size: 12.5px;
   min-width: 130px;
@@ -839,28 +862,28 @@ onMounted(() => {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 14px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
+  gap: 12px;
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
 }
 .fba-verdict.tone-danger {
-  background: rgba(196, 59, 43, 0.06);
-  border-color: rgba(196, 59, 43, 0.35);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
 }
 .fba-verdict.tone-warning {
-  background: rgba(202, 138, 4, 0.07);
-  border-color: rgba(202, 138, 4, 0.35);
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
 }
 .fba-verdict.tone-success {
-  background: rgba(22, 163, 74, 0.07);
-  border-color: rgba(22, 163, 74, 0.35);
+  background: var(--success-soft);
+  border-color: var(--success-border);
 }
 .fba-verdict-title {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--ink-primary);
 }
@@ -869,13 +892,12 @@ onMounted(() => {
 .fba-verdict-sub {
   font-size: 12.5px;
   color: var(--ink-secondary);
-  margin-top: 4px;
+  margin-top: 3px;
 }
 .fba-verdict-meta {
   font-size: 11.5px;
-  color: var(--ink-secondary);
-  margin-top: 6px;
-  opacity: 0.85;
+  color: var(--ink-muted);
+  margin-top: 5px;
 }
 .fba-verdict-downloads {
   display: flex;
@@ -884,76 +906,83 @@ onMounted(() => {
 }
 .fba-metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 .fba-metric {
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-hairline);
   border-radius: 10px;
-  padding: 11px 13px;
-  background: var(--surface);
+  padding: 10px 12px;
+  background: var(--bg-surface);
 }
 .fba-metric-label {
   font-size: 11.5px;
-  color: var(--ink-secondary);
+  color: var(--ink-muted);
 }
 .fba-metric-value {
-  font-size: 15.5px;
+  font-size: 15px;
   font-weight: 700;
   color: var(--ink-primary);
-  margin-top: 4px;
+  margin-top: 3px;
 }
 .fba-metric-sub {
   font-size: 11.5px;
   color: var(--ink-secondary);
-  margin-top: 4px;
+  margin-top: 3px;
 }
 .fba-tabs {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-hairline);
   padding-bottom: 8px;
 }
 .fba-tab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 6px 12px;
+  padding: 5px 11px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 12.5px;
   cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.fba-tab:hover {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
 }
 .fba-tab.active {
-  background: var(--surface-2, #f5efe6);
-  border-color: var(--border);
-  color: var(--ink-primary);
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+  color: var(--brand-ink);
   font-weight: 600;
 }
 .fba-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 .fba-empty-pass {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 14px;
-  border-radius: 10px;
-  background: rgba(22, 163, 74, 0.06);
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--success-border);
+  background: var(--success-soft);
   color: var(--ink-primary);
   font-size: 13px;
 }
 .fba-finding {
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--border);
-  border-radius: 10px;
-  padding: 11px 14px;
-  background: var(--surface);
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--border-strong);
+  border-radius: 9px;
+  padding: 10px 13px;
+  background: var(--bg-surface);
 }
 .fba-finding.sev-blocker { border-left-color: var(--danger); }
 .fba-finding.sev-warning { border-left-color: var(--warning); }
@@ -965,7 +994,7 @@ onMounted(() => {
   gap: 7px;
 }
 .fba-finding-title {
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--ink-primary);
 }
 .fba-finding-loc {
@@ -975,20 +1004,21 @@ onMounted(() => {
 .fba-finding-detail {
   font-size: 12.5px;
   color: var(--ink-primary);
-  margin-top: 6px;
-  line-height: 1.55;
+  margin-top: 5px;
+  line-height: 1.5;
 }
 .fba-finding-snippet {
   margin-top: 6px;
-  padding: 6px 9px;
+  padding: 5px 9px;
   border-radius: 6px;
-  background: var(--surface-2, #f7f4ee);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
   font-size: 11.5px;
   color: var(--ink-secondary);
   word-break: break-all;
 }
 .fba-finding-suggest {
-  margin-top: 6px;
+  margin-top: 5px;
   font-size: 12px;
   color: var(--ink-secondary);
 }
@@ -1014,15 +1044,15 @@ onMounted(() => {
 }
 .fba-checks-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 9px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 .fba-check-card {
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  background: var(--surface);
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--border-strong);
+  border-radius: 9px;
+  padding: 8px 11px;
+  background: var(--bg-surface);
   text-align: left;
   width: 100%;
   transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
@@ -1031,28 +1061,28 @@ onMounted(() => {
   cursor: pointer;
 }
 .fba-check-card.is-clickable:hover {
-  border-color: var(--accent);
-  background: var(--surface-2, #faf7f2);
+  border-color: var(--brand);
+  background: var(--bg-subtle);
 }
 .fba-check-card.is-selected {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(185, 92, 47, 0.16);
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px rgba(194, 83, 45, 0.16);
 }
 .fba-check-card.st-pass {
   border-left-color: var(--success);
-  background: rgba(22, 163, 74, 0.03);
+  background: var(--bg-surface);
 }
 .fba-check-card.st-fail {
   border-left-color: var(--danger);
-  background: rgba(196, 59, 43, 0.035);
+  background: var(--danger-soft);
 }
 .fba-check-card.st-warning {
   border-left-color: var(--warning);
-  background: rgba(202, 138, 4, 0.04);
+  background: var(--warning-soft);
 }
 .fba-check-card.st-pending {
-  border-left-color: var(--border);
-  background: var(--surface-2, #faf7f2);
+  border-left-color: var(--border-strong);
+  background: var(--bg-subtle);
 }
 .fba-check-card.st-pass .fba-check-top { color: var(--success); }
 .fba-check-card.st-fail .fba-check-top { color: var(--danger); }
@@ -1060,35 +1090,37 @@ onMounted(() => {
 .fba-check-top {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   font-size: 12.5px;
 }
 .fba-check-top strong {
   color: var(--ink-primary);
   flex: 1;
-  line-height: 1.35;
+  line-height: 1.3;
+  font-size: 12.5px;
 }
 .fba-check-summary {
-  margin-top: 5px;
-  font-size: 11.8px;
-  color: var(--ink-secondary);
-  line-height: 1.45;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.4;
 }
 .fba-filter-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   margin-left: auto;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border-radius: 999px;
-  background: rgba(185, 92, 47, 0.1);
-  color: var(--ink-primary);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand-ink);
   font-size: 12px;
 }
 .fba-chip-x {
   border: none;
   background: transparent;
-  color: var(--ink-secondary);
+  color: var(--brand-ink);
   cursor: pointer;
   padding: 0 2px;
   font-size: 12px;
@@ -1099,7 +1131,8 @@ onMounted(() => {
   gap: 16px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: var(--surface-2, #f7f4ee);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
   font-size: 12.5px;
   margin-bottom: 10px;
 }
@@ -1122,42 +1155,38 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 11px;
+  padding: 5px 11px;
   border-radius: 9px;
-  border: 1.5px dashed rgba(185, 92, 47, 0.55);
-  background: rgba(185, 92, 47, 0.05);
-  color: var(--ink-primary);
+  border: 1px dashed var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
-.fba-ai-preview-btn.sm {
-  padding: 5px 10px;
-  font-size: 12px;
-}
 .fba-ai-preview-btn:hover,
 .fba-ai-preview-btn.active {
-  border-color: var(--accent);
-  background: rgba(185, 92, 47, 0.11);
+  border-color: var(--brand);
+  background: #f8e2d8;
 }
 .fba-soon-tag {
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--accent);
-  color: #fff;
+  background: var(--brand);
+  color: #fffbf5;
   font-size: 10.5px;
   font-weight: 600;
   line-height: 1.5;
 }
 .fba-ai-drawer {
-  border: 1px dashed rgba(185, 92, 47, 0.45);
-  border-radius: 12px;
-  padding: 13px 15px;
-  background: rgba(185, 92, 47, 0.035);
+  border: 1px dashed var(--brand-border);
+  border-radius: var(--radius-md);
+  padding: 12px 15px;
+  background: var(--brand-soft);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 .fba-ai-drawer-head {
   display: flex;
@@ -1171,24 +1200,24 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--ink-primary);
 }
 .fba-ai-drawer-sub {
-  font-size: 12.2px;
+  font-size: 12px;
   color: var(--ink-secondary);
-  line-height: 1.55;
+  line-height: 1.5;
 }
 .fba-ai-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 9px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 .fba-ai-item {
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-hairline);
   border-radius: 9px;
-  padding: 10px 12px;
-  background: var(--surface);
+  padding: 9px 11px;
+  background: var(--bg-surface);
 }
 .fba-ai-item-title {
   font-size: 12.5px;
@@ -1196,9 +1225,20 @@ onMounted(() => {
   color: var(--ink-primary);
 }
 .fba-ai-item-desc {
-  margin-top: 4px;
+  margin-top: 3px;
   font-size: 11.8px;
   color: var(--ink-secondary);
-  line-height: 1.48;
+  line-height: 1.45;
+}
+@media (max-width: 960px) {
+  .fba-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .fba-checks-grid,
+  .fba-ai-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

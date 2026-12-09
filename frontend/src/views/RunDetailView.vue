@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, IdempotentKeyTracker, OCR_RECOVERY_REQUIRED_MESSAGE } from '@/api/client';
 import type {
   DeliverableFile,
+  FinalBidAuditSummary,
   NodeKey,
   PreWritingPersonFields,
   PreWritingQuestion,
@@ -82,6 +83,70 @@ const submittingAnswers = ref(false);
 const l1Search = ref('');
 const activeL1Section = ref<string>('all');
 const showAllIssueIds = ref(false);
+
+// Post-run segmented workspace tabs
+type RunWorkspaceTab = 'checklist' | 'confirm' | 'audit';
+function parseRunTab(raw: unknown): RunWorkspaceTab {
+  if (raw === 'confirm' || raw === 'audit' || raw === 'checklist') return raw;
+  return 'checklist';
+}
+const activeWorkspaceTab = ref<RunWorkspaceTab>(parseRunTab(route.query.tab));
+const confirmationSummary = ref<{
+  revision: number;
+  personnelCount: number;
+  performanceCount: number;
+  paramCount: number;
+  highWarnCount: number;
+} | null>(null);
+const auditSummary = ref<{ count: number; latest: FinalBidAuditSummary | null }>({ count: 0, latest: null });
+
+function selectWorkspaceTab(tab: RunWorkspaceTab) {
+  activeWorkspaceTab.value = tab;
+  if (route.query.tab !== tab) {
+    void router.replace({ query: { ...route.query, tab } });
+  }
+}
+
+const checklistTabBadge = computed<{ text: string; tone: string }>(() => {
+  if (!isSemiFinished.value) {
+    const total = run.value?.l1_summary?.sections.reduce((acc, s) => acc + s.items.length, 0) ?? 0;
+    return { text: total > 0 ? `${total} 项` : '总览', tone: total > 0 ? 'warning' : 'muted' };
+  }
+  const p0Count = semiFinishedSummary.value?.priority_counts?.P0 ?? 0;
+  if (hasPriorityDetails.value && totalDetailItems.value > 0) {
+    if (doneDetailItems.value >= totalDetailItems.value) {
+      return { text: '已全部核对', tone: 'success' };
+    }
+    return {
+      text: `${doneDetailItems.value}/${totalDetailItems.value}${p0Count > 0 ? ` · P0 ${p0Count}` : ''}`,
+      tone: p0Count > 0 ? 'danger' : 'info',
+    };
+  }
+  return { text: p0Count > 0 ? `P0 ${p0Count} 项` : `${handoffDoneCount.value}/4 类`, tone: p0Count > 0 ? 'danger' : 'muted' };
+});
+
+const confirmTabBadge = computed<{ text: string; tone: string }>(() => {
+  const s = confirmationSummary.value;
+  if (!s) return { text: '¥0 / AI 修订', tone: 'muted' };
+  if (s.highWarnCount > 0) return { text: `${s.highWarnCount} 项高危`, tone: 'danger' };
+  const totalSelected = s.personnelCount + s.performanceCount + s.paramCount;
+  if (totalSelected > 0) {
+    return { text: `${s.personnelCount}人 · ${s.performanceCount}业绩`, tone: 'info' };
+  }
+  return { text: '¥0 / AI 修订', tone: 'muted' };
+});
+
+const auditTabBadge = computed<{ text: string; tone: string }>(() => {
+  const latest = auditSummary.value.latest;
+  if (!latest) return { text: '未上传', tone: 'muted' };
+  if (latest.overall_status === 'fail') {
+    return { text: `v${latest.version_no} · ${latest.blocker_count}红`, tone: 'danger' };
+  }
+  if (latest.overall_status === 'warning') {
+    return { text: `v${latest.version_no} · ${latest.warning_count}醒`, tone: 'warning' };
+  }
+  return { text: `v${latest.version_no} · 通过`, tone: 'success' };
+});
 
 let pollTimer: number | null = null;
 
@@ -964,10 +1029,16 @@ watch(
     for (const key of Object.keys(answerDraft)) delete answerDraft[key];
     for (const key of Object.keys(personnelDrafts)) delete personnelDrafts[key];
     loadHandoffChecks(runId.value);
+    activeWorkspaceTab.value = parseRunTab(route.query.tab);
     void fetchRun(false);
   },
 );
 watch(selectedPaymentInputId, () => Object.assign(paymentDraft, { person_name: '', employer: '', paid_on: '' }));
+watch(isSemiFinished, (semi) => {
+  if (!semi && activeWorkspaceTab.value === 'confirm') {
+    activeWorkspaceTab.value = 'checklist';
+  }
+});
 
 onMounted(() => {
   loadHandoffChecks(runId.value);
@@ -1646,19 +1717,6 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <ProjectConfirmationPanel
-          v-if="isSemiFinished && project"
-          :project-id="projectId"
-          :project-name="project.name"
-          mode="post_run"
-          :can-edit="isOwner"
-          :can-apply-republish="Boolean(isOwner && run.semi_finished_republish_available)"
-          :supports-ai-revise="run.backend === 'deepseek'"
-          :republishing="republishing"
-          @saved="(s) => { latestConfirmationRev = s.revision; }"
-          @apply-republish="(m) => handleRepublish(true, m)"
-        />
-
         <!-- Legacy N0-N6 3-Doc Deliverables Card -->
         <div v-else class="card">
           <div class="card-header">
@@ -1708,15 +1766,98 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <FinalBidAuditPanel
-          v-if="project"
-          :project-id="projectId"
-          :source-run-id="runId"
-          :can-upload="isOwner"
-        />
+        <!-- Post-Run Segmented Workflow Switcher -->
+        <nav class="workspace-nav" aria-label="交付后续工作区" data-testid="run-workspace-tabs">
+          <div class="workspace-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="workspace-tab"
+              :class="{ active: activeWorkspaceTab === 'checklist' }"
+              :aria-selected="activeWorkspaceTab === 'checklist'"
+              data-testid="run-tab-checklist"
+              @click="selectWorkspaceTab('checklist')"
+            >
+              <span class="workspace-tab-step">01</span>
+              <span>{{ isSemiFinished ? '待办核对' : 'L1 必办总览' }}</span>
+              <span class="workspace-tab-pill" :class="`tone-${checklistTabBadge.tone}`">
+                {{ checklistTabBadge.text }}
+              </span>
+            </button>
 
-        <!-- Semi-Finished P0-P3 Operational Handoff & Local Sign-Off Workspace -->
-        <section v-if="isSemiFinished" class="card" aria-labelledby="semi-finished-priority-title">
+            <button
+              v-if="isSemiFinished && project"
+              type="button"
+              role="tab"
+              class="workspace-tab"
+              :class="{ active: activeWorkspaceTab === 'confirm' }"
+              :aria-selected="activeWorkspaceTab === 'confirm'"
+              data-testid="run-tab-confirm"
+              @click="selectWorkspaceTab('confirm')"
+            >
+              <span class="workspace-tab-step">02</span>
+              <span>人选与业绩微调</span>
+              <span class="workspace-tab-pill" :class="`tone-${confirmTabBadge.tone}`">
+                {{ confirmTabBadge.text }}
+              </span>
+            </button>
+
+            <button
+              v-if="project"
+              type="button"
+              role="tab"
+              class="workspace-tab"
+              :class="{ active: activeWorkspaceTab === 'audit' }"
+              :aria-selected="activeWorkspaceTab === 'audit'"
+              data-testid="run-tab-audit"
+              @click="selectWorkspaceTab('audit')"
+            >
+              <span class="workspace-tab-step">{{ isSemiFinished ? '03' : '02' }}</span>
+              <span>交标前终稿体检</span>
+              <span class="workspace-tab-pill" :class="`tone-${auditTabBadge.tone}`">
+                {{ auditTabBadge.text }}
+              </span>
+            </button>
+          </div>
+        </nav>
+
+        <!-- Tab 02: Post-Run Confirmation & Revise -->
+        <div v-if="isSemiFinished && project" v-show="activeWorkspaceTab === 'confirm'" role="tabpanel">
+          <ProjectConfirmationPanel
+            :project-id="projectId"
+            :project-name="project.name"
+            mode="post_run"
+            :can-edit="isOwner"
+            :can-apply-republish="Boolean(isOwner && run.semi_finished_republish_available)"
+            :supports-ai-revise="run.backend === 'deepseek'"
+            :republishing="republishing"
+            :default-expanded="true"
+            :embedded="true"
+            @saved="(s) => { latestConfirmationRev = s.revision; }"
+            @summary-change="(s) => { confirmationSummary = s; latestConfirmationRev = s.revision; }"
+            @apply-republish="(m) => handleRepublish(true, m)"
+          />
+        </div>
+
+        <!-- Tab 03: Pre-Submission Final Bid Audit -->
+        <div v-if="project" v-show="activeWorkspaceTab === 'audit'" role="tabpanel">
+          <FinalBidAuditPanel
+            :project-id="projectId"
+            :source-run-id="runId"
+            :can-upload="isOwner"
+            :embedded="true"
+            @summary-change="(s) => { auditSummary = s; }"
+          />
+        </div>
+
+        <!-- Tab 01: Semi-Finished P0-P3 Operational Handoff & Local Sign-Off Workspace -->
+        <section
+          v-if="isSemiFinished"
+          v-show="activeWorkspaceTab === 'checklist'"
+          class="card"
+          role="tabpanel"
+          aria-labelledby="semi-finished-priority-title"
+        >
           <div class="card-header">
             <div>
               <h2 id="semi-finished-priority-title" class="card-title">经办待办清单（下载后对照逐项核对）</h2>
@@ -1909,11 +2050,34 @@ onBeforeUnmount(() => {
                 </span>
               </label>
             </div>
+            <div v-if="project" class="workspace-handoff-nudge">
+              <div>
+                <strong>线下 Word 改完定稿后？</strong>
+                <span style="margin-left: 6px">回传做 8 项废标红线体检 + WPS 一键刷全本目录导出交标 PDF</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  @click="selectWorkspaceTab('confirm')"
+                >
+                  微调人选与业绩
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  @click="selectWorkspaceTab('audit')"
+                >
+                  <Icon name="shield" :size="14" />
+                  <span>前往交标前终稿体检 →</span>
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
         <!-- L1 Operator Summary Preview -->
-        <div v-if="!isSemiFinished && run.l1_summary" class="card">
+        <div v-if="!isSemiFinished && run.l1_summary" v-show="activeWorkspaceTab === 'checklist'" class="card" role="tabpanel">
           <div class="card-header">
             <div>
               <h2 class="card-title">L1 经办人必办总览预览</h2>
