@@ -82,7 +82,12 @@ const runWps = ref(true);
 const notes = ref('');
 
 const report = computed(() => activeDetail.value?.report ?? null);
-const allFindings = computed<FinalBidAuditFinding[]>(() => report.value?.findings ?? []);
+const SEVERITY_RANK: Record<string, number> = { blocker: 0, warning: 1, info: 2 };
+const allFindings = computed<FinalBidAuditFinding[]>(() => {
+  const list = [...(report.value?.findings ?? [])];
+  list.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9));
+  return list;
+});
 const blockerFindings = computed(() => allFindings.value.filter((f) => f.severity === 'blocker'));
 const warningFindings = computed(() => allFindings.value.filter((f) => f.severity === 'warning'));
 const filteredFindings = computed(() => {
@@ -574,8 +579,12 @@ onMounted(() => {
               <div class="fba-check-top">
                 <Icon :name="chk.status === 'pass' ? 'check' : 'alert'" :size="15" />
                 <strong>{{ idx + 1 }}. {{ chk.label }}</strong>
-                <span class="badge" :class="chk.status === 'pass' ? 'badge-success' : chk.status === 'fail' ? 'badge-danger' : 'badge-warning'">
-                  {{ chk.status === 'pass' ? '通过 OK' : chk.status === 'fail' ? `${chk.blocker_count} 阻断` : `${chk.warning_count} 提醒` }}
+                <span class="fba-check-badges">
+                  <span v-if="chk.status === 'pass'" class="badge badge-success">通过 OK</span>
+                  <template v-else>
+                    <span v-if="chk.blocker_count > 0" class="badge badge-danger">{{ chk.blocker_count }} 阻断</span>
+                    <span v-if="chk.warning_count > 0" class="badge badge-warning">{{ chk.warning_count }} 提醒</span>
+                  </template>
                 </span>
               </div>
               <div class="fba-check-summary">{{ chk.summary }}</div>
@@ -1109,6 +1118,12 @@ onMounted(() => {
   flex: 1;
   line-height: 1.3;
   font-size: 12.5px;
+}
+.fba-check-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .fba-check-summary {
   margin-top: 3px;
