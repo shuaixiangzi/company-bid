@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { Alert, Button, Drawer, Empty, Input, Space, Spin, Tag } from 'ant-design-vue';
+import { Alert, Button, Drawer, Empty, Input, Space, Spin, Switch, Tag, Tooltip } from 'ant-design-vue';
 import antdZhCN from 'ant-design-vue/es/locale/zh_CN';
 import { XProvider } from 'ant-design-x-vue';
 import type { AssistantAction } from '@/api/assistantTypes';
@@ -421,6 +421,23 @@ function drop(event: DragEvent) {
             <strong v-else class="assistant-topbar-label">档案智能助手</strong>
           </div>
           <div class="assistant-row assistant-topbar-status">
+            <Tooltip
+              v-if="detail"
+              title="默认关闭（仍自动支持内网零单价外发的分项门槛核验）。开启后允许本次对话按需解密读取原始分项单价，并记入审计日志。"
+            >
+              <span
+                style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-secondary); padding: 2px 8px; border-radius: 999px; background: var(--bg-subtle); border: 1px solid var(--border-hairline);"
+                data-testid="assistant-pricing-access-toggle"
+              >
+                <span>解密查分项价</span>
+                <Switch
+                  size="small"
+                  :checked="Boolean(detail.state.allow_protected_pricing_detail)"
+                  :disabled="busy"
+                  @change="(checked) => chat.setPricingAccess(Boolean(checked))"
+                />
+              </span>
+            </Tooltip>
             <button
               v-if="selected.length"
               type="button"

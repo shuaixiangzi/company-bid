@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
+import { DatePicker } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type { ArchiveSearchMatch, MaterialDetail, MaterialStatus } from '@/api/types';
 import Icon from '@/components/Icon.vue';
@@ -28,7 +29,56 @@ const loading = ref(false);
 const error = ref('');
 const showPdf = ref(false);
 const closeButton = ref<HTMLButtonElement | null>(null);
+const showRenewBox = ref(false);
+const renewFile = ref<File | null>(null);
+const renewValidThrough = ref('');
+const renewNote = ref('');
+const renewing = ref(false);
 let sequence = 0;
+
+function toggleRenewBox() {
+  showRenewBox.value = !showRenewBox.value;
+  if (showRenewBox.value && detail.value) {
+    renewFile.value = null;
+    renewValidThrough.value = detail.value.valid_through || '';
+    renewNote.value = '';
+  }
+}
+
+function onRenewFileChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  renewFile.value = input.files?.[0] || null;
+}
+
+async function handleRenewVersion() {
+  const target = detail.value;
+  if (!target || !renewFile.value || renewing.value) return;
+  renewing.value = true;
+  try {
+    const nextMeta: Record<string, unknown> = {
+      name: target.name,
+      category: target.category,
+      status: 'active',
+      tags: target.tags,
+      structured_facts: target.structured_facts || {},
+      source_note: renewNote.value.trim() || '证照到期换新原件（自动升版并保留旧版溯源）',
+    };
+    if (target.group_key) nextMeta.group_key = target.group_key;
+    if (target.group_title) nextMeta.group_title = target.group_title;
+    if (target.valid_from) nextMeta.valid_from = target.valid_from;
+    if (renewValidThrough.value.trim()) nextMeta.valid_through = renewValidThrough.value.trim();
+    if (target.selection) nextMeta.selection = target.selection;
+    const updated = await api.uploadMaterialVersion(target.material_id, renewFile.value, nextMeta);
+    toast.success(`已换新为 v${updated.version}`, '旧版原件仍完整保留供历史标书溯源');
+    showRenewBox.value = false;
+    renewFile.value = null;
+    refresh();
+  } catch (err) {
+    toast.error('换新证上传失败', err instanceof ApiError ? err.message : '请检查文件格式后重试。');
+  } finally {
+    renewing.value = false;
+  }
+}
 
 async function load() {
   const id = props.materialId;
@@ -36,6 +86,8 @@ async function load() {
   detail.value = null;
   error.value = '';
   showPdf.value = false;
+  showRenewBox.value = false;
+  renewFile.value = null;
   loading.value = !!id;
   if (!id) return;
   try {
@@ -106,6 +158,16 @@ watch(() => props.active, async visible => {
           </div>
           <div class="material-actions">
             <button
+              v-if="detail && editable && isSuperadmin"
+              type="button"
+              class="btn btn-primary btn-sm"
+              title="直接上传新版原件并更新有效期，覆盖为新版本（旧版保留可追溯），避免重复上传两套"
+              @click="toggleRenewBox"
+            >
+              <Icon name="upload" :size="13" />
+              <span>{{ showRenewBox ? '收起换新' : '换新证/升新版' }}</span>
+            </button>
+            <button
               v-if="detail && editable && isSuperadmin && detail.status === 'inactive'"
               type="button"
               class="btn btn-primary btn-sm"
@@ -131,6 +193,48 @@ watch(() => props.active, async visible => {
           <div v-if="loading" class="empty-state" role="status"><span class="spinner" /> 正在加载资料详情…</div>
           <div v-else-if="error" class="banner banner-danger" role="alert">{{ error }}</div>
           <template v-else-if="detail">
+            <div
+              v-if="showRenewBox && detail && editable && isSuperadmin"
+              class="card"
+              style="padding: 12px 14px; border: 1px solid var(--brand-500, #c85a32); background: var(--bg-subtle)"
+            >
+              <div style="font-weight: 600; font-size: 13px; margin-bottom: 6px">
+                一步换新证 / 上传替换原件（升级为 v{{ detail.version + 1 }}，自动保留 v{{ detail.version }} 历史版本）
+              </div>
+              <div class="grid-2" style="align-items: end; gap: 10px">
+                <div class="field" style="margin: 0">
+                  <label class="field-label">选择新版原件（PDF / PNG / JPG）*</label>
+                  <input type="file" accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg" @change="onRenewFileChange" />
+                </div>
+                <div class="field" style="margin: 0">
+                  <label class="field-label">新有效期至（证照选填）</label>
+                  <DatePicker
+                    :value="renewValidThrough || undefined"
+                    value-format="YYYY-MM-DD"
+                    placeholder="选择新有效期"
+                    style="width: 100%"
+                    @update:value="(v) => (renewValidThrough = typeof v === 'string' ? v : '')"
+                  />
+                </div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap">
+                <input
+                  v-model="renewNote"
+                  class="input"
+                  style="flex: 1; min-width: 180px"
+                  placeholder="换证说明（选填，例如：2026年年审换发新证）"
+                />
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="!renewFile || renewing"
+                  @click="handleRenewVersion"
+                >
+                  <span v-if="renewing" class="spinner" />
+                  <span>{{ renewing ? '上传中…' : `确认升版为 v${detail.version + 1}` }}</span>
+                </button>
+              </div>
+            </div>
             <div
               v-if="editable && isSuperadmin && detail.status === 'pending_review'"
               class="banner banner-warning material-review-bar"

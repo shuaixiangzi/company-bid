@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from io import BytesIO
+import json
+from types import SimpleNamespace
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from fastapi import FastAPI, UploadFile
+
+from company_bid.platform import delivery_tools, delivery_tools_api
+
+
+def test_wps_record_exposes_warning_status_from_summary():
+    row = {
+        "record_id": "rec-wps",
+        "owner_user_id": "u1",
+        "tool_type": "wps_deliver",
+        "title": "标书.docx",
+        "status": "completed",
+        "summary_json": {"status": "refreshed", "field_errors_count": 2},
+        "outputs_json": [{"output_id": "docx", "label": "已刷域 Word", "filename": "标书_已刷域.docx"}],
+        "created_at": "2026-01-01T00:00:00",
+    }
+    out = delivery_tools._serialize_delivery_record(row)
+    assert out["status"] == "warning"
+    assert out["summary"]["field_errors_count"] == 2
+    assert out["outputs"][0]["output_id"] == "docx"
+    row["summary_json"] = {"status": "refreshed", "field_errors_count": 0}
+    assert delivery_tools._serialize_delivery_record(row)["status"] == "completed"
+    row["status"] = "failed"
+    row["summary_json"] = {"status": "unavailable", "field_errors_count": 1}
+    assert delivery_tools._serialize_delivery_record(row)["status"] == "failed"
+
+
+def test_compress_path_returns_effective_clamped_values(tmp_path):
+    src = tmp_path / "bid.docx"
+    with ZipFile(src, "w", ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>",
+        )
+    shown = delivery_tools.get_ephemeral_download("u-clamp", "0" * 32)
+    assert shown is None
+    res = delivery_tools.compress_bid_file_path(
+        "u-clamp", "bid.docx", src, max_edge=99999, jpeg_quality=1
+    )
+    assert res["max_edge"] == 3200
+    assert res["jpeg_quality"] == 55
+    assert delivery_tools.get_ephemeral_download("u-clamp", res["download_id"]) is not None
+
+
+def _route_endpoint(app, path, method):
+    for route in app.routes:
+        if getattr(route, "path", None) == path and method in getattr(route, "methods", set()):
+            return route.endpoint
+    raise AssertionError(f"route not found: {method} {path}")
+
+
+def test_compress_history_and_tokens_use_effective_values(monkeypatch):
+    captured = {}
+
+    def fake_compress(owner, name, src_path, *, max_edge=1800, jpeg_quality=82):
+        assert src_path.is_file()
+        return {
+            "format": "docx",
+            "output_filename": "bid_slim.docx",
+            "original_bytes": 10,
+            "compressed_bytes": 8,
+            "saved_bytes": 2,
+            "saved_pct": 20.0,
+            "images_seen": 0,
+            "images_compressed": 0,
+            "download_id": "a" * 32,
+            "max_edge": 3200,
+            "jpeg_quality": 55,
+        }
+
+    def fake_save(db, store, actor_id, **kwargs):
+        captured.update(kwargs)
+        return {"record_id": "rec-cmp", "outputs": [{"output_id": "compressed"}]}
+
+    monkeypatch.setattr(delivery_tools_api, "compress_bid_file_path", fake_compress)
+    monkeypatch.setattr(delivery_tools_api, "save_delivery_tool_record", fake_save)
+    app = FastAPI()
+    delivery_tools_api.install_delivery_tools_routes(
+        app, db=object(), library=SimpleNamespace(store=None), current_user=lambda: {"user_id": "u1"}
+    )
+    endpoint = _route_endpoint(app, "/delivery-tools/compress", "POST")
+    upload = UploadFile(filename="bid.docx", file=BytesIO(b"docx"))
+    res = asyncio.run(endpoint(bid_file=upload, max_edge=99999, jpeg_quality=1, actor={"user_id": "u1"}))
+    assert res["record_id"] == "rec-cmp"
+    assert captured["summary"]["max_edge"] == 3200
+    assert captured["summary"]["jpeg_quality"] == 55
+    assert captured["ephemeral_download_tokens"] == ["a" * 32]
+
+
+class _FakeResult:
+    def __init__(self, row=None):
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _FakeConn:
+    def __init__(self, db):
+        self.db = db
+
+    def execute(self, sql, params=None):
+        normalized = " ".join(sql.split())
+        if normalized.startswith("INSERT INTO delivery_tool_records"):
+            record_id, owner_id, tool_type, title, status, summary_json, result_json, outputs_json = params
+            row = {
+                "record_id": record_id,
+                "owner_user_id": owner_id,
+                "tool_type": tool_type,
+                "title": title,
+                "status": status,
+                "summary_json": json.loads(summary_json),
+                "result_json": json.loads(result_json),
+                "outputs_json": json.loads(outputs_json),
+                "created_at": "2026-01-01T00:00:00",
+            }
+            self.db.records[record_id] = row
+            return _FakeResult(dict(row))
+        if "FOR UPDATE" in normalized:
+            row = self.db.records.get(params[0])
+            if row is None or row.get("archived"):
+                return _FakeResult(None)
+            return _FakeResult({
+                "record_id": row["record_id"],
+                "owner_user_id": row["owner_user_id"],
+                "outputs_json": row["outputs_json"],
+            })
+        if normalized.startswith("UPDATE delivery_tool_records SET archived = true"):
+            self.db.records[params[0]]["archived"] = True
+            return _FakeResult(None)
+        raise AssertionError(sql)
+
+
+class _FakeDB:
+    def __init__(self):
+        self.records = {}
+
+    @contextmanager
+    def _transaction(self):
+        yield _FakeConn(self)
+
+    def _actor(self, conn, actor_id, lock=False):
+        return {"user_id": actor_id, "username": actor_id, "role": "user"}
+
+    def _audit(self, *args, **kwargs):
+        return None
+
+
+def test_delete_record_invalidates_only_its_owner_downloads_and_keeps_ttl():
+    db = _FakeDB()
+    tok1 = delivery_tools._put_ephemeral_download("u1", "a.docx", "application/octet-stream", b"a")
+    tok2 = delivery_tools._put_ephemeral_download("u1", "b.docx", "application/octet-stream", b"b")
+    tok_other = delivery_tools._put_ephemeral_download("u2", "c.docx", "application/octet-stream", b"c")
+    rec1 = delivery_tools.save_delivery_tool_record(
+        db, None, "u1", tool_type="compress", title="a", ephemeral_download_tokens=[tok1]
+    )["record_id"]
+    rec2 = delivery_tools.save_delivery_tool_record(
+        db, None, "u1", tool_type="compress", title="b", ephemeral_download_tokens=[tok2]
+    )["record_id"]
+    assert rec1 != rec2
+    assert delivery_tools.get_ephemeral_download_resource("u1", tok1) is not None
+    assert delivery_tools.get_ephemeral_download_resource("u2", tok_other) is not None
+
+    delivery_tools.archive_delivery_tool_record(db, None, "u1", rec1)
+    assert delivery_tools.get_ephemeral_download_resource("u1", tok1) is None
+    assert delivery_tools.get_ephemeral_download_resource("u1", tok2) is not None
+    assert delivery_tools.get_ephemeral_download_resource("u2", tok2) is None
+    assert delivery_tools.get_ephemeral_download_resource("u2", tok_other) is not None
+
+    with delivery_tools._DL_LOCK:
+        delivery_tools._DL_STORE[tok2]["ts"] -= delivery_tools._DL_TTL + 1
+    assert delivery_tools.get_ephemeral_download_resource("u1", tok2) is None
+
+
+def test_delete_without_db_is_safe_noop():
+    app = FastAPI()
+    delivery_tools_api.install_delivery_tools_routes(
+        app, db=None, library=SimpleNamespace(store=None), current_user=lambda: {"user_id": "u1"}
+    )
+    endpoint = _route_endpoint(app, "/delivery-tools/records/{record_id}", "DELETE")
+    resp = endpoint(record_id="rec1", actor={"user_id": "u1"})
+    assert resp.status_code == 200

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Alert, Button, Card, Select, Space, Tag } from 'ant-design-vue';
+import { Alert, Button, Card, Checkbox, Select, SelectOption, Space, Tag } from 'ant-design-vue';
 import type { AssistantAction, AssistantCardOf, AssistantDraftGroup } from '@/api/assistantTypes';
 import type { ArchiveIntakeGroupInput, MaterialCategory } from '@/api/types';
 import { MATERIAL_CATEGORIES, categoryLabel } from '@/utils/format';
@@ -13,6 +13,13 @@ const props = defineProps<{ card: AssistantCardOf<'intake_draft'>; disabled: boo
 const emit = defineEmits<{ action: [request: AssistantAction]; preview: [target: MaterialPreview] }>();
 
 const payload = computed(() => props.card.payload);
+
+function toggleDeactivate(group: Editable, materialId: string, checked: boolean) {
+  const next = new Set(group.deactivate_material_ids);
+  if (checked) next.add(materialId);
+  else next.delete(materialId);
+  group.deactivate_material_ids = [...next];
+}
 const groups = ref<Editable[]>([]);
 const verified = ref(false);
 const error = ref('');
@@ -185,20 +192,21 @@ function save(commit = false) {
             </header>
             <div class="assistant-draft-body">
               <div class="assistant-draft-config" :class="{ append: group.action === 'append_existing' }">
-                <label class="field">
+                <div class="field">
                   <span class="field-label">入库方式</span>
-                  <select
-                    v-model="group.action"
-                    class="ax-select"
+                  <Select
+                    v-model:value="group.action"
+                    size="small"
+                    style="width: 100%"
                     :disabled="!canEdit"
                     @change="selectTarget(group, '')"
                   >
-                    <option value="create_new">新建成套资料</option>
-                    <option value="append_existing">并入已有成套资料</option>
-                  </select>
-                </label>
+                    <SelectOption value="create_new">新建成套资料</SelectOption>
+                    <SelectOption value="append_existing">并入已有成套资料</SelectOption>
+                  </Select>
+                </div>
 
-                <label v-if="group.action === 'append_existing'" class="field">
+                <div v-if="group.action === 'append_existing'" class="field">
                   <span class="field-label">已有成套资料</span>
                   <Select
                     size="small"
@@ -211,17 +219,17 @@ function save(commit = false) {
                     style="width: 100%"
                     @change="(val) => selectTarget(group, typeof val === 'string' ? val : '')"
                   />
-                </label>
+                </div>
 
                 <template v-else>
-                  <label class="field">
+                  <div class="field">
                     <span class="field-label">资料分类</span>
-                    <select v-model="group.category" class="ax-select filled" :disabled="!canEdit">
-                      <option v-for="entry in MATERIAL_CATEGORIES" :key="entry.value" :value="entry.value">
+                    <Select v-model:value="group.category" size="small" style="width: 100%" :disabled="!canEdit">
+                      <SelectOption v-for="entry in MATERIAL_CATEGORIES" :key="entry.value" :value="entry.value">
                         {{ entry.label }}
-                      </option>
-                    </select>
-                  </label>
+                      </SelectOption>
+                    </Select>
+                  </div>
                   <label class="field">
                     <span class="field-label">成套资料名称</span>
                     <input
@@ -247,15 +255,15 @@ function save(commit = false) {
                   </ul>
                   <div v-if="suggestions(group).length" class="stack-sm">
                     <strong>已有旧社保证明</strong>
-                    <label v-for="old in suggestions(group)" :key="old.material_id" class="assistant-row">
-                      <input
-                        v-model="group.deactivate_material_ids"
-                        type="checkbox"
-                        :value="old.material_id"
-                        :disabled="!canEdit || !group.items.some((item) => item.include)"
-                      />
+                    <Checkbox
+                      v-for="old in suggestions(group)"
+                      :key="old.material_id"
+                      :checked="group.deactivate_material_ids.includes(old.material_id)"
+                      :disabled="!canEdit || !group.items.some((item) => item.include)"
+                      @update:checked="(v) => toggleDeactivate(group, old.material_id, Boolean(v))"
+                    >
                       停用 {{ old.name }}
-                    </label>
+                    </Checkbox>
                   </div>
                 </template>
               </Alert>
@@ -293,10 +301,9 @@ function save(commit = false) {
         </div>
 
         <footer v-if="!card.resolved" class="assistant-card-foot">
-          <label class="assistant-row">
-            <input v-model="verified" type="checkbox" :disabled="!canEdit" />
+          <Checkbox v-model:checked="verified" :disabled="!canEdit">
             我已对照原件核验所填事实
-          </label>
+          </Checkbox>
           <Space :size="8" wrap>
             <Button
               v-if="mergeableCreateCount >= 2"

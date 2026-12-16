@@ -273,6 +273,54 @@ def _read_page_text(ctx, args):
     return result
 
 
+def _check_protected_pricing(ctx, args):
+    from .protected_pricing import query_protected_pricing_check
+
+    if not args.entity_id and not args.group_key:
+        intake.fail("archive_target_required", "请提供 entity_id 或 group_key 以定位要核验的合同档案。", 422)
+    with ctx.library.db._transaction() as conn:
+        ctx.library.db._actor(conn, ctx.user)
+        ctx.library._company(conn)
+        return query_protected_pricing_check(
+            conn,
+            entity_id=args.entity_id,
+            group_key=args.group_key,
+            keywords=args.keywords or None,
+            item_indices=args.item_indices or None,
+            min_amount_wan=args.min_amount_wan,
+            include_category_subtotal=args.include_category_subtotal,
+            items_offset=args.items_offset,
+            items_limit=args.items_limit,
+            actor_id=ctx.user,
+            channel="archive_assistant",
+            context_id=ctx.row["thread_id"],
+            reason=args.reason,
+            store_root=ctx.library.store.root,
+        )
+
+
+def _read_protected_pricing_detail(ctx, args):
+    from .protected_pricing import read_protected_pricing_detail
+
+    if not args.entity_id and not args.group_key:
+        intake.fail("archive_target_required", "请提供 entity_id 或 group_key 以定位要解密查看的合同档案。", 422)
+    authorized = bool(ctx.state.get("allow_protected_pricing_detail") is True)
+    with ctx.library.db._transaction() as conn:
+        ctx.library.db._actor(conn, ctx.user)
+        ctx.library._company(conn)
+        return read_protected_pricing_detail(
+            conn,
+            entity_id=args.entity_id,
+            group_key=args.group_key,
+            authorized=authorized,
+            actor_id=ctx.user,
+            channel="archive_assistant",
+            context_id=ctx.row["thread_id"],
+            reason=args.reason,
+            store_root=ctx.library.store.root,
+        )
+
+
 def _aggregate(ctx, args):
     from .archive_retrieval import aggregate_archive_entities
 
@@ -1063,6 +1111,10 @@ def _run(ctx, name, args):
         return _detail(ctx, args.group_keys)
     if name == "archive_read_page_text":
         return _read_page_text(ctx, args)
+    if name == "archive_check_protected_pricing":
+        return _check_protected_pricing(ctx, args)
+    if name == "archive_read_protected_pricing_detail":
+        return _read_protected_pricing_detail(ctx, args)
     if name == "archive_aggregate":
         return _aggregate(ctx, args)
     if name == "archive_audit_gaps":

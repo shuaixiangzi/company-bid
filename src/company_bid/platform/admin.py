@@ -6,11 +6,13 @@ import argparse
 import getpass
 import json
 import os
+import re
+import sqlite3
 import warnings
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .auth import canonical_username, new_password_hash
+from .auth import canonical_username, format_legacy_pbkdf2_hash, new_password_hash
 from .db import Conflict, Database
 
 
@@ -21,15 +23,83 @@ def _required(name: str) -> str:
     return value
 
 
-def _create_user(db: Database, username: str, role: str) -> None:
+def _create_user(
+    db: Database,
+    username: str,
+    role: str,
+    *,
+    display_name: str = "",
+    password_env: str | None = None,
+) -> None:
     username = canonical_username(username)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        password = getpass.getpass("Password: ")
-        if password != getpass.getpass("Confirm password: "):
-            raise ValueError("PASSWORD_MISMATCH")
-    row = db.create_user(username, new_password_hash(password), role=role)
+    if password_env:
+        password = os.environ.get(password_env) or ""
+        if not password:
+            raise ValueError(f"Missing password env: {password_env}")
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = getpass.getpass("Password: ")
+            if password != getpass.getpass("Confirm password: "):
+                raise ValueError("PASSWORD_MISMATCH")
+    row = db.create_user(username, new_password_hash(password), role=role, display_name=display_name)
     print(row["user_id"])
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff\u3400-\u4dbf]", text))
+
+
+def _sync_legacy_users(
+    db: Database,
+    sqlite_path: Path,
+    *,
+    pbkdf2_iterations: int | None = None,
+    default_password_env: str | None = None,
+    update_existing_hash: bool = False,
+    dry_run: bool = False,
+) -> dict:
+    source = sqlite_path.resolve(strict=True)
+    default_hash: str | None = None
+    if default_password_env:
+        raw_default = os.environ.get(default_password_env) or ""
+        if not raw_default:
+            raise ValueError(f"Missing password env: {default_password_env}")
+        default_hash = new_password_hash(raw_default)
+    uri = f"file:{source.as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT username, password_hash, role, enabled FROM app_user ORDER BY created_at ASC, username ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    summary = {"source": str(source), "total": len(rows), "created": 0, "updated_hash": 0, "exists": 0, "items": []}
+    for raw_username, raw_hash, raw_role, raw_enabled in rows:
+        username = canonical_username(str(raw_username))
+        role = "superadmin" if str(raw_role or "").strip().lower() in {"admin", "superadmin"} else "member"
+        active = bool(raw_enabled)
+        display_name = username if _has_cjk(username) else ("系统管理员" if username == "admin" else "")
+        stored_hash = (
+            default_hash
+            if default_hash is not None
+            else format_legacy_pbkdf2_hash(str(raw_hash or ""), iterations=pbkdf2_iterations)
+        )
+        if dry_run:
+            summary["items"].append({"username": username, "role": role, "active": active, "status": "dry_run"})
+            continue
+        _, status = db.sync_legacy_user(
+            username=username,
+            password_hash=stored_hash,
+            role=role,
+            display_name=display_name,
+            active=active,
+            update_existing_hash=update_existing_hash,
+        )
+        if status in summary:
+            summary[status] += 1
+        summary["items"].append({"username": username, "role": role, "active": active, "status": status})
+    return summary
 
 
 def _trace_exporter():
@@ -62,7 +132,8 @@ def _serve(db: Database, host: str, port: int, *, plaintext_http: bool) -> None:
         db, Engine.from_environment(db, root), staging_root=staging_root, session_secret=session_secret,
         secure_cookies=not plaintext_http, observer=observer,
     )
-    uvicorn.run(app, host=host, port=port, access_log=False, forwarded_allow_ips="127.0.0.1")
+    forwarded_allow_ips = os.environ.get("COMPANY_BID_FORWARDED_ALLOW_IPS", "127.0.0.1")
+    uvicorn.run(app, host=host, port=port, access_log=False, forwarded_allow_ips=forwarded_allow_ips)
 
 
 def main() -> None:
@@ -72,6 +143,14 @@ def main() -> None:
     provision = actions.add_parser("create-user")
     provision.add_argument("username")
     provision.add_argument("--role", choices=["member", "superadmin"], default="member")
+    provision.add_argument("--display-name", default="")
+    provision.add_argument("--password-env", default=None, help="Read initial password from an environment variable.")
+    sync_legacy = actions.add_parser("sync-legacy-users", help="Idempotently import accounts from legacy tenderparse.db.")
+    sync_legacy.add_argument("sqlite_path", type=Path)
+    sync_legacy.add_argument("--pbkdf2-iterations", type=int, default=None)
+    sync_legacy.add_argument("--default-password-env", default=None)
+    sync_legacy.add_argument("--update-existing-hash", action="store_true")
+    sync_legacy.add_argument("--dry-run", action="store_true")
     snapshots = actions.add_parser("import-company-snapshot")
     snapshots.add_argument("manifest", type=Path)
     snapshots.add_argument("--source-root", type=Path, required=True)
@@ -83,7 +162,9 @@ def main() -> None:
     serve = actions.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
-    serve.add_argument("--plaintext-http", action="store_true", help="Allow the session cookie on loopback HTTP.")
+    serve.add_argument("--plaintext-http", action="store_true", help="Allow the session cookie on HTTP.")
+    serve.add_argument("--allow-lan-http", action="store_true",
+                       help="Explicitly allow --plaintext-http on a non-loopback intranet bind address.")
     health_cmd = actions.add_parser("archive-health", help="Print archive vector coverage, outbox and DashScope ledger.")
     health_cmd.add_argument("--recent-limit", type=int, default=20)
     drain_cmd = actions.add_parser("drain-archive-outbox", help="Drain pending/deferred archive index outbox items.")
@@ -101,7 +182,18 @@ def main() -> None:
             print("Platform schema is current.")
             return
         if args.action == "create-user":
-            _create_user(db, args.username, args.role)
+            _create_user(db, args.username, args.role, display_name=args.display_name, password_env=args.password_env)
+            return
+        if args.action == "sync-legacy-users":
+            result = _sync_legacy_users(
+                db,
+                args.sqlite_path,
+                pbkdf2_iterations=args.pbkdf2_iterations,
+                default_password_env=args.default_password_env,
+                update_existing_hash=bool(args.update_existing_hash),
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return
         if args.action in {"import-company-snapshot", "import-company-materials"}:
             from uuid import UUID
@@ -147,7 +239,8 @@ def main() -> None:
             result = audit_archive_integrity(library, limit=args.limit)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return
-        if args.plaintext_http and args.host not in {"localhost", "127.0.0.1", "::1"}:
+        allow_lan_http = bool(getattr(args, "allow_lan_http", False)) or os.environ.get("COMPANY_BID_ALLOW_LAN_HTTP") == "1"
+        if args.plaintext_http and not allow_lan_http and args.host not in {"localhost", "127.0.0.1", "::1"}:
             parser.error("--plaintext-http requires a loopback listen address.")
         _serve(db, args.host, args.port, plaintext_http=args.plaintext_http)
     except Conflict:

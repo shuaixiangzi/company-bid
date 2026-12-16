@@ -21,7 +21,9 @@ _MAX_ROWS = 20_000
 _MAX_COLUMNS = 512
 _MAX_CELLS = 120_000
 _MAX_TEXT = 16 * 1024 * 1024
-_MAX_MERGES = 4096
+_MAX_MERGES = 65_536
+_EXCEL_MAX_ROWS = 1_048_576
+_EXCEL_MAX_COLUMNS = 16_384
 _BUILTIN_FORMATS = {1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 9: "0%", 10: "0.00%"}
 
 
@@ -45,15 +47,19 @@ def _column_name(column):
     return name
 
 
-def cell_position(address):
+def _parse_excel_coords(address, *, max_row=_MAX_ROWS, max_col=_MAX_COLUMNS):
     match = _A1.fullmatch(address) if isinstance(address, str) else None
     _require(match is not None)
     column = 0
     for char in match[1]:
         column = column * 26 + ord(char) - 64
     row = int(match[2])
-    _require(row <= _MAX_ROWS and column <= _MAX_COLUMNS, "upload_archive_unsafe")
+    _require(1 <= row <= max_row and 1 <= column <= max_col, "upload_archive_unsafe")
     return row, column
+
+
+def cell_position(address):
+    return _parse_excel_coords(address, max_row=_MAX_ROWS, max_col=_MAX_COLUMNS)
 
 
 def _xml_root(archive, part, expected):
@@ -246,10 +252,19 @@ def _worksheet(archive, path, name, strings, style_ids, formats, mac_epoch, avai
     for merge in ranges:
         address = merge.get("ref", "")
         _require(address.count(":") == 1)
-        start, end = (cell_position(cell) for cell in address.split(":"))
+        start, end = (
+            _parse_excel_coords(cell, max_row=_EXCEL_MAX_ROWS, max_col=_EXCEL_MAX_COLUMNS)
+            for cell in address.split(":")
+        )
         _require(start[0] <= end[0] and start[1] <= end[1] and start != end)
-        merges.append((start, end, address))
-        row_count, column_count = max(row_count, end[0]), max(column_count, end[1])
+        # Skip empty trailing template merges beyond the bounded sheet area (common in Excel whole-row formatting to XFD)
+        if start[0] > _MAX_ROWS or start[1] > _MAX_COLUMNS:
+            continue
+        bounded_end = (min(end[0], _MAX_ROWS), min(end[1], _MAX_COLUMNS))
+        if start == bounded_end:
+            continue
+        merges.append((start, bounded_end, address))
+        row_count, column_count = max(row_count, bounded_end[0]), max(column_count, bounded_end[1])
     active = []
     for start, end, _ in sorted(merges):
         active = [(left, right) for left, right in active if right[0] >= start[0]]

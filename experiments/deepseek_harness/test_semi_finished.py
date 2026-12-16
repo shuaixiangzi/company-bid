@@ -1666,3 +1666,65 @@ def test_cert_keywords_family_or_and_summary_audit_pages_and_personnel_counts():
     # search_personnel with tiered CP cert_keywords returns both CP2 and CP3 holders
     res = idx.search_personnel(cert_keywords=["CP2", "CP3", "CP4"])
     assert {it["group_id"] for it in res["items"]} == {"G-p1", "G-p2"}
+
+
+def test_bid_internal_meta_leakage_blocks_unmarked_notes_and_allows_clean_bid_or_issues(semi_env):
+    assert guardrail.rule_tier("bid_internal_meta_leakage") == "soft_warning"
+    leaky_docs = {
+        "bid": [
+            ("toc", [
+                {"type": "toc"},
+                {"type": "p", "text": "说明：本目录为 Word 自动目录域（定稿前在 WPS 中刷新域后生效）。"},
+            ]),
+            ("ch2_biz", [
+                {"type": "heading", "level": 1, "text": "二、商务文件"},
+                {"type": "p", "text": "【依据】采购文件第五章“二、商务文件”（DOCX 块 541—838）。商务文件按分标制作，“商务文件”端口仅上传商务文件目录。"},
+                {"type": "p", "text": "【适用说明，照采购文件第五章】如谈判过程中响应供应商需授权代表全权处理，需出具本委托书。"},
+                {"type": "p", "text": "价格权重30分（Sheet1!B68 权重比例，请经办按原表格式复核）。"},
+                {"type": "p", "text": "库内审计报告缺页情况（已按 bid_company_group 核对的 page_count 列明，未误报页数）。"},
+                {"type": "p", "text": "是否满足由经办及评审核定，本文件不作结论。"},
+                {"type": "p", "text": "【待办-P1：决定是否增加该项服务，定稿时删除提示。】——采购文件未约定增强条件，本稿据“无原件依据不自写”原则未写入。"},
+            ]),
+        ],
+        "issues": [
+            ("todo", [
+                {"type": "p", "text": guardrail.TODO_CLEAR_NOTICE},
+                {"type": "p", "text": "【依据】采购文件第五章（DOCX 块 541—838，谈判!H62）；本文件不作结论；bid_company_group 核对 page_count。"},
+            ]),
+        ],
+    }
+    res = guardrail.verify_semi_finished(None, leaky_docs, semi_env[2], "测试")
+    leak_locs = [
+        (f["doc"], f["key"], f["location"])
+        for f in res["findings"]
+        if f["rule"] == "bid_internal_meta_leakage"
+    ]
+    refresh_locs = [
+        (f["doc"], f["key"], f["location"])
+        for f in res["findings"]
+        if f["rule"] == "stale_field_refresh_note"
+    ]
+    # All 6 leaky paragraphs in ch2_biz + TOC meta paragraph must be caught; issues doc must NEVER be flagged.
+    assert ("bid", "toc", "block:2") in refresh_locs
+    assert ("bid", "toc", "block:2") in leak_locs
+    assert {loc for _, k, loc in leak_locs if k == "ch2_biz"} == {
+        "block:2", "block:3", "block:4", "block:5", "block:6", "block:7",
+    }
+    assert not any(doc == "issues" for doc, _, _ in leak_locs)
+
+    # Clean formal bid with standard highlighted TODO tags & verbatim template option labels passes cleanly.
+    clean_docs = {
+        "bid": [
+            ("toc", [{"type": "toc"}]),
+            ("ch2_biz", [
+                {"type": "heading", "level": 1, "text": "二、商务文件"},
+                {"type": "p", "text": "【1.不存在相关情形的适用】截至首次响应截止日，本企业不存在相关情形。"},
+                {"type": "p", "text": "【待办-P1：经办核实后择一适用并删除不适用的一项】"},
+                {"type": "p", "text": "我方承诺严格按照采购文件及合同要求履行全部服务义务，投标报价为【待办-P1：核填含税报价】元。"},
+            ]),
+        ],
+        "issues": leaky_docs["issues"],
+    }
+    clean_res = guardrail.verify_semi_finished(None, clean_docs, semi_env[2], "测试")
+    assert not [f for f in clean_res["findings"] if f["rule"] in {"bid_internal_meta_leakage", "stale_field_refresh_note"}]
+

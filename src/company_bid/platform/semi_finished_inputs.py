@@ -71,19 +71,45 @@ def write_binding(work: Path, name: str, raw: bytes) -> dict:
     return {"path": str(target), "sha256": sha256(raw).hexdigest()}
 
 
+def _proof_item_sort_key(entry) -> tuple:
+    row, src, _ = entry
+    sf = src.get("library_structured_facts") or {}
+    role = str(sf.get("page_role") or row.get("title") or "")
+    if "合同" in role and "发票" not in role and "验收" not in role and "中标" not in role and "成交" not in role:
+        prio = 0
+    elif "中标" in role or "成交" in role:
+        prio = 1
+    elif "验收" in role or "完工" in role or "竣工" in role or "交工" in role:
+        prio = 2
+    elif "发票" in role:
+        prio = 3
+    else:
+        prio = 4
+    return (prio, str(row.get("bundle_id") or ""), int(row.get("page_index") or 1), str(row.get("attachment_id") or ""))
+
+
 def proof_groups(sources, attachments):
-    """Keep page-specific source hints and the installed library's bundle IDs."""
+    """Keep page-specific source hints and unify multi-PDF/PNG files sharing one library package."""
+    from .protected_pricing import sanitize_sub_item_summary
+
     by_id = {row["source_id"]: row for row in sources}
     groups = defaultdict(list)
     for row in attachments:
         src = by_id[row["source_refs"][0]]
         category = src.get("library_category") or "other"
         if category != "technical_reference":
-            groups[row.get("bundle_id") or row["attachment_id"]].append((row, src, category))
+            gid = src.get("library_group_id") or row.get("bundle_id") or row["attachment_id"]
+            groups[gid].append((row, src, category))
     result, images = [], []
     for gid, items in groups.items():
         entries = []
-        for row, src, category in sorted(items, key=lambda entry: entry[0].get("page_index") or 1):
+        sub_items: list[dict] = []
+        seen_sub_keys: set[tuple] = set()
+        personnel_roles: list[dict] = []
+        seen_role_keys: set[tuple] = set()
+        multi_source = len({row.get("bundle_id") or row["attachment_id"] for row, _, _ in items}) > 1
+        ordered = sorted(items, key=_proof_item_sort_key if multi_source else (lambda entry: entry[0].get("page_index") or 1))
+        for seq_idx, (row, src, category) in enumerate(ordered, 1):
             suffix = Path(row["path"]).suffix.lower()
             media = "image/png" if suffix == ".png" else "image/jpeg" if suffix in {".jpg", ".jpeg"} else None
             if media is None:
@@ -94,23 +120,52 @@ def proof_groups(sources, attachments):
                      "evidence_id": row["attachment_id"], "source_id": src["source_id"],
                      "source_sha256": src["sha256"], "locator": src["locator"], "group_id": gid,
                      "category": category, "mime_type": media, "description": description,
-                     "page_index": row.get("page_index") or 1}
+                     "page_index": seq_idx if multi_source else (row.get("page_index") or 1)}
             if src.get("library_structured_facts"):
                 image["structured_facts"] = src["library_structured_facts"]
+                if src["library_structured_facts"].get("page_role"):
+                    image["page_role"] = str(src["library_structured_facts"]["page_role"])
+            if "发票" in str(image.get("page_role") or "") or "发票" in str(row.get("title") or ""):
+                image["contains_invoice_unit_prices"] = True
+            if "分项报价" in str(image.get("page_role") or ""):
+                image["contains_itemized_pricing_image"] = True
+            for si in src.get("library_sub_items") or ():
+                if not isinstance(si, dict):
+                    continue
+                clean_title = sanitize_sub_item_summary(str(si.get("title_or_summary") or ""))
+                skey = (si.get("discipline_tag") or "", clean_title)
+                if clean_title and skey not in seen_sub_keys:
+                    seen_sub_keys.add(skey)
+                    safe_si = {k: v for k, v in si.items() if k != "amount_wan"}
+                    safe_si["title_or_summary"] = clean_title
+                    safe_si["amount_wan"] = None
+                    sub_items.append(safe_si)
+            for pr in src.get("library_personnel_roles") or ():
+                if not isinstance(pr, dict):
+                    continue
+                rkey = (pr.get("person_entity_id") or pr.get("person_name") or "", pr.get("role_category") or "", pr.get("role_name") or "")
+                if pr.get("person_name") and rkey not in seen_role_keys:
+                    seen_role_keys.add(rkey)
+                    personnel_roles.append(pr)
             # A grouped Library description repeats a group's merged role.
             # Keep that prose available while stripping role signals from it.
             if row.get("bundle_id") and Path(src["path"]).suffix.lower() in {".png", ".jpg", ".jpeg"}:
                 image["description"] = summary
-                if "页面/文件角色" not in summary:
+                if "页面/文件角色" not in summary and not image.get("page_role"):
                     image["page_role"] = "本页未独立标注角色"
             elif src["locator"].startswith(("pdf/page[", "docx/")):
                 image["description"] = row.get("description", "")
             images.append(image)
             entries.append(image["evidence_id"])
-        first = items[0]
-        if any(category != first[2] for _, _, category in items):
+        first = ordered[0]
+        if any(category != first[2] for _, _, category in ordered):
             raise ProviderFailure("SEMI_FINISHED_EVIDENCE_CATEGORY")
-        result.append({"group_id": gid, "category": first[2], "title": first[0]["title"], "evidence_ids": entries})
+        group_row = {"group_id": gid, "category": first[2], "title": first[0]["title"], "evidence_ids": entries}
+        if sub_items:
+            group_row["sub_items"] = sub_items
+        if personnel_roles:
+            group_row["personnel_roles"] = personnel_roles
+        result.append(group_row)
     return result, images
 
 
@@ -309,6 +364,8 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
                 "pdf": main if main_format == "pdf" else None, "pdfs": [row for row in tender if row is not main],
                 "docx": docx, "xlsx": xlsx, "groups": group_rows, "evidence": image_rows,
                 "unread_supplements": unread_supplements,
+                "run_id": getattr(ctx, "run_id", ""),
+                "allow_protected_pricing_detail": bool(ctx.execution_config.get("allow_protected_pricing_detail") is True),
                 "company": intake["company"], "facts": write_json_binding(work, "facts.private.json", facts),
                 "ocr": write_json_binding(work, "ocr.private.json", [])}
     snapshot_meta = data.get("platform_library_snapshot") or {}

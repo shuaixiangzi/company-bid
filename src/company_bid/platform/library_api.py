@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+import json
+import os
+from pathlib import Path
+from typing import Annotated, Literal
 from uuid import UUID
 
 from urllib.parse import quote
@@ -14,8 +17,9 @@ from starlette.concurrency import run_in_threadpool
 
 from ..models import Sha256
 from ..provider import ProviderFailure
-from .library_m3 import (BatchMaterialStatusRequest, GroupKey, Library, MaterialGroupRenameRequest,
-                         MaterialPatch, MaterialWrite, PersonnelGroupStatusRequest, ProfileWrite)
+from .library_m3 import (BatchMaterialStatusRequest, BatchVerifyEntitiesRequest, GroupKey, Library,
+                         MaterialGroupRenameRequest, MaterialPatch, MaterialWrite, PackageCardUpdateRequest,
+                         PersonnelGroupStatusRequest, ProfileWrite)
 from .uploads import FILE_TYPES, LibraryProblem, stream_upload
 
 
@@ -59,6 +63,96 @@ class ContractSubItemsReplaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sub_items: list[ContractSubItemWrite] = Field(default_factory=list, max_length=100)
     version: int | None = Field(None, ge=1, le=2**31 - 1)
+
+
+class ContractPersonnelRoleWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    person_entity_id: str | None = Field(default=None, max_length=200)
+    person_name: str = Field(default="", max_length=80)
+    role_category: str | None = Field(default=None, max_length=40)
+    role_name: str = Field(default="", max_length=80)
+    binding_status: str | None = Field(default=None, max_length=40)
+    evidence_source: str | None = Field(default=None, max_length=40)
+    source_pages: list[int] = Field(default_factory=list, max_length=30)
+    source_quote: str | None = Field(default=None, max_length=300)
+
+
+class ContractPersonnelRolesReplaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    roles: list[ContractPersonnelRoleWrite] = Field(default_factory=list, max_length=50)
+
+
+class PdfPageRoleUpdateItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    page_no: int = Field(ge=1, le=10000)
+    page_role: str = Field(default="", max_length=80)
+
+
+class PdfPageRolesUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    document_id: str = Field(min_length=1, max_length=200)
+    pages: list[PdfPageRoleUpdateItem] = Field(min_length=1, max_length=200)
+
+
+class DriveSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    source_path: str = Field(min_length=1, max_length=500)
+    ledger_path: str | None = Field(default=None, max_length=500)
+    hot_since_year: int = Field(default=2023, ge=1990, le=2100)
+    hot_only: bool = False
+    include_unclassified: bool = False
+
+
+class BatchEnrichRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    entity_ids: list[str] | None = Field(default=None, max_length=200)
+    category: str = Field(default="performance_contract", max_length=64)
+    hot_since_year: int = Field(default=2023, ge=1990, le=2100)
+    only_unverified: bool = True
+    include_ai_extracted: bool = False
+    limit: int = Field(default=10, ge=1, le=500)
+    full_ocr_limit: int = Field(default=40, ge=5, le=120)
+    ocr_engine: Literal["auto", "intranet_paddle", "dashscope", "deepseek", "offline"] = "auto"
+    redact_sensitive: bool = True
+
+
+def _allowed_sync_roots() -> list[Path]:
+    raw = os.environ.get("COMPANY_BID_SYNC_ALLOWED_ROOTS", "").strip()
+    if not raw:
+        return []
+    out: list[Path] = []
+    for part in raw.split(os.pathsep):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned)
+        if p.is_dir() and not p.is_symlink():
+            resolved = p.resolve()
+            if resolved not in out:
+                out.append(resolved)
+    return out
+
+
+def _resolve_within_allowed_roots(raw_path: str, *, expect_dir: bool) -> Path:
+    roots = _allowed_sync_roots()
+    if not roots:
+        raise LibraryProblem("sync_root_not_configured")
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        raise LibraryProblem("sync_path_forbidden")
+    if candidate.is_symlink():
+        raise LibraryProblem("sync_path_forbidden")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise LibraryProblem("sync_path_not_found") from exc
+    if not any(resolved.is_relative_to(r) for r in roots):
+        raise LibraryProblem("sync_path_forbidden")
+    if expect_dir and not resolved.is_dir():
+        raise LibraryProblem("sync_path_not_found")
+    if not expect_dir and not resolved.is_file():
+        raise LibraryProblem("sync_path_not_found")
+    return resolved
 
 
 def install_library_routes(app: FastAPI, library: Library, current_user):
@@ -113,7 +207,10 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
         category: str | None = Query(default=None),
         sub_type: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        verification_status: str | None = Query(default=None),
         missing_flag: str | None = Query(default=None),
+        has_missing: bool | None = Query(default=None),
+        expiring_only: bool = Query(default=False),
         year_from: int | None = Query(default=None, ge=1950, le=2100),
         year_to: int | None = Query(default=None, ge=1950, le=2100),
         amount_min: float | None = Query(default=None, ge=0),
@@ -122,6 +219,9 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
         discipline_tag: str | None = Query(default=None, max_length=64),
         employment_status: str | None = Query(default=None),
         dispatch_status: str | None = Query(default=None),
+        personnel_binding: str | None = Query(default=None),
+        person_name: str | None = Query(default=None, max_length=80),
+        person_role: str | None = Query(default=None, max_length=80),
         include_resigned: bool = Query(default=False),
         include_technical_reference: bool = Query(default=True),
         revision: int | None = Query(default=None, ge=0),
@@ -136,7 +236,10 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             category=category,
             sub_type=sub_type,
             status=status,
+            verification_status=verification_status,
             missing_flag=missing_flag,
+            has_missing=has_missing,
+            expiring_only=expiring_only,
             year_from=year_from,
             year_to=year_to,
             amount_min=amount_min,
@@ -145,6 +248,9 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             discipline_tag=discipline_tag,
             employment_status=employment_status,
             dispatch_status=dispatch_status,
+            personnel_binding=personnel_binding if personnel_binding in {"pending", "bound", "unassigned"} else None,
+            person_name=person_name,
+            person_role=person_role,
             include_resigned=include_resigned,
             include_technical_reference=include_technical_reference,
             sort_by=sort_by,
@@ -152,9 +258,20 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             page_size=page_size,
         )
 
+    @router.get("/company/entities/facets")
+    def entities_facets(
+        hot_since_year: int = Query(default=2023, ge=1990, le=2100),
+        actor: dict = Depends(current_user),
+    ):
+        return library.entity_facets(actor["user_id"], hot_since_year=hot_since_year)
+
     @router.get("/company/entities/search")
     def search_entities(
         query: str = Query(default="", max_length=300),
+        owner: str | None = Query(default=None, max_length=200),
+        person_name: str | None = Query(default=None, max_length=80),
+        person_role: str | None = Query(default=None, max_length=80),
+        include_unassigned_candidates: bool = Query(default=True),
         category: str | None = Query(default=None),
         sub_type: str | None = Query(default=None),
         status: str = Query(default="active"),
@@ -180,6 +297,10 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             library,
             actor["user_id"],
             query=query,
+            owner=owner,
+            person_name=person_name,
+            person_role=person_role,
+            include_unassigned_candidates=include_unassigned_candidates,
             revision=revision,
             category=category,
             sub_type=sub_type,
@@ -285,6 +406,187 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             "corrupted": result["corrupted"][:100],
         }
 
+    @router.get("/company/archive/drive-sync/roots")
+    def drive_sync_roots(actor: dict = Depends(current_user)):
+        library.require_admin(actor["user_id"])
+        roots = _allowed_sync_roots()
+        items = []
+        for root in roots:
+            subfolders: list[str] = []
+            ledgers: list[str] = []
+            try:
+                for child in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
+                    if child.is_symlink():
+                        continue
+                    if child.is_dir():
+                        subfolders.append(str(child))
+                        if "合同统计" in child.name or "台账" in child.name:
+                            for lf in sorted(child.iterdir(), key=lambda p: p.name.casefold()):
+                                if lf.is_file() and lf.suffix.lower() in {".xlsx", ".csv"} and not lf.name.startswith("~$"):
+                                    ledgers.append(str(lf))
+                    elif child.is_file() and child.suffix.lower() in {".xlsx", ".csv"} and not child.name.startswith("~$"):
+                        ledgers.append(str(child))
+            except OSError:
+                pass
+            items.append({
+                "root": str(root),
+                "name": root.name,
+                "subfolders": subfolders[:30],
+                "ledgers": ledgers[:20],
+            })
+        return {"configured": bool(items), "roots": items}
+
+    @router.post("/company/archive/drive-sync/preview")
+    async def drive_sync_preview(body: DriveSyncRequest, actor: dict = Depends(current_user)):
+        from .contract_drive_sync import DriveSyncError, _public_result, preview_contract_drive_sync
+
+        await run_in_threadpool(library.require_admin, actor["user_id"])
+        src = _resolve_within_allowed_roots(body.source_path, expect_dir=True)
+        ledger = _resolve_within_allowed_roots(body.ledger_path, expect_dir=False) if body.ledger_path else None
+        try:
+            raw = await run_in_threadpool(
+                preview_contract_drive_sync,
+                src,
+                ledger_path=ledger,
+                hot_since_year=body.hot_since_year,
+                hot_only=body.hot_only,
+                include_unclassified=body.include_unclassified,
+                library=library,
+            )
+            return _public_result(raw)
+        except DriveSyncError as exc:
+            return JSONResponse({"detail": "drive_sync_invalid", "error": {"code": "drive_sync_invalid", "message": str(exc)}}, status_code=422)
+
+    @router.post("/company/archive/drive-sync/apply")
+    async def drive_sync_apply(body: DriveSyncRequest, actor: dict = Depends(current_user)):
+        from .contract_drive_sync import DriveSyncError, apply_contract_drive_sync
+
+        await run_in_threadpool(library.require_admin, actor["user_id"])
+        src = _resolve_within_allowed_roots(body.source_path, expect_dir=True)
+        ledger = _resolve_within_allowed_roots(body.ledger_path, expect_dir=False) if body.ledger_path else None
+        try:
+            return await run_in_threadpool(
+                apply_contract_drive_sync,
+                library,
+                actor["user_id"],
+                src,
+                ledger_path=ledger,
+                hot_since_year=body.hot_since_year,
+                hot_only=body.hot_only,
+                include_unclassified=body.include_unclassified,
+                defer_embeddings=True,
+            )
+        except DriveSyncError as exc:
+            return JSONResponse({"detail": "drive_sync_invalid", "error": {"code": "drive_sync_invalid", "message": str(exc)}}, status_code=422)
+
+    @router.post("/company/archive/batch-enrich/estimate")
+    async def batch_enrich_estimate(body: BatchEnrichRequest, actor: dict = Depends(current_user)):
+        from .archive_batch_enricher import estimate_batch_enrichment
+
+        return await run_in_threadpool(
+            estimate_batch_enrichment,
+            library,
+            actor["user_id"],
+            entity_ids=body.entity_ids,
+            category=body.category,
+            hot_since_year=body.hot_since_year,
+            only_unverified=body.only_unverified,
+            include_ai_extracted=body.include_ai_extracted,
+            limit=body.limit,
+            full_ocr_limit=body.full_ocr_limit,
+            ocr_engine=body.ocr_engine,
+            redact_sensitive=body.redact_sensitive,
+        )
+
+    @router.post("/company/archive/batch-enrich/start", status_code=202)
+    async def batch_enrich_start(body: BatchEnrichRequest, actor: dict = Depends(current_user)):
+        from .archive_batch_enricher import start_batch_enrichment_background
+
+        return await run_in_threadpool(
+            start_batch_enrichment_background,
+            library,
+            actor["user_id"],
+            entity_ids=body.entity_ids,
+            category=body.category,
+            hot_since_year=body.hot_since_year,
+            only_unverified=body.only_unverified,
+            include_ai_extracted=body.include_ai_extracted,
+            limit=body.limit,
+            full_ocr_limit=body.full_ocr_limit,
+            ocr_engine=body.ocr_engine,
+            redact_sensitive=body.redact_sensitive,
+        )
+
+    @router.get("/company/archive/batch-enrich/jobs")
+    def batch_enrich_jobs(limit: int = Query(default=10, ge=1, le=50), actor: dict = Depends(current_user)):
+        from .archive_batch_enricher import list_recent_enrichment_jobs
+
+        library.require_admin(actor["user_id"])
+        return {"items": list_recent_enrichment_jobs(library, limit=limit)}
+
+    @router.get("/company/archive/batch-enrich/jobs/{job_id}")
+    def batch_enrich_job_status(job_id: str, actor: dict = Depends(current_user)):
+        from .archive_batch_enricher import get_enrichment_job
+        from .db import NotFound
+
+        library.require_admin(actor["user_id"])
+        job = get_enrichment_job(library, job_id)
+        if job is None:
+            raise NotFound("Enrichment job not found.")
+        return job
+
+    @router.post("/company/archive/batch-enrich/jobs/{job_id}/stop")
+    def batch_enrich_job_stop(job_id: str, actor: dict = Depends(current_user)):
+        from .archive_batch_enricher import request_stop_enrichment_job
+
+        library.require_admin(actor["user_id"])
+        return {"job_id": job_id, "stop_requested": request_stop_enrichment_job(job_id)}
+
+    @router.post("/company/entities/batch-verify")
+    def batch_verify_entities(body: BatchVerifyEntitiesRequest, actor: dict = Depends(current_user)):
+        return library.batch_verify_entities(actor["user_id"], body)
+
+    @router.patch("/company/entities/{entity_id}/card")
+    def update_entity_card(entity_id: str, body: PackageCardUpdateRequest, actor: dict = Depends(current_user)):
+        return library.update_entity_card(actor["user_id"], entity_id, body)
+
+    @router.patch("/company/entities/{entity_id}/pages/roles")
+    def update_entity_pages_roles(entity_id: str, body: PdfPageRolesUpdateRequest, actor: dict = Depends(current_user)):
+        try:
+            return library.update_entity_page_roles(
+                actor["user_id"],
+                entity_id,
+                body.document_id,
+                [item.model_dump() for item in body.pages],
+            )
+        except ValueError as exc:
+            return JSONResponse({"detail": "upload_invalid_metadata", "error": {"code": "upload_invalid_metadata", "message": str(exc)}}, status_code=422)
+
+    @router.post("/company/personnel-groups/{group_key}/social-security", status_code=201)
+    async def upload_personnel_ss(group_key: GroupKey, request: Request, actor: dict = Depends(current_user)):
+        await run_in_threadpool(library.require_admin, actor["user_id"])
+        async with stream_upload(
+            request, library.temporary_root, fields=frozenset({"metadata"}), max_bytes=library.max_upload_bytes
+        ) as (incoming, values):
+            try:
+                meta = json.loads(values["metadata"])
+                period = str(meta.get("social_security_period") or "").strip()
+                deactivate_prev = bool(meta.get("deactivate_previous", True))
+                note = str(meta.get("source_note") or "").strip() or None
+                if not period:
+                    raise ValueError("Missing period")
+            except (KeyError, ValueError, TypeError) as exc:
+                raise LibraryProblem("upload_invalid_metadata") from exc
+            return await run_in_threadpool(
+                library.upload_personnel_social_security,
+                actor["user_id"],
+                group_key,
+                incoming,
+                social_security_period=period,
+                deactivate_previous=deactivate_prev,
+                source_note=note,
+            )
+
     @router.get("/company/entities/{entity_id}/pages")
     def entity_pages(
         entity_id: str,
@@ -320,6 +622,43 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
                 )
             library.db._audit(conn, "company.archive.sub_items_update", actor_id=actor["user_id"])
             return {**result, "vector_sync": hv}
+
+    @router.get("/company/entities/{entity_id}/personnel-roles")
+    def entity_personnel_roles(
+        entity_id: str,
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_entities import get_entity_personnel_roles
+        from .db import NotFound
+
+        with library.db._transaction() as conn:
+            library.db._actor(conn, actor["user_id"])
+            library._company(conn)
+            result = get_entity_personnel_roles(conn, entity_id)
+        if result["entity"] is None:
+            raise NotFound()
+        return result
+
+    @router.put("/company/entities/{entity_id}/personnel-roles")
+    def replace_entity_personnel_roles_api(
+        entity_id: str,
+        body: ContractPersonnelRolesReplaceRequest,
+        actor: dict = Depends(current_user),
+    ):
+        from .archive_entities import replace_entity_personnel_roles
+
+        library.require_admin(actor["user_id"])
+        cleaned = [item.model_dump() for item in body.roles]
+        try:
+            with library.db._transaction() as conn:
+                result = replace_entity_personnel_roles(conn, entity_id, cleaned)
+                library.db._audit(conn, "company.archive.personnel_roles_update", actor_id=actor["user_id"])
+                return result
+        except ValueError as exc:
+            return JSONResponse(
+                {"detail": "upload_invalid_metadata", "error": {"code": "upload_invalid_metadata", "message": str(exc)}},
+                status_code=422,
+            )
 
     @router.get("/company/personnel/compliance-alerts")
     def personnel_alerts(

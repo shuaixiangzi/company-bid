@@ -141,3 +141,13 @@ New-Item -ItemType Junction -Path $logicalRoot -Target $restoreFiles | Out-Null
 ## 目标主机验收
 
 上线记录应包含批准的代码版本、库名、受控目录、服务身份、费用上限和备份负责人。在实际内网入口验证 HTTPS 登录、两名编标员的项目与下载隔离、超管查阅和 Worker 重启接续。以一次从备份恢复的双文件下载哈希比对确认数据库和文件盘可以共同恢复，并记录备份时间点及恢复耗时。
+
+## 后续 Linux 部署规划（方案 A，已落地）
+
+用户已于 2026-12-11 确认后续向 Linux 服务器迁移采用**方案 A（Linux Docker Compose 主服 ＋ 内网 Windows 轻节点专职 WPS 刷域）**，不额外封装 Electron 桌面壳，保持同事端纯浏览器免安装访问。相关实施与部署产物已落地：
+
+1. **Linux 跨平台兼容补丁**：已修复 `experiments/deepseek_harness/runner/run_sdk.py` 与 `src/company_bid/platform/archive_assistant_sdk.py` 中写死的 `C:/Windows/System32` 子进程 `PATH` 拼接，按 `os.name == "nt"` 区分 Windows 与 Linux，并透传远端 WPS 与内网 OCR 环境变量。
+2. **内网 Windows WPS 远程刷域轻服务**：位于 `deploy/wps-node/`（纯 Python 标准库，免外网装包），封装现有 `wps_export.ps1` 为单队列串行 HTTP 服务（`X-WPS-Token` 鉴权、并发互斥锁、超时/繁忙保护与短工作目录 `DSH_WPS_STAGE`），接收 `.docx` 返回 `engine.json`、`refreshed.docx` 与 `pages.pdf`。
+3. **Linux 侧远端刷域适配**：已在 `experiments/deepseek_harness/preview.py` 中接入 `COMPANY_BID_WPS_REMOTE_URL` / `COMPANY_BID_WPS_REMOTE_TOKEN`，透明覆盖 `preflight_wps()`、`certify_delivery()`、MCP `draft_preview` 与终审 `final_bid_audit.py`，并在 Linux 侧独立执行 SHA-256、WPS PDF 元数据、页数、目录展开与零域错校验。
+4. **内网账号与密码策略**：支持中文用户名（2～64 位）、6 位起密码、`--plaintext-http --allow-lan-http` 纯内网 HTTP 入口（替换 `http://192.168.10.97:8765`），并提供 `company_bid.platform.admin sync-legacy-users` 只读同步旧版 `tenderparse.db` 账号及首次登录自动升级 Argon2id 哈希。
+5. **Docker Compose 与离线发布包**：根 `Dockerfile`（Vue 前端 + Python 3.12 + Node 24 + `@deepseek-ai/dsh@0.2.2-rc.5`）、`deploy/linux/docker-compose.yml`（`postgres:18-bookworm` + `migrate` + `api` + `worker-generation` + `worker-ingest`，全部持久化目录落在 `/home/company-bid`）、`deploy/linux/init-host.sh`、`deploy/linux/backup.sh` 以及 `deploy/build-offline-release.ps1` 离线镜像与双机打包脚本。

@@ -37,6 +37,24 @@ class ReadPageText(Args):
     limit: int = Field(2000, ge=100, le=6000)
 
 
+class CheckProtectedPricing(Args):
+    entity_id: str | None = Field(None, min_length=1, max_length=200)
+    group_key: GroupKey | None = None
+    keywords: list[Annotated[str, StringConstraints(min_length=1, max_length=60)]] = Field(default_factory=list, max_length=12)
+    item_indices: list[Annotated[int, Field(ge=1, le=5000)]] = Field(default_factory=list, max_length=200)
+    min_amount_wan: float | None = Field(None, ge=0, le=1_000_000)
+    include_category_subtotal: bool = True
+    items_offset: int = Field(0, ge=0, le=5000)
+    items_limit: int = Field(30, ge=1, le=100)
+    reason: Annotated[str, StringConstraints(max_length=200)] = ""
+
+
+class ReadProtectedPricingDetail(Args):
+    entity_id: str | None = Field(None, min_length=1, max_length=200)
+    group_key: GroupKey | None = None
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=300)]
+
+
 class Aggregate(Args):
     group_by: Literal[
         "year", "owner", "category", "sub_type", "discipline_tag",
@@ -158,7 +176,9 @@ TOOLS = {
     "archive_search": (Search, "按主题、年份、金额、专业、项目经理、证明标记与人员状态检索在用套包。默认保留待核候选、优先可拟派。仅明确查询离职档案时设 include_resigned。show_card 默认为 false（只返回检索结果供文字回复，绝不向页面推送底部资料套表卡片）；仅当用户明确要求打开/展示资料套表、勾选卡片、挑选加入工作篮或批量勾选导出 Word 时，才设 show_card=true。"),
     "archive_show_results_card": (ShowResultsCard, "在页面底部展示可供勾选、排序和预览原件的资料套表卡片。仅当用户明确要求查看资料套表、勾选卡片、加入工作篮挑选或批量勾选导出 Word 时调用；group_keys 留空时展示最近一次检索结果，传入时仅展示指定套包。"),
     "archive_get_group_detail": (Detail, "按 group_keys 核对套包每页的原件、版本、有效期、字段与核验状态。"),
-    "archive_read_page_text": (ReadPageText, "只读下钻查看指定套包/主档第 page_no 页的原生 PDF 正文或已认证 OCR 原文（支持 offset/limit 翻页），用于核实合同里程、管径、质保期、条款细节。"),
+    "archive_read_page_text": (ReadPageText, "只读下钻查看指定套包/主档第 page_no 页的原生 PDF 正文或已认证 OCR 原文（支持 offset/limit 翻页），用于核实合同里程、管径、质保期、条款细节。默认自动加密隐藏敏感分项单价/分项合价，合同总价保留。"),
+    "archive_check_protected_pricing": (CheckProtectedPricing, "【默认开放·零单价外发】在内网本地解密核验某份合同的加密分项报价表并判断该专业分项合计是否满足 min_amount_wan（万元）门槛（多条合并时可返回大类小计，绝不暴露单条单价）。支持两步语义对齐：若 keywords 0 命中或怀疑叫法不同，可先不传 keywords 与 item_indices（配合 items_offset/items_limit 分页）浏览无价品名目录及 1 基 item_index，按语义挑出目标条目后再传精确 item_indices（不可与 keywords 同传）完成内网精准核算。"),
+    "archive_read_protected_pricing_detail": (ReadProtectedPricingDetail, "【需单次授权·审计留痕】仅当用户在当前对话显式开启「允许解密查分项价」开关后，才允许解密读取该合同的逐项单价与分项合价明细，须填写明确查询原因 reason；查询结果仅限当次回答，严禁写入公共摘要。"),
     "archive_aggregate": (Aggregate, "受控只读 SQL 聚合统计（0 误差），支持按 year/owner/category/sub_type/discipline_tag/missing_flag/dispatch_status/employment_status 统计份数、总金额与缺件数。"),
     "archive_audit_gaps": (Audit, "按紧急程度列出已到期、临近到期、在建释放超期/缺项及档案未标注指定凭证（含劳动合同）的套包。"),
     "archive_manage_selection": (Selection, "设置、追加、移出、重排或清空本对话导出工作篮。"),

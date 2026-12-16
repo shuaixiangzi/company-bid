@@ -8,10 +8,12 @@ import logging
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, FastAPI, Path as ApiPath, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, Path as ApiPath, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict
 
+from .final_bid_ai_review import FinalBidAiReviewError, run_final_bid_ai_review
 from .final_bid_audit import (
     FinalBidValidationError,
     get_final_bid_audit,
@@ -24,9 +26,14 @@ from .uploads import LibraryProblem, stream_upload
 logger = logging.getLogger(__name__)
 
 OpaqueId = Annotated[str, ApiPath(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
-FileKind = Annotated[str, ApiPath(pattern=r"^(source_docx|refreshed_docx|refreshed_pdf)$")]
+FileKind = Annotated[str, ApiPath(pattern=r"^(source_file|source_docx|source_pdf|refreshed_docx|refreshed_pdf)$")]
 
-_MAX_FINAL_BID_BYTES = 200 * 1024 * 1024  # 200 MiB for image-heavy final bids
+_MAX_FINAL_BID_BYTES = 1024 * 1024 * 1024  # 1 GiB for image-heavy final bids
+
+
+class AiReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    force: bool = False
 
 
 def _error_json(status: int, code: str, message: str) -> JSONResponse:
@@ -51,9 +58,10 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
             async with stream_upload(
                 request, library.temporary_root, fields=fields, max_bytes=max_bytes
             ) as (incoming, values):
-                if not incoming.filename.lower().endswith(".docx"):
-                    return _error_json(422, "final_audit_invalid_ext", "仅支持上传 .docx 格式的 Word 终稿文件")
-                raw_docx = incoming.temporary.read_bytes()
+                lower_name = incoming.filename.lower()
+                if not (lower_name.endswith(".docx") or lower_name.endswith(".pdf")):
+                    return _error_json(422, "final_audit_invalid_ext", "仅支持上传 .docx（Word）或 .pdf 格式的终稿文件")
+                raw_bytes = incoming.temporary.read_bytes()
                 filename = incoming.filename
         except LibraryProblem as exc:
             return _error_json(exc.status, exc.code, exc.message)
@@ -88,7 +96,7 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
                 actor["user_id"],
                 project_id,
                 filename=filename,
-                raw_docx=raw_docx,
+                raw_bytes=raw_bytes,
                 source_run_id=source_run_id,
                 ceiling_wan=ceiling_wan,
                 bid_deadline=bid_deadline,
@@ -96,7 +104,8 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
                 notes=notes,
             )
         except FinalBidValidationError as exc:
-            return _error_json(422, "final_audit_invalid_docx", str(exc))
+            err_code = "final_audit_invalid_pdf" if filename.lower().endswith(".pdf") else "final_audit_invalid_docx"
+            return _error_json(422, err_code, str(exc))
         except Exception as exc:
             from .db import NotFound
 
@@ -116,6 +125,38 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
     @router.get("/projects/{project_id}/final-audits/{audit_id}")
     def get_audit(project_id: OpaqueId, audit_id: OpaqueId, actor: dict = Depends(current_user)):
         return get_final_bid_audit(db, actor["user_id"], project_id, audit_id)
+
+    @router.post("/projects/{project_id}/final-audits/{audit_id}/ai-review")
+    async def trigger_ai_review(
+        project_id: OpaqueId,
+        audit_id: OpaqueId,
+        body: AiReviewRequest | None = Body(default=None),
+        actor: dict = Depends(current_user),
+    ):
+        force = bool(body.force) if body is not None else False
+        try:
+            return await run_in_threadpool(
+                run_final_bid_ai_review,
+                db,
+                library,
+                actor["user_id"],
+                project_id,
+                audit_id,
+                force=force,
+            )
+        except FinalBidAiReviewError as exc:
+            return _error_json(exc.status, exc.code, exc.message)
+        except Exception as exc:
+            from .db import NotFound
+
+            if isinstance(exc, NotFound):
+                raise
+            logger.exception("Unexpected error during final bid AI semantic review for audit %s", audit_id)
+            return _error_json(
+                500,
+                "final_audit_ai_failed",
+                f"AI 语义深度复核处理异常（{type(exc).__name__}），请查看服务端日志或重试。",
+            )
 
     @router.get("/projects/{project_id}/final-audits/{audit_id}/files/{kind}")
     def download_audit_file(

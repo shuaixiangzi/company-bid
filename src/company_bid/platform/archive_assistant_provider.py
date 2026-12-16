@@ -101,7 +101,7 @@ def json_call(library, operation, payload, instructions, schema, *, max_tokens=4
         raise ArchiveAssistantError(422, "assistant_private_input", "输入含受限内容。")
     # Structured archive intake extraction uses thinking=disabled (faster, ~4-7x lower latency,
     # avoids reasoning-token exhaustion on multi-page batches) paired with deterministic fact verification.
-    disable_thinking = operation == "archive_intake"
+    disable_thinking = operation in {"archive_intake", "archive_batch_enrich"}
     config = provider.ChatConfig(provider.DEEPSEEK_DIRECT_ENDPOINT, provider.DEEPSEEK_DIRECT_MODEL,
                                  max_attempts=1, max_input_chars=100000, max_output_tokens=max_tokens,
                                  thinking_mode="disabled" if disable_thinking else "enabled",

@@ -202,6 +202,14 @@ def test_publish_failure_reason_sanitization_and_hard_count_forwarding(tmp_path)
     from company_bid.platform.semi_finished_runner import _read_host_publish_failure
 
     assert sp.safe_publish_failure_reason("bid 出稿失败：书签重名 ch6") == "bid 出稿失败：书签重名 ch6"
+    assert (
+        sp.safe_publish_failure_reason("bid 出稿失败：该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
+        == "bid 出稿失败：该 DOCX 原表无法安全装配，请核对表格块或外部关系部件"
+    )
+    assert (
+        sp.safe_publish_failure_reason("bid 出稿失败：DOCX 原表只能填写 fillable_slots，固定文字和合并占位不得改写")
+        == "bid 出稿失败：DOCX 原表只能填写 fillable_slots，固定文字和合并占位不得改写"
+    )
     assert sp.safe_publish_failure_reason("hard_blocked") == "hard_blocked"
     assert sp.safe_publish_failure_reason("渲染或排版校验异常") == "渲染或排版校验异常"
     assert sp.safe_publish_failure_reason(r"C:\secret\tender.docx") is None

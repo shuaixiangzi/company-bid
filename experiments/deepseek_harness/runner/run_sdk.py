@@ -39,6 +39,9 @@ _HARNESS_RETRIEVAL_ENV = (
     "COMPANY_BID_DASHSCOPE_KEY_FILE",
     "COMPANY_BID_DASHSCOPE_API_KEY",
     "COMPANY_BID_HARNESS_LIGHT_SEARCH",
+    "COMPANY_BID_WPS_REMOTE_URL",
+    "COMPANY_BID_WPS_REMOTE_TOKEN",
+    "COMPANY_BID_WPS_REMOTE_TIMEOUT",
 )
 SYSTEM_PROMPT = "你是负责当前委托任务的助手。只使用当前会话提供的任务和工具。"
 
@@ -226,19 +229,26 @@ class HarnessSdk:
 
 
 def runtime_environment(args, run_dir, api_key):
-    names = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
-             "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
+    if os.name == "nt":
+        names = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
+                 "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
+    else:
+        names = ("LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS")
     env = {name: os.environ[name] for name in names if name in os.environ}
-    system32 = Path(env.get("SYSTEMROOT", "C:/Windows")) / "System32"
     isolated = {"home": run_dir / "home", "tmp": run_dir / "tmp"}
     for path in isolated.values():
         path.mkdir(exist_ok=True)
+    if os.name == "nt":
+        system32 = Path(env.get("SYSTEMROOT", "C:/Windows")) / "System32"
+        path_entries = (str(args.node.parent), str(system32), str(system32 / "WindowsPowerShell/v1.0"))
+    else:
+        path_entries = tuple(dict.fromkeys((
+            str(args.node.parent), str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin",
+        )))
     env.update(
-        PATH=os.pathsep.join((
-            str(args.node.parent), str(system32), str(system32 / "WindowsPowerShell/v1.0"),
-        )),
+        PATH=os.pathsep.join(path_entries),
         HOME=str(isolated["home"]), USERPROFILE=str(isolated["home"]),
-        TEMP=str(isolated["tmp"]), TMP=str(isolated["tmp"]),
+        TEMP=str(isolated["tmp"]), TMP=str(isolated["tmp"]), TMPDIR=str(isolated["tmp"]),
         APPDATA=str(isolated["home"]), LOCALAPPDATA=str(isolated["home"]),
         DSH_HOME=str(isolated["home"] / "dsh"),
         DSH_SYSTEM_PROMPT=SYSTEM_PROMPT,
@@ -259,7 +269,8 @@ def verify_platform_settlement(args, run_dir, env):
     script = Path(__file__).with_name("settle-platform.mjs")
     settlement_env = {name: value for name, value in env.items()
                       if name not in ("DEEPSEEK_API_KEY", "BID_PLATFORM_BUDGET",
-                                      "COMPANY_BID_M2_DSN", "COMPANY_BID_DASHSCOPE_API_KEY")}
+                                      "COMPANY_BID_M2_DSN", "COMPANY_BID_DASHSCOPE_API_KEY",
+                                      "COMPANY_BID_WPS_REMOTE_TOKEN")}
     timeout = min(10, budget["deadline"] / 1000 - time.time())
     if timeout <= 0:
         raise RuntimeError("Platform SDK deadline elapsed before settlement")

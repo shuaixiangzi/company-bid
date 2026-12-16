@@ -27,6 +27,7 @@ SOFT_WARNING_RULES = frozenset({
     "todo_clearance_notice",
     "cover_handling_note",
     "stale_field_refresh_note",
+    "bid_internal_meta_leakage",
     "empty_shell_mandatory_self_draft",
     "template_parenthesis_truncation",
     "performance_sequence_mismatch",
@@ -217,8 +218,39 @@ _FIXED_FEE_TERM_RE = re.compile(
 _TEMPLATE_KEY = re.compile(r"(?<![A-Za-z0-9_-])input\d+(?![A-Za-z0-9_-])", re.IGNORECASE)
 _FIELD_REFRESH_NOTE = re.compile(
     r"(?:右键|手动|请)[^。；;\n]{0,16}?(?:更新|刷新)\s*(?:整个|全部)?\s*(?:目录|域|页码)"
+    r"|(?:在\s*)?(?:WPS|Word)\s*中\s*(?:手动)?(?:刷新|更新)\s*(?:整个|全部)?\s*(?:目录|域|页码)"
     r"|(?:按(?:下)?|使用)\s*F9(?![0-9])"
     r"|(?:目录|域|页码)\s*(?:待|须|需)\s*(?:手动)?\s*(?:更新|刷新)", re.IGNORECASE,
+)
+_BID_INTERNAL_TECH_RE = re.compile(
+    r"(?:DOCX|Word)\s*(?:第\s*\d+\s*块|块\s*\d+)"
+    r"|\b(?:bid_company_\w+|bid_tender_\w+|bid_sources_list|draft_write|draft_edit|draft_publish|draft_status"
+    r"|source_table|issued_form|fillable_slots|page_count|with_invoice|core_credentials|tender-[0-9a-f]{8,})\b",
+    re.IGNORECASE,
+)
+_BID_XLSX_COORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:Sheet\d+|[\u4e00-\u9fff]{1,12})!\$?[A-Z]{1,3}\d{1,4}(?![A-Za-z0-9_])"
+)
+_BID_META_PREFIX_RE = re.compile(
+    r"^【(?:依据|编制依据|编制说明|适用说明|核对说明|填报提示|经办提示|经办说明|内部说明|来源|来源依据|说明|备注)(?:[，,、:：\s][^【】]{0,36})?】"
+    r"|^(?:编制依据|编制说明|核对说明|填报提示|经办提示|内部说明|可供引用的原件信息|拟引用承诺)(?:[（(][^）)]{0,36}[）)])?\s*[：:]"
+    r"|^依据\s*[：:]\s*(?:采购文件|招标文件|比选文件|询比文件|谈判文件|需求一览表|技术规范书)"
+)
+_BID_UNMARKED_META_PROSE_RE = re.compile(
+    r"本(?:文件|稿|表|索引|项)(?:仅作编制说明|不作结论|未作结论|不做结论|不作判定|未代算(?:任何)?自评分|不作得分预估|不自评|仅留占位|据[“\"「]?无原件依据)"
+    r"|未增减[、,，]?未归并"
+    r"|库内(?:另有\s*\d+\s*项|审计报告缺页情况|已核在职|已核原图转录|未误报页数)"
+    r"|候选待经办确认"
+    r"|(?:原表|仅)存档"
+    r"|[“\"「]?(?:商务文件|技术文件|价格文件)[”\"」]?端口仅上传"
+    r"|填写路径\s*[：:]\s*(?:价格文件|商务文件|技术文件)"
+    r"|请经办(?:按原表格式复核|另行核对|书面确认后补入|最终确认|复核)"
+    r"|原件参考格式\s*[（(]原文转录"
+    r"|本目录为\s*Word\s*自动目录域"
+    r"|与[《<]待办与风险清单[》>]P[0-3]\s*一一对应"
+)
+_BID_TODO_BLACK_TAIL_RE = re.compile(
+    r"】\s*——\s*[^【】\n]{4,120}?(?:本稿|库内|请经办|请采购人|待办清单|未约定|口径差异|存在差异|按原件|不自写)"
 )
 _COVER_REMINDER = re.compile(
     r"(?:请|交由|须由|需由)\s*(?:经办|编制人员)|经办(?:人)?(?:核[查对签实]|填写|补齐|确认|提醒|提示)"
@@ -479,6 +511,58 @@ def _check_submission_text(docs, loaded, authorizations, tender_compact, finding
                 findings.append({"doc": doc, "key": key, "location": location, "rule": "cover_handling_note",
                                  "issue": "封面包含经办待办或原件之外的提示。",
                                  "action": "将提示移至《待办与风险清单》，封面保留原行项和所需日期空槽。"})
+        _check_bid_internal_leakage_block(doc, key, location, raw, text, tender_compact, findings)
+
+
+def _check_bid_internal_leakage_block(doc: str, key: str, location: str, raw: str, text: str,
+                                      tender_compact: str, findings: list[dict]) -> None:
+    """Flag unmarked AI working notes, provenance block/cell coords, or tool jargon in bid text."""
+    visible_raw = _visible_text(raw)
+    if (match := _BID_INTERNAL_TECH_RE.search(text)) and _compact(match[0]) not in tender_compact:
+        findings.append({
+            "doc": doc, "key": key, "location": location, "rule": "bid_internal_meta_leakage",
+            "matched": match[0],
+            "issue": f"《投标文件》正文或标题混入了内部解析编号或工具字段“{match[0]}”，无法直接交给采购人。",
+            "action": "删除《投标文件》中的 DOCX 块号、内部来源 ID 与工具字段名，将其移入《待办与风险清单》或 sources 参数。",
+        })
+        return
+    if (match := _BID_XLSX_COORD_RE.search(visible_raw)) and _compact(match[0]) not in tender_compact:
+        findings.append({
+            "doc": doc, "key": key, "location": location, "rule": "bid_internal_meta_leakage",
+            "matched": match[0],
+            "issue": f"《投标文件》正文或标题混入了表格坐标“{match[0]}”，无法直接交给采购人。",
+            "action": "删除《投标文件》中的工作表单元格坐标（如 Sheet1!B68、谈判!H62），保留规范商务表述并将坐标移入《待办与风险清单》。",
+        })
+        return
+    if match := _BID_TODO_BLACK_TAIL_RE.search(visible_raw):
+        findings.append({
+            "doc": doc, "key": key, "location": location, "rule": "bid_internal_meta_leakage",
+            "matched": match[0][:40],
+            "issue": "《投标文件》在红字黄底待办标签后拖带了未高亮的普通黑字内部说明，定稿清零标签时极易误留。",
+            "action": "将“——”后的内部依据、口径差异或经办说明移入《待办与风险清单》，《投标文件》仅留简洁的标准【待办-P*：...】高亮标签。",
+        })
+        return
+    for line in visible_raw.splitlines():
+        stripped = line.strip()
+        if not stripped or _compact(stripped) in tender_compact:
+            continue
+        if match := _BID_META_PREFIX_RE.match(stripped):
+            findings.append({
+                "doc": doc, "key": key, "location": location, "rule": "bid_internal_meta_leakage",
+                "matched": match[0],
+                "issue": f"《投标文件》出现未高亮的内部编制元说明“{match[0]}”，与正式投标黑字混排，经办难以判断是否需要删除。",
+                "action": "将依据说明、端口上传提示与编制备注移入《待办与风险清单》；确需在正文临时提醒删除或核对的，一律改用红字黄底【待办-P*：...】标签。",
+            })
+            return
+        plain_line = TODO_MARKER_RE.sub("", stripped)
+        if match := _BID_UNMARKED_META_PROSE_RE.search(plain_line):
+            findings.append({
+                "doc": doc, "key": key, "location": location, "rule": "bid_internal_meta_leakage",
+                "matched": match[0],
+                "issue": f"《投标文件》黑字正文中混入写给经办人看的内部说明“{match[0]}”，未标明是否需在定稿前删除。",
+                "action": "将此类内部说明、不作结论声明、备选清单或上传路径移入《待办与风险清单》；若确需正文提醒，请包入标准【待办-P*：...】高亮标签。",
+            })
+            return
 
 
 def _check_template_keys(docs, loaded, findings):
@@ -1831,6 +1915,8 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                     scope = found
                 elif kind in {"title", "heading"}:
                     scope = None
+            source_allowed_slots = None
+            source_orig_row_count = 0
             if kind == "table":
                 rows = block.get("rows", [])
             elif kind == "source_table":
@@ -1839,6 +1925,9 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                 except (AttributeError, KeyError, ValueError):
                     continue
                 rows = [list(row) for row in native["rows"]]
+                source_orig_row_count = len(rows)
+                if "block" in block and isinstance(native.get("fillable_slots"), list):
+                    source_allowed_slots = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
                 for row, col, value in block.get("fills", []):
                     if 0 <= row < len(rows) and 0 <= col < len(rows[row]):
                         rows[row][col] = value
@@ -1891,6 +1980,12 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                                 row_scope = matches[0] if len(matches) == 1 else None
                     col = len(row) - 1 if preliminary or row_scope == _PRELIMINARY_SCOPE else position
                     text = row[col] if col < len(row) else ""
+                    if (source_allowed_slots is not None
+                            and 0 <= (row_index - 1) < source_orig_row_count
+                            and (row_index - 1, col) not in source_allowed_slots):
+                        # Locked non-empty original cell in a DOCX source_table (e.g. "示例：商务第2页")
+                        # cannot legally be overwritten by fills; skip to avoid an impossible deadlock.
+                        continue
                     if problem := _evaluation_row_problem(text, key, index, anchors, toc_anchors, parents, numbered):
                         if rejected is not None and row_scope is not None:
                             rejected.add((row_scope, item_name))
@@ -2173,9 +2268,48 @@ def word_response_attachments(loaded_knowledge):
             yield source_id, slots
 
 
+def _docx_table_mountable(loaded_knowledge, source_id, native, doc_cache) -> bool:
+    """Return False when a DOCX table cannot be safely assembled by draft._prepared_docx_table."""
+    body_index = native.get("body_index") if isinstance(native, dict) else None
+    if body_index is None or not callable(getattr(loaded_knowledge, "tender_docx_bytes", None)):
+        return True
+    if source_id not in doc_cache:
+        try:
+            from io import BytesIO
+            from docx import Document
+            doc_cache[source_id] = Document(BytesIO(loaded_knowledge.tender_docx_bytes(source_id)))
+        except Exception:
+            doc_cache[source_id] = None
+    original = doc_cache[source_id]
+    if original is None:
+        return True
+    try:
+        from docx.oxml.ns import qn
+        if __package__:
+            from . import draft
+        else:
+            import draft
+        source_table = original.element.body[body_index]
+        return source_table.tag == qn("w:tbl") and not draft._has_unsupported_rel(source_table, original)
+    except Exception:
+        return False
+
+
+def _is_response_part_boundary_line(line: str) -> bool:
+    stripped = _norm(line).strip()
+    if not stripped or len(stripped) > 40:
+        return False
+    if stripped.endswith((";", ",", "、", "。", ":")) or "。" in stripped or ";" in stripped:
+        return False
+    if _TOC_DOT_LEADER_RE.search(stripped):
+        return False
+    return bool(_RESPONSE_PART.match(stripped))
+
+
 def word_response_tables(loaded_knowledge):
     """Identify native DOCX tables inside an issued response-format section."""
     primary = _main_source_id(loaded_knowledge)
+    doc_cache = {}
     for source_id, source, blocks in _official_docx(loaded_knowledge):
         title = _response_form_heading(re.sub(r"\.docx$", "", source.get("title", ""), flags=re.I))
         standalone = source_id != primary and bool(_STANDALONE_WORD_FORM.search(title))
@@ -2185,17 +2319,21 @@ def word_response_tables(loaded_knowledge):
             if block["type"] == "paragraph":
                 level = block.get("heading_level")
                 lines = _norm(block["text"]).splitlines()
-                if any(_RESPONSE_FORMAT_HEADING.fullmatch(_response_form_heading(line)) for line in lines):
-                    response_section = True
-                    response_level = level
-                elif not standalone and (
-                    any(_RESPONSE_PART.match(line.strip()) for line in lines)
+                if any(_is_response_format_section_start(line)[0] for line in lines):
+                    if not response_section:
+                        response_section = True
+                        response_level = level
+                    elif level is not None and (response_level is None or level < response_level):
+                        response_level = level
+                elif response_section and not standalone and (
+                    any(_is_response_part_boundary_line(line) for line in lines)
                     or (level is not None and response_level is not None and level <= response_level)
                 ):
                     response_section = False
                     response_level = None
             elif block["type"] == "table" and response_section:
-                yield source_id, block["block"]
+                if _docx_table_mountable(loaded_knowledge, source_id, block, doc_cache):
+                    yield source_id, block["block"]
 
 
 def _check_docx_response_tables(loaded_knowledge, docs, findings):
@@ -2204,6 +2342,7 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
     bid = docs.get("bid", [])
     mounted = set()
     whole_attachments = set()
+    doc_cache = {}
     for key, blocks in bid:
         for index, block in enumerate(blocks, 1):
             if block["type"] == "issued_form" and block.get("source_id") != primary:
@@ -2215,6 +2354,14 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                 if source_id not in docx:
                     raise ValueError()
                 native = loaded_knowledge.docx_table_block(source_id, number)
+                if not _docx_table_mountable(loaded_knowledge, source_id, native, doc_cache):
+                    findings.append({
+                        "doc": "bid", "key": key, "location": f"block:{index}",
+                        "rule": "docx_source_table_invalid", "source_id": source_id, "blocks": [number],
+                        "issue": "该 DOCX 原表含外部链接或不可直接装配的关系部件，无法通过 source_table 装配。",
+                        "action": "请改用普通 table 照录该表结构与表头内容，勿继续引用该 source_table。",
+                    })
+                    continue
                 allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
                 fills = [(row, col) for row, col, _ in block.get("fills", [])]
                 if len(fills) != len(set(fills)) or not set(fills) <= allowed:
@@ -2592,6 +2739,8 @@ def _is_response_format_section_start(line: str) -> tuple[bool, int | None]:
 def _is_response_format_section_end(line: str, start_chap_num: int | None) -> bool:
     text = _norm(line).strip()
     if not text or len(text) > 40 or _TOC_DOT_LEADER_RE.search(text):
+        return False
+    if text.endswith((";", ",", "、", "。", ":")) or "。" in text or ";" in text:
         return False
     part_match = re.match(r"^第\s*([0-9一二三四五六七八九十百]+)\s*(?:章|篇|部分)\s*(.*)$", text)
     if not part_match:

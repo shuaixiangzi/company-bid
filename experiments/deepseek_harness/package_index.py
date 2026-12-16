@@ -17,6 +17,12 @@ from company_bid.archive_fact_verifier import as_truthy_bool
 from company_bid.archive_personnel import (
     DispatchFilter, DispatchStatus, EmploymentStatus, FilterMode, PERSONNEL_GAPS, personnel_fields,
 )
+from company_bid.personnel_roles import (
+    is_non_technical_signatory_role,
+    normalize_personnel_role_category,
+    parse_required_role,
+    role_matches_requirement,
+)
 
 CARD_SCHEMA_VERSION = "bid.package-cards.v1"
 _LOGGER = logging.getLogger(__name__)
@@ -50,6 +56,51 @@ _VALID_UNTIL_RE = re.compile(r"有效期[^0-9]{0,6}(20\d{2}[-年./]\d{1,2}(?:[-�
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._/-]*")
+_OWNER_SPLIT_RE = re.compile(r"[\s,，、;；/|]+|(?<=[\u4e00-\u9fff])或(?=[\u4e00-\u9fff])")
+# Generic cross-industry contract/engineering boilerplate bigrams that do not establish specialty match
+_GENERIC_DOMAIN_TERMS = frozenset({
+    "施工", "工程", "项目", "合同", "服务", "采购", "供货", "材料", "设备", "系统",
+    "技术", "建设", "管理", "改造", "治理", "维护", "检测", "评价", "评估", "咨询",
+    "设计", "安装", "调试", "公司", "有限", "责任", "集团", "分公", "公司", "综合",
+    "专业", "方案", "标准", "要求", "业绩", "类似", "同类", "年度", "产品", "购销",
+    "万元", "单位", "工作", "内容", "主要", "相关", "配套", "附属", "配件", "现场",
+    "运行", "安全", "质量", "检验", "测试", "保护", "防护", "整改", "隐患", "项目",
+    "承包", "总承", "分包", "投标", "响应", "招标", "供应", "甲方", "乙方", "业主",
+})
+LOCAL_SEMANTIC_CONFIDENCE_FLOOR = 0.50
+LOCAL_LOW_CONFIDENCE_HINT = (
+    "库内未检索到与本查询专业高度匹配的业绩/档案（仅存在弱语义参考候选，请核对关键词或确认为本公司缺项，禁止强行凑数）。"
+)
+
+
+def _parse_owner_terms(owner: str | None) -> list[str]:
+    raw = _norm(owner).casefold()
+    if not raw:
+        return []
+    return [tok.strip() for tok in _OWNER_SPLIT_RE.split(raw) if len(tok.strip()) >= 2]
+
+
+def _domain_lexical_hits(query: str, text_compact: str) -> int:
+    """Count non-generic domain token overlaps between query and a candidate document."""
+    q_norm = _norm(query).casefold()
+    if not q_norm or not text_compact:
+        return 0
+    hits = 0
+    for tok in set(_ASCII_TOKEN_RE.findall(q_norm)):
+        if len(tok) >= 2 and tok in text_compact:
+            hits += 1
+    seen_bi: set[str] = set()
+    for seg in _CJK_RE.findall(q_norm):
+        if len(seg) < 2:
+            continue
+        for i in range(len(seg) - 1):
+            bi = seg[i:i + 2]
+            if bi in seen_bi or bi in _GENERIC_DOMAIN_TERMS:
+                continue
+            seen_bi.add(bi)
+            if bi in text_compact:
+                hits += 1
+    return hits
 
 
 def _norm(text: str | None) -> str:
@@ -208,7 +259,65 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict[str
     page_roles = {f"has_{k}": bool(v) for k, v in role_map.items()}
     for flag in ("has_award_notice", "has_acceptance", "has_contract_stamp", "has_invoice"):
         page_roles[flag] |= any(as_truthy_bool(value) for value in _values(facts, flag))
-    pm_names = sorted(set(_PM_ATTEST_RE.findall(joined_ocr)))
+    personnel_roles: list[dict] = []
+    seen_pr: set[tuple[str, str]] = set()
+    for pr in (group.get("personnel_roles") or ()):
+        if not isinstance(pr, dict):
+            continue
+        bstatus = str(pr.get("binding_status") or ("confirmed" if pr.get("person_entity_id") else "unlinked"))
+        if bstatus == "external_ignored":
+            continue
+        pname = _norm(pr.get("person_name"))
+        if len(pname) < 2 or is_non_technical_signatory_role(pr.get("role_name")):
+            continue
+        rcat, rname = normalize_personnel_role_category(pr.get("role_name"), pr.get("role_category"))
+        if (pname, rcat) in seen_pr:
+            continue
+        seen_pr.add((pname, rcat))
+        ev_src = str(pr.get("evidence_source") or "document_attested")
+        if ev_src not in {"document_attested", "manual_claimed"}:
+            ev_src = "document_attested"
+        personnel_roles.append({
+            "person_entity_id": _norm(pr.get("person_entity_id")) or None,
+            "person_name": pname,
+            "role_category": rcat,
+            "role_name": rname,
+            "binding_status": bstatus,
+            "evidence_source": ev_src,
+            "source_pages": [int(p) for p in (pr.get("source_pages") or ()) if isinstance(p, int)],
+        })
+
+    pm_set = set(_PM_ATTEST_RE.findall(joined_ocr))
+    for raw_pm in _values(facts, "project_manager_name"):
+        pm_clean = _norm(str(raw_pm))
+        if 2 <= len(pm_clean) <= 12:
+            pm_set.add(pm_clean)
+    for pm_clean in sorted(pm_set):
+        if (pm_clean, "project_manager") not in seen_pr:
+            seen_pr.add((pm_clean, "project_manager"))
+            personnel_roles.append({
+                "person_entity_id": None,
+                "person_name": pm_clean,
+                "role_category": "project_manager",
+                "role_name": "项目经理",
+                "binding_status": "unlinked",
+                "evidence_source": "document_attested",
+                "source_pages": [],
+            })
+    pm_names = sorted({
+        r["person_name"] for r in personnel_roles if r["role_category"] == "project_manager"
+    })
+
+    sub_items = [
+        {
+            "discipline_tag": _norm(si.get("discipline_tag")),
+            "title_or_summary": _norm(si.get("title_or_summary")),
+            "amount_wan": si.get("amount_wan"),
+            "source_pages": list(si.get("source_pages") or ()),
+        }
+        for si in (group.get("sub_items") or ())
+        if isinstance(si, dict) and _norm(si.get("title_or_summary"))
+    ]
 
     known_gaps = []
     if page_roles["has_cover"] and ("替代单独封面" in note or "正文首" in joined_desc):
@@ -230,6 +339,8 @@ def _build_performance_card(group: dict, pages: list[dict], ocr_by_sha: dict[str
         "page_roles": page_roles,
         "page_role_map": {k: v for k, v in role_map.items() if v},
         "pm_names": pm_names,
+        "personnel_roles": personnel_roles,
+        "sub_items": sub_items,
         "known_gaps": known_gaps,
         "verification_status": "auto_indexed",
     }
@@ -565,8 +676,9 @@ class PackageIndex:
                  ocr_rows: list[dict] | None = None,
                  verified_cards: dict[str, dict] | None = None,
                  vectors: dict[str, list[float] | bytes] | None = None,
-                 embed_query: Callable[[str], list[float]] | None = None, *, min_cosine: float = 0.15,
-                 semantic_top_k: int = 80, build_lexical: bool = True):
+                 embed_query: Callable[[str], list[float]] | None = None, *, min_cosine: float = 0.35,
+                 semantic_top_k: int = 80, build_lexical: bool = True,
+                 sub_vectors: dict[str, list[tuple[str, str, list[int], list[float] | bytes]]] | None = None):
         ocr_by_sha: dict[str, list[str]] = {}
         certified_ocr: dict[str, list[str]] = {}
         for row in ocr_rows or []:
@@ -613,42 +725,118 @@ class PackageIndex:
             else:
                 self.others.append(card)
 
-        # Cross-link attested PM names from performance cards to personnel cards
-        pm_to_groups: dict[str, list[str]] = {}
-        for perf in self.performances:
-            for pm in perf.get("pm_names") or []:
-                pm_to_groups.setdefault(pm, []).append(perf["group_id"])
+        # Cross-link multi-role personnel bindings from performance cards to personnel cards
+        pers_by_gid = {p["group_id"]: p for p in self.personnel}
+        pers_by_name: dict[str, list[dict]] = {}
         for person in self.personnel:
-            linked = sorted(set(person.get("pm_performance_groups") or []) | set(pm_to_groups.get(person["person_name"], [])))
+            pers_by_name.setdefault(person["person_name"], []).append(person)
+            person.setdefault("related_performances", [])
+
+        pm_to_groups: dict[str, set[str]] = {}
+        for perf in self.performances:
+            for role in perf.get("personnel_roles") or ():
+                pname = role["person_name"]
+                peid = role.get("person_entity_id")
+                targets: list[dict] = []
+                if peid and peid in pers_by_gid:
+                    targets = [pers_by_gid[peid]]
+                elif not peid:
+                    cands = pers_by_name.get(pname, [])
+                    if len(cands) == 1:
+                        role["person_entity_id"] = cands[0]["group_id"]
+                        role["binding_status"] = "confirmed"
+                        targets = cands
+                    elif len(cands) > 1:
+                        role["binding_status"] = "ambiguous"
+                        targets = cands
+                for person in targets:
+                    if role["role_category"] == "project_manager":
+                        pm_to_groups.setdefault(person["group_id"], set()).add(perf["group_id"])
+                    person["related_performances"].append({
+                        "group_id": perf["group_id"],
+                        "title": perf["title"],
+                        "role_category": role["role_category"],
+                        "role_name": role["role_name"],
+                        "evidence_source": role["evidence_source"],
+                        "binding_status": role["binding_status"],
+                        "sign_year": perf.get("sign_year"),
+                        "amount_wan": perf.get("amount_wan"),
+                    })
+        for person in self.personnel:
+            linked = sorted(set(person.get("pm_performance_groups") or []) | pm_to_groups.get(person["group_id"], set()))
             person["pm_performance_groups"] = linked
 
         # Prepare the BM25 posting lists once per catalog version.
         if build_lexical:
             self._perf_docs = self._index_docs(self.performances, self._perf_searchable_text)
             self._pers_docs = self._index_docs(self.personnel, self._pers_searchable_text)
-        self.load_vectors(vectors, embed_query)
+        self.load_vectors(vectors, embed_query, sub_vectors=sub_vectors)
 
     def embedding_documents(self) -> dict[str, str]:
         return self._embedding_texts.copy()
 
-    def load_vectors(self, vectors, embed_query):
+    def sub_item_embedding_documents(self) -> dict[str, list[tuple[str, str, list[int]]]]:
+        """Return focused per-sub-item passages for MaxSim multi-vector scoring."""
+        out: dict[str, list[tuple[str, str, list[int]]]] = {}
+        for card in self.performances:
+            subs = card.get("sub_items") or []
+            if not subs:
+                continue
+            rows: list[tuple[str, str, list[int]]] = []
+            owner = _norm(card.get("owner"))
+            for idx, si in enumerate(subs, 1):
+                parts = []
+                if si.get("discipline_tag"):
+                    parts.append(f"专业：{si['discipline_tag']}")
+                if si.get("title_or_summary"):
+                    parts.append(si["title_or_summary"])
+                if owner:
+                    parts.append(f"业主：{owner}")
+                txt = " | ".join(parts)[:600]
+                if txt:
+                    rows.append((f"sub-{idx}", txt, list(si.get("source_pages") or ())))
+            if rows:
+                out[card["group_id"]] = rows
+        return out
+
+    def load_vectors(self, vectors, embed_query, *, sub_vectors=None):
         self._embed_query = embed_query
         self._vector_lanes = {}
-        if not vectors or embed_query is None:
+        self._sub_vector_lanes = {}
+        if (not vectors and not sub_vectors) or embed_query is None:
             return
         # Batch cosine scores efficiently when the optional numeric dependency is installed.
         try:
             import numpy as np
         except ImportError:
             np = None
-        for cards in (self.performances, self.personnel):
-            by_dim = {}
-            for position, card in enumerate(cards):
-                if (vector := vectors.get(card["group_id"])) is not None and (unit := _normalized_vector(vector)):
-                    by_dim.setdefault(len(unit), []).append((position, unit))
-            self._vector_lanes[id(cards)] = {
-                dim: ([pos for pos, _ in rows], np.asarray([row for _, row in rows], dtype=np.float32)
-                      if np is not None else [row for _, row in rows]) for dim, rows in by_dim.items()
+        if vectors:
+            for cards in (self.performances, self.personnel):
+                by_dim = {}
+                for position, card in enumerate(cards):
+                    if (vector := vectors.get(card["group_id"])) is not None and (unit := _normalized_vector(vector)):
+                        by_dim.setdefault(len(unit), []).append((position, unit))
+                self._vector_lanes[id(cards)] = {
+                    dim: ([pos for pos, _ in rows], np.asarray([row for _, row in rows], dtype=np.float32)
+                          if np is not None else [row for _, row in rows]) for dim, rows in by_dim.items()
+                }
+        if sub_vectors:
+            by_dim_sub: dict[int, list[tuple[int, str, str, list[int], list[float]]]] = {}
+            pos_by_gid = {card["group_id"]: pos for pos, card in enumerate(self.performances)}
+            for gid, items in sub_vectors.items():
+                pos = pos_by_gid.get(gid)
+                if pos is None:
+                    continue
+                for item_key, snippet, pages, raw_vec in items:
+                    unit = _normalized_vector(raw_vec)
+                    if unit:
+                        by_dim_sub.setdefault(len(unit), []).append((pos, item_key, snippet, list(pages or ()), unit))
+            self._sub_vector_lanes[id(self.performances)] = {
+                dim: (
+                    [(r[0], r[1], r[2], r[3]) for r in rows],
+                    np.asarray([r[4] for r in rows], dtype=np.float32) if np is not None else [r[4] for r in rows],
+                )
+                for dim, rows in by_dim_sub.items()
             }
 
     @staticmethod
@@ -666,10 +854,20 @@ class PackageIndex:
 
     @staticmethod
     def _perf_searchable_text(card: dict) -> str:
+        sub_parts = [
+            f"{si.get('discipline_tag', '')} {si.get('title_or_summary', '')}".strip()
+            for si in (card.get("sub_items") or [])
+        ]
+        role_parts = [
+            f"{r.get('person_name', '')} {r.get('role_name', '')}".strip()
+            for r in (card.get("personnel_roles") or [])
+        ]
         return " ".join(filter(None, [
             card.get("title"), card.get("title"),  # title weighted 2x
             card.get("scope_summary"), card.get("owner"), card.get("note"),
             " ".join(card.get("pm_names") or []),
+            " ".join(role_parts),
+            " ".join(sub_parts),
         ]))
 
     @staticmethod
@@ -720,27 +918,59 @@ class PackageIndex:
 
     def _semantic_scores(self, query, cards):
         lanes = self._vector_lanes.get(id(cards))
-        if not lanes or not self._embed_query:
-            return {}
+        sub_lanes = self._sub_vector_lanes.get(id(cards))
+        if (not lanes and not sub_lanes) or not self._embed_query:
+            return {}, {}
         try:
             vector = _normalized_vector(self._embed_query(query))
         except Exception as exc:
             _LOGGER.warning("Archive query embedding failed (%s); using BM25.", type(exc).__name__)
-            return {}
-        if not vector or len(vector) not in lanes:
-            return {}
-        positions, matrix = lanes[len(vector)]
-        if isinstance(matrix, list):
-            scores = [sum(a * b for a, b in zip(row, vector)) for row in matrix]
-        else:
+            return {}, {}
+        if not vector:
+            return {}, {}
+        dim = len(vector)
+        best_scores: dict[int, float] = {}
+        matched_subs: dict[int, dict] = {}
+        try:
             import numpy as np
+        except ImportError:
+            np = None
 
-            scores = np.einsum("ij,j->i", matrix, np.asarray(vector, dtype=np.float32))
-        hits = [(pos, float(score)) for pos, score in zip(positions, scores) if score >= self.min_cosine]
+        if lanes and dim in lanes:
+            positions, matrix = lanes[dim]
+            if isinstance(matrix, list):
+                scores = [sum(a * b for a, b in zip(row, vector)) for row in matrix]
+            else:
+                scores = np.einsum("ij,j->i", matrix, np.asarray(vector, dtype=np.float32))
+            for pos, score in zip(positions, scores):
+                sc = float(score)
+                if sc >= self.min_cosine and sc > best_scores.get(pos, -1.0):
+                    best_scores[pos] = sc
+
+        if sub_lanes and dim in sub_lanes:
+            meta_rows, sub_mat = sub_lanes[dim]
+            if isinstance(sub_mat, list):
+                sub_scores = [sum(a * b for a, b in zip(row, vector)) for row in sub_mat]
+            else:
+                sub_scores = np.einsum("ij,j->i", sub_mat, np.asarray(vector, dtype=np.float32))
+            for (pos, item_key, snippet, pages), score in zip(meta_rows, sub_scores):
+                sc = float(score)
+                if sc >= self.min_cosine and sc > best_scores.get(pos, -1.0):
+                    best_scores[pos] = sc
+                    matched_subs[pos] = {
+                        "sub_item_id": item_key,
+                        "snippet": snippet,
+                        "source_pages": pages,
+                        "score": round(sc, 4),
+                    }
+
+        hits = list(best_scores.items())
         if len(hits) > self.semantic_top_k:
             hits.sort(key=lambda item: (-item[1], cards[item[0]]["group_id"]))
             hits = hits[:self.semantic_top_k]
-        return dict(hits)
+        kept_scores = dict(hits)
+        kept_subs = {pos: sub for pos, sub in matched_subs.items() if pos in kept_scores}
+        return kept_scores, kept_subs
 
     @staticmethod
     def _bm25_score(query_text: str, raw_text: str, doc_tf: Counter, doc_len: int, avg_len: float, idf: dict[str, float]) -> float:
@@ -839,10 +1069,29 @@ class PackageIndex:
             "archive_scope_note": scope_note,
         }
 
+    @staticmethod
+    def _best_lexical_sub_item(query: str, card: dict) -> dict | None:
+        subs = card.get("sub_items") or []
+        if not subs or not query:
+            return None
+        best: tuple[int, dict] | None = None
+        for idx, si in enumerate(subs, 1):
+            txt = f"{si.get('discipline_tag', '')} {si.get('title_or_summary', '')}"
+            compact = re.sub(r"\s+", "", _norm(txt).casefold())
+            ov = _domain_lexical_hits(query, compact)
+            if ov > 0 and (best is None or ov > best[0]):
+                best = (ov, {
+                    "sub_item_id": f"sub-{idx}",
+                    "snippet": si.get("title_or_summary", "")[:160],
+                    "source_pages": list(si.get("source_pages") or ()),
+                    "score": None,
+                })
+        return best[1] if best else None
+
     def _retrieve(self, cards, docs, query, condition_test, tie_break, exact_fields, *, filter_mode, offset, limit):
         query = _norm(query).casefold()
         lexical = self._lexical_scores(query, docs) if query else {}
-        semantic = self._semantic_scores(query, cards) if query else {}
+        semantic, matched_subs = self._semantic_scores(query, cards) if query else ({}, {})
         candidates = sorted(lexical.keys() | semantic.keys()) if query else range(len(cards))
         eligible = {}
         excluded_count = needs_verification_total = 0
@@ -853,12 +1102,35 @@ class PackageIndex:
                 continue
             unknown = [name for name, state in states.items() if state is None]
             if unknown and filter_mode == "strict":
+                excluded_count += 1
                 continue
             needs_verification_total += bool(unknown)
             eligible[pos] = unknown
 
         lexical = {pos: lexical[pos] for pos in eligible.keys() & lexical.keys()}
         semantic = {pos: semantic[pos] for pos in eligible.keys() & semantic.keys()}
+        domain_hits = {pos: _domain_lexical_hits(query, docs["texts"][pos]) for pos in eligible} if query else {}
+        exact_pos = {
+            pos for pos in eligible
+            if query and (
+                any(query == _norm(cards[pos].get(field)).casefold() for field in exact_fields)
+                or bool(_ASCII_TOKEN_RE.fullmatch(query) and query in docs["tf"][pos])
+            )
+        }
+        top_domain = max(domain_hits.values(), default=0)
+        top_sem = max(semantic.values(), default=0.0)
+        low_confidence = bool(
+            query and eligible and not exact_pos and top_domain == 0 and top_sem < LOCAL_SEMANTIC_CONFIDENCE_FLOOR
+        )
+        low_confidence_hint = LOCAL_LOW_CONFIDENCE_HINT if low_confidence else None
+
+        if low_confidence and filter_mode == "strict":
+            excluded_count += len(eligible)
+            eligible = {}
+            needs_verification_total = 0
+            lexical = {}
+            semantic = {}
+
         if semantic:
             relevance = Counter()
             for lane in (lexical, semantic):
@@ -870,38 +1142,54 @@ class PackageIndex:
 
         def rank_key(pos):
             card = cards[pos]
-            # Preserve exact lookup of identifiers, owners and names when a semantic lane is active.
-            exact = bool(query) and (any(query == _norm(card.get(field)).casefold() for field in exact_fields)
-                                    or bool(_ASCII_TOKEN_RE.fullmatch(query) and query in docs["tf"][pos]))
+            exact = pos in exact_pos
+            dom_boost = 1 if domain_hits.get(pos, 0) > 0 else 0
             preference, *completeness = tie_break(card)
-            return (not eligible[pos], exact, preference, relevance.get(pos, 0.0), *completeness, card["group_id"])
+            return (not eligible[pos], exact, dom_boost, preference, relevance.get(pos, 0.0), *completeness, card["group_id"])
 
-        window = sorted(eligible, key=rank_key, reverse=True)[offset:offset + limit]
+        ordered = sorted(eligible, key=rank_key, reverse=True)
+        if low_confidence and len(ordered) > 5:
+            ordered = ordered[:5]
+        window = ordered[offset:offset + limit]
         items = []
         for pos in window:
             unknown = eligible[pos]
             lexical_match, semantic_match = pos in lexical, pos in semantic
             match_source = ("lexical+semantic" if lexical_match and semantic_match else "lexical" if lexical_match
                             else "semantic" if semantic_match else None)
-            items.append({
-                **{key: value for key, value in cards[pos].items() if key not in {"note", "verified_absent_roles"}},
+            sub_hit = matched_subs.get(pos) or (self._best_lexical_sub_item(query, cards[pos]) if query else None)
+            item_low = low_confidence and pos not in exact_pos
+            row = {
+                **{key: value for key, value in cards[pos].items() if key not in {"note", "verified_absent_roles", "sub_items"}},
                 "match_tier": "needs_verification" if unknown else "confirmed",
                 "unverified_conditions": unknown, "match_source": match_source,
                 "lexical_score": round(lexical.get(pos, 0.0), 4), "semantic_score": semantic.get(pos),
                 "relevance": relevance.get(pos, 0.0),
-            })
-        total = len(eligible)
+                "confidence_tier": "low" if item_low else "normal",
+            }
+            if sub_hit is not None:
+                row["matched_sub_item"] = sub_hit
+            items.append(row)
+        total = len(ordered)
+        needs_ver_final = sum(1 for pos in ordered if eligible[pos])
         return {
             "items": items, "offset": offset, "total": total, "total_in_archive": len(cards),
             "next_offset": offset + limit if offset + limit < total else None,
-            "confirmed_total": total - needs_verification_total, "needs_verification_total": needs_verification_total,
+            "confirmed_total": total - needs_ver_final, "needs_verification_total": needs_ver_final,
             "excluded_count": excluded_count,
+            "low_confidence": low_confidence,
+            "low_confidence_hint": low_confidence_hint,
+            "relevant_total": 0 if low_confidence else total,
         }
 
     def search_performances(
         self,
         *,
         query: str = "",
+        owner: str = "",
+        person_name: str = "",
+        person_role: str = "",
+        include_unassigned_candidates: bool = True,
         min_year: int | None = None,
         max_year: int | None = None,
         min_amount_wan: float | None = None,
@@ -914,6 +1202,9 @@ class PackageIndex:
         limit: int = 12,
         filter_mode: FilterMode = "include_unknown",
     ) -> dict:
+        owner_terms = _parse_owner_terms(owner)
+        target_person = _norm(person_name)
+        req_role_cat, _ = parse_required_role(person_role) if target_person else (None, "")
         floors = [(name, key, value, compare) for name, key, value, compare in (
             ("min_year", "sign_year", min_year, ge), ("max_year", "sign_year", max_year, le),
             ("min_amount_wan", "amount_wan", min_amount_wan, ge),
@@ -923,20 +1214,150 @@ class PackageIndex:
             _PERFORMANCE_REQUIREMENTS.items(), strict=True,
         ) if required}
 
+        personal_meta: dict[str, dict] = {}
+
+        def _evaluate_personal(card: dict) -> tuple[bool, dict[str, bool | None], dict | None]:
+            if not target_person:
+                return True, {}, None
+            roles = [
+                r for r in (card.get("personnel_roles") or ())
+                if r.get("binding_status") != "external_ignored"
+            ]
+            matched = [
+                r for r in roles
+                if _norm(r.get("person_name")).casefold() == target_person.casefold()
+                and role_matches_requirement(r.get("role_category"), r.get("role_name"), person_role)
+            ]
+            if matched:
+                attested = [r for r in matched if r.get("evidence_source") == "document_attested"]
+                chosen = attested[0] if attested else matched[0]
+                if attested:
+                    bstatus = chosen.get("binding_status")
+                    needs_disamb = bstatus in {"ambiguous", "unlinked"}
+                    hint = (
+                        "原件载明该姓名，但档案库内存在重名或尚未关联具体员工档案，请在档案中心确认具体绑定人员。"
+                        if needs_disamb else None
+                    )
+                    return (
+                        True,
+                        {"person_binding_disambiguation": None} if needs_disamb else {"person_role": True},
+                        {
+                            "tier": "attested_personal",
+                            "priority": 3,
+                            "matched_role": chosen,
+                            "todo_hint": hint,
+                        },
+                    )
+                return (
+                    True,
+                    {"person_proof_required": None},
+                    {
+                        "tier": "claimed_needs_proof",
+                        "priority": 2,
+                        "matched_role": chosen,
+                        "todo_hint": (
+                            f"系统内已人工认领为「{target_person}（{chosen['role_name']}）」业绩，"
+                            "但合同原件未载明该人员姓名；若招标要求原件体现姓名，须补充业主盖章业绩证明或任命文件。"
+                        ),
+                    },
+                )
+
+            if req_role_cat in {"project_manager", "technical_lead"}:
+                has_other_in_role = any(
+                    role_matches_requirement(r.get("role_category"), r.get("role_name"), person_role)
+                    for r in roles
+                )
+            else:
+                has_other_in_role = bool(roles)
+
+            if not has_other_in_role and include_unassigned_candidates and filter_mode != "strict":
+                return (
+                    True,
+                    {"person_unassigned": None},
+                    {
+                        "tier": "unassigned_potential",
+                        "priority": 1,
+                        "matched_role": None,
+                        "todo_hint": (
+                            f"该合同原件未登记相关实施人员，暂不可直接作为「{target_person}」已证实个人业绩；"
+                            "如确由其承担且可补开业主盖章证明，请先在档案库认领绑定后再引用。"
+                        ),
+                    },
+                )
+            return False, {}, None
+
         def check(card):
             if only_verified and card["verification_status"] != "human_verified":
                 return False, {}
+            p_ok, p_states, p_info = _evaluate_personal(card)
+            if not p_ok:
+                return False, {}
+            if p_info is not None:
+                personal_meta[card["group_id"]] = p_info
             states = {name: _comparison(card[key], threshold, compare) for name, key, threshold, compare in floors}
+            states.update(p_states)
+            if owner_terms:
+                card_owner = _norm(card.get("owner")).casefold()
+                card_title = _norm(card.get("title")).casefold()
+                if any(tok in card_owner or tok in card_title for tok in owner_terms):
+                    states["owner"] = True
+                elif not card_owner:
+                    states["owner"] = None
+                else:
+                    states["owner"] = False
             states.update({name: _required_role(card, flag, card["page_roles"].get(flag))
                            for name, flag in requirements.items()})
             return True, states
 
         def tie_break(card):
-            return (0, card["verification_status"] == "human_verified", card["page_roles"]["has_contract_stamp"],
+            p_prio = personal_meta.get(card["group_id"], {}).get("priority", 0)
+            return (p_prio, card["verification_status"] == "human_verified", card["page_roles"]["has_contract_stamp"],
                     card["sign_year"] or 0, card["amount_wan"] or 0.0)
 
-        return self._retrieve(self.performances, self._perf_docs, query, check, tie_break, ("title", "owner"),
-                              filter_mode=filter_mode, offset=offset, limit=limit)
+        raw_offset = 0 if target_person else offset
+        raw_limit = len(self.performances) if target_person else limit
+        res = self._retrieve(self.performances, self._perf_docs, query, check, tie_break, ("title", "owner"),
+                             filter_mode=filter_mode, offset=raw_offset, limit=max(1, raw_limit))
+        if not target_person:
+            return res
+
+        filtered_items: list[dict] = []
+        unassigned_kept = 0
+        counts = {"attested_personal": 0, "claimed_needs_proof": 0, "unassigned_potential": 0}
+        for item in res["items"]:
+            p_info = personal_meta.get(item["group_id"])
+            if p_info is None:
+                continue
+            tier = p_info["tier"]
+            if tier == "unassigned_potential":
+                if unassigned_kept >= 3:
+                    continue
+                unassigned_kept += 1
+            counts[tier] += 1
+            item["personal_match_tier"] = tier
+            if p_info["matched_role"]:
+                item["matched_personnel_role"] = p_info["matched_role"]
+            if p_info["todo_hint"]:
+                item["personnel_todo_hint"] = p_info["todo_hint"]
+            filtered_items.append(item)
+
+        total = len(filtered_items)
+        needs_ver = sum(1 for it in filtered_items if it["match_tier"] == "needs_verification")
+        window = filtered_items[offset:offset + limit]
+        res.update({
+            "items": window,
+            "offset": offset,
+            "total": total,
+            "next_offset": offset + limit if offset + limit < total else None,
+            "confirmed_total": total - needs_ver,
+            "needs_verification_total": needs_ver,
+            "personal_search_summary": {
+                "person_name": target_person,
+                "person_role": _norm(person_role) or "any",
+                **counts,
+            },
+        })
+        return res
 
     def search_personnel(
         self,

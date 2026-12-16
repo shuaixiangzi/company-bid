@@ -29,6 +29,10 @@ defineProps<{
     | 'bell'
     | 'package'
     | 'stop'
+    | 'users'
+    | 'activity'
+    | 'key'
+    | 'sparkles'
     | 'x';
   size?: number;
 }>();
@@ -156,6 +160,22 @@ defineProps<{
     </template>
     <template v-else-if="name === 'stop'">
       <rect x="6" y="6" width="12" height="12" rx="2" />
+    </template>
+    <template v-else-if="name === 'users'">
+      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+      <circle cx="9" cy="7" r="4" />
+      <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+    </template>
+    <template v-else-if="name === 'activity'">
+      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+    </template>
+    <template v-else-if="name === 'key'">
+      <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+    </template>
+    <template v-else-if="name === 'sparkles'">
+      <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z" />
+      <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
     </template>
     <template v-else-if="name === 'x'">
       <line x1="18" y1="6" x2="6" y2="18" />

@@ -18,6 +18,9 @@ from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION_START
 from docx.enum.table import WD_ROW_HEIGHT_RULE
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
+from docx.image.exceptions import UnrecognizedImageError
+from docx.image.image import Image as DocxImage
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.section import Section
@@ -883,6 +886,12 @@ def _keep_form_tables_separate(body):
 
 
 _EXTERNAL_REL_ATTRS = (qn("r:id"), qn("r:embed"), qn("r:link"))
+_VML_IMAGEDATA = "{urn:schemas-microsoft-com:vml}imagedata"
+_SAFE_IMAGE_REL_ATTRS = {
+    qn("a:blip"): (qn("r:embed"),),
+    _VML_IMAGEDATA: (qn("r:id"), qn("r:embed")),
+}
+_DRAWING_ID_TAGS = (qn("wp:docPr"), qn("pic:cNvPr"))
 _P_SECT_PR = f"./{qn('w:pPr')}/{qn('w:sectPr')}"
 
 
@@ -891,6 +900,85 @@ def _has_external_rel(element):
         isinstance(node.tag, str) and any(attr in node.attrib for attr in _EXTERNAL_REL_ATTRS)
         for node in element.iter()
     )
+
+
+def _clonable_image_blob(node, attr, original):
+    """Return raster image bytes when (node, attr) references an internal image part in ``original``."""
+    if original is None or attr not in _SAFE_IMAGE_REL_ATTRS.get(node.tag, ()):
+        return None
+    rid = node.get(attr)
+    if not rid:
+        return None
+    try:
+        rel = original.part.rels.get(rid)
+    except AttributeError:
+        return None
+    if rel is None or rel.is_external or rel.reltype != RT.IMAGE:
+        return None
+    try:
+        raw = rel.target_part.blob
+    except (AttributeError, KeyError, OSError, ValueError):
+        return None
+    if not raw:
+        return None
+    try:
+        DocxImage.from_blob(raw)
+        return raw
+    except UnrecognizedImageError:
+        try:
+            with Image.open(BytesIO(raw)) as loaded:
+                buf = BytesIO()
+                loaded.save(buf, format="PNG")
+                converted = buf.getvalue()
+            DocxImage.from_blob(converted)
+            return converted
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _has_unsupported_rel(element, original=None):
+    """Return True if ``element`` references any external/non-image relationship that cannot be safely cloned."""
+    for node in element.iter():
+        if not isinstance(node.tag, str):
+            continue
+        for attr in _EXTERNAL_REL_ATTRS:
+            if attr in node.attrib and _clonable_image_blob(node, attr, original) is None:
+                return True
+    return False
+
+
+def _clone_embedded_images(element, original, document):
+    """Copy internal raster images referenced inside ``element`` into ``document`` and remap rIds/drawing IDs."""
+    remapped = {}
+    for node in element.iter():
+        if not isinstance(node.tag, str):
+            continue
+        for attr in _SAFE_IMAGE_REL_ATTRS.get(node.tag, ()):
+            if attr not in node.attrib:
+                continue
+            rid = node.get(attr)
+            if rid not in remapped:
+                blob = _clonable_image_blob(node, attr, original)
+                if blob is None:
+                    raise ValueError("该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
+                new_rid, _ = document.part.get_or_add_image(BytesIO(blob))
+                remapped[rid] = new_rid
+            node.set(attr, remapped[rid])
+    id_nodes = [node for node in element.iter() if node.tag in _DRAWING_ID_TAGS and "id" in node.attrib]
+    if id_nodes:
+        next_id = document.part.next_id
+        for node in id_nodes:
+            node.set("id", str(next_id))
+            next_id += 1
+
+
+def _strip_outline_levels(element):
+    """Strip w:outlineLvl so cloned source-form paragraphs and table cells never pollute the bid TOC."""
+    for node in list(element.iter(qn("w:outlineLvl"))):
+        if (parent := node.getparent()) is not None:
+            parent.remove(node)
 
 
 def _copy_form_styles(document, source, body):
@@ -930,13 +1018,16 @@ def _copy_form_styles(document, source, body):
                     copy.remove(reference)
         if copy.get(qn("w:type")) == "paragraph" and copy.find(qn("w:basedOn")) is None:
             _form_root_defaults(copy, original)
+        _strip_outline_levels(copy)
         target.append(copy)
         return alias
 
     for tag in ("pStyle", "rStyle", "tblStyle"):
-        for reference in body.iter(qn("w:" + tag)):
+        for reference in list(body.iter(qn("w:" + tag))):
             if alias := import_style(reference.get(attr)):
                 reference.set(attr, alias)
+            elif tag == "pStyle" and (parent := reference.getparent()) is not None:
+                parent.remove(reference)
     if default_paragraph := import_style(defaults.get("paragraph")):
         for paragraph in body.iter(qn("w:p")):
             props = paragraph.get_or_add_pPr()
@@ -1053,10 +1144,10 @@ def _clear_cloned_tr_for_fill(tr_elem):
                 first_p.remove(child)
 
 
-def _prepared_docx_table(block, original, native):
+def _prepared_docx_table(block, original, native, *, document=None):
     _check_block(block)
     source_table = original.element.body[native["body_index"]]
-    if source_table.tag != qn("w:tbl") or _has_external_rel(source_table):
+    if source_table.tag != qn("w:tbl") or _has_unsupported_rel(source_table, original):
         raise ValueError("该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
     copy = deepcopy(source_table)
     allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
@@ -1100,18 +1191,26 @@ def _prepared_docx_table(block, original, native):
             for c_idx, val in enumerate(row_vals):
                 _add_text(row_obj.cells[c_idx].paragraphs[0], val)
     _keep_rows_whole(copy)
+    _strip_outline_levels(copy)
+    if document is not None:
+        _clone_embedded_images(copy, original, document)
     return copy
 
 
-def _prepared_issued_form(block, original):
+def _prepared_issued_form(block, original, *, document=None):
     _check_block(block)
     body = deepcopy(original.element.body)
     for element in body:
-        if element.tag != qn("w:sectPr") and _has_external_rel(element):
+        if element.tag != qn("w:sectPr") and _has_unsupported_rel(element, original):
             raise ValueError("该原表含外部部件，需使用原表工具逐表装配")
     _flatten_form_fields(body, _form_replacements(block))
     _keep_rows_whole(body)
     _keep_form_tables_separate(body)
+    _strip_outline_levels(body)
+    if document is not None:
+        for element in body:
+            if element.tag != qn("w:sectPr"):
+                _clone_embedded_images(element, original, document)
     return body
 
 
@@ -1187,7 +1286,7 @@ def _scale_docx_table_to_section(tbl_elem, section):
 
 
 def _copy_docx_table(document, block, original, native):
-    copy = _prepared_docx_table(block, original, native)
+    copy = _prepared_docx_table(block, original, native, document=document)
     _copy_form_styles(document, original, copy)
     _keep_form_table_line_height(document, original)
     _scale_docx_table_to_section(copy, document.sections[-1])
@@ -1250,7 +1349,7 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form
         return first
     if kind=="issued_form":
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
-        body = _prepared_issued_form(b, original)
+        body = _prepared_issued_form(b, original, document=d)
         _copy_form_styles(d, original, body)
         _keep_form_table_line_height(d, original)
         p=d.add_paragraph(b.get("caption",""))
@@ -1876,6 +1975,8 @@ def _render(role,chapters,target,title,names=None):
     bookmark_names = set(d.element.body.xpath(".//w:bookmarkStart/@w:name"))
     if targets - bookmark_names:
         raise ValueError("本件缺书签 " + ", ".join(sorted(targets - bookmark_names)))
+    for table_elem in d.element.body.iter(qn("w:tbl")):
+        _strip_outline_levels(table_elem)
     d.save(target)
     with ZipFile(target) as z:
         if z.testzip() is not None:

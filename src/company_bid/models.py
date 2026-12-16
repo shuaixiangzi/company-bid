@@ -47,6 +47,11 @@ class SourceRef(Contract):
     library_summary: Text | None = Field(default=None, exclude_if=lambda value: value is None)
     library_structured_facts: dict[str, str | int | float | bool | list[str]] | None = Field(
         default=None, exclude_if=lambda value: value is None)
+    library_group_id: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    library_sub_items: list[dict[str, str | int | float | list[int] | None]] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    library_personnel_roles: list[dict[str, str | int | list[int] | None]] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
 
 
 class Project(Contract):

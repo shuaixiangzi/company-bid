@@ -113,7 +113,7 @@ def runner_fingerprint() -> str:
     root = harness_dir()
     source = Path(__file__).resolve().parent
     paths = [source / name for name in (
-        "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py",
+        "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py", "protected_pricing.py",
         "pdf_embedded.py", "tender_embedded_intake.py", "uploads.py", "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py")]
     paths.extend(root / name for name in (
         "server.py", "draft.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
@@ -152,9 +152,12 @@ def _environment(harness: Path) -> dict:
     from ..embeddings import EMBEDDING_ENV
 
     names = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "ProgramFiles",
-             "ProgramFiles(x86)", "ProgramW6432", "PATH", "LANG", "LC_ALL", *EMBEDDING_ENV,
+             "ProgramFiles(x86)", "ProgramW6432", "PATH", "LANG", "LC_ALL", "TZ",
+             "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", *EMBEDDING_ENV,
              "COMPANY_BID_EMBEDDING_PROVIDER", "COMPANY_BID_DASHSCOPE_KEY_FILE",
-             "COMPANY_BID_HARNESS_LIGHT_SEARCH")
+             "COMPANY_BID_DASHSCOPE_API_KEY", "COMPANY_BID_HARNESS_LIGHT_SEARCH",
+             "COMPANY_BID_WPS_REMOTE_URL", "COMPANY_BID_WPS_REMOTE_TOKEN",
+             "COMPANY_BID_WPS_REMOTE_TIMEOUT")
     env = {key: os.environ[key] for key in names if key in os.environ}
     if key_file := env.get("COMPANY_BID_DASHSCOPE_KEY_FILE"):
         env["COMPANY_BID_DASHSCOPE_KEY_FILE"] = str(Path(key_file).resolve())
@@ -1152,6 +1155,7 @@ def _offline_draft(harness, manifest, output, title):
                 for block in sources.docx_blocks[sid]:
                     if block["type"] == "table" and block["rows"]:
                         official.append({"type": "table", **{k: block[k] for k in ("rows", "widths", "merges")}})
+    xlsx_issue_notes = []
     for sid, sheets in sources.xlsx_sheets.items():
         for sheet in sheets:
             official.append(para(f"官方招标附件《{sources.xlsx_rows[sid]['title']}》 · {sheet['name']}"))
@@ -1159,12 +1163,13 @@ def _offline_draft(harness, manifest, output, title):
                 if value[0] == "rate":
                     kind = "最高投标折扣率"
                     display = f"{display}（{value[1]}）"
-                official.append(para(f"{kind}：{display}（{coordinate}）"))
+                official.append(para(f"{kind}：{display}"))
+                xlsx_issue_notes.append(f"官方招标附件《{sources.xlsx_rows[sid]['title']}》{coordinate}：{kind}为 {display}，核对原表口径。")
             uncached = [cell["coordinate"] for row in sheet["rows"] for cell in row["cells"]
                         if cell.get("formula_cache_status") == "missing"]
             if uncached:
-                official.append(para(f"【待办-P1：核对 {len(uncached)} 个无缓存值的原表公式】 "
-                                     + "、".join(uncached[:8])))
+                official.append(para(f"【待办-P1：核对 {len(uncached)} 个无缓存值的官方原表公式】"))
+                xlsx_issue_notes.append(f"原表无缓存值公式（共 {len(uncached)} 处）：" + "、".join(uncached[:8]))
     if len(official) > 1:
         write("bid", "forms", 5, official)
     write("bid", "technical", 6, [heading("技术方案"), para("【待办-P1：技术正文待编】")])
@@ -1173,7 +1178,7 @@ def _offline_draft(harness, manifest, output, title):
                                       *[para(row["statement"]) for row in sources.authorizations]])
     issues = [
         ("P0 否决条款及资格证明", ["逐项核对原件的实质性条款，按项目范围核验有效证照和资格证明。"]),
-        ("P1 报价与项目决定", ["核定大小写报价、税费、分项合计及本项目的拟派人员。"]),
+        ("P1 报价与项目决定", ["核定大小写报价、税费、分项合计及本项目的拟派人员。", *xlsx_issue_notes]),
         ("P2 补件与签章", ["补齐签字、盖章、授权及公司档案以外的项目证明材料。"]),
         ("P3 条款及版式澄清", ["核对采购原件和随附表式的格式、提交时点及需要采购人澄清的商务条件。"]),
     ]

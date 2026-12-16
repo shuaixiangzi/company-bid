@@ -25,11 +25,11 @@ if TYPE_CHECKING:
 
 
 CHUNK_BYTES = 1024 * 1024
-DEFAULT_UPLOAD_BYTES = 50 * CHUNK_BYTES
+DEFAULT_UPLOAD_BYTES = 500 * CHUNK_BYTES
 FIELD_BYTES = 16 * 1024
-ZIP_MAX_ENTRIES = 4096
-ZIP_MAX_TOTAL = 192 * CHUNK_BYTES
-ZIP_MAX_ENTRY = 48 * CHUNK_BYTES
+ZIP_MAX_ENTRIES = 16384
+ZIP_MAX_TOTAL = 4096 * CHUNK_BYTES
+ZIP_MAX_ENTRY = 512 * CHUNK_BYTES
 ZIP_XML_MAX = 2 * CHUNK_BYTES
 
 FILE_TYPES = {
@@ -72,6 +72,9 @@ _ERRORS = {
     "source_integrity_failed": (409, "原件与登记的大小或 SHA-256 不一致。请核对受控存储。"),
     "material_selection_invalid": (422, "选页或裁剪范围不属于原件。请核对物理页码或 DOCX 嵌图。"),
     "snapshot_import_invalid": (422, "归档清单、来源或文件 SHA-256 校验失败。"),
+    "sync_root_not_configured": (403, "服务端未配置允许同步的本地目录白名单（COMPANY_BID_SYNC_ALLOWED_ROOTS），请使用命令行同步工具或联系管理员配置。"),
+    "sync_path_forbidden": (403, "所选路径不在允许同步的受控根目录内。"),
+    "sync_path_not_found": (404, "所选目录或台账文件不存在。"),
 }
 
 
@@ -92,7 +95,7 @@ class IncomingFile:
 
 def upload_limit() -> int:
     size = int(os.environ.get("COMPANY_BID_M3_MAX_UPLOAD_BYTES", DEFAULT_UPLOAD_BYTES))
-    if not 1 <= size <= 150 * CHUNK_BYTES:
+    if not 1 <= size <= 2048 * CHUNK_BYTES:
         raise ValueError("Invalid M3 upload limit.")
     return size
 
@@ -423,8 +426,32 @@ def detect_type(incoming: IncomingFile, allowed: frozenset[str]) -> str:
                     raise LibraryProblem("upload_corrupted")
         except LibraryProblem:
             raise
-        except Exception as exc:
-            raise LibraryProblem("upload_corrupted") from exc
+        except Exception:
+            # Accept real-world WPS/scanner PDFs with benign startxref warnings ONLY when both
+            # pypdf(strict=False) and pypdfium2 confirm unencrypted, valid renderable pages.
+            try:
+                with incoming.temporary.open("rb") as stream:
+                    reader = PdfReader(stream, strict=False)
+                    if reader.is_encrypted:
+                        raise LibraryProblem("upload_encrypted")
+                    if not reader.pages:
+                        raise LibraryProblem("upload_corrupted")
+                import pypdfium2 as pdfium
+
+                with pdfium.PdfDocument(str(incoming.temporary)) as doc:
+                    if len(doc) <= 0:
+                        raise LibraryProblem("upload_corrupted")
+                    page0 = doc[0]
+                    try:
+                        w, h = page0.get_size()
+                        if w <= 0 or h <= 0:
+                            raise LibraryProblem("upload_corrupted")
+                    finally:
+                        page0.close()
+            except LibraryProblem:
+                raise
+            except Exception as exc:
+                raise LibraryProblem("upload_corrupted") from exc
     elif magic.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
         kind = "png" if magic.startswith(b"\x89PNG") else "jpeg"
         try:

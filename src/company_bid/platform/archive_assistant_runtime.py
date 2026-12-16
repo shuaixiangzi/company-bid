@@ -25,6 +25,8 @@ _LABELS = {
     "archive_search": "检索公司档案", "archive_show_results_card": "展示资料套表卡片",
     "archive_get_group_detail": "核对套包原件",
     "archive_read_page_text": "读取原件页正文",
+    "archive_check_protected_pricing": "内网核验加密分项报价",
+    "archive_read_protected_pricing_detail": "解密查看分项报价明细",
     "archive_aggregate": "汇总统计公司档案",
     "archive_audit_gaps": "检查档案缺件与有效期", "archive_manage_selection": "调整工作篮",
     "archive_propose_personnel_status": "起草人员状态变更卡",

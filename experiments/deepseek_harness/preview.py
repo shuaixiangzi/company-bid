@@ -6,13 +6,17 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import unicodedata
 from collections.abc import Iterable
 from io import BytesIO
 from pathlib import Path
-from zipfile import BadZipFile
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+from zipfile import BadZipFile, ZipFile
 
 import pypdfium2 as pdfium
 from docx import Document
@@ -128,8 +132,141 @@ def _wps_registry_scopes():
     return scopes
 
 
+_REMOTE_ALLOWED_ERROR_REASONS = frozenset({
+    "wps_com_elevated_hkcu_blocked",
+    "com_class_not_registered",
+    "wps_timeout",
+    "toc_not_expanded",
+    "field_errors_remaining",
+    "wps_activation_failed",
+    "wps_export_failed",
+    "wps_receipt_invalid",
+    "wps_unavailable",
+    "wps_remote_unreachable",
+    "wps_remote_unauthorized",
+    "wps_remote_busy",
+})
+
+
+def _remote_wps_config() -> tuple[str, str, int] | None:
+    environ = getattr(os, "environ", None)
+    if not environ:
+        return None
+    raw_url = str(environ.get("COMPANY_BID_WPS_REMOTE_URL") or "").strip().rstrip("/")
+    if not raw_url:
+        return None
+    parsed = urlsplit(raw_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise PreviewError("远端 WPS 刷域节点地址格式无效", refresh_error_reason="wps_remote_unreachable")
+    token = str(environ.get("COMPANY_BID_WPS_REMOTE_TOKEN") or "").strip()
+    timeout_raw = str(environ.get("COMPANY_BID_WPS_REMOTE_TIMEOUT") or "").strip()
+    try:
+        timeout = int(timeout_raw) if timeout_raw else 420
+    except ValueError:
+        timeout = 420
+    timeout = max(30, min(timeout, 900))
+    return raw_url, token, timeout
+
+
+def _remote_opener():
+    # Intranet WPS service must bypass any external HTTP_PROXY/HTTPS_PROXY.
+    return build_opener(ProxyHandler({}))
+
+
+def _remote_headers(token: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = {"User-Agent": "company-bid-wps-client/1"}
+    if token:
+        headers["X-WPS-Token"] = token
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _extract_remote_reason(body: bytes, default: str) -> str:
+    try:
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+        if isinstance(payload, dict):
+            reason = str(payload.get("refresh_error_reason") or "").strip()
+            if reason in _REMOTE_ALLOWED_ERROR_REASONS:
+                return reason
+    except Exception:
+        pass
+    return default
+
+
+def _remote_preflight(url: str, token: str, timeout: int) -> None:
+    req = Request(f"{url}/health?probe=1", headers=_remote_headers(token), method="GET")
+    opener = _remote_opener()
+    try:
+        with opener.open(req, timeout=min(25, timeout)) as resp:
+            raw = resp.read(65536)
+    except HTTPError as err:
+        body = err.read(65536)
+        if err.code in {401, 403}:
+            raise PreviewError("远端 WPS 刷域节点鉴权失败", refresh_error_reason="wps_remote_unauthorized") from None
+        default = "wps_remote_busy" if err.code in {429, 503} else "wps_activation_failed"
+        raise PreviewError("远端 WPS 刷域节点未就绪", refresh_error_reason=_extract_remote_reason(body, default)) from None
+    except (TimeoutError, socket.timeout):
+        raise PreviewError("远端 WPS 刷域节点探测超时", refresh_error_reason="wps_timeout") from None
+    except (URLError, OSError):
+        raise PreviewError("无法连接远端 WPS 刷域节点", refresh_error_reason="wps_remote_unreachable") from None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise PreviewError("远端 WPS 刷域节点响应异常", refresh_error_reason="wps_activation_failed") from None
+    if not isinstance(payload, dict) or not payload.get("ok") or payload.get("engine") != "WPS":
+        reason = str(payload.get("refresh_error_reason") or "wps_activation_failed") if isinstance(payload, dict) else "wps_activation_failed"
+        if reason not in _REMOTE_ALLOWED_ERROR_REASONS:
+            reason = "wps_activation_failed"
+        raise PreviewError("远端 WPS 刷域节点未就绪", refresh_error_reason=reason)
+
+
+def _remote_export(src: Path, work: Path, source_hash: str, root: Path, url: str, token: str, timeout: int) -> None:
+    raw_docx = src.read_bytes()
+    req = Request(
+        f"{url}/refresh",
+        data=raw_docx,
+        headers=_remote_headers(
+            token,
+            {
+                "Content-Type": "application/octet-stream",
+                "X-Source-SHA256": source_hash,
+            },
+        ),
+        method="POST",
+    )
+    opener = _remote_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            archive_bytes = resp.read()
+    except HTTPError as err:
+        body = err.read(65536)
+        if err.code in {401, 403}:
+            _fail(root, f"Remote WPS HTTP {err.code} unauthorized".encode("utf-8"), "wps_remote_unauthorized")
+        default = "wps_remote_busy" if err.code in {429, 503} else "wps_export_failed"
+        reason = _extract_remote_reason(body, default)
+        _fail(root, f"Remote WPS HTTP {err.code} reason={reason}".encode("utf-8"), reason)
+    except (TimeoutError, socket.timeout):
+        _fail(root, b"Remote WPS export timeout", "wps_timeout")
+    except (URLError, OSError) as err:
+        _fail(root, f"Remote WPS unreachable: {type(err).__name__}".encode("utf-8"), "wps_remote_unreachable")
+
+    required_members = ("engine.json", "refreshed.docx", "pages.pdf")
+    try:
+        with ZipFile(BytesIO(archive_bytes), "r") as zf:
+            names = set(zf.namelist())
+            if not set(required_members).issubset(names):
+                _fail(root, b"Remote WPS bundle missing required artifacts", "wps_receipt_invalid")
+            for member in required_members:
+                (work / member).write_bytes(zf.read(member))
+    except BadZipFile:
+        _fail(root, b"Remote WPS response is not a valid zip bundle", "wps_receipt_invalid")
+
+
 def wps_registration_reason():
     """Check WPS registration without launching COM or opening a document."""
+    if _remote_wps_config() is not None:
+        return None
     if os.name != "nt":
         return "wps_unavailable"
     scopes = _wps_registry_scopes()
@@ -190,7 +327,11 @@ def _powershell(*args, timeout, cwd=None):
 
 
 def preflight_wps():
-    """Probe Writer COM without asking it to open, change, or close any document."""
+    """Probe Writer COM (locally on Windows or via the configured remote WPS node)."""
+    remote = _remote_wps_config()
+    if remote is not None:
+        _remote_preflight(*remote)
+        return
     _check_wps_registration()
     try:
         process = _powershell("-Probe", timeout=15)
@@ -290,14 +431,18 @@ def _verify_receipt(directory, source_hash):
 
 def _export(src, work, source_hash, root):
     shutil.copyfile(src, work / "source.docx")
-    try:
-        process = _powershell("-Folder", str(work), timeout=360, cwd=work)
-    except subprocess.TimeoutExpired as error:
-        _fail(root, b"WPS export timeout\n" + (error.stdout or b""), "wps_timeout")
-    except OSError as error:
-        _fail(root, str(error).encode("utf-8", errors="replace"), "wps_export_failed")
-    if process.returncode:
-        _fail(root, process.stdout, _error_reason(process.stdout, "wps_export_failed"))
+    remote = _remote_wps_config()
+    if remote is not None:
+        _remote_export(work / "source.docx", work, source_hash, root, *remote)
+    else:
+        try:
+            process = _powershell("-Folder", str(work), timeout=360, cwd=work)
+        except subprocess.TimeoutExpired as error:
+            _fail(root, b"WPS export timeout\n" + (error.stdout or b""), "wps_timeout")
+        except OSError as error:
+            _fail(root, str(error).encode("utf-8", errors="replace"), "wps_export_failed")
+        if process.returncode:
+            _fail(root, process.stdout, _error_reason(process.stdout, "wps_export_failed"))
 
     identity = json.loads((work / "engine.json").read_text(encoding="utf-8-sig"))
     with PdfReader(work / "pages.pdf") as reader:

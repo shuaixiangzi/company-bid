@@ -80,8 +80,10 @@ def tool_specs() -> list[dict]:
          _PAGING, ()),
         ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部营业执照/资质/体系认证/财务审计清单（core_credentials），以及业绩和人员统计。",
          {}, ()),
-        ("bid_company_search_performances", "按年份、金额和必备证明页检索业绩套包（可按 limit<=20 或 offset 翻页凑满初评+详评所需项数）。默认保留待核项，strict 只返回档案标注符合全部筛选条件的候选。对照原图核验。",
-         {"query": _STRING, "min_year": _INT, "max_year": _INT, "min_amount_wan": _NUM,
+        ("bid_company_search_performances", "按年份、金额、业主单位、人员岗位和必备证明页检索业绩套包（可按 limit<=20 或 offset 翻页凑满初评+详评所需项数）。涉及指定业主时优先传 owner（多个业主可用空格分隔按任一匹配）。查拟派人员个人业绩时传 person_name 与可选 person_role（如 项目经理/技术负责人/安全员/参与；不传 person_name 则按企业业绩检索，不产生人员提示）。个人业绩结果按三梯队返回：attested_personal（原件载明可直接引用）> claimed_needs_proof（内部认领须在待办提示补业主证明）> unassigned_potential（未登记人员的同类大合同，严禁直接写成已完成个人业绩，仅作待办参考）。若返回 low_confidence=true 说明库内无高相关业绩，禁止强行凑数。",
+         {"query": _STRING, "owner": _STRING, "person_name": _STRING, "person_role": _STRING,
+          "include_unassigned_candidates": {**_BOOL, "default": True},
+          "min_year": _INT, "max_year": _INT, "min_amount_wan": _NUM,
           "require_contract_stamp": _BOOL, "require_invoice": _BOOL,
           "require_acceptance": _BOOL, "require_award_notice": _BOOL,
           "only_verified": _BOOL, "filter_mode": {**_enum("include_unknown", "strict"), "default": "include_unknown"},
@@ -96,6 +98,16 @@ def tool_specs() -> list[dict]:
           "include_resigned": {**_BOOL, "default": False},
           "employment_status": _enum("active", "retired_rehire", "resigned", "unknown"),
           "dispatch_status": _enum("available", "assigned", "restricted", "unknown"), **_PAGING}, ()),
+        ("bid_company_check_protected_pricing", "【默认开放·零单价外发】在内网本地解密核验指定业绩合同的加密分项报价表并判断是否满足 min_amount_wan（万元）门槛（多条合并时可返回大类小计，绝不暴露逐项单价或单条分项报价）。支持两步语义对齐以解决合同叫法与招标口径差异：① 首次可传同义词 keywords（OR 匹配），若 0 命中会自动返回脱敏无价品名目录 catalog_preview 及 1 基 item_index；② 也可直接不传 keywords 与 item_indices（配合 items_offset/items_limit 分页看全）浏览全部无价品名/规格/备注，按语义选定属于目标专业的行号后再传精确 item_indices（不可与 keywords 同传）由内网精准合并核算。",
+         {"group_id": _STRING, "keywords": _STR_LIST,
+          "item_indices": {"type": "array", "maxItems": 200, "items": _POS},
+          "min_amount_wan": _NUM,
+          "include_category_subtotal": {**_BOOL, "default": True},
+          "items_offset": _INT,
+          "items_limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "reason": _STRING}, ("group_id",)),
+        ("bid_company_read_protected_pricing_detail", "【默认关闭·需经办人显式授权且审计留痕】仅当本次写标任务在启动时开启了「允许本次写标解密查分项报价」开关时，才允许解密读取指定合同的逐项单价与分项合价明细（须写明 reason）。返回内容仅限当次核对，严禁直接贴入标书正文或泄露单价。",
+         {"group_id": _STRING, "reason": _STRING}, ("group_id", "reason")),
     ]
     return [{"name": name, "description": description,
              "inputSchema": {"type": "object", "properties": properties, "required": list(required),
@@ -461,6 +473,8 @@ class Knowledge:
             self.groups = _by_id(manifest["groups"], "group_id")
             self.evidence = _by_id(manifest["evidence"], "evidence_id")
             self.frozen_catalog_revision = manifest.get("frozen_catalog_revision")
+            self.run_id = str(manifest.get("run_id") or "")
+            self.allow_protected_pricing_detail = bool(manifest.get("allow_protected_pricing_detail") is True)
             self._light_archive_search = None
             self.company = manifest.get("company")
             self.facts = _json_bytes(manifest["facts"])
@@ -486,6 +500,7 @@ class Knowledge:
                 from package_index import PackageIndex
             self.package_index = PackageIndex(self.groups, self.evidence, self.ocr, verified_cards,
                                               **_archive_vectors(manifest.get("archive_embeddings"), self.groups, self.evidence))
+            self._supplement_missing_local_vectors()
             self._departed_groups = {card["group_id"] for card in self.package_index.personnel
                                      if card["employment_status"] == "resigned"}
             self.pdf_data = {key: _bytes(row) for key, row in self.pdf_rows.items()}
@@ -733,9 +748,21 @@ class Knowledge:
                 "rows_offset": offset, "total_rows": rows["total"], "next_rows_offset": rows["next_offset"]}
 
     @staticmethod
-    def _ocr_text(row, offset, limit):
-        return {**_public(row, "locator", "image_sha256", "response_sha256", "provider", "status", "usage", "billing"),
-                **_text_window(row["text"], offset, min(limit or 6000, 10000))}
+    def _ocr_text(row, offset, limit, *, redact_pricing: bool = False):
+        raw_text = str(row.get("text") or "")
+        pricing_redacted = 0
+        if redact_pricing and raw_text:
+            try:
+                from company_bid.platform.protected_pricing import redact_itemized_pricing_text
+
+                raw_text, _, pricing_redacted, _ = redact_itemized_pricing_text(raw_text)
+            except Exception:
+                pass
+        out = {**_public(row, "locator", "image_sha256", "response_sha256", "provider", "status", "usage", "billing"),
+               **_text_window(raw_text, offset, min(limit or 6000, 10000))}
+        if pricing_redacted:
+            out["pricing_redacted_count"] = pricing_redacted
+        return out
 
     def _docx_source(self, source_id):
         if source_id is not None:
@@ -982,8 +1009,18 @@ class Knowledge:
                 continue
             header = self._evidence_header(row)
             catalog = " ".join(str(header[key]) for key in ("title", "category", "catalog_hint") if key in header)
-            fragments = [dict(origin="ocr_transcription", excerpt=excerpt, locator=ocr["locator"])
-                         for ocr in self._company_ocr_rows(row) if (excerpt := _snippet(ocr["text"], terms)) is not None]
+            fragments = []
+            for ocr in self._company_ocr_rows(row):
+                ocr_txt = str(ocr.get("text") or "")
+                if ocr_txt:
+                    try:
+                        from company_bid.platform.protected_pricing import redact_itemized_pricing_text
+
+                        ocr_txt, _, _, _ = redact_itemized_pricing_text(ocr_txt)
+                    except Exception:
+                        pass
+                if (excerpt := _snippet(ocr_txt, terms)) is not None:
+                    fragments.append(dict(origin="ocr_transcription", excerpt=excerpt, locator=ocr["locator"]))
             if (excerpt := _snippet(catalog, terms)) is not None:
                 fragments.append({"origin": "catalog_hint", "excerpt": excerpt})
             if fragments:
@@ -1026,6 +1063,67 @@ class Knowledge:
         """Bind a revision-isolated archive search callback (frozen_catalog_revision) for light snapshots."""
         self._light_archive_search = callback
 
+    def _supplement_missing_local_vectors(self):
+        """Encode any rendered-PDF or sub-item vectors missing from the pre-render PNG-only snapshot."""
+        idx = self.package_index
+        if not idx.performances and not idx.personnel:
+            return
+        sub_docs = idx.sub_item_embedding_documents()
+        all_emb_docs = idx.embedding_documents()
+        missing_main = False
+        for cards in (idx.performances, idx.personnel):
+            if not cards:
+                continue
+            existing_pos = set()
+            for dim_pos, _ in (idx._vector_lanes.get(id(cards)) or {}).values():
+                existing_pos.update(dim_pos)
+            if any(
+                pos not in existing_pos and all_emb_docs.get(card["group_id"])
+                for pos, card in enumerate(cards)
+            ):
+                missing_main = True
+                break
+        if not missing_main and not sub_docs:
+            return
+        backend = get_embedding_backend()
+        if backend is None:
+            return
+        try:
+            vectors_map = {}
+            # Preserve already-loaded vectors only when dimension matches the active backend.
+            target_dim = int(getattr(backend, "dimensions", 0) or 0)
+            for cards in (idx.performances, idx.personnel):
+                for dim, (positions, mat) in (idx._vector_lanes.get(id(cards)) or {}).items():
+                    if target_dim and dim != target_dim:
+                        continue
+                    for row_i, pos in enumerate(positions):
+                        vec = mat[row_i].tolist() if hasattr(mat[row_i], "tolist") else list(mat[row_i])
+                        vectors_map[cards[pos]["group_id"]] = vec
+            to_encode_gids = [
+                gid for gid, text in all_emb_docs.items()
+                if gid not in vectors_map and text
+            ]
+            if to_encode_gids:
+                encoded = backend.encode_documents([all_emb_docs[gid] for gid in to_encode_gids])
+                for gid, vec in zip(to_encode_gids, encoded, strict=True):
+                    vectors_map[gid] = vec
+            sub_vectors = None
+            if sub_docs:
+                flat_meta = []
+                flat_texts = []
+                for gid, rows in sub_docs.items():
+                    for item_key, text, pages in rows:
+                        flat_meta.append((gid, item_key, text, pages))
+                        flat_texts.append(text)
+                if flat_texts:
+                    sub_vecs = backend.encode_documents(flat_texts)
+                    sub_vectors = {}
+                    for (gid, item_key, text, pages), vec in zip(flat_meta, sub_vecs, strict=True):
+                        sub_vectors.setdefault(gid, []).append((item_key, text, pages, vec))
+            idx.load_vectors(vectors_map, backend.embed_query, sub_vectors=sub_vectors)
+        except Exception as exc:
+            _LOGGER.warning("Supplementary local archive vector encoding skipped (%s).", type(exc).__name__)
+
     def _search_performances(self, **kwargs):
         if self._light_archive_search is not None and self.frozen_catalog_revision is not None:
             return self._light_archive_search(
@@ -1059,13 +1157,71 @@ class Knowledge:
         if view in {"text", "both", "ocr"}:
             rows = self._read_official_company_ocr(row) if view == "ocr" else self._company_ocr_rows(row)
             header["ocr_available"] = any(match["text"].strip() for match in rows)
-            header["ocr_unverified_transcription"] = [self._ocr_text(match, text_offset, limit) for match in rows]
+            header["ocr_unverified_transcription"] = [
+                self._ocr_text(match, text_offset, limit, redact_pricing=True) for match in rows
+            ]
+            if row.get("contains_invoice_unit_prices"):
+                header["invoice_unit_price_notice"] = "该页为增值税发票原图（印有明细单价），如附入标书请在《待办与风险清单》提示经办确认是否需遮盖单价列。"
+            if row.get("contains_itemized_pricing_image"):
+                header["pricing_image_notice"] = "该页原图含分项报价表（印有明细单价），如确需附入标书请在《待办与风险清单》提示经办确认是否需遮盖单价列。"
         if view in {"text", "ocr"}:
             return [_text_block(header)]
         header["crop"] = crop
         image, _ = self.evidence_image(evidence_id)
         with Image.open(io.BytesIO(image)) as original:
             return [_text_block(header), _image_block(ImageOps.exif_transpose(original), crop)]
+
+    def _check_protected_pricing(self, group_id, keywords=None, item_indices=None, min_amount_wan=None,
+                                 include_category_subtotal=True, items_offset=0, items_limit=30, reason=""):
+        dsn = os.environ.get("COMPANY_BID_M2_DSN", "").strip()
+        root = os.environ.get("COMPANY_BID_M2_ROOT", "").strip()
+        if not dsn or not root:
+            return {"found": False, "error": "当前离线/独立运行环境未连接内网加密报价库，无法执行分项门槛核验。"}
+        from company_bid.platform.db import Database
+        from company_bid.platform.protected_pricing import query_protected_pricing_check
+
+        # Normalize harness group_id (may be `library-group-<cat>-<key>`, `group_key`, or `entity_id`)
+        gkey = group_id
+        if group_id in self.groups:
+            gkey = group_id
+        with Database(dsn)._transaction() as conn:
+            return query_protected_pricing_check(
+                conn,
+                entity_id=gkey,
+                group_key=gkey,
+                keywords=keywords or None,
+                item_indices=item_indices or None,
+                min_amount_wan=min_amount_wan,
+                include_category_subtotal=bool(include_category_subtotal),
+                items_offset=items_offset,
+                items_limit=items_limit,
+                actor_id="bid-harness",
+                channel="bid_harness",
+                context_id=self.run_id or "bid-run",
+                reason=str(reason or ""),
+                store_root=Path(root),
+            )
+
+    def _read_protected_pricing_detail(self, group_id, reason):
+        dsn = os.environ.get("COMPANY_BID_M2_DSN", "").strip()
+        root = os.environ.get("COMPANY_BID_M2_ROOT", "").strip()
+        if not dsn or not root:
+            return {"found": False, "authorized": False, "error": "当前离线/独立运行环境未连接内网加密报价库。"}
+        from company_bid.platform.db import Database
+        from company_bid.platform.protected_pricing import read_protected_pricing_detail
+
+        with Database(dsn)._transaction() as conn:
+            return read_protected_pricing_detail(
+                conn,
+                entity_id=group_id,
+                group_key=group_id,
+                authorized=bool(self.allow_protected_pricing_detail),
+                actor_id="bid-harness",
+                channel="bid_harness",
+                context_id=self.run_id or "bid-run",
+                reason=str(reason or ""),
+                store_root=Path(root),
+            )
 
 
 def _maybe_bind_light_archive_search(loaded: Knowledge) -> None:
@@ -1076,9 +1232,8 @@ def _maybe_bind_light_archive_search(loaded: Knowledge) -> None:
     root = os.environ.get("COMPANY_BID_M2_ROOT")
     if not dsn or not root:
         return
-    mode = os.environ.get("COMPANY_BID_EMBEDDING_PROVIDER", "local").strip().lower()
-    explicit = os.environ.get("COMPANY_BID_HARNESS_LIGHT_SEARCH", "").strip() == "1"
-    if mode not in {"hybrid", "dashscope"} and not explicit:
+    flag = os.environ.get("COMPANY_BID_HARNESS_LIGHT_SEARCH", "").strip()
+    if flag == "0":
         return
     try:
         from company_bid.platform.archive_retrieval import build_harness_light_archive_search
@@ -1200,7 +1355,9 @@ def call(name: str, args: dict) -> list[dict]:
                    "bid_company_facts": knowledge._company_facts,
                    "bid_company_archive_summary": knowledge._archive_summary,
                    "bid_company_search_performances": knowledge._search_performances,
-                   "bid_company_search_personnel": knowledge._search_personnel}
+                   "bid_company_search_personnel": knowledge._search_personnel,
+                   "bid_company_check_protected_pricing": knowledge._check_protected_pricing,
+                   "bid_company_read_protected_pricing_detail": knowledge._read_protected_pricing_detail}
         result = methods[name](**args)
         return result if name in {"bid_tender_page", "bid_company_evidence"} else [_text_block(result)]
     except EvidenceError as error:

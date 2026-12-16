@@ -1,0 +1,292 @@
+"""FastAPI routes for Last-Mile Delivery Toolbox (`/delivery-tools`)."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+import tempfile
+from typing import Annotated
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Path as ApiPath, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+from .delivery_tools import (
+    archive_delivery_tool_record,
+    compare_word_and_stamped_pdf,
+    compress_bid_file_path,
+    deliver_docx_with_wps,
+    get_delivery_tool_output_file,
+    get_delivery_tool_record,
+    get_ephemeral_download_resource,
+    list_delivery_tool_records,
+    save_delivery_tool_record,
+)
+from .final_bid_audit import FinalBidValidationError
+from .standalone_bid_audit_api import _error_json, _read_bounded_upload
+
+logger = logging.getLogger(__name__)
+TokenId = Annotated[str, ApiPath(pattern=r"^[a-f0-9]{32}$")]
+OpaqueId = Annotated[str, ApiPath(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+_MAX_TOOL_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB for oversized raw bid files awaiting compression
+
+
+async def _stream_upload_to_tempfile(
+    upload: UploadFile,
+    max_bytes: int,
+    label: str,
+    allowed_exts: tuple[str, ...],
+) -> tuple[str, Path]:
+    filename = (upload.filename or "").strip()
+    lower = filename.lower()
+    if not any(lower.endswith(ext) for ext in allowed_exts):
+        if lower.endswith((".doc", ".xls")):
+            fmt_hint = " / ".join(allowed_exts)
+            raise FinalBidValidationError(f"{label}《{filename}》为旧版 Office 格式，请另存为 {fmt_hint} 后上传")
+        fmt_list = "、".join(allowed_exts)
+        raise FinalBidValidationError(f"{label}仅支持上传 {fmt_list} 格式")
+
+    suffix = Path(filename).suffix.lower() or ".bin"
+    with tempfile.NamedTemporaryFile(prefix="delivery_up_", suffix=suffix, delete=False) as tf:
+        tmp_path = Path(tf.name)
+    total = 0
+    try:
+        with tmp_path.open("wb") as fout:
+            while True:
+                chunk = await upload.read(2 * 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise FinalBidValidationError(f"{label}体积超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+                fout.write(chunk)
+        if total <= 0:
+            raise FinalBidValidationError(f"{label}为空文件")
+        return filename, tmp_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> None:
+    router = APIRouter(prefix="/delivery-tools", tags=["delivery-tools"])
+    store = getattr(library, "store", None)
+
+    @router.get("/records")
+    def list_records(
+        tool_type: str | None = Query(default=None),
+        actor: dict = Depends(current_user),
+    ):
+        items = list_delivery_tool_records(db, store, actor["user_id"], tool_type=tool_type)
+        return {"items": items}
+
+    @router.get("/records/{record_id}")
+    def get_record(record_id: OpaqueId, actor: dict = Depends(current_user)):
+        if db is None:
+            return _error_json(404, "delivery_tool_record_not_found", "记录不存在")
+        return get_delivery_tool_record(db, store, actor["user_id"], record_id)
+
+    @router.get("/records/{record_id}/outputs/{output_id}")
+    def download_record_output(
+        record_id: OpaqueId,
+        output_id: OpaqueId,
+        actor: dict = Depends(current_user),
+    ):
+        if db is None or store is None:
+            return _error_json(404, "delivery_tool_download_expired", "文件不存在或已清理")
+        hit = get_delivery_tool_output_file(db, store, actor["user_id"], record_id, output_id)
+        if hit is None:
+            return _error_json(404, "delivery_tool_download_expired", "文件不存在或已被清理")
+        file_path, media_type, filename = hit
+        disp = f"attachment; filename*=UTF-8''{quote(filename)}"
+        return FileResponse(
+            path=file_path,
+            media_type=media_type,
+            headers={"Content-Disposition": disp, "Cache-Control": "no-store"},
+        )
+
+    @router.delete("/records/{record_id}")
+    def delete_record(record_id: OpaqueId, actor: dict = Depends(current_user)):
+        if db is not None:
+            archive_delivery_tool_record(db, store, actor["user_id"], record_id)
+        return JSONResponse(status_code=200, content={"ok": True, "record_id": record_id})
+
+    @router.post("/dual-compare")
+    async def dual_compare(
+        word_file: UploadFile = File(...),
+        pdf_file: UploadFile = File(...),
+        actor: dict = Depends(current_user),
+    ):
+        try:
+            w_name, w_bytes = await _read_bounded_upload(word_file, _MAX_TOOL_FILE_BYTES, "Word 定稿", (".docx",))
+            p_name, p_bytes = await _read_bounded_upload(pdf_file, _MAX_TOOL_FILE_BYTES, "盖章扫描 PDF", (".pdf",))
+            res = await run_in_threadpool(compare_word_and_stamped_pdf, w_name, w_bytes, p_name, p_bytes)
+            if db is not None:
+                saved = await run_in_threadpool(
+                    save_delivery_tool_record,
+                    db,
+                    store,
+                    actor["user_id"],
+                    tool_type="dual_compare",
+                    title=f"{w_name} ↔ {p_name}",
+                    status="completed",
+                    summary={
+                        "overall_status": res.get("overall_status"),
+                        "word_filename": w_name,
+                        "pdf_filename": p_name,
+                        **(res.get("summary") or {}),
+                    },
+                    result=res,
+                )
+                res["record_id"] = saved.get("record_id")
+            return res
+        except FinalBidValidationError as exc:
+            return _error_json(422, "dual_compare_validation_failed", str(exc))
+        except Exception:
+            logger.exception("Dual compare failed")
+            return _error_json(500, "dual_compare_failed", "双稿比对失败，请确认 Word 与 PDF 文件未加密且未损坏")
+
+    @router.post("/wps-deliver")
+    async def wps_deliver(
+        docx_file: UploadFile = File(...),
+        actor: dict = Depends(current_user),
+    ):
+        try:
+            name, data = await _read_bounded_upload(docx_file, _MAX_TOOL_FILE_BYTES, "Word 标书", (".docx",))
+            res = await run_in_threadpool(deliver_docx_with_wps, actor["user_id"], name, data)
+            if db is not None:
+                specs: list[tuple[str, str, str, str, bytes | Path]] = []
+                if res.get("status") == "refreshed":
+                    for oid, lbl, dl_key in (
+                        ("docx", "已刷域 Word", "docx_download_id"),
+                        ("pdf", "交付版 PDF", "pdf_download_id"),
+                    ):
+                        tok = res.get(dl_key)
+                        if tok:
+                            hit = get_ephemeral_download_resource(actor["user_id"], tok, is_superadmin=True)
+                            if hit is not None:
+                                payload, media_type, out_name = hit
+                                specs.append((oid, lbl, out_name, media_type, payload))
+                saved = await run_in_threadpool(
+                    save_delivery_tool_record,
+                    db,
+                    store,
+                    actor["user_id"],
+                    tool_type="wps_deliver",
+                    title=name,
+                    status="completed" if res.get("status") == "refreshed" else "failed",
+                    summary={
+                        "status": res.get("status"),
+                        "page_count": res.get("page_count"),
+                        "toc_entry_count": res.get("toc_entry_count"),
+                        "field_errors_count": len(res.get("field_errors") or []),
+                        "refreshed_docx_bytes": res.get("refreshed_docx_bytes"),
+                        "refreshed_pdf_bytes": res.get("refreshed_pdf_bytes"),
+                        "error_reason": res.get("error_reason"),
+                    },
+                    result={
+                        "status": res.get("status"),
+                        "page_count": res.get("page_count"),
+                        "toc_entry_count": res.get("toc_entry_count"),
+                        "field_errors": res.get("field_errors") or [],
+                        "error_reason": res.get("error_reason"),
+                    },
+                    output_specs=specs,
+                    ephemeral_download_tokens=[
+                        tok for tok in (res.get("docx_download_id"), res.get("pdf_download_id")) if tok
+                    ],
+                )
+                res["record_id"] = saved.get("record_id")
+                res["outputs"] = saved.get("outputs") or []
+            return res
+        except FinalBidValidationError as exc:
+            return _error_json(422, "wps_deliver_validation_failed", str(exc))
+        except Exception:
+            logger.exception("WPS deliver failed")
+            return _error_json(500, "wps_deliver_failed", "WPS 刷域导出失败，请检查 Windows WPS 节点状态")
+
+    @router.post("/compress")
+    async def compress_file(
+        bid_file: UploadFile = File(...),
+        max_edge: int = Form(default=1800),
+        jpeg_quality: int = Form(default=82),
+        actor: dict = Depends(current_user),
+    ):
+        src_path: Path | None = None
+        try:
+            name, src_path = await _stream_upload_to_tempfile(bid_file, _MAX_TOOL_FILE_BYTES, "标书文件", (".docx", ".pdf"))
+            res = await run_in_threadpool(
+                compress_bid_file_path,
+                actor["user_id"],
+                name,
+                src_path,
+                max_edge=max_edge,
+                jpeg_quality=jpeg_quality,
+            )
+            if db is not None:
+                specs: list[tuple[str, str, str, str, bytes | Path]] = []
+                tok = res.get("download_id")
+                if tok:
+                    hit = get_ephemeral_download_resource(actor["user_id"], tok, is_superadmin=True)
+                    if hit is not None:
+                        payload, media_type, out_name = hit
+                        specs.append(("compressed", "瘦身版文件", out_name, media_type, payload))
+                saved = await run_in_threadpool(
+                    save_delivery_tool_record,
+                    db,
+                    store,
+                    actor["user_id"],
+                    tool_type="compress",
+                    title=name,
+                    status="completed",
+                    summary={
+                        "format": res.get("format"),
+                        "output_filename": res.get("output_filename"),
+                        "original_bytes": res.get("original_bytes"),
+                        "compressed_bytes": res.get("compressed_bytes"),
+                        "saved_bytes": res.get("saved_bytes"),
+                        "saved_pct": res.get("saved_pct"),
+                        "images_seen": res.get("images_seen"),
+                        "images_compressed": res.get("images_compressed"),
+                        "max_edge": res.get("max_edge", max(900, min(3200, int(max_edge)))),
+                        "jpeg_quality": res.get("jpeg_quality", max(55, min(95, int(jpeg_quality)))),
+                    },
+                    result={},
+                    output_specs=specs,
+                    ephemeral_download_tokens=[tok] if tok else None,
+                )
+                res["record_id"] = saved.get("record_id")
+                res["outputs"] = saved.get("outputs") or []
+            return res
+        except FinalBidValidationError as exc:
+            return _error_json(422, "compress_validation_failed", str(exc))
+        except Exception:
+            logger.exception("Bid file compression failed")
+            return _error_json(500, "compress_failed", "文件瘦身压缩失败，请确认文件未损坏且未加密")
+        finally:
+            if src_path is not None:
+                src_path.unlink(missing_ok=True)
+
+    @router.get("/downloads/{token}")
+    def download_result(token: TokenId, actor: dict = Depends(current_user)):
+        hit = get_ephemeral_download_resource(
+            actor["user_id"], token, is_superadmin=(actor.get("role") == "superadmin")
+        )
+        if hit is None:
+            return _error_json(404, "delivery_tool_download_expired", "下载链接已过期或无权访问，请重新执行处理")
+        payload, media_type, filename = hit
+        disp = f"attachment; filename*=UTF-8''{quote(filename)}"
+        if isinstance(payload, Path):
+            return FileResponse(
+                path=payload,
+                media_type=media_type,
+                headers={"Content-Disposition": disp, "Cache-Control": "no-store"},
+            )
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Content-Disposition": disp, "Cache-Control": "no-store"},
+        )
+
+    app.include_router(router)

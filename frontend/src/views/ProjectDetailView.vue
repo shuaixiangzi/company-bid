@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { Checkbox, Radio } from 'ant-design-vue';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
-  FinalBidAuditSummary, InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend,
+  InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
@@ -17,7 +18,6 @@ import {
 } from '@/utils/format';
 import Icon from '@/components/Icon.vue';
 import ProjectConfirmationPanel from '@/components/ProjectConfirmationPanel.vue';
-import FinalBidAuditPanel from '@/components/FinalBidAuditPanel.vue';
 import TenderEmbeddedFiles from '@/components/TenderEmbeddedFiles.vue';
 import TenderPageComposition from '@/components/TenderPageComposition.vue';
 
@@ -48,6 +48,7 @@ const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
 const selectedPipeline = ref<RunPipeline>('semi_finished_agent');
 const selectedBackend = ref<SemiFinishedBackend>('deepseek');
+const allowProtectedPricingDetail = ref(false);
 const selectedModelResponseOrigin = ref('');
 const pauseBeforeWriting = ref(false);
 const stopAfterNode = ref<NodeKey | ''>('');
@@ -55,9 +56,9 @@ const startingRun = ref(false);
 const startKeyTracker = new IdempotentKeyTracker();
 
 // Segmented project workspace tabs & optional preparation toggles
-type ProjectWorkspaceTab = 'create' | 'runs' | 'audit';
+type ProjectWorkspaceTab = 'create' | 'runs';
 function parseProjectTab(raw: unknown, fallback: ProjectWorkspaceTab = 'create'): ProjectWorkspaceTab {
-  if (raw === 'create' || raw === 'runs' || raw === 'audit') return raw;
+  if (raw === 'create' || raw === 'runs') return raw;
   return fallback;
 }
 const activeProjectTab = ref<ProjectWorkspaceTab>(parseProjectTab(route.query.tab, 'create'));
@@ -70,7 +71,6 @@ const preRunSummary = ref<{
   paramCount: number;
   highWarnCount: number;
 } | null>(null);
-const auditSummary = ref<{ count: number; latest: FinalBidAuditSummary | null }>({ count: 0, latest: null });
 
 function selectProjectTab(tab: ProjectWorkspaceTab) {
   activeProjectTab.value = tab;
@@ -139,17 +139,6 @@ const latestPublishedRun = computed(() => sortedRuns.value.find((r) => r.status 
 const hasActiveRun = computed(() =>
   project.value?.has_active_run || runs.value.some((run) => ['queued', 'running', 'retry_wait'].includes(run.status)),
 );
-const auditTabBadge = computed<{ text: string; tone: string }>(() => {
-  const latest = auditSummary.value.latest;
-  if (!latest) return { text: '未上传', tone: 'muted' };
-  if (latest.overall_status === 'fail') {
-    return { text: `v${latest.version_no} · ${latest.blocker_count}红`, tone: 'danger' };
-  }
-  if (latest.overall_status === 'warning') {
-    return { text: `v${latest.version_no} · ${latest.warning_count}醒`, tone: 'warning' };
-  }
-  return { text: `v${latest.version_no} · 通过`, tone: 'success' };
-});
 const preRunConfiguredCount = computed(() => {
   const s = preRunSummary.value;
   if (!s) return 0;
@@ -188,7 +177,13 @@ async function loadWorkspace() {
     if (!selectedTender.value) {
       selectPrimaryTender(primaryTenderInputs.value.length === 1 ? primaryTenderInputs.value[0].input_id : '');
     }
-    selectedTenderAttachmentIds.value = includedTenderAttachmentIds.value;
+    if (route.query.fromUnpack && selectedTenderId.value && !selectedTenderAttachmentIds.value.length) {
+      selectedTenderAttachmentIds.value = tenderInputs.value
+        .filter((item) => item.input_id !== selectedTenderId.value)
+        .map((item) => item.input_id);
+    } else {
+      selectedTenderAttachmentIds.value = includedTenderAttachmentIds.value;
+    }
     if (!modelResponseOrigins.value.some((run) => run.run_id === selectedModelResponseOrigin.value)) {
       selectedModelResponseOrigin.value = '';
     }
@@ -203,6 +198,20 @@ function selectPrimaryTender(inputId: string) {
   if (inputId !== selectedTenderId.value) selectedModelResponseOrigin.value = '';
   selectedTenderId.value = inputId;
   selectedTenderAttachmentIds.value = selectedTenderAttachmentIds.value.filter((id) => id !== inputId);
+}
+
+function toggleTenderAttachment(inputId: string, checked: boolean) {
+  const next = new Set(selectedTenderAttachmentIds.value);
+  if (checked) next.add(inputId);
+  else next.delete(inputId);
+  selectedTenderAttachmentIds.value = [...next];
+}
+
+function toggleSupplement(inputId: string, checked: boolean) {
+  const next = new Set(selectedSupplementIds.value);
+  if (checked) next.add(inputId);
+  else next.delete(inputId);
+  selectedSupplementIds.value = [...next];
 }
 
 function alreadySelectedHashes(parentId: string) {
@@ -278,7 +287,11 @@ async function handleStartRun() {
     ...(embeddedFiles.length ? { tender_embedded_files: embeddedFiles } : {}),
     supplement_input_ids: includedSupplementIds.value,
     ...(isSemiFinished.value
-      ? { pipeline: selectedPipeline.value, backend: semiFinishedBackend.value }
+      ? {
+          pipeline: selectedPipeline.value,
+          backend: semiFinishedBackend.value,
+          ...(allowProtectedPricingDetail.value ? { allow_protected_pricing_detail: true } : {}),
+        }
       : {
           ...(isSuperadmin.value && selectedModelResponseOrigin.value
             ? { reuse_model_responses_from_run_id: selectedModelResponseOrigin.value }
@@ -333,7 +346,6 @@ watch(projectId, () => {
   showSupplements.value = false;
   showPreRunConfirmation.value = false;
   preRunSummary.value = null;
-  auditSummary.value = { count: 0, latest: null };
   void loadWorkspace();
 });
 
@@ -439,22 +451,6 @@ onMounted(loadWorkspace);
               {{ hasActiveRun ? `制作中 · 共 ${sortedRuns.length} 版` : `共 ${sortedRuns.length} 版` }}
             </span>
           </button>
-
-          <button
-            type="button"
-            role="tab"
-            class="workspace-tab"
-            :class="{ active: activeProjectTab === 'audit' }"
-            :aria-selected="activeProjectTab === 'audit'"
-            data-testid="project-tab-audit"
-            @click="selectProjectTab('audit')"
-          >
-            <Icon name="shield" :size="14" />
-            <span>终稿回传体检</span>
-            <span class="workspace-tab-pill" :class="`tone-${auditTabBadge.tone}`">
-              {{ auditTabBadge.text }}
-            </span>
-          </button>
         </div>
       </nav>
 
@@ -529,33 +525,25 @@ onMounted(loadWorkspace);
                     <span class="badge badge-brand">当前招标主件</span>
                   </div>
                   <div v-else class="tender-roles">
-                    <label class="checkbox-line" :class="{ 'role-muted': !isPrimaryTenderFormat(item.format) }">
-                      <input
-                        type="radio"
-                        name="selected-tender"
-                        :aria-label="`将 ${item.filename} 设为招标主件`"
-                        :value="item.input_id"
-                        :checked="selectedTenderId === item.input_id"
-                        :disabled="inputActionsDisabled || !isPrimaryTenderFormat(item.format)"
-                        @change="selectPrimaryTender(item.input_id)"
-                      />
-                      <span>{{ selectedTenderId === item.input_id ? '当前主件' : isPrimaryTenderFormat(item.format) ? '设为主件' : '仅作招标附件' }}</span>
-                    </label>
-                    <label
-                      class="checkbox-line"
-                      :class="{ 'role-muted': selectedTenderId === item.input_id }"
-                      :title="selectedTenderId === item.input_id ? '当前文件已设为主件，无需再勾为附件' : '勾选后作为额外招标附件与主件一并读取'"
+                    <Radio
+                      name="selected-tender"
+                      :aria-label="`将 ${item.filename} 设为招标主件`"
+                      :checked="selectedTenderId === item.input_id"
+                      :disabled="inputActionsDisabled || !isPrimaryTenderFormat(item.format)"
+                      @change="() => selectPrimaryTender(item.input_id)"
                     >
-                      <input
-                        v-model="selectedTenderAttachmentIds"
-                        type="checkbox"
-                        name="selected-tender-attachments"
-                        :aria-label="`将 ${item.filename} 加入招标附件`"
-                        :value="item.input_id"
-                        :disabled="inputActionsDisabled || selectedTenderId === item.input_id"
-                      />
-                      <span>{{ selectedTenderId === item.input_id ? '附件（主件无需再选）' : '作为额外附件读取' }}</span>
-                    </label>
+                      {{ selectedTenderId === item.input_id ? '当前主件' : isPrimaryTenderFormat(item.format) ? '设为主件' : '仅作招标附件' }}
+                    </Radio>
+                    <Checkbox
+                      name="selected-tender-attachments"
+                      :aria-label="`将 ${item.filename} 加入招标附件`"
+                      :title="selectedTenderId === item.input_id ? '当前文件已设为主件，无需再勾为附件' : '勾选后作为额外招标附件与主件一并读取'"
+                      :checked="selectedTenderAttachmentIds.includes(item.input_id)"
+                      :disabled="inputActionsDisabled || selectedTenderId === item.input_id"
+                      @update:checked="(v) => toggleTenderAttachment(item.input_id, Boolean(v))"
+                    >
+                      {{ selectedTenderId === item.input_id ? '附件（主件无需再选）' : '作为额外附件读取' }}
+                    </Checkbox>
                   </div>
                   <TenderPageComposition
                     v-if="activeTenderPdfs.includes(item)"
@@ -663,28 +651,27 @@ onMounted(loadWorkspace);
               />
               <Icon name="upload" :size="17" />
               <div style="font-weight: 600; margin-top: 3px; font-size: 13px">
-                {{ uploadingPurpose === 'supplement' ? '正在校验上传…' : '上传报价 XLSX、项目人选凭证或补充材料' }}
+                {{ uploadingPurpose === 'supplement' ? '正在校验上传…' : '上传项目人选凭证或补充材料（请勿上传已填单价的我方报价表）' }}
               </div>
               <div class="subtle" style="font-size: 11.5px; margin-top: 2px">
-                严格随本项目隔离，绝不污染公司公共资料库或对其他成员可见
+                严格随本项目隔离，不进入公司公共库；本次投标分项单价请保持线下填报
               </div>
             </div>
 
             <div v-if="supplementInputs.length" class="stack-sm">
-              <label
+              <div
                 v-for="item in supplementInputs"
                 :key="item.input_id"
                 class="file-row"
                 :class="{ selected: selectedSupplementIds.includes(item.input_id) }"
               >
-                <input
-                  v-model="selectedSupplementIds"
-                  type="checkbox"
+                <Checkbox
                   name="selected-supplements"
-                  :value="item.input_id"
+                  :checked="selectedSupplementIds.includes(item.input_id)"
                   :disabled="inputActionsDisabled"
+                  @update:checked="(v) => toggleSupplement(item.input_id, Boolean(v))"
                 />
-                <div class="file-row-info">
+                <div class="file-row-info" style="cursor: pointer" @click="!inputActionsDisabled && toggleSupplement(item.input_id, !selectedSupplementIds.includes(item.input_id))">
                   <div class="file-row-name">{{ item.filename }}</div>
                   <div class="file-row-meta mono">
                     {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
@@ -699,7 +686,7 @@ onMounted(loadWorkspace);
                 >
                   <Icon name="trash" :size="14" />
                 </button>
-              </label>
+              </div>
             </div>
             <div v-else class="subtle" style="font-size: 12px">暂无项目私有补充资料（可直接跳过，后续缺项将进入待补清单）。</div>
           </div>
@@ -730,9 +717,20 @@ onMounted(loadWorkspace);
                 <div>
                   <strong>投标文件初稿</strong>
                   <div class="subtle">
-                    DeepSeek 正式生成 · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案留待人工编写）
+                    DeepSeek 正式生成 · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案与分项报价留待人工填报）
                   </div>
                 </div>
+              </div>
+              <div v-if="isSemiFinished" style="margin-top: 4px">
+                <Checkbox
+                  v-model:checked="allowProtectedPricingDetail"
+                  :disabled="inputActionsDisabled"
+                  data-testid="run-allow-protected-pricing"
+                >
+                  <span style="font-size: 12.5px">
+                    允许本次写标解密查看合同分项单价明细（默认关闭；未开启时仍支持内网零外发的分项金额门槛核验，开启后按次审计留痕）
+                  </span>
+                </Checkbox>
               </div>
               <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
                 本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方可选准备项中勾选。
@@ -767,9 +765,9 @@ onMounted(loadWorkspace);
             <button type="button" class="btn btn-ghost btn-sm" @click="selectProjectTab('runs')">
               查看全部历史版本
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" @click="selectProjectTab('audit')">
-              去终稿回传体检
-            </button>
+            <RouterLink to="/audit" class="btn btn-ghost btn-sm">
+              前往成品审标 →
+            </RouterLink>
           </div>
         </div>
       </div>
@@ -856,16 +854,6 @@ onMounted(loadWorkspace);
             </tbody>
           </table>
         </div>
-      </div>
-
-      <!-- Tab 3: Pre-Submission Final Bid Audit -->
-      <div v-show="activeProjectTab === 'audit'" role="tabpanel">
-        <FinalBidAuditPanel
-          :project-id="projectId"
-          :can-upload="isOwner"
-          :embedded="true"
-          @summary-change="(s) => { auditSummary = s; }"
-        />
       </div>
     </template>
 

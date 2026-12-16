@@ -26,7 +26,7 @@ from .uploads import CHUNK_BYTES, IncomingFile, LibraryProblem, _zip_structure, 
 
 MAX_PAGES = 500
 MAX_UPLOAD_FILES = 60
-MAX_ARCHIVE_BYTES = 120 * CHUNK_BYTES
+MAX_ARCHIVE_BYTES = 500 * CHUNK_BYTES
 MAX_PREVIEW_BYTES = 1024 * 1024 * 1024
 FORMATS = frozenset({"pdf", "png", "jpeg"})
 SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg"}

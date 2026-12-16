@@ -1,10 +1,26 @@
 import type {
+  AdminAuditCategory,
+  AdminAuditLogsResponse,
+  AdminRequestLogsResponse,
+  AdminUserItem,
+  AdminUsersResponse,
   ArchiveExportRequest,
   ArchiveExportTemplate,
+  ArchiveEntityFacetsResponse,
   ArchiveEntityListResponse,
   ArchiveEntityPagesResponse,
+  ArchiveEntitySummary,
   ArchiveContractSubItem,
+  BatchEnrichEstimateResponse,
+  BatchEnrichJobStatus,
+  ContractPersonnelRoleInput,
   ContractSubItemInput,
+  DriveSyncPreviewResponse,
+  DriveSyncRootsResponse,
+  EntityPersonnelRolesResponse,
+  MonthlySocialSecurityResponse,
+  PackageCardUpdatePayload,
+  PdfPageRoleUpdateResponse,
   PersonnelComplianceAlertsResponse,
   ArchiveIntakeAnalysis,
   ArchiveIntakeGroupInput,
@@ -18,6 +34,24 @@ import type {
   DeliverableFile,
   FinalBidAuditDetail,
   FinalBidAuditSummary,
+  AuditHarvestBatchPreviewResponse,
+  AuditHarvestCommitResponse,
+  AuditHarvestPreviewResponse,
+  CompressBidResponse,
+  DeliveryToolRecordDetail,
+  DeliveryToolRecordSummary,
+  DeliveryToolType,
+  DualCompareResponse,
+  StandaloneAuditAsyncAccepted,
+  StandaloneAuditCapabilities,
+  StandaloneAuditCaseDetail,
+  StandaloneAuditCaseSummary,
+  StandaloneAuditProgress,
+  StandaloneAuditVersionDetail,
+  TenderUnpackDetail,
+  TenderUnpackProgress,
+  TenderUnpackSummary,
+  WpsDeliverResponse,
   InputPurpose,
   LibraryHealth,
   MaterialCategory,
@@ -192,6 +226,80 @@ function downloadName(response: Response): string {
   return filename.replace(/[\\/]/g, '_');
 }
 
+export interface StandaloneAuditCaseCreatePayload {
+  bidFile: File;
+  tenderFile?: File | null;
+  tenderFiles?: File[];
+  title?: string;
+  companyNameHint?: string;
+  ceilingWan?: string;
+  bidDeadline?: string;
+  runWps?: boolean;
+  runProofOcr?: boolean;
+  notes?: string;
+  progressId?: string;
+  fromUnpackId?: string;
+  asyncMode?: boolean;
+}
+
+export interface StandaloneAuditRevisionPayload {
+  bidFile: File;
+  tenderFile?: File | null;
+  tenderFiles?: File[];
+  companyNameHint?: string;
+  ceilingWan?: string;
+  bidDeadline?: string;
+  runWps?: boolean;
+  runProofOcr?: boolean;
+  notes?: string;
+  progressId?: string;
+  asyncMode?: boolean;
+}
+
+function buildStandaloneAuditCaseForm(payload: StandaloneAuditCaseCreatePayload): FormData {
+  const form = new FormData();
+  form.append('bid_file', payload.bidFile);
+  if (payload.tenderFiles && payload.tenderFiles.length > 0) {
+    for (const tf of payload.tenderFiles) {
+      form.append('tender_files', tf, tf.name);
+    }
+  } else if (payload.tenderFile) {
+    form.append('tender_file', payload.tenderFile);
+  }
+  if (payload.title?.trim()) form.append('title', payload.title.trim());
+  if (payload.companyNameHint?.trim()) form.append('company_name_hint', payload.companyNameHint.trim());
+  if (payload.ceilingWan?.trim()) form.append('ceiling_wan', payload.ceilingWan.trim());
+  if (payload.bidDeadline?.trim()) form.append('bid_deadline', payload.bidDeadline.trim());
+  form.append('run_wps', payload.runWps === false ? 'false' : 'true');
+  form.append('run_proof_ocr', payload.runProofOcr === false ? 'false' : 'true');
+  if (payload.notes?.trim()) form.append('notes', payload.notes.trim());
+  if (payload.progressId?.trim()) form.append('progress_id', payload.progressId.trim());
+  if (payload.fromUnpackId?.trim()) form.append('from_unpack_id', payload.fromUnpackId.trim());
+  if (payload.asyncMode) form.append('async_mode', 'true');
+  return form;
+}
+
+function buildStandaloneAuditRevisionForm(payload: StandaloneAuditRevisionPayload): FormData {
+  const form = new FormData();
+  form.append('bid_file', payload.bidFile);
+  if (payload.tenderFiles && payload.tenderFiles.length > 0) {
+    for (const tf of payload.tenderFiles) {
+      form.append('tender_files', tf, tf.name);
+    }
+  } else if (payload.tenderFile) {
+    form.append('tender_file', payload.tenderFile);
+  }
+  if (payload.companyNameHint?.trim()) form.append('company_name_hint', payload.companyNameHint.trim());
+  if (payload.ceilingWan?.trim()) form.append('ceiling_wan', payload.ceilingWan.trim());
+  if (payload.bidDeadline?.trim()) form.append('bid_deadline', payload.bidDeadline.trim());
+  form.append('run_wps', payload.runWps === false ? 'false' : 'true');
+  form.append('run_proof_ocr', payload.runProofOcr === false ? 'false' : 'true');
+  if (payload.notes?.trim()) form.append('notes', payload.notes.trim());
+  if (payload.progressId?.trim()) form.append('progress_id', payload.progressId.trim());
+  if (payload.asyncMode) form.append('async_mode', 'true');
+  return form;
+}
+
 const assistantPath = '/company/assistant';
 const assistantThreads = `${assistantPath}/chat/threads`;
 const assistantThread = (id: string) => `${assistantThreads}/${encodeURIComponent(id)}`;
@@ -244,7 +352,10 @@ export const api = {
     category?: string;
     sub_type?: string;
     status?: string;
+    verification_status?: string;
     missing_flag?: string;
+    has_missing?: boolean;
+    expiring_only?: boolean;
     year_from?: number;
     year_to?: number;
     amount_min?: number;
@@ -253,6 +364,9 @@ export const api = {
     discipline_tag?: string;
     employment_status?: string;
     dispatch_status?: string;
+    personnel_binding?: 'pending' | 'bound' | 'unassigned';
+    person_name?: string;
+    person_role?: string;
     include_resigned?: boolean;
     sort_by?: string;
     page?: number;
@@ -264,6 +378,140 @@ export const api = {
     }
     const q = qs.toString();
     return request<ArchiveEntityListResponse>(`/company/entities${q ? `?${q}` : ''}`);
+  },
+  getArchiveEntityFacets(hotSinceYear = 2023): Promise<ArchiveEntityFacetsResponse> {
+    return request<ArchiveEntityFacetsResponse>(`/company/entities/facets?hot_since_year=${hotSinceYear}`);
+  },
+  getArchiveEntityPersonnelRoles(entityId: string): Promise<EntityPersonnelRolesResponse> {
+    return request<EntityPersonnelRolesResponse>(
+      `/company/entities/${encodeURIComponent(entityId)}/personnel-roles`,
+    );
+  },
+  replaceArchiveEntityPersonnelRoles(
+    entityId: string,
+    roles: ContractPersonnelRoleInput[],
+  ): Promise<EntityPersonnelRolesResponse> {
+    return request<EntityPersonnelRolesResponse>(
+      `/company/entities/${encodeURIComponent(entityId)}/personnel-roles`,
+      { method: 'PUT', body: JSON.stringify({ roles }) },
+    );
+  },
+  updateArchiveEntityCard(
+    entityId: string,
+    payload: PackageCardUpdatePayload,
+  ): Promise<{ entity: ArchiveEntitySummary | null; updated_materials: number }> {
+    return request(`/company/entities/${encodeURIComponent(entityId)}/card`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  batchVerifyArchiveEntities(payload: {
+    entity_ids: string[];
+    verification_status?: 'human_verified' | 'ai_extracted';
+    review_note?: string | null;
+  }): Promise<{
+    updated_entities: number;
+    updated_materials: number;
+    skipped_entities: string[];
+    verification_status: 'human_verified' | 'ai_extracted';
+    entity_ids: string[];
+  }> {
+    return request('/company/entities/batch-verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateArchiveEntityPageRoles(
+    entityId: string,
+    payload: { document_id: string; pages: Array<{ page_no: number; page_role: string }> },
+  ): Promise<PdfPageRoleUpdateResponse> {
+    return request<PdfPageRoleUpdateResponse>(`/company/entities/${encodeURIComponent(entityId)}/pages/roles`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  uploadPersonnelSocialSecurity(
+    groupKey: string,
+    file: File,
+    metadata: { social_security_period: string; deactivate_previous: boolean; source_note?: string },
+  ): Promise<MonthlySocialSecurityResponse> {
+    const form = new FormData();
+    form.append('metadata', JSON.stringify(metadata));
+    form.append('file', file, file.name);
+    return request<MonthlySocialSecurityResponse>(
+      `/company/personnel-groups/${encodeURIComponent(groupKey)}/social-security`,
+      { method: 'POST', body: form },
+    );
+  },
+  getDriveSyncRoots(): Promise<DriveSyncRootsResponse> {
+    return request<DriveSyncRootsResponse>('/company/archive/drive-sync/roots');
+  },
+  previewDriveSync(payload: {
+    source_path: string;
+    ledger_path?: string | null;
+    hot_since_year?: number;
+    hot_only?: boolean;
+    include_unclassified?: boolean;
+  }): Promise<DriveSyncPreviewResponse> {
+    return request<DriveSyncPreviewResponse>('/company/archive/drive-sync/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  applyDriveSync(payload: {
+    source_path: string;
+    ledger_path?: string | null;
+    hot_since_year?: number;
+    hot_only?: boolean;
+    include_unclassified?: boolean;
+  }): Promise<DriveSyncPreviewResponse> {
+    return request<DriveSyncPreviewResponse>('/company/archive/drive-sync/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  estimateBatchEnrichment(payload: {
+    entity_ids?: string[] | null;
+    category?: string;
+    hot_since_year?: number;
+    only_unverified?: boolean;
+    include_ai_extracted?: boolean;
+    limit?: number;
+    full_ocr_limit?: number;
+    ocr_engine?: 'auto' | 'intranet_paddle' | 'dashscope' | 'deepseek' | 'offline';
+    redact_sensitive?: boolean;
+  }): Promise<BatchEnrichEstimateResponse> {
+    return request<BatchEnrichEstimateResponse>('/company/archive/batch-enrich/estimate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  startBatchEnrichment(payload: {
+    entity_ids?: string[] | null;
+    category?: string;
+    hot_since_year?: number;
+    only_unverified?: boolean;
+    include_ai_extracted?: boolean;
+    limit?: number;
+    full_ocr_limit?: number;
+    ocr_engine?: 'auto' | 'intranet_paddle' | 'dashscope' | 'deepseek' | 'offline';
+    redact_sensitive?: boolean;
+  }): Promise<BatchEnrichJobStatus> {
+    return request<BatchEnrichJobStatus>('/company/archive/batch-enrich/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  listBatchEnrichmentJobs(limit = 10): Promise<{ items: BatchEnrichJobStatus[] }> {
+    return request<{ items: BatchEnrichJobStatus[] }>(`/company/archive/batch-enrich/jobs?limit=${limit}`);
+  },
+  getBatchEnrichmentJob(jobId: string): Promise<BatchEnrichJobStatus> {
+    return request<BatchEnrichJobStatus>(`/company/archive/batch-enrich/jobs/${encodeURIComponent(jobId)}`);
+  },
+  stopBatchEnrichmentJob(jobId: string): Promise<{ job_id: string; stop_requested: boolean }> {
+    return request(`/company/archive/batch-enrich/jobs/${encodeURIComponent(jobId)}/stop`, {
+      method: 'POST',
+    });
   },
   getArchiveEntityPages(
     entityId: string,
@@ -435,6 +683,15 @@ export const api = {
   assistantRename(id: string, title: string): Promise<{ thread: AssistantThread }> {
     return request(assistantThread(id), { method: 'PATCH', body: JSON.stringify({ title }) });
   },
+  assistantSetPricingAccess(
+    id: string,
+    allowProtectedPricingDetail: boolean,
+  ): Promise<{ thread_id: string; state: AssistantDetail['state'] }> {
+    return request(`${assistantThread(id)}/pricing-access`, {
+      method: 'PATCH',
+      body: JSON.stringify({ allow_protected_pricing_detail: allowProtectedPricingDetail }),
+    });
+  },
   assistantDelete(id: string): Promise<void> {
     return request(assistantThread(id), { method: 'DELETE' });
   },
@@ -548,6 +805,7 @@ export const api = {
       supplement_input_ids: string[];
       pipeline?: RunPipeline;
       backend?: SemiFinishedBackend;
+      allow_protected_pricing_detail?: boolean;
       reuse_model_responses_from_run_id?: string;
       pause_before_writing?: boolean;
       stop_after_node?: NodeKey;
@@ -734,8 +992,286 @@ export const api = {
   finalBidAuditFileUrl(
     projectId: string,
     auditId: string,
-    kind: 'source_docx' | 'refreshed_docx' | 'refreshed_pdf',
+    kind: 'source_file' | 'source_docx' | 'source_pdf' | 'refreshed_docx' | 'refreshed_pdf',
   ): string {
     return `/projects/${projectId}/final-audits/${auditId}/files/${kind}`;
+  },
+  runFinalBidAiReview(
+    projectId: string,
+    auditId: string,
+    options?: { force?: boolean },
+  ): Promise<FinalBidAuditDetail> {
+    return request<FinalBidAuditDetail>(`/projects/${projectId}/final-audits/${auditId}/ai-review`, {
+      method: 'POST',
+      body: JSON.stringify({ force: Boolean(options?.force) }),
+    });
+  },
+
+  // Standalone Final Bid Audit Center (zero-library + intranet OCR proof/performance audit)
+  getStandaloneAuditCapabilities(): Promise<StandaloneAuditCapabilities> {
+    return request<StandaloneAuditCapabilities>('/standalone-audits/capabilities');
+  },
+  listStandaloneAuditCases(): Promise<{ items: StandaloneAuditCaseSummary[] }> {
+    return request<{ items: StandaloneAuditCaseSummary[] }>('/standalone-audits/cases');
+  },
+  getStandaloneAuditCase(caseId: string, auditId?: string): Promise<StandaloneAuditCaseDetail> {
+    const query = auditId ? `?audit_id=${encodeURIComponent(auditId)}` : '';
+    return request<StandaloneAuditCaseDetail>(`/standalone-audits/cases/${encodeURIComponent(caseId)}${query}`);
+  },
+  createStandaloneAuditCase(payload: StandaloneAuditCaseCreatePayload): Promise<StandaloneAuditCaseDetail> {
+    return request<StandaloneAuditCaseDetail>('/standalone-audits/cases', {
+      method: 'POST',
+      body: buildStandaloneAuditCaseForm(payload),
+    });
+  },
+  createStandaloneAuditCaseAsync(
+    payload: Omit<StandaloneAuditCaseCreatePayload, 'asyncMode'>,
+  ): Promise<StandaloneAuditAsyncAccepted> {
+    return request<StandaloneAuditAsyncAccepted>('/standalone-audits/cases', {
+      method: 'POST',
+      body: buildStandaloneAuditCaseForm({ ...payload, asyncMode: true }),
+    });
+  },
+  listActiveStandaloneAuditProgress(): Promise<{ items: StandaloneAuditProgress[] }> {
+    return request<{ items: StandaloneAuditProgress[] }>('/standalone-audits/progress/active');
+  },
+  getStandaloneAuditProgress(progressId: string): Promise<StandaloneAuditProgress> {
+    return request<StandaloneAuditProgress>(`/standalone-audits/progress/${encodeURIComponent(progressId)}`);
+  },
+  dismissStandaloneAuditProgress(
+    progressId: string,
+  ): Promise<{ ok: boolean; progress_id: string; dismissed: boolean }> {
+    return request<{ ok: boolean; progress_id: string; dismissed: boolean }>(
+      `/standalone-audits/progress/${encodeURIComponent(progressId)}`,
+      { method: 'DELETE' },
+    );
+  },
+  uploadStandaloneAuditRevision(
+    caseId: string,
+    payload: StandaloneAuditRevisionPayload,
+  ): Promise<StandaloneAuditVersionDetail> {
+    return request<StandaloneAuditVersionDetail>(`/standalone-audits/cases/${encodeURIComponent(caseId)}/versions`, {
+      method: 'POST',
+      body: buildStandaloneAuditRevisionForm(payload),
+    });
+  },
+  uploadStandaloneAuditRevisionAsync(
+    caseId: string,
+    payload: Omit<StandaloneAuditRevisionPayload, 'asyncMode'>,
+  ): Promise<StandaloneAuditAsyncAccepted> {
+    return request<StandaloneAuditAsyncAccepted>(`/standalone-audits/cases/${encodeURIComponent(caseId)}/versions`, {
+      method: 'POST',
+      body: buildStandaloneAuditRevisionForm({ ...payload, asyncMode: true }),
+    });
+  },
+  deleteStandaloneAuditCase(caseId: string): Promise<void> {
+    return request<void>(`/standalone-audits/cases/${encodeURIComponent(caseId)}`, {
+      method: 'DELETE',
+    });
+  },
+  runStandaloneAuditAiReview(
+    caseId: string,
+    auditId: string,
+    options?: { force?: boolean },
+  ): Promise<StandaloneAuditVersionDetail> {
+    return request<StandaloneAuditVersionDetail>(
+      `/standalone-audits/cases/${encodeURIComponent(caseId)}/versions/${encodeURIComponent(auditId)}/ai-review`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ force: Boolean(options?.force) }),
+      },
+    );
+  },
+  standaloneAuditFileUrl(
+    caseId: string,
+    auditId: string,
+    kind: 'tender_file' | 'source_file' | 'source_docx' | 'source_pdf' | 'refreshed_docx' | 'refreshed_pdf',
+    fileId?: string,
+  ): string {
+    const base = `/standalone-audits/cases/${encodeURIComponent(caseId)}/versions/${encodeURIComponent(auditId)}/files/${kind}`;
+    return fileId ? `${base}?file_id=${encodeURIComponent(fileId)}` : base;
+  },
+  getAuditHarvestPreview(caseId: string, auditId: string): Promise<AuditHarvestPreviewResponse> {
+    return request<AuditHarvestPreviewResponse>(
+      `/standalone-audits/cases/${encodeURIComponent(caseId)}/versions/${encodeURIComponent(auditId)}/harvest-preview`,
+    );
+  },
+  commitAuditHarvest(
+    caseId: string,
+    auditId: string,
+    harvestIds?: string[],
+  ): Promise<AuditHarvestCommitResponse> {
+    return request<AuditHarvestCommitResponse>(
+      `/standalone-audits/cases/${encodeURIComponent(caseId)}/versions/${encodeURIComponent(auditId)}/harvest`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ harvest_ids: harvestIds ?? null }),
+      },
+    );
+  },
+  getAuditHarvestBatchPreview(
+    targets: Array<{ case_id: string; audit_id: string }>,
+  ): Promise<AuditHarvestBatchPreviewResponse> {
+    return request<AuditHarvestBatchPreviewResponse>('/standalone-audits/harvest-batch-preview', {
+      method: 'POST',
+      body: JSON.stringify({ targets }),
+    });
+  },
+
+  // Tender Rapid Unpack & Division-of-Labor Workbench
+  listTenderUnpacks(): Promise<{ items: TenderUnpackSummary[] }> {
+    return request<{ items: TenderUnpackSummary[] }>('/tender-unpack');
+  },
+  getTenderUnpack(unpackId: string): Promise<TenderUnpackDetail> {
+    return request<TenderUnpackDetail>(`/tender-unpack/${encodeURIComponent(unpackId)}`);
+  },
+  getTenderUnpackProgress(progressId: string): Promise<TenderUnpackProgress> {
+    return request<TenderUnpackProgress>(`/tender-unpack/progress/${encodeURIComponent(progressId)}`);
+  },
+  createTenderUnpack(payload: {
+    tenderFiles: File[];
+    title?: string;
+    runOcr?: boolean;
+    progressId?: string;
+  }): Promise<TenderUnpackDetail> {
+    const form = new FormData();
+    for (const f of payload.tenderFiles) {
+      form.append('tender_files', f, f.name);
+    }
+    if (payload.title?.trim()) form.append('title', payload.title.trim());
+    form.append('run_ocr', payload.runOcr === false ? 'false' : 'true');
+    if (payload.progressId?.trim()) form.append('progress_id', payload.progressId.trim());
+    return request<TenderUnpackDetail>('/tender-unpack', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  deleteTenderUnpack(unpackId: string): Promise<{ ok: boolean; unpack_id: string }> {
+    return request<{ ok: boolean; unpack_id: string }>(`/tender-unpack/${encodeURIComponent(unpackId)}`, {
+      method: 'DELETE',
+    });
+  },
+  tenderUnpackExportXlsxUrl(unpackId: string): string {
+    return `/tender-unpack/${encodeURIComponent(unpackId)}/export-xlsx`;
+  },
+  createProjectFromTenderUnpack(unpackId: string): Promise<{
+    project_id: string;
+    project_name: string;
+    unpack_id: string;
+    imported_files: { input_id: string; filename: string; format: string }[];
+    skipped_files: { filename: string; reason: string }[];
+  }> {
+    return request(`/tender-unpack/${encodeURIComponent(unpackId)}/create-project`, {
+      method: 'POST',
+    });
+  },
+
+  // Last-Mile Delivery Toolbox (/delivery-tools)
+  runDualCompare(wordFile: File, pdfFile: File): Promise<DualCompareResponse> {
+    const form = new FormData();
+    form.append('word_file', wordFile, wordFile.name);
+    form.append('pdf_file', pdfFile, pdfFile.name);
+    return request<DualCompareResponse>('/delivery-tools/dual-compare', { method: 'POST', body: form });
+  },
+  runWpsDeliver(docxFile: File): Promise<WpsDeliverResponse> {
+    const form = new FormData();
+    form.append('docx_file', docxFile, docxFile.name);
+    return request<WpsDeliverResponse>('/delivery-tools/wps-deliver', { method: 'POST', body: form });
+  },
+  runBidCompress(
+    bidFile: File,
+    options?: { maxEdge?: number; jpegQuality?: number },
+  ): Promise<CompressBidResponse> {
+    const form = new FormData();
+    form.append('bid_file', bidFile, bidFile.name);
+    if (options?.maxEdge) form.append('max_edge', String(options.maxEdge));
+    if (options?.jpegQuality) form.append('jpeg_quality', String(options.jpegQuality));
+    return request<CompressBidResponse>('/delivery-tools/compress', { method: 'POST', body: form });
+  },
+  deliveryToolDownloadUrl(token: string): string {
+    return `/delivery-tools/downloads/${encodeURIComponent(token)}`;
+  },
+  listDeliveryToolRecords(toolType?: DeliveryToolType): Promise<{ items: DeliveryToolRecordSummary[] }> {
+    const q = toolType ? `?tool_type=${encodeURIComponent(toolType)}` : '';
+    return request<{ items: DeliveryToolRecordSummary[] }>(`/delivery-tools/records${q}`);
+  },
+  getDeliveryToolRecord(recordId: string): Promise<DeliveryToolRecordDetail> {
+    return request<DeliveryToolRecordDetail>(`/delivery-tools/records/${encodeURIComponent(recordId)}`);
+  },
+  deleteDeliveryToolRecord(recordId: string): Promise<{ ok: boolean; record_id: string }> {
+    return request<{ ok: boolean; record_id: string }>(`/delivery-tools/records/${encodeURIComponent(recordId)}`, {
+      method: 'DELETE',
+    });
+  },
+  deliveryToolRecordOutputUrl(recordId: string, outputId: string): string {
+    return `/delivery-tools/records/${encodeURIComponent(recordId)}/outputs/${encodeURIComponent(outputId)}`;
+  },
+
+  // Superadmin: User Management & System Logs
+  listAdminUsers(): Promise<AdminUsersResponse> {
+    return request<AdminUsersResponse>('/admin/users');
+  },
+  createAdminUser(payload: {
+    username: string;
+    password: string;
+    role: 'member' | 'superadmin';
+    display_name?: string;
+  }): Promise<AdminUserItem> {
+    return request<AdminUserItem>('/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateAdminUser(
+    userId: string,
+    payload: { display_name?: string; role?: 'member' | 'superadmin'; active?: boolean },
+  ): Promise<AdminUserItem> {
+    return request<AdminUserItem>(`/admin/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  resetAdminUserPassword(userId: string, newPassword: string): Promise<{ user_id: string; username: string; password_changed_at: string | null }> {
+    return request<{ user_id: string; username: string; password_changed_at: string | null }>(
+      `/admin/users/${encodeURIComponent(userId)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ new_password: newPassword }),
+      },
+    );
+  },
+  listAdminAuditLogs(params?: {
+    category?: AdminAuditCategory;
+    action?: string;
+    actor_id?: string;
+    keyword?: string;
+    date_from?: string;
+    date_to?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<AdminAuditLogsResponse> {
+    const qs = new URLSearchParams();
+    if (params?.category && params.category !== 'all') qs.set('category', params.category);
+    if (params?.action) qs.set('action', params.action);
+    if (params?.actor_id) qs.set('actor_id', params.actor_id);
+    if (params?.keyword && params.keyword.trim()) qs.set('keyword', params.keyword.trim());
+    if (params?.date_from) qs.set('date_from', params.date_from);
+    if (params?.date_to) qs.set('date_to', params.date_to);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const q = qs.toString();
+    return request<AdminAuditLogsResponse>(`/admin/logs/audit${q ? `?${q}` : ''}`);
+  },
+  listAdminRequestLogs(params?: {
+    status_group?: 'all' | '2xx' | '4xx' | '5xx';
+    route?: string;
+    limit?: number;
+  }): Promise<AdminRequestLogsResponse> {
+    const qs = new URLSearchParams();
+    if (params?.status_group && params.status_group !== 'all') qs.set('status_group', params.status_group);
+    if (params?.route && params.route.trim()) qs.set('route', params.route.trim());
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const q = qs.toString();
+    return request<AdminRequestLogsResponse>(`/admin/logs/requests${q ? `?${q}` : ''}`);
   },
 };

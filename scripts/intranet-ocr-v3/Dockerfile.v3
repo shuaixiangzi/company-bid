@@ -1,0 +1,9 @@
+FROM company/paddleocr-api:3.5-gpu
+
+COPY wheels /tmp/ocr_wheels
+
+# Install ONLY the missing paddlex[ocr] dependencies strictly offline without touching numpy / paddlepaddle-gpu
+RUN pip install --no-cache-dir --no-index --find-links=/tmp/ocr_wheels \
+      beautifulsoup4 einops ftfy Jinja2 latex2mathml lxml openpyxl premailer \
+      regex scikit-learn scipy sentencepiece tiktoken "tokenizers>=0.19" \
+    && rm -rf /tmp/ocr_wheels

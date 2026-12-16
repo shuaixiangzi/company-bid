@@ -13,7 +13,7 @@ from .db import NotFound
 PREFIX = "/company/assistant/chat"
 BUSY = frozenset({"running", "waiting_question"})
 _STATE_FIELDS = ("selected_group_keys", "active_intake_session_id", "last_search", "active_template",
-                 "draft_groups", "pending_question")
+                 "draft_groups", "pending_question", "allow_protected_pricing_detail")
 _PRIVATE_KEYS = frozenset({"path", "storage_key", "owner_user_id", "ocr_confirm_token", "approval_token"})
 
 
@@ -30,6 +30,7 @@ def public_state(state):
     result = {name: _public_value(state.get(name)) for name in _STATE_FIELDS}
     result["selected_group_keys"] = result["selected_group_keys"] or []
     result["draft_groups"] = result["draft_groups"] or []
+    result["allow_protected_pricing_detail"] = bool(result.get("allow_protected_pricing_detail") is True)
     if result["pending_question"] is not None:
         result["pending_question"] = _question_view(result["pending_question"])
     return result
@@ -46,6 +47,7 @@ def thread_summary(row):
     quote = state.get("ocr_quote") or {}
     return {**{key: row[key] for key in ("thread_id", "title", "status", "created_at", "updated_at")},
             "selected_count": len(state.get("selected_group_keys") or []),
+            "allow_protected_pricing_detail": bool(state.get("allow_protected_pricing_detail") is True),
             "pending_ocr": bool(quote.get("requires_ocr_confirmation") and quote.get("pending_ocr_pages")
                                 and quote.get("session_id") == state.get("active_intake_session_id")
                                 and not state.get("draft") and not state.get("ocr_declined"))}
@@ -143,7 +145,8 @@ class ChatStore:
                     'draft', CASE WHEN state_json->'draft' IS NOT NULL
                                        AND state_json->'draft' NOT IN ('null'::jsonb, '{}'::jsonb, '[]'::jsonb, '""'::jsonb, 'false'::jsonb, '0'::jsonb)
                                   THEN 'true'::jsonb ELSE 'false'::jsonb END,
-                    'ocr_declined', state_json->'ocr_declined'
+                    'ocr_declined', state_json->'ocr_declined',
+                    'allow_protected_pricing_detail', state_json->'allow_protected_pricing_detail'
                 ) AS state_json
                 FROM archive_assistant_threads WHERE owner_user_id = %s
                 ORDER BY updated_at DESC, thread_id""", (user_id,)).fetchall()
@@ -156,6 +159,23 @@ class ChatStore:
         with self.locked(user_id, thread_id) as (connection, _row):
             return thread_summary(connection.execute("""UPDATE archive_assistant_threads SET title = %s,
                 updated_at = clock_timestamp() WHERE thread_id = %s RETURNING *""", (title, thread_id)).fetchone())
+
+    def set_pricing_access(self, user_id, thread_id, allowed: bool):
+        with self.locked(user_id, thread_id) as (connection, row):
+            state = dict(row["state_json"] or {})
+            state["allow_protected_pricing_detail"] = bool(allowed)
+            connection.execute(
+                """UPDATE archive_assistant_threads SET state_json = %s, updated_at = clock_timestamp()
+                   WHERE thread_id = %s""",
+                (Jsonb(state), thread_id),
+            )
+            self.db._audit(
+                connection,
+                "company.archive.pricing_access.enabled" if allowed else "company.archive.pricing_access.disabled",
+                actor_id=user_id,
+            )
+            row["state_json"] = state
+            return public_state(state)
 
     def delete(self, user_id, thread_id):
         with self.locked(user_id, thread_id) as (connection, row):

@@ -24,6 +24,7 @@ _REFRESH_ERROR_REASONS = {
     "wps_com_elevated_hkcu_blocked", "com_class_not_registered", "wps_timeout",
     "toc_not_expanded", "field_errors_remaining", "wps_activation_failed",
     "wps_export_failed", "wps_receipt_invalid", "wps_unavailable",
+    "wps_remote_unreachable", "wps_remote_unauthorized", "wps_remote_busy",
 }
 _SAFE_PUBLISH_FAILURE_RE = re.compile(
     r"^(?:hard_blocked|soft_blocked|failed|"
@@ -34,6 +35,11 @@ _SAFE_PUBLISH_FAILURE_RE = re.compile(
     r"|Word ZIP 无效"
     r"|证据组为空"
     r"|该原表含外部部件[，,]需使用原表工具逐表装配"
+    r"|该原表样式含外部部件[，,]需使用原表工具逐表装配"
+    r"|该 DOCX 原表无法安全装配[，,]请核对表格块或外部关系部件"
+    r"|DOCX 原表只能填写 fillable_slots[，,]固定文字和合并占位不得改写"
+    r"|DOCX 原表填槽含原文或图表[，,]无法安全写入"
+    r"|DOCX 原表 append_rows 列数与数据行模板不一致[，,]或末行含纵向合并无法追加"
     r"|发布回执完整性校验失败"
     r"|缺少冻结来源清单[，,]无法独立核验"
     r"|审查期间草稿或来源已改变[，,]请重新发布当前稿"

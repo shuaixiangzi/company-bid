@@ -11,6 +11,7 @@ export interface AssistantThread {
   title: string;
   status: AssistantThreadStatus;
   selected_count: number;
+  allow_protected_pricing_detail?: boolean;
   pending_ocr?: boolean;
   created_at: string;
   updated_at: string;
@@ -142,6 +143,7 @@ export interface AssistantState {
   active_template?: TemplateMappingPayload | null;
   draft_groups?: AssistantDraftGroup[];
   pending_question?: QuestionPayload | null;
+  allow_protected_pricing_detail?: boolean;
 }
 export interface AssistantDetail {
   thread: AssistantThread;

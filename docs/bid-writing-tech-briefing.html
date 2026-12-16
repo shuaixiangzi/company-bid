@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>标书制作系统 · 写标技术实现说明</title>
+  <style>
+    :root {
+      --text: #1f2328;
+      --text-muted: #57606a;
+      --border: #d8dee4;
+      --border-light: #eaeef2;
+      --surface: #f6f8fa;
+      --accent: #1b4b8a;
+      --accent-soft: #f0f5fc;
+      --warn: #9a3412;
+      --warn-soft: #fff7ed;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      font-size: 15px;
+    }
+
+    body {
+      margin: 0;
+      padding: 40px 24px 64px;
+      background: #ffffff;
+      color: var(--text);
+      font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+      line-height: 1.68;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .page {
+      max-width: 940px;
+      margin: 0 auto;
+    }
+
+    /* Header */
+    header {
+      padding-bottom: 20px;
+      border-bottom: 2px solid var(--text);
+      margin-bottom: 28px;
+    }
+
+    .doc-meta {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+      letter-spacing: 0.02em;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 1.75rem;
+      font-weight: 700;
+      line-height: 1.3;
+      color: var(--text);
+    }
+
+    .subtitle {
+      margin: 0;
+      font-size: 0.98rem;
+      color: var(--text-muted);
+    }
+
+    /* Summary Strip */
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-bottom: 32px;
+    }
+
+    .summary-item {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      padding: 12px 14px;
+    }
+
+    .summary-label {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+
+    .summary-value {
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.45;
+    }
+
+    /* Sections */
+    section {
+      margin-bottom: 34px;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+      font-size: 1.18rem;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .sec-no {
+      color: var(--accent);
+      font-family: Consolas, "Cascadia Code", monospace;
+      font-size: 1rem;
+    }
+
+    p {
+      margin: 0 0 10px;
+    }
+
+    /* Diagram */
+    .diagram-box {
+      border: 1px solid var(--border);
+      background: #ffffff;
+      padding: 18px 14px;
+      overflow-x: auto;
+    }
+
+    .diagram-box svg {
+      display: block;
+      width: 100%;
+      min-width: 780px;
+      height: auto;
+    }
+
+    .diagram-note {
+      margin-top: 10px;
+      font-size: 0.86rem;
+      color: var(--text-muted);
+    }
+
+    /* Module list */
+    .module-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 14px;
+    }
+
+    .module {
+      border: 1px solid var(--border);
+      padding: 14px 16px;
+      background: #ffffff;
+    }
+
+    .module h3 {
+      margin: 0 0 8px;
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .module ul {
+      margin: 0;
+      padding-left: 18px;
+    }
+
+    .module li {
+      margin-bottom: 5px;
+      font-size: 0.93rem;
+    }
+
+    .module li:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }
+
+    th, td {
+      border: 1px solid var(--border);
+      padding: 9px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface);
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    /* Two-column callout */
+    .guard-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 14px;
+    }
+
+    .guard-box {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      padding: 12px 15px;
+      background: var(--surface);
+    }
+
+    .guard-box.warn {
+      border-left-color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .guard-title {
+      font-weight: 700;
+      font-size: 0.95rem;
+      margin-bottom: 6px;
+    }
+
+    .guard-box ul {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 0.91rem;
+    }
+
+    .guard-box li {
+      margin-bottom: 4px;
+    }
+
+    .guard-box li:last-child {
+      margin-bottom: 0;
+    }
+
+    code {
+      font-family: Consolas, "Cascadia Code", monospace;
+      font-size: 0.86em;
+      background: var(--surface);
+      border: 1px solid var(--border-light);
+      padding: 1px 4px;
+    }
+
+    footer {
+      margin-top: 36px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    @media (max-width: 760px) {
+      body { padding: 20px 14px 40px; }
+      .summary-grid, .module-grid, .guard-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media print {
+      body { padding: 0; font-size: 13px; }
+      .page { max-width: 100%; }
+      section, .module, .guard-box, table, .diagram-box {
+        break-inside: avoid;
+      }
+      .diagram-box svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <div class="doc-meta">公司内部标书制作系统 · 技术架构汇报</div>
+      <h1>写标系统技术实现说明</h1>
+      <p class="subtitle">
+        当前主链定位：商务半成品无头 Agent ＋ 千份套包级混合检索档案库 ＋ 确定性 Word 原语组装 ＋ 零费用分级护栏
+      </p>
+    </header>
+
+    <!-- 关键定位速览 -->
+    <div class="summary-grid">
+      <div class="summary-item">
+        <div class="summary-label">产品定位与交付</div>
+        <div class="summary-value">商务优先半成品（技术正文留占位），交付《投标文件》与《待办与风险清单》两件不可变 Word</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">核心编标引擎</div>
+        <div class="summary-value">DeepSeek Harness 无头 SDK ＋ stdio MCP 沙箱（禁用文件/Shell，仅开放受控工具）</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">公司档案检索</div>
+        <div class="summary-value">面向千份业绩/几十名人员的四级混合检索 ＋ 内网加密分项报价两档保护</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">质量与成本兜底</div>
+        <div class="summary-value">零费用三级确定性护栏（&lt;1秒、$0）＋ 真 WPS 刷域 ＋ 交标前 8 项零 LLM 体检</div>
+      </div>
+    </div>
+
+    <!-- 一、总体执行流程 -->
+    <section>
+      <h2><span class="sec-no">01</span> 端到端写标流程</h2>
+      <div class="diagram-box">
+        <svg viewBox="0 0 900 316" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="写标系统端到端技术流程图">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#4b5563" />
+            </marker>
+            <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1b4b8a" />
+            </marker>
+          </defs>
+
+          <!-- 主链 6 步 -->
+          <!-- Step 1 -->
+          <rect x="12" y="36" width="128" height="68" fill="#f6f8fa" stroke="#1b4b8a" stroke-width="1.3" />
+          <text x="76" y="56" text-anchor="middle" font-size="11" font-weight="700" fill="#1b4b8a">1. 输入冻结与 OCR</text>
+          <text x="76" y="74" text-anchor="middle" font-size="10.5" fill="#1f2328">PDF/DOCX/XLSX 解包</text>
+          <text x="76" y="90" text-anchor="middle" font-size="10.5" fill="#57606a">扫描页按需官网 OCR</text>
+
+          <line x1="140" y1="70" x2="164" y2="70" stroke="#4b5563" stroke-width="1.3" marker-end="url(#arrow)" />
+
+          <!-- Step 2 -->
+          <rect x="166" y="36" width="152" height="68" fill="#f0f5fc" stroke="#1b4b8a" stroke-width="1.6" />
+          <text x="242" y="56" text-anchor="middle" font-size="11" font-weight="700" fill="#1b4b8a">2. 无头 Agent 编标</text>
+          <text x="242" y="74" text-anchor="middle" font-size="10.5" fill="#1f2328">DeepSeek Harness SDK</text>
+          <text x="242" y="90" text-anchor="middle" font-size="10.5" fill="#57606a">出网锁死 ＋ 预算预占</text>
+
+          <line x1="318" y1="70" x2="342" y2="70" stroke="#4b5563" stroke-width="1.3" marker-end="url(#arrow)" />
+
+          <!-- Step 3 -->
+          <rect x="344" y="36" width="132" height="68" fill="#f6f8fa" stroke="#1b4b8a" stroke-width="1.3" />
+          <text x="410" y="56" text-anchor="middle" font-size="11" font-weight="700" fill="#1b4b8a">3. 零费用分级护栏</text>
+          <text x="410" y="74" text-anchor="middle" font-size="10.5" fill="#1f2328">约 20 项确定性校验</text>
+          <text x="410" y="90" text-anchor="middle" font-size="10.5" fill="#57606a">红线拦截 / 软警示保底</text>
+
+          <!-- Return loop from Step 3 to Step 2 -->
+          <path d="M 410 36 L 410 14 L 242 14 L 242 34" fill="none" stroke="#9a3412" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)" />
+          <rect x="268" y="4" width="116" height="16" fill="#ffffff" />
+          <text x="326" y="16" text-anchor="middle" font-size="9.8" fill="#9a3412">未通过退回按章改稿</text>
+
+          <line x1="476" y1="70" x2="500" y2="70" stroke="#4b5563" stroke-width="1.3" marker-end="url(#arrow)" />
+
+          <!-- Step 4 -->
+          <rect x="502" y="36" width="124" height="68" fill="#f6f8fa" stroke="#1b4b8a" stroke-width="1.3" />
+          <text x="564" y="56" text-anchor="middle" font-size="11" font-weight="700" fill="#1b4b8a">4. Word 原语渲染</text>
+          <text x="564" y="74" text-anchor="middle" font-size="10.5" fill="#1f2328">原表克隆 / 随附表嵌入</text>
+          <text x="564" y="90" text-anchor="middle" font-size="10.5" fill="#57606a">自动横排 / 待办高亮</text>
+
+          <line x1="626" y1="70" x2="650" y2="70" stroke="#4b5563" stroke-width="1.3" marker-end="url(#arrow)" />
+
+          <!-- Step 5 -->
+          <rect x="652" y="36" width="116" height="68" fill="#f6f8fa" stroke="#1b4b8a" stroke-width="1.3" />
+          <text x="710" y="56" text-anchor="middle" font-size="11" font-weight="700" fill="#1b4b8a">5. 真 WPS 刷域</text>
+          <text x="710" y="74" text-anchor="middle" font-size="10.5" fill="#1f2328">更新目录与页码域</text>
+          <text x="710" y="90" text-anchor="middle" font-size="10.5" fill="#57606a">导出实页图供抽查</text>
+
+          <line x1="768" y1="70" x2="790" y2="70" stroke="#4b5563" stroke-width="1.3" marker-end="url(#arrow)" />
+
+          <!-- Step 6 -->
+          <rect x="792" y="36" width="96" height="68" fill="#ffffff" stroke="#1f2328" stroke-width="1.6" />
+          <text x="840" y="56" text-anchor="middle" font-size="11" font-weight="700" fill="#1f2328">6. 不可变发布</text>
+          <text x="840" y="74" text-anchor="middle" font-size="10.5" fill="#1f2328">投标文件.docx</text>
+          <text x="840" y="90" text-anchor="middle" font-size="10.5" fill="#1f2328">待办清单.docx</text>
+
+          <!-- MCP 工具层（挂在 Step 2 下方） -->
+          <line x1="242" y1="104" x2="242" y2="136" stroke="#1b4b8a" stroke-width="1.3" marker-end="url(#arrow-blue)" />
+          <rect x="12" y="138" width="464" height="72" fill="#ffffff" stroke="#9ca3af" stroke-dasharray="4,3" stroke-width="1.1" />
+          <text x="24" y="156" font-size="10.5" font-weight="700" fill="#1b4b8a">本地 stdio MCP 工具沙箱（所有调用脱敏审计）</text>
+
+          <rect x="24" y="164" width="136" height="36" fill="#f6f8fa" stroke="#d8dee4" />
+          <text x="92" y="180" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1f2328">读标原件工具</text>
+          <text x="92" y="194" text-anchor="middle" font-size="9.5" fill="#57606a">页/块/表槽/XLSX/原图</text>
+
+          <rect x="174" y="164" width="150" height="36" fill="#f6f8fa" stroke="#d8dee4" />
+          <text x="249" y="180" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1f2328">公司档案与查价工具</text>
+          <text x="249" y="194" text-anchor="middle" font-size="9.5" fill="#57606a">四级检索 / 加密门槛校验</text>
+
+          <rect x="338" y="164" width="126" height="36" fill="#f6f8fa" stroke="#d8dee4" />
+          <text x="401" y="180" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1f2328">SQLite 增量草稿库</text>
+          <text x="401" y="194" text-anchor="middle" font-size="9.5" fill="#57606a">分章写改 / 乐观锁 / 续写</text>
+
+          <!-- 写后双闭环（挂在 Step 6 下方） -->
+          <path d="M 840 104 L 840 138 L 636 138 L 636 158" fill="none" stroke="#4b5563" stroke-width="1.2" marker-end="url(#arrow)" />
+          <path d="M 840 138 L 840 236" fill="none" stroke="#4b5563" stroke-width="1.2" marker-end="url(#arrow)" />
+
+          <rect x="502" y="160" width="268" height="50" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1.2" />
+          <text x="636" y="180" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2328">写后闭环 A：确认参数 → 外科局部修订</text>
+          <text x="636" y="198" text-anchor="middle" font-size="9.8" fill="#57606a">复用原 OCR 与草稿库，仅改受影响章节（1~3 分钟）</text>
+
+          <rect x="502" y="238" width="386" height="58" fill="#f6f8fa" stroke="#1f2328" stroke-width="1.2" />
+          <text x="695" y="259" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2328">写后闭环 B：经办线下定稿上传 → 交标前终稿体检（零 LLM）</text>
+          <text x="695" y="277" text-anchor="middle" font-size="9.8" fill="#57606a">8 项确定性检查（待办/报价算术/限价/日期/离职过期/WPS 刷域）→ 交标 PDF</text>
+
+          <!-- 底座说明条 -->
+          <rect x="12" y="238" width="464" height="58" fill="#ffffff" stroke="#d8dee4" stroke-width="1" />
+          <text x="24" y="259" font-size="10.5" font-weight="700" fill="#1f2328">平台公共底座（M2~M4）</text>
+          <text x="24" y="278" font-size="9.8" fill="#57606a">PostgreSQL 租约围栏与独立 Worker · 2~3 人项目隔离 · SHA-256 不可变版本 · 支持全离线验证</text>
+        </svg>
+        <div class="diagram-note">
+          注：整个流程中模型只通过受控 MCP 工具读写结构化数据，不直接操作本地文件系统，也不直接拼装 Word 底层 XML。
+        </div>
+      </div>
+    </section>
+
+    <!-- 二、核心技术实现拆解 -->
+    <section>
+      <h2><span class="sec-no">02</span> 六大核心模块实现</h2>
+      <div class="module-grid">
+        <div class="module">
+          <h3>1. 任务调度、输入冻结与双级 OCR</h3>
+          <ul>
+            <li><strong>租约防重跑</strong>：独立 Worker 领单并维持心跳（30s 租约），支持安全取消；开跑前冻结输入清单、模型与代码指纹（SHA-256）。</li>
+            <li><strong>多格式解包</strong>：原生解析 PDF/DOCX/XLSX，自动提取招标 PDF 中内嵌的官方 Word 表单。</li>
+            <li><strong>按需官网 OCR</strong>：先走版面识别，空文自动降级纯文本识别一次，按原件/渲染图哈希缓存复用；<strong>主件不可读硬停机，附件不可读列待核继续</strong>。</li>
+          </ul>
+        </div>
+
+        <div class="module">
+          <h3>2. 无头 Agent 沙箱与安全/预算护盾</h3>
+          <ul>
+            <li><strong>最小权限沙箱</strong>：通过 DeepSeek Harness SDK（<code>deepseek-flash</code>）无头运行，关闭内置 FS/Shell/遥测工具，只挂载本地 stdio MCP。</li>
+            <li><strong>出网拦截器</strong>：<code>verify-wire.mjs</code> 劫持请求，只放行官方推理端点，禁用远程文件上传，逐笔记录流式 token 账本。</li>
+            <li><strong>硬预算预占</strong>：<code>budget-v3.mjs</code> 调用前按峰值价保守预占（单次封顶 $1.00 / 900 秒），结束对账不符则拒绝发布。</li>
+          </ul>
+        </div>
+
+        <div class="module">
+          <h3>3. 千份套包级四级混合检索 &amp; 加密查价</h3>
+          <ul>
+            <li><strong>四级精准检索</strong>：L1 PostgreSQL 硬过滤（年份/金额/业主/签章发票/在岗可派，离职硬隔离）→ L2 合同/证书号精确直通 → L3 词法 + 多粒度向量 MaxSim 召回 → L4 精排与低置信拒识（超时自动降级本地向量）。</li>
+            <li><strong>分项报价保护</strong>：历史单价与分项合价在内网 AES-256-GCM 加密，送模默认脱敏（保留品名规格）；默认开放<strong>两步零外发门槛核验</strong>——先按无价品名目录做语义对齐，再按精确行号由内网解密加总，单价零外发（显式授权才可查明细并审计留痕）。</li>
+          </ul>
+        </div>
+
+        <div class="module">
+          <h3>4. 增量草稿库与确定性 Word 原语组装</h3>
+          <ul>
+            <li><strong>SQLite 章节库</strong>：按章保存草稿并加乐观锁，支持精准单元格微调与断点续写。</li>
+            <li><strong>高保真原表复用</strong>：<code>source_table</code> 直接克隆招标 PDF/DOCX 原表几何并支持 <code>append_rows</code> 按原样式续行；<code>issued_form</code> 整件嵌入官方随附表单。</li>
+            <li><strong>版式自动化</strong>：≥7 列宽表自动切 A4 横向页；待办标签自动红字黄底高亮；<code>[[page:...]]</code> / <code>[[link:...]]</code> 生成真实页码域与内部跳转。</li>
+          </ul>
+        </div>
+
+        <div class="module">
+          <h3>5. 零费用分级护栏与真 WPS 刷域自检</h3>
+          <ul>
+            <li><strong>三级护栏（&lt;1 秒、$0）</strong>：本地确定性核验约 20 项规则——<strong>红线硬阻断</strong>越权断言/断链/无目录；<strong>高危与软提示</strong>若达修订上限且无红线，自动带警示保底出稿并置顶写入待办清单。</li>
+            <li><strong>真 WPS 刷域与抽查</strong>：调用本机 WPS COM 只读刷新目录和页码域、导出实页 PDF 并验证零域错误；Agent 视觉抽查关键页后再正式发布。</li>
+          </ul>
+        </div>
+
+        <div class="module">
+          <h3>6. 写后双闭环：外科修订 &amp; 交标前体检</h3>
+          <ul>
+            <li><strong>外科局部修订</strong>：经办确认拟派人选/业绩/参数后，复用原 OCR 和草稿库，仅针对受影响章节小范围改写（≤32 次调用、≤$0.20、1~3 分钟）。</li>
+            <li><strong>8 项零 LLM 终稿体检</strong>：线下定稿上传后自动检查待办高亮清零、占位符、大小写报价与限价算术、日期逻辑、实时档案离职/过期风险、主体编号一致、WPS 刷域与空白页、相对初稿差异，并产出交标成品 PDF。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 三、可控边界 -->
+    <section>
+      <h2><span class="sec-no">03</span> 业务风控与工程可控边界</h2>
+      <div class="guard-grid">
+        <div class="guard-box warn">
+          <div class="guard-title">业务「禁止越权」硬红线（契约 + 护栏双重锁定）</div>
+          <ul>
+            <li><strong>严禁替人判资格</strong>：只列证书主体、编号、有效期与招标口径，不输出“已满足/远超”结论。</li>
+            <li><strong>严禁代算自评分</strong>：保留原评分标准，自评栏统一标 <code>【待办-P1：经办核算】</code>。</li>
+            <li><strong>严禁擅自拍板冲突</strong>：招标工期/口径冲突时正文留位，在清单并列原文与澄清问句。</li>
+            <li><strong>缺页透明标注</strong>：已挂载合同缺签章/发票或审计缺附注时，强制同步写入待办清单。</li>
+          </ul>
+        </div>
+        <div class="guard-box">
+          <div class="guard-title">工程「可追溯、可复现、可停机」保障</div>
+          <ul>
+            <li><strong>版本不可变</strong>：原件、OCR、模型调用账本、审查回执与成品 Word 全部 SHA-256 绑定，互不覆盖。</li>
+            <li><strong>凭据与隐私隔离</strong>：原文、提示词、模型响应不进 Git/普通日志；敏感分项报价单价不出内网。</li>
+            <li><strong>成本可控</strong>：单标起草实测约 $0.05~$0.15、5~10 分钟；离线模式可零费用跑通全流程验证。</li>
+            <li><strong>架构解耦</strong>：核心能力全部封装在标准 MCP 工具中，后续切换模型或自研循环只需替换胶水层。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 四、架构演进对比 -->
+    <section>
+      <h2><span class="sec-no">04</span> 为什么从旧 N0–N6 管线转向当前架构</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 18%;">对比维度</th>
+            <th style="width: 39%;">早期 N0–N6 固定规则管线（已封存）</th>
+            <th style="width: 43%;">现行商务半成品 Agent 架构（活动主链）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>跨标泛化能力</strong></td>
+            <td>固定分阶段脚本＋大量单标正则/坐标补丁，换行业或换表式即大幅下滑</td>
+            <td>Agent 依据通用契约自主检索、连续通读与填槽，陌生标书无需改代码即可出稿</td>
+          </tr>
+          <tr>
+            <td><strong>公司资料扩展</strong></td>
+            <td>词典规则＋有限语义补找，难以支撑全公司上千份业绩库</td>
+            <td>套包级四级混合检索＋版本隔离，示范库与千份全量库共用同一套 MCP 接口</td>
+          </tr>
+          <tr>
+            <td><strong>Word 版式保真</strong></td>
+            <td>中间结构映射后重排，复杂嵌套表与随附表易走样</td>
+            <td>直接克隆原表 XML / 嵌入官方随附表 / 宽表自动横排 / 真 WPS 刷目录页码</td>
+          </tr>
+          <tr>
+            <td><strong>风控与成本</strong></td>
+            <td>重型 AI 审查门禁耗时久、占总费 90%+ 且误拦多；局部异常易整链停机</td>
+            <td>零费用三级确定性护栏（&lt;1 秒）＋ 无红线保底出稿 ＋ 交标前 8 项零 LLM 体检</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      <span>适用范围：公司内部标书制作系统现行商务半成品主链</span>
+      <span>可直接浏览器投影汇报，或 Ctrl+P 导出为 A4 PDF</span>
+    </footer>
+  </div>
+</body>
+</html>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Alert, Button, Card, Dropdown, Empty, Menu, Space, Tag } from 'ant-design-vue';
+import { Alert, Button, Card, Checkbox, Dropdown, Empty, Menu, Space, Tag } from 'ant-design-vue';
 import type { AssistantAction, AssistantCardOf } from '@/api/assistantTypes';
 import type { ArchiveSearchMatch } from '@/api/types';
 import Icon from '@/components/Icon.vue';
@@ -381,8 +381,7 @@ function preview(item: ArchiveSearchMatch['materials'][number]) {
         >
           <div class="assistant-match-top">
             <div class="assistant-row">
-              <input
-                type="checkbox"
+              <Checkbox
                 :aria-label="`选用 ${item.title}`"
                 :disabled="disabled"
                 :checked="selected.includes(item.group_key)"

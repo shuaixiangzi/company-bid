@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
+import { Checkbox, DatePicker } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
+  FinalBidAiReview,
+  FinalBidAiReviewDimension,
+  FinalBidAuditCheckItem,
   FinalBidAuditDetail,
   FinalBidAuditFinding,
   FinalBidAuditSummary,
@@ -38,9 +42,12 @@ const dragOver = ref(false);
 const audits = ref<FinalBidAuditSummary[]>([]);
 const selectedAuditId = ref<string>('');
 const activeDetail = ref<FinalBidAuditDetail | null>(null);
-const activeTab = ref<'all' | 'blocker' | 'warning' | 'diff'>('all');
+const activeTab = ref<'all' | 'blocker' | 'warning' | 'ai_review' | 'diff'>('all');
 const selectedCheckId = ref<string>('');
+const selectedAiDim = ref<FinalBidAiReviewDimension | ''>('');
 const showAiPreview = ref(false);
+const runningAiReview = ref(false);
+const aiReviewError = ref('');
 
 const AI_REVIEW_ROADMAP = [
   {
@@ -68,7 +75,7 @@ const DEFAULT_CHECK_CATALOG = [
   { check_id: 'dates_and_deadline', label: '签署日期与开标截止逻辑', desc: '校验封面/投标函/授权书日期不晚于开标日、授权日期不晚于签署日及跨年旧日期' },
   { check_id: 'archive_personnel_and_certs', label: '档案库人员状态与证照有效期反查', desc: '反查公司档案库拦截已离职人员、提示在建占用人员及开标日已过期/临期证照' },
   { check_id: 'identity_consistency', label: '投标人主体与招标编号一致性', desc: '核对封面及前部章节公司全称与招标编号，防历史模板复制串号' },
-  { check_id: 'wps_and_layout', label: 'WPS 真实刷目录页码、空白页与图片清晰度', desc: 'WPS 自动刷目录及全本页码并导出交付 PDF，检出域错、意外空白页与模糊低清图' },
+  { check_id: 'wps_and_layout', label: '目录页码、空白页与图片清晰度（Word 含 WPS 刷域）', desc: 'Word 同步用 WPS 刷目录页码并导出目录更新版 PDF；PDF 直接核查文字层、目录项、空白页与低清图' },
   { check_id: 'draft_diff_and_p0', label: '初稿差异对比与核心贴图核查', desc: '对照系统初稿统计字数/图片/章节修改与待办清零率，核查信誉截图等节贴图情况' },
 ];
 
@@ -81,7 +88,77 @@ const bidDeadline = ref('');
 const runWps = ref(true);
 const notes = ref('');
 
+const pendingIsPdf = computed(() => Boolean(pendingFile.value?.name.toLowerCase().endsWith('.pdf')));
+const activeIsPdf = computed(
+  () =>
+    activeDetail.value?.source_format === 'pdf' ||
+    Boolean(activeDetail.value?.original_filename.toLowerCase().endsWith('.pdf')),
+);
+
 const report = computed(() => activeDetail.value?.report ?? null);
+const activeAiReview = computed<FinalBidAiReview | null>(() => activeDetail.value?.ai_review ?? null);
+const activeIsMostlyScanned = computed(() => Boolean(report.value?.pdf_metrics?.is_mostly_scanned));
+const filteredAiFindings = computed(() => {
+  const list = activeAiReview.value?.findings ?? [];
+  if (!selectedAiDim.value) return list;
+  return list.filter((f) => f.dimension === selectedAiDim.value);
+});
+const selectedAiDimLabel = computed(() => {
+  if (!selectedAiDim.value) return '';
+  return activeAiReview.value?.dimensions.find((d) => d.dimension === selectedAiDim.value)?.label ?? '';
+});
+
+function toggleAiDimFilter(dim: FinalBidAiReviewDimension) {
+  selectedAiDim.value = selectedAiDim.value === dim ? '' : dim;
+}
+
+function aiRiskMeta(level: string) {
+  if (level === 'high') return { tone: 'danger', label: '高语义风险' };
+  if (level === 'medium') return { tone: 'warning', label: '中语义风险' };
+  return { tone: 'info', label: '未见明显语义风险（仅供参考）' };
+}
+
+function aiSeverityLabel(sev: string): string {
+  if (sev === 'high') return '高风险建议';
+  if (sev === 'medium') return '中风险建议';
+  return '提示建议';
+}
+
+function openAiReviewSection() {
+  if (activeDetail.value && report.value) {
+    activeTab.value = 'ai_review';
+    showAiPreview.value = false;
+  } else {
+    showAiPreview.value = !showAiPreview.value;
+  }
+}
+
+async function triggerAiReview(force = false) {
+  if (!activeDetail.value || runningAiReview.value) return;
+  runningAiReview.value = true;
+  aiReviewError.value = '';
+  activeTab.value = 'ai_review';
+  try {
+    const updated = await api.runFinalBidAiReview(props.projectId, activeDetail.value.audit_id, { force });
+    activeDetail.value = updated;
+    selectedAiDim.value = '';
+    const listRes = await api.listFinalBidAudits(props.projectId);
+    audits.value = listRes.items || [];
+    emit('summaryChange', { count: audits.value.length, latest: audits.value[0] ?? null });
+    const cnt = updated.ai_review?.counts?.total ?? 0;
+    const cost = updated.ai_review?.billing_cny?.actual_cost_cny;
+    toast.info(
+      `v${updated.version_no} AI 语义深度复核完成：共 ${cnt} 条建议（仅作辅助，需人工核对原件）`,
+      cost ? `本次 DeepSeek 实际估算费用 ¥${Number(cost).toFixed(4)}` : undefined,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'AI 语义深度复核执行失败';
+    aiReviewError.value = msg;
+    toast.error('AI 语义深度复核未完成', msg);
+  } finally {
+    runningAiReview.value = false;
+  }
+}
 const SEVERITY_RANK: Record<string, number> = { blocker: 0, warning: 1, info: 2 };
 const allFindings = computed<FinalBidAuditFinding[]>(() => {
   const list = [...(report.value?.findings ?? [])];
@@ -118,27 +195,140 @@ const selectedCheckTotalFindings = computed(() => {
   return allFindings.value.filter((f) => f.check_id === selectedCheckId.value).length;
 });
 
+type PanelUnverifiedItem = { key: string; label: string; state: string; tone: 'warning' | 'info'; reason: string };
+
+const PANEL_UNVERIFIED_RE = /离线|不可达|已跳过|跳过|未执行|未启用|未配置|不可用|未就绪|未完成|缺条件|未核实|未识别|未检出明确|无文字层|纯图|纯扫描|未上传|未填写|识别失败|刷域失败|核验失败|执行失败|正文[^，。；]{0,16}(?:未|离线|跳过|失败)/;
+
+function classifyPanelUnverified(text: string): { state: string; tone: 'warning' | 'info' } {
+  if (/离线|不可达|断网|offline|unreachable/i.test(text)) return { state: '离线', tone: 'warning' };
+  if (/跳过|skipped|disabled/i.test(text)) return { state: '已跳过', tone: 'info' };
+  if (/失败|failed|接口异常|异常中断/i.test(text)) return { state: '失败', tone: 'warning' };
+  if (/未配置|未启用|不可用|未就绪|缺条件|未上传|未填写|无文字层|纯图|纯扫描|未识别|未检出明确|缺失|扫描页/.test(text)) return { state: '缺条件', tone: 'warning' };
+  return { state: '待核对', tone: 'info' };
+}
+
+function isCheckUnverified(chk: FinalBidAuditCheckItem): boolean {
+  if (chk.status !== 'pass') return false;
+  if (chk.summary && PANEL_UNVERIFIED_RE.test(chk.summary)) return true;
+  const detail = activeDetail.value;
+  const rep = report.value;
+  if (!detail || !rep) return false;
+  if (chk.check_id === 'pricing_and_arithmetic') {
+    const pricing = rep.pricing;
+    if (!pricing || pricing.canonical_total_wan == null || pricing.ceiling_wan == null || pricing.within_ceiling == null) return true;
+  }
+  if (chk.check_id === 'wps_and_layout') {
+    if (activeIsPdf.value) {
+      const pm = rep.pdf_metrics;
+      if (!pm || pm.is_mostly_scanned || (pm.scanned_pages ?? 0) > 0) return true;
+    } else if (detail.wps_status !== 'refreshed') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkCardClass(chk: FinalBidAuditCheckItem): string {
+  return isCheckUnverified(chk) ? 'st-warning' : `st-${chk.status}`;
+}
+
+const unverifiedItems = computed<PanelUnverifiedItem[]>(() => {
+  const detail = activeDetail.value;
+  const rep = report.value;
+  if (!detail || !rep) return [];
+  const items: PanelUnverifiedItem[] = [];
+  const coveredCheckIds = new Set<string>();
+  const push = (item: PanelUnverifiedItem) => {
+    if (!items.some((x) => x.key === item.key)) items.push(item);
+  };
+  const pricing = rep.pricing;
+  if (!pricing) {
+    push({ key: 'pricing', label: '报价与算术', state: '缺条件', tone: 'warning', reason: '未返回报价与限价核验数据；报价大小写、三处一致、算术与限价比对均未自动核实，需人工核对报价原件。' });
+    coveredCheckIds.add('pricing_and_arithmetic');
+  } else {
+    if (pricing.canonical_total_wan == null) {
+      push({ key: 'pricing_total', label: '报价总价', state: '缺条件', tone: 'warning', reason: '未检出明确投标总价；大小写、三处一致与算术无法完整核验，需人工对照报价原件。' });
+      coveredCheckIds.add('pricing_and_arithmetic');
+    }
+    if (pricing.ceiling_wan == null) {
+      push({ key: 'pricing_ceiling', label: '最高限价', state: '缺条件', tone: 'warning', reason: '最高限价未识别或未填写；无法判断报价是否超限价，需人工对照招标文件及报价表。' });
+      coveredCheckIds.add('pricing_and_arithmetic');
+    } else if (pricing.canonical_total_wan != null && pricing.within_ceiling == null) {
+      push({ key: 'pricing_compare', label: '报价与限价比对', state: '缺条件', tone: 'warning', reason: '未返回是否超限价的比对结论，可能缺少有效报价总价或限价比对条件；需人工核对报价与最高限价。' });
+      coveredCheckIds.add('pricing_and_arithmetic');
+    }
+  }
+  if (activeIsPdf.value) {
+    const pm = rep.pdf_metrics;
+    if (!pm) {
+      push({ key: 'pdf_metrics', label: 'PDF 版面与文字层', state: '缺条件', tone: 'warning', reason: '未返回 PDF 页数、文字层与目录指标；版面与清晰度未自动核实，需人工核对原件。' });
+      coveredCheckIds.add('wps_and_layout');
+    } else if (pm.is_mostly_scanned || (pm.scanned_pages ?? 0) > 0) {
+      const n = pm.scanned_pages ?? 0;
+      push({ key: 'pdf_scanned', label: 'PDF 扫描页文字核验', state: '缺条件', tone: 'warning', reason: `含 ${n} 页纯图页${pm.is_mostly_scanned ? '（以扫描图片为主）' : ''}，页内文字未自动核验，需人工对照原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    }
+  } else {
+    const wpsStatus = detail.wps_status;
+    const wpsReason = detail.wps_error_reason || rep.wps?.error_reason || '';
+    if (wpsStatus === 'skipped') {
+      push({ key: 'wps', label: 'WPS 目录与页码', state: '已跳过', tone: 'info', reason: `${wpsReason || '本次已跳过 WPS 刷域'}；目录页码与域是否更新未自动核实，需人工核对原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    } else if (wpsStatus === 'failed') {
+      push({ key: 'wps', label: 'WPS 目录与页码', state: '失败', tone: 'warning', reason: `${wpsReason || 'WPS 刷域失败（未返回原因）'}；目录页码未核实，需人工核对原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    } else if (wpsStatus === 'unavailable') {
+      push({ key: 'wps', label: 'WPS 目录与页码', state: '缺条件', tone: 'warning', reason: `${wpsReason || 'WPS 未配置或暂不可用'}；目录页码未自动核实，需人工核对原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    }
+  }
+  for (const chk of rep.checks || []) {
+    if (coveredCheckIds.has(chk.check_id) || !isCheckUnverified(chk)) continue;
+    const cls = classifyPanelUnverified(chk.summary || '');
+    push({ key: `check_${chk.check_id}`, label: chk.label, state: cls.state, tone: cls.tone, reason: chk.summary });
+  }
+  const ai = activeAiReview.value;
+  if (ai?.coverage?.truncated) {
+    push({ key: 'ai_coverage', label: 'AI 语义复核覆盖范围', state: '缺条件', tone: 'warning', reason: `复核内容已截断（覆盖 ${Math.round((ai.coverage.coverage_ratio ?? 0) * 100)}%）；未覆盖部分需人工对照原件，AI 结论仅作辅助。` });
+  }
+  if (ai && (ai.coverage?.scanned_pages ?? 0) > 0) {
+    push({ key: 'ai_scanned', label: 'AI 语义复核扫描页', state: '缺条件', tone: 'warning', reason: `含 ${ai.coverage?.scanned_pages} 页扫描图片未纳入文字语义复核，需人工对照原件。` });
+  }
+  return items;
+});
+
+const unverifiedCheckCount = computed(() => (report.value?.checks ?? []).filter((c) => isCheckUnverified(c)).length);
+const verifiedCleanCount = computed(() => Math.max(0, (report.value?.counts?.checks_passed ?? 0) - unverifiedCheckCount.value));
+
 const verdictMeta = computed(() => {
   const detail = activeDetail.value;
   if (!detail) return null;
+  const unverifiedCount = unverifiedItems.value.length;
   if (detail.overall_status === 'fail') {
     return {
       tone: 'danger',
       title: `发现 ${detail.blocker_count} 项废标红线，建议修正后重新上传复检`,
-      sub: '红线阻断项涉及未清待办、大小写/三处报价矛盾、超最高限价、离职人员/过期证照或书签域错误，强烈建议处理至 0 红灯后再交标。',
+      sub: '红线阻断项涉及未清待办、大小写/三处报价矛盾、超最高限价、离职人员/过期证照或书签域错误，请优先核对修正；本报告仅作人工辅助，请对照原件确认。',
     };
   }
   if (detail.overall_status === 'warning') {
     return {
       tone: 'warning',
-      title: `无废标红线阻断，另有 ${detail.warning_count} 项人工核对提醒`,
-      sub: '核心红线已全部通过；请按下方提醒逐项确认日期空槽、在建人员或截图清晰度即可放心交标。',
+      title: `未检出废标红线阻断，另有 ${detail.warning_count} 项人工核对提醒${unverifiedCount ? `及 ${unverifiedCount} 项未核实` : ''}`,
+      sub: '自动检查仅作辅助，请按提醒及未核实原因逐项对照原件确认。',
+    };
+  }
+  if (unverifiedCount > 0) {
+    return {
+      tone: 'warning',
+      title: `未检出废标红线与提醒，但有 ${unverifiedCount} 项未自动核实`,
+      sub: '请查看下方未核实原因，对照原件逐项确认。',
     };
   }
   return {
-    tone: 'success',
-    title: '全部确定性红线体检通过，可直接下载交标成品',
-    sub: '0 项待办残留、0 项报价/限价冲突、0 项证照/离职异常、0 项域错。',
+    tone: 'info',
+    title: '本次自动检查暂未发现异常',
+    sub: '自动检查仅作人工辅助，仍需人工对照原件及招标文件逐项核对确认。',
   };
 });
 
@@ -165,7 +355,7 @@ function categoryLabel(cat: string): string {
   return map[cat] || cat;
 }
 
-function fileUrl(kind: 'source_docx' | 'refreshed_docx' | 'refreshed_pdf'): string {
+function fileUrl(kind: 'source_file' | 'source_docx' | 'source_pdf' | 'refreshed_docx' | 'refreshed_pdf'): string {
   if (!activeDetail.value) return '#';
   return api.finalBidAuditFileUrl(props.projectId, activeDetail.value.audit_id, kind);
 }
@@ -197,9 +387,11 @@ async function loadAudits(selectId?: string) {
 async function selectAudit(auditId: string) {
   selectedAuditId.value = auditId;
   loadingDetail.value = true;
+  aiReviewError.value = '';
   try {
     activeDetail.value = await api.getFinalBidAudit(props.projectId, auditId);
     selectedCheckId.value = '';
+    selectedAiDim.value = '';
     activeTab.value = activeDetail.value.blocker_count > 0 ? 'blocker' : 'all';
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '加载体检报告失败');
@@ -222,8 +414,9 @@ function onDrop(event: DragEvent) {
 }
 
 function acceptFile(file: File) {
-  if (!file.name.toLowerCase().endsWith('.docx')) {
-    toast.error('仅支持上传 .docx 格式的 Word 终稿文件');
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith('.docx') && !lower.endsWith('.pdf')) {
+    toast.error('仅支持上传 .docx（Word）或 .pdf 格式的终稿文件');
     return;
   }
   pendingFile.value = file;
@@ -237,7 +430,7 @@ async function submitAudit() {
       sourceRunId: props.sourceRunId,
       ceilingWan: ceilingWan.value,
       bidDeadline: bidDeadline.value,
-      runWps: runWps.value,
+      runWps: pendingIsPdf.value ? false : runWps.value,
       notes: notes.value,
     });
     pendingFile.value = null;
@@ -250,11 +443,11 @@ async function submitAudit() {
     audits.value = listRes.items || [];
     emit('summaryChange', { count: audits.value.length, latest: audits.value[0] ?? null });
     if (created.overall_status === 'pass') {
-      toast.success(`第 v${created.version_no} 版终稿体检全部通过！`);
+      toast.info(`第 v${created.version_no} 版体检完成：未检出自动异常项，仅作辅助，需人工对照原件确认`);
     } else if (created.overall_status === 'warning') {
-      toast.success(`第 v${created.version_no} 版体检完成：0 红线，${created.warning_count} 项提醒`);
+      toast.info(`第 v${created.version_no} 版体检完成：未检出红线阻断，${created.warning_count} 项提醒及未核实项请人工核对原件`);
     } else {
-      toast.error(`第 v${created.version_no} 版体检发现 ${created.blocker_count} 项红线阻断`);
+      toast.error(`第 v${created.version_no} 版体检发现 ${created.blocker_count} 项红线阻断，请修正并人工对照原件复核`);
     }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '终稿体检执行失败');
@@ -282,22 +475,30 @@ onMounted(() => {
         <div class="fba-title-row">
           <Icon name="shield" :size="17" style="color: var(--brand)" />
           <h2 id="fba-title" class="card-title">交标前终稿回传体检</h2>
-          <span class="badge badge-info">零 AI 费用 · 8 项红线核验 + WPS 刷目录</span>
+          <span class="badge badge-info">零 AI 费用 · 支持 .docx / .pdf · 8 项红线核验</span>
         </div>
         <div class="subtle fba-subtitle">
-          线下 Word 定稿后回传，自动查待办残留、报价/限价与证照有效期，并用 WPS 刷全本目录页码导出交标 PDF。
+          线下定稿 Word（.docx）或 PDF（.pdf）均可回传体检；自动查待办残留、黄色高亮、报价/限价与证照有效期，Word 支持 WPS 刷目录页码导出 PDF；自动结果仅作人工辅助，不替代原件核对。
         </div>
       </div>
       <div class="fba-header-right">
         <button
           type="button"
           class="fba-ai-preview-btn"
-          :class="{ active: showAiPreview }"
-          @click="showAiPreview = !showAiPreview"
+          :class="{ active: showAiPreview || activeTab === 'ai_review' }"
+          @click="openAiReviewSection"
         >
-          <Icon name="message" :size="14" />
+          <Icon name="sparkles" :size="14" />
           <span>AI 语义深度复核</span>
-          <span class="fba-soon-tag">即将上线</span>
+          <span class="fba-soon-tag" :class="{ 'is-done': Boolean(activeAiReview) }">
+            {{
+              runningAiReview
+                ? '复核中…'
+                : activeAiReview
+                  ? `${activeAiReview.counts.total} 建议`
+                  : '按需调用'
+            }}
+          </span>
         </button>
         <div v-if="audits.length" class="fba-version-strip">
           <button
@@ -305,24 +506,24 @@ onMounted(() => {
             :key="item.audit_id"
             type="button"
             class="fba-ver-pill"
-            :class="{ active: item.audit_id === selectedAuditId, [`tone-${item.overall_status}`]: true }"
+            :class="{ active: item.audit_id === selectedAuditId, 'tone-fail': item.overall_status === 'fail', 'tone-warning': item.overall_status !== 'fail' }"
             @click="selectAudit(item.audit_id)"
           >
             <span class="fba-ver-dot" />
             <span>v{{ item.version_no }}</span>
-            <span class="fba-ver-count">{{ item.blocker_count > 0 ? `${item.blocker_count}红` : item.warning_count > 0 ? `${item.warning_count}醒` : '通过' }}</span>
+            <span class="fba-ver-count">{{ item.blocker_count > 0 ? `${item.blocker_count}红` : item.warning_count > 0 ? `${item.warning_count}醒` : '待核' }}</span>
           </button>
         </div>
       </div>
     </div>
 
     <div class="card-body fba-body">
-      <!-- Upcoming AI Semantic Deep-Review Preview Drawer -->
-      <div v-if="showAiPreview" class="fba-ai-drawer">
+      <!-- Pre-upload AI Semantic Deep-Review Intro Drawer -->
+      <div v-if="showAiPreview && !activeDetail" class="fba-ai-drawer">
         <div class="fba-ai-drawer-head">
           <div class="fba-ai-drawer-title">
-            <Icon name="message" :size="15" style="color: var(--brand)" />
-            <strong>AI 语义深度复核（按需单次调用 · 即将上线）</strong>
+            <Icon name="sparkles" :size="15" style="color: var(--brand)" />
+            <strong>AI 语义深度复核（按需单次调用 · DeepSeek 直连）</strong>
             <span class="badge badge-info">独立于 8 项确定性红线 · 预计单次约 ¥0.03～0.08</span>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" @click="showAiPreview = false">
@@ -330,7 +531,7 @@ onMounted(() => {
           </button>
         </div>
         <div class="fba-ai-drawer-sub">
-          用于捕捉纯规则查不出来的语义漏洞：仅在经办改完终稿、确定性红线清零后手动点击触发，不随每次上传自动扣费；结果单列为「AI 复核建议」供人工拍板，不替代确定性红线。
+          上传终稿（.docx 或文字版 .pdf）完成基础体检后，可在下方「AI 语义复核」标签页中手动触发，不随上传自动扣费；<strong>发送前在本地对识别出的报价字段做脱敏检查</strong>，请先确认文件符合外发要求。
         </div>
         <div class="fba-ai-grid">
           <div v-for="item in AI_REVIEW_ROADMAP" :key="item.title" class="fba-ai-item">
@@ -351,7 +552,7 @@ onMounted(() => {
         <input
           ref="fileInput"
           type="file"
-          accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          accept=".docx,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf"
           style="display: none"
           @change="onPickFile"
         />
@@ -367,10 +568,10 @@ onMounted(() => {
                   <span class="mono subtle" style="margin-left: 6px">{{ formatBytes(pendingFile.size) }}</span>
                 </template>
                 <template v-else-if="audits.length > 0">
-                  改完后可再次拖入或上传新定稿复检（将归档为 v{{ (audits[0]?.version_no ?? audits.length) + 1 }}）
+                  改完后可再次拖入或上传新定稿（.docx / .pdf）复检（将归档为 v{{ (audits[0]?.version_no ?? audits.length) + 1 }}）
                 </template>
                 <template v-else>
-                  拖入或点击选择改完的终稿 Word（.docx）
+                  拖入或点击选择改完的终稿 Word（.docx）或 PDF（.pdf）
                 </template>
               </div>
               <div v-if="audits.length === 0 || pendingFile" class="subtle" style="font-size: 12px; margin-top: 2px">
@@ -394,7 +595,7 @@ onMounted(() => {
               :disabled="uploading"
               @click="fileInput?.click()"
             >
-              选择终稿 .docx
+              选择终稿 .docx / .pdf
             </button>
             <button
               v-else
@@ -405,25 +606,34 @@ onMounted(() => {
               @click="submitAudit"
             >
               <Icon name="shield" :size="15" />
-              <span>{{ uploading ? '体检与 WPS 刷域中（约 10~25 秒）…' : '立即开始交标前体检' }}</span>
+              <span>{{ uploading ? (pendingIsPdf ? 'PDF 终稿体检中（约 2~10 秒）…' : '体检与 WPS 刷域中（约 10~25 秒）…') : '立即开始交标前体检' }}</span>
             </button>
           </div>
         </div>
 
         <div v-if="showAdvanced || pendingFile" class="fba-options-row">
-          <label class="fba-checkbox">
-            <input v-model="runWps" type="checkbox" :disabled="uploading" />
-            <span>同步调用 WPS 刷新目录与全本页码，并生成交付级 PDF</span>
-          </label>
+          <span v-if="pendingIsPdf" class="subtle" style="font-size: 12.5px">
+            已选择 PDF 终稿：直接执行 8 项确定性红线与版面/图片清晰度体检（无需调用 WPS 刷域）
+          </span>
+          <Checkbox v-else v-model:checked="runWps" :disabled="uploading">
+            同步调用 WPS 刷新目录与全本页码，并生成目录更新版 PDF（仍需人工核对）
+          </Checkbox>
           <template v-if="showAdvanced">
             <label class="fba-inline-field">
               <span>最高限价（万元）</span>
               <input v-model="ceilingWan" type="text" placeholder="留空自动从招标识别" :disabled="uploading" />
             </label>
-            <label class="fba-inline-field">
+            <div class="fba-inline-field">
               <span>开标截止日</span>
-              <input v-model="bidDeadline" type="date" :disabled="uploading" />
-            </label>
+              <DatePicker
+                size="small"
+                :value="bidDeadline || undefined"
+                value-format="YYYY-MM-DD"
+                placeholder="选择日期"
+                :disabled="uploading"
+                @update:value="(v) => (bidDeadline = typeof v === 'string' ? v : '')"
+              />
+            </div>
             <label class="fba-inline-field" style="flex: 1; min-width: 180px">
               <span>版本备注</span>
               <input v-model="notes" type="text" placeholder="例如：已补报价和信用截图" :disabled="uploading" />
@@ -443,7 +653,7 @@ onMounted(() => {
         <div class="fba-verdict" :class="`tone-${verdictMeta?.tone}`">
           <div class="fba-verdict-left">
             <div class="fba-verdict-title">
-              <Icon :name="activeDetail.overall_status === 'pass' ? 'check' : 'alert'" :size="18" />
+              <Icon :name="verdictMeta?.tone === 'danger' || verdictMeta?.tone === 'warning' ? 'alert' : 'shield'" :size="18" />
               <span>v{{ activeDetail.version_no }} · {{ verdictMeta?.title }}</span>
             </div>
             <div class="fba-verdict-sub">{{ verdictMeta?.sub }}</div>
@@ -459,7 +669,7 @@ onMounted(() => {
               class="btn btn-primary btn-sm"
             >
               <Icon name="download" :size="14" />
-              <span>已刷目录终稿 Word</span>
+              <span>已刷目录 Word（待核对）</span>
             </a>
             <a
               v-if="activeDetail.has_refreshed_pdf"
@@ -467,10 +677,10 @@ onMounted(() => {
               class="btn btn-secondary btn-sm"
             >
               <Icon name="file" :size="14" />
-              <span>交付级 PDF{{ activeDetail.page_count ? `（${activeDetail.page_count}页）` : '' }}</span>
+              <span>目录更新版 PDF（待核对）{{ activeDetail.page_count ? `（${activeDetail.page_count}页）` : '' }}</span>
             </a>
-            <a :href="fileUrl('source_docx')" class="btn btn-ghost btn-sm">
-              <span>原上传稿</span>
+            <a :href="fileUrl('source_file')" class="btn btn-ghost btn-sm">
+              <span>{{ activeIsPdf ? '原上传 PDF' : '原上传 Word' }}</span>
             </a>
           </div>
         </div>
@@ -480,7 +690,7 @@ onMounted(() => {
           <div class="fba-metric">
             <div class="fba-metric-label">红线体检结论</div>
             <div class="fba-metric-value">
-              <span :style="{ color: activeDetail.blocker_count > 0 ? 'var(--danger)' : 'var(--success)' }">
+              <span :style="{ color: activeDetail.blocker_count > 0 ? 'var(--danger)' : 'var(--warning)' }">
                 {{ activeDetail.blocker_count }} 阻断
               </span>
               <span class="subtle" style="font-size: 13px; font-weight: 500">
@@ -488,44 +698,52 @@ onMounted(() => {
               </span>
             </div>
             <div class="fba-metric-sub">
-              {{ report.counts.checks_passed }} / {{ report.counts.checks_total }} 大项零异常通过
+              {{ verifiedCleanCount }} / {{ report.counts.checks_total }} 项未报异常（不代表已核实）<template v-if="unverifiedCheckCount > 0"> · 另有 {{ unverifiedCheckCount }} 项未核实</template>
             </div>
           </div>
 
           <div class="fba-metric">
             <div class="fba-metric-label">报价与最高限价</div>
             <div class="fba-metric-value">
-              {{ report.pricing.canonical_total_wan != null ? formatWan(report.pricing.canonical_total_wan) : '未检出明确总价' }}
+              {{ report.pricing.canonical_total_wan != null ? formatWan(report.pricing.canonical_total_wan) : '未检出明确总价（缺条件）' }}
             </div>
             <div class="fba-metric-sub">
               <template v-if="report.pricing.ceiling_wan != null">
                 限价 {{ formatWan(report.pricing.ceiling_wan) }} ·
-                <span :style="{ color: report.pricing.within_ceiling === false ? 'var(--danger)' : 'var(--success)' }">
-                  {{ report.pricing.within_ceiling === false ? '已超限价！' : report.pricing.within_ceiling === true ? '未超限价' : '待核对' }}
+                <span :style="{ color: report.pricing.within_ceiling === false ? 'var(--danger)' : report.pricing.within_ceiling === true ? 'var(--success)' : 'var(--warning)' }">
+                  {{ report.pricing.within_ceiling === false ? '已超限价！' : report.pricing.within_ceiling === true ? '未超限价（仍待人工核对）' : '未完成比对（缺条件/待人工）' }}
                 </span>
               </template>
               <template v-else>
-                算术复核 {{ report.pricing.arithmetic_tables_checked || 0 }} 张表
+                最高限价未识别/未填写（缺条件），未核对是否超限价 · 算术复核 {{ report.pricing.arithmetic_tables_checked || 0 }} 张表
               </template>
             </div>
           </div>
 
           <div class="fba-metric">
-            <div class="fba-metric-label">WPS 目录与页码</div>
+            <div class="fba-metric-label">{{ activeIsPdf ? 'PDF 页数与目录' : 'WPS 目录与页码' }}</div>
             <div class="fba-metric-value">
-              <template v-if="activeDetail.wps_status === 'refreshed'">
+              <template v-if="activeIsPdf">
+                {{ activeDetail.page_count ?? '—' }} 页 · {{ activeDetail.toc_entry_count ?? 0 }} 条目录
+              </template>
+              <template v-else-if="activeDetail.wps_status === 'refreshed'">
                 {{ activeDetail.page_count ?? '—' }} 页 · {{ activeDetail.toc_entry_count ?? 0 }} 条目录
               </template>
               <template v-else>
-                {{ activeDetail.wps_status === 'skipped' ? '已跳过刷域' : 'WPS 未就绪' }}
+                {{ activeDetail.wps_status === 'skipped' ? '已跳过刷域（未核实）' : activeDetail.wps_status === 'failed' ? '刷域失败（未核实）' : 'WPS 不可用（缺条件）' }}
               </template>
             </div>
             <div class="fba-metric-sub">
-              <template v-if="activeDetail.wps_status === 'refreshed'">
+              <template v-if="activeIsPdf">
+                文字页 {{ report.pdf_metrics?.text_pages ?? '—' }} · 纯图页 {{ report.pdf_metrics?.scanned_pages ?? 0 }} · 空白页 {{ report.pdf_metrics?.blank_pages?.length ?? 0 }}
+                <template v-if="!report.pdf_metrics"> · 版面指标缺失（缺条件），需人工核对原件</template>
+                <template v-else-if="report.pdf_metrics.is_mostly_scanned"> · 以扫描图片为主，正文文字未自动核实</template>
+              </template>
+              <template v-else-if="activeDetail.wps_status === 'refreshed'">
                 域错 {{ report.wps?.field_errors?.length ?? 0 }} 处 · 空白页 {{ report.wps?.blank_pages?.length ?? 0 }} 页
               </template>
               <template v-else>
-                {{ activeDetail.wps_error_reason || '可在本地 WPS 中按 F9 更新目录' }}
+                {{ activeDetail.wps_error_reason || report.wps?.error_reason || (activeDetail.wps_status === 'skipped' ? '已跳过 WPS 刷域，目录页码需人工对照原件核对' : activeDetail.wps_status === 'failed' ? 'WPS 刷域失败且未返回原因，目录页码需人工核对原件' : 'WPS 未配置或不可用，目录页码需人工核对原件') }}
               </template>
             </div>
           </div>
@@ -551,12 +769,31 @@ onMounted(() => {
           </div>
         </div>
 
+        <!-- Unverified Items (Never Treat Unknowns as Passed) -->
+        <div v-if="unverifiedItems.length" class="fba-checklist-section">
+          <div class="fba-checklist-head">
+            <div class="fba-checklist-title">
+              <strong>未自动核实项（{{ unverifiedItems.length }}）· 需人工对照原件</strong>
+              <span class="subtle" style="font-size: 12px">以下项目未完成核验或缺少条件，不代表通过</span>
+            </div>
+          </div>
+          <div class="fba-list">
+            <div v-for="u in unverifiedItems" :key="u.key" class="fba-finding sev-info">
+              <div class="fba-finding-head">
+                <span class="badge" :class="u.tone === 'warning' ? 'badge-warning' : 'badge-info'">{{ u.state }}</span>
+                <strong class="fba-finding-title">{{ u.label }}</strong>
+              </div>
+              <div class="fba-finding-detail">{{ u.reason }}</div>
+            </div>
+          </div>
+        </div>
+
         <!-- Always-visible 8-Check Matrix -->
         <div class="fba-checklist-section">
           <div class="fba-checklist-head">
             <div class="fba-checklist-title">
-              <strong>逐项体检清单（{{ report.counts.checks_passed }} / {{ report.counts.checks_total }} 项通过）</strong>
-              <span class="subtle" style="font-size: 12px">点击任意一项可筛选下方对应明细</span>
+              <strong>逐项体检清单（{{ verifiedCleanCount }} / {{ report.counts.checks_total }} 项未报异常，仅作辅助<template v-if="unverifiedCheckCount > 0">，另有 {{ unverifiedCheckCount }} 项未核实</template>）</strong>
+              <span class="subtle" style="font-size: 12px">点击任意一项可筛选下方对应明细；未核实项需人工对照原件</span>
             </div>
             <button
               v-if="selectedCheckId"
@@ -573,17 +810,21 @@ onMounted(() => {
               :key="chk.check_id"
               type="button"
               class="fba-check-card is-clickable"
-              :class="[`st-${chk.status}`, { 'is-selected': selectedCheckId === chk.check_id }]"
+              :class="[checkCardClass(chk), { 'is-selected': selectedCheckId === chk.check_id }]"
               @click="toggleCheckFilter(chk.check_id)"
             >
               <div class="fba-check-top">
-                <Icon :name="chk.status === 'pass' ? 'check' : 'alert'" :size="15" />
+                <Icon :name="chk.status === 'pass' && !isCheckUnverified(chk) ? 'check' : 'alert'" :size="15" />
                 <strong>{{ idx + 1 }}. {{ chk.label }}</strong>
                 <span class="fba-check-badges">
-                  <span v-if="chk.status === 'pass'" class="badge badge-success">通过 OK</span>
+                  <template v-if="chk.status === 'pass'">
+                    <span v-if="isCheckUnverified(chk)" class="badge badge-warning">未核实</span>
+                    <span v-else class="badge badge-info">未检出异常</span>
+                  </template>
                   <template v-else>
                     <span v-if="chk.blocker_count > 0" class="badge badge-danger">{{ chk.blocker_count }} 阻断</span>
                     <span v-if="chk.warning_count > 0" class="badge badge-warning">{{ chk.warning_count }} 提醒</span>
+                    <span v-if="chk.blocker_count === 0 && chk.warning_count === 0" class="badge badge-warning">待核实</span>
                   </template>
                 </span>
               </div>
@@ -603,11 +844,24 @@ onMounted(() => {
           <button type="button" class="fba-tab" :class="{ active: activeTab === 'warning' }" @click="activeTab = 'warning'">
             人工提醒 ({{ warningFindings.length }})
           </button>
+          <button
+            type="button"
+            class="fba-tab fba-tab-ai"
+            :class="{ active: activeTab === 'ai_review' }"
+            data-testid="tab-ai-review"
+            @click="activeTab = 'ai_review'"
+          >
+            <Icon name="sparkles" :size="13" />
+            <span>AI 语义复核</span>
+            <span v-if="activeAiReview" class="badge" :class="activeAiReview.counts.high > 0 ? 'badge-danger' : activeAiReview.counts.total > 0 ? 'badge-warning' : 'badge-muted'">
+              {{ activeAiReview.counts.total }}
+            </span>
+          </button>
           <button type="button" class="fba-tab" :class="{ active: activeTab === 'diff' }" @click="activeTab = 'diff'">
             <Icon name="diff" :size="13" />
             <span>改稿对比（Diff）</span>
           </button>
-          <span v-if="selectedCheckId && activeTab !== 'diff'" class="fba-filter-chip">
+          <span v-if="selectedCheckId && activeTab !== 'diff' && activeTab !== 'ai_review'" class="fba-filter-chip">
             当前仅看：{{ selectedCheckLabel }}
             <button type="button" class="fba-chip-x" @click="selectedCheckId = ''">✕</button>
           </span>
@@ -615,17 +869,19 @@ onMounted(() => {
 
         <!-- Tab: Findings -->
         <div v-if="activeTab === 'all' || activeTab === 'blocker' || activeTab === 'warning'" class="fba-list">
-          <div v-if="filteredFindings.length === 0" class="fba-empty-pass">
-            <Icon name="check" :size="18" style="color: var(--success)" />
-            <span v-if="selectedCheckId && activeTab !== 'all' && selectedCheckTotalFindings > 0">
-              「{{ selectedCheckLabel }}」在「{{ activeTab === 'blocker' ? '红线阻断' : '人工提醒' }}」下无异常，另有 {{ selectedCheckTotalFindings }} 项位于其他分级。
-              <button type="button" class="btn btn-ghost btn-sm" style="margin-left: 6px" @click="activeTab = 'all'">
-                查看该项全部明细 →
-              </button>
-            </span>
-            <span v-else>
-              {{ selectedCheckId ? `「${selectedCheckLabel}」无异常（通过 OK）` : '当前分类下无任何异常项' }}
-            </span>
+          <div v-if="filteredFindings.length === 0" class="fba-finding sev-info">
+            <div class="fba-finding-detail" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <Icon name="alert" :size="16" style="color: var(--warning); flex-shrink: 0" />
+              <span v-if="selectedCheckId && activeTab !== 'all' && selectedCheckTotalFindings > 0">
+                「{{ selectedCheckLabel }}」在「{{ activeTab === 'blocker' ? '红线阻断' : '人工提醒' }}」下未检出异常项，另有 {{ selectedCheckTotalFindings }} 项位于其他分级。
+                <button type="button" class="btn btn-ghost btn-sm" style="margin-left: 6px" @click="activeTab = 'all'">
+                  查看该项全部明细 →
+                </button>
+              </span>
+              <span v-else>
+                {{ selectedCheckId ? `「${selectedCheckLabel}」未检出自动异常项（仍需人工对照原件）` : '当前分类下未检出自动异常项（仅作辅助）' }}
+              </span>
+            </div>
           </div>
           <div
             v-for="(item, idx) in filteredFindings"
@@ -645,6 +901,198 @@ onMounted(() => {
             <div v-if="item.snippet" class="fba-finding-snippet mono">{{ item.snippet }}</div>
             <div v-if="item.suggestion" class="fba-finding-suggest">
               <strong>建议处理：</strong>{{ item.suggestion }}
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: AI Semantic Deep Review -->
+        <div v-else-if="activeTab === 'ai_review'" class="fba-ai-panel">
+          <div v-if="aiReviewError" class="fba-ai-error-banner">
+            <Icon name="alert" :size="16" />
+            <span>{{ aiReviewError }}</span>
+          </div>
+
+          <div v-if="runningAiReview" class="fba-ai-loading">
+            <span class="spinner" />
+            <div>
+              <strong>正在调用 DeepSeek 执行 v{{ activeDetail.version_no }} AI 语义深度复核…</strong>
+              <div class="subtle" style="font-size: 12px; margin-top: 2px">
+                正在比对招标要求与终稿正文/表格（4 大维度单次有界调用，无自动重试，约需 15～45 秒）
+              </div>
+            </div>
+          </div>
+
+          <template v-else-if="activeAiReview">
+            <!-- AI Result Header Banner -->
+            <div class="fba-ai-result-banner" :class="`tone-${aiRiskMeta(activeAiReview.risk_level).tone}`">
+              <div class="fba-ai-result-main">
+                <div class="fba-ai-result-head">
+                  <Icon name="sparkles" :size="16" style="color: var(--brand)" />
+                  <strong>AI 语义深度复核结论（独立于确定性红线）</strong>
+                  <span class="badge" :class="`badge-${aiRiskMeta(activeAiReview.risk_level).tone}`">
+                    {{ aiRiskMeta(activeAiReview.risk_level).label }}
+                  </span>
+                  <span class="badge badge-muted">
+                    共 {{ activeAiReview.counts.total }} 条建议
+                    <template v-if="activeAiReview.counts.high > 0"> · {{ activeAiReview.counts.high }} 高风险</template>
+                  </span>
+                </div>
+                <div class="fba-ai-result-assess">
+                  <strong style="color: var(--warning)">模型辅助综述（仅供参考，不代表可交标结论，请人工对照原件）：</strong>
+                  <span>{{ activeAiReview.overall_assessment }}</span>
+                </div>
+                <div class="fba-ai-result-disclaimer">{{ activeAiReview.disclaimer }}</div>
+                <div class="mono fba-verdict-meta">
+                  复核时间：{{ formatTime(activeAiReview.reviewed_at) }}
+                  · 模型：{{ activeAiReview.model }}
+                  <template v-if="activeAiReview.duration_ms"> · 耗时 {{ (activeAiReview.duration_ms / 1000).toFixed(1) }}s</template>
+                  <template v-if="activeAiReview.billing_cny">
+                    · 估算费用 ¥{{ Number(activeAiReview.billing_cny.actual_cost_cny).toFixed(4) }}（{{ activeAiReview.billing_cny.pricing_tier === 'off_peak' ? '错峰5折' : '高峰价' }}）
+                  </template>
+                </div>
+                <div v-if="activeAiReview.pricing_redaction?.enabled" class="fba-ai-shield-row">
+                  <Icon name="shield" :size="14" style="color: var(--success)" />
+                  <span>
+                    <strong>报价防泄露保护已生效：</strong>
+                    发包前已在本地自动脱敏终稿报价 {{ activeAiReview.pricing_redaction.masked_items_count }} 处
+                    <template v-if="activeAiReview.pricing_redaction.masked_pricing_tables > 0">
+                      （含 {{ activeAiReview.pricing_redaction.masked_pricing_tables }} 张报价/汇总表）
+                    </template>
+                    ，已执行发送前脱敏检查。
+                  </span>
+                </div>
+                <div v-if="activeAiReview.coverage?.note" class="fba-ai-coverage-note">
+                  <strong>复核覆盖范围：</strong>{{ activeAiReview.coverage.note }}
+                </div>
+              </div>
+              <div v-if="canUpload" class="fba-ai-result-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="runningAiReview || activeIsMostlyScanned"
+                  @click="triggerAiReview(true)"
+                >
+                  <Icon name="refresh" :size="13" />
+                  <span>重新 AI 复核</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 4-Dimension Summary Cards (clickable filter) -->
+            <div class="fba-ai-dim-head">
+              <strong style="font-size: 13px">4 大语义复核维度（点击可按维度筛选建议）</strong>
+              <button v-if="selectedAiDim" type="button" class="btn btn-ghost btn-sm" @click="selectedAiDim = ''">
+                清除维度筛选：{{ selectedAiDimLabel }} ✕
+              </button>
+            </div>
+            <div class="fba-checks-grid">
+              <button
+                v-for="(dim, dIdx) in activeAiReview.dimensions"
+                :key="dim.dimension"
+                type="button"
+                class="fba-check-card is-clickable"
+                :class="[
+                  dim.status === 'high_risk' ? 'st-fail' : dim.status === 'warning' ? 'st-warning' : 'st-pending',
+                  { 'is-selected': selectedAiDim === dim.dimension },
+                ]"
+                @click="toggleAiDimFilter(dim.dimension)"
+              >
+                <div class="fba-check-top">
+                  <Icon :name="dim.status === 'pass' ? 'shield' : 'alert'" :size="15" />
+                  <strong>{{ dIdx + 1 }}. {{ dim.label }}</strong>
+                  <span class="fba-check-badges">
+                    <span v-if="dim.status === 'pass'" class="badge badge-muted">未检出建议（待人工）</span>
+                    <template v-else>
+                      <span v-if="dim.high_count > 0" class="badge badge-danger">{{ dim.high_count }} 高风险</span>
+                      <span v-if="dim.finding_count - dim.high_count > 0" class="badge badge-warning">
+                        {{ dim.finding_count - dim.high_count }} 建议
+                      </span>
+                    </template>
+                  </span>
+                </div>
+                <div class="fba-check-summary">{{ dim.summary }}</div>
+              </button>
+            </div>
+
+            <!-- AI Suggestions List -->
+            <div class="fba-list" style="margin-top: 10px">
+              <div v-if="filteredAiFindings.length === 0" class="fba-finding sev-info">
+                <div class="fba-finding-detail" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                  <Icon name="alert" :size="16" style="color: var(--warning); flex-shrink: 0" />
+                  <span>{{ selectedAiDim ? `「${selectedAiDimLabel}」维度未检出自动语义建议（AI 仅作辅助，仍需人工对照原件）` : 'AI 语义深度复核未检出自动语义建议（AI 仅作辅助，仍需人工对照原件）' }}</span>
+                </div>
+              </div>
+              <div
+                v-for="item in filteredAiFindings"
+                :key="item.finding_id"
+                class="fba-finding"
+                :class="item.severity === 'high' ? 'sev-blocker' : item.severity === 'medium' ? 'sev-warning' : 'sev-info'"
+              >
+                <div class="fba-finding-head">
+                  <span
+                    class="badge"
+                    :class="item.severity === 'high' ? 'badge-danger' : item.severity === 'medium' ? 'badge-warning' : 'badge-info'"
+                  >
+                    AI · {{ aiSeverityLabel(item.severity) }}
+                  </span>
+                  <span class="badge badge-muted">{{ item.dimension_label }}</span>
+                  <strong class="fba-finding-title">{{ item.title }}</strong>
+                  <span class="mono subtle fba-finding-loc">{{ item.location }}</span>
+                </div>
+                <div class="fba-finding-detail">{{ item.analysis }}</div>
+                <div v-if="item.evidence_quote" class="fba-finding-snippet mono">
+                  终稿原文：{{ item.evidence_quote }}
+                </div>
+                <div v-if="item.tender_reference" class="fba-finding-snippet fba-tender-ref mono">
+                  招标依据：{{ item.tender_reference }}
+                </div>
+                <div v-if="item.suggestion" class="fba-finding-suggest">
+                  <strong>修改建议：</strong>{{ item.suggestion }}
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- Not yet run: On-Demand Launch Card -->
+          <div v-else class="fba-ai-drawer">
+            <div class="fba-ai-drawer-head">
+              <div class="fba-ai-drawer-title">
+                <Icon name="sparkles" :size="15" style="color: var(--brand)" />
+                <strong>对 v{{ activeDetail.version_no }} 发起 AI 语义深度复核（按需单次调用）</strong>
+                <span class="badge badge-info">DeepSeek 官方直连 · 预计单次约 ¥0.03～0.08</span>
+              </div>
+              <button
+                v-if="canUpload"
+                type="button"
+                class="btn btn-primary btn-sm"
+                data-testid="trigger-ai-review-btn"
+                :disabled="runningAiReview || activeIsMostlyScanned"
+                @click="triggerAiReview(false)"
+              >
+                <Icon name="sparkles" :size="14" />
+                <span>{{ activeDetail.blocker_count > 0 ? '仍要立即发起 AI 复核' : '立即开始 AI 语义深度复核' }}</span>
+              </button>
+            </div>
+            <div class="fba-ai-drawer-sub">
+              用于捕捉纯规则查不出来的深层语义漏洞，仅在手动点击后发起单次调用（零自动重试、不随上传自动扣费）；输出单列为「AI 复核建议」供经办拍板，不替代 8 项确定性红线及人工原件核对。
+            </div>
+            <div class="fba-ai-shield-row">
+              <Icon name="shield" :size="14" style="color: var(--success)" />
+              <span>
+                <strong>强制报价脱敏防泄露：</strong>发送前在本地对识别出的报价、分项价格和下浮率做脱敏检查，请人工确认文件符合外发要求。
+              </span>
+            </div>
+            <div v-if="activeIsMostlyScanned" class="fba-ai-warn-box">
+              当前 PDF 为纯扫描图片版，无法提取可核查文字，暂不可执行 AI 语义复核；请上传文字版 PDF 或 Word（.docx）后重试。
+            </div>
+            <div v-else-if="activeDetail.blocker_count > 0" class="fba-ai-warn-box">
+              提示：当前 v{{ activeDetail.version_no }} 尚有 <strong>{{ activeDetail.blocker_count }}</strong> 项确定性红线阻断未清零，建议优先清完红线后再触发 AI 复核以避免重复花钱（也可直接点击右上按钮提前摸底）。
+            </div>
+            <div class="fba-ai-grid">
+              <div v-for="item in AI_REVIEW_ROADMAP" :key="item.title" class="fba-ai-item">
+                <div class="fba-ai-item-title">{{ item.title }}</div>
+                <div class="fba-ai-item-desc">{{ item.desc }}</div>
+              </div>
             </div>
           </div>
         </div>
@@ -690,8 +1138,8 @@ onMounted(() => {
       <div v-else class="fba-checklist-section">
         <div class="fba-checklist-head">
           <div class="fba-checklist-title">
-            <strong>上传终稿后将自动执行以下 8 项确定性体检</strong>
-            <span class="subtle" style="font-size: 12px">{{ canUpload ? '上传 .docx 后逐项展示「通过 OK / 阻断 / 提醒」' : '该项目暂未上传终稿体检记录' }}</span>
+            <strong>上传终稿后将自动执行以下 8 项体检（仅作人工辅助）</strong>
+            <span class="subtle" style="font-size: 12px">{{ canUpload ? '上传 .docx 或 .pdf 后逐项展示「未检出异常 / 未核实 / 阻断 / 提醒」，需人工对照原件确认' : '该项目暂未上传终稿体检记录' }}</span>
           </div>
         </div>
         <div class="fba-checks-grid">
@@ -1204,6 +1652,120 @@ onMounted(() => {
   font-size: 10.5px;
   font-weight: 600;
   line-height: 1.5;
+}
+.fba-soon-tag.is-done {
+  background: var(--success);
+}
+.fba-ai-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.fba-ai-loading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--ink-primary);
+}
+.fba-ai-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.fba-ai-warn-box {
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.fba-ai-result-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+.fba-ai-result-banner.tone-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+.fba-ai-result-banner.tone-warning {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+}
+.fba-ai-result-banner.tone-success {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+}
+.fba-ai-result-main {
+  flex: 1;
+  min-width: 260px;
+}
+.fba-ai-result-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+.fba-ai-result-assess {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--ink-primary);
+  line-height: 1.55;
+}
+.fba-ai-result-disclaimer {
+  margin-top: 5px;
+  font-size: 11.8px;
+  color: var(--ink-secondary);
+}
+.fba-ai-coverage-note {
+  margin-top: 6px;
+  font-size: 11.8px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+.fba-ai-shield-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--success-border);
+  background: var(--success-soft);
+  color: var(--ink-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.fba-ai-dim-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fba-tender-ref {
+  background: var(--info-soft);
+  border-color: var(--info-border);
 }
 .fba-ai-drawer {
   border: 1px dashed var(--brand-border);

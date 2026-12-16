@@ -46,7 +46,9 @@ CommandKey = Annotated[
 ]
 _MAX_REQUEST_SIZE = 16 * 1024
 _MAX_FIXTURE_SIZE = 1024 * 1024
-_UPLOAD_PATH = re.compile(r"/(?:projects/[^/]+/(?:inputs|final-audits)|company/materials(?:/[^/]+/versions)?)$")
+_UPLOAD_PATH = re.compile(
+    r"/(?:projects/[^/]+/(?:inputs|final-audits)|company/materials(?:/[^/]+/versions)?|standalone-audits/cases(?:/[^/]+/versions)?|tender-unpack|delivery-tools/(?:dual-compare|wps-deliver|compress))$"
+)
 _DELIVERY_NAMES = {
     "bid_docx": "投标文件.docx",
     "issues_docx": "待补清单.docx",
@@ -104,6 +106,7 @@ class StartRun(RequestBody):
     backend: Literal["offline", "deepseek"] | None = None
     project_decisions: ProjectDecisions | None = None
     apply_project_confirmation: bool = True
+    allow_protected_pricing_detail: bool = False
     fixture_id: OpaqueID | None = None
     tender_input_id: OpaqueID | None = None
     tender_attachment_input_ids: list[OpaqueID] = Field(
@@ -309,7 +312,7 @@ class _BoundedRequestBody:
         if scope["method"] == "POST":
             if (scope["path"] in {"/company/assistant/intake/sessions", "/company/assistant/export/inspect-template"}
                     or re.fullmatch(r"/company/assistant/chat/threads/[^/]+/messages", scope["path"])):
-                limit = 121 * 1024 * 1024
+                limit = 512 * 1024 * 1024
             elif re.fullmatch(r"/company/assistant/(?:intake/sessions/[^/]+/commit|chat/threads/[^/]+/actions)", scope["path"]):
                 limit = 2 * 1024 * 1024
 
@@ -471,11 +474,25 @@ def create_app(
             raise NotFound()
         return row
 
+    def _record_auth_event(action: str, *, actor_id: str | None = None, provenance: dict | None = None,
+                           touch_login_ip: str | None = None) -> None:
+        if not hasattr(db, "record_auth_event"):
+            return
+        try:
+            db.record_auth_event(action, actor_id=actor_id, provenance=provenance, touch_login_ip=touch_login_ip)
+        except Exception:
+            pass
+
     @app.post("/auth/login")
     def login(request: Request, body: Login, response: Response):
         peer = request.client.host if request.client is not None else ""
+        user_agent = (request.headers.get("user-agent") or "")[:160]
         with login_gate.attempt(peer) as permitted:
             if not permitted:
+                _record_auth_event(
+                    "auth.login_rate_limited",
+                    provenance={"username": body.username[:64], "ip": peer[:64], "user_agent": user_agent},
+                )
                 raise HTTPException(429)
             try:
                 username = canonical_username(body.username)
@@ -483,20 +500,60 @@ def create_app(
                 username = None
             user = db.find_user(username) if username is not None else None
             password_hash = user["password_hash"] if user is not None and user["active"] else None
-            if not verifier.verify(body.password.get_secret_value(), password_hash):
+            raw_password = body.password.get_secret_value()
+            if not verifier.verify(raw_password, password_hash):
+                reason = "account_disabled" if (user is not None and not user["active"]) else "invalid_credentials"
+                _record_auth_event(
+                    "auth.login_failed",
+                    actor_id=user["user_id"] if user is not None else None,
+                    provenance={
+                        "username": username or body.username[:64],
+                        "ip": peer[:64],
+                        "reason": reason,
+                        "user_agent": user_agent,
+                    },
+                )
                 raise HTTPException(401, "invalid_credentials")
+            if verifier.needs_rehash(password_hash) and hasattr(db, "upgrade_user_password_hash"):
+                try:
+                    db.upgrade_user_password_hash(user["user_id"], verifier.upgrade_hash(raw_password))
+                except Exception:
+                    pass
+        _record_auth_event(
+            "auth.login_succeeded",
+            actor_id=user["user_id"],
+            provenance={
+                "username": user["username"],
+                "role": user["role"],
+                "ip": peer[:64],
+                "user_agent": user_agent,
+            },
+            touch_login_ip=peer,
+        )
         response.set_cookie(
             cookie_name, signer.issue(UUID(str(user["user_id"]))), max_age=SESSION_DURATION, path="/",
             secure=secure_cookies, httponly=True, samesite="strict",
         )
-        return _public_fields(user, "user_id", "username", "role")
+        return _public_fields(user, "user_id", "username", "role", "display_name")
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz():
+        return {"status": "ok"}
 
     @app.get("/auth/me")
     def me(actor: dict = Depends(current_user)):
-        return _public_fields(actor, "user_id", "username", "role")
+        return _public_fields(actor, "user_id", "username", "role", "display_name")
 
     @app.post("/auth/logout", status_code=204)
-    def logout():
+    def logout(request: Request):
+        actor = active_session_user(request)
+        if actor is not None:
+            peer = request.client.host if request.client is not None else ""
+            _record_auth_event(
+                "auth.logout",
+                actor_id=actor["user_id"],
+                provenance={"username": actor["username"], "ip": peer[:64]},
+            )
         response = Response(status_code=204)
         response.delete_cookie(cookie_name, path="/", secure=secure_cookies, httponly=True, samesite="strict")
         return response
@@ -594,7 +651,8 @@ def create_app(
                 staged = engine.stage_new(initial, pause_before_writing=body.pause_before_writing,
                                           model_response_origin=origin,
                                           tender_embedded_max_bytes=library.max_upload_bytes if body.tender_embedded_files else None,
-                                          pipeline=body.pipeline, backend=body.backend, tender_ocr_recovery=recovery)
+                                          pipeline=body.pipeline, backend=body.backend, tender_ocr_recovery=recovery,
+                                          allow_protected_pricing_detail=body.allow_protected_pricing_detail)
                 return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
 
             return _run_result(request, db.create_run(
@@ -858,14 +916,22 @@ def create_app(
             return FileResponse(engine.store.verify_path(row), media_type="application/octet-stream", headers=headers)
         return Response(engine.store.read_bytes(row), media_type="application/octet-stream", headers=headers)
 
+    from .admin_api import install_admin_routes
+    from .delivery_tools_api import install_delivery_tools_routes
     from .final_bid_audit_api import install_final_bid_audit_routes
     from .project_confirmations import install_project_confirmation_routes
+    from .standalone_bid_audit_api import install_standalone_bid_audit_routes
+    from .tender_unpack_api import install_tender_unpack_routes
 
+    install_admin_routes(app, db, administrator, observer=observer)
     install_library_routes(app, library, current_user)
     install_chat_routes(app, library, current_user)
     install_notification_routes(app, db, current_user)
     install_project_confirmation_routes(app, db, library, current_user, owned_project)
     install_final_bid_audit_routes(app, db, library, current_user)
+    install_standalone_bid_audit_routes(app, db, library, current_user)
+    install_tender_unpack_routes(app, db, library, current_user)
+    install_delivery_tools_routes(app, db, library, current_user)
     register_pre_writing(app, db, engine, library, current_user, owned_project)
     install_web_routes(app, web_dist=web_dist)
     return app

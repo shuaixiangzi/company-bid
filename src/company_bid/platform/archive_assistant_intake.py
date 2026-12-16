@@ -699,8 +699,12 @@ def _model_payload(pages, reads, existing_rows, instruction):
     # Preserve room for the JSON Schema and provider framing inside the 100k input cap.
     base_size = len(json.dumps(payload, ensure_ascii=False))
     text_per_page = min(2000, max(0, (60_000 - base_size) // len(pages)))
+    from .intranet_paddle_ocr import redact_sensitive_text_for_llm
+
     for page_input in page_inputs:
-        page_input["text"] = reads[page_input["page_id"]]["text"][:text_per_page]
+        raw_page_text = reads[page_input["page_id"]]["text"]
+        redacted_text, _ = redact_sensitive_text_for_llm(raw_page_text)
+        page_input["text"] = redacted_text[:text_per_page]
     existing = list(target_groups(existing_rows).values())
     payload["existing_groups_total"] = len(existing)
     hints = _compact(" | ".join(f"{page['relative_path']} {page['text'][:200]}" for page in page_inputs))

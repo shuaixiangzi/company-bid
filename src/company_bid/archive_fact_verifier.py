@@ -25,8 +25,12 @@ _EN_MONTHS = {
     "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
     "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
 }
+_CN_MONEY_CHARS = "零〇一壹二贰两三叁四肆五伍六陆七柒八捌九玖十拾百佰千仟万亿"
+_CN_MONEY_WRAP_RE = re.compile(
+    rf"(?<=[{_CN_MONEY_CHARS}元圆角分])\s+(?=[{_CN_MONEY_CHARS}元圆角分整])"
+)
 _CN_MONEY_RE = re.compile(
-    r"([零〇一壹二贰两三叁四肆五伍六陆七柒八捌九玖十拾百佰千仟万亿]{2,25})[元圆]"
+    rf"([{_CN_MONEY_CHARS}]{{2,32}})[元圆]"
     r"(?:([零一壹二贰三叁四肆五伍六陆七柒八捌九玖])角)?"
     r"(?:([零一壹二贰三叁四肆五伍六陆七柒八捌九玖])分)?"
 )
@@ -92,9 +96,13 @@ def _parse_cn_int_section(section: str) -> int:
 
 def parse_chinese_money_yuan(text: str) -> list[Decimal]:
     """Parse Chinese financial uppercase/lowercase currency expressions into yuan."""
+    stitched = _CN_MONEY_WRAP_RE.sub("", text or "")
     results: list[Decimal] = []
-    for match in _CN_MONEY_RE.finditer(text or ""):
+    for match in _CN_MONEY_RE.finditer(stitched):
         body, jiao, fen = match.group(1), match.group(2), match.group(3)
+        # Skip truncated line-wrap tail fragments starting with a large unit like `千零肆拾伍元`
+        if body[0] in {"百", "佰", "千", "仟", "万", "亿"}:
+            continue
         yi_parts = body.split("亿")
         if len(yi_parts) > 2:
             continue

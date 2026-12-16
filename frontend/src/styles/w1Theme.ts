@@ -123,5 +123,17 @@ export const w1Theme = {
       itemSelectedBg: '#fffdf9',
       itemSelectedColor: '#241b14',
     },
+    Checkbox: {
+      colorBorder: '#b5a594',
+    },
+    Radio: {
+      colorBorder: '#b5a594',
+    },
+    Select: {
+      colorBorder: '#d3c7b6',
+    },
+    DatePicker: {
+      colorBorder: '#d3c7b6',
+    },
   },
 };

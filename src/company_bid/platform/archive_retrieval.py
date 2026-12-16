@@ -35,6 +35,7 @@ from ..dashscope_retrieval import (
     retrieval_provider_mode,
 )
 from ..embeddings import EmbeddingBackend, get_embedding_backend
+from ..personnel_roles import parse_required_role, role_matches_requirement
 from .archive_entities import (
     FLAG_ACCEPTANCE,
     FLAG_AWARD_NOTICE,
@@ -83,6 +84,49 @@ _FLAG_LABELS_ZH = {
 _TITLE_ORDER = {"初级": 1, "助理": 1, "中级": 2, "副高": 3, "高级": 3, "正高": 4}
 _CP_ORDER = {"CP1": 1, "CPL1": 1, "CP2": 2, "CPL2": 2, "CP3": 3, "CPL3": 3, "CP4": 4, "CPL4": 4}
 _CODE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-_/\.]{3,63}$")
+_OWNER_SPLIT_RE = re.compile(r"[\s,，、;；/|]+|(?<=[\u4e00-\u9fff])或(?=[\u4e00-\u9fff])")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._/-]*")
+_GENERIC_DOMAIN_TERMS = frozenset({
+    "施工", "工程", "项目", "合同", "服务", "采购", "供货", "材料", "设备", "系统",
+    "技术", "建设", "管理", "改造", "治理", "维护", "检测", "评价", "评估", "咨询",
+    "设计", "安装", "调试", "公司", "有限", "责任", "集团", "分公", "综合", "专业",
+    "方案", "标准", "要求", "业绩", "类似", "同类", "年度", "产品", "购销", "万元",
+    "单位", "工作", "内容", "主要", "相关", "配套", "附属", "配件", "现场", "运行",
+    "安全", "质量", "检验", "测试", "保护", "防护", "整改", "隐患", "承包", "总承",
+    "分包", "投标", "响应", "招标", "供应", "甲方", "乙方", "业主",
+})
+LOCAL_SEMANTIC_CONFIDENCE_FLOOR = 0.50
+
+
+def _parse_owner_terms(owner: str | None) -> list[str]:
+    raw = _norm(owner).casefold()
+    if not raw:
+        return []
+    return [tok.strip() for tok in _OWNER_SPLIT_RE.split(raw) if len(tok.strip()) >= 2]
+
+
+def _domain_lexical_hits(query: str, text: str) -> int:
+    q_norm = _norm(query).casefold()
+    compact = re.sub(r"\s+", "", _norm(text).casefold())
+    if not q_norm or not compact:
+        return 0
+    hits = 0
+    for tok in set(_ASCII_TOKEN_RE.findall(q_norm)):
+        if len(tok) >= 2 and tok in compact:
+            hits += 1
+    seen_bi: set[str] = set()
+    for seg in _CJK_RE.findall(q_norm):
+        if len(seg) < 2:
+            continue
+        for i in range(len(seg) - 1):
+            bi = seg[i:i + 2]
+            if bi in seen_bi or bi in _GENERIC_DOMAIN_TERMS:
+                continue
+            seen_bi.add(bi)
+            if bi in compact:
+                hits += 1
+    return hits
 
 
 def _norm(value: object) -> str:
@@ -133,15 +177,17 @@ def build_entity_main_text(entity: dict) -> str:
 
 def build_sub_item_text(entity: dict, sub_item: dict) -> str:
     """Build focused short embedding passage for one comprehensive-contract sub-item."""
+    from .protected_pricing import sanitize_sub_item_summary
+
     parts: list[str] = []
     if disc := _norm(sub_item.get("discipline_tag")):
         parts.append(f"专业：{disc}")
-    summary = _norm(sub_item.get("title_or_summary"))
+    summary = sanitize_sub_item_summary(_norm(sub_item.get("title_or_summary")))
     if summary:
         parts.append(summary)
     params = sub_item.get("key_params") or {}
     if isinstance(params, dict) and params:
-        p_txt = " ".join(f"{k}:{v}" for k, v in list(params.items())[:8])
+        p_txt = " ".join(f"{k}:{v}" for k, v in list(params.items())[:8] if "price" not in str(k).lower() and "单价" not in str(k))
         if p_txt:
             parts.append(p_txt)
     if client := _norm(entity.get("client_name")):
@@ -324,6 +370,7 @@ def build_active_filter_chips(
 def _evaluate_three_state(
     ent: dict,
     *,
+    owner_terms: Sequence[str] = (),
     year_from: int | None,
     year_to: int | None,
     amount_min: float | None,
@@ -339,6 +386,16 @@ def _evaluate_three_state(
     amt = float(ent["amount_wan"]) if ent.get("amount_wan") is not None else None
     mask = int(ent.get("evidence_flags_mask") or 0)
     sf = ent.get("structured_facts") or {}
+
+    if owner_terms:
+        cname = _norm(ent.get("client_name") or sf.get("client_name")).casefold()
+        etitle = _norm(ent.get("title")).casefold()
+        if any(tok in cname or tok in etitle for tok in owner_terms):
+            pass
+        elif not cname:
+            unverified.append(f"业主单位待核（要求匹配：{'/'.join(owner_terms)}）")
+        else:
+            return "excluded", []
 
     if year_from is not None:
         if yr is None:
@@ -411,6 +468,10 @@ def search_archive_entities(
     connection,
     *,
     query: str = "",
+    owner: str | None = None,
+    person_name: str | None = None,
+    person_role: str | None = None,
+    include_unassigned_candidates: bool = True,
     revision: int | None = None,
     category: str | None = None,
     categories: Sequence[str] | None = None,
@@ -444,6 +505,8 @@ def search_archive_entities(
     """Execute the 4-stage precision retrieval pipeline over archive_entities + multi-vectors."""
     t_start = time.perf_counter()
     q = _norm(query)
+    owner_terms = _parse_owner_terms(owner)
+    target_person = _norm(person_name)
     limit = max(1, min(100, int(limit)))
     req_flag_set = set(require_flags or ())
     mode = (provider_mode or retrieval_provider_mode()).lower()
@@ -455,6 +518,11 @@ def search_archive_entities(
         include_resigned=include_resigned, min_title=min_title, min_cp_level=min_cp_level,
         require_flags=sorted(req_flag_set), filter_mode=filter_mode,
     )
+    if owner_terms:
+        active_filters.append({"key": "owner", "label": f"业主：{' / '.join(owner_terms)}"})
+    if target_person:
+        role_lbl = _norm(person_role) or "任意参与岗位"
+        active_filters.append({"key": "person", "label": f"人员：{target_person}（{role_lbl}）"})
 
     # ---- L1: SQL Hard Filter (fast B-tree / GIN pre-filter preserving unknown values in prefer_confirmed) ----
     where: list[str] = []
@@ -505,6 +573,15 @@ def search_archive_entities(
     if amount_max is not None:
         where.append("amount_wan <= %s" if filter_mode == "strict" else "(amount_wan IS NULL OR amount_wan <= %s)")
         params.append(Decimal(str(amount_max)))
+    if owner_terms:
+        owner_ors: list[str] = []
+        for tok in owner_terms:
+            esc_o = tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_o = f"%{esc_o}%"
+            owner_ors.append("client_name ILIKE %s ESCAPE '\\' OR title ILIKE %s ESCAPE '\\'")
+            params.extend([like_o, like_o])
+        owner_clause = "(" + " OR ".join(owner_ors) + ")"
+        where.append(owner_clause if filter_mode == "strict" else f"(client_name IS NULL OR {owner_clause})")
 
     where_sql = " AND ".join(where)
     base_cols = """entity_id, group_key, category, sub_type, title, status, verification_status,
@@ -527,7 +604,7 @@ def search_archive_entities(
             (*params, max(limit * 4, 200)),
         ).fetchall()
         return _finalize_results(
-            rows, query=q, active_filters=active_filters,
+            rows, query=q, owner_terms=owner_terms, active_filters=active_filters,
             year_from=year_from, year_to=year_to, amount_min=amount_min, amount_max=amount_max,
             min_title=min_title, min_cp_level=min_cp_level, req_flag_set=req_flag_set,
             filter_mode=filter_mode, limit=limit,
@@ -538,6 +615,10 @@ def search_archive_entities(
             catalog_revision=current_catalog_revision(connection) if revision is None else int(revision),
             scope_total=scope_total,
             rerank_threshold=rerank_threshold,
+            connection=connection,
+            person_name=target_person,
+            person_role=_norm(person_role),
+            include_unassigned_candidates=include_unassigned_candidates,
         )
 
     # ---- L2: Exact Pass-Through (contract_code, cert_no, person_name, exact owner/title) ----
@@ -608,6 +689,25 @@ def search_archive_entities(
                 if eid not in lexical_order:
                     lexical_order.append(eid)
 
+    # When filtering performances by person_name, also ensure all L1-eligible contracts linked to
+    # that person enter the candidate pool so they aren't missed by top-K truncation.
+    if target_person and (category in (None, "performance_contract")):
+        bound_rows = connection.execute(
+            f"""SELECT {base_cols} FROM archive_entities
+                 WHERE {where_sql}
+                   AND entity_id IN (
+                       SELECT contract_entity_id FROM contract_personnel_roles
+                        WHERE person_name = %s AND binding_status <> 'external_ignored'
+                   )
+                 LIMIT 60""",
+            (*params, target_person),
+        ).fetchall()
+        for r in bound_rows:
+            eid = r["entity_id"]
+            candidates_by_eid.setdefault(eid, dict(r))
+            if eid not in lexical_order:
+                lexical_order.append(eid)
+
     # Also pg_trgm similarity recall when exact ILIKE returned fewer than lexical_top_k
     if len(lexical_order) < lexical_top_k and len(q) >= 3 and not _CODE_PATTERN.match(q):
         try:
@@ -635,7 +735,7 @@ def search_archive_entities(
     used_dashscope = False
 
     # Pre-compute allowed entity set only if strict L1 filters narrow scope; otherwise search full matrix & filter after!
-    has_l1_filter = bool(cat_list) or any(x is not None for x in (sub_type, year_from, year_to, amount_min, amount_max, discipline_tag, employment_status, dispatch_status)) or revision is not None
+    has_l1_filter = bool(cat_list) or bool(owner_terms) or any(x is not None for x in (sub_type, year_from, year_to, amount_min, amount_max, discipline_tag, employment_status, dispatch_status)) or revision is not None
     allowed_ids: set[str] | None = None
     if has_l1_filter:
         allowed_rows = connection.execute(
@@ -758,6 +858,23 @@ def search_archive_entities(
         return (-is_exact, -owner_match, -(sem + lex_boost), eid)
 
     ordered_rows = [candidates_by_eid[eid] for eid in sorted(union_order, key=_sort_key)]
+    if not rerank_scores and not exact_ids and ordered_rows and q:
+        top_dom = max(
+            (
+                _domain_lexical_hits(
+                    q,
+                    f"{r.get('title') or ''} {r.get('client_name') or ''} {r.get('summary_text') or ''} "
+                    f"{(maxsim_by_eid[r['entity_id']].snippet if r['entity_id'] in maxsim_by_eid else '')}",
+                )
+                for r in ordered_rows[:8]
+            ),
+            default=0,
+        )
+        top_sem = max((maxsim_by_eid[eid].score for eid in union_order if eid in maxsim_by_eid), default=0.0)
+        if top_dom == 0 and top_sem < LOCAL_SEMANTIC_CONFIDENCE_FLOOR:
+            low_confidence = True
+            low_confidence_hint = "库内未检索到与本查询专业高度匹配的业绩/档案（仅存在弱语义参考候选，请核对关键词或确认为本公司缺项，禁止强行凑数）。"
+
     # Attach sub_lex_hits where maxsim didn't already carry a sub-item hit
     for eid, sh in sub_lex_hits.items():
         if eid not in maxsim_by_eid or maxsim_by_eid[eid].granularity != "contract_sub_item":
@@ -771,7 +888,7 @@ def search_archive_entities(
             )
 
     return _finalize_results(
-        ordered_rows, query=q, active_filters=active_filters,
+        ordered_rows, query=q, owner_terms=owner_terms, active_filters=active_filters,
         year_from=year_from, year_to=year_to, amount_min=amount_min, amount_max=amount_max,
         min_title=min_title, min_cp_level=min_cp_level, req_flag_set=req_flag_set,
         filter_mode=filter_mode, limit=limit,
@@ -782,13 +899,82 @@ def search_archive_entities(
         catalog_revision=current_catalog_revision(connection) if revision is None else int(revision),
         scope_total=scope_total,
         rerank_threshold=rerank_threshold,
+        connection=connection,
+        person_name=target_person,
+        person_role=_norm(person_role),
+        include_unassigned_candidates=include_unassigned_candidates,
     )
+
+
+def _evaluate_personal_role_tier(
+    roles: Sequence[dict],
+    *,
+    target_person: str,
+    person_role: str,
+    include_unassigned_candidates: bool,
+    filter_mode: str,
+) -> tuple[str | None, list[str], dict | None, str | None]:
+    """Return `(personal_tier | 'excluded', extra_unverified, matched_role, todo_hint)`."""
+    active_roles = [r for r in roles if r.get("binding_status") != "external_ignored"]
+    matched = [
+        r for r in active_roles
+        if _norm(r.get("person_name")).casefold() == target_person.casefold()
+        and role_matches_requirement(r.get("role_category"), r.get("role_name"), person_role)
+    ]
+    if matched:
+        attested = [r for r in matched if r.get("evidence_source") == "document_attested"]
+        chosen = attested[0] if attested else matched[0]
+        if attested:
+            bstatus = chosen.get("binding_status")
+            if bstatus in {"ambiguous", "unlinked"}:
+                if filter_mode == "strict":
+                    return "excluded", [], None, None
+                return (
+                    "attested_personal",
+                    ["人员绑定待消歧（重名或尚未关联员工档案）"],
+                    chosen,
+                    "原件载明该姓名，但档案库内存在重名或尚未关联具体员工档案，请在档案中心确认具体绑定人员。",
+                )
+            return "attested_personal", [], chosen, None
+        if filter_mode == "strict":
+            return "excluded", [], None, None
+        return (
+            "claimed_needs_proof",
+            ["个人业绩原件证明待补（内部人工认领）"],
+            chosen,
+            (
+                f"系统内已人工认领为「{target_person}（{chosen['role_name']}）」业绩，"
+                "但合同原件未载明该人员姓名；若招标要求原件体现姓名，须补充业主盖章业绩证明或任命文件。"
+            ),
+        )
+
+    req_cat, _ = parse_required_role(person_role)
+    if req_cat in {"project_manager", "technical_lead"}:
+        has_other_in_role = any(
+            role_matches_requirement(r.get("role_category"), r.get("role_name"), person_role)
+            for r in active_roles
+        )
+    else:
+        has_other_in_role = bool(active_roles)
+
+    if not has_other_in_role and include_unassigned_candidates and filter_mode != "strict":
+        return (
+            "unassigned_potential",
+            ["原件未登记相关人员（待认领确认）"],
+            None,
+            (
+                f"该合同原件未登记相关实施人员，暂不可直接作为「{target_person}」已证实个人业绩；"
+                "如确由其承担且可补开业主盖章证明，请先在档案库认领绑定后再引用。"
+            ),
+        )
+    return "excluded", [], None, None
 
 
 def _finalize_results(
     rows: list[dict],
     *,
     query: str,
+    owner_terms: Sequence[str] = (),
     active_filters: list[dict[str, str]],
     year_from: int | None,
     year_to: int | None,
@@ -810,14 +996,88 @@ def _finalize_results(
     catalog_revision: int,
     scope_total: int | None = None,
     rerank_threshold: float = DEFAULT_RERANK_LOW_CONFIDENCE_THRESHOLD,
+    connection=None,
+    person_name: str = "",
+    person_role: str = "",
+    include_unassigned_candidates: bool = True,
+    roles_by_contract: dict[str, list[dict]] | None = None,
 ) -> dict:
+    target_person = _norm(person_name)
+    contract_roles_map: dict[str, list[dict]] = dict(roles_by_contract or {})
+    if target_person and not contract_roles_map and connection is not None:
+        perf_eids = [r["entity_id"] for r in rows if r.get("category") == "performance_contract"]
+        if perf_eids:
+            cpr_rows = connection.execute(
+                """SELECT role_id, contract_entity_id, person_entity_id, person_name,
+                          role_category, role_name, binding_status, evidence_source, source_pages
+                     FROM contract_personnel_roles
+                    WHERE contract_entity_id = ANY(%s)
+                      AND binding_status <> 'external_ignored'""",
+                (perf_eids,),
+            ).fetchall()
+            for cr in cpr_rows:
+                contract_roles_map.setdefault(cr["contract_entity_id"], []).append({
+                    "role_id": cr["role_id"],
+                    "person_entity_id": cr["person_entity_id"],
+                    "person_name": cr["person_name"],
+                    "role_category": cr.get("role_category") or "project_manager",
+                    "role_name": cr["role_name"],
+                    "binding_status": cr.get("binding_status") or ("confirmed" if cr["person_entity_id"] else "unlinked"),
+                    "evidence_source": cr.get("evidence_source") or "document_attested",
+                    "source_pages": [int(p) for p in (cr.get("source_pages") or ())],
+                })
+
+    # Live-hydrate personnel related contracts from contract_personnel_roles
+    pers_pm_map: dict[str, set[str]] = {}
+    pers_rel_map: dict[str, list[dict]] = {}
+    if connection is not None:
+        pers_rows = [r for r in rows if r.get("category") == "personnel_social_security"]
+        if pers_rows:
+            p_eids = [r["entity_id"] for r in pers_rows]
+            p_names = [r["person_name"] for r in pers_rows if r.get("person_name")]
+            name_to_eids: dict[str, list[str]] = {}
+            for pr in pers_rows:
+                if pr.get("person_name"):
+                    name_to_eids.setdefault(pr["person_name"], []).append(pr["entity_id"])
+            rel_rows = connection.execute(
+                """SELECT r.contract_entity_id, r.person_entity_id, r.person_name,
+                          r.role_category, r.role_name, r.binding_status, r.evidence_source,
+                          e.title AS contract_title, e.sign_year, e.amount_wan
+                     FROM contract_personnel_roles r
+                     JOIN archive_entities e
+                       ON e.entity_id = r.contract_entity_id
+                      AND e.to_rev IS NULL
+                      AND e.category = 'performance_contract'
+                    WHERE r.binding_status <> 'external_ignored'
+                      AND (r.person_entity_id = ANY(%s) OR (r.person_entity_id IS NULL AND r.person_name = ANY(%s)))""",
+                (p_eids, p_names),
+            ).fetchall()
+            for rr in rel_rows:
+                targets = [rr["person_entity_id"]] if rr["person_entity_id"] else name_to_eids.get(rr["person_name"], [])
+                rcat = rr.get("role_category") or "project_manager"
+                for teid in targets:
+                    if rcat == "project_manager":
+                        pers_pm_map.setdefault(teid, set()).add(rr["contract_entity_id"])
+                    pers_rel_map.setdefault(teid, []).append({
+                        "group_id": rr["contract_entity_id"],
+                        "title": rr["contract_title"],
+                        "role_category": rcat,
+                        "role_name": rr["role_name"],
+                        "evidence_source": rr.get("evidence_source") or "document_attested",
+                        "binding_status": rr.get("binding_status") or "confirmed",
+                        "sign_year": rr["sign_year"],
+                        "amount_wan": float(rr["amount_wan"]) if rr.get("amount_wan") is not None else None,
+                    })
+
     confirmed: list[dict] = []
     needs_ver: list[dict] = []
     excluded = 0
+    personal_counts = {"attested_personal": 0, "claimed_needs_proof": 0, "unassigned_potential": 0}
 
     for ent in rows:
         tier, unverified = _evaluate_three_state(
             ent,
+            owner_terms=owner_terms,
             year_from=year_from, year_to=year_to, amount_min=amount_min, amount_max=amount_max,
             min_title=min_title, min_cp_level=min_cp_level, require_flags=req_flag_set,
             filter_mode=filter_mode,
@@ -826,6 +1086,36 @@ def _finalize_results(
             excluded += 1
             continue
         eid = ent["entity_id"]
+        personal_tier = None
+        matched_role = None
+        todo_hint = None
+        if target_person and ent.get("category") == "performance_contract":
+            p_roles = list(contract_roles_map.get(eid) or ())
+            if not p_roles:
+                sf_pm = _norm((ent.get("structured_facts") or {}).get("project_manager_name"))
+                if sf_pm:
+                    p_roles = [{
+                        "person_name": sf_pm,
+                        "role_category": "project_manager",
+                        "role_name": "项目经理",
+                        "binding_status": "unlinked",
+                        "evidence_source": "document_attested",
+                        "source_pages": [],
+                    }]
+            personal_tier, p_unv, matched_role, todo_hint = _evaluate_personal_role_tier(
+                p_roles,
+                target_person=target_person,
+                person_role=person_role,
+                include_unassigned_candidates=include_unassigned_candidates,
+                filter_mode=filter_mode,
+            )
+            if personal_tier == "excluded":
+                excluded += 1
+                continue
+            if p_unv:
+                unverified = [*unverified, *p_unv]
+                tier = "needs_verification"
+
         hit = maxsim_by_eid.get(eid)
         matched_sub = None
         if hit is not None and hit.granularity == "contract_sub_item" and hit.snippet:
@@ -862,12 +1152,40 @@ def _finalize_results(
             "matched_sub_item": matched_sub,
             "confidence_tier": "low" if (low_confidence and eid not in exact_ids) else "normal",
         }
+        if personal_tier is not None:
+            item["personal_match_tier"] = personal_tier
+            if matched_role is not None:
+                item["matched_personnel_role"] = matched_role
+            if todo_hint:
+                item["personnel_todo_hint"] = todo_hint
+        if ent.get("category") == "personnel_social_security":
+            if eid in pers_pm_map:
+                item["pm_performance_groups"] = sorted(pers_pm_map[eid])
+            if eid in pers_rel_map:
+                item["related_performances"] = pers_rel_map[eid]
         if tier == "confirmed":
             confirmed.append(item)
         else:
             needs_ver.append(item)
 
     merged = confirmed + needs_ver
+    if target_person:
+        tier_rank = {"attested_personal": 0, "claimed_needs_proof": 1, "unassigned_potential": 2}
+        merged.sort(key=lambda it: (tier_rank.get(it.get("personal_match_tier", ""), 3), it["match_tier"] != "confirmed"))
+        capped: list[dict] = []
+        unassigned_kept = 0
+        for it in merged:
+            pt = it.get("personal_match_tier")
+            if pt == "unassigned_potential":
+                if unassigned_kept >= 3:
+                    continue
+                unassigned_kept += 1
+            if pt in personal_counts:
+                personal_counts[pt] += 1
+            capped.append(it)
+        merged = capped
+        confirmed = [it for it in merged if it["match_tier"] == "confirmed"]
+        needs_ver = [it for it in merged if it["match_tier"] != "confirmed"]
     candidate_pool_size = len(merged)
 
     # Trim low-relevance vector-recall filler after online cross-encoder rerank so
@@ -896,9 +1214,15 @@ def _finalize_results(
         confirmed_total = sum(1 for it in merged if it["match_tier"] == "confirmed")
         needs_ver_total = len(merged) - confirmed_total
     else:
-        relevant_total = 0 if low_confidence else len(merged)
-        confirmed_total = len(confirmed)
-        needs_ver_total = len(needs_ver)
+        if low_confidence:
+            relevant_total = 0
+            merged = [] if filter_mode == "strict" else merged[:5]
+            confirmed_total = sum(1 for it in merged if it["match_tier"] == "confirmed")
+            needs_ver_total = len(merged) - confirmed_total
+        else:
+            relevant_total = len(merged)
+            confirmed_total = len(confirmed)
+            needs_ver_total = len(needs_ver)
 
     return {
         "query": query,
@@ -916,6 +1240,11 @@ def _finalize_results(
         "candidate_pool_size": candidate_pool_size,
         "elapsed_ms": round(elapsed_ms, 2),
         "catalog_revision": catalog_revision,
+        **({"personal_search_summary": {
+            "person_name": target_person,
+            "person_role": person_role or "any",
+            **personal_counts,
+        }} if target_person else {}),
         "items": merged[:limit],
     }
 
@@ -1067,6 +1396,7 @@ def read_archive_page_text(
     page_no: int = 1,
     offset: int = 0,
     limit: int = 2000,
+    redact_pricing: bool = True,
 ) -> dict | None:
     """Read native PDF text and/or once-verified OCR text for a specific page of an archive entity."""
     page_no = max(1, int(page_no))
@@ -1135,9 +1465,20 @@ def read_archive_page_text(
         combined = ""
         source = "none"
 
+    pricing_redacted_count = 0
+    if redact_pricing and combined:
+        from .protected_pricing import redact_itemized_pricing_text
+
+        combined, _, pricing_redacted_count, _ = redact_itemized_pricing_text(
+            combined,
+            document_id=str(pg.get("document_id") or ""),
+            filename=str(pg.get("original_filename") or ""),
+            page_no=int(pg.get("page_no") or page_no),
+        )
+
     sliced = combined[offset:offset + limit]
     has_more = (offset + len(sliced)) < len(combined)
-    return {
+    result_dict = {
         "entity_id": ent["entity_id"],
         "group_key": ent["group_key"],
         "title": ent["title"],
@@ -1152,7 +1493,14 @@ def read_archive_page_text(
         "total_chars": len(combined),
         "has_more": has_more,
         "next_offset": (offset + len(sliced)) if has_more else None,
+        "pricing_redacted_count": pricing_redacted_count,
     }
+    if pricing_redacted_count > 0:
+        result_dict["pricing_notice"] = (
+            f"本页已自动加密隐藏 {pricing_redacted_count} 处敏感分项报价（合同总价已保留）。"
+            "如需核验某专业分项金额是否满足门槛，请调用专用条件核验工具。"
+        )
+    return result_dict
 
 
 # ---------------------------------------------------------------------------
@@ -1550,17 +1898,25 @@ def _synthesize_harness_card(item: dict, *, fallback_card: dict | None = None) -
             })
         elif cat == "personnel_social_security":
             certs = item.get("certificates") or sf.get("certificates") or []
+            pm_groups = list(item.get("pm_performance_groups") or sf.get("pm_performance_groups") or ())
+            rel_perfs = list(item.get("related_performances") or ())
             base.update({
-                "person_name": item.get("title") or sf.get("person_name") or "",
+                "person_name": item.get("person_name") or item.get("title") or sf.get("person_name") or "",
                 "employment_status": item.get("employment_status") or "unknown",
                 "dispatch_status": item.get("dispatch_status") or "unknown",
                 "highest_title": item.get("highest_title") or sf.get("highest_title") or "",
                 "cp_level": item.get("cp_level") or sf.get("cp_level") or "",
                 "certificates": list(certs) if isinstance(certs, (list, tuple)) else [],
-                "pm_performance_groups": list(sf.get("pm_performance_groups") or ()),
+                "pm_performance_groups": pm_groups,
+                "related_performances": rel_perfs,
                 "has_recent_social_security": sf.get("has_social_security"),
                 "has_labor_contract": sf.get("has_labor_contract"),
             })
+    if item.get("pm_performance_groups"):
+        merged_pm = sorted(set(base.get("pm_performance_groups") or ()) | set(item["pm_performance_groups"]))
+        base["pm_performance_groups"] = merged_pm
+    if item.get("related_performances"):
+        base["related_performances"] = list(item["related_performances"])
     projected = {
         **base,
         "match_tier": item["match_tier"],
@@ -1573,6 +1929,12 @@ def _synthesize_harness_card(item: dict, *, fallback_card: dict | None = None) -
     }
     if item.get("matched_sub_item"):
         projected["matched_sub_item"] = item["matched_sub_item"]
+    if item.get("personal_match_tier"):
+        projected["personal_match_tier"] = item["personal_match_tier"]
+    if item.get("matched_personnel_role"):
+        projected["matched_personnel_role"] = item["matched_personnel_role"]
+    if item.get("personnel_todo_hint"):
+        projected["personnel_todo_hint"] = item["personnel_todo_hint"]
     return projected
 
 
@@ -1658,6 +2020,10 @@ def build_harness_light_archive_search(
         limit: int = 12,
         filter_mode: str = "include_unknown",
         # performance_contract filters
+        owner: str | None = None,
+        person_name: str | None = None,
+        person_role: str | None = None,
+        include_unassigned_candidates: bool = True,
         min_year: int | None = None,
         max_year: int | None = None,
         min_amount_wan: float | None = None,
@@ -1734,6 +2100,10 @@ def build_harness_light_archive_search(
             raw = search_archive_entities(
                 conn,
                 query=query,
+                owner=owner,
+                person_name=person_name,
+                person_role=person_role,
+                include_unassigned_candidates=include_unassigned_candidates,
                 category=category,
                 status="active",
                 year_from=min_year,
@@ -1836,6 +2206,7 @@ def build_harness_light_archive_search(
             "degraded_reason": raw.get("degraded_reason"),
             "low_confidence": bool(raw.get("low_confidence")),
             "low_confidence_hint": raw.get("low_confidence_hint"),
+            **({"personal_search_summary": raw["personal_search_summary"]} if raw.get("personal_search_summary") else {}),
             "frozen_catalog_revision": rev,
         }
 

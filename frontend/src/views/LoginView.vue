@@ -16,18 +16,18 @@ interface PillarItem {
 const pillars: PillarItem[] = [
   {
     code: '01',
-    title: '同步输出两份 Word',
-    desc: '每次制作同步生成《投标文件.docx》（含自动目录与标准宋体排版）和《待办与风险清单.docx》（按紧急程度分类列出待办）。',
+    title: '即传即审 · 零库可用',
+    desc: '不用走写标流程、不必先维护公司档案库。拖入成品 Word/PDF 与可选招标文件，一键完成 8 项废标红线排雷与真 WPS 刷目录导出。',
   },
   {
     code: '02',
-    title: '项目隔离 · 资料共用',
-    desc: '公司业绩、人员证书、资质与财务审计等成套资料统一维护、全员共用；个人项目与项目补充材料按账号独立隔离，管理员可统一查看。',
+    title: 'OCR 核证明 · 判业绩合适',
+    desc: '自动识读标书内嵌的合同、中标通知书、验收单、发票、证照、信誉截图与社保，对照招标门槛核对业绩金额、年份、支撑件与有效期。',
   },
   {
     code: '03',
-    title: '有据可查 · 不编造承诺',
-    desc: '后台自动制作并保留历史版本，关闭页面不受影响；绝不擅自填报最终报价、签章日期或编造未入库证明。',
+    title: '脱敏深审 · 衔接编标',
+    desc: '报价、身份证号与银行账号自动脱敏后再按需发起 DeepSeek 5 维语义复核；同时保留公司档案共用与编标初稿工作台，按账号独立隔离。',
   },
 ];
 
@@ -99,8 +99,8 @@ async function handleSubmit() {
   submitting.value = true;
   try {
     await login(username.value.trim(), password.value);
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/projects';
-    const safeTarget = redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/projects';
+    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/audit';
+    const safeTarget = redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/audit';
     await router.replace(safeTarget);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '登录失败，请稍后重试。';
@@ -150,24 +150,24 @@ onBeforeUnmount(() => {
                 </svg>
               </div>
               <div>
-                <div class="brand-name">标书制作工作台</div>
-                <div class="brand-sub">投标文件初稿辅助系统</div>
+                <div class="brand-name">标书智能工作台</div>
+                <div class="brand-sub">成品标书智审 · 编标辅助系统</div>
               </div>
             </div>
 
             <div class="env-pill">
               <span class="env-dot" aria-hidden="true" />
-              <span>公司内部专用 · DeepSeek 辅助</span>
+              <span>公司内部专用 · 免建库即传即审</span>
             </div>
           </header>
 
           <div class="hero-copy reveal r2">
             <h1 class="hero-headline">
-              上传招标文件，直接生成<br />
-              可线下定稿的<span class="headline-accent">投标文件初稿</span>
+              交标前直接上传审核，<br />
+              零档案库也能<span class="headline-accent">查清红线与业绩</span>
             </h1>
             <p class="hero-lead">
-              严格依据公司真实成套资料与招标文件原表格式，自动整理投标文件初稿；所有缺件、待填项与废标风险清晰标出，不编造事实、不替代人工核对与签章。
+              无需走完写标流程、无需提前维护庞大资料库：拖入 Word 或盖章扫描 PDF，自动排查废标红线、OCR 核验证照/信誉截图/人员社保与业绩合适性，并可按需衔接真 WPS 刷目录导出与编标初稿。
             </p>
           </div>
 
@@ -205,7 +205,7 @@ onBeforeUnmount(() => {
 
           <footer class="showcase-foot reveal r5">
             <Icon name="shield" :size="13" />
-            <span>原件与公司档案保存在本单位受控存储区，智能解析与 OCR 按需调用 DeepSeek 官方接口</span>
+            <span>原件与审标历史保存在本单位受控存储区，扫描图支持内网 OCR，AI 深度复核前报价与敏感字段自动脱敏</span>
           </footer>
         </section>
 
@@ -231,22 +231,22 @@ onBeforeUnmount(() => {
                 <Icon name="file" :size="16" />
               </div>
               <div>
-                <div class="brand-name">标书制作工作台</div>
-                <div class="brand-sub">投标文件初稿辅助系统</div>
+                <div class="brand-name">标书智能工作台</div>
+                <div class="brand-sub">成品标书智审 · 编标辅助系统</div>
               </div>
             </div>
 
             <div class="portal-eyebrow">
               <span class="eyebrow-badge">
                 <Icon name="shield" :size="12" />
-                <span>编标部专用入口</span>
+                <span>投标业务专用入口</span>
               </span>
-              <span class="eyebrow-code mono">SESSION AUTH</span>
+              <span class="eyebrow-code mono">INTRANET AUTH</span>
             </div>
 
             <div class="portal-head">
               <h2>账号登录</h2>
-              <p>请使用编标部工作台账号登录</p>
+              <p>支持中文姓名或工作台账号直接登录</p>
             </div>
 
             <form class="portal-form" @submit.prevent="handleSubmit">
@@ -270,7 +270,7 @@ onBeforeUnmount(() => {
                     class="portal-input"
                     type="text"
                     autocomplete="username"
-                    placeholder="请输入工作台用户名"
+                    placeholder="请输入姓名或账号（如 张三 / admin）"
                     :disabled="submitting"
                     autofocus
                   />
@@ -295,7 +295,7 @@ onBeforeUnmount(() => {
                     class="portal-input has-toggle"
                     :type="showPassword ? 'text' : 'password'"
                     autocomplete="current-password"
-                    placeholder="请输入登录密码"
+                    placeholder="请输入登录密码（6 位及以上）"
                     :disabled="submitting"
                     @keyup="handlePasswordKey"
                     @keydown="handlePasswordKey"
@@ -324,7 +324,7 @@ onBeforeUnmount(() => {
               <button type="submit" class="portal-submit" :disabled="submitting">
                 <span class="submit-sheen" aria-hidden="true" />
                 <span v-if="submitting" class="spinner" aria-hidden="true" />
-                <span>{{ submitting ? '正在验证…' : '登录工作台' }}</span>
+                <span>{{ submitting ? '正在验证…' : '进入工作台' }}</span>
                 <svg
                   v-if="!submitting"
                   class="submit-arrow"
@@ -347,15 +347,15 @@ onBeforeUnmount(() => {
             <div class="portal-divider" aria-hidden="true" />
 
             <p class="portal-foot">
-              本系统输出投标文件初稿与待办清单，最终报价、签章及资格核验均需经办人线下复核定稿。
+              本系统提供交标前红线排雷、扫描证明与业绩核验及编标初稿辅助，最终报价、签章与资格结论需经办人线下核定。
             </p>
 
             <div class="trust-strip" aria-hidden="true">
-              <span>HttpOnly 会话</span>
+              <span>免建库直审</span>
               <i />
               <span>账号隔离</span>
               <i />
-              <span>线下定稿</span>
+              <span>报价脱敏</span>
             </div>
           </div>
         </section>

@@ -5,7 +5,8 @@ import { api } from '@/api/client';
 import type { TeamNotification } from '@/api/types';
 import Icon from './Icon.vue';
 
-const props = defineProps<{ collapsed?: boolean }>();
+const props = defineProps<{ collapsed?: boolean; variant?: 'rail' | 'topbar' }>();
+const isTopbar = computed(() => props.variant === 'topbar');
 
 const open = ref(false);
 const loading = ref(false);
@@ -123,7 +124,7 @@ onBeforeUnmount(() => {
   <Popover
     :open="open"
     trigger="click"
-    placement="rightBottom"
+    :placement="isTopbar ? 'bottomRight' : 'rightBottom'"
     overlay-class-name="team-notify-popover"
     @open-change="onOpenChange"
   >
@@ -198,22 +199,52 @@ onBeforeUnmount(() => {
 
     <button
       type="button"
-      class="rail-notify-btn"
-      :class="{ 'is-collapsed': props.collapsed, 'has-unread': unreadCount > 0 }"
+      :class="
+        isTopbar
+          ? ['topbar-notify-btn', { 'has-unread': unreadCount > 0 }]
+          : ['rail-notify-btn', { 'is-collapsed': props.collapsed, 'has-unread': unreadCount > 0 }]
+      "
       data-testid="team-notifications-bell"
       :title="unreadCount > 0 ? `团队变更通知（${unreadCount} 条未读）` : '团队变更通知'"
       :aria-label="unreadCount > 0 ? `团队变更通知，${unreadCount} 条未读` : '团队变更通知'"
     >
-      <Badge :count="props.collapsed ? unreadCount : 0" :overflow-count="99" size="small" :offset="[2, -2]">
-        <span class="rail-notify-icon"><Icon name="bell" :size="16" /></span>
+      <Badge :count="isTopbar || props.collapsed ? unreadCount : 0" :overflow-count="99" size="small" :offset="[2, -2]">
+        <span class="rail-notify-icon"><Icon name="bell" :size="isTopbar ? 14 : 16" /></span>
       </Badge>
-      <span v-if="!props.collapsed" class="rail-notify-label">变更通知</span>
-      <span v-if="!props.collapsed && unreadCount > 0" class="rail-notify-count">{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
+      <span v-if="!isTopbar && !props.collapsed" class="rail-notify-label">变更通知</span>
+      <span v-if="!isTopbar && !props.collapsed && unreadCount > 0" class="rail-notify-count">{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
     </button>
   </Popover>
 </template>
 
 <style scoped>
+.topbar-notify-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline, #e5ddd0);
+  background: var(--bg-surface, #fffdf9);
+  color: var(--ink-secondary, #52453a);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.topbar-notify-btn:hover {
+  background: var(--bg-subtle, #faf6f0);
+  border-color: var(--brand-border, #f1c9ba);
+  color: var(--brand-ink, #9e3e1d);
+}
+
+.topbar-notify-btn.has-unread {
+  background: var(--brand-soft, #fcf0eb);
+  border-color: var(--brand-border, #f1c9ba);
+  color: var(--brand-ink, #9e3e1d);
+}
+
 .rail-notify-btn {
   display: flex;
   align-items: center;

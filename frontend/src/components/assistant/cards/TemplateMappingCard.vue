@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Button, Card, Input, Tag } from 'ant-design-vue';
+import { Button, Card, Checkbox, Input, Select, SelectOption, Tag } from 'ant-design-vue';
 import type { AssistantAction, AssistantCardOf, TemplateSettings } from '@/api/assistantTypes';
 import { archiveFieldLabels } from '@/utils/archiveFields';
 
@@ -119,14 +119,14 @@ function exportWord() {
               </span>
             </button>
           </div>
-          <label v-else class="field">
+          <div v-else class="field">
             <span class="field-label">目标表格</span>
-            <select v-model="settings.table_index" class="ax-select" :disabled="!canEdit" @change="chooseTable">
-              <option v-for="table in payload.tables" :key="table.table_index" :value="table.table_index">
+            <Select v-model:value="settings.table_index" size="small" style="width: 100%" :disabled="!canEdit" @change="chooseTable">
+              <SelectOption v-for="table in payload.tables" :key="table.table_index" :value="table.table_index">
                 表格 {{ table.table_index + 1 }} · {{ table.row_count }} 行 × {{ table.column_count }} 列
-              </option>
-            </select>
-          </label>
+              </SelectOption>
+            </Select>
+          </div>
 
           <div v-if="activeTable" class="assistant-table-wrap">
             <table class="table" data-testid="archive-column-mappings">
@@ -142,16 +142,17 @@ function exportWord() {
                   <td>{{ activeTable.headers[index] || `第 ${index + 1} 列` }}</td>
                   <td>{{ activeTable.sample_rows.map((row) => row[index]).filter(Boolean).join(' / ') || '—' }}</td>
                   <td>
-                    <select
-                      v-model="settings.fields[index]"
-                      class="ax-select"
-                      :class="{ pending: settings.fields[index] === 'blank_pending' }"
+                    <Select
+                      v-model:value="settings.fields[index]"
+                      size="small"
+                      style="width: 100%"
+                      :status="settings.fields[index] === 'blank_pending' ? 'warning' : undefined"
                       :aria-label="`${activeTable.headers[index] || `第 ${index + 1} 列`}，第 ${index + 1} 列映射`"
                       :disabled="!canEdit"
                       @change="persist"
                     >
-                      <option v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</option>
-                    </select>
+                      <SelectOption v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</SelectOption>
+                    </Select>
                   </td>
                 </tr>
               </tbody>
@@ -159,7 +160,7 @@ function exportWord() {
           </div>
 
           <div class="assistant-config-grid">
-            <label class="field">
+            <div class="field">
               <span class="field-label">Word 文件名</span>
               <Input
                 v-model:value="settings.title"
@@ -167,23 +168,22 @@ function exportWord() {
                 :maxlength="180"
                 @blur="persistTitle"
               />
-            </label>
-            <label class="field">
+            </div>
+            <div class="field">
               <span class="field-label">附图方式</span>
-              <select v-model="settings.attachment_mode" class="ax-select" :disabled="!canEdit" @change="persist">
-                <option value="none">不附图</option>
-                <option value="key_pages">仅关键页</option>
-                <option value="all_pages">附全部原图</option>
-              </select>
-            </label>
+              <Select v-model:value="settings.attachment_mode" style="width: 100%" :disabled="!canEdit" @change="persist">
+                <SelectOption value="none">不附图</SelectOption>
+                <SelectOption value="key_pages">仅关键页</SelectOption>
+                <SelectOption value="all_pages">附全部原图</SelectOption>
+              </Select>
+            </div>
           </div>
         </div>
 
         <footer class="assistant-card-foot">
-          <label class="assistant-row">
-            <input v-model="settings.include_gap_note" type="checkbox" :disabled="!canEdit" @change="persist" />
+          <Checkbox v-model:checked="settings.include_gap_note" :disabled="!canEdit" @change="persist">
             在文末附待核提醒
-          </label>
+          </Checkbox>
           <Button
             type="primary"
             html-type="submit"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { Checkbox } from 'ant-design-vue';
 import { api } from '@/api/client';
 import type { TenderEmbeddedFile } from '@/api/types';
 import { formatBytes, shortHash } from '@/utils/format';
@@ -92,21 +93,21 @@ onUnmounted(() => controller.abort());
             </div>
             <div v-if="title !== filename" class="file-note embedded-aliases">原文件名 {{ filename }}</div>
             <div v-if="aliases" class="file-note embedded-aliases">也称 {{ aliases }}</div>
-            <label
+            <div
               v-if="item.selectable && !alreadySelected.includes(item.sha256)"
               class="embedded-choice"
               :class="{ checked: selected.includes(item.sha256) }"
             >
-              <input
-                type="checkbox"
+              <Checkbox
                 name="selected-tender-embedded"
                 :aria-label="`将 ${title} 加入招标附件（${shortHash(item.sha256, 8)}）`"
                 :checked="selected.includes(item.sha256)"
                 :disabled="disabled"
-                @change="toggle(item, ($event.target as HTMLInputElement).checked)"
-              />
-              <span>加入招标附件</span>
-            </label>
+                @update:checked="(v) => toggle(item, Boolean(v))"
+              >
+                加入招标附件
+              </Checkbox>
+            </div>
             <span v-else-if="item.format === 'xlsx' && item.downloadable && !item.selectable" class="file-note">
               请下载后上传到招标文件原件区，再将其勾选为官方招标附件。
             </span>

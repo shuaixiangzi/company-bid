@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { Checkbox, DatePicker, Radio, Select, SelectOption } from 'ant-design-vue';
 import { api, ApiError, IdempotentKeyTracker, OCR_RECOVERY_REQUIRED_MESSAGE } from '@/api/client';
 import type {
   DeliverableFile,
-  FinalBidAuditSummary,
   NodeKey,
   PreWritingPersonFields,
   PreWritingQuestion,
@@ -31,7 +31,6 @@ import {
   shortHash,
 } from '@/utils/format';
 import ProjectConfirmationPanel from '@/components/ProjectConfirmationPanel.vue';
-import FinalBidAuditPanel from '@/components/FinalBidAuditPanel.vue';
 import Icon from '@/components/Icon.vue';
 
 const route = useRoute();
@@ -85,9 +84,9 @@ const activeL1Section = ref<string>('all');
 const showAllIssueIds = ref(false);
 
 // Post-run segmented workspace tabs
-type RunWorkspaceTab = 'checklist' | 'confirm' | 'audit';
+type RunWorkspaceTab = 'checklist' | 'confirm';
 function parseRunTab(raw: unknown): RunWorkspaceTab {
-  if (raw === 'confirm' || raw === 'audit' || raw === 'checklist') return raw;
+  if (raw === 'confirm' || raw === 'checklist') return raw;
   return 'checklist';
 }
 const activeWorkspaceTab = ref<RunWorkspaceTab>(parseRunTab(route.query.tab));
@@ -98,7 +97,6 @@ const confirmationSummary = ref<{
   paramCount: number;
   highWarnCount: number;
 } | null>(null);
-const auditSummary = ref<{ count: number; latest: FinalBidAuditSummary | null }>({ count: 0, latest: null });
 
 function selectWorkspaceTab(tab: RunWorkspaceTab) {
   activeWorkspaceTab.value = tab;
@@ -134,18 +132,6 @@ const confirmTabBadge = computed<{ text: string; tone: string }>(() => {
     return { text: `${s.personnelCount}人 · ${s.performanceCount}业绩`, tone: 'info' };
   }
   return { text: '¥0 / AI 修订', tone: 'muted' };
-});
-
-const auditTabBadge = computed<{ text: string; tone: string }>(() => {
-  const latest = auditSummary.value.latest;
-  if (!latest) return { text: '未上传', tone: 'muted' };
-  if (latest.overall_status === 'fail') {
-    return { text: `v${latest.version_no} · ${latest.blocker_count}红`, tone: 'danger' };
-  }
-  if (latest.overall_status === 'warning') {
-    return { text: `v${latest.version_no} · ${latest.warning_count}醒`, tone: 'warning' };
-  }
-  return { text: `v${latest.version_no} · 通过`, tone: 'success' };
 });
 
 let pollTimer: number | null = null;
@@ -330,6 +316,9 @@ const refreshMessages: Record<string, string> = {
   wps_unavailable: '当前服务环境无法运行 WPS，请检查 Worker 的操作系统与 WPS 安装。',
   wps_receipt_invalid: 'WPS 刷新回执未通过验证，请检查交付诊断记录。',
   wps_export_failed: 'WPS 打开或导出交付副本失败，请检查服务账号对交付目录的访问权限。',
+  wps_remote_unreachable: '无法连接内网 Windows WPS 刷域节点，请检查 Windows 节点是否在线及端口连通性。',
+  wps_remote_unauthorized: '内网 Windows WPS 刷域节点鉴权失败，请核对两端 WPS_REMOTE_TOKEN 配置是否一致。',
+  wps_remote_busy: '内网 Windows WPS 刷域节点正忙或排队超时，请稍后重试。',
 };
 const semiFinishedErrorDetail = computed(() => {
   const code = run.value?.error_code;
@@ -1407,21 +1396,22 @@ onBeforeUnmount(() => {
 
                   <!-- Signer role selector -->
                   <div v-if="q.key === 'signer_role'" style="display: flex; gap: 16px; flex-wrap: wrap">
-                    <label
+                    <div
                       v-for="roleOpt in allowedSignerRoles(q)"
                       :key="roleOpt"
                       class="radio-pill"
                       :class="{ active: answerDraft.signer_role === roleOpt }"
+                      @click="isOwner && (answerDraft.signer_role = roleOpt)"
                     >
-                      <input
-                        v-model="answerDraft.signer_role"
-                        type="radio"
+                      <Radio
                         name="signer_role"
-                        :value="roleOpt"
+                        :checked="answerDraft.signer_role === roleOpt"
                         :disabled="!isOwner"
-                      />
-                      <span>{{ roleOpt === 'legal_representative' ? '法定代表人签署' : '授权委托代理人签署' }}</span>
-                    </label>
+                        @change="() => (answerDraft.signer_role = roleOpt)"
+                      >
+                        {{ roleOpt === 'legal_representative' ? '法定代表人签署' : '授权委托代理人签署' }}
+                      </Radio>
+                    </div>
                   </div>
 
                   <div v-else-if="q.key === 'deadline'" class="stack-sm">
@@ -1433,15 +1423,15 @@ onBeforeUnmount(() => {
                           <span class="field-label">原件载明的截止时间（北京时间）</span>
                           <input v-model="deadlineDraft.submittedBefore" class="input" type="datetime-local" :disabled="!isOwner" />
                         </label>
-                        <label class="field">
+                        <div class="field">
                           <span class="field-label">截止时间的原件位置</span>
-                          <select v-model="deadlineDraft.sourceRef" class="select" :disabled="!isOwner">
-                            <option value="">选择对应原件位置</option>
-                            <option v-for="source in deadlineOriginals" :key="source.source_ref" :value="source.source_ref">
+                          <Select v-model:value="deadlineDraft.sourceRef" style="width: 100%" :disabled="!isOwner">
+                            <SelectOption value="">选择对应原件位置</SelectOption>
+                            <SelectOption v-for="source in deadlineOriginals" :key="source.source_ref" :value="source.source_ref">
                               {{ source.title }} · {{ source.locator }}
-                            </option>
-                          </select>
-                        </label>
+                            </SelectOption>
+                          </Select>
+                        </div>
                       </div>
                     </template>
                   </div>
@@ -1449,17 +1439,16 @@ onBeforeUnmount(() => {
                   <!-- Payment proof upload -->
                   <div v-else-if="q.key === 'payment_evidence'" class="stack-sm">
                     <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
-                      <select
-                        v-model="selectedPaymentInputId"
-                        class="select"
-                        style="max-width: 340px"
+                      <Select
+                        v-model:value="selectedPaymentInputId"
+                        style="min-width: 260px; max-width: 340px"
                         :disabled="!isOwner"
                       >
-                        <option value="">暂不附社保实缴图片（留待补清单）</option>
-                        <option v-for="img in imageSupplements" :key="img.input_id" :value="img.input_id">
+                        <SelectOption value="">暂不附社保实缴图片（留待补清单）</SelectOption>
+                        <SelectOption v-for="img in imageSupplements" :key="img.input_id" :value="img.input_id">
                           {{ img.filename }}（{{ formatBytes(img.size_bytes) }}）
-                        </option>
-                      </select>
+                        </SelectOption>
+                      </Select>
                       <label v-if="isOwner" class="btn btn-secondary btn-sm">
                         <Icon name="upload" :size="14" />
                         <span>{{ uploadingPayment ? '上传中…' : '上传社保图片 (PNG/JPG)' }}</span>
@@ -1480,10 +1469,17 @@ onBeforeUnmount(() => {
                         <span class="field-label">凭证缴费单位</span>
                         <input v-model="paymentDraft.employer" class="input" maxlength="120" :disabled="!isOwner" />
                       </label>
-                      <label class="field">
+                      <div class="field">
                         <span class="field-label">凭证实际缴费日期</span>
-                        <input v-model="paymentDraft.paid_on" class="input" type="date" :disabled="!isOwner" />
-                      </label>
+                        <DatePicker
+                          :value="paymentDraft.paid_on || undefined"
+                          value-format="YYYY-MM-DD"
+                          placeholder="选择缴费日期"
+                          style="width: 100%"
+                          :disabled="!isOwner"
+                          @update:value="(v) => (paymentDraft.paid_on = typeof v === 'string' ? v : '')"
+                        />
+                      </div>
                     </div>
                   </div>
 
@@ -1496,20 +1492,20 @@ onBeforeUnmount(() => {
                     <fieldset v-for="(person, index) in personnelDrafts[q.key]" :key="index" class="question-box stack-sm">
                       <legend>第 {{ index + 1 }} 人</legend>
                       <div class="grid-2">
-                        <label v-for="(descriptor, field) in activePersonFields(q, person)" :key="field" class="field">
+                        <div v-for="(descriptor, field) in activePersonFields(q, person)" :key="field" class="field">
                           <span class="field-label">{{ Array.isArray(descriptor) ? '用工情形' : descriptor }}</span>
-                          <select v-if="Array.isArray(descriptor)" v-model="person[field]" class="select" :disabled="!isOwner">
-                            <option value="">待核</option>
-                            <option v-for="option in descriptor" :key="option" :value="option">
+                          <Select v-if="Array.isArray(descriptor)" v-model:value="person[field]" style="width: 100%" :disabled="!isOwner">
+                            <SelectOption value="">待核</SelectOption>
+                            <SelectOption v-for="option in descriptor" :key="option" :value="option">
                               {{ employmentLabels[option] || option }}
-                            </option>
-                          </select>
-                          <select v-else-if="field.endsWith('_source_ref')" v-model="person[field]" class="select" :disabled="!isOwner">
-                            <option value="">留待核对</option>
-                            <option v-for="source in personnelProofs(q)" :key="source.source_ref" :value="source.source_ref">
+                            </SelectOption>
+                          </Select>
+                          <Select v-else-if="field.endsWith('_source_ref')" v-model:value="person[field]" style="width: 100%" :disabled="!isOwner">
+                            <SelectOption value="">留待核对</SelectOption>
+                            <SelectOption v-for="source in personnelProofs(q)" :key="source.source_ref" :value="source.source_ref">
                               {{ source.title }} · {{ source.locator }}
-                            </option>
-                          </select>
+                            </SelectOption>
+                          </Select>
                           <input
                             v-else
                             v-model="person[field]"
@@ -1518,7 +1514,7 @@ onBeforeUnmount(() => {
                             :maxlength="field === 'name' ? 48 : 128"
                             :disabled="!isOwner"
                           />
-                        </label>
+                        </div>
                       </div>
                       <button v-if="isOwner && personnelDrafts[q.key].length > 1" type="button" class="btn btn-secondary btn-sm"
                         @click="personnelDrafts[q.key].splice(index, 1)">移除第 {{ index + 1 }} 人</button>
@@ -1638,7 +1634,7 @@ onBeforeUnmount(() => {
           <div class="delivery-hero-meta">
             <span>用时 <strong class="mono" style="color: var(--hero-ink)">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</strong></span>
             <span>·</span>
-            <span>发稿检查 <strong style="color: var(--hero-ink)">{{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '已通过' }}</strong></span>
+            <span>发稿检查 <strong style="color: var(--hero-ink)">{{ (semiFinishedSummary && guardrailLabels[semiFinishedSummary.guardrail_status]) || '待人工核对' }}</strong></span>
             <template v-for="{ label, value, unit } in nativeTenderProgress" :key="label">
               <span>·</span>
               <span>{{ label }} <strong class="mono" style="color: var(--hero-ink)">{{ value }}</strong> {{ unit }}</span>
@@ -1670,7 +1666,7 @@ onBeforeUnmount(() => {
                 </template>
               </div>
               <div style="font-size: 12px; margin-top: 2px">
-                所有项目已置顶写入《待办与风险清单.docx》首章，无红线阻断（越权承诺、断链、模板键残留等均为 0），可放心下载线下修改。
+                以上提示已置顶写入《待办与风险清单.docx》首章，供人工逐项核对；工具仅提供辅助检查，请对照招标文件与原表确认后再修改。
               </div>
               <ul v-if="guardrailWarningItems.length" style="margin: 6px 0 0 18px; padding: 0; font-size: 12px; line-height: 1.55">
                 <li v-for="(item, idx) in guardrailWarningItems.slice(0, 6)" :key="idx">
@@ -1767,7 +1763,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Post-Run Segmented Workflow Switcher -->
-        <nav class="workspace-nav" aria-label="交付后续工作区" data-testid="run-workspace-tabs">
+        <nav v-if="isSemiFinished && project" class="workspace-nav" aria-label="交付后续工作区" data-testid="run-workspace-tabs">
           <div class="workspace-tabs" role="tablist">
             <button
               type="button"
@@ -1779,14 +1775,13 @@ onBeforeUnmount(() => {
               @click="selectWorkspaceTab('checklist')"
             >
               <span class="workspace-tab-step">01</span>
-              <span>{{ isSemiFinished ? '待办核对' : 'L1 必办总览' }}</span>
+              <span>待办核对</span>
               <span class="workspace-tab-pill" :class="`tone-${checklistTabBadge.tone}`">
                 {{ checklistTabBadge.text }}
               </span>
             </button>
 
             <button
-              v-if="isSemiFinished && project"
               type="button"
               role="tab"
               class="workspace-tab"
@@ -1799,23 +1794,6 @@ onBeforeUnmount(() => {
               <span>人选与业绩微调</span>
               <span class="workspace-tab-pill" :class="`tone-${confirmTabBadge.tone}`">
                 {{ confirmTabBadge.text }}
-              </span>
-            </button>
-
-            <button
-              v-if="project"
-              type="button"
-              role="tab"
-              class="workspace-tab"
-              :class="{ active: activeWorkspaceTab === 'audit' }"
-              :aria-selected="activeWorkspaceTab === 'audit'"
-              data-testid="run-tab-audit"
-              @click="selectWorkspaceTab('audit')"
-            >
-              <span class="workspace-tab-step">{{ isSemiFinished ? '03' : '02' }}</span>
-              <span>交标前终稿体检</span>
-              <span class="workspace-tab-pill" :class="`tone-${auditTabBadge.tone}`">
-                {{ auditTabBadge.text }}
               </span>
             </button>
           </div>
@@ -1836,17 +1814,6 @@ onBeforeUnmount(() => {
             @saved="(s) => { latestConfirmationRev = s.revision; }"
             @summary-change="(s) => { confirmationSummary = s; latestConfirmationRev = s.revision; }"
             @apply-republish="(m) => handleRepublish(true, m)"
-          />
-        </div>
-
-        <!-- Tab 03: Pre-Submission Final Bid Audit -->
-        <div v-if="project" v-show="activeWorkspaceTab === 'audit'" role="tabpanel">
-          <FinalBidAuditPanel
-            :project-id="projectId"
-            :source-run-id="runId"
-            :can-upload="isOwner"
-            :embedded="true"
-            @summary-change="(s) => { auditSummary = s; }"
           />
         </div>
 
@@ -1920,10 +1887,7 @@ onBeforeUnmount(() => {
                 class="input priority-search"
                 placeholder="搜索 P0～P3 事项、原件页码、材料或动作…"
               />
-              <label class="checkbox-line" style="margin: 0; font-size: 12.5px">
-                <input v-model="priorityOnlyPending" type="checkbox" />
-                <span>仅看未完成</span>
-              </label>
+              <Checkbox v-model:checked="priorityOnlyPending">仅看未完成</Checkbox>
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
@@ -2006,11 +1970,15 @@ onBeforeUnmount(() => {
                       >
                         {{ item.subgroup }}
                       </div>
-                      <label class="priority-item-row" :class="{ checked: handoffItemChecks[item.id] }">
-                        <input
-                          type="checkbox"
+                      <div
+                        class="priority-item-row"
+                        :class="{ checked: handoffItemChecks[item.id] }"
+                        @click="togglePriorityItem(item.id)"
+                      >
+                        <Checkbox
                           :checked="Boolean(handoffItemChecks[item.id])"
-                          @change="togglePriorityItem(item.id)"
+                          @click.stop
+                          @change="() => togglePriorityItem(item.id)"
                         />
                         <div class="priority-item-content">
                           <div class="priority-item-head">
@@ -2024,7 +1992,7 @@ onBeforeUnmount(() => {
                             </div>
                           </div>
                         </div>
-                      </label>
+                      </div>
                     </template>
                   </div>
                 </div>
@@ -2032,28 +2000,29 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-else class="handoff-list">
-              <label
+              <div
                 v-for="priority in priorityItems"
                 :key="priority.key"
                 class="handoff-row"
                 :class="{ checked: handoffChecks[priority.key] }"
+                @click="toggleHandoffCheck(priority.key)"
               >
-                <input
-                  type="checkbox"
+                <Checkbox
                   :checked="handoffChecks[priority.key]"
-                  @change="toggleHandoffCheck(priority.key)"
+                  @click.stop
+                  @change="() => toggleHandoffCheck(priority.key)"
                 />
                 <span class="badge" :class="priority.badgeClass">{{ priority.key }} {{ priority.label }}</span>
                 <span class="handoff-text">{{ priority.actionHint }}</span>
                 <span v-if="semiFinishedSummary?.priority_counts" class="mono subtle" style="margin-left: auto; font-size: 12px">
                   {{ semiFinishedSummary.priority_counts[priority.key] }} 项
                 </span>
-              </label>
+              </div>
             </div>
             <div v-if="project" class="workspace-handoff-nudge">
               <div>
                 <strong>线下 Word 改完定稿后？</strong>
-                <span style="margin-left: 6px">回传做 8 项废标红线体检 + WPS 一键刷全本目录导出交标 PDF</span>
+                <span style="margin-left: 6px">前往「成品审标」做多模态体检与业绩核验，或在「交标工具」用 WPS 一键刷目录导出 PDF</span>
               </div>
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
                 <button
@@ -2063,14 +2032,13 @@ onBeforeUnmount(() => {
                 >
                   微调人选与业绩
                 </button>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  @click="selectWorkspaceTab('audit')"
-                >
+                <RouterLink to="/tools" class="btn btn-ghost btn-sm">
+                  WPS 刷目录与双稿比对
+                </RouterLink>
+                <RouterLink to="/audit" class="btn btn-secondary btn-sm">
                   <Icon name="shield" :size="14" />
-                  <span>前往交标前终稿体检 →</span>
-                </button>
+                  <span>前往成品标书审核 →</span>
+                </RouterLink>
               </div>
             </div>
           </div>
@@ -2253,11 +2221,11 @@ onBeforeUnmount(() => {
           </div>
           <div class="field">
             <label class="field-label">选择重跑起始节点</label>
-            <select v-model="rerunNode" class="select">
-              <option v-for="k in (['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6'] as NodeKey[])" :key="k" :value="k">
+            <Select v-model:value="rerunNode" style="width: 100%">
+              <SelectOption v-for="k in (['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6'] as NodeKey[])" :key="k" :value="k">
                 {{ NODE_META[k].label }}
-              </option>
-            </select>
+              </SelectOption>
+            </Select>
           </div>
         </div>
         <div class="modal-footer">

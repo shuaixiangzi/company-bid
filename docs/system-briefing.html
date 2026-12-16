@@ -1,0 +1,1538 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>公司内部标书制作系统 · 核心流程与实现汇报</title>
+<style>
+  :root {
+    /* Warm Paper Editorial & Archival Seal — synced with product w1Theme */
+    --bg-canvas: #f4efe6;
+    --bg-paper: #fffdf9;
+    --bg-soft: #faf6ef;
+    --bg-tint: #f1ebe0;
+    --bg-deep: #1e1814;
+    --bg-deep-card: #28201b;
+    --border: #e3dacb;
+    --border-strong: #cfc3b0;
+    --border-deep: #3d322a;
+
+    --ink: #241b14;
+    --ink-2: #52453a;
+    --ink-3: #7f7061;
+    --ink-4: #a79989;
+    --ink-inv: #f7f2ea;
+    --ink-inv-2: #cfc4b6;
+
+    --seal: #c2532d;
+    --seal-hover: #a64120;
+    --seal-deep: #873317;
+    --seal-bg: #fcf0eb;
+    --seal-bd: #efc8b8;
+
+    --teal: #1f5f5b;
+    --teal-bg: #eef5f4;
+    --teal-bd: #b7d4d1;
+
+    --jade: #226644;
+    --jade-bg: #edf7f1;
+    --jade-bd: #b8dfca;
+
+    --ochre: #a35508;
+    --ochre-bg: #fef6e8;
+    --ochre-bd: #f0d39d;
+
+    --crimson: #b42318;
+    --crimson-bg: #fdf1f0;
+    --crimson-bd: #f3c1bd;
+
+    --font-serif: "STZhongsong", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun", Georgia, serif;
+    --font-sans: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+    --rail-w: 244px;
+    --radius: 12px;
+    --radius-lg: 18px;
+    --shadow-card: 0 12px 32px -22px rgba(36, 27, 20, 0.22), 0 1px 2px rgba(36, 27, 20, 0.04);
+    --shadow-lift: 0 18px 38px -20px rgba(36, 27, 20, 0.26);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; font-size: 15px; }
+  body {
+    margin: 0;
+    color: var(--ink);
+    background-color: var(--bg-canvas);
+    background-image:
+      radial-gradient(rgba(36, 27, 20, 0.04) 1px, transparent 1px),
+      linear-gradient(180deg, rgba(255, 253, 249, 0.45) 0%, rgba(244, 239, 230, 0) 45%, rgba(194, 83, 45, 0.025) 100%);
+    background-size: 24px 24px, 100% 100%;
+    font-family: var(--font-sans);
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  /* Reading progress */
+  .progress-bar { position: fixed; top: 0; left: 0; right: 0; height: 3px; background: rgba(36,27,20,0.06); z-index: 120; }
+  .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--seal), #d97745, var(--teal)); transition: width 0.2s ease-out; }
+
+  /* Sidebar Rail */
+  .rail {
+    position: fixed; top: 0; left: 0; bottom: 0; width: var(--rail-w);
+    background: rgba(255, 253, 249, 0.95); backdrop-filter: blur(10px);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; z-index: 90;
+    transition: transform 0.26s cubic-bezier(.22,1,.36,1);
+  }
+  .rail-head { padding: 22px 18px 16px; border-bottom: 1px solid var(--border); }
+  .brand-row { display: flex; align-items: center; gap: 10px; }
+  .seal-mark {
+    width: 34px; height: 34px; border-radius: 7px; background: var(--seal); color: #fffdf9;
+    font-family: var(--font-serif); font-weight: 700; font-size: 16px;
+    display: grid; place-items: center; flex-shrink: 0;
+    box-shadow: inset 0 0 0 1.5px rgba(255,253,249,0.35), 0 4px 10px -4px rgba(194,83,45,0.55);
+  }
+  .brand-title { font-family: var(--font-serif); font-size: 15px; font-weight: 700; line-height: 1.25; }
+  .brand-sub { font-family: var(--font-mono); font-size: 9.8px; color: var(--ink-3); letter-spacing: 0.04em; margin-top: 2px; white-space: nowrap; }
+
+  .rail-nav { flex: 1; overflow-y: auto; padding: 14px 12px 18px; }
+  .nav-group { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-4); padding: 12px 10px 4px; font-weight: 600; }
+  .nav-link {
+    display: flex; align-items: baseline; gap: 9px; padding: 7.5px 10px; border-radius: 8px;
+    color: var(--ink-2); text-decoration: none; font-size: 13px; line-height: 1.35;
+    margin-bottom: 2px; border: 1px solid transparent; transition: background 0.15s, color 0.15s;
+  }
+  .nav-link:hover { background: var(--bg-soft); color: var(--ink); }
+  .nav-link.active { background: var(--seal-bg); color: var(--seal-deep); border-color: var(--seal-bd); font-weight: 600; }
+  .nav-num { font-family: var(--font-mono); font-size: 11px; color: var(--ink-4); min-width: 19px; }
+  .nav-link.active .nav-num { color: var(--seal); }
+
+  .rail-foot { padding: 12px 14px 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; background: var(--bg-soft); }
+  .btn-rail {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px; width: 100%;
+    padding: 9px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    border: 1px solid var(--border-strong); background: var(--bg-paper); color: var(--ink);
+    font-family: var(--font-sans); transition: all 0.15s;
+  }
+  .btn-rail:hover { border-color: var(--seal); color: var(--seal); background: var(--seal-bg); }
+  .btn-rail.primary { background: var(--seal); border-color: var(--seal); color: #fffdf9; }
+  .btn-rail.primary:hover { background: var(--seal-hover); border-color: var(--seal-hover); color: #fff; }
+  .kbd { font-family: var(--font-mono); font-size: 10px; padding: 1px 5px; border-radius: 4px; border: 1px solid currentColor; opacity: 0.75; }
+  .rail-meta { font-family: var(--font-mono); font-size: 10px; color: var(--ink-3); text-align: center; }
+
+  /* Mobile bar */
+  .mobile-bar {
+    display: none; position: fixed; top: 3px; left: 0; right: 0; height: 52px;
+    background: rgba(255,253,249,0.96); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border); padding: 0 14px;
+    align-items: center; justify-content: space-between; z-index: 85;
+  }
+  .icon-btn { border: 1px solid var(--border); background: var(--bg-paper); color: var(--ink); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; font-weight: 600; font-family: var(--font-sans); }
+
+  /* Main Stage */
+  .stage { position: relative; z-index: 1; margin-left: var(--rail-w); padding: 34px clamp(20px, 4vw, 54px) 84px; max-width: 1420px; }
+
+  .slide {
+    background: var(--bg-paper); border: 1px solid var(--border); border-radius: var(--radius-lg);
+    padding: clamp(26px, 3.4vw, 46px); margin-bottom: 28px; box-shadow: var(--shadow-card);
+    position: relative; overflow: hidden;
+  }
+  .slide::after {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+    background: linear-gradient(90deg, var(--seal) 0%, var(--seal) 72px, var(--border) 72px, transparent 100%);
+    opacity: 0.75;
+  }
+  .slide.theme-jade::after { background: linear-gradient(90deg, var(--jade) 0%, var(--jade) 72px, var(--border) 72px, transparent 100%); }
+  .slide.theme-teal::after { background: linear-gradient(90deg, var(--teal) 0%, var(--teal) 72px, var(--border) 72px, transparent 100%); }
+  .slide.theme-hero {
+    background:
+      radial-gradient(circle at 92% 12%, rgba(194,83,45,0.11) 0%, transparent 42%),
+      radial-gradient(circle at 8% 95%, rgba(31,95,91,0.09) 0%, transparent 38%),
+      var(--bg-paper);
+    padding: clamp(34px, 4.4vw, 58px);
+    border-color: var(--border-strong);
+  }
+  .slide.theme-hero::after { height: 5px; background: linear-gradient(90deg, var(--seal) 0%, #d47144 45%, var(--teal) 100%); opacity: 1; }
+
+  @keyframes fadeLift { from { opacity: 0.92; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Headers */
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 10px; font-family: var(--font-mono);
+    font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--seal); font-weight: 600; margin-bottom: 8px;
+  }
+  .theme-jade .eyebrow { color: var(--jade); }
+  .theme-teal .eyebrow { color: var(--teal); }
+  .eyebrow::before { content: ""; width: 18px; height: 2px; background: currentColor; }
+
+  .sec-head {
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; flex-wrap: nowrap;
+    padding-bottom: 16px; margin-bottom: 22px; border-bottom: 1px solid var(--border);
+  }
+  .sec-title-wrap { flex: 1; min-width: 0; max-width: 880px; }
+  .sec-num-ghost { font-family: var(--font-serif); font-size: clamp(44px, 4.6vw, 62px); line-height: 0.85; color: rgba(36,27,20,0.08); font-weight: 700; user-select: none; }
+
+  h1 { font-family: var(--font-serif); font-size: clamp(30px, 3.6vw, 44px); line-height: 1.22; margin: 10px 0 14px; color: var(--ink); }
+  h2 { font-family: var(--font-serif); font-size: clamp(22px, 2.2vw, 29px); line-height: 1.28; margin: 0 0 8px; color: var(--ink); }
+  h3 { font-family: var(--font-serif); font-size: 17px; line-height: 1.35; margin: 0 0 8px; color: var(--ink); }
+  h4 { font-size: 14px; font-weight: 700; margin: 0 0 6px; color: var(--ink); }
+  .lead { font-size: 14.8px; color: var(--ink-2); margin: 0; line-height: 1.72; }
+
+  /* Badges */
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 99px;
+    font-size: 11.5px; font-weight: 600; border: 1px solid var(--border); background: var(--bg-soft); color: var(--ink-2); white-space: nowrap;
+  }
+  .badge.seal { background: var(--seal-bg); border-color: var(--seal-bd); color: var(--seal-deep); }
+  .badge.teal { background: var(--teal-bg); border-color: var(--teal-bd); color: var(--teal); }
+  .badge.jade { background: var(--jade-bg); border-color: var(--jade-bd); color: var(--jade); }
+  .badge.ochre { background: var(--ochre-bg); border-color: var(--ochre-bd); color: var(--ochre); }
+  .badge.crimson { background: var(--crimson-bg); border-color: var(--crimson-bd); color: var(--crimson); }
+  .badge.mono { font-family: var(--font-mono); font-size: 11px; }
+
+  code {
+    font-family: var(--font-mono); font-size: 0.86em; background: var(--bg-tint); color: var(--seal-deep);
+    padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border);
+  }
+
+  /* Hero */
+  .hero-meta-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+  .hero-stamp {
+    display: inline-flex; align-items: center; padding: 4px 12px; border: 1.5px solid var(--seal);
+    color: var(--seal); font-family: var(--font-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.08em; border-radius: 4px; background: var(--seal-bg);
+  }
+  .hero-sub { font-size: 16px; color: var(--ink-2); max-width: 820px; margin: 0 0 26px; line-height: 1.78; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 24px; }
+  .kpi { background: var(--bg-soft); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 18px 16px; }
+  .kpi-val { font-family: var(--font-serif); font-size: clamp(20px, 1.85vw, 26px); font-weight: 700; line-height: 1.2; margin-bottom: 6px; white-space: nowrap; }
+  .kpi-val.seal { color: var(--seal); }
+  .kpi-val.teal { color: var(--teal); }
+  .kpi-val.jade { color: var(--jade); }
+  .kpi-label { font-size: 13px; font-weight: 700; color: var(--ink); margin-bottom: 3px; }
+  .kpi-note { font-size: 12px; color: var(--ink-3); line-height: 1.48; }
+
+  .pillar-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .pillar {
+    display: flex; flex-direction: column; justify-content: space-between; text-decoration: none; color: inherit;
+    background: var(--bg-paper); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 20px 22px;
+    transition: transform 0.2s, box-shadow 0.2s, border-color 0.2s;
+  }
+  .pillar:hover { transform: translateY(-3px); box-shadow: var(--shadow-lift); border-color: var(--seal); }
+  .pillar.p-jade:hover { border-color: var(--jade); }
+  .pillar.p-teal:hover { border-color: var(--teal); }
+  .pillar-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .pillar-tag { font-family: var(--font-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: var(--seal); }
+  .pillar.p-jade .pillar-tag { color: var(--jade); }
+  .pillar.p-teal .pillar-tag { color: var(--teal); }
+  .pillar p { font-size: 13.2px; color: var(--ink-2); margin: 4px 0 14px; line-height: 1.65; }
+  .pillar-foot { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--ink-3); padding-top: 10px; border-top: 1px dashed var(--border); }
+  .pillar:hover .pillar-foot { color: var(--seal); }
+  .pillar.p-jade:hover .pillar-foot { color: var(--jade); }
+  .pillar.p-teal:hover .pillar-foot { color: var(--teal); }
+
+  /* Grids & Cards */
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 15px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .grid-asym { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; }
+
+  .card { background: var(--bg-soft); border: 1px solid var(--border); border-radius: var(--radius); padding: 17px 19px; }
+  .card.white { background: var(--bg-paper); }
+  .card.seal-accent { border-left: 3.5px solid var(--seal); }
+  .card.teal-accent { border-left: 3.5px solid var(--teal); }
+  .card.jade-accent { border-left: 3.5px solid var(--jade); }
+  .card.ochre-accent { border-left: 3.5px solid var(--ochre); }
+  .card.crimson-accent { border-left: 3.5px solid var(--crimson); }
+  .card p { margin: 4px 0 0; font-size: 13.2px; color: var(--ink-2); line-height: 1.64; }
+  .card ul { margin: 7px 0 0; padding-left: 18px; font-size: 13px; color: var(--ink-2); }
+  .card li { margin-bottom: 5px; line-height: 1.58; }
+
+  .callout {
+    display: flex; gap: 13px; align-items: flex-start; padding: 14px 18px; border-radius: var(--radius);
+    border: 1px solid var(--seal-bd); background: var(--seal-bg); color: var(--ink); font-size: 13.3px; margin: 16px 0 0; line-height: 1.66;
+  }
+  .callout.jade { border-color: var(--jade-bd); background: var(--jade-bg); }
+  .callout.teal { border-color: var(--teal-bd); background: var(--teal-bg); }
+  .callout-tag {
+    font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 4px;
+    background: var(--seal); color: #fff; flex-shrink: 0; margin-top: 2px;
+  }
+  .callout.jade .callout-tag { background: var(--jade); }
+  .callout.teal .callout-tag { background: var(--teal); }
+
+  /* Tables */
+  .table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-paper); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+  th { background: var(--bg-tint); color: var(--ink); font-weight: 700; font-size: 12px; padding: 10px 14px; border-bottom: 1px solid var(--border-strong); white-space: nowrap; }
+  td { padding: 10px 14px; border-bottom: 1px solid var(--border); color: var(--ink-2); vertical-align: top; line-height: 1.56; }
+  tr:last-child td { border-bottom: none; }
+  td strong { color: var(--ink); }
+  .row-highlight td { background: var(--seal-bg) !important; color: var(--ink); }
+
+  /* Interactive Flow Stepper */
+  .flow-rail { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 9px; margin-bottom: 16px; }
+  .flow-node {
+    background: var(--bg-soft); border: 1.5px solid var(--border); border-radius: var(--radius); padding: 12px 11px;
+    cursor: pointer; text-align: left; font-family: var(--font-sans); transition: all 0.16s;
+  }
+  .flow-node:hover { border-color: var(--seal); background: var(--bg-paper); transform: translateY(-2px); }
+  .flow-node.active { background: var(--seal); border-color: var(--seal); color: #fffdf9; box-shadow: 0 10px 22px -12px rgba(194,83,45,0.6); }
+  .flow-step-id { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; color: var(--seal); margin-bottom: 3px; display: flex; justify-content: space-between; }
+  .flow-node.active .flow-step-id { color: rgba(255,253,249,0.85); }
+  .flow-step-name { font-size: 13px; font-weight: 700; line-height: 1.3; color: var(--ink); }
+  .flow-node.active .flow-step-name { color: #fffdf9; }
+  .flow-step-sub { font-size: 11px; color: var(--ink-3); margin-top: 4px; line-height: 1.35; }
+  .flow-node.active .flow-step-sub { color: rgba(255,253,249,0.84); }
+
+  .flow-detail { background: var(--bg-soft); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 20px 22px; }
+  .flow-detail-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
+  .mini-btn { border: 1px solid var(--border-strong); background: var(--bg-paper); color: var(--ink); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; font-weight: 600; font-family: var(--font-sans); }
+  .mini-btn:hover { border-color: var(--seal); color: var(--seal); }
+
+  /* Tabs */
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 11px; margin-bottom: 16px; }
+  .tab-btn {
+    border: 1px solid var(--border); background: var(--bg-soft); color: var(--ink-2); border-radius: 8px;
+    padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: var(--font-sans); transition: all 0.15s;
+  }
+  .tab-btn:hover { border-color: var(--seal); color: var(--ink); }
+  .tab-btn.active { background: var(--ink); border-color: var(--ink); color: #fffdf9; }
+  .theme-jade .tab-btn.active { background: var(--jade); border-color: var(--jade); }
+  .theme-teal .tab-btn.active { background: var(--teal); border-color: var(--teal); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; animation: fadeLift 0.22s ease both; }
+
+  /* Diagrams */
+  .diagram-box { background: #fcf9f3; border: 1px solid var(--border); border-radius: var(--radius); padding: 15px 16px; margin: 14px 0 18px; overflow-x: auto; }
+  .diagram-box svg { display: block; width: 100%; height: auto; min-width: 720px; }
+  .diagram-cap { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 11.5px; color: var(--ink-3); margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); font-family: var(--font-mono); }
+
+  /* Mock Word deliverables */
+  .docx-mock { background: #fff; border: 1px solid var(--border-strong); border-radius: 10px; padding: 18px 20px; box-shadow: 0 8px 20px -15px rgba(36,27,20,0.25); }
+  .docx-bar { display: flex; justify-content: space-between; align-items: center; padding-bottom: 9px; margin-bottom: 12px; border-bottom: 2px solid var(--ink); gap: 8px; flex-wrap: wrap; }
+  .docx-name { font-family: var(--font-serif); font-weight: 700; font-size: 15px; }
+  .todo-hl { background: #fff36b; color: #b42318; font-weight: 700; padding: 1px 5px; border-radius: 3px; font-size: 12px; border: 1px solid #e6c700; }
+  .doc-outline { list-style: none; padding: 0; margin: 0; font-size: 12.6px; }
+  .doc-outline li { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 5px 0; border-bottom: 1px dotted #d8d0c4; color: var(--ink-2); }
+  .doc-outline li strong { color: var(--ink); }
+
+  /* Compare side by side */
+  .vs-card { background: var(--bg-paper); border: 1.5px solid var(--border-strong); border-radius: var(--radius); padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; }
+  .vs-card.jade { border-color: var(--jade-bd); background: linear-gradient(180deg, var(--jade-bg) 0%, var(--bg-paper) 70px); }
+  .vs-card.seal { border-color: var(--seal-bd); background: linear-gradient(180deg, var(--seal-bg) 0%, var(--bg-paper) 70px); }
+
+  /* Assistant card gallery */
+  .gallery-wrap { display: grid; grid-template-columns: 248px 1fr; gap: 16px; align-items: stretch; }
+  .gallery-menu { display: flex; flex-direction: column; gap: 6px; }
+  .gal-btn { text-align: left; border: 1px solid var(--border); background: var(--bg-soft); border-radius: 9px; padding: 10px 13px; cursor: pointer; font-family: var(--font-sans); transition: all 0.15s; }
+  .gal-btn:hover { border-color: var(--teal); background: var(--bg-paper); }
+  .gal-btn.active { background: var(--teal); border-color: var(--teal); color: #fffdf9; }
+  .gal-btn .gt { font-size: 13px; font-weight: 700; display: block; }
+  .gal-btn .gc { font-size: 11px; opacity: 0.8; display: block; margin-top: 2px; }
+  .gallery-stage { background: #f7f3ec; border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 20px; display: flex; flex-direction: column; justify-content: space-between; }
+  .mock-card { background: var(--bg-paper); border: 1px solid var(--border-strong); border-radius: 12px; padding: 16px 18px; box-shadow: 0 10px 24px -18px rgba(36,27,20,0.28); }
+  .mock-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding-bottom: 9px; margin-bottom: 11px; border-bottom: 1px solid var(--border); }
+  .mock-diff { display: grid; grid-template-columns: 112px 1fr auto 1fr; gap: 8px; align-items: center; padding: 7px 10px; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 7px; font-size: 12.5px; margin-bottom: 6px; }
+  .mock-old { color: var(--ink-3); text-decoration: line-through; }
+  .mock-new { color: var(--jade); font-weight: 700; }
+  .mock-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border); }
+  .fake-btn { padding: 5px 13px; border-radius: 7px; font-size: 12px; font-weight: 600; border: 1px solid var(--border-strong); background: var(--bg-paper); color: var(--ink-2); }
+  .fake-btn.primary { background: var(--seal); border-color: var(--seal); color: #fff; }
+  .fake-btn.teal { background: var(--teal); border-color: var(--teal); color: #fff; }
+
+  /* Dark security band */
+  .dark-band { background: var(--bg-deep); color: var(--ink-inv); border-radius: var(--radius); padding: 22px 24px; border: 1px solid var(--border-deep); margin-top: 18px; }
+  .dark-band h3 { color: var(--ink-inv); margin-bottom: 4px; }
+  .dark-band .sub { color: var(--ink-inv-2); font-size: 13px; margin: 0 0 15px; }
+  .dark-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .dark-card { background: var(--bg-deep-card); border: 1px solid var(--border-deep); border-radius: 10px; padding: 14px 15px; }
+  .dark-num { font-family: var(--font-mono); font-size: 10.5px; color: #e88b68; font-weight: 700; margin-bottom: 4px; }
+  .dark-card h4 { color: var(--ink-inv); font-size: 13.5px; margin: 0 0 5px; }
+  .dark-card p { color: var(--ink-inv-2); font-size: 12.3px; line-height: 1.58; margin: 0; }
+
+  /* Roadmap */
+  .roadmap { display: grid; grid-template-columns: 1fr 44px 1fr; align-items: stretch; margin-top: 14px; }
+  .road-mid { display: flex; align-items: center; justify-content: center; font-family: var(--font-mono); font-size: 20px; font-weight: 700; color: var(--seal); }
+
+  /* Compact footnote */
+  .footnote { margin-top: 14px; padding: 10px 14px; border-radius: 8px; background: var(--bg-soft); border: 1px dashed var(--border-strong); font-size: 12.2px; color: var(--ink-3); }
+  .small-muted { font-size: 12px; color: var(--ink-3); }
+  .mb-16 { margin-bottom: 16px; }
+  .mt-12 { margin-top: 12px; }
+  .mt-16 { margin-top: 16px; }
+  .mt-20 { margin-top: 20px; }
+
+  /* Presentation Deck Mode */
+  .deck-controls {
+    display: none; position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: rgba(30,24,20,0.94); color: var(--ink-inv); border: 1px solid var(--border-deep);
+    border-radius: 99px; padding: 7px 12px; gap: 8px; align-items: center; z-index: 150;
+    box-shadow: 0 18px 40px -12px rgba(0,0,0,0.45); backdrop-filter: blur(8px);
+  }
+  .deck-btn { border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.06); color: var(--ink-inv); border-radius: 99px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: var(--font-sans); }
+  .deck-btn:hover { background: var(--seal); border-color: var(--seal); }
+  .deck-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .deck-select { background: transparent; color: var(--ink-inv); border: 1px solid rgba(255,255,255,0.18); border-radius: 99px; padding: 4px 10px; font-size: 12px; font-family: var(--font-sans); outline: none; max-width: 240px; }
+  .deck-select option { background: var(--bg-deep); color: var(--ink-inv); }
+  .deck-counter { font-family: var(--font-mono); font-size: 11.5px; color: #e88b68; padding: 0 6px; min-width: 54px; text-align: center; }
+
+  body.slide-mode { overflow-y: auto; }
+  body.slide-mode .rail, body.slide-mode .mobile-bar, body.slide-mode .doc-footer { display: none !important; }
+  body.slide-mode .deck-controls { display: flex; }
+  body.slide-mode .stage { margin-left: 0; max-width: none; min-height: 100vh; padding: 20px clamp(18px, 3.6vw, 48px) 92px; display: flex; flex-direction: column; align-items: center; }
+  body.slide-mode .slide { display: none; width: 100%; max-width: 1260px; margin: 0 auto 24px; flex-shrink: 0; }
+  body.slide-mode .slide.current-slide { display: block; animation: fadeLift 0.24s ease both; }
+
+  .doc-footer { text-align: center; font-size: 12px; color: var(--ink-3); padding: 6px 0 14px; font-family: var(--font-mono); }
+
+  @media (max-width: 1160px) {
+    .kpi-grid, .grid-4, .dark-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .flow-rail { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 960px) {
+    .rail { transform: translateX(-100%); box-shadow: var(--shadow-lift); }
+    .rail.open { transform: translateX(0); }
+    .mobile-bar { display: flex; }
+    .stage { margin-left: 0; padding: 70px 14px 60px; }
+    .pillar-grid, .grid-2, .grid-3, .grid-asym, .gallery-wrap, .roadmap { grid-template-columns: 1fr; }
+    .road-mid { transform: rotate(90deg); height: 32px; }
+    .sec-head { flex-wrap: wrap; }
+  }
+  @media print {
+    body { background: #fff; font-size: 11pt; }
+    .rail, .mobile-bar, .progress-bar, .deck-controls, .step-nav { display: none !important; }
+    .stage { margin: 0 !important; padding: 0 !important; max-width: none !important; display: block !important; }
+    .slide { display: block !important; box-shadow: none !important; border: 1px solid #d4ccc0 !important; margin: 0 0 14pt !important; padding: 18pt !important; page-break-inside: avoid; break-inside: avoid; }
+    .tab-panel { display: block !important; margin-top: 10pt; }
+    .diagram-box svg { min-width: 0 !important; }
+  }
+</style>
+</head>
+<body>
+
+<div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+
+<div class="mobile-bar">
+  <div class="brand-row">
+    <div class="seal-mark" style="width:28px;height:28px;font-size:13px;">标</div>
+    <span class="brand-title" style="font-size:13.5px;">标书制作系统 · 汇报说明</span>
+  </div>
+  <div style="display:flex;gap:6px;">
+    <button class="icon-btn" id="mobileSlideBtn">演示</button>
+    <button class="icon-btn" id="mobileMenuBtn">目录</button>
+  </div>
+</div>
+
+<aside class="rail" id="sidebarRail">
+  <div class="rail-head">
+    <div class="brand-row">
+      <div class="seal-mark">标</div>
+      <div>
+        <div class="brand-title">标书制作系统</div>
+        <div class="brand-sub">BRIEFING · 2026.12</div>
+      </div>
+    </div>
+  </div>
+
+  <nav class="rail-nav">
+    <div class="nav-group">总览 · Overview</div>
+    <a class="nav-link active" href="#s0"><span class="nav-num">00</span><span>汇报封面与核心成效</span></a>
+    <a class="nav-link" href="#s1"><span class="nav-num">01</span><span>为什么这样设计</span></a>
+
+    <div class="nav-group">核心一 · 写标主链</div>
+    <a class="nav-link" href="#s2"><span class="nav-num">02</span><span>写标流程与交付物</span></a>
+    <a class="nav-link" href="#s3"><span class="nav-num">03</span><span>护栏、双模修订与架构</span></a>
+
+    <div class="nav-group">核心二 · 资料维护</div>
+    <a class="nav-link" href="#s4"><span class="nav-num">04</span><span>资料维护流程与功能</span></a>
+    <a class="nav-link" href="#s5"><span class="nav-num">05</span><span>千份级混合检索原理</span></a>
+
+    <div class="nav-group">核心三 · 智能助手</div>
+    <a class="nav-link" href="#s6"><span class="nav-num">06</span><span>助手功能、卡片与安全</span></a>
+
+    <div class="nav-group">落地 · 扩容</div>
+    <a class="nav-link" href="#s7"><span class="nav-num">07</span><span>轻部署与两阶段扩容</span></a>
+  </nav>
+
+  <div class="rail-foot">
+    <button class="btn-rail primary" id="toggleSlideBtn">
+      <span>切换逐页汇报模式</span>
+      <span class="kbd">P</span>
+    </button>
+    <button class="btn-rail" id="printBtn"><span>打印 / 导出 PDF</span></button>
+    <div class="rail-meta">精简汇报版 · 共 8 页 · 离线可用</div>
+  </div>
+</aside>
+
+<main class="stage" id="stage">
+
+  <!-- ==================== 00 COVER ==================== -->
+  <section class="slide theme-hero current-slide" id="s0" data-title="00 · 汇报封面与核心成效">
+    <div class="hero-meta-row">
+      <span class="hero-stamp">EXECUTIVE BRIEFING</span>
+      <span class="badge jade">固定单公司 · 2～3人并行</span>
+      <span class="badge teal">Windows 内网单机部署</span>
+      <span class="badge mono">2026-12-07</span>
+    </div>
+
+    <h1>公司内部标书制作系统<br />核心流程与技术实现汇报</h1>
+    <p class="hero-sub">
+      系统由<strong>「商务半成品写标 Agent」「套包级公司档案库」「对话式档案智能助手」</strong>三大能力组成。
+      目标很直接：把读标、找资料、套原表、排目录、列风险这些高耗时机械活交给系统，把资格判定、报价拍板和签章定稿安全交还给经办人。
+    </p>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-val seal">2 份 Word</div>
+        <div class="kpi-label">精简不可变核心交付</div>
+        <div class="kpi-note">《投标文件》自动刷域原表保真 + 《待办与风险清单》（目标 ≤ 8 页）</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val">$0.045–0.059</div>
+        <div class="kpi-label">实测单标起草成本</div>
+        <div class="kpi-note">酒泉/江西实测 5–8 分钟出稿；发稿后换人支持 $0 快刷或 ~$0.02–0.06 精修</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val jade">&lt;1 秒 · $0</div>
+        <div class="kpi-label">38 条确定性轻护栏</div>
+        <div class="kpi-note">替代占总费 94.8% 的重型 AI 审查，零费用守住越权、断链、原表红线</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val teal">千份级扩容</div>
+        <div class="kpi-label">一套接口零重写演进</div>
+        <div class="kpi-note">本地离线混合检索 + 套包建卡，解锁全量业绩/人员库无需改代码</div>
+      </div>
+    </div>
+
+    <div class="pillar-grid">
+      <a class="pillar" href="#s2">
+        <div>
+          <div class="pillar-top"><span class="pillar-tag">PART I · 写标怎么跑</span><span class="badge seal">02–03 页</span></div>
+          <h3>写标流程与核心机制</h3>
+          <p>6 步端到端流程、两件交付物解剖、零费用轻护栏拦截逻辑、以及发稿后「$0 快刷 / AI 精修」双模修订。</p>
+        </div>
+        <div class="pillar-foot"><span>进入写标主链</span><span>→</span></div>
+      </a>
+
+      <a class="pillar p-jade" href="#s4">
+        <div>
+          <div class="pillar-top"><span class="pillar-tag">PART II · 资料怎么管</span><span class="badge jade">04–05 页</span></div>
+          <h3>资料维护与混合检索</h3>
+          <p>网页 / 批量 / 助手三条入库路径、业绩四联与月度社保更新、人员在建调度，以及离线混合检索与反幻觉设计。</p>
+        </div>
+        <div class="pillar-foot"><span>进入资料维护</span><span>→</span></div>
+      </a>
+
+      <a class="pillar p-teal" href="#s6">
+        <div>
+          <div class="pillar-top"><span class="pillar-tag">PART III · 助手怎么用</span><span class="badge teal">06 页</span></div>
+          <h3>智能助手与安全底座</h3>
+          <p>全屏对话台 + 项目内嵌抽屉双入口、六大能力与 5 类高频交互卡片、先提案后人工确认的零越权落库设计。</p>
+        </div>
+        <div class="pillar-foot"><span>进入智能助手</span><span>→</span></div>
+      </a>
+    </div>
+  </section>
+
+  <!-- ==================== 01 WHY & BOUNDARIES ==================== -->
+  <section class="slide" id="s1" data-title="01 · 为什么这样设计">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="eyebrow">01 · Strategic Pivot & Product Boundaries</div>
+        <h2>为什么转向「商务半成品 Agent」路线？</h2>
+        <p class="lead">经过多份真实招标书对比实测，旧的固定规则管线与重型 AI 审查门禁被证明既难泛化又极度耗钱耗时；转向后成本降 18 倍、跨标一次跑通。</p>
+      </div>
+      <div class="sec-num-ghost">01</div>
+    </div>
+
+    <div class="table-wrap mb-16">
+      <table>
+        <thead>
+          <tr>
+            <th>探索阶段</th>
+            <th>核心做法</th>
+            <th>实测暴露的瓶颈</th>
+            <th>单标成本 / 耗时</th>
+            <th>清单可读性</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>旧规则管线</strong><br /><span class="small-muted">已封存只读</span></td>
+            <td>8 万行硬编码规则提取 + 逐标打补丁</td>
+            <td>换标即大跌：酒泉跌至 <strong>51.67%</strong>；江西盲扫 70 次 OCR 后停机未出稿</td>
+            <td>多窗串行、易因版式细节硬停</td>
+            <td>酒泉产出 <strong>62 页清单 + 695 页附录</strong>，经办没法看</td>
+          </tr>
+          <tr>
+            <td><strong>重型 AI 审查</strong><br /><span class="small-muted">退出默认门禁</span></td>
+            <td>发稿前调大模型逐条复核全部声明</td>
+            <td>误拦合规空槽与正常句式，仍漏掉业绩序号错配与身份越权</td>
+            <td>审查单占总费 <strong>94.8%（$2.784）</strong>，耗时 45 分钟</td>
+            <td>反复退回触发超时</td>
+          </tr>
+          <tr class="row-highlight">
+            <td><strong>现行主线 ✓</strong><br /><span class="small-muted">商务半成品 Agent</span></td>
+            <td>无头 Agent 按契约起草 + 套包混合检索 + 确定性轻护栏</td>
+            <td>冷跑江西陌生设备标一次跑通（29 项检查 0 整项缺失）</td>
+            <td>起草 <strong>$0.045–0.059 / 5–8 分钟</strong>；护栏 <strong>$0 / &lt;1 秒</strong></td>
+            <td>压缩至 <strong>4–14 页</strong>（契约目标 ≤ 8 页）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid-asym">
+      <div>
+        <h3 style="margin-bottom:10px;">四条硬性「禁止 AI 越权」红线（从根源消除废标暗雷）</h3>
+        <div class="grid-2">
+          <div class="card crimson-accent">
+            <h4>1. 严禁替人判资格</h4>
+            <p>只客观列出原件证书主体、等级、编号、有效期与招标口径；绝不写“资格已稳固满足 / 远超要求”，核定权归经办人。</p>
+          </div>
+          <div class="card crimson-accent">
+            <h4>2. 严禁替人算自评分</h4>
+            <p>绝不宣称“稳妥可得 6 分 / 足以满分”；自评表得分栏统一留空或标 <code>【待办-P1：经办核算】</code>。</p>
+          </div>
+          <div class="card ochre-accent">
+            <h4>3. 严禁拍板冲突与决策</h4>
+            <p>招标原文冲突（如 8 周 vs 3 年）并列原文交采购人澄清；报价、最终人选、制造商/代理身份与新增承诺绝不擅自代填。</p>
+          </div>
+          <div class="card teal-accent">
+            <h4>4. 严禁手抄复杂原表</h4>
+            <p>官方随附 Word 表式直接整件保真挂载或按原表坐标填槽，完整保留合并单元格、边框、横向页与签章落款位。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card white" style="display:flex;flex-direction:column;justify-content:space-between;">
+        <div>
+          <span class="badge teal" style="margin-bottom:8px;">清晰的产品定位</span>
+          <h3>聚焦商务、轻流程、严隔离</h3>
+          <ul>
+            <li><strong>商务优先，技术留占位</strong>：本阶段集中做好商务部分高质量半成品，技术方案保留与招标目录对齐的占位标题及涉商务条款回应。</li>
+            <li><strong>无在线编辑与中间审批</strong>：系统自动刷好目录和页码，下载后直接用 Word / WPS 线下改稿定稿。</li>
+            <li><strong>缺项不阻断交付</strong>：缺证明、报价或签章照常出稿，用醒目标签与待办清单透明标出。</li>
+            <li><strong>权限隔离</strong>：2–3 名编标同事各自隔离项目与补充资料（互不可见），共享读取公司公共资料库；超管统一维护公共档案并可统筹查看。</li>
+          </ul>
+        </div>
+        <div class="footnote" style="margin-top:10px;">核心原则：<strong>事实只能来自原件或经办明确输入，未知内容显式待补，绝不为凑齐文件编造。</strong></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 02 BID WORKFLOW & DELIVERABLES ==================== -->
+  <section class="slide" id="s2" data-title="02 · 写标流程与交付物">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="eyebrow">Part I · 02 · End-to-End Bid Writing Workflow</div>
+        <h2>写标怎么跑：6 步端到端闭环 + 两件核心交付</h2>
+        <p class="lead">点击任意阶段，查看每一步「经办人做什么」与「系统自动做什么」；下方直观展示最终交付的两份 Word 结构。</p>
+      </div>
+      <div class="sec-num-ghost">02</div>
+    </div>
+
+    <div class="flow-rail" id="bidFlowRail">
+      <button class="flow-node active" data-step="0">
+        <div class="flow-step-id"><span>STEP 01</span><span>建项</span></div>
+        <div class="flow-step-name">上传与原件探测</div>
+        <div class="flow-step-sub">PDF/DOCX/XLSX · 提内嵌件</div>
+      </button>
+      <button class="flow-node" data-step="1">
+        <div class="flow-step-id"><span>STEP 02</span><span>可选</span></div>
+        <div class="flow-step-name">写标前确认清单</div>
+        <div class="flow-step-sub">选人/业绩/参数 · 助手协助</div>
+      </button>
+      <button class="flow-node" data-step="2">
+        <div class="flow-step-id"><span>STEP 03</span><span>冻结</span></div>
+        <div class="flow-step-name">快照冻结与按需 OCR</div>
+        <div class="flow-step-sub">仅扫扫描页 · 缓存免费复用</div>
+      </button>
+      <button class="flow-node" data-step="3">
+        <div class="flow-step-id"><span>STEP 04</span><span>起草</span></div>
+        <div class="flow-step-name">Agent 商务起草</div>
+        <div class="flow-step-sub">通读招标 · 检索挂图 · 套原表</div>
+      </button>
+      <button class="flow-node" data-step="4">
+        <div class="flow-step-id"><span>STEP 05</span><span>发稿</span></div>
+        <div class="flow-step-name">轻护栏与 WPS 刷域</div>
+        <div class="flow-step-sub">38 条规则 · 实页抽查防断框</div>
+      </button>
+      <button class="flow-node" data-step="5">
+        <div class="flow-step-id"><span>STEP 06</span><span>闭环</span></div>
+        <div class="flow-step-name">交付销项与低成本修订</div>
+        <div class="flow-step-sub">双件下载 · $0 快刷 / AI 精修</div>
+      </button>
+    </div>
+
+    <div class="flow-detail mb-16" id="bidFlowDetail"></div>
+
+    <div class="grid-2">
+      <div class="docx-mock">
+        <div class="docx-bar">
+          <div><span class="badge seal" style="margin-right:6px;">交付 1</span><span class="docx-name">投标文件.docx</span></div>
+          <span class="badge jade">WPS 自动刷域 · 零域错</span>
+        </div>
+        <ul class="doc-outline">
+          <li><span><strong>单页封面</strong>（依原件顺序，无授权不预填日期）</span><span class="small-muted">P.1</span></li>
+          <li><span><strong>自动目录</strong>（真实 Word TOC 域，交付前已刷新展开）</span><span class="small-muted">P.2</span></li>
+          <li><span><strong>评审导航索引</strong>（初评/详评逐行直达正文书签与页码）</span><span style="color:var(--teal);text-decoration:underline;font-size:12px;">7.2 业绩 (第18页)</span></li>
+          <li><span><strong>响应函与报价章</strong>（保留含税/不含税独立槽及不可竞争费）</span><span class="todo-hl">【待办-P1：核填报价】</span></li>
+          <li><span><strong>随附官方原表</strong>（原表保真整件挂载或按槽位填入已核事实）</span><span class="badge">A4 纵/横表</span></li>
+          <li><span><strong>证照、人员与业绩</strong>（汇总与详表序号 1-to-1 递增挂原图）</span><span class="todo-hl">【待办-P2：补签章页】</span></li>
+          <li><span><strong>技术方案占位</strong>（对齐招标目录标题 + 涉商务条款回应）</span><span class="todo-hl">【待办-P1：技术正文待编】</span></li>
+        </ul>
+      </div>
+
+      <div class="docx-mock">
+        <div class="docx-bar">
+          <div><span class="badge ochre" style="margin-right:6px;">交付 2</span><span class="docx-name">待办与风险清单.docx</span></div>
+          <span class="badge">精简 3～8 页 · 经办直连销项</span>
+        </div>
+        <div style="font-size:12.2px;padding:8px 10px;border-radius:6px;background:var(--crimson-bg);border:1px solid var(--crimson-bd);color:var(--crimson);margin-bottom:10px;">
+          定稿清零动作：在《投标文件》中 <code>Ctrl+F</code> 搜索 <strong>【待办-P</strong> 逐项清理至 0 处（正文已自动红字黄底高亮）。
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px;font-size:12.6px;">
+          <div style="padding:7px 10px;border-radius:7px;background:var(--bg-soft);border-left:3px solid var(--crimson);"><strong>P0 否决红线与一票否决补件</strong> — 资格缺件、保证金免交核实、当期信用截图/PDF、CA 与报名凭证</div>
+          <div style="padding:7px 10px;border-radius:7px;background:var(--bg-soft);border-left:3px solid var(--seal);"><strong>P1 报价、人选与商务决策</strong> — 限价折扣口径、拟派人选/在建占用替换、自评核算、技术正文待编</div>
+          <div style="padding:7px 10px;border-radius:7px;background:var(--bg-soft);border-left:3px solid var(--ochre);"><strong>P2 合同缺页、审计补页与签章</strong> — 逐组列缺签章/发票/附注、附件未读扫描页码、区分投标与履约提交</div>
+          <div style="padding:7px 10px;border-radius:7px;background:var(--bg-soft);border-left:3px solid var(--teal);"><strong>P3 招标原文冲突与澄清清单</strong> — 并列两处原文物理页与建议澄清问句，供经办向采购人发函确认</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 03 BID CORE MECHANISMS & ARCH ==================== -->
+  <section class="slide" id="s3" data-title="03 · 护栏、双模修订与架构">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="eyebrow">Part I · 03 · Core Mechanisms & Architecture</div>
+        <h2>写标具体是怎么做的：三大核心机制 + 简洁架构</h2>
+        <p class="lead">前端与 API 只管受理与状态，真正耗时的读标、起草与刷域全由独立 Worker 在隔离沙箱完成；质量靠「确定性轻护栏」守门，改稿靠「双模修订」省钱提速。</p>
+      </div>
+      <div class="sec-num-ghost">03</div>
+    </div>
+
+    <div class="diagram-box" style="margin-top:0;">
+      <svg viewBox="0 0 1120 206" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="写标主链简洁架构图">
+        <defs>
+          <marker id="a1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5 z" fill="#7f7061"/></marker>
+          <marker id="a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5 z" fill="#c2532d"/></marker>
+          <marker id="a3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5 z" fill="#226644"/></marker>
+        </defs>
+
+        <rect x="14" y="26" width="168" height="148" rx="11" fill="#fffdf9" stroke="#cfc3b0" stroke-width="1.5"/>
+        <rect x="14" y="26" width="168" height="28" rx="11" fill="#f1ebe0"/><rect x="14" y="44" width="168" height="10" fill="#f1ebe0"/>
+        <text x="98" y="44" text-anchor="middle" font-size="11.5" font-weight="700" fill="#241b14">Web 工作台 + API</text>
+        <text x="28" y="76" font-size="11" fill="#52453a">• 上传招标与补充件</text>
+        <text x="28" y="97" font-size="11" fill="#52453a">• 自动探扫描页/内嵌流</text>
+        <text x="28" y="118" font-size="11" fill="#52453a">• 写标前确认清单</text>
+        <text x="28" y="139" font-size="11" fill="#52453a">• PG 排队 (≤3并发)</text>
+        <text x="28" y="159" font-size="10.2" fill="#7f7061">  费用预算与租约隔离</text>
+
+        <rect x="218" y="16" width="490" height="170" rx="13" fill="#fcf0eb" stroke="#efc8b8" stroke-width="1.6" stroke-dasharray="5 3"/>
+        <text x="236" y="38" font-size="11.5" font-weight="700" fill="#873317">独立 Worker · 隔离冻结沙箱（原件、资料快照、向量与草稿全冻结）</text>
+
+        <rect x="236" y="52" width="144" height="118" rx="9" fill="#fffdf9" stroke="#e3dacb" stroke-width="1.3"/>
+        <text x="308" y="74" text-anchor="middle" font-size="11.5" font-weight="700" fill="#241b14">1. 冻结与按需 OCR</text>
+        <text x="248" y="96" font-size="10.4" fill="#52453a">• 原生页直接读</text>
+        <text x="248" y="114" font-size="10.4" fill="#52453a">• 仅扫描页走官网OCR</text>
+        <text x="248" y="132" font-size="10.4" fill="#c2532d">• 同图哈希免费复用</text>
+        <text x="248" y="150" font-size="10.4" fill="#52453a">• 空转录自动双模兜底</text>
+
+        <rect x="404" y="52" width="150" height="118" rx="9" fill="#1e1814" stroke="#3d322a" stroke-width="1.3"/>
+        <text x="479" y="74" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f7f2ea">2. 无头 Agent 起草</text>
+        <text x="416" y="96" font-size="10.4" fill="#cfc4b6">• DeepSeek Harness</text>
+        <text x="416" y="114" font-size="10.4" fill="#cfc4b6">• 标准 MCP 解耦调用</text>
+        <text x="416" y="132" font-size="10.4" fill="#e88b68">• 读标/搜档案/写草稿</text>
+        <text x="416" y="150" font-size="10.4" fill="#cfc4b6">• 独立预留与精确结算</text>
+
+        <rect x="578" y="52" width="114" height="118" rx="9" fill="#edf7f1" stroke="#b8dfca" stroke-width="1.4"/>
+        <text x="635" y="74" text-anchor="middle" font-size="11.5" font-weight="700" fill="#226644">3. 轻护栏 v11</text>
+        <text x="588" y="97" font-size="10.4" fill="#241b14">• 38 条确定性</text>
+        <text x="588" y="116" font-size="10.4" fill="#226644" font-weight="700">• &lt;1秒 · $0</text>
+        <text x="588" y="135" font-size="10.4" fill="#52453a">• 20硬 / 18软</text>
+        <text x="588" y="154" font-size="10" fill="#7f7061">  可无红线保底</text>
+
+        <rect x="744" y="26" width="166" height="148" rx="11" fill="#fffdf9" stroke="#cfc3b0" stroke-width="1.5"/>
+        <rect x="744" y="26" width="166" height="28" rx="11" fill="#c2532d"/><rect x="744" y="44" width="166" height="10" fill="#c2532d"/>
+        <text x="827" y="44" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fffdf9">本机 WPS 原生刷域</text>
+        <text x="758" y="78" font-size="10.8" fill="#52453a">• 刷新真 Word 目录</text>
+        <text x="758" y="99" font-size="10.8" fill="#52453a">• 刷新评审跳转页码</text>
+        <text x="758" y="120" font-size="10.8" fill="#52453a">• 导出实页图自查</text>
+        <text x="758" y="142" font-size="10.5" fill="#226644" font-weight="700">• 校验零域错才放行</text>
+
+        <rect x="944" y="26" width="162" height="148" rx="11" fill="#edf7f1" stroke="#226644" stroke-width="1.6"/>
+        <text x="1025" y="54" text-anchor="middle" font-size="12" font-weight="700" fill="#226644">不可变版本发布</text>
+        <text x="958" y="82" font-size="11" fill="#241b14">① 投标文件.docx</text>
+        <text x="958" y="104" font-size="11" fill="#241b14">② 待办与风险清单</text>
+        <text x="958" y="128" font-size="10.2" fill="#52453a">• 下载内容永不漂移</text>
+        <text x="958" y="149" font-size="10.2" fill="#1f5f5b" font-weight="700">• 支持 $0 / AI 修订</text>
+
+        <line x1="182" y1="100" x2="215" y2="100" stroke="#c2532d" stroke-width="1.8" marker-end="url(#a2)"/>
+        <line x1="380" y1="111" x2="401" y2="111" stroke="#c2532d" stroke-width="1.6" marker-end="url(#a2)"/>
+        <line x1="554" y1="111" x2="575" y2="111" stroke="#226644" stroke-width="1.6" marker-end="url(#a3)"/>
+        <line x1="708" y1="100" x2="741" y2="100" stroke="#c2532d" stroke-width="1.8" marker-end="url(#a2)"/>
+        <line x1="910" y1="100" x2="941" y2="100" stroke="#226644" stroke-width="1.8" marker-end="url(#a3)"/>
+      </svg>
+      <div class="diagram-cap">
+        <span>FIG 01 · 写标执行链路（基于标准 MCP 解耦，未来换模型只换胶水层）</span>
+        <span>附：系统保留离线确定性模式（用于演练测试）与超管调试台 /debug</span>
+      </div>
+    </div>
+
+    <div class="tabs" data-tab-group="bidCore">
+      <button class="tab-btn active" data-tab="guard">机制 ① · 零费用确定性轻护栏（重点）</button>
+      <button class="tab-btn" data-tab="revise">机制 ② · 发稿后双模式修订（重点）</button>
+      <button class="tab-btn" data-tab="ocr">机制 ③ · 按需官网 OCR 与降级兜底</button>
+    </div>
+
+    <!-- Mechanism 1: Guardrail -->
+    <div class="tab-panel active" data-tab-group="bidCore" data-tab="guard">
+      <div class="grid-4">
+        <div class="card crimson-accent">
+          <span class="badge crimson">防 AI 越权</span>
+          <h4 class="mt-12">拦住越界结论与拍板</h4>
+          <p>硬拦“满足（远超）”“稳妥可得 X 分”、裸数字自评格、擅自定制造商身份/拆批交期、无凭证宣称信用良好或已办 CA。</p>
+        </div>
+        <div class="card seal-accent">
+          <span class="badge seal">结构与链接</span>
+          <h4 class="mt-12">保目录、书签与原件真实</h4>
+          <p>强制含可刷新 Word 目录域；拦悬空页码跳转、重复书签、不存在的假原件编号、残留模板键与未授权预填封面日期。</p>
+        </div>
+        <div class="card ochre-accent">
+          <span class="badge ochre">原表与限价</span>
+          <h4 class="mt-12">守住随附表式与固定费</h4>
+          <p>核查官方 DOCX 表单整件装配与表外签章段落、官方 XLSX 限价/折扣率条款，硬拦遗漏暂估价/安全生产费等不可竞争费。</p>
+        </div>
+        <div class="card teal-accent">
+          <span class="badge teal">清单闭环</span>
+          <h4 class="mt-12">保证主稿与待办一致</h4>
+          <p>检查业绩汇总与详表序号 1-to-1 对齐、挂图顺序递增、档案已知缺页与未读扫描页同步入清单，并拦截两稿口径打架。</p>
+        </div>
+      </div>
+      <div class="callout jade">
+        <span class="callout-tag">分级保底</span>
+        <div>
+          38 条规则分为 <strong>20 条硬阻断（红线）</strong> + <strong>4 条高危软警</strong> + <strong>14 条常规提醒</strong>。发稿被退回时 Agent 自动定向修正；若达修订次数上限且<strong>硬阻断为 0</strong>，系统允许带警示保底出稿并将未消解项置顶写入待办清单，兼顾“不放过废标雷”与“不轻易白跑卡死”。
+        </div>
+      </div>
+    </div>
+
+    <!-- Mechanism 2: Dual-mode Revision -->
+    <div class="tab-panel" data-tab-group="bidCore" data-tab="revise">
+      <p style="font-size:13.5px;color:var(--ink-2);margin:0 0 12px;">实际编标经常遇到<strong>“初稿已出，但领导临时换项目经理 / 增删业绩 / 补联系方式”</strong>。现在无需冷重跑整标，更新「项目确认清单」后二选一：</p>
+      <div class="grid-2">
+        <div class="vs-card jade">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div><span class="badge jade">日常首选 · 快速同步</span><h3 style="margin:5px 0 0;">零费用原地快刷</h3></div>
+            <div style="text-align:right;"><div style="font-family:var(--font-serif);font-size:24px;font-weight:700;color:var(--jade);">$0</div><div class="small-muted">秒级 · 不调 AI / OCR</div></div>
+          </div>
+          <ul style="font-size:12.8px;color:var(--ink-2);margin:4px 0 0;padding-left:18px;">
+            <li><strong>原地换人换图</strong>：直接基于父草稿库原地更新岗位表姓名、替换挂载的证明图组与官方原表填槽。</li>
+            <li><strong>保守回填参数</strong>：仅把包号、授权代表、电话、邮箱填入空白或待办槽，绝不覆盖已有正文。</li>
+            <li><strong>可反复重刷</strong>：完全幂等，自动出新不可变版本，旧版本完好保留。</li>
+          </ul>
+        </div>
+
+        <div class="vs-card seal">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div><span class="badge seal">深度换人 / 改业绩</span><h3 style="margin:5px 0 0;">AI 精准外科修订</h3></div>
+            <div style="text-align:right;"><div style="font-family:var(--font-serif);font-size:22px;font-weight:700;color:var(--seal);">~$0.02–0.06</div><div class="small-muted">1–3 分钟 · 0 招标 OCR</div></div>
+          </div>
+          <ul style="font-size:12.8px;color:var(--ink-2);margin:4px 0 0;padding-left:18px;">
+            <li><strong>只改受影响章节</strong>：复用全部已解析招标文件与 OCR，计算变更 diff 后只修订涉及的简历/承诺/业绩章节，其余原封不动。</li>
+            <li><strong>消除合成附章</strong>：自动清理快刷附章，把新人新业绩无缝融入正式业务正文，重排序号并走轻护栏与 WPS 刷域。</li>
+            <li><strong>有界预算封顶</strong>：硬限最多 32 次调用 / $0.20 / 7 分钟，彻底防失控。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mechanism 3: OCR -->
+    <div class="tab-panel" data-tab-group="bidCore" data-tab="ocr">
+      <div class="grid-3">
+        <div class="card seal-accent">
+          <h4>1. 原生优先 · 缓存免费复用</h4>
+          <p>能直接提取文字的 PDF / DOCX / XLSX 零成本读取；仅扫描页按页调用 DeepSeek 官网独立 OCR（已移除低质本地 OCR 防误判）。同原件同页哈希自动复用，零自动重试。</p>
+        </div>
+        <div class="card teal-accent">
+          <h4>2. 空转录自动双用途兜底</h4>
+          <p>富版面识别偶发返回空文字时，重放核验后自动追加最多 1 次纯文本识别；若仍无法读出，<strong>招标主件停机核对</strong>，<strong>附件标待核继续出稿</strong>并在清单逐页标出物理页码。</p>
+        </div>
+        <div class="card jade-accent">
+          <h4>3. 内嵌原件与异常单页恢复</h4>
+          <p>自动挖出藏在 PDF 里的内嵌 DOCX / XLSX 随附表式；遇扫描件侧倒截断时，超管可单页授权旋转（0/90/180/270°）精准重读，不重买其他已成功页面。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 04 ARCHIVE MAINTENANCE ==================== -->
+  <section class="slide theme-jade" id="s4" data-title="04 · 资料维护流程与功能">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="eyebrow">Part II · 04 · Company Archive Maintenance</div>
+        <h2>资料怎么维护：三条入库路径、两大高频场景与核心功能</h2>
+        <p class="lead">告别散乱文件夹：按「套包（Package）」统一管理公司资产（一合同一包、一人一包、一证一包、一年审计一包），原件版本永不覆盖。</p>
+      </div>
+      <div class="sec-num-ghost">04</div>
+    </div>
+
+    <div class="tabs" data-tab-group="ingest">
+      <button class="tab-btn active" data-tab="w">路径 ① · 网页上传（日常零散补件）</button>
+      <button class="tab-btn" data-tab="c">路径 ② · 批量脚本入库（千份扩库主力）</button>
+      <button class="tab-btn" data-tab="a">路径 ③ · 对话助手自助建档（散乱文件省心）</button>
+    </div>
+
+    <div class="tab-panel active" data-tab-group="ingest" data-tab="w">
+      <div class="grid-4">
+        <div class="card jade-accent"><h4>1. 拖拽上传</h4><p>超管在「公司档案中心」上传 PDF / 图片，系统自动做安全与格式校验。</p></div>
+        <div class="card jade-accent"><h4>2. 归类成套</h4><p>选 7 大分类（执照/资质/人员社保/业绩/审计/参考方案/其他），归入已有或新建套包。</p></div>
+        <div class="card jade-accent"><h4>3. 标注关键字段</h4><p>录入金额、年份、效期、社保时段、四联标记，默认先进入「待核对」状态。</p></div>
+        <div class="card jade-accent"><h4>4. 预览核对并启用</h4><p>在线预览核实原件后一键「核对通过/启用」，同事务立即同步进检索索引。</p></div>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tab-group="ingest" data-tab="c">
+      <div class="grid-2">
+        <div class="card white jade-accent">
+          <h4>四目录标准整理规范</h4>
+          <ul>
+            <li><code>performances/</code> — 每份合同一包，两位序号排好首页、范围、签章、发票、验收。</li>
+            <li><code>personnel/</code> — 每人一包（用内部编号防同名、文件名避身份证号），收劳动合同、证书、社保。</li>
+            <li><code>qualifications/</code> 与 <code>financial_audits/</code> — 按证书 / 会计年度分包（亦支持单文件成包）。</li>
+          </ul>
+        </div>
+        <div class="card white teal-accent">
+          <h4>一键入库、体检对账与强绑定核验</h4>
+          <ul>
+            <li><strong>自动哈希查重复用</strong>：整批导入自动统计新增、复用与异常文件，不重复入库。</li>
+            <li><strong>自动出健康体检报告</strong>：一键筛出缺签章、缺发票、缺社保、缺审计附注的套包。</li>
+            <li><strong>防过时人工背书</strong>：导出核验模板人工核对后回导升级为「已核准」；核验记录强绑定套包原件哈希——<strong>一旦增删改页，旧核验自动失效</strong>。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tab-group="ingest" data-tab="a">
+      <div class="grid-4">
+        <div class="card teal-accent"><h4>1. 直接拖入散乱包</h4><p>支持 PDF / 图片 / ZIP 混装，单批最多 <strong>60 个文件、500 页</strong>。</p></div>
+        <div class="card teal-accent"><h4>2. 免费拆页查重</h4><p>先在本地拆页渲染并与库内哈希比对，列出重复原件提醒核对。</p></div>
+        <div class="card teal-accent"><h4>3. 自动 OCR 归组草案</h4><p>复用已读缓存、自动识别扫描页并智能归组，弹出可编辑核对草案卡。</p></div>
+        <div class="card teal-accent"><h4>4. 核对确认并联动停旧</h4><p>逐页微调角色与效期，归入已有人员时可顺手勾选停用旧社保页，点击确认落库。</p></div>
+      </div>
+    </div>
+
+    <div class="grid-2 mt-16 mb-16">
+      <div class="card white seal-accent">
+        <h3>高频维护 ① · 业绩四联关键页核对标准</h3>
+        <p style="margin-bottom:8px;">业绩入库必须逐份对照原件核查四联，缺件据实登记：</p>
+        <div class="grid-2" style="gap:8px;font-size:12.4px;">
+          <div style="background:var(--bg-soft);padding:8px 10px;border-radius:7px;"><strong>1. 合同首页及范围页</strong><div class="small-muted">能定主体、金额、年份与服务范围</div></div>
+          <div style="background:var(--bg-soft);padding:8px 10px;border-radius:7px;"><strong>2. 合同双方签章页</strong><div class="small-muted" style="color:var(--crimson);">验收单签章不能替代合同签章</div></div>
+          <div style="background:var(--bg-soft);padding:8px 10px;border-radius:7px;"><strong>3. 对应合同发票</strong><div class="small-muted">核对开受票主体、内容与金额关联</div></div>
+          <div style="background:var(--bg-soft);padding:8px 10px;border-radius:7px;"><strong>4. 验收或交工证明</strong><div class="small-muted">核对完工范围与签署（中标书单列）</div></div>
+        </div>
+      </div>
+
+      <div class="card white teal-accent">
+        <h3>高频维护 ② · 月度社保证明滚动更新</h3>
+        <ul>
+          <li><strong>单张替换</strong>：在原资料详情上传替换件升为 <code>v2 / v3</code>；新写标只用最新版，旧版留在不可变历史随时可溯源。</li>
+          <li><strong>多页替换</strong>：新页归入原人员套包后，对被替代旧页点「停用」（或助手入库时一键勾选停用），劳动合同与证件继续保留。</li>
+          <li><strong>零破坏</strong>：停用只改状态，已发布历史标书的冻结引用不受任何影响。</li>
+        </ul>
+      </div>
+    </div>
+
+    <h3 style="margin:4px 0 10px;">公司档案中心（<code>/app/company</code>）五大核心功能模块</h3>
+    <div class="grid-3">
+      <div class="card"><h4>① 公司基础档案（18 项）</h4><p>集中维护营业执照主体信息、投标常用联系方式、基本户开票账户，支持来源备注与防并发覆盖锁。</p></div>
+      <div class="card"><h4>② 成套 / 单页双视图 + 在线预览</h4><p>成套花名册默认折叠懒加载缩略图，点开直接预览 PDF/图片原件；支持多维筛选、套包重命名、批量启停与一键审批。</p></div>
+      <div class="card"><h4>③ 人员在职与在建派驻调度</h4><p>维护在职/退休返聘/离职与可拟派/在建占用/预计释放日期；<strong>已离职默认检索隔离</strong>，在建占用写标时自动警示。</p></div>
+      <div class="card"><h4>④ 资料库健康体检与临期预警</h4><p>一屏看清各分类套包数、缺签章/发票/社保/附注清单，以及证件到期与 60–90 天临期预警。</p></div>
+      <div class="card"><h4>⑤ 团队变更通知与消息留痕</h4><p>任何公共档案敏感改动均记录「操作人 + 旧值 → 新值」推送给团队顶部铃铛，并预留企微/钉钉/飞书 Webhook 接口。</p></div>
+      <div class="card" style="background:var(--bg-paper);"><h4>⑥ 版本追溯与状态机</h4><p><span class="badge ochre">待核对</span> ⇄ <span class="badge jade">已启用</span> ⇄ <span class="badge">已停用</span>；仅启用态最新版参与新标制作，历史版本永久不可篡改。</p></div>
+    </div>
+  </section>
+
+  <!-- ==================== 05 HYBRID RETRIEVAL ==================== -->
+  <section class="slide theme-jade" id="s5" data-title="05 · 千份级混合检索原理">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="eyebrow">Part II · 05 · Package-Level Hybrid Retrieval</div>
+        <h2>核心深挖：面向千份规模的「套包级混合检索」怎么实现？</h2>
+        <p class="lead">为什么不做普通“文档切块 RAG”？因为标书找的不是零碎句子，而是<strong>四联齐全的整套业绩</strong>和<strong>在职可派的完整人员</strong>。</p>
+      </div>
+      <div class="sec-num-ghost">05</div>
+    </div>
+
+    <div class="diagram-box" style="margin-top:0;">
+      <svg viewBox="0 0 1120 218" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="套包级混合检索流水线图">
+        <defs>
+          <marker id="aJ" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5 z" fill="#226644"/></marker>
+        </defs>
+
+        <rect x="14" y="64" width="144" height="90" rx="10" fill="#fffdf9" stroke="#226644" stroke-width="1.6"/>
+        <text x="86" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#226644">检索条件</text>
+        <text x="86" y="113" text-anchor="middle" font-size="10.5" fill="#52453a">主题词 / 年份 / 金额</text>
+        <text x="86" y="131" text-anchor="middle" font-size="10.5" fill="#52453a">四联 / 证书 / 可派态</text>
+
+        <rect x="198" y="18" width="222" height="80" rx="10" fill="#faf6ef" stroke="#cfc3b0" stroke-width="1.4"/>
+        <text x="214" y="42" font-size="11.5" font-weight="700" fill="#241b14">词法召回路 · BM25</text>
+        <text x="214" y="62" font-size="10.5" fill="#52453a">• 精准命中编号、人名、业主</text>
+        <text x="214" y="80" font-size="10.5" fill="#52453a">• 标题 2 倍权重 + 精确短语加分</text>
+
+        <rect x="198" y="120" width="222" height="80" rx="10" fill="#eef5f4" stroke="#1f5f5b" stroke-width="1.4"/>
+        <text x="214" y="144" font-size="11.5" font-weight="700" fill="#1f5f5b">语义召回路 · 离线本地 ONNX</text>
+        <text x="214" y="163" font-size="10.3" fill="#52453a">• bge-small-zh-v1.5 (零费用CPU)</text>
+        <text x="214" y="181" font-size="10.3" fill="#52453a">• 同义专业词召回 (余弦 ≥ 0.48)</text>
+
+        <rect x="462" y="40" width="206" height="138" rx="10" fill="#fef6e8" stroke="#f0d39d" stroke-width="1.5"/>
+        <text x="565" y="64" text-anchor="middle" font-size="11.5" font-weight="700" fill="#a35508">三态业务过滤（防漏候选）</text>
+        <text x="478" y="88" font-size="10.6" fill="#226644" font-weight="700">✓ 明确满足 → 已确认</text>
+        <text x="478" y="109" font-size="10.6" fill="#a35508" font-weight="700">? 字段未标 → 保留标待核</text>
+        <text x="478" y="130" font-size="10.6" fill="#b42318" font-weight="700">✕ 明确不符/离职 → 剔除</text>
+        <text x="478" y="154" font-size="10" fill="#52453a">绝不因未填某格误杀优质业绩</text>
+
+        <rect x="708" y="40" width="188" height="138" rx="10" fill="#fffdf9" stroke="#226644" stroke-width="1.5"/>
+        <text x="802" y="64" text-anchor="middle" font-size="11.5" font-weight="700" fill="#226644">RRF 融合 + 业务排序</text>
+        <text x="722" y="88" font-size="10.4" fill="#241b14" font-family="monospace">score += 1 / (60 + rank)</text>
+        <text x="722" y="109" font-size="10.3" fill="#52453a">1. 已确认优先于待核</text>
+        <text x="722" y="126" font-size="10.3" fill="#52453a">2. 精确编号/姓名置顶</text>
+        <text x="722" y="143" font-size="10.3" fill="#52453a">3. 可拟派 &gt; 未维护 &gt; 占用</text>
+        <text x="722" y="160" font-size="10.3" fill="#52453a">4. 核验态/四联/年份金额</text>
+
+        <rect x="936" y="46" width="170" height="126" rx="10" fill="#edf7f1" stroke="#226644" stroke-width="1.6"/>
+        <text x="1021" y="72" text-anchor="middle" font-size="11.5" font-weight="700" fill="#226644">精准候选包</text>
+        <text x="950" y="96" font-size="10.5" fill="#241b14">• 全局三态总数统计</text>
+        <text x="950" y="115" font-size="10.5" fill="#241b14">• 齐套四联与缺页提示</text>
+        <text x="950" y="134" font-size="10.5" fill="#241b14">• 人员在建占用预警</text>
+        <text x="950" y="153" font-size="10.5" fill="#52453a">• 关联项目经理业绩</text>
+
+        <path d="M158 94 L178 94 L178 58 L195 58" fill="none" stroke="#226644" stroke-width="1.6" marker-end="url(#aJ)"/>
+        <path d="M158 124 L178 124 L178 160 L195 160" fill="none" stroke="#1f5f5b" stroke-width="1.6" marker-end="url(#aJ)"/>
+        <path d="M420 58 L441 58 L441 93 L459 93" fill="none" stroke="#226644" stroke-width="1.6" marker-end="url(#aJ)"/>
+        <path d="M420 160 L441 160 L441 125 L459 125" fill="none" stroke="#1f5f5b" stroke-width="1.6" marker-end="url(#aJ)"/>
+        <line x1="668" y1="109" x2="705" y2="109" stroke="#226644" stroke-width="1.6" marker-end="url(#aJ)"/>
+        <line x1="896" y1="109" x2="933" y2="109" stroke="#226644" stroke-width="1.6" marker-end="url(#aJ)"/>
+      </svg>
+      <div class="diagram-cap">
+        <span>FIG 02 · 向量直接存 PostgreSQL，无需额外部署向量库；无模型时无感降级纯 BM25</span>
+        <span>写标启动时冻结当次向量快照，保障历史标书可复演</span>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card white jade-accent">
+        <h4>1. 套包建卡 + 人员业绩自动关联</h4>
+        <p>将同份合同多页或同人多证聚合成结构化套包卡，建索引时自动把合同里的项目经理姓名回连到人员档案；每次改资料在<strong>数据库写事务内增量重算变化套包向量</strong>，目录未变时直接复用内存热缓存。</p>
+      </div>
+      <div class="card white teal-accent">
+        <h4>2. 双路互补，不调外部 API</h4>
+        <p>词法路（BM25）确保“合同号/业主名/具体人名”一查就中；本地 CPU 语义模型（<code>bge-small-zh-v1.5</code>）解决同义专业表述召回。两者用 RRF 倒数排名融合，免去调参烦恼，全程<strong>离线零费用</strong>。</p>
+      </div>
+      <div class="card white ochre-accent">
+        <h4>3. 三态过滤：宁标待核，绝不误杀</h4>
+        <p>档案刚批量导入时很多字段尚未填齐：系统对明确不达标或人工确认缺件的直接剔除，对<strong>未标注字段默认保留并标为「待核」</strong>（也可切严格模式），既精准控噪又不漏掉关键业绩。</p>
+      </div>
+      <div class="card white seal-accent">
+        <h4>4. 反幻觉设计：为什么不让 AI 自由写摘要？</h4>
+        <p>为防 AI 脑补工程范围制造假召回、同时保持建索引毫秒级离线同步，语义主力来自人工可见可改的 <code>service_scope</code>（扩库优先导入既有台账或入库受控抽取）；已认证官网 OCR 仅作兜底——<strong>按页角色优先选页（合同范围 &gt; 验收 &gt; 首页，跳过纯签章/发票页并清洗法律套话）</strong>后再截 600 字。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 06 ASSISTANT FEATURES, CARDS & SECURITY ==================== -->
+  <section class="slide theme-teal" id="s6" data-title="06 · 助手功能、卡片与安全">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="eyebrow">Part III · 06 · Smart Assistant & Security</div>
+        <h2>智能助手：双入口、六大能力与“零越权”安全架构</h2>
+        <p class="lead">不是普通聊天框，而是把查档案、做体检、散件建档、安全改库、套表导出和原件打包融进同一个对话工作流。</p>
+      </div>
+      <div class="sec-num-ghost">06</div>
+    </div>
+
+    <div class="grid-2 mb-16">
+      <div class="card white teal-accent">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;">
+          <h3 style="margin:0;font-size:16px;">入口 ① · 独立全屏对话台</h3>
+          <span class="badge teal mono">/app/company/assistant</span>
+        </div>
+        <p>面向日常档案管理与对外汇总：支持多会话留存与重启续聊、整页拖拽上传、右侧工作篮排序导出。</p>
+      </div>
+      <div class="card white seal-accent">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;">
+          <h3 style="margin:0;font-size:16px;">入口 ② · 写标项目内嵌抽屉</h3>
+          <span class="badge seal">在确认清单中一键滑出</span>
+        </div>
+        <p>内置 3 个高频快捷指令（推荐可拟派项目经理 / 筛近三年优质业绩 / 查在建释放与缺件），候选结果可<strong>一键采纳</strong>到当前项目！</p>
+      </div>
+    </div>
+
+    <div class="grid-3 mb-16">
+      <div class="card"><h4>1. 精准检索与原件预览</h4><p>平时简洁文字回答不乱弹窗，附原件直链在线预览；需要挑材料时才推送资料套表卡片。</p></div>
+      <div class="card"><h4>2. 档案体检与风险巡检</h4><p>一键盘点已过期、临期证件、在建占用已过释放日、以及缺签章/发票/社保/劳动合同的套包。</p></div>
+      <div class="card"><h4>3. 散乱文件智能建档</h4><p>拖入 PDF/图片/ZIP（≤500页），免费拆页查重 → 自动 OCR 归组出草案 → 确认入库并可停用旧社保。</p></div>
+      <div class="card"><h4>4. 对话式安全改库</h4><p>一句话批量改最多 20 人在建状态、启停/重命名套包或改公司档案——<strong>只出确认卡，点确认才生效</strong>。</p></div>
+      <div class="card"><h4>5. 参考 Word 模板填表</h4><p>上传外部/招标 Word 表格自动识别列映射，支持「不附图 / 关键页 / 全部页」一键生成 Word。</p></div>
+      <div class="card"><h4>6. 工作篮原件 ZIP 打包</h4><p>按工作篮顺序打包全部原件，自动附带《00_资料清单与缺件说明.txt》交付线下改稿或报审。</p></div>
+    </div>
+
+    <!-- Compact 5-card interactive gallery -->
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <h3 style="margin:0;">核心交互卡片实景示意（点击切换）</h3>
+      <span class="small-muted">另含遇歧义主动提问卡与拆页预检卡，均需用户确认后继续</span>
+    </div>
+    <div class="gallery-wrap mb-16">
+      <div class="gallery-menu" id="cardGalleryMenu"></div>
+      <div class="gallery-stage" id="cardGalleryStage"></div>
+    </div>
+
+    <!-- Concise Assistant Architecture SVG -->
+    <div class="diagram-box" style="margin-bottom:0;">
+      <svg viewBox="0 0 1120 186" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="智能助手安全运行时架构图">
+        <defs>
+          <marker id="aT" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5 z" fill="#1f5f5b"/></marker>
+          <marker id="aR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5 z" fill="#b42318"/></marker>
+        </defs>
+
+        <rect x="14" y="22" width="188" height="96" rx="10" fill="#fffdf9" stroke="#cfc3b0" stroke-width="1.5"/>
+        <text x="108" y="48" text-anchor="middle" font-size="11.5" font-weight="700" fill="#241b14">对话前端 &amp; 流式服务</text>
+        <text x="28" y="70" font-size="10.5" fill="#52453a">• 持久化 SSE 断线重连</text>
+        <text x="28" y="88" font-size="10.5" fill="#52453a">• 账号/会话严格隔离</text>
+        <text x="28" y="106" font-size="10.5" fill="#226644">• 正式 / 离线双驱动</text>
+
+        <rect x="242" y="16" width="212" height="108" rx="10" fill="#1e1814" stroke="#3d322a" stroke-width="1.5"/>
+        <text x="348" y="42" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f7f2ea">裁剪版 Harness 沙箱</text>
+        <text x="258" y="64" font-size="10.4" fill="#f6c4a8">✕ 禁用 13 个文件/终端插件</text>
+        <text x="258" y="84" font-size="10.4" fill="#9bd6b4">✓ 仅挂载白名单档案 MCP</text>
+        <text x="258" y="104" font-size="10.4" fill="#cfc4b6">  + 澄清提问 (单轮限步数)</text>
+
+        <rect x="494" y="16" width="210" height="108" rx="10" fill="#fdf1f0" stroke="#b42318" stroke-width="1.5"/>
+        <text x="599" y="42" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b42318">前置拦截网关 + 共享账本</text>
+        <text x="510" y="64" font-size="10.4" fill="#52453a">• 仅放行 DeepSeek 官网</text>
+        <text x="510" y="84" font-size="10.4" fill="#52453a">• 拦截密钥泄露与图片外传</text>
+        <text x="510" y="104" font-size="10.4" fill="#b42318" font-weight="700">• 模型与 OCR 共享费用上限</text>
+
+        <rect x="744" y="22" width="160" height="96" rx="10" fill="#eef5f4" stroke="#1f5f5b" stroke-width="1.5"/>
+        <text x="824" y="48" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1f5f5b">受控档案工具层</text>
+        <text x="758" y="70" font-size="10.4" fill="#52453a">• 只读检索与体检</text>
+        <text x="758" y="88" font-size="10.4" fill="#52453a">• 仅生成变更提案卡</text>
+        <text x="758" y="106" font-size="10.4" fill="#1f5f5b" font-weight="700">• 无直接写库参数</text>
+
+        <rect x="942" y="22" width="164" height="96" rx="10" fill="#edf7f1" stroke="#226644" stroke-width="1.6"/>
+        <text x="1024" y="50" text-anchor="middle" font-size="11.5" font-weight="700" fill="#226644">PG 档案库 &amp; 文件根</text>
+        <text x="956" y="74" font-size="10.4" fill="#52453a">• 公共资料与向量索引</text>
+        <text x="956" y="92" font-size="10.4" fill="#52453a">• 团队通知与溯源日志</text>
+        <text x="956" y="110" font-size="10.2" fill="#7f7061">• 重启可从历史续聊</text>
+
+        <rect x="14" y="138" width="890" height="36" rx="8" fill="#fcf0eb" stroke="#efc8b8" stroke-width="1.3"/>
+        <text x="32" y="160" font-size="11" fill="#873317" font-weight="700">人工点击卡片「确认」→ 绕过 AI 直接走服务端确定性接口校验权限、落库并通知全员（绝不把写库权交给模型）</text>
+
+        <line x1="202" y1="70" x2="239" y2="70" stroke="#1f5f5b" stroke-width="1.7" marker-end="url(#aT)"/>
+        <line x1="454" y1="70" x2="491" y2="70" stroke="#b42318" stroke-width="1.6" marker-end="url(#aR)"/>
+        <line x1="704" y1="70" x2="741" y2="70" stroke="#1f5f5b" stroke-width="1.6" marker-end="url(#aT)"/>
+        <line x1="904" y1="70" x2="939" y2="70" stroke="#1f5f5b" stroke-width="1.6" marker-end="url(#aT)"/>
+        <path d="M904 156 L1024 156 L1024 121" fill="none" stroke="#c2532d" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#aR)"/>
+      </svg>
+    </div>
+
+    <div class="dark-band">
+      <h3>四道安全铁律（模型只当“参谋”，代码与人握“印章”）</h3>
+      <p class="sub">所有权限、出网、资金和落库边界全部下沉到确定性代码层，不靠提示词赌模型听话。</p>
+      <div class="dark-grid">
+        <div class="dark-card"><div class="dark-num">RULE 01</div><h4>沙箱裁剪</h4><p>彻底禁用文件读写、命令行与子进程等 13 个高危插件，单轮工具调用限制步数与超时。</p></div>
+        <div class="dark-card"><div class="dark-num">RULE 02</div><h4>网关与费用封顶</h4><p>前置拦截仅放行官网单一接口，拦截密钥与图片外传；模型与 OCR 共用先预留后结算账本。</p></div>
+        <div class="dark-card"><div class="dark-num">RULE 03</div><h4>零越权写库</h4><p>模型工具中刻意不提供确认/核验开关；入库和改库只能靠用户点击确认卡触发确定性代码执行。</p></div>
+        <div class="dark-card"><div class="dark-num">RULE 04</div><h4>随时可停可续</h4><p>支持一键中止当前轮次并清理子进程树；服务重启不丢历史记录，支持零外部调用离线模式。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 07 DEPLOYMENT & ROADMAP ==================== -->
+  <section class="slide" id="s7" data-title="07 · 轻部署与两阶段扩容">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="eyebrow">07 · Deployment, Cost Guardrails & Roadmap</div>
+        <h2>内网轻部署、成本封顶与两阶段平滑扩容</h2>
+        <p class="lead">单台 Windows 内网主机即可承载团队日常使用；当前示范库成果与未来千份全量档案库共用同一套接口，无需推倒重做。</p>
+      </div>
+      <div class="sec-num-ghost">07</div>
+    </div>
+
+    <div class="grid-2 mb-16">
+      <div class="card white teal-accent">
+        <h3>单台 Windows 内网主机即可运行</h3>
+        <ul>
+          <li><strong>部署轻量</strong>：独立 PostgreSQL + FastAPI + 独立写标/解析 Worker + 同源 Vue 网页 + 本机 WPS + 本地 CPU 向量模型，无需 GPU 服务器、无需外部向量库。</li>
+          <li><strong>数据不出内网受控区</strong>：招标原件、公司档案、完整提示词与交付件全落内网受控目录，永不进代码库或普通日志；密钥独立存放。</li>
+          <li><strong>稳健运维</strong>：HTTPS 内网访问、最多 3 路并发排队防过载，每日静默维护窗口一致性备份数据库与文件根。</li>
+        </ul>
+      </div>
+
+      <div class="card white seal-accent">
+        <h3>多层费用保护（透明对账、绝不失控）</h3>
+        <div class="table-wrap mt-12">
+          <table>
+            <thead><tr><th>场景</th><th>实测 / 默认上限</th><th>保护机制</th></tr></thead>
+            <tbody>
+              <tr><td><strong>单标初次起草</strong></td><td>实测 $0.045–0.059<br /><span class="small-muted">单轮硬顶 ≤ $1.00</span></td><td>写标与 OCR 独立预留结算，支持按配置进一步下调</td></tr>
+              <tr><td><strong>招标扫描 OCR</strong></td><td>每页预留 $0.0015<br /><span class="small-muted">单次上限 $0.10 (66页)</span></td><td>每页最多 1 次、零自动重试、同图哈希免费复用</td></tr>
+              <tr><td><strong>发稿后改稿</strong></td><td>快刷 <strong>$0</strong> / 精修 <strong>≤ $0.20</strong></td><td>零招标 OCR，精修限 32 次调用与 7 分钟</td></tr>
+              <tr><td><strong>档案智能助手</strong></td><td>默认共享上限 <strong>$0.15</strong></td><td>模型与 OCR 共用精确账本，超限自动拒绝</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <h3 style="margin:6px 0 6px;">两阶段资料库扩容路线（汇报核心诉求）</h3>
+    <div class="roadmap">
+      <div class="card white seal-accent">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="badge seal">阶段一 · 当前已跑通</span><span class="small-muted">示范库验证</span>
+        </div>
+        <h3>闭环能力全部就位，可供现场演示</h3>
+        <ul>
+          <li>用现有示范资料（~12 份业绩、~8 名人员、证照审计）跑通与千份库完全一致的写标、护栏、修订、档案中心与助手工作台。</li>
+          <li>对受限于示范库范围的缺口透明标出，证明业务可用性与成本可控性。</li>
+        </ul>
+      </div>
+      <div class="road-mid">→</div>
+      <div class="card white jade-accent">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="badge jade">阶段二 · 解锁全量库后</span><span class="small-muted">千份级平滑接入</span>
+        </div>
+        <h3>零代码重写接入几十名人员 + 上千份业绩</h3>
+        <ul>
+          <li><strong>首选对接现有 Excel 台账</strong>：批量建卡入库填实 <code>service_scope</code>，仅对缺描述的近 3～5 年高频业绩做受控原文抽取补卡。</li>
+          <li><strong>边用边沉淀黄金库</strong>：编标同事每次用标顺手核对命中的 5～10 份候选，自然把常用资料沉淀为「人工已核准」黄金档案库。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="callout teal">
+      <span class="callout-tag">汇报总结</span>
+      <div>
+        我们把 AI 的能力精准锁定在<strong>「读招标、找候选、按契约起草、提变更提案」</strong>，把<strong>「原表保真、目录刷域、38 条红线拦截、费用封顶、人工确认落库」</strong>全部交给确定性工程代码——让编标同事<strong>安全接手、少踩废标雷、大幅压缩机械整理耗时</strong>。
+      </div>
+    </div>
+  </section>
+
+  <div class="doc-footer">公司内部标书制作系统 · 核心流程与实现汇报（精简版） · 按 P 键切换逐页汇报模式</div>
+</main>
+
+<div class="deck-controls" id="deckControls">
+  <button class="deck-btn" id="prevSlideBtn">← 上一页</button>
+  <select class="deck-select" id="slideSelect" aria-label="跳转页面"></select>
+  <span class="deck-counter" id="slideCounter">01 / 08</span>
+  <button class="deck-btn" id="nextSlideBtn">下一页 →</button>
+  <button class="deck-btn" id="exitSlideBtn" style="background:rgba(194,83,45,0.28);border-color:rgba(232,139,104,0.5);">退出 ESC</button>
+</div>
+
+<script>
+(function () {
+  const BID_STEPS = [
+    {
+      num: 'STEP 01', tag: '建项与上传',
+      title: '上传招标原件与补充资料（自动探测扫描页与 PDF 内嵌件）',
+      human: [
+        '新建项目，上传招标主件（PDF/DOCX）、随附附件（PDF/DOCX/XLSX）及本项目私有补充资料。',
+        '从系统自动挖出的 PDF 内嵌文件列表中，一键勾选需要纳入本标的官方表式或附件。'
+      ],
+      system: [
+        '自动体检 PDF 页面构成（区分原生可读页、扫描页、空白页及待核符号页）。',
+        '自动解析 PDF 内嵌原件流，避免漏掉打包在 PDF 里的随附 Word/Excel 表式。'
+      ],
+      guard: '成员项目严格按人隔离，已有正式交付版本的项目自动锁定归档防误删。'
+    },
+    {
+      num: 'STEP 02', tag: '写标前可选',
+      title: '写标前确认清单（可随时唤出助手挑选人选与业绩）',
+      human: [
+        '可预先指定拟派核心岗位人选、优先使用的业绩套包，以及包号/联系电话/授权代表等 8 项基础参数。',
+        '拿不准选谁时，直接滑出右侧「档案智能助手」对比筛选并一键采纳；暂未确定也可直接跳过开跑。'
+      ],
+      system: [
+        '零费用实时预警：自动标出人员在建占用、预计释放超期、60 天内证件临期、离职与材料缺件。',
+        '启动写标时自动把确认清单转为带原件绑定的本次项目授权决定。'
+      ],
+      guard: '确认清单只指导优先核验挂载，AI 仍须对照冻结原件，原件未载明字段绝不编造。'
+    },
+    {
+      num: 'STEP 03', tag: '冻结与 OCR',
+      title: '输入快照冻结与按需官网 OCR',
+      human: [
+        '全程自动运行，前端实时展示脱敏进度（原生页数、缓存复用页数、新识别页数）。',
+        '仅当招标主件关键扫描页无法辨认时，按提示核对原件或补充可编辑版本。'
+      ],
+      system: [
+        '前置校验本机 WPS 可用性，冻结当次招标原件、有效公司档案快照、人工核验卡与向量包。',
+        '仅对扫描页按需调用 DeepSeek 官网 OCR（同图哈希免费复用、零自动重试），偶发空转录自动双模兜底。'
+      ],
+      guard: '一次冻结、独立版本：后续资料库再怎么改，都不会影响已启动或已发布的历史标书。'
+    },
+    {
+      num: 'STEP 04', tag: 'Agent 起草',
+      title: '无头 Agent 按商务半成品契约分章起草',
+      human: ['无需人工干预，任务运行期间可随时一键取消。'],
+      system: [
+        '通读报价、资格、信用、格式整章与官方 XLSX 工作表，套包级混合检索匹配公司业绩与人员。',
+        '官方随附表单保真挂载或按坐标填槽；自动编排初评/详评双链接导航；人工项统一高亮为四级待办。'
+      ],
+      guard: '严守四条不越权红线，单轮受预算、调用次数与时间三重硬顶保护。'
+    },
+    {
+      num: 'STEP 05', tag: '护栏与刷域',
+      title: '38 条零费用轻护栏校验 + 本机 WPS 原生刷域',
+      human: ['无需人工干预，完成后页面清晰标注「严格通过」或「带警示保底出稿」。'],
+      system: [
+        '执行 38 条确定性轻护栏（<1 秒、$0），不通过则定位章节自动修正；无硬红线时支持保底出稿并置顶提示。',
+        '调用本机 WPS 刷新真实目录域与页码域、导出实页图自查零域错与版式，发布两份不可变 Word。'
+      ],
+      guard: '拒绝带越权断言或目录域错误的脏文件流向经办人，发布与任务完成同事务。'
+    },
+    {
+      num: 'STEP 06', tag: '交付与修订',
+      title: '下载线下定稿，临时变动走「双模式低成本修订」',
+      human: [
+        '下载两份 Word，按清单 P0→P3 逐项处理并在正文 Ctrl+F 搜「【待办-P」清理至 0 处，线下完成报价、技术正文与签章。',
+        '临时换人、换业绩或补参数，直接改确认清单选「$0 原地快刷」或「AI 精准修订」出新版。'
+      ],
+      system: [
+        '快刷模式零费用秒级原地替换岗位表、证明图与空槽参数；精修模式零招标 OCR 仅改受影响章节。',
+        '全程保留父子版本谱系与精确费用记录，原版本永不覆盖。'
+      ],
+      guard: '既满足线下 Word 自由改稿习惯，又把临时返工成本降到几乎为零。'
+    }
+  ];
+
+  const UI_CARDS = [
+    {
+      id: 'mutation', title: '敏感变更确认卡', sub: '改库前必经人工确认',
+      note: 'AI 绝不直接改库。无论批量改人员在建状态、停用套包还是改公司档案，都先弹出「旧值 → 新值」确认卡；点确认后才走确定性代码落库并通知全员。',
+      render: `
+        <div class="mock-card">
+          <div class="mock-head">
+            <div><span class="badge seal" style="margin-right:6px;">待确认提案</span><strong>批量更新人员派驻状态（2 人）</strong></div>
+            <span class="badge">确认后生效</span>
+          </div>
+          <div class="mock-diff"><strong>张*（P012）</strong><span class="mock-old">可拟派</span><span style="color:var(--seal);font-weight:700;">→</span><span class="mock-new">在建已占用 · 酒泉项目</span></div>
+          <div class="mock-diff"><strong>预计释放日</strong><span class="mock-old">（空）</span><span style="color:var(--seal);font-weight:700;">→</span><span class="mock-new">2027-06-30</span></div>
+          <div class="mock-diff"><strong>李*（P019）</strong><span class="mock-old">在建已占用</span><span style="color:var(--seal);font-weight:700;">→</span><span class="mock-new">可拟派（已竣工）</span></div>
+          <div class="mock-actions"><span class="fake-btn">取消</span><span class="fake-btn primary">✓ 确认更新并通知全员</span></div>
+        </div>`
+    },
+    {
+      id: 'search', title: '资料套表候选卡', sub: '支持项目内一键采纳',
+      note: '平时问答默认简洁文字回复，不乱弹窗；需要勾选挑选时才推此卡。支持预览原件、加工作篮；在项目抽屉里直接点「采纳到本项目」写入确认清单。',
+      render: `
+        <div class="mock-card">
+          <div class="mock-head">
+            <div><span class="badge teal" style="margin-right:6px;">混合检索</span><strong>近三年阴保业绩（已确认 2 · 待核 1）</strong></div>
+            <span class="badge jade">已选 2 项</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 11px;border:1px solid var(--jade-bd);background:var(--jade-bg);border-radius:8px;">
+              <div><strong>☑ 某长输管道阴保系统维护项目</strong> <span class="badge">2025 · 380万</span><div class="small-muted">首页 / 签章 / 发票 / 验收 四联齐全</div></div>
+              <span class="fake-btn teal">采纳到本项目</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 11px;border:1px solid var(--ochre-bd);background:var(--ochre-bg);border-radius:8px;">
+              <div><strong>☐ 某站场恒电位仪改造工程</strong> <span class="badge ochre">待核</span><div class="small-muted">提示缺页：合同双方签章页、对应发票</div></div>
+              <span class="fake-btn">预览原件</span>
+            </div>
+          </div>
+        </div>`
+    },
+    {
+      id: 'intake', title: '入库核对草案卡', sub: '自动归组 + 联动停旧社保',
+      note: '拖入散乱文件后自动拆页查重、OCR 识别并归组出草案。支持逐页改角色与效期，归入已有人员时顺手勾选停用旧月度社保页，确认后单事务入库。',
+      render: `
+        <div class="mock-card">
+          <div class="mock-head">
+            <div><span class="badge jade" style="margin-right:6px;">入库草案</span><strong>共 2 个套包 · 7 页（复用 2 页缓存）</strong></div>
+            <span class="badge ochre">待人工确认</span>
+          </div>
+          <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:12.5px;background:var(--bg-soft);">
+            <strong>组 1：P017-王*（归入已有人员套包）</strong>
+            <div class="small-muted" style="margin-top:4px;">☑ 社保证明-2026-07至11.pdf（角色：社保证明）</div>
+            <div style="margin-top:6px;font-size:12px;color:var(--ochre);">☑ 同步停用旧社保页：2026-01至06 社保证明（历史标书保留）</div>
+          </div>
+          <div class="mock-actions"><span class="fake-btn">调整草案</span><span class="fake-btn primary">✓ 确认写入公共档案库</span></div>
+        </div>`
+    },
+    {
+      id: 'template', title: 'Word 模板映射卡', sub: '上传外部表格自动套填',
+      note: '上传外部/招标 Word 汇总表后自动解析表头并智能推荐列映射，可选「不附图 / 仅附关键页 / 附全部页」，一键生成可直接提交的可编辑 Word。',
+      render: `
+        <div class="mock-card">
+          <div class="mock-head">
+            <div><span class="badge teal" style="margin-right:6px;">模板解析</span><strong>近年类似业绩一览表.docx（6 列）</strong></div>
+            <span class="badge">自动列匹配</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px;font-size:12px;">
+            <div style="padding:7px 9px;background:var(--bg-soft);border:1px solid var(--border);border-radius:6px;">序号 → <strong>自动编号</strong></div>
+            <div style="padding:7px 9px;background:var(--bg-soft);border:1px solid var(--border);border-radius:6px;">项目名称 → <strong>档案名称</strong></div>
+            <div style="padding:7px 9px;background:var(--bg-soft);border:1px solid var(--border);border-radius:6px;">建设单位 → <strong>业主单位</strong></div>
+            <div style="padding:7px 9px;background:var(--bg-soft);border:1px solid var(--border);border-radius:6px;">合同价 → <strong>金额(万)</strong></div>
+            <div style="padding:7px 9px;background:var(--bg-soft);border:1px solid var(--border);border-radius:6px;">签约年 → <strong>签订年份</strong></div>
+            <div style="padding:7px 9px;background:var(--bg-soft);border:1px solid var(--border);border-radius:6px;">备注 → <strong>缺件说明</strong></div>
+          </div>
+          <div class="small-muted" style="margin-top:9px;">附图选项：<strong>◉ 仅附关键页</strong> · ○ 全部页 · ○ 不附图</div>
+          <div class="mock-actions"><span class="fake-btn teal">按此模板导出 Word</span></div>
+        </div>`
+    },
+    {
+      id: 'download', title: 'Word / ZIP 下载卡', sub: '附完整清单与缺件说明',
+      note: '工作篮内所选资料支持一键生成公司默认汇总 Word 或原件 ZIP 压缩包，ZIP 内自动附带《00_资料清单与缺件说明.txt》，方便发给同事或报审。',
+      render: `
+        <div class="mock-card">
+          <div class="mock-head">
+            <div><span class="badge jade" style="margin-right:6px;">导出就绪</span><strong>阴保业绩与人员原件打包</strong></div>
+            <span class="badge">鉴权下载</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:var(--bg-soft);border:1px solid var(--border);border-radius:8px;font-size:12.6px;">
+            <div><strong>阴保业绩汇总_原件打包.zip</strong><div class="small-muted">含 5 套包 28 份原件 + <code>00_资料清单与缺件说明.txt</code></div></div>
+            <span class="fake-btn primary">↓ 立即下载</span>
+          </div>
+        </div>`
+    }
+  ];
+
+  // Stepper
+  let curStep = 0;
+  const railEl = document.getElementById('bidFlowRail');
+  const detailEl = document.getElementById('bidFlowDetail');
+  function renderStep(idx) {
+    curStep = (idx + BID_STEPS.length) % BID_STEPS.length;
+    const s = BID_STEPS[curStep];
+    railEl.querySelectorAll('.flow-node').forEach((b, i) => b.classList.toggle('active', i === curStep));
+    detailEl.innerHTML = `
+      <div class="flow-detail-head">
+        <div><span class="badge seal mono" style="margin-right:6px;">${s.num}</span><span class="badge">${s.tag}</span><h3 style="margin:6px 0 0;">${s.title}</h3></div>
+        <div class="step-nav" style="display:flex;gap:6px;"><button class="mini-btn" id="sPrev">← 上一步</button><button class="mini-btn" id="sNext">下一步 →</button></div>
+      </div>
+      <div class="grid-2">
+        <div class="card white seal-accent"><h4>经办人做什么</h4><ul>${s.human.map(x => `<li>${x}</li>`).join('')}</ul></div>
+        <div class="card white teal-accent"><h4>系统自动做什么</h4><ul>${s.system.map(x => `<li>${x}</li>`).join('')}</ul></div>
+      </div>
+      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--border);font-size:12.6px;"><span class="badge jade">关键保障</span> <span style="color:var(--ink-2);">${s.guard}</span></div>`;
+    document.getElementById('sPrev').onclick = () => renderStep(curStep - 1);
+    document.getElementById('sNext').onclick = () => renderStep(curStep + 1);
+  }
+  railEl.addEventListener('click', (e) => { const b = e.target.closest('.flow-node'); if (b) renderStep(Number(b.dataset.step)); });
+  renderStep(0);
+
+  // Tabs
+  document.querySelectorAll('.tabs[data-tab-group]').forEach(bar => {
+    const g = bar.dataset.tabGroup;
+    bar.addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab-btn');
+      if (!btn) return;
+      const t = btn.dataset.tab;
+      bar.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll(`.tab-panel[data-tab-group="${g}"]`).forEach(p => p.classList.toggle('active', p.dataset.tab === t));
+    });
+  });
+
+  // Card Gallery
+  const galMenu = document.getElementById('cardGalleryMenu');
+  const galStage = document.getElementById('cardGalleryStage');
+  let activeCid = UI_CARDS[0].id;
+  function renderGallery() {
+    galMenu.innerHTML = UI_CARDS.map(c => `<button class="gal-btn ${c.id === activeCid ? 'active' : ''}" data-cid="${c.id}"><span class="gt">${c.title}</span><span class="gc">${c.sub}</span></button>`).join('');
+    const card = UI_CARDS.find(c => c.id === activeCid) || UI_CARDS[0];
+    galStage.innerHTML = `<div>${card.render}</div><div style="margin-top:13px;padding:10px 13px;background:var(--bg-paper);border:1px solid var(--border);border-radius:8px;font-size:12.6px;color:var(--ink-2);"><strong style="color:var(--teal);">设计亮点：</strong>${card.note}</div>`;
+  }
+  galMenu.addEventListener('click', (e) => { const b = e.target.closest('.gal-btn'); if (b) { activeCid = b.dataset.cid; renderGallery(); } });
+  renderGallery();
+
+  // Slide Mode & Navigation
+  const slides = Array.from(document.querySelectorAll('.slide'));
+  const navLinks = Array.from(document.querySelectorAll('.nav-link'));
+  const progressFill = document.getElementById('progressFill');
+  const rail = document.getElementById('sidebarRail');
+  const slideSelect = document.getElementById('slideSelect');
+  const slideCounter = document.getElementById('slideCounter');
+  const prevBtn = document.getElementById('prevSlideBtn');
+  const nextBtn = document.getElementById('nextSlideBtn');
+  let slideMode = false, slideIndex = 0;
+
+  slideSelect.innerHTML = slides.map((s, i) => `<option value="${i}">${s.dataset.title || s.id}</option>`).join('');
+  function updateProgress() {
+    if (slideMode) progressFill.style.width = `${((slideIndex + 1) / slides.length) * 100}%`;
+    else {
+      const h = document.documentElement.scrollHeight - window.innerHeight;
+      progressFill.style.width = h > 0 ? `${Math.min(100, Math.max(0, (window.scrollY / h) * 100))}%` : '100%';
+    }
+  }
+  function showSlide(idx) {
+    slideIndex = Math.max(0, Math.min(slides.length - 1, idx));
+    slides.forEach((s, i) => s.classList.toggle('current-slide', i === slideIndex));
+    slideSelect.value = String(slideIndex);
+    slideCounter.textContent = `${String(slideIndex + 1).padStart(2, '0')} / ${String(slides.length).padStart(2, '0')}`;
+    prevBtn.disabled = slideIndex === 0;
+    nextBtn.disabled = slideIndex === slides.length - 1;
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    updateProgress();
+  }
+  function setSlideMode(on) {
+    slideMode = on;
+    document.body.classList.toggle('slide-mode', on);
+    rail.classList.remove('open');
+    if (on) showSlide(slideIndex);
+    else { if (slides[slideIndex]) slides[slideIndex].scrollIntoView({ behavior: 'auto', block: 'start' }); updateProgress(); }
+  }
+
+  document.getElementById('toggleSlideBtn').onclick = () => setSlideMode(!slideMode);
+  document.getElementById('mobileSlideBtn').onclick = () => setSlideMode(!slideMode);
+  document.getElementById('exitSlideBtn').onclick = () => setSlideMode(false);
+  document.getElementById('printBtn').onclick = () => { if (slideMode) setSlideMode(false); setTimeout(() => window.print(), 80); };
+  document.getElementById('mobileMenuBtn').onclick = () => rail.classList.toggle('open');
+  prevBtn.onclick = () => showSlide(slideIndex - 1);
+  nextBtn.onclick = () => showSlide(slideIndex + 1);
+  slideSelect.onchange = () => showSlide(Number(slideSelect.value));
+
+  navLinks.forEach((link, idx) => link.addEventListener('click', (e) => { rail.classList.remove('open'); if (slideMode) { e.preventDefault(); showSlide(idx); } }));
+  document.querySelectorAll('.pillar[href^="#s"]').forEach(a => a.addEventListener('click', (e) => {
+    if (!slideMode) return;
+    const idx = slides.findIndex(s => '#' + s.id === a.getAttribute('href'));
+    if (idx >= 0) { e.preventDefault(); showSlide(idx); }
+  }));
+
+  window.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); setSlideMode(!slideMode); }
+    else if (slideMode) {
+      if (e.key === 'Escape') { e.preventDefault(); setSlideMode(false); }
+      else if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); showSlide(slideIndex + 1); }
+      else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); showSlide(slideIndex - 1); }
+      else if (e.key === 'Home') { e.preventDefault(); showSlide(0); }
+      else if (e.key === 'End') { e.preventDefault(); showSlide(slides.length - 1); }
+    }
+  });
+
+  const observer = new IntersectionObserver((entries) => {
+    if (slideMode) return;
+    const vis = entries.filter(en => en.isIntersecting).sort((a, b) => b.intersectionRatio - a.intersectionRatio);
+    if (!vis.length) return;
+    const id = vis[0].target.id;
+    const idx = slides.findIndex(s => s.id === id);
+    if (idx >= 0) { slideIndex = idx; navLinks.forEach(l => l.classList.toggle('active', l.getAttribute('href') === '#' + id)); }
+  }, { rootMargin: '-18% 0px -55% 0px', threshold: [0.05, 0.25, 0.5] });
+  slides.forEach(s => observer.observe(s));
+
+  window.addEventListener('scroll', updateProgress, { passive: true });
+  const qSlide = new URLSearchParams(window.location.search).get('slide');
+  if (qSlide !== null && /^\d+$/.test(qSlide)) { slideIndex = Math.max(0, Math.min(slides.length - 1, Number(qSlide))); setSlideMode(true); }
+  else updateProgress();
+})();
+</script>
+</body>
+</html>

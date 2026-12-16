@@ -385,6 +385,24 @@ export function useArchiveConversation(options?: { syncRoute?: boolean; active?:
     }
   }
 
+  async function setPricingAccess(allowed: boolean) {
+    const id = threadId.value;
+    if (!id) return;
+    try {
+      const res = await api.assistantSetPricingAccess(id, allowed);
+      if (detail.value?.thread.thread_id === id) {
+        detail.value.state = { ...detail.value.state, ...res.state };
+        detail.value.thread.allow_protected_pricing_detail = Boolean(res.state.allow_protected_pricing_detail);
+      }
+      const existing = threads.value.find((row) => row.thread_id === id);
+      if (existing) {
+        existing.allow_protected_pricing_detail = Boolean(res.state.allow_protected_pricing_detail);
+      }
+    } catch (err) {
+      error.value = messageOf(err, '无法更新分项报价解密授权状态。');
+    }
+  }
+
   async function remove(id: string) {
     if (busy.value) return;
     busy.value = true;
@@ -551,6 +569,7 @@ export function useArchiveConversation(options?: { syncRoute?: boolean; active?:
     create,
     select,
     rename,
+    setPricingAccess,
     remove,
     addFiles,
     send,

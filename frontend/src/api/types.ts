@@ -3,6 +3,7 @@ export type UserRole = 'member' | 'superadmin';
 export interface AuthUser {
   user_id: string;
   username: string;
+  display_name?: string;
   role: UserRole;
 }
 
@@ -141,6 +142,81 @@ export interface MaterialDetail extends MaterialSummary {
   candidate_fields?: Array<Record<string, unknown>>;
 }
 
+export type ContractPersonnelRoleCategory = 'project_manager' | 'technical_lead' | 'specialist' | 'participant';
+export type PersonnelBindingStatus = 'confirmed' | 'ambiguous' | 'unlinked' | 'external_ignored';
+export type PersonnelEvidenceSource = 'document_attested' | 'manual_claimed';
+
+export interface AvailablePersonnelChoice {
+  entity_id: string;
+  person_name: string;
+  title: string;
+  status: MaterialStatus;
+  employment_status: string;
+  dispatch_status: string;
+  highest_title: string;
+  cp_level: string;
+  major: string;
+}
+
+export interface ContractPersonnelRoleItem {
+  role_id: string;
+  contract_entity_id?: string;
+  person_entity_id: string | null;
+  person_name: string;
+  role_category: ContractPersonnelRoleCategory;
+  role_name: string;
+  binding_status: PersonnelBindingStatus;
+  evidence_source: PersonnelEvidenceSource;
+  candidate_person_ids?: string[];
+  candidate_people?: AvailablePersonnelChoice[];
+  bound_person?: AvailablePersonnelChoice | null;
+  source_pages: number[];
+  source_quote?: string | null;
+  updated_at?: string | null;
+}
+
+export interface PersonRelatedContractItem {
+  role_id: string;
+  contract_entity_id: string;
+  contract_title: string;
+  contract_code: string | null;
+  client_name: string | null;
+  sign_year: number | null;
+  amount_wan: number | null;
+  contract_status: MaterialStatus;
+  verification_status: string;
+  role_category: ContractPersonnelRoleCategory;
+  role_name: string;
+  binding_status: PersonnelBindingStatus;
+  evidence_source: PersonnelEvidenceSource;
+  source_pages: number[];
+  source_quote?: string | null;
+}
+
+export interface EntityPersonnelRolesResponse {
+  entity: {
+    entity_id: string;
+    category: MaterialCategory;
+    title: string;
+    person_name: string | null;
+    status: MaterialStatus;
+  } | null;
+  roles: ContractPersonnelRoleItem[];
+  related_contracts: PersonRelatedContractItem[];
+  available_people: AvailablePersonnelChoice[];
+}
+
+export interface ContractPersonnelRoleInput {
+  person_entity_id?: string | null;
+  person_name: string;
+  role_category?: ContractPersonnelRoleCategory;
+  role_name: string;
+  binding_status?: PersonnelBindingStatus;
+  evidence_source?: PersonnelEvidenceSource;
+  source_pages?: number[];
+  source_quote?: string | null;
+}
+
 export interface ArchiveEntitySummary {
   entity_id: string;
   group_key: string | null;
@@ -168,6 +244,9 @@ export interface ArchiveEntitySummary {
   from_rev: number;
   to_rev: number | null;
   updated_at: string | null;
+  personnel_roles?: ContractPersonnelRoleItem[];
+  pending_personnel_binding_count?: number;
+  related_contracts_count?: number;
 }
 
 export interface ArchiveEntityListResponse {
@@ -235,6 +314,264 @@ export interface ContractSubItemInput {
   amount_wan?: number | null;
   source_pages?: number[];
   source_quote?: string | null;
+}
+
+export interface ArchiveEntityFacetsResponse {
+  totals: { total: number; active: number; pending_review: number; inactive: number };
+  by_category: Record<string, { total: number; active: number; pending_review: number; inactive: number }>;
+  by_verification_status: Record<string, number>;
+  performance_tiers: { hot_since_year: number; hot: number; cold: number; unknown_year: number };
+  missing_counts: Record<string, number>;
+  discipline_counts: Array<{ tag: string; count: number }>;
+  pending_personnel_binding_contracts?: number;
+  catalog_revision: number;
+}
+
+export interface PackageCardUpdatePayload {
+  title?: string;
+  status?: MaterialStatus;
+  verification_status?: 'scanned_raw' | 'auto_indexed' | 'ai_extracted' | 'human_verified' | 'pending_review';
+  review_note?: string;
+  valid_from?: string | null;
+  valid_through?: string | null;
+  structured_facts?: Record<string, StructuredFactValue | null>;
+  tags?: string[];
+  source_note?: string;
+}
+
+export interface PdfPageRoleUpdateResponse {
+  entity: ArchiveEntitySummary | null;
+  updated_pages: number;
+  key_pages: number[];
+  revision: number;
+  pages: ArchiveEntityPageItem[];
+}
+
+export interface MonthlySocialSecurityResponse {
+  material: MaterialSummary;
+  normalized_period: string;
+  deactivated_count: number;
+  deactivated_material_ids: string[];
+}
+
+export interface DriveSyncRootInfo {
+  root: string;
+  name: string;
+  subfolders: string[];
+  ledgers: string[];
+}
+
+export interface DriveSyncRootsResponse {
+  configured: boolean;
+  roots: DriveSyncRootInfo[];
+}
+
+export interface DriveSyncSampleContract {
+  group_key: string;
+  contract_code: string | null;
+  title: string;
+  rel_folder: string;
+  sign_year: number | null;
+  tier: 'hot' | 'cold';
+  client_name: string | null;
+  amount_wan: number | null;
+  amount_source: string;
+  ledger_matched: boolean;
+  selected_files: Array<{ role: string; rel_path: string; size_kb: number }>;
+  skipped_clutter_count: number;
+  skipped_dup_pages_count: number;
+  skipped_twin_images_count: number;
+  unclassified_count: number;
+  has_invoice: boolean;
+  has_acceptance: boolean;
+  has_award_notice: boolean;
+}
+
+export interface DriveSyncPreviewResponse {
+  schema_version: string;
+  mode: 'dry_run' | 'apply';
+  source_root: string;
+  hot_since_year: number;
+  hot_only: boolean;
+  ledger: {
+    loaded: boolean;
+    path?: string;
+    rows_read?: number;
+    amount_unit?: string;
+  };
+  counts: {
+    discovered_contracts: number;
+    hot_contracts: number;
+    cold_contracts: number;
+    matched_with_ledger: number;
+    folder_only_no_ledger: number;
+    ledger_only_no_folder: number;
+    core_files_selected: number;
+    new_files_to_import: number;
+    already_in_archive_files: number;
+    skipped_clutter_files: number;
+    skipped_duplicate_page_exports: number;
+    skipped_twin_images: number;
+    unclassified_files: number;
+    with_contract_pdf: number;
+    with_invoice: number;
+    with_acceptance: number;
+    with_award_notice: number;
+    core_total_mb: number;
+    elapsed_seconds: number;
+  };
+  apply_counts?: {
+    created_files: number;
+    reused_files: number;
+    touched_contracts: number;
+    preserved_verified_contracts: number;
+    failures: number;
+    elapsed_seconds: number;
+  };
+  by_year: Record<string, number>;
+  by_role: Record<string, number>;
+  samples: DriveSyncSampleContract[];
+  folder_only_samples: Array<{ rel_folder: string; contract_code: string | null; title: string; sign_year: number | null }>;
+  ledger_only_samples: Array<{ contract_code: string; title: string; client_name: string; sign_year: number | null }>;
+  unclassified_samples: Array<{ contract_code: string | null; rel_folder: string; file: string }>;
+}
+
+export interface BatchEnrichEstimateEntity {
+  entity_id: string;
+  group_key: string | null;
+  contract_code: string | null;
+  title: string;
+  sign_year: number | null;
+  verification_status: string;
+  doc_count: number;
+  selected_pages: number;
+  native_pages: number;
+  cached_pages: number;
+  pending_ocr_pages: number;
+}
+
+export type BatchEnrichOcrEngine = 'auto' | 'intranet_paddle' | 'dashscope' | 'deepseek' | 'offline';
+
+export interface DashScopeOcrStatus {
+  configured: boolean;
+  ok: boolean;
+  model: string;
+  endpoint: string;
+  estimated_cny_per_page: number;
+  error: string;
+}
+
+export interface IntranetOcrHealth {
+  configured: boolean;
+  ok: boolean;
+  url: string;
+  device: string;
+  engine?: string;
+  model?: string;
+  error: string;
+}
+
+export interface BatchEnrichEstimateResponse {
+  schema_version: string;
+  backend: 'offline' | 'deepseek';
+  ocr_engine: 'intranet_paddle' | 'dashscope' | 'deepseek' | 'offline';
+  redact_sensitive: boolean;
+  intranet_ocr: IntranetOcrHealth;
+  dashscope_ocr?: DashScopeOcrStatus;
+  hot_since_year: number;
+  full_ocr_page_limit: number;
+  counts: {
+    target_entities: number;
+    total_pages_selected: number;
+    native_text_pages: number;
+    cached_ocr_pages: number;
+    pending_ocr_pages: number;
+    estimated_ocr_cny: number;
+    estimated_llm_cny: number;
+    estimated_total_cny: number;
+    estimated_minutes: number;
+    elapsed_seconds: number;
+  };
+  entities: BatchEnrichEstimateEntity[];
+}
+
+export interface BatchEnrichReviewPage {
+  document_id: string;
+  filename: string;
+  page_no: number;
+  avg_score: number | null;
+  min_score: number | null;
+  reasons: string[];
+}
+
+export interface BatchEnrichEntityResult {
+  entity_id: string;
+  contract_code?: string | null;
+  title: string;
+  status: string;
+  ocr_engine?: string;
+  ocr_native?: number;
+  ocr_cached?: number;
+  ocr_called?: number;
+  ocr_failed?: Array<{ document_id: string; filename: string; page_no: number; error_code: string }>;
+  llm_called?: number;
+  needs_human_review?: boolean;
+  quality_summary?: {
+    ocr_engine: string;
+    avg_page_score: number | null;
+    min_page_score: number | null;
+    flagged_pages_count: number;
+    ocr_failed_count: number;
+  };
+  review_pages?: BatchEnrichReviewPage[];
+  redacted_counts?: { id_cards: number; bank_accounts: number; phones: number };
+  verified_fields?: string[];
+  pages_classified?: number;
+  key_pages_tagged?: number;
+  page_role_summary?: Record<string, number>;
+  sub_items_extracted?: number;
+  rejected_fields?: Record<string, string>;
+  conflicts?: Array<{ field: string; ledger: unknown; original_ocr: unknown }>;
+  missing_core_fields?: string[];
+  error_code?: string;
+  error_message?: string;
+  elapsed_seconds?: number;
+}
+
+export interface BatchEnrichJobStatus {
+  job_id: string;
+  schema_version: string;
+  backend: 'offline' | 'deepseek';
+  ocr_engine?: string;
+  redact_sensitive?: boolean;
+  status: 'running' | 'completed' | 'paused' | 'stopped' | 'failed';
+  created_at: string;
+  finished_at: string | null;
+  total_entities: number;
+  processed_entities: number;
+  enriched_entities: number;
+  failed_entities: number;
+  conflicts_entities: number;
+  review_entities?: number;
+  redacted_total?: number;
+  redacted_pricing_total?: number;
+  protected_pricing_items_total?: number;
+  total_pages_planned?: number;
+  processed_pages?: number;
+  ocr_native_pages: number;
+  ocr_cached_pages: number;
+  ocr_called_pages: number;
+  llm_called: number;
+  estimated_spent_cny: number;
+  current_title: string;
+  current_stage?: string;
+  current_page_index?: number;
+  current_page_total?: number;
+  current_page_filename?: string;
+  current_page_no?: number;
+  stop_reason: string | null;
+  elapsed_seconds?: number;
+  results: BatchEnrichEntityResult[];
 }
 
 export interface PersonnelCertAlert {
@@ -1077,6 +1414,23 @@ export interface FinalBidAuditFinding {
   detail: string;
   snippet: string;
   suggestion: string;
+  source?: 'ocr_failure' | 'module_failure' | string;
+  dimension?: string;
+  basis?:
+    | 'bid'
+    | 'evidence'
+    | 'template_note'
+    | 'tender_conflict'
+    | 'unresolved_choice'
+    | 'layout'
+    | 'ocr_only'
+    | 'editorial'
+    | 'signature_pending'
+    | 'unread_scan'
+    | 'merged_cell'
+    | string;
+  tender_citations?: Array<{ source_id: string; quote: string }>;
+  tender_reference_unverified?: boolean;
 }
 
 export interface FinalBidAuditCheckItem {
@@ -1091,18 +1445,22 @@ export interface FinalBidAuditCheckItem {
 }
 
 export interface FinalBidAuditPricingSummary {
-  totals_found?: Array<{ source: string; location: string; yuan: number; wan: number }>;
+  totals_found?: Array<{ source: string; location: string; yuan: number; wan: number; tax_basis?: string }>;
   canonical_total_yuan?: number | null;
   canonical_total_wan?: number | null;
   ceiling_yuan?: number | null;
   ceiling_wan?: number | null;
   ceiling_source?: string;
+  ceiling_basis?: string;
+  ceiling_comparison?: string;
   within_ceiling?: boolean | null;
   uppercase_checked?: number;
   uppercase_mismatches?: number;
   cross_table_ok?: boolean;
   arithmetic_tables_checked?: number;
   arithmetic_errors?: number;
+  tax_checks_done?: number;
+  tax_amount_checks?: number;
 }
 
 export interface FinalBidAuditDiffChapter {
@@ -1156,6 +1514,7 @@ export interface FinalBidAuditReport {
   };
   context: {
     filename: string;
+    source_format?: 'docx' | 'pdf';
     project_name: string;
     company_name: string;
     ceiling_wan: number | null;
@@ -1175,9 +1534,117 @@ export interface FinalBidAuditReport {
     docx_field_placeholders?: boolean;
     blank_pages?: number[];
   } | null;
+  pdf_metrics?: {
+    page_count: number;
+    text_pages: number;
+    scanned_pages: number;
+    blank_pages: number[];
+    toc_entry_count: number;
+    bookmark_count: number;
+    yellow_highlight_pages: number[];
+    field_errors: Array<{ page: number; snippet: string }>;
+    front_scanned_ratio: number;
+    is_mostly_scanned: boolean;
+  } | null;
   checks: FinalBidAuditCheckItem[];
   findings: FinalBidAuditFinding[];
   diff_summary: FinalBidAuditDiffSummary;
+}
+
+export type FinalBidAiReviewDimension =
+  | 'cross_project_contamination'
+  | 'commercial_contradictions'
+  | 'technical_scoring_coverage'
+  | 'risky_overcommitments'
+  | 'performance_and_proof_suitability';
+
+export interface FinalBidAiReviewDimensionSummary {
+  dimension: FinalBidAiReviewDimension;
+  label: string;
+  short_label: string;
+  status: 'pass' | 'warning' | 'high_risk';
+  summary: string;
+  finding_count: number;
+  high_count: number;
+  medium_count: number;
+  low_count: number;
+}
+
+export interface FinalBidAiReviewFinding {
+  finding_id: string;
+  dimension: FinalBidAiReviewDimension;
+  dimension_label: string;
+  severity: 'high' | 'medium' | 'low';
+  title: string;
+  location: string;
+  evidence_quote: string;
+  tender_reference?: string;
+  analysis: string;
+  suggestion: string;
+}
+
+export interface FinalBidAiReviewBillingCny {
+  currency: string;
+  provider: string;
+  model: string;
+  pricing_source?: string;
+  pricing_tier?: 'peak' | 'off_peak';
+  actual_cost_cny: string;
+  peak_cost_cny?: string;
+  off_peak_saved_cny?: string;
+  cache_saved_cny?: string;
+  prompt_tokens?: number;
+  cache_hit_tokens?: number;
+  cache_miss_tokens?: number;
+  completion_tokens?: number;
+}
+
+export interface FinalBidAiReview {
+  schema_version: string;
+  review_id: string;
+  status: string;
+  disclaimer: string;
+  reviewed_at: string;
+  reviewed_by: string;
+  reviewed_by_username?: string;
+  model: string;
+  provider: string;
+  thinking_mode?: string;
+  reasoning_effort?: string;
+  duration_ms?: number;
+  billing_cny?: FinalBidAiReviewBillingCny | null;
+  overall_assessment: string;
+  risk_level: 'low' | 'medium' | 'high';
+  counts: {
+    total: number;
+    high: number;
+    medium: number;
+    low: number;
+  };
+  dimensions: FinalBidAiReviewDimensionSummary[];
+  findings: FinalBidAiReviewFinding[];
+  coverage?: {
+    total_chars: number;
+    sent_chars: number;
+    coverage_ratio: number;
+    truncated: boolean;
+    chapters_total: number;
+    tables_total: number;
+    tables_sent: number;
+    pricing_masked_items?: number;
+    pricing_masked_tables?: number;
+    tender_available: boolean;
+    tender_sent_chars: number;
+    scanned_pages: number;
+    note: string;
+  };
+  pricing_redaction?: {
+    enabled: boolean;
+    preflight_verified: boolean;
+    masked_items_count: number;
+    masked_pricing_tables: number;
+    note: string;
+  };
 }
 
 export interface FinalBidAuditSummary {
@@ -1187,6 +1654,7 @@ export interface FinalBidAuditSummary {
   version_no: number;
   uploaded_by: string;
   original_filename: string;
+  source_format?: 'docx' | 'pdf';
   source_sha256: string;
   source_size_bytes: number;
   has_refreshed_docx: boolean;
@@ -1205,9 +1673,837 @@ export interface FinalBidAuditSummary {
   bid_deadline_date: string | null;
   notes: string;
   diff_summary: FinalBidAuditDiffSummary;
+  has_ai_review?: boolean;
+  ai_review_risk_level?: 'low' | 'medium' | 'high' | null;
+  ai_review_finding_count?: number | null;
+  ai_review_cost_cny?: string | null;
+  ai_reviewed_at?: string | null;
   created_at: string | null;
 }
 
 export interface FinalBidAuditDetail extends FinalBidAuditSummary {
   report: FinalBidAuditReport;
+  ai_review?: FinalBidAiReview | null;
+}
+
+export interface AdminUserItem {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  active: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  last_login_at: string | null;
+  last_login_ip: string | null;
+  password_changed_at: string | null;
+  project_count: number;
+  run_count: number;
+  last_activity_at: string | null;
+}
+
+export interface AdminUsersResponse {
+  items: AdminUserItem[];
+  summary: {
+    total: number;
+    active_count: number;
+    disabled_count: number;
+    superadmin_count: number;
+    member_count: number;
+  };
+}
+
+export type AdminAuditCategory =
+  | 'all'
+  | 'auth'
+  | 'admin'
+  | 'project'
+  | 'run'
+  | 'audit_check'
+  | 'library'
+  | 'assistant';
+
+export interface AdminAuditEventItem {
+  event_id: number;
+  action: string;
+  action_label: string;
+  category: string;
+  category_label: string;
+  tone: 'success' | 'danger' | 'warning' | 'info' | 'muted';
+  actor_id: string | null;
+  actor_username: string;
+  actor_display_name: string;
+  actor_role: UserRole | null;
+  project_id: string | null;
+  project_name: string | null;
+  run_id: string | null;
+  detail_summary: string;
+  provenance: Record<string, unknown> | null;
+  created_at: string | null;
+}
+
+export interface AdminAuditLogsResponse {
+  items: AdminAuditEventItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  stats: {
+    total_all: number;
+    today_total: number;
+    today_logins: number;
+    today_login_failures: number;
+    last_24h_total: number;
+  };
+  actors: Array<{
+    user_id: string;
+    username: string;
+    display_name: string;
+    role: UserRole;
+    active: boolean;
+  }>;
+}
+
+export interface AdminRequestLogItem {
+  time: string | null;
+  event: string;
+  request_id: string | null;
+  trace_id: string | null;
+  span_id: string | null;
+  route: string;
+  http_status: number;
+  elapsed_ms: number;
+  project_id: string | null;
+  run_id: string | null;
+  artifact_role: string | null;
+}
+
+export interface AdminRequestLogsResponse {
+  items: AdminRequestLogItem[];
+  total_scanned: number;
+  summary: {
+    count: number;
+    errors_5xx: number;
+    errors_4xx: number;
+    avg_elapsed_ms: number;
+  };
+  observability: {
+    events: string;
+    spans: string;
+    otel_export?: string;
+  };
+}
+
+// Standalone Final Bid Audit Center (zero-library + intranet OCR proof & performance audit)
+export interface StandaloneAuditCapabilities {
+  wps_configured: boolean;
+  wps_reason: string | null;
+  active_ocr_engine?: 'deepseek' | 'dashscope' | 'intranet_paddle' | string;
+  ocr_ready?: boolean;
+  ocr_label?: string;
+  intranet_ocr_configured: boolean;
+  intranet_ocr_ok: boolean;
+  intranet_ocr_engine: string;
+  intranet_ocr_device: string;
+}
+
+export interface StandaloneTenderCriteria {
+  schema_version?: string;
+  filename?: string;
+  read_meta?: {
+    format?: string;
+    pages?: number;
+    ocr_pages?: number;
+    ocr_status?: string;
+  };
+  project_name?: string;
+  tender_code?: string | null;
+  ceiling_yuan?: number | null;
+  ceiling_wan?: number | null;
+  price_terms?: {
+    ceiling_yuan?: number;
+    basis?: string;
+    comparison?: string;
+    quote?: string;
+    separate_tax_amount_quote?: string;
+  };
+  bid_deadline?: string | null;
+  bid_deadline_time?: string | null;
+  announcement_date?: string | null;
+  performance_requirements?: {
+    has_requirement?: boolean;
+    since_date?: string | null;
+    since_expr?: string;
+    min_amount_wan?: number | null;
+    min_count?: number | null;
+    required_proofs?: string[];
+    required_proof_labels?: string[];
+    proof_match_mode?: 'any' | 'all';
+    scope_keywords?: string[];
+    scope_summary?: string;
+    requires_pm_match?: boolean;
+    excerpts?: string[];
+  };
+  credit_requirements?: {
+    required_sites?: string[];
+    excerpts?: string[];
+  };
+  personnel_requirements?: {
+    required_roles?: string[];
+    cert_keywords?: string[];
+    social_security_months?: number | null;
+    social_security_mode?: 'any_in_window' | 'consecutive' | 'unspecified' | string;
+    requires_id_card?: boolean;
+    excerpts?: string[];
+  };
+  qualification_requirements?: {
+    keywords?: string[];
+    excerpts?: string[];
+  };
+  technical_spec_requirements?: {
+    has_product_param_requirements: boolean;
+    key_params: string[];
+  };
+  disqualification_excerpts?: string[];
+  scoring_excerpts?: string[];
+}
+
+export interface StandaloneProofPerformanceItem {
+  item_id: string;
+  title: string;
+  client: string;
+  source_mode: 'table_and_ocr' | 'table_only' | 'ocr_only' | string;
+  claimed_amount_wan: number | null;
+  ocr_amount_wan: number | null;
+  effective_amount_wan: number | null;
+  claimed_date: string | null;
+  ocr_date: string | null;
+  effective_date: string | null;
+  proof_types: string[];
+  proof_labels: string[];
+  missing_proofs: string[];
+  missing_proof_labels: string[];
+  date_status: 'pass' | 'fail' | 'unknown';
+  amount_status: 'pass' | 'fail' | 'unknown';
+  table_match_status: 'pass' | 'fail' | 'warning' | 'unknown';
+  proof_bundle_status: 'pass' | 'warning' | 'unknown';
+  keyword_relevance: 'high' | 'medium' | 'low' | 'unknown';
+  matched_keywords: string[];
+  verdict: 'preliminary_pass' | 'needs_review' | 'likely_unqualified';
+  fail_reasons: string[];
+  warn_reasons: string[];
+  locations: string[];
+  redacted_excerpts: string[];
+  amount_evidence?: 'normal' | 'ocr_conflict' | 'basis_difference' | string;
+  scope_support?: string;
+  scope_evidence_gap?: string;
+  scope_review?: boolean;
+}
+
+export interface StandaloneProofAudit {
+  schema_version?: string;
+  reference_date?: string;
+  reference_date_note?: string;
+  ocr?: {
+    enabled: boolean;
+    engine: string;
+    model?: string;
+    endpoint_configured: boolean;
+    status: string;
+    candidates_total: number;
+    candidates_selected: number;
+    technical_param_ocr_enabled?: boolean;
+    skipped_technical_diagrams?: number;
+    failed_locations?: string[];
+    recognized_count: number;
+    cached_count: number;
+    failed_count: number;
+    estimated_cny?: number;
+    unreachable: boolean;
+    message: string;
+  };
+  llm_audit?: {
+    schema_version?: string;
+    enabled: boolean;
+    status: string;
+    model?: string | null;
+    modules_ok?: number;
+    modules_total?: number;
+    total_cost_cny?: number;
+    duration_ms?: number;
+    modules?: Record<
+      string,
+      {
+        status?: string;
+        cost_cny?: number;
+        duration_ms?: number;
+        pages_sent?: number;
+        error?: string;
+        error_code?: string;
+        call_id?: string;
+        unverified_citation_findings?: number;
+        main_sources_sent?: number;
+        main_sources_truncated?: boolean;
+        technical_spec_pages_sent?: number;
+        checked_summary?: string;
+        finding_count?: number;
+      }
+    >;
+  };
+  performance?: {
+    counts: {
+      total: number;
+      preliminary_pass: number;
+      needs_review: number;
+      likely_unqualified: number;
+    };
+    items: StandaloneProofPerformanceItem[];
+  };
+  qualifications?: Array<{
+    doc_label: string;
+    doc_category?: 'expiring_cert' | 'license_no_expiry' | 'financial_audit' | 'other';
+    audit_year?: number | null;
+    has_three_statements?: boolean | null;
+    has_cpa_seal_or_sign?: boolean | null;
+    is_insolvent?: boolean | null;
+    net_assets_summary?: string;
+    location: string;
+    valid_through: string | null;
+    status: 'pass' | 'expired' | 'expiring_soon' | 'unknown' | 'warning' | 'fail';
+    note: string;
+    redacted_excerpt: string;
+  }>;
+  credit_screenshots?: Array<{
+    site: string;
+    location: string;
+    query_date: string | null;
+    status: 'pass' | 'stale' | 'abnormal' | 'unknown';
+    note: string;
+    redacted_excerpt: string;
+  }>;
+  personnel?: Array<{
+    role: string;
+    name: string;
+    location: string;
+    matched_cert_count: number;
+    matched_ss_count: number;
+    ss_months: string[];
+    status: 'pass' | 'warning' | 'fail' | 'unknown';
+    notes: string[];
+  }>;
+  findings?: FinalBidAuditFinding[];
+}
+
+export interface StandaloneAuditVersionSummary {
+  audit_id: string;
+  case_id: string;
+  version_no: number;
+  uploaded_by: string;
+  original_filename: string;
+  source_format: 'docx' | 'pdf';
+  source_sha256: string;
+  source_size_bytes: number;
+  has_refreshed_docx: boolean;
+  refreshed_docx_bytes: number | null;
+  has_refreshed_pdf: boolean;
+  refreshed_pdf_bytes: number | null;
+  wps_status: 'refreshed' | 'unavailable' | 'failed' | 'skipped';
+  wps_error_reason: string | null;
+  page_count: number | null;
+  toc_entry_count: number | null;
+  overall_status: FinalBidAuditStatus;
+  blocker_count: number;
+  warning_count: number;
+  info_count: number;
+  ceiling_wan: number | null;
+  bid_deadline_date: string | null;
+  notes: string;
+  ocr_status: string;
+  ocr_recognized_count: number;
+  perf_total: number;
+  perf_pass: number;
+  perf_review: number;
+  perf_unqualified: number;
+  has_ai_review: boolean;
+  ai_review_risk_level: 'low' | 'medium' | 'high' | null;
+  ai_review_finding_count: number | null;
+  ai_review_cost_cny: string | null;
+  ai_reviewed_at: string | null;
+  created_at: string | null;
+}
+
+export interface StandaloneAuditVersionDetail extends StandaloneAuditVersionSummary {
+  report: FinalBidAuditReport;
+  proof_audit: StandaloneProofAudit;
+  ai_review?: FinalBidAiReview | null;
+}
+
+export interface StandaloneTenderFileMeta {
+  file_id: string;
+  filename: string;
+  role: 'main' | 'attachment';
+  format: string;
+  size_bytes: number;
+  pages?: number;
+  ocr_pages?: number;
+}
+
+export interface StandaloneAuditCaseSummary {
+  case_id: string;
+  owner_user_id: string;
+  owner_username: string;
+  title: string;
+  tender_filename: string | null;
+  has_tender: boolean;
+  tender_file_count?: number;
+  tender_files?: StandaloneTenderFileMeta[];
+  company_name_hint: string;
+  ceiling_wan: number | null;
+  bid_deadline_date: string | null;
+  tender_code: string | null;
+  has_performance_req: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  version_count: number;
+  latest_audit: StandaloneAuditVersionSummary | null;
+  harvest_status?: 'none' | 'partial' | 'full' | 'empty';
+  harvested_material_count?: number;
+  harvestable_total_count?: number;
+  harvestable_recommended_count?: number;
+  harvested_via_same_source?: boolean;
+}
+
+export interface StandaloneAuditProgressStep {
+  key: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'warning' | 'failed';
+  detail: string;
+}
+
+export interface StandaloneAuditProgress {
+  found: boolean;
+  progress_id: string;
+  status?: 'running' | 'completed' | 'failed';
+  mode?: 'create' | 'revision' | string;
+  title?: string;
+  bid_filename?: string;
+  case_id?: string | null;
+  audit_id?: string | null;
+  version_no?: number | null;
+  overall_status?: FinalBidAuditStatus | null;
+  blocker_count?: number | null;
+  warning_count?: number | null;
+  info_count?: number | null;
+  phase?: string;
+  percent?: number;
+  label?: string;
+  detail?: string;
+  ocr_done?: number;
+  ocr_total?: number;
+  ocr_cached?: number;
+  ocr_estimated_cny?: number;
+  llm_modules?: Record<string, string>;
+  llm_module_details?: Record<string, string>;
+  steps?: StandaloneAuditProgressStep[];
+  elapsed_ms?: number;
+  error?: string | null;
+}
+
+export interface StandaloneAuditAsyncAccepted {
+  accepted: true;
+  progress_id: string;
+  status: 'running';
+  mode: 'create' | 'revision';
+  title: string;
+  bid_filename: string;
+  case_id: string | null;
+}
+
+export interface StandaloneAuditCaseDetail {
+  case: StandaloneAuditCaseSummary & {
+    tender_criteria: StandaloneTenderCriteria;
+  };
+  versions: StandaloneAuditVersionSummary[];
+  active_audit: StandaloneAuditVersionDetail | null;
+}
+
+// ---------------------------------------------------------------------------
+// Tender Rapid Unpack & Division-of-Labor Workbench (/app/tender-unpack)
+// ---------------------------------------------------------------------------
+
+export interface TenderUnpackDisqualItem {
+  category: string;
+  clause: string;
+  owner_role: string;
+  source_location: string;
+  source_quote?: string;
+}
+
+export interface TenderUnpackHardGateItem {
+  dimension: '资质准入' | '人员社保' | '业绩财务' | '限制前提' | string;
+  title: string;
+  impact: string;
+  source_location?: string;
+  source_quote?: string;
+}
+
+export interface TenderUnpackPrepItem {
+  prep_id: string;
+  material_name: string;
+  detail: string;
+  owner_role: string;
+  mandatory: boolean;
+  source_tags: string[];
+  source_hints: string[];
+}
+
+export interface TenderUnpackScoreCheck {
+  total_score: number | null;
+  expected_total: number;
+  status: 'ok' | 'mismatch' | 'unknown' | string;
+  group_totals: Array<{ section: string; score: number; count: number }>;
+  message: string;
+}
+
+export interface TenderUnpackConsistencyCheck {
+  severity: 'high' | 'warning' | string;
+  kind: 'unit_conflict' | 'qty_conflict' | string;
+  title: string;
+  detail: string;
+}
+
+export interface TenderUnpackScoringItem {
+  section: string;
+  item_name: string;
+  max_score: number | null;
+  criteria_summary: string;
+  evidence_needed: string;
+  owner_role: string;
+  source_location?: string;
+  source_quote?: string;
+}
+
+export interface TenderUnpackQualificationItem {
+  item_name: string;
+  requirement: string;
+  mandatory: boolean;
+  owner_role: string;
+}
+
+export interface TenderUnpackFormatItem {
+  form_name: string;
+  must_stamp: boolean;
+  must_sign_legal_rep: boolean;
+  note: string;
+}
+
+export interface TenderUnpackKeyFacts {
+  project_name: string;
+  tender_code: string | null;
+  purchaser: string;
+  agency: string;
+  project_location: string;
+  ceiling_wan: number | null;
+  ceiling_note: string;
+  bid_bond_wan: number | null;
+  bid_bond_note: string;
+  announcement_date: string | null;
+  bid_deadline: string | null;
+  bid_deadline_time?: string | null;
+  bid_validity_days: string;
+  service_period: string;
+  warranty_period: string;
+  subcontract_policy: string;
+  consortium_policy: string;
+  payment_terms: string;
+  delivery_requirement: string;
+}
+
+export interface TenderUnpackResult {
+  schema_version: string;
+  key_facts: TenderUnpackKeyFacts;
+  hard_gates?: TenderUnpackHardGateItem[];
+  prep_items?: TenderUnpackPrepItem[];
+  score_check?: TenderUnpackScoreCheck;
+  consistency_checks?: TenderUnpackConsistencyCheck[];
+  disqualification_items: TenderUnpackDisqualItem[];
+  scoring_items: TenderUnpackScoringItem[];
+  qualification_checklist: TenderUnpackQualificationItem[];
+  performance_summary: Record<string, any>;
+  personnel_summary: Record<string, any>;
+  credit_summary: Record<string, any>;
+  required_formats: TenderUnpackFormatItem[];
+  risk_alerts: string[];
+  tender_criteria?: StandaloneTenderCriteria;
+  llm_meta?: {
+    enabled?: boolean;
+    status?: string;
+    model?: string;
+    cost_cny?: number;
+    duration_ms?: number;
+    input_chars?: number;
+    full_verbatim?: boolean;
+    error?: string;
+  };
+}
+
+export interface TenderUnpackSummary {
+  unpack_id: string;
+  owner_user_id: string;
+  owner_username: string | null;
+  status?: 'running' | 'completed' | 'failed';
+  progress_id?: string | null;
+  error_message?: string | null;
+  title: string;
+  project_name: string;
+  tender_code: string | null;
+  ceiling_wan: number | null;
+  bid_deadline_date: string | null;
+  announcement_date: string | null;
+  primary_filename: string;
+  tender_files: StandaloneTenderFileMeta[];
+  hard_gate_count?: number;
+  prep_count?: number;
+  disqualification_count: number;
+  scoring_count: number;
+  qualification_count: number;
+  format_count: number;
+  risk_alert_count: number;
+  llm_status: string;
+  llm_cost_cny: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface TenderUnpackDetail extends TenderUnpackSummary {
+  result: TenderUnpackResult | null;
+}
+
+export interface TenderUnpackProgress {
+  found: boolean;
+  progress_id: string;
+  status?: 'running' | 'completed' | 'failed';
+  phase?: string;
+  percent?: number;
+  label?: string;
+  detail?: string;
+  elapsed_ms?: number;
+  steps?: StandaloneAuditProgressStep[];
+  error?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Audit-to-Library Reverse Harvesting ("审标即建库")
+// ---------------------------------------------------------------------------
+
+export interface AuditHarvestCandidate {
+  harvest_id: string;
+  kind: 'qualification' | 'performance' | 'personnel';
+  category: string;
+  title: string;
+  group_key: string;
+  group_title: string;
+  audit_status: string;
+  audit_status_label?: string;
+  recommended: boolean;
+  already_in_library: boolean;
+  existing_material_id: string | null;
+  duplicate_in_batch?: boolean;
+  duplicate_of_harvest_id?: string | null;
+  same_logical_in_library?: boolean;
+  same_logical_in_batch?: boolean;
+  same_logical_note?: string;
+  valid_through: string | null;
+  pages: number[];
+  page_count?: number;
+  truncated?: boolean;
+  location: string;
+  summary: string;
+  filename: string;
+  format: string;
+  size_bytes: number;
+  sha256: string;
+  tags: string[];
+}
+
+export interface AuditHarvestSkippedItem {
+  kind: 'qualification' | 'performance' | 'personnel';
+  title: string;
+  location: string;
+  reason: string;
+}
+
+export interface AuditHarvestPreviewResponse {
+  case_id: string;
+  audit_id: string;
+  source_filename: string;
+  actor_role: string;
+  target_status: 'active' | 'pending_review';
+  total_count: number;
+  new_count: number;
+  recommended_count?: number;
+  already_in_library_count: number;
+  duplicate_in_batch_count?: number;
+  skipped_count?: number;
+  skipped_items?: AuditHarvestSkippedItem[];
+  items: AuditHarvestCandidate[];
+}
+
+export interface AuditHarvestCommitResponse {
+  case_id: string;
+  audit_id: string;
+  created_count: number;
+  dedup_skipped_count: number;
+  error_count: number;
+  target_status: 'active' | 'pending_review';
+  created: Array<{ harvest_id: string; title: string; category: string; material_id: string; status: string }>;
+  dedup_skipped: Array<{ harvest_id: string; title: string; material_id: string | null; reason: string }>;
+  errors: Array<{ harvest_id: string; title: string; error: string }>;
+}
+
+export interface AuditHarvestBatchItem extends AuditHarvestCandidate {
+  batch_item_id: string;
+  case_id: string;
+  audit_id: string;
+  case_title: string;
+  source_filename: string;
+}
+
+export interface AuditHarvestBatchCaseSummary {
+  case_id: string;
+  audit_id: string;
+  case_title: string;
+  source_filename: string;
+  total_count: number;
+  recommended_count: number;
+  skipped_count: number;
+  error?: string | null;
+}
+
+export interface AuditHarvestBatchSkippedItem extends AuditHarvestSkippedItem {
+  case_id: string;
+  case_title: string;
+}
+
+export interface AuditHarvestBatchPreviewResponse {
+  target_status: 'active' | 'pending_review';
+  case_count: number;
+  total_count: number;
+  new_count: number;
+  recommended_count: number;
+  already_in_library_count: number;
+  duplicate_in_batch_count: number;
+  logical_duplicate_count: number;
+  skipped_count: number;
+  cases: AuditHarvestBatchCaseSummary[];
+  items: AuditHarvestBatchItem[];
+  skipped_items: AuditHarvestBatchSkippedItem[];
+  case_errors: Array<{ case_id: string; audit_id: string; case_title: string; error: string }>;
+}
+
+// ---------------------------------------------------------------------------
+// Last-Mile Delivery Toolbox (/app/tools)
+// ---------------------------------------------------------------------------
+
+export interface DualCompareFinding {
+  severity: 'blocker' | 'warning' | 'info';
+  category: string;
+  title: string;
+  location: string;
+  detail: string;
+  suggestion: string;
+}
+
+export interface DualComparePageItem {
+  page: number;
+  has_text: boolean;
+  has_red_seal: boolean;
+  has_riding_seal: boolean;
+  is_blank: boolean;
+  missing_seal: boolean;
+  cue: string;
+  excerpt: string;
+}
+
+export interface DualCompareResponse {
+  record_id?: string | null;
+  overall_status: 'pass' | 'warning' | 'fail';
+  word_filename: string;
+  pdf_filename: string;
+  summary: {
+    word_chapters: number;
+    word_tables: number;
+    pdf_pages: number;
+    pdf_text_pages: number;
+    pdf_is_pure_scan: boolean;
+    stamped_pages_count: number;
+    riding_seal_pages_count: number;
+    blank_pages_count: number;
+    missing_seal_count: number;
+    missing_headings_count: number;
+    amount_diff_count: number;
+    blocker_count: number;
+    warning_count: number;
+  };
+  stamped_pages: number[];
+  riding_seal_pages: number[];
+  blank_pages: number[];
+  missing_seal_pages: Array<{ page: number; cue: string; excerpt: string }>;
+  findings: DualCompareFinding[];
+  pages: DualComparePageItem[];
+}
+
+export interface DeliveryToolOutput {
+  output_id: string;
+  label: string;
+  filename: string;
+  media_type: string;
+  size_bytes: number;
+  available: boolean;
+}
+
+export interface WpsDeliverResponse {
+  record_id?: string | null;
+  outputs?: DeliveryToolOutput[];
+  status: string;
+  error_reason: string | null;
+  page_count: number | null;
+  toc_entry_count: number | null;
+  field_errors: Array<{ page: number; snippet: string }>;
+  refreshed_docx_bytes?: number;
+  refreshed_pdf_bytes?: number;
+  docx_download_id: string | null;
+  pdf_download_id: string | null;
+}
+
+export interface CompressBidResponse {
+  record_id?: string | null;
+  outputs?: DeliveryToolOutput[];
+  filename: string;
+  output_filename: string;
+  format: 'docx' | 'pdf';
+  original_bytes: number;
+  compressed_bytes: number;
+  saved_bytes: number;
+  saved_pct: number;
+  images_seen: number;
+  images_compressed: number;
+  download_id: string;
+}
+
+export type DeliveryToolType = 'dual_compare' | 'wps_deliver' | 'compress';
+
+export interface DeliveryToolRecordSummary {
+  record_id: string;
+  owner_user_id: string;
+  owner_username?: string | null;
+  tool_type: DeliveryToolType;
+  title: string;
+  status: 'completed' | 'warning' | 'failed';
+  summary: Record<string, any>;
+  outputs: DeliveryToolOutput[];
+  created_at: string;
+}
+
+export interface DeliveryToolRecordDetail extends DeliveryToolRecordSummary {
+  result: Record<string, any>;
 }

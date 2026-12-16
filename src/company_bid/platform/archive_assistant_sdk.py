@@ -176,11 +176,17 @@ def _setup(library, user_id, thread_id, root):
     password = conninfo_to_dict(dsn).get("password", "")
     policy, wire_trace = root / "policy.json", root / "transport.jsonl"
     system = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)",
-              "ProgramW6432", "LANG", "LC_ALL", "TZ")
+              "ProgramW6432", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS")
     env = {name: os.environ[name] for name in system if name in os.environ}
     folder = Path(sdk["node"]).parent
-    system32 = Path(env.get("SYSTEMROOT", "C:/Windows")) / "System32"
-    env.update(PATH=os.pathsep.join((str(folder), str(Path(sys.executable).parent), str(system32))),
+    if os.name == "nt":
+        system32 = Path(env.get("SYSTEMROOT", "C:/Windows")) / "System32"
+        path_entries = (str(folder), str(Path(sys.executable).parent), str(system32))
+    else:
+        path_entries = tuple(dict.fromkeys((
+            str(folder), str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin",
+        )))
+    env.update(PATH=os.pathsep.join(path_entries),
                HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                TMP=str(temporary), TEMP=str(temporary), TMPDIR=str(temporary), DSH_HOME=str(home / "dsh"),
                DSH_SYSTEM_PROMPT=SYSTEM_PROMPT, DEEPSEEK_API_KEY=secret, COMPANY_BID_DEEPSEEK_API_KEY=secret,
@@ -193,7 +199,8 @@ def _setup(library, user_id, thread_id, root):
                PYTHONDONTWRITEBYTECODE="1")
     if name := os.environ.get("COMPANY_BID_SEMI_FINISHED_KEY_FILE"):
         env["COMPANY_BID_SEMI_FINISHED_KEY_FILE"] = str(Path(name).resolve())
-    for opt_name in ("COMPANY_BID_EMBEDDING_PROVIDER", "COMPANY_BID_EMBEDDING_DISABLED"):
+    for opt_name in ("COMPANY_BID_EMBEDDING_PROVIDER", "COMPANY_BID_EMBEDDING_DISABLED",
+                     "COMPANY_BID_ARCHIVE_OCR_ENGINE", "COMPANY_BID_INTRANET_OCR_URL"):
         if val := os.environ.get(opt_name):
             env[opt_name] = val
     for path_name in ("COMPANY_BID_DASHSCOPE_KEY_FILE", "COMPANY_BID_EMBEDDING_MODEL_DIR"):

@@ -57,7 +57,7 @@ def archive_documents(rows, *, formats=frozenset({"png", "jpeg"}), include_outsi
     for gid, members in sorted(grouped.items()):
         members.sort(key=lambda row: (row["name"], f"{row['material_id']}-{row['version']}"))
         first = members[0]
-        if len(members) == 1 and first["source_metadata"].get("basis") not in {"bulk_archive_ingest", "archive_assistant_intake"}:
+        if len(members) == 1 and first["source_metadata"].get("basis") not in {"bulk_archive_ingest", "archive_assistant_intake", "contract_drive_sync"}:
             gid = f"library-image-{first['material_id']}-{first['version']}"
         title = first["group_title"] or first["name"]
         if first["category"] == "business_license":

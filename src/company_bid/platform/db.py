@@ -116,6 +116,12 @@ class ProjectDeleteConflict(Conflict):
         self.code = code
 
 
+class AdminUserConflict(Conflict):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 class LeaseLost(RuntimeError):
     pass
 
@@ -377,13 +383,70 @@ class Database:
                 connection.execute("INSERT INTO schema_migrations (version, sha256) VALUES (%s, %s)", (path.name, fingerprint))
             configure_capacities(connection)
 
-    def create_user(self, username, password_hash, role="member"):
+    def create_user(self, username, password_hash, role="member", *, display_name="", active=True):
+        clean_display = (display_name or "").strip()[:80]
         with self._transaction() as connection:
-            row = connection.execute("""INSERT INTO users (user_id, username, password_hash, role) VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (username) DO NOTHING RETURNING *""", (uuid4().hex, username, password_hash, role)).fetchone()
+            row = connection.execute("""INSERT INTO users (user_id, username, display_name, password_hash, role, active)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (username) DO NOTHING RETURNING *""",
+                                     (uuid4().hex, username, clean_display, password_hash, role, bool(active))).fetchone()
             if row is None:
                 raise Conflict("The account name is unavailable.")
             return row
+
+    def sync_legacy_user(
+        self,
+        *,
+        username: str,
+        password_hash: str,
+        role: str = "member",
+        display_name: str = "",
+        active: bool = True,
+        update_existing_hash: bool = False,
+    ) -> tuple[dict | None, str]:
+        """Idempotently import a legacy account without disturbing already-active accounts."""
+        clean_display = (display_name or "").strip()[:80]
+        with self._transaction() as connection:
+            row = connection.execute(
+                """INSERT INTO users (user_id, username, display_name, password_hash, role, active)
+                   VALUES (%s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (username) DO NOTHING
+                   RETURNING user_id, username, COALESCE(display_name, '') AS display_name, role, active""",
+                (uuid4().hex, username, clean_display, password_hash, role, bool(active)),
+            ).fetchone()
+            if row is not None:
+                return row, "created"
+            existing = connection.execute(
+                """SELECT user_id, username, COALESCE(display_name, '') AS display_name, role, active, password_hash
+                     FROM users
+                    WHERE username = %s
+                      FOR UPDATE""",
+                (username,),
+            ).fetchone()
+            if existing is None:
+                return None, "skipped"
+            if update_existing_hash and str(existing.get("password_hash") or "").startswith(("pbkdf2$", "legacy_pbkdf2_sha256$")):
+                updated = connection.execute(
+                    """UPDATE users
+                          SET password_hash = %s,
+                              updated_at = clock_timestamp()
+                        WHERE user_id = %s
+                    RETURNING user_id, username, COALESCE(display_name, '') AS display_name, role, active""",
+                    (password_hash, existing["user_id"]),
+                ).fetchone()
+                return updated, "updated_hash"
+            return {k: existing[k] for k in ("user_id", "username", "display_name", "role", "active")}, "exists"
+
+    def upgrade_user_password_hash(self, user_id: str, password_hash: str) -> None:
+        """Silently upgrade a verified legacy password hash to Argon2id on login."""
+        with self._transaction() as connection:
+            connection.execute(
+                """UPDATE users
+                      SET password_hash = %s,
+                          updated_at = clock_timestamp()
+                    WHERE user_id = %s""",
+                (password_hash, user_id),
+            )
 
     def find_user(self, username):
         with self._transaction() as connection:
@@ -417,9 +480,28 @@ class Database:
         return row
 
     @staticmethod
-    def _audit(connection, action, *, actor_id=None, project_id=None, run_id=None, token=None):
-        connection.execute("""INSERT INTO audit_events (action, actor_id, project_id, run_id, fencing_token)
-                              VALUES (%s, %s, %s, %s, %s)""", (action, actor_id, project_id, run_id, token))
+    def _audit(connection, action, *, actor_id=None, project_id=None, run_id=None, token=None, provenance=None):
+        if provenance is None:
+            connection.execute("""INSERT INTO audit_events (action, actor_id, project_id, run_id, fencing_token)
+                                  VALUES (%s, %s, %s, %s, %s)""", (action, actor_id, project_id, run_id, token))
+        else:
+            connection.execute("""INSERT INTO audit_events (action, actor_id, project_id, run_id, fencing_token, provenance)
+                                  VALUES (%s, %s, %s, %s, %s, %s)""",
+                               (action, actor_id, project_id, run_id, token, Jsonb(provenance)))
+
+    def record_auth_event(self, action: str, *, actor_id: str | None = None, provenance: dict | None = None,
+                          touch_login_ip: str | None = None) -> None:
+        """Record login/logout/rate-limit audit event and update last_login metadata on success."""
+        with self._transaction() as connection:
+            if touch_login_ip is not None and actor_id is not None:
+                connection.execute(
+                    """UPDATE users
+                          SET last_login_at = clock_timestamp(),
+                              last_login_ip = %s
+                        WHERE user_id = %s""",
+                    (touch_login_ip[:64], actor_id),
+                )
+            self._audit(connection, action, actor_id=actor_id, provenance=provenance)
 
     def create_project(self, actor_id, name):
         with self._transaction() as connection:
@@ -1338,3 +1420,336 @@ class Database:
                       for table, order in tables.items()}
             self._audit(connection, "diagnostics.viewed", actor_id=actor_id, project_id=project_id, run_id=run_id)
             return result
+
+    # -----------------------------------------------------------------------
+    # Superadmin: User Management & Audit Log Queries
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _require_superadmin(connection, actor_id: str, *, lock: bool = False) -> dict:
+        actor = Database._actor(connection, actor_id, lock=lock)
+        if actor["role"] != "superadmin":
+            raise NotFound("Resource unavailable.")
+        return actor
+
+    def list_users_admin(self, actor_id: str) -> dict:
+        with self._transaction() as connection:
+            self._require_superadmin(connection, actor_id)
+            rows = connection.execute(
+                """SELECT u.user_id, u.username, COALESCE(u.display_name, '') AS display_name,
+                          u.role, u.active, u.created_at, u.updated_at,
+                          u.last_login_at, u.last_login_ip, u.password_changed_at,
+                          COALESCE(proj.project_count, 0) AS project_count,
+                          COALESCE(runs.run_count, 0) AS run_count,
+                          act.last_activity_at
+                     FROM users u
+                     LEFT JOIN LATERAL (
+                         SELECT count(*)::int AS project_count
+                           FROM projects p
+                          WHERE p.owner_user_id = u.user_id AND p.deleted_at IS NULL
+                     ) proj ON true
+                     LEFT JOIN LATERAL (
+                         SELECT count(*)::int AS run_count
+                           FROM generation_runs r
+                           JOIN projects p ON p.project_id = r.project_id
+                          WHERE p.owner_user_id = u.user_id AND p.deleted_at IS NULL
+                     ) runs ON true
+                     LEFT JOIN LATERAL (
+                         SELECT max(e.created_at) AS last_activity_at
+                           FROM audit_events e
+                          WHERE e.actor_id = u.user_id
+                     ) act ON true
+                    ORDER BY u.active DESC, (u.role = 'superadmin') DESC, u.created_at ASC, u.username ASC"""
+            ).fetchall()
+            summary = {
+                "total": len(rows),
+                "active_count": sum(1 for r in rows if r["active"]),
+                "disabled_count": sum(1 for r in rows if not r["active"]),
+                "superadmin_count": sum(1 for r in rows if r["role"] == "superadmin"),
+                "member_count": sum(1 for r in rows if r["role"] == "member"),
+            }
+            return {"items": rows, "summary": summary}
+
+    def create_user_admin(
+        self,
+        actor_id: str,
+        *,
+        username: str,
+        password_hash: str,
+        role: str = "member",
+        display_name: str = "",
+    ) -> dict:
+        clean_display = (display_name or "").strip()[:80]
+        with self._transaction() as connection:
+            self._require_superadmin(connection, actor_id, lock=True)
+            row = connection.execute(
+                """INSERT INTO users (user_id, username, display_name, password_hash, role, active, password_changed_at)
+                   VALUES (%s, %s, %s, %s, %s, true, clock_timestamp())
+                   ON CONFLICT (username) DO NOTHING
+                   RETURNING user_id, username, display_name, role, active, created_at, updated_at,
+                             last_login_at, last_login_ip, password_changed_at""",
+                (uuid4().hex, username, clean_display, password_hash, role),
+            ).fetchone()
+            if row is None:
+                raise AdminUserConflict("username_taken", f"用户名「{username}」已存在，请更换其他用户名。")
+            self._audit(
+                connection,
+                "admin.user.created",
+                actor_id=actor_id,
+                provenance={
+                    "target_user_id": row["user_id"],
+                    "target_username": row["username"],
+                    "display_name": row["display_name"],
+                    "role": row["role"],
+                },
+            )
+            return {**row, "project_count": 0, "run_count": 0, "last_activity_at": None}
+
+    def update_user_admin(
+        self,
+        actor_id: str,
+        target_user_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        active: bool | None = None,
+    ) -> dict:
+        with self._transaction() as connection:
+            self._require_superadmin(connection, actor_id, lock=True)
+            target = connection.execute(
+                """SELECT user_id, username, COALESCE(display_name, '') AS display_name, role, active
+                     FROM users
+                    WHERE user_id = %s
+                      FOR UPDATE""",
+                (target_user_id,),
+            ).fetchone()
+            if target is None:
+                raise NotFound("目标用户不存在。")
+
+            next_display = target["display_name"] if display_name is None else display_name.strip()[:80]
+            next_role = target["role"] if role is None else role
+            next_active = target["active"] if active is None else bool(active)
+
+            if target_user_id == actor_id and not next_active:
+                raise AdminUserConflict("cannot_disable_self", "不能停用当前正在登录的管理员账号。")
+
+            was_active_superadmin = target["role"] == "superadmin" and target["active"]
+            remains_active_superadmin = next_role == "superadmin" and next_active
+            if was_active_superadmin and not remains_active_superadmin:
+                other_admins = connection.execute(
+                    """SELECT count(*)::int AS n
+                         FROM users
+                        WHERE role = 'superadmin' AND active AND user_id <> %s""",
+                    (target_user_id,),
+                ).fetchone()["n"]
+                if other_admins <= 0:
+                    raise AdminUserConflict(
+                        "last_superadmin_required",
+                        "系统至少需要保留 1 位启用中的超级管理员，不能停用或降级最后一位管理员。",
+                    )
+
+            changes: dict[str, object] = {}
+            if next_display != target["display_name"]:
+                changes["display_name"] = {"from": target["display_name"], "to": next_display}
+            if next_role != target["role"]:
+                changes["role"] = {"from": target["role"], "to": next_role}
+            if next_active != target["active"]:
+                changes["active"] = {"from": target["active"], "to": next_active}
+
+            row = connection.execute(
+                """UPDATE users
+                      SET display_name = %s,
+                          role = %s,
+                          active = %s,
+                          updated_at = clock_timestamp()
+                    WHERE user_id = %s
+                    RETURNING user_id, username, display_name, role, active, created_at, updated_at,
+                              last_login_at, last_login_ip, password_changed_at""",
+                (next_display, next_role, next_active, target_user_id),
+            ).fetchone()
+
+            if changes:
+                if "active" in changes and len(changes) == 1:
+                    action = "admin.user.enabled" if next_active else "admin.user.disabled"
+                else:
+                    action = "admin.user.updated"
+                self._audit(
+                    connection,
+                    action,
+                    actor_id=actor_id,
+                    provenance={
+                        "target_user_id": row["user_id"],
+                        "target_username": row["username"],
+                        "changes": changes,
+                    },
+                )
+            proj_count = connection.execute(
+                "SELECT count(*)::int AS n FROM projects WHERE owner_user_id = %s AND deleted_at IS NULL",
+                (target_user_id,),
+            ).fetchone()["n"]
+            run_count = connection.execute(
+                """SELECT count(*)::int AS n
+                     FROM generation_runs r JOIN projects p ON p.project_id = r.project_id
+                    WHERE p.owner_user_id = %s AND p.deleted_at IS NULL""",
+                (target_user_id,),
+            ).fetchone()["n"]
+            last_act = connection.execute(
+                "SELECT max(created_at) AS ts FROM audit_events WHERE actor_id = %s",
+                (target_user_id,),
+            ).fetchone()["ts"]
+            return {**row, "project_count": proj_count, "run_count": run_count, "last_activity_at": last_act}
+
+    def reset_user_password_admin(self, actor_id: str, target_user_id: str, *, password_hash: str) -> dict:
+        with self._transaction() as connection:
+            self._require_superadmin(connection, actor_id, lock=True)
+            row = connection.execute(
+                """UPDATE users
+                      SET password_hash = %s,
+                          password_changed_at = clock_timestamp(),
+                          updated_at = clock_timestamp()
+                    WHERE user_id = %s
+                    RETURNING user_id, username, COALESCE(display_name, '') AS display_name,
+                              role, active, updated_at, password_changed_at""",
+                (password_hash, target_user_id),
+            ).fetchone()
+            if row is None:
+                raise NotFound("目标用户不存在。")
+            self._audit(
+                connection,
+                "admin.user.password_reset",
+                actor_id=actor_id,
+                provenance={
+                    "target_user_id": row["user_id"],
+                    "target_username": row["username"],
+                },
+            )
+            return row
+
+    def list_audit_events_admin(
+        self,
+        actor_id: str,
+        *,
+        category: str | None = None,
+        action: str | None = None,
+        filter_actor_id: str | None = None,
+        keyword: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        cat_prefixes: dict[str, tuple[str, ...]] = {
+            "auth": ("auth.",),
+            "admin": ("admin.", "diagnostics."),
+            "project": ("project.",),
+            "run": ("run.",),
+            "audit_check": ("final_bid_audit.",),
+            "library": ("company.profile", "company.material", "company.personnel", "company.archive"),
+            "assistant": ("company.assistant.",),
+        }
+        bounded_limit = max(1, min(int(limit), 200))
+        bounded_offset = max(0, int(offset))
+
+        where_clauses: list[str] = ["TRUE"]
+        params: list[object] = []
+
+        if category and category in cat_prefixes:
+            prefixes = cat_prefixes[category]
+            or_parts = []
+            for pfx in prefixes:
+                or_parts.append("e.action LIKE %s")
+                params.append(pfx + "%")
+            where_clauses.append("(" + " OR ".join(or_parts) + ")")
+
+        if action:
+            where_clauses.append("e.action = %s")
+            params.append(action.strip())
+
+        if filter_actor_id:
+            if filter_actor_id == "__system__":
+                where_clauses.append("e.actor_id IS NULL")
+            else:
+                where_clauses.append("e.actor_id = %s")
+                params.append(filter_actor_id)
+
+        if date_from:
+            where_clauses.append("e.created_at >= (%s::date)::timestamptz")
+            params.append(date_from)
+        if date_to:
+            where_clauses.append("e.created_at < ((%s::date + 1))::timestamptz")
+            params.append(date_to)
+
+        if keyword and keyword.strip():
+            kw = f"%{keyword.strip()}%"
+            where_clauses.append(
+                """(
+                    e.action ILIKE %s
+                    OR COALESCE(u.username, '') ILIKE %s
+                    OR COALESCE(u.display_name, '') ILIKE %s
+                    OR COALESCE(p.name, '') ILIKE %s
+                    OR COALESCE(e.provenance::text, '') ILIKE %s
+                )"""
+            )
+            params.extend([kw, kw, kw, kw, kw])
+
+        where_sql = " AND ".join(where_clauses)
+
+        with self._transaction() as connection:
+            self._require_superadmin(connection, actor_id)
+            total = connection.execute(
+                f"""SELECT count(*)::int AS n
+                      FROM audit_events e
+                      LEFT JOIN users u ON u.user_id = e.actor_id
+                      LEFT JOIN projects p ON p.project_id = e.project_id
+                     WHERE {where_sql}""",
+                tuple(params),
+            ).fetchone()["n"]
+
+            rows = connection.execute(
+                f"""SELECT e.event_id, e.action, e.actor_id, e.project_id, e.run_id,
+                           e.fencing_token, e.provenance, e.created_at,
+                           u.username AS actor_username,
+                           COALESCE(u.display_name, '') AS actor_display_name,
+                           u.role AS actor_role,
+                           p.name AS project_name
+                      FROM audit_events e
+                      LEFT JOIN users u ON u.user_id = e.actor_id
+                      LEFT JOIN projects p ON p.project_id = e.project_id
+                     WHERE {where_sql}
+                     ORDER BY e.created_at DESC, e.event_id DESC
+                     LIMIT %s OFFSET %s""",
+                tuple([*params, bounded_limit, bounded_offset]),
+            ).fetchall()
+
+            stats = connection.execute(
+                """SELECT
+                       count(*)::int AS total_all,
+                       count(*) FILTER (WHERE created_at >= date_trunc('day', clock_timestamp()))::int AS today_total,
+                       count(*) FILTER (
+                           WHERE action = 'auth.login_succeeded'
+                             AND created_at >= date_trunc('day', clock_timestamp())
+                       )::int AS today_logins,
+                       count(*) FILTER (
+                           WHERE action IN ('auth.login_failed', 'auth.login_rate_limited')
+                             AND created_at >= date_trunc('day', clock_timestamp())
+                       )::int AS today_login_failures,
+                       count(*) FILTER (
+                           WHERE created_at >= clock_timestamp() - INTERVAL '24 hours'
+                       )::int AS last_24h_total
+                     FROM audit_events"""
+            ).fetchone()
+
+            actors = connection.execute(
+                """SELECT user_id, username, COALESCE(display_name, '') AS display_name, role, active
+                     FROM users
+                    ORDER BY active DESC, username ASC"""
+            ).fetchall()
+
+            return {
+                "items": rows,
+                "total": total,
+                "limit": bounded_limit,
+                "offset": bounded_offset,
+                "stats": stats,
+                "actors": actors,
+            }

@@ -235,3 +235,241 @@ def test_fixed_amount_guardrail_keeps_mixed_source_locator_types():
         "tender:scan:page:5", "tender:main:block:11", "tender:sheet:cell:招标清单!A8",
     ]
     assert [row["matched"] for row in findings] == ["8,000元", "4万元", "20万元"]
+
+
+def test_word_source_table_clones_internal_embedded_image_and_keeps_external_link_blocked(tmp_path, monkeypatch):
+    from io import BytesIO
+    from PIL import Image as PILImage
+
+    png_buf = BytesIO()
+    PILImage.new("RGB", (24, 12), "navy").save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    source = Document()
+    source.add_heading("第五章 响应文件格式", 1)
+    tbl = source.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).paragraphs[0].add_run().add_picture(BytesIO(png_bytes), width=Cm(2))
+    tbl.cell(0, 1).text = "数值"
+    tbl.cell(1, 0).text = "项目"
+    main = tmp_path / "embedded-img-form.docx"
+    source.save(main)
+
+    facts = tmp_path / "facts.json"
+    facts.write_text("[]", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 1, "main_tender": {"format": "docx", "source_id": "main"}, "pdf": None, "pdfs": [],
+        "facts": _binding(facts), "docx": [_binding(main, "main")],
+        "xlsx": [], "groups": [], "evidence": [],
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("DSH_BID_MANIFEST", str(manifest))
+    loaded = knowledge._knowledge(manifest)
+    ((_, block),) = list(guardrail.word_response_tables(loaded))
+
+    out = tmp_path / "out.docx"
+    draft._render("bid", [
+        ("toc", [{"type": "toc"}]),
+        ("form", [
+            {"type": "heading", "text": "带图原表"},
+            _source_table("main", block, [[1, 1, "100"]]),
+            _source_table("main", block, [[1, 1, "200"]]),
+        ]),
+    ], out, "带图原表测试", names=draft.SEMI_FINISHED_NAMES)
+
+    rendered = Document(out)
+    assert len(rendered.tables) == 2
+    assert rendered.tables[0].cell(1, 1).text == "100"
+    assert rendered.tables[1].cell(1, 1).text == "200"
+    blips = list(rendered.element.body.iter(qn("a:blip")))
+    assert len(blips) == 2
+    for blip in blips:
+        rid = blip.get(qn("r:embed"))
+        assert rid in rendered.part.rels
+        assert not rendered.part.rels[rid].is_external
+        assert rendered.part.rels[rid].target_part.blob == png_bytes
+    doc_pr_ids = [n.get("id") for n in rendered.element.body.iter(qn("wp:docPr"))]
+    assert len(doc_pr_ids) == 2 and len(set(doc_pr_ids)) == 2
+
+
+def test_word_response_tables_ignores_prose_composition_and_unmountable_tables(tmp_path, monkeypatch):
+    source = Document()
+    source.add_heading("第二章 采购须知", 1)
+    source.add_paragraph("本采购文件包括：")
+    source.add_paragraph("（1）采购公告；")
+    source.add_paragraph("第五章响应文件格式。")
+    source.add_paragraph("（6）投标文件格式。")
+    false_tbl = source.add_table(rows=2, cols=2)
+    false_tbl.cell(0, 0).text = "否决情形"
+    false_tbl.cell(0, 1).text = "否决事项"
+    source.add_heading("第五章 响应文件格式", 1)
+    source.add_paragraph("响应文件目录参考以下格式")
+    real_tbl = source.add_table(rows=2, cols=2)
+    real_tbl.cell(0, 0).text = "投标人名称"
+    real_tbl.cell(0, 1).text = ""
+    # Prose sentence referencing Chapter 1 must NOT terminate Chapter 5.
+    source.add_paragraph("第一章投标人项目经理（项目负责人）资格要求。")
+    after_prose_tbl = source.add_table(rows=2, cols=2)
+    after_prose_tbl.cell(0, 0).text = "项目经理姓名"
+    after_prose_tbl.cell(0, 1).text = ""
+    # Table with external r:link must be excluded from word_response_tables and rejected by guardrail.
+    ext_tbl = source.add_table(rows=2, cols=2)
+    ext_tbl.cell(0, 0).text = "外链原表"
+    ext_tbl._tbl.set(qn("r:link"), "rIdExternal")
+    main = tmp_path / "prose-and-ext.docx"
+    source.save(main)
+
+    facts = tmp_path / "facts.json"
+    facts.write_text("[]", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 1, "main_tender": {"format": "docx", "source_id": "main"}, "pdf": None, "pdfs": [],
+        "facts": _binding(facts), "docx": [_binding(main, "main")],
+        "xlsx": [], "groups": [], "evidence": [],
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("DSH_BID_MANIFEST", str(manifest))
+    loaded = knowledge._knowledge(manifest)
+
+    found_blocks = [blk for _, blk in guardrail.word_response_tables(loaded)]
+    table_by_header = {
+        b["rows"][0][0]: b["block"]
+        for b in loaded.docx_blocks["main"]
+        if b["type"] == "table" and b.get("rows")
+    }
+    assert table_by_header["否决情形"] not in found_blocks
+    assert table_by_header["外链原表"] not in found_blocks
+    assert found_blocks == [table_by_header["投标人名称"], table_by_header["项目经理姓名"]]
+
+    docs = {
+        "bid": [
+            ("toc", [{"type": "toc"}]),
+            ("forms", [
+                _source_table("main", table_by_header["投标人名称"]),
+                _source_table("main", table_by_header["项目经理姓名"]),
+                _source_table("main", table_by_header["外链原表"]),
+            ]),
+        ],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    findings = []
+    guardrail._check_docx_response_tables(loaded, docs, findings)
+    assert [(f["rule"], f["blocks"]) for f in findings] == [
+        ("docx_source_table_invalid", [table_by_header["外链原表"]]),
+    ]
+
+
+def test_evaluation_navigation_skips_locked_example_cell_in_docx_source_table(tmp_path, monkeypatch):
+    source = Document()
+    source.add_heading("第六章 投标文件格式", 1)
+    tbl = source.add_table(rows=3, cols=3)
+    tbl.cell(0, 0).text = "条款号"
+    tbl.cell(0, 1).text = "评审因素"
+    tbl.cell(0, 2).text = "投标文件对应页码"
+    tbl.cell(1, 0).text = "1"
+    tbl.cell(1, 1).text = "投标人名称"
+    tbl.cell(1, 2).text = "示例：商务第2页"
+    tbl.cell(2, 0).text = "2"
+    tbl.cell(2, 1).text = "营业执照"
+    tbl.cell(2, 2).text = ""
+    main = tmp_path / "nav-example.docx"
+    source.save(main)
+
+    facts = tmp_path / "facts.json"
+    facts.write_text("[]", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 1, "main_tender": {"format": "docx", "source_id": "main"}, "pdf": None, "pdfs": [],
+        "facts": _binding(facts), "docx": [_binding(main, "main")],
+        "xlsx": [], "groups": [], "evidence": [],
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("DSH_BID_MANIFEST", str(manifest))
+    loaded = knowledge._knowledge(manifest)
+    ((_, block),) = list(guardrail.word_response_tables(loaded))
+
+    docs = {
+        "bid": [
+            ("toc", [{"type": "toc"}]),
+            ("forms", [
+                _source_table("main", block, [[2, 2, "[[link:qual|营业执照]]（第[[page:qual]]页）"]]),
+            ]),
+            ("qual", [{"type": "heading", "text": "营业执照", "anchor": "qual"}]),
+        ],
+        "issues": [("todo", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    findings = []
+    guardrail._evaluation_navigation(docs, loaded, {}, findings)
+    assert findings == []
+
+    # Leaving the fillable row (2, 2) empty must still be flagged by review_navigation.
+    docs["bid"][1][1][0] = _source_table("main", block, [])
+    guardrail._evaluation_navigation(docs, loaded, {}, findings)
+    assert [(f["rule"], f["matched"]) for f in findings] == [("review_navigation", "营业执照")]
+
+
+def test_cloned_docx_forms_and_tables_strip_outline_levels_to_protect_toc(tmp_path, monkeypatch):
+    source = Document()
+    source.add_heading("第五章 响应文件格式", 1)
+    tbl = source.add_table(rows=2, cols=2)
+    # Simulate tender authors putting direct w:outlineLvl=0 and Heading 1 style on table cells.
+    cell_a = tbl.cell(0, 0).paragraphs[0]
+    cell_a.text = "√"
+    ol_a = OxmlElement("w:outlineLvl")
+    ol_a.set(qn("w:val"), "0")
+    cell_a._p.get_or_add_pPr().append(ol_a)
+
+    cell_b = tbl.cell(0, 1).paragraphs[0]
+    cell_b.style = "Heading 1"
+    cell_b.text = "表头标题样式"
+
+    cell_fill = tbl.cell(1, 0).paragraphs[0]
+    ol_fill = OxmlElement("w:outlineLvl")
+    ol_fill.set(qn("w:val"), "0")
+    cell_fill._p.get_or_add_pPr().append(ol_fill)
+
+    main = tmp_path / "toc-leak.docx"
+    source.save(main)
+
+    annex = Document()
+    annex.add_heading("外附表内标题", 1)
+    annex_p = annex.add_paragraph("带大纲级别段落")
+    ol_p = OxmlElement("w:outlineLvl")
+    ol_p.set(qn("w:val"), "1")
+    annex_p._p.get_or_add_pPr().append(ol_p)
+    annex_path = tmp_path / "开标一览表.docx"
+    annex.save(annex_path)
+
+    facts = tmp_path / "facts.json"
+    facts.write_text("[]", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 1, "main_tender": {"format": "docx", "source_id": "main"}, "pdf": None, "pdfs": [],
+        "facts": _binding(facts), "docx": [_binding(main, "main"), _binding(annex_path, "annex")],
+        "xlsx": [], "groups": [], "evidence": [],
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("DSH_BID_MANIFEST", str(manifest))
+    loaded = knowledge._knowledge(manifest)
+    ((_, block),) = list(guardrail.word_response_tables(loaded))
+
+    out = tmp_path / "clean-toc.docx"
+    draft._render("bid", [
+        ("toc", [{"type": "heading", "text": "目录"}, {"type": "toc"}]),
+        ("ch1", [
+            {"type": "heading", "level": 1, "text": "一、价格文件"},
+            _source_table("main", block, [[1, 0, "【待办-P1：填写包号】"]]),
+            {"type": "issued_form", "source_id": "annex"},
+        ]),
+    ], out, "目录洁净测试", names=draft.SEMI_FINISHED_NAMES)
+
+    rendered = Document(out)
+    # Zero w:outlineLvl anywhere inside any table or inside any imported CBForm* style!
+    for tbl_el in rendered.element.body.iter(qn("w:tbl")):
+        assert list(tbl_el.iter(qn("w:outlineLvl"))) == []
+    for style_el in rendered.styles.element.findall(qn("w:style")):
+        sid = style_el.get(qn("w:styleId")) or ""
+        if sid.startswith("CBForm"):
+            assert list(style_el.iter(qn("w:outlineLvl"))) == []
+    # Only the genuine bid heading ("一、价格文件") should have a Heading style; issued_form paragraphs must not.
+    heading_texts = [p.text for p in rendered.paragraphs if p.style and p.style.name.startswith("Heading")]
+    assert heading_texts == ["一、价格文件"]
+    # And no direct w:outlineLvl should remain on any body paragraph from issued_form either.
+    for p_el in rendered.element.body.findall(qn("w:p")):
+        assert list(p_el.iter(qn("w:outlineLvl"))) == []

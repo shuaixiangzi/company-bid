@@ -23,6 +23,13 @@ from psycopg.types.range import Range
 
 from ..archive_fact_verifier import as_truthy_bool
 from ..archive_personnel import personnel_fields
+from ..personnel_roles import (
+    VALID_BINDING_STATUSES,
+    VALID_EVIDENCE_SOURCES,
+    is_non_technical_signatory_role,
+    normalize_personnel_role_category,
+    parse_required_role,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,6 +46,14 @@ FLAG_KEY_PERSONNEL = 1 << 8
 FLAG_TITLE_CERT = 1 << 9
 FLAG_DEGREE_CERT = 1 << 10
 FLAG_CP_CERT = 1 << 11
+
+AUXILIARY_PAGE_ROLES = frozenset({
+    "目录页", "技术规范/附件", "通用/专用条款", "空白/无字页",
+})
+
+
+def is_auxiliary_page_role(role: str | None) -> bool:
+    return _norm(role) in AUXILIARY_PAGE_ROLES
 
 DEFAULT_PREVIEW_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB LRU cap
 DEFAULT_LIGHT_SNAPSHOT_THRESHOLD = 2000
@@ -308,15 +323,25 @@ def compute_missing_flags(category: str, mask: int, facts: dict, valid_through: 
     return missing
 
 
+_BARE_HT_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(HT-\d{2,4}(?:-[A-Za-z]{1,4})?(?:[A-Za-z]{1,3})?-?\d{1,5})(?![A-Za-z0-9])",
+    re.I,
+)
+
+
 def _extract_contract_code(facts: dict, title: str) -> str | None:
     for key in ("contract_code", "contract_no", "certificate_no"):
         val = _norm(facts.get(key))
         if val and len(val) <= 80:
             return val
     for text in (facts.get("remarks"), title):
-        m = _CONTRACT_CODE_RE.search(_norm(text))
+        normed = _norm(text)
+        m = _CONTRACT_CODE_RE.search(normed)
         if m:
             return m.group(1).strip()
+        m2 = _BARE_HT_CODE_RE.search(normed)
+        if m2:
+            return m2.group(1).strip().upper()
     return None
 
 
@@ -476,19 +501,47 @@ def record_verified_page_ocr(
                cleaned_text = EXCLUDED.cleaned_text,
                char_count = EXCLUDED.char_count,
                verified_at = clock_timestamp()
-           WHERE archive_page_ocr.text_sha256 <> EXCLUDED.text_sha256
-              OR (archive_page_ocr.mode <> 'deepseek' AND EXCLUDED.mode = 'deepseek')""",
+           WHERE (archive_page_ocr.mode NOT IN ('deepseek', 'tender_reuse')
+                  OR EXCLUDED.mode IN ('deepseek', 'tender_reuse'))
+             AND (archive_page_ocr.text_sha256 <> EXCLUDED.text_sha256
+                  OR (archive_page_ocr.mode <> 'deepseek' AND EXCLUDED.mode = 'deepseek'))""",
         (image_sha256, mode, fp_str, str(call_id or "unknown"), request_sha256, response_sha256,
          text_sha256, cleaned_text, len(cleaned_text)),
     )
 
 
-def cached_page_ocr_texts(connection, image_sha256s: list[str] | set[str], *, official_only: bool = True) -> dict[str, str]:
+def cached_page_ocr_texts(
+    connection,
+    image_sha256s: list[str] | set[str],
+    *,
+    official_only: bool = True,
+    allowed_modes: tuple[str, ...] | None = None,
+    intranet_engine_tag: str | None = None,
+) -> dict[str, str]:
     """Batch-fetch already-verified OCR transcripts in a single SQL query."""
     shas = sorted({s for s in image_sha256s if s and len(s) == 64})
     if not shas:
         return {}
-    if official_only:
+    req_engine = (intranet_engine_tag or "").strip().lower()
+    if allowed_modes is not None:
+        modes = [m for m in allowed_modes if m]
+        if not modes:
+            return {}
+        if req_engine and "intranet_paddle" in modes:
+            rows = connection.execute(
+                """SELECT image_sha256, cleaned_text FROM archive_page_ocr
+                    WHERE image_sha256 = ANY(%s)
+                      AND mode = ANY(%s)
+                      AND (mode <> 'intranet_paddle' OR engine_fingerprint LIKE %s)""",
+                (shas, modes, f'%"engine":"{req_engine}"%'),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                """SELECT image_sha256, cleaned_text FROM archive_page_ocr
+                    WHERE image_sha256 = ANY(%s) AND mode = ANY(%s)""",
+                (shas, modes),
+            ).fetchall()
+    elif official_only:
         rows = connection.execute(
             """SELECT image_sha256, cleaned_text FROM archive_page_ocr
                 WHERE image_sha256 = ANY(%s) AND mode IN ('deepseek', 'tender_reuse')""",
@@ -542,6 +595,7 @@ def _merge_entity_rows(
     override_card: dict | None = None,
     ocr_by_sha: dict[str, str] | None = None,
     native_text_by_doc: dict[str, str] | None = None,
+    extra_page_roles: list[str] | None = None,
 ) -> dict:
     """Compute normalized archive_entities payload from latest member material rows."""
     active_rows = [r for r in rows if r["status"] == "active"]
@@ -562,7 +616,7 @@ def _merge_entity_rows(
     title = "营业执照" if category == "business_license" else _norm(first.get("group_title") or first["name"]) or "待核资料"
 
     merged_facts: dict = {}
-    page_roles: list[str] = []
+    page_roles: list[str] = [r for r in (extra_page_roles or ()) if _norm(r)]
     tags: list[str] = []
     sub_items: list[dict] = []
     valid_froms: list[date] = []
@@ -611,9 +665,16 @@ def _merge_entity_rows(
         vs = override_card.get("verification_status")
         if vs in {"scanned_raw", "auto_indexed", "ai_extracted", "human_verified", "pending_review"}:
             verification_status = vs
+        elif vs == "unverified":
+            verification_status = (
+                "ai_extracted" if "ai_extracted" in ver_statuses else
+                "auto_indexed" if "auto_indexed" in ver_statuses else
+                "scanned_raw" if "scanned_raw" in ver_statuses else
+                "pending_review"
+            )
         else:
             verification_status = "human_verified"
-    elif "human_verified" in ver_statuses and len(ver_statuses) == 1:
+    elif "human_verified" in ver_statuses:
         verification_status = "human_verified"
     elif "ai_extracted" in ver_statuses:
         verification_status = "ai_extracted"
@@ -899,7 +960,7 @@ def _sync_child_records(connection, payload: dict, *, store=None, revision: int)
                    ON CONFLICT (document_id, page_no) DO UPDATE SET
                        entity_id = EXCLUDED.entity_id,
                        material_version = EXCLUDED.material_version,
-                       page_role = CASE WHEN EXCLUDED.page_role <> '' THEN EXCLUDED.page_role ELSE archive_pages.page_role END,
+                       page_role = CASE WHEN archive_pages.page_role <> '' THEN archive_pages.page_role ELSE EXCLUDED.page_role END,
                        native_text = CASE WHEN EXCLUDED.native_text <> '' THEN EXCLUDED.native_text ELSE archive_pages.native_text END,
                        width = EXCLUDED.width, height = EXCLUDED.height,
                        status = EXCLUDED.status, updated_at = clock_timestamp()""",
@@ -908,6 +969,13 @@ def _sync_child_records(connection, payload: dict, *, store=None, revision: int)
                      pno, role if pno == 1 else "", ntext, w, h, row["status"])
                     for pno, ntext, w, h in pdf_pages
                 ],
+            )
+        elif fmt == "pdf" and prev is not None and prev[0] == sha and prev[2] != row["version"]:
+            connection.execute(
+                """UPDATE archive_pages
+                      SET entity_id = %s, material_version = %s, status = %s, updated_at = clock_timestamp()
+                    WHERE document_id = %s""",
+                (eid, row["version"], row["status"], doc_id),
             )
         elif prev is None or prev[0] != sha or prev[2] != row["version"]:
             native_hint = _norm(sm.get("native_text"))
@@ -933,32 +1001,58 @@ def _sync_child_records(connection, payload: dict, *, store=None, revision: int)
     if stale_docs:
         connection.execute("DELETE FROM archive_documents WHERE document_id = ANY(%s)", (stale_docs,))
 
-    # Sync contract sub-items & personnel roles
+    # Sync contract sub-items & multi-role personnel bindings
     if cat == "performance_contract":
         if payload["sub_items"]:
             upsert_contract_sub_items(connection, eid, payload["sub_items"], revision=revision)
-        pm = _norm(payload["structured_facts"].get("project_manager_name"))
-        connection.execute("DELETE FROM contract_personnel_roles WHERE contract_entity_id = %s", (eid,))
-        if pm:
-            person_row = connection.execute(
-                """SELECT entity_id FROM archive_entities
-                    WHERE category = 'personnel_social_security' AND person_name = %s AND to_rev IS NULL
-                    LIMIT 1""",
-                (pm,),
-            ).fetchone()
-            connection.execute(
-                """INSERT INTO contract_personnel_roles
-                   (role_id, contract_entity_id, person_entity_id, person_name, role_name)
-                   VALUES (%s, %s, %s, %s, '项目经理')
-                   ON CONFLICT (role_id) DO UPDATE SET
-                       person_entity_id = EXCLUDED.person_entity_id,
-                       person_name = EXCLUDED.person_name,
-                       updated_at = clock_timestamp()""",
-                (f"{eid}:pm:{pm}", eid, person_row["entity_id"] if person_row else None, pm),
-            )
+        attested_roles: list[dict] = []
+        raw_roles = payload["structured_facts"].get("personnel_roles")
+        if isinstance(raw_roles, list):
+            for entry in raw_roles:
+                if not isinstance(entry, dict):
+                    continue
+                pname = _norm(entry.get("person_name"))[:80]
+                if not pname or len(pname) < 2:
+                    continue
+                if is_non_technical_signatory_role(entry.get("role_name")):
+                    continue
+                rcat, rname = normalize_personnel_role_category(entry.get("role_name"), entry.get("role_category"))
+                attested_roles.append({
+                    "person_name": pname,
+                    "role_category": rcat,
+                    "role_name": rname,
+                    "evidence_source": "document_attested",
+                    "source_pages": [int(p) for p in (entry.get("source_pages") or ()) if isinstance(p, int) and p >= 1],
+                    "source_quote": _norm(entry.get("source_quote"))[:300] or None,
+                })
+        pm = _norm(payload["structured_facts"].get("project_manager_name"))[:80]
+        if pm and len(pm) >= 2 and not any(
+            r["person_name"] == pm and r["role_category"] == "project_manager" for r in attested_roles
+        ):
+            attested_roles.insert(0, {
+                "person_name": pm,
+                "role_category": "project_manager",
+                "role_name": "项目经理",
+                "evidence_source": "document_attested",
+                "source_pages": [],
+                "source_quote": None,
+            })
+        upsert_contract_personnel_roles(
+            connection,
+            eid,
+            attested_roles,
+            replace_source="document_attested",
+            preserve_manual=True,
+        )
 
-    # Sync personnel certificates & continuous social security history
+    # Sync personnel certificates, continuous social security history & auto-relink historical contracts
     if cat == "personnel_social_security":
+        if payload.get("person_name"):
+            relink_contracts_for_person(
+                connection,
+                person_entity_id=eid,
+                person_name=payload["person_name"],
+            )
         active_cert_ids: set[str] = set()
         for row in all_rows:
             sf = row.get("structured_facts") or {}
@@ -1081,7 +1175,20 @@ def sync_entity_from_materials(
     if ov_row and ov_row["source_sha256"] == active_shas:
         override_card = ov_row["card"]
 
-    payload = _merge_entity_rows(category, group_key, rows, override_card=override_card, ocr_by_sha=ocr_map)
+    extra_roles_rows = connection.execute(
+        """SELECT page_role FROM archive_pages
+            WHERE entity_id = %s AND status = 'active' AND page_role <> ''""",
+        (eid,),
+    ).fetchall()
+    extra_roles = [
+        r["page_role"]
+        for r in extra_roles_rows
+        if r.get("page_role") and not is_auxiliary_page_role(r["page_role"])
+    ]
+
+    payload = _merge_entity_rows(
+        category, group_key, rows, override_card=override_card, ocr_by_sha=ocr_map, extra_page_roles=extra_roles
+    )
     upsert_entity_version(connection, payload, revision=rev, actor_id=actor_id)
     _sync_child_records(connection, payload, store=store, revision=rev)
     if enqueue_outbox:
@@ -1195,6 +1302,395 @@ def _entity_row_view(row: dict) -> dict:
     }
 
 
+def resolve_personnel_name_candidates(
+    connection,
+    person_name: str,
+) -> tuple[str | None, str, list[str]]:
+    """Resolve a person name against active (and fallback non-deleted) personnel entities.
+
+    Returns `(person_entity_id, binding_status, candidate_person_ids)`:
+      - 1 exact active match -> `(entity_id, 'confirmed', [])`
+      - >=2 matches -> `(None, 'ambiguous', [entity_ids...])`
+      - 0 matches -> `(None, 'unlinked', [])`
+    """
+    clean = _norm(person_name)[:80]
+    if not clean:
+        return None, "unlinked", []
+    rows = connection.execute(
+        """SELECT entity_id, COALESCE(employment_status, 'unknown') AS employment_status, status
+             FROM archive_entities
+            WHERE category = 'personnel_social_security'
+              AND person_name = %s
+              AND to_rev IS NULL
+            ORDER BY (status = 'active') DESC,
+                     (COALESCE(employment_status, 'unknown') <> 'resigned') DESC,
+                     entity_id ASC""",
+        (clean,),
+    ).fetchall()
+    if not rows:
+        return None, "unlinked", []
+    active_non_resigned = [
+        r for r in rows
+        if r["status"] == "active" and r["employment_status"] != "resigned"
+    ]
+    pool = active_non_resigned if active_non_resigned else rows
+    if len(pool) == 1:
+        return pool[0]["entity_id"], "confirmed", []
+    return None, "ambiguous", [r["entity_id"] for r in pool[:20]]
+
+
+def upsert_contract_personnel_roles(
+    connection,
+    contract_entity_id: str,
+    roles: list[dict],
+    *,
+    replace_source: str = "document_attested",
+    preserve_manual: bool = True,
+) -> list[dict]:
+    """Upsert multi-role contract-to-personnel bindings with duplicate/unlinked disambiguation.
+
+    - `replace_source='document_attested'`: refreshes attested rows while keeping existing
+      `manual_claimed` rows and preserving any user-resolved `confirmed`/`external_ignored` choices.
+    - `replace_source='all'`: replaces all bindings for the contract (used by user edit API).
+    """
+    existing_rows = connection.execute(
+        """SELECT role_id, person_entity_id, person_name, role_category, role_name,
+                  binding_status, evidence_source, candidate_person_ids, source_pages, source_quote
+             FROM contract_personnel_roles
+            WHERE contract_entity_id = %s""",
+        (contract_entity_id,),
+    ).fetchall()
+    existing_by_key: dict[tuple[str, str], dict] = {}
+    preserved_manual: list[dict] = []
+    for er in existing_rows:
+        key = (_norm(er["person_name"]), str(er.get("role_category") or "project_manager"))
+        existing_by_key[key] = dict(er)
+        if replace_source == "document_attested" and preserve_manual and er.get("evidence_source") == "manual_claimed":
+            preserved_manual.append(dict(er))
+
+    prepared: list[dict] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for idx, entry in enumerate(roles or ()):
+        if not isinstance(entry, dict):
+            continue
+        raw_person_eid = _norm(entry.get("person_entity_id")) or None
+        raw_name = _norm(entry.get("person_name"))[:80]
+        raw_evidence = str(entry.get("evidence_source") or ("manual_claimed" if replace_source == "all" else "document_attested"))
+        evidence_source = raw_evidence if raw_evidence in VALID_EVIDENCE_SOURCES else "manual_claimed"
+        raw_status = str(entry.get("binding_status") or "")
+        rcat, rname = normalize_personnel_role_category(entry.get("role_name"), entry.get("role_category"))
+
+        # Validate explicit person_entity_id if supplied
+        person_eid = raw_person_eid
+        person_name = raw_name
+        if person_eid:
+            prow = connection.execute(
+                """SELECT entity_id, person_name, title
+                     FROM archive_entities
+                    WHERE entity_id = %s AND category = 'personnel_social_security' AND to_rev IS NULL
+                    LIMIT 1""",
+                (person_eid,),
+            ).fetchone()
+            if prow is not None:
+                if not person_name:
+                    person_name = _norm(prow["person_name"] or prow["title"])[:80]
+            else:
+                person_eid = None
+
+        if not person_name:
+            continue
+
+        candidate_ids: list[str] = []
+        if raw_status == "external_ignored":
+            binding_status = "external_ignored"
+            person_eid = None
+        elif person_eid:
+            binding_status = "confirmed"
+        else:
+            prev = existing_by_key.get((person_name, rcat))
+            if (
+                replace_source == "document_attested"
+                and preserve_manual
+                and prev is not None
+                and prev.get("binding_status") in {"confirmed", "external_ignored"}
+            ):
+                binding_status = str(prev["binding_status"])
+                person_eid = prev.get("person_entity_id")
+                candidate_ids = list(prev.get("candidate_person_ids") or ())
+            else:
+                person_eid, binding_status, candidate_ids = resolve_personnel_name_candidates(connection, person_name)
+
+        dedup_key = (person_eid or person_name, rcat, rname)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        pages = sorted({
+            int(p) for p in (entry.get("source_pages") or ())
+            if isinstance(p, int) and 1 <= p <= 10000
+        })[:20]
+        quote = _norm(entry.get("source_quote"))[:300] or None
+        key_hash = hashlib.sha1(f"{contract_entity_id}:{rcat}:{rname}:{person_eid or person_name}:{idx}".encode("utf-8")).hexdigest()[:16]
+        role_id = f"{contract_entity_id}:{rcat}:{key_hash}"
+        prepared.append({
+            "role_id": role_id,
+            "contract_entity_id": contract_entity_id,
+            "person_entity_id": person_eid,
+            "person_name": person_name,
+            "role_category": rcat,
+            "role_name": rname,
+            "binding_status": binding_status if binding_status in VALID_BINDING_STATUSES else "unlinked",
+            "evidence_source": evidence_source,
+            "candidate_person_ids": candidate_ids,
+            "source_pages": pages,
+            "source_quote": quote,
+        })
+
+    if replace_source == "document_attested" and preserved_manual:
+        for pm_row in preserved_manual:
+            dedup_key = (pm_row.get("person_entity_id") or _norm(pm_row["person_name"]),
+                         str(pm_row.get("role_category") or "project_manager"),
+                         _norm(pm_row.get("role_name")))
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            prepared.append(pm_row)
+
+    connection.execute("DELETE FROM contract_personnel_roles WHERE contract_entity_id = %s", (contract_entity_id,))
+    for item in prepared:
+        connection.execute(
+            """INSERT INTO contract_personnel_roles (
+                   role_id, contract_entity_id, person_entity_id, person_name,
+                   role_category, role_name, binding_status, evidence_source,
+                   candidate_person_ids, source_pages, source_quote, updated_at
+               ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp())""",
+            (
+                item["role_id"],
+                contract_entity_id,
+                item["person_entity_id"],
+                item["person_name"],
+                item["role_category"],
+                item["role_name"],
+                item["binding_status"],
+                item["evidence_source"],
+                list(item.get("candidate_person_ids") or ()),
+                list(item.get("source_pages") or ()),
+                item.get("source_quote"),
+            ),
+        )
+    return prepared
+
+
+def relink_contracts_for_person(
+    connection,
+    *,
+    person_entity_id: str,
+    person_name: str,
+) -> int:
+    """Auto-relink pending (`unlinked`/`ambiguous`) contract personnel rows when a person is added/updated."""
+    clean = _norm(person_name)[:80]
+    if not clean:
+        return 0
+    resolved_eid, new_status, candidates = resolve_personnel_name_candidates(connection, clean)
+    cur = connection.execute(
+        """UPDATE contract_personnel_roles
+              SET person_entity_id = %s,
+                  binding_status = %s,
+                  candidate_person_ids = %s,
+                  updated_at = clock_timestamp()
+            WHERE person_name = %s
+              AND binding_status IN ('unlinked', 'ambiguous')""",
+        (resolved_eid, new_status, candidates, clean),
+    )
+    return int(cur.rowcount or 0)
+
+
+def _list_available_personnel_choices(connection) -> list[dict]:
+    rows = connection.execute(
+        """SELECT entity_id, person_name, title, status, employment_status, dispatch_status, structured_facts
+             FROM archive_entities
+            WHERE category = 'personnel_social_security' AND to_rev IS NULL
+            ORDER BY (status = 'active') DESC,
+                     (COALESCE(employment_status, 'unknown') <> 'resigned') DESC,
+                     COALESCE(person_name, title) ASC, entity_id ASC"""
+    ).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        sf = r.get("structured_facts") if isinstance(r.get("structured_facts"), dict) else {}
+        out.append({
+            "entity_id": r["entity_id"],
+            "person_name": r["person_name"] or r["title"],
+            "title": r["title"],
+            "status": r["status"],
+            "employment_status": r["employment_status"] or "unknown",
+            "dispatch_status": r["dispatch_status"] or "unknown",
+            "highest_title": sf.get("title_level") or sf.get("certificate_level") or "",
+            "cp_level": sf.get("cp_level") or "",
+            "major": sf.get("major") or sf.get("registered_major") or "",
+        })
+    return out
+
+
+def get_entity_personnel_roles(connection, entity_id: str) -> dict:
+    """Return contract role bindings (+ candidate disambiguation) OR a person's related contracts."""
+    ent = connection.execute(
+        """SELECT entity_id, category, title, person_name, status
+             FROM archive_entities
+            WHERE entity_id = %s AND to_rev IS NULL
+            LIMIT 1""",
+        (entity_id,),
+    ).fetchone()
+    if ent is None:
+        return {"entity": None, "roles": [], "related_contracts": [], "available_people": []}
+
+    cat = ent["category"]
+    if cat == "performance_contract":
+        available = _list_available_personnel_choices(connection)
+        by_eid = {p["entity_id"]: p for p in available}
+        rows = connection.execute(
+            """SELECT role_id, contract_entity_id, person_entity_id, person_name,
+                      role_category, role_name, binding_status, evidence_source,
+                      candidate_person_ids, source_pages, source_quote, updated_at
+                 FROM contract_personnel_roles
+                WHERE contract_entity_id = %s
+                ORDER BY
+                    CASE role_category
+                        WHEN 'project_manager' THEN 1
+                        WHEN 'technical_lead' THEN 2
+                        WHEN 'specialist' THEN 3
+                        ELSE 4
+                    END,
+                    role_id ASC""",
+            (entity_id,),
+        ).fetchall()
+        roles_out: list[dict] = []
+        for r in rows:
+            cand_ids = list(r.get("candidate_person_ids") or ())
+            if r.get("binding_status") == "ambiguous" and not cand_ids:
+                cand_ids = [p["entity_id"] for p in available if p["person_name"] == r["person_name"]]
+            roles_out.append({
+                "role_id": r["role_id"],
+                "contract_entity_id": r["contract_entity_id"],
+                "person_entity_id": r["person_entity_id"],
+                "person_name": r["person_name"],
+                "role_category": r.get("role_category") or "project_manager",
+                "role_name": r["role_name"],
+                "binding_status": r.get("binding_status") or ("confirmed" if r["person_entity_id"] else "unlinked"),
+                "evidence_source": r.get("evidence_source") or "document_attested",
+                "candidate_person_ids": cand_ids,
+                "candidate_people": [by_eid[cid] for cid in cand_ids if cid in by_eid],
+                "bound_person": by_eid.get(r["person_entity_id"]) if r["person_entity_id"] else None,
+                "source_pages": [int(p) for p in (r.get("source_pages") or ())],
+                "source_quote": r.get("source_quote"),
+                "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
+            })
+        return {
+            "entity": dict(ent),
+            "roles": roles_out,
+            "related_contracts": [],
+            "available_people": available,
+        }
+
+    if cat == "personnel_social_security":
+        pname = _norm(ent.get("person_name") or ent.get("title"))
+        rows = connection.execute(
+            """SELECT r.role_id, r.contract_entity_id, r.person_entity_id, r.person_name,
+                      r.role_category, r.role_name, r.binding_status, r.evidence_source,
+                      r.source_pages, r.source_quote,
+                      e.title AS contract_title, e.contract_code, e.client_name,
+                      e.sign_year, e.amount_wan, e.status AS contract_status,
+                      e.verification_status
+                 FROM contract_personnel_roles r
+                 JOIN archive_entities e
+                   ON e.entity_id = r.contract_entity_id
+                  AND e.to_rev IS NULL
+                  AND e.category = 'performance_contract'
+                WHERE r.binding_status <> 'external_ignored'
+                  AND (r.person_entity_id = %s OR (r.person_entity_id IS NULL AND r.person_name = %s))
+                ORDER BY e.sign_year DESC NULLS LAST, e.amount_wan DESC NULLS LAST, r.role_id ASC""",
+            (entity_id, pname),
+        ).fetchall()
+        related = [
+            {
+                "role_id": r["role_id"],
+                "contract_entity_id": r["contract_entity_id"],
+                "contract_title": r["contract_title"],
+                "contract_code": r["contract_code"],
+                "client_name": r["client_name"],
+                "sign_year": r["sign_year"],
+                "amount_wan": float(r["amount_wan"]) if r.get("amount_wan") is not None else None,
+                "contract_status": r["contract_status"],
+                "verification_status": r["verification_status"],
+                "role_category": r.get("role_category") or "project_manager",
+                "role_name": r["role_name"],
+                "binding_status": r.get("binding_status") or ("confirmed" if r["person_entity_id"] else "unlinked"),
+                "evidence_source": r.get("evidence_source") or "document_attested",
+                "source_pages": [int(p) for p in (r.get("source_pages") or ())],
+                "source_quote": r.get("source_quote"),
+            }
+            for r in rows
+        ]
+        return {
+            "entity": dict(ent),
+            "roles": [],
+            "related_contracts": related,
+            "available_people": [],
+        }
+
+    return {"entity": dict(ent), "roles": [], "related_contracts": [], "available_people": []}
+
+
+def replace_entity_personnel_roles(
+    connection,
+    entity_id: str,
+    roles: list[dict],
+) -> dict:
+    """Replace contract_personnel_roles for a performance contract and refresh primary PM fact/search text."""
+    ent = connection.execute(
+        """SELECT entity_id, category, structured_facts, search_text
+             FROM archive_entities
+            WHERE entity_id = %s AND to_rev IS NULL
+            LIMIT 1""",
+        (entity_id,),
+    ).fetchone()
+    if ent is None or ent["category"] != "performance_contract":
+        raise ValueError("只能为业绩合同实体维护项目人员角色绑定。")
+
+    saved = upsert_contract_personnel_roles(
+        connection,
+        entity_id,
+        roles,
+        replace_source="all",
+        preserve_manual=False,
+    )
+    active_roles = [r for r in saved if r["binding_status"] != "external_ignored"]
+    primary_pm = next(
+        (r["person_name"] for r in active_roles if r["role_category"] == "project_manager"),
+        None,
+    )
+    sf = dict(ent.get("structured_facts") or {})
+    if primary_pm:
+        sf["project_manager_name"] = primary_pm
+    elif "project_manager_name" in sf and not any(r["role_category"] == "project_manager" for r in active_roles):
+        sf.pop("project_manager_name", None)
+
+    search_text = _norm(ent.get("search_text"))
+    extra_names = [r["person_name"] for r in active_roles if r["person_name"] not in search_text]
+    if extra_names:
+        search_text = f"{search_text} {' '.join(extra_names)}".strip()[:4000]
+
+    connection.execute(
+        """UPDATE archive_entities
+              SET structured_facts = %s,
+                  search_text = %s,
+                  updated_at = clock_timestamp()
+            WHERE entity_id = %s AND to_rev IS NULL""",
+        (Jsonb(sf), search_text, entity_id),
+    )
+    return get_entity_personnel_roles(connection, entity_id)
+
+
 def query_entities(
     connection,
     *,
@@ -1202,7 +1698,10 @@ def query_entities(
     category: str | None = None,
     sub_type: str | None = None,
     status: str | None = None,
+    verification_status: str | None = None,
     missing_flag: str | None = None,
+    has_missing: bool | None = None,
+    expiring_only: bool = False,
     year_from: int | None = None,
     year_to: int | None = None,
     amount_min: float | None = None,
@@ -1211,6 +1710,9 @@ def query_entities(
     discipline_tag: str | None = None,
     employment_status: str | None = None,
     dispatch_status: str | None = None,
+    personnel_binding: str | None = None,
+    person_name: str | None = None,
+    person_role: str | None = None,
     include_resigned: bool = False,
     include_technical_reference: bool = True,
     sort_by: str = "updated_desc",
@@ -1238,12 +1740,23 @@ def query_entities(
     if sub_type:
         where.append("sub_type = %s")
         params.append(sub_type)
-    if status:
+    if status == "expiring":
+        where.append("status = 'active' AND valid_through IS NOT NULL AND valid_through <= CURRENT_DATE + INTERVAL '90 days'")
+    elif status:
         where.append("status = %s")
         params.append(status)
+    if verification_status:
+        where.append("verification_status = %s")
+        params.append(verification_status)
     if missing_flag:
         where.append("missing_flags @> ARRAY[%s]::text[]")
         params.append(missing_flag)
+    if has_missing is True:
+        where.append("cardinality(missing_flags) > 0")
+    elif has_missing is False:
+        where.append("cardinality(missing_flags) = 0")
+    if expiring_only:
+        where.append("valid_through IS NOT NULL AND valid_through <= CURRENT_DATE + INTERVAL '90 days'")
     if year_from is not None:
         where.append("sign_year >= %s")
         params.append(int(year_from))
@@ -1267,6 +1780,47 @@ def query_entities(
     if dispatch_status:
         where.append("dispatch_status = %s")
         params.append(dispatch_status)
+
+    if personnel_binding == "pending":
+        where.append(
+            "EXISTS (SELECT 1 FROM contract_personnel_roles cpr "
+            "WHERE cpr.contract_entity_id = archive_entities.entity_id "
+            "AND cpr.binding_status IN ('ambiguous', 'unlinked'))"
+        )
+    elif personnel_binding == "bound":
+        where.append(
+            "EXISTS (SELECT 1 FROM contract_personnel_roles cpr "
+            "WHERE cpr.contract_entity_id = archive_entities.entity_id "
+            "AND cpr.binding_status = 'confirmed')"
+        )
+    elif personnel_binding == "unassigned":
+        where.append(
+            "category = 'performance_contract' AND NOT EXISTS ("
+            "SELECT 1 FROM contract_personnel_roles cpr "
+            "WHERE cpr.contract_entity_id = archive_entities.entity_id "
+            "AND cpr.binding_status <> 'external_ignored')"
+        )
+
+    pname_filter = _norm(person_name)
+    if pname_filter:
+        req_cat, req_kw = parse_required_role(person_role)
+        role_clauses = [
+            "cpr.contract_entity_id = archive_entities.entity_id",
+            "cpr.binding_status <> 'external_ignored'",
+            "cpr.person_name = %s",
+        ]
+        params.append(pname_filter)
+        if req_cat in {"project_manager", "technical_lead"}:
+            role_clauses.append("cpr.role_category = %s")
+            params.append(req_cat)
+        elif req_cat == "specialist":
+            if req_kw:
+                esc_r = req_kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                role_clauses.append("(cpr.role_category = 'specialist' AND cpr.role_name ILIKE %s ESCAPE '\\')")
+                params.append(f"%{esc_r}%")
+            else:
+                role_clauses.append("cpr.role_category = 'specialist'")
+        where.append(f"EXISTS (SELECT 1 FROM contract_personnel_roles cpr WHERE {' AND '.join(role_clauses)})")
 
     kw = _norm(keyword)
     if kw:
@@ -1311,8 +1865,73 @@ def query_entities(
     else:
         total = offset + len(page_rows) + (1 if has_more else 0)
 
+    items = [_entity_row_view(r) for r in page_rows]
+    contract_eids = [it["entity_id"] for it in items if it["category"] == "performance_contract"]
+    person_items = [it for it in items if it["category"] == "personnel_social_security"]
+    if contract_eids:
+        cpr_rows = connection.execute(
+            """SELECT role_id, contract_entity_id, person_entity_id, person_name,
+                      role_category, role_name, binding_status, evidence_source,
+                      candidate_person_ids, source_pages
+                 FROM contract_personnel_roles
+                WHERE contract_entity_id = ANY(%s)
+                ORDER BY
+                    CASE role_category
+                        WHEN 'project_manager' THEN 1
+                        WHEN 'technical_lead' THEN 2
+                        WHEN 'specialist' THEN 3
+                        ELSE 4
+                    END,
+                    role_id ASC""",
+            (contract_eids,),
+        ).fetchall()
+        by_cid: dict[str, list[dict]] = defaultdict(list)
+        for cr in cpr_rows:
+            by_cid[cr["contract_entity_id"]].append({
+                "role_id": cr["role_id"],
+                "person_entity_id": cr["person_entity_id"],
+                "person_name": cr["person_name"],
+                "role_category": cr.get("role_category") or "project_manager",
+                "role_name": cr["role_name"],
+                "binding_status": cr.get("binding_status") or ("confirmed" if cr["person_entity_id"] else "unlinked"),
+                "evidence_source": cr.get("evidence_source") or "document_attested",
+                "candidate_person_ids": list(cr.get("candidate_person_ids") or ()),
+                "source_pages": [int(p) for p in (cr.get("source_pages") or ())],
+            })
+        for it in items:
+            if it["category"] == "performance_contract":
+                roles_list = by_cid.get(it["entity_id"], [])
+                it["personnel_roles"] = roles_list
+                it["pending_personnel_binding_count"] = sum(
+                    1 for rr in roles_list if rr["binding_status"] in {"ambiguous", "unlinked"}
+                )
+    if person_items:
+        p_eids = [it["entity_id"] for it in person_items]
+        p_names = [it["person_name"] for it in person_items if it.get("person_name")]
+        rel_rows = connection.execute(
+            """SELECT r.person_entity_id, r.person_name, count(DISTINCT r.contract_entity_id)::int AS n
+                 FROM contract_personnel_roles r
+                 JOIN archive_entities e
+                   ON e.entity_id = r.contract_entity_id AND e.to_rev IS NULL
+                WHERE r.binding_status <> 'external_ignored'
+                  AND (r.person_entity_id = ANY(%s) OR (r.person_entity_id IS NULL AND r.person_name = ANY(%s)))
+                GROUP BY r.person_entity_id, r.person_name""",
+            (p_eids, p_names),
+        ).fetchall()
+        count_by_eid: dict[str, int] = defaultdict(int)
+        count_by_name: dict[str, int] = defaultdict(int)
+        for rr in rel_rows:
+            if rr["person_entity_id"]:
+                count_by_eid[rr["person_entity_id"]] += int(rr["n"])
+            elif rr["person_name"]:
+                count_by_name[rr["person_name"]] += int(rr["n"])
+        for it in person_items:
+            it["related_contracts_count"] = count_by_eid.get(it["entity_id"], 0) + (
+                count_by_name.get(it["person_name"], 0) if it.get("person_name") else 0
+            )
+
     return {
-        "items": [_entity_row_view(r) for r in page_rows],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -1929,4 +2548,224 @@ def personnel_compliance_alerts(
         },
         "cert_alerts": cert_alerts,
         "social_security_alerts": ss_alerts,
+    }
+
+
+def entity_facets(connection, *, hot_since_year: int = 2023) -> dict:
+    """Fast O(index) server-side category, tier, verification, and missing-flag counts for large archives."""
+    cat_rows = connection.execute(
+        """SELECT category, status, count(*)::int AS n
+             FROM archive_entities
+            WHERE to_rev IS NULL
+            GROUP BY category, status"""
+    ).fetchall()
+    by_category: dict[str, dict[str, int]] = {}
+    totals = {"total": 0, "active": 0, "pending_review": 0, "inactive": 0}
+    for r in cat_rows:
+        cat = r["category"]
+        st = r["status"]
+        n = int(r["n"])
+        bucket = by_category.setdefault(cat, {"total": 0, "active": 0, "pending_review": 0, "inactive": 0})
+        bucket["total"] += n
+        if st in bucket:
+            bucket[st] += n
+        totals["total"] += n
+        if st in totals:
+            totals[st] += n
+
+    ver_rows = connection.execute(
+        """SELECT verification_status, count(*)::int AS n
+             FROM archive_entities
+            WHERE to_rev IS NULL AND status = 'active'
+            GROUP BY verification_status"""
+    ).fetchall()
+    by_verification = {r["verification_status"]: int(r["n"]) for r in ver_rows}
+
+    tier_row = connection.execute(
+        """SELECT
+               count(*) FILTER (WHERE sign_year >= %s)::int AS hot,
+               count(*) FILTER (WHERE sign_year IS NOT NULL AND sign_year < %s)::int AS cold,
+               count(*) FILTER (WHERE sign_year IS NULL)::int AS unknown_year
+             FROM archive_entities
+            WHERE to_rev IS NULL AND category = 'performance_contract' AND status = 'active'""",
+        (int(hot_since_year), int(hot_since_year)),
+    ).fetchone()
+
+    missing_rows = connection.execute(
+        """SELECT flag, count(*)::int AS n
+             FROM archive_entities, unnest(missing_flags) AS flag
+            WHERE to_rev IS NULL AND status = 'active'
+            GROUP BY flag
+            ORDER BY n DESC, flag ASC"""
+    ).fetchall()
+    missing_counts = {r["flag"]: int(r["n"]) for r in missing_rows}
+
+    disc_rows = connection.execute(
+        """SELECT tag, count(*)::int AS n
+             FROM archive_entities, unnest(discipline_tags) AS tag
+            WHERE to_rev IS NULL AND status = 'active' AND category = 'performance_contract'
+            GROUP BY tag
+            ORDER BY n DESC, tag ASC
+            LIMIT 24"""
+    ).fetchall()
+    discipline_counts = [{"tag": r["tag"], "count": int(r["n"])} for r in disc_rows]
+
+    pending_binding_row = connection.execute(
+        """SELECT count(DISTINCT cpr.contract_entity_id)::int AS n
+             FROM contract_personnel_roles cpr
+             JOIN archive_entities e
+               ON e.entity_id = cpr.contract_entity_id
+              AND e.to_rev IS NULL
+              AND e.status = 'active'
+            WHERE cpr.binding_status IN ('ambiguous', 'unlinked')"""
+    ).fetchone()
+
+    return {
+        "totals": totals,
+        "by_category": by_category,
+        "by_verification_status": by_verification,
+        "performance_tiers": {
+            "hot_since_year": int(hot_since_year),
+            "hot": int(tier_row["hot"]) if tier_row else 0,
+            "cold": int(tier_row["cold"]) if tier_row else 0,
+            "unknown_year": int(tier_row["unknown_year"]) if tier_row else 0,
+        },
+        "missing_counts": missing_counts,
+        "discipline_counts": discipline_counts,
+        "pending_personnel_binding_contracts": int(pending_binding_row["n"]) if pending_binding_row else 0,
+        "catalog_revision": current_catalog_revision(connection),
+    }
+
+
+def update_entity_pdf_page_roles(
+    connection,
+    *,
+    library,
+    entity_id: str,
+    document_id: str,
+    page_roles: list[dict],
+    actor_id: str,
+) -> dict:
+    """Persist per-page key role tags on a lazy PDF document and refresh entity flags/selection."""
+    from .db import NotFound
+    from .library_m3 import MaterialSelection, MaterialWrite
+
+    ent = connection.execute(
+        """SELECT entity_id, category, group_key, title
+             FROM archive_entities
+            WHERE entity_id = %s AND to_rev IS NULL""",
+        (entity_id,),
+    ).fetchone()
+    if ent is None:
+        raise NotFound("Archive entity not found.")
+
+    doc = connection.execute(
+        """SELECT document_id, entity_id, material_id, material_version, file_format, page_count
+             FROM archive_documents
+            WHERE entity_id = %s AND document_id = %s""",
+        (entity_id, document_id),
+    ).fetchone()
+    if doc is None:
+        raise NotFound("Archive document not found.")
+
+    max_page = int(doc["page_count"] or 1)
+    updated_count = 0
+    for item in page_roles:
+        pno = int(item["page_no"])
+        if not (1 <= pno <= max_page):
+            raise ValueError(f"页码 {pno} 超出文档范围 1..{max_page}。")
+        role = _norm(item.get("page_role"))[:80]
+        cur = connection.execute(
+            """UPDATE archive_pages
+                  SET page_role = %s, updated_at = clock_timestamp()
+                WHERE entity_id = %s AND document_id = %s AND page_no = %s""",
+            (role, entity_id, document_id, pno),
+        )
+        if cur.rowcount == 0:
+            connection.execute(
+                """INSERT INTO archive_pages (
+                       page_id, document_id, entity_id, material_id, material_version,
+                       page_no, page_role, native_text, status, updated_at
+                   ) VALUES (%s,%s,%s,%s,%s,%s,%s,'','active',clock_timestamp())""",
+                (f"{document_id}:p{pno:05d}", document_id, entity_id, doc["material_id"],
+                 doc["material_version"], pno, role),
+            )
+        updated_count += 1
+
+    # Inspect all tagged pages on this PDF; only core bidding roles enter selection.pages
+    tagged_rows = connection.execute(
+        """SELECT page_no, page_role FROM archive_pages
+            WHERE entity_id = %s AND document_id = %s AND page_role <> ''
+            ORDER BY page_no ASC""",
+        (entity_id, document_id),
+    ).fetchall()
+    core_rows = [r for r in tagged_rows if not is_auxiliary_page_role(r["page_role"])]
+    key_pages = [int(r["page_no"]) for r in core_rows]
+    tagged_blob = "、".join(r["page_role"] for r in core_rows)
+
+    # Sync backing material's selection.pages & evidence boolean flags when material_id is bound
+    if doc["material_id"]:
+        previous = library._material(connection, doc["material_id"])
+        values = {key: previous[key] for key in MaterialWrite.model_fields if key in previous}
+        facts = dict(values.get("structured_facts") or {})
+        if any(k in tagged_blob for k in ("签章", "盖章", "签署")):
+            facts["has_contract_stamp"] = True
+        if "发票" in tagged_blob:
+            facts["has_invoice"] = True
+        if any(k in tagged_blob for k in ("验收", "竣工", "完工", "用户评价")):
+            facts["has_acceptance"] = True
+        if any(k in tagged_blob for k in ("中标通知", "成交通知")):
+            facts["has_award_notice"] = True
+        values["structured_facts"] = facts
+        if doc["file_format"] == "pdf":
+            prev_sel = previous["selection"] or {}
+            values["selection"] = (
+                MaterialSelection(
+                    pages=key_pages[:100],
+                    package_parts=list(prev_sel.get("package_parts") or []),
+                    crop_box_normalized=prev_sel.get("crop_box_normalized"),
+                    rotate_clockwise=prev_sel.get("rotate_clockwise") or 0,
+                )
+                if key_pages
+                else None
+            )
+        model = MaterialWrite.model_validate(values)
+        new_ver = previous["version"] + 1
+        provenance = dict(previous["source_metadata"] or {})
+        provenance["pdf_key_pages"] = [
+            {"page_no": int(r["page_no"]), "page_role": r["page_role"]} for r in tagged_rows
+        ]
+        library._insert_material(
+            connection, actor_id, previous["material_id"], new_ver, previous["artifact_id"],
+            model, previous["filename"], previous["format"], provenance,
+        )
+
+    rev = bump_catalog_revision(connection)
+    sync_entity_from_materials(
+        connection,
+        category=ent["category"],
+        group_key=ent["group_key"],
+        material_id=None if ent["group_key"] else doc["material_id"],
+        actor_id=actor_id,
+        store=library.store,
+        reason="pdf_page_roles_updated",
+        enqueue_outbox=True,
+    )
+    updated_ent = connection.execute(
+        """SELECT entity_id, group_key, category, sub_type, title, status, verification_status,
+                  summary_text, contract_code, client_name, sign_year, amount_wan, person_name,
+                  employment_status, dispatch_status, discipline_tags, structured_facts,
+                  evidence_flags_mask, missing_flags, page_count, valid_from, valid_through,
+                  from_rev, to_rev, updated_at
+             FROM archive_entities
+            WHERE entity_id = %s AND to_rev IS NULL""",
+        (entity_id,),
+    ).fetchone()
+    pages_payload = get_entity_pages(connection, entity_id, page=1, page_size=200)
+    return {
+        "entity": _entity_row_view(updated_ent) if updated_ent else None,
+        "updated_pages": updated_count,
+        "key_pages": key_pages,
+        "revision": rev,
+        "pages": pages_payload["items"],
     }

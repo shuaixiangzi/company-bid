@@ -58,6 +58,10 @@ class Rename(RequestData):
     title: Title
 
 
+class PricingAccessUpdate(RequestData):
+    allow_protected_pricing_detail: bool = Field(strict=True)
+
+
 class Answer(RequestData):
     id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     selected: list[Annotated[str, StringConstraints(min_length=1, max_length=500)]] = Field(max_length=30)
@@ -394,6 +398,11 @@ def install_chat_routes(app, library, current_user):
     @router.patch("/threads/{thread_id}")
     def rename(thread_id: OpaqueId, body: Rename, actor: dict = Depends(current_user)):
         return {"thread": store.rename(actor["user_id"], thread_id, body.title)}
+
+    @router.patch("/threads/{thread_id}/pricing-access")
+    def pricing_access(thread_id: OpaqueId, body: PricingAccessUpdate, actor: dict = Depends(current_user)):
+        state = store.set_pricing_access(actor["user_id"], thread_id, body.allow_protected_pricing_detail)
+        return {"thread_id": thread_id, "state": state}
 
     @router.delete("/threads/{thread_id}", status_code=204)
     async def delete(thread_id: OpaqueId, actor: dict = Depends(current_user)):

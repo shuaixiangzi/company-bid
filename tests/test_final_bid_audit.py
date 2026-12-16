@@ -157,7 +157,7 @@ def test_final_bid_audit_catches_all_redlines_and_computes_draft_diff():
     warnings = {f["title"] for f in report["findings"] if f["severity"] == "warning"}
 
     assert any("表格残留【待办】标记" in t for t in blockers)
-    assert any("未渲染的内部引用语法" in t for t in blockers)
+    assert any("未替换的内部页码/链接标记" in t for t in blockers)
     assert any("人民币大小写金额不一致" in t for t in blockers)
     assert any("多处投标总报价不一致" in t for t in blockers)
     assert any("超过最高投标限价" in t for t in blockers)
@@ -168,7 +168,7 @@ def test_final_bid_audit_catches_all_redlines_and_computes_draft_diff():
     assert any("误用已离职人员：周国栋" in t for t in blockers)
     assert any("证书已过期：孙善飞" in t for t in blockers)
     assert any("所引企业证照已过期：安全生产许可证" in t for t in blockers)
-    assert any("第 4 页仍有域错误" in t for t in blockers)
+    assert any("第 4 页仍存在引用错误" in t for t in blockers)
 
     assert any("黄色荧光高亮" in t for t in warnings)
     assert any("未填日期空槽" in t for t in warnings)
@@ -468,3 +468,812 @@ def test_ole2_encrypted_and_legacy_doc_raise_clear_validation_error():
         assert False, "expected FinalBidValidationError"
     except fba.FinalBidValidationError as exc:
         assert "加密" in str(exc)
+
+
+def _register_cn_font() -> str:
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+    font_name = "STSong-Light"
+    if font_name not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(UnicodeCIDFont(font_name))
+    return font_name
+
+
+def _draw_pdf_table(c, font: str, x: float, top_y: float, col_widths: list[float], row_h: float, rows: list[list[str]]) -> None:
+    """Draw a simple bordered table on a ReportLab canvas so pdfplumber extracts exact rows."""
+    c.setFont(font, 9)
+    c.setStrokeColorRGB(0, 0, 0)
+    c.setFillColorRGB(0, 0, 0)
+    total_w = sum(col_widths)
+    n_rows = len(rows)
+    for r_i in range(n_rows + 1):
+        y = top_y - r_i * row_h
+        c.line(x, y, x + total_w, y)
+    cur_x = x
+    for w in [*col_widths, 0.0]:
+        c.line(cur_x, top_y, cur_x, top_y - n_rows * row_h)
+        cur_x += w
+    for r_i, row in enumerate(rows):
+        cur_x = x
+        text_y = top_y - (r_i + 1) * row_h + 6
+        for c_i, cell in enumerate(row):
+            c.drawString(cur_x + 4, text_y, cell)
+            cur_x += col_widths[c_i]
+
+
+def test_final_bid_audit_pdf_catches_redlines_highlights_tables_and_blank_pages():
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+
+    font = _register_cn_font()
+    buf = BytesIO()
+    c = canvas.Canvas(buf)
+
+    # Page 1: Cover + wrong tender code + blank date
+    c.setFont(font, 12)
+    c.drawString(50, 760, "项目名称：南昌管道外腐蚀分析项目")
+    c.drawString(50, 735, "招标编号：WRONG-PDF-99999")
+    c.drawString(50, 710, "投标人：青岛雅合科技发展有限公司")
+    c.drawString(50, 685, "____年__月__日")
+    c.showPage()
+
+    # Page 2: Bid letter with uppercase/lowercase mismatch, ceiling breach, yellow highlight, and late auth date
+    c.setFont(font, 12)
+    c.drawString(50, 760, "一、投标函")
+    c.drawString(50, 735, "愿意以人民币（大写）壹佰陆拾万元整（￥1650000.00元）（不含税的投标总报价）完成本项目。")
+    c.setFillColorRGB(1, 1, 0)
+    c.rect(48, 704, 180, 16, fill=1, stroke=0)
+    c.setFillColorRGB(0, 0, 0)
+    c.drawString(50, 708, "这里忘了取消黄色荧光底色")
+    c.drawString(50, 680, "日期：2026年11月5日")
+    c.drawString(50, 650, "三、授权委托书")
+    c.drawString(50, 625, "签署日期：2026年11月12日")
+    c.drawString(50, 595, "【待办-P0：漏删的正文待办】")
+    c.drawString(50, 570, "引用残余 [[page:ch6_perf]] 与 错误!未定义书签")
+    c.showPage()
+
+    # Page 3: Pricing table with arithmetic errors + resigned staff + low-res image
+    c.setFont(font, 12)
+    c.drawString(50, 770, "五、服务费用清单")
+    _draw_pdf_table(
+        c, font, 50, 750, [110, 70, 90, 90], 22,
+        [
+            ["分项", "数量", "单价（元）", "合价（元）"],
+            ["现场测试", "2", "10000", "25000"],
+            ["数据分析", "1", "30000", "30000"],
+            ["合计", "", "", "99999"],
+        ],
+    )
+    c.setFont(font, 12)
+    c.drawString(50, 620, "6.6 项目部人员配置")
+    _draw_pdf_table(
+        c, font, 50, 600, [100, 120, 140], 22,
+        [
+            ["姓名", "职务", "备注"],
+            ["周国栋", "项目负责人", "负责实施"],
+            ["孙善飞", "安全负责人", "附安全生产许可证"],
+        ],
+    )
+    c.drawImage(ImageReader(BytesIO(_png_sized(260, 180, (180, 40, 40)))), 50, 380, width=120, height=80)
+    c.showPage()
+
+    # Page 4: Unexpected blank page
+    c.showPage()
+    c.save()
+
+    raw_pdf = buf.getvalue()
+    reader = fba._load_pdf_with_validation(raw_pdf)
+    view, pdf_metrics = fba._extract_pdf_document_view(raw_pdf, reader)
+    assert pdf_metrics["page_count"] == 4
+    assert pdf_metrics["blank_pages"] == [4]
+    assert pdf_metrics["is_mostly_scanned"] is False
+
+    ctx = fba.AuditContext(
+        doc=None,
+        view=view,
+        raw_bytes=raw_pdf,
+        filename="脏终稿.pdf",
+        source_format="pdf",
+        project_name="南昌管道外腐蚀分析项目",
+        company_name="青岛雅合科技发展有限公司",
+        ceiling_yuan=Decimal("1558400.00"),
+        ceiling_source="经办本次填报",
+        bid_deadline=date(2026, 11, 9),
+        bid_deadline_source="经办本次填报",
+        tender_code="FAGF-DBCY-26090446",
+        archive_personnel=[
+            {"person_name": "周国栋", "employment_status": "resigned", "dispatch_status": "restricted", "certs": []},
+            {
+                "person_name": "孙善飞",
+                "employment_status": "active",
+                "dispatch_status": "assigned",
+                "current_project": "西部管道项目",
+                "certs": [{"cert_name": "专职安全员C证", "valid_through": "2026-10-01"}],
+            },
+        ],
+        archive_qualifications=[
+            {"title": "02_安全生产许可证_已过期_2026-10-16", "valid_through": "2026-10-16", "missing_flags": ["expired"]},
+        ],
+        pdf_metrics=pdf_metrics,
+    )
+    report = fba.evaluate_final_bid(ctx)
+    assert report["overall_status"] == "fail"
+    assert report["context"]["source_format"] == "pdf"
+    layout_chk = next(ch for ch in report["checks"] if ch["check_id"] == "wps_and_layout")
+    assert layout_chk["label"] == "PDF 版面、目录页码、空白页与图片清晰度"
+
+    blockers = {f["title"] for f in report["findings"] if f["severity"] == "blocker"}
+    warnings = {f["title"] for f in report["findings"] if f["severity"] == "warning"}
+    assert any("残留【待办】标记" in t for t in blockers)
+    assert any("未替换的内部页码/链接标记" in t for t in blockers)
+    assert any("目录或页码引用存在错误" in t for t in blockers)
+    assert any("人民币大小写金额不一致" in t for t in blockers)
+    assert any("超过最高投标限价" in t for t in blockers)
+    assert any("单价×数量≠合价" in t for t in blockers)
+    assert any("纵向加总不一致" in t for t in blockers)
+    assert any("授权委托书落款日期晚于开标截止时间" in t for t in blockers)
+    assert any("授权委托书日期晚于投标函签署日期" in t for t in blockers)
+    assert any("误用已离职人员：周国栋" in t for t in blockers)
+    assert any("证书已过期：孙善飞" in t for t in blockers)
+    assert any("所引企业证照已过期：安全生产许可证" in t for t in blockers)
+    assert any("黄色荧光高亮" in t for t in warnings)
+    assert any("未填日期空槽" in t for t in warnings)
+    assert any("不一致的招标编号" in t for t in warnings)
+    assert any("意外空白页" in t for t in warnings)
+    assert any("低分辨率嵌入图片" in t for t in warnings)
+    assert any(f["location"].startswith("PDF 第 2 页") for f in report["findings"])
+
+
+def test_final_bid_audit_pdf_clean_pass_and_scanned_warning_and_validation():
+    from pypdf import PdfWriter
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+
+    font = _register_cn_font()
+
+    # 1) Clean searchable PDF (with TOC dot-leaders + high-res attachment page) passes cleanly
+    buf = BytesIO()
+    c = canvas.Canvas(buf)
+    c.setFont(font, 12)
+    c.drawString(50, 760, "项目名称：南昌管道外腐蚀分析项目")
+    c.drawString(50, 735, "招标编号：FAGF-DBCY-26090446")
+    c.drawString(50, 710, "投标人：青岛雅合科技发展有限公司")
+    c.drawString(50, 685, "2026年11月8日")
+    c.showPage()
+
+    c.setFont(font, 12)
+    c.drawString(50, 760, "目录")
+    c.drawString(50, 735, "一、投标函 .................................... 3")
+    c.drawString(50, 715, "二、授权委托书 ................................ 3")
+    c.showPage()
+
+    c.setFont(font, 12)
+    c.drawString(50, 760, "一、投标函")
+    c.drawString(50, 735, "愿意以人民币（大写）壹佰肆拾捌万伍仟元整（￥1485000.00元）投标总报价。")
+    c.drawString(50, 710, "日期：2026年11月8日")
+    c.drawString(50, 680, "三、授权委托书")
+    c.drawString(50, 655, "日期：2026年11月6日")
+    c.showPage()
+
+    # Page 4: High-res scanned proof attachment (image-only page at back should NOT trigger scanned warning)
+    c.drawImage(ImageReader(BytesIO(_png_sized(1200, 900, (40, 110, 70)))), 50, 200, width=480, height=360)
+    c.showPage()
+    c.save()
+
+    clean_pdf = buf.getvalue()
+    reader = fba._load_pdf_with_validation(clean_pdf)
+    view, pm = fba._extract_pdf_document_view(clean_pdf, reader)
+    assert pm["page_count"] == 4
+    assert pm["text_pages"] == 3 and pm["scanned_pages"] == 1
+    assert pm["toc_entry_count"] == 2
+    assert pm["is_mostly_scanned"] is False
+
+    report = fba.evaluate_final_bid(fba.AuditContext(
+        doc=None, view=view, raw_bytes=clean_pdf, filename="完美终稿.pdf", source_format="pdf",
+        company_name="青岛雅合科技发展有限公司", ceiling_yuan=Decimal("1558400.00"), ceiling_source="经办本次填报",
+        bid_deadline=date(2026, 11, 9), bid_deadline_source="经办本次填报", tender_code="FAGF-DBCY-26090446",
+        pdf_metrics=pm,
+    ))
+    assert report["overall_status"] == "pass"
+    assert report["counts"]["blocker"] == 0 and report["counts"]["warning"] == 0
+    assert report["pricing"]["canonical_total_wan"] == 148.5
+
+    # 2) Pure-scanned image-only PDF emits explicit scanned-PDF readability warning
+    scan_buf = BytesIO()
+    sc = canvas.Canvas(scan_buf)
+    for _ in range(3):
+        sc.drawImage(ImageReader(BytesIO(_png_sized(1200, 1600, (240, 240, 240)))), 30, 30, width=530, height=760)
+        sc.showPage()
+    sc.save()
+    scan_pdf = scan_buf.getvalue()
+    s_reader = fba._load_pdf_with_validation(scan_pdf)
+    s_view, s_pm = fba._extract_pdf_document_view(scan_pdf, s_reader)
+    assert s_pm["is_mostly_scanned"] is True
+    s_report = fba.evaluate_final_bid(fba.AuditContext(
+        doc=None, view=s_view, raw_bytes=scan_pdf, filename="纯扫描终稿.pdf", source_format="pdf",
+        pdf_metrics=s_pm,
+    ))
+    assert s_report["overall_status"] == "warning"
+    assert any("纯扫描图片版" in f["title"] for f in s_report["findings"])
+
+    # 3) Encrypted PDF and fake/renamed DOCX bytes raise clear FinalBidValidationError
+    writer = PdfWriter(clone_from=BytesIO(clean_pdf))
+    writer.encrypt(user_password="secret-password", owner_password="owner-password")
+    enc_buf = BytesIO()
+    writer.write(enc_buf)
+    with pytest.raises(fba.FinalBidValidationError, match="密码加密"):
+        fba._load_pdf_with_validation(enc_buf.getvalue())
+
+    with pytest.raises(fba.FinalBidValidationError, match=".docx 或 ZIP"):
+        fba._load_pdf_with_validation(_to_bytes(Document()))
+
+    with pytest.raises(fba.FinalBidValidationError, match="不是标准的 PDF"):
+        fba._load_pdf_with_validation(b"plain text pretending to be a pdf file " * 10)
+
+
+def test_final_bid_audit_api_pdf_upload_download_and_validation_without_pg(tmp_path):
+    """Verify FastAPI route accepts .pdf, returns PDF bytes on download, and surfaces clear 422 errors."""
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from reportlab.pdfgen import canvas
+    from company_bid.platform.final_bid_audit_api import install_final_bid_audit_routes
+    from company_bid.storage import LocalStore
+
+    font = _register_cn_font()
+    buf = BytesIO()
+    c = canvas.Canvas(buf)
+    c.setFont(font, 12)
+    c.drawString(50, 760, "一、投标函")
+    c.drawString(50, 735, "愿意以人民币（大写）壹佰万元整（￥1000000.00元）投标总报价。")
+    c.drawString(50, 710, "日期：2026年11月8日")
+    c.showPage()
+    c.save()
+    pdf_bytes = buf.getvalue()
+
+    stored_rows: dict[str, dict] = {}
+
+    class _FakeCursor:
+        def __init__(self, row=None, rows=None):
+            self._row = row
+            self._rows = rows or []
+
+        def fetchone(self):
+            return self._row
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, sql, params=()):
+            s = " ".join(str(sql).split())
+            if s.startswith("SELECT project_id, name, owner_user_id FROM projects"):
+                return _FakeCursor({"project_id": params[0], "name": "PDF体检测试项目", "owner_user_id": "u1"})
+            if "to_regclass" in s:
+                return _FakeCursor({"ok": False})
+            if "COALESCE(MAX(version_no)" in s:
+                return _FakeCursor({"next_ver": len(stored_rows) + 1})
+            if s.startswith("INSERT INTO project_final_audits"):
+                cols = [
+                    "audit_id", "project_id", "owner_user_id", "source_run_id", "version_no", "uploaded_by",
+                    "original_filename", "source_storage_key", "source_sha256", "source_size_bytes",
+                    "refreshed_docx_key", "refreshed_docx_sha256", "refreshed_docx_bytes",
+                    "refreshed_pdf_key", "refreshed_pdf_sha256", "refreshed_pdf_bytes",
+                    "wps_status", "wps_error_reason", "page_count", "toc_entry_count",
+                    "overall_status", "blocker_count", "warning_count", "info_count",
+                    "ceiling_wan", "bid_deadline_date", "notes", "report_json", "diff_summary_json",
+                ]
+                row = dict(zip(cols, params))
+                row["report_json"] = __import__("json").loads(row["report_json"])
+                row["diff_summary_json"] = __import__("json").loads(row["diff_summary_json"])
+                row["created_at"] = datetime.now(timezone.utc)
+                stored_rows[row["audit_id"]] = row
+                return _FakeCursor(row)
+            if "FROM project_final_audits WHERE project_id" in s and "audit_id" in s:
+                return _FakeCursor(stored_rows.get(params[1]))
+            return _FakeCursor(None, [])
+
+    class _FakeDb:
+        @contextmanager
+        def _transaction(self):
+            yield _FakeConn()
+
+        def _project(self, conn, actor_id, project_id, *, write=False):
+            return {"project_id": project_id, "owner_user_id": actor_id}
+
+        def _audit(self, *args, **kwargs):
+            return None
+
+    class _FakeLib:
+        def __init__(self, root: Path):
+            self.store = LocalStore(root)
+            self.temporary_root = root / "tmp"
+            self.temporary_root.mkdir(parents=True, exist_ok=True)
+            self.max_upload_bytes = 50 * 1024 * 1024
+
+    app = FastAPI()
+    install_final_bid_audit_routes(app, _FakeDb(), _FakeLib(tmp_path), lambda: {"user_id": "u1"})
+    client = TestClient(app)
+
+    # 1) Valid PDF upload succeeds
+    resp = client.post(
+        "/projects/proj1/final-audits",
+        data={"ceiling_wan": "120", "bid_deadline": "2026-11-09", "run_wps": "true", "notes": "PDF版终稿"},
+        files={"file": ("最终交标版.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    assert body["source_format"] == "pdf"
+    assert body["overall_status"] == "pass"
+    assert body["page_count"] == 1
+    assert body["wps_status"] == "skipped"
+    assert body["report"]["pricing"]["canonical_total_wan"] == 100.0
+
+    # 2) Download source_file & source_pdf both serve original PDF with application/pdf
+    for kind in ("source_file", "source_pdf", "source_docx"):
+        dl = client.get(f"/projects/proj1/final-audits/{body['audit_id']}/files/{kind}")
+        assert dl.status_code == 200
+        assert dl.headers["content-type"].startswith("application/pdf")
+        assert dl.content == pdf_bytes
+        assert ".pdf" in dl.headers["content-disposition"]
+
+    # 3) Unsupported extension returns 422 mentioning both .docx and .pdf
+    bad_ext = client.post(
+        "/projects/proj1/final-audits",
+        files={"file": ("note.txt", b"hello", "text/plain")},
+    )
+    assert bad_ext.status_code == 422
+    assert bad_ext.json()["error"]["code"] == "final_audit_invalid_ext"
+    assert ".pdf" in bad_ext.json()["error"]["message"]
+
+    # 4) Corrupt .pdf returns 422 final_audit_invalid_pdf
+    bad_pdf = client.post(
+        "/projects/proj1/final-audits",
+        files={"file": ("broken.pdf", b"not a real pdf " * 20, "application/pdf")},
+    )
+    assert bad_pdf.status_code == 422
+    assert bad_pdf.json()["error"]["code"] == "final_audit_invalid_pdf"
+
+
+def test_pricing_lump_sum_row_and_table_instruction_no_false_positives():
+    """Lump-sum rows (blank qty), subtotal/grand-total separation, and tender table notes (`注：...请填写...`) must not false-positive."""
+    d = Document()
+    d.add_heading("2.1 报价明细表", level=1)
+    tbl = d.add_table(rows=5, cols=6)
+    headers = ["序号", "工作内容", "单位", "数量", "单价（元）", "总价（元）"]
+    for i, h in enumerate(headers):
+        tbl.cell(0, i).text = h
+    rows = [
+        ["1", "阴极保护系统运行维护与测试（包干项）", "项", "", "10000", "10000"],
+        ["2", "防腐层检测（一）", "公里", "208", "240", "49920"],
+        ["3", "防腐层检测（二）", "公里", "265", "185", "49025"],
+        ["总价合计（元/含税）", "", "", "", "", "108945"],
+    ]
+    for r_idx, r_vals in enumerate(rows, 1):
+        for c_idx, val in enumerate(r_vals):
+            tbl.cell(r_idx, c_idx).text = val
+    d.add_paragraph("注：本表中投标人请填写各项单价及合价，如有空缺视为已包含在其他项目中。")
+
+    raw = _to_bytes(d)
+    view = fba._extract_document_view(d)
+    ctx = fba.AuditContext(
+        doc=d,
+        view=view,
+        raw_bytes=raw,
+        filename="jiuquan_like.docx",
+        project_name="酒泉阴保项目",
+        company_name="",
+        ceiling_yuan=Decimal("120000.00"),
+        ceiling_source="招标文件",
+        bid_deadline=date(2026, 7, 10),
+        bid_deadline_source="招标文件",
+        tender_code=None,
+        draft_docx_bytes=None,
+        issues_docx_bytes=None,
+        archive_personnel=[],
+        archive_qualifications=[],
+        wps_result={"status": "skipped", "error_reason": None},
+    )
+    report = fba.evaluate_final_bid(ctx)
+    pricing_findings = [f for f in report["findings"] if f["check_id"] == "pricing_and_arithmetic"]
+    placeholder_findings = [f for f in report["findings"] if f["check_id"] == "placeholders_and_refs"]
+    assert pricing_findings == [], pricing_findings
+    assert placeholder_findings == [], placeholder_findings
+
+
+def test_pricing_hierarchical_table_downgrades_to_warning_with_formula():
+    """Ambiguous hierarchical pricing tables (一/1.1) downgrade vertical mismatch to warning and print the formula."""
+    d = Document()
+    d.add_heading("三、分项报价表", level=1)
+    tbl = d.add_table(rows=5, cols=5)
+    for i, h in enumerate(["序号", "项目名称", "数量", "单价", "合价"]):
+        tbl.cell(0, i).text = h
+    data = [
+        ["一", "主体工程大类", "1", "10000", "10000"],
+        ["1.1", "子项A", "1", "6000", "6000"],
+        ["1.2", "子项B", "1", "4000", "4000"],
+        ["合计", "", "", "", "10000"],
+    ]
+    for r_idx, r_vals in enumerate(data, 1):
+        for c_idx, val in enumerate(r_vals):
+            tbl.cell(r_idx, c_idx).text = val
+    raw = _to_bytes(d)
+    view = fba._extract_document_view(d)
+    ctx = fba.AuditContext(
+        doc=d,
+        view=view,
+        raw_bytes=raw,
+        filename="hier.docx",
+        project_name="层级报价测试",
+        company_name="",
+        ceiling_yuan=None,
+        ceiling_source="",
+        bid_deadline=None,
+        bid_deadline_source="",
+        tender_code=None,
+        draft_docx_bytes=None,
+        issues_docx_bytes=None,
+        archive_personnel=[],
+        archive_qualifications=[],
+        wps_result={"status": "skipped", "error_reason": None},
+    )
+    report = fba.evaluate_final_bid(ctx)
+    pf = [f for f in report["findings"] if f["check_id"] == "pricing_and_arithmetic"]
+    assert len(pf) == 1
+    assert pf[0]["severity"] == "warning"
+    assert "第2行 10,000.00 + 第3行 6,000.00 + 第4行 4,000.00" in pf[0]["detail"]
+
+
+@pytest.mark.parametrize("unit, divisor", [("元", 1), ("万元", 10_000)])
+@pytest.mark.parametrize("incorrect", [False, True])
+def test_double_uppercase_vat_and_lump_sum_service_breakdown(unit, divisor, incorrect):
+    doc = Document()
+    doc.add_heading("一、开标一览表", level=1)
+    table = doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "投标总报价"
+    table.cell(0, 1).text = (
+        "不含税总价：人民币大写壹拾万元整（小写￥100000.00元）\n"
+        "含税总价：人民币大写壹拾万陆仟元整（小写￥" + ("106500" if incorrect else "106000") + ".00元）"
+    )
+    table.cell(1, 0).text = "增值税税率"
+    table.cell(1, 1).text = "6%"
+    doc.add_heading("二、分项报价明细表", level=1)
+    breakdown = doc.add_table(rows=0, cols=3)
+    for row in [
+        ["序号", "项目", f"不含税报价（{unit}）"],
+        ["1", "设计", str(30000 / divisor)], ["2", "实施", str(70000 / divisor)],
+        ["", "合计", str((101000 if incorrect else 100000) / divisor)],
+    ]:
+        for cell, txt in zip(breakdown.add_row().cells, row):
+            cell.text = txt
+    ctx = fba.AuditContext(doc, fba._extract_document_view(doc), _to_bytes(doc), "服务报价.docx")
+    findings, summary = fba._check_pricing_and_arithmetic(ctx)
+    meta = ctx.pricing_summary
+    assert meta["uppercase_checked"] == 2 and meta["uppercase_mismatches"] == int(incorrect)
+    assert meta["tax_checks_done"] == 1 and meta["arithmetic_tables_checked"] == 1
+    assert meta["cross_table_ok"] is not incorrect
+    if incorrect:
+        assert meta["arithmetic_errors"] == 2
+        assert all(any(k in f["title"] for f in findings) for k in ("大小写", "税率", "纵向加总", "多处不含税"))
+    else:
+        assert not findings and "2 处同口径一致" in summary
+        assert [t["tax_basis"] for t in meta["totals_found"]] == ["excl", "incl", "excl"]
+
+
+def test_pdf_section_map_ignores_front_toc_and_link_citations():
+    from reportlab.pdfgen import canvas
+
+    doc = Document()
+    doc.add_heading("三、资格审查", 1)
+    doc.add_heading("3.1 营业执照", 2)
+    doc.add_heading("3.2 财务资料", 2)
+    buf = BytesIO()
+    pdf = canvas.Canvas(buf)
+    for lines in [
+        ["目录", "三、资格审查", "3.1 营业执照........4", "3.2 财务资料........5"],
+        ["初步评审索引", "链接：3.1 营业执照", "链接：3.2 财务资料"],
+        [], ["三、资格审查", "3.1营业执照"], ["3.2 财务资料"],
+    ]:
+        pdf.setFont(_register_cn_font(), 12)
+        for idx, txt in enumerate(lines):
+            pdf.drawString(52, 750 - idx * 35, txt)
+        pdf.showPage()
+    pdf.save()
+    view = fba._extract_document_view(doc)
+    assert fba.extract_pdf_section_page_map(None, view) is None
+    actual = fba.extract_pdf_section_page_map(buf.getvalue(), view, blank_pages=[3])
+    assert actual == {"total_pages": 5, "blank_pages": [3], "sections": [
+        {"heading": "三、资格审查", "pdf_page": 4}, {"heading": "3.1 营业执照", "pdf_page": 4},
+        {"heading": "3.2 财务资料", "pdf_page": 5},
+    ]}
+
+
+def test_pdf_page_image_layers_detects_full_page_raster_over_text():
+    from pypdf import PdfReader
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+
+    full_img = _png_sized(64, 48, (210, 220, 230))
+    small_img = _png_sized(90, 60, (30, 40, 50))
+    buf = BytesIO()
+    c = canvas.Canvas(buf)
+    c.setFont("Helvetica", 12)
+    c.drawString(50, 700, "Full page scanned background text")
+    c.drawImage(ImageReader(BytesIO(full_img)), 0, 0, width=612, height=792)
+    c.showPage()
+    c.setFont("Helvetica", 12)
+    c.drawString(50, 700, "Normal vector text with a small image")
+    c.drawImage(ImageReader(BytesIO(small_img)), 40, 300, width=100, height=80)
+    c.showPage()
+    c.save()
+    pdf_bytes = buf.getvalue()
+
+    reader = PdfReader(BytesIO(pdf_bytes))
+    text_full, layer_full = fba._pdf_page_text_and_layers(reader.pages[0])
+    text_normal, layer_normal = fba._pdf_page_text_and_layers(reader.pages[1])
+    assert "Full page" in text_full
+    assert layer_full is not None
+    assert layer_full["image_px"] == [64, 48]
+    assert layer_full["coverage"] >= 0.90
+    assert layer_full["text_ops_before"] > 0
+    assert layer_full["text_ops_after"] == 0
+    assert "Normal vector" in text_normal
+    assert layer_normal is None
+
+    view = fba._extract_document_view(Document())
+    page_map = fba.extract_pdf_section_page_map(pdf_bytes, view)
+    assert page_map is not None
+    assert page_map["total_pages"] == 2
+    layers = page_map.get("page_image_layers") or []
+    assert [layer["pdf_page"] for layer in layers] == [1]
+    assert layers[0]["image_px"] == [64, 48]
+    assert layers[0]["coverage"] >= 0.90
+    assert layers[0]["text_ops_before"] > 0
+    assert layers[0]["text_ops_after"] == 0
+
+
+def _make_simple_pricing_ctx(
+    bid_total: str,
+    *,
+    ceiling_yuan: Decimal | None,
+    price_terms: dict | None = None,
+    header: str = "投标总报价（不含税，元）",
+):
+    doc = Document()
+    doc.add_heading("一、开标一览表", level=1)
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "项目"
+    tbl.cell(0, 1).text = header
+    tbl.cell(1, 0).text = "投标总报价"
+    tbl.cell(1, 1).text = bid_total
+    raw = _to_bytes(doc)
+    ctx = fba.AuditContext(
+        doc=doc,
+        view=fba._extract_document_view(doc),
+        raw_bytes=raw,
+        filename="pricing.docx",
+        project_name="报价测试",
+        company_name="",
+        ceiling_yuan=ceiling_yuan,
+        ceiling_source="招标文件" if ceiling_yuan is not None else "",
+        bid_deadline=date(2026, 7, 10),
+        bid_deadline_source="招标文件",
+        tender_code=None,
+        draft_docx_bytes=None,
+        issues_docx_bytes=None,
+        archive_personnel=[],
+        archive_qualifications=[],
+        wps_result={"status": "skipped", "error_reason": None},
+    )
+    if price_terms is not None:
+        ctx.price_terms = price_terms
+    return ctx
+
+
+def test_pricing_terms_strict_equal_and_lte_comparison():
+    base_terms = {
+        "ceiling_yuan": 100000.0,
+        "basis": "excl",
+        "comparison": "lt",
+        "quote": "必须低于不含税10万元",
+    }
+    ctx_lt = _make_simple_pricing_ctx(
+        "100000.00", ceiling_yuan=Decimal("100000.00"), price_terms=base_terms
+    )
+    findings_lt, _ = fba._check_pricing_and_arithmetic(ctx_lt)
+    assert ctx_lt.pricing_summary["within_ceiling"] is False
+    assert any(
+        f["severity"] == "blocker" and "严格低于限价" in f["title"]
+        for f in findings_lt
+    )
+
+    terms_lte = {**base_terms, "comparison": "lte", "quote": "不得超过不含税10万元"}
+    ctx_lte = _make_simple_pricing_ctx(
+        "100000.00", ceiling_yuan=Decimal("100000.00"), price_terms=terms_lte
+    )
+    findings_lte, _ = fba._check_pricing_and_arithmetic(ctx_lte)
+    assert ctx_lte.pricing_summary["within_ceiling"] is True
+    assert not findings_lte
+
+
+def test_pricing_terms_incl_basis_without_comparable_quote_warns():
+    terms = {
+        "ceiling_yuan": 100000.0,
+        "basis": "incl",
+        "comparison": "lte",
+        "quote": "不得超过含税10万元",
+    }
+    ctx = _make_simple_pricing_ctx(
+        "100000.00", ceiling_yuan=Decimal("100000.00"), price_terms=terms
+    )
+    findings, _ = fba._check_pricing_and_arithmetic(ctx)
+    assert ctx.pricing_summary["within_ceiling"] is None
+    assert any(
+        f["severity"] == "warning" and "限价税口径缺少可比报价" in f["title"]
+        for f in findings
+    )
+
+
+def test_pricing_terms_ignored_when_manual_ceiling_overrides_extracted():
+    old_terms = {
+        "ceiling_yuan": 100000.0,
+        "basis": "excl",
+        "comparison": "lt",
+        "quote": "必须低于不含税10万元",
+    }
+    ctx = _make_simple_pricing_ctx(
+        "120000.00", ceiling_yuan=Decimal("120000.00"), price_terms=old_terms
+    )
+    findings, _ = fba._check_pricing_and_arithmetic(ctx)
+    assert ctx.pricing_summary["within_ceiling"] is True
+    assert ctx.pricing_summary["ceiling_basis"] == "unspecified"
+    assert ctx.pricing_summary["ceiling_comparison"] == "unspecified"
+    assert not any("严格低于限价" in f["title"] for f in findings)
+
+
+def _make_vat_quote_ctx(tax_header: str | None, tax_cell: str | None):
+    doc = Document()
+    doc.add_heading("一、开标一览表", level=1)
+    cols = 3 if tax_header is not None else 2
+    tbl = doc.add_table(rows=3, cols=cols)
+    tbl.cell(0, 0).text = "项目"
+    tbl.cell(0, 1).text = "投标总报价"
+    if tax_header is not None:
+        tbl.cell(0, 2).text = tax_header
+    tbl.cell(1, 0).text = "投标总报价"
+    tbl.cell(1, 1).text = (
+        "不含税总价：人民币大写壹拾万元整（小写￥100000.00元）\n"
+        "含税总价：人民币大写壹拾万陆仟元整（小写￥106000.00元）"
+    )
+    if tax_header is not None:
+        tbl.cell(1, 2).text = tax_cell or ""
+    tbl.cell(2, 0).text = "增值税税率"
+    tbl.cell(2, 1).text = "6%"
+    if tax_header is not None:
+        tbl.cell(2, 2).text = ""
+    raw = _to_bytes(doc)
+    return fba.AuditContext(
+        doc=doc,
+        view=fba._extract_document_view(doc),
+        raw_bytes=raw,
+        filename="vat.docx",
+        project_name="增值税测试",
+        company_name="",
+        ceiling_yuan=None,
+        ceiling_source="",
+        bid_deadline=None,
+        bid_deadline_source="",
+        tender_code=None,
+        draft_docx_bytes=None,
+        issues_docx_bytes=None,
+        archive_personnel=[],
+        archive_qualifications=[],
+        wps_result={"status": "skipped", "error_reason": None},
+        price_terms={"separate_tax_amount_quote": "报价另列增值税税额"},
+    )
+
+
+def test_pricing_separate_tax_amount_missing_in_quote_zone_warns():
+    ctx = _make_vat_quote_ctx(None, None)
+    findings, _ = fba._check_pricing_and_arithmetic(ctx)
+    assert ctx.pricing_summary["tax_amount_checks"] == 1
+    assert any(
+        f["severity"] == "warning" and "请核对报价是否单列增值税税额" in f["title"]
+        for f in findings
+    )
+
+
+@pytest.mark.parametrize(
+    "tax_header, tax_cell",
+    [("增值税税额（元）", "6000"), ("增值税税额（万元）", "0.6")],
+)
+def test_pricing_separate_tax_amount_found_in_yuan_and_wan_tables(tax_header, tax_cell):
+    ctx = _make_vat_quote_ctx(tax_header, tax_cell)
+    findings, _ = fba._check_pricing_and_arithmetic(ctx)
+    assert ctx.pricing_summary["tax_amount_checks"] == 1
+    assert not any("请核对报价是否单列增值税税额" in f["title"] for f in findings)
+
+
+def test_archive_personnel_findings_use_chinese_labels_without_english_enums():
+    doc = Document()
+    doc.add_heading("三、项目管理机构人员", level=1)
+    tbl = doc.add_table(rows=4, cols=2)
+    tbl.cell(0, 0).text = "姓名"
+    tbl.cell(0, 1).text = "拟任职务"
+    tbl.cell(1, 0).text = "周离职"
+    tbl.cell(1, 1).text = "项目经理"
+    tbl.cell(2, 0).text = "孙占用"
+    tbl.cell(2, 1).text = "技术负责人"
+    tbl.cell(3, 0).text = "李受限"
+    tbl.cell(3, 1).text = "安全员"
+    ctx = fba.AuditContext(
+        doc=doc,
+        view=fba._extract_document_view(doc),
+        raw_bytes=_to_bytes(doc),
+        filename="staff.docx",
+        bid_deadline=date(2026, 12, 31),
+        archive_personnel=[
+            {"person_name": "周离职", "employment_status": "resigned", "dispatch_status": "unknown", "certs": []},
+            {
+                "person_name": "孙占用",
+                "employment_status": "active",
+                "dispatch_status": "assigned",
+                "current_project": "西部管道项目",
+                "certs": [],
+            },
+            {"person_name": "李受限", "employment_status": "active", "dispatch_status": "restricted", "certs": []},
+        ],
+    )
+    findings, _ = fba._check_archive_personnel_and_certs(ctx)
+    assert len(findings) == 3
+    text = "\n".join(
+        f"{f['title']} {f['detail']} {f['suggestion']} {f['location']}" for f in findings
+    )
+    for enum_token in ("resigned", "assigned", "restricted"):
+        assert enum_token not in text
+    assert any("已离职" in f["detail"] for f in findings)
+    assert any("在建项目占用" in f["detail"] for f in findings)
+    assert any("暂不可派驻" in f["detail"] for f in findings)
+
+
+@pytest.mark.parametrize(
+    "status, error_reason",
+    [
+        ("unavailable", "RuntimeError: COM unavailable"),
+        ("failed", "转换超时"),
+    ],
+)
+def test_wps_unavailable_findings_hide_technical_jargon(status, error_reason):
+    doc = Document()
+    doc.add_paragraph("正文内容")
+    ctx = fba.AuditContext(
+        doc=doc,
+        view=fba._extract_document_view(doc),
+        raw_bytes=_to_bytes(doc),
+        filename="bid.docx",
+        wps_result={"status": status, "error_reason": error_reason},
+    )
+    findings, _ = fba._check_wps_and_layout(ctx)
+    text = "\n".join(f"{f['title']} {f['detail']} {f['suggestion']}" for f in findings)
+    assert "本次未执行自动更新目录与导出 PDF" in text
+    assert "unavailable" not in text
+    assert "RuntimeError" not in text
+    assert "刷域" not in text
+
+
+def test_extract_bid_proof_candidates_paragraph_image_location_omits_paragraph_index():
+    from company_bid.platform.bid_proof_auditor import extract_bid_proof_candidates
+
+    doc = Document()
+    doc.add_heading("五、业绩证明", level=1)
+    doc.add_paragraph("合同扫描件：")
+    doc.add_picture(BytesIO(_png_sized(1000, 800)))
+    raw = _to_bytes(doc)
+    candidates, _ = extract_bid_proof_candidates(raw, "docx", doc=doc, max_candidates=10)
+    assert candidates
+    for cand in candidates:
+        assert "（段落" not in cand.location
+        assert "段落" not in cand.location
+        assert cand.paragraph_index is not None

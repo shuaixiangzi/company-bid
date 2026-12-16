@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue';
+import { Checkbox, DatePicker, Select, SelectOption } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
-import type { MaterialCategory, MaterialDetail, MaterialStatus } from '@/api/types';
+import type { ArchiveEntitySummary, MaterialCategory, MaterialDetail, MaterialStatus } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import { MATERIAL_CATEGORIES, STRUCTURED_FACT_SCHEMAS, categoryLabel } from '@/utils/format';
@@ -29,6 +30,39 @@ const queueingIngest = ref(false);
 const newVersionFile = ref<File | null>(null);
 const uploadingVersion = ref(false);
 const detailError = ref('');
+const groupQuery = ref('');
+const groupChoices = ref<ArchiveEntitySummary[]>([]);
+const loadingGroups = ref(false);
+
+async function searchTargetGroups() {
+  loadingGroups.value = true;
+  try {
+    const resp = await api.listArchiveEntities({
+      category: editForm.category,
+      keyword: groupQuery.value.trim() || undefined,
+      page: 1,
+      page_size: 30,
+    });
+    groupChoices.value = resp.items.filter((ent) => Boolean(ent.group_key));
+  } catch {
+    groupChoices.value = [];
+  } finally {
+    loadingGroups.value = false;
+  }
+}
+
+function selectTargetGroup(groupKey: string) {
+  if (!groupKey) {
+    editForm.group_key = '';
+    editForm.group_title = '';
+    return;
+  }
+  const found = groupChoices.value.find((g) => g.group_key === groupKey);
+  if (found && found.group_key) {
+    editForm.group_key = found.group_key;
+    editForm.group_title = found.title;
+  }
+}
 
 watch(() => props.material, detail => {
     editForm.name = detail.name;
@@ -43,6 +77,8 @@ watch(() => props.material, detail => {
     editForm.source_note = '';
     resetFactsObject(editFacts, detail.category, materialDisplayFacts(detail));
     newVersionFile.value = null;
+    groupQuery.value = '';
+    void searchTargetGroups();
 }, { immediate: true });
 
 watch(
@@ -50,6 +86,7 @@ watch(
   (nextCat, prevCat) => {
     if (nextCat !== prevCat && props.material) {
       resetFactsObject(editFacts, nextCat, props.material.structured_facts);
+      void searchTargetGroups();
     }
   },
 );
@@ -195,25 +232,51 @@ async function handleUploadNewVersion() {
         </div>
         <div class="field">
           <label class="field-label">资料分类</label>
-          <select v-model="editForm.category" class="select">
-            <option v-for="c in MATERIAL_CATEGORIES" :key="c.value" :value="c.value">
+          <Select v-model:value="editForm.category" style="width: 100%">
+            <SelectOption v-for="c in MATERIAL_CATEGORIES" :key="c.value" :value="c.value">
               {{ c.label }}
-            </option>
-          </select>
+            </SelectOption>
+          </Select>
         </div>
         <div class="field">
           <label class="field-label">启用状态</label>
-          <select v-model="editForm.status" class="select">
-            <option value="active">已启用</option>
-            <option value="pending_review">待核对</option>
-            <option value="inactive">已停用</option>
-          </select>
+          <Select v-model:value="editForm.status" style="width: 100%">
+            <SelectOption value="active">已启用</SelectOption>
+            <SelectOption value="pending_review">待核对</SelectOption>
+            <SelectOption value="inactive">已停用</SelectOption>
+          </Select>
         </div>
       </div>
 
       <div class="field">
-        <label class="field-label">所属成套资料（可选）</label>
-        <input v-model="editForm.group_title" class="input" placeholder="留空表示独立单件；新建名称时自动生成分组编号" />
+        <label class="field-label">所属成套资料（可直接换归已有套包，或填新名称新建套包）</label>
+        <div class="grid-2" style="gap: 8px; margin-bottom: 6px">
+          <div style="display: flex; gap: 6px">
+            <input
+              v-model="groupQuery"
+              class="input"
+              placeholder="搜已有套包（合同号/名称/人名）…"
+              @keydown.enter.prevent="searchTargetGroups"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="loadingGroups" @click="searchTargetGroups">
+              {{ loadingGroups ? '搜…' : '查找' }}
+            </button>
+          </div>
+          <Select
+            :value="editForm.group_key"
+            style="width: 100%"
+            @update:value="(v) => selectTargetGroup(String(v ?? ''))"
+          >
+            <SelectOption value="">独立单件 / 不归入已有套包</SelectOption>
+            <SelectOption v-if="editForm.group_key && !groupChoices.some((g) => g.group_key === editForm.group_key)" :value="editForm.group_key">
+              当前：{{ editForm.group_title || editForm.group_key }}
+            </SelectOption>
+            <SelectOption v-for="g in groupChoices" :key="g.entity_id" :value="g.group_key || ''">
+              {{ g.title }}{{ g.contract_code && !g.title.includes(g.contract_code) ? ` (${g.contract_code})` : '' }}
+            </SelectOption>
+          </Select>
+        </div>
+        <input v-model="editForm.group_title" class="input" placeholder="留空表示独立单件；填写新名称并保存时自动创建新套包" />
         <details class="fold-inline" style="margin-top: 6px">
           <summary>高级：手动指定分组编号（{{ editForm.group_key || '自动' }}）</summary>
           <input v-model="editForm.group_key" class="input mono" style="margin-top: 6px" placeholder="小写字母、数字、短横线或下划线" />
@@ -237,15 +300,25 @@ async function handleUploadNewVersion() {
             :key="spec.key"
             class="field"
           >
-            <label v-if="spec.kind === 'boolean'" class="checkbox-line" style="margin-top: 22px">
-              <input v-model="editFacts[spec.key]" type="checkbox" />
-              <span>{{ spec.label }}</span>
-            </label>
+            <div v-if="spec.kind === 'boolean'" style="margin-top: 22px">
+              <Checkbox
+                :checked="Boolean(editFacts[spec.key])"
+                @update:checked="(v) => (editFacts[spec.key] = Boolean(v))"
+              >
+                {{ spec.label }}
+              </Checkbox>
+            </div>
             <template v-else>
               <label class="field-label" :for="`edit-fact-${spec.key}`">{{ spec.label }}</label>
-              <select v-if="spec.kind === 'select'" :id="`edit-fact-${spec.key}`" v-model="editFacts[spec.key]" class="select">
-                <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
-              </select>
+              <Select
+                v-if="spec.kind === 'select'"
+                :id="`edit-fact-${spec.key}`"
+                :value="editFacts[spec.key] == null ? '' : String(editFacts[spec.key])"
+                style="width: 100%"
+                @update:value="(v) => (editFacts[spec.key] = String(v ?? ''))"
+              >
+                <SelectOption v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</SelectOption>
+              </Select>
               <input
                 v-else
                 :id="`edit-fact-${spec.key}`"
@@ -264,11 +337,23 @@ async function handleUploadNewVersion() {
       <div class="grid-3">
         <div class="field">
           <label class="field-label">有效期起</label>
-          <input v-model="editForm.valid_from" class="input" type="date" />
+          <DatePicker
+            :value="editForm.valid_from || undefined"
+            value-format="YYYY-MM-DD"
+            placeholder="选择开始日期"
+            style="width: 100%"
+            @update:value="(v) => (editForm.valid_from = typeof v === 'string' ? v : '')"
+          />
         </div>
         <div class="field">
           <label class="field-label">有效期至</label>
-          <input v-model="editForm.valid_through" class="input" type="date" />
+          <DatePicker
+            :value="editForm.valid_through || undefined"
+            value-format="YYYY-MM-DD"
+            placeholder="选择截止日期"
+            style="width: 100%"
+            @update:value="(v) => (editForm.valid_through = typeof v === 'string' ? v : '')"
+          />
         </div>
         <div class="field">
           <label class="field-label">PDF 选定页（可选）</label>

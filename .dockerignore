@@ -1,0 +1,40 @@
+# Version control & local secrets/runtime artifacts (NEVER bake into image)
+.git
+.gitignore
+.gitattributes
+.local
+.venv
+.pytest_cache
+pytest-of-*
+build
+dist
+debug.log
+*.log
+*.db
+*.sqlite3
+*.key
+.env
+*.env
+**/.env
+**/*.local*
+
+# Dev / test / docs / helper scripts not needed inside runtime image
+tests
+docs
+scripts
+experiments/deepseek_harness/test_*.py
+experiments/deepseek_harness/fixture*
+
+# Frontend build artifacts & node_modules (built cleanly inside Docker stage)
+frontend/node_modules
+frontend/dist
+frontend/.vite
+
+# Windows-only WPS node deployment folder
+deploy/wps-node
+
+# Python caches
+**/__pycache__
+**/*.py[cod]
+**/.mypy_cache
+**/.ruff_cache

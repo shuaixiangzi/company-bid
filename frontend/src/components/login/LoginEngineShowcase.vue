@@ -60,9 +60,9 @@ onBeforeUnmount(() => {
   }
 });
 
-const isOutputActive = computed(() => props.activePillar === 0);
-const isArchiveActive = computed(() => props.activePillar === 1);
-const isGuardrailActive = computed(() => props.activePillar === 2);
+const isAuditActive = computed(() => props.activePillar === 0);
+const isProofActive = computed(() => props.activePillar === 1);
+const isDeepActive = computed(() => props.activePillar === 2);
 </script>
 
 <template>
@@ -79,12 +79,12 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
     <div class="stage-bar">
       <div class="bar-left">
         <span class="pulse-beacon" aria-hidden="true" />
-        <span class="bar-label">精密编标流水线视图</span>
+        <span class="bar-label">成品审标 · 编标双引擎视图</span>
       </div>
       <div class="bar-tags">
-        <span class="bar-chip mono">PDF / DOCX</span>
+        <span class="bar-chip mono">DOCX / 扫描 PDF</span>
         <span class="bar-sep" aria-hidden="true">→</span>
-        <span class="bar-chip mono">双件 Word</span>
+        <span class="bar-chip mono">审标报告 · 交标件</span>
       </div>
     </div>
 
@@ -94,16 +94,16 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
       <div class="flow-col">
         <div
           class="node-card node-tender"
-          :class="{ active: isGuardrailActive }"
-          @mouseenter="emit('select-pillar', 2)"
+          :class="{ active: isAuditActive }"
+          @mouseenter="emit('select-pillar', 0)"
         >
           <div class="node-head">
             <span class="node-icon copper">
               <Icon name="file" :size="13" />
             </span>
             <div class="node-meta">
-              <div class="node-title">招标原件解析</div>
-              <div class="node-sub">原表格式 · 废标条款</div>
+              <div class="node-title">成品标书 / 招标原件</div>
+              <div class="node-sub">Word · 盖章扫描 PDF</div>
             </div>
           </div>
 
@@ -123,7 +123,7 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
 
         <div
           class="node-card node-archive"
-          :class="{ active: isArchiveActive }"
+          :class="{ active: isProofActive }"
           @mouseenter="emit('select-pillar', 1)"
         >
           <div class="node-head">
@@ -131,16 +131,16 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
               <Icon name="library" :size="13" />
             </span>
             <div class="node-meta">
-              <div class="node-title">公司成套档案库</div>
-              <div class="node-sub">公用底库 · 项目隔离</div>
+              <div class="node-title">OCR 证明 · 可选档案</div>
+              <div class="node-sub">免建库直读 · 资料可共用</div>
             </div>
           </div>
 
           <div class="vault-chips">
             <span class="vchip">业绩</span>
-            <span class="vchip">人员</span>
-            <span class="vchip">资质</span>
-            <span class="vchip">审计</span>
+            <span class="vchip">证照</span>
+            <span class="vchip">社保</span>
+            <span class="vchip">信誉</span>
           </div>
         </div>
       </div>
@@ -152,12 +152,12 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
           <path class="wire-base" d="M 0 150 C 24 150, 24 100, 48 100" />
           <path
             class="wire-flow flow-a"
-            :class="{ lit: isGuardrailActive || isOutputActive }"
+            :class="{ lit: isAuditActive || isDeepActive }"
             d="M 0 50 C 24 50, 24 100, 48 100"
           />
           <path
             class="wire-flow flow-b"
-            :class="{ lit: isArchiveActive || isOutputActive }"
+            :class="{ lit: isProofActive || isDeepActive }"
             d="M 0 150 C 24 150, 24 100, 48 100"
           />
         </svg>
@@ -167,7 +167,7 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
       <div class="core-col">
         <div
           class="core-wrap"
-          :class="{ active: isGuardrailActive }"
+          :class="{ active: isDeepActive }"
           @mouseenter="emit('select-pillar', 2)"
         >
           <div class="core-emblem">
@@ -181,8 +181,8 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
             </div>
           </div>
           <div class="core-caption">
-            <span class="core-name">合规护栏</span>
-            <span class="core-note">有据可查</span>
+            <span class="core-name">红线护栏</span>
+            <span class="core-note">脱敏复核</span>
           </div>
         </div>
       </div>
@@ -194,53 +194,53 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
           <path class="wire-base" d="M 0 100 C 24 100, 24 150, 48 150" />
           <path
             class="wire-flow flow-c"
-            :class="{ lit: isOutputActive }"
+            :class="{ lit: isAuditActive || isProofActive }"
             d="M 0 100 C 24 100, 24 50, 48 50"
           />
           <path
             class="wire-flow flow-d"
-            :class="{ lit: isOutputActive || isGuardrailActive }"
+            :class="{ lit: isAuditActive || isDeepActive }"
             d="M 0 100 C 24 100, 24 150, 48 150"
           />
         </svg>
       </div>
 
-      <!-- Column 5: Dual Verified Word Deliverables -->
+      <!-- Column 5: Dual Verified Deliverables -->
       <div class="flow-col">
         <div
           class="node-card node-output primary"
-          :class="{ active: isOutputActive }"
-          @mouseenter="emit('select-pillar', 0)"
+          :class="{ active: isAuditActive || isProofActive }"
+          @mouseenter="emit('select-pillar', 1)"
         >
           <div class="node-head">
-            <span class="doc-pill mono">DOCX</span>
+            <span class="doc-pill mono">AUDIT</span>
             <div class="node-meta">
-              <div class="node-title">投标文件初稿</div>
-              <div class="node-sub">自动目录 · 标准宋体</div>
+              <div class="node-title">红线与业绩审标报告</div>
+              <div class="node-sub">11 项排雷 · 5 维 AI 深审</div>
             </div>
           </div>
 
           <div class="output-checks">
-            <span class="ocheck"><i class="dot ok" />原表回填</span>
-            <span class="ocheck"><i class="dot ok" />版本冻结</span>
+            <span class="ocheck"><i class="dot ok" />业绩初筛</span>
+            <span class="ocheck"><i class="dot ok" />过期预警</span>
           </div>
         </div>
 
         <div
           class="node-card node-output risk"
-          :class="{ active: isOutputActive || isGuardrailActive }"
-          @mouseenter="emit('select-pillar', 0)"
+          :class="{ active: isAuditActive || isDeepActive }"
+          @mouseenter="emit('select-pillar', 2)"
         >
           <div class="node-head">
-            <span class="doc-pill amber mono">LIST</span>
+            <span class="doc-pill amber mono">WPS</span>
             <div class="node-meta">
-              <div class="node-title">待办与风险清单</div>
-              <div class="node-sub">按紧急度分级标出</div>
+              <div class="node-title">刷目录交标件 / 编标初稿</div>
+              <div class="node-sub">真 WPS 刷域 · 版本留痕</div>
             </div>
           </div>
 
           <div class="output-checks">
-            <span class="ocheck"><i class="dot warn" />缺件提醒</span>
+            <span class="ocheck"><i class="dot warn" />域错实查</span>
             <span class="ocheck"><i class="dot warn" />线下核签</span>
           </div>
         </div>
@@ -251,17 +251,17 @@ const isGuardrailActive = computed(() => props.activePillar === 2);
     <div class="stage-foot">
       <span class="foot-item">
         <Icon name="check" :size="12" />
-        不编造未入库证明
+        零档案库即可审标
       </span>
       <span class="foot-dot" aria-hidden="true" />
       <span class="foot-item">
         <Icon name="check" :size="12" />
-        不擅填最终报价与签章
+        报价与敏感信息自动脱敏
       </span>
       <span class="foot-dot" aria-hidden="true" />
       <span class="foot-item">
         <Icon name="check" :size="12" />
-        历史版本完整留存
+        审标修订版本完整留存
       </span>
     </div>
   </div>

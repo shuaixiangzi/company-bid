@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
+import { useStandaloneAuditTasks } from '@/stores/standaloneAuditTasks';
 import Icon from './Icon.vue';
 import NotificationBell from './NotificationBell.vue';
 
@@ -10,17 +11,16 @@ const route = useRoute();
 const router = useRouter();
 const { user, isSuperadmin, logout } = useAuth();
 const { toasts, dismiss, info } = useToast();
-const railPreferenceKey = 'company_bid_rail_collapsed';
-const railCollapsed = ref(window.localStorage.getItem(railPreferenceKey) === 'true');
-const railToggleLabel = computed(() => railCollapsed.value ? '展开左侧导航栏' : '收起左侧导航栏');
-const projectLinkLabel = computed(() => isSuperadmin.value ? '全部项目工作台' : '项目工作台');
+const { runningCount, syncActiveTasks, resetStandaloneAuditTasks } = useStandaloneAuditTasks();
 
-function toggleRail() {
-  railCollapsed.value = !railCollapsed.value;
-  window.localStorage.setItem(railPreferenceKey, String(railCollapsed.value));
-}
+const adminMenuOpen = ref(false);
+const adminMenuRef = ref<HTMLElement | null>(null);
+
+const projectLinkLabel = computed(() => (isSuperadmin.value ? 'AI 写标' : 'AI 写标'));
+const isAdminActive = computed(() => isActive('/admin') || isActive('/debug'));
 
 async function handleLogout() {
+  resetStandaloneAuditTasks();
   await logout();
   info('已安全退出登录');
   await router.replace('/login');
@@ -34,77 +34,216 @@ function avatarChar(name: string): string {
   const trimmed = name.trim();
   return trimmed ? trimmed.slice(0, 1).toUpperCase() : '员';
 }
+
+function onDocClick(e: MouseEvent) {
+  if (!adminMenuOpen.value) return;
+  const el = adminMenuRef.value;
+  if (el && e.target instanceof Node && !el.contains(e.target)) {
+    adminMenuOpen.value = false;
+  }
+}
+
+watch(
+  () => route.fullPath,
+  () => {
+    adminMenuOpen.value = false;
+  },
+);
+
+watch(
+  () => user.value?.user_id,
+  (uid, prevUid) => {
+    if (uid) {
+      if (uid !== prevUid) {
+        void syncActiveTasks();
+      }
+    } else if (prevUid) {
+      resetStandaloneAuditTasks();
+    }
+  },
+);
+
+onMounted(() => {
+  document.addEventListener('click', onDocClick);
+  if (user.value) {
+    void syncActiveTasks();
+  }
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocClick);
+});
 </script>
 
 <template>
   <div class="app-shell" :class="{ 'assistant-shell': isActive('/company/assistant') }">
-    <aside class="rail" :class="{ 'rail-collapsed': railCollapsed }">
-      <div class="rail-brand">
-        <div class="rail-emblem" aria-hidden="true">
-          <Icon name="file" :size="17" />
-        </div>
-        <div class="rail-brand-text">
-          <div class="rail-brand-title">标书制作工作台</div>
-          <div class="rail-brand-sub">投标文件初稿辅助系统</div>
-        </div>
-        <button type="button" class="rail-collapse-btn" data-testid="rail-collapse-btn"
-          :aria-label="railToggleLabel" :title="railToggleLabel" :aria-expanded="!railCollapsed" @click="toggleRail">
-          <Icon :name="railCollapsed ? 'chevron-right' : 'chevron-left'" :size="15" />
-        </button>
-      </div>
-
-      <nav class="rail-nav" aria-label="主导航">
-        <div class="rail-section-label">标书制作</div>
-        <RouterLink to="/projects" class="rail-link" :class="{ active: isActive('/projects') }"
-          :aria-label="projectLinkLabel" :title="projectLinkLabel">
-          <Icon name="folder" :size="17" />
-          <span>{{ projectLinkLabel }}</span>
-        </RouterLink>
-
-        <div class="rail-section-label">公司资料库</div>
-        <RouterLink to="/company" class="rail-link" :class="{ active: route.path === '/company' }"
-          aria-label="公司档案中心" title="公司档案中心">
-          <Icon name="library" :size="17" />
-          <span>公司档案中心</span>
-        </RouterLink>
-        <RouterLink to="/company/assistant" class="rail-link" :class="{ active: isActive('/company/assistant') }"
-          aria-label="档案智能助手" title="档案智能助手">
-          <Icon name="message" :size="17" />
-          <span>档案智能助手</span>
-        </RouterLink>
-
-        <template v-if="isSuperadmin">
-          <div class="rail-section-label">系统管理</div>
-          <RouterLink to="/debug" class="rail-link" :class="{ active: isActive('/debug') }"
-            aria-label="运行日志与调试" title="运行日志与调试">
-            <Icon name="terminal" :size="17" />
-            <span>运行日志与调试</span>
-          </RouterLink>
-        </template>
-      </nav>
-
-      <div class="rail-footer" v-if="user">
-        <NotificationBell :collapsed="railCollapsed" />
-        <div class="user-card" :title="user.username">
-          <div class="user-card-left">
-            <div class="user-avatar" aria-hidden="true">{{ avatarChar(user.username) }}</div>
-            <div class="user-card-text">
-              <div class="user-name">{{ user.username }}</div>
-              <div class="user-role">{{ user.role === 'superadmin' ? '管理员 · 可查看全员项目' : '经办人 · 仅本人项目' }}</div>
-            </div>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <!-- Brand Lockup -->
+        <RouterLink to="/audit" class="topbar-brand" title="标书智能工作台 · 返回成品标书审核中心">
+          <div class="topbar-emblem" aria-hidden="true">
+            <Icon name="shield" :size="14" />
           </div>
+          <span class="topbar-brand-title">标书工作台</span>
+        </RouterLink>
+
+        <!-- Primary Horizontal Navigation -->
+        <nav class="topbar-nav" aria-label="主导航">
+          <RouterLink
+            to="/tender-unpack"
+            class="topbar-link"
+            :class="{ active: isActive('/tender-unpack') }"
+            aria-label="招标文件速拆"
+            title="招标文件速拆 · 废标红线与评分分工表"
+          >
+            <Icon name="file" :size="14" />
+            <span>招标速拆</span>
+          </RouterLink>
+
+          <RouterLink
+            to="/audit"
+            class="topbar-link"
+            :class="{ active: isActive('/audit') }"
+            aria-label="成品标书审核中心"
+            :title="
+              runningCount > 0
+                ? `成品标书审核中心（${runningCount} 个任务后台运行中）`
+                : '成品标书审核中心（免建库直审）'
+            "
+          >
+            <Icon name="shield" :size="14" />
+            <span>成品审标</span>
+            <span
+              v-if="runningCount > 0"
+              class="topbar-run-badge"
+              :title="`有 ${runningCount} 个成品审标任务正在后台运行`"
+              :aria-label="`有 ${runningCount} 个成品审标任务正在后台运行`"
+            >
+              <i aria-hidden="true" />
+              <span class="mono">{{ runningCount }}</span>
+            </span>
+          </RouterLink>
+
+          <RouterLink
+            to="/tools"
+            class="topbar-link"
+            :class="{ active: isActive('/tools') }"
+            aria-label="交标工具箱"
+            title="双稿比对 / WPS 刷目录导 PDF / 体积瘦身"
+          >
+            <Icon name="package" :size="14" />
+            <span>交标工具</span>
+          </RouterLink>
+
+          <RouterLink
+            to="/company"
+            class="topbar-link"
+            :class="{ active: route.path === '/company' }"
+            aria-label="公司档案中心"
+          >
+            <Icon name="library" :size="14" />
+            <span>公司档案</span>
+          </RouterLink>
+
+          <RouterLink
+            to="/company/assistant"
+            class="topbar-link"
+            :class="{ active: isActive('/company/assistant') }"
+            aria-label="档案智能助手"
+          >
+            <Icon name="message" :size="14" />
+            <span>档案助手</span>
+          </RouterLink>
+
+          <RouterLink
+            to="/projects"
+            class="topbar-link"
+            :class="{ active: isActive('/projects') }"
+            :aria-label="projectLinkLabel"
+            title="AI 写标工作台（试运行）"
+          >
+            <Icon name="folder" :size="14" />
+            <span>{{ projectLinkLabel }}</span>
+          </RouterLink>
+        </nav>
+
+        <!-- Superadmin Dropdown (kept outside scrollable nav so menu never clips on small screens) -->
+        <div v-if="isSuperadmin" ref="adminMenuRef" class="topbar-dropdown">
           <button
             type="button"
-            class="rail-logout"
-            title="退出登录"
-            aria-label="退出登录"
-            @click="handleLogout"
+            class="topbar-link topbar-dropdown-btn"
+            :class="{ active: isAdminActive || adminMenuOpen }"
+            :aria-expanded="adminMenuOpen"
+            @click.stop="adminMenuOpen = !adminMenuOpen"
           >
-            <Icon name="logout" :size="16" />
+            <Icon name="users" :size="14" />
+            <span>系统管理</span>
+            <Icon :name="adminMenuOpen ? 'arrow-up' : 'arrow-down'" :size="11" class="topbar-caret" />
           </button>
+
+          <div v-if="adminMenuOpen" class="topbar-dropdown-panel" role="menu">
+            <RouterLink
+              to="/admin/users"
+              class="topbar-dropdown-item"
+              :class="{ active: isActive('/admin/users') }"
+              role="menuitem"
+            >
+              <Icon name="users" :size="15" />
+              <div>
+                <div class="td-title">用户管理</div>
+                <div class="td-sub">账号开通、角色与密码重置</div>
+              </div>
+            </RouterLink>
+            <RouterLink
+              to="/admin/logs"
+              class="topbar-dropdown-item"
+              :class="{ active: isActive('/admin/logs') }"
+              role="menuitem"
+            >
+              <Icon name="activity" :size="15" />
+              <div>
+                <div class="td-title">系统与登录日志</div>
+                <div class="td-sub">审标、出稿与登录审计记录</div>
+              </div>
+            </RouterLink>
+            <RouterLink
+              to="/debug"
+              class="topbar-dropdown-item"
+              :class="{ active: isActive('/debug') }"
+              role="menuitem"
+            >
+              <Icon name="terminal" :size="15" />
+              <div>
+                <div class="td-title">运行日志与调试</div>
+                <div class="td-sub">任务执行状态与节点诊断</div>
+              </div>
+            </RouterLink>
+          </div>
+        </div>
+
+        <!-- Right Utility Cluster -->
+        <div class="topbar-right" v-if="user">
+          <NotificationBell variant="topbar" />
+
+          <div class="topbar-user" :title="`${user.username}（${user.role === 'superadmin' ? '管理员' : '经办人'}）`">
+            <div class="topbar-avatar" aria-hidden="true">{{ avatarChar(user.username) }}</div>
+            <div class="topbar-user-meta">
+              <span class="topbar-user-name">{{ user.username }}</span>
+              <span class="topbar-user-role">{{ user.role === 'superadmin' ? '管理员' : '经办人' }}</span>
+            </div>
+            <button
+              type="button"
+              class="topbar-logout"
+              title="退出登录"
+              aria-label="退出登录"
+              @click="handleLogout"
+            >
+              <Icon name="logout" :size="14" />
+            </button>
+          </div>
         </div>
       </div>
-    </aside>
+    </header>
 
     <main class="main-area">
       <slot />
@@ -123,3 +262,30 @@ function avatarChar(name: string): string {
     </div>
   </div>
 </template>
+
+<style scoped>
+.topbar-run-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 1px;
+  border-radius: 999px;
+  border: 1px solid var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.topbar-run-badge i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--brand);
+  flex-shrink: 0;
+}
+</style>

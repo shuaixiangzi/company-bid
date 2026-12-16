@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>公司档案中心录入与维护说明</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 48px;
+      background: #ffffff;
+      color: #1f2328;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.65;
+    }
+    .doc { max-width: 820px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #d0d7de;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; }
+    .subtitle { margin: 4px 0 0; color: #57606a; font-size: 13px; }
+    .print-btn {
+      border: 1px solid #d0d7de;
+      background: #ffffff;
+      color: #24292f;
+      font-size: 12.5px;
+      padding: 5px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .print-btn:hover { background: #f6f8fa; }
+    h2 {
+      margin: 22px 0 8px;
+      font-size: 15.5px;
+      font-weight: 600;
+      padding-bottom: 5px;
+      border-bottom: 1px solid #eaeef2;
+    }
+    p { margin: 5px 0; }
+    ul, ol { margin: 5px 0 8px; padding-left: 20px; }
+    li { margin: 3px 0; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0 10px;
+      font-size: 13.5px;
+    }
+    th, td {
+      border: 1px solid #d8dee4;
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #f6f8fa; font-weight: 600; white-space: nowrap; }
+    .note {
+      margin: 8px 0;
+      padding: 7px 12px;
+      border-left: 3px solid #8c959f;
+      background: #f6f8fa;
+      font-size: 13px;
+    }
+    .note.warn { border-left-color: #bf8700; background: #fff8e6; }
+    code {
+      font-family: Consolas, Menlo, monospace;
+      font-size: 12.5px;
+      background: #f6f8fa;
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+    @media print {
+      body { padding: 0; font-size: 12px; line-height: 1.55; }
+      .doc { max-width: none; }
+      .print-btn { display: none; }
+      h2 { break-after: avoid; margin-top: 16px; }
+      table, .note { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <main class="doc">
+    <header>
+      <div>
+        <h1>公司档案中心录入与维护说明</h1>
+        <p class="subtitle">适用范围：业绩合同、人员证照与社保、企业资质执照、财务审计报告的日常录入、核对与更新。</p>
+      </div>
+      <button type="button" class="print-btn" onclick="window.print()">打印 / 导出 PDF</button>
+    </header>
+
+    <h2>一、合同内容处理流程与 OCR 置信度保障</h2>
+    <p><strong>1. 合同内容处理流程（仅处理 PDF 与图片，Office 附件不走此链）：</strong></p>
+    <ol>
+      <li><strong>选页与取字：</strong>≤ 40 页 PDF 全页读取；&gt; 40 页抽取前 6 页、后 4 页、红章页与关键页（上限 24 页）。单页原生文字 ≥ 40 字直接复用；纯扫描页先查 <code>SHA-256</code> 缓存，未命中再送<strong>内网 OCR</strong>（原图不出内网、不回退云端）。</li>
+      <li><strong>本地逐页初分类：</strong>零费用将每页分为 11 类核心页（封面、首页、范围、金额、分项报价、签章、关键人员、发票、验收、中标、结算）与 4 类辅助页（目录、技术规范、通用条款、空白页）。</li>
+      <li><strong>优先级拼包、脱敏与分项报价加密：</strong>内网先本地解析合同与发票明细表中的分项单价/合价，用 <code>AES-256-GCM</code> 加密存入独立受保护库表（密钥不入库）。送往 DeepSeek 整理前，自动将表格单价列、分项合价列、发票明细行及正文行内单价替换为 <code>[已加密-分项报价]</code>，同时脱敏身份证号、银行账号与手机号；<strong>合同总价、发票价税合计及品名/规格/数量完整保留</strong>。单份上限 68,000 字，1 次 DeepSeek 同时提取<strong>主卡片</strong>、<strong>核心引用页</strong>、<strong>专业分项（不含单价）</strong>与<strong>实施人员</strong>。</li>
+      <li><strong>原文反查与页角色合并：</strong>程序逐项核对原文（查无依据拒收），并比对真实 Excel 台账差异；全页角色落库便于内网翻看，其中「分项报价清单」默认不写入投标自动附件页（防底价误入新标书），其余核心页写入默认入标页。</li>
+      <li><strong>原子落库、建索引与两档查价：</strong>自动跳过「已核定」记录，单事务更新主卡片、专业分项、人员绑定、加密分项报价表与检索向量。后续写标或档案助手查询时，常规读页默认返回脱敏文本；如遇“综合合同单项金额 ≥ X 万元”条件，默认走<strong>一档内网零单价外发核验</strong>（只回是否达标，不外发单价）；确需查看原始单价时，须由经办人在单次对话或单次写标任务中显式开启<strong>二档解密授权</strong>，全程记入审计日志。</li>
+    </ol>
+    <p><strong>2. OCR 置信度与防错机制：</strong></p>
+    <ul>
+      <li><strong>核心页置信度与红章检测：</strong>仅对核心页拦错——整页均分 &lt; 0.85、金额/日期/合同号等关键行 &lt; 0.88、核心页不足 12 字或红章压字疑似串行时标出问题页码；普通通用条款和目录页不产生无效告警。</li>
+      <li><strong>金额与发票数学校验：</strong>全页核对中文大写与阿拉伯金额是否一致（容差 0.10 元）、发票「不含税 + 税额 = 价税合计」是否平账（容差 0.05 元），防止 OCR 高分误读。</li>
+      <li><strong>原件反查与台账冲突报警：</strong>提取的金额、日期、人名须在原文查到依据；若挂载真实 Excel 台账且业主、金额（偏差 &gt; 1%）或年份不一致，自动标出差异不覆盖。</li>
+      <li><strong>人工快速核对与锁定：</strong>存在上述风险或缺核心字段的合同自动进入「需核对」，点「快速核对」直接定位到问题页原图确认，锁定为「已核定」后不再被覆盖。</li>
+    </ul>
+
+    <h2>二、写标时的资料匹配主要流程</h2>
+    <p>写标检索不重读整本 PDF，按以下五步完成筛选、排序与原件核验：</p>
+    <ol>
+      <li><strong>硬条件过滤（三态处理）：</strong>按年份、金额、业主单位、签章/发票/验收单、人员岗位及在职状态过滤（离职人员强制拦截）。明确不符的直接排除；信息未登记的在默认模式下保留并标「待核」，严格模式下排除。</li>
+      <li><strong>精确直通：</strong>合同编号、证书编号、人名、业主或项目全称完全命中时直接置顶，避免被分词或语义稀释。</li>
+      <li><strong>词法与多粒度语义召回：</strong>同时做关键词检索和「合同主卡片 + 每条专业分项」多向量取最高分（MaxSim），可命中综合合同内的具体子项并定位页码。</li>
+      <li><strong>精排、负样本拒识与三梯队提示：</strong>在线模式经重排模型精排（超时自动降级本地向量）；跨行业无专业命中且语义分低于阈值时标记低置信、禁止强行凑数。考企业业绩时未标人合同正常入选；考个人业绩时按「原件载明 → 人工认领（提示补业主证明）→ 未登记人员潜在候选（仅作待办参考）」三梯队输出。</li>
+      <li><strong>原件核对与入标：</strong>选中候选后，写标模型按需调取已标好的关键页文字或原图核对细节，最终仅将关键页插入标书。</li>
+    </ol>
+    <div class="note">
+      <strong>维护要点：</strong>常规条件靠主卡片和专业分项即可命中；如重要合同含特殊规模参数（管径、罐容、线路长度、关键设备型号）且未出现在摘要中，可在合同行点「专业分项」补记，并可用「关键页」微调入标页码。
+    </div>
+
+    <h2>三、录入入口选择</h2>
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 125px">右上角入口</th>
+          <th>适用情况</th>
+          <th style="width: 260px">处理方式</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>目录同步导入</strong></td>
+          <td>电脑或共享盘按年份、合同号分目录存放的批量合同（如 <code>HT-26-01</code>）。</td>
+          <td>只读扫描原目录；自动归集五件套，过滤备货单与重复拆页图。</td>
+        </tr>
+        <tr>
+          <td><strong>档案智能助手</strong></td>
+          <td>零散扫描图、多页混合 PDF/ZIP，或新员工多份证照文件。</td>
+          <td>拖入对话框后自动识字、分类并合并成套，确认草案后入库。</td>
+        </tr>
+        <tr>
+          <td><strong>上传资料</strong></td>
+          <td>单份新签合同、营业执照、资质证书、审计报告，或给已有套包补件。</td>
+          <td>合同/人员自动成套，默认立即启用；合同上传后可直接触发 AI 识别。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>四、合同录入、批量识别与核对</h2>
+    <ol>
+      <li><strong>批量导入与识别（建议先近 3 年热区，再补历史冷档）：</strong>点「目录同步导入」选目录（可挂 Excel 台账）→ 点「只读分拣预览」确认后点「确认增量入库」→ 同步完成页直接点「立即 AI 批量识别 →」（也可点「完成并返回档案列表」后按需「勾选未识别」再点「AI 批量识别」，中途可安全暂停）。</li>
+      <li><strong>快速核对与锁定：</strong>AI 识别完成页可直接点「立即快速核对这 N 份 →」（或在列表工具栏点「快速核对」），进入左图右表视图对照原图核改业主、金额、年份、签章/发票/验收及人员绑定，按 <code>Ctrl + 回车</code> 锁定并切下一份；其余抽查无误的「AI 已识」合同可「批量核定锁定」。<strong>已核定</strong>档案后续同步和 AI 识别均不会覆盖。</li>
+      <li><strong>单份新合同与补件：</strong>新签单份合同点「上传资料」选「业绩合同」（可多选同套文件，勾选上传后 AI 识别）。给已有合同补传发票或验收单时，点该合同行右侧 <code>···</code> →「补传原件到此套」，<strong>不要另建新记录</strong>。</li>
+    </ol>
+    <div class="note warn">
+      同一份合同的正文、中标通知书、发票、验收单必须归入同一个套包，否则写标核验组合条件（如「签章 + 验收」）时会漏判。
+    </div>
+
+    <h2>五、人员建档、月度社保与状态维护</h2>
+    <ul>
+      <li><strong>新员工建档：</strong>推荐将职称证、学历证、专业认证、劳动合同、社保一次拖入「档案智能助手」说明姓名后入库；也可点「上传资料」选「人员与社保」多选上传，套包名填 <code>姓名 · 人员资质</code>。</li>
+      <li><strong>月度更社保：</strong>切至「在册人员」点员工行上「更社保」，上传最新参保证明，点选动态生成的时段（如近 6 个月），保持勾选「同时停用旧社保页」提交。</li>
+      <li><strong>离职与在建占用：</strong>点「维护状态」。离职人员设为「已离职」（写标强制拦截，历史业绩仍保留）；在建人员设为「在建占用」并填项目名与预计释放日期。</li>
+      <li><strong>查看人员关联业绩：</strong>点人员行上「档案/业绩」，下方直接显示该员工关联的全部合同、岗位及来源标记。</li>
+    </ul>
+
+    <h2>六、合同与人员角色绑定</h2>
+    <p>AI 识别合同会自动提取原件载明的项目经理、技术负责人、专项岗位及主要参与人（自动过滤法定代表人、委托代理人和业务员），并与在册员工匹配：</p>
+    <ul>
+      <li><strong>待绑定确认：</strong>顶部出现「N 份人员待绑定」时，点进合同「档案信息」（或在「快速核对」右侧）处理：重名按职称/认证/在职状态点选具体员工；外部/甲方人员点「非本司忽略」；未建档的本司员工可暂不处理，后续建档时自动回连。</li>
+      <li><strong>原件未写人名的合同：</strong>物资采购单留空即可，不报警也不影响企业业绩。如确需挂钩个人业绩，可在「档案信息」点「+ 添加关联人员」手动选择员工与岗位（标记为「人工认领」）；写标考个人业绩时会自动提示补开业主盖章证明。</li>
+    </ul>
+
+    <h2>七、证照到期换新</h2>
+    <p>营业执照、资质证书、人员证书到期换新时，<strong>不要</strong>通过右上角「上传资料」新增重份记录。通过顶部到期提醒（提前 90 / 60 / 30 天预警）或展开套包点「详情」，点击弹窗右上角<strong>「换新证/升新版」</strong>，上传新版原件并更新「有效期至」即可（旧版自动归档保留供历史标书追溯）。</p>
+
+    <h2>八、状态说明、定期维护与常见问题</h2>
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 90px">合同状态</th>
+          <th>含义与处理</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>未识别</td><td>文件已入库，尚未运行 AI 识别 → 勾选执行「AI 批量识别」。</td></tr>
+        <tr><td>AI 已识</td><td>已完成提取且无异常，可直接检索 → 抽查后可「批量核定锁定」。</td></tr>
+        <tr><td>需核对</td><td>缺核心字段、扫描/算术风险或与台账冲突 → 优先点进「快速核对」。</td></tr>
+        <tr><td>已核定</td><td>人工核对锁定，后续同步与 AI 识别不覆盖。</td></tr>
+      </tbody>
+    </table>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 90px">维护频率</th>
+          <th>检查事项</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>每周</td><td>传本周新合同与新到手的发票/验收单；跑未识别 AI 识别；清「需核对」与「人员待绑定」。</td></tr>
+        <tr><td>每月</td><td>更新在册人员当月社保；核对离职与在建占用状态；处理 90 天内到期证照换新。</td></tr>
+        <tr><td>重要投标前</td><td>核对「公司基础档案」开户行/法人/地址；确认拟派人员在职可派且社保连续；确认主力合同证照齐备。</td></tr>
+      </tbody>
+    </table>
+
+    <ul>
+      <li><strong>传错或作废怎么处理？</strong>为保证历史标书可追溯，系统不物理删原件，点「停用」（或套包「整套停用」）即可，停用后不再被写标检索。</li>
+      <li><strong>三种视图区别？</strong>平时用「按套包」；按年份、金额、专业、人员待绑定组合筛大量合同时切「台账清单」；查单张文件切「按单文件」。</li>
+      <li><strong>提示“内网 OCR 未连接”？</strong>内网服务未启动或未连公司内网（系统不自动改发云端），请确认 <code>192.168.1.91:9000</code> 正常后重试。</li>
+    </ul>
+  </main>
+</body>
+</html>

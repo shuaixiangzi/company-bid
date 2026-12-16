@@ -1,0 +1,5323 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { Checkbox, DatePicker } from 'ant-design-vue';
+import { api, ApiError } from '@/api/client';
+import type {
+  AuditHarvestBatchItem,
+  AuditHarvestBatchPreviewResponse,
+  AuditHarvestPreviewResponse,
+  FinalBidAuditCheckItem,
+  FinalBidAuditFinding,
+  StandaloneAuditCapabilities,
+  StandaloneAuditCaseDetail,
+  StandaloneAuditCaseSummary,
+  StandaloneAuditProgress,
+  StandaloneAuditVersionDetail,
+  TenderUnpackDetail,
+} from '@/api/types';
+import Icon from '@/components/Icon.vue';
+import { useAuth } from '@/stores/auth';
+import { useToast } from '@/stores/toast';
+import {
+  useStandaloneAuditTasks,
+  type StandaloneAuditTask,
+} from '@/stores/standaloneAuditTasks';
+import { formatBytes, formatTime } from '@/utils/format';
+
+const route = useRoute();
+const router = useRouter();
+const toast = useToast();
+const { user } = useAuth();
+const {
+  tasks,
+  clockTick,
+  lastCompletedEvent,
+  syncActiveTasks,
+  startCreateAudit,
+  startRevisionAudit,
+  dismissTask,
+  formatTaskElapsed,
+} = useStandaloneAuditTasks();
+
+// Capabilities & case list
+const caps = ref<StandaloneAuditCapabilities | null>(null);
+const loadingList = ref(true);
+const cases = ref<StandaloneAuditCaseSummary[]>([]);
+const caseSearch = ref('');
+const statusFilter = ref<'all' | 'fail' | 'warning' | 'pass'>('all');
+
+// Active mode: 'new' (workbench + history) or 'detail' (report view)
+const mode = ref<'new' | 'detail'>('new');
+const loadingDetail = ref(false);
+const activeCase = ref<StandaloneAuditCaseDetail | null>(null);
+const activeTab = ref<'checks' | 'proofs' | 'tender'>('checks');
+
+// Filters inside Report Tabs
+const selectedCheckId = ref<string>('all');
+const severityFilter = ref<'all' | 'blocker' | 'warning' | 'info'>('all');
+const showPassedChecks = ref(false);
+
+// New case upload form
+const bidInputRef = ref<HTMLInputElement | null>(null);
+const tenderInputRef = ref<HTMLInputElement | null>(null);
+const bidFile = ref<File | null>(null);
+const tenderFiles = ref<File[]>([]);
+const bidDragOver = ref(false);
+const tenderDragOver = ref(false);
+const formTitle = ref('');
+const formCompanyHint = ref('');
+const formCeilingWan = ref('');
+const formBidDeadline = ref('');
+const formRunWps = ref(true);
+const formRunProofOcr = ref(true);
+const formNotes = ref('');
+const showAdvanced = ref(false);
+const submitting = ref(false);
+
+// Optional handoff from Tender Rapid Unpack (?fromUnpack=<id>)
+type LinkedUnpackField = 'title' | 'ceilingWan' | 'bidDeadline';
+const linkedUnpack = ref<TenderUnpackDetail | null>(null);
+const linkedUnpackAuto = ref<Record<LinkedUnpackField, string | null>>({
+  title: null,
+  ceilingWan: null,
+  bidDeadline: null,
+});
+const linkedUnpackManual = ref<Record<LinkedUnpackField, boolean>>({
+  title: false,
+  ceilingWan: false,
+  bidDeadline: false,
+});
+let linkedUnpackReqSeq = 0;
+
+// Audit-to-Library reverse harvest modal ("审标即建库")
+const showHarvestModal = ref(false);
+const harvestLoading = ref(false);
+const harvestSubmitting = ref(false);
+const harvestPreview = ref<AuditHarvestPreviewResponse | null>(null);
+const harvestSelected = ref<Record<string, boolean>>({});
+const harvestCommitErrors = ref<Array<{ harvest_id: string; title: string; error: string }>>([]);
+
+// Batch harvest selection on the case list
+const MAX_BATCH_HARVEST_CASES = 20;
+const selectedCaseIds = ref<Record<string, boolean>>({});
+
+function isCaseBatchDisabled(item: StandaloneAuditCaseSummary): boolean {
+  return !item.latest_audit || item.harvest_status === 'full' || item.harvest_status === 'empty';
+}
+
+function caseBatchDisabledTitle(item: StandaloneAuditCaseSummary): string {
+  if (item.harvest_status === 'full') {
+    return item.harvested_via_same_source
+      ? '同源文件标书已沉淀入公司库，无需重复勾选；如需补录其他项请进入报告详情操作'
+      : '本标书推荐原件均已沉淀入公司库；如需补录其他项请进入报告详情操作';
+  }
+  if (item.harvest_status === 'empty') {
+    return '本次审标未检出可沉淀的证明原件';
+  }
+  return '该记录暂无可沉淀的审标结果';
+}
+
+function caseFullHarvestTitle(item: StandaloneAuditCaseSummary): string {
+  if (item.harvested_via_same_source) {
+    return '同源文件标书已沉淀入公司库；如需补录其他项请进入报告详情操作';
+  }
+  return '本标书推荐原件均已沉淀入公司库；如需补录其他项请进入报告详情操作';
+}
+
+const selectableFilteredCases = computed(() => filteredCases.value.filter((c) => !isCaseBatchDisabled(c)));
+const selectableAllCaseIds = computed(() => {
+  const ids = new Set<string>();
+  for (const c of cases.value) {
+    if (!isCaseBatchDisabled(c)) ids.add(c.case_id);
+  }
+  return ids;
+});
+const selectedCaseCount = computed(() => {
+  let count = 0;
+  for (const [caseId, checked] of Object.entries(selectedCaseIds.value)) {
+    if (checked && selectableAllCaseIds.value.has(caseId)) count += 1;
+  }
+  return count;
+});
+const allSelectableSelected = computed(() => {
+  const list = selectableFilteredCases.value;
+  if (!list.length) return false;
+  const selectedInList = list.filter((c) => Boolean(selectedCaseIds.value[c.case_id])).length;
+  return selectedInList >= Math.min(list.length, MAX_BATCH_HARVEST_CASES);
+});
+const someSelectableSelected = computed(() => {
+  return selectableFilteredCases.value.some((c) => Boolean(selectedCaseIds.value[c.case_id]));
+});
+
+function toggleCaseSelection(caseId: string, checked: boolean) {
+  if (!checked) {
+    const next = { ...selectedCaseIds.value };
+    delete next[caseId];
+    selectedCaseIds.value = next;
+    return;
+  }
+  if (selectedCaseIds.value[caseId]) return;
+  if (selectedCaseCount.value >= MAX_BATCH_HARVEST_CASES) {
+    toast.warning(
+      `单次最多批量沉淀 ${MAX_BATCH_HARVEST_CASES} 份标书`,
+      `当前已选 ${selectedCaseCount.value} 份，请先取消部分勾选后再选择新记录`,
+    );
+    return;
+  }
+  selectedCaseIds.value = { ...selectedCaseIds.value, [caseId]: true };
+}
+
+function toggleSelectAllCases(checked: boolean) {
+  const list = selectableFilteredCases.value;
+  const next = { ...selectedCaseIds.value };
+  for (const c of list) delete next[c.case_id];
+  if (!checked) {
+    selectedCaseIds.value = next;
+    return;
+  }
+  let selectedElsewhere = 0;
+  for (const [caseId, value] of Object.entries(next)) {
+    if (value && selectableAllCaseIds.value.has(caseId)) selectedElsewhere += 1;
+  }
+  const slots = Math.max(0, MAX_BATCH_HARVEST_CASES - selectedElsewhere);
+  if (slots === 0) {
+    selectedCaseIds.value = next;
+    toast.info(
+      `单次最多批量沉淀 ${MAX_BATCH_HARVEST_CASES} 份标书`,
+      `当前已选 ${selectedElsewhere} 份，已达到单次上限，请先取消部分勾选后再选择`,
+    );
+    return;
+  }
+  const targets = list.slice(0, slots);
+  for (const c of targets) next[c.case_id] = true;
+  selectedCaseIds.value = next;
+  if (list.length > targets.length) {
+    const excluded = list.slice(targets.length);
+    const names = excluded
+      .slice(0, 3)
+      .map((c) => c.title || c.case_id)
+      .join('、');
+    const more = excluded.length > 3 ? ' 等' : '';
+    toast.info(
+      `单次最多批量沉淀 ${MAX_BATCH_HARVEST_CASES} 份标书`,
+      `当前筛选共 ${list.length} 份可沉淀记录，已勾选 ${targets.length} 份，未勾选 ${excluded.length} 份（如 ${names}${more}）`,
+    );
+  }
+}
+
+function clearSelectedCases() {
+  selectedCaseIds.value = {};
+}
+
+// Batch harvest preview & sequential commit modal
+const showBatchHarvestModal = ref(false);
+const batchHarvestLoading = ref(false);
+const batchHarvestSubmitting = ref(false);
+const batchHarvestPreview = ref<AuditHarvestBatchPreviewResponse | null>(null);
+const batchHarvestSelected = ref<Record<string, boolean>>({});
+const batchHarvestFilter = ref<'all' | 'new'>('all');
+const batchHarvestErrors = ref<
+  Array<{ case_id: string; audit_id: string; case_title: string; harvest_id?: string; title: string; error: string }>
+>([]);
+const batchHarvestProgress = ref<{
+  current: number;
+  total: number;
+  caseTitle: string;
+  completed: number;
+} | null>(null);
+
+const batchHarvestProgressPercent = computed(() => {
+  const p = batchHarvestProgress.value;
+  if (!p || p.total <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((p.completed / p.total) * 100)));
+});
+
+const batchHarvestVisibleSkipped = computed(() => (batchHarvestPreview.value?.skipped_items || []).slice(0, 10));
+
+function batchItemSelectable(item: AuditHarvestBatchItem): boolean {
+  return !item.already_in_library && !Boolean(item.duplicate_in_batch);
+}
+
+function batchItemDefaultRecommended(item: AuditHarvestBatchItem): boolean {
+  return (
+    item.recommended &&
+    !item.already_in_library &&
+    !item.duplicate_in_batch &&
+    !item.same_logical_in_library &&
+    !item.same_logical_in_batch
+  );
+}
+
+function batchLogicalLabel(item: AuditHarvestBatchItem): string {
+  if (item.same_logical_in_library) return '库内已有同名';
+  if (item.same_logical_in_batch) return '与较新标书同类重复';
+  return '';
+}
+
+const batchHarvestNewableCount = computed(
+  () => (batchHarvestPreview.value?.items || []).filter((it) => batchItemSelectable(it)).length,
+);
+
+const batchHarvestSelectedCount = computed(() => Object.values(batchHarvestSelected.value).filter(Boolean).length);
+
+const batchHarvestVisibleItems = computed(() => {
+  const items = batchHarvestPreview.value?.items || [];
+  if (batchHarvestFilter.value === 'new') return items.filter((it) => batchItemSelectable(it));
+  return items;
+});
+
+const batchHarvestCaseGroups = computed(() => {
+  const prev = batchHarvestPreview.value;
+  if (!prev) return [] as Array<{
+    case_id: string;
+    audit_id: string;
+    case_title: string;
+    source_filename: string;
+    recommended_count: number;
+    items: AuditHarvestBatchItem[];
+    error: string;
+  }>;
+  const visible = batchHarvestVisibleItems.value;
+  return prev.cases.map((c) => {
+    const caseErr = (prev.case_errors || []).find(
+      (e) => e.case_id === c.case_id && e.audit_id === c.audit_id,
+    );
+    return {
+      case_id: c.case_id,
+      audit_id: c.audit_id,
+      case_title: c.case_title || '未命名标书',
+      source_filename: c.source_filename || '',
+      recommended_count: c.recommended_count || 0,
+      items: visible.filter((it) => it.case_id === c.case_id && it.audit_id === c.audit_id),
+      error: c.error || caseErr?.error || '',
+    };
+  });
+});
+
+function selectRecommendedBatchItems() {
+  const prev = batchHarvestPreview.value;
+  if (!prev) return;
+  const sel: Record<string, boolean> = {};
+  for (const it of prev.items) {
+    if (batchItemDefaultRecommended(it)) sel[it.batch_item_id] = true;
+  }
+  batchHarvestSelected.value = sel;
+}
+
+function clearBatchSelection() {
+  batchHarvestSelected.value = {};
+}
+
+function closeBatchHarvestModal() {
+  if (!batchHarvestSubmitting.value) showBatchHarvestModal.value = false;
+}
+
+async function openBatchHarvestModal() {
+  if (batchHarvestLoading.value || batchHarvestSubmitting.value) return;
+  const picked = cases.value.filter(
+    (c) => selectedCaseIds.value[c.case_id] && !isCaseBatchDisabled(c) && c.latest_audit,
+  );
+  if (!picked.length) {
+    toast.warning('请先勾选至少 1 份可批量沉淀的审标记录');
+    return;
+  }
+  if (picked.length > MAX_BATCH_HARVEST_CASES) {
+    toast.warning(
+      `单次最多批量沉淀 ${MAX_BATCH_HARVEST_CASES} 份标书`,
+      `当前已勾选 ${picked.length} 份，请先取消超出上限的 ${picked.length - MAX_BATCH_HARVEST_CASES} 份后再提交`,
+    );
+    return;
+  }
+  const targets = picked.map((c) => ({
+    case_id: c.case_id,
+    audit_id: c.latest_audit!.audit_id,
+  }));
+  showBatchHarvestModal.value = true;
+  batchHarvestLoading.value = true;
+  batchHarvestPreview.value = null;
+  batchHarvestSelected.value = {};
+  batchHarvestErrors.value = [];
+  batchHarvestFilter.value = 'all';
+  batchHarvestProgress.value = null;
+  try {
+    const prev = await api.getAuditHarvestBatchPreview(targets);
+    batchHarvestPreview.value = prev;
+    const sel: Record<string, boolean> = {};
+    for (const it of prev.items) {
+      if (batchItemDefaultRecommended(it)) sel[it.batch_item_id] = true;
+    }
+    batchHarvestSelected.value = sel;
+  } catch (err) {
+    toast.error('解析批量可沉淀原件失败', err instanceof ApiError ? err.message : '请稍后重试');
+    showBatchHarvestModal.value = false;
+  } finally {
+    batchHarvestLoading.value = false;
+  }
+}
+
+async function submitBatchHarvest() {
+  const prev = batchHarvestPreview.value;
+  if (!prev || batchHarvestSubmitting.value) return;
+  const selectedItems = prev.items.filter((it) => batchHarvestSelected.value[it.batch_item_id]);
+  if (!selectedItems.length) {
+    toast.warning('请至少勾选 1 项待沉淀资料');
+    return;
+  }
+
+  type BatchGroup = {
+    case_id: string;
+    audit_id: string;
+    case_title: string;
+    items: AuditHarvestBatchItem[];
+  };
+  const groupMap = new Map<string, BatchGroup>();
+  for (const it of selectedItems) {
+    const key = `${it.case_id}::${it.audit_id}`;
+    let group = groupMap.get(key);
+    if (!group) {
+      const matchedCase = prev.cases.find((c) => c.case_id === it.case_id && c.audit_id === it.audit_id);
+      group = {
+        case_id: it.case_id,
+        audit_id: it.audit_id,
+        case_title: it.case_title || matchedCase?.case_title || '未命名标书',
+        items: [],
+      };
+      groupMap.set(key, group);
+    }
+    group.items.push(it);
+  }
+  const orderKeys = prev.cases.map((c) => `${c.case_id}::${c.audit_id}`);
+  const groups = Array.from(groupMap.entries())
+    .sort(([a], [b]) => {
+      const ia = orderKeys.indexOf(a);
+      const ib = orderKeys.indexOf(b);
+      return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
+    })
+    .map(([, group]) => group);
+
+  batchHarvestSubmitting.value = true;
+  batchHarvestErrors.value = [];
+  batchHarvestProgress.value = {
+    current: 0,
+    total: groups.length,
+    caseTitle: groups[0]?.case_title || '',
+    completed: 0,
+  };
+  const completedCaseIds = new Set<string>();
+  let totalCreated = 0;
+  let totalDedup = 0;
+
+  try {
+    for (let i = 0; i < groups.length; i += 1) {
+      const group = groups[i];
+      batchHarvestProgress.value = {
+        current: i + 1,
+        total: groups.length,
+        caseTitle: group.case_title,
+        completed: i,
+      };
+      try {
+        const res = await api.commitAuditHarvest(
+          group.case_id,
+          group.audit_id,
+          group.items.map((it) => it.harvest_id),
+        );
+        totalCreated += res.created_count || 0;
+        totalDedup += res.dedup_skipped_count || 0;
+        const doneIds = new Set<string>([
+          ...(res.created || []).map((c) => c.harvest_id),
+          ...(res.dedup_skipped || []).map((d) => d.harvest_id),
+        ]);
+        for (const it of prev.items) {
+          if (it.case_id === group.case_id && it.audit_id === group.audit_id && doneIds.has(it.harvest_id)) {
+            it.already_in_library = true;
+            batchHarvestSelected.value[it.batch_item_id] = false;
+          }
+        }
+        if ((res.errors || []).length) {
+          for (const e of res.errors) {
+            batchHarvestErrors.value.push({
+              case_id: group.case_id,
+              audit_id: group.audit_id,
+              case_title: group.case_title,
+              harvest_id: e.harvest_id,
+              title: e.title || '未命名资料',
+              error: e.error || '写入失败',
+            });
+          }
+        } else if ((res.error_count || 0) > 0) {
+          batchHarvestErrors.value.push({
+            case_id: group.case_id,
+            audit_id: group.audit_id,
+            case_title: group.case_title,
+            title: '部分资料',
+            error: `有 ${res.error_count} 项未能写入公司档案库`,
+          });
+        }
+        if ((res.error_count || 0) === 0) completedCaseIds.add(group.case_id);
+      } catch (err) {
+        batchHarvestErrors.value.push({
+          case_id: group.case_id,
+          audit_id: group.audit_id,
+          case_title: group.case_title,
+          title: '整份标书处理中断',
+          error: err instanceof ApiError ? err.message : '请稍后重试',
+        });
+      }
+      batchHarvestProgress.value = {
+        current: i + 1,
+        total: groups.length,
+        caseTitle: group.case_title,
+        completed: i + 1,
+      };
+    }
+
+    if (completedCaseIds.size) {
+      const nextSelected = { ...selectedCaseIds.value };
+      for (const caseId of completedCaseIds) delete nextSelected[caseId];
+      selectedCaseIds.value = nextSelected;
+    }
+    void loadCases();
+
+    const totalErrors = batchHarvestErrors.value.length;
+    if (totalErrors > 0) {
+      toast.error(
+        '批量沉淀存在失败项',
+        totalCreated > 0
+          ? `成功写入 ${totalCreated} 项，仍有 ${totalErrors} 项失败，请查看弹窗内原因`
+          : `共 ${totalErrors} 项未能写入公司档案库，请查看弹窗内原因`,
+      );
+    } else if (totalCreated > 0) {
+      toast.success(
+        `已批量沉淀 ${totalCreated} 项至公司档案库（待核对）`,
+        totalDedup > 0
+          ? `另自动跳过 ${totalDedup} 项已有重复原件；请到「公司档案」核对无误后一键启用`
+          : '请到「公司档案」核对无误后一键启用',
+      );
+      showBatchHarvestModal.value = false;
+    } else {
+      toast.info(
+        '所选原件均已在公司档案库中',
+        totalDedup > 0 ? `已自动跳过 ${totalDedup} 项重复原件` : '本次未新增资料',
+      );
+      showBatchHarvestModal.value = false;
+    }
+  } finally {
+    batchHarvestSubmitting.value = false;
+    batchHarvestProgress.value = null;
+  }
+}
+
+function harvestStatusLabel(item: { audit_status: string; audit_status_label?: string }): string {
+  if (item.audit_status_label) return item.audit_status_label;
+  const map: Record<string, string> = {
+    pass: '核验通过',
+    preliminary_pass: '初审核验通过',
+    expired: '已过期',
+    fail: '核验未通过',
+    likely_unqualified: '可能不符合',
+  };
+  return map[item.audit_status] || '待人工复核';
+}
+
+function harvestStatusBadgeClass(item: { audit_status: string }): string {
+  const st = item.audit_status;
+  if (st === 'pass' || st === 'preliminary_pass') return 'badge-success';
+  if (st === 'expired' || st === 'fail' || st === 'likely_unqualified') return 'badge-danger';
+  return 'badge-warning';
+}
+
+function closeHarvestModal() {
+  if (!harvestSubmitting.value) showHarvestModal.value = false;
+}
+
+function harvestFormatInfo(item: { format: string; page_count?: number; pages?: number[] }): string {
+  const fmt = (item.format || '').toLowerCase();
+  if (fmt === 'pdf') {
+    const pages = item.pages || [];
+    const count = item.page_count || pages.length || 1;
+    let txt = `PDF · ${count} 页`;
+    if (pages.length) {
+      txt += pages.length === 1 ? `（第 ${pages[0]} 页）` : `（第 ${pages[0]}-${pages[pages.length - 1]} 页）`;
+    }
+    return txt;
+  }
+  return `${(item.format || '').toUpperCase()} 图片`;
+}
+
+const harvestVisibleSkipped = computed(() => (harvestPreview.value?.skipped_items || []).slice(0, 10));
+
+// Revision modal
+const showRevisionModal = ref(false);
+const revBidFile = ref<File | null>(null);
+const revTenderFiles = ref<File[]>([]);
+const revRunWps = ref(true);
+const revRunProofOcr = ref(true);
+const revNotes = ref('');
+const revSubmitting = ref(false);
+
+// Persistent live audit progress/task cards live in the shared store so they
+// survive route switches and browser refreshes.
+const taskLlmModuleLabels: Array<[string, string]> = [
+  ['qual_and_credit', '证照与信誉'],
+  ['personnel', '人员与社保'],
+  ['performance', '业绩与合同'],
+  ['body_semantics', '正文内容与条款'],
+];
+
+function taskLlmModules(task: StandaloneAuditProgress) {
+  const mods = task.llm_modules || {};
+  const details = task.llm_module_details || {};
+  return taskLlmModuleLabels.map(([key, name]) => ({
+    key,
+    name,
+    status: mods[key] || 'pending',
+    detail: details[key] || '',
+  }));
+}
+
+const visibleTaskCards = computed(() => {
+  // Explicit dependency on the shared clock so elapsed values tick every second.
+  void clockTick.value;
+  return tasks.value.map((task) => ({
+    task,
+    isRunning: task.status === 'running',
+    isCompleted: task.status === 'completed',
+    isFailed: task.status === 'failed',
+    isUploading: task.phase === 'uploading',
+    modeLabel: task.mode === 'revision' ? '修订复审' : '新建审标',
+    displayTitle: (task.title || '').trim() || task.bid_filename || '成品标书审核',
+    elapsedLabel: formatTaskElapsed(task),
+    llmModules: taskLlmModules(task),
+    isFresh: lastCompletedEvent.value?.progressId === task.progress_id,
+  }));
+});
+
+function progressStepBadge(status: string): string {
+  if (status === 'done') return '已完成';
+  if (status === 'running') return '进行中';
+  if (status === 'warning') return '已降级';
+  if (status === 'skipped') return '已跳过';
+  if (status === 'failed') return '异常';
+  return '待开始';
+}
+
+const activeAudit = computed<StandaloneAuditVersionDetail | null>(() => activeCase.value?.active_audit ?? null);
+
+const detailTaskCards = computed(() => {
+  const list = visibleTaskCards.value.filter((card) => card.isRunning);
+  const currentCaseId = activeCase.value?.case.case_id;
+  const currentAuditId = activeAudit.value?.audit_id;
+  if (currentCaseId) {
+    for (const card of visibleTaskCards.value) {
+      if (
+        card.isCompleted &&
+        card.task.case_id === currentCaseId &&
+        card.task.audit_id &&
+        card.task.audit_id !== currentAuditId
+      ) {
+        list.push(card);
+      }
+    }
+  }
+  return list;
+});
+const activeProof = computed(() => activeAudit.value?.proof_audit ?? null);
+const activeReport = computed(() => activeAudit.value?.report ?? null);
+const activeCriteria = computed(() => activeCase.value?.case.tender_criteria ?? null);
+const proofMatchMode = computed(() => activeCriteria.value?.performance_requirements?.proof_match_mode);
+
+const isDeepseekOcr = computed(() => caps.value?.active_ocr_engine === 'deepseek');
+const isDashscopeOcr = computed(() => caps.value?.active_ocr_engine === 'dashscope');
+const isOcrReady = computed(() => Boolean(caps.value?.ocr_ready ?? caps.value?.intranet_ocr_ok));
+const ocrEnginePillLabel = computed(() => {
+  if (isDeepseekOcr.value) return isOcrReady.value ? '智能看图就绪' : '智能看图未配置';
+  if (isDashscopeOcr.value) return isOcrReady.value ? '扫描图识别就绪' : '扫描图识别未配置';
+  return isOcrReady.value ? '内网识图就绪 · 免费' : '内网识图未连接';
+});
+const ocrEngineShortHint = computed(() => {
+  if (isDeepseekOcr.value) return '（约 ¥0.004/页）';
+  if (isDashscopeOcr.value) return '（约 ¥0.002/页）';
+  return '（内网免费）';
+});
+const activeProofOcrTitle = computed(() => {
+  const llmOk = Number(activeProof.value?.llm_audit?.modules_ok ?? 0);
+  return llmOk > 0 ? '智能识图核验' : '扫描图识别';
+});
+const ocrBannerNote = computed(() => {
+  const ocr = activeProof.value?.ocr;
+  if (!ocr) return '缺条件：未获取扫描证明识别结果，扫描件未自动核实，需人工对照原件。';
+  const st = String(ocr.status || '').toLowerCase();
+  const failed = Number(ocr.failed_count || 0);
+  const locs = (ocr.failed_locations || []).join('、');
+  if (ocr.unreachable || st === 'offline' || st === 'unreachable' || String(ocr.engine || '').toLowerCase() === 'offline') {
+    return `离线/不可达：${ocr.message || '识图服务未连接'}${failed ? `，${failed} 张识别失败${locs ? `（${locs}）` : ''}` : ''}；扫描证明未自动核验，需人工对照原件。`;
+  }
+  if (ocr.enabled === false || st === 'skipped' || st === 'disabled') {
+    return `已跳过：${ocr.message || (ocr.enabled === false ? '本次未启用扫描证明识别' : '本次已跳过扫描证明识别')}；需人工对照原件。`;
+  }
+  if (st === 'failed' || st === 'error' || failed > 0) {
+    return `失败：${ocr.message || '扫描证明识别失败'}${failed ? `，${failed} 张识别失败${locs ? `（${locs}）` : ''}` : ''}；未识别部分需人工对照原件。`;
+  }
+  if (st === 'not_configured' || ocr.endpoint_configured === false) {
+    return `缺条件：${ocr.message || '识图服务未配置'}；扫描证明未自动核验，需人工对照原件。`;
+  }
+  if (!['completed', 'done', 'ok', 'success'].includes(st)) {
+    return `未完成：${ocr.message || '扫描证明识别未完成'}；需人工对照原件。`;
+  }
+  return '';
+});
+const activeProofCostHint = computed(() => {
+  const ocrCny = Number(activeProof.value?.ocr?.estimated_cny ?? 0);
+  const llmCny = Number(activeProof.value?.llm_audit?.total_cost_cny ?? 0);
+  const tenderLlmCny = Number((activeCriteria.value as Record<string, any> | null)?.llm_extraction?.cost_cny ?? 0);
+  const totalLlm = llmCny + tenderLlmCny;
+  const parts: string[] = [];
+  if (ocrCny > 0) parts.push(`识图 ¥${ocrCny.toFixed(4)}`);
+  if (totalLlm > 0) parts.push(`核验 ¥${totalLlm.toFixed(4)}`);
+  return parts.join(' · ');
+});
+
+const bidIsPdf = computed(() => Boolean(bidFile.value?.name.toLowerCase().endsWith('.pdf')));
+
+const isCaseOwner = computed(() => {
+  if (!activeCase.value || !user.value) return false;
+  return activeCase.value.case.owner_user_id === user.value.user_id;
+});
+
+const caseStatusCounts = computed(() => {
+  const counts = { fail: 0, warning: 0, pass: 0 };
+  for (const c of cases.value) {
+    const st = c.latest_audit?.overall_status;
+    if (st === 'fail') counts.fail += 1;
+    else if (st === 'warning') counts.warning += 1;
+    else if (st === 'pass') counts.pass += 1;
+  }
+  return counts;
+});
+
+const filteredCases = computed(() => {
+  const q = caseSearch.value.trim().toLowerCase();
+  return cases.value.filter((c) => {
+    if (statusFilter.value !== 'all' && c.latest_audit?.overall_status !== statusFilter.value) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      c.title.toLowerCase().includes(q) ||
+      (c.tender_filename || '').toLowerCase().includes(q) ||
+      (c.tender_code || '').toLowerCase().includes(q) ||
+      (c.latest_audit?.original_filename || '').toLowerCase().includes(q)
+    );
+  });
+});
+
+const sortedChecks = computed<FinalBidAuditCheckItem[]>(() => {
+  const list = activeReport.value?.checks ?? [];
+  const rank = { fail: 0, warning: 1, pass: 2 } as const;
+  return [...list].sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
+});
+
+const issueChecks = computed<FinalBidAuditCheckItem[]>(() =>
+  sortedChecks.value.filter((c) => c.blocker_count > 0 || c.warning_count > 0 || c.info_count > 0),
+);
+
+const unverifiedCheckIds = computed<Set<string>>(() => {
+  const ids = new Set<string>();
+  const detail = activeAudit.value;
+  const rep = activeReport.value;
+  if (!detail || !rep) return ids;
+  const pricing = rep.pricing;
+  if (!pricing || pricing.canonical_total_wan == null || pricing.ceiling_wan == null || pricing.within_ceiling == null) {
+    ids.add('pricing_and_arithmetic');
+  }
+  const isPdfSource = detail.source_format === 'pdf' || Boolean(detail.original_filename.toLowerCase().endsWith('.pdf'));
+  if (isPdfSource) {
+    const pm = rep.pdf_metrics;
+    if (!pm || pm.is_mostly_scanned || (pm.scanned_pages ?? 0) > 0) {
+      ids.add('wps_and_layout');
+    }
+  } else if (detail.wps_status !== 'refreshed') {
+    ids.add('wps_and_layout');
+  }
+  const ocr = activeProof.value?.ocr;
+  let proofUnverified = !ocr;
+  if (ocr) {
+    const st = String(ocr.status || '').toLowerCase();
+    const engine = String(ocr.engine || '').toLowerCase();
+    const failedCount = Number(ocr.failed_count || 0);
+    const doneSt = ['completed', 'done', 'ok', 'success'].includes(st);
+    proofUnverified =
+      Boolean(ocr.unreachable) ||
+      st === 'offline' ||
+      st === 'unreachable' ||
+      engine === 'offline' ||
+      ocr.enabled === false ||
+      st === 'skipped' ||
+      st === 'disabled' ||
+      st === 'failed' ||
+      st === 'error' ||
+      failedCount > 0 ||
+      st === 'not_configured' ||
+      ocr.endpoint_configured === false ||
+      !doneSt ||
+      (ocr.candidates_total ?? 0) === 0;
+  }
+  if (proofUnverified) {
+    ids.add('proof_performance_suitability');
+    ids.add('proof_qual_and_credit');
+    ids.add('proof_personnel_consistency');
+  }
+  const lm = activeProof.value?.llm_audit;
+  if (!lm) {
+    ids.add('ai_body_semantics');
+  } else {
+    const lmStatus = String(lm.status || '').toLowerCase();
+    const bodyStatus = String(lm.modules?.body_semantics?.status || '').toLowerCase();
+    const bodyDone = ['ok', 'done', 'completed', 'success', 'passed'].includes(bodyStatus);
+    if (
+      !lm.enabled ||
+      lmStatus === 'offline' ||
+      lmStatus === 'unreachable' ||
+      lmStatus === 'skipped' ||
+      lmStatus === 'disabled' ||
+      lmStatus === 'failed' ||
+      !bodyDone
+    ) {
+      ids.add('ai_body_semantics');
+    }
+  }
+  for (const c of rep.checks || []) {
+    if (checkSummaryNeedsManual(c.summary)) ids.add(c.check_id);
+  }
+  return ids;
+});
+
+const passedChecks = computed<FinalBidAuditCheckItem[]>(() =>
+  sortedChecks.value.filter((c) => c.status === 'pass' && c.blocker_count === 0 && c.warning_count === 0),
+);
+
+const unverifiedPassedChecks = computed<FinalBidAuditCheckItem[]>(() =>
+  passedChecks.value.filter((c) => unverifiedCheckIds.value.has(c.check_id)),
+);
+
+const cleanPassedChecks = computed<FinalBidAuditCheckItem[]>(() =>
+  passedChecks.value.filter((c) => !unverifiedCheckIds.value.has(c.check_id)),
+);
+
+const filteredFindings = computed<FinalBidAuditFinding[]>(() => {
+  const list = activeReport.value?.findings ?? [];
+  return list.filter((f) => {
+    if (selectedCheckId.value !== 'all' && f.check_id !== selectedCheckId.value) return false;
+    if (severityFilter.value !== 'all' && f.severity !== severityFilter.value) return false;
+    return true;
+  });
+});
+
+const blockerFindings = computed(() => filteredFindings.value.filter((f) => f.severity === 'blocker'));
+const warningFindings = computed(() => filteredFindings.value.filter((f) => f.severity === 'warning'));
+const infoFindings = computed(() => filteredFindings.value.filter((f) => f.severity === 'info'));
+
+const llmDegradedNotice = computed(() => {
+  const lm = activeProof.value?.llm_audit;
+  if (!lm || !lm.enabled) return '';
+  const lmStatus = String(lm.status || '').toLowerCase();
+  const bodyStatus = String(lm.modules?.body_semantics?.status || '').toLowerCase();
+  const bodyDetail = String(lm.modules?.body_semantics?.error || lm.modules?.body_semantics?.error_code || '');
+  const bodyDone = ['ok', 'done', 'completed', 'success', 'passed'].includes(bodyStatus);
+  const bodySemanticsUnverified = Boolean(bodyStatus && !bodyDone);
+  if (lmStatus === 'offline' || lmStatus === 'unreachable') {
+    return '提示：本次智能深度核验处于离线/不可达状态，正文内容与条款等智能核验未执行，当前仅保留基础规则核验结果；结果仅作人工辅助，请对照招标原件逐项复核。';
+  }
+  if (lmStatus === 'skipped' || lmStatus === 'disabled') {
+    return '提示：本次智能深度核验已跳过或未启用，正文内容与条款等未自动核验；结果仅作人工辅助，请对照招标原件逐项复核。';
+  }
+  if (lmStatus === 'failed') {
+    const bodyNote = bodySemanticsUnverified
+      ? `（其中正文内容与条款核验未完成${bodyDetail ? `：${bodyDetail}` : '，例如输出达到上限、离线或接口异常'}，未覆盖项仍需人工对照招标原文复核）`
+      : '';
+    return `提示：该版本的智能深度核验未能全部完成，当前已保留基础规则核验结果${bodyNote}；结果仅作人工辅助，请对照原件复核。`;
+  }
+  if (lmStatus === 'partial') {
+    const bodyHint = bodySemanticsUnverified
+      ? `正文内容与条款核验未完成${bodyDetail ? `（${bodyDetail}）` : '（例如输出达到上限、离线或接口异常）'}，未覆盖项仍需人工对照招标原文复核。`
+      : '未完成的核验项已自动保留基础规则核验结果，仍需人工对照原件复核。';
+    return `提示：本次智能深度核验完成了 ${lm.modules_ok ?? 0}/${lm.modules_total ?? 4} 项，${bodyHint}`;
+  }
+  if (bodySemanticsUnverified) {
+    return `提示：正文内容与条款核验未完成${bodyDetail ? `：${bodyDetail}` : ''}，未覆盖项需人工对照招标原文复核；结果仅作人工辅助。`;
+  }
+  return '';
+});
+
+function findingBasisLabel(f: FinalBidAuditFinding): string {
+  if (f.source === 'ocr_failure') return '原图未能识别';
+  if (f.source === 'module_failure') return '该项未完成';
+  switch (f.basis) {
+    case 'ocr_only':
+      return '识别读数待核';
+    case 'tender_conflict':
+      return '招标口径差异';
+    case 'template_note':
+      return '原表编制说明';
+    case 'unresolved_choice':
+      return '选项未明确';
+    case 'layout':
+      return '图片文字叠放';
+    case 'signature_pending':
+      return '签章核对';
+    case 'merged_cell':
+      return '合并栏归属';
+    case 'editorial':
+      return '文字校对';
+    default:
+      return '';
+  }
+}
+
+const priceTermsNote = computed(() => {
+  const pt = activeCriteria.value?.price_terms;
+  if (!pt) return '';
+  const parts: string[] = [];
+  if (pt.basis === 'excl') parts.push('不含税');
+  else if (pt.basis === 'incl') parts.push('含税');
+  if (pt.comparison === 'lt') parts.push('报价须严格低于最高限价');
+  else if (pt.comparison === 'lte') parts.push('报价不得超过最高限价');
+  return parts.join(' · ');
+});
+
+function cleanDisplayText(raw?: string | null): string {
+  if (!raw) return '';
+  let s = String(raw);
+  // Strip DeepSeek OCR grounding tags (both full-width `｜` and ASCII `|`)
+  s = s.replace(/<[|｜]\s*(?:ref|box|det)\s*[|｜]>[\s\S]*?<[|｜]\s*\/\s*(?:ref|box|det)\s*[|｜]>/gi, ' ');
+  s = s.replace(/<[|｜][^<>]{1,40}[|｜]>/g, ' ');
+  // Convert HTML table cell/row boundaries to clean separators and drop remaining HTML tags
+  s = s.replace(/<\/t[dh]>\s*<t[dh][^>]*>/gi, ' · ');
+  s = s.replace(/<\/tr>\s*<tr[^>]*>/gi, ' ｜ ');
+  s = s.replace(/<(?:br|\/p|\/div|\/li)\b[^>]*>/gi, ' ');
+  s = s.replace(/<\/?(?:table|thead|tbody|tfoot|tr|td|th|p|div|span|b|strong|i|em|u|sup|sub|br|hr|ul|ol|li|h[1-6]|img|font|center)\b[^>]*>/gi, ' ');
+  s = s.replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>');
+  // Conservative human-readable rewrites for historical reports that stored raw layout keys.
+  s = s.replace(/按\s*pdf_page_map(?:\.sections)?/gi, '按导出PDF实际页码');
+  s = s.replace(/pdf_page_map(?:\.sections)?/gi, '导出PDF实际页码');
+  s = s.replace(/page_image_layers\.pdf_page\s*=\s*(\d+)/gi, 'PDF第$1页');
+  s = s.replace(/page_image_layers/gi, 'PDF页面图层检查显示');
+  s = s.replace(/docx_placement\s*=\s*in_front_of_text|\bin_front_of_text\b/gi, '图片浮于文字上方');
+  s = s.replace(/docx_placement\s*=\s*behind_text|\bbehind_text\b/gi, '图片衬于文字下方');
+  s = s.replace(/docx_placement\s*=\s*floating/gi, '图片为浮动排版');
+  s = s.replace(/docx_placement\s*=\s*inline/gi, '嵌入式图片');
+  s = s.replace(/\bcoverage\s*[=:]?\s*0\.\d+\b/gi, '几乎覆盖整页');
+  s = s.replace(/\btext_ops_before\s*\d+(?:\s*\/\s*(?:text_ops_)?after\s*\d+)?\b/gi, '图片下方存在底层文字');
+  s = s.replace(/\bimg_0*(\d+)\b/gi, '第$1张附图');
+  s = s.replace(/[（(]\s*段落\s*\d+(?:\s*[-~～]\s*\d+)?\s*[）)]/g, '');
+  s = s.replace(/。；/g, '；').replace(/；；/g, '；');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function findingDetailBody(f: FinalBidAuditFinding): string {
+  let detail = String(f.detail ?? '');
+  const cites = f.tender_citations || [];
+  if (cites.length) {
+    // Strip only the exact citation suffix the backend appends to detail,
+    // so multi-line quotes are removed cleanly without trimming body text.
+    const items = cites.map(
+      (c) => `${String(c.source_id ?? '')}「${String(c.quote ?? '')}」`,
+    );
+    const candidates = [
+      `\n招标依据：${items.join('；')}`,
+      `\r\n招标依据：${items.join('；')}`,
+      `\n${items.join('、')}`,
+      `\r\n${items.join('、')}`,
+      `\n${items.join('；')}`,
+      `\r\n${items.join('；')}`,
+    ];
+    const trimmedEnd = detail.trimEnd();
+    let stripped = false;
+    for (const suffix of candidates) {
+      if (trimmedEnd.endsWith(suffix)) {
+        detail = trimmedEnd.slice(0, -suffix.length);
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) {
+      const idx = trimmedEnd.lastIndexOf('\n招标依据：');
+      if (idx > 0) {
+        detail = trimmedEnd.slice(0, idx);
+      }
+    }
+  }
+  return cleanDisplayText(detail);
+}
+
+function findingCitationsText(f: FinalBidAuditFinding): string {
+  const cites = f.tender_citations;
+  if (!cites || !cites.length) return '';
+  return cites
+    .map((c) => `${cleanDisplayText(c.source_id)}「${cleanDisplayText(c.quote)}」`)
+    .join('；');
+}
+
+function checkCategoryShort(checkId: string): string {
+  const map: Record<string, string> = {
+    ai_body_semantics: '正文内容与条款',
+    proof_performance_suitability: '业绩核验',
+    proof_qual_and_credit: '证照与信誉',
+    proof_personnel_consistency: '人员与社保',
+    pricing_and_arithmetic: '报价与算术',
+    placeholders_and_refs: '占位符与日期',
+    todo_and_highlight: '待办与高亮',
+    todo_and_highlight_clearance: '待办与高亮',
+    wps_and_layout: '目录版面与清晰度',
+    dates_and_deadline: '签章与日期',
+    dates_and_signature_logic: '签章与日期',
+    identity_consistency: '主体与编号',
+    entity_and_tender_consistency: '主体与编号',
+    archive_personnel_and_certs: '档案核验',
+    draft_diff_and_p0: '附件与贴图',
+    draft_delta_and_attachments: '附件与贴图',
+  };
+  return map[checkId] || '综合检查';
+}
+
+type UnverifiedItem = { key: string; label: string; state: string; tone: 'warning' | 'info'; reason: string };
+
+const UNVERIFIED_TEXT_RE = /离线|不可达|已跳过|跳过|未执行|未启用|未配置|不可用|未就绪|未完成|缺条件|未核实|未识别|未检出明确|无文字层|纯图|纯扫描|未上传|未填写|识别失败|刷域失败|核验失败|执行失败|正文[^，。；]{0,16}(?:未|离线|跳过|失败)/;
+
+function classifyUnverifiedText(text: string): { state: string; tone: 'warning' | 'info' } {
+  if (/离线|不可达|断网|offline|unreachable/i.test(text)) return { state: '离线', tone: 'warning' };
+  if (/跳过|skipped|disabled/i.test(text)) return { state: '已跳过', tone: 'info' };
+  if (/失败|failed|接口异常|异常中断/i.test(text)) return { state: '失败', tone: 'warning' };
+  if (/未配置|未启用|不可用|未就绪|缺条件|未上传|未填写|无文字层|纯图|纯扫描|未识别|未检出明确|缺失/.test(text)) return { state: '缺条件', tone: 'warning' };
+  return { state: '待核对', tone: 'info' };
+}
+
+function checkSummaryNeedsManual(summary?: string | null): boolean {
+  return Boolean(summary && UNVERIFIED_TEXT_RE.test(summary));
+}
+
+const unverifiedItems = computed<UnverifiedItem[]>(() => {
+  const detail = activeAudit.value;
+  const rep = activeReport.value;
+  if (!detail || !rep) return [];
+  const items: UnverifiedItem[] = [];
+  const coveredCheckIds = new Set<string>();
+  const push = (item: UnverifiedItem) => {
+    if (!items.some((x) => x.key === item.key)) items.push(item);
+  };
+  const pricing = rep.pricing;
+  if (!pricing) {
+    push({ key: 'pricing', label: '报价与算术', state: '缺条件', tone: 'warning', reason: '未返回报价与限价核验数据；报价大小写、三处一致、算术与限价比对均未自动核实，需人工核对报价原件。' });
+  } else {
+    if (pricing.canonical_total_wan == null) {
+      push({ key: 'pricing_total', label: '报价总价', state: '缺条件', tone: 'warning', reason: '未检出明确投标总价；大小写、三处一致与算术无法完整核验，需人工对照报价原件。' });
+      coveredCheckIds.add('pricing_and_arithmetic');
+    }
+    if (pricing.ceiling_wan == null) {
+      push({ key: 'pricing_ceiling', label: '最高限价', state: '缺条件', tone: 'warning', reason: `${activeCase.value?.case.has_tender ? '最高限价未识别或未填写' : '未上传招标文件且未填写最高限价'}；无法判断报价是否超限价，需人工对照招标文件及报价表。` });
+      coveredCheckIds.add('pricing_and_arithmetic');
+    } else if (pricing.canonical_total_wan != null && pricing.within_ceiling == null) {
+      push({ key: 'pricing_compare', label: '报价与限价比对', state: '缺条件', tone: 'warning', reason: '未返回是否超限价的比对结论，可能缺少有效报价总价或限价比对条件；需人工核对报价与最高限价。' });
+      coveredCheckIds.add('pricing_and_arithmetic');
+    }
+  }
+  const isPdfSource = detail.source_format === 'pdf' || Boolean(detail.original_filename.toLowerCase().endsWith('.pdf'));
+  if (isPdfSource) {
+    const pm = rep.pdf_metrics;
+    if (!pm) {
+      push({ key: 'pdf_metrics', label: 'PDF 版面与文字层', state: '缺条件', tone: 'warning', reason: '未返回 PDF 页数、文字层与目录指标；版面与清晰度未自动核实，需人工核对原件。' });
+      coveredCheckIds.add('wps_and_layout');
+    } else if (pm.is_mostly_scanned || (pm.scanned_pages ?? 0) > 0) {
+      const n = pm.scanned_pages ?? 0;
+      push({ key: 'pdf_scanned', label: 'PDF 扫描页文字核验', state: '缺条件', tone: 'warning', reason: `含 ${n} 页纯图页${pm.is_mostly_scanned ? '（以扫描图片为主）' : ''}，页内文字未自动核验，需人工对照原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    }
+  } else {
+    const wpsStatus = detail.wps_status;
+    const wpsReason = detail.wps_error_reason || rep.wps?.error_reason || '';
+    if (wpsStatus === 'skipped') {
+      push({ key: 'wps', label: 'WPS 目录与页码', state: '已跳过', tone: 'info', reason: `${wpsReason || '本次已跳过 WPS 刷域'}；目录页码与域是否更新未自动核实，需人工核对原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    } else if (wpsStatus === 'failed') {
+      push({ key: 'wps', label: 'WPS 目录与页码', state: '失败', tone: 'warning', reason: `${wpsReason || 'WPS 刷域失败（未返回原因）'}；目录页码未核实，需人工核对原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    } else if (wpsStatus === 'unavailable') {
+      push({ key: 'wps', label: 'WPS 目录与页码', state: '缺条件', tone: 'warning', reason: `${wpsReason || 'WPS 未配置或暂不可用'}；目录页码未自动核实，需人工核对原件。` });
+      coveredCheckIds.add('wps_and_layout');
+    }
+  }
+  const ocr = activeProof.value?.ocr;
+  if (!ocr) {
+    push({ key: 'proof_ocr', label: '扫描证明 OCR', state: '缺条件', tone: 'warning', reason: '未获取扫描证明识别结果；扫描件是否完整识别未自动核实，需人工对照原件。' });
+  } else {
+    const msg = (ocr.message || '').trim().replace(/。+$/, '');
+    const st = String(ocr.status || '').toLowerCase();
+    const engine = String(ocr.engine || '').toLowerCase();
+    const failedCount = Number(ocr.failed_count || 0);
+    const failedLocs = (ocr.failed_locations || []).join('、');
+    const doneSt = ['completed', 'done', 'ok', 'success'].includes(st);
+    if (ocr.unreachable || st === 'offline' || st === 'unreachable' || engine === 'offline') {
+      push({ key: 'proof_ocr', label: '扫描证明 OCR', state: '离线', tone: 'warning', reason: `${msg || '识图服务离线或不可达'}${failedCount ? `；${failedCount} 张识别失败${failedLocs ? `（${failedLocs}）` : ''}` : ''}；扫描证明未完成自动核验，需人工对照原件。` });
+    } else if (ocr.enabled === false || st === 'skipped' || st === 'disabled') {
+      push({ key: 'proof_ocr', label: '扫描证明 OCR', state: '已跳过', tone: 'info', reason: `${msg || (ocr.enabled === false ? '本次未启用扫描证明识别' : '本次已跳过扫描证明识别')}；扫描证明未自动核验，需人工对照原件。` });
+    } else if (st === 'failed' || st === 'error' || failedCount > 0) {
+      push({ key: 'proof_ocr', label: '扫描证明 OCR', state: '失败', tone: 'warning', reason: `${msg || '扫描证明识别失败'}${failedCount ? `；${failedCount} 张识别失败${failedLocs ? `（${failedLocs}）` : ''}` : ''}；未识别部分需人工对照原件。` });
+    } else if (st === 'not_configured' || ocr.endpoint_configured === false) {
+      push({ key: 'proof_ocr', label: '扫描证明 OCR', state: '缺条件', tone: 'warning', reason: `${msg || '识图服务未配置'}；扫描证明未自动核验，需人工对照原件。` });
+    } else if (!doneSt) {
+      const cls = classifyUnverifiedText(msg || st);
+      push({ key: 'proof_ocr', label: '扫描证明 OCR', state: cls.state, tone: cls.tone, reason: `${msg || '扫描证明识别未完成'}；扫描证明未完成自动核验，需人工对照原件。` });
+    } else if ((ocr.candidates_total ?? 0) === 0 && (ocr.recognized_count ?? 0) === 0) {
+      push({ key: 'proof_ocr', label: '扫描证明 OCR', state: '缺条件', tone: 'warning', reason: '未检出可识别扫描证明图，无法自动核验扫描件，需人工确认原件是否齐全。' });
+    }
+    if ((ocr.skipped_technical_diagrams ?? 0) > 0) {
+      push({ key: 'proof_ocr_diagrams', label: '技术示意图 OCR', state: '已跳过', tone: 'info', reason: `已跳过 ${ocr.skipped_technical_diagrams} 张技术示意图（不参与证明核验）；如涉及证明内容需人工核对原件。` });
+    }
+    coveredCheckIds.add('proof_qual_and_credit');
+    coveredCheckIds.add('proof_personnel_consistency');
+    coveredCheckIds.add('proof_performance_suitability');
+  }
+  const lm = activeProof.value?.llm_audit;
+  const lmStatus = String(lm?.status || '').toLowerCase();
+  coveredCheckIds.add('ai_body_semantics');
+  if (!lm) {
+    push({ key: 'body_semantics', label: '正文内容与条款核验', state: '缺条件', tone: 'warning', reason: '未返回智能深度核验结果；正文内容与条款未自动核验，需人工对照招标原文。' });
+  } else if (lmStatus === 'offline' || lmStatus === 'unreachable') {
+    push({ key: 'body_semantics', label: '正文内容与条款核验', state: '离线', tone: 'warning', reason: '智能深度核验服务离线或不可达；正文内容与条款未自动核验，需人工对照招标原文。' });
+  } else if (!lm.enabled) {
+    push({ key: 'body_semantics', label: '正文内容与条款核验', state: '已跳过', tone: 'info', reason: '本次未启用智能深度核验；正文内容与条款未自动核验，需人工对照招标原文。' });
+  } else {
+    const body = lm.modules?.body_semantics;
+    const bodyStatus = String(body?.status || '').toLowerCase();
+    const bodyErr = body?.error || body?.error_code || '';
+    const bodyDone = ['ok', 'done', 'completed', 'success', 'passed'].includes(bodyStatus);
+    if (!bodyDone) {
+      let state = '待核对';
+      let tone: 'warning' | 'info' = 'info';
+      if (!body) {
+        if (lmStatus === 'offline' || lmStatus === 'unreachable') state = '离线';
+        else if (lmStatus === 'skipped' || lmStatus === 'disabled') state = '已跳过';
+        else if (lmStatus === 'failed') state = '失败';
+        else state = '缺条件';
+        tone = state === '已跳过' ? 'info' : 'warning';
+      } else if (bodyStatus === 'offline' || bodyStatus === 'unreachable') {
+        state = '离线';
+        tone = 'warning';
+      } else if (bodyStatus === 'skipped' || bodyStatus === 'disabled' || bodyStatus === 'pending' || bodyStatus === 'not_run') {
+        state = bodyStatus === 'pending' || bodyStatus === 'not_run' ? '缺条件' : '已跳过';
+        tone = state === '已跳过' ? 'info' : 'warning';
+      } else if (bodyStatus === 'failed' || bodyStatus === 'error' || bodyStatus === 'timeout') {
+        state = '失败';
+        tone = 'warning';
+      } else {
+        const cls = classifyUnverifiedText(`${bodyStatus} ${bodyErr} ${String(lm.status || '')}`);
+        state = cls.state;
+        tone = cls.tone;
+      }
+      const reasonPrefix = !body
+        ? '未返回正文内容与条款核验结果'
+        : state === '离线'
+          ? '正文内容与条款核验离线未执行'
+          : state === '已跳过'
+            ? '正文内容与条款核验已跳过'
+            : state === '失败'
+              ? '正文内容与条款核验失败'
+              : '正文内容与条款核验未完成';
+      push({ key: 'body_semantics', label: '正文内容与条款核验', state, tone, reason: `${reasonPrefix}${bodyErr ? `：${bodyErr}` : ''}；未覆盖内容需人工对照招标原文。` });
+    }
+  }
+  for (const chk of rep.checks || []) {
+    if (coveredCheckIds.has(chk.check_id) || !checkSummaryNeedsManual(chk.summary)) continue;
+    const cls = classifyUnverifiedText(chk.summary || '');
+    push({ key: `check_${chk.check_id}`, label: chk.label, state: cls.state, tone: cls.tone, reason: chk.summary });
+  }
+  return items;
+});
+
+const verdictHeroMeta = computed(() => {
+  const a = activeAudit.value;
+  if (!a) return null;
+  const unverifiedCount = unverifiedItems.value.length;
+  if (a.overall_status === 'fail') {
+    return {
+      tone: 'danger',
+      badge: '发现红线阻断',
+      headline: `共检出 ${a.blocker_count} 项废标红线，建议修正后上传修订版复审`,
+      sub: '红线项涉及待办残留、报价/限价冲突、过期证照、陈旧信誉截图或业绩硬门槛不符，请优先核对修正；本报告仅作人工辅助，请对照原件逐项确认。',
+    };
+  }
+  if (a.overall_status === 'warning') {
+    return {
+      tone: 'warning',
+      badge: '无红线 · 存在预警',
+      headline: `未检出红线阻断，另有 ${a.warning_count} 项风险预警需经办人复核`,
+      sub: `请逐项核对原件和预警${unverifiedCount ? `及 ${unverifiedCount} 项未核实原因` : ''}；本报告仅作人工辅助，最终以人工对照原件确认为准。`,
+    };
+  }
+  if (unverifiedCount > 0) {
+    return {
+      tone: 'warning',
+      badge: `未发现自动异常 · ${unverifiedCount} 项待人工核实`,
+      headline: `未检出废标红线与风险预警，但有 ${unverifiedCount} 项未自动核实`,
+      sub: '请查看下方未核实原因，对照原件逐项确认。',
+    };
+  }
+  return {
+    tone: 'info',
+    badge: '未发现自动异常（待人工复核）',
+    headline: '本次已检查范围内暂未发现风险',
+    sub: '自动检查仅作辅助，仍需人工对照原件及招标文件逐项核对确认。',
+  };
+});
+
+function statusLabel(st?: string | null): string {
+  if (st === 'pass') return '未发现异常（待人工）';
+  if (st === 'warning') return '存在预警';
+  if (st === 'fail') return '红线阻断';
+  return '待核';
+}
+
+function statusClass(st?: string | null): string {
+  if (st === 'pass') return 'badge-info';
+  if (st === 'warning') return 'badge-warning';
+  if (st === 'fail') return 'badge-danger';
+  return 'badge-muted';
+}
+
+function verdictLabel(v: string): string {
+  if (v === 'preliminary_pass') return '初筛符合（待核）';
+  if (v === 'likely_unqualified') return '疑似不满足';
+  return '存疑待人工复核';
+}
+
+function verdictClass(v: string): string {
+  if (v === 'preliminary_pass') return 'badge-info';
+  if (v === 'likely_unqualified') return 'badge-danger';
+  return 'badge-warning';
+}
+
+function sourceModeLabel(m: string): string {
+  if (m === 'table_and_ocr') return '业绩表 + 扫描原件';
+  if (m === 'ocr_only') return '扫描原件';
+  return '仅业绩汇总表';
+}
+
+function fileExtBadge(name: string): string {
+  const n = name.toLowerCase();
+  if (n.endsWith('.pdf')) return 'PDF';
+  if (n.endsWith('.xlsx')) return 'XLSX';
+  if (n.endsWith('.txt')) return 'TXT';
+  return 'DOCX';
+}
+
+function isAcceptedDoc(file: File): boolean {
+  const n = file.name.toLowerCase();
+  return n.endsWith('.docx') || n.endsWith('.pdf');
+}
+
+function isAcceptedTenderFile(file: File): boolean {
+  const n = file.name.toLowerCase();
+  return n.endsWith('.pdf') || n.endsWith('.docx') || n.endsWith('.xlsx') || n.endsWith('.txt');
+}
+
+function _tenderMainScore(name: string): number {
+  const n = name.toLowerCase();
+  if (n.endsWith('.xlsx') || n.endsWith('.txt')) return 0;
+  let score = n.endsWith('.pdf') || n.endsWith('.docx') ? 10 : 0;
+  if (/招标文件|竞争性磋商|询比|谈判文件|采购文件/.test(name)) score += 20;
+  if (/附件|清单|图纸|报价表|答疑|补遗|澄清/.test(name)) score -= 8;
+  return score;
+}
+
+function assignBidFile(f: File | null | undefined) {
+  if (!f) return;
+  if (!isAcceptedDoc(f)) {
+    toast.warning('标书仅支持 .docx 或 .pdf 格式');
+    return;
+  }
+  bidFile.value = f;
+}
+
+function appendTenderFiles(incomingList: FileList | File[] | null | undefined) {
+  if (!incomingList || incomingList.length === 0) return;
+  const accepted: File[] = [];
+  const rejected: string[] = [];
+  for (const f of Array.from(incomingList)) {
+    if (!isAcceptedTenderFile(f)) {
+      rejected.push(f.name);
+      continue;
+    }
+    accepted.push(f);
+  }
+  if (rejected.length) {
+    toast.warning(
+      '部分招标附件格式暂不支持',
+      `已跳过：${rejected.slice(0, 3).join('、')}（支持 .pdf / .docx / .xlsx / .txt；旧版 .doc/.xls 请另存为新格式）`,
+    );
+  }
+  if (!accepted.length) return;
+  const seenKeys = new Set(tenderFiles.value.map((f) => `${f.name}::${f.size}`));
+  let duplicateNameSizeCount = 0;
+  for (const f of accepted) {
+    const key = `${f.name}::${f.size}`;
+    if (seenKeys.has(key)) duplicateNameSizeCount += 1;
+    else seenKeys.add(key);
+  }
+  if (duplicateNameSizeCount > 0) {
+    toast.info(
+      '检测到同名同大小附件',
+      `同名同大小文件 ${duplicateNameSizeCount} 份已全部保留，请人工核对内容是否重复`,
+    );
+  }
+  const remaining = Math.max(0, 15 - tenderFiles.value.length);
+  const toAdd = accepted.slice(0, remaining);
+  const excluded = accepted.slice(remaining);
+  if (excluded.length) {
+    const listed = excluded
+      .slice(0, 10)
+      .map((f) => `《${f.name}》`)
+      .join('、');
+    const more = excluded.length > 10 ? ` 等共 ${excluded.length} 份` : '';
+    toast.warning(
+      '单次最多上传 15 份招标文件及附件',
+      `已排除超出上限的 ${excluded.length} 份：${listed}${more}`,
+    );
+  }
+  if (!toAdd.length) return;
+  releaseLinkedUnpack();
+  const hadFiles = tenderFiles.value.length > 0;
+  const merged = [...tenderFiles.value, ...toAdd];
+  // On first multi-file batch, promote the most likely main tender file to index 0
+  if (!hadFiles && merged.length > 1) {
+    let bestIdx = 0;
+    let bestScore = _tenderMainScore(merged[0].name);
+    for (let i = 1; i < merged.length; i += 1) {
+      const sc = _tenderMainScore(merged[i].name);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx > 0) {
+      const [main] = merged.splice(bestIdx, 1);
+      merged.unshift(main);
+    }
+  }
+  tenderFiles.value = merged;
+}
+
+function onBidFilePick(e: Event) {
+  const input = e.target as HTMLInputElement;
+  assignBidFile(input.files?.[0]);
+  input.value = '';
+}
+
+function onTenderFilePick(e: Event) {
+  const input = e.target as HTMLInputElement;
+  appendTenderFiles(input.files);
+  input.value = '';
+}
+
+function onDropBid(e: DragEvent) {
+  bidDragOver.value = false;
+  assignBidFile(e.dataTransfer?.files?.[0]);
+}
+
+function onDropTender(e: DragEvent) {
+  tenderDragOver.value = false;
+  appendTenderFiles(e.dataTransfer?.files);
+}
+
+function onRevTenderFilesChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const picked = Array.from(input.files || []);
+  const selected = picked.slice(0, 15);
+  const excluded = picked.slice(15);
+  const seenKeys = new Set<string>();
+  let duplicateNameSizeCount = 0;
+  for (const f of selected) {
+    const key = `${f.name}::${f.size}`;
+    if (seenKeys.has(key)) duplicateNameSizeCount += 1;
+    else seenKeys.add(key);
+  }
+  if (duplicateNameSizeCount > 0) {
+    toast.info(
+      '检测到同名同大小附件',
+      `同名同大小文件 ${duplicateNameSizeCount} 份已全部保留，请人工核对内容是否重复`,
+    );
+  }
+  if (excluded.length) {
+    const listed = excluded
+      .slice(0, 10)
+      .map((f) => `《${f.name}》`)
+      .join('、');
+    const more = excluded.length > 10 ? ` 等共 ${excluded.length} 份` : '';
+    toast.warning(
+      '单次最多上传 15 份招标文件及附件',
+      `已排除超出上限的 ${excluded.length} 份：${listed}${more}`,
+    );
+  }
+  revTenderFiles.value = selected;
+  input.value = '';
+}
+
+function clearBidFile() {
+  bidFile.value = null;
+}
+
+function removeTenderFile(index: number) {
+  tenderFiles.value = tenderFiles.value.filter((_, idx) => idx !== index);
+}
+
+function setMainTenderFile(index: number) {
+  if (index <= 0 || index >= tenderFiles.value.length) return;
+  const next = [...tenderFiles.value];
+  const [picked] = next.splice(index, 1);
+  next.unshift(picked);
+  tenderFiles.value = next;
+}
+
+function markLinkedFieldManual(field: LinkedUnpackField) {
+  linkedUnpackManual.value[field] = true;
+  linkedUnpackAuto.value[field] = null;
+}
+
+function onBidDeadlineChange(v: unknown) {
+  markLinkedFieldManual('bidDeadline');
+  formBidDeadline.value = typeof v === 'string' ? v : '';
+}
+
+function clearLinkedUnpackAutoFields() {
+  const auto = linkedUnpackAuto.value;
+  if (auto.title !== null && !linkedUnpackManual.value.title && formTitle.value === auto.title) {
+    formTitle.value = '';
+  }
+  if (
+    auto.ceilingWan !== null &&
+    !linkedUnpackManual.value.ceilingWan &&
+    formCeilingWan.value === auto.ceilingWan
+  ) {
+    formCeilingWan.value = '';
+  }
+  if (
+    auto.bidDeadline !== null &&
+    !linkedUnpackManual.value.bidDeadline &&
+    formBidDeadline.value === auto.bidDeadline
+  ) {
+    formBidDeadline.value = '';
+  }
+  linkedUnpackAuto.value = { title: null, ceilingWan: null, bidDeadline: null };
+}
+
+function releaseLinkedUnpack() {
+  linkedUnpackReqSeq += 1;
+  clearLinkedUnpackAutoFields();
+  linkedUnpack.value = null;
+  if (route.query.fromUnpack) {
+    const query = { ...route.query };
+    delete query.fromUnpack;
+    void router.replace({ query });
+  }
+}
+
+function resetAuditUploadForm() {
+  releaseLinkedUnpack();
+  linkedUnpackManual.value = { title: false, ceilingWan: false, bidDeadline: false };
+  bidFile.value = null;
+  tenderFiles.value = [];
+  formTitle.value = '';
+  formCompanyHint.value = '';
+  formCeilingWan.value = '';
+  formBidDeadline.value = '';
+  formNotes.value = '';
+}
+
+function clearAllTenderFiles() {
+  tenderFiles.value = [];
+  releaseLinkedUnpack();
+}
+
+async function loadLinkedUnpack(unpackId: string) {
+  const seq = ++linkedUnpackReqSeq;
+  clearLinkedUnpackAutoFields();
+  linkedUnpack.value = null;
+  try {
+    const rec = await api.getTenderUnpack(unpackId);
+    if (seq !== linkedUnpackReqSeq || tenderFiles.value.length) return;
+    linkedUnpack.value = rec;
+    if (!linkedUnpackManual.value.title && !formTitle.value.trim()) {
+      const title = rec.project_name || rec.title || '';
+      if (title) {
+        formTitle.value = title;
+        linkedUnpackAuto.value.title = title;
+      }
+    }
+    if (!linkedUnpackManual.value.ceilingWan && !formCeilingWan.value.trim() && rec.ceiling_wan != null) {
+      const ceiling = String(rec.ceiling_wan);
+      if (ceiling) {
+        formCeilingWan.value = ceiling;
+        linkedUnpackAuto.value.ceilingWan = ceiling;
+      }
+    }
+    if (!linkedUnpackManual.value.bidDeadline && !formBidDeadline.value.trim() && rec.bid_deadline_date) {
+      formBidDeadline.value = rec.bid_deadline_date;
+      linkedUnpackAuto.value.bidDeadline = rec.bid_deadline_date;
+    }
+  } catch {
+    if (seq === linkedUnpackReqSeq) {
+      linkedUnpack.value = null;
+      clearLinkedUnpackAutoFields();
+    }
+  }
+}
+
+async function openHarvestModal() {
+  if (!activeCase.value || !activeAudit.value || harvestLoading.value) return;
+  showHarvestModal.value = true;
+  harvestLoading.value = true;
+  harvestPreview.value = null;
+  harvestSelected.value = {};
+  harvestCommitErrors.value = [];
+  try {
+    const prev = await api.getAuditHarvestPreview(activeCase.value.case.case_id, activeAudit.value.audit_id);
+    harvestPreview.value = prev;
+    const sel: Record<string, boolean> = {};
+    for (const it of prev.items) {
+      if (
+        it.recommended &&
+        !it.already_in_library &&
+        !it.duplicate_in_batch &&
+        !it.same_logical_in_library
+      ) {
+        sel[it.harvest_id] = true;
+      }
+    }
+    harvestSelected.value = sel;
+  } catch (err) {
+    toast.error('解析可沉淀原件失败', err instanceof ApiError ? err.message : '请稍后重试');
+    showHarvestModal.value = false;
+  } finally {
+    harvestLoading.value = false;
+  }
+}
+
+async function submitHarvest() {
+  if (!activeCase.value || !activeAudit.value || !harvestPreview.value || harvestSubmitting.value) return;
+  const ids = Object.entries(harvestSelected.value)
+    .filter(([, v]) => v)
+    .map(([k]) => k);
+  if (!ids.length) {
+    toast.warning('请至少勾选 1 项待沉淀资料');
+    return;
+  }
+  harvestSubmitting.value = true;
+  harvestCommitErrors.value = [];
+  try {
+    const res = await api.commitAuditHarvest(activeCase.value.case.case_id, activeAudit.value.audit_id, ids);
+    void loadCases();
+    if (res.error_count > 0 && res.created_count === 0) {
+      harvestCommitErrors.value = res.errors || [];
+      toast.error('沉淀入库失败', `共 ${res.error_count} 项未能写入公司档案库，请查看下方原因`);
+    } else if (res.error_count > 0 && res.created_count > 0) {
+      harvestCommitErrors.value = res.errors || [];
+      const doneIds = new Set<string>([
+        ...(res.created || []).map((c) => c.harvest_id),
+        ...(res.dedup_skipped || []).map((d) => d.harvest_id),
+      ]);
+      if (harvestPreview.value) {
+        for (const it of harvestPreview.value.items) {
+          if (doneIds.has(it.harvest_id)) {
+            it.already_in_library = true;
+            harvestSelected.value[it.harvest_id] = false;
+          }
+        }
+      }
+      toast.warning(`部分沉淀完成（成功 ${res.created_count} 项，失败 ${res.error_count} 项）`, '失败项原因见弹窗内提示');
+    } else if (res.error_count === 0 && res.created_count > 0) {
+      toast.success(
+        `已沉淀 ${res.created_count} 项至公司档案库（待核对）`,
+        res.dedup_skipped_count > 0
+          ? `另自动跳过 ${res.dedup_skipped_count} 项已有重复原件；请到「公司档案」复核后启用`
+          : '请到「公司档案」核对无误后一键启用',
+      );
+      showHarvestModal.value = false;
+    } else {
+      toast.info(
+        '所选原件均已在公司档案库中',
+        res.dedup_skipped_count > 0 ? `已自动跳过 ${res.dedup_skipped_count} 项重复原件` : '本次未新增资料',
+      );
+      showHarvestModal.value = false;
+    }
+  } catch (err) {
+    toast.error('沉淀入库失败', err instanceof ApiError ? err.message : '请稍后重试');
+  } finally {
+    harvestSubmitting.value = false;
+  }
+}
+
+const harvestSelectedCount = computed(() => Object.values(harvestSelected.value).filter(Boolean).length);
+
+function startNewAudit() {
+  mode.value = 'new';
+  activeCase.value = null;
+  resetAuditUploadForm();
+  if (route.params.caseId) {
+    void router.replace('/audit');
+  }
+}
+
+async function loadCases() {
+  loadingList.value = true;
+  try {
+    const res = await api.listStandaloneAuditCases();
+    cases.value = res.items || [];
+    const keepSelected: Record<string, boolean> = {};
+    for (const c of cases.value) {
+      if (selectedCaseIds.value[c.case_id] && !isCaseBatchDisabled(c)) {
+        keepSelected[c.case_id] = true;
+      }
+    }
+    selectedCaseIds.value = keepSelected;
+  } catch (err) {
+    toast.error('加载审标历史失败', err instanceof ApiError ? err.message : '请稍后重试');
+  } finally {
+    loadingList.value = false;
+  }
+}
+
+async function loadCapabilities() {
+  try {
+    caps.value = await api.getStandaloneAuditCapabilities();
+  } catch {
+    caps.value = null;
+  }
+}
+
+function refreshAll() {
+  void Promise.all([loadCapabilities(), loadCases()]);
+}
+
+async function openCase(caseId: string, auditId?: string) {
+  mode.value = 'detail';
+  loadingDetail.value = true;
+  selectedCheckId.value = 'all';
+  severityFilter.value = 'all';
+  showPassedChecks.value = false;
+  try {
+    const detail = await api.getStandaloneAuditCase(caseId, auditId);
+    activeCase.value = detail;
+    if (route.params.caseId !== caseId) {
+      void router.replace(`/audit/${caseId}`);
+    }
+  } catch (err) {
+    toast.error('加载审标详情失败', err instanceof ApiError ? err.message : '记录不存在或无权限');
+    mode.value = 'new';
+  } finally {
+    loadingDetail.value = false;
+  }
+}
+
+async function openTaskReport(task: StandaloneAuditTask) {
+  if (!task.case_id) return;
+  const caseId = task.case_id;
+  const progressId = task.progress_id;
+  await openCase(caseId, task.audit_id || undefined);
+  if (mode.value === 'detail' && activeCase.value?.case.case_id === caseId) {
+    await dismissTask(progressId);
+  }
+}
+
+function closeTaskCard(task: StandaloneAuditTask) {
+  void dismissTask(task.progress_id);
+}
+
+async function submitNewAudit() {
+  if (!bidFile.value) {
+    toast.warning('请先选择或拖入需要审核的成品标书（.docx 或 .pdf）');
+    return;
+  }
+  const file = bidFile.value;
+  const tenderSnapshot = [...tenderFiles.value];
+  const runWps = bidIsPdf.value ? false : formRunWps.value;
+  const runProofOcr = formRunProofOcr.value;
+  // 速拆条件由服务端按关联记录读取。只有手工值才可覆盖该记录。
+  const auto = linkedUnpackAuto.value;
+  submitting.value = true;
+  try {
+    await startCreateAudit({
+      bidFile: file,
+      tenderFiles: tenderSnapshot,
+      fromUnpackId: !tenderSnapshot.length ? linkedUnpack.value?.unpack_id : undefined,
+      title: auto.title === null ? formTitle.value : undefined,
+      companyNameHint: formCompanyHint.value,
+      ceilingWan: auto.ceilingWan === null ? formCeilingWan.value : undefined,
+      bidDeadline: auto.bidDeadline === null ? formBidDeadline.value : undefined,
+      runWps,
+      runProofOcr,
+      notes: formNotes.value,
+    });
+    // 202 Accepted: unlock the form immediately and clear the uploaded draft.
+    // The background task keeps running and is tracked by the shared store.
+    resetAuditUploadForm();
+    toast.info('已提交后台审标', '切换页面或刷新浏览器不会中断，完成后将自动提醒');
+  } catch {
+    // Error toast is emitted by the shared store so it stays visible even after navigation.
+  } finally {
+    submitting.value = false;
+  }
+}
+
+function openRevisionModal() {
+  revBidFile.value = null;
+  revTenderFiles.value = [];
+  revRunWps.value = true;
+  revRunProofOcr.value = true;
+  revNotes.value = '';
+  showRevisionModal.value = true;
+}
+
+async function submitRevision() {
+  if (!activeCase.value || !revBidFile.value) {
+    toast.warning('请选择修订后的成品标书文件');
+    return;
+  }
+  const caseId = activeCase.value.case.case_id;
+  const caseTitle = activeCase.value.case.title;
+  const file = revBidFile.value;
+  const tenderSnapshot = [...revTenderFiles.value];
+  const runWps = file.name.toLowerCase().endsWith('.pdf') ? false : revRunWps.value;
+  const runProofOcr = revRunProofOcr.value;
+  const notes = revNotes.value;
+  revSubmitting.value = true;
+  try {
+    await startRevisionAudit(caseId, caseTitle, {
+      bidFile: file,
+      tenderFiles: tenderSnapshot,
+      runWps,
+      runProofOcr,
+      notes,
+    });
+    // 202 Accepted: close the modal immediately; the top task card takes over progress.
+    showRevisionModal.value = false;
+    revBidFile.value = null;
+    revTenderFiles.value = [];
+    revNotes.value = '';
+    toast.info('已提交后台复审', '可继续其他工作，完成后将自动提醒并刷新最新复审版本');
+  } catch {
+    // Error toast is emitted by the shared store.
+  } finally {
+    revSubmitting.value = false;
+  }
+}
+
+async function handleArchiveCase(item: StandaloneAuditCaseSummary) {
+  if (!window.confirm(`确定移除审标记录「${item.title}」吗？归档后不会再在列表中展示。`)) return;
+  try {
+    await api.deleteStandaloneAuditCase(item.case_id);
+    toast.success('已归档该审标记录');
+    if (activeCase.value?.case.case_id === item.case_id) {
+      startNewAudit();
+    }
+    await loadCases();
+  } catch (err) {
+    toast.error('操作失败', err instanceof ApiError ? err.message : '请稍后重试');
+  }
+}
+
+function pickCheckCard(checkId: string) {
+  selectedCheckId.value = selectedCheckId.value === checkId ? 'all' : checkId;
+  activeTab.value = 'checks';
+}
+
+watch(
+  () => route.params.caseId,
+  (val) => {
+    if (typeof val === 'string' && val && activeCase.value?.case.case_id !== val) {
+      void openCase(val);
+    } else if (!val && mode.value === 'detail') {
+      mode.value = 'new';
+      activeCase.value = null;
+    }
+  },
+);
+
+watch(
+  () => route.query.fromUnpack,
+  (val) => {
+    if (mode.value !== 'new') return;
+    const unpackId = typeof val === 'string' ? val.trim() : '';
+    if (unpackId) {
+      void loadLinkedUnpack(unpackId);
+    } else {
+      releaseLinkedUnpack();
+    }
+  },
+);
+
+watch(lastCompletedEvent, async (ev) => {
+  if (!ev) return;
+  void loadCases();
+  if (mode.value === 'detail' && activeCase.value) {
+    const currentCaseId = activeCase.value.case.case_id;
+    if (ev.mode === 'revision' && ev.caseId === currentCaseId) {
+      await openCase(currentCaseId, ev.auditId || undefined);
+    }
+  }
+});
+
+onMounted(async () => {
+  void syncActiveTasks();
+  await Promise.all([loadCapabilities(), loadCases()]);
+  const cid = route.params.caseId;
+  if (typeof cid === 'string' && cid) {
+    await openCase(cid);
+  } else if (typeof route.query.fromUnpack === 'string' && route.query.fromUnpack.trim()) {
+    await loadLinkedUnpack(route.query.fromUnpack.trim());
+  }
+});
+
+// NOTE: Deliberately no onUnmounted cleanup: background polling and clock
+// belong to the shared standaloneAuditTasks store and survive route changes.
+</script>
+
+<template>
+  <div class="stack-lg">
+    <!-- =====================================================================
+         MODE A: STANDALONE AUDIT WORKBENCH (CALM, LOW-NOISE UPLOAD + HISTORY)
+         ===================================================================== -->
+    <template v-if="mode === 'new'">
+      <header class="audit-clean-head">
+        <div>
+          <h1 class="page-title">成品标书审核</h1>
+          <p class="audit-clean-sub">
+            免建公司档案库，直接上传成品标书体检；自动排查废标红线、扫描证照与业绩合适性。
+          </p>
+        </div>
+
+        <div class="audit-clean-status">
+          <span
+            class="status-dot-pill"
+            :class="isOcrReady ? 'is-ok' : 'is-muted'"
+            :title="caps?.ocr_label || '识图状态'"
+          >
+            <i />
+            {{ ocrEnginePillLabel }}
+          </span>
+          <span
+            class="status-dot-pill"
+            :class="caps?.wps_configured ? 'is-ok' : 'is-muted'"
+            :title="caps?.wps_configured ? '自动更新目录页码并导出目录更新版 PDF 已就绪' : (caps?.wps_reason || '目录自动更新尚未就绪')"
+          >
+            <i />
+            {{ caps?.wps_configured ? '目录自动更新就绪' : '目录自动更新未就绪' }}
+          </span>
+        </div>
+      </header>
+
+      <!-- Clean Single Ivory Upload Card -->
+      <section class="card upload-card" aria-label="上传标书开始审核">
+        <form class="upload-card-inner" @submit.prevent="submitNewAudit">
+          <input
+            ref="bidInputRef"
+            type="file"
+            accept=".docx,.pdf"
+            style="display: none"
+            @change="onBidFilePick"
+          />
+          <input
+            ref="tenderInputRef"
+            type="file"
+            multiple
+            accept=".pdf,.docx,.xlsx,.txt"
+            style="display: none"
+            @change="onTenderFilePick"
+          />
+
+          <div class="wb-drop-grid">
+            <!-- 01 Bid File -->
+            <div
+              class="wb-dropzone is-primary"
+              :class="{ 'is-over': bidDragOver, 'has-file': Boolean(bidFile) }"
+              role="button"
+              tabindex="0"
+              @click="bidInputRef?.click()"
+              @keydown.enter.prevent="bidInputRef?.click()"
+              @dragover.prevent="bidDragOver = true"
+              @dragleave.prevent="bidDragOver = false"
+              @drop.prevent="onDropBid"
+            >
+              <div class="wb-drop-head">
+                <span class="wb-drop-label">01 · 成品 / 半成品标书</span>
+                <span class="badge badge-brand">必填</span>
+              </div>
+
+              <div v-if="!bidFile" class="wb-drop-center">
+                <div class="wb-medallion is-copper">
+                  <Icon name="upload" :size="20" />
+                </div>
+                <div class="wb-drop-title">拖入或点击上传标书文件</div>
+                <div class="wb-drop-desc">支持含扫描证照、合同业绩、信誉截图的 .docx / .pdf（≤ 1 GB）</div>
+              </div>
+
+              <div v-else class="wb-file-selected">
+                <span class="wb-file-ext mono">{{ fileExtBadge(bidFile.name) }}</span>
+                <div class="wb-file-meta">
+                  <div class="wb-file-name" :title="bidFile.name">{{ bidFile.name }}</div>
+                  <div class="wb-file-sub mono">{{ formatBytes(bidFile.size) }} · 点击可重新选择</div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm wb-file-clear"
+                  title="移除文件"
+                  @click.stop="clearBidFile"
+                >
+                  <Icon name="x" :size="14" />
+                </button>
+              </div>
+            </div>
+
+            <!-- 02 Tender Files (Multi-file: main + attachments/addenda) -->
+            <div
+              class="wb-dropzone"
+              :class="{ 'is-over': tenderDragOver, 'has-file': tenderFiles.length > 0 }"
+              role="button"
+              tabindex="0"
+              @click="tenderInputRef?.click()"
+              @keydown.enter.prevent="tenderInputRef?.click()"
+              @dragover.prevent="tenderDragOver = true"
+              @dragleave.prevent="tenderDragOver = false"
+              @drop.prevent="onDropTender"
+            >
+              <div class="wb-drop-head">
+                <span class="wb-drop-label">02 · 招标文件及附件（支持多选）</span>
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <span v-if="tenderFiles.length" class="badge badge-info mono">已选 {{ tenderFiles.length }} 份</span>
+                  <span v-else class="badge badge-info">推荐 · 可选</span>
+                  <button
+                    v-if="tenderFiles.length"
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    style="padding: 1px 6px; font-size: 11.5px"
+                    @click.stop="clearAllTenderFiles"
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="!tenderFiles.length && linkedUnpack" class="wb-tender-list" @click.stop>
+                <div class="wb-tender-item" style="background: #f0fdf4; border-color: #bbf7d0">
+                  <span class="wb-file-ext-sm mono is-main">已关联速拆</span>
+                  <span class="wb-tender-name" :title="linkedUnpack.project_name || linkedUnpack.title">
+                    {{ linkedUnpack.project_name || linkedUnpack.title }}
+                  </span>
+                  <span class="wb-tender-size mono">{{ linkedUnpack.tender_files.length }} 份招标</span>
+                  <button type="button" class="wb-tender-del" title="解除关联" @click="releaseLinkedUnpack">
+                    <Icon name="x" :size="12" />
+                  </button>
+                </div>
+                <div class="subtle" style="font-size: 11.5px; padding: 2px 4px">
+                  已自动复用该拆标记录的全部招标文件与门槛条件（免重复上传）；直接拖入左侧成品标书即可开审。
+                </div>
+              </div>
+
+              <div v-else-if="!tenderFiles.length" class="wb-drop-center">
+                <div class="wb-medallion is-stone">
+                  <Icon name="file" :size="20" />
+                </div>
+                <div class="wb-drop-title">拖入或点击上传招标主文件与附件</div>
+                <div class="wb-drop-desc">支持一次选多份（主件、补遗答疑、评分办法、工程量清单 .pdf/.docx/.xlsx）</div>
+              </div>
+
+              <div v-else class="wb-tender-list" @click.stop>
+                <div v-for="(tf, idx) in tenderFiles" :key="`${tf.name}-${tf.size}-${idx}`" class="wb-tender-item">
+                  <span class="wb-file-ext-sm mono" :class="{ 'is-main': idx === 0 }">
+                    {{ idx === 0 ? '主件' : '附件' }}
+                  </span>
+                  <span class="wb-tender-name" :title="tf.name">{{ tf.name }}</span>
+                  <span class="wb-tender-size mono">{{ formatBytes(tf.size) }}</span>
+                  <button
+                    v-if="idx > 0"
+                    type="button"
+                    class="wb-tender-act"
+                    title="设为主招标文件"
+                    @click="setMainTenderFile(idx)"
+                  >
+                    设主件
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tender-del"
+                    title="移除"
+                    @click="removeTenderFile(idx)"
+                  >
+                    <Icon name="x" :size="12" />
+                  </button>
+                </div>
+                <button type="button" class="wb-tender-add" @click="tenderInputRef?.click()">
+                  <Icon name="plus" :size="13" />
+                  <span>继续添加招标附件 / 补遗答疑</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Single-line Action Bar -->
+          <div class="wb-action-bar">
+            <div class="wb-inline-opts">
+              <Checkbox
+                v-model:checked="formRunProofOcr"
+                title="自动识别标书中的扫描证照、合同、发票、社保与信誉截图，未改动图片自动复用缓存"
+              >
+                <span>
+                  自动识别扫描证明图
+                  <em class="wb-opt-hint">{{ ocrEngineShortHint }}</em>
+                </span>
+              </Checkbox>
+
+              <Checkbox
+                :checked="bidIsPdf ? false : formRunWps"
+                :disabled="bidIsPdf"
+                title="仅对 Word (.docx) 生效，自动更新目录页码并导出交付版 PDF"
+                @update:checked="(v) => (formRunWps = Boolean(v))"
+              >
+                <span>
+                  自动更新目录页码并导出 PDF
+                  <em v-if="bidIsPdf" class="wb-opt-hint">（PDF 无需）</em>
+                </span>
+              </Checkbox>
+
+              <button type="button" class="wb-adv-trigger" @click="showAdvanced = !showAdvanced">
+                <span>{{ showAdvanced ? '收起参数' : '补充参数（限价 / 开标日 / 备注）' }}</span>
+                <Icon :name="showAdvanced ? 'arrow-up' : 'arrow-down'" :size="12" />
+              </button>
+            </div>
+
+            <button type="submit" class="btn btn-primary wb-submit-btn" :disabled="submitting || !bidFile">
+              <span v-if="submitting" class="spinner" />
+              <Icon v-else name="shield" :size="15" />
+              <span>{{ submitting ? '正在上传…' : '上传并开始审核' }}</span>
+            </button>
+          </div>
+
+          <!-- Compact Scope Hint Line -->
+          <div class="wb-scope-strip">
+            <Icon name="shield" :size="13" style="color: var(--brand); flex-shrink: 0" />
+            <span>
+              上传一次自动完成：基础废标红线排查 · 扫描证照/信誉/社保/劳动合同与业绩核验 · <strong>跨项目串标、商务矛盾与评分漏项核查</strong>（投标报价自动本地脱敏保护）
+            </span>
+          </div>
+
+          <!-- Optional Parameters Drawer (hidden by default) -->
+          <div v-if="showAdvanced" class="wb-adv-drawer">
+            <div class="field">
+              <label class="field-label">记录标题</label>
+              <input
+                v-model="formTitle"
+                class="input"
+                maxlength="200"
+                placeholder="留空自动识别"
+                @input="markLinkedFieldManual('title')"
+              />
+            </div>
+            <div class="field">
+              <label class="field-label">投标人名称</label>
+              <input v-model="formCompanyHint" class="input" maxlength="120" placeholder="可选，用于主体核验" />
+            </div>
+            <div class="field">
+              <label class="field-label">最高限价（万元）</label>
+              <input
+                v-model="formCeilingWan"
+                class="input mono"
+                placeholder="留空从招标识别"
+                @input="markLinkedFieldManual('ceilingWan')"
+              />
+            </div>
+            <div class="field">
+              <label class="field-label">开标截止日期</label>
+              <DatePicker
+                :value="formBidDeadline || undefined"
+                value-format="YYYY-MM-DD"
+                placeholder="选择日期"
+                style="width: 100%; height: 38px"
+                @update:value="onBidDeadlineChange"
+              />
+            </div>
+            <div class="field" style="grid-column: 1 / -1">
+              <label class="field-label">版本备注</label>
+              <input v-model="formNotes" class="input" maxlength="300" placeholder="例如：初稿自审 / 终版复核" />
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Persistent Background/Live Audit Tasks (survives route switch & refresh) -->
+      <section v-if="visibleTaskCards.length" class="audit-task-stack" aria-label="审标任务进度与结果">
+        <template v-for="card in visibleTaskCards" :key="card.task.progress_id">
+          <div v-if="card.isRunning" class="live-progress-panel" role="status" aria-live="polite">
+            <div class="live-progress-head">
+              <div class="live-progress-title">
+                <span class="spinner" />
+                <span class="task-title-text">{{ card.displayTitle }}</span>
+                <span class="task-mode-pill">{{ card.modeLabel }}</span>
+              </div>
+              <div class="live-progress-meta mono">
+                <span class="live-progress-pct">{{ card.task.percent ?? 0 }}%</span>
+                <span class="live-progress-sep">·</span>
+                <span>已用 {{ card.elapsedLabel }}</span>
+              </div>
+            </div>
+
+            <div class="task-sub-line">
+              <span v-if="card.task.bid_filename" class="mono task-file-name">{{ card.task.bid_filename }}</span>
+              <span class="task-persist-hint">后台持续执行中，切页或刷新不会中断</span>
+            </div>
+
+            <div class="live-progress-bar">
+              <div
+                class="live-progress-fill"
+                :style="{ width: `${Math.max(4, Math.min(100, card.task.percent ?? 4))}%` }"
+              />
+            </div>
+
+            <div v-if="card.task.label || card.task.detail" class="live-progress-detail">
+              <span v-if="card.task.label">{{ card.task.label }}</span>
+              <span v-if="card.task.detail" class="task-detail-sub">{{ card.task.detail }}</span>
+            </div>
+
+            <div
+              v-if="
+                card.task.phase === 'ocr' ||
+                Number(card.task.ocr_total ?? 0) > 0 ||
+                Number(card.task.ocr_done ?? 0) > 0
+              "
+              class="task-ocr-line mono"
+            >
+              <span>扫描图识别：{{ card.task.ocr_done ?? 0 }} / {{ card.task.ocr_total ?? 0 }} 页</span>
+              <span v-if="Number(card.task.ocr_cached ?? 0) > 0"> · 复用缓存 {{ card.task.ocr_cached }} 页</span>
+            </div>
+
+            <div v-if="card.task.steps && card.task.steps.length" class="live-step-grid">
+              <div
+                v-for="st in card.task.steps"
+                :key="st.key"
+                class="live-step-item"
+                :class="`is-${st.status}`"
+              >
+                <div class="live-step-top">
+                  <span class="live-step-dot">
+                    <Icon v-if="st.status === 'done'" name="check" :size="11" />
+                    <span v-else-if="st.status === 'running'" class="live-step-pulse" />
+                  </span>
+                  <span class="live-step-name">{{ st.label }}</span>
+                  <span class="live-step-badge">{{ progressStepBadge(st.status) }}</span>
+                </div>
+                <div v-if="st.detail" class="live-step-detail">{{ st.detail }}</div>
+              </div>
+            </div>
+
+            <div
+              v-if="
+                card.task.phase === 'llm' ||
+                card.llmModules.some((m) => m.status === 'running' || m.status === 'done')
+              "
+              class="live-llm-chips"
+            >
+              <span class="live-llm-label">深度核验进度：</span>
+              <span
+                v-for="m in card.llmModules"
+                :key="m.key"
+                class="live-llm-chip"
+                :class="`is-${m.status}`"
+                :title="m.detail || m.name"
+              >
+                <i />
+                <span>{{ m.name }}</span>
+                <em>{{ progressStepBadge(m.status) }}</em>
+              </span>
+            </div>
+          </div>
+
+          <div
+            v-else-if="card.isCompleted"
+            class="audit-task-result is-completed"
+            :class="{ 'is-fresh': card.isFresh }"
+          >
+            <div class="task-result-main">
+              <span class="task-result-icon is-completed">
+                <Icon name="check" :size="14" />
+              </span>
+              <div class="task-result-text">
+                <div class="task-result-title">
+                  <span class="task-title-text">{{ card.displayTitle }}</span>
+                  <span class="task-mode-pill">{{ card.modeLabel }}</span>
+                  <span v-if="card.task.version_no" class="badge badge-muted mono">v{{ card.task.version_no }}</span>
+                  <span
+                    v-if="card.task.overall_status"
+                    class="badge"
+                    :class="statusClass(card.task.overall_status)"
+                  >
+                    {{ statusLabel(card.task.overall_status) }}
+                  </span>
+                </div>
+                <div class="task-result-meta">
+                  <span>
+                    红线
+                    <strong :style="{ color: (card.task.blocker_count ?? 0) > 0 ? 'var(--danger)' : undefined }">
+                      {{ card.task.blocker_count ?? 0 }}
+                    </strong>
+                  </span>
+                  <span>预警 <strong>{{ card.task.warning_count ?? 0 }}</strong></span>
+                  <span class="mono">总耗时 {{ card.elapsedLabel }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="task-result-actions">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="!card.task.case_id"
+                @click="openTaskReport(card.task)"
+              >
+                立即查看报告
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm task-close-btn"
+                title="关闭此任务卡片"
+                aria-label="关闭"
+                @click="closeTaskCard(card.task)"
+              >
+                <Icon name="x" :size="14" />
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="audit-task-result is-failed">
+            <div class="task-result-main">
+              <span class="task-result-icon is-failed">
+                <Icon name="alert" :size="14" />
+              </span>
+              <div class="task-result-text">
+                <div class="task-result-title">
+                  <span class="task-title-text">{{ card.displayTitle }}</span>
+                  <span class="task-mode-pill">{{ card.modeLabel }}</span>
+                  <span class="badge badge-danger">审核失败</span>
+                </div>
+                <div class="task-result-error">{{ card.task.error || '后台审核中断，请稍后重试' }}</div>
+                <div class="task-result-meta">
+                  <span class="mono">耗时 {{ card.elapsedLabel }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="task-result-actions">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm task-close-btn"
+                title="关闭此任务卡片"
+                aria-label="关闭"
+                @click="closeTaskCard(card.task)"
+              >
+                <Icon name="x" :size="14" />
+              </button>
+            </div>
+          </div>
+        </template>
+      </section>
+
+      <!-- Full-Width Audit History Table Card -->
+      <section class="card" aria-label="审标历史记录">
+        <div class="card-header">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <h2 class="card-title">
+              <span>审标记录</span>
+              <span class="badge badge-muted mono">{{ cases.length }}</span>
+            </h2>
+            <div v-if="cases.length" class="chip-row">
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: statusFilter === 'all' }"
+                @click="statusFilter = 'all'"
+              >
+                全部
+              </button>
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: statusFilter === 'fail' }"
+                @click="statusFilter = 'fail'"
+              >
+                红线（{{ caseStatusCounts.fail }}）
+              </button>
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: statusFilter === 'warning' }"
+                @click="statusFilter = 'warning'"
+              >
+                预警（{{ caseStatusCounts.warning }}）
+              </button>
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: statusFilter === 'pass' }"
+                @click="statusFilter = 'pass'"
+              >
+                零发现（{{ caseStatusCounts.pass }}）
+              </button>
+            </div>
+          </div>
+
+          <div style="display: flex; align-items: center; gap: 8px">
+            <input
+              v-model="caseSearch"
+              type="search"
+              class="input"
+              style="width: 220px"
+              placeholder="搜索项目或文件名…"
+            />
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              :disabled="loadingList"
+              title="刷新列表"
+              @click="refreshAll"
+            >
+              <Icon name="refresh" :size="14" />
+            </button>
+          </div>
+        </div>
+
+        <div v-if="selectableFilteredCases.length || selectedCaseCount > 0" class="batch-harvest-bar">
+          <span class="subtle" style="font-size: 12.5px">
+            勾选多份审标记录，可将推荐证明原件批量沉淀至公司档案库（单次最多 20 份）
+          </span>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <button
+              v-if="selectedCaseCount > 0"
+              type="button"
+              class="btn btn-ghost btn-sm"
+              @click="clearSelectedCases"
+            >
+              清空选择
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="selectedCaseCount > 0 ? 'btn-primary' : 'btn-secondary'"
+              :disabled="selectedCaseCount === 0 || batchHarvestLoading"
+              @click="openBatchHarvestModal"
+            >
+              <Icon name="library" :size="14" />
+              <span>{{ selectedCaseCount > 0 ? `批量沉淀入库（已选 ${selectedCaseCount} 份）` : '批量沉淀入库' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="loadingList" class="card-body">
+          <div class="empty-inline">
+            <span class="spinner" />
+            <span>正在加载…</span>
+          </div>
+        </div>
+
+        <div v-else-if="!cases.length" class="card-body">
+          <div class="empty-calm">
+            <div class="empty-calm-title">暂无审标记录</div>
+            <div class="empty-calm-desc">
+              上传标书后自动留存历史版本；线下改稿可上传 v2 / v3 复审，未变动的扫描图将自动复用上次识别结果。
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="!filteredCases.length" class="card-body">
+          <div class="empty-inline">
+            <span>当前筛选条件下没有匹配的审标记录。</span>
+          </div>
+        </div>
+
+        <div v-else class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th style="width: 40px" @click.stop>
+                  <span title="全选当前筛选列表内可沉淀的记录">
+                    <Checkbox
+                      :checked="allSelectableSelected"
+                      :indeterminate="someSelectableSelected && !allSelectableSelected"
+                      :disabled="!selectableFilteredCases.length"
+                      aria-label="全选可沉淀的审标记录"
+                      @update:checked="(v) => toggleSelectAllCases(Boolean(v))"
+                    />
+                  </span>
+                </th>
+                <th style="width: 34%">审标案件与文件</th>
+                <th>版本</th>
+                <th>体检结论</th>
+                <th>业绩合适性初筛</th>
+                <th>最近更新</th>
+                <th style="text-align: right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="item in filteredCases"
+                :key="item.case_id"
+                class="clickable"
+                @click="openCase(item.case_id)"
+              >
+                <td style="width: 40px" @click.stop>
+                  <span
+                    :title="
+                      isCaseBatchDisabled(item)
+                        ? caseBatchDisabledTitle(item)
+                        : '勾选后可批量沉淀本标书的推荐证明原件'
+                    "
+                  >
+                    <Checkbox
+                      :checked="Boolean(selectedCaseIds[item.case_id])"
+                      :disabled="isCaseBatchDisabled(item)"
+                      @update:checked="(v) => toggleCaseSelection(item.case_id, Boolean(v))"
+                    />
+                  </span>
+                </td>
+                <td>
+                  <div class="case-row-title">
+                    <span>{{ item.title }}</span>
+                    <span v-if="item.has_tender" class="badge badge-info" style="font-size: 11px; padding: 1px 7px">
+                      {{ (item.tender_file_count || 1) > 1 ? `含 ${item.tender_file_count} 份招标` : '含招标对照' }}
+                    </span>
+                    <span
+                      v-if="item.harvest_status === 'full'"
+                      class="badge badge-success"
+                      style="font-size: 11px; padding: 1px 7px"
+                      :title="caseFullHarvestTitle(item)"
+                    >
+                      {{ item.harvested_via_same_source ? '同原件已入库' : '已入库' }}
+                      <template v-if="(item.harvested_material_count ?? 0) > 0">
+                        （{{ item.harvested_material_count }}项）
+                      </template>
+                    </span>
+                    <span
+                      v-else-if="item.harvest_status === 'partial'"
+                      class="badge badge-info"
+                      style="font-size: 11px; padding: 1px 7px"
+                      title="部分推荐原件已沉淀入公司档案库，可勾选继续补录或进入报告详情操作"
+                    >
+                      已入 {{ item.harvested_material_count ?? 0 }} 项
+                    </span>
+                    <span
+                      v-if="item.owner_username && item.owner_user_id !== user?.user_id"
+                      class="badge badge-muted"
+                      style="font-size: 11px; padding: 1px 7px"
+                    >
+                      {{ item.owner_username }}
+                    </span>
+                  </div>
+                  <div class="subtle mono" style="font-size: 12px; margin-top: 2px">
+                    {{ item.latest_audit?.original_filename || '—' }}
+                    <template v-if="item.tender_code"> · 编号 {{ item.tender_code }}</template>
+                  </div>
+                </td>
+                <td class="mono">
+                  <span class="badge badge-muted">v{{ item.version_count || 1 }}</span>
+                </td>
+                <td>
+                  <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                    <span class="badge" :class="statusClass(item.latest_audit?.overall_status)">
+                      {{ statusLabel(item.latest_audit?.overall_status) }}
+                    </span>
+                    <span v-if="item.latest_audit" class="subtle" style="font-size: 12px">
+                      红线 {{ item.latest_audit.blocker_count }} · 预警 {{ item.latest_audit.warning_count }}
+                    </span>
+                  </div>
+                </td>
+                <td>
+                  <template v-if="item.latest_audit && item.latest_audit.perf_total > 0">
+                    <span style="font-weight: 600">{{ item.latest_audit.perf_total }} 项</span>
+                    <span class="subtle" style="font-size: 12px; margin-left: 6px">
+                      初筛符合（待核） {{ item.latest_audit.perf_pass }} · 不符 {{ item.latest_audit.perf_unqualified }}
+                    </span>
+                  </template>
+                  <span v-else class="subtle" style="font-size: 12px">未检出业绩</span>
+                </td>
+                <td class="subtle mono" style="font-size: 12px; white-space: nowrap">
+                  {{ item.updated_at ? formatTime(item.updated_at) : '—' }}
+                </td>
+                <td style="text-align: right; white-space: nowrap" @click.stop>
+                  <button type="button" class="btn btn-secondary btn-sm" @click="openCase(item.case_id)">
+                    查看报告
+                  </button>
+                  <button
+                    v-if="item.owner_user_id === user?.user_id"
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    style="margin-left: 4px"
+                    title="归档移除"
+                    @click="handleArchiveCase(item)"
+                  >
+                    <Icon name="trash" :size="14" />
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </template>
+
+    <!-- =====================================================================
+         MODE B: AUDIT CASE DETAIL & MULTI-TAB EXECUTIVE REPORT
+         ===================================================================== -->
+    <template v-else>
+      <div v-if="loadingDetail && !activeCase" class="card">
+        <div class="card-body">
+          <div class="empty-inline">
+            <span class="spinner" />
+            <span>正在加载审标报告…</span>
+          </div>
+        </div>
+      </div>
+
+      <template v-else-if="activeCase && activeAudit">
+        <!-- Detail Top Bar -->
+        <header class="page-header" style="margin-bottom: 0">
+          <div style="min-width: 0">
+            <div class="breadcrumb">
+              <a href="#" @click.prevent="startNewAudit">成品标书审核中心</a>
+              <span>/</span>
+              <span>{{ activeCase.case.title }}</span>
+            </div>
+            <h1 class="page-title" style="word-break: break-word">{{ activeCase.case.title }}</h1>
+            <p class="page-subtitle">
+              <span v-if="activeCase.case.tender_code" class="mono">编号 {{ activeCase.case.tender_code }} · </span>
+              <span v-if="activeCase.case.has_tender">
+                关联招标：{{ activeCase.case.tender_filename }}
+                <template v-if="(activeCase.case.tender_file_count || 1) > 1">
+                  等 {{ activeCase.case.tender_file_count }} 份文件
+                </template>
+              </span>
+              <span v-else>独立审标（未上传招标文件对照）</span>
+            </p>
+          </div>
+
+          <div class="header-actions">
+            <button type="button" class="btn btn-secondary btn-sm" @click="startNewAudit">
+              <Icon name="chevron-left" :size="14" />
+              <span>返回列表 / 新建</span>
+            </button>
+            <button
+              v-if="activeAudit"
+              type="button"
+              class="btn btn-soft btn-sm"
+              title="将本次核验通过的证照、业绩与人员原件自动去重沉淀到公司公共档案库"
+              @click="openHarvestModal"
+            >
+              <Icon name="library" :size="14" />
+              <span>沉淀入公司库</span>
+            </button>
+            <button v-if="isCaseOwner" type="button" class="btn btn-primary btn-sm" @click="openRevisionModal">
+              <Icon name="upload" :size="14" />
+              <span>上传修订版复审</span>
+            </button>
+            <a
+              class="btn btn-secondary btn-sm"
+              :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'source_file')"
+            >
+              <Icon name="download" :size="14" />
+              <span>原上传稿</span>
+            </a>
+            <a
+              v-if="activeAudit.has_refreshed_docx"
+              class="btn btn-secondary btn-sm"
+              :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'refreshed_docx')"
+            >
+              <Icon name="download" :size="14" />
+              <span>已更新目录 Word</span>
+            </a>
+            <a
+              v-if="activeAudit.has_refreshed_pdf"
+              class="btn btn-soft btn-sm"
+              :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'refreshed_pdf')"
+            >
+              <Icon name="download" :size="14" />
+              <span>目录更新版 PDF（待核对）</span>
+            </a>
+          </div>
+        </header>
+
+        <!-- Compact Background Audit Task Strip (revision review or any running task) -->
+        <section v-if="detailTaskCards.length" class="detail-task-stack" aria-label="后台审标任务进度">
+          <template v-for="card in detailTaskCards" :key="`detail-${card.task.progress_id}`">
+            <div v-if="card.isRunning" class="live-progress-panel is-compact detail-task-card" role="status" aria-live="polite">
+              <div class="live-progress-head">
+                <div class="live-progress-title">
+                  <span class="spinner" />
+                  <span class="task-title-text">{{ card.modeLabel }} · {{ card.displayTitle }}</span>
+                </div>
+                <div class="live-progress-meta mono">
+                  <span class="live-progress-pct">{{ card.task.percent ?? 0 }}%</span>
+                  <span class="live-progress-sep">·</span>
+                  <span>已用 {{ card.elapsedLabel }}</span>
+                </div>
+              </div>
+              <div class="live-progress-bar">
+                <div
+                  class="live-progress-fill"
+                  :style="{ width: `${Math.max(4, Math.min(100, card.task.percent ?? 4))}%` }"
+                />
+              </div>
+              <div class="task-compact-foot">
+                <span class="live-progress-detail">{{ card.task.label || '后台持续执行中…' }}</span>
+                <span class="task-persist-hint">切页或刷新不会中断</span>
+              </div>
+            </div>
+
+            <div v-else class="audit-task-result is-completed is-compact">
+              <div class="task-result-main">
+                <span class="task-result-icon is-completed">
+                  <Icon name="check" :size="13" />
+                </span>
+                <div class="task-result-text">
+                  <div class="task-result-title">
+                    <span class="task-title-text">{{ card.modeLabel }} · {{ card.displayTitle }}</span>
+                    <span v-if="card.task.version_no" class="badge badge-muted mono">v{{ card.task.version_no }}</span>
+                  </div>
+                  <div class="task-result-meta">
+                    <span>红线 {{ card.task.blocker_count ?? 0 }} · 预警 {{ card.task.warning_count ?? 0 }}</span>
+                    <span class="mono">总耗时 {{ card.elapsedLabel }}</span>
+                  </div>
+                </div>
+              </div>
+              <div class="task-result-actions">
+                <button type="button" class="btn btn-primary btn-sm" @click="openTaskReport(card.task)">
+                  切换查看新版本
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm task-close-btn"
+                  title="关闭"
+                  aria-label="关闭"
+                  @click="closeTaskCard(card.task)"
+                >
+                  <Icon name="x" :size="14" />
+                </button>
+              </div>
+            </div>
+          </template>
+        </section>
+
+        <!-- Compact Single-Row Executive Verdict Strip (Issues Above The Fold!) -->
+        <section v-if="verdictHeroMeta" class="report-summary-strip" :class="`tone-${verdictHeroMeta.tone}`">
+          <div class="report-summary-left">
+            <span class="report-verdict-badge" :class="`is-${verdictHeroMeta.tone}`">
+              <Icon :name="verdictHeroMeta.tone === 'success' ? 'check' : 'alert'" :size="14" />
+              <span v-if="activeAudit.blocker_count > 0">
+                {{ activeAudit.blocker_count }} 项红线阻断
+                <template v-if="activeAudit.warning_count > 0"> · {{ activeAudit.warning_count }} 项预警</template>
+              </span>
+              <span v-else-if="activeAudit.warning_count > 0">
+                0 红线 · {{ activeAudit.warning_count }} 项风险预警
+              </span>
+              <span v-else>{{ verdictHeroMeta.badge }}</span>
+            </span>
+
+            <div class="report-meta-chips mono">
+              <span>{{ activeAudit.page_count ? `${activeAudit.page_count} 页` : activeAudit.source_format.toUpperCase() }}</span>
+              <span>·</span>
+              <span>{{ activeProofOcrTitle }} {{ activeProof?.ocr?.recognized_count ?? 0 }} 页</span>
+              <template v-if="activeAudit.perf_total > 0">
+                <span>·</span>
+                <button type="button" class="report-meta-link" @click="activeTab = 'proofs'">
+                  {{ activeAudit.perf_total }} 项业绩
+                </button>
+              </template>
+              <template v-if="activeProofCostHint">
+                <span>·</span>
+                <span>{{ activeProofCostHint }}</span>
+              </template>
+            </div>
+          </div>
+
+          <div class="report-summary-right">
+            <div v-if="activeCase.versions.length > 1" class="report-ver-pills">
+              <button
+                v-for="ver in activeCase.versions"
+                :key="ver.audit_id"
+                type="button"
+                class="report-ver-btn"
+                :class="{ active: ver.audit_id === activeAudit.audit_id }"
+                @click="openCase(activeCase.case.case_id, ver.audit_id)"
+              >
+                <span class="mono">v{{ ver.version_no }}</span>
+                <span>{{ ver.blocker_count > 0 ? `${ver.blocker_count}红` : ver.warning_count > 0 ? `${ver.warning_count}醒` : '待核' }}</span>
+              </button>
+            </div>
+            <span v-else class="badge badge-muted mono">v{{ activeAudit.version_no }}</span>
+          </div>
+        </section>
+
+        <!-- W1 Editorial Underline Tabs (Clean 3-Tab Unified Report) -->
+        <nav class="tabs" style="margin-bottom: 0" aria-label="审标报告维度">
+          <button type="button" class="tab-btn" :class="{ active: activeTab === 'checks' }" @click="activeTab = 'checks'">
+            <span>待处理问题</span>
+            <span
+              class="badge"
+              :class="activeAudit.blocker_count > 0 ? 'badge-danger' : activeAudit.warning_count > 0 ? 'badge-warning' : 'badge-info'"
+              style="margin-left: 6px"
+            >
+              {{ activeReport?.findings?.length ?? 0 }}
+            </span>
+          </button>
+          <button type="button" class="tab-btn" :class="{ active: activeTab === 'proofs' }" @click="activeTab = 'proofs'">
+            <span>业绩与证明明细</span>
+            <span class="badge" :class="activeAudit.perf_unqualified > 0 ? 'badge-danger' : 'badge-info'" style="margin-left: 6px">
+              {{ activeAudit.perf_total }} 项
+            </span>
+          </button>
+          <button type="button" class="tab-btn" :class="{ active: activeTab === 'tender' }" @click="activeTab = 'tender'">
+            <span>招标对照条件</span>
+          </button>
+        </nav>
+        <div class="banner banner-info" style="margin-top: 10px">
+          <Icon name="shield" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+          <span>自动检查仅供参考。请逐项核对投标原件、招标要求和递交平台规则。</span>
+        </div>
+
+        <!-- TAB 1: Issue-First Actionable Checklist (Passed Checks Collapsed Below!) -->
+        <div v-if="activeTab === 'checks'" class="stack-md">
+          <div v-if="unverifiedItems.length" class="card">
+            <div class="card-header">
+              <h3 class="card-title">未自动核实项（{{ unverifiedItems.length }}）· 需人工对照原件</h3>
+            </div>
+            <div class="card-body stack-sm">
+              <div
+                v-for="u in unverifiedItems"
+                :key="u.key"
+                class="banner"
+                :class="u.tone === 'warning' ? 'banner-warning' : 'banner-info'"
+              >
+                <Icon name="alert" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+                <span>
+                  <span class="badge" :class="u.tone === 'warning' ? 'badge-warning' : 'badge-info'" style="margin-right: 6px">{{ u.state }}</span>
+                  <strong>{{ u.label }}：</strong>{{ u.reason }}
+                </span>
+              </div>
+              <div class="subtle" style="font-size: 12px">
+                以上为未完成核验或缺少条件的事项，请对照原件逐项确认。
+              </div>
+            </div>
+          </div>
+          <div v-if="llmDegradedNotice" class="banner banner-warning">
+            <Icon name="alert" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+            <span>{{ llmDegradedNotice }}</span>
+          </div>
+          <div v-if="activeProof?.reference_date_note" class="banner banner-info">
+            <Icon name="shield" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+            <span>{{ activeProof.reference_date_note }}</span>
+          </div>
+
+          <!-- Clean 1-Row Issue Filter Bar -->
+          <div class="issue-toolbar">
+            <div class="chip-row">
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: severityFilter === 'all' && selectedCheckId === 'all' }"
+                @click="severityFilter = 'all'; selectedCheckId = 'all'"
+              >
+                全部问题（{{ activeReport?.findings?.length ?? 0 }}）
+              </button>
+              <button
+                v-if="activeAudit.blocker_count > 0"
+                type="button"
+                class="chip"
+                :class="{ active: severityFilter === 'blocker' }"
+                @click="severityFilter = severityFilter === 'blocker' ? 'all' : 'blocker'"
+              >
+                红线阻断（{{ activeAudit.blocker_count }}）
+              </button>
+              <button
+                v-if="activeAudit.warning_count > 0"
+                type="button"
+                class="chip"
+                :class="{ active: severityFilter === 'warning' }"
+                @click="severityFilter = severityFilter === 'warning' ? 'all' : 'warning'"
+              >
+                风险预警（{{ activeAudit.warning_count }}）
+              </button>
+              <button
+                v-if="activeAudit.info_count > 0"
+                type="button"
+                class="chip"
+                :class="{ active: severityFilter === 'info' }"
+                @click="severityFilter = severityFilter === 'info' ? 'all' : 'info'"
+              >
+                辅助提示（{{ activeAudit.info_count }}）
+              </button>
+            </div>
+
+            <div v-if="issueChecks.length > 1" class="chip-row">
+              <button
+                v-for="chk in issueChecks"
+                :key="chk.check_id"
+                type="button"
+                class="chip is-cat"
+                :class="{ active: selectedCheckId === chk.check_id }"
+                @click="pickCheckCard(chk.check_id)"
+              >
+                {{ checkCategoryShort(chk.check_id) }}（{{ chk.blocker_count + chk.warning_count + chk.info_count }}）
+              </button>
+            </div>
+          </div>
+
+          <!-- Clean All-Clear State -->
+          <div v-if="!filteredFindings.length" class="card">
+            <div class="card-body">
+              <div class="empty-calm" style="padding: 24px 12px">
+                <div class="empty-calm-title" style="color: var(--warning)">
+                  <Icon name="alert" :size="18" style="vertical-align: -3px; margin-right: 6px" />
+                  {{ (activeReport?.findings?.length ?? 0) === 0 ? '未发现自动检出的废标红线或风险预警' : '当前筛选条件下无匹配发现' }}
+                </div>
+                <div class="empty-calm-desc">
+                  {{ (activeReport?.findings?.length ?? 0) === 0 ? '请查看检查范围和未核实项，并对照原件确认。' : '点击上方「全部问题」可查看全部体检结果；自动结果仅作辅助，仍需人工对照原件。' }}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 1: Blockers (Must Fix Before Submission) -->
+          <section v-if="blockerFindings.length" class="issue-group">
+            <div class="issue-group-head is-danger">
+              <span class="issue-group-dot" />
+              <h3>红线阻断 · 必须核改后再交标（{{ blockerFindings.length }}）</h3>
+            </div>
+            <div class="issue-list">
+              <article v-for="(f, idx) in blockerFindings" :key="'b-' + idx" class="issue-card is-blocker">
+                <div class="issue-card-top">
+                  <span class="issue-num mono">#{{ idx + 1 }}</span>
+                  <h4 class="issue-title">{{ cleanDisplayText(f.title) }}</h4>
+                  <span v-if="findingBasisLabel(f)" class="badge badge-muted" style="font-size: 11px; font-weight: 500">{{ findingBasisLabel(f) }}</span>
+                  <span v-if="f.tender_reference_unverified === true" class="badge badge-info" style="font-size: 11px; font-weight: 500">部分招标依据待原文复核</span>
+                  <span class="issue-cat-pill">{{ checkCategoryShort(f.check_id) }}</span>
+                  <span v-if="f.location" class="issue-loc mono">{{ cleanDisplayText(f.location) }}</span>
+                </div>
+                <p class="issue-detail">{{ findingDetailBody(f) }}</p>
+                <div v-if="findingCitationsText(f)" class="issue-citation">
+                  <span class="issue-citation-label">招标依据</span>
+                  <span>{{ findingCitationsText(f) }}</span>
+                </div>
+                <div v-if="cleanDisplayText(f.snippet)" class="issue-quote">
+                  <span class="issue-quote-label">原文摘录</span>
+                  <span>{{ cleanDisplayText(f.snippet) }}</span>
+                </div>
+                <div v-if="f.suggestion" class="issue-fix">
+                  <strong>建议处理：</strong>{{ cleanDisplayText(f.suggestion) }}
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Group 2: Warnings (Human Verification Recommended) -->
+          <section v-if="warningFindings.length" class="issue-group">
+            <div class="issue-group-head is-warning">
+              <span class="issue-group-dot" />
+              <h3>风险预警 · 建议人工核对（{{ warningFindings.length }}）</h3>
+            </div>
+            <div class="issue-list">
+              <article v-for="(f, idx) in warningFindings" :key="'w-' + idx" class="issue-card is-warning">
+                <div class="issue-card-top">
+                  <span class="issue-num mono">#{{ blockerFindings.length + idx + 1 }}</span>
+                  <h4 class="issue-title">{{ cleanDisplayText(f.title) }}</h4>
+                  <span v-if="findingBasisLabel(f)" class="badge badge-muted" style="font-size: 11px; font-weight: 500">{{ findingBasisLabel(f) }}</span>
+                  <span v-if="f.tender_reference_unverified === true" class="badge badge-info" style="font-size: 11px; font-weight: 500">部分招标依据待原文复核</span>
+                  <span class="issue-cat-pill">{{ checkCategoryShort(f.check_id) }}</span>
+                  <span v-if="f.location" class="issue-loc mono">{{ cleanDisplayText(f.location) }}</span>
+                </div>
+                <p class="issue-detail">{{ findingDetailBody(f) }}</p>
+                <div v-if="findingCitationsText(f)" class="issue-citation">
+                  <span class="issue-citation-label">招标依据</span>
+                  <span>{{ findingCitationsText(f) }}</span>
+                </div>
+                <div v-if="cleanDisplayText(f.snippet)" class="issue-quote">
+                  <span class="issue-quote-label">原文摘录</span>
+                  <span>{{ cleanDisplayText(f.snippet) }}</span>
+                </div>
+                <div v-if="f.suggestion" class="issue-fix">
+                  <strong>建议处理：</strong>{{ cleanDisplayText(f.suggestion) }}
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Group 3: Info Notes (if any) -->
+          <section v-if="infoFindings.length" class="issue-group">
+            <div class="issue-group-head is-info">
+              <span class="issue-group-dot" />
+              <h3>辅助提示（{{ infoFindings.length }}）</h3>
+            </div>
+            <div class="issue-list">
+              <article v-for="(f, idx) in infoFindings" :key="'i-' + idx" class="issue-card is-info">
+                <div class="issue-card-top">
+                  <h4 class="issue-title">{{ cleanDisplayText(f.title) }}</h4>
+                  <span v-if="findingBasisLabel(f)" class="badge badge-muted" style="font-size: 11px; font-weight: 500">{{ findingBasisLabel(f) }}</span>
+                  <span v-if="f.tender_reference_unverified === true" class="badge badge-info" style="font-size: 11px; font-weight: 500">部分招标依据待原文复核</span>
+                  <span class="issue-cat-pill">{{ checkCategoryShort(f.check_id) }}</span>
+                  <span v-if="f.location" class="issue-loc mono">{{ cleanDisplayText(f.location) }}</span>
+                </div>
+                <p class="issue-detail">{{ findingDetailBody(f) }}</p>
+                <div v-if="findingCitationsText(f)" class="issue-citation">
+                  <span class="issue-citation-label">招标依据</span>
+                  <span>{{ findingCitationsText(f) }}</span>
+                </div>
+                <div v-if="cleanDisplayText(f.snippet)" class="issue-quote">
+                  <span class="issue-quote-label">原文摘录</span>
+                  <span>{{ cleanDisplayText(f.snippet) }}</span>
+                </div>
+                <div v-if="f.suggestion" class="issue-fix">
+                  <strong>建议处理：</strong>{{ cleanDisplayText(f.suggestion) }}
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Historical Unverified Check Items (Never Present as Clean) -->
+          <section v-if="unverifiedPassedChecks.length" class="passed-accordion">
+            <div class="passed-accordion-body">
+              <div class="passed-accordion-left" style="margin-bottom: 8px">
+                <span class="badge badge-warning" style="font-size: 11px">未核实</span>
+                <strong>未核实项 {{ unverifiedPassedChecks.length }} 项 · 需人工对照原件</strong>
+              </div>
+              <div v-for="chk in unverifiedPassedChecks" :key="'unverified-' + chk.check_id" class="passed-row">
+                <span class="badge badge-warning" style="font-size: 11px">未核实</span>
+                <strong>{{ chk.label }}</strong>
+                <span class="subtle">{{ chk.summary }}（该项因跳过/离线/缺条件未自动核实，需人工对照原件）</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Collapsed Passed Checks Footer (Out of the way unless user wants to inspect) -->
+          <section v-if="cleanPassedChecks.length" class="passed-accordion">
+            <button
+              type="button"
+              class="passed-accordion-toggle"
+              @click="showPassedChecks = !showPassedChecks"
+            >
+              <div class="passed-accordion-left">
+                <span class="passed-check-icon"><Icon name="alert" :size="12" /></span>
+                <strong>未检出异常项 {{ cleanPassedChecks.length }} 项（待人工复核）</strong>
+                <span class="passed-preview">
+                  {{ cleanPassedChecks.map((c) => checkCategoryShort(c.check_id)).join(' · ') }}
+                </span>
+              </div>
+              <span class="passed-accordion-act">
+                {{ showPassedChecks ? '收起' : '展开查看' }}
+                <Icon :name="showPassedChecks ? 'arrow-up' : 'arrow-down'" :size="12" />
+              </span>
+            </button>
+
+            <div v-if="showPassedChecks" class="passed-accordion-body">
+              <div v-for="chk in cleanPassedChecks" :key="chk.check_id" class="passed-row">
+                <span class="badge badge-info" style="font-size: 11px">未检出异常</span>
+                <strong>{{ chk.label }}</strong>
+                <span class="subtle">{{ chk.summary }}（仅作辅助，仍需人工对照原件）</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB 2: Zero-Library Proof OCR & Performance Suitability -->
+        <div v-if="activeTab === 'proofs'" class="stack-md">
+          <div class="banner" :class="activeProof?.ocr?.status === 'completed' && !activeProof.ocr.failed_count && !activeProof.ocr.unreachable && activeProof.ocr.enabled ? 'banner-info' : 'banner-warning'">
+            <Icon name="shield" :size="16" style="margin-top: 2px; flex-shrink: 0" />
+            <span>
+              {{ ocrBannerNote || activeProof?.ocr?.message || '未获取扫描证明识别摘要' }}
+              <template v-if="activeProof?.ocr?.failed_count && !ocrBannerNote">
+                · {{ activeProof.ocr.failed_count }} 张识别失败，请核对原图
+                {{ activeProof.ocr.failed_locations?.join('、') }}
+              </template>
+              <template v-if="activeProof?.ocr?.skipped_technical_diagrams">
+                · 已跳过 {{ activeProof.ocr.skipped_technical_diagrams }} 张技术示意图（不参与证明核验）
+              </template>
+              · 识别结果仅作人工辅助，需对照原件核对。
+            </span>
+          </div>
+
+          <div v-if="activeCriteria?.performance_requirements?.has_requirement" class="card">
+            <div class="card-header">
+              <h3 class="card-title">招标文件业绩硬条件摘要（自动提取）</h3>
+            </div>
+            <div class="card-body">
+              <div class="criteria-pills">
+                <span class="crit-item">
+                  时间要求：<strong>{{ activeCriteria.performance_requirements.since_date ? `${activeCriteria.performance_requirements.since_date} 起` : (activeCriteria.performance_requirements.since_expr || '未明确') }}</strong>
+                </span>
+                <span class="crit-item">
+                  单笔金额门槛：<strong>{{ activeCriteria.performance_requirements.min_amount_wan ? `≥ ${activeCriteria.performance_requirements.min_amount_wan} 万元` : '未明确' }}</strong>
+                </span>
+                <span class="crit-item">
+                  数量要求：<strong>{{ activeCriteria.performance_requirements.min_count ? `≥ ${activeCriteria.performance_requirements.min_count} 项` : '未明确' }}</strong>
+                </span>
+                <span class="crit-item">
+                  要求支撑件：
+                  <strong>{{ activeCriteria.performance_requirements.required_proof_labels?.join(proofMatchMode === 'any' ? ' 或 ' : proofMatchMode === 'all' ? ' + ' : '、') || '未明确' }}</strong>
+                </span>
+                <span v-if="activeCriteria.performance_requirements.scope_keywords?.length" class="crit-item">
+                  领域关键词：<strong>{{ activeCriteria.performance_requirements.scope_keywords.join(' / ') }}</strong>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">业绩合适性逐份核验（共 {{ activeProof?.performance?.counts.total ?? 0 }} 项）</h3>
+                <div class="subtle" style="font-size: 12px; margin-top: 2px">
+                  已结合合同/验收/发票扫描件与招标要求自动归组并评估专业相关性（供人工最终确认）
+                </div>
+              </div>
+            </div>
+            <div v-if="!(activeProof?.performance?.items?.length)" class="card-body">
+              <div class="empty-inline">未在标书中识别到业绩汇总表或业绩扫描证明图。</div>
+            </div>
+            <div v-else class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th style="width: 28%">业绩名称与甲方</th>
+                    <th>金额（万元）</th>
+                    <th>日期</th>
+                    <th>已检出支撑件</th>
+                    <th>核验结论与原因</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="p in activeProof.performance.items" :key="p.item_id">
+                    <td>
+                      <div style="font-weight: 600; color: var(--ink-primary)">{{ p.title }}</div>
+                      <div v-if="p.client" class="subtle" style="font-size: 12px">甲方：{{ p.client }}</div>
+                      <div class="subtle mono" style="font-size: 11px; margin-top: 2px">
+                        {{ sourceModeLabel(p.source_mode) }} · {{ p.locations.slice(0, 2).map(cleanDisplayText).join(' / ') }}
+                      </div>
+                    </td>
+                    <td class="mono">
+                      <div v-if="p.effective_amount_wan !== null">
+                        <strong style="color: var(--ink-primary)">{{ p.effective_amount_wan.toFixed(2) }} 万</strong>
+                      </div>
+                      <div v-else-if="p.amount_evidence === 'ocr_conflict'" style="color: var(--warning)">读数待核</div>
+                      <div v-else class="subtle">未识别</div>
+                      <div v-if="p.claimed_amount_wan !== null && p.ocr_amount_wan !== null" class="subtle" style="font-size: 11px">
+                        表 {{ p.claimed_amount_wan.toFixed(2) }} / 图 {{ p.ocr_amount_wan.toFixed(2) }}
+                      </div>
+                    </td>
+                    <td class="mono">
+                      <span :style="{ color: p.date_status === 'fail' ? 'var(--danger)' : undefined }">
+                        {{ p.effective_date || '未识别' }}
+                      </span>
+                    </td>
+                    <td>
+                      <div style="display: flex; flex-wrap: wrap; gap: 4px">
+                        <span v-for="lbl in p.proof_labels" :key="lbl" class="badge badge-success" style="font-size: 11px">{{ lbl }}</span>
+                        <span v-if="p.missing_proof_labels.length" class="badge badge-warning" style="font-size: 11px">
+                          未检出 {{ p.missing_proof_labels.join(proofMatchMode === 'any' ? ' 或 ' : '、') }}
+                        </span>
+                        <span v-if="!p.proof_labels.length && !p.missing_proof_labels.length" class="subtle" style="font-size: 12px">无扫描件</span>
+                      </div>
+                    </td>
+                    <td>
+                      <div style="margin-bottom: 4px">
+                        <span class="badge" :class="verdictClass(p.verdict)">{{ verdictLabel(p.verdict) }}</span>
+                        <span v-if="p.matched_keywords.length" class="subtle" style="font-size: 11px; margin-left: 6px">
+                          命中：{{ p.matched_keywords.slice(0, 3).join('、') }}
+                        </span>
+                      </div>
+                      <ul v-if="p.fail_reasons.length || p.warn_reasons.length" class="reason-list">
+                        <li v-for="(r, i) in p.fail_reasons" :key="'f' + i" style="color: var(--danger)">{{ cleanDisplayText(r) }}</li>
+                        <li v-for="(r, i) in p.warn_reasons" :key="'w' + i" style="color: var(--warning)">{{ cleanDisplayText(r) }}</li>
+                      </ul>
+                      <details v-if="p.redacted_excerpts.length" style="margin-top: 4px">
+                        <summary class="subtle" style="font-size: 11.5px; cursor: pointer">查看识别原文摘录</summary>
+                        <div class="finding-snippet" style="margin-top: 4px">{{ cleanDisplayText(p.redacted_excerpts.join(' ｜ ')) }}</div>
+                      </details>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-header"><h3 class="card-title">企业证照与财务审计（{{ activeProof?.qualifications?.length ?? 0 }}）</h3></div>
+              <div class="card-body stack-sm">
+                <div v-if="!(activeProof?.qualifications?.length)" class="subtle" style="font-size: 12.5px">未识别到营业执照/资质/安许证扫描图。</div>
+                <div v-for="(q, idx) in activeProof?.qualifications" :key="idx" class="mini-item">
+                  <div class="mini-item-head">
+                    <strong>{{ q.doc_label }}</strong>
+                    <span
+                      class="badge"
+                      :class="
+                        q.doc_category === 'financial_audit' && q.is_insolvent === true
+                          ? 'badge-danger'
+                          : q.status === 'expired'
+                            ? 'badge-danger'
+                            : q.status === 'expiring_soon'
+                              ? 'badge-warning'
+                              : statusClass(q.status)
+                      "
+                    >
+                      <template v-if="q.doc_category === 'financial_audit' && q.is_insolvent === true">{{ q.audit_year ? q.audit_year + '年度 · ' : '' }}资不抵债</template>
+                      <template v-else-if="q.doc_category === 'financial_audit'">{{ q.audit_year ? q.audit_year + ' 年度' : '年度待核' }}</template>
+                      <template v-else-if="q.doc_category === 'license_no_expiry' && !q.valid_through">无固定有效期</template>
+                      <template v-else>{{ q.valid_through || '待目视核对' }}</template>
+                    </span>
+                  </div>
+                  <div class="subtle" style="font-size: 12px">{{ cleanDisplayText(q.note) }} · {{ cleanDisplayText(q.location) }}</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><h3 class="card-title">信誉截图时效（{{ activeProof?.credit_screenshots?.length ?? 0 }}）</h3></div>
+              <div class="card-body stack-sm">
+                <div v-if="!(activeProof?.credit_screenshots?.length)" class="subtle" style="font-size: 12.5px">未识别到信用中国/失信被执行人查询截图。</div>
+                <div v-for="(c, idx) in activeProof?.credit_screenshots" :key="idx" class="mini-item">
+                  <div class="mini-item-head">
+                    <strong>{{ c.site }}</strong>
+                    <span class="badge" :class="c.status === 'stale' ? 'badge-danger' : c.status === 'pass' ? 'badge-success' : 'badge-muted'">
+                      {{ c.query_date || '未识出日期' }}
+                    </span>
+                  </div>
+                  <div class="subtle" style="font-size: 12px">{{ cleanDisplayText(c.note) }} · {{ cleanDisplayText(c.location) }}</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><h3 class="card-title">关键人员证书与社保（{{ activeProof?.personnel?.length ?? 0 }}）</h3></div>
+              <div class="card-body stack-sm">
+                <div v-if="!(activeProof?.personnel?.length)" class="subtle" style="font-size: 12.5px">未提取到拟委任主要人员表。</div>
+                <div v-for="(st, idx) in activeProof?.personnel" :key="idx" class="mini-item">
+                  <div class="mini-item-head">
+                    <strong>{{ st.role }} · {{ st.name }}</strong>
+                    <span class="badge" :class="statusClass(st.status)">
+                      证 {{ st.matched_cert_count }} · 社保 {{ st.ss_months?.length ? st.ss_months.length + ' 个月' : st.matched_ss_count + ' 份' }}
+                    </span>
+                  </div>
+                  <div class="subtle" style="font-size: 12px">{{ cleanDisplayText(st.notes.join('；')) }}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="subtle" style="font-size: 12px; padding: 0 2px">
+            <template v-if="activeProof?.ocr?.engine === 'deepseek' || activeProof?.ocr?.engine === 'dashscope'">
+              说明：本次扫描证明与业绩核验由智能识图与语义核验自动完成（仅作人工辅助，未核实项及原因见识别摘要与问题页），未改动图片将自动复用识别缓存，不依赖公司档案库；最终资格有效性请由经办人结合原件确认。
+            </template>
+            <template v-else>
+              说明：本次扫描证明与业绩核验在内网识图环境下自动完成（仅作人工辅助，未核实项及原因见识别摘要与问题页），原图不出内网且不依赖公司档案库；最终资格有效性请由经办人结合原件确认。
+            </template>
+          </div>
+        </div>
+
+        <!-- TAB 3: Extracted Tender Overview -->
+        <div v-if="activeTab === 'tender'" class="stack-md">
+          <div v-if="!activeCase.case.has_tender" class="card">
+            <div class="card-body">
+              <div class="empty-inline">
+                本审标记录尚未上传招标文件。点击右上角「上传修订版复审」时可一并补充上传招标文件。
+              </div>
+            </div>
+          </div>
+          <template v-else>
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">
+                  招标文件包与核心要素自动提取（共 {{ activeCase.case.tender_files?.length || 1 }} 份）
+                </h3>
+                <a
+                  v-if="!(activeCase.case.tender_files && activeCase.case.tender_files.length > 1)"
+                  class="btn btn-secondary btn-sm"
+                  :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'tender_file')"
+                >
+                  <Icon name="download" :size="14" />
+                  <span>下载招标原件</span>
+                </a>
+              </div>
+              <div class="card-body stack-md">
+                <div v-if="activeCase.case.tender_files && activeCase.case.tender_files.length" class="tender-bundle-list">
+                  <div v-for="tf in activeCase.case.tender_files" :key="tf.file_id || tf.filename" class="tender-bundle-row">
+                    <span class="badge" :class="tf.role === 'main' ? 'badge-brand' : 'badge-muted'">
+                      {{ tf.role === 'main' ? '主文件' : '附件' }}
+                    </span>
+                    <span style="font-weight: 600; color: var(--ink-primary)">{{ tf.filename }}</span>
+                    <span class="subtle mono" style="font-size: 12px">{{ formatBytes(tf.size_bytes) }}</span>
+                    <a
+                      class="btn btn-ghost btn-sm"
+                      style="margin-left: auto"
+                      :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'tender_file', tf.file_id)"
+                    >
+                      <Icon name="download" :size="13" />
+                      <span>下载</span>
+                    </a>
+                  </div>
+                </div>
+                <div class="criteria-pills">
+                  <span class="crit-item">项目名称：<strong>{{ activeCriteria?.project_name || '—' }}</strong></span>
+                  <span class="crit-item">招标编号：<strong class="mono">{{ activeCriteria?.tender_code || '未识别' }}</strong></span>
+                  <span class="crit-item">
+                    最高限价：<strong class="mono">{{ activeCriteria?.ceiling_wan ? `${activeCriteria.ceiling_wan} 万元` : '未识别' }}</strong>
+                    <span v-if="priceTermsNote" class="subtle" style="font-size: 12px; margin-left: 4px">（{{ priceTermsNote }}）</span>
+                  </span>
+                  <span v-if="activeCriteria?.price_terms?.separate_tax_amount_quote" class="crit-item">
+                    税额要求：<strong>需单列增值税税额</strong>
+                  </span>
+                  <span class="crit-item">开标截止：<strong class="mono">{{ activeCriteria?.bid_deadline ? (activeCriteria.bid_deadline_time ? `${activeCriteria.bid_deadline} ${activeCriteria.bid_deadline_time}` : activeCriteria.bid_deadline) : '未识别' }}</strong></span>
+                  <span v-if="activeCriteria?.personnel_requirements?.social_security_months" class="crit-item">
+                    社保要求：<strong>近 {{ activeCriteria.personnel_requirements.social_security_months }} 个月</strong>
+                  </span>
+                </div>
+
+                <div v-if="activeCriteria?.disqualification_excerpts?.length">
+                  <h4 class="excerpt-head">废标 / 实质性红线条款摘录</h4>
+                  <ul class="excerpt-list">
+                    <li v-for="(line, i) in activeCriteria.disqualification_excerpts" :key="'dq' + i">{{ line }}</li>
+                  </ul>
+                </div>
+
+                <div v-if="activeCriteria?.performance_requirements?.excerpts?.length">
+                  <h4 class="excerpt-head">业绩要求原文摘录</h4>
+                  <ul class="excerpt-list">
+                    <li v-for="(line, i) in activeCriteria.performance_requirements.excerpts" :key="'pf' + i">{{ line }}</li>
+                  </ul>
+                </div>
+
+                <div v-if="activeCriteria?.scoring_excerpts?.length">
+                  <h4 class="excerpt-head">评分细则摘录</h4>
+                  <ul class="excerpt-list">
+                    <li v-for="(line, i) in activeCriteria.scoring_excerpts" :key="'sc' + i">{{ line }}</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+      </template>
+    </template>
+
+    <!-- Upload Revision Modal -->
+    <div v-if="showRevisionModal" class="modal-backdrop" @click.self="showRevisionModal = false">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="card-title">上传修订版标书复审</h3>
+          <button type="button" class="btn btn-ghost btn-sm" @click="showRevisionModal = false">
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+        <form @submit.prevent="submitRevision">
+          <div class="modal-body stack-md">
+            <div class="banner banner-info">
+              <Icon name="shield" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+              <span>自动沿用本案件已上传的招标要求，未变动的扫描证明图将自动复用上次识别结果，无需重复识别。</span>
+            </div>
+            <div class="field">
+              <label class="field-label">修订后的成品标书（.docx / .pdf）*</label>
+              <input
+                type="file"
+                accept=".docx,.pdf"
+                class="input"
+                @change="(e) => { revBidFile = (e.target as HTMLInputElement).files?.[0] || null; }"
+              />
+            </div>
+            <div class="field">
+              <label class="field-label">补充或替换招标文件及附件（支持多选，可选）</label>
+              <input
+                type="file"
+                multiple
+                accept=".pdf,.docx,.xlsx,.xlsm,.txt"
+                class="input"
+                @change="onRevTenderFilesChange"
+              />
+              <div v-if="revTenderFiles.length" class="field-hint">
+                已选择 {{ revTenderFiles.length }} 份：{{ revTenderFiles.map((f) => f.name).join('、') }}
+              </div>
+            </div>
+            <div class="stack-sm">
+              <Checkbox v-model:checked="revRunProofOcr">
+                启用扫描证明图自动识别（证照、人员与业绩）
+              </Checkbox>
+              <Checkbox v-model:checked="revRunWps">
+                Word 自动更新目录页码并导出目录更新版 PDF（仍需人工核对）
+              </Checkbox>
+            </div>
+            <div class="field">
+              <label class="field-label">修订说明</label>
+              <input v-model="revNotes" class="input" maxlength="300" placeholder="例如：已替换过期安许证并补全业绩发票" />
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" @click="showRevisionModal = false">取消</button>
+            <button type="submit" class="btn btn-primary" :disabled="revSubmitting || !revBidFile">
+              <span v-if="revSubmitting" class="spinner" />
+              <span>{{ revSubmitting ? '正在上传…' : '上传并复审' }}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Audit-to-Library Reverse Harvest Modal ("审标即建库") -->
+    <div v-if="showHarvestModal" class="modal-backdrop" @click.self="closeHarvestModal">
+      <div class="modal-panel wide" style="max-width: 780px">
+        <div class="modal-header">
+          <div class="harvest-modal-title">
+            <h3 style="margin: 0; font-size: 16px">沉淀证明原件到公司档案库</h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              从本次审核的标书中提取证照、业绩合同与人员证明原件，自动跳过库内重复文件；统一先以「待核对」入库，在公司档案复核后再启用。
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm harvest-modal-close" :disabled="harvestSubmitting" @click="closeHarvestModal">
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+
+        <div class="modal-body" style="flex: 1; min-height: 140px; overflow-y: auto">
+          <div v-if="harvestCommitErrors.length" class="harvest-error-box">
+            <div class="harvest-error-title">以下 {{ harvestCommitErrors.length }} 项未能写入公司档案库，原因如下：</div>
+            <ul class="harvest-error-list">
+              <li v-for="(e, idx) in harvestCommitErrors" :key="`${e.harvest_id}-${idx}`">
+                <strong>{{ e.title || '未命名资料' }}</strong>：{{ e.error }}
+              </li>
+            </ul>
+          </div>
+
+          <div v-if="harvestLoading" class="empty-inline">
+            <span class="spinner" />
+            <span>正在提取本次标书中的证明原件并核对重复项…</span>
+          </div>
+          <div v-else-if="!harvestPreview || !harvestPreview.items.length" class="stack-sm">
+            <div class="empty-inline">
+              <span v-if="harvestPreview?.skipped_items?.length">本次未发现可自动提取的证明原件，以下为未自动提取项及原因：</span>
+              <span v-else>本次审标结果中暂未发现可沉淀的证明原件（可能未上传扫描证明或未开启扫描图识别）。</span>
+            </div>
+            <div v-if="harvestPreview?.skipped_items?.length" class="harvest-skip-box">
+              <div class="harvest-skip-title">本次未自动提取项（{{ harvestPreview.skipped_count ?? harvestPreview.skipped_items.length }} 项）</div>
+              <ul class="harvest-skip-list">
+                <li v-for="(s, idx) in harvestVisibleSkipped" :key="idx">
+                  <strong>{{ s.title || '未命名项' }}</strong>：{{ s.reason }}<span v-if="s.location" class="subtle"> · {{ s.location }}</span>
+                </li>
+              </ul>
+              <div v-if="(harvestPreview.skipped_items.length || 0) > 10" class="subtle" style="font-size: 12px; margin-top: 4px">
+                另有 {{ harvestPreview.skipped_items.length - 10 }} 项未列出。
+              </div>
+            </div>
+          </div>
+          <div v-else class="stack-sm">
+            <div class="subtle" style="font-size: 12.5px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+              <span>
+                共识别 <strong>{{ harvestPreview.total_count }}</strong> 项原件（推荐新增
+                <strong>{{ harvestPreview.recommended_count ?? harvestPreview.new_count }}</strong> 项 · 库内已有
+                <strong>{{ harvestPreview.already_in_library_count }}</strong> 项<template v-if="(harvestPreview.skipped_count ?? 0) > 0"> · 未定位跳过
+                <strong>{{ harvestPreview.skipped_count }}</strong> 项</template>）
+              </span>
+              <span>
+                入库状态：<strong>待核对（入库后可复核启用）</strong>
+              </span>
+            </div>
+
+            <div
+              v-for="item in harvestPreview.items"
+              :key="item.harvest_id"
+              class="harvest-item-row"
+              :class="{ 'is-dup': item.already_in_library || item.duplicate_in_batch }"
+            >
+              <Checkbox
+                v-model:checked="harvestSelected[item.harvest_id]"
+                :disabled="item.already_in_library || Boolean(item.duplicate_in_batch) || harvestSubmitting"
+              />
+              <div style="flex: 1; min-width: 0">
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <span class="badge" :class="item.kind === 'performance' ? 'badge-info' : item.kind === 'qualification' ? 'badge-success' : 'badge-muted'">
+                    {{ item.kind === 'performance' ? '业绩合同' : item.kind === 'qualification' ? '企业证照' : '人员资料' }}
+                  </span>
+                  <strong style="font-size: 13.5px">{{ item.title }}</strong>
+                  <span class="badge" :class="harvestStatusBadgeClass(item)">{{ harvestStatusLabel(item) }}</span>
+                  <span v-if="item.already_in_library" class="badge badge-muted">已在库（自动跳过）</span>
+                  <span v-if="item.duplicate_in_batch" class="badge badge-warning">与本批其他项同原件</span>
+                  <span
+                    v-if="item.same_logical_in_library"
+                    class="badge badge-warning"
+                    :title="item.same_logical_note || '公司档案库中已有同名资料，默认不勾选；确需补充可手动勾选'"
+                  >
+                    库内已有同名
+                  </span>
+                  <span v-if="item.truncated" class="badge badge-warning">页数超限已截断</span>
+                </div>
+                <div class="subtle" style="font-size: 12px; margin-top: 2px">
+                  {{ item.summary }} · {{ item.location || '标书原件' }} · {{ harvestFormatInfo(item) }} · {{ formatBytes(item.size_bytes) }}
+                </div>
+              </div>
+            </div>
+
+            <div v-if="harvestPreview?.skipped_items?.length" class="harvest-skip-box">
+              <div class="harvest-skip-title">
+                本次未自动提取项（{{ harvestPreview.skipped_count ?? harvestPreview.skipped_items.length }} 项）
+              </div>
+              <ul class="harvest-skip-list">
+                <li v-for="(s, idx) in harvestVisibleSkipped" :key="idx">
+                  <strong>{{ s.title || '未命名项' }}</strong>：{{ s.reason }}<span v-if="s.location" class="subtle"> · {{ s.location }}</span>
+                </li>
+              </ul>
+              <div v-if="(harvestPreview.skipped_items.length || 0) > 10" class="subtle" style="font-size: 12px; margin-top: 4px">
+                另有 {{ harvestPreview.skipped_items.length - 10 }} 项未列出。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" :disabled="harvestSubmitting" @click="closeHarvestModal">关闭</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="harvestSubmitting || harvestSelectedCount === 0"
+            @click="submitHarvest"
+          >
+            <span v-if="harvestSubmitting" class="spinner" />
+            <span>{{ harvestSubmitting ? '正在沉淀入库…' : `确认沉淀 ${harvestSelectedCount} 项入公司库` }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Batch Audit-to-Library Reverse Harvest Modal ("批量沉淀") -->
+    <div v-if="showBatchHarvestModal" class="modal-backdrop" @click.self="closeBatchHarvestModal">
+      <div class="modal-panel wide">
+        <div class="modal-header">
+          <div class="harvest-modal-title">
+            <h3 style="margin: 0; font-size: 16px">批量沉淀证明原件到公司档案库</h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              已跨标书自动去重（优先保留较新标书原件）；所有沉淀资料统一先以「待核对」入库，在公司档案复核后再启用。
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm harvest-modal-close"
+            :disabled="batchHarvestSubmitting"
+            @click="closeBatchHarvestModal"
+          >
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+
+        <div class="modal-body" style="flex: 1; min-height: 160px; overflow-y: auto">
+          <div v-if="batchHarvestSubmitting && batchHarvestProgress" class="batch-progress-box">
+            <div class="batch-progress-top">
+              <span>
+                正在入库第 {{ batchHarvestProgress.current }} / {{ batchHarvestProgress.total }} 份标书：《{{ batchHarvestProgress.caseTitle }}》…
+              </span>
+              <span class="mono">{{ batchHarvestProgressPercent }}%</span>
+            </div>
+            <div class="batch-progress-track">
+              <div
+                class="batch-progress-fill"
+                :style="{ width: `${Math.max(4, batchHarvestProgressPercent)}%` }"
+              />
+            </div>
+          </div>
+
+          <div v-if="batchHarvestErrors.length" class="harvest-error-box">
+            <div class="harvest-error-title">以下 {{ batchHarvestErrors.length }} 项未能写入公司档案库，原因如下：</div>
+            <ul class="harvest-error-list">
+              <li
+                v-for="(e, idx) in batchHarvestErrors"
+                :key="`${e.case_id}-${e.harvest_id || e.title}-${idx}`"
+              >
+                <span class="subtle">《{{ e.case_title }}》</span>
+                <strong>{{ e.title || '未命名资料' }}</strong>：{{ e.error }}
+              </li>
+            </ul>
+          </div>
+
+          <div v-if="batchHarvestLoading" class="empty-inline">
+            <span class="spinner" />
+            <span>正在解析所选标书中的证明原件并跨标书去重…</span>
+          </div>
+
+          <div v-else-if="!batchHarvestPreview || !batchHarvestPreview.items.length" class="stack-sm">
+            <div class="empty-inline">
+              <span>本次所选标书中暂未发现可沉淀的证明原件。</span>
+            </div>
+            <div v-if="batchHarvestPreview?.case_errors?.length" class="harvest-error-box">
+              <div class="harvest-error-title">以下标书未能完成解析：</div>
+              <ul class="harvest-error-list">
+                <li v-for="(ce, idx) in batchHarvestPreview.case_errors" :key="`${ce.case_id}-${ce.audit_id}-${idx}`">
+                  <span class="subtle">《{{ ce.case_title || '未命名标书' }}》</span>{{ ce.error }}
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <div v-else class="stack-sm">
+            <div
+              class="subtle"
+              style="font-size: 12.5px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap"
+            >
+              <span>
+                共选 <strong>{{ batchHarvestPreview.case_count }}</strong> 份标书 · 识别
+                <strong>{{ batchHarvestPreview.total_count }}</strong> 项原件 · 推荐新增
+                <strong>{{ batchHarvestPreview.recommended_count }}</strong> 项 · 库内已有
+                <strong>{{ batchHarvestPreview.already_in_library_count }}</strong> 项 · 跨标书/同类去重
+                <strong>{{
+                  (batchHarvestPreview.duplicate_in_batch_count || 0) +
+                  (batchHarvestPreview.logical_duplicate_count || 0)
+                }}</strong>
+                项
+              </span>
+              <span>入库状态：<strong>待核对（入库后可复核启用）</strong></span>
+            </div>
+
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+              <div class="chip-row">
+                <button
+                  type="button"
+                  class="chip"
+                  :class="{ active: batchHarvestFilter === 'all' }"
+                  @click="batchHarvestFilter = 'all'"
+                >
+                  全部原件（{{ batchHarvestPreview.items.length }}）
+                </button>
+                <button
+                  type="button"
+                  class="chip"
+                  :class="{ active: batchHarvestFilter === 'new' }"
+                  @click="batchHarvestFilter = 'new'"
+                >
+                  仅看可新增（{{ batchHarvestNewableCount }}）
+                </button>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  :disabled="batchHarvestSubmitting"
+                  @click="selectRecommendedBatchItems"
+                >
+                  全选推荐项
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  :disabled="batchHarvestSubmitting || batchHarvestSelectedCount === 0"
+                  @click="clearBatchSelection"
+                >
+                  清空勾选
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-for="grp in batchHarvestCaseGroups"
+              :key="`${grp.case_id}-${grp.audit_id}`"
+              class="batch-case-group"
+            >
+              <div class="batch-case-head">
+                <div style="min-width: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <strong style="font-size: 13px">《{{ grp.case_title }}》</strong>
+                  <span v-if="grp.source_filename" class="subtle mono" style="font-size: 12px">
+                    {{ grp.source_filename }}
+                  </span>
+                  <span class="badge badge-muted" style="font-size: 11px; padding: 1px 7px">
+                    命中 {{ grp.items.length }} 项
+                  </span>
+                </div>
+                <span v-if="grp.recommended_count" class="subtle" style="font-size: 12px; white-space: nowrap">
+                  推荐 {{ grp.recommended_count }} 项
+                </span>
+              </div>
+
+              <div v-if="grp.error" class="harvest-error-box" style="margin: 6px 0 0; padding: 8px 10px">
+                {{ grp.error }}
+              </div>
+
+              <div v-if="!grp.items.length" class="subtle" style="font-size: 12px; padding: 6px 2px">
+                当前筛选条件下暂无候选项。
+              </div>
+
+              <div
+                v-for="item in grp.items"
+                :key="item.batch_item_id"
+                class="harvest-item-row"
+                :class="{ 'is-dup': item.already_in_library || item.duplicate_in_batch }"
+              >
+                <Checkbox
+                  v-model:checked="batchHarvestSelected[item.batch_item_id]"
+                  :disabled="item.already_in_library || Boolean(item.duplicate_in_batch) || batchHarvestSubmitting"
+                />
+                <div style="flex: 1; min-width: 0">
+                  <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                    <span
+                      class="badge"
+                      :class="
+                        item.kind === 'performance'
+                          ? 'badge-info'
+                          : item.kind === 'qualification'
+                            ? 'badge-success'
+                            : 'badge-muted'
+                      "
+                    >
+                      {{ item.kind === 'performance' ? '业绩合同' : item.kind === 'qualification' ? '企业证照' : '人员资料' }}
+                    </span>
+                    <strong style="font-size: 13.5px">{{ item.title }}</strong>
+                    <span class="badge" :class="harvestStatusBadgeClass(item)">{{ harvestStatusLabel(item) }}</span>
+                    <span v-if="item.already_in_library" class="badge badge-muted">已在库（自动跳过）</span>
+                    <span v-if="item.duplicate_in_batch" class="badge badge-muted">与本批其他标书同原件</span>
+                    <span
+                      v-if="batchLogicalLabel(item)"
+                      class="badge badge-warning"
+                      :title="item.same_logical_note || '同类资料已存在，默认不勾选；确需补充可手动勾选'"
+                    >
+                      {{ batchLogicalLabel(item) }}
+                    </span>
+                    <span v-if="item.truncated" class="badge badge-warning">页数超限已截断</span>
+                  </div>
+                  <div class="subtle" style="font-size: 12px; margin-top: 2px">
+                    {{ item.summary }} · {{ item.location || '标书原件' }} · {{ harvestFormatInfo(item) }} ·
+                    {{ formatBytes(item.size_bytes) }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="!batchHarvestLoading && batchHarvestPreview?.skipped_items?.length"
+            class="harvest-skip-box"
+            style="margin-top: 12px"
+          >
+            <div class="harvest-skip-title">
+              未自动提取项（{{ batchHarvestPreview.skipped_count ?? batchHarvestPreview.skipped_items.length }} 项）
+            </div>
+            <ul class="harvest-skip-list">
+              <li v-for="(s, idx) in batchHarvestVisibleSkipped" :key="idx">
+                <strong>{{ s.title || '未命名项' }}</strong>：{{ s.reason
+                }}<span v-if="s.case_title" class="subtle"> · 来自《{{ s.case_title }}》</span
+                ><span v-if="s.location" class="subtle"> · {{ s.location }}</span>
+              </li>
+            </ul>
+            <div
+              v-if="batchHarvestPreview.skipped_items.length > 10"
+              class="subtle"
+              style="font-size: 12px; margin-top: 4px"
+            >
+              另有 {{ batchHarvestPreview.skipped_items.length - 10 }} 项未列出。
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="batchHarvestSubmitting"
+            @click="closeBatchHarvestModal"
+          >
+            关闭
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="batchHarvestSubmitting || batchHarvestSelectedCount === 0"
+            @click="submitBatchHarvest"
+          >
+            <span v-if="batchHarvestSubmitting" class="spinner" />
+            <span>{{ batchHarvestSubmitting ? '正在批量沉淀入库…' : `确认批量沉淀 ${batchHarvestSelectedCount} 项入公司库` }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.harvest-modal-title {
+  min-width: 0;
+  padding-right: 12px;
+}
+
+.harvest-modal-close {
+  flex-shrink: 0;
+}
+
+/* ============================================================================
+   CALM, LOW-NOISE UPLOAD WORKBENCH
+   ============================================================================ */
+.audit-clean-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.audit-clean-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.audit-clean-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-dot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-secondary);
+}
+
+.status-dot-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+}
+
+.status-dot-pill.is-ok i {
+  background: #2f9e62;
+}
+
+.upload-card {
+  box-shadow: var(--shadow-sm);
+}
+
+.upload-card-inner {
+  padding: 20px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.wb-drop-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.wb-dropzone {
+  position: relative;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: 12px;
+  padding: 14px 16px 18px;
+  background: var(--bg-subtle);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 146px;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.wb-dropzone.is-primary {
+  border-color: #d9b8a8;
+  background: #fffaf7;
+}
+
+.wb-dropzone:hover,
+.wb-dropzone.is-over {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.wb-dropzone.has-file {
+  border-style: solid;
+  border-color: var(--brand);
+  background: var(--bg-surface);
+  box-shadow: 0 3px 12px rgba(194, 83, 45, 0.08);
+  justify-content: space-between;
+}
+
+.wb-drop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-drop-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.wb-drop-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 5px;
+  padding: 2px 8px;
+}
+
+.wb-medallion {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 2px;
+}
+
+.wb-medallion.is-copper {
+  background: var(--brand-soft);
+  color: var(--brand);
+  border: 1px solid var(--brand-border);
+}
+
+.wb-medallion.is-stone {
+  background: #ede6da;
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-hairline);
+}
+
+.wb-drop-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.wb-drop-desc {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.wb-file-selected {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  margin: auto 0;
+}
+
+.wb-file-ext {
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--brand);
+  color: #fffbf5;
+  flex-shrink: 0;
+}
+
+.wb-file-ext.is-stone {
+  background: #47392e;
+}
+
+.wb-file-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.wb-file-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-file-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.wb-file-clear {
+  flex-shrink: 0;
+  padding: 5px;
+}
+
+/* Multi-file Tender List inside Right Dropzone */
+.wb-tender-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 158px;
+  overflow-y: auto;
+}
+
+.wb-tender-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+}
+
+.wb-file-ext-sm {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--muted-bg);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.wb-file-ext-sm.is-main {
+  background: var(--brand);
+  color: #fffbf5;
+}
+
+.wb-tender-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.wb-tender-size {
+  font-size: 11px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.wb-tender-act {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.wb-tender-act:hover {
+  border-color: var(--brand-border);
+  color: var(--brand-ink);
+  background: var(--brand-soft);
+}
+
+.wb-tender-del {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  padding: 2px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.wb-tender-del:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.wb-tender-add {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  margin-top: 2px;
+}
+
+.wb-tender-add:hover {
+  border-color: var(--brand);
+  color: var(--brand-ink);
+  background: var(--brand-soft);
+}
+
+.tender-bundle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tender-bundle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 13px;
+}
+
+/* Single-line Action Bar */
+.wb-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.wb-inline-opts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 18px;
+  font-size: 13px;
+}
+
+.wb-adv-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.wb-adv-trigger:hover {
+  color: var(--brand);
+}
+
+.wb-adv-drawer {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.wb-opt-hint {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.wb-scope-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 13px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+
+.wb-submit-btn {
+  min-width: 152px;
+  padding: 9px 22px;
+}
+
+.empty-calm {
+  padding: 28px 16px;
+  text-align: center;
+}
+
+.empty-calm-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.empty-calm-desc {
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+/* History Table helpers */
+.case-row-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.empty-inline {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 26px 16px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+/* ============================================================================
+   DETAIL REPORT VERDICT HERO & CHECKS
+   ============================================================================ */
+.verdict-hero {
+  padding: 20px 24px;
+}
+
+.verdict-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.verdict-badge-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.verdict-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.verdict-pill.is-danger {
+  background: rgba(220, 62, 50, 0.25);
+  border: 1px solid rgba(248, 128, 118, 0.45);
+  color: #ffd7d4;
+}
+
+.verdict-pill.is-warning {
+  background: rgba(232, 152, 34, 0.24);
+  border: 1px solid rgba(246, 192, 98, 0.45);
+  color: #ffebc7;
+}
+
+.verdict-pill.is-success {
+  background: rgba(52, 178, 108, 0.24);
+  border: 1px solid rgba(114, 218, 160, 0.45);
+  color: #d6f8e4;
+}
+
+.verdict-file-meta {
+  font-size: 12px;
+  color: var(--hero-muted);
+}
+
+.verdict-headline {
+  margin: 10px 0 4px;
+  font-size: 18px;
+  font-weight: 700;
+  color: #fffbf5;
+  line-height: 1.35;
+}
+
+.verdict-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--hero-muted);
+  max-width: 760px;
+}
+
+.verdict-versions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.verdict-ver-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--hero-muted);
+}
+
+.verdict-ver-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.verdict-ver-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 240, 220, 0.2);
+  background: rgba(255, 248, 238, 0.08);
+  color: #f3e6d8;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.verdict-ver-btn:hover {
+  background: rgba(255, 248, 238, 0.16);
+}
+
+.verdict-ver-btn.active {
+  background: var(--brand);
+  border-color: #e68c68;
+  color: #fffbf5;
+}
+
+.verdict-ver-tag {
+  font-size: 11px;
+  opacity: 0.88;
+}
+
+.kpi-unit {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  margin-left: 3px;
+}
+
+/* Check Matrix & Findings */
+.check-matrix {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+  gap: 12px;
+}
+
+.check-card {
+  text-align: left;
+  border: 1px solid var(--border-hairline);
+  border-left-width: 4px;
+  border-radius: var(--radius-md);
+  padding: 13px 14px;
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.check-card:hover {
+  box-shadow: var(--shadow-xs);
+  transform: translateY(-1px);
+}
+
+.check-card.st-fail {
+  border-left-color: var(--danger);
+}
+
+.check-card.st-warning {
+  border-left-color: var(--warning);
+}
+
+.check-card.st-pass {
+  border-left-color: var(--success);
+}
+
+.check-card.selected {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 2px rgba(194, 83, 45, 0.15);
+}
+
+.check-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.check-card-desc {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.finding-row {
+  border: 1px solid var(--border-hairline);
+  border-left-width: 4px;
+  border-radius: var(--radius-md);
+  padding: 13px 15px;
+  background: var(--bg-subtle);
+}
+
+.finding-row.sev-blocker {
+  border-left-color: var(--danger);
+  background: #fffaf9;
+}
+
+.finding-row.sev-warning {
+  border-left-color: var(--warning);
+  background: #fffcf6;
+}
+
+.finding-row.sev-info {
+  border-left-color: var(--info);
+}
+
+.finding-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+
+.finding-detail {
+  margin-top: 7px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  line-height: 1.55;
+}
+
+.finding-snippet {
+  margin-top: 7px;
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: var(--muted-bg);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+.finding-sug {
+  margin-top: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--brand-ink);
+}
+
+.criteria-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.criteria-pills strong {
+  color: var(--ink-primary);
+}
+
+.reason-list {
+  margin: 5px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mini-item {
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+}
+
+.mini-item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-primary);
+  margin-bottom: 4px;
+}
+
+.excerpt-head {
+  margin: 0 0 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.excerpt-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+/* ============================================================================
+   ISSUE-FIRST COMPACT AUDIT REPORT
+   ============================================================================ */
+.report-summary-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-left: 4px solid var(--brand);
+}
+
+.report-summary-strip.tone-danger {
+  border-left-color: var(--danger);
+  background: linear-gradient(90deg, rgba(192, 57, 43, 0.045) 0%, var(--bg-surface) 45%);
+}
+
+.report-summary-strip.tone-warning {
+  border-left-color: var(--warning);
+  background: linear-gradient(90deg, rgba(217, 130, 43, 0.05) 0%, var(--bg-surface) 45%);
+}
+
+.report-summary-strip.tone-success {
+  border-left-color: var(--success);
+  background: linear-gradient(90deg, rgba(47, 158, 98, 0.05) 0%, var(--bg-surface) 45%);
+}
+
+.report-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.report-verdict-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.report-verdict-badge.is-danger {
+  background: rgba(192, 57, 43, 0.12);
+  color: var(--danger);
+}
+
+.report-verdict-badge.is-warning {
+  background: rgba(217, 130, 43, 0.14);
+  color: #a65c12;
+}
+
+.report-verdict-badge.is-success {
+  background: rgba(47, 158, 98, 0.12);
+  color: var(--success);
+}
+
+.report-meta-chips {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.report-meta-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--brand);
+  font-weight: 600;
+  font-size: inherit;
+  font-family: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.report-summary-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.report-ver-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.report-ver-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.report-ver-btn.active {
+  border-color: var(--brand);
+  background: rgba(194, 89, 52, 0.1);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.issue-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.chip.is-cat {
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+.issue-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.issue-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.issue-group-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.issue-group-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.issue-group-head.is-danger .issue-group-dot {
+  background: var(--danger);
+}
+
+.issue-group-head.is-warning .issue-group-dot {
+  background: var(--warning);
+}
+
+.issue-group-head.is-info .issue-group-dot {
+  background: var(--info);
+}
+
+.issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.issue-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-left: 4px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 13px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.issue-card.is-blocker {
+  border-left-color: var(--danger);
+  border-color: rgba(192, 57, 43, 0.22);
+  border-left-width: 4px;
+}
+
+.issue-card.is-warning {
+  border-left-color: var(--warning);
+  border-color: rgba(217, 130, 43, 0.24);
+  border-left-width: 4px;
+}
+
+.issue-card.is-info {
+  border-left-color: var(--info);
+}
+
+.issue-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.issue-num {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.issue-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  line-height: 1.35;
+}
+
+.issue-cat-pill {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-secondary);
+}
+
+.issue-loc {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand);
+  background: rgba(194, 89, 52, 0.08);
+  padding: 2px 9px;
+  border-radius: 6px;
+}
+
+.issue-detail {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-primary);
+}
+
+.issue-citation {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  background: #f7f5f0;
+  border: 1px solid #ebe4d8;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+.issue-citation-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #7a6a56;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(122, 106, 86, 0.1);
+}
+
+.issue-quote {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  word-break: break-word;
+}
+
+.issue-quote-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.issue-fix {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--brand);
+}
+
+.passed-accordion {
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.passed-accordion-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 11px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+  color: var(--ink-primary);
+}
+
+.passed-accordion-toggle:hover {
+  background: var(--bg-subtle);
+}
+
+.passed-accordion-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.passed-check-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(47, 158, 98, 0.14);
+  color: var(--success);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.passed-preview {
+  font-size: 12px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.passed-accordion-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.passed-accordion-body {
+  border-top: 1px solid var(--border-hairline);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-subtle);
+}
+
+.passed-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+/* ============================================================================
+   LIVE REAL-TIME AUDIT PROGRESS PANEL
+   ============================================================================ */
+.live-progress-panel {
+  border: 1px solid rgba(194, 89, 52, 0.28);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: linear-gradient(180deg, #fffdf9 0%, #faf3ec 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.live-progress-panel.is-compact {
+  padding: 12px 14px;
+  gap: 8px;
+}
+
+.live-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.live-progress-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.live-progress-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.live-progress-pct {
+  font-weight: 700;
+  color: var(--brand);
+}
+
+.live-progress-sep {
+  color: var(--ink-faint);
+}
+
+.live-progress-bar {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(194, 89, 52, 0.14);
+  overflow: hidden;
+}
+
+.live-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #c25934 0%, #df7a4f 100%);
+  transition: width 0.35s ease;
+}
+
+.live-progress-detail {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.live-step-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.live-step-item {
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.live-step-item.is-running {
+  border-color: rgba(194, 89, 52, 0.45);
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(194, 89, 52, 0.08);
+}
+
+.live-step-item.is-done {
+  border-color: rgba(47, 158, 98, 0.28);
+  background: rgba(47, 158, 98, 0.05);
+}
+
+.live-step-item.is-skipped {
+  opacity: 0.62;
+}
+
+.live-step-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-step-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--border-hairline);
+  color: #ffffff;
+}
+
+.live-step-item.is-done .live-step-dot {
+  background: #2f9e62;
+}
+
+.live-step-item.is-running .live-step-dot {
+  background: rgba(194, 89, 52, 0.16);
+}
+
+.live-step-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--brand);
+  animation: livePulse 1.1s ease-in-out infinite;
+}
+
+@keyframes livePulse {
+  0%, 100% { transform: scale(0.85); opacity: 0.55; }
+  50% { transform: scale(1.18); opacity: 1; }
+}
+
+.live-step-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+}
+
+.live-step-badge {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.live-step-item.is-running .live-step-badge {
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.live-step-item.is-done .live-step-badge {
+  color: #2f9e62;
+  font-weight: 600;
+}
+
+.live-step-detail {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.live-llm-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(194, 89, 52, 0.18);
+  font-size: 12px;
+}
+
+.live-llm-label {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.live-llm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: #ffffff;
+  color: var(--ink-secondary);
+}
+
+.live-llm-chip i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+}
+
+.live-llm-chip.is-running {
+  border-color: rgba(194, 89, 52, 0.4);
+  color: var(--brand);
+}
+
+.live-llm-chip.is-running i {
+  background: var(--brand);
+  animation: livePulse 1.1s ease-in-out infinite;
+}
+
+.live-llm-chip.is-done {
+  border-color: rgba(47, 158, 98, 0.35);
+  color: #267d4d;
+}
+
+.live-llm-chip.is-done i {
+  background: #2f9e62;
+}
+
+.live-llm-chip em {
+  font-style: normal;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+@media (max-width: 1080px) {
+  .live-step-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 980px) {
+  .wb-drop-grid,
+  .wb-options-grid,
+  .wb-adv-drawer {
+    grid-template-columns: 1fr;
+  }
+  .live-step-grid {
+    grid-template-columns: 1fr;
+  }
+  .verdict-versions {
+    align-items: flex-start;
+  }
+}
+
+.harvest-item-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #ebe2d8;
+  border-radius: 8px;
+  background: #fffdfb;
+}
+.harvest-item-row.is-dup {
+  opacity: 0.58;
+  background: #faf7f3;
+}
+.harvest-error-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e7b4ab;
+  border-radius: 8px;
+  background: #fdf1ee;
+  color: #8f2f1f;
+  font-size: 12.5px;
+}
+.harvest-error-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.harvest-error-list,
+.harvest-skip-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.harvest-skip-box {
+  margin-top: 4px;
+  padding: 8px 12px;
+  border: 1px solid #f0e0bd;
+  border-radius: 8px;
+  background: #fdf8ec;
+  color: #7a5a1a;
+  font-size: 12px;
+}
+.harvest-skip-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.batch-harvest-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+.batch-progress-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid #d9c9b8;
+  border-radius: 8px;
+  background: #fffaf4;
+}
+.batch-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.batch-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: #efe5da;
+  overflow: hidden;
+}
+.batch-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--brand);
+  transition: width 0.2s ease;
+}
+.batch-case-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: var(--bg-subtle);
+}
+.batch-case-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ============================================================================
+   PERSISTENT BACKGROUND AUDIT TASK CARDS
+   ============================================================================ */
+.audit-task-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.detail-task-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(520px, 52vw);
+}
+
+.task-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.task-sub-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.task-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.task-persist-hint {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.task-detail-sub {
+  margin-left: 8px;
+  color: var(--ink-muted);
+}
+
+.task-ocr-line {
+  align-self: flex-start;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.65);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.task-compact-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.audit-task-result {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.audit-task-result.is-completed {
+  border-color: rgba(47, 158, 98, 0.25);
+  background: linear-gradient(180deg, #fffefb 0%, #f6faf5 100%);
+}
+
+.audit-task-result.is-completed.is-fresh {
+  border-color: rgba(194, 89, 52, 0.35);
+  box-shadow: 0 3px 12px rgba(194, 89, 52, 0.08);
+}
+
+.audit-task-result.is-failed {
+  border-color: rgba(190, 55, 55, 0.28);
+  background: linear-gradient(180deg, #fffdfb 0%, #fbf2f1 100%);
+}
+
+.audit-task-result.is-compact {
+  padding: 10px 14px;
+  box-shadow: none;
+}
+
+.task-result-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.task-result-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.task-result-icon.is-completed {
+  background: rgba(47, 158, 98, 0.14);
+  color: #2f9e62;
+}
+
+.task-result-icon.is-failed {
+  background: rgba(190, 55, 55, 0.12);
+  color: var(--danger);
+}
+
+.task-result-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.task-result-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.task-result-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.task-result-meta strong {
+  color: var(--ink-primary);
+}
+
+.task-result-error {
+  font-size: 12.5px;
+  color: var(--danger);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.task-result-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.task-close-btn {
+  padding: 5px 7px;
+  color: var(--ink-muted);
+}
+
+.task-close-btn:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+</style>

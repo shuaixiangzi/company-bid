@@ -53,6 +53,7 @@ export const PERSONNEL_FACT_KEYS = ['employment_status', 'dispatch_status', 'cur
 
 export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFieldSpec[]> = {
   performance_contract: [
+    { key: 'contract_code', label: '合同编号', kind: 'text', placeholder: '例如：HT-24-01 / HT-2303C0103' },
     { key: 'client_name', label: '业主 / 采购单位', kind: 'text', placeholder: '例如：国家管网集团酒泉分公司' },
     { key: 'contract_amount_wan', label: '合同金额（万元）', kind: 'number', placeholder: '例如：320.5' },
     { key: 'signed_year', label: '签订年份', kind: 'text', placeholder: '例如：2025' },
@@ -115,6 +116,7 @@ export const STRUCTURED_FACT_SCHEMAS: Record<MaterialCategory, StructuredFactFie
 };
 
 export const STRUCTURED_FACT_LABELS: Record<string, string> = {
+  contract_code: '合同编号',
   client_name: '业主',
   contract_amount_wan: '合同额',
   signed_year: '年份',
@@ -194,6 +196,89 @@ export const MATERIAL_STATUS_META: Record<MaterialStatus, { label: string; tone:
   pending_review: { label: '待核对', tone: 'warning' },
   inactive: { label: '已停用', tone: 'muted' },
 };
+
+export const VERIFICATION_STATUS_META: Record<string, { label: string; tone: string }> = {
+  human_verified: { label: '已核定', tone: 'success' },
+  ai_extracted: { label: 'AI 已识别', tone: 'info' },
+  auto_indexed: { label: '未识别', tone: 'muted' },
+  scanned_raw: { label: '未识别', tone: 'muted' },
+  pending_review: { label: '需核对', tone: 'warning' },
+};
+
+const AUTO_REVIEW_REMARK_PREFIXES = [
+  '金额取自发票目录名候选',
+  '【原件与台账存在差异待核】',
+  '【内网OCR低可信/风险页待核',
+  '【需核对】',
+];
+
+export function stripAutoReviewRemarks(raw: unknown): string {
+  const txt = String(raw ?? '').trim();
+  if (!txt) return '';
+  return txt
+    .split('|')
+    .map((s) => s.trim())
+    .filter((seg) => seg && !AUTO_REVIEW_REMARK_PREFIXES.some((prefix) => seg.startsWith(prefix)))
+    .join(' | ');
+}
+
+export function extractArchiveReviewReason(
+  facts: Record<string, StructuredFactValue> | undefined | null,
+  verificationStatus: string | undefined | null,
+  category?: string | null,
+  extra?: { client_name?: string | null; amount_wan?: number | null; sign_year?: number | null },
+): string {
+  if (verificationStatus === 'human_verified') return '';
+  const reasons: string[] = [];
+  const rawRemarks = String(facts?.remarks ?? '').trim();
+  if (rawRemarks) {
+    for (const part of rawRemarks.split('|')) {
+      const seg = part.trim();
+      if (!seg) continue;
+      if (seg.startsWith('【需核对】')) {
+        reasons.push(seg.replace(/^【需核对】\s*/, ''));
+      } else if (seg.startsWith('【内网OCR低可信/风险页待核')) {
+        reasons.push(seg.replace(/^【内网OCR低可信\/风险页待核[^】]*】\s*/, ''));
+      } else if (seg.startsWith('【原件与台账存在差异待核】')) {
+        reasons.push('台账差异：' + seg.replace(/^【原件与台账存在差异待核】\s*/, ''));
+      } else if (seg.startsWith('金额取自发票目录名候选') && verificationStatus !== 'ai_extracted') {
+        reasons.push('金额取自目录名候选，请核对原件');
+      }
+    }
+  }
+  if (category === 'performance_contract' && verificationStatus === 'ai_extracted') {
+    const missing: string[] = [];
+    const client = String(facts?.client_name ?? extra?.client_name ?? '').trim();
+    const amt = facts?.contract_amount_wan ?? extra?.amount_wan;
+    const yr = String(facts?.signed_year ?? extra?.sign_year ?? '').trim();
+    if (!client) missing.push('缺业主名称');
+    if (amt === null || amt === undefined || amt === '' || typeof amt === 'boolean') missing.push('缺合同金额');
+    if (!yr) missing.push('缺签订年份');
+    for (const m of missing) {
+      if (!reasons.some((r) => r.includes(m))) reasons.push(m);
+    }
+  }
+  if (reasons.length === 0 && verificationStatus === 'pending_review') {
+    return '待核对原件关键信息';
+  }
+  return reasons.join('；');
+}
+
+export function resolveArchiveFourStatus(
+  verificationStatus: string | undefined | null,
+  reviewReason: string,
+): { key: 'human_verified' | 'needs_review' | 'ai_extracted' | 'unrecognized'; label: string; tone: string } {
+  if (verificationStatus === 'human_verified') {
+    return { key: 'human_verified', label: '已核定', tone: 'success' };
+  }
+  if (reviewReason) {
+    return { key: 'needs_review', label: '需核对', tone: 'warning' };
+  }
+  if (verificationStatus === 'ai_extracted') {
+    return { key: 'ai_extracted', label: 'AI 已识别', tone: 'info' };
+  }
+  return { key: 'unrecognized', label: '未识别', tone: 'muted' };
+}
 
 export const INGEST_STATUS_META: Record<string, { label: string; tone: string }> = {
   queued: { label: '排队识别', tone: 'info' },

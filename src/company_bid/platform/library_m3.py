@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -65,6 +66,7 @@ CORE_PROFILE_KEYS = (
     "registered_address", "contact_name", "contact_phone", "bank_name", "bank_account",
 )
 STRUCTURED_FACT_LABELS = {
+    "contract_code": "合同编号",
     "client_name": "业主/采购单位",
     "contract_amount_wan": "合同金额（万元）",
     "signed_year": "签订年份",
@@ -239,6 +241,30 @@ def _clean_structured_facts(raw: dict | None) -> dict[str, object]:
         else:
             raise ValueError(f"Unsupported structured fact value type for {key}")
     return cleaned
+
+
+_AUTO_REVIEW_REMARK_PREFIXES = (
+    "金额取自发票目录名候选",
+    "【原件与台账存在差异待核】",
+    "【内网OCR低可信/风险页待核",
+    "【需核对】",
+)
+
+
+def strip_auto_review_remarks(value: object) -> str:
+    """Strip system-generated OCR/ledger review warnings while preserving human notes."""
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not raw:
+        return ""
+    kept: list[str] = []
+    for part in raw.split("|"):
+        seg = part.strip()
+        if not seg:
+            continue
+        if any(seg.startswith(prefix) for prefix in _AUTO_REVIEW_REMARK_PREFIXES):
+            continue
+        kept.append(seg)
+    return " | ".join(kept)
 
 
 def _structured_facts_summary(facts: dict | None, group_title: str | None = None, tags: list[str] | None = None) -> str:
@@ -431,6 +457,48 @@ class MaterialGroupRenameRequest(BaseModel):
     source_note: SourceNote | None = None
 
 
+VerificationStatusLiteral = Literal["scanned_raw", "auto_indexed", "ai_extracted", "human_verified", "pending_review"]
+
+
+class PackageCardUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: ShortText | None = None
+    status: MaterialStatus | None = None
+    verification_status: VerificationStatusLiteral | None = None
+    review_note: SourceNote | None = None
+    valid_from: date | None = None
+    valid_through: date | None = None
+    structured_facts: dict[str, object | None] | None = None
+    tags: list[ShortText] | None = Field(None, max_length=20)
+    source_note: SourceNote | None = None
+
+    @model_validator(mode="after")
+    def validate_card(self):
+        if self.valid_from and self.valid_through and self.valid_from > self.valid_through:
+            raise ValueError("Invalid validity period.")
+        if self.structured_facts is not None:
+            for key in self.structured_facts:
+                if key not in STRUCTURED_FACT_LABELS:
+                    raise ValueError(f"Unsupported structured fact key: {key}")
+            non_null = {k: v for k, v in self.structured_facts.items() if v is not None and v != ""}
+            cleaned = _clean_structured_facts(non_null)
+            # Preserve explicit removals (None or "") so caller can clear a field
+            self.structured_facts = {
+                **{k: None for k, v in self.structured_facts.items() if v is None or v == ""},
+                **cleaned,
+            }
+        if not (self.model_fields_set - {"source_note", "review_note"}):
+            raise ValueError("At least one package field must be updated.")
+        return self
+
+
+class BatchVerifyEntitiesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    entity_ids: list[ShortText] = Field(min_length=1, max_length=200)
+    verification_status: Literal["human_verified", "ai_extracted"] = "human_verified"
+    review_note: SourceNote | None = None
+
+
 @dataclass(frozen=True)
 class FrozenLibrary:
     initial_input: dict
@@ -512,9 +580,13 @@ def _material_view(row, *, detail=False, personnel_status=None):
                                       if key in provenance}
         result["ingest_trace_id"] = row["ingest_trace_id"]
     provenance = row.get("source_metadata") or {}
-    result["verification_status"] = (provenance.get("verification_status", "auto_indexed")
-                                     if provenance.get("basis") == "archive_assistant_intake"
-                                     else "pending_review")
+    explicit_ver = provenance.get("verification_status")
+    if explicit_ver in {"human_verified", "ai_extracted", "auto_indexed", "scanned_raw", "pending_review"}:
+        result["verification_status"] = explicit_ver
+    elif provenance.get("basis") == "archive_assistant_intake":
+        result["verification_status"] = "auto_indexed"
+    else:
+        result["verification_status"] = "pending_review"
     return result
 
 
@@ -973,12 +1045,19 @@ class Library:
         raise LibraryProblem("material_selection_invalid")
 
     def add_material(self, actor_id, incoming, values, *, material_id=None, source_metadata=None, import_key=None,
-                     source_channel: str = "web"):
+                     source_channel: str = "web", allow_member_pending: bool = False):
         format = detect_type(incoming, OTHER_FORMATS)
         self._check_selection(incoming.temporary, format, values.selection)
         notice = None
         with self.db._transaction() as connection:
-            actor = self._admin(connection, actor_id)
+            if allow_member_pending:
+                actor = self.db._actor(connection, actor_id, lock=True)
+                if actor["role"] != "superadmin":
+                    if material_id is not None:
+                        raise NotFound()
+                    values = values.model_copy(update={"status": "pending_review"})
+            else:
+                actor = self._admin(connection, actor_id)
             self._company(connection, write=True)
             if import_key:
                 imported = connection.execute("SELECT * FROM company_snapshot_imports WHERE origin_key = %s",
@@ -1300,6 +1379,572 @@ class Library:
         dispatch_webhook_async(notice)
         return payload
 
+    def entity_facets(self, actor_id, *, hot_since_year: int = 2023):
+        from .archive_entities import entity_facets as _facets
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            return _facets(connection, hot_since_year=hot_since_year)
+
+    def update_entity_page_roles(self, actor_id, entity_id: str, document_id: str, page_roles: list[dict]):
+        from .archive_entities import update_entity_pdf_page_roles
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            result = update_entity_pdf_page_roles(
+                connection,
+                library=self,
+                entity_id=entity_id,
+                document_id=document_id,
+                page_roles=page_roles,
+                actor_id=actor_id,
+            )
+            self.db._audit(connection, "company.archive.page_roles_updated", actor_id=actor_id)
+            return result
+
+    def update_entity_card(
+        self, actor_id, entity_id: str, request: PackageCardUpdateRequest, *, source_channel: str = "web"
+    ):
+        """Package-level metadata edit & human verification without drilling into individual pages."""
+        from .archive_entities import _entity_row_view, bump_catalog_revision
+
+        notice = None
+        with self.db._transaction() as connection:
+            actor = self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            ent = connection.execute(
+                """SELECT entity_id, category, group_key, title, status, verification_status
+                     FROM archive_entities
+                    WHERE entity_id = %s AND to_rev IS NULL""",
+                (entity_id,),
+            ).fetchone()
+            if ent is None:
+                raise NotFound("Archive entity not found.")
+
+            cat = ent["category"]
+            gkey = ent["group_key"]
+            if gkey:
+                peers = connection.execute(
+                    _MATERIALS + """
+                    WHERE v.category = %s AND v.group_key = %s
+                      AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+                    ORDER BY (v.availability = 'active') DESC, v.title ASC, v.material_id ASC
+                    """,
+                    (cat, gkey),
+                ).fetchall()
+            else:
+                mid = entity_id.removeprefix("library-single-")
+                peers = connection.execute(
+                    _MATERIALS + """
+                    WHERE v.material_id = %s
+                      AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+                    """,
+                    (mid,),
+                ).fetchall()
+            if not peers:
+                raise NotFound("No materials found for entity.")
+
+            # Pick anchor material (prefer active contract scan for performance_contract, else first active)
+            anchor = peers[0]
+            if cat == "performance_contract":
+                for p in peers:
+                    role = str((p.get("structured_facts") or {}).get("page_role") or "")
+                    if p["status"] == "active" and ("合同" in role or p["format"] == "pdf"):
+                        anchor = p
+                        break
+
+            fact_patch = request.structured_facts or {}
+            cleared_bool_keys = {k for k, v in fact_patch.items() if k in _BOOL_FACT_KEYS and v is False}
+            personnel_patch = (
+                {k: fact_patch[k] for k in PERSONNEL_FIELDS if k in fact_patch}
+                if cat == "personnel_social_security"
+                else {}
+            )
+            cleared_scalar_keys = {
+                k for k, v in fact_patch.items()
+                if v is None and k not in _BOOL_FACT_KEYS
+            }
+
+            updated_materials = 0
+            for peer in peers:
+                is_anchor = peer["material_id"] == anchor["material_id"]
+                values = {key: peer[key] for key in MaterialWrite.model_fields if key in peer}
+                next_facts = dict(peer.get("structured_facts") or {})
+                changed_this = False
+
+                if "title" in request.model_fields_set and request.title is not None:
+                    if gkey:
+                        if values.get("group_title") != request.title:
+                            values["group_title"] = request.title
+                            changed_this = True
+                    elif is_anchor and values.get("name") != request.title:
+                        values["name"] = request.title
+                        changed_this = True
+
+                if "status" in request.model_fields_set and request.status is not None:
+                    if values.get("status") != request.status:
+                        values["status"] = request.status
+                        changed_this = True
+
+                if is_anchor and "tags" in request.model_fields_set and request.tags is not None:
+                    if list(values.get("tags") or []) != list(request.tags):
+                        values["tags"] = list(request.tags)
+                        changed_this = True
+
+                if is_anchor and "valid_from" in request.model_fields_set:
+                    if values.get("valid_from") != request.valid_from:
+                        values["valid_from"] = request.valid_from
+                        changed_this = True
+                if is_anchor and "valid_through" in request.model_fields_set:
+                    if values.get("valid_through") != request.valid_through:
+                        values["valid_through"] = request.valid_through
+                        changed_this = True
+
+                if is_anchor and fact_patch:
+                    for fk, fv in fact_patch.items():
+                        if fv is None:
+                            if fk in next_facts:
+                                next_facts.pop(fk, None)
+                                changed_this = True
+                        elif next_facts.get(fk) != fv:
+                            next_facts[fk] = fv
+                            changed_this = True
+                elif fact_patch:
+                    # Keep cleared booleans, cleared package keys, and personnel status synchronized across peers
+                    for fk in cleared_bool_keys:
+                        if next_facts.get(fk) is True:
+                            next_facts[fk] = False
+                            changed_this = True
+                    for fk in cleared_scalar_keys:
+                        if fk in next_facts and fk != "page_role":
+                            next_facts.pop(fk, None)
+                            changed_this = True
+                    for pk, pv in personnel_patch.items():
+                        if pv is None:
+                            if pk in next_facts:
+                                next_facts.pop(pk, None)
+                                changed_this = True
+                        elif next_facts.get(pk) != pv:
+                            next_facts[pk] = pv
+                            changed_this = True
+
+                provenance = dict(peer.get("source_metadata") or {})
+                if "verification_status" in request.model_fields_set and request.verification_status is not None:
+                    if provenance.get("verification_status") != request.verification_status:
+                        provenance["verification_status"] = request.verification_status
+                        changed_this = True
+                    if request.verification_status == "human_verified":
+                        # Clear stale system-generated review warnings across anchor & sibling peers
+                        if (not is_anchor) or ("remarks" not in fact_patch):
+                            prev_rem = next_facts.get("remarks")
+                            if prev_rem is not None:
+                                cleaned_rem = strip_auto_review_remarks(prev_rem)
+                                if cleaned_rem != str(prev_rem).strip():
+                                    if cleaned_rem:
+                                        next_facts["remarks"] = cleaned_rem
+                                    else:
+                                        next_facts.pop("remarks", None)
+                                    changed_this = True
+                if request.review_note and (is_anchor or "verification_status" in request.model_fields_set):
+                    if provenance.get("review_note") != request.review_note:
+                        provenance["review_note"] = request.review_note
+                        changed_this = True
+                if request.source_note and is_anchor:
+                    provenance["note"] = request.source_note
+                    changed_this = True
+
+                if not changed_this:
+                    continue
+                values["structured_facts"] = next_facts
+                model = MaterialWrite.model_validate(values)
+                new_ver = peer["version"] + 1
+                self._insert_material(
+                    connection, actor_id, peer["material_id"], new_ver, peer["artifact_id"],
+                    model, peer["filename"], peer["format"], provenance,
+                )
+                if peer["ingest_status"] == "succeeded":
+                    connection.execute(
+                        """INSERT INTO material_ingest_jobs
+                           (ingest_id, material_id, material_version, requested_by, status, reader_version, trace_id,
+                            finished_at, reused_from_ingest_id, result_artifact_id)
+                           SELECT %s, material_id, %s, %s, status, reader_version, trace_id,
+                                  clock_timestamp(), ingest_id, result_artifact_id
+                           FROM material_ingest_jobs WHERE ingest_id = %s""",
+                        (uuid4().hex, new_ver, actor_id, peer["ingest_id"]),
+                    )
+                updated_materials += 1
+
+            # Keep company_archive_card_overrides aligned when verification_status is explicitly updated
+            if "verification_status" in request.model_fields_set and request.verification_status is not None:
+                active_peers = sorted(
+                    (p for p in peers if (request.status or p["status"]) == "active"),
+                    key=lambda r: (r["name"], r["material_id"]),
+                )
+                active_shas = [p["sha256"] for p in active_peers]
+                if active_shas:
+                    cur_ov = connection.execute(
+                        """SELECT revision FROM company_archive_card_overrides
+                            WHERE group_id = %s ORDER BY revision DESC LIMIT 1""",
+                        (entity_id,),
+                    ).fetchone()
+                    next_ov_rev = int(cur_ov["revision"]) + 1 if cur_ov else 1
+                    ov_payload: dict[str, object] = {
+                        "verification_status": (
+                            "human_verified" if request.verification_status == "human_verified" else "unverified"
+                        ),
+                    }
+                    if request.review_note:
+                        ov_payload["review_note"] = request.review_note
+                    elif request.verification_status == "human_verified":
+                        ov_payload["review_note"] = "超管在公司档案中心对照原件核验确认"
+                    connection.execute(
+                        """INSERT INTO company_archive_card_overrides
+                           (group_id, revision, source_sha256, card, reviewed_by)
+                           VALUES (%s, %s, %s::sha256_hex[], %s, %s)""",
+                        (entity_id, next_ov_rev, active_shas, Jsonb(ov_payload), actor_id),
+                    )
+
+            if updated_materials > 0 or "verification_status" in request.model_fields_set:
+                bump_catalog_revision(connection)
+                _sync_archive_targets(
+                    connection,
+                    self,
+                    [(cat, gkey, None if gkey else anchor["material_id"])],
+                    actor_id=actor_id,
+                    reason="entity_card_updated",
+                )
+                self.db._audit(connection, "company.archive.card_updated", actor_id=actor_id)
+                if "verification_status" in request.model_fields_set or "status" in request.model_fields_set:
+                    notice = record_team_notification(
+                        connection,
+                        event_type="company.archive_card_updated",
+                        severity="info",
+                        title=f"档案套包已维护：{request.title or ent['title']}",
+                        summary=(
+                            f"更新 {updated_materials} 件关联原件"
+                            + (f"；核验状态：{request.verification_status}" if request.verification_status else "")
+                        ),
+                        changes=[],
+                        target_kind="archive_entity",
+                        target_key=entity_id,
+                        actor_user_id=actor_id,
+                        actor_username=self._actor_username(actor, actor_id),
+                        source_channel=source_channel,
+                    )
+
+            refreshed = connection.execute(
+                """SELECT entity_id, group_key, category, sub_type, title, status, verification_status,
+                          summary_text, contract_code, client_name, sign_year, amount_wan, person_name,
+                          employment_status, dispatch_status, discipline_tags, structured_facts,
+                          evidence_flags_mask, missing_flags, page_count, valid_from, valid_through,
+                          from_rev, to_rev, updated_at
+                     FROM archive_entities
+                    WHERE entity_id = %s AND to_rev IS NULL""",
+                (entity_id,),
+            ).fetchone()
+            payload = {
+                "entity": _entity_row_view(refreshed) if refreshed else None,
+                "updated_materials": updated_materials,
+            }
+        dispatch_webhook_async(notice)
+        return payload
+
+    def batch_verify_entities(
+        self,
+        actor_id,
+        request: BatchVerifyEntitiesRequest,
+        *,
+        source_channel: str = "web",
+    ):
+        """Batch-mark selected archive entities as human_verified (or ai_extracted) and clean stale warnings."""
+        from .archive_entities import bump_catalog_revision
+
+        notice = None
+        unique_ids = list(dict.fromkeys(request.entity_ids))
+        updated_entity_ids: list[str] = []
+        skipped_entities: list[str] = []
+        total_updated_materials = 0
+        sync_targets: list[tuple[str, str | None, str | None]] = []
+        affected_titles: list[str] = []
+
+        with self.db._transaction() as connection:
+            actor = self._admin(connection, actor_id)
+            self._company(connection, write=True)
+
+            for entity_id in unique_ids:
+                ent = connection.execute(
+                    """SELECT entity_id, category, group_key, title
+                         FROM archive_entities
+                        WHERE entity_id = %s AND to_rev IS NULL""",
+                    (entity_id,),
+                ).fetchone()
+                if ent is None:
+                    skipped_entities.append(entity_id)
+                    continue
+
+                cat = ent["category"]
+                gkey = ent["group_key"]
+                if gkey:
+                    peers = connection.execute(
+                        _MATERIALS + """
+                        WHERE v.category = %s AND v.group_key = %s
+                          AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+                        ORDER BY (v.availability = 'active') DESC, v.title ASC, v.material_id ASC
+                        """,
+                        (cat, gkey),
+                    ).fetchall()
+                else:
+                    mid = entity_id.removeprefix("library-single-")
+                    peers = connection.execute(
+                        _MATERIALS + """
+                        WHERE v.material_id = %s
+                          AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+                        """,
+                        (mid,),
+                    ).fetchall()
+                if not peers:
+                    skipped_entities.append(entity_id)
+                    continue
+
+                anchor = peers[0]
+                for peer in peers:
+                    values = {key: peer[key] for key in MaterialWrite.model_fields if key in peer}
+                    next_facts = dict(peer.get("structured_facts") or {})
+                    provenance = dict(peer.get("source_metadata") or {})
+                    changed_this = False
+
+                    if provenance.get("verification_status") != request.verification_status:
+                        provenance["verification_status"] = request.verification_status
+                        changed_this = True
+                    if request.review_note and provenance.get("review_note") != request.review_note:
+                        provenance["review_note"] = request.review_note
+                        changed_this = True
+                    if request.verification_status == "human_verified" and next_facts.get("remarks") is not None:
+                        cleaned_rem = strip_auto_review_remarks(next_facts.get("remarks"))
+                        if cleaned_rem != str(next_facts.get("remarks")).strip():
+                            if cleaned_rem:
+                                next_facts["remarks"] = cleaned_rem
+                            else:
+                                next_facts.pop("remarks", None)
+                            changed_this = True
+
+                    if not changed_this:
+                        continue
+                    values["structured_facts"] = next_facts
+                    model = MaterialWrite.model_validate(values)
+                    new_ver = peer["version"] + 1
+                    self._insert_material(
+                        connection, actor_id, peer["material_id"], new_ver, peer["artifact_id"],
+                        model, peer["filename"], peer["format"], provenance,
+                    )
+                    if peer["ingest_status"] == "succeeded":
+                        connection.execute(
+                            """INSERT INTO material_ingest_jobs
+                               (ingest_id, material_id, material_version, requested_by, status, reader_version, trace_id,
+                                finished_at, reused_from_ingest_id, result_artifact_id)
+                               SELECT %s, material_id, %s, %s, status, reader_version, trace_id,
+                                      clock_timestamp(), ingest_id, result_artifact_id
+                               FROM material_ingest_jobs WHERE ingest_id = %s""",
+                            (uuid4().hex, new_ver, actor_id, peer["ingest_id"]),
+                        )
+                    total_updated_materials += 1
+
+                active_peers = sorted(
+                    (p for p in peers if p["status"] == "active"),
+                    key=lambda r: (r["name"], r["material_id"]),
+                )
+                active_shas = [p["sha256"] for p in active_peers]
+                if active_shas:
+                    cur_ov = connection.execute(
+                        """SELECT revision FROM company_archive_card_overrides
+                            WHERE group_id = %s ORDER BY revision DESC LIMIT 1""",
+                        (entity_id,),
+                    ).fetchone()
+                    next_ov_rev = int(cur_ov["revision"]) + 1 if cur_ov else 1
+                    ov_payload: dict[str, object] = {
+                        "verification_status": (
+                            "human_verified" if request.verification_status == "human_verified" else "unverified"
+                        ),
+                        "review_note": (
+                            request.review_note
+                            or ("超管在公司档案中心批量核定锁定" if request.verification_status == "human_verified" else "取消人工核定锁定")
+                        ),
+                    }
+                    connection.execute(
+                        """INSERT INTO company_archive_card_overrides
+                           (group_id, revision, source_sha256, card, reviewed_by)
+                           VALUES (%s, %s, %s::sha256_hex[], %s, %s)""",
+                        (entity_id, next_ov_rev, active_shas, Jsonb(ov_payload), actor_id),
+                    )
+
+                updated_entity_ids.append(entity_id)
+                affected_titles.append(ent["title"])
+                sync_targets.append((cat, gkey, None if gkey else anchor["material_id"]))
+
+            if updated_entity_ids:
+                bump_catalog_revision(connection)
+                _sync_archive_targets(
+                    connection,
+                    self,
+                    sync_targets,
+                    actor_id=actor_id,
+                    reason="entities_batch_verified",
+                )
+                self.db._audit(connection, "company.archive.entities_batch_verified", actor_id=actor_id)
+                sample = "、".join(affected_titles[:3]) + (
+                    f" 等 {len(affected_titles)} 份" if len(affected_titles) > 3 else ""
+                )
+                status_zh = "已核定锁定" if request.verification_status == "human_verified" else "AI 已识别"
+                notice = record_team_notification(
+                    connection,
+                    event_type="company.archive_entities_batch_verified",
+                    severity="info",
+                    title=f"已批量更新 {len(updated_entity_ids)} 份档案状态为「{status_zh}」",
+                    summary=f"涉及：{sample}",
+                    changes=[],
+                    target_kind="archive_entity",
+                    target_key=updated_entity_ids[0],
+                    actor_user_id=actor_id,
+                    actor_username=self._actor_username(actor, actor_id),
+                    source_channel=source_channel,
+                )
+
+        dispatch_webhook_async(notice)
+        return {
+            "updated_entities": len(updated_entity_ids),
+            "updated_materials": total_updated_materials,
+            "skipped_entities": skipped_entities,
+            "verification_status": request.verification_status,
+            "entity_ids": updated_entity_ids,
+        }
+
+    def upload_personnel_social_security(
+        self,
+        actor_id,
+        group_key: str,
+        incoming: IncomingFile,
+        *,
+        social_security_period: str,
+        deactivate_previous: bool = True,
+        source_note: str | None = None,
+        source_channel: str = "web",
+    ):
+        """One-step monthly social security update: upload new proof and optionally archive old SS pages."""
+        from .archive_entities import bump_catalog_revision, parse_ss_daterange
+
+        parsed_range = parse_ss_daterange(social_security_period)
+        if parsed_range is None:
+            raise LibraryProblem("upload_invalid_metadata")
+        _, normalized_period = parsed_range
+        fmt = detect_type(incoming, OTHER_FORMATS)
+        notice = None
+
+        with self.db._transaction() as connection:
+            actor = self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            peers = connection.execute(
+                _MATERIALS + """
+                WHERE v.category = 'personnel_social_security' AND v.group_key = %s
+                  AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+                ORDER BY (v.availability = 'active') DESC, v.material_id ASC
+                """,
+                (group_key,),
+            ).fetchall()
+            if not peers:
+                raise NotFound("Personnel group not found.")
+
+            sample = peers[0]
+            group_title = sample["group_title"] or group_key
+            base_facts = dict(sample.get("structured_facts") or {})
+            person_name = str(base_facts.get("person_name") or group_title.split("·", 1)[0]).strip()
+            p_status = personnel_fields([p.get("structured_facts") or {} for p in peers])
+
+            new_facts: dict[str, object] = {
+                "person_name": person_name,
+                "page_role": "社保证明",
+                "has_social_security": True,
+                "social_security_period": normalized_period,
+            }
+            for k in PERSONNEL_FIELDS:
+                if p_status.get(k) is not None:
+                    new_facts[k] = p_status[k]
+
+            mat_name = f"{person_name}-社保证明({normalized_period})"[:198]
+            spec = MaterialWrite(
+                name=mat_name,
+                category="personnel_social_security",
+                status="active",
+                group_key=group_key,
+                group_title=group_title,
+                structured_facts=new_facts,
+                source_note=source_note or f"月度社保更新（覆盖 {normalized_period}）",
+            )
+            ref = self._publish_original(incoming, fmt, parent="company")
+            artifact_id = _register(connection, "public_material", ref)
+            new_material_id = uuid4().hex
+            origin = {
+                "basis": "authorized_upload",
+                "verification_status": "human_verified",
+                "note": spec.source_note,
+                "monthly_ss_update": normalized_period,
+            }
+            self._insert_material(
+                connection, actor_id, new_material_id, 1, artifact_id, spec, incoming.filename, fmt, origin
+            )
+
+            deactivated_ids: list[str] = []
+            if deactivate_previous:
+                for peer in peers:
+                    if peer["status"] != "active":
+                        continue
+                    sf = peer.get("structured_facts") or {}
+                    role_str = str(sf.get("page_role") or "")
+                    is_cert_or_labor = bool(sf.get("certificate_name") or sf.get("has_labor_contract") or "劳动合同" in role_str or "证" in role_str and "社保" not in role_str)
+                    is_ss_page = ("社保" in role_str or "参保" in role_str or bool(sf.get("social_security_period"))) and not is_cert_or_labor
+                    if not is_ss_page:
+                        continue
+                    self._append_status_version(
+                        connection, actor_id, peer, "inactive",
+                        source_note=f"已被新社保证明（{normalized_period}）替代停用",
+                    )
+                    deactivated_ids.append(peer["material_id"])
+
+            bump_catalog_revision(connection)
+            _sync_archive_targets(
+                connection,
+                self,
+                [("personnel_social_security", group_key, None)],
+                actor_id=actor_id,
+                reason="monthly_social_security_updated",
+            )
+            self.db._audit(connection, "company.personnel_social_security_updated", actor_id=actor_id)
+            notice = record_team_notification(
+                connection,
+                event_type="company.personnel_ss_updated",
+                severity="info",
+                title=f"已更新月度社保：{person_name}（{normalized_period}）",
+                summary=(
+                    f"已新增最新社保证明原件"
+                    + (f"，并归档停用 {len(deactivated_ids)} 件旧社保页。" if deactivated_ids else "，历史社保页继续保留。")
+                ),
+                changes=[{"field": "社保覆盖时段", "before": "历史记录", "after": normalized_period}],
+                target_kind="personnel_group",
+                target_key=group_key,
+                actor_user_id=actor_id,
+                actor_username=self._actor_username(actor, actor_id),
+                source_channel=source_channel,
+            )
+            new_view = _material_view(self._material(connection, new_material_id, 1), detail=True)
+        dispatch_webhook_async(notice)
+        return {
+            "material": new_view,
+            "normalized_period": normalized_period,
+            "deactivated_count": len(deactivated_ids),
+            "deactivated_material_ids": deactivated_ids,
+        }
+
     def batch_update_status(self, actor_id, request: BatchMaterialStatusRequest, *, source_channel: str = "web"):
         notice = None
         with self.db._transaction() as connection:
@@ -1576,9 +2221,50 @@ class Library:
               v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
             ORDER BY v.material_id
         """).fetchall()
+        sub_items_by_entity: dict[str, list[dict]] = {}
+        roles_by_entity: dict[str, list[dict]] = {}
+        if semi_finished:
+            try:
+                sub_rows = connection.execute(
+                    """SELECT entity_id, discipline_tag, title_or_summary, amount_wan, source_pages
+                         FROM contract_sub_items
+                        WHERE to_rev IS NULL
+                        ORDER BY entity_id, position"""
+                ).fetchall()
+                for sr in sub_rows:
+                    sub_items_by_entity.setdefault(sr["entity_id"], []).append({
+                        "discipline_tag": sr.get("discipline_tag"),
+                        "title_or_summary": sr["title_or_summary"],
+                        "amount_wan": float(sr["amount_wan"]) if sr.get("amount_wan") is not None else None,
+                        "source_pages": [int(p) for p in (sr.get("source_pages") or ()) if isinstance(p, int)],
+                    })
+            except Exception:
+                sub_items_by_entity = {}
+            try:
+                role_rows = connection.execute(
+                    """SELECT contract_entity_id, person_entity_id, person_name,
+                              role_category, role_name, binding_status, evidence_source, source_pages
+                         FROM contract_personnel_roles
+                        WHERE binding_status <> 'external_ignored'
+                        ORDER BY contract_entity_id, role_id"""
+                ).fetchall()
+                for rr in role_rows:
+                    roles_by_entity.setdefault(rr["contract_entity_id"], []).append({
+                        "person_entity_id": rr.get("person_entity_id"),
+                        "person_name": rr["person_name"],
+                        "role_category": rr.get("role_category") or "project_manager",
+                        "role_name": rr["role_name"],
+                        "binding_status": rr.get("binding_status") or ("confirmed" if rr.get("person_entity_id") else "unlinked"),
+                        "evidence_source": rr.get("evidence_source") or "document_attested",
+                        "source_pages": [int(p) for p in (rr.get("source_pages") or ()) if isinstance(p, int)],
+                    })
+            except Exception:
+                roles_by_entity = {}
         manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, materials,
                                   readable_supplement_formats=TENDER_FORMATS if semi_finished else MAIN_TENDER_FORMATS,
-                                  archive_facts=semi_finished)
+                                  archive_facts=semi_finished,
+                                  sub_items_by_entity=sub_items_by_entity or None,
+                                  roles_by_entity=roles_by_entity or None)
         archive_cards = {}
         vector_binding = None
         if with_archive_cards or semi_finished:
@@ -1586,13 +2272,22 @@ class Library:
 
             perf_shas = [r["sha256"] for r in materials if r["category"] == "performance_contract" and r["format"] == "png"]
             ocr_by_sha = cached_page_ocr_texts(connection, perf_shas) if (semi_finished and perf_shas) else None
+            # Groups containing selected PDF/DOCX files get rendered page PNGs merged into their unified
+            # group during freeze_inputs, so exclude them from pre-render PNG-only frozen vectors to keep
+            # strict SHA-256 binding integrity (they are indexed live via archive_retrieval/PackageIndex).
+            selected_doc_gids = {
+                f"library-group-{r['category']}-{r['group_key']}"
+                for r in materials
+                if r.get("group_key") and r["format"] in {"pdf", "docx"} and (r.get("selection") or {})
+            }
             groups, evidence = archive_documents(
                 materials,
                 embedding_library=self if semi_finished and get_embedding_backend() else None,
                 ocr_by_sha=ocr_by_sha or None,
             )
             archive_cards = archive_overrides(connection, package_hashes(groups, evidence))
-            if semi_finished and (vectors := frozen_archive_vectors(connection, groups, evidence, archive_cards)):
+            png_only_groups = {gid: grp for gid, grp in groups.items() if gid not in selected_doc_gids}
+            if semi_finished and png_only_groups and (vectors := frozen_archive_vectors(connection, png_only_groups, evidence, archive_cards)):
                 ref = self.store.put_json(uuid4().hex, "archive-embeddings.private", vectors)
                 vector_binding = {"path": str(self.store.resolve(ref["path"])), "sha256": ref["sha256"]}
         return FrozenLibrary(
@@ -1614,7 +2309,8 @@ class Library:
         )
 
     def _manifest(self, project, profile, reference, tender, tender_attachments, supplements, materials, *,
-                  readable_supplement_formats, archive_facts=False):
+                  readable_supplement_formats, archive_facts=False, sub_items_by_entity=None,
+                  roles_by_entity=None):
         profile_id = "company-profile-" + str(profile["revision"])
         tender_id = "tender-" + tender["input_id"]
         # Freeze the stored identities under the company lock. N0 hashes every
@@ -1656,6 +2352,16 @@ class Library:
                 source["library_summary"] = facts_summary
             if archive_facts and material["structured_facts"]:
                 source["library_structured_facts"] = material["structured_facts"]
+            if archive_facts:
+                if material.get("group_key"):
+                    lgid = f"library-group-{material['category']}-{material['group_key']}"
+                    source["library_group_id"] = lgid
+                else:
+                    lgid = f"library-single-{material['material_id']}"
+                if sub_items_by_entity and (sub_items := sub_items_by_entity.get(lgid)):
+                    source["library_sub_items"] = sub_items[:20]
+                if roles_by_entity and (p_roles := roles_by_entity.get(lgid)):
+                    source["library_personnel_roles"] = p_roles[:20]
             sources.append(source)
             if not in_period or material["format"] not in {"pdf", "docx"}:
                 roles[source_id] = "provenance_only"
@@ -1693,7 +2399,10 @@ class Library:
                 grouped_images.setdefault((material["category"], material["group_key"]), []).append(entry)
             else:
                 single_images.append(entry)
-        grouped_origins = {"bulk_archive_ingest", "archive_assistant_intake"} if archive_facts else {"bulk_archive_ingest"}
+        grouped_origins = (
+            {"bulk_archive_ingest", "archive_assistant_intake", "contract_drive_sync"}
+            if archive_facts else {"bulk_archive_ingest"}
+        )
         for (cat, gkey), entries in sorted(grouped_images.items()):
             if len(entries) == 1 and entries[0][0]["source_metadata"].get("basis") not in grouped_origins:
                 single_images.append(entries[0])

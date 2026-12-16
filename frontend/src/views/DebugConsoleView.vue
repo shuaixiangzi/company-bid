@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { Select, SelectOption } from 'ant-design-vue';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
   DeliverableFile,
@@ -471,41 +472,41 @@ onMounted(loadProjects);
       <div class="card-body grid-3">
         <div class="field">
           <label class="field-label">选择项目（全平台可见）</label>
-          <select v-model="selectedProjectId" class="select" :disabled="loadingProjects" @change="onSelectProject">
-            <option v-if="!projects.length" value="">暂无项目</option>
-            <option v-for="p in projects" :key="p.project_id" :value="p.project_id">
+          <Select v-model:value="selectedProjectId" style="width: 100%" :disabled="loadingProjects" @change="onSelectProject">
+            <SelectOption v-if="!projects.length" value="">暂无项目</SelectOption>
+            <SelectOption v-for="p in projects" :key="p.project_id" :value="p.project_id">
               {{ p.name }}（{{ p.owner_user_id === user?.user_id ? '本人' : '成员只读' }}）
-            </option>
-          </select>
+            </SelectOption>
+          </Select>
         </div>
 
         <div class="field">
           <label class="field-label">主查看版本 (Run A)</label>
-          <select v-model="selectedRunId" class="select" :disabled="!sortedRuns.length" @change="onSelectRun">
-            <option v-if="!sortedRuns.length" value="">该项目暂无运行记录</option>
-            <option v-for="r in sortedRuns" :key="r.run_id" :value="r.run_id">
+          <Select v-model:value="selectedRunId" style="width: 100%" :disabled="!sortedRuns.length" @change="onSelectRun">
+            <SelectOption v-if="!sortedRuns.length" value="">该项目暂无运行记录</SelectOption>
+            <SelectOption v-for="r in sortedRuns" :key="r.run_id" :value="r.run_id">
               第 {{ versionLabel(r.run_id) }} 版 · {{ shortHash(r.run_id, 10) }} · {{ runStatusLabel(r.status) }}
-            </option>
-          </select>
+            </SelectOption>
+          </Select>
         </div>
 
         <div class="field">
           <label class="field-label">对比版本 (Run B · 用于差异对比)</label>
-          <select
-            v-model="compareRunId"
-            class="select"
+          <Select
+            v-model:value="compareRunId"
+            style="width: 100%"
             :disabled="sortedRuns.length < 2"
             @change="loadCompareDiagnostics"
           >
-            <option value="">不对比</option>
-            <option
+            <SelectOption value="">不对比</SelectOption>
+            <SelectOption
               v-for="r in sortedRuns.filter((item) => item.run_id !== selectedRunId)"
               :key="r.run_id"
               :value="r.run_id"
             >
               第 {{ versionLabel(r.run_id) }} 版 · {{ shortHash(r.run_id, 10) }} · {{ runStatusLabel(r.status) }}
-            </option>
-          </select>
+            </SelectOption>
+          </Select>
         </div>
       </div>
     </div>
@@ -589,11 +590,11 @@ onMounted(loadProjects);
             </RouterLink>
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <span class="field-label">目标节点：</span>
-              <select v-model="targetNode" class="select" style="width: 170px">
-                <option v-for="k in (['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6'] as NodeKey[])" :key="k" :value="k">
+              <Select v-model:value="targetNode" size="small" style="width: 176px">
+                <SelectOption v-for="k in (['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6'] as NodeKey[])" :key="k" :value="k">
                   {{ NODE_META[k].label }}
-                </option>
-              </select>
+                </SelectOption>
+              </Select>
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
@@ -719,10 +720,10 @@ onMounted(loadProjects);
         <div class="card">
           <div class="card-header">
             <h3 class="card-title">节点与 Unit 尝试明细（{{ filteredNodeAttempts.length }} 条）</h3>
-            <select v-model="nodeFilter" class="select" style="width: 140px">
-              <option value="all">全部节点</option>
-              <option v-for="k in ['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6']" :key="k" :value="k">{{ k }}</option>
-            </select>
+            <Select v-model:value="nodeFilter" size="small" style="width: 140px">
+              <SelectOption value="all">全部节点</SelectOption>
+              <SelectOption v-for="k in ['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6']" :key="k" :value="k">{{ k }}</SelectOption>
+            </Select>
           </div>
           <div class="table-wrap">
             <table class="table">

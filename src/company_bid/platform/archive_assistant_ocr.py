@@ -112,6 +112,23 @@ def _hit(library, image, image_sha, width, height, mode):
 def lookup(library, png_path, image_sha, backend):
     image, width, height = _image(png_path, image_sha)
     try:
+        if backend == "deepseek":
+            from . import dashscope_ocr
+
+            engine = dashscope_ocr.configured_archive_ocr_engine()
+            if engine == "dashscope":
+                ds_hit = dashscope_ocr.lookup_dashscope_cache(library, image_sha)
+                if ds_hit is not None:
+                    return str(ds_hit.get("text") or "")
+            elif engine == "intranet_paddle":
+                from . import intranet_paddle_ocr
+
+                for tag in ("pp_structure_v3", None):
+                    lan_hit = intranet_paddle_ocr.lookup_intranet_cache(
+                        library, image_sha, server_engine=tag
+                    )
+                    if lan_hit is not None:
+                        return str(lan_hit.get("text") or "")
         text = _hit(library, image, image_sha, width, height, "deepseek")
         if text is None:
             text = _previous_tender(library, image, image_sha)
@@ -158,7 +175,9 @@ def certified_archive_excerpt(library, material):
             from .archive_entities import cached_page_ocr_texts
 
             with db._transaction() as conn:
-                cached = cached_page_ocr_texts(conn, [image_sha], official_only=True).get(image_sha)
+                cached = cached_page_ocr_texts(
+                    conn, [image_sha], allowed_modes=("deepseek", "tender_reuse", "dashscope")
+                ).get(image_sha)
                 if cached:
                     return cached[:1200]
         except Exception:
@@ -220,6 +239,32 @@ def _result(text, status, code=None, called=0):
 def read_page(library, png_path, image_sha, backend):
     if backend != provider.backend():
         raise ArchiveAssistantError(409, "assistant_backend_changed", "当前识别配置已变更，请重新预检。")
+    if backend == "deepseek":
+        from . import dashscope_ocr
+
+        engine = dashscope_ocr.configured_archive_ocr_engine()
+        if engine == "dashscope":
+            res = dashscope_ocr.read_page_dashscope(library, png_path, image_sha)
+            return _result(
+                str(res.get("text") or ""),
+                str(res.get("ocr_status") or "failed"),
+                res.get("ocr_error_code"),
+                called=int(res.get("called") or 0),
+            )
+        if engine == "intranet_paddle":
+            from . import intranet_paddle_ocr
+
+            health = intranet_paddle_ocr.check_intranet_ocr_health()
+            server_engine = (health.get("engine") or "").strip().lower() or None
+            res = intranet_paddle_ocr.read_page_intranet(
+                library, png_path, image_sha, server_engine=server_engine
+            )
+            return _result(
+                str(res.get("text") or ""),
+                str(res.get("ocr_status") or "failed"),
+                res.get("ocr_error_code"),
+                called=int(res.get("called") or 0),
+            )
     image, width, height = _image(png_path, image_sha)
     folder = _directory(library, image_sha, backend)
     # The session lock prevents retries in one draft. This lock covers identical uploads by other users.
