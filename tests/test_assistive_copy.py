@@ -67,3 +67,31 @@ def test_no_absolute_delivery_promise_copy_in_backend():
                 rel = path.relative_to(ROOT)
                 violations.append(f"{rel}:{lineno}: {match.group(0)}")
     assert not violations, "后端用户文案发现绝对承诺或零泄露硬校验承诺：" + "; ".join(violations)
+
+
+FORBIDDEN_PACKAGED_DELIVERY_WORDING = (
+    "交标成品",
+    "已刷目录定稿",
+    "_交付版.pdf",
+    "交付版 PDF",
+    "交付/瘦身成品",
+    "压缩交付文件",
+)
+
+
+def test_no_packaged_delivery_wording_in_app_code():
+    violations = []
+    targets = [
+        *(p for p in sorted(FRONTEND_SRC.rglob("*")) if p.is_file() and p.suffix in {".vue", ".ts", ".js"}),
+        *(p for p in sorted(BACKEND_PLATFORM_DIR.rglob("*.py")) if p.is_file()),
+    ]
+    assert targets, "未找到待检查的前后端应用源码"
+    for path in targets:
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                continue
+            for wording in FORBIDDEN_PACKAGED_DELIVERY_WORDING:
+                if wording in line:
+                    violations.append(f"{path.relative_to(ROOT)}:{lineno}: {wording}")
+    assert not violations, "前后端应用源码发现旧打包票或交付成品命名表述，应改为中性辅助表述：" + "; ".join(violations)

@@ -158,9 +158,12 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
             if db is not None:
                 specs: list[tuple[str, str, str, str, bytes | Path]] = []
                 if res.get("status") == "refreshed":
+                    has_field_errors = bool(res.get("field_errors"))
+                    docx_label = "待修正 Word" if has_field_errors else "目录更新版 Word"
+                    pdf_label = "待修正 PDF" if has_field_errors else "目录更新版 PDF"
                     for oid, lbl, dl_key in (
-                        ("docx", "已刷域 Word", "docx_download_id"),
-                        ("pdf", "交付版 PDF", "pdf_download_id"),
+                        ("docx", docx_label, "docx_download_id"),
+                        ("pdf", pdf_label, "pdf_download_id"),
                     ):
                         tok = res.get(dl_key)
                         if tok:
@@ -232,6 +235,14 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
                     if hit is not None:
                         payload, media_type, out_name = hit
                         specs.append(("compressed", "瘦身版文件", out_name, media_type, payload))
+                saved_bytes = res.get("saved_bytes")
+                saved_pct = res.get("saved_pct")
+                saved_label = (
+                    "体积未降（暂无可压缩空间）"
+                    if (isinstance(saved_bytes, (int, float)) and saved_bytes <= 0)
+                    or (isinstance(saved_pct, (int, float)) and saved_pct <= 0)
+                    else None
+                )
                 saved = await run_in_threadpool(
                     save_delivery_tool_record,
                     db,
@@ -245,8 +256,9 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
                         "output_filename": res.get("output_filename"),
                         "original_bytes": res.get("original_bytes"),
                         "compressed_bytes": res.get("compressed_bytes"),
-                        "saved_bytes": res.get("saved_bytes"),
-                        "saved_pct": res.get("saved_pct"),
+                        "saved_bytes": saved_bytes,
+                        "saved_pct": saved_pct,
+                        "saved_label": saved_label,
                         "images_seen": res.get("images_seen"),
                         "images_compressed": res.get("images_compressed"),
                         "max_edge": res.get("max_edge", max(900, min(3200, int(max_edge)))),

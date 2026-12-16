@@ -711,13 +711,24 @@ def _deterministic_fallback_unpack(base_criteria: dict[str, Any], full_text: str
     }
 
 
-def _llm_deadline_time_grounded(full_text: str, hhmm: str) -> bool:
+def _llm_deadline_time_grounded(full_text: str, hhmm: str, target_date: str | None = None) -> bool:
     if not (full_text or "").strip():
         return False
+    date_re = None
+    if target_date:
+        m_td = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", str(target_date).strip())
+        if m_td is None:
+            return False
+        ty, tmo, td = int(m_td.group(1)), int(m_td.group(2)), int(m_td.group(3))
+        date_re = re.compile(
+            rf"{ty}\s*(?:年\s*0?{tmo}\s*月\s*0?{td}\s*日|[-/]\s*0?{tmo}\s*[-/]\s*0?{td}(?!\d))"
+        )
     for ln in full_text.splitlines():
         if not re.search(r"投标截止|响应文件递交截止|开标|递交截止", ln):
             continue
         if re.search(r"保证金[^。；;\n]{0,16}(?:截止|递交)", ln) and not re.search(r"投标截止|开标时间", ln):
+            continue
+        if date_re is not None and not date_re.search(ln):
             continue
         if _normalize_bid_deadline_time(ln) == hhmm:
             return True
@@ -804,8 +815,16 @@ def _enrich_unpack_with_llm(
     if dl is not None:
         merged_criteria["bid_deadline"] = dl.isoformat()
     if merged_criteria.get("bid_deadline") != base_criteria.get("bid_deadline"):
-        # 补遗日期变更时，不能把原日期的时分拼接到新日期。
-        merged_dl_time = None
+        # 补遗改期后只认可与新截止日同行的明确时分，绝不把旧日期的时分嫁接到新日期。
+        new_deadline = merged_criteria.get("bid_deadline")
+        llm_dl_time = _normalize_bid_deadline_time(parsed.bid_deadline_time)
+        merged_dl_time = (
+            llm_dl_time
+            if llm_dl_time
+            and new_deadline
+            and _llm_deadline_time_grounded(full_text, llm_dl_time, str(new_deadline))
+            else None
+        )
     elif "bid_deadline_time" in base_criteria:
         merged_dl_time = _normalize_bid_deadline_time(base_criteria.get("bid_deadline_time"))
     else:

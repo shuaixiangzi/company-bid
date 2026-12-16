@@ -2392,9 +2392,9 @@ def load_standalone_audit_file(
         media = PDF_MEDIA_TYPE if src_is_pdf else DOCX_MEDIA_TYPE
         fname = f"{stem}_v{ver}_原上传稿.{'pdf' if src_is_pdf else 'docx'}"
     elif kind == "refreshed_docx":
-        key, media, fname = row["refreshed_docx_key"], DOCX_MEDIA_TYPE, f"{stem}_v{ver}_已刷目录定稿.docx"
+        key, media, fname = row["refreshed_docx_key"], DOCX_MEDIA_TYPE, f"{stem}_v{ver}_目录更新版.docx"
     elif kind == "refreshed_pdf":
-        key, media, fname = row["refreshed_pdf_key"], PDF_MEDIA_TYPE, f"{stem}_v{ver}_交标成品.pdf"
+        key, media, fname = row["refreshed_pdf_key"], PDF_MEDIA_TYPE, f"{stem}_v{ver}_目录更新版_待核对.pdf"
     else:
         raise FinalBidValidationError("不支持的文件下载类型")
     if not key:

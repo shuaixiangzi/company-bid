@@ -18,12 +18,16 @@ class _FakePdfDoc:
         pass
 
 
-def _run_compare(monkeypatch, page_texts, visually_blank=False):
+def _run_compare(monkeypatch, page_texts, visually_blank=False, paragraphs=None):
     monkeypatch.setattr(dt, "_load_docx_with_rescue", lambda *a, **k: (None, None))
     monkeypatch.setattr(
         dt,
         "_extract_document_view",
-        lambda doc: SimpleNamespace(chapter_order=[], tables=[], paragraphs=[]),
+        lambda doc: SimpleNamespace(
+            chapter_order=[],
+            tables=[],
+            paragraphs=[SimpleNamespace(text=t) for t in (paragraphs or [])],
+        ),
     )
     monkeypatch.setattr(
         dt,
@@ -90,3 +94,41 @@ def test_missing_seal_hint_does_not_claim_authenticity_and_skips_reference(monke
     assert [m["page"] for m in res["missing_seal_pages"]] == [2]
     seal = next(f for f in res["findings"] if f["category"] == "missing_seal")
     assert "不能据此判断印章真伪" in seal["detail"]
+
+
+def test_join_wrapped_cn_upper_folds_same_page_wraps():
+    assert dt._join_wrapped_cn_upper("壹佰壹拾捌万元\n整") == "壹佰壹拾捌万元整"
+    assert dt._join_wrapped_cn_upper("壹佰壹拾捌万元 整") == "壹佰壹拾捌万元整"
+    assert dt._join_wrapped_cn_upper("壹拾柒万陆仟\n伍佰元整") == "壹拾柒万陆仟伍佰元整"
+
+
+def test_same_page_wrapped_upper_amount_no_false_positive(monkeypatch):
+    pages = [
+        "报价金额核对页\n投标总价（大写）：壹佰壹拾捌万元\n整\n本页为报价金额核对页，文字层完整可读取。",
+    ]
+    res = _run_compare(monkeypatch, pages, paragraphs=["投标总价（大写）：壹佰壹拾捌万元整"])
+    assert not [f for f in res["findings"] if f["category"] == "amount_diff"]
+    assert res["overall_status"] == "pass"
+
+
+def test_cross_page_upper_amounts_not_joined(monkeypatch):
+    pages = [
+        "本页为报价金额核对页，文字层完整可读取，内容充实。\n投标总价（大写）：壹佰壹拾捌万元",
+        "整份投标文件另册装订，本页用于文字层完整可读取性检测。",
+    ]
+    res = _run_compare(monkeypatch, pages, paragraphs=["投标总价（大写）：壹佰壹拾捌万元整"])
+    diffs = [f for f in res["findings"] if f["category"] == "amount_diff"]
+    assert any("壹佰壹拾捌万元整" in f["title"] for f in diffs if f["severity"] == "blocker")
+    assert res["overall_status"] == "fail"
+
+
+def test_tampered_upper_amount_still_redline(monkeypatch):
+    pages = [
+        "报价金额核对页\n投标总价（大写）：壹佰捌拾捌万元整\n本页为报价金额核对页，文字层完整可读取。",
+    ]
+    res = _run_compare(monkeypatch, pages, paragraphs=["投标总价（大写）：壹佰壹拾捌万元整"])
+    assert res["overall_status"] == "fail"
+    diffs = [f for f in res["findings"] if f["category"] == "amount_diff"]
+    assert diffs and all(f["severity"] == "blocker" for f in diffs)
+    assert any("壹佰壹拾捌万元整" in f["title"] for f in diffs)
+    assert any("壹佰捌拾捌万元整" in f["title"] for f in diffs)

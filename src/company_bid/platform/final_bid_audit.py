@@ -1736,6 +1736,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                             "location": _para_loc(p),
                             "yuan": val,
                             "tax_basis": pair["tax_basis"],
+                            "snippet": pair["snippet"] or _clean_snippet(p_text),
                         })
         if zone in {"投标函", "响应函"} and not _CN_UPPER_MONEY_RE.search(p_text) and any(k in p_text for k in total_price_keys):
             for clause in re.split(r"[；;。\n]", p_text):
@@ -1750,6 +1751,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                         "location": _para_loc(p),
                         "yuan": lo_val,
                         "tax_basis": _infer_tax_basis(clause),
+                        "snippet": _clean_snippet(clause),
                     })
                     break
 
@@ -1811,6 +1813,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                                 "location": loc,
                                 "yuan": cand,
                                 "tax_basis": basis,
+                                "snippet": pair["snippet"] or _clean_snippet(row_joined),
                             })
 
             if not pairs and zone in {"开标一览表", "报价汇总表"} and any(k in row_joined for k in ("投标总价", "投标总报价", "总报价", "不含税总价", "含税总价", "报价合计", "合价合计", "合计总价")):
@@ -1838,6 +1841,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                             "location": loc,
                             "yuan": cand,
                             "tax_basis": basis,
+                            "snippet": _clean_snippet(row_joined),
                         })
 
         # 2b) VAT rate cross-check when same pricing summary table contains both excl-tax and incl-tax totals + tax rate
@@ -1970,6 +1974,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                                     "location": _table_loc(tbl, r_i),
                                     "yuan": tot_yuan,
                                     "tax_basis": basis,
+                                    "snippet": _clean_snippet(joined),
                                 })
                         if is_subtotal:
                             section_items = []
@@ -2075,7 +2080,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                 "报价等于限价，招标要求严格低于限价" if equal else "投标总报价超过最高投标限价（一票否决红线）",
                 ceiling_entry["location"],
                 f"可比报价 {compared:,.2f} 元，要求{'低于' if strict else '不超过'} {ctx.ceiling_yuan:,.2f} 元（{ctx.ceiling_source}）。",
-                terms.get("quote", ""), "请经办人确认限价口径并同步复核各处报价。",
+                ceiling_entry.get("snippet") or terms.get("quote", ""), "请经办人确认限价口径并同步复核各处报价。",
             ))
 
     canonical_basis = (canonical_entry.get("tax_basis") or "unspecified") if canonical_entry else "unspecified"
@@ -3363,9 +3368,9 @@ def load_final_bid_audit_file(
         else:
             key, media, fname = row["source_storage_key"], DOCX_MEDIA_TYPE, f"{stem}_v{ver}_原上传稿.docx"
     elif kind == "refreshed_docx":
-        key, media, fname = row["refreshed_docx_key"], DOCX_MEDIA_TYPE, f"{stem}_v{ver}_已刷目录定稿.docx"
+        key, media, fname = row["refreshed_docx_key"], DOCX_MEDIA_TYPE, f"{stem}_v{ver}_目录更新版.docx"
     elif kind == "refreshed_pdf":
-        key, media, fname = row["refreshed_pdf_key"], PDF_MEDIA_TYPE, f"{stem}_v{ver}_交标成品.pdf"
+        key, media, fname = row["refreshed_pdf_key"], PDF_MEDIA_TYPE, f"{stem}_v{ver}_目录更新版_待核对.pdf"
     else:
         raise FinalBidValidationError("不支持的文件下载类型")
     if not key:

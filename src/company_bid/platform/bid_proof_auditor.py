@@ -1219,6 +1219,16 @@ _DEEPSEEK_VISION_PROMPT = (
     "直接输出纯文本/Markdown，不要代码块包裹。"
 )
 
+_DEEPSEEK_VISION_TENDER_PROMPT = (
+    "请按从上到下的阅读顺序，完整、忠实逐字转录这张招标文件扫描页中的全部文字与表格内容。\n"
+    "严格要求：\n"
+    "1. 表格用标准 Markdown 管道表（| 列1 | 列2 |）保留原行列对应，绝不省略末尾行、表尾说明、签章栏、日期与时分；"
+    "被印章遮挡或模糊的个别字标 `[模糊]`，严禁臆造。\n"
+    "2. 忠实逐字转录原文，保留章节编号、星号（★/▲）、分值、日期、时分与金额，不做概括、改写或补充解释。\n"
+    "3. 严禁在末尾附加任何印章、签名等与原文无关的评注或说明。\n"
+    "直接输出纯文本/Markdown，不要代码块包裹。"
+)
+
 
 def deepseek_vision_status() -> dict[str, Any]:
     """Zero-network config readiness check for DeepSeek native multimodal vision (`deepseek-flash`)."""
@@ -1308,7 +1318,12 @@ def ocr_image_bytes_deepseek_vision(
 
     cache_path: Path | None = None
     if store is not None:
-        cache_path = store.resolve(f"standalone-audit-ocr/deepseek-vision/{image_sha[:2]}/{image_sha}.json")
+        cache_dir = (
+            "standalone-audit-ocr/deepseek-vision-tender"
+            if bucket_hint == "tender"
+            else "standalone-audit-ocr/deepseek-vision"
+        )
+        cache_path = store.resolve(f"{cache_dir}/{image_sha[:2]}/{image_sha}.json")
         if cache_path.is_file():
             try:
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -1358,7 +1373,7 @@ def ocr_image_bytes_deepseek_vision(
             crop_url = "data:image/jpeg;base64," + base64.b64encode(cbuf.getvalue()).decode("ascii")
             content_blocks.append({"type": "image_url", "image_url": {"url": crop_url, "detail": "high"}})
 
-    prompt_txt = _DEEPSEEK_VISION_PROMPT
+    prompt_txt = _DEEPSEEK_VISION_TENDER_PROMPT if bucket_hint == "tender" else _DEEPSEEK_VISION_PROMPT
     if want_credit_zoom:
         prompt_txt += "\n（注：第 2 张附图为第 1 张网页截图中央查询条件区域的局部放大特写，请结合精准转录查询输入框中的完整企业名称/个人姓名与证照号。）"
     content_blocks.append({"type": "text", "text": prompt_txt})
@@ -1961,6 +1976,7 @@ def _read_tender_text(
                             buf.getvalue(),
                             store=store,
                             label=f"tender_p{p_idx + 1}.png",
+                            bucket_hint="tender",
                         )
                     elif ds_ready:
                         res = ocr_image_bytes_dashscope(
@@ -2059,7 +2075,11 @@ def _parse_relative_since_date(text: str, ref_date: date) -> tuple[date | None, 
     return None, ""
 
 
-_ADDENDUM_NAME_RE = re.compile(r"答疑|补遗|澄清|更正|变更|补充通知")
+_ADDENDUM_NAME_RE = re.compile(
+    r"答疑|补遗|澄清|更正|变更|补充通知|addendum|clarification|amendment|supplement|corrigendum",
+    re.I,
+)
+_ADDENDUM_BODY_RE = re.compile(r"澄清补遗|补遗第|澄清第|答疑纪要|更正公告|变更通知|补充通知")
 
 _TIME_HHMM_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])\s*(?:[:：]|时|点)\s*([0-5]\d)(?:\s*分)?(?!\d)")
 
@@ -2232,7 +2252,9 @@ def extract_tender_bundle_criteria(
 
     # Clarification / addendum attachments override ceiling or deadline when explicitly restated
     for fname, role, txt in per_file_texts[1:]:
-        if role == "attachment" and _ADDENDUM_NAME_RE.search(fname):
+        if role == "attachment" and (
+            _ADDENDUM_NAME_RE.search(fname) or _ADDENDUM_BODY_RE.search(txt[:600])
+        ):
             add_norm = _norm(txt)
             cy, cw = _extract_ceiling_from_text(add_norm)
             if cw is not None:

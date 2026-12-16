@@ -623,6 +623,13 @@ const detailTaskCards = computed(() => {
   }
   return list;
 });
+const activeCaseRevisionRunning = computed(() => {
+  const currentCaseId = activeCase.value?.case.case_id;
+  if (!currentCaseId) return false;
+  return visibleTaskCards.value.some(
+    (card) => card.isRunning && card.task.mode === 'revision' && card.task.case_id === currentCaseId,
+  );
+});
 const activeProof = computed(() => activeAudit.value?.proof_audit ?? null);
 const activeReport = computed(() => activeAudit.value?.report ?? null);
 const activeCriteria = computed(() => activeCase.value?.case.tender_criteria ?? null);
@@ -1916,6 +1923,7 @@ onMounted(async () => {
                   <span class="wb-tender-size mono">{{ linkedUnpack.tender_files.length }} 份招标</span>
                   <button type="button" class="wb-tender-del" title="解除关联" @click="releaseLinkedUnpack">
                     <Icon name="x" :size="12" />
+                    <span>解除关联</span>
                   </button>
                 </div>
                 <div class="subtle" style="font-size: 11.5px; padding: 2px 4px">
@@ -1980,7 +1988,7 @@ onMounted(async () => {
               <Checkbox
                 :checked="bidIsPdf ? false : formRunWps"
                 :disabled="bidIsPdf"
-                title="仅对 Word (.docx) 生效，自动更新目录页码并导出交付版 PDF"
+                title="仅对 Word (.docx) 生效，自动更新目录页码并导出目录更新版 PDF（供核对）"
                 @update:checked="(v) => (formRunWps = Boolean(v))"
               >
                 <span>
@@ -2610,6 +2618,11 @@ onMounted(async () => {
           </template>
         </section>
 
+        <div v-if="activeCaseRevisionRunning" class="banner banner-warning" role="status">
+          <Icon name="alert" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+          <span>正在复审新版本，以下暂为历史版本结果；可查看上方任务进度，完成后会提示切换至新版本。</span>
+        </div>
+
         <!-- Compact Single-Row Executive Verdict Strip (Issues Above The Fold!) -->
         <section v-if="verdictHeroMeta" class="report-summary-strip" :class="`tone-${verdictHeroMeta.tone}`">
           <div class="report-summary-left">
@@ -2653,7 +2666,7 @@ onMounted(async () => {
                 @click="openCase(activeCase.case.case_id, ver.audit_id)"
               >
                 <span class="mono">v{{ ver.version_no }}</span>
-                <span>{{ ver.blocker_count > 0 ? `${ver.blocker_count}红` : ver.warning_count > 0 ? `${ver.warning_count}醒` : '待核' }}</span>
+                <span>{{ ver.blocker_count > 0 ? `${ver.blocker_count} 红线` : ver.warning_count > 0 ? `${ver.warning_count} 预警` : '待核' }}</span>
               </button>
             </div>
             <span v-else class="badge badge-muted mono">v{{ activeAudit.version_no }}</span>
@@ -3226,22 +3239,34 @@ onMounted(async () => {
             </div>
             <div class="field">
               <label class="field-label">修订后的成品标书（.docx / .pdf）*</label>
-              <input
-                type="file"
-                accept=".docx,.pdf"
-                class="input"
-                @change="(e) => { revBidFile = (e.target as HTMLInputElement).files?.[0] || null; }"
-              />
+              <label class="rev-file-pick" :class="{ 'has-file': Boolean(revBidFile) }">
+                <input
+                  type="file"
+                  accept=".docx,.pdf"
+                  class="rev-file-native"
+                  @change="(e) => { revBidFile = (e.target as HTMLInputElement).files?.[0] || null; }"
+                />
+                <span class="rev-file-btn">选择文件</span>
+                <span class="rev-file-name" :title="revBidFile?.name || ''">
+                  {{ revBidFile ? revBidFile.name : '点击选择文件' }}
+                </span>
+              </label>
             </div>
             <div class="field">
               <label class="field-label">补充或替换招标文件及附件（支持多选，可选）</label>
-              <input
-                type="file"
-                multiple
-                accept=".pdf,.docx,.xlsx,.xlsm,.txt"
-                class="input"
-                @change="onRevTenderFilesChange"
-              />
+              <label class="rev-file-pick" :class="{ 'has-file': revTenderFiles.length > 0 }">
+                <input
+                  type="file"
+                  multiple
+                  accept=".pdf,.docx,.xlsx,.xlsm,.txt"
+                  class="rev-file-native"
+                  @change="onRevTenderFilesChange"
+                />
+                <span class="rev-file-btn">选择文件</span>
+                <span class="rev-file-name">
+                  {{ revTenderFiles.length ? `已选 ${revTenderFiles.length} 份文件` : '点击选择文件（可多选）' }}
+                </span>
+              </label>
               <div v-if="revTenderFiles.length" class="field-hint">
                 已选择 {{ revTenderFiles.length }} 份：{{ revTenderFiles.map((f) => f.name).join('、') }}
               </div>
@@ -3936,6 +3961,10 @@ onMounted(async () => {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -4490,6 +4519,8 @@ onMounted(async () => {
   background: var(--bg-subtle);
   color: var(--ink-secondary);
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: all 0.15s ease;
 }
@@ -5319,5 +5350,57 @@ onMounted(async () => {
 .task-close-btn:hover {
   color: var(--danger);
   background: var(--danger-soft);
+}
+
+.rev-file-pick {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  cursor: pointer;
+}
+
+.rev-file-pick:hover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.rev-file-pick.has-file {
+  border-style: solid;
+  border-color: var(--brand-border);
+}
+
+.rev-file-native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.rev-file-btn {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rev-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
 }
 </style>

@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 from io import BytesIO
 import json
+import re
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -200,3 +201,98 @@ def test_delete_without_db_is_safe_noop():
     endpoint = _route_endpoint(app, "/delivery-tools/records/{record_id}", "DELETE")
     resp = endpoint(record_id="rec1", actor={"user_id": "u1"})
     assert resp.status_code == 200
+
+
+def _run_wps_deliver_route(monkeypatch, pdf_text, actor_id):
+    captured = {}
+
+    def fake_save(db, store, actor, **kwargs):
+        captured.update(kwargs)
+        return {"record_id": "rec-wps", "outputs": []}
+
+    monkeypatch.setattr(delivery_tools, "_load_docx_with_rescue", lambda *a, **k: (None, None))
+    monkeypatch.setattr(
+        delivery_tools,
+        "_run_wps_refresh",
+        lambda raw: {
+            "status": "refreshed",
+            "refreshed_docx_bytes": b"docx-out",
+            "refreshed_pdf_bytes": b"pdf-out",
+            "page_count": 2,
+            "toc_entry_count": 3,
+        },
+    )
+    monkeypatch.setattr(
+        delivery_tools,
+        "PdfReader",
+        lambda raw: SimpleNamespace(
+            pages=[SimpleNamespace(extract_text=lambda: pdf_text)]
+        ),
+    )
+    monkeypatch.setattr(delivery_tools, "_FIELD_ERR_RE", re.compile(r"域错误"))
+    monkeypatch.setattr(delivery_tools_api, "save_delivery_tool_record", fake_save)
+    app = FastAPI()
+    delivery_tools_api.install_delivery_tools_routes(
+        app, db=object(), library=SimpleNamespace(store=None), current_user=lambda: {"user_id": actor_id}
+    )
+    endpoint = _route_endpoint(app, "/delivery-tools/wps-deliver", "POST")
+    upload = UploadFile(filename="标书定稿.docx", file=BytesIO(b"docx"))
+    res = asyncio.run(endpoint(docx_file=upload, actor={"user_id": actor_id}))
+    return res, captured
+
+
+def test_wps_normal_outputs_use_directory_updated_names_and_labels(monkeypatch):
+    res, captured = _run_wps_deliver_route(monkeypatch, "目录更新正常", "u-wps-ok")
+    assert res["field_errors"] == []
+    specs = {(oid): (lbl, name) for oid, lbl, name, _mt, _payload in captured["output_specs"]}
+    assert specs["docx"] == ("目录更新版 Word", "标书定稿_目录更新版.docx")
+    assert specs["pdf"] == ("目录更新版 PDF", "标书定稿_目录更新版.pdf")
+    assert "交付版" not in json.dumps(specs, ensure_ascii=False)
+
+
+def test_wps_field_errors_outputs_use_fix_needed_names_and_labels(monkeypatch):
+    res, captured = _run_wps_deliver_route(monkeypatch, "目录域错误未更新", "u-wps-err")
+    assert len(res["field_errors"]) == 1
+    specs = {(oid): (lbl, name) for oid, lbl, name, _mt, _payload in captured["output_specs"]}
+    assert specs["docx"] == ("待修正 Word", "标书定稿_待修正.docx")
+    assert specs["pdf"] == ("待修正 PDF", "标书定稿_待修正.pdf")
+    assert "交付版" not in json.dumps(specs, ensure_ascii=False)
+
+
+def test_compress_zero_percent_summary_shows_no_reduction_note(monkeypatch):
+    captured = {}
+
+    def fake_compress(owner, name, src_path, *, max_edge=1800, jpeg_quality=82):
+        return {
+            "format": "docx",
+            "output_filename": "bid_slim.docx",
+            "original_bytes": 100,
+            "compressed_bytes": 100,
+            "saved_bytes": fake_compress.saved_bytes,
+            "saved_pct": fake_compress.saved_pct,
+            "images_seen": 0,
+            "images_compressed": 0,
+            "download_id": "b" * 32,
+            "max_edge": max_edge,
+            "jpeg_quality": jpeg_quality,
+        }
+
+    def fake_save(db, store, actor_id, **kwargs):
+        captured.update(kwargs)
+        return {"record_id": "rec-cmp", "outputs": []}
+
+    monkeypatch.setattr(delivery_tools_api, "compress_bid_file_path", fake_compress)
+    monkeypatch.setattr(delivery_tools_api, "save_delivery_tool_record", fake_save)
+    app = FastAPI()
+    delivery_tools_api.install_delivery_tools_routes(
+        app, db=object(), library=SimpleNamespace(store=None), current_user=lambda: {"user_id": "u-cmp"}
+    )
+    endpoint = _route_endpoint(app, "/delivery-tools/compress", "POST")
+    for saved_bytes, saved_pct in ((0, 0.0), (0, 12.0), (10, 0.0)):
+        fake_compress.saved_bytes = saved_bytes
+        fake_compress.saved_pct = saved_pct
+        upload = UploadFile(filename="bid.docx", file=BytesIO(b"docx"))
+        asyncio.run(endpoint(bid_file=upload, max_edge=1800, jpeg_quality=82, actor={"user_id": "u-cmp"}))
+        summary = captured["summary"]
+        assert summary["saved_label"] == "体积未降（暂无可压缩空间）"
+        assert "-0%" not in json.dumps(summary, ensure_ascii=False)

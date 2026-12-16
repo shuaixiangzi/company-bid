@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from io import BytesIO
+import json
+from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
@@ -402,3 +405,85 @@ def test_readable_char_check_ignores_separators_but_keeps_low_text_cover():
     assert _tender_text_has_readable_chars("[招标第1页]\nA")
     assert bpa._tender_ocr_has_readable("[招标第1页]\n封面")
     assert bpa._tender_ocr_has_readable("[招标第1页]\nA")
+
+
+class _FakeVisionStore:
+    def __init__(self, root: Path):
+        self.root = root
+
+    def resolve(self, rel: str) -> Path:
+        return self.root / rel
+
+
+def test_deepseek_vision_tender_bucket_uses_tender_prompt_and_isolated_cache(tmp_path):
+    png = _image_png_bytes()
+    store = _FakeVisionStore(tmp_path)
+    prompts: list[str] = []
+
+    def transport(url, key, payload, timeout):
+        body = json.loads(payload.decode("utf-8"))
+        prompt = "\n".join(
+            str(part.get("text") or "")
+            for part in body["messages"][0]["content"]
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+        prompts.append(prompt)
+        content = (
+            "招标文件正文\n投标截止时间：2025年6月20日 14:30"
+            if len(prompts) == 1
+            else "投标证明证书正文"
+        )
+        resp = {
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+        }
+        return 200, json.dumps(resp, ensure_ascii=False).encode("utf-8")
+
+    with (
+        patch.object(bpa, "_resolve_deepseek_credential", return_value="test-key"),
+        patch.object(bpa, "admit"),
+        patch.object(bpa, "finish"),
+    ):
+        tender_res = bpa.ocr_image_bytes_deepseek_vision(
+            png, store=store, label="tender_p1.png", bucket_hint="tender", transport=transport
+        )
+        proof_res = bpa.ocr_image_bytes_deepseek_vision(
+            png, store=store, label="proof.png", bucket_hint="", transport=transport
+        )
+    assert tender_res["status"] == "ok"
+    assert proof_res["status"] == "ok"
+    assert len(prompts) == 2
+    assert bpa._DEEPSEEK_VISION_TENDER_PROMPT in prompts[0]
+    assert "红色公章" not in prompts[0]
+    assert "手写签名" not in prompts[0]
+    assert bpa._DEEPSEEK_VISION_PROMPT in prompts[1]
+
+    image_sha = sha256(bpa._normalize_image_to_png(png)[0]).hexdigest()
+    tender_cache = (
+        tmp_path / "standalone-audit-ocr" / "deepseek-vision-tender" / image_sha[:2] / f"{image_sha}.json"
+    )
+    proof_cache = (
+        tmp_path / "standalone-audit-ocr" / "deepseek-vision" / image_sha[:2] / f"{image_sha}.json"
+    )
+    assert tender_cache.is_file()
+    assert proof_cache.is_file()
+    assert json.loads(tender_cache.read_text(encoding="utf-8"))["text"].startswith("招标文件正文")
+    assert json.loads(proof_cache.read_text(encoding="utf-8"))["text"] == "投标证明证书正文"
+
+
+def test_tender_pdf_vision_ocr_passes_tender_bucket_hint():
+    pdf = _image_only_pdf(1)
+    with (
+        patch.object(bpa, "configured_archive_ocr_engine", return_value="deepseek"),
+        patch.object(bpa, "deepseek_vision_status", return_value={"ok": True}),
+        patch.object(
+            bpa,
+            "ocr_image_bytes_deepseek_vision",
+            return_value={"status": "ok", "text": "招标正文 投标截止时间：2025年6月20日 14:30"},
+        ) as ocr,
+    ):
+        text, meta = bpa._read_tender_text(pdf, "scan.pdf", run_ocr=True)
+    assert ocr.call_count == 1
+    assert ocr.call_args.kwargs.get("bucket_hint") == "tender"
+    assert "招标正文" in text
+    assert meta["ocr_engine"] == "deepseek"

@@ -204,6 +204,16 @@ def _norm_compact(text: str) -> str:
     return re.sub(r"[\s\u3000·•.,，。；;：:（）()【】\[\]《》<>“”\"'、\-—_]+", "", _norm(text)).lower()
 
 
+def _join_wrapped_cn_upper(text: str) -> str:
+    """Join line/space wraps inside uppercase Chinese RMB amounts within a single page."""
+    return re.sub(
+        r"(?<=[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分])[ \t\r\n]+"
+        r"(?=[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正])",
+        "",
+        text or "",
+    )
+
+
 def _extract_stamp_cue(ptxt: str) -> str:
     """Return a real stamp/signature cue on the page; ignore TOC/reference/clause hints."""
     lines = [ln.strip() for ln in re.split(r"[\r\n]+", ptxt or "") if ln.strip()]
@@ -257,7 +267,7 @@ def compare_word_and_stamped_pdf(
         for p_idx in range(total_pdf_pages):
             page_no = p_idx + 1
             try:
-                ptxt = _norm(pdf_reader.pages[p_idx].extract_text() or "").strip()
+                ptxt = _join_wrapped_cn_upper(_norm(pdf_reader.pages[p_idx].extract_text() or "").strip())
             except Exception:
                 ptxt = ""
             pdf_page_texts.append((page_no, ptxt))
@@ -387,7 +397,14 @@ def compare_word_and_stamped_pdf(
             return out
 
         word_uppers = _dedupe_uppers(word_text_all)
-        pdf_uppers = _dedupe_uppers(pdf_full_text)
+        pdf_uppers: list[str] = []
+        pdf_upper_seen: set[str] = set()
+        for _pno, _ptxt in pdf_page_texts:
+            for _pu in _dedupe_uppers(_ptxt):
+                _pu_key = _norm_compact(_pu)
+                if _pu_key and _pu_key not in pdf_upper_seen:
+                    pdf_upper_seen.add(_pu_key)
+                    pdf_uppers.append(_pu)
         word_upper_set = {_norm_compact(u) for u in word_uppers}
         pdf_upper_set = {_norm_compact(u) for u in pdf_uppers}
         for wu in word_uppers[:20]:
@@ -498,15 +515,19 @@ def deliver_docx_with_wps(owner_user_id: str, filename: str, docx_bytes: bytes) 
             field_errors.append({"page": idx, "snippet": m.group(0)})
 
     stem = Path(filename or "标书定稿.docx").stem[:80]
+    if field_errors:
+        docx_name, pdf_name = f"{stem}_待修正.docx", f"{stem}_待修正.pdf"
+    else:
+        docx_name, pdf_name = f"{stem}_目录更新版.docx", f"{stem}_目录更新版.pdf"
     docx_id = _put_ephemeral_download(
         owner_user_id,
-        f"{stem}_已刷域.docx",
+        docx_name,
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ref_docx,
     )
     pdf_id = _put_ephemeral_download(
         owner_user_id,
-        f"{stem}_交付版.pdf",
+        pdf_name,
         "application/pdf",
         ref_pdf,
     )

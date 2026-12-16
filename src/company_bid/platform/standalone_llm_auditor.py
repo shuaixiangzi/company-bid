@@ -973,7 +973,8 @@ def audit_qual_and_credit_llm(
         "**严禁对横向财务附表或圆形红章文字的疑似 OCR 偏差报 `extra_risks`！**\n"
         "     ② 信用查询截图输入框极小字若与投标人名或法定代表人名仅相差 1～2 个形近字（如“青岛雅合”vs“青县聚合”、“王红军”vs“王红星”）"
         "且查询结果为未找到失信记录，属极小字 OCR 偏差，**不要报为 `extra_risks`！**\n"
-        "3. `missing_required_qualifications`：对照 `tender_qualification_requirements`，列出招标明确要求但本次已扫描页面中未见到的关键企业资质或年度审计报告（供人工核查）。\n"
+        "3. `missing_required_qualifications`：对照 `tender_qualification_requirements`，仅列出招标明确要求但本次已扫描页面中未见到的企业证照、资质证书、审计报告或信用类证明文件（供人工核查）；"
+        "严禁把“类似项目业绩”“业绩合同”等业绩类要求列入（业绩由独立业绩核验模块负责）。\n"
         "4. `extra_risks`：仅在发现**确凿的**印刷体持证主体属于无关第三方、核心证照缺页/截断、审计报告整体年份不符或信用存在失信/处罚记录时列出（附准确 `location` 与原文 `snippet`）。\n"
         "注意：无需自行判断证照是否过期或截图是否陈旧，系统将用确定性日期程序精确比对。"
     ) + _HUMAN_READABLE_OUTPUT_RULE
@@ -2231,6 +2232,36 @@ def _verified_citations(finding: BodySemanticFinding, sources: dict[str, str]) -
     return valid
 
 
+_PERF_MISSING_QUAL_RE = re.compile(r"类似.*业绩|业绩证明|业绩合同|工程业绩")
+
+
+def _is_perf_missing_qual_finding(finding: dict[str, Any]) -> bool:
+    if finding.get("check_id") != "proof_qual_and_credit":
+        return False
+    title = str(finding.get("title") or "")
+    if "疑似缺少" not in title:
+        return False
+    text = title + "\n" + str(finding.get("detail") or "")
+    return bool(_PERF_MISSING_QUAL_RE.search(text))
+
+
+def _converge_perf_missing_qual_findings(
+    findings: list[dict[str, Any]], perf_items: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    if not perf_items:
+        return findings
+    return [f for f in findings if not _is_perf_missing_qual_finding(f)]
+
+
+def _is_redacted_amount_gate_false_positive(title: str, detail: str = "", snippet: str = "") -> bool:
+    text = f"{title}\n{detail}\n{snippet}"
+    if "[已脱敏-" not in text:
+        return False
+    if not any(k in text for k in ("无法核对", "无法判断")):
+        return False
+    return "业绩" in text or "门槛" in text
+
+
 def audit_body_semantics_llm(
     view: Any,
     source_format: str,
@@ -2238,6 +2269,7 @@ def audit_body_semantics_llm(
     *,
     project_name: str = "",
     company_name: str = "",
+    ref_date: date | None = None,
     pricing_meta: dict[str, Any] | None = None,
     pdf_page_map: dict[str, Any] | None = None,
     company_proof_pages: list[dict[str, Any]] | None = None,
@@ -2280,6 +2312,7 @@ def audit_body_semantics_llm(
             "bidder_company_name": company_name or "",
             "tender_code": tender_criteria.get("tender_code"),
         },
+        "effective_bid_deadline": ref_date.isoformat() if ref_date else None,
         "final_bid_body": bid_digest,
         "pdf_page_map": pdf_page_map,
         "company_proof_pages": company_scans,
@@ -2305,6 +2338,7 @@ def audit_body_semantics_llm(
         "不要复述材料、推演多个版本或展开已满足项。每项只列一个结论、最短证据和建议。"
         "tender_reference.main_sources 是招标主件原文，键为出处。优先核对须知、原表、评审条件、技术要求和合同，"
         "摘要仅作检索线索。main_truncated 为真或主件缺失时不得据缺段断言未要求。"
+        "所有时效判断（投标有效期、工期与质保期、证书/社保/业绩日期、签署或截止日期等）必须以 payload.effective_bid_deadline 为唯一基准日，禁止引用被补遗覆盖的旧开标/截标日期。"
         "涉及招标的每条发现都在 tender_citations 填原键 source_id 和连续逐字短引 quote，禁止改写或拼接，"
         "招标内部冲突引用两处。摘录与原文不符以原件为准，内部审核表、其他项目样张不能作为本标条件。\n"
         "请先逐份审阅 company_proof_pages 的扫描版和相邻文字版，再逐表和逐节校对正文。"
@@ -2349,7 +2383,8 @@ def audit_body_semantics_llm(
         "最高 warning，提示人工对照原图，不判定废标；未送审的图片不能推断缺失。\n"
         "严格要求：\n"
         "- DOCX 摘录里的 [段数字] 仅为内部段落顺序线索，禁止当作页码；也不要把 [段数字] 或 P数字 写入面向用户的 location、detail、snippet 等字段。物理页码只以导出PDF实际页码或原生 PDF 实页定位为准。\n"
-        "- `[已脱敏-报价金额]`、`[已脱敏-大写金额]`、`[已脱敏-报价折扣]` 为系统自动脱敏保护标记，严禁误报为漏填报价或未替换占位符！\n"
+        "- `[已脱敏-报价金额]`、`[已脱敏-大写金额]`、`[已脱敏-报价折扣]` 为系统自动脱敏保护标记，严禁误报为漏填报价或未替换占位符！"
+        "严禁因系统脱敏标记 `[已脱敏-报价金额]`/`[已脱敏-大写金额]` 而报告“合同金额已脱敏无法核对业绩门槛”等无法核对/无法判断业绩或金额门槛的误报（业绩金额门槛已由独立业绩证明模块对照原件核验）。\n"
         "- **嵌入式图表/表格豁免（极其重要！）**：凡正文中出现 `[此处嵌有 X 张图片/图表...]` 或 `[本章嵌有 X 张图片/图表...]` 标记，"
         "说明该小节内容是以甘特图、施工进度计划表图片、HSE 风险评估表图片、流程图或扫描表呈现，**严禁将其误判为“空章节”“标题下无内容”或“缺少进度计划/风险表”**！\n"
         "- 每条问题必须提供准确页码/章节 `location` 和原文 `snippet`，无确凿问题请直接返回空列表 `[]`。"
@@ -2370,6 +2405,9 @@ def audit_body_semantics_llm(
     findings: list[dict[str, Any]] = []
     adjusted = False
     for f in parsed.findings:
+        if _is_redacted_amount_gate_false_positive(f.title, f.detail, f.snippet):
+            adjusted = True
+            continue
         severity = f.severity
         citations = _verified_citations(f, sources)
         needs_source = f.basis in {"template_note", "tender_conflict", "signature_pending", "unresolved_choice"}
@@ -2577,6 +2615,7 @@ def enhance_proof_audit_with_llm(
                 tender_criteria,
                 project_name=project_name,
                 company_name=company_name,
+                ref_date=ref_date,
                 pricing_meta=pricing_meta,
                 pdf_page_map=pdf_page_map,
                 company_proof_pages=company_pages,
@@ -2654,6 +2693,9 @@ def enhance_proof_audit_with_llm(
                 "snippet": "", "suggestion": "请人工核对未完成的正文、表格与跨文件要求。",
             })
 
+    new_findings = _converge_perf_missing_qual_findings(
+        new_findings, (merged.get("performance") or {}).get("items")
+    )
     kept_findings = [
         f for f in existing_findings
         if f.get("source") == "ocr_failure" or f.get("check_id") not in replaced_check_ids

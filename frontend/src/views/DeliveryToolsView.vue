@@ -13,7 +13,7 @@ import Icon from '@/components/Icon.vue';
 import { useToast } from '@/stores/toast';
 import { formatBytes, formatTime } from '@/utils/format';
 
-const { success, error } = useToast();
+const { success, error, info } = useToast();
 
 const activeTab = ref<'dual' | 'wps_slim'>('dual');
 
@@ -135,7 +135,7 @@ async function handleWpsDeliver() {
     if (reqSeq !== wpsReqSeq) return;
     wpsResult.value = res;
     if (res.status === 'refreshed' && !wpsResultHasErrors(res)) {
-      success('WPS 目录刷新与交付 PDF 已生成，请人工复核域与页码');
+      info('WPS 目录已刷新并导出目录更新版 PDF，请人工复核域与页码');
     } else if (wpsResultHasErrors(res)) {
       error(`WPS 域核验发现 ${res.field_errors?.length ?? 0} 处域错，请下载文件后按页号人工修正`);
     } else {
@@ -159,6 +159,11 @@ const slimFile = ref<File | null>(null);
 const slimPreset = ref<'balanced' | 'strong' | 'hq'>('balanced');
 const slimLoading = ref(false);
 const slimResult = ref<CompressBidResponse | null>(null);
+const slimNoGain = computed(() => {
+  const r = slimResult.value;
+  if (!r) return false;
+  return Number(r.saved_bytes ?? 0) <= 0 || Number(r.saved_pct ?? 0) <= 0;
+});
 let slimReqSeq = 0;
 
 function handleSlimFilePick(ev: Event) {
@@ -190,7 +195,11 @@ async function handleCompress() {
     const res = await api.runBidCompress(slimFile.value, opts);
     if (reqSeq !== slimReqSeq) return;
     slimResult.value = res;
-    success(`瘦身完成，体积减少 ${res.saved_pct}%，请人工复核后使用`);
+    if (res.saved_bytes <= 0 || res.saved_pct <= 0) {
+      info('已尝试重压，当前文件暂无可压缩空间（体积未降）');
+    } else {
+      success(`瘦身完成，体积减少 ${res.saved_pct}%，请人工复核后使用`);
+    }
     void loadHistory();
   } catch (err) {
     if (reqSeq !== slimReqSeq) return;
@@ -229,6 +238,11 @@ const filteredHistory = computed(() => {
     return rec.title.toLowerCase().includes(q) || toolTypeLabel(rec.tool_type).includes(q);
   });
 });
+
+function resetHistoryFilters() {
+  historyTypeFilter.value = 'all';
+  historySearch.value = '';
+}
 
 function toolTypeLabel(t: DeliveryToolType): string {
   if (t === 'dual_compare') return '双稿比对';
@@ -280,9 +294,10 @@ function recordSummaryText(rec: DeliveryToolRecordSummary): string {
   }
   const orig = Number(s.original_bytes || 0);
   const comp = Number(s.compressed_bytes || 0);
-  const pct = s.saved_pct != null ? `${s.saved_pct}%` : '0%';
+  const pctNum = Number(s.saved_pct ?? 0);
+  const delta = pctNum > 0 ? ` (-${s.saved_pct}%)` : '（体积未降）';
   const imgs = s.images_seen ? `重压 ${s.images_compressed ?? 0}/${s.images_seen} 图` : '';
-  return [`${formatBytes(orig)} → ${formatBytes(comp)} (-${pct})`, imgs].filter(Boolean).join(' · ');
+  return [`${formatBytes(orig)} → ${formatBytes(comp)}${delta}`, imgs].filter(Boolean).join(' · ');
 }
 
 async function loadHistory() {
@@ -328,7 +343,7 @@ async function openDualCompareRecord(rec: DeliveryToolRecordSummary) {
 function confirmDeleteRecord(rec: DeliveryToolRecordSummary) {
   Modal.confirm({
     title: '删除此条处理记录？',
-    content: `将移除「${rec.title}」的记录，并同步清理服务端暂存的交付/瘦身成品文件以释放空间。`,
+    content: `将移除「${rec.title}」的记录，并同步清理服务端暂存的目录更新/瘦身结果文件以释放空间。`,
     okText: '确认删除',
     okButtonProps: { danger: true },
     cancelText: '取消',
@@ -458,7 +473,8 @@ onMounted(() => {
           </div>
           <div class="tl-metric">
             <span>缺失章节</span>
-            <strong :class="{ bad: dualResult.summary.missing_headings_count > 0 }">
+            <strong v-if="dualResult.summary.pdf_is_pure_scan" class="warn">未核（纯图不可比）</strong>
+            <strong v-else :class="{ bad: dualResult.summary.missing_headings_count > 0 }">
               {{ dualResult.summary.missing_headings_count }} 处
             </strong>
           </div>
@@ -590,7 +606,7 @@ onMounted(() => {
 
       <div class="tl-card">
         <h3 class="tl-h3">标书体积瘦身（解决 50MB / 100MB 上传超限）</h3>
-        <p class="tl-muted" style="margin-top: 0">自动重压 Word/PDF 中超大贴图与截图，保持文字和红章清晰可读，大幅压缩交付文件体积。</p>
+        <p class="tl-muted" style="margin-top: 0">自动重压 Word/PDF 中超大贴图与截图，保持文字和红章清晰可读，压缩超大文件体积以便上传。</p>
         <label class="tl-box">
           <input type="file" accept=".docx,.pdf" style="display: none" @change="handleSlimFilePick" />
           <div class="tl-box-k">选择超大标书（.docx / .pdf）</div>
@@ -617,7 +633,9 @@ onMounted(() => {
 
         <div v-if="slimResult" class="tl-result-box">
           <div class="tl-res-line">
-            <Tag color="green">减少 {{ slimResult.saved_pct }}%</Tag>
+            <Tag :color="slimNoGain ? 'orange' : 'green'">
+              {{ slimNoGain ? '体积未降（0%）' : `减少 ${slimResult.saved_pct}%` }}
+            </Tag>
             <strong>{{ formatBytes(slimResult.original_bytes) }} → {{ formatBytes(slimResult.compressed_bytes) }}</strong>
             <span class="tl-muted">（已重压 {{ slimResult.images_compressed }}/{{ slimResult.images_seen }} 张图）</span>
           </div>
@@ -684,8 +702,12 @@ onMounted(() => {
         <span class="tl-err-text">{{ historyError }}</span>
         <button type="button" class="tl-pill" style="margin-left: 8px" @click="loadHistory()">重试</button>
       </div>
+      <div v-else-if="!filteredHistory.length && historyRecords.length > 0" class="tl-empty">
+        当前筛选条件下无匹配记录
+        <button type="button" class="tl-pill" style="margin-left: 8px" @click="resetHistoryFilters">重置筛选</button>
+      </div>
       <div v-else-if="!filteredHistory.length" class="tl-empty">
-        暂无历史处理记录；在上方完成双稿比对、WPS 刷目录或标书瘦身后会自动归档到这里，支持随时回看报告或重新下载成品。
+        暂无历史处理记录；在上方完成双稿比对、WPS 刷目录或标书瘦身后会自动归档到这里，支持随时回看报告或重新下载结果文件。
       </div>
       <div v-else class="tl-table-wrap">
         <table class="tl-table">
