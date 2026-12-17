@@ -32,6 +32,9 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     Write-Warning "当前终端为管理员权限！如果 WPS 仅为当前用户安装，请改用普通权限 PowerShell 运行本脚本。"
 }
 
+if (-not $PythonExe -and $env:WPS_NODE_PYTHON) {
+    $PythonExe = $env:WPS_NODE_PYTHON
+}
 if (-not $PythonExe) {
     $repoVenv = Join-Path $ScriptDir "..\..\.venv\Scripts\python.exe"
     if (Test-Path -LiteralPath $repoVenv) {

@@ -140,7 +140,10 @@ def _run_powershell(
         if key == "DSH_WPS_STAGE" or not key.startswith(("COMPANY_BID_", "DEEPSEEK_", "DSH_", "PG", "WPS_NODE_"))
     }
     if stage_root is not None:
-        env["DSH_WPS_STAGE"] = str(stage_root)
+        stage_str = str(stage_root)
+        env["DSH_WPS_STAGE"] = stage_str
+        env["TEMP"] = stage_str
+        env["TMP"] = stage_str
     windows_root = os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT")
     program_files = os.environ.get("ProgramFiles")
     if not windows_root or not program_files:

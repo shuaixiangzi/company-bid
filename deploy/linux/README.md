@@ -4,7 +4,8 @@
 
 ```text
 /home/docker/app/bid-2/
-├── deploy/                # 放本目录 docker-compose.yml / .env / *.sh
+├── docker-compose.yml     # 编排文件、.env、init-host.sh、backup.sh、README.md 放此根目录
+├── .env                   # 运行 ./init-host.sh 自动生成（chmod 600，勿入备份）
 ├── pgdata/                # PostgreSQL 18 数据目录（全新空库 company_bid_prod）
 ├── store/                 # 受控文件根（原件/OCR缓存/Word/检查点/日志）
 ├── models/bge-small-zh-v1.5/  # 本地离线向量模型（~91MB）
@@ -39,10 +40,11 @@
      ```
    - 复制模型目录：确保 `/home/docker/app/bid-2/models/bge-small-zh-v1.5/model.onnx` 与 `tokenizer.json` 存在（发布包内已附带）。
    - 同步旧版 6 个账号：将 `tenderparse.db` 拷贝至 `/home/docker/app/bid-2/seed/tenderparse.db`。
-4. 编辑 `/home/docker/app/bid-2/.env`：
-   - 填入 Windows 刷域服务器的实际局域网地址：`COMPANY_BID_WPS_REMOTE_URL=http://<Windows-IP>:18766`
-   - 记下自动生成的 `COMPANY_BID_WPS_REMOTE_TOKEN`，将其配置到 Windows 服务器 `wps-node/.env` 的 `WPS_NODE_TOKEN`。
-   - 确认 `COMPANY_BID_LEGACY_PBKDF2_ITERATIONS` 与旧容器 `app/services/users.py` 中的 `ITERATIONS` 数值一致。
+4. 核对 `/home/docker/app/bid-2/.env`：
+   - 远端 Windows WPS 刷域节点地址（与内网 OCR 同机 `192.168.1.91`）默认已预填为：`COMPANY_BID_WPS_REMOTE_URL=http://192.168.1.91:18766`（端口 `18766`，与原内网 OCR `9000` 端口不冲突）。
+   - 查看自动生成的 `COMPANY_BID_WPS_REMOTE_TOKEN`，将其原样填入 Windows 服务器 `192.168.1.91` 上 `C:\CompanyBidWpsNode\.env` 的 `WPS_NODE_TOKEN`。
+   - OCR 引擎默认已配置为 DeepSeek 官网付费 OCR / 原生多模态看图（`COMPANY_BID_ARCHIVE_OCR_ENGINE=deepseek`、`COMPANY_BID_AUDIT_VISION_ENGINE=deepseek`，同图自动缓存，复用 `secrets/deepseek.key`）；如需将档案/老功能 OCR 切回内网 GPU，可改为 `COMPANY_BID_ARCHIVE_OCR_ENGINE=intranet_paddle` 与 `COMPANY_BID_INTRANET_OCR_URL=http://192.168.1.91:9000`。
+   - 确认 `COMPANY_BID_LEGACY_PBKDF2_ITERATIONS=120000` 与旧容器 `app/services/users.py` 中的 `ITERATIONS` 数值一致。
 
 ---
 
@@ -81,12 +83,18 @@ docker start ai-tender-parse-app-1
 
 ## 三、日常运维速查
 
-- **检查远端 Windows WPS 节点连通性（从 API 容器内部测）**：
+- **检查主服健康与能力就绪**：
+  ```bash
+  curl -fsS http://127.0.0.1:8765/healthz
+  ```
+  登录后打开 `http://192.168.10.97:8765/app`（或在「成品审标」页右上角状态徽标确认「目录自动更新就绪」与「智能看图已就绪」）。
+- **检查远端 Windows WPS 节点连通性（从 API 容器内部测 `192.168.1.91:18766`）**：
   ```bash
   source /home/docker/app/bid-2/.env
   docker exec company-bid-api curl -fsS -H "X-WPS-Token: ${COMPANY_BID_WPS_REMOTE_TOKEN}" "${COMPANY_BID_WPS_REMOTE_URL}/health?probe=1"
   ```
-- **检查内网 GPU OCR 连通性**：
+  返回 `{"ok": true, "engine": "WPS", ...}` 即说明跨机 WPS COM 刷域通道正常。
+- **（可选）检查内网 GPU OCR 连通性（仅当切回 `intranet_paddle` 时需要）**：
   ```bash
   docker exec company-bid-api curl -fsS http://192.168.1.91:9000/health
   ```
@@ -95,7 +103,7 @@ docker start ai-tender-parse-app-1
   docker compose logs -f --tail=100 api worker-generation
   ```
 - **线下拷贝公司合同资料导入**：
-  将整理好的资料文件夹拷到 `/home/docker/app/bid-2/import/` 下，在网页「公司档案中心 → 同步本地目录」里填入 `/data/import/<子目录>` 即可扫描入库（原图不出内网，直接走 `192.168.1.91:9000` GPU OCR）。
+  将整理好的资料文件夹拷到 `/home/docker/app/bid-2/import/` 下，在网页「公司档案中心 → 同步本地目录」里填入 `/data/import/<子目录>` 即可扫描入库（默认走 DeepSeek 付费 OCR 并按图哈希自动缓存；若改配 `intranet_paddle` 则走 `192.168.1.91:9000` 内网 GPU OCR）。
 - **一致性备份**：
   ```bash
   /home/docker/app/bid-2/backup.sh

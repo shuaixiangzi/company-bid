@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap /home/company-bid directory tree and generate secrets template on Rocky Linux.
+# Bootstrap /home/docker/app/bid-2 directory tree and generate secrets template on Rocky Linux.
 DATA_ROOT="${1:-/home/docker/app/bid-2}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -49,8 +49,8 @@ fi
 
 echo ""
 echo "下一步检查清单："
-echo "  1. 将 DeepSeek API Key 写入 ${DATA_ROOT}/secrets/deepseek.key（chmod 600，仅一行纯密钥）"
+echo "  1. 将 DeepSeek API Key 写入 ${DATA_ROOT}/secrets/deepseek.key（chmod 600，仅一行纯密钥；默认同时供大模型与 DeepSeek 付费 OCR 使用）"
 echo "  2. 如启用百炼混合检索，将百炼 API Key 写入 ${DATA_ROOT}/secrets/dashscope.key（chmod 600）"
-echo "  3. 将离线包中的 bge-small-zh-v1.5 目录放入 ${DATA_ROOT}/models/bge-small-zh-v1.5/"
-echo "  4. 如需同步旧版 6 个账号，将 tenderparse.db 复制到 ${DATA_ROOT}/seed/tenderparse.db"
-echo "  5. 编辑 ${SCRIPT_DIR}/.env，填入 Windows WPS 服务器 IP（COMPANY_BID_WPS_REMOTE_URL）"
+echo "  3. 确认离线包中的 bge-small-zh-v1.5 目录位于 ${DATA_ROOT}/models/bge-small-zh-v1.5/"
+echo "  4. 如需同步旧版 6 个账号，确认 tenderparse.db 位于 ${DATA_ROOT}/seed/tenderparse.db"
+echo "  5. 核对 ${SCRIPT_DIR}/.env 中的 COMPANY_BID_WPS_REMOTE_URL（默认 http://192.168.1.91:18766），并将自动生成的 COMPANY_BID_WPS_REMOTE_TOKEN 复制到 Windows（192.168.1.91）wps-node/.env 的 WPS_NODE_TOKEN"

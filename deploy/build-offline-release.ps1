@@ -78,7 +78,7 @@ try {
         Copy-Item -Force (Join-Path $bgeSrc "tokenizer.json") (Join-Path $bgeDst "tokenizer.json")
         Write-Host "[OK] 已附带本地向量模型 bge-small-zh-v1.5" -ForegroundColor Green
     } else {
-        Write-Warning "未在 $bgeSrc 找到本地向量模型，请手动复制到 Linux /home/company-bid/models/bge-small-zh-v1.5/"
+        Write-Warning "未在 $bgeSrc 找到本地向量模型，请手动复制到 Linux /home/docker/app/bid-2/models/bge-small-zh-v1.5/"
     }
 
     if ($LegacyUsersDb -and (Test-Path -LiteralPath $LegacyUsersDb)) {
@@ -94,9 +94,33 @@ try {
     }
     Copy-Item -Force (Join-Path $RepoRoot "experiments\deepseek_harness\wps_export.ps1") (Join-Path $WpsOut "wps_export.ps1")
 
+    # Generate SHA-256 release manifest for transfer verification
+    $gitCommit = (git rev-parse --short HEAD 2>$null)
+    if (-not $gitCommit) { $gitCommit = "unknown" }
+    $builtAt = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss zzz")
+    $manifestLines = @(
+        "Company-Bid Offline Release Manifest",
+        "BuiltAt   : $builtAt",
+        "GitCommit : $gitCommit",
+        "AppImage  : $ImageTag",
+        "PgImage   : $PostgresImage",
+        "LinuxHost : 192.168.10.97 (/home/docker/app/bid-2, port 8765)",
+        "WinWpsHost: 192.168.1.91 (C:\CompanyBidWpsNode, port 18766)",
+        "",
+        "SHA-256 Checksums:"
+    )
+    Get-ChildItem -LiteralPath $OutDir -Recurse -File | Where-Object { $_.Name -ne "RELEASE-MANIFEST.txt" } | Sort-Object FullName | ForEach-Object {
+        $rel = $_.FullName.Substring($OutDir.Length + 1).Replace('\', '/')
+        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
+        $manifestLines += "$hash  $rel  ($($_.Length) bytes)"
+    }
+    $manifestPath = Join-Path $OutDir "RELEASE-MANIFEST.txt"
+    [System.IO.File]::WriteAllText($manifestPath, ($manifestLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
     Write-Host "`n=== 发布包组装完成 ===" -ForegroundColor Green
     Write-Host "1) Linux 包  : $LinuxOut -> 拷到 192.168.10.97:/home/docker/app/bid-2/"
-    Write-Host "2) Windows 包: $WpsOut -> 拷到内网 Windows 服务器 C:\CompanyBidWpsNode\"
+    Write-Host "2) Windows 包: $WpsOut -> 拷到 192.168.1.91（与内网 OCR 同机）C:\CompanyBidWpsNode\"
+    Write-Host "3) 校验清单  : $manifestPath"
 } finally {
     Pop-Location
 }
