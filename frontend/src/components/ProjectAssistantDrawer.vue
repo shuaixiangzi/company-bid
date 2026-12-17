@@ -179,7 +179,7 @@ function openMaterialFromPreview(id: string) {
 
           <div v-else-if="!messages.length" class="pad-empty">
             <h3>把招标条件直接贴给助手，帮你挑人选和业绩</h3>
-            <p>支持自然语言筛选、原件预览与变更确认卡；也可以关闭本抽屉，直接用左侧系统筛选器零费用秒选。</p>
+            <p>支持自然语言筛选、原件预览与变更确认卡；也可以关闭本抽屉，直接用左侧系统筛选器快速筛选。</p>
             <div class="pad-quick-grid">
               <button
                 v-for="item in quickPrompts"

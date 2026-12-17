@@ -146,10 +146,9 @@ async function triggerAiReview(force = false) {
     audits.value = listRes.items || [];
     emit('summaryChange', { count: audits.value.length, latest: audits.value[0] ?? null });
     const cnt = updated.ai_review?.counts?.total ?? 0;
-    const cost = updated.ai_review?.billing_cny?.actual_cost_cny;
     toast.info(
       `v${updated.version_no} AI 语义深度复核完成：共 ${cnt} 条建议（仅作辅助，需人工核对原件）`,
-      cost ? `本次 DeepSeek 实际估算费用 ¥${Number(cost).toFixed(4)}` : undefined,
+      '已完成深度复核，请逐项对照原件确认',
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'AI 语义深度复核执行失败';
@@ -475,7 +474,7 @@ onMounted(() => {
         <div class="fba-title-row">
           <Icon name="shield" :size="17" style="color: var(--brand)" />
           <h2 id="fba-title" class="card-title">交标前终稿回传体检</h2>
-          <span class="badge badge-info">零 AI 费用 · 支持 .docx / .pdf · 8 项红线核验</span>
+          <span class="badge badge-info">本地规则核验 · 支持 .docx / .pdf · 8 项红线核验</span>
         </div>
         <div class="subtle fba-subtitle">
           线下定稿 Word（.docx）或 PDF（.pdf）均可回传体检；自动查待办残留、黄色高亮、报价/限价与证照有效期，Word 支持 WPS 刷目录页码导出 PDF；自动结果仅作人工辅助，不替代原件核对。
@@ -524,14 +523,14 @@ onMounted(() => {
           <div class="fba-ai-drawer-title">
             <Icon name="sparkles" :size="15" style="color: var(--brand)" />
             <strong>AI 语义深度复核（按需单次调用 · DeepSeek 直连）</strong>
-            <span class="badge badge-info">独立于 8 项确定性红线 · 预计单次约 ¥0.03～0.08</span>
+            <span class="badge badge-info">独立于 8 项确定性红线 · 深度语义与条款复核</span>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" @click="showAiPreview = false">
             收起 ✕
           </button>
         </div>
         <div class="fba-ai-drawer-sub">
-          上传终稿（.docx 或文字版 .pdf）完成基础体检后，可在下方「AI 语义复核」标签页中手动触发，不随上传自动扣费；<strong>发送前在本地对识别出的报价字段做脱敏检查</strong>，请先确认文件符合外发要求。
+          上传终稿（.docx 或文字版 .pdf）完成基础体检后，可在下方「AI 语义复核」标签页中手动触发，不随上传自动执行；<strong>发送前在本地对识别出的报价字段做脱敏检查</strong>，请先确认文件符合外发要求。
         </div>
         <div class="fba-ai-grid">
           <div v-for="item in AI_REVIEW_ROADMAP" :key="item.title" class="fba-ai-item">
@@ -946,9 +945,6 @@ onMounted(() => {
                   复核时间：{{ formatTime(activeAiReview.reviewed_at) }}
                   · 模型：{{ activeAiReview.model }}
                   <template v-if="activeAiReview.duration_ms"> · 耗时 {{ (activeAiReview.duration_ms / 1000).toFixed(1) }}s</template>
-                  <template v-if="activeAiReview.billing_cny">
-                    · 估算费用 ¥{{ Number(activeAiReview.billing_cny.actual_cost_cny).toFixed(4) }}（{{ activeAiReview.billing_cny.pricing_tier === 'off_peak' ? '错峰5折' : '高峰价' }}）
-                  </template>
                 </div>
                 <div v-if="activeAiReview.pricing_redaction?.enabled" class="fba-ai-shield-row">
                   <Icon name="shield" :size="14" style="color: var(--success)" />
@@ -1059,7 +1055,7 @@ onMounted(() => {
               <div class="fba-ai-drawer-title">
                 <Icon name="sparkles" :size="15" style="color: var(--brand)" />
                 <strong>对 v{{ activeDetail.version_no }} 发起 AI 语义深度复核（按需单次调用）</strong>
-                <span class="badge badge-info">DeepSeek 官方直连 · 预计单次约 ¥0.03～0.08</span>
+                <span class="badge badge-info">DeepSeek 深度语义复核</span>
               </div>
               <button
                 v-if="canUpload"
@@ -1074,7 +1070,7 @@ onMounted(() => {
               </button>
             </div>
             <div class="fba-ai-drawer-sub">
-              用于捕捉纯规则查不出来的深层语义漏洞，仅在手动点击后发起单次调用（零自动重试、不随上传自动扣费）；输出单列为「AI 复核建议」供经办拍板，不替代 8 项确定性红线及人工原件核对。
+              用于捕捉纯规则查不出来的深层语义漏洞，仅在手动点击后发起单次调用（零自动重试、不随上传自动执行）；输出单列为「AI 复核建议」供经办拍板，不替代 8 项确定性红线及人工原件核对。
             </div>
             <div class="fba-ai-shield-row">
               <Icon name="shield" :size="14" style="color: var(--success)" />

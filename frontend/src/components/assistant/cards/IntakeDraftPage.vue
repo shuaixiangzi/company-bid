@@ -37,7 +37,7 @@ const source = computed(() => companySourceUrl(props.item.preview_url));
 const thumbSource = computed(() => companyThumbUrl(props.item.preview_url));
 const statuses = {
   native: '可直接读取',
-  cached: '已识别（免费）',
+  cached: '已识别（复用缓存）',
   pending: '待核对',
   simulated: '待核对',
   recognized: '已识别',

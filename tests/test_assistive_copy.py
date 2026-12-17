@@ -95,3 +95,54 @@ def test_no_packaged_delivery_wording_in_app_code():
                 if wording in line:
                     violations.append(f"{path.relative_to(ROOT)}:{lineno}: {wording}")
     assert not violations, "前后端应用源码发现旧打包票或交付成品命名表述，应改为中性辅助表述：" + "; ".join(violations)
+
+
+HIDDEN_COST_COPY_FILES = (
+    "standalone_audit_progress.py",
+    "standalone_bid_audit.py",
+    "standalone_bid_audit_api.py",
+    "bid_proof_auditor.py",
+    "tender_unpack.py",
+)
+HIDDEN_COST_COPY_PHRASES = ("估算 ¥", "预计费用 ¥", "约 ¥0.")
+
+
+def test_ocr_progress_keeps_cost_accounting_but_hides_copy():
+    from company_bid.platform.standalone_audit_progress import (
+        StandaloneAuditProgress,
+        get_standalone_audit_progress,
+    )
+
+    owner = "hide-cost-test-user"
+    progress_id = "hidecosttest001"
+    tracker = StandaloneAuditProgress(owner, progress_id, run_ocr=True)
+    tracker.update_ocr_progress(
+        done=3,
+        total=5,
+        cached=1,
+        estimated_cny=0.8048,
+        engine_label="DeepSeek",
+    )
+    snap = get_standalone_audit_progress(owner, progress_id)
+    assert snap is not None
+    assert snap["ocr_estimated_cny"] == 0.8048
+    assert "¥" not in snap["detail"]
+    assert "估算" not in snap["detail"]
+    ocr_step = next(step for step in snap["steps"] if step["key"] == "ocr")
+    assert "¥" not in ocr_step["detail"]
+    assert "估算" not in ocr_step["detail"]
+
+
+def test_cost_estimates_hidden_from_user_progress_copy():
+    violations = []
+    for name in HIDDEN_COST_COPY_FILES:
+        path = BACKEND_PLATFORM_DIR / name
+        assert path.is_file(), f"未找到待检查的后端源码：{path}"
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            for wording in HIDDEN_COST_COPY_PHRASES:
+                if wording in line:
+                    violations.append(f"{path.relative_to(ROOT)}:{lineno}: {wording}")
+    assert not violations, "后端用户进度/状态文案发现费用金额估算展示：" + "; ".join(violations)

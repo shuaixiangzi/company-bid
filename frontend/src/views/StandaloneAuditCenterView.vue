@@ -641,12 +641,7 @@ const isOcrReady = computed(() => Boolean(caps.value?.ocr_ready ?? caps.value?.i
 const ocrEnginePillLabel = computed(() => {
   if (isDeepseekOcr.value) return isOcrReady.value ? '智能看图就绪' : '智能看图未配置';
   if (isDashscopeOcr.value) return isOcrReady.value ? '扫描图识别就绪' : '扫描图识别未配置';
-  return isOcrReady.value ? '内网识图就绪 · 免费' : '内网识图未连接';
-});
-const ocrEngineShortHint = computed(() => {
-  if (isDeepseekOcr.value) return '（约 ¥0.004/页）';
-  if (isDashscopeOcr.value) return '（约 ¥0.002/页）';
-  return '（内网免费）';
+  return isOcrReady.value ? '内网识图就绪' : '内网识图未连接';
 });
 const activeProofOcrTitle = computed(() => {
   const llmOk = Number(activeProof.value?.llm_audit?.modules_ok ?? 0);
@@ -674,16 +669,6 @@ const ocrBannerNote = computed(() => {
     return `未完成：${ocr.message || '扫描证明识别未完成'}；需人工对照原件。`;
   }
   return '';
-});
-const activeProofCostHint = computed(() => {
-  const ocrCny = Number(activeProof.value?.ocr?.estimated_cny ?? 0);
-  const llmCny = Number(activeProof.value?.llm_audit?.total_cost_cny ?? 0);
-  const tenderLlmCny = Number((activeCriteria.value as Record<string, any> | null)?.llm_extraction?.cost_cny ?? 0);
-  const totalLlm = llmCny + tenderLlmCny;
-  const parts: string[] = [];
-  if (ocrCny > 0) parts.push(`识图 ¥${ocrCny.toFixed(4)}`);
-  if (totalLlm > 0) parts.push(`核验 ¥${totalLlm.toFixed(4)}`);
-  return parts.join(' · ');
 });
 
 const bidIsPdf = computed(() => Boolean(bidFile.value?.name.toLowerCase().endsWith('.pdf')));
@@ -1979,10 +1964,7 @@ onMounted(async () => {
                 v-model:checked="formRunProofOcr"
                 title="自动识别标书中的扫描证照、合同、发票、社保与信誉截图，未改动图片自动复用缓存"
               >
-                <span>
-                  自动识别扫描证明图
-                  <em class="wb-opt-hint">{{ ocrEngineShortHint }}</em>
-                </span>
+                <span>自动识别扫描证明图</span>
               </Checkbox>
 
               <Checkbox
@@ -2647,10 +2629,6 @@ onMounted(async () => {
                 <button type="button" class="report-meta-link" @click="activeTab = 'proofs'">
                   {{ activeAudit.perf_total }} 项业绩
                 </button>
-              </template>
-              <template v-if="activeProofCostHint">
-                <span>·</span>
-                <span>{{ activeProofCostHint }}</span>
               </template>
             </div>
           </div>

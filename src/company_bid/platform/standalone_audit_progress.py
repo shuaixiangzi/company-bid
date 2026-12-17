@@ -334,9 +334,8 @@ class StandaloneAuditProgress:
             pct = 26 + int(round(ratio * 46))  # 26% -> 72%
             rec["percent"] = max(int(rec["percent"]), min(72, pct))
             rec["label"] = f"正在识别扫描证明图（{done} / {total} 页）"
-            cost_part = f" · 估算 ¥{estimated_cny:.4f}" if estimated_cny > 0 else ""
             cache_part = f"复用缓存 {cached} 页" if cached > 0 else "实时识图中"
-            step_detail = f"已完成 {done} / {total} 页（{cache_part}{cost_part}）"
+            step_detail = f"已完成 {done} / {total} 页（{cache_part}）"
             rec["detail"] = step_detail
             self._set_step(rec, "ocr", "running", step_detail)
 

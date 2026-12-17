@@ -3450,7 +3450,7 @@ def audit_bid_proofs(
                 if active_engine in {"deepseek", "dashscope"}:
                     ocr_summary["message"] = (
                         f"已识别 {ocr_summary['recognized_count']} 张扫描证明图"
-                        f"（复用缓存 {ocr_summary['cached_count']} 张 · 预计费用 ¥{ocr_summary['estimated_cny']:.4f}）"
+                        f"（复用缓存 {ocr_summary['cached_count']} 张）"
                     )
                 else:
                     ocr_summary["message"] = (

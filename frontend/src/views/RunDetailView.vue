@@ -125,13 +125,13 @@ const checklistTabBadge = computed<{ text: string; tone: string }>(() => {
 
 const confirmTabBadge = computed<{ text: string; tone: string }>(() => {
   const s = confirmationSummary.value;
-  if (!s) return { text: '¥0 / AI 修订', tone: 'muted' };
+  if (!s) return { text: '快速同步 / AI 修订', tone: 'muted' };
   if (s.highWarnCount > 0) return { text: `${s.highWarnCount} 项高危`, tone: 'danger' };
   const totalSelected = s.personnelCount + s.performanceCount + s.paramCount;
   if (totalSelected > 0) {
     return { text: `${s.personnelCount}人 · ${s.performanceCount}业绩`, tone: 'info' };
   }
-  return { text: '¥0 / AI 修订', tone: 'muted' };
+  return { text: '快速同步 / AI 修订', tone: 'muted' };
 });
 
 let pollTimer: number | null = null;
@@ -287,14 +287,14 @@ const canRepublishDraft = computed(
 const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_TENDER_OCR_RECOVERY_REQUIRED: OCR_RECOVERY_REQUIRED_MESSAGE,
   SEMI_FINISHED_TENDER_OCR_RECOVERY_INVALID: '历史 OCR 的原始回执、账本或页图未通过校验。请联系管理员核对历史运行的原件与受控证据。',
-  SEMI_FINISHED_SDK_BUDGET_EXHAUSTED: '本次制作已达到单次费用上限，已安全停止。可返回项目调整预算或创建新版本。',
+  SEMI_FINISHED_SDK_BUDGET_EXHAUSTED: '本次制作已达到单次预算上限，已安全停止。可返回项目调整预算或创建新版本。',
   SEMI_FINISHED_SDK_RETRY_EXHAUSTED: 'AI 接口多次波动或中断，自动重试后仍未恢复，请稍后返回项目重新创建版本。',
   SEMI_FINISHED_SDK_MALFORMED_RESPONSE: 'AI 返回的内容格式多次异常，自动重试后仍未恢复，请返回项目重新创建版本。',
   SEMI_FINISHED_SDK_PROVIDER_QUOTA: '模型接口账户额度或余额不足，请联系管理员检查账户后重试。',
   SEMI_FINISHED_SDK_CREDENTIAL_UNAVAILABLE: '未检测到可用的模型接口密钥，请联系管理员检查配置。',
   SEMI_FINISHED_SDK_CALL_LIMIT: '本次制作交互轮次已达上限，任务已安全停止。',
-  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，且未能自动保底出稿。请查看最近一次发稿结果与重发日志，或在调整后尝试基于草稿免费重发。',
-  SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR: '发稿或 Word 排版工具发生内部异常，任务已提前安全停止以节省费用；修复后可点击“基于现有草稿免费重发（¥0）”。',
+  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，且未能自动保底出稿。请查看最近一次发稿结果与重发日志，或在调整后尝试基于草稿重发。',
+  SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR: '发稿或 Word 排版工具发生内部异常，任务已提前安全停止；修复后可点击“基于现有草稿重发”。',
   SEMI_FINISHED_REPUBLISH_HARD_BLOCKED: '历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。',
   SEMI_FINISHED_REPUBLISH_SOURCE_INVALID: '未找到有效的历史冻结草稿或来源清单，无法重发。',
   SEMI_FINISHED_REPUBLISH_FAILED: '基于历史草稿重发失败，请查看调试日志排查。',
@@ -327,104 +327,19 @@ const semiFinishedErrorDetail = computed(() => {
   const pubReason = semiProgress.value?.publish_failure_reason;
   if (code === 'SEMI_FINISHED_SDK_PUBLISH_LIMIT') {
     if (pubReason === 'hard_blocked') {
-      return '已达到发稿尝试上限，仍存在红线阻断项未能自动消解。请查看最近一次发稿结果，或在调整后尝试基于草稿免费重发。';
+      return '已达到发稿尝试上限，仍存在红线阻断项未能自动消解。请查看最近一次发稿结果，或在调整后尝试基于草稿重发。';
     }
     if (pubReason && pubReason !== 'failed' && pubReason !== 'soft_blocked') {
-      return `草稿无红线阻断，但自动保底渲染失败（${pubReason}）。修复后可点击“基于现有草稿免费重发（¥0）”。`;
+      return `草稿无红线阻断，但自动保底渲染失败（${pubReason}）。修复后可点击“基于现有草稿重发”。`;
     }
     if (semiProgress.value?.last_publish_outcome?.hard_count === 0) {
-      return '已达到发稿尝试上限（最近一次发稿无红线阻断项），但自动保底出稿未成功。请查看重发日志，修复后可点击“基于现有草稿免费重发（¥0）”。';
+      return '已达到发稿尝试上限（最近一次发稿无红线阻断项），但自动保底出稿未成功。请查看重发日志，修复后可点击“基于现有草稿重发”。';
     }
   }
   if (code === 'SEMI_FINISHED_REPUBLISH_FAILED' && pubReason && pubReason !== 'failed' && pubReason !== 'soft_blocked' && pubReason !== 'hard_blocked') {
     return `基于历史草稿重发渲染失败（${pubReason}），请查看调试日志排查。`;
   }
   return (code && semiFinishedErrorMessages[code]) || '请根据下方制作进度和错误记录定位停止环节。';
-});
-const failureCosts = computed(() => run.value?.semi_finished_costs);
-const liveCost = computed(() => semiProgress.value?.live_cost ?? null);
-const ocrFeesLabel = computed(() => {
-  const fees = failureCosts.value;
-  if (fees) {
-    if (!fees.ocr_billed_pages && !fees.ocr_unconfirmed_calls) return '';
-    const pending = fees.ocr_unconfirmed_calls ? `（${fees.ocr_unconfirmed_calls} 页待核）` : '';
-    const ocrCny = Number(fees.ocr_estimated_cny || 0);
-    const feeText = ocrCny > 0 ? ` ¥${ocrCny.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}` : '';
-    return `DeepSeek OCR ${fees.ocr_billed_pages} 页${feeText}${pending}`;
-  }
-  const live = liveCost.value;
-  if (live && live.ocr_billed_pages) {
-    const ocrCny = Number(live.ocr_estimated_cny || 0);
-    const feeText = ocrCny > 0 ? ` ¥${ocrCny.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}` : '';
-    return `DeepSeek OCR ${live.ocr_billed_pages} 页${feeText}`;
-  }
-  return '';
-});
-const formatRmbValue = (num: number): string => {
-  if (!Number.isFinite(num) || num < 0) return '—';
-  if (num === 0) return '¥0.00';
-  if (num < 0.01) {
-    const raw = num.toFixed(6).replace(/0+$/, '');
-    const [i, d = ''] = raw.split('.');
-    return `¥${i}.${d.padEnd(4, '0')}`;
-  }
-  const raw = num.toFixed(4).replace(/0+$/, '');
-  const [i, d = ''] = raw.split('.');
-  return `¥${i}.${d.padEnd(2, '0')}`;
-};
-const costLabel = computed(() => {
-  if (failureCosts.value) {
-    const rawCny = failureCosts.value.total_settled_cny ?? failureCosts.value.model_settled_cny;
-    if (rawCny != null && rawCny !== '') return formatRmbValue(Number(rawCny));
-    if (failureCosts.value.model_settled_usd == null) return '结算待核';
-    return formatRmbValue((Number(failureCosts.value.model_settled_usd) * 20) / 3);
-  }
-  const s = semiFinishedSummary.value;
-  if (s) {
-    const rawCny = s.total_cost_cny ?? s.estimated_cost_cny;
-    if (rawCny != null && rawCny !== '') return formatRmbValue(Number(rawCny));
-    const rawUsd = s.estimated_cost_usd;
-    if (rawUsd != null && rawUsd !== '') return formatRmbValue((Number(rawUsd) * 20) / 3);
-  }
-  const live = liveCost.value;
-  if (live) {
-    const rawCny = live.total_cost_cny ?? live.estimated_cost_cny;
-    if (rawCny != null) return formatRmbValue(Number(rawCny));
-  }
-  if (run.value?.status === 'running' || run.value?.status === 'queued') {
-    return '计费中…';
-  }
-  return '—';
-});
-const costDiscountNote = computed(() => {
-  const src = failureCosts.value || semiFinishedSummary.value || liveCost.value;
-  if (!src) return '';
-  const parts: string[] = [];
-  const offCalls = Number(src.off_peak_calls || 0);
-  const peakCalls = Number(src.peak_calls || 0);
-  const offSaved = Number(src.off_peak_saved_cny || 0);
-  const cacheSaved = Number(src.cache_saved_cny || 0);
-  if (offCalls > 0 && peakCalls > 0) {
-    parts.push(`DeepSeek 空闲5折 ${offCalls} 笔 / 高峰 ${peakCalls} 笔`);
-  } else if (offCalls > 0) {
-    parts.push(`DeepSeek 空闲5折 ${offCalls} 笔`);
-  } else if (peakCalls > 0) {
-    parts.push(`DeepSeek 高峰 ${peakCalls} 笔`);
-  }
-  if (offSaved > 0) {
-    parts.push(`峰谷省 ${formatRmbValue(offSaved)}`);
-  }
-  if ('cache_hit_tokens' in src) {
-    const hit = Number(src.cache_hit_tokens || 0);
-    const miss = Number(src.cache_miss_tokens || 0);
-    if (hit > 0 && hit + miss > 0) {
-      const rate = ((hit / (hit + miss)) * 100).toFixed(1);
-      parts.push(`缓存命中 ${rate}%${cacheSaved > 0 ? `（省 ${formatRmbValue(cacheSaved)}）` : ''}`);
-    }
-  } else if (cacheSaved > 0) {
-    parts.push(`缓存省 ${formatRmbValue(cacheSaved)}`);
-  }
-  return parts.join(' · ');
 });
 
 // Local browser-persisted offline handoff sign-off state per runId
@@ -803,19 +718,19 @@ async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' |
       isAiRevise
         ? '已创建 AI 精准修订任务'
         : applyConfirmation
-          ? '已创建快速同步重发任务（¥0）'
-          : '已创建零费用重发任务',
+          ? '已创建快速同步重发任务'
+          : '已创建草稿重发任务',
       isAiRevise
-        ? '复用现有草稿与已解析招标文件，仅核看变更原图并精准修订受影响章节与待办清单（DeepSeek 计费，单次上限 ¥1.33）。'
+        ? '复用现有草稿与已解析招标文件，仅核看变更原图并精准修订受影响章节与待办清单。'
         : applyConfirmation
           ? '正在原地替换选定人员/业绩、回填基础参数并重新刷新目录，不调用 AI。'
-          : '复用已保存草稿重新核验排版并刷新目录，不调用 AI（¥0）。',
+          : '复用已保存草稿重新核验排版并刷新目录。',
     );
     if (projectId.value === pid && runId.value === rid) {
       await router.push(`/projects/${pid}/runs/${child.run_id}`);
     }
   } catch (err) {
-    toast.error(isAiRevise ? '发起 AI 精准修订失败' : '免费重发失败', err instanceof ApiError ? err.message : '请刷新重试。');
+    toast.error(isAiRevise ? '发起 AI 精准修订失败' : '草稿重发失败', err instanceof ApiError ? err.message : '请刷新重试。');
   } finally {
     republishing.value = false;
   }
@@ -1096,7 +1011,7 @@ onBeforeUnmount(() => {
         >
           <span v-if="republishing" class="spinner" />
           <Icon v-else name="refresh" :size="15" />
-          <span>基于现有草稿免费重发（¥0）</span>
+          <span>基于现有草稿重发</span>
         </button>
         <button
           v-if="isOwner && !isSemiFinished && run.status === 'failed'"
@@ -1180,7 +1095,6 @@ onBeforeUnmount(() => {
             该请求有历史调用记录，当前无法认证可用的成功响应。该请求没有再次发送。
           </div>
           <div v-else>已完成的前置节点检查点已安全保存。处理原因后可点击右上角“断点续跑”继续。</div>
-          <div v-if="failureCosts">DeepSeek 费用（人民币估算）{{ costLabel }}<template v-if="costDiscountNote">（{{ costDiscountNote }}）</template><template v-if="ocrFeesLabel"> · {{ ocrFeesLabel }}</template></div>
           <div v-if="semiProgress?.stage === 1 && semiProgress.ocr_source_title && semiProgress.ocr_page">
             扫描来源《{{ semiProgress.ocr_source_title }}》物理第 {{ semiProgress.ocr_page }} 页
           </div>
@@ -1192,7 +1106,7 @@ onBeforeUnmount(() => {
               @click="handleRepublish(false)"
             >
               <span v-if="republishing" class="spinner" />
-              <span>基于现有草稿免费重发（¥0）</span>
+              <span>基于现有草稿重发</span>
             </button>
             <span style="font-size: 12px; opacity: 0.9">
               已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
@@ -1290,18 +1204,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div :class="isSuperadmin ? 'grid-3' : 'grid-2'">
+          <div class="grid-2">
             <div class="kpi-tile">
               <div class="kpi-label">已用时间</div>
               <div class="kpi-value mono">{{ formatSeconds(semiFinishedSummary?.elapsed_seconds ?? run.execution_seconds) }}</div>
-            </div>
-            <div v-if="isSuperadmin || failureCosts" class="kpi-tile">
-              <div class="kpi-label">
-                {{ failureCosts ? 'DeepSeek 已结算费用（人民币）' : (!semiFinishedSummary && liveCost ? 'DeepSeek 实时累计费用（人民币）' : 'DeepSeek 估算费用（人民币）') }}
-              </div>
-              <div class="kpi-value mono">{{ costLabel }}</div>
-              <div v-if="costDiscountNote" class="kpi-sub">{{ costDiscountNote }}</div>
-              <div v-if="ocrFeesLabel" class="kpi-sub">{{ ocrFeesLabel }}</div>
             </div>
             <div class="kpi-tile">
               <div class="kpi-label">发稿自动检查</div>
@@ -1581,7 +1487,7 @@ onBeforeUnmount(() => {
               }}
             </span>
             <span v-if="semiFinishedSummary?.published_via === 'zero_cost_republish'" class="badge badge-muted">
-              历史草稿零费用重发（¥0）
+              历史草稿重发
             </span>
             <span v-else-if="semiFinishedSummary?.published_via === 'ai_confirmation_revise'" class="badge badge-brand">
               AI 精准修订出稿
@@ -1638,10 +1544,6 @@ onBeforeUnmount(() => {
             <template v-for="{ label, value, unit } in nativeTenderProgress" :key="label">
               <span>·</span>
               <span>{{ label }} <strong class="mono" style="color: var(--hero-ink)">{{ value }}</strong> {{ unit }}</span>
-            </template>
-            <template v-if="isSuperadmin">
-              <span>·</span>
-              <span>DeepSeek 费用 <strong class="mono" style="color: var(--hero-ink)">{{ costLabel }}</strong><template v-if="costDiscountNote">（{{ costDiscountNote }}）</template></span>
             </template>
           </div>
 

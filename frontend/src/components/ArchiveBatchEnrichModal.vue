@@ -72,7 +72,7 @@ const ocrEngineBadgeText = computed(() => {
   if (eng === 'intranet_paddle') return '方案 A · 内网 GPU OCR（原图不出内网）';
   if (eng === 'dashscope') return `阿里云百炼 OCR（${estimate.value?.dashscope_ocr?.model || 'qwen3.5-ocr'}）`;
   if (eng === 'deepseek') return 'DeepSeek 官网 OCR';
-  return '本地离线演练（¥0）';
+  return '本地离线演练';
 });
 const progressPercent = computed(() => {
   const j = activeJob.value;
@@ -150,7 +150,7 @@ async function handleEstimate() {
   try {
     estimate.value = await api.estimateBatchEnrichment(buildPayload());
   } catch (err) {
-    errorText.value = err instanceof ApiError ? err.message : '计算待识别页数与费用失败。';
+    errorText.value = err instanceof ApiError ? err.message : '统计待识别范围失败。';
   } finally {
     estimating.value = false;
   }
@@ -285,7 +285,7 @@ watch(
             >
               <Icon :name="estimate.dashscope_ocr.ok ? 'check' : 'alert'" :size="15" />
               <span v-if="estimate.dashscope_ocr.ok">
-                阿里云百炼 OCR 已就绪：<code>{{ estimate.dashscope_ocr.model }}</code>（按量估算约 ¥{{ estimate.dashscope_ocr.estimated_cny_per_page.toFixed(3) }}/页）— 识别结果按图 SHA-256 永久缓存，送 DeepSeek 前仍自动加密脱敏分项报价。
+                阿里云百炼 OCR 已就绪：<code>{{ estimate.dashscope_ocr.model }}</code> — 识别结果按图 SHA-256 永久缓存，送 DeepSeek 前仍自动加密脱敏分项报价。
               </span>
               <span v-else>
                 阿里云百炼 OCR 未配置密钥（{{ estimate.dashscope_ocr.error }}），请先检查 <code>.local/credentials/dashscope.key</code>。
@@ -319,7 +319,7 @@ watch(
                 <Select v-model:value="ocrEngine" style="width: 280px" @change="handleEstimate">
                   <SelectOption value="auto">自动（按当前服务默认引擎）</SelectOption>
                   <SelectOption value="intranet_paddle">仅内网 PaddleOCR（原图不出内网）</SelectOption>
-                  <SelectOption value="dashscope">阿里云百炼 OCR（qwen3.5-ocr · 约 ¥0.003/页）</SelectOption>
+                  <SelectOption value="dashscope">阿里云百炼 OCR（qwen3.5-ocr）</SelectOption>
                   <SelectOption value="deepseek">DeepSeek 官网 OCR</SelectOption>
                   <SelectOption value="offline">本地离线演练</SelectOption>
                 </Select>
@@ -354,7 +354,7 @@ watch(
                 @click="handleEstimate"
               >
                 <span v-if="estimating" class="spinner" />
-                <span>重新估算报价</span>
+                <span>重新统计待识别范围</span>
               </button>
             </div>
 
@@ -374,12 +374,10 @@ watch(
                   </div>
                 </div>
                 <div class="kpi-tile">
-                  <div class="kpi-label">预计总费用（参考估算）</div>
-                  <div class="enrich-kpi-num">
-                    {{ estimate.backend === 'offline' ? '¥0.00' : `约 ¥${estimate.counts.estimated_total_cny.toFixed(2)}` }}
-                  </div>
+                  <div class="kpi-label">脱敏保护</div>
+                  <div class="enrich-kpi-num">{{ redactSensitive ? '已开启' : '未开启' }}</div>
                   <div class="subtle" style="font-size: 11.5px">
-                    OCR ¥{{ estimate.counts.estimated_ocr_cny.toFixed(2) }} + 整理 ¥{{ estimate.counts.estimated_llm_cny.toFixed(2) }}
+                    送 DeepSeek 前自动脱敏敏感信息
                   </div>
                 </div>
                 <div class="kpi-tile">
@@ -467,12 +465,12 @@ watch(
                 </div>
               </div>
               <div class="kpi-tile">
-                <div class="kpi-label">脱敏与估算费用</div>
+                <div class="kpi-label">报价脱敏保护</div>
                 <div class="enrich-kpi-num">
-                  {{ activeJob.backend === 'deepseek' ? `约 ¥${activeJob.estimated_spent_cny.toFixed(3)}` : '¥0.00' }}
+                  已脱敏 {{ activeJob.redacted_total ?? 0 }} 处
                 </div>
                 <div class="subtle" style="font-size: 11.5px">
-                  已脱敏 {{ activeJob.redacted_total ?? 0 }} 处（分项报价 {{ activeJob.redacted_pricing_total ?? 0 }} 处 · 加密库 {{ activeJob.protected_pricing_items_total ?? 0 }} 条）
+                  分项报价 {{ activeJob.redacted_pricing_total ?? 0 }} 处 · 加密库 {{ activeJob.protected_pricing_items_total ?? 0 }} 条
                 </div>
               </div>
             </div>
@@ -613,7 +611,7 @@ watch(
                       ? '内网 OCR 未连通（已阻止外传）'
                       : dashscopeBlocked
                         ? '百炼 OCR 未配置密钥'
-                        : `开始识别（${estimate.counts.target_entities} 份 · ${estimate.counts.estimated_total_cny <= 0 ? '¥0.00' : `约 ¥${estimate.counts.estimated_total_cny.toFixed(2)}`}）`
+                        : `开始识别（${estimate.counts.target_entities} 份）`
                 }}
               </span>
             </button>
@@ -637,7 +635,7 @@ watch(
               style="margin-right: auto"
               @click="resetToConfigure"
             >
-              {{ isJobCompleted ? '重新配置 / 再识别' : '返回重新估算' }}
+              {{ isJobCompleted ? '重新配置 / 再识别' : '返回重新配置' }}
             </button>
             <button
               v-if="isJobCompleted && reviewNeededCount > 0"

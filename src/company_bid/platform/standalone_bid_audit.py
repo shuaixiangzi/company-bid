@@ -1040,10 +1040,9 @@ def _execute_bid_audit_core(
         if lm.get("status") == "offline":
             progress.finish_step("llm", detail="离线模式（仅执行基础规则核验）", status="skipped", percent=95)
         else:
-            cost_txt = f" · 估算 ¥{float(lm.get('total_cost_cny') or 0):.4f}" if lm.get("total_cost_cny") else ""
             progress.finish_step(
                 "llm",
-                detail=f"{lm.get('modules_ok', 0)}/{lm.get('modules_total', 4)} 项深度核验已完成{cost_txt}",
+                detail=f"{lm.get('modules_ok', 0)}/{lm.get('modules_total', 4)} 项深度核验已完成",
                 status="done" if lm.get("status") == "completed" else "warning",
                 percent=95,
             )

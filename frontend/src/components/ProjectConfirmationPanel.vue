@@ -815,10 +815,10 @@ onMounted(loadConfirmation);
       <template v-else>
         <p class="pcp-mode-hint">
           <template v-if="mode === 'pre_run'">
-            若你对拟派人选、业绩或包号已有数，可直接下方筛选（<strong>¥0 秒选</strong>），或点右上角让档案助手帮你挑并一键采纳；开跑时将自动作为经办预选写入冻结清单。留空也可直接开始制作。
+            若你对拟派人选、业绩或包号已有数，可直接下方筛选，或点右上角让档案助手帮你挑并一键采纳；开跑时将自动作为经办预选写入冻结清单。留空也可直接开始制作。
           </template>
           <template v-else>
-            变更人员或业绩后，推荐使用<strong>「AI 精准修订并出稿」</strong>：复用现有草稿与已解析招标文件（无需整本重跑），DeepSeek 仅核看变更人员的原图证号并联动修订复杂简历表、正文叙述与 P0/P1/P2 待办（常规高峰约 ¥0.15–¥0.40，空闲时段 5 折约半价，单次上限 ¥1.33）。若仅微调基础参数或简单汇总表，也可选<strong>「快速同步（¥0）」</strong>。
+            变更人员或业绩后，推荐使用<strong>「AI 精准修订并出稿」</strong>：复用现有草稿与已解析招标文件（无需整本重跑），DeepSeek 仅核看变更人员的原图证号并联动修订复杂简历表、正文叙述与 P0/P1/P2 待办。若仅微调基础参数或简单汇总表，也可选<strong>「快速同步」</strong>。
           </template>
         </p>
 
@@ -1091,7 +1091,7 @@ onMounted(loadConfirmation);
               保存后发起「开始制作新版标书」将自动携带本次预选清单。
             </template>
             <template v-else>
-              均会创建不可变子版本，保留当前父版本与历史费用记录；AI 精准修订无需整本重跑（DeepSeek 计费，单次预算上限 ¥1.33）。
+              均会创建不可变子版本，保留当前父版本与历史版本记录；AI 精准修订无需整本重跑。
             </template>
           </span>
           <Space :size="8" wrap>
@@ -1113,12 +1113,12 @@ onMounted(loadConfirmation);
                   @click="saveAndRepublish('fast')"
                 >
                   <template #icon><Icon name="refresh" :size="14" /></template>
-                  快速同步（¥0）
+                  快速同步
                 </Button>
               </Tooltip>
               <Tooltip
                 v-if="supportsAiRevise"
-                title="复用现有草稿与已解析招标文件，仅核看变更人员/业绩原图并精准修订受影响章节、复杂简历表、正文叙述与待办清单（DeepSeek 计费，高峰约 ¥0.15–¥0.40，空闲5折约半价，上限 ¥1.33）"
+                title="复用现有草稿与已解析招标文件，仅核看变更人员/业绩原图并精准修订受影响章节、复杂简历表、正文叙述与待办清单"
               >
                 <Button
                   :type="preferAiRevise ? 'primary' : 'default'"

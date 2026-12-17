@@ -1444,12 +1444,10 @@ def _run_unpack_analysis_core(
 
     llm_status = (result.get("llm_meta") or {}).get("status")
     if llm_status in {"completed", "ok"}:
-        cost = float((result.get("llm_meta") or {}).get("cost_cny") or 0.0)
         dq_cnt = len(result.get("disqualification_items") or [])
         sc_cnt = len(result.get("scoring_items") or [])
         hg_cnt = len(result.get("hard_gates") or [])
-        cost_txt = f" · 估算 ¥{cost:.4f}" if cost > 0 else ""
-        progress.finish_step("llm", detail=f"{hg_cnt} 条决策硬门槛 · {dq_cnt} 红线 · {sc_cnt} 评分{cost_txt}", percent=93)
+        progress.finish_step("llm", detail=f"{hg_cnt} 条决策硬门槛 · {dq_cnt} 红线 · {sc_cnt} 评分", percent=93)
 
     return result
 

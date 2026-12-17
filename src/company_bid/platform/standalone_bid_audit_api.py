@@ -327,7 +327,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 "active_ocr_engine": "deepseek",
                 "ocr_ready": bool(dsv.get("ok")),
                 "ocr_label": (
-                    "智能看图已就绪（约 ¥0.004/页 · 同图自动复用缓存）"
+                    "智能看图已就绪（同图自动复用缓存）"
                     if dsv.get("ok")
                     else "智能看图未配置密钥（本次仅执行正文与规则核验）"
                 ),
@@ -344,7 +344,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 "active_ocr_engine": "dashscope",
                 "ocr_ready": bool(ds.get("ok")),
                 "ocr_label": (
-                    "扫描图识别已就绪（约 ¥0.002/页 · 同图自动复用缓存）"
+                    "扫描图识别已就绪（同图自动复用缓存）"
                     if ds.get("ok")
                     else "扫描图识别未配置密钥（本次仅执行正文与规则核验）"
                 ),
@@ -366,7 +366,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
             "active_ocr_engine": "intranet_paddle",
             "ocr_ready": bool(ocr_health.get("ok")),
             "ocr_label": (
-                "内网扫描图识别已就绪（原图不出内网 · 免费）"
+                "内网扫描图识别已就绪（原图不出内网）"
                 if ocr_health.get("ok")
                 else (
                     "内网扫描图识别暂不可用（本次仅执行正文与规则核验）"

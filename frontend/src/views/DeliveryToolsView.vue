@@ -394,7 +394,7 @@ onMounted(() => {
     <div class="tl-head">
       <div>
         <h1 class="tl-title">交标最后一公里工具箱</h1>
-        <p class="tl-sub">全部纯本地确定性执行（¥0 费用）：盖章扫描双稿比对、WPS 刷目录导 PDF、超大标书瘦身。</p>
+        <p class="tl-sub">全部纯本地确定性执行：盖章扫描双稿比对、WPS 刷目录导 PDF、超大标书瘦身。</p>
       </div>
     </div>
 
