@@ -91,12 +91,27 @@ def _wps_registry_scopes() -> set[str]:
     return scopes
 
 
+def _uac_enabled() -> bool:
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            access=winreg.KEY_READ,
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "EnableLUA")
+            return bool(int(val))
+    except (FileNotFoundError, OSError, ValueError, TypeError):
+        return True
+
+
 def wps_registration_reason() -> str | None:
     if os.name != "nt":
         return "wps_unavailable"
     try:
         scopes = _wps_registry_scopes()
-        if scopes == {"user"} and _windows_elevated():
+        if scopes == {"user"} and _uac_enabled() and _windows_elevated():
             return "wps_com_elevated_hkcu_blocked"
         if not scopes:
             return "com_class_not_registered"
