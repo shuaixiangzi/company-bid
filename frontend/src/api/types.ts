@@ -2492,6 +2492,17 @@ export interface CompressBidResponse {
 
 export type DeliveryToolType = 'dual_compare' | 'wps_deliver' | 'compress';
 
+export interface DeliveryToolActiveTask {
+  task_id: string;
+  tool_type: DeliveryToolType;
+  title: string;
+  status: 'running' | 'completed' | 'warning' | 'failed';
+  started_at: string;
+  elapsed_ms: number;
+  record_id?: string | null;
+  error?: string | null;
+}
+
 export interface DeliveryToolRecordSummary {
   record_id: string;
   owner_user_id: string;

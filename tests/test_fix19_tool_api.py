@@ -296,3 +296,101 @@ def test_compress_zero_percent_summary_shows_no_reduction_note(monkeypatch):
         summary = captured["summary"]
         assert summary["saved_label"] == "体积未降（暂无可压缩空间）"
         assert "-0%" not in json.dumps(summary, ensure_ascii=False)
+
+
+def _install_active_test_app(monkeypatch, owner_id, pdf_text, *, refresh_error=None):
+    captured: dict = {"during": {}}
+
+    def fake_save(db, store, actor, **kwargs):
+        return {"record_id": "rec-active-wps", "outputs": []}
+
+    monkeypatch.setattr(delivery_tools, "_load_docx_with_rescue", lambda *a, **k: (None, None))
+    monkeypatch.setattr(
+        delivery_tools,
+        "PdfReader",
+        lambda raw: SimpleNamespace(
+            pages=[SimpleNamespace(extract_text=lambda: pdf_text)]
+        ),
+    )
+    monkeypatch.setattr(delivery_tools, "_FIELD_ERR_RE", re.compile(r"域错误"))
+    monkeypatch.setattr(delivery_tools_api, "save_delivery_tool_record", fake_save)
+
+    app = FastAPI()
+    delivery_tools_api.install_delivery_tools_routes(
+        app, db=object(), library=SimpleNamespace(store=None), current_user=lambda: {"user_id": owner_id}
+    )
+    active_endpoint = _route_endpoint(app, "/delivery-tools/active", "GET")
+
+    def fake_refresh(raw):
+        captured["during"]["owner"] = active_endpoint(actor={"user_id": owner_id})
+        captured["during"]["other"] = active_endpoint(actor={"user_id": "u-other"})
+        if refresh_error is not None:
+            raise refresh_error
+        return {
+            "status": "refreshed",
+            "refreshed_docx_bytes": b"docx-out",
+            "refreshed_pdf_bytes": b"pdf-out",
+            "page_count": 2,
+            "toc_entry_count": 3,
+        }
+
+    monkeypatch.setattr(delivery_tools, "_run_wps_refresh", fake_refresh)
+    endpoint = _route_endpoint(app, "/delivery-tools/wps-deliver", "POST")
+    return endpoint, active_endpoint, captured
+
+
+def test_active_task_visible_while_running_and_isolated_by_user(monkeypatch):
+    delivery_tools.clear_delivery_tool_tasks()
+    owner_id = "u-active-owner"
+    endpoint, active_endpoint, captured = _install_active_test_app(monkeypatch, owner_id, "目录更新正常")
+    upload = UploadFile(filename="标书定稿.docx", file=BytesIO(b"docx"))
+    res = asyncio.run(endpoint(docx_file=upload, actor={"user_id": owner_id}))
+    assert res["status"] == "refreshed"
+
+    during_owner = captured["during"]["owner"]["items"]
+    assert len(during_owner) == 1
+    assert during_owner[0]["status"] == "running"
+    assert during_owner[0]["tool_type"] == "wps_deliver"
+    assert during_owner[0]["title"] == "标书定稿.docx"
+    assert captured["during"]["other"]["items"] == []
+
+    after_owner = active_endpoint(actor={"user_id": owner_id})["items"]
+    assert len(after_owner) == 1
+    assert after_owner[0]["status"] == "completed"
+    assert after_owner[0]["record_id"] == "rec-active-wps"
+    assert after_owner[0]["error"] is None
+    assert active_endpoint(actor={"user_id": "u-other"})["items"] == []
+    delivery_tools.clear_delivery_tool_tasks()
+
+
+def test_active_task_finishes_with_warning_when_field_errors_exist(monkeypatch):
+    delivery_tools.clear_delivery_tool_tasks()
+    owner_id = "u-active-warn"
+    endpoint, active_endpoint, _captured = _install_active_test_app(monkeypatch, owner_id, "目录域错误未更新")
+    upload = UploadFile(filename="标书定稿.docx", file=BytesIO(b"docx"))
+    res = asyncio.run(endpoint(docx_file=upload, actor={"user_id": owner_id}))
+    assert len(res["field_errors"]) == 1
+
+    items = active_endpoint(actor={"user_id": owner_id})["items"]
+    assert len(items) == 1
+    assert items[0]["status"] == "warning"
+    assert items[0]["record_id"] == "rec-active-wps"
+    delivery_tools.clear_delivery_tool_tasks()
+
+
+def test_active_task_marks_failed_when_execution_raises(monkeypatch):
+    delivery_tools.clear_delivery_tool_tasks()
+    owner_id = "u-active-fail"
+    endpoint, active_endpoint, _captured = _install_active_test_app(
+        monkeypatch, owner_id, "目录更新正常", refresh_error=RuntimeError("wps node exploded")
+    )
+    upload = UploadFile(filename="标书定稿.docx", file=BytesIO(b"docx"))
+    res = asyncio.run(endpoint(docx_file=upload, actor={"user_id": owner_id}))
+    assert getattr(res, "status_code", None) == 500
+
+    items = active_endpoint(actor={"user_id": owner_id})["items"]
+    assert len(items) == 1
+    assert items[0]["status"] == "failed"
+    assert items[0]["status"] != "running"
+    assert "wps node exploded" in (items[0]["error"] or "")
+    delivery_tools.clear_delivery_tool_tasks()

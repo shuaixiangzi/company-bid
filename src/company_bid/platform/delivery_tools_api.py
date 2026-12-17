@@ -17,11 +17,14 @@ from .delivery_tools import (
     compare_word_and_stamped_pdf,
     compress_bid_file_path,
     deliver_docx_with_wps,
+    finish_delivery_tool_task,
     get_delivery_tool_output_file,
     get_delivery_tool_record,
     get_ephemeral_download_resource,
+    list_active_delivery_tool_tasks,
     list_delivery_tool_records,
     save_delivery_tool_record,
+    start_delivery_tool_task,
 )
 from .final_bid_audit import FinalBidValidationError
 from .standalone_bid_audit_api import _error_json, _read_bounded_upload
@@ -73,6 +76,10 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
     router = APIRouter(prefix="/delivery-tools", tags=["delivery-tools"])
     store = getattr(library, "store", None)
 
+    @router.get("/active")
+    def list_active_tasks(actor: dict = Depends(current_user)):
+        return {"items": list_active_delivery_tool_tasks(actor["user_id"])}
+
     @router.get("/records")
     def list_records(
         tool_type: str | None = Query(default=None),
@@ -118,9 +125,12 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
         pdf_file: UploadFile = File(...),
         actor: dict = Depends(current_user),
     ):
+        task_id: str | None = None
+        task_finished = False
         try:
             w_name, w_bytes = await _read_bounded_upload(word_file, _MAX_TOOL_FILE_BYTES, "Word 定稿", (".docx",))
             p_name, p_bytes = await _read_bounded_upload(pdf_file, _MAX_TOOL_FILE_BYTES, "盖章扫描 PDF", (".pdf",))
+            task_id = start_delivery_tool_task(actor["user_id"], "dual_compare", f"{w_name} ↔ {p_name}")
             res = await run_in_threadpool(compare_word_and_stamped_pdf, w_name, w_bytes, p_name, p_bytes)
             if db is not None:
                 saved = await run_in_threadpool(
@@ -140,20 +150,32 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
                     result=res,
                 )
                 res["record_id"] = saved.get("record_id")
+            finish_delivery_tool_task(task_id, status="completed", record_id=res.get("record_id"), error=None)
+            task_finished = True
             return res
         except FinalBidValidationError as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=str(exc))
+            task_finished = True
             return _error_json(422, "dual_compare_validation_failed", str(exc))
-        except Exception:
+        except Exception as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=f"{type(exc).__name__}: {exc}")
+            task_finished = True
             logger.exception("Dual compare failed")
             return _error_json(500, "dual_compare_failed", "双稿比对失败，请确认 Word 与 PDF 文件未加密且未损坏")
+        finally:
+            if task_id and not task_finished:
+                finish_delivery_tool_task(task_id, status="failed", error="任务已中断")
 
     @router.post("/wps-deliver")
     async def wps_deliver(
         docx_file: UploadFile = File(...),
         actor: dict = Depends(current_user),
     ):
+        task_id: str | None = None
+        task_finished = False
         try:
             name, data = await _read_bounded_upload(docx_file, _MAX_TOOL_FILE_BYTES, "Word 标书", (".docx",))
+            task_id = start_delivery_tool_task(actor["user_id"], "wps_deliver", name)
             res = await run_in_threadpool(deliver_docx_with_wps, actor["user_id"], name, data)
             if db is not None:
                 specs: list[tuple[str, str, str, str, bytes | Path]] = []
@@ -202,12 +224,32 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
                 )
                 res["record_id"] = saved.get("record_id")
                 res["outputs"] = saved.get("outputs") or []
+            if res.get("status") != "refreshed":
+                task_status = "failed"
+            elif res.get("field_errors"):
+                task_status = "warning"
+            else:
+                task_status = "completed"
+            finish_delivery_tool_task(
+                task_id,
+                status=task_status,
+                record_id=res.get("record_id"),
+                error=res.get("error_reason") if task_status == "failed" else None,
+            )
+            task_finished = True
             return res
         except FinalBidValidationError as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=str(exc))
+            task_finished = True
             return _error_json(422, "wps_deliver_validation_failed", str(exc))
-        except Exception:
+        except Exception as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=f"{type(exc).__name__}: {exc}")
+            task_finished = True
             logger.exception("WPS deliver failed")
             return _error_json(500, "wps_deliver_failed", "WPS 刷域导出失败，请检查 Windows WPS 节点状态")
+        finally:
+            if task_id and not task_finished:
+                finish_delivery_tool_task(task_id, status="failed", error="任务已中断")
 
     @router.post("/compress")
     async def compress_file(
@@ -217,8 +259,11 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
         actor: dict = Depends(current_user),
     ):
         src_path: Path | None = None
+        task_id: str | None = None
+        task_finished = False
         try:
             name, src_path = await _stream_upload_to_tempfile(bid_file, _MAX_TOOL_FILE_BYTES, "标书文件", (".docx", ".pdf"))
+            task_id = start_delivery_tool_task(actor["user_id"], "compress", name)
             res = await run_in_threadpool(
                 compress_bid_file_path,
                 actor["user_id"],
@@ -270,13 +315,21 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
                 )
                 res["record_id"] = saved.get("record_id")
                 res["outputs"] = saved.get("outputs") or []
+            finish_delivery_tool_task(task_id, status="completed", record_id=res.get("record_id"), error=None)
+            task_finished = True
             return res
         except FinalBidValidationError as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=str(exc))
+            task_finished = True
             return _error_json(422, "compress_validation_failed", str(exc))
-        except Exception:
+        except Exception as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=f"{type(exc).__name__}: {exc}")
+            task_finished = True
             logger.exception("Bid file compression failed")
             return _error_json(500, "compress_failed", "文件瘦身压缩失败，请确认文件未损坏且未加密")
         finally:
+            if task_id and not task_finished:
+                finish_delivery_tool_task(task_id, status="failed", error="任务已中断")
             if src_path is not None:
                 src_path.unlink(missing_ok=True)
 

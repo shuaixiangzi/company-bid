@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import { useStandaloneAuditTasks } from '@/stores/standaloneAuditTasks';
+import { useDeliveryToolTasks } from '@/stores/deliveryToolTasks';
 import Icon from './Icon.vue';
 import NotificationBell from './NotificationBell.vue';
 
@@ -12,6 +13,11 @@ const router = useRouter();
 const { user, isSuperadmin, logout } = useAuth();
 const { toasts, dismiss, info } = useToast();
 const { runningCount, syncActiveTasks, resetStandaloneAuditTasks } = useStandaloneAuditTasks();
+const {
+  runningCount: deliveryRunningCount,
+  syncActiveDeliveryTasks,
+  resetDeliveryToolTasks,
+} = useDeliveryToolTasks();
 
 const adminMenuOpen = ref(false);
 const adminMenuRef = ref<HTMLElement | null>(null);
@@ -21,6 +27,7 @@ const isAdminActive = computed(() => isActive('/admin') || isActive('/debug'));
 
 async function handleLogout() {
   resetStandaloneAuditTasks();
+  resetDeliveryToolTasks();
   await logout();
   info('已安全退出登录');
   await router.replace('/login');
@@ -55,10 +62,15 @@ watch(
   (uid, prevUid) => {
     if (uid) {
       if (uid !== prevUid) {
+        if (prevUid) {
+          resetDeliveryToolTasks();
+        }
         void syncActiveTasks();
+        void syncActiveDeliveryTasks();
       }
     } else if (prevUid) {
       resetStandaloneAuditTasks();
+      resetDeliveryToolTasks();
     }
   },
 );
@@ -67,6 +79,7 @@ onMounted(() => {
   document.addEventListener('click', onDocClick);
   if (user.value) {
     void syncActiveTasks();
+    void syncActiveDeliveryTasks();
   }
 });
 
@@ -129,10 +142,23 @@ onBeforeUnmount(() => {
             class="topbar-link"
             :class="{ active: isActive('/tools') }"
             aria-label="交标工具箱"
-            title="双稿比对 / WPS 刷目录导 PDF / 体积瘦身"
+            :title="
+              deliveryRunningCount > 0
+                ? `交标工具（${deliveryRunningCount} 个任务后台运行中）`
+                : '双稿比对 / WPS 刷目录导 PDF / 体积瘦身'
+            "
           >
             <Icon name="package" :size="14" />
             <span>交标工具</span>
+            <span
+              v-if="deliveryRunningCount > 0"
+              class="topbar-run-badge"
+              :title="`有 ${deliveryRunningCount} 个交标工具任务正在后台运行`"
+              :aria-label="`有 ${deliveryRunningCount} 个交标工具任务正在后台运行`"
+            >
+              <i aria-hidden="true" />
+              <span class="mono">{{ deliveryRunningCount }}</span>
+            </span>
           </RouterLink>
 
           <RouterLink
@@ -287,5 +313,18 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--brand);
   flex-shrink: 0;
+  animation: topbar-run-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes topbar-run-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(180, 83, 42, 0.35);
+  }
+  50% {
+    opacity: 0.55;
+    box-shadow: 0 0 0 3px rgba(180, 83, 42, 0);
+  }
 }
 </style>

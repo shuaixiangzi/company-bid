@@ -38,6 +38,7 @@ import type {
   AuditHarvestCommitResponse,
   AuditHarvestPreviewResponse,
   CompressBidResponse,
+  DeliveryToolActiveTask,
   DeliveryToolRecordDetail,
   DeliveryToolRecordSummary,
   DeliveryToolType,
@@ -1194,6 +1195,9 @@ export const api = {
   listDeliveryToolRecords(toolType?: DeliveryToolType): Promise<{ items: DeliveryToolRecordSummary[] }> {
     const q = toolType ? `?tool_type=${encodeURIComponent(toolType)}` : '';
     return request<{ items: DeliveryToolRecordSummary[] }>(`/delivery-tools/records${q}`);
+  },
+  listActiveDeliveryToolTasks(): Promise<{ items: DeliveryToolActiveTask[] }> {
+    return request<{ items: DeliveryToolActiveTask[] }>('/delivery-tools/active');
   },
   getDeliveryToolRecord(recordId: string): Promise<DeliveryToolRecordDetail> {
     return request<DeliveryToolRecordDetail>(`/delivery-tools/records/${encodeURIComponent(recordId)}`);

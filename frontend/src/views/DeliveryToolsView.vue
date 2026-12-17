@@ -1,217 +1,53 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onMounted } from 'vue';
 import { Button, Modal, Tag } from 'ant-design-vue';
-import { api, ApiError } from '@/api/client';
-import type {
-  CompressBidResponse,
-  DeliveryToolRecordSummary,
-  DeliveryToolType,
-  DualCompareResponse,
-  WpsDeliverResponse,
-} from '@/api/types';
+import { api } from '@/api/client';
+import type { DeliveryToolRecordSummary, DeliveryToolType, WpsDeliverResponse } from '@/api/types';
 import Icon from '@/components/Icon.vue';
-import { useToast } from '@/stores/toast';
+import { useDeliveryToolTasks } from '@/stores/deliveryToolTasks';
 import { formatBytes, formatTime } from '@/utils/format';
 
-const { success, error, info } = useToast();
-
-const activeTab = ref<'dual' | 'wps_slim'>('dual');
-
-// Shared live elapsed timer for long-running local delivery tool operations
-const busyElapsedSec = ref(0);
-let busyClock: ReturnType<typeof setInterval> | null = null;
-function startBusyClock() {
-  stopBusyClock();
-  busyElapsedSec.value = 0;
-  busyClock = setInterval(() => {
-    busyElapsedSec.value += 1;
-  }, 1000);
-}
-function stopBusyClock() {
-  if (busyClock !== null) {
-    clearInterval(busyClock);
-    busyClock = null;
-  }
-}
-const formattedBusyElapsed = computed(() => {
-  const mm = String(Math.floor(busyElapsedSec.value / 60)).padStart(2, '0');
-  const ss = String(busyElapsedSec.value % 60).padStart(2, '0');
-  return `${mm}:${ss}`;
-});
-onBeforeUnmount(() => stopBusyClock());
-
-// 1. Dual Compare (Word Final vs Stamped PDF)
-const dualWord = ref<File | null>(null);
-const dualPdf = ref<File | null>(null);
-const dualLoading = ref(false);
-const dualResult = ref<DualCompareResponse | null>(null);
-let dualReqSeq = 0;
-
-function clearDualDisplay() {
-  dualResult.value = null;
-  activeHistoryRecordId.value = '';
-  loadingReportId.value = '';
-}
-
-function handleDualWordPick(ev: Event) {
-  pickSingle(ev, (f) => {
-    dualReqSeq += 1;
-    dualLoading.value = false;
-    stopBusyClock();
-    clearDualDisplay();
-    dualWord.value = f;
-  });
-}
-
-function handleDualPdfPick(ev: Event) {
-  pickSingle(ev, (f) => {
-    dualReqSeq += 1;
-    dualLoading.value = false;
-    stopBusyClock();
-    clearDualDisplay();
-    dualPdf.value = f;
-  });
-}
-
-async function handleDualCompare() {
-  if (!dualWord.value || !dualPdf.value) {
-    error('请同时选择 Word 定稿 (.docx) 和 盖章扫描 PDF (.pdf)');
-    return;
-  }
-  const reqSeq = ++dualReqSeq;
-  clearDualDisplay();
-  dualLoading.value = true;
-  startBusyClock();
-  try {
-    const res = await api.runDualCompare(dualWord.value, dualPdf.value);
-    if (reqSeq !== dualReqSeq) return;
-    dualResult.value = res;
-    activeHistoryRecordId.value = res.record_id || '';
-    success('双稿比对与红章检测已完成，结果仅供人工辅助核对');
-    void loadHistory();
-  } catch (err) {
-    if (reqSeq !== dualReqSeq) return;
-    clearDualDisplay();
-    error(err instanceof ApiError ? err.message : '双稿比对失败');
-  } finally {
-    if (reqSeq === dualReqSeq) {
-      stopBusyClock();
-      dualLoading.value = false;
-    }
-  }
-}
-
-// 2A. WPS Field Refresh & Delivery PDF
-const wpsFile = ref<File | null>(null);
-const wpsLoading = ref(false);
-const wpsResult = ref<WpsDeliverResponse | null>(null);
-let wpsReqSeq = 0;
-
-function wpsResultHasErrors(res: WpsDeliverResponse): boolean {
-  return res.status === 'warning' || (res.field_errors?.length ?? 0) > 0;
-}
-
-function handleWpsFilePick(ev: Event) {
-  pickSingle(ev, (f) => {
-    wpsReqSeq += 1;
-    wpsLoading.value = false;
-    stopBusyClock();
-    wpsResult.value = null;
-    wpsFile.value = f;
-  });
-}
-
-async function handleWpsDeliver() {
-  if (!wpsFile.value) {
-    error('请先选择待刷域的 Word (.docx) 文件');
-    return;
-  }
-  const reqSeq = ++wpsReqSeq;
-  wpsResult.value = null;
-  wpsLoading.value = true;
-  startBusyClock();
-  try {
-    const res = await api.runWpsDeliver(wpsFile.value);
-    if (reqSeq !== wpsReqSeq) return;
-    wpsResult.value = res;
-    if (res.status === 'refreshed' && !wpsResultHasErrors(res)) {
-      info('WPS 目录已刷新并导出目录更新版 PDF，请人工复核域与页码');
-    } else if (wpsResultHasErrors(res)) {
-      error(`WPS 域核验发现 ${res.field_errors?.length ?? 0} 处域错，请下载文件后按页号人工修正`);
-    } else {
-      error(res.error_reason || 'WPS 刷域节点不可用');
-    }
-    void loadHistory();
-  } catch (err) {
-    if (reqSeq !== wpsReqSeq) return;
-    wpsResult.value = null;
-    error(err instanceof ApiError ? err.message : 'WPS 刷域导出失败');
-  } finally {
-    if (reqSeq === wpsReqSeq) {
-      stopBusyClock();
-      wpsLoading.value = false;
-    }
-  }
-}
-
-// 2B. Bid File Slimmer (.docx / .pdf)
-const slimFile = ref<File | null>(null);
-const slimPreset = ref<'balanced' | 'strong' | 'hq'>('balanced');
-const slimLoading = ref(false);
-const slimResult = ref<CompressBidResponse | null>(null);
-const slimNoGain = computed(() => {
-  const r = slimResult.value;
-  if (!r) return false;
-  return Number(r.saved_bytes ?? 0) <= 0 || Number(r.saved_pct ?? 0) <= 0;
-});
-let slimReqSeq = 0;
-
-function handleSlimFilePick(ev: Event) {
-  pickSingle(ev, (f) => {
-    slimReqSeq += 1;
-    slimLoading.value = false;
-    stopBusyClock();
-    slimResult.value = null;
-    slimFile.value = f;
-  });
-}
-
-async function handleCompress() {
-  if (!slimFile.value) {
-    error('请先选择需瘦身的 Word 或 PDF 标书');
-    return;
-  }
-  const opts =
-    slimPreset.value === 'strong'
-      ? { maxEdge: 1400, jpegQuality: 74 }
-      : slimPreset.value === 'hq'
-        ? { maxEdge: 2200, jpegQuality: 88 }
-        : { maxEdge: 1800, jpegQuality: 82 };
-  const reqSeq = ++slimReqSeq;
-  slimResult.value = null;
-  slimLoading.value = true;
-  startBusyClock();
-  try {
-    const res = await api.runBidCompress(slimFile.value, opts);
-    if (reqSeq !== slimReqSeq) return;
-    slimResult.value = res;
-    if (res.saved_bytes <= 0 || res.saved_pct <= 0) {
-      info('已尝试重压，当前文件暂无可压缩空间（体积未降）');
-    } else {
-      success(`瘦身完成，体积减少 ${res.saved_pct}%，请人工复核后使用`);
-    }
-    void loadHistory();
-  } catch (err) {
-    if (reqSeq !== slimReqSeq) return;
-    slimResult.value = null;
-    error(err instanceof ApiError ? err.message : '文件瘦身失败');
-  } finally {
-    if (reqSeq === slimReqSeq) {
-      stopBusyClock();
-      slimLoading.value = false;
-    }
-  }
-}
+const {
+  activeTab,
+  dualWord,
+  dualPdf,
+  wpsFile,
+  slimFile,
+  slimPreset,
+  dualLoading,
+  dualResult,
+  wpsLoading,
+  wpsResult,
+  slimLoading,
+  slimResult,
+  historyRecords,
+  historyLoading,
+  historyError,
+  historyTypeFilter,
+  historySearch,
+  loadingReportId,
+  activeHistoryRecordId,
+  runningTasks,
+  dualElapsedText,
+  wpsElapsedText,
+  slimElapsedText,
+  isDualServerRunning,
+  isWpsServerRunning,
+  isSlimServerRunning,
+  filteredHistory,
+  setDualWord,
+  setDualPdf,
+  setWpsFile,
+  setSlimFile,
+  startDualCompare,
+  startWpsDeliver,
+  startBidCompress,
+  loadHistory,
+  openDualCompareRecord,
+  deleteDeliveryToolRecord,
+  resetHistoryFilters,
+  syncActiveDeliveryTasks,
+} = useDeliveryToolTasks();
 
 function pickSingle(ev: Event, setter: (f: File) => void) {
   const input = ev.target as HTMLInputElement;
@@ -221,28 +57,43 @@ function pickSingle(ev: Event, setter: (f: File) => void) {
   input.value = '';
 }
 
-// 3. Persistent History Records
-const historyRecords = ref<DeliveryToolRecordSummary[]>([]);
-const historyLoading = ref(false);
-const historyError = ref('');
-const historyTypeFilter = ref<'all' | DeliveryToolType>('all');
-const historySearch = ref('');
-const loadingReportId = ref('');
-const activeHistoryRecordId = ref('');
-
-const filteredHistory = computed(() => {
-  const q = historySearch.value.trim().toLowerCase();
-  return historyRecords.value.filter((rec) => {
-    if (historyTypeFilter.value !== 'all' && rec.tool_type !== historyTypeFilter.value) return false;
-    if (!q) return true;
-    return rec.title.toLowerCase().includes(q) || toolTypeLabel(rec.tool_type).includes(q);
-  });
-});
-
-function resetHistoryFilters() {
-  historyTypeFilter.value = 'all';
-  historySearch.value = '';
+function handleDualWordPick(ev: Event) {
+  pickSingle(ev, setDualWord);
 }
+
+function handleDualPdfPick(ev: Event) {
+  pickSingle(ev, setDualPdf);
+}
+
+function handleWpsFilePick(ev: Event) {
+  pickSingle(ev, setWpsFile);
+}
+
+function handleSlimFilePick(ev: Event) {
+  pickSingle(ev, setSlimFile);
+}
+
+function handleDualCompare() {
+  void startDualCompare();
+}
+
+function handleWpsDeliver() {
+  void startWpsDeliver();
+}
+
+function handleCompress() {
+  void startBidCompress();
+}
+
+function wpsResultHasErrors(res: WpsDeliverResponse): boolean {
+  return res.status === 'warning' || (res.field_errors?.length ?? 0) > 0;
+}
+
+const slimNoGain = computed(() => {
+  const r = slimResult.value;
+  if (!r) return false;
+  return Number(r.saved_bytes ?? 0) <= 0 || Number(r.saved_pct ?? 0) <= 0;
+});
 
 function toolTypeLabel(t: DeliveryToolType): string {
   if (t === 'dual_compare') return '双稿比对';
@@ -300,46 +151,6 @@ function recordSummaryText(rec: DeliveryToolRecordSummary): string {
   return [`${formatBytes(orig)} → ${formatBytes(comp)}${delta}`, imgs].filter(Boolean).join(' · ');
 }
 
-async function loadHistory() {
-  historyLoading.value = true;
-  historyError.value = '';
-  try {
-    const res = await api.listDeliveryToolRecords();
-    historyRecords.value = res.items || [];
-  } catch (err) {
-    historyError.value = err instanceof ApiError ? `历史处理记录加载失败：${err.message}。请点击重试。` : '历史处理记录加载失败，请点击重试。';
-  } finally {
-    historyLoading.value = false;
-  }
-}
-
-async function openDualCompareRecord(rec: DeliveryToolRecordSummary) {
-  if (loadingReportId.value) return;
-  const reqSeq = ++dualReqSeq;
-  dualLoading.value = false;
-  stopBusyClock();
-  clearDualDisplay();
-  loadingReportId.value = rec.record_id;
-  try {
-    const detail = await api.getDeliveryToolRecord(rec.record_id);
-    if (reqSeq !== dualReqSeq) return;
-    if (detail.result && detail.result.summary) {
-      dualResult.value = { ...(detail.result as DualCompareResponse), record_id: rec.record_id };
-      activeHistoryRecordId.value = rec.record_id;
-      activeTab.value = 'dual';
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      success(`已加载历史双稿比对报告：${rec.title}（仅供人工辅助核对）`);
-    } else {
-      error('该条记录未包含完整报告数据');
-    }
-  } catch (err) {
-    if (reqSeq !== dualReqSeq) return;
-    error(err instanceof ApiError ? err.message : '加载历史比对报告失败');
-  } finally {
-    if (loadingReportId.value === rec.record_id) loadingReportId.value = '';
-  }
-}
-
 function confirmDeleteRecord(rec: DeliveryToolRecordSummary) {
   Modal.confirm({
     title: '删除此条处理记录？',
@@ -348,19 +159,7 @@ function confirmDeleteRecord(rec: DeliveryToolRecordSummary) {
     okButtonProps: { danger: true },
     cancelText: '取消',
     async onOk() {
-      await api.deleteDeliveryToolRecord(rec.record_id);
-      if (activeHistoryRecordId.value === rec.record_id || dualResult.value?.record_id === rec.record_id) {
-        activeHistoryRecordId.value = '';
-        dualResult.value = null;
-      }
-      if (wpsResult.value?.record_id === rec.record_id) {
-        wpsResult.value = null;
-      }
-      if (slimResult.value?.record_id === rec.record_id) {
-        slimResult.value = null;
-      }
-      success('已删除处理记录');
-      await loadHistory();
+      await deleteDeliveryToolRecord(rec.record_id);
     },
   });
 }
@@ -385,6 +184,7 @@ function slimOutputHref(): string {
 }
 
 onMounted(() => {
+  void syncActiveDeliveryTasks();
   void loadHistory();
 });
 </script>
@@ -395,6 +195,28 @@ onMounted(() => {
       <div>
         <h1 class="tl-title">交标最后一公里工具箱</h1>
         <p class="tl-sub">全部纯本地确定性执行：盖章扫描双稿比对、WPS 刷目录导 PDF、超大标书瘦身。</p>
+      </div>
+    </div>
+
+    <div v-if="runningTasks.length > 0" class="tl-running-banner" role="status" aria-live="polite">
+      <div class="tl-running-head">
+        <span class="tl-running-title"><i class="tl-spin" /> 后台正在进行中的任务（{{ runningTasks.length }}）</span>
+        <span class="tl-running-hint">后台持续处理中，切换页面或标签页不会中断</span>
+      </div>
+      <div class="tl-running-list">
+        <div v-for="task in runningTasks" :key="task.key" class="tl-running-item">
+          <span class="tl-running-type">{{ task.toolLabel }}</span>
+          <span class="tl-running-name" :title="task.title">{{ task.title }}</span>
+          <span class="tl-running-elapsed">已用 {{ task.elapsedText }}</span>
+          <button
+            v-if="activeTab !== task.tab"
+            type="button"
+            class="tl-running-jump"
+            @click="activeTab = task.tab"
+          >
+            查看所在页签
+          </button>
+        </div>
       </div>
     </div>
 
@@ -426,14 +248,19 @@ onMounted(() => {
         </div>
         <div class="tl-bar">
           <span class="tl-muted">辅助检测每页红色公章、骑缝章、空白页、疑似漏盖红章页、缺失章节及可提取文本中的大写金额差异。</span>
-          <Button type="primary" :loading="dualLoading" :disabled="!dualWord || !dualPdf" @click="handleDualCompare">
+          <Button
+            type="primary"
+            :loading="dualLoading || isDualServerRunning"
+            :disabled="!dualWord || !dualPdf || dualLoading || isDualServerRunning"
+            @click="handleDualCompare"
+          >
             开始双稿比对
           </Button>
         </div>
-        <div v-if="dualLoading" class="tl-busy-strip" role="status">
+        <div v-if="dualLoading || isDualServerRunning" class="tl-busy-strip" role="status">
           <div class="tl-busy-top">
             <span><i class="tl-spin" /> 正在上传并逐页渲染扫描 PDF 检测红章、骑缝章、空白页与双稿差异…</span>
-            <span class="tl-busy-time">已用 {{ formattedBusyElapsed }}</span>
+            <span class="tl-busy-time">已用 {{ dualElapsedText }}</span>
           </div>
           <div class="tl-busy-bar"><div class="tl-busy-indet" /></div>
         </div>
@@ -544,14 +371,19 @@ onMounted(() => {
         </label>
         <div class="tl-bar">
           <span />
-          <Button type="primary" :loading="wpsLoading" :disabled="!wpsFile" @click="handleWpsDeliver">
+          <Button
+            type="primary"
+            :loading="wpsLoading || isWpsServerRunning"
+            :disabled="!wpsFile || wpsLoading || isWpsServerRunning"
+            @click="handleWpsDeliver"
+          >
             刷目录并导出 PDF
           </Button>
         </div>
-        <div v-if="wpsLoading" class="tl-busy-strip" role="status">
+        <div v-if="wpsLoading || isWpsServerRunning" class="tl-busy-strip" role="status">
           <div class="tl-busy-top">
             <span><i class="tl-spin" /> 正在调用 WPS 刷新目录页码、核验域错误并导出 Word / PDF（大文件约需 20～90 秒）…</span>
-            <span class="tl-busy-time">已用 {{ formattedBusyElapsed }}</span>
+            <span class="tl-busy-time">已用 {{ wpsElapsedText }}</span>
           </div>
           <div class="tl-busy-bar"><div class="tl-busy-indet" /></div>
         </div>
@@ -619,14 +451,19 @@ onMounted(() => {
         </div>
         <div class="tl-bar">
           <span />
-          <Button type="primary" :loading="slimLoading" :disabled="!slimFile" @click="handleCompress">
+          <Button
+            type="primary"
+            :loading="slimLoading || isSlimServerRunning"
+            :disabled="!slimFile || slimLoading || isSlimServerRunning"
+            @click="handleCompress"
+          >
             开始压缩瘦身
           </Button>
         </div>
-        <div v-if="slimLoading" class="tl-busy-strip" role="status">
+        <div v-if="slimLoading || isSlimServerRunning" class="tl-busy-strip" role="status">
           <div class="tl-busy-top">
             <span><i class="tl-spin" /> 正在逐张重压内嵌扫描图并重组 OOXML / PDF 打包…</span>
-            <span class="tl-busy-time">已用 {{ formattedBusyElapsed }}</span>
+            <span class="tl-busy-time">已用 {{ slimElapsedText }}</span>
           </div>
           <div class="tl-busy-bar"><div class="tl-busy-indet" /></div>
         </div>
@@ -861,6 +698,85 @@ onMounted(() => {
   background: #ffffff;
   border-color: #dfd3c6;
   color: #9f4a27;
+}
+.tl-running-banner {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fff8f2;
+  border: 1px solid #ebd5c3;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tl-running-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tl-running-title {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #4b3223;
+}
+.tl-running-hint {
+  font-size: 12px;
+  color: #7c6f64;
+}
+.tl-running-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tl-running-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: #362a22;
+}
+.tl-running-type {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: #f6e4d5;
+  color: #8c4627;
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.tl-running-name {
+  font-weight: 600;
+  color: #241b15;
+  word-break: break-all;
+  min-width: 0;
+}
+.tl-running-elapsed {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  color: #b4532a;
+}
+.tl-running-jump {
+  margin-left: auto;
+  border: 1px solid #dfbaa6;
+  background: #ffffff;
+  color: #9f4a27;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tl-running-jump:hover {
+  background: #9f4a27;
+  border-color: #9f4a27;
+  color: #ffffff;
 }
 .tl-stack {
   display: flex;

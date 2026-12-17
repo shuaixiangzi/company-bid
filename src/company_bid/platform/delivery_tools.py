@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from io import BytesIO
 import json
 import logging
@@ -46,6 +47,105 @@ from .final_bid_audit import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Thread-safe in-process registry of running/recent delivery tool tasks (user-scoped, 10-minute terminal retention)
+_ACTIVE_TASKS_LOCK = threading.Lock()
+_ACTIVE_TASKS: dict[str, dict[str, Any]] = {}
+_ACTIVE_TASK_RETENTION_SEC = 600
+
+_VALID_ACTIVE_TASK_STATUSES = {"completed", "warning", "failed"}
+
+
+def _prune_active_tool_tasks_locked(now_mono: float) -> None:
+    expired = [
+        tid
+        for tid, task in _ACTIVE_TASKS.items()
+        if task.get("status") != "running"
+        and task.get("finished_mono") is not None
+        and (now_mono - float(task["finished_mono"])) > _ACTIVE_TASK_RETENTION_SEC
+    ]
+    for tid in expired:
+        _ACTIVE_TASKS.pop(tid, None)
+
+
+def start_delivery_tool_task(owner_user_id: str, tool_type: str, title: str) -> str:
+    task_id = uuid4().hex
+    now_mono = time.monotonic()
+    entry = {
+        "owner_user_id": str(owner_user_id or ""),
+        "tool_type": str(tool_type or ""),
+        "title": str(title or "").strip()[:240],
+        "status": "running",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "started_mono": now_mono,
+        "finished_mono": None,
+        "record_id": None,
+        "error": None,
+    }
+    with _ACTIVE_TASKS_LOCK:
+        _prune_active_tool_tasks_locked(now_mono)
+        _ACTIVE_TASKS[task_id] = entry
+    return task_id
+
+
+def finish_delivery_tool_task(
+    task_id: str | None,
+    *,
+    status: str = "completed",
+    record_id: str | None = None,
+    error: str | None = None,
+) -> None:
+    if not task_id:
+        return
+    safe_status = status if status in _VALID_ACTIVE_TASK_STATUSES else "completed"
+    with _ACTIVE_TASKS_LOCK:
+        task = _ACTIVE_TASKS.get(task_id)
+        if task is None:
+            return
+        task["status"] = safe_status
+        task["record_id"] = record_id
+        task["error"] = error
+        task["finished_mono"] = time.monotonic()
+
+
+def list_active_delivery_tool_tasks(owner_user_id: str) -> list[dict[str, Any]]:
+    now_mono = time.monotonic()
+    owner = str(owner_user_id or "")
+    with _ACTIVE_TASKS_LOCK:
+        _prune_active_tool_tasks_locked(now_mono)
+        owned = [
+            (tid, dict(task))
+            for tid, task in _ACTIVE_TASKS.items()
+            if task.get("owner_user_id") == owner
+        ]
+    owned.sort(
+        key=lambda item: (
+            0 if item[1].get("status") == "running" else 1,
+            -float(item[1].get("started_mono") or 0.0),
+        )
+    )
+    items: list[dict[str, Any]] = []
+    for tid, task in owned:
+        started_mono = float(task.get("started_mono") or 0.0)
+        finished_mono = task.get("finished_mono")
+        end_mono = float(finished_mono) if finished_mono is not None else now_mono
+        items.append({
+            "task_id": tid,
+            "tool_type": task.get("tool_type"),
+            "title": task.get("title"),
+            "status": task.get("status"),
+            "started_at": task.get("started_at"),
+            "elapsed_ms": max(0, int((end_mono - started_mono) * 1000)),
+            "record_id": task.get("record_id"),
+            "error": task.get("error"),
+        })
+    return items
+
+
+def clear_delivery_tool_tasks() -> None:
+    with _ACTIVE_TASKS_LOCK:
+        _ACTIVE_TASKS.clear()
+
 
 # Bounded ephemeral download cache (user-scoped, 30-minute TTL, max 40 items; spills >16MB to disk)
 _DL_LOCK = threading.Lock()
