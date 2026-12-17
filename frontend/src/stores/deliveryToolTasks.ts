@@ -3,6 +3,7 @@ import { api, ApiError } from '@/api/client';
 import type {
   CompressBidResponse,
   DeliveryToolActiveTask,
+  DeliveryToolOutput,
   DeliveryToolRecordSummary,
   DeliveryToolType,
   DualCompareResponse,
@@ -41,6 +42,15 @@ const wpsStartedAtMs = ref<number | null>(null);
 const wpsActiveTitle = ref('');
 const wpsResult = ref<WpsDeliverResponse | null>(null);
 
+const wpsDetailOpen = ref(false);
+const wpsDetailLoading = ref(false);
+const wpsDetailTitle = ref('');
+const wpsDetailCreatedAt = ref('');
+const wpsDetailRecordId = ref('');
+const wpsDetailResult = ref<WpsDeliverResponse | null>(null);
+const wpsDetailOutputs = ref<DeliveryToolOutput[]>([]);
+const wpsDetailIsLegacy = ref(false);
+
 const slimLoading = ref(false);
 const slimStartedAtMs = ref<number | null>(null);
 const slimActiveTitle = ref('');
@@ -61,6 +71,7 @@ let dualReqSeq = 0;
 let wpsReqSeq = 0;
 let slimReqSeq = 0;
 let reportReqSeq = 0;
+let wpsDetailReqSeq = 0;
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
@@ -512,6 +523,83 @@ async function openDualCompareRecord(rec: DeliveryToolRecordSummary): Promise<vo
   }
 }
 
+function closeWpsDetail(): void {
+  wpsDetailReqSeq += 1;
+  wpsDetailOpen.value = false;
+  wpsDetailLoading.value = false;
+  wpsDetailTitle.value = '';
+  wpsDetailCreatedAt.value = '';
+  wpsDetailRecordId.value = '';
+  wpsDetailResult.value = null;
+  wpsDetailOutputs.value = [];
+  wpsDetailIsLegacy.value = false;
+}
+
+function openWpsCurrentDetail(): void {
+  const res = wpsResult.value;
+  if (!res) {
+    toast.info('暂无可查看的 WPS 改动结果');
+    return;
+  }
+  wpsDetailReqSeq += 1;
+  const matchedRecord = res.record_id
+    ? historyRecords.value.find((rec) => rec.record_id === res.record_id)
+    : undefined;
+  wpsDetailOpen.value = true;
+  wpsDetailLoading.value = false;
+  wpsDetailTitle.value = wpsFile.value?.name || matchedRecord?.title || '当前处理文件';
+  wpsDetailCreatedAt.value = matchedRecord?.created_at || '';
+  wpsDetailRecordId.value = res.record_id || '';
+  wpsDetailResult.value = res;
+  wpsDetailOutputs.value = Array.isArray(res.outputs) ? [...res.outputs] : [];
+  wpsDetailIsLegacy.value = !res.change_report;
+}
+
+async function openWpsHistoryDetail(rec: DeliveryToolRecordSummary): Promise<void> {
+  const epoch = resetEpoch;
+  const reqSeq = ++wpsDetailReqSeq;
+  wpsDetailOpen.value = true;
+  wpsDetailLoading.value = true;
+  wpsDetailTitle.value = rec.title || 'WPS 刷目录';
+  wpsDetailCreatedAt.value = rec.created_at || '';
+  wpsDetailRecordId.value = rec.record_id;
+  wpsDetailResult.value = null;
+  wpsDetailOutputs.value = [];
+  wpsDetailIsLegacy.value = false;
+  try {
+    const detail = await api.getDeliveryToolRecord(rec.record_id);
+    if (epoch !== resetEpoch || reqSeq !== wpsDetailReqSeq) return;
+    if (detail.tool_type !== 'wps_deliver' || detail.record_id !== rec.record_id || !detail.result) {
+      toast.error('无法读取这条 WPS 处理记录');
+      closeWpsDetail();
+      return;
+    }
+    // Older records only have the refresh summary and PDF checks.
+    const raw = detail.result;
+    const result: WpsDeliverResponse = {
+      ...raw,
+      record_id: detail.record_id,
+      status: raw.status ?? detail.status,
+      error_reason: raw.error_reason ?? null,
+      page_count: raw.page_count ?? detail.summary.page_count ?? null,
+      toc_entry_count: raw.toc_entry_count ?? detail.summary.toc_entry_count ?? null,
+      field_errors: raw.field_errors ?? [],
+      refreshed_docx_bytes: raw.refreshed_docx_bytes ?? detail.summary.refreshed_docx_bytes,
+      refreshed_pdf_bytes: raw.refreshed_pdf_bytes ?? detail.summary.refreshed_pdf_bytes,
+    };
+    wpsDetailTitle.value = detail.title || rec.title || 'WPS 刷目录';
+    wpsDetailCreatedAt.value = detail.created_at || rec.created_at || '';
+    wpsDetailResult.value = result;
+    wpsDetailOutputs.value = Array.isArray(detail.outputs) ? [...detail.outputs] : [];
+    wpsDetailIsLegacy.value = !result.change_report;
+    wpsDetailLoading.value = false;
+  } catch (err) {
+    if (epoch !== resetEpoch || reqSeq !== wpsDetailReqSeq) return;
+    toast.error(err instanceof ApiError ? err.message : '加载 WPS 改动详情失败');
+    closeWpsDetail();
+  }
+}
+
 async function deleteDeliveryToolRecord(recordId: string): Promise<void> {
   const epoch = resetEpoch;
   await api.deleteDeliveryToolRecord(recordId);
@@ -526,6 +614,9 @@ async function deleteDeliveryToolRecord(recordId: string): Promise<void> {
   }
   if (wpsResult.value?.record_id === recordId) {
     wpsResult.value = null;
+  }
+  if (wpsDetailRecordId.value === recordId) {
+    closeWpsDetail();
   }
   if (slimResult.value?.record_id === recordId) {
     slimResult.value = null;
@@ -634,6 +725,7 @@ function resetDeliveryToolTasks(): void {
   wpsReqSeq += 1;
   slimReqSeq += 1;
   reportReqSeq += 1;
+  closeWpsDetail();
   dualLoading.value = false;
   dualStartedAtMs.value = null;
   dualActiveTitle.value = '';
@@ -677,6 +769,14 @@ export function useDeliveryToolTasks() {
     wpsStartedAtMs,
     wpsActiveTitle,
     wpsResult,
+    wpsDetailOpen,
+    wpsDetailLoading,
+    wpsDetailTitle,
+    wpsDetailCreatedAt,
+    wpsDetailRecordId,
+    wpsDetailResult,
+    wpsDetailOutputs,
+    wpsDetailIsLegacy,
     slimLoading,
     slimStartedAtMs,
     slimActiveTitle,
@@ -709,6 +809,9 @@ export function useDeliveryToolTasks() {
     startBidCompress,
     loadHistory,
     openDualCompareRecord,
+    openWpsCurrentDetail,
+    openWpsHistoryDetail,
+    closeWpsDetail,
     deleteDeliveryToolRecord,
     resetHistoryFilters,
     syncActiveDeliveryTasks,

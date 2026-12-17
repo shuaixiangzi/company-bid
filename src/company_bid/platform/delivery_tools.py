@@ -16,8 +16,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO
+from itertools import zip_longest
+import difflib
 import json
 import logging
 from pathlib import Path
@@ -27,7 +31,9 @@ import tempfile
 import threading
 import time
 from typing import Any
+import unicodedata
 from uuid import uuid4
+import xml.etree.ElementTree as ET
 import zipfile
 
 from PIL import Image
@@ -587,6 +593,453 @@ def compare_word_and_stamped_pdf(
 # 2. WPS One-Click Field Refresh & Delivery PDF
 # ---------------------------------------------------------------------------
 
+_WPS_TOC_STYLE_RE = re.compile(r"^(?:toc|目录)\s*([1-9])$", re.IGNORECASE)
+_WPS_RISKY_FIELD_TYPES = (
+    "ASK",
+    "FILLIN",
+    "LINK",
+    "EMBED",
+    "INCLUDEPICTURE",
+    "INCLUDETEXT",
+)
+_WPS_DYNAMIC_BODY_FIELD_TYPES = {
+    "TOC",
+    "PAGEREF",
+    "PAGE",
+    "NUMPAGES",
+    "REF",
+    "STYLEREF",
+    "SEQ",
+    "SECTIONPAGES",
+    "SECTION",
+    "DATE",
+    "TIME",
+}
+_WPS_FIELD_LABELS = {
+    "TOC": "目录",
+    "PAGEREF": "页码引用",
+    "PAGE": "页码",
+    "NUMPAGES": "总页数",
+    "REF": "书签引用",
+    "STYLEREF": "样式引用",
+    "SEQ": "序号",
+    "SECTIONPAGES": "本节页数",
+    "SECTION": "节编号",
+    "HYPERLINK": "超链接",
+    "DATE": "日期",
+    "TIME": "时间",
+    "ASK": "输入提示",
+    "FILLIN": "填写提示",
+    "LINK": "外部链接",
+    "EMBED": "嵌入对象",
+    "INCLUDEPICTURE": "外部图片引用",
+    "INCLUDETEXT": "外部文本引用",
+    "TITLE": "标题",
+    "AUTHOR": "作者",
+    "MERGEFIELD": "邮件合并域",
+    "IF": "条件判断",
+    "SET": "变量赋值",
+    "DOCPROPERTY": "文档属性",
+    "NOTEREF": "脚注引用",
+    "FORMTEXT": "表单文本",
+    "FORMCHECKBOX": "表单复选框",
+    "MACROBUTTON": "宏按钮",
+}
+_WPS_ROMAN_RE = re.compile(
+    r"^(?=[ivxlcdm]+$)m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$",
+    re.IGNORECASE,
+)
+_WPS_TOC_MAX_ITEMS = 300
+_WPS_FIELD_SAMPLE_LIMIT = 80
+_WPS_BODY_SAMPLE_LIMIT = 20
+
+
+def _wps_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+@dataclass(slots=True)
+class _WpsField:
+    location: str
+    instruction: str = ""
+    field_type: str = ""
+    display: str = ""
+    simple: bool = False
+    result: bool = False
+    chunks: list[str] = field(default_factory=list)
+
+    def start_result(self) -> None:
+        self.instruction = _wps_text(self.instruction)
+        self.field_type = self.instruction.partition(" ")[0].upper() or "UNKNOWN"
+        self.result = True
+
+
+@dataclass(slots=True)
+class _WpsDocument:
+    pages: int | None = None
+    fields: list[_WpsField] = field(default_factory=list)
+    toc: list[tuple[str, str | None, int | None]] = field(default_factory=list)
+    body: list[str] = field(default_factory=list)
+
+
+def _wps_toc_entry(
+    text: str, page: str | None, level: int | None,
+) -> tuple[str, str | None, int | None] | None:
+    title = text.strip()
+    if page:
+        title = title.removesuffix(page)
+    else:
+        # A number in the title itself (e.g. ISO9001) is not a page number.
+        tail = re.search(r"(?<![\s.．…·])[\s.．…·]+(\d+|[IVXLCDMivxlcdm]+)$", title)
+        if tail and (tail[1].isdigit() or _WPS_ROMAN_RE.fullmatch(tail[1])):
+            title, page = title[:tail.start()], tail[1]
+    title = _wps_text(title).strip(" .．…·")
+    if title and (page or title.replace(" ", "") != "目录"):
+        return title, page, level
+    return None
+
+
+@dataclass(slots=True)
+class _WpsParagraph:
+    level: int | None = None
+    page: str | None = None
+    toc: list[str] = field(default_factory=list)
+    body: list[str] = field(default_factory=list)
+
+
+def _wps_scan_part(root: ET.Element, location: str, doc: _WpsDocument) -> None:
+    """Field boundaries can span paragraphs. Keep one stack for the entire XML part."""
+    ns = root.tag.rpartition("}")[0] + "}" if "}" in root.tag else ""
+    fields: list[_WpsField] = []
+
+    def finish_field() -> None:
+        current = fields.pop()
+        if not current.result:  # Field without a cached result.
+            current.start_result()
+        current.display = _wps_text("".join(current.chunks))
+        current.chunks.clear()
+        if current.field_type == "PAGEREF" and current.display and in_toc():
+            paragraph.page = current.display
+
+    paragraph = _WpsParagraph()
+
+    toc_control = False
+
+    def in_toc() -> bool:
+        return paragraph.level is not None or toc_control or any(f.field_type == "TOC" for f in fields)
+
+    def emit(text: str) -> None:
+        if not text:
+            return
+        # A nested field inside an instruction is not displayed in the document.
+        for current in reversed(fields):
+            if not current.result:
+                return
+            current.chunks.append(text)
+        if location != "正文":
+            return
+        if in_toc():
+            paragraph.toc.append(text)
+        elif not any(f.field_type in _WPS_DYNAMIC_BODY_FIELD_TYPES for f in fields):
+            paragraph.body.append(text)
+
+    def walk(el: ET.Element) -> None:
+        nonlocal paragraph, toc_control
+        tag = el.tag
+        if tag == ns + "p":
+            outer = paragraph
+            style = el.find(f"{ns}pPr/{ns}pStyle")
+            match = _WPS_TOC_STYLE_RE.fullmatch(style.get(ns + "val", "").strip()) if style is not None else None
+            paragraph = _WpsParagraph(level=int(match[1]) if match else None)
+            for child in el:
+                walk(child)
+            if paragraph.toc:
+                entry = _wps_toc_entry("".join(paragraph.toc), paragraph.page, paragraph.level)
+                if entry:
+                    doc.toc.append(entry)
+            text = _wps_text("".join(paragraph.body))
+            if text:
+                doc.body.append(text)
+            paragraph = outer
+        elif tag == ns + "sdt":
+            outer_control = toc_control
+            # Only inspect this control's own properties, not controls nested in its content.
+            for gallery in el.iterfind(f"{ns}sdtPr//{ns}docPartGallery"):
+                value = gallery.get(ns + "val", "").casefold()
+                if "table of contents" in value or "目录" in value:
+                    toc_control = True
+            for child in el:
+                walk(child)
+            toc_control = outer_control
+        elif tag == ns + "fldSimple":
+            simple = _WpsField(location, el.get(ns + "instr", ""), simple=True)
+            simple.start_result()
+            doc.fields.append(simple)
+            fields.append(simple)
+            for child in el:
+                walk(child)
+            if fields[-1] is not simple:
+                raise ValueError("Unbalanced nested field")
+            finish_field()
+        elif tag == ns + "fldChar":
+            kind = el.get(ns + "fldCharType", "")
+            if kind == "begin":
+                current = _WpsField(location)
+                fields.append(current)
+                doc.fields.append(current)
+            elif kind in ("end", "separate"):
+                if not fields or fields[-1].simple:
+                    raise ValueError("Unmatched field boundary")
+                if kind == "separate":
+                    fields[-1].start_result()
+                else:
+                    finish_field()
+        elif tag == ns + "instrText":
+            if fields and not fields[-1].result:
+                fields[-1].instruction += el.text or ""
+        elif tag == ns + "t":
+            emit(el.text or "")
+        elif tag == ns + "tab":
+            emit("\t")
+        elif tag in (ns + "br", ns + "cr"):
+            emit("\n")
+        elif tag not in (ns + "pPr", ns + "rPr", ns + "del", ns + "moveFrom"):
+            for child in el:
+                walk(child)
+
+    walk(root)
+    if fields:
+        raise ValueError("Unclosed field")
+
+
+def _wps_read_docx(blob: bytes) -> _WpsDocument:
+    doc = _WpsDocument()
+    with zipfile.ZipFile(BytesIO(blob)) as archive:
+        # Do not load relationships, media or unrelated ZIP members. Bound XML expansion too.
+        parts = [n for n in archive.namelist() if re.fullmatch(r"word/(?:header|footer)[^/]*\.xml", n)]
+        parts.sort(key=lambda n: [int(s) if s.isdecimal() else s for s in re.split(r"(\d+)", n)])
+        parts.insert(0, "word/document.xml")
+        if "docProps/app.xml" in archive.namelist():
+            parts.insert(0, "docProps/app.xml")
+        if sum(archive.getinfo(n).file_size for n in parts) > 64 * 1024 * 1024:
+            raise ValueError("XML too large for comparison")
+        for name in parts:
+            root = ET.fromstring(archive.read(name))
+            if name == "docProps/app.xml":
+                try:
+                    pages = int(root.findtext("{*}Pages") or 0)
+                    doc.pages = pages if pages > 0 else None
+                except ValueError:
+                    pass
+                continue
+            location = "正文" if name == "word/document.xml" else "页眉" if name.startswith("word/header") else "页脚"
+            if location == "正文" and (root.tag.split("}")[-1] != "document" or root.find("{*}body") is None):
+                raise ValueError("Missing Word body")
+            _wps_scan_part(root, location, doc)
+    return doc
+
+
+def _wps_compare_toc(original: _WpsDocument, refreshed: _WpsDocument) -> dict[str, Any]:
+    def titles(doc: _WpsDocument) -> list[str]:
+        return [unicodedata.normalize("NFKC", title).casefold() for title, _, _ in doc.toc]
+
+    before, after = titles(original), titles(refreshed)
+    items = []
+
+    def append(old, new):
+        title, _, level = new or old
+        old_page = old[1] if old else None
+        new_page = new[1] if new else None
+        if not old:
+            status = "added"
+        elif not new:
+            status = "removed"
+        else:
+            status = "unchanged" if old_page == new_page else "page_changed"
+            level = level or old[2]
+        items.append(dict(status=status, title=title, old_page=old_page, new_page=new_page, level=level))
+
+    # Keep duplicate titles in reading order. Only pair a replacement if the
+    # visible difference is whitespace, never just because two rows share a position.
+    matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
+    for tag, i, end_i, j, end_j in matcher.get_opcodes():
+        for old, new in zip_longest(original.toc[i:end_i], refreshed.toc[j:end_j]):
+            if tag == "replace" and old and new and old[0].replace(" ", "") != new[0].replace(" ", ""):
+                append(old, None)
+                append(None, new)
+            else:
+                append(old, new)
+
+    counts = Counter(item["status"] for item in items)
+    truncated = len(items) > _WPS_TOC_MAX_ITEMS
+    if truncated:
+        # Stable priority, then restore document order.
+        selected = sorted(range(len(items)), key=lambda i: items[i]["status"] == "unchanged")
+        items = [items[i] for i in sorted(selected[:_WPS_TOC_MAX_ITEMS])]
+    return {
+        "has_toc": bool(before or after),
+        "original_count": len(before),
+        "refreshed_count": len(after),
+        "page_changed_count": counts["page_changed"],
+        "added_count": counts["added"],
+        "removed_count": counts["removed"],
+        "unchanged_count": counts["unchanged"],
+        "truncated": truncated,
+        "items": items,
+    }
+
+
+def _wps_index_fields(doc: _WpsDocument):
+    occurrences = Counter()
+    for item in doc.fields:
+        key = item.location, item.field_type, item.instruction.casefold()
+        occurrences[key] += 1
+        yield (*key, occurrences[key]), item
+
+
+def _wps_excerpt(before: str, after: str, limit: int) -> dict[str, str]:
+    """Keep the first difference visible even in a long paragraph with a common prefix."""
+    start = 0
+    if before[:limit - 1] == after[:limit - 1]:
+        first = next((i for i, (a, b) in enumerate(zip_longest(before, after)) if a != b), 0)
+        start = max(0, first - limit // 3)
+
+    def clip(text: str) -> str:
+        snippet = ("…" if start else "") + text[start:start + limit + 1]
+        return snippet if len(snippet) <= limit else snippet[:limit - 1] + "…"
+
+    return {"before": clip(before), "after": clip(after)}
+
+
+def _wps_compare_fields(original: _WpsDocument, refreshed: _WpsDocument) -> dict[str, Any]:
+    old = dict(_wps_index_fields(original))
+    totals = Counter(f.field_type for f in refreshed.fields)
+    risks = totals | Counter(f.field_type for f in original.fields)
+    changed = Counter()
+    samples = []
+    for key, current in _wps_index_fields(refreshed):
+        previous = old.get(key)
+        kind = current.field_type
+        # WPS can rebuild TOC bookmarks. A new field has no verified "before" value.
+        if previous is None or previous.display == current.display:
+            continue
+        changed[kind] += 1
+        if kind != "TOC" and len(samples) < _WPS_FIELD_SAMPLE_LIMIT:
+            samples.append({
+                "location": current.location,
+                "field_type": kind,
+                "label": _WPS_FIELD_LABELS.get(kind, kind),
+                "instruction": current.instruction[:120],
+                **_wps_excerpt(previous.display, current.display, 120),
+            })
+    by_type = [
+        {"field_type": kind, "label": _WPS_FIELD_LABELS.get(kind, kind), "total": n, "changed": changed[kind]}
+        for kind, n in totals.items()
+    ]
+    by_type.sort(key=lambda item: (-item["changed"], -item["total"], item["field_type"]))
+    changed_total = sum(changed.values()) - changed["TOC"]
+    return {
+        "total_count": len(refreshed.fields),
+        "changed_count": changed_total,
+        "by_type": by_type,
+        "changed_samples": samples,
+        "changed_samples_truncated": changed_total > len(samples),
+        "skipped_risky_types": [
+            {"field_type": kind, "label": _WPS_FIELD_LABELS[kind], "count": risks[kind]}
+            for kind in _WPS_RISKY_FIELD_TYPES if risks[kind]
+        ],
+    }
+
+
+def _wps_compare_body(before: list[str], after: list[str]) -> dict[str, Any]:
+    changed_count = 0
+    samples = []
+    if before != after:
+        matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
+        for tag, i, end_i, j, end_j in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            span = max(end_i - i, end_j - j)
+            changed_count += span
+            for k in range(min(span, _WPS_BODY_SAMPLE_LIMIT - len(samples))):
+                samples.append({
+                    "index": 1 + (i + k if i + k < end_i else j + k),
+                    **_wps_excerpt(
+                        before[i + k] if i + k < end_i else "",
+                        after[j + k] if j + k < end_j else "",
+                        160,
+                    ),
+                })
+    return {
+        "unchanged": before == after,
+        "original_paragraph_count": len(before),
+        "refreshed_paragraph_count": len(after),
+        "changed_paragraph_count": changed_count,
+        "changed_samples": samples,
+    }
+
+
+def compute_wps_refresh_change_report(
+    original_docx: bytes,
+    refreshed_docx: bytes,
+    *,
+    refreshed_pages: int | None = None,
+    refreshed_pdf_bytes: int = 0,
+    field_errors: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compare only Word XML. A failed comparison must not prevent either download."""
+    warning = None
+    try:
+        original = _wps_read_docx(original_docx)
+        refreshed = _wps_read_docx(refreshed_docx)
+        toc = _wps_compare_toc(original, refreshed)
+        fields = _wps_compare_fields(original, refreshed)
+        body = _wps_compare_body(original.body, refreshed.body)
+    except Exception:
+        # Do not persist partial differences, exception strings or an affirmative body check.
+        warning = "无法完整读取 Word 结构，目录、域值和正文差异均未核实。请下载文件人工核对。"
+        original, refreshed = _WpsDocument(), _WpsDocument()
+        toc = _wps_compare_toc(original, refreshed)
+        fields = _wps_compare_fields(original, refreshed)
+        body = _wps_compare_body([], [])
+        body["unchanged"] = False
+
+    pages = refreshed_pages if refreshed_pages and refreshed_pages > 0 else refreshed.pages
+    delta = pages - original.pages if pages and original.pages else None
+    operations = [
+        "WPS 以只读方式打开原件，更新自动目录并重新分页。",
+        "刷新 Word 域，再次分页，导出 PDF 并另存 Word 副本。",
+        f"在 PDF 中检出 {len(field_errors)} 处典型域错，请按页码核对。" if field_errors
+        else "检查 PDF 文字，未检出典型域错。",
+    ]
+    if not warning:
+        operations.extend([
+            f"原件属性记录 {original.pages} 页，实际页数以重新分页为准。" if original.pages
+            else "原件未记录有效页数，无法计算页数变化。",
+            f"对照目录，原件 {toc['original_count']} 条，刷新后 {toc['refreshed_count']} 条。"
+            if toc["has_toc"] else "未检出可对照的自动目录条目。",
+            "检出高危域。刷新时尝试临时锁定以跳过更新，无逐域成功回执，请人工核查。"
+            if fields["skipped_risky_types"] else "未检出需要跳过保护的高危域。",
+            "按位置、指令和出现顺序对照域值，整块目录和无法配对的域不计入更新数。",
+            f"对照正文与表格文字，发现 {body['changed_paragraph_count']} 处段落差异。"
+            if not body["unchanged"] else "对照正文与表格文字，未发现段落文字差异。",
+        ])
+    return {
+        "schema_version": 1,
+        "original_docx_bytes": len(original_docx),
+        "refreshed_docx_bytes": len(refreshed_docx),
+        "refreshed_pdf_bytes": refreshed_pdf_bytes,
+        "original_page_count": original.pages,
+        "refreshed_page_count": pages,
+        "page_delta": delta,
+        "toc": toc,
+        "fields": fields,
+        "body_text": body,
+        "operations": operations,
+        "parse_warning": warning,
+    }
+
+
 def deliver_docx_with_wps(owner_user_id: str, filename: str, docx_bytes: bytes) -> dict[str, Any]:
     """Refresh TOC/PAGEREF/NUMPAGES fields via local/remote Windows WPS and return downloadable DOCX + PDF."""
     _load_docx_with_rescue(docx_bytes, run_wps=False)
@@ -614,6 +1067,15 @@ def deliver_docx_with_wps(owner_user_id: str, filename: str, docx_bytes: bytes) 
         if m:
             field_errors.append({"page": idx, "snippet": m.group(0)})
 
+    page_count = res.get("page_count") or len(reader.pages)
+    change_report = compute_wps_refresh_change_report(
+        docx_bytes,
+        ref_docx,
+        refreshed_pages=page_count,
+        refreshed_pdf_bytes=len(ref_pdf),
+        field_errors=field_errors,
+    )
+
     stem = Path(filename or "标书定稿.docx").stem[:80]
     if field_errors:
         docx_name, pdf_name = f"{stem}_待修正.docx", f"{stem}_待修正.pdf"
@@ -634,11 +1096,13 @@ def deliver_docx_with_wps(owner_user_id: str, filename: str, docx_bytes: bytes) 
     return {
         "status": "refreshed",
         "error_reason": None,
-        "page_count": res.get("page_count") or len(reader.pages),
+        "page_count": page_count,
         "toc_entry_count": res.get("toc_entry_count"),
         "field_errors": field_errors,
+        "original_docx_bytes": len(docx_bytes),
         "refreshed_docx_bytes": len(ref_docx),
         "refreshed_pdf_bytes": len(ref_pdf),
+        "change_report": change_report,
         "docx_download_id": docx_id,
         "pdf_download_id": pdf_id,
     }

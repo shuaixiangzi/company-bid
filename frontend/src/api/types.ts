@@ -2461,6 +2461,80 @@ export interface DeliveryToolOutput {
   available: boolean;
 }
 
+export interface WpsTocChangeItem {
+  status: 'page_changed' | 'added' | 'removed' | 'unchanged';
+  title: string;
+  old_page: string | null;
+  new_page: string | null;
+  level: number | null;
+}
+
+export interface WpsFieldTypeSummary {
+  field_type: string;
+  label: string;
+  total: number;
+  changed: number;
+}
+
+export interface WpsFieldChangeSample {
+  location: '正文' | '页眉' | '页脚';
+  field_type: string;
+  label: string;
+  instruction: string;
+  before: string;
+  after: string;
+}
+
+export interface WpsBodyDiffSample {
+  index: number;
+  before: string;
+  after: string;
+}
+
+export interface WpsSkippedRiskyField {
+  field_type: string;
+  label: string;
+  count: number;
+}
+
+export interface WpsChangeReport {
+  schema_version: 1;
+  original_docx_bytes: number;
+  refreshed_docx_bytes: number;
+  refreshed_pdf_bytes: number;
+  original_page_count: number | null;
+  refreshed_page_count: number | null;
+  page_delta: number | null;
+  toc: {
+    has_toc: boolean;
+    original_count: number;
+    refreshed_count: number;
+    page_changed_count: number;
+    added_count: number;
+    removed_count: number;
+    unchanged_count: number;
+    truncated: boolean;
+    items: WpsTocChangeItem[];
+  };
+  fields: {
+    total_count: number;
+    changed_count: number;
+    by_type: WpsFieldTypeSummary[];
+    changed_samples: WpsFieldChangeSample[];
+    changed_samples_truncated: boolean;
+    skipped_risky_types: WpsSkippedRiskyField[];
+  };
+  body_text: {
+    unchanged: boolean;
+    original_paragraph_count: number;
+    refreshed_paragraph_count: number;
+    changed_paragraph_count: number;
+    changed_samples: WpsBodyDiffSample[];
+  };
+  operations: string[];
+  parse_warning: string | null;
+}
+
 export interface WpsDeliverResponse {
   record_id?: string | null;
   outputs?: DeliveryToolOutput[];
@@ -2469,10 +2543,12 @@ export interface WpsDeliverResponse {
   page_count: number | null;
   toc_entry_count: number | null;
   field_errors: Array<{ page: number; snippet: string }>;
-  refreshed_docx_bytes?: number;
-  refreshed_pdf_bytes?: number;
-  docx_download_id: string | null;
-  pdf_download_id: string | null;
+  refreshed_docx_bytes?: number | null;
+  refreshed_pdf_bytes?: number | null;
+  original_docx_bytes?: number | null;
+  change_report?: WpsChangeReport | null;
+  docx_download_id?: string | null;
+  pdf_download_id?: string | null;
 }
 
 export interface CompressBidResponse {

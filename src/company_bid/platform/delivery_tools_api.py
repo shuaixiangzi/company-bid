@@ -193,6 +193,24 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
                             if hit is not None:
                                 payload, media_type, out_name = hit
                                 specs.append((oid, lbl, out_name, media_type, payload))
+                # Keep text samples and instructions out of the records list and audit log.
+                report = res.get("change_report")
+                common = {key: res.get(key) for key in (
+                    "status", "page_count", "toc_entry_count", "error_reason",
+                    "original_docx_bytes", "refreshed_docx_bytes", "refreshed_pdf_bytes",
+                )}
+                errors = res.get("field_errors") or []
+                summary = {**common, "field_errors_count": len(errors)}
+                if report:
+                    toc = report["toc"]
+                    summary.update(
+                        original_page_count=report["original_page_count"],
+                        toc_changed_count=toc["page_changed_count"],
+                        toc_added_count=toc["added_count"],
+                        toc_removed_count=toc["removed_count"],
+                        field_changed_count=report["fields"]["changed_count"],
+                        body_text_unchanged=None if report["parse_warning"] else report["body_text"]["unchanged"],
+                    )
                 saved = await run_in_threadpool(
                     save_delivery_tool_record,
                     db,
@@ -201,22 +219,8 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
                     tool_type="wps_deliver",
                     title=name,
                     status="completed" if res.get("status") == "refreshed" else "failed",
-                    summary={
-                        "status": res.get("status"),
-                        "page_count": res.get("page_count"),
-                        "toc_entry_count": res.get("toc_entry_count"),
-                        "field_errors_count": len(res.get("field_errors") or []),
-                        "refreshed_docx_bytes": res.get("refreshed_docx_bytes"),
-                        "refreshed_pdf_bytes": res.get("refreshed_pdf_bytes"),
-                        "error_reason": res.get("error_reason"),
-                    },
-                    result={
-                        "status": res.get("status"),
-                        "page_count": res.get("page_count"),
-                        "toc_entry_count": res.get("toc_entry_count"),
-                        "field_errors": res.get("field_errors") or [],
-                        "error_reason": res.get("error_reason"),
-                    },
+                    summary=summary,
+                    result={**common, "field_errors": errors, "change_report": report},
                     output_specs=specs,
                     ephemeral_download_tokens=[
                         tok for tok in (res.get("docx_download_id"), res.get("pdf_download_id")) if tok
