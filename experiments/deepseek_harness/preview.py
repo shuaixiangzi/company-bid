@@ -198,7 +198,7 @@ def _remote_preflight(url: str, token: str, timeout: int) -> None:
     req = Request(f"{url}/health?probe=1", headers=_remote_headers(token), method="GET")
     opener = _remote_opener()
     try:
-        with opener.open(req, timeout=min(25, timeout)) as resp:
+        with opener.open(req, timeout=min(35, timeout)) as resp:
             raw = resp.read(65536)
     except HTTPError as err:
         body = err.read(65536)

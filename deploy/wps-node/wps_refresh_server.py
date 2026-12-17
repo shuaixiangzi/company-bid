@@ -8,6 +8,7 @@ is installed and registered.
 from __future__ import annotations
 
 import argparse
+import csv
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -33,7 +34,66 @@ LOGGER = logging.getLogger("company_bid.wps_node")
 MAX_DOCX_BYTES = 1024 * 1024 * 1024
 DEFAULT_PORT = 18766
 DEFAULT_TIMEOUT = 360
+DEFAULT_PROBE_TIMEOUT = 25
 DEFAULT_MAX_QUEUE = 8
+_STAGE_LINE_RE = re.compile(r"WPS_STAGE=([A-Za-z0-9_.-]+)")
+
+
+def _list_wps_pids() -> set[int]:
+    """Return active wps.exe PIDs on Windows without touching user documents."""
+    if os.name != "nt":
+        return set()
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq wps.exe", "/FO", "CSV", "/NH"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    text = proc.stdout.decode("mbcs", errors="replace")
+    pids: set[int] = set()
+    for row in csv.reader(text.splitlines()):
+        if len(row) >= 2 and row[0].strip().lower() == "wps.exe":
+            try:
+                pids.add(int(row[1].strip()))
+            except ValueError:
+                continue
+    return pids
+
+
+def _terminate_wps_pids(pids: set[int]) -> list[int]:
+    """Force-terminate only newly spawned hung wps.exe PIDs (never touch pre-existing ones)."""
+    if os.name != "nt" or not pids:
+        return []
+    killed: list[int] = []
+    for pid in sorted(pids):
+        try:
+            proc = subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode == 0:
+                killed.append(pid)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return killed
+
+
+def _extract_last_stage(raw_output: bytes | str | None) -> str:
+    if not raw_output:
+        return "unknown"
+    if isinstance(raw_output, bytes):
+        text = raw_output.decode("utf-8", errors="replace")
+    else:
+        text = str(raw_output)
+    matches = _STAGE_LINE_RE.findall(text)
+    return matches[-1] if matches else "unknown"
 
 
 def _windows_elevated() -> bool:
@@ -246,9 +306,17 @@ class WpsRefreshEngine:
                 "refresh_error_reason": "wps_remote_busy",
                 **self.stats(),
             }
+        before_pids = _list_wps_pids()
         try:
-            proc = _run_powershell(self.script, "-Probe", timeout=15)
+            proc = _run_powershell(self.script, "-Probe", timeout=DEFAULT_PROBE_TIMEOUT)
         except subprocess.TimeoutExpired:
+            leaked = _list_wps_pids() - before_pids
+            killed = _terminate_wps_pids(leaked)
+            LOGGER.warning(
+                "WPS probe timeout after %ss (cleaned_new_wps_pids=%s)",
+                DEFAULT_PROBE_TIMEOUT,
+                killed,
+            )
             return HTTPStatus.GATEWAY_TIMEOUT, {
                 "ok": False,
                 "engine": "WPS",
@@ -315,13 +383,20 @@ class WpsRefreshEngine:
             return self._json_error(HTTPStatus.INTERNAL_SERVER_ERROR, "wps_export_failed")
 
     def _execute_refresh(self, raw_docx: bytes, actual_sha: str, started: float) -> tuple[int, bytes, str]:
+        LOGGER.info(
+            "WPS refresh start sha=%s bytes_in=%s timeout=%ss",
+            actual_sha[:12],
+            len(raw_docx),
+            self.timeout_seconds,
+        )
         base_dir = self.work_root
         if base_dir is not None:
             base_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="wps-node-", dir=base_dir) as tmp:
+        with tempfile.TemporaryDirectory(prefix="wps-node-", dir=base_dir, ignore_cleanup_errors=True) as tmp:
             work = Path(tmp)
             (work / "source.docx").write_bytes(raw_docx)
             stage_root = base_dir if base_dir is not None else work.parent
+            before_pids = _list_wps_pids()
             try:
                 proc = _run_powershell(
                     self.script,
@@ -331,10 +406,19 @@ class WpsRefreshEngine:
                     cwd=work,
                     stage_root=stage_root,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 with self._stats_lock:
                     self._total_fail += 1
-                LOGGER.warning("WPS export timeout after %.1fs sha=%s", time.monotonic() - started, actual_sha[:12])
+                last_stage = _extract_last_stage(exc.stdout)
+                leaked = _list_wps_pids() - before_pids
+                killed = _terminate_wps_pids(leaked)
+                LOGGER.warning(
+                    "WPS export timeout after %.1fs sha=%s last_stage=%s cleaned_new_wps_pids=%s",
+                    time.monotonic() - started,
+                    actual_sha[:12],
+                    last_stage,
+                    killed,
+                )
                 return self._json_error(HTTPStatus.GATEWAY_TIMEOUT, "wps_timeout")
             except OSError as exc:
                 with self._stats_lock:
@@ -343,16 +427,20 @@ class WpsRefreshEngine:
                 return self._json_error(HTTPStatus.SERVICE_UNAVAILABLE, "wps_export_failed")
 
             if proc.returncode != 0:
+                leaked = _list_wps_pids() - before_pids
+                killed = _terminate_wps_pids(leaked)
                 reason = _error_reason(proc.stdout, "wps_export_failed")
                 with self._stats_lock:
                     self._total_fail += 1
                 encoding = "mbcs" if os.name == "nt" else "utf-8"
-                detail_head = proc.stdout.decode(encoding, errors="replace").strip().splitlines()[:3]
+                detail_head = proc.stdout.decode(encoding, errors="replace").strip().splitlines()[:5]
                 LOGGER.warning(
-                    "WPS export failed rc=%s reason=%s sha=%s detail=%s",
+                    "WPS export failed rc=%s reason=%s sha=%s last_stage=%s cleaned_new_wps_pids=%s detail=%s",
                     proc.returncode,
                     reason,
                     actual_sha[:12],
+                    _extract_last_stage(proc.stdout),
+                    killed,
                     " | ".join(detail_head),
                 )
                 status = HTTPStatus.SERVICE_UNAVAILABLE if reason in {"wps_remote_busy", "com_class_not_registered"} else HTTPStatus.BAD_GATEWAY

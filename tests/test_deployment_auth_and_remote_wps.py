@@ -246,3 +246,51 @@ def test_run_sdk_runtime_environment_linux_path_and_wps_env(tmp_path: Path, monk
     assert "/usr/bin" in env["PATH"]
     assert env["COMPANY_BID_WPS_REMOTE_URL"] == "http://192.168.10.88:18766"
     assert env["COMPANY_BID_WPS_REMOTE_TOKEN"] == "tok-abc"
+
+
+def test_wps_node_timeout_cleans_only_newly_spawned_pids_and_logs_stage(tmp_path: Path, monkeypatch, caplog):
+    import subprocess
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    wps_node_dir = Path(__file__).resolve().parents[1] / "deploy" / "wps-node"
+    if str(wps_node_dir) not in sys.path:
+        sys.path.insert(0, str(wps_node_dir))
+    import wps_refresh_server as wps_srv
+
+    assert wps_srv._extract_last_stage(b"WPS_STAGE=connect_to_wps\nWPS_STAGE=open_read_only\nWPS_STAGE=export_pdf\n") == "export_pdf"
+    assert wps_srv._extract_last_stage(b"") == "unknown"
+
+    buf = BytesIO()
+    with ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", "<w:document/>")
+    raw_docx = buf.getvalue()
+
+    pid_snapshots = iter([{1000}, {1000, 2001, 2002}, {1000}, {1000, 3001}])
+    killed_batches: list[set[int]] = []
+
+    monkeypatch.setattr(wps_srv, "wps_registration_reason", lambda: None)
+    monkeypatch.setattr(wps_srv, "_list_wps_pids", lambda: next(pid_snapshots))
+    monkeypatch.setattr(wps_srv, "_terminate_wps_pids", lambda pids: killed_batches.append(set(pids)) or sorted(pids))
+
+    def fake_timeout_run(script, *args, timeout, cwd=None, stage_root=None):
+        err = subprocess.TimeoutExpired(cmd="powershell", timeout=timeout)
+        err.stdout = b"WPS_STAGE=connect_to_wps\nWPS_STAGE=update_fields\n"
+        raise err
+
+    monkeypatch.setattr(wps_srv, "_run_powershell", fake_timeout_run)
+
+    engine = wps_srv.WpsRefreshEngine(script=tmp_path / "wps_export.ps1", token="tok", timeout_seconds=30)
+    with caplog.at_level("WARNING", logger="company_bid.wps_node"):
+        status, body, _ = engine.refresh_docx(raw_docx)
+        probe_status, probe_payload = engine.probe()
+
+    assert status == 504
+    assert b"wps_timeout" in body
+    assert probe_status == 504
+    assert probe_payload["refresh_error_reason"] == "wps_timeout"
+    # Pre-existing PID 1000 must NEVER be touched; only newly spawned PIDs are killed.
+    assert killed_batches == [{2001, 2002}, {3001}]
+    assert "last_stage=update_fields" in caplog.text
+    assert "WPS probe timeout" in caplog.text
+
