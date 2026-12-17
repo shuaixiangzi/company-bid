@@ -111,7 +111,8 @@ def resolve_export_script(explicit: Path | None = None) -> Path:
         candidates.append(explicit)
     here = Path(__file__).resolve().parent
     candidates.append(here / "wps_export.ps1")
-    candidates.append(here.parents[1] / "experiments" / "deepseek_harness" / "wps_export.ps1")
+    if len(here.parents) > 1:
+        candidates.append(here.parents[1] / "experiments" / "deepseek_harness" / "wps_export.ps1")
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
