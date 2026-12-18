@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -120,13 +121,48 @@ _CN_UPPER_MONEY_RE = re.compile(
     r"([零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}(?:圆|元)(?:[零〇壹贰叁肆伍陆柒捌玖]+角)?(?:[零〇壹贰叁肆伍陆柒捌玖]+分)?(?:整|正)?)"
 )
 _TENDER_CODE_RE = re.compile(
-    r"(?:招标编号|项目编号|采购编号|文件编号|标段编号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9\-_/]{4,44})"
+    r"(?:招标编号|项目编号|采购编号|文件编号|标段编号)\s*[:：]?\s*"
+    r"("
+    r"(?=[^\s，,。；;：:\n]{3,})"
+    r"(?=[^\s，,。；;：:\n]*\d)"
+    r"(?:(?!(?:详见|参见|见|按|如|无|暂无|待|请|本|该|采购|招标|项目))[\u4e00-\u9fff]{1,12})?"
+    r"(?:[A-Za-z0-9\-_/]+"
+    r"|\([^()\s，,。；;：:\n]{1,12}\)"
+    r"|（[^（）\s，,。；;：:\n]{1,12}）"
+    r"|\[[^\[\]\s，,。；;：:\n]{1,12}\]"
+    r"|〔[^〔〕\s，,。；;：:\n]{1,12}〕"
+    r"|【[^【】\s，,。；;：:\n]{1,12}】"
+    r"|第\d+号)+"
+    r"(?:\s*号)?"
+    r")"
 )
 _CEILING_RE = re.compile(
     r"(?:最高(?:投标)?限价|控制价|最高控制价|预算金额|采购预算)[^0-9\n]{0,28}?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(万)?\s*元"
 )
+_CEIL_GAP = r"[^\S\n]*(?:\n[^\S\n]*)?"
+_CEILING_TIER1_LABEL = r"最高(?:投标)?限价|最高控制价|招标控制价|控制价|拦标价"
+_CEILING_TIER2_LABEL = r"预算金额|项目预算|采购预算"
+_CEILING_TIER1_RE = re.compile(
+    rf"(?P<label>{_CEILING_TIER1_LABEL})(?:[（(][^）)\n]{{0,12}}[）)])?"
+    rf"{_CEIL_GAP}(?:为|是)?{_CEIL_GAP}[:：]?{_CEIL_GAP}(?:人民币\s*)?[￥¥]?{_CEIL_GAP}"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)"
+    r"[^\S\n]*(?P<unit>亿元|亿|万元|万)?\s*(?P<yuan>元)?"
+)
+_CEILING_TIER2_RE = re.compile(
+    rf"(?P<label>{_CEILING_TIER2_LABEL})(?:[（(][^）)\n]{{0,12}}[）)])?"
+    rf"{_CEIL_GAP}(?:为|是)?{_CEIL_GAP}[:：]?{_CEIL_GAP}(?:人民币\s*)?[￥¥]?{_CEIL_GAP}"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)"
+    r"[^\S\n]*(?P<unit>亿元|亿|万元|万)?\s*(?P<yuan>元)?"
+)
 _DEADLINE_RE = re.compile(
-    r"(?:投标截止(?:[（(]开标[）)])?|响应文件递交截止|开标|递交截止)(?:时间|日期)[^0-9\n]{0,28}?(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})"
+    r"(?P<kw>"
+    r"(?:提交|递交)?(?:投标|响应)文件(?:递交|提交)?截止(?:时间|日期)?"
+    r"|(?:投标|响应)(?:文件)?截止(?:时间|日期)?"
+    r"|递交截止(?:时间|日期)?"
+    r"|开标(?:时间|日期)?"
+    r")"
+    r"(?P<gap>[^0-9\n]{0,36}?(?:\n[^0-9\n]{0,36}?)?)"
+    r"(?P<y>20\d{2})\s*[年\-/.]\s*(?P<m>\d{1,2})\s*[月\-/.]\s*(?P<d>\d{1,2})"
 )
 _ANNOUNCE_DATE_RE = re.compile(
     r"(?:公告发布|发布|发出|招标文件发售)(?:时间|日期)[^0-9\n]{0,24}?(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})"
@@ -1228,6 +1264,8 @@ _DEEPSEEK_VISION_TENDER_PROMPT = (
     "3. 严禁在末尾附加任何印章、签名等与原文无关的评注或说明。\n"
     "直接输出纯文本/Markdown，不要代码块包裹。"
 )
+# Bump whenever vision prompt text or output contract changes so old disk cache entries are not reused across prompts.
+_DEEPSEEK_VISION_PROMPT_VERSION = "2026-12-18.v1"
 
 
 def deepseek_vision_status() -> dict[str, Any]:
@@ -1316,13 +1354,23 @@ def ocr_image_bytes_deepseek_vision(
     model = DEEPSEEK_DIRECT_MODEL
     want_credit_zoom = bucket_hint == "credit" and orig_w >= 1400 and orig_h >= 800
 
+    prompt_kind = (
+        "tender"
+        if bucket_hint == "tender"
+        else ("credit_zoom" if want_credit_zoom else "proof")
+    )
+    cache_scope = (
+        f"{model}|prompt={_DEEPSEEK_VISION_PROMPT_VERSION}|kind={prompt_kind}"
+    )
+    cache_key = sha256(f"{image_sha}|{cache_scope}".encode("utf-8")).hexdigest()
     cache_path: Path | None = None
     if store is not None:
-        cache_dir = (
-            "standalone-audit-ocr/deepseek-vision-tender"
-            if bucket_hint == "tender"
-            else "standalone-audit-ocr/deepseek-vision"
-        )
+        if prompt_kind == "tender":
+            cache_dir = "standalone-audit-ocr/deepseek-vision-tender"
+        elif prompt_kind == "credit_zoom":
+            cache_dir = "standalone-audit-ocr/deepseek-vision-credit"
+        else:
+            cache_dir = "standalone-audit-ocr/deepseek-vision"
         cache_path = store.resolve(f"{cache_dir}/{image_sha[:2]}/{image_sha}.json")
         if cache_path.is_file():
             try:
@@ -1330,6 +1378,8 @@ def ocr_image_bytes_deepseek_vision(
                 if (
                     isinstance(cached, dict)
                     and cached.get("image_sha256") == image_sha
+                    and cached.get("cache_key") == cache_key
+                    and cached.get("prompt_version") == _DEEPSEEK_VISION_PROMPT_VERSION
                     and cached.get("model") == model
                     and isinstance(cached.get("text"), str)
                 ):
@@ -1527,6 +1577,9 @@ def ocr_image_bytes_deepseek_vision(
                     cache_path,
                     {
                         "image_sha256": image_sha,
+                        "cache_key": cache_key,
+                        "prompt_version": _DEEPSEEK_VISION_PROMPT_VERSION,
+                        "bucket_hint": bucket_hint,
                         "model": model,
                         "text": clean_text,
                         "has_red_seal": has_red_seal,
@@ -1919,13 +1972,20 @@ def _read_tender_text(
     meta["ocr_unread_pages"] = [i + 1 for i in scanned_indices]
     meta["ocr_failures"] = []
 
-    # If the tender PDF is largely scanned and OCR engine is explicitly configured, OCR key pages
-    # (Tender scanning belongs to archive/legacy OCR engine, i.e. intranet GPU PaddleOCR when configured)
-    required_scanned = min(total_pages, max(3, int(total_pages * 0.4)))
-    should_ocr = bool(run_ocr and max_ocr_pages > 0 and scanned_indices and len(scanned_indices) >= required_scanned)
+    # If the tender PDF has any scanned/unreadable pages and OCR is enabled, OCR within budget.
+    # Even a handful of scanned pages in a mostly native PDF must be attempted; prioritize pages by
+    # keyword/neighboring context (avoid covers/TOC consuming the budget), then fill in page order.
+    _ocr_priority_re = re.compile(
+        r"投标截止|截止时间|开标|最高限价|最高控制价|招标控制价|控制价|预算金额|采购预算|"
+        r"资格|资质|业绩|评分|评标|保证金|项目名称|项目编号|招标编号|采购编号|"
+        r"技术要求|合同|工期|社保|信用|人员|项目经理|施工|服务|货物"
+    )
+    _ocr_cover_toc_re = re.compile(r"目\s*录|封面|投标文件封面")
+    should_ocr = bool(run_ocr and max_ocr_pages > 0 and scanned_indices)
+    ocr_ok_pages: set[int] = set()
     if not should_ocr:
         if scanned_indices:
-            meta["ocr_reason"] = "ocr_disabled" if (not run_ocr or max_ocr_pages <= 0) else "scanned_ratio_below_threshold"
+            meta["ocr_reason"] = "ocr_disabled"
         else:
             meta["ocr_reason"] = "text_readable"
     else:
@@ -1939,7 +1999,25 @@ def _read_tender_text(
             meta["ocr_status"] = "attempted"
             meta["ocr_engine"] = "deepseek" if dsv_ready else ("dashscope" if ds_ready else "intranet_paddle")
             eng_lbl = "DeepSeek 看图" if dsv_ready else ("百炼 OCR" if ds_ready else "内网 GPU OCR")
-            target_pages = scanned_indices[:max_ocr_pages]
+
+            def _ocr_page_priority(p_idx: int) -> int:
+                own = page_texts[p_idx] or ""
+                context_parts = [own]
+                if p_idx > 0:
+                    context_parts.append(page_texts[p_idx - 1] or "")
+                if p_idx + 1 < total_pages:
+                    context_parts.append(page_texts[p_idx + 1] or "")
+                context_blob = "\n".join(context_parts)
+                hits = len(_ocr_priority_re.findall(context_blob))
+                score = hits * 2
+                if own and _ocr_cover_toc_re.search(own):
+                    score -= 5
+                if p_idx == 0 and not _ocr_priority_re.search(context_blob):
+                    score -= 1
+                return score
+
+            prioritized = sorted(scanned_indices, key=lambda i: (-_ocr_page_priority(i), i))
+            target_pages = sorted(prioritized[:max_ocr_pages])
             meta["ocr_target_pages"] = [p + 1 for p in target_pages]
             unread_pages = set(meta["ocr_unread_pages"])
             for p_num in sorted(unread_pages - set(meta["ocr_target_pages"])):
@@ -1997,6 +2075,7 @@ def _read_tender_text(
                         page_texts[p_idx] = res_text
                         meta["ocr_pages"] += 1
                         unread_pages.discard(p_idx + 1)
+                        ocr_ok_pages.add(p_idx)
                     elif res["status"] == "unreachable":
                         failures += 1
                         meta["ocr_failures"].append({
@@ -2068,9 +2147,14 @@ def _parse_relative_since_date(text: str, ref_date: date) -> tuple[date | None, 
         raw = m_rel.group(1)
         years = cn_map.get(raw) or int(raw)
         try:
-            dt = date(ref_date.year - years, ref_date.month, min(ref_date.day, 28))
+            # Exact calendar-year rollback keeps May 31 etc.; only Feb 29 clamps in non-leap years.
+            dt = ref_date.replace(year=ref_date.year - years)
         except ValueError:
-            dt = date(ref_date.year - years, 1, 1)
+            target_year = ref_date.year - years
+            if ref_date.month == 2 and ref_date.day == 29:
+                dt = date(target_year, 2, 28)
+            else:
+                dt = date(target_year, 1, 1)
         return dt, f"近{years}年（推算起算日 {dt.isoformat()}）"
     return None, ""
 
@@ -2122,20 +2206,39 @@ def _explicit_time_after_date(text: str, pos: int) -> str | None:
     return _normalize_bid_deadline_time(tail)
 
 
+_DEADLINE_EXCLUDE_RE = re.compile(
+    r"保证金|保函|发售|获取(?:招标|采购)?文件|报名|答疑|质疑|异议|澄清|踏勘|公示"
+)
+
+
 def _extract_deadline_parts(text: str, limit: int | None = None) -> tuple[date | None, str | None]:
-    """Extract bid/submission deadline date and optional attached HH:MM; skip bond deadlines."""
+    """Extract bid/submission deadline date and optional attached HH:MM; skip bond/other non-bid deadlines."""
     segment = text[:limit] if limit is not None else text
     fallback: tuple[date, str | None] | None = None
     for m in _DEADLINE_RE.finditer(segment):
         line_start = segment.rfind("\n", 0, m.start()) + 1
-        prefix = segment[line_start:m.start()]
-        if re.search(r"(?:保证金|保函)[^。；;\n]{0,28}$", prefix):
+        # Only inspect the immediate clause before the keyword so an earlier unrelated clause
+        # (e.g. 获取招标文件时间...) does not suppress a genuine bid deadline later on the same line.
+        clause_prefix = re.split(r"[，,。；;\n]", segment[line_start:m.start()])[-1]
+        if _DEADLINE_EXCLUDE_RE.search(clause_prefix + " " + m.group(0)):
             continue
-        dt = _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        dt = _safe_date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
         if dt is None:
             continue
         parts = (dt, _explicit_time_after_date(segment, m.end()))
-        if any(k in m.group(0) for k in ("投标截止", "响应文件递交截止", "投标文件递交截止", "递交截止")):
+        kw = m.group("kw") or ""
+        if any(
+            k in kw
+            for k in (
+                "投标截止",
+                "投标文件截止",
+                "投标文件递交截止",
+                "提交投标文件截止",
+                "响应文件递交截止",
+                "响应文件提交截止",
+                "递交截止",
+            )
+        ):
             return parts
         if fallback is None:
             fallback = parts
@@ -2144,19 +2247,253 @@ def _extract_deadline_parts(text: str, limit: int | None = None) -> tuple[date |
     return None, None
 
 
-def _extract_ceiling_from_text(norm_text: str) -> tuple[float | None, float | None]:
-    m_ceil = _CEILING_RE.search(norm_text[:60_000])
-    if not m_ceil:
-        return None, None
+def _decimal_amount_to_ceiling_pair(v: Decimal, unit: str) -> tuple[float, float] | None:
+    if v <= 0:
+        return None
+    if unit in ("万元", "万"):
+        yuan = v * Decimal(10_000)
+        wan = v
+    elif unit in ("亿元", "亿"):
+        yuan = v * Decimal(100_000_000)
+        wan = v * Decimal(10_000)
+    else:
+        yuan = v
+        wan = v / Decimal(10_000)
+    if yuan <= 0:
+        return None
+    return (
+        float(yuan.quantize(Decimal("0.01"))),
+        float(wan.quantize(Decimal("0.000001"))),
+    )
+
+
+def _ceiling_match_to_pair(m: re.Match[str]) -> tuple[float, float] | None:
     try:
-        v = Decimal(m_ceil.group(1).replace(",", ""))
-        if v <= 0:
-            return None, None
-        if m_ceil.group(2) == "万":
-            return float((v * Decimal(10_000)).quantize(Decimal("0.01"))), float(v.quantize(Decimal("0.0001")))
-        return float(v.quantize(Decimal("0.01"))), float((v / Decimal(10_000)).quantize(Decimal("0.0001")))
+        v = Decimal(m.group("num").replace(",", ""))
     except InvalidOperation:
-        return None, None
+        return None
+    if v <= 0:
+        return None
+    prefix = m.group(0)[: m.start("num") - m.start(0)]
+    unit = m.group("unit") or ""
+    yuan_marker = m.group("yuan") or ""
+    if not unit and not yuan_marker:
+        if "万元" in prefix:
+            unit = "万元"
+        elif "亿元" in prefix:
+            unit = "亿元"
+        elif "元" in prefix:
+            unit = "元"
+        else:
+            # Bare number without unit: accept only clearly monetary formatting (avoid list ordinals / dates).
+            num_raw = m.group("num")
+            tail_char = m.string[m.end(): m.end() + 1] if m.end() < len(m.string) else ""
+            if tail_char in "年月日%％.、":
+                return None
+            if "," not in num_raw and "." not in num_raw and len(num_raw) < 3:
+                return None
+            unit = "元"
+    return _decimal_amount_to_ceiling_pair(v, unit)
+
+
+def _extract_ceiling_from_text(norm_text: str) -> tuple[float | None, float | None]:
+    segment = (norm_text or "")[:80_000]
+    # Tier 1 (explicit ceiling/control price) always wins over Tier 2 (budget fallback), even if later in text.
+    for pattern in (_CEILING_TIER1_RE, _CEILING_TIER2_RE):
+        for m in pattern.finditer(segment):
+            pair = _ceiling_match_to_pair(m)
+            if pair is not None:
+                return pair
+    return None, None
+
+
+_ADDENDUM_TRANSITION_RE = re.compile(
+    r"现更正为|现调整为|现变更为|现修改为|延期更正为|更正为|调整为|变更为|修改为|延期至|延期为|顺延至|推迟至"
+)
+_AMOUNT_WITH_UNIT_RE = re.compile(
+    r"(?:人民币\s*)?[￥¥]?\s*(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)\s*"
+    r"(?P<unit>亿元|亿|万元|万|元)"
+)
+
+
+def _extract_amount_pair_from_clause(clause: str) -> tuple[float, float] | None:
+    cy, cw = _extract_ceiling_from_text(clause)
+    if cw is not None and cy is not None:
+        return cy, cw
+    for m in _AMOUNT_WITH_UNIT_RE.finditer(clause):
+        try:
+            v = Decimal(m.group("num").replace(",", ""))
+        except InvalidOperation:
+            continue
+        pair = _decimal_amount_to_ceiling_pair(v, m.group("unit") or "元")
+        if pair is not None:
+            return pair
+    return None
+
+
+def _extract_deadline_from_clause(clause: str) -> tuple[date | None, str | None]:
+    dt, tm = _extract_deadline_parts(clause, 500)
+    if dt is not None:
+        return dt, tm
+    m_date = _DATE_YMD_RE.search(clause)
+    if m_date:
+        dt = _safe_date(int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3)))
+        if dt is not None:
+            return dt, _explicit_time_after_date(clause, m_date.end())
+    return None, None
+
+
+def _split_addendum_transition_clauses(text: str) -> list[str]:
+    clauses: list[str] = []
+    for m in _ADDENDUM_TRANSITION_RE.finditer(text):
+        tail = text[m.end(): m.end() + 160]
+        cut = re.search(r"[\n。；;，,]", tail)
+        piece = tail[: cut.start()] if cut else tail
+        piece = piece.strip(" ：:、")
+        if piece:
+            clauses.append(piece)
+    return clauses
+
+
+def _extract_addendum_ceiling_and_deadline(
+    add_norm: str,
+) -> tuple[float | None, float | None, date | None, str | None]:
+    """Return (ceiling_yuan, ceiling_wan, deadline_date, deadline_time) amended by a correction/addendum notice.
+
+    Values after correction transition words (e.g. 现更正为/延期至) take precedence over original values quoted before them.
+    """
+    text = _norm(add_norm or "")
+    new_ceiling: tuple[float, float] | None = None
+    new_deadline: tuple[date, str | None] | None = None
+    for clause in _split_addendum_transition_clauses(text):
+        if new_ceiling is None:
+            new_ceiling = _extract_amount_pair_from_clause(clause)
+        if new_deadline is None:
+            dt, tm = _extract_deadline_from_clause(clause)
+            if dt is not None:
+                new_deadline = (dt, tm)
+        if new_ceiling is not None and new_deadline is not None:
+            break
+    if new_ceiling is None:
+        cy, cw = _extract_ceiling_from_text(text)
+        if cw is not None and cy is not None:
+            new_ceiling = (cy, cw)
+    if new_deadline is None:
+        dt, tm = _extract_deadline_parts(text, 80_000)
+        if dt is not None:
+            new_deadline = (dt, tm)
+    cy_out, cw_out = new_ceiling if new_ceiling is not None else (None, None)
+    dt_out, tm_out = new_deadline if new_deadline is not None else (None, None)
+    return cy_out, cw_out, dt_out, tm_out
+
+
+def _parse_small_cn_number(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    digits = {
+        "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+        "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+    }
+    total = 0
+    current = 0
+    for ch in s:
+        if ch in digits:
+            current = digits[ch]
+        elif ch == "十":
+            total += (current or 1) * 10
+            current = 0
+        elif ch == "百":
+            total += (current or 1) * 100
+            current = 0
+        else:
+            return None
+    total += current
+    return total if total > 0 else None
+
+
+def _extract_addendum_seq(fname: str, text: str) -> int | None:
+    probe = _norm(f"{Path(fname or '').stem} {text[:500]}")
+    patterns = (
+        r"第\s*([一二三四五六七八九十百零两0-9]+)\s*(?:号|次)",
+        r"(?:补遗|更正|澄清|答疑)(?:文件|通知|公告)?\s*第?\s*([一二三四五六七八九十百零两0-9]+)\s*(?=[号次（(]|$|[\s_\-])",
+    )
+    for pat in patterns:
+        m = re.search(pat, probe)
+        if m:
+            n = _parse_small_cn_number(m.group(1))
+            if n is not None:
+                return n
+    return None
+
+
+def _extract_addendum_issue_date(norm_text: str) -> date | None:
+    segment = (norm_text or "")[:20_000]
+    m = _ANNOUNCE_DATE_RE.search(segment)
+    if not m:
+        m = re.search(
+            r"(?:发文日期|成文日期|更正日期|补遗日期|发布日期|发布时间)\s*[:：]?\s*"
+            r"(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})",
+            segment,
+        )
+    if m:
+        return _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return None
+
+
+_LOT_LABEL_RE = re.compile(
+    r"(?P<full>第\s*[一二三四五六七八九十百零两0-9]+\s*(?:标段|合同包|包))"
+    r"|(?P<kind>标段|合同包)\s*(?P<num>[一二三四五六七八九十百零两0-9]+)"
+)
+
+
+_MULTI_LOT_DECL_RE = re.compile(
+    r"(?:"
+    r"(?:共分|分为|划分|分成)\s*(?:[2-9]|\d{2,}|[二两三四五六七八九十]+)\s*个?(?:标段|包|合同包|分包)"
+    r"|第?\s*1\s*[-~～至]\s*(?:[2-9]|\d{2,})\s*(?:标段|包|合同包)"
+    r"|包号[^\n]{0,40}(?:包预算金额|包最高限价)"
+    r")"
+)
+
+
+def _extract_lot_ceilings(norm_text: str) -> list[dict[str, Any]]:
+    text = (norm_text or "")[:120_000]
+    matches = list(_LOT_LABEL_RE.finditer(text))
+    if not matches:
+        return []
+    found: dict[str, dict[str, Any]] = {}
+    for m_i, m in enumerate(matches):
+        raw_full = re.sub(r"\s+", "", m.group("full") or m.group(0))
+        if m.group("full"):
+            kind = "标段" if "标段" in raw_full else "包"
+            num_match = re.search(r"[一二三四五六七八九十百零两0-9]+", raw_full)
+            lot_label = raw_full
+        else:
+            kind_raw = m.group("kind") or "标段"
+            kind = "标段" if "标段" in kind_raw else "包"
+            num_match = re.search(r"[一二三四五六七八九十百零两0-9]+", m.group("num") or "")
+            lot_label = f"{kind_raw}{m.group('num') or ''}"
+        num_val = _parse_small_cn_number(num_match.group(0)) if num_match else None
+        lot_key = f"{kind}{num_val}" if num_val is not None else lot_label
+        next_start = matches[m_i + 1].start() if m_i + 1 < len(matches) else len(text)
+        segment = text[m.end(): min(next_start, m.end() + 180)]
+        cy, cw = _extract_ceiling_from_text(segment)
+        if cy is None or cw is None:
+            continue
+        pair = (cy, cw)
+        if lot_key in found:
+            continue
+        found[lot_key] = {
+            "lot": lot_label,
+            "ceiling_yuan": pair[0],
+            "ceiling_wan": pair[1],
+        }
+    return list(found.values())
 
 
 def extract_tender_bundle_criteria(
@@ -2222,8 +2559,31 @@ def extract_tender_bundle_criteria(
     norm_text = _norm(full_text)
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in norm_text.splitlines() if ln.strip()]
 
-    # Basic metadata (prefer main file first, allow addendum/clarification to override ceiling/deadline)
-    main_norm = _norm(per_file_texts[0][2]) if per_file_texts else norm_text
+    # Basic metadata: classify files into main tender docs vs addenda/corrections regardless of upload order.
+    addendum_records: list[dict[str, Any]] = []
+    main_records: list[tuple[str, str]] = []
+    for idx_f, (fname, _role, txt) in enumerate(per_file_texts):
+        is_addendum = bool(
+            _ADDENDUM_NAME_RE.search(fname or "")
+            or _ADDENDUM_BODY_RE.search((txt or "")[:600])
+        )
+        if is_addendum:
+            addendum_records.append({
+                "fname": fname,
+                "txt": txt,
+                "idx": idx_f,
+                "norm": _norm(txt),
+            })
+        else:
+            main_records.append((fname, txt))
+    if not main_records and per_file_texts:
+        # Addendum-only upload (or all filenames matched): still parse the first file as base text.
+        main_records = [(per_file_texts[0][0], per_file_texts[0][2])]
+        addendum_records = [rec for rec in addendum_records if rec["idx"] != 0]
+    main_norm = "\n".join(_norm(txt) for _fname, txt in main_records) if main_records else norm_text
+    if not main_norm.strip():
+        main_norm = _norm(per_file_texts[0][2]) if per_file_texts else norm_text
+    primary_main_norm = _norm(main_records[0][1]) if main_records else main_norm
     main_lines = [re.sub(r"\s+", " ", ln).strip() for ln in main_norm.splitlines() if ln.strip()]
 
     project_name = ""
@@ -2236,33 +2596,53 @@ def extract_tender_bundle_criteria(
         project_name = Path(primary_filename).stem[:120]
 
     tender_code = None
-    m_code = _TENDER_CODE_RE.search(main_norm[:40_000]) or _TENDER_CODE_RE.search(norm_text[:60_000])
+    m_code = (
+        _TENDER_CODE_RE.search(primary_main_norm[:40_000])
+        or _TENDER_CODE_RE.search(main_norm[:60_000])
+        or _TENDER_CODE_RE.search(norm_text[:60_000])
+    )
     if m_code:
-        tender_code = m_code.group(1).strip()
+        tender_code = m_code.group(1).strip().rstrip(" \t\r\n，,。；;、：:").strip()
 
-    ceiling_yuan, ceiling_wan = _extract_ceiling_from_text(main_norm)
+    ceiling_yuan, ceiling_wan = _extract_ceiling_from_text(primary_main_norm)
+    if ceiling_wan is None:
+        ceiling_yuan, ceiling_wan = _extract_ceiling_from_text(main_norm)
     if ceiling_wan is None:
         ceiling_yuan, ceiling_wan = _extract_ceiling_from_text(norm_text)
 
     bid_deadline: date | None = None
     bid_deadline_time: str | None = None
-    bid_deadline, bid_deadline_time = _extract_deadline_parts(main_norm, 60_000)
+    bid_deadline, bid_deadline_time = _extract_deadline_parts(primary_main_norm, 80_000)
+    if bid_deadline is None:
+        bid_deadline, bid_deadline_time = _extract_deadline_parts(main_norm, 80_000)
     if bid_deadline is None:
         bid_deadline, bid_deadline_time = _extract_deadline_parts(norm_text, 80_000)
 
-    # Clarification / addendum attachments override ceiling or deadline when explicitly restated
-    for fname, role, txt in per_file_texts[1:]:
-        if role == "attachment" and (
-            _ADDENDUM_NAME_RE.search(fname) or _ADDENDUM_BODY_RE.search(txt[:600])
-        ):
-            add_norm = _norm(txt)
-            cy, cw = _extract_ceiling_from_text(add_norm)
-            if cw is not None:
-                ceiling_yuan, ceiling_wan = cy, cw
-            add_dt, add_time = _extract_deadline_parts(add_norm, 40_000)
-            if add_dt:
-                bid_deadline = add_dt
-                bid_deadline_time = add_time
+    # Apply all addenda/corrections in addendum number (or issue date) order, preferring post-transition values.
+    def _addendum_sort_key(rec: dict[str, Any]) -> tuple[int, int, date, int]:
+        seq = _extract_addendum_seq(str(rec.get("fname") or ""), str(rec.get("txt") or ""))
+        issue_date = _extract_addendum_issue_date(str(rec.get("norm") or ""))
+        return (
+            0 if seq is not None else 1,
+            seq if seq is not None else 0,
+            issue_date or date.max,
+            int(rec.get("idx") or 0),
+        )
+
+    for rec in sorted(addendum_records, key=_addendum_sort_key):
+        cy, cw, add_dt, add_time = _extract_addendum_ceiling_and_deadline(str(rec.get("norm") or ""))
+        if cw is not None:
+            ceiling_yuan, ceiling_wan = cy, cw
+        if add_dt is not None:
+            bid_deadline = add_dt
+            bid_deadline_time = add_time
+
+    lot_ceilings = _extract_lot_ceilings(primary_main_norm)
+    if not lot_ceilings:
+        lot_ceilings = _extract_lot_ceilings(main_norm)
+    if not lot_ceilings:
+        lot_ceilings = _extract_lot_ceilings(norm_text)
+    is_multi_lot = len(lot_ceilings) >= 2 or bool(_MULTI_LOT_DECL_RE.search(primary_main_norm[:25_000]))
 
     announcement_date: date | None = None
     m_ann = _ANNOUNCE_DATE_RE.search(main_norm[:40_000]) or _ANNOUNCE_DATE_RE.search(norm_text[:60_000])
@@ -2405,6 +2785,8 @@ def extract_tender_bundle_criteria(
         "tender_code": tender_code,
         "ceiling_yuan": ceiling_yuan,
         "ceiling_wan": ceiling_wan,
+        "lot_ceilings": lot_ceilings,
+        "is_multi_lot": is_multi_lot,
         "bid_deadline": bid_deadline.isoformat() if bid_deadline else None,
         "bid_deadline_time": bid_deadline_time,
         "announcement_date": announcement_date.isoformat() if announcement_date else None,
@@ -2601,6 +2983,182 @@ def _is_heading_text(text: str, style_name: str = "") -> bool:
     return False
 
 
+_PDF_XOBJ_DO_RE = re.compile(rb"/([A-Za-z0-9_.+\-]+)\s+Do(?![A-Za-z0-9_])")
+_PDF_MAX_UNSEEN_XOBJS_PER_PAGE = 24
+_PDF_MAX_DECODED_XOBJECTS_TOTAL = 400
+_PDF_XOBJECT_DECODE_TIME_BUDGET_S = 30.0
+
+
+def _page_referenced_xobject_names(page: Any) -> list[str]:
+    """Return `/XObject` names actually drawn via `Do` in this page's content stream (empty if unknown)."""
+    try:
+        getter = getattr(page, "get_contents", None)
+        contents = getter() if callable(getter) else page.get("/Contents")
+        if contents is None:
+            return []
+        if hasattr(contents, "get_object"):
+            try:
+                contents = contents.get_object()
+            except Exception:
+                pass
+        data: Any = None
+        if hasattr(contents, "get_data"):
+            data = contents.get_data()
+        elif isinstance(contents, (bytes, bytearray)):
+            data = bytes(contents)
+        elif isinstance(contents, list):
+            chunks: list[bytes] = []
+            for part in contents:
+                p = part.get_object() if hasattr(part, "get_object") else part
+                if hasattr(p, "get_data"):
+                    chunk = p.get_data()
+                    if isinstance(chunk, (bytes, bytearray)):
+                        chunks.append(bytes(chunk))
+            data = b"\n".join(chunks) if chunks else None
+        if not data:
+            return []
+        if isinstance(data, str):
+            data = data.encode("latin-1", errors="ignore")
+        names: list[str] = []
+        seen: set[str] = set()
+        for m in _PDF_XOBJ_DO_RE.finditer(bytes(data)):
+            nm = m.group(1).decode("latin-1", errors="ignore")
+            if nm and nm not in seen:
+                seen.add(nm)
+                names.append(nm)
+        return names
+    except Exception:
+        return []
+
+
+def _xobject_ref_key(ref: Any, obj: Any) -> tuple[int, int] | None:
+    for cand in (ref, getattr(obj, "indirect_reference", None)):
+        if cand is None:
+            continue
+        idnum = getattr(cand, "idnum", None)
+        if isinstance(idnum, int):
+            try:
+                gen = int(getattr(cand, "generation", 0) or 0)
+            except (TypeError, ValueError):
+                gen = 0
+            return (idnum, gen)
+    return None
+
+
+def _list_page_image_xobjects(page: Any) -> list[tuple[str, Any, tuple[int, int] | None]]:
+    """List image XObjects on a page, prioritizing names referenced by the content stream (no pixel decoding)."""
+    try:
+        resources = page.get("/Resources")
+        if resources is not None and hasattr(resources, "get_object"):
+            resources = resources.get_object()
+        if not resources:
+            return []
+        xobjs = resources.get("/XObject") if hasattr(resources, "get") else None
+        if xobjs is not None and hasattr(xobjs, "get_object"):
+            xobjs = xobjs.get_object()
+        if xobjs is None or not hasattr(xobjs, "items"):
+            return []
+        key_map = {str(k): k for k in xobjs.keys()}
+        all_keys = list(key_map.keys())
+        ref_names = _page_referenced_xobject_names(page)
+        ordered_names: list[str] = []
+        if ref_names:
+            ordered_names = [f"/{nm}" for nm in ref_names if f"/{nm}" in key_map]
+
+        def _collect(keys: list[str]) -> list[tuple[str, Any, tuple[int, int] | None]]:
+            collected: list[tuple[str, Any, tuple[int, int] | None]] = []
+            for key in keys:
+                orig_key = key_map.get(key, key)
+                try:
+                    ref = xobjs.get(orig_key)
+                except Exception:
+                    try:
+                        ref = xobjs[orig_key]
+                    except Exception:
+                        continue
+                if ref is None:
+                    continue
+                try:
+                    obj = ref.get_object() if hasattr(ref, "get_object") else ref
+                except Exception:
+                    continue
+                try:
+                    if obj.get("/Subtype") != "/Image":
+                        continue
+                except Exception:
+                    continue
+                collected.append((key.lstrip("/"), obj, _xobject_ref_key(ref, obj)))
+            return collected
+
+        entries = _collect(ordered_names) if ordered_names else []
+        if entries:
+            return entries
+        # Unknown content stream or images nested in Form XObjects: fall back to resource dictionary scan.
+        return _collect([k for k in all_keys if k not in ordered_names] if ordered_names else all_keys)
+    except Exception:
+        return []
+
+
+def _decode_pdf_image_xobject(xobj: Any) -> Image.Image | None:
+    """Decode a single found PDF image XObject to PIL without touching other page resources."""
+    try:
+        filt = xobj.get("/Filter")
+        if filt is not None and "JPXDecode" in str(filt):
+            # Avoid Pillow's JPEG2000 plugin hang loops; caller falls back to fast pdfium full-page rendering.
+            return None
+    except Exception:
+        pass
+    for mod_name in ("pypdf._page", "pypdf._xobj_image_helpers"):
+        try:
+            mod = __import__(mod_name, fromlist=["_xobj_to_image"])
+            fn = getattr(mod, "_xobj_to_image", None)
+            if not callable(fn):
+                continue
+            got = fn(xobj)
+            img: Image.Image | None = None
+            if isinstance(got, Image.Image):
+                img = got
+            elif isinstance(got, tuple):
+                for part in got:
+                    if isinstance(part, Image.Image):
+                        img = part
+                        break
+                if img is None:
+                    for part in got:
+                        if isinstance(part, (bytes, bytearray)):
+                            try:
+                                with Image.open(BytesIO(bytes(part))) as tmp:
+                                    img = tmp.copy()
+                                break
+                            except Exception:
+                                continue
+            if img is not None:
+                return img
+        except Exception:
+            continue
+    raw: Any = None
+    try:
+        raw = xobj.get_data()
+    except Exception:
+        raw = None
+    if not isinstance(raw, (bytes, bytearray)):
+        raw = getattr(xobj, "_data", None)
+    if isinstance(raw, (bytes, bytearray)):
+        b = bytes(raw)
+        if (
+            b.startswith(b"\xff\xd8")
+            or b.startswith(b"\x89PNG\r\n\x1a\n")
+            or b.startswith(b"\x00\x00\x00\x0cjP")
+            or b.startswith(b"\xff\x4f\xff\x51")
+        ):
+            try:
+                with Image.open(BytesIO(b)) as tmp:
+                    return tmp.copy()
+            except Exception:
+                return None
+    return None
+
+
 def extract_bid_proof_candidates(
     raw_bytes: bytes,
     source_format: str,
@@ -2772,6 +3330,7 @@ def extract_bid_proof_candidates(
         current_chapter = "封面/前置"
         order = 0
         pending_pdf: list[dict[str, Any]] = []
+        page_img_meta_cache: dict[tuple[int, int], tuple[int, int]] = {}
         for p_idx, page in enumerate(reader.pages):
             page_no = p_idx + 1
             try:
@@ -2793,21 +3352,24 @@ def extract_bid_proof_candidates(
             max_img_w = 0
             max_img_h = 0
             try:
-                resources = page.get("/Resources")
-                xobjs = resources.get("/XObject") if resources else None
-                if xobjs is not None:
-                    xobjs = xobjs.get_object()
-                    for _, ref in xobjs.items():
-                        obj = ref.get_object()
-                        if obj.get("/Subtype") == "/Image":
-                            w = int(obj.get("/Width") or 0)
-                            h = int(obj.get("/Height") or 0)
-                            if min(w, h) >= 240:
-                                has_large_image = True
-                                if w * h > max_img_w * max_img_h:
-                                    max_img_w, max_img_h = w, h
+                img_meta_entries = _list_page_image_xobjects(page)
             except Exception:
-                pass
+                img_meta_entries = []
+            for _img_name, img_obj, ref_key in img_meta_entries:
+                try:
+                    if ref_key is not None and ref_key in page_img_meta_cache:
+                        w, h = page_img_meta_cache[ref_key]
+                    else:
+                        w = int(img_obj.get("/Width") or 0)
+                        h = int(img_obj.get("/Height") or 0)
+                        if ref_key is not None:
+                            page_img_meta_cache[ref_key] = (w, h)
+                except Exception:
+                    continue
+                if min(w, h) >= 240:
+                    has_large_image = True
+                    if w * h > max_img_w * max_img_h:
+                        max_img_w, max_img_h = w, h
 
             if bucket == "technical_spec" and has_large_image:
                 if not include_technical_images or not _should_ocr_technical_image(current_chapter, nearby, max_img_w, max_img_h):
@@ -2855,55 +3417,103 @@ def extract_bid_proof_candidates(
             pending_pdf = sorted(pending_pdf, key=lambda it: (priority_pdf.get(it["bucket"], 9), it["order_index"]))[:max_candidates]
             pending_pdf.sort(key=lambda it: it["order_index"])
 
-        def _extract_native_page_proof_images(pdf_page) -> list[tuple[bytes, str, int, int]]:
+        seen_xobj_refs: set[tuple[int, int]] = set()
+        decoded_xobj_cache: dict[tuple[int, int], tuple[bytes, str, int, int] | None] = {}
+        xobj_decode_state: dict[str, Any] = {
+            "decoded_total": 0,
+            "started_at": time.monotonic(),
+            "capped": False,
+        }
+
+        def _mark_xobj_extraction_capped(reason: str) -> None:
+            if not xobj_decode_state["capped"]:
+                xobj_decode_state["capped"] = True
+                stats["extraction_capped"] = 1
+                logger.info("PDF XObject extraction capped: %s", reason)
+
+        def _extract_native_page_proof_images(pdf_page, page_no: int) -> list[tuple[bytes, str, int, int]]:
             """Extract lossless native embedded `/XObject` proof images at original resolution (e.g. 1920x1080 screenshots).
 
-            Returns 1..3 high-res RGB PNG blobs when the page directly embeds clean scans/screenshots without page rotation,
-            or an empty list so caller falls back cleanly to high-DPI full-page rendering.
+            Uses content-stream referenced XObject names and a global indirect-reference cache so shared image
+            resources across hundreds of scan pages are decoded/normalized at most once.
             """
             try:
                 if int(getattr(pdf_page, "rotation", 0) or 0) % 360 != 0:
                     return []
-                raw_imgs = list(pdf_page.images)
+                xobj_entries = _list_page_image_xobjects(pdf_page)
             except Exception:
                 return []
-            if not raw_imgs:
+            if not xobj_entries:
                 return []
             extracted: list[tuple[bytes, str, int, int]] = []
             page_seen: set[str] = set()
-            for img_file in raw_imgs:
+            page_unseen_checked = 0
+            for _img_name, img_obj, ref_key in xobj_entries:
+                if ref_key is not None and ref_key in decoded_xobj_cache:
+                    cached_item = decoded_xobj_cache[ref_key]
+                    if cached_item is not None and cached_item[1] not in page_seen:
+                        page_seen.add(cached_item[1])
+                        extracted.append(cached_item)
+                        if len(extracted) > 3:
+                            return []
+                    continue
                 try:
-                    pil_im = getattr(img_file, "image", None)
-                    if pil_im is None:
-                        with Image.open(BytesIO(img_file.data)) as tmp:
-                            pil_im = tmp.copy()
-                    w, h = pil_im.size
-                    # Skip small logos, red stamp overlays (<360px), decorative dividers, or QR codes
-                    if min(w, h) < 360 or max(w, h) < 600:
-                        continue
-                    if pil_im.mode in {"RGBA", "LA"} or (pil_im.mode == "P" and "transparency" in pil_im.info):
-                        rgba = pil_im.convert("RGBA")
-                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                        bg.paste(rgba, mask=rgba.getchannel("A"))
-                        rgb = bg
-                    else:
-                        rgb = pil_im.convert("RGB")
-                    # Reject solid/blank overlay layers (e.g. invisible white/alpha masks)
-                    extrema = rgb.getextrema()
-                    if all(lo == hi for lo, hi in extrema):
-                        continue
-                    buf = BytesIO()
-                    rgb.save(buf, format="PNG", compress_level=1, optimize=False)
-                    blob = buf.getvalue()
-                    dig = sha256(blob).hexdigest()
-                    if dig in page_seen:
-                        continue
-                    page_seen.add(dig)
-                    extracted.append((blob, dig, w, h))
-                    # > 3 large images usually means tiled scan strips -> fall back to rendered page
-                    if len(extracted) > 3:
-                        return []
+                    pre_w = int(img_obj.get("/Width") or 0)
+                    pre_h = int(img_obj.get("/Height") or 0)
                 except Exception:
+                    pre_w, pre_h = 0, 0
+                if pre_w and pre_h and (min(pre_w, pre_h) < 360 or max(pre_w, pre_h) < 600):
+                    if ref_key is not None:
+                        decoded_xobj_cache[ref_key] = None
+                    continue
+                if page_unseen_checked >= _PDF_MAX_UNSEEN_XOBJS_PER_PAGE:
+                    _mark_xobj_extraction_capped(f"page {page_no} exceeds per-page unseen XObject check cap")
+                    break
+                page_unseen_checked += 1
+                if xobj_decode_state["decoded_total"] >= _PDF_MAX_DECODED_XOBJECTS_TOTAL:
+                    _mark_xobj_extraction_capped("global decoded XObject cap reached")
+                    break
+                if time.monotonic() - float(xobj_decode_state["started_at"]) > _PDF_XOBJECT_DECODE_TIME_BUDGET_S:
+                    _mark_xobj_extraction_capped("global XObject decode time budget reached")
+                    break
+                if ref_key is not None:
+                    seen_xobj_refs.add(ref_key)
+                xobj_decode_state["decoded_total"] = int(xobj_decode_state["decoded_total"]) + 1
+                norm_item: tuple[bytes, str, int, int] | None = None
+                try:
+                    pil_im = _decode_pdf_image_xobject(img_obj)
+                    if pil_im is not None:
+                        w, h = pil_im.size
+                        # Skip small logos, red stamp overlays (<360px), decorative dividers, or QR codes
+                        if min(w, h) >= 360 and max(w, h) >= 600:
+                            if pil_im.mode in {"RGBA", "LA"} or (pil_im.mode == "P" and "transparency" in pil_im.info):
+                                rgba = pil_im.convert("RGBA")
+                                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                                bg.paste(rgba, mask=rgba.getchannel("A"))
+                                rgb = bg
+                            else:
+                                rgb = pil_im.convert("RGB")
+                            # Reject solid/blank overlay layers (e.g. invisible white/alpha masks)
+                            extrema = rgb.getextrema()
+                            if not all(lo == hi for lo, hi in extrema):
+                                buf = BytesIO()
+                                rgb.save(buf, format="PNG", compress_level=1, optimize=False)
+                                blob = buf.getvalue()
+                                dig = sha256(blob).hexdigest()
+                                norm_item = (blob, dig, w, h)
+                except Exception:
+                    norm_item = None
+                if ref_key is not None:
+                    decoded_xobj_cache[ref_key] = norm_item
+                if norm_item is None:
+                    continue
+                blob, dig, w, h = norm_item
+                if dig in page_seen:
+                    continue
+                page_seen.add(dig)
+                extracted.append(norm_item)
+                # > 3 large images usually means tiled scan strips -> fall back to rendered page
+                if len(extracted) > 3:
                     return []
             return extracted
 
@@ -2914,7 +3524,7 @@ def extract_bid_proof_candidates(
                 page_no = item["page_no"]
                 ch = item["chapter"]
                 native_txt = item.get("page_native_text") or ""
-                native_imgs = _extract_native_page_proof_images(reader.pages[item["p_idx"]])
+                native_imgs = _extract_native_page_proof_images(reader.pages[item["p_idx"]], page_no)
                 if native_imgs:
                     stats["native_xobject_images"] = stats.get("native_xobject_images", 0) + len(native_imgs)
                     multi = len(native_imgs) > 1
@@ -3241,15 +3851,26 @@ def audit_bid_proofs(
     include_tech_imgs = bool(
         (criteria.get("technical_spec_requirements") or {}).get("has_product_param_requirements")
     )
-    if progress is not None and run_ocr:
+    if progress is not None and run_ocr and max_ocr_images > 0:
         progress.update_ocr_prepare("正在整理扫描证明页…", "自动跳过非关键示意图与冗长审计附注", percent=24)
-    candidates, img_stats = extract_bid_proof_candidates(
-        raw_bytes,
-        source_format,
-        doc=doc,
-        max_candidates=max_ocr_images,
-        include_technical_images=include_tech_imgs,
-    )
+    if not run_ocr or max_ocr_images <= 0:
+        candidates = []
+        img_stats = {
+            "total_images_seen": 0,
+            "skipped_small_or_dup": 0,
+            "skipped_technical_diagrams": 0,
+            "selected_for_ocr": 0,
+            "candidates_total": 0,
+            "extraction_skipped_reason": "ocr_disabled",
+        }
+    else:
+        candidates, img_stats = extract_bid_proof_candidates(
+            raw_bytes,
+            source_format,
+            doc=doc,
+            max_candidates=max_ocr_images,
+            include_technical_images=include_tech_imgs,
+        )
 
     cfg_engine = configured_audit_vision_engine() if ocr_transport is None else "intranet_paddle"
     use_deepseek_vision = cfg_engine in {"deepseek", "deepseek_vision"}
@@ -3278,10 +3899,12 @@ def audit_bid_proofs(
         "engine": active_engine,
         "model": active_model,
         "endpoint_configured": endpoint_ready,
-        "status": "skipped" if not run_ocr else ("unconfigured" if not endpoint_ready else "ready"),
+        "status": "skipped" if (not run_ocr or max_ocr_images <= 0) else ("unconfigured" if not endpoint_ready else "ready"),
         "candidates_total": img_stats["total_images_seen"],
         "candidates_selected": img_stats["selected_for_ocr"],
         "skipped_technical_diagrams": int(img_stats.get("skipped_technical_diagrams") or 0),
+        "extraction_capped": bool(img_stats.get("extraction_capped")),
+        "extraction_skipped_reason": str(img_stats.get("extraction_skipped_reason") or ""),
         "technical_param_ocr_enabled": include_tech_imgs,
         "recognized_count": 0,
         "cached_count": 0,
@@ -3469,7 +4092,8 @@ def audit_bid_proofs(
             else:
                 ocr_summary["status"] = "failed"
                 ocr_summary["message"] = "扫描证明图识别未能提取有效文字，请人工抽查扫描件清晰度。"
-    elif not run_ocr:
+    elif not run_ocr or max_ocr_images <= 0:
+        ocr_summary["status"] = "skipped"
         ocr_summary["message"] = "本次未开启扫描件自动识图核验。"
     elif not candidates:
         ocr_summary["status"] = "no_images"

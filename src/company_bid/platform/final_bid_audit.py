@@ -28,12 +28,14 @@ import re
 import tempfile
 import threading
 import unicodedata
-from typing import Callable
+from typing import Any, Callable
 from uuid import uuid4
 import zipfile
 
 from docx import Document
 from docx.oxml.ns import qn
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 import pdfplumber
 from PIL import Image
 from pypdf import PdfReader
@@ -65,6 +67,8 @@ _FIELD_ERR_RE = re.compile(
 )
 _HARD_PLACEHOLDER_RE = re.compile(
     r"待经办(?:核填|确认|核算|填写|决定)|待核填|请填写[^\s，。；）】]{0,20}|XXXX|\{\{[^{}]{1,40}\}\}|（\s*填写[^）]{0,16}）"
+    r"|【\s*待补[^】]{0,80}】|【\s*待核[^】]{0,80}】|\[\s*待补[^\]]{0,80}\]|\[\s*待核[^\]]{0,80}\]"
+    r"|(?:[:：\s（(]|^)(?:待填写|待确认|待补充|待完善)(?=[\s，。；;）)]|$)"
 )
 _DATE_BLANK_RE = re.compile(
     r"(?:20)?_{2,6}\s*年\s*_{1,4}\s*月\s*_{1,4}\s*日|202_\s*年\s*_\s*月\s*_\s*日|(?<![0-9一二三四五六七八九十〇零])年\s{2,}月\s{2,}日"
@@ -73,20 +77,26 @@ _EXPLICIT_DATE_RE = re.compile(
     r"(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?"
 )
 _TENDER_CODE_RE = re.compile(
-    r"(?:招标编号|项目编号|采购编号|文件编号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9\-_/]{4,40})"
+    r"(?:招标(?:项目)?编号|项目编号|采购(?:项目)?编号|文件编号)\s*[:：]?\s*(?:为\s*)?"
+    r"([\u4e00-\u9fff]{1,12}(?:[（(][^）)\s]{1,12}[）)])?(?:[\[〔【][^\]〕】\s]{1,24}[\]〕】])?[A-Za-z0-9][A-Za-z0-9\-_/]{0,39}号?"
+    r"|[A-Za-z0-9][A-Za-z0-9\-_/]{3,50}号?)"
 )
 _CEILING_RE = re.compile(
-    r"(?:最高(?:投标)?限价|控制价|最高控制价|预算金额)[^0-9\n]{0,28}?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(万)?\s*元"
+    r"(?:最高(?:投标)?限价|最高控制价|控制价|拦标价)[^0-9\n]{0,40}?[￥¥]?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?)\s*(亿元|万元|万|元)?"
+)
+_BUDGET_FALLBACK_RE = re.compile(
+    r"(?:预算金额|项目预算|采购预算)[^0-9\n]{0,40}?[￥¥]?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?)\s*(亿元|万元|万|元)?"
 )
 _DEADLINE_RE = re.compile(
     r"(?:投标截止(?:（开标）)?|开标|递交截止)(?:时间|日期)[^0-9\n]{0,24}?(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})"
 )
 _LOWER_MONEY_RE = re.compile(
-    r"(?:[￥¥]|RMB\s*|人民币\s*(?:小写\s*)?[（(]?\s*[￥¥]?\s*)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?)\s*(万)?\s*元?",
+    r"(?:[￥¥]\s*|RMB\s*|人民币\s*(?:小写\s*)?[（(]?\s*[￥¥]?\s*)"
+    r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?)\s*(万)?\s*(?:元整|圆整|元|圆)?",
     re.IGNORECASE,
 )
 _BARE_MONEY_RE = re.compile(
-    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?)\s*(万)?\s*元"
+    r"(?<![\d.,￥¥-])(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?)\s*(万)?\s*(?:元整|圆整|元|圆)"
 )
 _CN_UPPER_MONEY_RE = re.compile(
     r"([零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}(?:圆|元)(?:[零〇壹贰叁肆伍陆柒捌玖]+角)?(?:[零〇壹贰叁肆伍陆柒捌玖]+分)?(?:整|正)?)"
@@ -215,6 +225,7 @@ class DocTable:
     page: int | None = None
     # One-based grid coordinates, from Word cell identity (never equal text).
     merged_ranges: list[tuple[int, int, int, int]] = field(default_factory=list)
+    preceding_text: str = ""
 
 
 def _para_loc(p: DocParagraph) -> str:
@@ -258,6 +269,137 @@ class DocumentView:
     chapter_order: list[str]
     chapter_stats: dict[str, dict]
     total_chars: int
+    unaccepted_revisions: int = 0
+
+
+def _xml_visible_text(el) -> str:
+    """Return visible text of a WordprocessingML element, skipping deleted/moved-from text."""
+    if el is None:
+        return ""
+    parts: list[str] = []
+    skip_tags = {qn("w:del"), qn("w:moveFrom")}
+
+    def _walk(node) -> None:
+        tag = node.tag
+        if tag in skip_tags:
+            return
+        if tag == qn("w:t"):
+            if node.text:
+                parts.append(node.text)
+            return
+        if tag == qn("w:tab"):
+            parts.append("\t")
+            return
+        if tag in (qn("w:br"), qn("w:cr")):
+            parts.append("\n")
+            return
+        if tag == qn("w:p") and node is not el:
+            for child in node:
+                _walk(child)
+            parts.append("\n")
+            return
+        for child in node:
+            _walk(child)
+
+    _walk(el)
+    return "".join(parts).strip("\n")
+
+
+def _iter_body_blocks(parent):
+    """Yield body paragraphs/tables, descending into content controls (w:sdt)."""
+    for child in parent:
+        tag = child.tag
+        if tag in (qn("w:p"), qn("w:tbl")):
+            yield child
+        elif tag in (qn("w:sdt"), qn("w:sdtContent")):
+            content = child.find(qn("w:sdtContent")) if tag == qn("w:sdt") else child
+            if content is not None:
+                yield from _iter_body_blocks(content)
+
+
+_PSEUDO_HEADING_NUM_RE = re.compile(
+    r"^(?:[一二三四五六七八九十]+[、.．\s]|第[一二三四五六七八九十百0-9]+[章节部分编]"
+    r"|[（(][一二三四五六七八九十0-9]+[）)]|\d+(?:\.\d+){0,2}[、.．\s])"
+)
+_CORE_SECTION_NAME_RE = re.compile(
+    r"投标函|响应函|开标一览表|报价|授权委托书|法定代表人|资格证明|业绩|中小企业声明函|商务|技术方案"
+)
+
+
+def _paragraph_visible_runs(p_el) -> list:
+    runs: list = []
+    skip_tags = {qn("w:del"), qn("w:moveFrom")}
+
+    def _walk(node) -> None:
+        if node.tag in skip_tags:
+            return
+        if node.tag == qn("w:r"):
+            runs.append(node)
+            return
+        for child in node:
+            _walk(child)
+
+    for child in p_el:
+        _walk(child)
+    return runs
+
+
+def _is_pseudo_heading(p_el, text: str, p_proxy) -> bool:
+    if not text or len(text) > 40:
+        return False
+    if re.search(r"[。；;！？]", text):
+        return False
+    if not _PSEUDO_HEADING_NUM_RE.match(text):
+        return False
+    style_bold = False
+    style_size: float | None = None
+    style_centered = False
+    if p_proxy is not None:
+        try:
+            style = p_proxy.style
+            if style is not None:
+                style_bold = bool(style.font and style.font.bold)
+                if style.font and style.font.size is not None:
+                    style_size = float(style.font.size.pt)
+            pf = getattr(style, "paragraph_format", None) if style is not None else None
+            if pf is not None and pf.alignment is not None:
+                style_centered = int(pf.alignment) == 1
+        except Exception:
+            pass
+    runs = _paragraph_visible_runs(p_el)
+    visible_runs = [r for r in runs if any((t.text or "").strip() for t in r.iter(qn("w:t")))]
+    all_bold = bool(visible_runs)
+    max_size = style_size or 0.0
+    for r in visible_runs:
+        rpr = r.find(qn("w:rPr"))
+        bold = style_bold
+        if rpr is not None:
+            b = rpr.find(qn("w:b"))
+            if b is not None:
+                bold = (b.get(qn("w:val")) or "").lower() not in {"0", "false", "off"}
+            sz = rpr.find(qn("w:sz"))
+            if sz is not None:
+                try:
+                    max_size = max(max_size, int(sz.get(qn("w:val"))) / 2.0)
+                except (TypeError, ValueError):
+                    pass
+        if not bold:
+            all_bold = False
+    centered = style_centered
+    ppr = p_el.find(qn("w:pPr"))
+    if ppr is not None:
+        jc = ppr.find(qn("w:jc"))
+        if jc is not None and (jc.get(qn("w:val")) or "").lower() == "center":
+            centered = True
+    if all_bold or max_size >= 13.0 or centered:
+        return True
+    if (
+        len(text) <= 24
+        and _CORE_SECTION_NAME_RE.search(text)
+        and not re.search(r"[：:=¥￥%％]|我方|本方|本公司|承诺|愿意|\d{4,}", text)
+    ):
+        return True
+    return False
 
 
 def _paragraph_yellow_text(p_el) -> tuple[bool, str]:
@@ -295,24 +437,36 @@ def _extract_document_view(doc: Document) -> DocumentView:
 
     p_idx = 0
     t_idx = 0
-    for child in body:
+    recent_para_texts: list[str] = []
+    for child in _iter_body_blocks(body):
         tag = child.tag
         if tag == qn("w:p"):
             p = para_map.get(child)
             if p is None:
-                continue
+                try:
+                    p = Paragraph(child, doc._body)
+                except Exception:
+                    p = None
             p_idx += 1
             try:
-                style_name = p.style.name if p.style else ""
+                style_name = p.style.name if (p is not None and p.style) else ""
             except Exception:
                 style_name = ""
-            text = _norm(p.text).strip()
+            text = _norm(_xml_visible_text(child)).strip()
             # Count inline drawings/pictures inside this paragraph
             pic_count = len(child.xpath(".//*[local-name()='blip']"))
-            if style_name in {"Heading 1", "Heading 2", "Title", "标题 1", "标题 2"} and text:
+            heading_styles = {"Heading 1", "Heading 2", "Title", "标题 1", "标题 2"}
+            if style_name in heading_styles and text:
                 if style_name in {"Heading 1", "Title", "标题 1"} or text.startswith(("一、", "二、", "三、", "四、", "五、", "六、", "七、", "八、", "九、", "十、", "6.", "7.", "9.", "10.")):
                     current_chapter = text[:60]
                     _ensure_chapter(current_chapter)
+            elif text and _is_pseudo_heading(child, text, p):
+                current_chapter = text[:60]
+                _ensure_chapter(current_chapter)
+            if text:
+                recent_para_texts.append(text)
+                if len(recent_para_texts) > 2:
+                    recent_para_texts = recent_para_texts[-2:]
             has_y, y_txt = _paragraph_yellow_text(child)
             paragraphs.append(DocParagraph(p_idx, current_chapter, style_name, text, has_y, y_txt))
             st = chapter_stats[current_chapter]
@@ -323,6 +477,11 @@ def _extract_document_view(doc: Document) -> DocumentView:
             total_chars += len(text)
         elif tag == qn("w:tbl"):
             tbl = table_map.get(child)
+            if tbl is None:
+                try:
+                    tbl = Table(child, doc._body)
+                except Exception:
+                    tbl = None
             if tbl is None:
                 continue
             t_idx += 1
@@ -339,12 +498,7 @@ def _extract_document_view(doc: Document) -> DocumentView:
                 except Exception:
                     cell_tcs = list(row._tr.findall(qn("w:tc")))
                 for c_i, tc_el in enumerate(cell_tcs, 1):
-                    txt = _norm(
-                        "\n".join(
-                            "".join(t.text for t in p_el.iter(qn("w:t")) if t.text)
-                            for p_el in tc_el.findall(qn("w:p"))
-                        )
-                    ).strip()
+                    txt = _norm(_xml_visible_text(tc_el)).strip()
                     row_vals.append(txt)
                     if tc_el in cell_bounds:
                         bounds = cell_bounds[tc_el]
@@ -360,13 +514,20 @@ def _extract_document_view(doc: Document) -> DocumentView:
                 rows_out.append(row_vals)
             merges = [(r, c, end_r, end_c) for r, c, end_r, end_c in cell_bounds.values()
                       if (r, c) != (end_r, end_c)]
-            tables.append(DocTable(t_idx, current_chapter, rows_out, yellow_cells, merged_ranges=merges))
+            tables.append(DocTable(
+                t_idx, current_chapter, rows_out, yellow_cells,
+                merged_ranges=merges, preceding_text=" ".join(recent_para_texts[-2:]),
+            ))
             st = chapter_stats[current_chapter]
             st["tables"] += 1
             st["chars"] += tbl_chars
             st["images"] += tbl_pics
             st["todos"] += tbl_todos
             total_chars += tbl_chars
+
+    revision_count = sum(
+        1 for el in body.iter() if el.tag in (qn("w:ins"), qn("w:del"))
+    )
 
     extras: list[DocExtraText] = []
     # Scan headers/footers (tolerant of linked/missing header parts)
@@ -386,7 +547,7 @@ def _extract_document_view(doc: Document) -> DocumentView:
                     extras.append(DocExtraText(f"第 {s_i} 节{label}", txt, has_y))
     # Scan textboxes inside body XML
     for tb_i, txbx in enumerate(body.xpath(".//*[local-name()='txbxContent']"), 1):
-        txt = _norm(" ".join(t.text for t in txbx.iter(qn("w:t")) if t.text)).strip()
+        txt = _norm(_xml_visible_text(txbx)).strip()
         if txt:
             has_y, _ = _paragraph_yellow_text(txbx)
             extras.append(DocExtraText(f"文本框 {tb_i}", txt, has_y))
@@ -424,7 +585,10 @@ def _extract_document_view(doc: Document) -> DocumentView:
             pass
         images.append(DocImageInfo(pname, digest, w, h, fmt))
 
-    return DocumentView(paragraphs, tables, extras, images, chapter_order, chapter_stats, total_chars)
+    return DocumentView(
+        paragraphs, tables, extras, images, chapter_order, chapter_stats, total_chars,
+        unaccepted_revisions=revision_count,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1087,9 +1251,19 @@ def _check_todo_and_highlight(ctx: AuditContext) -> tuple[list[dict], str]:
                     "在 Word/PDF 中清除黄色高亮后重新导出终稿。",
                 ))
 
-    if todo_count == 0 and yellow_only_count == 0:
+    if ctx.view.unaccepted_revisions > 0:
+        findings.append(_finding(
+            "todo_and_highlight", "placeholders", "warning",
+            "检测到 Word 修订痕迹未接受/清理，请核对最终可见内容",
+            "全文修订",
+            f"文档中检测到 {ctx.view.unaccepted_revisions} 处未接受的 Word 修订标记（w:ins/w:del），当前仅按最终可见文本核验，请确认修订已接受或拒绝并清理。",
+            "",
+            "在 Word/WPS 审阅模式中逐项接受或拒绝修订，确认最终可见内容无误后重新导出终稿。",
+        ))
+    if not findings:
         return [], "全文（含表格、页眉页脚、文本框）已清零【待办】标签及黄色荧光底色"
-    return findings, f"检出 {todo_count} 处【待办】残留、{yellow_only_count} 处黄色高亮"
+    rev_note = f"、{ctx.view.unaccepted_revisions} 处未接受修订" if ctx.view.unaccepted_revisions > 0 else ""
+    return findings, f"检出 {todo_count} 处【待办】残留、{yellow_only_count} 处黄色高亮{rev_note}"
 
 
 # ---------------------------------------------------------------------------
@@ -1172,31 +1346,58 @@ def _check_placeholders_and_refs(ctx: AuditContext) -> tuple[list[dict], str]:
 # Check 3: Pricing Uppercase/Lowercase, Cross-Table, Ceiling & Arithmetic
 # ---------------------------------------------------------------------------
 
-def _extract_money_yuan(text: str) -> Decimal | None:
-    """Extract first explicit currency amount in Yuan from a line/cell."""
-    m = _LOWER_MONEY_RE.search(text) or _BARE_MONEY_RE.search(text)
-    if not m:
-        return None
+def _money_match_value(text: str, m: re.Match) -> Decimal | None:
     val = _parse_decimal(m.group(1))
     if val is None:
         return None
+    if val > 0 and m.start() > 0 and text[m.start() - 1] in "-−－":
+        val = -val
     if m.group(2) == "万":
         val *= Decimal(10_000)
+    else:
+        tail = text[m.end() : m.end() + 8]
+        if re.match(r"\s*[（(]\s*万(?:元)?\s*[）)]", tail):
+            val *= Decimal(10_000)
+        elif re.match(r"\s*[（(]\s*亿(?:元)?\s*[）)]", tail):
+            val *= Decimal(100_000_000)
     return val.quantize(Decimal("0.01"))
+
+
+def _extract_money_yuan(text: str) -> Decimal | None:
+    """Extract first explicit currency amount in Yuan from a line/cell."""
+    raw = text or ""
+    m = _LOWER_MONEY_RE.search(raw) or _BARE_MONEY_RE.search(raw)
+    if not m:
+        return None
+    return _money_match_value(raw, m)
+
+
+def _find_money_spans(norm: str) -> list[dict[str, Any]]:
+    """Return de-duplicated explicit lowercase currency matches with offsets and signed Yuan values."""
+    spans: list[dict[str, Any]] = []
+    for pattern in (_LOWER_MONEY_RE, _BARE_MONEY_RE):
+        for m in pattern.finditer(norm):
+            val = _money_match_value(norm, m)
+            if val is None:
+                continue
+            spans.append({"start": m.start(), "end": m.end(), "value": val})
+    spans.sort(key=lambda x: (x["start"], -(x["end"] - x["start"])))
+    dedup: list[dict[str, Any]] = []
+    last_end = -1
+    for sp in spans:
+        if sp["start"] < last_end:
+            continue
+        dedup.append(sp)
+        last_end = sp["end"]
+    return dedup
 
 
 def _extract_all_money_yuan(text: str) -> list[Decimal]:
     """Extract every explicit currency amount in Yuan from a line/cell."""
     norm = _norm(text or "")
     values: list[Decimal] = []
-    for pattern in (_LOWER_MONEY_RE, _BARE_MONEY_RE):
-        for m in pattern.finditer(norm):
-            val = _parse_decimal(m.group(1))
-            if val is None:
-                continue
-            if m.group(2) == "万":
-                val *= Decimal(10_000)
-            values.append(val.quantize(Decimal("0.01")))
+    for sp in _find_money_spans(norm):
+        values.append(sp["value"])
     for upper in _CN_UPPER_MONEY_RE.finditer(norm):
         val = cn_upper_to_decimal(upper.group(1))
         if val is not None:
@@ -1204,13 +1405,156 @@ def _extract_all_money_yuan(text: str) -> list[Decimal]:
     return values
 
 
+_EXCL_TAX_TOKENS = ("不包含增值税", "不含增值税", "不含税", "除税", "未税")
+_INCL_TAX_TOKENS = ("包含增值税", "含增值税", "价税合计", "含税")
+_TAX_TOKEN_RE = re.compile(
+    r"(?P<excl>不包含增值税|不含增值税|不含税|除税|未税)"
+    r"|(?P<incl>包含增值税|含增值税|价税合计|含税)"
+)
+
+
+def _tax_tokens(norm: str) -> list[tuple[int, int, str, str]]:
+    out: list[tuple[int, int, str, str]] = []
+    for m in _TAX_TOKEN_RE.finditer(norm or ""):
+        kind = "excl" if m.group("excl") else "incl"
+        out.append((m.start(), m.end(), kind, m.group(0)))
+    return out
+
+
 def _infer_tax_basis(text: str) -> str:
     norm = _norm(text or "")
-    if any(k in norm for k in ("不含税", "不包含增值税", "不含增值税", "除税", "未税")):
+    tokens = _tax_tokens(norm)
+    if any(kind == "excl" for _, _, kind, _ in tokens):
         return "excl"
-    if any(k in norm for k in ("含税", "含增值税", "包含增值税", "价税合计")):
+    if any(kind == "incl" for _, _, kind, _ in tokens):
         return "incl"
     return "unspecified"
+
+
+_TAX_SUFFIX_GAP_RE = re.compile(r"^[\s，,、:：（）()\[\]【】¥￥元圆整万]*$")
+
+
+def _tax_token_precedes_amount(norm: str, token_end: int) -> bool:
+    tail = norm[token_end : token_end + 28]
+    return bool(re.match(
+        r"\s*[:：]?\s*(?:为|是|人民币|小写)?\s*[￥¥]?\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?(?!\s*[%％])",
+        tail,
+    ))
+
+
+def _tax_basis_for_span(norm: str, start: int, end: int) -> str:
+    """Classify tax basis from the tight local context around one amount occurrence."""
+    if not norm:
+        return "unspecified"
+    start = max(0, min(start, len(norm)))
+    end = max(start, min(end, len(norm)))
+    tokens = _tax_tokens(norm)
+    if not tokens:
+        return "unspecified"
+    suffix_kinds: set[str] = set()
+    for ts, te, kind, _tok in tokens:
+        if ts < end:
+            continue
+        if ts > end + 24:
+            break
+        gap = norm[end:ts]
+        if re.search(r"[。；;\n]", gap):
+            break
+        if re.search(r"\d", gap):
+            break
+        if not _TAX_SUFFIX_GAP_RE.match(gap):
+            continue
+        if _tax_token_precedes_amount(norm, te):
+            break
+        suffix_kinds.add(kind)
+    if "excl" in suffix_kinds:
+        return "excl"
+    if "incl" in suffix_kinds:
+        return "incl"
+
+    prefix_start = max(0, start - 30)
+    prefix_kinds: set[str] = set()
+    for ts, te, kind, _tok in tokens:
+        if te > start or ts < prefix_start:
+            continue
+        gap = norm[te:start]
+        if re.search(r"[。；;\n]", gap):
+            continue
+        if re.search(r"\d", gap) or re.search(r"[、+]", gap):
+            continue
+        before_tok = norm[max(0, ts - 16) : ts].rstrip()
+        if before_tok.endswith(("元", "圆", "万", "亿")) and not re.search(r"(?:不含|含)\s*$", before_tok):
+            continue
+        prefix_kinds.add(kind)
+    if "excl" in prefix_kinds:
+        return "excl"
+    if "incl" in prefix_kinds:
+        return "incl"
+    return "unspecified"
+
+
+def _cell_unit_multiplier(text: str, default: Decimal) -> Decimal:
+    norm = _norm(text or "")
+    if "亿元" in norm:
+        return Decimal(100_000_000)
+    if "万元" in norm:
+        return Decimal(10_000)
+    if re.search(r"\d\s*万", norm) or re.search(r"万(?!元)", norm):
+        return Decimal(10_000)
+    if re.search(r"元|圆", norm):
+        return Decimal(1)
+    return default
+
+
+def _parse_cell_amount(text: str, default_mult: Decimal = Decimal(1)) -> tuple[Decimal, Decimal] | None:
+    norm = _norm(text or "").strip()
+    if not norm:
+        return None
+    mult = _cell_unit_multiplier(norm, default_mult)
+    cleaned = norm.replace(",", "").replace("，", "").replace("￥", "").replace("¥", "")
+    cleaned = re.sub(r"(?i)RMB|人民币|小写|大写|整", "", cleaned)
+    cleaned = re.sub(r"亿元|万元|万|元|圆", "", cleaned)
+    cleaned = re.sub(r"[\s()（）]", "", cleaned)
+    if not re.fullmatch(r"-?\d+(?:\.\d{1,6})?", cleaned):
+        return None
+    try:
+        return Decimal(cleaned), mult
+    except InvalidOperation:
+        return None
+
+
+def _extract_cell_amount_candidates(cell: str, default_mult: Decimal) -> list[tuple[Decimal, str, tuple[int, int]]]:
+    """Return (Yuan value, local tax basis, numeric span) candidates from one table cell."""
+    norm = _norm(cell or "").strip()
+    if not norm:
+        return []
+    strict = _parse_cell_amount(norm, default_mult)
+    if strict is not None:
+        raw, mult = strict
+        mnum = re.search(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?", norm)
+        span = (mnum.start(), mnum.end()) if mnum else (0, len(norm))
+        basis = _tax_basis_for_span(norm, span[0], span[1])
+        return [((raw * mult).quantize(Decimal("0.01")), basis, span)]
+    spans = _find_money_spans(norm)
+    if spans:
+        return [
+            (sp["value"], _tax_basis_for_span(norm, sp["start"], sp["end"]), (sp["start"], sp["end"]))
+            for sp in spans
+        ]
+    if re.search(r"[%％]", norm):
+        return []
+    mult = _cell_unit_multiplier(norm, default_mult)
+    out: list[tuple[Decimal, str, tuple[int, int]]] = []
+    for m in re.finditer(r"(?<![\d.,])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?", norm):
+        tail = norm[m.end() : m.end() + 2]
+        if tail.startswith(("年", "月", "日", "号", "%", "％")):
+            continue
+        val = _parse_decimal(m.group(0))
+        if val is None:
+            continue
+        basis = _tax_basis_for_span(norm, m.start(), m.end())
+        out.append(((val * mult).quantize(Decimal("0.01")), basis, (m.start(), m.end())))
+    return out
 
 
 _SPLIT_UPPER_TAIL_RE = re.compile(r"([零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,})$")
@@ -1306,35 +1650,90 @@ def _split_upper_pdf_boundary(prev: DocParagraph, nxt: DocParagraph) -> tuple[st
 
 
 def _extract_upper_lower_pairs(text: str) -> list[dict[str, Any]]:
-    """Extract every (uppercase, lowercase) RMB currency pair inside a paragraph or multi-line cell."""
+    """Extract every (uppercase, lowercase) RMB pair within its own clause/cell."""
     norm = _norm(text or "")
-    up_matches = list(_CN_UPPER_MONEY_RE.finditer(norm))
-    if not up_matches:
+    up_entries: list[tuple[re.Match, Decimal]] = []
+    for m in _CN_UPPER_MONEY_RE.finditer(norm):
+        val = cn_upper_to_decimal(m.group(1))
+        if val is not None:
+            up_entries.append((m, val))
+    if not up_entries:
         return []
-    pairs: list[dict[str, Any]] = []
-    for idx, up_m in enumerate(up_matches):
-        up_str = up_m.group(1)
-        up_val = cn_upper_to_decimal(up_str)
-        if up_val is None:
+    lower_spans = _find_money_spans(norm)
+    boundary_chars = "；;。\n"
+
+    def _clause_bounds(ps: int, pe: int) -> tuple[int, int]:
+        left = max(norm.rfind(ch, 0, ps) for ch in boundary_chars) + 1
+        rights = [norm.find(ch, pe) for ch in boundary_chars]
+        rights = [r for r in rights if r != -1]
+        return left, (min(rights) if rights else len(norm))
+
+    up_clauses = [_clause_bounds(m.start(), m.end()) for m, _ in up_entries]
+    candidates: list[tuple[int, int, int]] = []
+    for ui, (um, _uv) in enumerate(up_entries):
+        cl, cr = up_clauses[ui]
+        for li, ls in enumerate(lower_spans):
+            if ls["end"] <= cl or ls["start"] >= cr:
+                continue
+            if ls["start"] < um.end() and ls["end"] > um.start():
+                continue
+            lo_min, lo_max = (um.end(), ls["start"]) if ls["start"] >= um.end() else (ls["end"], um.start())
+            blocked = False
+            for oi, (om, _) in enumerate(up_entries):
+                if oi == ui:
+                    continue
+                if lo_min <= om.start() < lo_max or (om.start() < lo_min and om.end() > lo_min):
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            for lj, other in enumerate(lower_spans):
+                if lj == li:
+                    continue
+                if lo_min <= other["start"] < lo_max or (other["start"] < lo_min and other["end"] > lo_min):
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            gap = norm[lo_min:lo_max]
+            if re.search(r"[，,、]", gap) and not re.search(r"小写|写|¥|￥|RMB|人民币", gap):
+                residue = re.sub(r"[\s，,、:：（）()\[\]【】]", "", gap)
+                if residue:
+                    continue
+            dist = (um.start() - ls["end"]) if ls["end"] <= um.start() else (ls["start"] - um.end())
+            candidates.append((max(dist, 0), ui, li))
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    assigned: dict[int, int] = {}
+    used: set[int] = set()
+    for _dist, ui, li in candidates:
+        if ui in assigned or li in used:
             continue
-        prev_end = up_matches[idx - 1].end() if idx > 0 else 0
-        next_start = up_matches[idx + 1].start() if idx + 1 < len(up_matches) else len(norm)
-        after_slice = norm[up_m.end() : next_start]
-        before_slice = norm[prev_end : up_m.start()]
-        lo_val = _extract_money_yuan(after_slice)
-        if lo_val is None:
-            lo_val = _extract_money_yuan(before_slice)
-        clause_before = re.split(r"[；;。\n]", before_slice)[-1]
-        clause_after = re.split(r"[；;。\n，,、]", after_slice.lstrip("，,、"), maxsplit=1)[0]
-        clause_ctx = clause_before[-45:] + " " + clause_after[:45]
-        basis_ctx = clause_before[-45:] + " " + clause_after[:25]
+        assigned[ui] = li
+        used.add(li)
+    pairs: list[dict[str, Any]] = []
+    for ui, (um, uv) in enumerate(up_entries):
+        cl, cr = up_clauses[ui]
+        li = assigned.get(ui)
+        ls = lower_spans[li] if li is not None else None
+        lo_val = ls["value"] if ls is not None else None
+        if ls is not None:
+            basis = _tax_basis_for_span(norm, ls["start"], ls["end"])
+            if basis == "unspecified":
+                basis = _tax_basis_for_span(norm, um.start(), um.end())
+        else:
+            basis = _tax_basis_for_span(norm, um.start(), um.end())
+        ctx_start = max(cl, (min(um.start(), ls["start"]) if ls else um.start()) - 45)
+        ctx_end = min(cr, (max(um.end(), ls["end"]) if ls else um.end()) + 45)
+        clause_ctx = norm[ctx_start:ctx_end]
+        snippet_start = max(cl, um.start() - 36)
+        snippet_end = min(cr, (ls["end"] if ls else um.end()) + 40)
         pairs.append({
-            "upper_str": up_str,
-            "upper_yuan": up_val,
+            "upper_str": um.group(1),
+            "upper_yuan": uv,
             "lower_yuan": lo_val,
-            "tax_basis": _infer_tax_basis(basis_ctx),
+            "tax_basis": basis,
             "clause_ctx": clause_ctx,
-            "snippet": norm[max(prev_end, up_m.start() - 36) : min(next_start, up_m.end() + 40)].strip(),
+            "snippet": norm[snippet_start:snippet_end].strip(),
         })
     return pairs
 
@@ -1342,7 +1741,7 @@ def _extract_upper_lower_pairs(text: str) -> list[dict[str, Any]]:
 _SPLIT_LOWER_HEAD_RE = re.compile(
     r"^(?P<lead>(?:[（(]?\s*小写\s*[:：]?\s*|写\s*[:：]?\s*|[:：]\s*)?"
     r"(?:[¥￥]\s*|RMB\s*|人民币\s*(?:小写\s*)?[（(]?\s*[￥¥]?\s*)?)"
-    r"(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?)\s*(?P<wan>万)?\s*(?P<yuan>元)?",
+    r"(?P<num>-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?)\s*(?P<wan>万)?\s*(?P<yuan>元)?",
     re.IGNORECASE,
 )
 
@@ -1395,11 +1794,16 @@ def _split_upper_pdf_lower_boundary(
     after_clause = re.split(r"[；;。\n，,、]", next_text[head.end() :].lstrip("，,、"), maxsplit=1)[0]
     clause_ctx = before_ctx + " " + after_clause[:45]
     merged_text = prev_text + next_text
+    lo_abs_start = len(prev_text) + head.start("num")
+    lo_abs_end = len(prev_text) + head.end("num")
+    basis = _tax_basis_for_span(merged_text, lo_abs_start, lo_abs_end)
+    if basis == "unspecified":
+        basis = _infer_tax_basis(clause_ctx)
     pair = {
         "upper_str": up_str,
         "upper_yuan": up_val,
         "lower_yuan": lo_val,
-        "tax_basis": _infer_tax_basis(clause_ctx),
+        "tax_basis": basis,
         "clause_ctx": clause_ctx,
         "snippet": _clean_snippet(
             prev_text[max(0, last_up.start() - 36) :] + next_text[: head.end() + 24]
@@ -1560,6 +1964,119 @@ def extract_pdf_section_page_map(
     }
 
 
+_PRICE_COL_EXCLUDE_RE = re.compile(r"最高|限价|控制价|预算|基准|单项|暂估")
+
+
+def _has_total_price_key(text: str) -> bool:
+    norm = _norm(text or "")
+    if not norm:
+        return False
+    if "愿意以人民币" in norm or "愿意人民币" in norm:
+        return True
+    for m in re.finditer(r"总报价|总价", norm):
+        window = norm[max(0, m.start() - 4) : m.end() + 4]
+        if re.search(r"单项|暂估|限价|预算", window):
+            continue
+        return True
+    return False
+
+
+def _row_total_label(row: list[str]) -> str | None:
+    cells = [str(c or "").strip() for c in row if str(c or "").strip()]
+    if not cells:
+        return None
+    joined = " ".join(cells)
+    short_cells = [c for c in cells if len(c) <= 24]
+    if any("小计" in c for c in short_cells) or "小计" in joined:
+        return "subtotal"
+    grand_keys = ("合计", "总计", "投标总价", "投标总报价", "响应总价", "响应总报价", "总报价", "报价总")
+    if any(any(k in c for k in grand_keys) for c in short_cells) or any(k in joined for k in grand_keys):
+        return "grand"
+    return None
+
+
+def _merged_range_for(tbl: DocTable, row_num: int, col_num: int) -> tuple[int, int, int, int] | None:
+    for rng in tbl.merged_ranges:
+        r, c, er, ec = rng
+        if r <= row_num <= er and c <= col_num <= ec:
+            return rng
+    return None
+
+
+def _is_merged_continuation(tbl: DocTable, row_num: int, col_num: int) -> bool:
+    rng = _merged_range_for(tbl, row_num, col_num)
+    if rng is None:
+        return False
+    return (row_num, col_num) != (rng[0], rng[1])
+
+
+def _iter_unique_row_cells(tbl: DocTable, row: list[str], r_i: int):
+    for c_i0, cell in enumerate(row):
+        if _is_merged_continuation(tbl, r_i, c_i0 + 1):
+            continue
+        yield c_i0, cell
+
+
+def _cell_text_for_col(tbl: DocTable, row: list[str], r_i: int, col_idx0: int) -> str:
+    if col_idx0 < 0 or col_idx0 >= len(row):
+        return ""
+    rng = _merged_range_for(tbl, r_i, col_idx0 + 1)
+    if rng is not None and rng[0] < r_i:
+        return ""
+    return row[col_idx0]
+
+
+def _is_tax_amount_label(text: str) -> bool:
+    norm = _norm(text or "").strip()
+    if not norm:
+        return False
+    if re.search(r"(?:不含|含)\s*增值税|价税合计", norm):
+        return False
+    return bool(re.search(r"(?:增值税|税额|税金|税率)(?:额|金额)?", norm))
+
+
+def _prefix_is_tax_amount(prefix: str) -> bool:
+    return _is_tax_amount_label(_norm(prefix or "")[-20:])
+
+
+def _looks_like_header_row(row: list[str], idx: int) -> bool:
+    cells = [str(c or "").strip() for c in row if str(c or "").strip()]
+    if not cells:
+        return False
+    joined = " ".join(cells)
+    numeric_cells = sum(1 for c in cells if _parse_cell_amount(c, Decimal(1)) is not None)
+    strong = any(k in joined for k in (
+        "序号", "项目名称", "工程名称", "货物名称", "服务名称", "规格型号", "计量单位",
+        "数量", "单价", "合价", "小计", "合计", "备注", "税率",
+    ))
+    if strong and numeric_cells <= 1:
+        return True
+    if numeric_cells == 0 and any(
+        re.fullmatch(r"[（(]?\s*(?:单位\s*[:：]?\s*)?(?:人民币)?\s*(?:亿元|万元|元)\s*[）)]?", c.strip())
+        for c in cells
+    ):
+        return True
+    if numeric_cells == 0 and idx == 0 and any(k in joined for k in ("报价表", "一览表", "明细表", "汇总表", "费用表", "报价单")):
+        return True
+    return False
+
+
+def _row_is_data_like(row: list[str]) -> bool:
+    cells = [str(c or "").strip() for c in row if str(c or "").strip()]
+    if not cells:
+        return False
+    numeric_cells = sum(1 for c in cells if _parse_cell_amount(c, Decimal(1)) is not None)
+    return numeric_cells >= 1
+
+
+def _infer_declared_unit(text: str) -> Decimal | None:
+    norm = _norm(text or "")
+    m = re.search(r"(?:单位|金额单位|币种)\s*[:：]?\s*(?:人民币)?\s*[（(]?\s*(亿元|万元|元)\s*[）)]?", norm)
+    if not m:
+        return None
+    return {"亿元": Decimal(100_000_000), "万元": Decimal(10_000), "元": Decimal(1)}[m.group(1)]
+
+
 def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
     findings: list[dict] = []
     totals_found: list[dict] = []
@@ -1571,22 +2088,82 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
     tax_deltas: list[tuple[Decimal, str]] = []
     tax_quote = ctx.price_terms.get("separate_tax_amount_quote")
     explicit_amounts: set[Decimal] = set()
+    negative_locations: set[str] = set()
+    zero_locations: set[str] = set()
 
     def collect_amounts(text: str) -> None:
         # Compare only local currency figures. A numerical hit does not prove
         # the label or location complies with the prescribed form.
-        for pattern in (_LOWER_MONEY_RE, _BARE_MONEY_RE):
-            for match in pattern.finditer(_norm(text)):
-                val = _extract_money_yuan(match.group())
-                if val is not None:
-                    explicit_amounts.add(val)
-        for upper in _CN_UPPER_MONEY_RE.finditer(_norm(text)):
-            val = cn_upper_to_decimal(upper.group(1))
-            if val is not None:
-                explicit_amounts.add(val)
+        for val in _extract_all_money_yuan(text):
+            explicit_amounts.add(val)
 
-    total_price_keys = ("总报价", "投标总报价", "响应总报价", "愿意以人民币", "愿意人民币")
+    total_price_keys = ("总报价", "投标总报价", "响应总报价", "投标总价", "响应总价", "总价", "愿意以人民币", "愿意人民币")
     non_total_item_keys = ("安全生产费", "安全文明施工费", "安全费", "暂列金额", "暂估价")
+
+    def _report_negative(location: str, val: Decimal, snippet: str) -> None:
+        if location in negative_locations:
+            return
+        negative_locations.add(location)
+        findings.append(_finding(
+            "pricing_and_arithmetic", "pricing", "blocker",
+            "检测到异常负数报价，请立即核对",
+            location,
+            f"检测到投标总报价为负数（{val:,.2f} 元），可能为漏填负号、公式或复制错误，不能作为有效正报价参与限价判断。",
+            snippet,
+            "立即核对投标函、开标一览表及报价汇总表，修正为真实有效的非负报价。",
+        ))
+
+    def _report_zero(location: str, snippet: str) -> None:
+        if location in zero_locations:
+            return
+        zero_locations.add(location)
+        findings.append(_finding(
+            "pricing_and_arithmetic", "pricing", "warning",
+            "检测到零元总报价，请核对是否漏填或符合招标要求",
+            location,
+            "检测到显式 0.00 元总报价，请核对是否漏填占位或符合招标文件允许的零报价情形，未将其作为正常有效正报价判通过。",
+            snippet,
+            "核对报价表据实填写，或确认招标文件是否允许零报价并留存依据。",
+        ))
+
+    def _register_total(source: str, location: str, yuan: Decimal, basis: str, snippet: str) -> bool:
+        basis = basis or "unspecified"
+        if any(
+            t.get("location") == location and (t.get("tax_basis") or "unspecified") == basis
+            for t in totals_found
+        ):
+            return False
+        totals_found.append({
+            "source": source,
+            "location": location,
+            "yuan": yuan,
+            "tax_basis": basis,
+            "snippet": snippet,
+        })
+        return True
+
+    def _handle_total_candidate(
+        val: Decimal | None,
+        basis: str,
+        location: str,
+        snippet: str,
+        source: str,
+        table_lists: tuple[list[tuple[Decimal, str]], list[tuple[Decimal, str]]] | None = None,
+    ) -> None:
+        if val is None:
+            return
+        if val < 0:
+            _report_negative(location, val, snippet)
+            return
+        if val == 0:
+            _report_zero(location, snippet)
+            return
+        basis = basis or "unspecified"
+        if _register_total(source, location, val, basis, snippet) and table_lists is not None:
+            if basis == "excl":
+                table_lists[0].append((val, location))
+            elif basis == "incl":
+                table_lists[1].append((val, location))
 
     def _classify_price_zone(chapter: str, text: str) -> str | None:
         blob = f"{chapter} {text}"
@@ -1596,14 +2173,16 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
             return "投标函"
         if "响应函" in chapter and "附录" not in chapter:
             return "响应函"
-        if "愿意以人民币" in text and "投标总报价" in text:
+        if "愿意以人民币" in text and _has_total_price_key(text):
             return "投标函"
-        if any(k in text for k in ("愿意以人民币", "愿意人民币")) and any(
-            k in text for k in ("总报价", "投标总报价", "响应总报价")
-        ):
+        if any(k in text for k in ("愿意以人民币", "愿意人民币")) and _has_total_price_key(text):
             return "响应函"
-        if any(k in chapter for k in ("报价", "费用清单", "服务费用")):
+        if any(k in chapter for k in ("报价", "费用清单", "服务费用")) or _has_total_price_key(chapter):
             return "报价汇总表"
+        if chapter in {"封面/前置", "封面/前言", ""} and any(
+            k in text for k in ("投标总报价", "响应总报价", "投标总价", "响应总价")
+        ) and not any(k in text for k in ("最高投标限价", "最高限价", "类似项目", "合同业绩")):
+            return "投标函"
         return None
 
     # 1) Scan paragraphs for uppercase <-> lowercase pairing and bid letter total
@@ -1612,7 +2191,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
     trim_heads: dict[int, str] = {}
     _SPLIT_PAIRED_LOWER_RE = re.compile(
         r"^[元圆)）\s]*[（(]?\s*(?P<lead>(?:小写\s*[:：]?\s*)?(?:[¥￥]\s*|RMB\s*|人民币\s*)?)"
-        r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?\s*(?P<unit>万元|万|元)?\s*[)）]?",
+        r"(?:-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?)\s*(?P<unit>万元|万|元)?\s*[)）]?",
         re.IGNORECASE,
     )
     for idx in range(len(paragraphs) - 1):
@@ -1650,6 +2229,9 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
         if lower_boundary is not None:
             lower_boundaries[idx] = lower_boundary
             lower_head_trims[idx + 1] = lower_boundary[2]
+
+    _LOCAL_CLAUSE_SPLIT = re.compile(r"[；;。\n，,]")
+    _EXCLUDED_AMOUNT_PREFIX_RE = re.compile(r"(?:最高(?:投标)?限价|控制价|拦标价|预算(?:金额)?|暂列金额|暂估价)\s*(?:为|是|[:：])?\s*$")
 
     for p_pos, p in enumerate(paragraphs):
         p_text = p.text
@@ -1693,13 +2275,16 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                 after_rest = merged_text[len(prev_norm) + len(head):]
                 after_clause = re.split(r"[；;。\n]", after_rest, maxsplit=1)[0]
                 lower_match = _LOWER_MONEY_RE.search(after_clause) or _BARE_MONEY_RE.search(after_clause)
-                if lower_match:
-                    suffix = re.split(r"[，,；;。\n]", after_clause[lower_match.end():], maxsplit=1)[0]
-                    after_ctx = (after_clause[:lower_match.end()] + suffix)[:30]
-                else:
-                    after_ctx = after_clause[:25]
                 pair = dict(pair)
-                pair["tax_basis"] = _infer_tax_basis(before_ctx[-45:] + " " + after_ctx[:25])
+                if lower_match:
+                    abs_start = len(prev_norm) + len(head) + lower_match.start()
+                    abs_end = len(prev_norm) + len(head) + lower_match.end()
+                    basis = _tax_basis_for_span(merged_text, abs_start, abs_end)
+                    if basis == "unspecified":
+                        basis = _infer_tax_basis(before_ctx[-45:] + " " + after_clause[:25])
+                    pair["tax_basis"] = basis
+                else:
+                    pair["tax_basis"] = _infer_tax_basis(before_ctx[-45:] + " " + after_clause[:25])
                 boundary_ctx = any(k in merged_text for k in ("报价", "总价", "人民币", "合计", "￥", "¥"))
                 pair_items.append((pair, boundary_ctx, merged_text))
         lower_boundary = lower_boundaries.get(p_pos)
@@ -1727,62 +2312,245 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                         "立即核对并统一大写与小写金额（评标通常以大写为准，差错可能引发否决或大幅算术修正）。",
                     ))
             pair_zone = _classify_price_zone(p.chapter, pair_text) or zone
-            if pair_zone in {"投标函", "响应函"} and any(k in pair_text for k in total_price_keys):
+            if pair_zone in {"投标函", "响应函"} and _has_total_price_key(pair_text):
                 if not any(k in pair.get("clause_ctx", "") for k in non_total_item_keys):
-                    val = lo_val or up_val
-                    if val is not None and val > Decimal(0):
-                        totals_found.append({
-                            "source": pair_zone,
-                            "location": _para_loc(p),
-                            "yuan": val,
-                            "tax_basis": pair["tax_basis"],
-                            "snippet": pair["snippet"] or _clean_snippet(p_text),
-                        })
-        if zone in {"投标函", "响应函"} and not _CN_UPPER_MONEY_RE.search(p_text) and any(k in p_text for k in total_price_keys):
-            for clause in re.split(r"[；;。\n]", p_text):
-                if not any(k in clause for k in total_price_keys):
-                    continue
-                if any(k in clause for k in non_total_item_keys):
-                    continue
-                lo_val = _extract_money_yuan(clause)
-                if lo_val is not None and lo_val > Decimal(0):
-                    totals_found.append({
-                        "source": zone,
-                        "location": _para_loc(p),
-                        "yuan": lo_val,
-                        "tax_basis": _infer_tax_basis(clause),
-                        "snippet": _clean_snippet(clause),
+                    val = lo_val if lo_val is not None else up_val
+                    _handle_total_candidate(
+                        val, pair["tax_basis"], _para_loc(p),
+                        pair["snippet"] or _clean_snippet(p_text), pair_zone,
+                    )
+
+        # General per-amount total extraction (supports parallel incl/excl amounts in one paragraph).
+        p_norm = _norm(p_text)
+        if zone in {"投标函", "响应函", "开标一览表", "报价汇总表"} and _has_total_price_key(p_text):
+            spans = _find_money_spans(p_norm)
+            if not spans and _tax_tokens(p_norm):
+                for m_num in re.finditer(r"(?<![\d.,])(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?)", p_norm):
+                    tail_num = p_norm[m_num.end() : m_num.end() + 2]
+                    if tail_num.startswith(("年", "月", "日", "号", "%", "％")):
+                        continue
+                    val_num = _parse_decimal(m_num.group(1))
+                    if val_num is None:
+                        continue
+                    spans.append({
+                        "start": m_num.start(),
+                        "end": m_num.end(),
+                        "value": val_num.quantize(Decimal("0.01")),
                     })
-                    break
+            para_candidates: list[tuple[dict[str, Any], str, str]] = []
+            for sp in spans:
+                cl_start = max([p_norm.rfind(ch, 0, sp["start"]) for ch in "；;。\n，,"]) + 1
+                rights = [p_norm.find(ch, sp["end"]) for ch in "；;。\n，,"]
+                rights = [r for r in rights if r != -1]
+                cl_end = min(rights) if rights else len(p_norm)
+                local_clause = p_norm[cl_start:cl_end]
+                if any(k in local_clause for k in non_total_item_keys):
+                    continue
+                prefix_txt = p_norm[max(0, sp["start"] - 24) : sp["start"]]
+                if _EXCLUDED_AMOUNT_PREFIX_RE.search(prefix_txt) or _prefix_is_tax_amount(prefix_txt):
+                    continue
+                basis = _tax_basis_for_span(p_norm, sp["start"], sp["end"])
+                para_candidates.append((sp, basis, local_clause))
+            if len(para_candidates) == 1:
+                sp, basis, local_clause = para_candidates[0]
+                if basis == "unspecified":
+                    basis = _infer_tax_basis(local_clause or p_text)
+                _handle_total_candidate(
+                    sp["value"], basis, _para_loc(p),
+                    _clean_snippet(p_text[max(0, sp["start"] - 20) : sp["end"] + 30]) or _clean_snippet(p_text),
+                    zone,
+                )
+            elif len(para_candidates) > 1:
+                explicit = [c for c in para_candidates if c[1] != "unspecified"]
+                if explicit:
+                    for sp, basis, _local in explicit:
+                        _handle_total_candidate(
+                            sp["value"], basis, _para_loc(p),
+                            _clean_snippet(p_text[max(0, sp["start"] - 20) : sp["end"] + 30]),
+                            zone,
+                        )
+                else:
+                    sp, _basis, local_clause = para_candidates[0]
+                    _handle_total_candidate(
+                        sp["value"], _infer_tax_basis(local_clause or p_text), _para_loc(p),
+                        _clean_snippet(p_text[max(0, sp["start"] - 20) : sp["end"] + 30]),
+                        zone,
+                    )
 
     # 2) Scan tables for 开标一览表 / 报价汇总表 totals, VAT arithmetic, AND itemized arithmetic
     for tbl in ctx.view.tables:
-        table_header_joined = " ".join(tbl.rows[0]) if tbl.rows else ""
-        zone = _classify_price_zone(tbl.chapter, table_header_joined)
+        if not tbl.rows:
+            continue
+        max_hdr_rows = min(3, len(tbl.rows))
+        header_end = 1
+        for _hi, _hrow in enumerate(tbl.rows[:max_hdr_rows]):
+            if _looks_like_header_row(_hrow, _hi):
+                header_end = max(header_end, _hi + 1)
+            elif _hi > 0 and _row_is_data_like(_hrow):
+                break
+        header_end = max(1, min(header_end, len(tbl.rows) or 1))
+        max_cols = max((len(r) for r in tbl.rows), default=0)
+        col_headers: list[str] = []
+        for c in range(max_cols):
+            parts: list[str] = []
+            for r in range(header_end):
+                if c < len(tbl.rows[r]):
+                    txt = tbl.rows[r][c].strip()
+                    if txt and (not parts or parts[-1] != txt):
+                        parts.append(txt)
+            col_headers.append(" ".join(parts))
+        table_header_joined = " ".join(h for h in col_headers if h)
+        zone = _classify_price_zone(tbl.chapter, f"{table_header_joined} {tbl.preceding_text}")
+        table_unit = _infer_declared_unit(tbl.preceding_text)
+        if table_unit is None:
+            for r in range(max_hdr_rows):
+                table_unit = _infer_declared_unit(" ".join(tbl.rows[r]))
+                if table_unit is not None:
+                    break
+        if table_unit is None:
+            table_unit = Decimal(1)
+
+        def _col_unit_mult(c_idx0: int) -> Decimal:
+            hdr = col_headers[c_idx0] if 0 <= c_idx0 < len(col_headers) else ""
+            units = re.findall(r"亿元|万元|元|圆", hdr)
+            if units:
+                token = units[-1]
+                if token == "亿元":
+                    return Decimal(100_000_000)
+                if token == "万元":
+                    return Decimal(10_000)
+                return Decimal(1)
+            return table_unit
+
+        def _col_excluded(c_idx0: int) -> bool:
+            hdr = col_headers[c_idx0] if 0 <= c_idx0 < len(col_headers) else ""
+            return bool(_PRICE_COL_EXCLUDE_RE.search(hdr))
+
+        seq_col = next((i for i, h in enumerate(col_headers) if "序号" in h or h.strip() == "序"), None)
+        qty_col = next((i for i, h in enumerate(col_headers) if "数量" in h or "工程量" in h), None)
+        unit_col = next(
+            (i for i, h in enumerate(col_headers) if "单价" in h and not _col_excluded(i)),
+            None,
+        )
+        sub_col = next(
+            (i for i, h in enumerate(col_headers)
+             if any(k in h for k in ("合价", "小计", "总价", "金额")) and "单价" not in h and not _col_excluded(i)),
+            None,
+        )
+        if sub_col is None and zone in {"开标一览表", "报价汇总表"}:
+            sub_col = next(
+                (i for i, h in enumerate(col_headers)
+                 if any(k in h for k in ("报价", "费用")) and "单价" not in h and "备注" not in h and not _col_excluded(i)),
+                None,
+            )
+        itemized_candidate = (
+            qty_col is not None and unit_col is not None and sub_col is not None
+            and len({qty_col, unit_col, sub_col}) == 3
+        )
         table_excl_totals: list[tuple[Decimal, str]] = []
         table_incl_totals: list[tuple[Decimal, str]] = []
         table_tax_rates: list[Decimal] = []
+        table_lists = (table_excl_totals, table_incl_totals)
+        header_basis_parts: list[str] = []
+        for r in range(header_end):
+            cells_hr = [c.strip() for c in tbl.rows[r] if c.strip()]
+            joined_hr = " ".join(cells_hr)
+            if not joined_hr:
+                continue
+            if len(cells_hr) > 1 and len(set(cells_hr)) == 1 and len(cells_hr[0]) > 4:
+                continue
+            if re.fullmatch(r"[（(]?\s*(?:单位\s*[:：]?\s*)?(?:人民币)?\s*(?:亿元|万元|元)\s*[）)]?", joined_hr):
+                continue
+            header_basis_parts.append(joined_hr)
+        header_has_tax_or_total = any(
+            bool(_tax_tokens(_norm(part))) or _has_total_price_key(part)
+            or any(k in part for k in ("含税总价", "不含税总价", "报价合计", "合价合计", "合计总价"))
+            for part in header_basis_parts
+        )
+        has_total_row_early = any(
+            _row_total_label(r) is not None or _has_total_price_key(" ".join(r))
+            for r in tbl.rows[header_end:]
+        )
+        lump_sum_candidate = (
+            not itemized_candidate
+            and zone in {"开标一览表", "报价汇总表"}
+            and sub_col is not None
+            and has_total_row_early
+        )
+        summary_table = (
+            zone in {"开标一览表", "报价汇总表"}
+            and not itemized_candidate
+            and not lump_sum_candidate
+            and not has_total_row_early
+        )
 
         # 2a) Check ALL uppercase vs lowercase pairs inside every table row, plus tax rate & summary totals
         for r_i, row in enumerate(tbl.rows, 1):
             row_joined = " ".join(row)
             if tax_quote and zone:
                 collect_amounts(row_joined)
-                is_wan_unit = "万元" in table_header_joined or "万元" in row_joined
-                for cell in row:
-                    value = _parse_decimal(cell)
-                    if value is not None and value.is_finite():
-                        explicit_amounts.add(value)
-                        if is_wan_unit and value > 0:
-                            explicit_amounts.add((value * Decimal(10_000)).quantize(Decimal("0.01")))
+                for c_i0, cell in _iter_unique_row_cells(tbl, row, r_i):
+                    for val_yuan, _b, _span in _extract_cell_amount_candidates(cell, _col_unit_mult(c_i0)):
+                        if val_yuan.is_finite():
+                            explicit_amounts.add(val_yuan)
             for m_tr in _TAX_RATE_RE.finditer(_norm(row_joined)):
                 tr_val = _parse_decimal(m_tr.group(1))
                 if tr_val is not None and Decimal("0") < tr_val <= Decimal("20"):
                     table_tax_rates.append(tr_val)
 
             row_has_money_kw = any(k in row_joined for k in ("总价", "总报价", "合计", "人民币", "￥", "¥", "报价"))
-            pairs = _extract_upper_lower_pairs(row_joined)
-            for pair in pairs:
+            label_kind = _row_total_label(row)
+            row_has_total_keyword = (
+                label_kind is not None
+                or _has_total_price_key(row_joined)
+                or any(k in row_joined for k in ("不含税总价", "含税总价", "报价合计", "合价合计", "合计总价"))
+            )
+            row_is_total = (label_kind != "subtotal") and (
+                row_has_total_keyword or (
+                    summary_table and r_i > header_end and (header_has_tax_or_total or bool(_tax_tokens(_norm(row_joined))))
+                )
+            )
+            src_label = tbl.chapter or zone
+
+            # Extract uppercase/lowercase pairs per cell, with safe adjacent-cell pairing when same basis.
+            unique_cells = list(_iter_unique_row_cells(tbl, row, r_i))
+            cell_pairs: list[tuple[int, dict[str, Any]]] = []
+            for u_idx, (c_i0, cell) in enumerate(unique_cells):
+                pairs_in_cell = _extract_upper_lower_pairs(cell)
+                for pair in pairs_in_cell:
+                    if pair["tax_basis"] == "unspecified":
+                        hb = _infer_tax_basis(col_headers[c_i0]) if c_i0 < len(col_headers) else "unspecified"
+                        if hb == "unspecified":
+                            hb = _infer_tax_basis(cell)
+                        pair["tax_basis"] = hb
+                    if pair["lower_yuan"] is None and len(pairs_in_cell) == 1:
+                        for step in (1, 2):
+                            if u_idx + step >= len(unique_cells):
+                                break
+                            next_c0, next_cell = unique_cells[u_idx + step]
+                            next_norm = _norm(next_cell).strip()
+                            if step == 1 and re.fullmatch(
+                                r"(?:人民币)?小写(?:[（(][^）)]{0,8}[）)])?[:：]?", next_norm
+                            ):
+                                continue
+                            if _CN_UPPER_MONEY_RE.search(next_norm):
+                                break
+                            next_basis = _infer_tax_basis(next_norm)
+                            if next_basis == "unspecified" and next_c0 < len(col_headers):
+                                next_basis = _infer_tax_basis(col_headers[next_c0])
+                            if (
+                                pair["tax_basis"] in {"incl", "excl"}
+                                and next_basis in {"incl", "excl"}
+                                and next_basis != pair["tax_basis"]
+                            ):
+                                break
+                            next_cands = _extract_cell_amount_candidates(next_cell, _col_unit_mult(next_c0))
+                            if len(next_cands) == 1:
+                                pair["lower_yuan"] = next_cands[0][0]
+                                pair["snippet"] = _clean_snippet(f"{cell} | {next_cell}")
+                            break
+                    cell_pairs.append((c_i0, pair))
+            for c_i0, pair in cell_pairs:
                 up_val = pair["upper_yuan"]
                 lo_val = pair["lower_yuan"] if row_has_money_kw else None
                 if lo_val is not None:
@@ -1797,52 +2565,112 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                             pair["snippet"] or row_joined,
                             "统一表格该行的大小写金额。",
                         ))
-                if zone in {"开标一览表", "报价汇总表"} and any(k in row_joined for k in ("投标总价", "投标总报价", "总报价", "不含税总价", "含税总价", "报价合计", "合价合计")):
-                    cand = lo_val or up_val
-                    if cand is not None and cand > Decimal(0):
-                        basis = pair["tax_basis"]
+                if zone in {"开标一览表", "报价汇总表"} and row_is_total and not _col_excluded(c_i0):
+                    cand = lo_val if lo_val is not None else up_val
+                    if cand is not None:
                         loc = _table_loc(tbl, r_i)
-                        if basis == "excl":
-                            table_excl_totals.append((cand, loc))
-                        elif basis == "incl":
-                            table_incl_totals.append((cand, loc))
-                        src_label = tbl.chapter or zone
-                        if not any(t["source"] == src_label and t.get("tax_basis") == basis for t in totals_found):
-                            totals_found.append({
-                                "source": src_label,
-                                "location": loc,
-                                "yuan": cand,
-                                "tax_basis": basis,
-                                "snippet": pair["snippet"] or _clean_snippet(row_joined),
-                            })
+                        _handle_total_candidate(
+                            cand, pair["tax_basis"], loc,
+                            pair["snippet"] or _clean_snippet(row_joined), src_label, table_lists,
+                        )
 
-            if not pairs and zone in {"开标一览表", "报价汇总表"} and any(k in row_joined for k in ("投标总价", "投标总报价", "总报价", "不含税总价", "含税总价", "报价合计", "合价合计", "合计总价")):
-                lo_val = _extract_money_yuan(row_joined)
-                cand = lo_val
-                hdr_str = " ".join(tbl.rows[0]) if tbl.rows else ""
-                if cand is None:
-                    is_wan = "万元" in hdr_str or "万元" in row_joined
-                    for cell in reversed(row):
-                        num = _parse_decimal(cell)
-                        if num is not None and num > Decimal(0):
-                            cand = (num * Decimal(10_000) if is_wan else num).quantize(Decimal("0.01"))
-                            break
-                if cand is not None and cand > Decimal(0):
-                    basis = _infer_tax_basis(row_joined + " " + hdr_str)
-                    loc = _table_loc(tbl, r_i)
-                    if basis == "excl":
-                        table_excl_totals.append((cand, loc))
-                    elif basis == "incl":
-                        table_incl_totals.append((cand, loc))
-                    src_label = tbl.chapter or zone
-                    if not any(t["source"] == src_label and t.get("tax_basis") == basis for t in totals_found):
-                        totals_found.append({
-                            "source": src_label,
-                            "location": loc,
-                            "yuan": cand,
-                            "tax_basis": basis,
-                            "snippet": _clean_snippet(row_joined),
-                        })
+            # Per-cell outcome extraction: handles parallel incl/excl totals and column-unit tables.
+            if zone in {"开标一览表", "报价汇总表"} and row_is_total:
+                loc = _table_loc(tbl, r_i)
+                row_amounts: list[tuple[int, Decimal, str]] = []
+
+                def _neighbor_basis(c_i0: int) -> str:
+                    best = "unspecified"
+                    best_dist = 999
+                    for j, other in enumerate(row):
+                        if j == c_i0 or _is_merged_continuation(tbl, r_i, j + 1):
+                            continue
+                        if _is_tax_amount_label(other):
+                            continue
+                        ob = _infer_tax_basis(other)
+                        if ob == "unspecified":
+                            continue
+                        dist = abs(j - c_i0)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best = ob
+                    return best
+
+                for c_i0, cell in _iter_unique_row_cells(tbl, row, r_i):
+                    if _col_excluded(c_i0):
+                        continue
+                    cell_cands = _extract_cell_amount_candidates(cell, _col_unit_mult(c_i0))
+                    if not cell_cands:
+                        continue
+                    cell_norm = _norm(cell)
+                    label_txt = ""
+                    if (
+                        c_i0 - 1 >= 0 and str(row[c_i0 - 1]).strip()
+                        and _parse_cell_amount(row[c_i0 - 1], Decimal(1)) is None
+                    ):
+                        label_txt = str(row[c_i0 - 1])
+                    elif (
+                        c_i0 + 1 < len(row) and str(row[c_i0 + 1]).strip()
+                        and _parse_cell_amount(row[c_i0 + 1], Decimal(1)) is None
+                    ):
+                        label_txt = str(row[c_i0 + 1])
+                    if label_txt:
+                        if _is_tax_amount_label(label_txt):
+                            continue
+                        if any(k in label_txt for k in non_total_item_keys):
+                            continue
+                        if re.search(r"最高|限价|控制价|预算|基准|单项|暂估", label_txt) and not re.search(
+                            r"最高|限价|控制价|预算|基准", cell_norm
+                        ):
+                            continue
+                    for val_yuan, local_basis, span in cell_cands:
+                        prefix_txt = cell_norm[max(0, span[0] - 20) : span[0]]
+                        if _prefix_is_tax_amount(prefix_txt):
+                            continue
+                        basis = local_basis
+                        if basis == "unspecified" and c_i0 < len(col_headers):
+                            basis = _infer_tax_basis(col_headers[c_i0])
+                        if basis == "unspecified":
+                            basis = _neighbor_basis(c_i0)
+                        if basis == "unspecified" and label_txt:
+                            basis = _infer_tax_basis(label_txt)
+                        if basis == "unspecified":
+                            cell_kinds = {kind for _, _, kind, _ in _tax_tokens(cell_norm)}
+                            if len(cell_kinds) == 1:
+                                basis = next(iter(cell_kinds))
+                        if basis == "unspecified":
+                            row_kinds = {kind for _, _, kind, _ in _tax_tokens(_norm(row_joined))}
+                            if len(row_kinds) == 1:
+                                basis = next(iter(row_kinds))
+                        row_amounts.append((c_i0, val_yuan, basis))
+
+                for _c_i0, val_yuan, basis in row_amounts:
+                    if val_yuan <= 0:
+                        _handle_total_candidate(val_yuan, basis, loc, _clean_snippet(row_joined), src_label)
+                if len(row_amounts) == 1:
+                    c_i0, val_yuan, basis = row_amounts[0]
+                    if val_yuan > 0:
+                        _handle_total_candidate(
+                            val_yuan, basis, loc,
+                            _clean_snippet(row_joined), src_label, table_lists,
+                        )
+                elif len(row_amounts) > 1:
+                    positive = [a for a in row_amounts if a[1] > 0]
+                    explicit = [a for a in positive if a[2] != "unspecified"]
+                    chosen = explicit
+                    if not chosen:
+                        preferred = [
+                            a for a in positive
+                            if a[0] < len(col_headers) and (
+                                _has_total_price_key(col_headers[a[0]])
+                                or any(k in col_headers[a[0]] for k in ("总价", "总报价", "合计", "金额"))
+                            )
+                        ]
+                        chosen = preferred or positive[:1]
+                    for _c_i0, val_yuan, basis in chosen:
+                        _handle_total_candidate(
+                            val_yuan, basis, loc, _clean_snippet(row_joined), src_label, table_lists,
+                        )
 
         # 2b) VAT rate cross-check when same pricing summary table contains both excl-tax and incl-tax totals + tax rate
         if table_excl_totals and table_incl_totals and table_tax_rates:
@@ -1868,20 +2696,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
         # Mode A (full BOQ): 数量 * 单价 == 合价 & SUM(合价) == 小计/合计
         # Mode B (lump-sum service breakdown in pricing zone): SUM(报价/金额列) == 合计/合计总价
         if len(tbl.rows) >= 3:
-            header = tbl.rows[0]
-            seq_col = next((i for i, h in enumerate(header) if "序号" in h or h.strip() == "序"), None)
-            qty_col = next((i for i, h in enumerate(header) if "数量" in h or "工程量" in h), None)
-            unit_col = next((i for i, h in enumerate(header) if "单价" in h), None)
-            sub_col = next(
-                (i for i, h in enumerate(header) if any(k in h for k in ("合价", "小计", "总价", "金额")) and "单价" not in h),
-                None,
-            )
-            if sub_col is None and zone in {"开标一览表", "报价汇总表"}:
-                sub_col = next(
-                    (i for i, h in enumerate(header) if any(k in h for k in ("报价", "费用")) and "单价" not in h and "备注" not in h),
-                    None,
-                )
-
+            header = col_headers
             full_boq_mode = (
                 qty_col is not None
                 and unit_col is not None
@@ -1889,8 +2704,8 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                 and len({qty_col, unit_col, sub_col}) == 3
             )
             has_total_row = any(
-                any(k in " ".join(r) for k in ("合计", "总计", "投标总价", "报价总"))
-                for r in tbl.rows[1:]
+                _row_total_label(r) is not None or _has_total_price_key(" ".join(r))
+                for r in tbl.rows[header_end:]
             )
             lump_sum_mode = (
                 not full_boq_mode
@@ -1902,49 +2717,76 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
             if full_boq_mode or lump_sum_mode:
                 assert sub_col is not None
                 col_hdr = header[sub_col] if sub_col < len(header) else ""
-                is_wan_col = "万元" in col_hdr
-                unit_mult = Decimal(10_000) if is_wan_col else Decimal(1)
-                tol_yuan = Decimal("1.00") if is_wan_col else Decimal("0.05")
+                sub_col_mult = _col_unit_mult(sub_col)
+                unit_col_mult = _col_unit_mult(unit_col) if (full_boq_mode and unit_col is not None) else Decimal(1)
                 all_items: list[tuple[int, Decimal]] = []
                 section_items: list[tuple[int, Decimal]] = []
                 seen_seqs: list[str] = []
                 has_hierarchical_seq = False
                 checked_any = False
 
-                for r_i, row in enumerate(tbl.rows[1:], 2):
+                for r_i, row in enumerate(tbl.rows[header_end:], header_end + 1):
                     if sub_col >= len(row):
                         continue
-                    if full_boq_mode and max(qty_col, unit_col, sub_col) >= len(row):  # type: ignore[type-var]
-                        continue
                     joined = " ".join(row)
-                    q = _parse_decimal(row[qty_col]) if (full_boq_mode and qty_col is not None) else None
-                    u = _parse_decimal(row[unit_col]) if (full_boq_mode and unit_col is not None) else None
-                    s = _parse_decimal(row[sub_col])
-
-                    is_subtotal = "小计" in joined and q is None
-                    is_grand_total = any(k in joined for k in ("合计", "总计", "投标总价", "报价总")) and not is_subtotal and q is None
+                    q_txt = _cell_text_for_col(tbl, row, r_i, qty_col) if (full_boq_mode and qty_col is not None) else ""
+                    u_txt = _cell_text_for_col(tbl, row, r_i, unit_col) if (full_boq_mode and unit_col is not None) else ""
+                    s_txt = _cell_text_for_col(tbl, row, r_i, sub_col)
+                    q = _parse_decimal(q_txt) if q_txt else None
+                    u_parsed = _parse_cell_amount(u_txt, unit_col_mult) if u_txt else None
+                    s_parsed = _parse_cell_amount(s_txt, sub_col_mult) if s_txt else None
+                    u_raw, u_mult = (u_parsed if u_parsed is not None else (None, unit_col_mult))
+                    s_raw, s_mult = (s_parsed if s_parsed is not None else (None, sub_col_mult))
+                    if s_parsed is None and s_txt:
+                        s_fallback = _extract_money_yuan(s_txt)
+                        if s_fallback is not None:
+                            s_raw, s_mult = s_fallback, Decimal(1)
+                    label_kind = _row_total_label(row)
+                    is_subtotal = label_kind == "subtotal"
+                    is_grand_total = label_kind == "grand" and not is_subtotal
 
                     if is_subtotal or is_grand_total:
-                        tot_raw = s
-                        tot_yuan = (
-                            (tot_raw * unit_mult).quantize(Decimal("0.01"))
-                            if tot_raw is not None
-                            else _extract_money_yuan(row[sub_col])
-                        )
+                        tot_yuan: Decimal | None = None
+                        tot_mult = s_mult if s_mult else sub_col_mult
+                        if s_raw is not None:
+                            tot_yuan = (s_raw * tot_mult).quantize(Decimal("0.01"))
+                        elif s_txt:
+                            tot_yuan = _extract_money_yuan(s_txt)
+                            tot_mult = Decimal(1)
                         active_items = section_items if (is_subtotal and section_items) else all_items
                         if tot_yuan is not None and active_items:
                             checked_any = True
-                            calc_sum_yuan = sum((v * unit_mult for _, v in active_items), Decimal(0)).quantize(Decimal("0.01"))
+                            calc_sum_yuan = sum((v for _, v in active_items), Decimal(0)).quantize(Decimal("0.01"))
+                            tol_yuan = Decimal("1.00") if tot_mult >= Decimal(10_000) else Decimal("0.05")
                             if abs(calc_sum_yuan - tot_yuan) > tol_yuan:
                                 first_seq_int = int(seen_seqs[0]) if (seen_seqs and seen_seqs[0].isdigit()) else None
                                 likely_cross_page = first_seq_int is not None and first_seq_int > 1
                                 is_ambiguous = has_hierarchical_seq or likely_cross_page
                                 severity = "warning" if is_ambiguous else "blocker"
-                                unit_label = "万元" if is_wan_col else "元"
-                                calc_disp = (calc_sum_yuan / unit_mult).quantize(Decimal("0.0001") if is_wan_col else Decimal("0.01"))
-                                tot_disp = (tot_yuan / unit_mult).quantize(Decimal("0.0001") if is_wan_col else Decimal("0.01"))
+                                unit_label = (
+                                    "亿元" if tot_mult >= Decimal(100_000_000)
+                                    else ("万元" if tot_mult >= Decimal(10_000) else "元")
+                                )
+                                if unit_label == "万元":
+                                    calc_disp = (calc_sum_yuan / tot_mult).quantize(Decimal("0.0001"))
+                                    tot_disp = (tot_yuan / tot_mult).quantize(Decimal("0.0001"))
+                                elif unit_label == "亿元":
+                                    calc_disp = (calc_sum_yuan / tot_mult).quantize(Decimal("0.000001"))
+                                    tot_disp = (tot_yuan / tot_mult).quantize(Decimal("0.000001"))
+                                else:
+                                    calc_disp = (calc_sum_yuan / tot_mult).quantize(Decimal("0.01"))
+                                    tot_disp = (tot_yuan / tot_mult).quantize(Decimal("0.01"))
+
+                                def _fmt_item_val(val_yuan_item: Decimal) -> str:
+                                    d = val_yuan_item / tot_mult
+                                    if unit_label == "万元":
+                                        return f"{d:,.4f}"
+                                    if unit_label == "亿元":
+                                        return f"{d:,.6f}"
+                                    return f"{d:,.2f}"
+
                                 formula_parts = [
-                                    f"第{rn}行 {val:,.4f}" if is_wan_col else f"第{rn}行 {val:,.2f}"
+                                    f"第{rn}行 {_fmt_item_val(val)}"
                                     for rn, val in active_items[:12]
                                 ]
                                 if len(active_items) > 12:
@@ -1965,46 +2807,52 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                                     joined,
                                     "核对原表是否含跨页明细、多级子项或税金行，防止评标算术修正风险。",
                                 ))
-                        if is_grand_total and tot_yuan is not None and tot_yuan > Decimal(0) and zone in {"开标一览表", "报价汇总表"}:
+                        if is_grand_total and tot_yuan is not None and zone in {"开标一览表", "报价汇总表"}:
                             basis = _infer_tax_basis(col_hdr + " " + joined)
-                            src_label = tbl.chapter or "分项报价明细表"
-                            if not any(t["source"] == src_label and t.get("tax_basis") == basis for t in totals_found):
-                                totals_found.append({
-                                    "source": src_label,
-                                    "location": _table_loc(tbl, r_i),
-                                    "yuan": tot_yuan,
-                                    "tax_basis": basis,
-                                    "snippet": _clean_snippet(joined),
-                                })
+                            _handle_total_candidate(
+                                tot_yuan, basis, _table_loc(tbl, r_i),
+                                _clean_snippet(joined), tbl.chapter or "分项报价明细表", table_lists,
+                            )
                         if is_subtotal:
                             section_items = []
                         continue
 
-                    if seq_col is not None and seq_col < len(row):
-                        seq_txt = row[seq_col].strip()
+                    if seq_col is not None:
+                        seq_txt = _cell_text_for_col(tbl, row, r_i, seq_col).strip()
                         if seq_txt:
                             seen_seqs.append(seq_txt)
                             if re.match(r"^(?:[一二三四五六七八九十]+|\d+\.\d+|[（(]\d+[）)])$", seq_txt):
                                 has_hierarchical_seq = True
 
-                    if full_boq_mode and q is not None and u is not None and s is not None:
+                    if full_boq_mode and q is not None and u_raw is not None and s_raw is not None:
                         checked_any = True
-                        expected = (q * u).quantize(Decimal("0.01"))
-                        if abs(expected - s) > Decimal("0.02"):
+                        u_yuan = (u_raw * u_mult).quantize(Decimal("0.01"))
+                        s_yuan = (s_raw * s_mult).quantize(Decimal("0.01"))
+                        expected_yuan = (q * u_yuan).quantize(Decimal("0.01"))
+                        row_tol = Decimal("1.00") if max(u_mult, s_mult) >= Decimal(10_000) else Decimal("0.02")
+                        if abs(expected_yuan - s_yuan) > row_tol:
                             arith_errors += 1
+                            if u_mult == Decimal(1) and s_mult == Decimal(1):
+                                detail_msg = f"数量 {q} × 单价 {u_raw} = {expected_yuan:,.2f}，但合价栏填写为 {s_raw:,.2f}。"
+                            else:
+                                detail_msg = (
+                                    f"数量 {q} × 单价 {u_raw}（折合 {u_yuan:,.2f} 元） = {expected_yuan:,.2f} 元，"
+                                    f"但合价栏填写为 {s_raw}（折合 {s_yuan:,.2f} 元）。"
+                                )
                             findings.append(_finding(
                                 "pricing_and_arithmetic", "pricing", "blocker",
                                 "分项报价单价×数量≠合价",
                                 _table_loc(tbl, r_i),
-                                f"数量 {q} × 单价 {u} = {expected:,.2f}，但合价栏填写为 {s:,.2f}。",
+                                detail_msg,
                                 joined,
                                 "重新计算并修正该行单价或合价。",
                             ))
 
-                    if s is not None:
+                    if s_raw is not None:
                         checked_any = True
-                        all_items.append((r_i, s))
-                        section_items.append((r_i, s))
+                        s_yuan_val = (s_raw * s_mult).quantize(Decimal("0.01"))
+                        all_items.append((r_i, s_yuan_val))
+                        section_items.append((r_i, s_yuan_val))
 
                 if checked_any:
                     arith_tables_checked += 1
@@ -2056,9 +2904,15 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
     canonical_entry = (by_basis.get("excl") or [None])[0] or (totals_found[0] if totals_found else None)
     canonical_yuan = canonical_entry["yuan"] if canonical_entry else None
     within_ceiling: bool | None = None
-    terms = ctx.price_terms if ctx.price_terms.get("ceiling_yuan") is not None and (
-        Decimal(str(ctx.price_terms["ceiling_yuan"])) == ctx.ceiling_yuan
-    ) else {}
+    _pt = ctx.price_terms or {}
+    if _pt.get("ceiling_yuan") is not None:
+        try:
+            _terms_match = Decimal(str(_pt["ceiling_yuan"])) == ctx.ceiling_yuan
+        except (InvalidOperation, ValueError, TypeError):
+            _terms_match = False
+    else:
+        _terms_match = True
+    terms = _pt if _terms_match else {}
     required_basis = terms.get("basis", "unspecified")
     strict = terms.get("comparison") == "lt"
     ceiling_entry = ((by_basis.get(required_basis) or [None])[0]
@@ -2093,15 +2947,15 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
                 "source": t["source"],
                 "location": t["location"],
                 "yuan": float(t["yuan"]),
-                "wan": float((t["yuan"] / 10000).quantize(Decimal("0.0001"))),
+                "wan": float((t["yuan"] / 10000).quantize(Decimal("0.000001"))),
                 "tax_basis": t.get("tax_basis") or "unspecified",
             }
             for t in totals_found
         ],
         "canonical_total_yuan": float(canonical_yuan) if canonical_yuan is not None else None,
-        "canonical_total_wan": float((canonical_yuan / 10000).quantize(Decimal("0.0001"))) if canonical_yuan is not None else None,
+        "canonical_total_wan": float((canonical_yuan / 10000).quantize(Decimal("0.000001"))) if canonical_yuan is not None else None,
         "ceiling_yuan": float(ctx.ceiling_yuan) if ctx.ceiling_yuan is not None else None,
-        "ceiling_wan": float((ctx.ceiling_yuan / 10000).quantize(Decimal("0.0001"))) if ctx.ceiling_yuan is not None else None,
+        "ceiling_wan": float((ctx.ceiling_yuan / 10000).quantize(Decimal("0.000001"))) if ctx.ceiling_yuan is not None else None,
         "ceiling_source": ctx.ceiling_source,
         "within_ceiling": within_ceiling,
         "ceiling_basis": required_basis,
@@ -2137,8 +2991,42 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
 
 def _check_dates_and_deadline(ctx: AuditContext) -> tuple[list[dict], str]:
     findings: list[dict] = []
-    ref_year = (ctx.bid_deadline or date.today()).year
+    ref_date = ctx.bid_deadline or date.today()
+    ref_year = ref_date.year
     sign_dates: dict[str, tuple[date, str]] = {}
+    seen_invalid: set[tuple[str, str]] = set()
+
+    def _report_invalid(loc: str, text: str, m: re.Match) -> None:
+        key = (loc, m.group(0).strip())
+        if key in seen_invalid:
+            return
+        seen_invalid.add(key)
+        findings.append(_finding(
+            "dates_and_deadline", "dates_compliance", "blocker",
+            "检测到非法日期（如 2 月 30 日）",
+            loc,
+            f"文中出现无效日期「{m.group(0).strip()}」，该日期在日历中不存在，请核对并修正为真实有效日期。",
+            text,
+            "核对落款及正文日期，修改为真实存在且不晚于投标截止日的日期。",
+        ))
+
+    for p in ctx.view.paragraphs:
+        norm_text = _norm(p.text)
+        for m in _EXPLICIT_DATE_RE.finditer(norm_text):
+            if _parse_date(m.group(1), m.group(2), m.group(3)) is None:
+                _report_invalid(_para_loc(p), p.text, m)
+    for tbl in ctx.view.tables:
+        for r_i, row in enumerate(tbl.rows, 1):
+            for c_i, cell in enumerate(row, 1):
+                norm_cell = _norm(cell)
+                for m in _EXPLICIT_DATE_RE.finditer(norm_cell):
+                    if _parse_date(m.group(1), m.group(2), m.group(3)) is None:
+                        _report_invalid(_table_loc(tbl, r_i, c_i), cell, m)
+    for ex in ctx.view.extras:
+        norm_ex = _norm(ex.text)
+        for m in _EXPLICIT_DATE_RE.finditer(norm_ex):
+            if _parse_date(m.group(1), m.group(2), m.group(3)) is None:
+                _report_invalid(ex.source, ex.text, m)
 
     def _classify_date_zone(chapter: str) -> str | None:
         if "封面" in chapter:
@@ -2149,47 +3037,85 @@ def _check_dates_and_deadline(ctx: AuditContext) -> tuple[list[dict], str]:
             return "法定代表人身份证明"
         if "投标函" in chapter:
             return "投标函"
+        if "响应函" in chapter:
+            return "响应函"
         if "开标一览表" in chapter:
             return "开标一览表"
         if "承诺" in chapter or "声明" in chapter:
             return "承诺/声明"
         return None
 
+    distractors = ("保证金", "到账", "发售", "公告", "有效期", "营业执照", "成立", "注册", "合同签订")
+    sign_labels = ("日期", "落款", "签署日期", "投标日期", "授权日期", "盖章")
+    candidates: dict[str, list[tuple[int, tuple[int, int], date, str, str]]] = {}
     for p in ctx.view.paragraphs:
         zone = _classify_date_zone(p.chapter)
         if not zone:
             continue
+        text = _norm(p.text)
         # Only inspect date-like sign-off lines (avoid contract history / qualification dates in prose)
-        if len(p.text) > 120 and "日期" not in p.text and "签" not in p.text:
+        if len(text) > 120 and "日期" not in text and "签" not in text:
             continue
-        for m in _EXPLICIT_DATE_RE.finditer(p.text):
+        for m in _EXPLICIT_DATE_RE.finditer(text):
             dt = _parse_date(m.group(1), m.group(2), m.group(3))
             if dt is None:
                 continue
-            loc = _para_loc(p)
-            sign_dates.setdefault(zone, (dt, loc))
-            if ctx.bid_deadline and dt > ctx.bid_deadline:
-                findings.append(_finding(
-                    "dates_and_deadline", "dates_compliance", "blocker",
-                    f"{zone}落款日期晚于开标截止时间",
-                    loc,
-                    f"检测到签署日期 {dt.isoformat()}，晚于本项目投标截止日 {ctx.bid_deadline.isoformat()}（来源：{ctx.bid_deadline_source}）。",
-                    p.text,
-                    "将落款日期调整为不晚于投标截止时间的有效日期。",
-                ))
-            elif zone in {"封面", "投标函", "授权委托书"} and dt.year < ref_year:
-                findings.append(_finding(
-                    "dates_and_deadline", "dates_compliance", "warning",
-                    f"{zone}出现跨年旧日期（{dt.year}年）",
-                    loc,
-                    f"落款日期为 {dt.isoformat()}，早于当前参考年份 {ref_year}，疑似沿用历史模板未修改。",
-                    p.text,
-                    "核实并更新为本次投标日期。",
-                ))
+            left = max([text.rfind(ch, 0, m.start()) for ch in "。；;\n，,"]) + 1
+            rights = [text.find(ch, m.end()) for ch in "。；;\n，,"]
+            rights = [r for r in rights if r != -1]
+            right = min(rights) if rights else len(text)
+            clause = text[left:right]
+            if any(k in clause for k in distractors):
+                continue
+            before_in_clause = text[left:m.start()]
+            pre_label = any(k in before_in_clause for k in sign_labels)
+            any_label = any(k in clause for k in sign_labels)
+            trailing = text[m.end():].strip(" \t\r\n。；;，,")
+            is_tail = len(trailing) <= 10
+            score = 0
+            if pre_label:
+                score += 4
+            elif any_label:
+                score += 1
+            if is_tail:
+                score += 2
+            if len(text) <= 40:
+                score += 1
+            candidates.setdefault(zone, []).append(
+                (score, (p.index, m.start()), dt, _para_loc(p), p.text)
+            )
 
-    if "授权委托书" in sign_dates and "投标函" in sign_dates:
+    for zone, cand_list in candidates.items():
+        cand_list.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        _score, _pos, dt, loc, snippet = cand_list[0]
+        sign_dates[zone] = (dt, loc)
+        if ctx.bid_deadline and dt > ctx.bid_deadline:
+            findings.append(_finding(
+                "dates_and_deadline", "dates_compliance", "blocker",
+                f"{zone}落款日期晚于开标截止时间",
+                loc,
+                f"检测到签署日期 {dt.isoformat()}，晚于本项目投标截止日 {ctx.bid_deadline.isoformat()}（来源：{ctx.bid_deadline_source}）。",
+                snippet,
+                "将落款日期调整为不晚于投标截止时间的有效日期。",
+            ))
+        elif (
+            zone in {"封面", "投标函", "响应函", "授权委托书"}
+            and dt.year < ref_year
+            and (ref_date - dt).days > 90
+        ):
+            findings.append(_finding(
+                "dates_and_deadline", "dates_compliance", "warning",
+                f"{zone}出现跨年旧日期（{dt.year}年）",
+                loc,
+                f"落款日期为 {dt.isoformat()}，早于参考年份 {ref_year} 且距参考日期超过 90 天，疑似沿用历史模板未修改。",
+                snippet,
+                "核实并更新为本次投标日期。",
+            ))
+
+    bid_entry = sign_dates.get("投标函") or sign_dates.get("响应函")
+    if "授权委托书" in sign_dates and bid_entry is not None:
         auth_dt, auth_loc = sign_dates["授权委托书"]
-        bid_dt, bid_loc = sign_dates["投标函"]
+        bid_dt, bid_loc = bid_entry
         if auth_dt > bid_dt:
             findings.append(_finding(
                 "dates_and_deadline", "dates_compliance", "blocker",
@@ -2334,6 +3260,14 @@ def _check_archive_personnel_and_certs(ctx: AuditContext) -> tuple[list[dict], s
 # Check 6: Identity Consistency (Company Name & Tender Code)
 # ---------------------------------------------------------------------------
 
+def _normalize_tender_code(code: str) -> str:
+    text = _norm(code or "")
+    text = re.sub(r"\s+", "", text)
+    text = text.translate(str.maketrans({"〔": "[", "〕": "]", "【": "[", "】": "]", "［": "[", "］": "]", "（": "(", "）": ")"}))
+    text = text.rstrip("号")
+    return text.upper()
+
+
 def _check_identity_consistency(ctx: AuditContext) -> tuple[list[dict], str]:
     findings: list[dict] = []
     head_text = "\n".join(p.text for p in ctx.view.paragraphs[:80])
@@ -2353,7 +3287,8 @@ def _check_identity_consistency(ctx: AuditContext) -> tuple[list[dict], str]:
                 code = m.group(1).strip("（）()，。；")
                 if code and len(code) >= 5:
                     found_codes.add(code)
-        mismatched = [c for c in sorted(found_codes) if c.upper() != ctx.tender_code.upper()]
+        expected_code = _normalize_tender_code(ctx.tender_code)
+        mismatched = [c for c in sorted(found_codes) if _normalize_tender_code(c) != expected_code]
         if mismatched:
             findings.append(_finding(
                 "identity_consistency", "dates_compliance", "warning",
@@ -2721,21 +3656,48 @@ def _run_wps_refresh(raw_docx: bytes) -> dict:
 # ---------------------------------------------------------------------------
 
 def extract_reference_facts_from_texts(texts: list[tuple[str, str]]) -> dict:
-    """Extract ceiling_yuan, bid_deadline, and tender_code deterministically from reference texts."""
-    ceiling_yuan: Decimal | None = None
-    ceiling_source = ""
+    """Extract ceiling_yuan, bid_deadline, tender_code and pricing terms deterministically."""
+    explicit_ceiling: tuple[Decimal, str, str, str, str] | None = None
+    budget_ceiling: tuple[Decimal, str, str, str, str] | None = None
     bid_deadline: date | None = None
     bid_deadline_source = ""
     tender_code: str | None = None
 
+    def _parse_ceiling(norm: str, m: re.Match, src_label: str) -> tuple[Decimal, str, str, str, str] | None:
+        val = _parse_decimal(m.group(1))
+        if val is None or val <= 0:
+            return None
+        before_text = norm[m.start() : m.start(1)]
+        unit_token = m.group(2) or ""
+        if not unit_token:
+            mu = re.search(r"亿元|万元|万|元", before_text)
+            unit_token = mu.group(0) if mu else ""
+        if unit_token == "亿元":
+            mult = Decimal(100_000_000)
+        elif unit_token in ("万元", "万"):
+            mult = Decimal(10_000)
+        else:
+            mult = Decimal(1)
+        yuan = (val * mult).quantize(Decimal("0.01"))
+        win = norm[max(0, m.start() - 60) : min(len(norm), m.end() + 80)]
+        if re.search(r"不得超过|不超过|不高于|≤", win):
+            comparison = "lte"
+        elif re.search(r"严格低于|必须低于|须低于|小于最高(?:投标)?限价", win):
+            comparison = "lt"
+        else:
+            comparison = "unspecified"
+        basis = _infer_tax_basis(win)
+        quote = _clean_snippet(norm[max(0, m.start() - 20) : min(len(norm), m.end() + 40)])
+        return yuan, src_label, comparison, basis, quote
+
     for src_label, text in texts:
         norm = _norm(text)
-        if ceiling_yuan is None:
+        if explicit_ceiling is None:
             if m := _CEILING_RE.search(norm):
-                val = _parse_decimal(m.group(1))
-                if val is not None and val > 0:
-                    ceiling_yuan = (val * Decimal(10_000) if m.group(2) == "万" else val).quantize(Decimal("0.01"))
-                    ceiling_source = src_label
+                explicit_ceiling = _parse_ceiling(norm, m, src_label)
+        if explicit_ceiling is None and budget_ceiling is None:
+            if m := _BUDGET_FALLBACK_RE.search(norm):
+                budget_ceiling = _parse_ceiling(norm, m, src_label)
         if bid_deadline is None:
             if m := _DEADLINE_RE.search(norm):
                 dt = _parse_date(m.group(1), m.group(2), m.group(3))
@@ -2747,12 +3709,25 @@ def extract_reference_facts_from_texts(texts: list[tuple[str, str]]) -> dict:
                 cand = m.group(1).strip("（）()，。；")
                 if len(cand) >= 5:
                     tender_code = cand
+
+    chosen = explicit_ceiling or budget_ceiling
+    ceiling_yuan = chosen[0] if chosen else None
+    ceiling_source = chosen[1] if chosen else ""
+    price_terms = {}
+    if chosen is not None:
+        price_terms = {
+            "ceiling_yuan": ceiling_yuan,
+            "basis": chosen[3],
+            "comparison": chosen[2],
+            "quote": chosen[4],
+        }
     return {
         "ceiling_yuan": ceiling_yuan,
         "ceiling_source": ceiling_source,
         "bid_deadline": bid_deadline,
         "bid_deadline_source": bid_deadline_source,
         "tender_code": tender_code,
+        "price_terms": price_terms,
     }
 
 
@@ -3232,6 +4207,7 @@ def run_final_bid_audit(
         archive_qualifications=archive_qualifications,
         wps_result=wps_result,
         pdf_metrics=pdf_metrics,
+        price_terms=auto_facts.get("price_terms") or {},
     )
     report = evaluate_final_bid(ctx)
 

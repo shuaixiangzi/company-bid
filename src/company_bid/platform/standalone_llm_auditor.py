@@ -43,7 +43,7 @@ import logging
 import re
 from time import perf_counter
 from typing import Any, Callable, Literal
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -92,6 +92,9 @@ def _failure_meta(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, ScopedAuditLLMError):
         return {"status": "failed", "error": exc.message[:160], "error_code": exc.code,
                 "cost_cny": 0.0, **exc.call_meta}
+    if isinstance(exc, (TimeoutError, OSError, URLError, ConnectionError)):
+        return {"status": "failed", "error": type(exc).__name__, "error_code": "transport_error",
+                "cost_cny": 0.0}
     return {"status": "failed", "error": type(exc).__name__, "cost_cny": 0.0}
 
 
@@ -532,6 +535,23 @@ def _pack_tender_bundle_for_llm(full_text: str, max_chars: int = 160_000) -> str
     return "\n\n".join(parts)[:max_chars]
 
 
+_PERF_SCORING_BONUS_RE = re.compile(
+    r"每提供|每有|每增加|每个|每项|每份|得\s*\d+(?:\.\d+)?\s*分|加\s*\d+(?:\.\d+)?\s*分|"
+    r"最高得?\s*\d+(?:\.\d+)?\s*分|满分|计分|评分标准|评分细则|分值|加分"
+)
+_PERF_HARD_GATE_RE = re.compile(
+    r"资格要求|资格审查|资格条件|准入|门槛|无效|废标|否决|不得少于|不少于|至少|"
+    r"必须提供|须提供|须满足|最低要求|否则|资格业绩|业绩门槛"
+)
+
+
+def _perf_excerpts_indicate_scoring_only(excerpts: list[str] | None) -> bool:
+    blob = " ".join(str(x) for x in (excerpts or []) if str(x).strip())
+    if not blob:
+        return False
+    return bool(_PERF_SCORING_BONUS_RE.search(blob)) and not bool(_PERF_HARD_GATE_RE.search(blob))
+
+
 def extract_tender_criteria_llm(
     full_text: str,
     base_criteria: dict[str, Any],
@@ -547,6 +567,36 @@ def extract_tender_criteria_llm(
     packed = _pack_tender_bundle_for_llm(full_text)
     redacted_tender, _ = redact_sensitive_text_for_llm(packed, redact_itemized_pricing=False)
 
+    cache_path: Any = None
+    parsed: TenderCriteriaLLMOutput | None = None
+    meta: dict[str, Any] = {}
+    cached = False
+    if store is not None and http_caller is None:
+        model_name = provider.DEEPSEEK_DIRECT_MODEL
+        cache_key = hashlib.sha256(
+            f"tender_criteria_v4|{model_name}|{packed}".encode("utf-8")
+        ).hexdigest()
+        try:
+            cache_path = store.resolve(
+                f"standalone-audit-llm/tender_criteria_cache/{cache_key[:2]}/{cache_key}.json"
+            )
+            if cache_path.is_file():
+                cached_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+                parsed = TenderCriteriaLLMOutput.model_validate(cached_payload)
+                meta = {
+                    "status": "completed",
+                    "model": model_name,
+                    "cost_cny": 0.0,
+                    "duration_ms": 0,
+                    "cached": True,
+                }
+                cached = True
+        except (OSError, ValueError, TypeError, ValidationError):
+            parsed = None
+            meta = {}
+            cached = False
+            logger.warning("Standalone LLM auditor tender_criteria cache read failed")
+
     instructions = (
         "你是资深中国工程/服务类招标文件审查专家。请从上传的招标文件包（主文件+附件/答疑补遗）中，"
         "精准提取用于「成品标书交标前体检」的全部硬性条件与评分/废标口径（思考过程务必简洁扼要，直接输出结构化 JSON）：\n"
@@ -560,43 +610,59 @@ def extract_tender_criteria_llm(
         "`bid_deadline`（投标/响应文件递交截止或开标日期，YYYY-MM-DD；如有补遗答疑延期以最新为准）、"
         "`announcement_date`（招标公告发布/文件发出日期，YYYY-MM-DD；未提及填 null）。\n"
         "2. 业绩要求（`perf_*`）：是否要求业绩、起算日期（YYYY-MM-DD，如“近三年”请对照 bid_deadline 推算并在 perf_since_expr 写明原文）、"
-        "单笔最低金额（万元）、最低项数、要求的支撑件类型（从 contract/award_notice/acceptance/invoice/owner_eval 中选择）、"
+        "单笔最低金额（万元）、资格硬门槛最低项数、要求的支撑件类型（从 contract/award_notice/acceptance/invoice/owner_eval 中选择）、"
         "类似/同类业绩专业范围摘要（`perf_scope_summary`）及关键词、是否要求体现项目经理业绩、原文摘录。"
         "务必保留证明文件之间的连接词。perf_proof_match_mode 依据同一项业绩可接受的证明组合："
         "“合同主要页或中标通知书、证明文件之一、任选其一”填 any，“同时提供、及、缺一不可”填 all，未说明填 unspecified。"
-        "一种材料内部的必备页不改变材料之间的任选关系，评分加分选项不要混入资格必备件。\n"
+        "一种材料内部的必备页不改变材料之间的任选关系，评分加分选项不要混入资格必备件。"
+        "`perf_min_count` 仅当招标文件规定了【资格硬门槛最低业绩数量】（如“资格要求：须提供不少于 2 项类似业绩，否则无效”）时填写；"
+        "若只是评分加分项（如“每提供 1 个得 1 分、最高 5 分”），`perf_min_count` 必须为 null（不得填 1），此类加分项原文仅放入 scoring_excerpts。\n"
         "3. 信誉/信用要求（`credit_*`）：明确要求查询的信用网站名称（如「信用中国」「国家企业信用信息公示系统」「中国执行信息公开网」「中国政府采购网」等）、"
         "截图时间要求（如“公告发布后至截标前”）及原文摘录。\n"
         "4. 人员与社保要求（`personnel_*`）：要求配置的关键岗位（项目经理/技术负责人/安全员/资料员等）、"
         "证书要求（建造师/安全B证/安全C证/职称/特种作业等）、社保月数与缴纳口径（务必区分：`personnel_social_security_mode=\"any_in_window\"` "
         "表示“近N个月内任意一个月”，`\"consecutive\"` 表示“连续缴纳N个月”，未说明填 `\"unspecified\"`）、要求险种（如养老/工伤/失业）、"
         "是否明确要求提供人员身份证扫描件（`personnel_requires_id_card`：仅当招标明确要求附身份证时才填 true，未提身份证填 false）及原文摘录。\n"
-        "5. 企业资格证照要求（`qualification_*`）：营业执照、安全生产许可证、具体工程资质等级、体系认证（ISO/QHSE）、审计报告年份等。\n"
+        "5. 企业资格证照要求（`qualification_*`、`qualification_excerpts`）：仅提取【资格审查/废标硬门槛】要求提交的证照、资质等级与声明"
+        "（营业执照、安全生产许可证、具体工程资质等级、体系认证（ISO/QHSE）、审计报告年份等）；"
+        "严禁把评分加分项（如“ISO20000/ISO27001/CS3/ITSS/安全生产许可证有 1 项得 1 分”）混入 `qualification_keywords`，"
+        "评分加分项原文一律放入 `scoring_excerpts`。\n"
         "6. 废标/否决条款与评分细则摘录（`disqualification_excerpts`、`scoring_excerpts`）：保留原文关键句，每条 ≤ 220 字。\n"
         "7. 仅当存在可对照扫描件核验的硬件/产品量化技术指标、* 或 ★ 项技术参数、第三方检测或型式试验报告要求时，"
         "tech_has_product_param_requirements 填 true，tech_key_params 保留指标名、阈值、单位、报告要求及出处，至多 15 项。"
         "纯现场服务、巡检、咨询标填 false 和空数组，勿把工期、服务工作量、进度图或服务成果报告当产品参数。\n"
         "注意：招标文件未提及的字段填 null 或空列表，严禁猜测或编造。"
     )
-    try:
-        parsed, meta = _call_scoped_deepseek(
-            store=store,
-            db=db,
-            operation="tender_criteria",
-            payload={
-                "source_files": base_criteria.get("source_files") or [],
-                "tender_bundle_text": redacted_tender,
-            },
-            instructions=instructions,
-            schema=TenderCriteriaLLMOutput,
-            max_output_tokens=16000,
-            timeout_seconds=180,
-            http_caller=http_caller,
-        )
-    except ScopedAuditLLMError as exc:
-        out = dict(base_criteria)
-        out["llm_extraction"] = {**_failure_meta(exc), "enabled": exc.code != "offline", "status": exc.code}
-        return out
+    if parsed is None:
+        try:
+            parsed, meta = _call_scoped_deepseek(
+                store=store,
+                db=db,
+                operation="tender_criteria",
+                payload={
+                    "source_files": base_criteria.get("source_files") or [],
+                    "tender_bundle_text": redacted_tender,
+                },
+                instructions=instructions,
+                schema=TenderCriteriaLLMOutput,
+                max_output_tokens=16000,
+                timeout_seconds=180,
+                http_caller=http_caller,
+            )
+        except ScopedAuditLLMError as exc:
+            out = dict(base_criteria)
+            out["llm_extraction"] = {**_failure_meta(exc), "enabled": exc.code != "offline", "status": exc.code}
+            return out
+        meta["cached"] = False
+        if cache_path is not None:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(
+                    json.dumps(parsed.model_dump(), ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError:
+                logger.warning("Standalone LLM auditor tender_criteria cache write failed")
 
     merged = json.loads(json.dumps(base_criteria, ensure_ascii=False))
     if parsed.project_name.strip():
@@ -635,9 +701,19 @@ def extract_tender_criteria_llm(
     if llm_ann is not None:
         merged["announcement_date"] = llm_ann.isoformat()
 
+    fields_set = getattr(parsed, "model_fields_set", set())
+
     # Merge performance requirements
     perf = dict(merged.get("performance_requirements") or {})
-    if parsed.perf_has_requirement or parsed.perf_excerpts or parsed.perf_scope_summary:
+    perf_explicit_no = (
+        "perf_has_requirement" in fields_set
+        and parsed.perf_has_requirement is False
+        and not parsed.perf_excerpts
+    )
+    if perf_explicit_no:
+        perf["has_requirement"] = False
+        perf.pop("min_count", None)
+    elif parsed.perf_has_requirement or parsed.perf_excerpts or parsed.perf_scope_summary:
         perf["has_requirement"] = True
     llm_since = _parse_iso_date(parsed.perf_since_date)
     if llm_since is not None:
@@ -647,8 +723,19 @@ def extract_tender_criteria_llm(
     llm_min_amt = _safe_float(parsed.perf_min_amount_wan)
     if llm_min_amt is not None:
         perf["min_amount_wan"] = llm_min_amt
-    if parsed.perf_min_count is not None and 1 <= int(parsed.perf_min_count) <= 20:
+    if (
+        not perf_explicit_no
+        and parsed.perf_min_count is not None
+        and 1 <= int(parsed.perf_min_count) <= 20
+    ):
         perf["min_count"] = int(parsed.perf_min_count)
+    elif (
+        not perf_explicit_no
+        and "perf_min_count" in fields_set
+        and parsed.perf_min_count is None
+        and _perf_excerpts_indicate_scoring_only(parsed.perf_excerpts)
+    ):
+        perf.pop("min_count", None)
     if parsed.perf_required_proofs:
         uniq_proofs = list(dict.fromkeys(parsed.perf_required_proofs))
         perf["required_proofs"] = uniq_proofs
@@ -688,6 +775,8 @@ def extract_tender_criteria_llm(
     cred = dict(merged.get("credit_requirements") or {})
     if parsed.credit_required_sites:
         cred["required_sites"] = list(dict.fromkeys(s.strip() for s in parsed.credit_required_sites if s.strip()))[:10]
+    elif "credit_required_sites" in fields_set:
+        cred["required_sites"] = []
     if parsed.credit_freshness_rule.strip():
         cred["freshness_rule"] = parsed.credit_freshness_rule.strip()[:200]
     if parsed.credit_excerpts:
@@ -756,9 +845,10 @@ def extract_tender_criteria_llm(
     merged["llm_extraction"] = {
         "enabled": True,
         "status": "completed",
-        "model": meta["model"],
-        "cost_cny": meta["cost_cny"],
-        "duration_ms": meta["duration_ms"],
+        "model": meta.get("model") or provider.DEEPSEEK_DIRECT_MODEL,
+        "cost_cny": meta.get("cost_cny", 0.0),
+        "duration_ms": meta.get("duration_ms", 0),
+        "cached": bool(cached),
     }
     return merged
 
@@ -918,12 +1008,98 @@ def _financial_audit_result(q: LLMQualCertItem, findings: list[dict[str, Any]]) 
     return ("fail" if q.is_insolvent is True else "warning" if problems else "pass"), note
 
 
+_NATIVE_DECL_RE = re.compile(
+    r"声明函|声明书|承诺函|承诺书|资格声明|资格文件|资格证明|营业执照|信用记录|信用查询|"
+    r"无重大违法|重大违法记录|法定代表人身份证明|身份证明|授权委托书|授权书|中小企业声明|"
+    r"开户许可|基本存款账户|资质证书|安全生产许可证|体系认证|审计报告"
+)
+_NATIVE_DECL_TITLE_RE = re.compile(
+    r"声明函|声明书|承诺函|承诺书|资格声明|授权委托书|身份证明|投标函"
+)
+
+
+def _extract_native_declaration_excerpts(
+    view: Any, *, max_chars: int = 4000, redactor: SensitivePseudonymizer | None = None
+) -> list[str]:
+    if view is None or max_chars <= 0:
+        return []
+    paras = list(getattr(view, "paragraphs", ()) or ())
+    if not paras:
+        return []
+    redactor = redactor or SensitivePseudonymizer()
+    excerpts: list[str] = []
+    used = 0
+    seen: set[str] = set()
+    i = 0
+    while i < len(paras) and used < max_chars:
+        para = paras[i]
+        text = str(getattr(para, "text", "") or "").strip()
+        chapter = str(getattr(para, "chapter", "") or "").strip()
+        if not text or _PRICING_CHAPTER_RE.search(chapter):
+            i += 1
+            continue
+        if not (_NATIVE_DECL_RE.search(text) or _NATIVE_DECL_RE.search(chapter)):
+            i += 1
+            continue
+        block = [text]
+        block_chars = len(text)
+        is_title = len(text) <= 80 and bool(_NATIVE_DECL_TITLE_RE.search(text))
+        if is_title:
+            j = i + 1
+            while j < len(paras) and j <= i + 8 and block_chars < 900:
+                nxt = paras[j]
+                nxt_text = str(getattr(nxt, "text", "") or "").strip()
+                nxt_chapter = str(getattr(nxt, "chapter", "") or "").strip()
+                if not nxt_text:
+                    j += 1
+                    continue
+                if chapter and nxt_chapter and nxt_chapter != chapter:
+                    break
+                if _PRICING_CHAPTER_RE.search(nxt_chapter):
+                    break
+                if len(nxt_text) <= 80 and _NATIVE_DECL_TITLE_RE.search(nxt_text):
+                    break
+                block.append(nxt_text)
+                block_chars += len(nxt_text)
+                j += 1
+        raw = "\n".join(block)
+        key = _clean_line(raw, 120)
+        step = max(1, len(block)) if is_title else 1
+        if key in seen:
+            i += step
+            continue
+        seen.add(key)
+        safe = _redact_body_fields(raw, redactor)
+        safe_text = _clean_line(safe if isinstance(safe, str) else str(safe), 1200)
+        if not safe_text:
+            i += step
+            continue
+        page = getattr(para, "page", None)
+        loc_parts = [chapter] if chapter else []
+        if page is not None:
+            loc_parts.append(f"PDF第{page}页")
+        location = " · ".join(loc_parts) or "原生正文"
+        location_prefix = f"{location}："
+        remaining = max_chars - used
+        if remaining <= len(location_prefix):
+            break
+        take = _head_tail_trim(safe_text, min(1200, remaining - len(location_prefix)))
+        if not take:
+            break
+        entry = location_prefix + take
+        excerpts.append(entry)
+        used += len(entry)
+        i += step
+    return excerpts
+
+
 def audit_qual_and_credit_llm(
     ocr_pages: list[dict[str, Any]],
     tender_criteria: dict[str, Any],
     ref_date: date,
     announcement_date: date | None,
     *,
+    view: Any = None,
     bidder_company_name: str = "",
     store: LocalStore,
     db: Any = None,
@@ -943,7 +1119,8 @@ def audit_qual_and_credit_llm(
             )
         )
     ]
-    if not target_pages:
+    native_excerpts = _extract_native_declaration_excerpts(view, max_chars=4000)
+    if not target_pages and not native_excerpts:
         return [], [], [], {"status": "skipped", "reason": "no_qual_or_credit_pages", "cost_cny": 0.0, "pages_sent": 0}
 
     packed_pages = _pack_ocr_pages(target_pages, max_total_chars=66_000, max_per_page=2400)
@@ -976,6 +1153,8 @@ def audit_qual_and_credit_llm(
         "3. `missing_required_qualifications`：对照 `tender_qualification_requirements`，仅列出招标明确要求但本次已扫描页面中未见到的企业证照、资质证书、审计报告或信用类证明文件（供人工核查）；"
         "严禁把“类似项目业绩”“业绩合同”等业绩类要求列入（业绩由独立业绩核验模块负责）。\n"
         "4. `extra_risks`：仅在发现**确凿的**印刷体持证主体属于无关第三方、核心证照缺页/截断、审计报告整体年份不符或信用存在失信/处罚记录时列出（附准确 `location` 与原文 `snippet`）。\n"
+        "必须同时核查 `ocr_pages`（扫描件）和 `native_declaration_excerpts`（原生文字章节），"
+        "已在原生正文中完整出现的声明函（如《中小企业声明函》）不得误报‘未见’。\n"
         "注意：无需自行判断证照是否过期或截图是否陈旧，系统将用确定性日期程序精确比对。"
     ) + _HUMAN_READABLE_OUTPUT_RULE
     parsed, meta = _call_scoped_deepseek(
@@ -988,6 +1167,7 @@ def audit_qual_and_credit_llm(
             "tender_qualification_requirements": tender_criteria.get("qualification_requirements") or {},
             "tender_credit_requirements": tender_criteria.get("credit_requirements") or {},
             "ocr_pages": packed_pages,
+            "native_declaration_excerpts": native_excerpts,
         },
         instructions=instructions,
         schema=QualAndCreditLLMOutput,
@@ -1269,6 +1449,16 @@ def _extract_personnel_tables_text(
     return tables_out
 
 
+_HANDWRITING_CONFUSABLE_GROUPS = (
+    frozenset("亮南岗"),
+    frozenset("明朋"),
+    frozenset("伟健"),
+    frozenset("杰林"),
+    frozenset("军辉"),
+    frozenset("强弘"),
+)
+
+
 def _looks_like_handwriting_ocr_variant(expected_name: str, observed_raw: str) -> bool:
     """Detect likely cursive handwriting OCR misreads (e.g. 郑亮 vs 郑南/郑岗, 谢超 vs 张超, 于文鹏 vs 于文明)."""
     exp_chars = [ch for ch in expected_name if "\u4e00" <= ch <= "\u9fff"]
@@ -1279,11 +1469,26 @@ def _looks_like_handwriting_ocr_variant(expected_name: str, observed_raw: str) -
     tokens = [t.strip() for t in re.split(r"[/、,，\s]+", cleaned) if t.strip()]
     if not tokens:
         return False
+    exp_len = len(exp_chars)
     exp_set = set(exp_chars)
     for tok in tokens:
         tok_chars = [ch for ch in tok if "\u4e00" <= ch <= "\u9fff"]
-        if tok_chars and (exp_set & set(tok_chars)):
+        if not tok_chars:
+            continue
+        tok_len = len(tok_chars)
+        if abs(tok_len - exp_len) > 1:
+            continue
+        shared = len(exp_set & set(tok_chars))
+        if exp_len >= 3 and tok_len >= 3 and shared >= 2:
             return True
+        if exp_len == 2 and tok_len == 2:
+            if exp_chars[1] == tok_chars[1]:
+                return True
+            if exp_chars[0] == tok_chars[0] and any(
+                exp_chars[1] in group and tok_chars[1] in group
+                for group in _HANDWRITING_CONFUSABLE_GROUPS
+            ):
+                return True
     return False
 
 
@@ -1294,6 +1499,44 @@ def _social_security_window_start_ym(ref_date: date, window_months: int) -> str:
         month += 12
         year -= 1
     return f"{year:04d}-{month:02d}"
+
+
+def _valid_social_security_ym(raw: Any, ref_date: date) -> str | None:
+    s = str(raw or "").strip()
+    m = re.fullmatch(r"(20\d{2})-(\d{2})", s)
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    if not 1 <= month <= 12:
+        return None
+    if year < ref_date.year - 15:
+        return None
+    if (year, month) > (ref_date.year, ref_date.month):
+        return None
+    return f"{year:04d}-{month:02d}"
+
+
+def _max_consecutive_months(yms: list[str]) -> int:
+    month_indexes: set[int] = set()
+    for ym in yms or []:
+        m = re.fullmatch(r"(\d{4})-(\d{2})", str(ym or "").strip())
+        if not m:
+            continue
+        year, month = int(m.group(1)), int(m.group(2))
+        if 1 <= month <= 12:
+            month_indexes.add(year * 12 + month - 1)
+    if not month_indexes:
+        return 0
+    ordered = sorted(month_indexes)
+    best = current = 1
+    for prev, cur in zip(ordered, ordered[1:]):
+        if cur == prev + 1:
+            current += 1
+            if current > best:
+                best = current
+        else:
+            current = 1
+    return best
 
 
 def audit_personnel_llm(
@@ -1514,10 +1757,16 @@ def audit_personnel_llm(
                 })
 
         # Normalize social security months & mode-aware deterministic check
-        clean_months = sorted({m.strip() for m in person.social_security_months if re.fullmatch(r"20\d{2}-\d{2}", m.strip())})
+        clean_month_set: set[str] = set()
+        for raw_month in person.social_security_months:
+            ym = _valid_social_security_ym(raw_month, ref_date)
+            if ym is not None:
+                clean_month_set.add(ym)
+        clean_months = sorted(clean_month_set)
         if req_ss_months and clean_months:
+            req_ss_n = int(req_ss_months)
             if ss_mode == "any_in_window":
-                win_start = _social_security_window_start_ym(ref_date, int(req_ss_months))
+                win_start = _social_security_window_start_ym(ref_date, req_ss_n)
                 in_win = [m for m in clean_months if m >= win_start]
                 if not in_win:
                     msg = f"社保证明最新缴费月为 {clean_months[-1]}，早于基准日 {ref_date.isoformat()} 前近 {req_ss_months} 个月窗口（{win_start} 起）"
@@ -1532,7 +1781,28 @@ def audit_personnel_llm(
                         "snippet": "",
                         "suggestion": "请核对是否已附上近期内最新月份的单位社保证明。",
                     })
-            elif len(clean_months) < int(req_ss_months):
+            elif ss_mode in {"continuous", "consecutive"} and req_ss_n > 1:
+                win_start = _social_security_window_start_ym(ref_date, req_ss_n)
+                in_win = [m for m in clean_months if m >= win_start]
+                longest = _max_consecutive_months(in_win)
+                if longest < req_ss_n:
+                    span = f"（{in_win[0]}～{in_win[-1]}）" if in_win else ""
+                    msg = (
+                        f"社保证明窗口（{win_start} 起）内识别到 {len(in_win)} 个缴费月{span}，"
+                        f"最长连续 {longest} 个月，少于招标要求的连续 {req_ss_n} 个月"
+                    )
+                    issues_warn.append(msg)
+                    findings.append({
+                        "check_id": "proof_personnel_consistency",
+                        "category": "proof_ocr",
+                        "severity": "warning",
+                        "title": f"社保证明月数可能不足：{person.role} {person.name}",
+                        "location": (person.social_security_locations[0] if person.social_security_locations else person.location) or "人员证明章节",
+                        "detail": msg,
+                        "snippet": "",
+                        "suggestion": "请核对社保证明页是否完整，必要时补充最近连续参保明细。",
+                    })
+            elif len(clean_months) < req_ss_n:
                 msg = f"社保证明识别到 {len(clean_months)} 个缴费月（{clean_months[0]}～{clean_months[-1]}），少于招标要求的连续 {req_ss_months} 个月"
                 issues_warn.append(msg)
                 findings.append({
@@ -1715,15 +1985,66 @@ def _extract_performance_tables_text(view: Any, max_chars: int = 14_000) -> list
     used = 0
     if view is None:
         return tables_out
+    header_hints = (
+        "序号", "编号", "项目名称", "工程名称", "合同名称", "建设单位", "发包人", "采购人",
+        "甲方", "乙方", "委托", "业主", "合同金额", "合同价", "金额", "签订日期", "签订时间",
+        "日期", "时间", "备注", "业绩",
+    )
     for tbl in getattr(view, "tables", ()):
         if not tbl.rows or len(tbl.rows) < 2 or used >= max_chars or _PRICING_CHAPTER_RE.search(tbl.chapter):
             continue
-        header = " ".join(tbl.rows[0])
-        if not any(k in (tbl.chapter + " " + header) for k in ("业绩", "同类项目", "类似项目", "合同名称", "项目名称", "工程名称")):
+        header_idx = 0
+        best_score = -1
+        for idx, row in enumerate(tbl.rows[:4]):
+            cells = [_clean_line(str(c or ""), 80) for c in row]
+            joined_row = " ".join(cells)
+            nonempty = sum(1 for c in cells if c.strip())
+            if nonempty == 0:
+                continue
+            score = sum(1 for k in header_hints if k in joined_row) + (2 if nonempty >= 2 else 0)
+            if score > best_score:
+                best_score = score
+                header_idx = idx
+        header_cells = [_clean_line(str(c or ""), 80) for c in tbl.rows[header_idx]]
+        header_text = " ".join(header_cells)
+        context_text = " ".join([
+            tbl.chapter,
+            header_text,
+            " ".join(" ".join(_clean_line(str(c or ""), 60) for c in row[:12]) for row in tbl.rows[:3]),
+        ])
+        if not any(k in context_text for k in ("业绩", "同类项目", "类似项目", "合同名称", "项目名称", "工程名称")):
             continue
-        if not any(k in header for k in ("金额", "合同价", "甲方", "发包人", "签订", "时间", "日期", "委托", "业主")):
+        if not any(k in header_text for k in ("金额", "合同价", "甲方", "发包人", "签订", "时间", "日期", "委托", "业主")):
             continue
-        rows_txt = "\n".join(" | ".join(_clean_line(c, 90) for c in row) for row in tbl.rows[:45])
+        data_rows = tbl.rows[header_idx + 1: header_idx + 46]
+        if not data_rows:
+            continue
+        width = max([len(header_cells)] + [len(row) for row in data_rows])
+        col_names: list[str] = []
+        used_names: set[str] = set()
+        for j in range(width):
+            raw_name = header_cells[j].strip() if j < len(header_cells) else ""
+            base_name = raw_name or f"列{j + 1}"
+            name = base_name
+            suffix = 2
+            while name in used_names:
+                name = f"{base_name}#{suffix}"
+                suffix += 1
+            used_names.add(name)
+            col_names.append(name)
+        lines_out: list[str] = []
+        for row in data_rows:
+            if not any(str(cell).strip() for cell in row):
+                continue
+            pairs: list[str] = []
+            for j in range(width):
+                raw_val = row[j] if j < len(row) else ""
+                val = _clean_line(str(raw_val or ""), 180) or "(空)"
+                pairs.append(f"{col_names[j]}={val}")
+            lines_out.append(" | ".join(pairs))
+        if not lines_out:
+            continue
+        rows_txt = "\n".join(lines_out)
         redacted, _ = redact_sensitive_text_for_llm(rows_txt, redact_itemized_pricing=False)
         snippet = redacted[: min(3500, max_chars - used)]
         tables_out.append({
@@ -2284,7 +2605,9 @@ def audit_body_semantics_llm(
     tech_scans = []
     if tech_req.get("has_product_param_requirements"):
         tech_scans = _body_scan_digest(technical_spec_pages or [], 56_000, 2400)
-    if not tech_scans and (view is None or (getattr(view, "total_chars", 0) < 120 and not company_proof_pages)):
+    if not tech_scans and (
+        view is None or (getattr(view, "total_chars", 0) < 120 and not company_proof_pages)
+    ):
         return [], {"status": "skipped", "reason": "insufficient_body_text", "cost_cny": 0.0}
 
     bid_digest = _pack_final_bid_digest(view, source_format=source_format, max_table_chars=30_000) if view else {}
@@ -2342,6 +2665,7 @@ def audit_body_semantics_llm(
         "涉及招标的每条发现都在 tender_citations 填原键 source_id 和连续逐字短引 quote，禁止改写或拼接，"
         "招标内部冲突引用两处。摘录与原文不符以原件为准，内部审核表、其他项目样张不能作为本标条件。\n"
         "请先逐份审阅 company_proof_pages 的扫描版和相邻文字版，再逐表和逐节校对正文。"
+        "company_proof_pages 已纳入资格、业绩合同、信用、人员等全部非技术扫描页；核对业绩/合同复印件是否附有时必须查看其中合同页，不得仅因资格页未含合同而报未见合同复印件。"
         "按下列维度分别列出有证据的问题，证照、财务附表、社保、业绩和报价金额另行检查。"
         "excerpt_only 是同处附图的缩略线索，禁止用截短报表推断混页、名称、印章、年份或净资产冲突，不要把上年比较列当成错年。"
         "只有扫描转录间的弱冲突归 ocr_only，不能断言原件错误。\n"
@@ -2476,6 +2800,25 @@ def audit_body_semantics_llm(
 # Parallel Orchestrator (Modules 2, 3, 4, 5 Concurrent Execution)
 # ---------------------------------------------------------------------------
 
+_MODULE_FAILURE_DETAIL = "智能核验未完成，已保留基础规则结果，待人工复核"
+
+
+def _module_failure_finding(
+    check_id: str, category: str, title: str, location: str, suggestion: str
+) -> dict[str, Any]:
+    return {
+        "check_id": check_id,
+        "category": category,
+        "severity": "warning",
+        "source": "module_failure",
+        "title": title,
+        "location": location,
+        "detail": _MODULE_FAILURE_DETAIL,
+        "snippet": "",
+        "suggestion": suggestion,
+    }
+
+
 def enhance_proof_audit_with_llm(
     base_proof_audit: dict[str, Any],
     ocr_pages: list[dict[str, Any]],
@@ -2518,6 +2861,10 @@ def enhance_proof_audit_with_llm(
             "enabled": False,
             "status": "offline",
             "model": None,
+            "modules_ok": 0,
+            "modules_failed": 0,
+            "modules_skipped": 4,
+            "modules_total_all": 4,
             "modules": {},
             "total_cost_cny": 0.0,
             "duration_ms": 0,
@@ -2527,7 +2874,11 @@ def enhance_proof_audit_with_llm(
     redactor = redactor or SensitivePseudonymizer()
     technical_pages = [p for p in ocr_pages if p.get("bucket") == "technical_spec"]
     proof_pages = [p for p in ocr_pages if p.get("bucket") != "technical_spec"]
-    company_pages = [p for p in proof_pages if p.get("bucket") == "qualification" or p.get("doc_kind") == "qualification"]
+    company_bucket_priority = {"qualification": 0, "other": 1, "performance": 2, "personnel": 3, "credit": 4}
+    company_pages = sorted(
+        proof_pages,
+        key=lambda p: company_bucket_priority.get(str(p.get("bucket") or ""), 5),
+    )
     unread_sources = {
         item.get("candidate_id") or f"unread_{i}": item["location"]
         for i, item in enumerate(ocr_failed_items or [], 1)
@@ -2552,6 +2903,7 @@ def enhance_proof_audit_with_llm(
                 tender_criteria,
                 ref_date,
                 announcement_date,
+                view=view,
                 bidder_company_name=company_name,
                 store=store,
                 db=db,
@@ -2650,6 +3002,13 @@ def enhance_proof_audit_with_llm(
         except Exception as exc:
             module_meta["qual_and_credit"] = _failure_meta(exc)
             logger.warning("Standalone LLM qual_and_credit failed: %s", type(exc).__name__)
+            new_findings.append(_module_failure_finding(
+                "proof_qual_and_credit",
+                "proof_ocr",
+                "企业证照与信用智能核验未完成",
+                "资格与信誉章节",
+                "请人工核对未完成的企业证照、审计报告与信用查询截图。",
+            ))
 
         # 2. Personnel
         try:
@@ -2662,6 +3021,13 @@ def enhance_proof_audit_with_llm(
         except Exception as exc:
             module_meta["personnel"] = _failure_meta(exc)
             logger.warning("Standalone LLM personnel failed: %s", type(exc).__name__)
+            new_findings.append(_module_failure_finding(
+                "proof_personnel_consistency",
+                "proof_ocr",
+                "关键人员与社保智能核验未完成",
+                "人员证明章节",
+                "请人工核对未完成的人员证书、社保证明与劳动合同。",
+            ))
 
         # 3. Performance
         try:
@@ -2674,6 +3040,13 @@ def enhance_proof_audit_with_llm(
         except Exception as exc:
             module_meta["performance"] = _failure_meta(exc)
             logger.warning("Standalone LLM performance failed: %s", type(exc).__name__)
+            new_findings.append(_module_failure_finding(
+                "proof_performance_suitability",
+                "proof_ocr",
+                "业绩合适性与合同归组智能核验未完成",
+                "业绩证明章节",
+                "请人工核对未完成的业绩合同归组、金额与日期门槛。",
+            ))
 
         # 4. Body and cross-document semantics
         try:
@@ -2702,16 +3075,16 @@ def enhance_proof_audit_with_llm(
     ]
     merged["findings"] = kept_findings + new_findings
 
-    active_mods = [m for m in module_meta.values() if m.get("status") != "skipped"]
-    completed_cnt = sum(1 for m in active_mods if m.get("status") == "completed")
-    failed_cnt = sum(1 for m in active_mods if m.get("status") == "failed")
-    total_cost_cny = round(sum(float(m.get("cost_cny") or 0.0) for m in module_meta.values()), 6)
-    if completed_cnt > 0 and failed_cnt == 0:
+    module_values = list(module_meta.values())
+    active_mods = [m for m in module_values if m.get("status") != "skipped"]
+    modules_ok = sum(1 for m in module_values if m.get("status") == "completed")
+    modules_failed = sum(1 for m in module_values if m.get("status") == "failed")
+    modules_skipped = sum(1 for m in module_values if m.get("status") == "skipped")
+    total_cost_cny = round(sum(float(m.get("cost_cny") or 0.0) for m in module_values), 6)
+    if modules_failed > 0:
+        overall_llm_status = "partial" if modules_ok > 0 else "failed"
+    elif modules_ok > 0:
         overall_llm_status = "completed"
-    elif completed_cnt > 0:
-        overall_llm_status = "partial"
-    elif failed_cnt > 0:
-        overall_llm_status = "failed"
     else:
         overall_llm_status = "skipped"
 
@@ -2720,8 +3093,11 @@ def enhance_proof_audit_with_llm(
         "enabled": True,
         "status": overall_llm_status,
         "model": provider.DEEPSEEK_DIRECT_MODEL,
-        "modules_ok": completed_cnt,
+        "modules_ok": modules_ok,
+        "modules_failed": modules_failed,
+        "modules_skipped": modules_skipped,
         "modules_total": len(active_mods) or len(module_meta),
+        "modules_total_all": 4,
         "modules": module_meta,
         "total_cost_cny": total_cost_cny,
         "duration_ms": int((perf_counter() - t0) * 1000),

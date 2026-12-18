@@ -13,6 +13,10 @@ export interface StandaloneAuditTask extends StandaloneAuditProgress {
   local_uploading?: boolean;
   /** Local receive timestamp used to tick elapsed time smoothly between polls. */
   received_at_ms: number;
+  /** Local first-observed timestamp; keeps elapsed time stable when server omits elapsed_ms. */
+  first_seen_at_ms?: number;
+  /** User-visible hint when background progress polling keeps failing. */
+  poll_error?: string | null;
   /** Local ordering sequence for locally-created placeholders (newest first). */
   order_seq?: number;
 }
@@ -51,6 +55,11 @@ let inFlight = false;
 let pendingResync = false;
 let resetEpoch = 0;
 let nextOrderSeq = 1;
+let consecutivePollFailures = 0;
+let pollBackoffUntilMs = 0;
+let pollStoppedForAuth = false;
+const POLL_FAILURE_BACKOFF_THRESHOLD = 5;
+const POLL_MAX_BACKOFF_MS = 30_000;
 
 const toast = useToast();
 
@@ -82,12 +91,17 @@ function stopTimers(): void {
 }
 
 function ensureTimers(): void {
+  if (pollStoppedForAuth) {
+    stopTimers();
+    return;
+  }
   if (!hasActiveWork()) {
     stopTimers();
     return;
   }
   if (pollTimer === null) {
     pollTimer = setInterval(() => {
+      if (Date.now() < pollBackoffUntilMs) return;
       void syncActiveTasks();
     }, 1000);
   }
@@ -120,8 +134,11 @@ async function syncActiveTasks(): Promise<void> {
   try {
     const res = await api.listActiveStandaloneAuditProgress();
     if (epoch !== resetEpoch) return;
+    consecutivePollFailures = 0;
+    pollBackoffUntilMs = 0;
     const items = Array.isArray(res?.items) ? res.items : [];
     const now = Date.now();
+    const previousById = new Map(tasks.value.map((item) => [item.progress_id, item]));
 
     // Transition notifications are evaluated against the server list before merging.
     for (const item of items) {
@@ -181,11 +198,15 @@ async function syncActiveTasks(): Promise<void> {
       if (dismissedIds.has(item.progress_id)) continue;
       if (seenServerIds.has(item.progress_id)) continue;
       seenServerIds.add(item.progress_id);
+      const prev = previousById.get(item.progress_id);
+      const firstSeen = prev?.first_seen_at_ms ?? prev?.received_at_ms ?? now;
       serverTasks.push({
         ...item,
         status: normalizeStatus(item.status),
         local_uploading: false,
         received_at_ms: now,
+        first_seen_at_ms: firstSeen,
+        poll_error: null,
       });
     }
 
@@ -203,21 +224,51 @@ async function syncActiveTasks(): Promise<void> {
           continue;
         }
         if (dismissedIds.has(item.progress_id)) continue;
-        preservedAccepted.push(item);
+        preservedAccepted.push({ ...item, poll_error: null });
       }
     }
 
     // Local uploads are newest; server items keep server ordering (running first, newest first).
     tasks.value = [...localTasks, ...preservedAccepted, ...serverTasks];
     ensureTimers();
-  } catch {
-    // Transient polling failure: keep existing tasks and the polling loop alive.
-    if (epoch === resetEpoch) ensureTimers();
+  } catch (err) {
+    if (epoch !== resetEpoch) return;
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      pollStoppedForAuth = true;
+      pendingResync = false;
+      stopTimers();
+      tasks.value = tasks.value.map((item) =>
+        item.status === 'running'
+          ? {
+              ...item,
+              poll_error: '登录状态已失效或无权访问，已停止自动同步进度；请重新登录后刷新页面。',
+            }
+          : item,
+      );
+      return;
+    }
+    consecutivePollFailures += 1;
+    if (consecutivePollFailures >= POLL_FAILURE_BACKOFF_THRESHOLD) {
+      const exponent = Math.min(consecutivePollFailures - POLL_FAILURE_BACKOFF_THRESHOLD, 4);
+      const delayMs = Math.min(POLL_MAX_BACKOFF_MS, 3000 * 2 ** exponent);
+      pollBackoffUntilMs = Date.now() + delayMs;
+      tasks.value = tasks.value.map((item) =>
+        item.status === 'running'
+          ? {
+              ...item,
+              poll_error: `实时进度同步连续失败 ${consecutivePollFailures} 次，已自动降低刷新频率并重试；请检查网络或登录状态，必要时刷新页面。`,
+            }
+          : item,
+      );
+    }
+    ensureTimers();
   } finally {
     inFlight = false;
     if (pendingResync) {
       pendingResync = false;
-      void syncActiveTasks();
+      if (!pollStoppedForAuth && Date.now() >= pollBackoffUntilMs) {
+        void syncActiveTasks();
+      }
     }
   }
 }
@@ -254,6 +305,8 @@ function makeLocalUploadTask(opts: {
     error: null,
     local_uploading: true,
     received_at_ms: now,
+    first_seen_at_ms: now,
+    poll_error: null,
     order_seq: nextSeq(),
   };
 }
@@ -374,11 +427,20 @@ async function dismissTask(progressId: string): Promise<void> {
   }
 }
 
-function formatTaskElapsed(task: StandaloneAuditProgress & { received_at_ms?: number }): string {
+function formatTaskElapsed(
+  task: StandaloneAuditProgress & { received_at_ms?: number; first_seen_at_ms?: number },
+): string {
   // Read the tick so template/computed consumers stay reactive every second.
   void clockTick.value;
-  let totalMs = Math.max(0, Number(task.elapsed_ms ?? 0));
-  if (task.status === 'running') {
+  const rawElapsed = task.elapsed_ms;
+  const hasServerElapsed =
+    rawElapsed !== undefined && rawElapsed !== null && Number.isFinite(Number(rawElapsed));
+  let totalMs = hasServerElapsed ? Math.max(0, Number(rawElapsed)) : 0;
+  if (!hasServerElapsed) {
+    const started = Number(task.first_seen_at_ms ?? task.received_at_ms ?? Date.now());
+    const ended = task.status === 'running' ? Date.now() : Number(task.received_at_ms ?? Date.now());
+    totalMs = Math.max(0, ended - started);
+  } else if (task.status === 'running') {
     const received = Number(task.received_at_ms ?? Date.now());
     totalMs += Math.max(0, Date.now() - received);
   }
@@ -391,6 +453,9 @@ function formatTaskElapsed(task: StandaloneAuditProgress & { received_at_ms?: nu
 function resetStandaloneAuditTasks(): void {
   resetEpoch += 1;
   pendingResync = false;
+  consecutivePollFailures = 0;
+  pollBackoffUntilMs = 0;
+  pollStoppedForAuth = false;
   stopTimers();
   tasks.value = [];
   localUploading.clear();

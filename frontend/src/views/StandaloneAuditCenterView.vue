@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Checkbox, DatePicker } from 'ant-design-vue';
-import { api, ApiError } from '@/api/client';
+import { api, ApiError, downloadAuthenticatedFile } from '@/api/client';
 import type {
   AuditHarvestBatchItem,
   AuditHarvestBatchPreviewResponse,
@@ -89,6 +89,7 @@ const linkedUnpackManual = ref<Record<LinkedUnpackField, boolean>>({
   bidDeadline: false,
 });
 let linkedUnpackReqSeq = 0;
+let openCaseSeq = 0;
 
 // Audit-to-Library reverse harvest modal ("审标即建库")
 const showHarvestModal = ref(false);
@@ -513,7 +514,7 @@ function harvestStatusLabel(item: { audit_status: string; audit_status_label?: s
   if (item.audit_status_label) return item.audit_status_label;
   const map: Record<string, string> = {
     pass: '核验通过',
-    preliminary_pass: '初审核验通过',
+    preliminary_pass: '初筛符合（待核）',
     expired: '已过期',
     fail: '核验未通过',
     likely_unqualified: '可能不符合',
@@ -554,6 +555,8 @@ const revBidFile = ref<File | null>(null);
 const revTenderFiles = ref<File[]>([]);
 const revRunWps = ref(true);
 const revRunProofOcr = ref(true);
+const revCeilingWan = ref('');
+const revBidDeadline = ref('');
 const revNotes = ref('');
 const revSubmitting = ref(false);
 
@@ -605,6 +608,12 @@ function progressStepBadge(status: string): string {
 
 const activeAudit = computed<StandaloneAuditVersionDetail | null>(() => activeCase.value?.active_audit ?? null);
 
+function isStaleCompletedTaskBanner(card: { task: StandaloneAuditTask }): boolean {
+  const audit = activeAudit.value;
+  const versionNo = card.task.version_no;
+  return Boolean(versionNo && audit && versionNo <= audit.version_no);
+}
+
 const detailTaskCards = computed(() => {
   const list = visibleTaskCards.value.filter((card) => card.isRunning);
   const currentCaseId = activeCase.value?.case.case_id;
@@ -615,7 +624,8 @@ const detailTaskCards = computed(() => {
         card.isCompleted &&
         card.task.case_id === currentCaseId &&
         card.task.audit_id &&
-        card.task.audit_id !== currentAuditId
+        card.task.audit_id !== currentAuditId &&
+        !isStaleCompletedTaskBanner(card)
       ) {
         list.push(card);
       }
@@ -634,6 +644,26 @@ const activeProof = computed(() => activeAudit.value?.proof_audit ?? null);
 const activeReport = computed(() => activeAudit.value?.report ?? null);
 const activeCriteria = computed(() => activeCase.value?.case.tender_criteria ?? null);
 const proofMatchMode = computed(() => activeCriteria.value?.performance_requirements?.proof_match_mode);
+const criteriaExtractionAlert = computed(() => {
+  const ext = activeCriteria.value?.llm_extraction;
+  const status = String(ext?.status || '').trim().toLowerCase();
+  if (!status || ['completed', 'offline', 'skipped'].includes(status)) return null;
+  const detail = String(ext?.error || ext?.error_code || '').trim();
+  return {
+    status,
+    message: `招标条件智能提取异常，已回退基础规则提取，请人工对照招标原件核对全部条件${detail ? `（${detail}）` : ''}`,
+  };
+});
+const proofDetailTotalCount = computed(() => {
+  const proof = activeProof.value;
+  const perfCount = proof?.performance?.items?.length ?? activeAudit.value?.perf_total ?? 0;
+  return (
+    perfCount +
+    (proof?.qualifications?.length ?? 0) +
+    (proof?.credit_screenshots?.length ?? 0) +
+    (proof?.personnel?.length ?? 0)
+  );
+});
 
 const isDeepseekOcr = computed(() => caps.value?.active_ocr_engine === 'deepseek');
 const isDashscopeOcr = computed(() => caps.value?.active_ocr_engine === 'dashscope');
@@ -768,6 +798,9 @@ const unverifiedCheckIds = computed<Set<string>>(() => {
     const lmStatus = String(lm.status || '').toLowerCase();
     const bodyStatus = String(lm.modules?.body_semantics?.status || '').toLowerCase();
     const bodyDone = ['ok', 'done', 'completed', 'success', 'passed'].includes(bodyStatus);
+    const anyModuleFailed = Object.values(lm.modules || {}).some((mod) =>
+      ['failed', 'transport_error', 'response_invalid'].includes(String(mod?.status || '').toLowerCase()),
+    );
     if (
       !lm.enabled ||
       lmStatus === 'offline' ||
@@ -775,6 +808,10 @@ const unverifiedCheckIds = computed<Set<string>>(() => {
       lmStatus === 'skipped' ||
       lmStatus === 'disabled' ||
       lmStatus === 'failed' ||
+      lmStatus === 'partial' ||
+      lmStatus === 'transport_error' ||
+      lmStatus === 'response_invalid' ||
+      anyModuleFailed ||
       !bodyDone
     ) {
       ids.add('ai_body_semantics');
@@ -825,11 +862,16 @@ const llmDegradedNotice = computed(() => {
   if (lmStatus === 'skipped' || lmStatus === 'disabled') {
     return '提示：本次智能深度核验已跳过或未启用，正文内容与条款等未自动核验；结果仅作人工辅助，请对照招标原件逐项复核。';
   }
-  if (lmStatus === 'failed') {
+  if (lmStatus === 'failed' || lmStatus === 'transport_error' || lmStatus === 'response_invalid') {
     const bodyNote = bodySemanticsUnverified
       ? `（其中正文内容与条款核验未完成${bodyDetail ? `：${bodyDetail}` : '，例如输出达到上限、离线或接口异常'}，未覆盖项仍需人工对照招标原文复核）`
       : '';
-    return `提示：该版本的智能深度核验未能全部完成，当前已保留基础规则核验结果${bodyNote}；结果仅作人工辅助，请对照原件复核。`;
+    const statusNote = lmStatus === 'transport_error'
+      ? '（接口传输异常）'
+      : lmStatus === 'response_invalid'
+        ? '（模型返回内容无法解析）'
+        : '';
+    return `提示：该版本的智能深度核验未能全部完成${statusNote}，当前已保留基础规则核验结果${bodyNote}；结果仅作人工辅助，请对照原件复核。`;
   }
   if (lmStatus === 'partial') {
     const bodyHint = bodySemanticsUnverified
@@ -878,6 +920,125 @@ const priceTermsNote = computed(() => {
   else if (pt.comparison === 'lte') parts.push('报价不得超过最高限价');
   return parts.join(' · ');
 });
+
+function joinDisplayParts(parts: Array<string | null | undefined>, sep = ' · '): string {
+  return parts.map((part) => String(part ?? '').trim()).filter(Boolean).join(sep);
+}
+
+function trimFixedDecimal(value: number, digits: number): string {
+  if (!Number.isFinite(value)) return '';
+  const fixed = value.toFixed(digits);
+  if (!fixed.includes('.')) return fixed;
+  return fixed.replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function formatGroupedYuan(value: number): string {
+  if (!Number.isFinite(value)) return '';
+  const fixed = Math.max(0, value).toFixed(2);
+  const [intPart, fracPart] = fixed.split('.');
+  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${grouped}.${fracPart ?? '00'}`;
+}
+
+function formatCeilingDisplay(wan?: number | null, yuan?: number | null): string {
+  const hasYuan = typeof yuan === 'number' && Number.isFinite(yuan) && yuan > 0;
+  const hasWan = typeof wan === 'number' && Number.isFinite(wan) && wan > 0;
+  if (!hasYuan && !hasWan) return '未识别';
+  // Prefer exact ceiling_yuan when present; derive display units without rounding to 4 decimals.
+  const exactYuan = hasYuan ? (yuan as number) : (wan as number) * 10000;
+  const wanValue = hasYuan ? exactYuan / 10000 : (wan as number);
+  const wanText = trimFixedDecimal(wanValue, 6) || '0';
+  const yuanText = formatGroupedYuan(exactYuan);
+  return `${wanText} 万元（${yuanText} 元）`;
+}
+
+type SourceBadgeMeta = { label: string; cls: string };
+
+function resolveSourceBadge(source?: string | null, isManual?: boolean): SourceBadgeMeta | null {
+  const raw = String(source ?? '').trim();
+  const lower = raw.toLowerCase();
+  if (!raw && !isManual) return null;
+  if (/inherit|carry|carried|previous|prev[_-]?version|last[_-]?version|revision|reuse|沿用|上版|历史/.test(lower)) {
+    return { label: '沿用上版经办填报', cls: 'badge-info' };
+  }
+  if (isManual || /manual|hand|typed|input|form|user|手填|手工/.test(lower)) {
+    return { label: '本次手填', cls: 'badge-brand' };
+  }
+  return { label: '上传招标文件自动识别', cls: 'badge-success' };
+}
+
+const activeCeilingSourceBadge = computed(() => {
+  const audit = activeAudit.value;
+  const caseItem = activeCase.value?.case;
+  return resolveSourceBadge(
+    audit?.ceiling_source ?? caseItem?.ceiling_source,
+    audit?.ceiling_is_manual ?? caseItem?.ceiling_is_manual,
+  );
+});
+
+const activeDeadlineSourceBadge = computed(() => {
+  const audit = activeAudit.value;
+  const caseItem = activeCase.value?.case;
+  return resolveSourceBadge(
+    audit?.bid_deadline_source ?? caseItem?.bid_deadline_source,
+    audit?.bid_deadline_is_manual ?? caseItem?.bid_deadline_is_manual,
+  );
+});
+
+const tenderDeadlineDisplay = computed(() => {
+  const criteria = activeCriteria.value;
+  if (criteria?.bid_deadline) {
+    return criteria.bid_deadline_time
+      ? `${criteria.bid_deadline} ${criteria.bid_deadline_time}`
+      : criteria.bid_deadline;
+  }
+  return activeAudit.value?.bid_deadline_date || activeCase.value?.case.bid_deadline_date || '';
+});
+
+const socialSecurityRequirementLabel = computed(() => {
+  const req = activeCriteria.value?.personnel_requirements;
+  const months = req?.social_security_months;
+  if (months == null) return '';
+  const mode = String(req?.social_security_mode || '').toLowerCase();
+  if (mode === 'any_in_window') return `近 ${months} 个月内任一月`;
+  if (mode === 'continuous' || mode === 'consecutive') return `近 ${months} 个月（连续）`;
+  return `近 ${months} 个月`;
+});
+
+function validateCeilingWanInput(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  if (/[eE]/.test(value)) {
+    return '最高限价不支持科学计数法（e/E），请输入普通数字，最多保留 6 位小数';
+  }
+  if (value.includes(',') || value.includes('，')) {
+    return '最高限价不能包含逗号，请输入普通数字（单位：万元），最多保留 6 位小数';
+  }
+  if (value.startsWith('-')) {
+    return '最高限价必须大于 0，不能填写负数';
+  }
+  if (!/^\d+(?:\.\d+)?$/.test(value)) {
+    return '最高限价格式不正确，请输入非负数字（单位：万元），最多保留 6 位小数';
+  }
+  const decimalPart = value.split('.')[1] || '';
+  if (decimalPart.length > 6) {
+    return '最高限价最多保留 6 位小数，请核对后重新输入';
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) {
+    return '最高限价必须大于 0，请重新输入';
+  }
+  return null;
+}
+
+function performanceSourceLine(item: { source_mode: string; locations: string[] }): string {
+  const locations = (item.locations || [])
+    .slice(0, 2)
+    .map(cleanDisplayText)
+    .filter(Boolean)
+    .join(' / ');
+  return joinDisplayParts([sourceModeLabel(item.source_mode), locations]);
+}
 
 function cleanDisplayText(raw?: string | null): string {
   if (!raw) return '';
@@ -976,6 +1137,23 @@ function checkCategoryShort(checkId: string): string {
 
 type UnverifiedItem = { key: string; label: string; state: string; tone: 'warning' | 'info'; reason: string };
 
+const LLM_MODULE_LABELS: Record<string, string> = {
+  qual_and_credit: '证照与信誉',
+  qualification_credit: '证照与信誉',
+  qualification_and_credit: '证照与信誉',
+  qual_and_credit_audit: '证照与信誉',
+  personnel: '人员与社保',
+  personnel_consistency: '人员与社保',
+  performance: '业绩与合同',
+  performance_suitability: '业绩与合同',
+  body_semantics: '正文内容与条款',
+};
+const LLM_MODULE_FAILED_STATUSES = new Set(['failed', 'transport_error', 'response_invalid']);
+
+function llmModuleDisplayLabel(key: string): string {
+  return LLM_MODULE_LABELS[key] || key;
+}
+
 const UNVERIFIED_TEXT_RE = /离线|不可达|已跳过|跳过|未执行|未启用|未配置|不可用|未就绪|未完成|缺条件|未核实|未识别|未检出明确|无文字层|纯图|纯扫描|未上传|未填写|识别失败|刷域失败|核验失败|执行失败|正文[^，。；]{0,16}(?:未|离线|跳过|失败)/;
 
 function classifyUnverifiedText(text: string): { state: string; tone: 'warning' | 'info' } {
@@ -999,6 +1177,15 @@ const unverifiedItems = computed<UnverifiedItem[]>(() => {
   const push = (item: UnverifiedItem) => {
     if (!items.some((x) => x.key === item.key)) items.push(item);
   };
+  if (criteriaExtractionAlert.value) {
+    push({
+      key: 'tender_criteria_llm',
+      label: '招标条件智能提取',
+      state: '异常回退',
+      tone: 'warning',
+      reason: criteriaExtractionAlert.value.message,
+    });
+  }
   const pricing = rep.pricing;
   if (!pricing) {
     push({ key: 'pricing', label: '报价与算术', state: '缺条件', tone: 'warning', reason: '未返回报价与限价核验数据；报价大小写、三处一致、算术与限价比对均未自动核实，需人工核对报价原件。' });
@@ -1100,8 +1287,14 @@ const unverifiedItems = computed<UnverifiedItem[]>(() => {
       } else if (bodyStatus === 'skipped' || bodyStatus === 'disabled' || bodyStatus === 'pending' || bodyStatus === 'not_run') {
         state = bodyStatus === 'pending' || bodyStatus === 'not_run' ? '缺条件' : '已跳过';
         tone = state === '已跳过' ? 'info' : 'warning';
-      } else if (bodyStatus === 'failed' || bodyStatus === 'error' || bodyStatus === 'timeout') {
-        state = '失败';
+      } else if (
+        bodyStatus === 'failed' ||
+        bodyStatus === 'error' ||
+        bodyStatus === 'timeout' ||
+        bodyStatus === 'transport_error' ||
+        bodyStatus === 'response_invalid'
+      ) {
+        state = bodyStatus === 'response_invalid' ? '异常' : bodyStatus === 'transport_error' ? '传输失败' : '失败';
         tone = 'warning';
       } else {
         const cls = classifyUnverifiedText(`${bodyStatus} ${bodyErr} ${String(lm.status || '')}`);
@@ -1114,10 +1307,56 @@ const unverifiedItems = computed<UnverifiedItem[]>(() => {
           ? '正文内容与条款核验离线未执行'
           : state === '已跳过'
             ? '正文内容与条款核验已跳过'
-            : state === '失败'
+            : state === '失败' || state === '传输失败' || state === '异常'
               ? '正文内容与条款核验失败'
               : '正文内容与条款核验未完成';
       push({ key: 'body_semantics', label: '正文内容与条款核验', state, tone, reason: `${reasonPrefix}${bodyErr ? `：${bodyErr}` : ''}；未覆盖内容需人工对照招标原文。` });
+    }
+  }
+  if (lm) {
+    for (const [modKey, mod] of Object.entries(lm.modules || {})) {
+      if (!mod || modKey === 'body_semantics') continue;
+      const modStatus = String(mod.status || '').toLowerCase();
+      if (!LLM_MODULE_FAILED_STATUSES.has(modStatus)) continue;
+      const modLabel = llmModuleDisplayLabel(modKey);
+      const modErr = String(mod.error || mod.error_code || '').trim();
+      const modState =
+        modStatus === 'response_invalid' ? '输出异常' : modStatus === 'transport_error' ? '传输失败' : '失败';
+      push({
+        key: `llm_module_${modKey}`,
+        label: `${modLabel}核验`,
+        state: modState,
+        tone: 'warning',
+        reason: `智能核验模块「${modLabel}」执行未完成${modErr ? `：${modErr}` : ''}；该项未自动核实，请人工对照招标原件核对。`,
+      });
+    }
+    if (['partial', 'failed', 'transport_error', 'response_invalid'].includes(lmStatus)) {
+      const totalAll = lm.modules_total_all ?? lm.modules_total ?? 4;
+      const detailParts: string[] = [];
+      if (lmStatus === 'partial') detailParts.push(`仅完成 ${lm.modules_ok ?? 0}/${totalAll} 项`);
+      else if (lmStatus === 'transport_error') detailParts.push('与模型服务的传输异常');
+      else if (lmStatus === 'response_invalid') detailParts.push('模型返回内容无法解析');
+      else detailParts.push('执行失败');
+      if (lm.modules_failed != null && lm.modules_failed > 0) detailParts.push(`失败 ${lm.modules_failed} 项`);
+      if (lm.modules_skipped != null && lm.modules_skipped > 0) detailParts.push(`跳过 ${lm.modules_skipped} 项`);
+      const topErr = String(lm.error_code || '').trim();
+      if (topErr) detailParts.push(`错误码：${topErr}`);
+      push({
+        key: 'llm_audit_status',
+        label: '智能深度核验整体状态',
+        state: lmStatus === 'transport_error' ? '传输异常' : lmStatus === 'partial' ? '未完成' : '失败',
+        tone: 'warning',
+        reason: `本次智能深度核验状态为「${lmStatus}」（${detailParts.join('，')}）；未覆盖项未自动核实，请人工对照招标原件逐项复核。`,
+      });
+    }
+    if (lm.modules?.body_semantics?.main_sources_truncated === true) {
+      push({
+        key: 'body_semantics_truncated',
+        label: '招标原文抽样范围',
+        state: '待核对',
+        tone: 'warning',
+        reason: '招标原文较长已截断抽样，未覆盖章节请人工对照原件核对。',
+      });
     }
   }
   for (const chk of rep.checks || []) {
@@ -1381,6 +1620,10 @@ function onBidDeadlineChange(v: unknown) {
   formBidDeadline.value = typeof v === 'string' ? v : '';
 }
 
+function onRevBidDeadlineChange(v: unknown) {
+  revBidDeadline.value = typeof v === 'string' ? v : '';
+}
+
 function clearLinkedUnpackAutoFields() {
   const auto = linkedUnpackAuto.value;
   if (auto.title !== null && !linkedUnpackManual.value.title && formTitle.value === auto.title) {
@@ -1592,6 +1835,7 @@ function refreshAll() {
 }
 
 async function openCase(caseId: string, auditId?: string) {
+  const seq = ++openCaseSeq;
   mode.value = 'detail';
   loadingDetail.value = true;
   selectedCheckId.value = 'all';
@@ -1599,16 +1843,40 @@ async function openCase(caseId: string, auditId?: string) {
   showPassedChecks.value = false;
   try {
     const detail = await api.getStandaloneAuditCase(caseId, auditId);
+    if (seq !== openCaseSeq) return;
     activeCase.value = detail;
-    if (route.params.caseId !== caseId) {
-      void router.replace(`/audit/${caseId}`);
+    const selectedAuditId = detail.active_audit?.audit_id || '';
+    const currentCaseId = typeof route.params.caseId === 'string' ? route.params.caseId : '';
+    const currentAuditId = typeof route.query.audit_id === 'string' ? route.query.audit_id : '';
+    if (currentCaseId !== caseId || currentAuditId !== selectedAuditId) {
+      const query = { ...route.query };
+      if (selectedAuditId) query.audit_id = selectedAuditId;
+      else delete query.audit_id;
+      void router.replace({ path: `/audit/${caseId}`, query });
     }
   } catch (err) {
+    if (seq !== openCaseSeq) return;
     toast.error('加载审标详情失败', err instanceof ApiError ? err.message : '记录不存在或无权限');
     mode.value = 'new';
   } finally {
-    loadingDetail.value = false;
+    if (seq === openCaseSeq) loadingDetail.value = false;
   }
+}
+
+async function handleDownloadFile(url: string, fallbackName?: string): Promise<void> {
+  try {
+    await downloadAuthenticatedFile(url, fallbackName);
+  } catch (err) {
+    toast.error('文件下载失败', err instanceof ApiError ? err.message : '请检查登录状态或稍后重试');
+  }
+}
+
+function auditDownloadFallback(kind: 'source_file' | 'refreshed_docx' | 'refreshed_pdf'): string {
+  const audit = activeAudit.value;
+  if (!audit) return '审标文件';
+  if (kind === 'source_file') return audit.original_filename || '原上传稿';
+  const stem = (audit.original_filename || '标书').replace(/\.[^.]+$/, '');
+  return kind === 'refreshed_docx' ? `${stem}-目录更新版.docx` : `${stem}-目录更新版.pdf`;
 }
 
 async function openTaskReport(task: StandaloneAuditTask) {
@@ -1636,6 +1904,13 @@ async function submitNewAudit() {
   const runProofOcr = formRunProofOcr.value;
   // 速拆条件由服务端按关联记录读取。只有手工值才可覆盖该记录。
   const auto = linkedUnpackAuto.value;
+  const ceilingToValidate = auto.ceilingWan === null ? formCeilingWan.value : auto.ceilingWan;
+  const ceilingError = validateCeilingWanInput(ceilingToValidate);
+  if (ceilingError) {
+    toast.warning('最高限价填写有误', ceilingError);
+    return;
+  }
+  const normalizedCeilingWan = auto.ceilingWan === null ? formCeilingWan.value.trim() : undefined;
   submitting.value = true;
   try {
     await startCreateAudit({
@@ -1644,7 +1919,7 @@ async function submitNewAudit() {
       fromUnpackId: !tenderSnapshot.length ? linkedUnpack.value?.unpack_id : undefined,
       title: auto.title === null ? formTitle.value : undefined,
       companyNameHint: formCompanyHint.value,
-      ceilingWan: auto.ceilingWan === null ? formCeilingWan.value : undefined,
+      ceilingWan: normalizedCeilingWan,
       bidDeadline: auto.bidDeadline === null ? formBidDeadline.value : undefined,
       runWps,
       runProofOcr,
@@ -1666,6 +1941,8 @@ function openRevisionModal() {
   revTenderFiles.value = [];
   revRunWps.value = true;
   revRunProofOcr.value = true;
+  revCeilingWan.value = '';
+  revBidDeadline.value = '';
   revNotes.value = '';
   showRevisionModal.value = true;
 }
@@ -1675,18 +1952,27 @@ async function submitRevision() {
     toast.warning('请选择修订后的成品标书文件');
     return;
   }
+  const ceilingError = validateCeilingWanInput(revCeilingWan.value);
+  if (ceilingError) {
+    toast.warning('最高限价填写有误', ceilingError);
+    return;
+  }
   const caseId = activeCase.value.case.case_id;
   const caseTitle = activeCase.value.case.title;
   const file = revBidFile.value;
   const tenderSnapshot = [...revTenderFiles.value];
   const runWps = file.name.toLowerCase().endsWith('.pdf') ? false : revRunWps.value;
   const runProofOcr = revRunProofOcr.value;
+  const ceilingWan = revCeilingWan.value.trim();
+  const bidDeadline = revBidDeadline.value.trim();
   const notes = revNotes.value;
   revSubmitting.value = true;
   try {
     await startRevisionAudit(caseId, caseTitle, {
       bidFile: file,
       tenderFiles: tenderSnapshot,
+      ceilingWan: ceilingWan || undefined,
+      bidDeadline: bidDeadline || undefined,
       runWps,
       runProofOcr,
       notes,
@@ -1695,6 +1981,8 @@ async function submitRevision() {
     showRevisionModal.value = false;
     revBidFile.value = null;
     revTenderFiles.value = [];
+    revCeilingWan.value = '';
+    revBidDeadline.value = '';
     revNotes.value = '';
     toast.info('已提交后台复审', '可继续其他工作，完成后将自动提醒并刷新最新复审版本');
   } catch {
@@ -1727,11 +2015,28 @@ watch(
   () => route.params.caseId,
   (val) => {
     if (typeof val === 'string' && val && activeCase.value?.case.case_id !== val) {
-      void openCase(val);
+      const aid =
+        typeof route.query.audit_id === 'string' && route.query.audit_id.trim()
+          ? route.query.audit_id.trim()
+          : undefined;
+      void openCase(val, aid);
     } else if (!val && mode.value === 'detail') {
       mode.value = 'new';
       activeCase.value = null;
     }
+  },
+);
+
+watch(
+  () => route.query.audit_id,
+  (val) => {
+    if (mode.value !== 'detail') return;
+    const caseId = typeof route.params.caseId === 'string' ? route.params.caseId : '';
+    const auditId = typeof val === 'string' ? val.trim() : '';
+    if (!caseId || !auditId) return;
+    if (activeCase.value?.case.case_id !== caseId) return;
+    if (activeCase.value?.active_audit?.audit_id === auditId) return;
+    void openCase(caseId, auditId);
   },
 );
 
@@ -1764,7 +2069,11 @@ onMounted(async () => {
   await Promise.all([loadCapabilities(), loadCases()]);
   const cid = route.params.caseId;
   if (typeof cid === 'string' && cid) {
-    await openCase(cid);
+    const aid =
+      typeof route.query.audit_id === 'string' && route.query.audit_id.trim()
+        ? route.query.audit_id.trim()
+        : undefined;
+    await openCase(cid, aid);
   } else if (typeof route.query.fromUnpack === 'string' && route.query.fromUnpack.trim()) {
     await loadLinkedUnpack(route.query.fromUnpack.trim());
   }
@@ -2075,6 +2384,9 @@ onMounted(async () => {
             <div v-if="card.task.label || card.task.detail" class="live-progress-detail">
               <span v-if="card.task.label">{{ card.task.label }}</span>
               <span v-if="card.task.detail" class="task-detail-sub">{{ card.task.detail }}</span>
+            </div>
+            <div v-if="card.task.poll_error" class="task-result-error" style="font-size: 12px; margin-top: 4px">
+              {{ card.task.poll_error }}
             </div>
 
             <div
@@ -2516,6 +2828,12 @@ onMounted(async () => {
             <a
               class="btn btn-secondary btn-sm"
               :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'source_file')"
+              @click.prevent="
+                handleDownloadFile(
+                  api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'source_file'),
+                  auditDownloadFallback('source_file'),
+                )
+              "
             >
               <Icon name="download" :size="14" />
               <span>原上传稿</span>
@@ -2524,6 +2842,12 @@ onMounted(async () => {
               v-if="activeAudit.has_refreshed_docx"
               class="btn btn-secondary btn-sm"
               :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'refreshed_docx')"
+              @click.prevent="
+                handleDownloadFile(
+                  api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'refreshed_docx'),
+                  auditDownloadFallback('refreshed_docx'),
+                )
+              "
             >
               <Icon name="download" :size="14" />
               <span>已更新目录 Word</span>
@@ -2532,6 +2856,12 @@ onMounted(async () => {
               v-if="activeAudit.has_refreshed_pdf"
               class="btn btn-soft btn-sm"
               :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'refreshed_pdf')"
+              @click.prevent="
+                handleDownloadFile(
+                  api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'refreshed_pdf'),
+                  auditDownloadFallback('refreshed_pdf'),
+                )
+              "
             >
               <Icon name="download" :size="14" />
               <span>目录更新版 PDF（待核对）</span>
@@ -2563,6 +2893,9 @@ onMounted(async () => {
               <div class="task-compact-foot">
                 <span class="live-progress-detail">{{ card.task.label || '后台持续执行中…' }}</span>
                 <span class="task-persist-hint">切页或刷新不会中断</span>
+              </div>
+              <div v-if="card.task.poll_error" class="task-result-error" style="font-size: 12px; margin-top: 4px">
+                {{ card.task.poll_error }}
               </div>
             </div>
 
@@ -2666,7 +2999,7 @@ onMounted(async () => {
           <button type="button" class="tab-btn" :class="{ active: activeTab === 'proofs' }" @click="activeTab = 'proofs'">
             <span>业绩与证明明细</span>
             <span class="badge" :class="activeAudit.perf_unqualified > 0 ? 'badge-danger' : 'badge-info'" style="margin-left: 6px">
-              {{ activeAudit.perf_total }} 项
+              {{ proofDetailTotalCount }} 项
             </span>
           </button>
           <button type="button" class="tab-btn" :class="{ active: activeTab === 'tender' }" @click="activeTab = 'tender'">
@@ -2992,16 +3325,25 @@ onMounted(async () => {
                       <div style="font-weight: 600; color: var(--ink-primary)">{{ p.title }}</div>
                       <div v-if="p.client" class="subtle" style="font-size: 12px">甲方：{{ p.client }}</div>
                       <div class="subtle mono" style="font-size: 11px; margin-top: 2px">
-                        {{ sourceModeLabel(p.source_mode) }} · {{ p.locations.slice(0, 2).map(cleanDisplayText).join(' / ') }}
+                        {{ performanceSourceLine(p) }}
                       </div>
                     </td>
                     <td class="mono">
-                      <div v-if="p.effective_amount_wan !== null">
+                      <div v-if="typeof p.effective_amount_wan === 'number' && Number.isFinite(p.effective_amount_wan)">
                         <strong style="color: var(--ink-primary)">{{ p.effective_amount_wan.toFixed(2) }} 万</strong>
                       </div>
                       <div v-else-if="p.amount_evidence === 'ocr_conflict'" style="color: var(--warning)">读数待核</div>
                       <div v-else class="subtle">未识别</div>
-                      <div v-if="p.claimed_amount_wan !== null && p.ocr_amount_wan !== null" class="subtle" style="font-size: 11px">
+                      <div
+                        v-if="
+                          typeof p.claimed_amount_wan === 'number' &&
+                          Number.isFinite(p.claimed_amount_wan) &&
+                          typeof p.ocr_amount_wan === 'number' &&
+                          Number.isFinite(p.ocr_amount_wan)
+                        "
+                        class="subtle"
+                        style="font-size: 11px"
+                      >
                         表 {{ p.claimed_amount_wan.toFixed(2) }} / 图 {{ p.ocr_amount_wan.toFixed(2) }}
                       </div>
                     </td>
@@ -3067,7 +3409,7 @@ onMounted(async () => {
                       <template v-else>{{ q.valid_through || '待目视核对' }}</template>
                     </span>
                   </div>
-                  <div class="subtle" style="font-size: 12px">{{ cleanDisplayText(q.note) }} · {{ cleanDisplayText(q.location) }}</div>
+                  <div class="subtle" style="font-size: 12px">{{ joinDisplayParts([cleanDisplayText(q.note), cleanDisplayText(q.location)]) }}</div>
                 </div>
               </div>
             </div>
@@ -3083,7 +3425,7 @@ onMounted(async () => {
                       {{ c.query_date || '未识出日期' }}
                     </span>
                   </div>
-                  <div class="subtle" style="font-size: 12px">{{ cleanDisplayText(c.note) }} · {{ cleanDisplayText(c.location) }}</div>
+                  <div class="subtle" style="font-size: 12px">{{ joinDisplayParts([cleanDisplayText(c.note), cleanDisplayText(c.location)]) }}</div>
                 </div>
               </div>
             </div>
@@ -3125,6 +3467,10 @@ onMounted(async () => {
             </div>
           </div>
           <template v-else>
+            <div v-if="criteriaExtractionAlert" class="banner banner-warning">
+              <Icon name="alert" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+              <span>{{ criteriaExtractionAlert.message }}</span>
+            </div>
             <div class="card">
               <div class="card-header">
                 <h3 class="card-title">
@@ -3134,6 +3480,12 @@ onMounted(async () => {
                   v-if="!(activeCase.case.tender_files && activeCase.case.tender_files.length > 1)"
                   class="btn btn-secondary btn-sm"
                   :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'tender_file')"
+                  @click.prevent="
+                    handleDownloadFile(
+                      api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'tender_file'),
+                      activeCase.case.tender_filename || '招标文件',
+                    )
+                  "
                 >
                   <Icon name="download" :size="14" />
                   <span>下载招标原件</span>
@@ -3151,6 +3503,12 @@ onMounted(async () => {
                       class="btn btn-ghost btn-sm"
                       style="margin-left: auto"
                       :href="api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'tender_file', tf.file_id)"
+                      @click.prevent="
+                        handleDownloadFile(
+                          api.standaloneAuditFileUrl(activeCase.case.case_id, activeAudit.audit_id, 'tender_file', tf.file_id),
+                          tf.filename || '招标文件',
+                        )
+                      "
                     >
                       <Icon name="download" :size="13" />
                       <span>下载</span>
@@ -3161,16 +3519,34 @@ onMounted(async () => {
                   <span class="crit-item">项目名称：<strong>{{ activeCriteria?.project_name || '—' }}</strong></span>
                   <span class="crit-item">招标编号：<strong class="mono">{{ activeCriteria?.tender_code || '未识别' }}</strong></span>
                   <span class="crit-item">
-                    最高限价：<strong class="mono">{{ activeCriteria?.ceiling_wan ? `${activeCriteria.ceiling_wan} 万元` : '未识别' }}</strong>
+                    最高限价：<strong class="mono">{{ formatCeilingDisplay(activeAudit?.ceiling_wan ?? activeCriteria?.ceiling_wan, activeAudit?.ceiling_yuan ?? activeCriteria?.ceiling_yuan) }}</strong>
+                    <span v-if="activeCeilingSourceBadge" class="badge" :class="activeCeilingSourceBadge.cls" style="font-size: 11px; margin-left: 6px">{{ activeCeilingSourceBadge.label }}</span>
                     <span v-if="priceTermsNote" class="subtle" style="font-size: 12px; margin-left: 4px">（{{ priceTermsNote }}）</span>
                   </span>
                   <span v-if="activeCriteria?.price_terms?.separate_tax_amount_quote" class="crit-item">
                     税额要求：<strong>需单列增值税税额</strong>
                   </span>
-                  <span class="crit-item">开标截止：<strong class="mono">{{ activeCriteria?.bid_deadline ? (activeCriteria.bid_deadline_time ? `${activeCriteria.bid_deadline} ${activeCriteria.bid_deadline_time}` : activeCriteria.bid_deadline) : '未识别' }}</strong></span>
-                  <span v-if="activeCriteria?.personnel_requirements?.social_security_months" class="crit-item">
-                    社保要求：<strong>近 {{ activeCriteria.personnel_requirements.social_security_months }} 个月</strong>
+                  <span class="crit-item">
+                    开标截止：<strong class="mono">{{ tenderDeadlineDisplay || '未识别' }}</strong>
+                    <span v-if="activeDeadlineSourceBadge" class="badge" :class="activeDeadlineSourceBadge.cls" style="font-size: 11px; margin-left: 6px">{{ activeDeadlineSourceBadge.label }}</span>
                   </span>
+                  <span v-if="socialSecurityRequirementLabel" class="crit-item">
+                    社保要求：<strong>{{ socialSecurityRequirementLabel }}</strong>
+                  </span>
+                </div>
+
+                <div v-if="activeCriteria?.is_multi_lot" class="banner banner-warning">
+                  <Icon name="alert" :size="15" style="margin-top: 2px; flex-shrink: 0" />
+                  <div style="flex: 1; min-width: 0">
+                    <div>
+                      <strong>检测到多标段 / 多分包招标：</strong>请经办人核实本次所投标段对应的最高限价，必要时可在「上传修订版复审」中手工填写所投标段限价。
+                    </div>
+                    <div v-if="activeCriteria.lot_ceilings?.length" class="criteria-pills" style="margin-top: 8px">
+                      <span v-for="(lot, li) in activeCriteria.lot_ceilings" :key="'lot-' + li" class="crit-item mono" style="font-size: 12px">
+                        {{ lot.lot }}：<strong>{{ formatCeilingDisplay(lot.ceiling_wan, lot.ceiling_yuan) }}</strong>
+                      </span>
+                    </div>
+                  </div>
                 </div>
 
                 <div v-if="activeCriteria?.disqualification_excerpts?.length">
@@ -3231,7 +3607,7 @@ onMounted(async () => {
               </label>
             </div>
             <div class="field">
-              <label class="field-label">补充或替换招标文件及附件（支持多选，可选）</label>
+              <label class="field-label">替换本次复审所用招标文件及附件（留空则沿用本案件已有招标，支持多选）</label>
               <label class="rev-file-pick" :class="{ 'has-file': revTenderFiles.length > 0 }">
                 <input
                   type="file"
@@ -3242,11 +3618,31 @@ onMounted(async () => {
                 />
                 <span class="rev-file-btn">选择文件</span>
                 <span class="rev-file-name">
-                  {{ revTenderFiles.length ? `已选 ${revTenderFiles.length} 份文件` : '点击选择文件（可多选）' }}
+                  {{ revTenderFiles.length ? `已选 ${revTenderFiles.length} 份文件` : '点击选择文件（留空沿用已有招标）' }}
                 </span>
               </label>
               <div v-if="revTenderFiles.length" class="field-hint">
                 已选择 {{ revTenderFiles.length }} 份：{{ revTenderFiles.map((f) => f.name).join('、') }}
+              </div>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+              <div class="field">
+                <label class="field-label">最高限价（万元，可选）</label>
+                <input
+                  v-model="revCeilingWan"
+                  class="input mono"
+                  placeholder="留空沿用招标或上版限价"
+                />
+              </div>
+              <div class="field">
+                <label class="field-label">开标截止日期（可选）</label>
+                <DatePicker
+                  :value="revBidDeadline || undefined"
+                  value-format="YYYY-MM-DD"
+                  placeholder="留空沿用招标或上版日期"
+                  style="width: 100%; height: 38px"
+                  @update:value="onRevBidDeadlineChange"
+                />
               </div>
             </div>
             <div class="stack-sm">

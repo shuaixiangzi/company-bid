@@ -63,6 +63,7 @@ watch(
     if (uid) {
       if (uid !== prevUid) {
         if (prevUid) {
+          resetStandaloneAuditTasks();
           resetDeliveryToolTasks();
         }
         void syncActiveTasks();

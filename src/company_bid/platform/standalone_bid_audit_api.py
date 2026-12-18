@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 from typing import Annotated
 from urllib.parse import quote
@@ -25,6 +26,7 @@ from .audit_harvest import (
 )
 from .bid_proof_auditor import deepseek_vision_status
 from .dashscope_ocr import configured_audit_vision_engine, dashscope_ocr_status
+from .db import Conflict
 from .final_bid_ai_review import FinalBidAiReviewError
 from .final_bid_audit import FinalBidValidationError
 from .intranet_paddle_ocr import check_intranet_ocr_health, intranet_ocr_url
@@ -139,21 +141,31 @@ def _parse_ceiling(raw: str | None) -> tuple[Decimal | None, JSONResponse | None
     text = (raw or "").strip()
     if not text:
         return None, None
+    if len(text) > 32 or "e" in text or "E" in text:
+        return None, _error_json(422, "standalone_audit_invalid_ceiling", "最高限价（万元）必须为正数")
     try:
         val = Decimal(text)
-        if val <= 0:
-            raise ValueError
-        return val, None
     except (InvalidOperation, ValueError):
         return None, _error_json(422, "standalone_audit_invalid_ceiling", "最高限价（万元）必须为正数")
+    if not val.is_finite() or val <= 0 or val >= Decimal("1000000000000"):
+        return None, _error_json(422, "standalone_audit_invalid_ceiling", "最高限价（万元）必须为正数")
+    if val.normalize().as_tuple().exponent < -6:
+        return None, _error_json(
+            422,
+            "standalone_audit_invalid_ceiling",
+            "最高限价（万元）最多支持 6 位小数（精确到分）",
+        )
+    return val, None
 
 
 def _parse_deadline(raw: str | None) -> tuple[date | None, JSONResponse | None]:
     text = (raw or "").strip()
     if not text:
         return None, None
+    if not re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", text, flags=re.ASCII):
+        return None, _error_json(422, "standalone_audit_invalid_deadline", "开标截止日期格式应为 YYYY-MM-DD")
     try:
-        return date.fromisoformat(text[:10]), None
+        return date.fromisoformat(text), None
     except ValueError:
         return None, _error_json(422, "standalone_audit_invalid_deadline", "开标截止日期格式应为 YYYY-MM-DD")
 
@@ -668,6 +680,8 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                         notes=notes,
                         progress_id=progress_id.strip() or None,
                     )
+                except Conflict as exc:
+                    return _error_json(409, "standalone_audit_conflict", str(exc))
                 except FinalBidValidationError as exc:
                     return _error_json(422, "standalone_audit_validation_error", str(exc))
                 except Exception as exc:
@@ -710,6 +724,8 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                     notes=notes,
                     progress_id=progress_id.strip() or None,
                 )
+            except Conflict as exc:
+                return _error_json(409, "standalone_audit_conflict", str(exc))
             except FinalBidValidationError as exc:
                 return _error_json(422, "standalone_audit_validation_error", str(exc))
             except Exception as exc:
@@ -739,6 +755,8 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 notes=notes,
                 progress_id=progress_id.strip() or None,
             )
+        except Conflict as exc:
+            return _error_json(409, "standalone_audit_conflict", str(exc))
         except FinalBidValidationError as exc:
             return _error_json(422, "standalone_audit_validation_error", str(exc))
         except Exception as exc:

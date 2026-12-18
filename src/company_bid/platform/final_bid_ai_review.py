@@ -183,34 +183,56 @@ _BID_CN_UPPER_RE = re.compile(
     r"[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}(?:圆|元)(?:[零〇壹贰叁肆伍陆柒捌玖]+角)?(?:[零〇壹贰叁肆伍陆柒捌玖]+分)?(?:整|正)?"
 )
 _BID_CN_UPPER_CELL_RE = re.compile(r"[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}")
+_BID_CN_UPPER_PERCENT_RE = re.compile(
+    r"百分之[零〇一二三四五六七八九十百壹贰叁肆伍陆柒捌玖拾佰点\.]{1,20}"
+)
+_BID_LABELED_CN_UPPER_RATE_RE = re.compile(
+    r"((?:下浮率|折扣率|优惠率|费率)[ \t\u3000]*(?:[）)]|[（(][^）)\n]{0,8}[）)])?[ \t\u3000]*[：:=为]?[ \t\u3000]*)"
+    r"([零〇一二三四五六七八九十百壹贰叁肆伍陆柒捌玖拾佰点\.]{2,20})"
+)
 _BID_CURRENCY_PREFIX_RE = re.compile(
-    r"(?:[￥¥]|(?:RMB|CNY|人民币)\s*(?:小写|大写|含税|不含税)?\s*[（(]?\s*[￥¥]?\s*)(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*[万亿]?\s*[元圆](?:整|正)?)?",
+    r"(?:[￥¥]|(?:RMB|CNY|人民币)[ \t\u3000]*(?:小写|大写|含税|不含税)?[ \t\u3000]*[（(]?[ \t\u3000]*[￥¥]?[ \t\u3000]*)(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[ \t\u3000]*[万亿]?[ \t\u3000]*[元圆](?:整|正)?)?",
     re.IGNORECASE,
 )
 _BID_YUAN_SUFFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万|亿)?(?:元|圆)(?:整|正)?"
+    r"(?<![A-Za-z0-9])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[ \t\u3000]*(?:万|亿)?[ \t\u3000]*(?:元|圆)(?:整|正)?"
 )
 _BID_DISCOUNT_RE = re.compile(
-    r"((?:报价|投标|响应|价格)?(?:下浮|让利|优惠|折扣|浮动)(?:率|比例|幅度)?\s*(?:[（(][^）)\n]{0,12}[）)])?\s*[：:=为]?\s*)(?:\d+(?:\.\d+)?)\s*%"
+    r"((?:(?:报价|投标|响应|价格)?(?:下浮|让利|优惠|折扣|浮动)(?:率|比例|幅度)?|小写)[ \t\u3000]*(?:[）)]|[（(][^）)\n]{0,12}[）)])?[ \t\u3000]*[：:=为]?[ \t\u3000]*)(?:\d+(?:\.\d+)?)[ \t\u3000]*%"
 )
 _BID_ZHE_RE = re.compile(
-    r"((?:报价|投标|价格|费率|折扣|优惠|下浮)[^，。；\n]{0,10}?)(\d+(?:\.\d+)?\s*折)(?![旧扣])"
+    r"((?:报价|投标|价格|费率|折扣|优惠|下浮)[^，。；\n]{0,10}?)(\d+(?:\.\d+)?[ \t\u3000]*折)(?![旧扣])"
 )
 _BID_LABELED_BARE_AMOUNT_RE = re.compile(
-    r"((?:投标总?价|响应总?价|总报价|报价总计|含税(?:总?价|金额|单价|合价|报价)|不含税(?:总?价|金额|单价|合价|报价)|增值税(?:税?额)?|税额|价税合计|综合单价|分项单价|单价|合价|总价|小计|合计|总计|报价金额|暂列金额|暂估价|安全文明施工费|报价小写|小写)\s*(?:[（(][^）)\n]{0,20}[）)])?\s*[：:=为]?\s*)(?:[￥¥]\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+    r"((?:投标总?价|响应总?价|总报价|报价总计|含税(?:总?价|金额|单价|合价|报价)|不含税(?:总?价|金额|单价|合价|报价)|增值税(?:税?额)?|税额|价税合计|综合单价|分项单价|单价|合价|总价|小计|合计|总计|报价金额|暂列金额|暂估价|安全文明施工费|报价小写|小写)[ \t\u3000]*(?:[）)]|[（(][^）)\n]{0,20}[）)])?[ \t\u3000]*[：:=为]?[ \t\u3000]*)(?:[￥¥][ \t\u3000]*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 )
 _BID_LABELED_BARE_UPPER_RE = re.compile(
-    r"((?:大写|人民币大写|报价大写|投标总价大写)\s*[：:=为]?\s*)[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}(?:[元圆角分整正]*)?"
+    r"((?:大写|人民币大写|报价大写|投标总价大写)[ \t\u3000]*(?:[）)])?[ \t\u3000]*[：:=为]?[ \t\u3000]*)[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}(?:[元圆角分整正]*)?"
 )
 _PRICING_SEC_COMMA_NUM_RE = re.compile(r"(?<![A-Za-z0-9\-])\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 _PRICING_SEC_DEC_NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9\-\.])\d+\.\d{2,4}(?!\s*(?:日|天|月|年|小时|分钟|个|份|套|项|米|km|公里|mm|cm|m|%|℃|MPa|kV|V|A|Hz))"
+    r"(?<![A-Za-z0-9\-\.])(?<!\d{4}\.)\d+\.\d{2,4}(?!\d)(?!\.\d{1,2})(?!\s*(?:日|天|月|年|小时|分钟|个|份|套|项|米|km|公里|mm|cm|m|%|℃|MPa|kV|V|A|Hz))"
+)
+_NON_PRICE_COL_HEADER_RE = re.compile(
+    r"序号|编号|名称|内容|品牌|型号|规格|单位|数量|服务期限|交货期|工期|质保期|备注"
+)
+_SEQ_COL_HEADER_RE = re.compile(r"序号")
+_BID_LABELED_VALUE_CELL_RE = re.compile(
+    r"^(?:投标总?价|响应总?价|总报价|报价总计|报价金额|报价|含税(?:总?价|金额|单价|合价|报价)?|"
+    r"不含税(?:总?价|金额|单价|合价|报价)?|增值税(?:税?额)?|税额|价税合计|综合单价|分项单价|"
+    r"单价|合价|总价|小计|合计|总计|暂列金额|暂估价|安全文明施工费|小写|大写|人民币)"
+    r"[ \t\u3000]*(?:[）)]|[（(][^）)\n]{0,12}[）)])?[ \t\u3000]*[：:=为]?[ \t\u3000]*"
+    r"(?:人民币[ \t\u3000]*)?(?:[￥¥][ \t\u3000]*)?"
+    r"(?:[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正点\.]{2,}|"
+    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[ \t\u3000]*(?:万|亿)?[ \t\u3000]*(?:元|圆)?(?:整|正)?[ \t\u3000]*%?)"
+    r"[ \t\u3000]*$"
 )
 
 # Explicit non-pricing commercial/entity figures that should NOT be falsely redacted
 # outside pricing sections/tables (e.g., 注册资本、保证金、违约金、保额、财务指标、业绩门槛).
 _NON_PRICING_KEYWORD_PAT = (
     r"(?:注册资本金?|注册资金|实收资本|实缴资本|"
+    r"最高(?:投标)?限价|最高控制价|招标控制价|采购预算|预算金额|"
     r"投标保证金|履约保证金|履约保函|履约担保|质量保证金|质保金|农民工工资保证金|"
     r"(?:每日|每天|每次|每起|累计|最高)?(?:违约金|罚款|罚金|扣罚|赔偿金|赔付(?:上限|限额)|赔偿限额|责任限额)|"
     r"(?:人身意外(?:伤害)?险|工伤保险|雇主责任险|第三者责任险|团体意外险)?(?:保险金额|保额)|"
@@ -218,10 +240,10 @@ _NON_PRICING_KEYWORD_PAT = (
     r"(?:单项|单份|单个)合同(?:金额|额)?(?=(?:不低于|不少于|大于等于|≥|>=)))"
 )
 _NON_PRICING_AMOUNT_PAT = (
-    r"(?:(?:人民币|RMB|CNY)\s*)?(?:[￥¥]\s*)?"
+    r"(?:(?:人民币|RMB|CNY)[ \t\u3000]*)?(?:[￥¥][ \t\u3000]*)?"
     r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-    r"\s*(?:万|亿)?(?:元|圆)(?:整|正)?(?:\s*人民币)?"
-    r"(?:\s*[（(]\s*(?:大写\s*[:：]?\s*)?[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}(?:[元圆角分整正]*)\s*[）)])?"
+    r"[ \t\u3000]*(?:万|亿)?[ \t\u3000]*(?:元|圆)(?:整|正)?(?:[ \t\u3000]*人民币)?"
+    r"(?:[ \t\u3000]*[（(][ \t\u3000]*(?:大写[ \t\u3000]*[:：]?[ \t\u3000]*)?[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}(?:[元圆角分整正]*)[ \t\u3000]*[）)])?"
 )
 _SAFE_NON_PRICING_CLAUSE_RE = re.compile(
     rf"{_NON_PRICING_KEYWORD_PAT}[^，,。；;\n]{{0,18}}?{_NON_PRICING_AMOUNT_PAT}",
@@ -232,13 +254,42 @@ _PURE_AMOUNT_CELL_RE = re.compile(rf"^\s*{_NON_PRICING_AMOUNT_PAT}\s*$", re.IGNO
 _SAFE_NON_PRICING_FORBID_RE = re.compile(
     r"投标总?价|投标报价|响应总?价|总报价|分项报价|综合单价|报价金额|开标一览表|下浮率|折扣率|报价|总价|单价|合价"
 )
+_PUBLIC_PRICE_CEILING_RE = re.compile(r"最高(?:投标)?限价|最高控制价|招标控制价|采购预算|预算金额")
+_PUBLIC_PRICE_BID_CONTEXT_FORBID_RE = re.compile(r"投标总?价|投标报价|我方报价")
+_SENTENCE_BOUNDARY_CHARS = "。！？!?；;\n\r"
+
+
+def _same_sentence_context(text: str, start: int, end: int) -> str:
+    left = -1
+    for ch in _SENTENCE_BOUNDARY_CHARS:
+        pos = text.rfind(ch, 0, start)
+        if pos > left:
+            left = pos
+    right = len(text)
+    for ch in _SENTENCE_BOUNDARY_CHARS:
+        pos = text.find(ch, end)
+        if pos != -1 and pos < right:
+            right = pos
+    return text[left + 1 : right]
+
+
+def _safe_non_pricing_match_allowed(text: str, match: re.Match[str]) -> bool:
+    span = match.group(0)
+    if _SAFE_NON_PRICING_FORBID_RE.search(span):
+        return False
+    if _PUBLIC_PRICE_CEILING_RE.search(span):
+        start, end = match.span()
+        sentence = _same_sentence_context(text, start, end)
+        if _PUBLIC_PRICE_BID_CONTEXT_FORBID_RE.search(sentence):
+            return False
+    return True
 
 
 def _strip_safe_non_pricing_clauses(text: str) -> str:
     """Replace whitelisted non-pricing commercial/entity figures with neutral text for leak checks."""
     def _repl(match: re.Match[str]) -> str:
         span = match.group(0)
-        if _SAFE_NON_PRICING_FORBID_RE.search(span):
+        if not _safe_non_pricing_match_allowed(text, match):
             return span
         return "[非报价合规条款]"
 
@@ -260,11 +311,10 @@ def redact_bid_pricing_text(text: str, *, in_pricing_section: bool = False) -> t
     protected: list[tuple[str, str]] = []
     if not in_pricing_section:
         def _protect(match: re.Match[str]) -> str:
-            span = match.group(0)
-            if _SAFE_NON_PRICING_FORBID_RE.search(span):
-                return span
+            if not _safe_non_pricing_match_allowed(out, match):
+                return match.group(0)
             token = f"\x00NP{len(protected)}\x00"
-            protected.append((token, span))
+            protected.append((token, match.group(0)))
             return token
 
         out = _SAFE_NON_PRICING_CLAUSE_RE.sub(_protect, out)
@@ -275,6 +325,8 @@ def redact_bid_pricing_text(text: str, *, in_pricing_section: bool = False) -> t
         count += n
         return new_s
 
+    out = _sub(_BID_CN_UPPER_PERCENT_RE, REDACTED_BID_DISCOUNT, out)
+    out = _sub(_BID_LABELED_CN_UPPER_RATE_RE, rf"\1{REDACTED_BID_DISCOUNT}", out)
     out = _sub(_BID_CN_UPPER_RE, REDACTED_BID_UPPER, out)
     out = _sub(_BID_LABELED_BARE_UPPER_RE, rf"\1{REDACTED_BID_UPPER}", out)
     out = _sub(_BID_CURRENCY_PREFIX_RE, REDACTED_BID_AMOUNT, out)
@@ -325,13 +377,20 @@ def redact_bid_table_rows(chapter: str, rows: list[list[str]]) -> tuple[list[lis
 
     pricing_cols: set[int] = set()
     discount_cols: set[int] = set()
+    non_price_cols: set[int] = set()
+    seq_cols: set[int] = set()
     for hr in rows[:2]:
         for c_i, cell in enumerate(hr):
             cn = _norm(cell).replace("\n", " ").strip()
-            if _PRICING_COL_HEADER_RE.search(cn):
+            is_pricing_header = bool(_PRICING_COL_HEADER_RE.search(cn))
+            if is_pricing_header:
                 pricing_cols.add(c_i)
                 if re.search(r"下浮|折扣|优惠|让利|费率", cn):
                     discount_cols.add(c_i)
+            elif _NON_PRICE_COL_HEADER_RE.search(cn):
+                non_price_cols.add(c_i)
+            if _SEQ_COL_HEADER_RE.search(cn) and not is_pricing_header and len(cn) <= 12:
+                seq_cols.add(c_i)
 
     cleaned_rows = []
     for r_i, r in enumerate(rows):
@@ -356,9 +415,17 @@ def redact_bid_table_rows(chapter: str, rows: list[list[str]]) -> tuple[list[lis
 
             has_digit = bool(re.search(r"\d", cell))
             has_upper = bool(_BID_CN_UPPER_CELL_RE.search(cell))
-            is_seq_col = c_i == 0 and bool(re.fullmatch(r"\d{1,3}", cell))
             in_price_col = c_i in pricing_cols
-            is_value_in_pricing_row = row_has_pricing_label and (has_digit or has_upper) and not is_seq_col
+            is_non_price_col = c_i in non_price_cols and not in_price_col
+            is_seq_col = (
+                (c_i in seq_cols or c_i == 0)
+                and bool(re.fullmatch(r"\d{1,4}", cell))
+                and not in_price_col
+            )
+
+            if is_seq_col:
+                new_r.append(cell)
+                continue
 
             if in_price_col and (has_digit or has_upper):
                 if has_upper and not has_digit:
@@ -368,17 +435,30 @@ def redact_bid_table_rows(chapter: str, rows: list[list[str]]) -> tuple[list[lis
                 else:
                     new_r.append(REDACTED_BID_AMOUNT)
                 masked_count += 1
-            elif is_value_in_pricing_row:
+                continue
+
+            if is_non_price_col:
+                rc, n = redact_bid_pricing_text(cell, in_pricing_section=False)
+                masked_count += n
+                new_r.append(rc)
+                continue
+
+            is_pure_amount_cell = bool(re.fullmatch(r"[\d,.\s￥¥%万亿元圆整正]+", cell)) and has_digit
+            is_pure_upper_cell = bool(re.fullmatch(r"[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正\s]+", cell))
+            is_labeled_value_cell = bool(_BID_LABELED_VALUE_CELL_RE.match(cell))
+            if row_has_pricing_label and (has_digit or has_upper) and (
+                is_pure_amount_cell or is_pure_upper_cell or is_labeled_value_cell
+            ):
                 # If cell combines label + value (e.g., "总价：1485000"), keep label & mask value;
                 # if cell is purely a value (e.g., "1485000.00" or "壹佰肆拾捌万元整"), replace whole cell.
-                if re.fullmatch(r"[\d,.\s￥¥%万亿元圆整正]+", cell):
+                if is_pure_amount_cell:
                     new_r.append(REDACTED_BID_DISCOUNT if ("%" in cell and row_is_discount) else REDACTED_BID_AMOUNT)
                     masked_count += 1
-                elif re.fullmatch(r"[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正\s]+", cell):
+                elif is_pure_upper_cell:
                     new_r.append(REDACTED_BID_UPPER)
                     masked_count += 1
                 else:
-                    rc, n = redact_bid_pricing_text(cell, in_pricing_section=True)
+                    rc, n = redact_bid_pricing_text(cell, in_pricing_section=False)
                     if n == 0 and has_digit:
                         rc = re.sub(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", REDACTED_BID_AMOUNT, cell)
                         n = 1
@@ -407,6 +487,7 @@ def verify_no_bid_pricing_leaked(payload: dict[str, Any], pricing_report: dict[s
     generic_scan_blob = _strip_safe_non_pricing_clauses(guarded_blob)
     if (
         _BID_CN_UPPER_RE.search(generic_scan_blob)
+        or _BID_CN_UPPER_PERCENT_RE.search(generic_scan_blob)
         or _BID_CURRENCY_PREFIX_RE.search(generic_scan_blob)
         or _BID_YUAN_SUFFIX_RE.search(generic_scan_blob)
     ):
@@ -926,6 +1007,36 @@ def _strip_json_fences(content: str) -> str:
     return text.strip()
 
 
+def _parse_ai_review_json(raw_content: str) -> AiSemanticReviewModelOutput:
+    """Validate AI review JSON without relaxing schema checks.
+
+    DeepSeek may emit literal control characters (raw newlines/tabs) inside JSON string
+    values. Standard model_validate_json rejects them; retry parsing with json.loads
+    strict=False (which only tolerates control characters inside strings), then apply the
+    exact same Pydantic model validation. Schema errors never enter the fallback path.
+    """
+    cleaned = _strip_json_fences(raw_content)
+    try:
+        return AiSemanticReviewModelOutput.model_validate_json(cleaned)
+    except ValidationError as exc:
+        errors = exc.errors()
+        if not any(err.get("type") in {"json_invalid", "json_decode"} for err in errors):
+            raise FinalBidAiReviewError(
+                502,
+                "final_audit_ai_response_invalid",
+                "DeepSeek 输出未通过语义复核结构校验，已保存原始响应供排查。",
+            ) from None
+    try:
+        obj = json.loads(cleaned, strict=False)
+        return AiSemanticReviewModelOutput.model_validate(obj)
+    except (json.JSONDecodeError, ValidationError):
+        raise FinalBidAiReviewError(
+            502,
+            "final_audit_ai_response_invalid",
+            "DeepSeek 输出未通过语义复核结构校验，已保存原始响应供排查。",
+        ) from None
+
+
 def _normalize_dimension_summaries(
     raw_summaries: list[AiDimensionSummary],
     findings: list[AiSemanticFinding],
@@ -1142,15 +1253,7 @@ def _call_deepseek_once(
                     "DeepSeek 响应未正常完成（可能被截断或格式不符），已保留原响应。",
                 )
 
-            raw_content = _strip_json_fences(choices[0]["message"]["content"])
-            try:
-                parsed = AiSemanticReviewModelOutput.model_validate_json(raw_content)
-            except ValidationError:
-                raise FinalBidAiReviewError(
-                    502,
-                    "final_audit_ai_response_invalid",
-                    "DeepSeek 输出未通过语义复核结构校验，已保存原始响应供排查。",
-                ) from None
+            parsed = _parse_ai_review_json(choices[0]["message"]["content"])
 
             state = "completed"
             meta = {

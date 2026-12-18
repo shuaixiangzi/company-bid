@@ -1806,15 +1806,76 @@ export interface StandaloneAuditCapabilities {
   intranet_ocr_device: string;
 }
 
+export type StandaloneLlmAuditStatus =
+  | 'ok'
+  | 'done'
+  | 'completed'
+  | 'success'
+  | 'passed'
+  | 'partial'
+  | 'failed'
+  | 'offline'
+  | 'unreachable'
+  | 'skipped'
+  | 'disabled'
+  | 'pending'
+  | 'not_run'
+  | 'transport_error'
+  | 'response_invalid'
+  | (string & {});
+
+export interface StandaloneLlmAuditModuleMeta {
+  status?: StandaloneLlmAuditStatus;
+  cost_cny?: number;
+  duration_ms?: number;
+  pages_sent?: number;
+  error?: string;
+  error_code?: string | null;
+  call_id?: string;
+  unverified_citation_findings?: number;
+  main_sources_sent?: number;
+  main_sources_truncated?: boolean;
+  technical_spec_pages_sent?: number;
+  checked_summary?: string;
+  finding_count?: number;
+}
+
+export interface StandaloneLlmAuditMeta {
+  schema_version?: string;
+  enabled: boolean;
+  status: StandaloneLlmAuditStatus;
+  model?: string | null;
+  modules_ok?: number;
+  modules_total?: number;
+  modules_failed?: number;
+  modules_skipped?: number;
+  modules_total_all?: number;
+  total_cost_cny?: number;
+  duration_ms?: number;
+  error_code?: string | null;
+  modules?: Record<string, StandaloneLlmAuditModuleMeta>;
+}
+
 export interface StandaloneTenderCriteria {
   schema_version?: string;
   filename?: string;
-  read_meta?: {
+  read_meta?: Record<string, unknown> & {
     format?: string;
     pages?: number;
     ocr_pages?: number;
     ocr_status?: string;
   };
+  llm_extraction?: {
+    enabled?: boolean;
+    status?: string;
+    model?: string | null;
+    error?: string | null;
+    error_code?: string | null;
+    cached?: boolean;
+    duration_ms?: number | null;
+  };
+  lot_ceilings?: Array<{ lot: string; ceiling_yuan: number; ceiling_wan: number }>;
+  is_multi_lot?: boolean;
   project_name?: string;
   tender_code?: string | null;
   ceiling_yuan?: number | null;
@@ -1921,34 +1982,7 @@ export interface StandaloneProofAudit {
     unreachable: boolean;
     message: string;
   };
-  llm_audit?: {
-    schema_version?: string;
-    enabled: boolean;
-    status: string;
-    model?: string | null;
-    modules_ok?: number;
-    modules_total?: number;
-    total_cost_cny?: number;
-    duration_ms?: number;
-    modules?: Record<
-      string,
-      {
-        status?: string;
-        cost_cny?: number;
-        duration_ms?: number;
-        pages_sent?: number;
-        error?: string;
-        error_code?: string;
-        call_id?: string;
-        unverified_citation_findings?: number;
-        main_sources_sent?: number;
-        main_sources_truncated?: boolean;
-        technical_spec_pages_sent?: number;
-        checked_summary?: string;
-        finding_count?: number;
-      }
-    >;
-  };
+  llm_audit?: StandaloneLlmAuditMeta;
   performance?: {
     counts: {
       total: number;
@@ -2015,7 +2049,12 @@ export interface StandaloneAuditVersionSummary {
   warning_count: number;
   info_count: number;
   ceiling_wan: number | null;
+  ceiling_yuan?: number | null;
+  ceiling_source?: string;
   bid_deadline_date: string | null;
+  bid_deadline_source?: string;
+  ceiling_is_manual?: boolean;
+  bid_deadline_is_manual?: boolean;
   notes: string;
   ocr_status: string;
   ocr_recognized_count: number;
@@ -2058,7 +2097,12 @@ export interface StandaloneAuditCaseSummary {
   tender_files?: StandaloneTenderFileMeta[];
   company_name_hint: string;
   ceiling_wan: number | null;
+  ceiling_yuan?: number | null;
+  ceiling_source?: string;
   bid_deadline_date: string | null;
+  bid_deadline_source?: string;
+  ceiling_is_manual?: boolean;
+  bid_deadline_is_manual?: boolean;
   tender_code: string | null;
   has_performance_req: boolean;
   created_at: string | null;

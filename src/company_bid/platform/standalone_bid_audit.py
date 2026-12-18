@@ -38,7 +38,7 @@ from .bid_proof_auditor import (
     extract_tender_audit_criteria,
     extract_tender_bundle_criteria,
 )
-from .db import Database, NotFound
+from .db import Conflict, Database, NotFound
 from .final_bid_ai_review import (
     AI_DIMENSION_LABEL_MAP,
     AI_REVIEW_SCHEMA_VERSION,
@@ -108,9 +108,9 @@ def _merge_proof_checks_into_report(
             for f in existing_findings + proof_findings
         )
 
-    def _add_gap(check_id: str, title: str, detail: str, note: str) -> bool:
+    def _add_gap(check_id: str, title: str, detail: str, note: str, *, ignore_existing_risk: bool = False) -> bool:
         gap_notes[check_id] = note
-        if _has_risk(check_id):
+        if not ignore_existing_risk and _has_risk(check_id):
             return False
         proof_findings.append({
             "check_id": check_id,
@@ -239,9 +239,9 @@ def _merge_proof_checks_into_report(
         checks.append(_status_for("ai_body_semantics", body_sum, "正文内容与条款核验"))
 
     # 按固定的检查 ID 匹配，避免因文案或类别相似把缺口归到另一项。
-    def mark_gap(check_id: str, title: str, detail: str) -> None:
+    def mark_gap(check_id: str, title: str, detail: str, *, ignore_existing_risk: bool = False) -> None:
         note = f"{title}，待人工复核"
-        extra_warning = _add_gap(check_id, note, detail, note)
+        extra_warning = _add_gap(check_id, note, detail, note, ignore_existing_risk=ignore_existing_risk)
         check = next((c for c in base_checks if c.get("check_id") == check_id), None)
         if check is None:
             checks.append(_status_for(check_id, note, title))
@@ -252,12 +252,27 @@ def _merge_proof_checks_into_report(
             check["status"] = "warning"
         check["summary"] = _note(str(check.get("summary") or ""), check_id)
 
+    def _has_uncomparable_pricing_finding() -> bool:
+        for f in existing_findings + proof_findings:
+            if f.get("check_id") != "pricing_and_arithmetic":
+                continue
+            title = str(f.get("title") or "")
+            if "无法比较" in title:
+                return True
+            if "限价" in title and not any(
+                noise in title for noise in ("不一致", "超出", "超过", "大小写")
+            ):
+                return True
+        return False
+
     pricing = report.get("pricing") or {}
     if "pricing" in report and pricing.get("within_ceiling") is None:
-        mark_gap(
-            "pricing_and_arithmetic", "报价与限价无法比较",
-            "未取得可比较的报价或招标限价，请核对报价总额、最高限价和计价口径。",
-        )
+        if not _has_uncomparable_pricing_finding():
+            mark_gap(
+                "pricing_and_arithmetic", "报价与限价无法比较",
+                "未取得可比较的报价或招标限价，请核对报价总额、最高限价和计价口径。",
+                ignore_existing_risk=True,
+            )
     wps_info = wps_result or report.get("wps") or {}
     wps_status = wps_info.get("status")
     if (source_format or report.get("source_format")) != "pdf" and (
@@ -295,6 +310,8 @@ def _append_manual_conflict_warnings(
     ceiling_wan: Decimal | None,
     tender_criteria: dict[str, Any] | None,
     bid_deadline: date | None,
+    ceiling_label: str = "经办本次手填",
+    deadline_label: str = "经办本次手填",
 ) -> list[dict[str, Any]]:
     """Warn when manual ceiling/deadline differs from values recognized in the tender criteria."""
     findings = report.setdefault("findings", [])
@@ -343,7 +360,7 @@ def _append_manual_conflict_warnings(
         (ceiling_wan * Decimal(10_000)).quantize(Decimal("0.01"))
         if ceiling_wan is not None and ceiling_wan > 0
         else None
-    )
+    ) if ceiling_wan is not None else None
     tender_ceiling_yuan: Decimal | None = None
     raw_tender_yuan = _parse_decimal(criteria.get("ceiling_yuan"))
     if raw_tender_yuan is not None and raw_tender_yuan > 0:
@@ -353,19 +370,34 @@ def _append_manual_conflict_warnings(
         if raw_tender_wan is not None and raw_tender_wan > 0:
             tender_ceiling_yuan = (raw_tender_wan * Decimal(10_000)).quantize(Decimal("0.01"))
     if (
-        manual_ceiling_yuan is not None
+        ceiling_wan is not None
+        and manual_ceiling_yuan is not None
         and tender_ceiling_yuan is not None
         and abs(manual_ceiling_yuan - tender_ceiling_yuan) >= Decimal("0.01")
     ):
         diff_yuan = abs(manual_ceiling_yuan - tender_ceiling_yuan)
+        inherited_ceiling = ceiling_label == "沿用上版手填"
+        ceiling_title = (
+            "沿用上版手填最高限价与招标文件识别值不一致，已按上版手填值核算"
+            if inherited_ceiling
+            else "手填最高限价与招标文件识别值不一致，已按手填值核算"
+        )
+        ceiling_detail_lead = (
+            "沿用上版手填最高限价与招标文件识别值不一致："
+            if inherited_ceiling
+            else ""
+        )
         _add_warning(
             "pricing_and_arithmetic",
-            "手填最高限价与招标文件识别值不一致，已按手填值核算",
+            ceiling_title,
             "报价 / 最高限价",
-            f"经办本次手填最高限价为 {manual_ceiling_yuan:,.2f} 元，招标文件自动识别值为 {tender_ceiling_yuan:,.2f} 元，"
-            f"两者差额 {diff_yuan:,.2f} 元；当前已按手填值核算，请人工核对招标原件与补遗文件中的最高限价。",
+            f"{ceiling_detail_lead}{ceiling_label}最高限价为 {manual_ceiling_yuan:,.2f} 元，招标文件自动识别值为 {tender_ceiling_yuan:,.2f} 元，"
+            f"两者差额 {diff_yuan:,.2f} 元；当前已按{'上版手填值' if inherited_ceiling else '手填值'}核算，"
+            "请人工核对招标原件与补遗文件中的最高限价。",
             "对照招标原件及补遗文件核实最高限价，确认后重新核验报价与限价口径。",
-            "手填最高限价与招标识别值不一致，待人工核对",
+            "沿用上版手填最高限价与招标识别值不一致，待人工核对"
+            if inherited_ceiling
+            else "手填最高限价与招标识别值不一致，待人工核对",
         )
 
     if bid_deadline is not None:
@@ -377,14 +409,28 @@ def _append_manual_conflict_warnings(
             except ValueError:
                 tender_deadline = None
         if tender_deadline is not None and tender_deadline != bid_deadline:
+            inherited_deadline = deadline_label == "沿用上版手填"
+            deadline_title = (
+                "沿用上版手填投标截止日期与招标文件识别值不一致，已按上版手填日期核算"
+                if inherited_deadline
+                else "手填投标截止日期与招标文件识别值不一致，已按手填日期核算"
+            )
+            deadline_detail_lead = (
+                "沿用上版手填投标截止日期与招标文件识别值不一致："
+                if inherited_deadline
+                else ""
+            )
             _add_warning(
                 "dates_and_deadline",
-                "手填投标截止日期与招标文件识别值不一致，已按手填日期核算",
+                deadline_title,
                 "投标截止日 / 开标时间",
-                f"经办本次手填投标截止日期为 {bid_deadline.isoformat()}，招标文件自动识别值为 {tender_deadline.isoformat()}；"
-                "当前已按手填日期核算，请人工核对招标原件与补遗文件中的投标截止时间。",
+                f"{deadline_detail_lead}{deadline_label}投标截止日期为 {bid_deadline.isoformat()}，招标文件自动识别值为 {tender_deadline.isoformat()}；"
+                f"当前已按{'上版手填日期' if inherited_deadline else '手填日期'}核算，"
+                "请人工核对招标原件与补遗文件中的投标截止时间。",
                 "对照招标原件及补遗文件核实投标截止日期，确认后更新相关时效核验基准。",
-                "手填投标截止日与招标识别值不一致，待人工核对",
+                "沿用上版手填投标截止日与招标识别值不一致，待人工核对"
+                if inherited_deadline
+                else "手填投标截止日与招标识别值不一致，待人工核对",
             )
 
     if added:
@@ -437,6 +483,252 @@ def _version_tender_snapshot(row: dict) -> dict[str, Any] | None:
     return snap if isinstance(snap, dict) else None
 
 
+def _coerce_decimal(value: Any) -> Decimal | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    try:
+        dec = Decimal(str(value))
+    except Exception:
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _coerce_date_value(value: Any) -> date | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def _manual_ceiling_snapshot_value(value: Any) -> str | None:
+    dec = _coerce_decimal(value)
+    if dec is None:
+        return None
+    return str(dec.quantize(Decimal("0.000001")))
+
+
+def _public_ceiling_wan(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, Decimal):
+        return float(value)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _is_manual_source(source: Any) -> bool:
+    text = str(source or "").strip()
+    return text.startswith("经办") or text.startswith("沿用")
+
+
+def _public_ceiling_yuan(value: Any) -> float | None:
+    dec = _coerce_decimal(value)
+    if dec is None or dec <= 0:
+        return None
+    return float(dec)
+
+
+def _ceiling_yuan_from_wan(value: Any) -> float | None:
+    dec = _coerce_decimal(value)
+    if dec is None or dec <= 0:
+        return None
+    return float((dec * Decimal(10_000)).quantize(Decimal("0.01")))
+
+
+def _stringify_ceiling_yuan(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    dec = _coerce_decimal(value)
+    if dec is not None:
+        return format(dec, "f")
+    return str(value)
+
+
+def _report_precision_values(report: dict[str, Any] | None) -> tuple[Any, str, Any, str]:
+    source_report = report if isinstance(report, dict) else {}
+    pricing = source_report.get("pricing") if isinstance(source_report.get("pricing"), dict) else {}
+    context = source_report.get("context") if isinstance(source_report.get("context"), dict) else {}
+    ceiling_yuan_raw = pricing.get("ceiling_yuan")
+    if ceiling_yuan_raw is None:
+        ceiling_yuan_raw = context.get("ceiling_yuan")
+    if ceiling_yuan_raw is None:
+        ceiling_yuan_raw = source_report.get("ceiling_yuan")
+    ceiling_source = str(
+        pricing.get("ceiling_source")
+        or context.get("ceiling_source")
+        or source_report.get("ceiling_source")
+        or ""
+    )
+    bid_deadline_raw = context.get("bid_deadline")
+    if bid_deadline_raw is None:
+        bid_deadline_raw = pricing.get("bid_deadline")
+    if bid_deadline_raw is None:
+        bid_deadline_raw = source_report.get("bid_deadline")
+    bid_deadline_source = str(
+        context.get("bid_deadline_source")
+        or pricing.get("bid_deadline_source")
+        or source_report.get("bid_deadline_source")
+        or ""
+    )
+    return ceiling_yuan_raw, ceiling_source, bid_deadline_raw, bid_deadline_source
+
+
+def _audit_precision_fields(row: dict) -> dict[str, Any]:
+    report = row.get("report_json") if isinstance(row, dict) else None
+    if isinstance(report, str):
+        try:
+            report = json.loads(report)
+        except Exception:
+            report = {}
+    if not isinstance(report, dict):
+        report = {}
+    pricing = report.get("pricing") if isinstance(report.get("pricing"), dict) else {}
+    context = report.get("context") if isinstance(report.get("context"), dict) else {}
+    snap = _version_tender_snapshot({**row, "report_json": report}) if isinstance(row, dict) else None
+    snap = snap or {}
+    ceiling_yuan_raw = pricing.get("ceiling_yuan")
+    if ceiling_yuan_raw is None:
+        ceiling_yuan_raw = context.get("ceiling_yuan")
+    if ceiling_yuan_raw is None:
+        ceiling_yuan_raw = snap.get("ceiling_yuan")
+    ceiling_source = str(
+        pricing.get("ceiling_source")
+        or context.get("ceiling_source")
+        or snap.get("ceiling_source")
+        or report.get("ceiling_source")
+        or ""
+    )
+    bid_deadline_source = str(
+        context.get("bid_deadline_source")
+        or pricing.get("bid_deadline_source")
+        or snap.get("bid_deadline_source")
+        or report.get("bid_deadline_source")
+        or ""
+    )
+    return {
+        "ceiling_yuan": _public_ceiling_yuan(ceiling_yuan_raw),
+        "ceiling_source": ceiling_source,
+        "bid_deadline_source": bid_deadline_source,
+        "ceiling_is_manual": bool(snap.get("manual_ceiling_wan")) or _is_manual_source(ceiling_source),
+        "bid_deadline_is_manual": bool(snap.get("manual_bid_deadline")) or _is_manual_source(bid_deadline_source),
+    }
+
+
+def _build_snapshot_precision_fields(
+    report: dict[str, Any] | None,
+    *,
+    eff_ceiling_wan: Any,
+    eff_deadline: date | None,
+    manual_ceiling_wan: str | None,
+    manual_bid_deadline: str | None,
+    ceiling_source_fallback: str = "",
+    deadline_source_fallback: str = "",
+) -> dict[str, Any]:
+    ceiling_yuan_raw, ceiling_source, bid_deadline_raw, bid_deadline_source = _report_precision_values(report)
+    if ceiling_yuan_raw is None or ceiling_yuan_raw == "":
+        dec = _coerce_decimal(eff_ceiling_wan)
+        if dec is not None and dec > 0:
+            ceiling_yuan_raw = (dec * Decimal(10_000)).quantize(Decimal("0.01"))
+    if not ceiling_source:
+        ceiling_source = ceiling_source_fallback
+    if (bid_deadline_raw is None or bid_deadline_raw == "") and eff_deadline is not None:
+        bid_deadline_raw = eff_deadline
+    if not bid_deadline_source:
+        bid_deadline_source = deadline_source_fallback
+    if isinstance(bid_deadline_raw, datetime):
+        bid_deadline_text = bid_deadline_raw.date().isoformat()
+    elif isinstance(bid_deadline_raw, date):
+        bid_deadline_text = bid_deadline_raw.isoformat()
+    elif bid_deadline_raw is None or bid_deadline_raw == "":
+        bid_deadline_text = None
+    else:
+        bid_deadline_text = str(bid_deadline_raw)
+    return {
+        "manual_ceiling_wan": manual_ceiling_wan,
+        "manual_bid_deadline": manual_bid_deadline,
+        "ceiling_yuan": _stringify_ceiling_yuan(ceiling_yuan_raw),
+        "ceiling_source": str(ceiling_source or ""),
+        "bid_deadline": bid_deadline_text,
+        "bid_deadline_source": str(bid_deadline_source or ""),
+    }
+
+
+def _parse_previous_manual_inputs(
+    prev_audit: dict | None,
+    case_row: dict,
+) -> tuple[Decimal | None, date | None]:
+    if not isinstance(prev_audit, dict):
+        return None, None
+    prev_row = dict(prev_audit)
+    prev_report = prev_row.get("report_json")
+    if isinstance(prev_report, str):
+        try:
+            prev_report = json.loads(prev_report)
+        except Exception:
+            prev_report = {}
+        prev_row["report_json"] = prev_report
+    if not isinstance(prev_report, dict):
+        prev_report = {}
+    prev_pricing = prev_report.get("pricing") if isinstance(prev_report.get("pricing"), dict) else {}
+    prev_context = prev_report.get("context") if isinstance(prev_report.get("context"), dict) else {}
+    snap = _version_tender_snapshot(prev_row)
+    criteria = (
+        snap.get("tender_criteria")
+        if snap is not None and isinstance(snap.get("tender_criteria"), dict)
+        else (
+            case_row.get("tender_criteria_json")
+            if isinstance(case_row.get("tender_criteria_json"), dict)
+            else {}
+        )
+    )
+    raw_case_ceiling = _coerce_decimal(case_row.get("ceiling_wan"))
+    prev_manual_ceiling: Decimal | None = None
+    if snap is not None and "manual_ceiling_wan" in snap:
+        prev_manual_ceiling = _coerce_decimal(snap.get("manual_ceiling_wan"))
+    elif raw_case_ceiling is not None and raw_case_ceiling > 0:
+        ceiling_source = str(
+            prev_pricing.get("ceiling_source") or prev_context.get("ceiling_source") or ""
+        ).strip()
+        tender_has_ceiling = bool(
+            criteria.get("ceiling_yuan")
+            or criteria.get("ceiling_wan")
+            or prev_pricing.get("ceiling_yuan")
+        )
+        if ceiling_source.startswith(("经办", "沿用")):
+            prev_manual_ceiling = raw_case_ceiling
+        elif "招标" in ceiling_source:
+            prev_manual_ceiling = None
+        elif not tender_has_ceiling:
+            prev_manual_ceiling = raw_case_ceiling
+
+    raw_case_deadline = _coerce_date_value(case_row.get("bid_deadline_date"))
+    prev_manual_deadline: date | None = None
+    if snap is not None and "manual_bid_deadline" in snap:
+        prev_manual_deadline = _coerce_date_value(snap.get("manual_bid_deadline"))
+    elif raw_case_deadline is not None:
+        deadline_source = str(
+            prev_context.get("bid_deadline_source") or prev_pricing.get("bid_deadline_source") or ""
+        ).strip()
+        tender_has_deadline = bool(criteria.get("bid_deadline") or prev_context.get("bid_deadline"))
+        if deadline_source.startswith(("经办", "沿用")):
+            prev_manual_deadline = raw_case_deadline
+        elif "招标" in deadline_source:
+            prev_manual_deadline = None
+        elif not tender_has_deadline:
+            prev_manual_deadline = raw_case_deadline
+    return prev_manual_ceiling, prev_manual_deadline
+
+
 def _build_version_tender_snapshot(
     *,
     tender_criteria: dict[str, Any] | None,
@@ -445,6 +737,12 @@ def _build_version_tender_snapshot(
     tender_sha256: str | None,
     tender_size_bytes: int | None,
     company_name_hint: str | None,
+    manual_ceiling_wan: str | None = None,
+    manual_bid_deadline: str | None = None,
+    ceiling_yuan: str | None = None,
+    ceiling_source: str = "",
+    bid_deadline: str | None = None,
+    bid_deadline_source: str = "",
 ) -> dict[str, Any]:
     criteria = dict(tender_criteria) if isinstance(tender_criteria, dict) else {}
     tfiles = criteria.get("tender_files") if isinstance(criteria.get("tender_files"), list) else []
@@ -457,6 +755,12 @@ def _build_version_tender_snapshot(
         "tender_size_bytes": int(tender_size_bytes) if tender_size_bytes is not None else None,
         "tender_criteria": criteria,
         "company_name_hint": str(company_name_hint or ""),
+        "manual_ceiling_wan": manual_ceiling_wan,
+        "manual_bid_deadline": manual_bid_deadline,
+        "ceiling_yuan": ceiling_yuan,
+        "ceiling_source": ceiling_source,
+        "bid_deadline": bid_deadline,
+        "bid_deadline_source": bid_deadline_source,
     }
 
 
@@ -567,12 +871,17 @@ def _apply_frozen_tender_context(summary: dict[str, Any], ctx: dict[str, Any], r
     summary["tender_criteria"] = criteria
     summary["tender_code"] = criteria.get("tender_code")
     summary["has_performance_req"] = bool((criteria.get("performance_requirements") or {}).get("has_requirement"))
-    summary["ceiling_wan"] = (
-        float(row["ceiling_wan"]) if row.get("ceiling_wan") is not None else criteria.get("ceiling_wan")
+    raw_ceiling_wan = (
+        row["ceiling_wan"] if row.get("ceiling_wan") is not None else criteria.get("ceiling_wan")
     )
+    summary["ceiling_wan"] = _public_ceiling_wan(raw_ceiling_wan)
     summary["bid_deadline_date"] = (
         row["bid_deadline_date"].isoformat() if row.get("bid_deadline_date") else criteria.get("bid_deadline")
     )
+    precision_fields = _audit_precision_fields(row)
+    if precision_fields["ceiling_yuan"] is None:
+        precision_fields["ceiling_yuan"] = _ceiling_yuan_from_wan(raw_ceiling_wan)
+    summary.update(precision_fields)
 
 
 def _serialize_audit_version(row: dict, *, include_detail: bool = False) -> dict[str, Any]:
@@ -607,7 +916,7 @@ def _serialize_audit_version(row: dict, *, include_detail: bool = False) -> dict
         "blocker_count": int(row["blocker_count"]),
         "warning_count": int(row["warning_count"]),
         "info_count": int(row["info_count"]),
-        "ceiling_wan": float(row["ceiling_wan"]) if row.get("ceiling_wan") is not None else None,
+        "ceiling_wan": _public_ceiling_wan(row["ceiling_wan"]) if row.get("ceiling_wan") is not None else None,
         "bid_deadline_date": row["bid_deadline_date"].isoformat() if row.get("bid_deadline_date") else None,
         "notes": row.get("notes") or "",
         "ocr_status": ocr_meta.get("status") or "skipped",
@@ -623,6 +932,10 @@ def _serialize_audit_version(row: dict, *, include_detail: bool = False) -> dict
         "ai_reviewed_at": ai_review.get("reviewed_at") if ai_review else None,
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
     }
+    precision_fields = _audit_precision_fields(row)
+    if precision_fields["ceiling_yuan"] is None and row.get("ceiling_wan") is not None:
+        precision_fields["ceiling_yuan"] = _ceiling_yuan_from_wan(row.get("ceiling_wan"))
+    item.update(precision_fields)
     if include_detail:
         item["report"] = _public_report_json(row)
         item["proof_audit"] = proof_audit
@@ -710,6 +1023,12 @@ def _serialize_case_summary(
             "pages": 0,
             "ocr_pages": 0,
         })
+    raw_ceiling_wan = (
+        case_row["ceiling_wan"] if case_row.get("ceiling_wan") is not None else criteria.get("ceiling_wan")
+    )
+    summary_precision = _audit_precision_fields(latest_audit or {})
+    if summary_precision["ceiling_yuan"] is None:
+        summary_precision["ceiling_yuan"] = _ceiling_yuan_from_wan(raw_ceiling_wan)
     out: dict[str, Any] = {
         "case_id": case_row["case_id"],
         "owner_user_id": case_row["owner_user_id"],
@@ -720,7 +1039,7 @@ def _serialize_case_summary(
         "tender_file_count": len(tender_files_public),
         "tender_files": tender_files_public,
         "company_name_hint": case_row.get("company_name_hint") or "",
-        "ceiling_wan": float(case_row["ceiling_wan"]) if case_row.get("ceiling_wan") is not None else criteria.get("ceiling_wan"),
+        "ceiling_wan": _public_ceiling_wan(raw_ceiling_wan),
         "bid_deadline_date": (
             case_row["bid_deadline_date"].isoformat()
             if case_row.get("bid_deadline_date")
@@ -732,6 +1051,7 @@ def _serialize_case_summary(
         "updated_at": case_row["updated_at"].isoformat() if case_row.get("updated_at") else None,
         "version_count": int(case_row.get("version_count") or (latest_audit["version_no"] if latest_audit else 0)),
         "latest_audit": _serialize_audit_version(latest_audit, include_detail=False) if latest_audit else None,
+        **summary_precision,
     }
     if harvest_info is None:
         h_total, h_rec = _estimate_harvestable_counts(
@@ -825,6 +1145,10 @@ def _execute_bid_audit_core(
     ocr_transport: Callable[[str, bytes, str, float], tuple[int, bytes]] | None = None,
     llm_http_caller: Callable[[str, dict, str, int], bytes] | None = None,
     progress: StandaloneAuditProgress | None = None,
+    ceiling_source_override: str | None = None,
+    deadline_source_override: str | None = None,
+    emit_manual_conflict_for_ceiling: bool = True,
+    emit_manual_conflict_for_deadline: bool = True,
 ) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any], Decimal | None, date | None]:
     if progress is not None:
         progress.start_step("rules", label="正在解析标书并执行基础废标红线检查…", detail=bid_filename, percent=17)
@@ -876,7 +1200,7 @@ def _execute_bid_audit_core(
 
     if ceiling_wan is not None and ceiling_wan > 0:
         eff_ceiling_yuan = (ceiling_wan * Decimal(10_000)).quantize(Decimal("0.01"))
-        eff_ceiling_src = "经办本次填报"
+        eff_ceiling_src = ceiling_source_override or "经办本次填报"
     elif tender_criteria.get("ceiling_yuan"):
         eff_ceiling_yuan = Decimal(str(tender_criteria["ceiling_yuan"])).quantize(Decimal("0.01"))
         eff_ceiling_src = "上传招标文件自动识别"
@@ -885,7 +1209,7 @@ def _execute_bid_audit_core(
         eff_ceiling_src = auto_facts["ceiling_source"]
 
     eff_deadline = bid_deadline
-    eff_deadline_src = "经办本次填报" if bid_deadline is not None else ""
+    eff_deadline_src = (deadline_source_override or "经办本次填报") if bid_deadline is not None else ""
     if eff_deadline is None and tender_criteria.get("bid_deadline"):
         try:
             eff_deadline = date.fromisoformat(str(tender_criteria["bid_deadline"])[:10])
@@ -936,11 +1260,15 @@ def _execute_bid_audit_core(
         pdf_metrics=pdf_metrics,
     )
     base_report = evaluate_final_bid(ctx)
+    ceiling_label = "沿用上版手填" if str(ceiling_source_override or "").startswith("沿用") else "经办本次手填"
+    deadline_label = "沿用上版手填" if str(deadline_source_override or "").startswith("沿用") else "经办本次手填"
     _append_manual_conflict_warnings(
         base_report,
-        ceiling_wan=ceiling_wan,
+        ceiling_wan=ceiling_wan if emit_manual_conflict_for_ceiling else None,
         tender_criteria=tender_criteria,
-        bid_deadline=bid_deadline,
+        bid_deadline=bid_deadline if emit_manual_conflict_for_deadline else None,
+        ceiling_label=ceiling_label,
+        deadline_label=deadline_label,
     )
     for chk in base_report.get("checks") or []:
         if chk.get("check_id") == "archive_personnel_and_certs":
@@ -1054,7 +1382,7 @@ def _execute_bid_audit_core(
         source_format=source_format,
     )
     eff_ceiling_wan = (
-        (eff_ceiling_yuan / Decimal(10_000)).quantize(Decimal("0.0001"))
+        (eff_ceiling_yuan / Decimal(10_000)).quantize(Decimal("0.000001"))
         if eff_ceiling_yuan is not None
         else None
     )
@@ -1322,6 +1650,32 @@ def create_standalone_audit_case_and_run(
             _store_immutable_bytes(store, ref_pdf_key, rp)
 
         counts = report["counts"]
+        manual_ceiling_wan = _manual_ceiling_snapshot_value(ceiling_wan)
+        manual_bid_deadline = bid_deadline.isoformat() if bid_deadline is not None else None
+        ceiling_wan_dec = _coerce_decimal(ceiling_wan)
+        create_ceiling_source_fallback = (
+            "经办本次填报"
+            if ceiling_wan_dec is not None and ceiling_wan_dec > 0
+            else (
+                "上传招标文件自动识别"
+                if (tender_criteria.get("ceiling_yuan") or tender_criteria.get("ceiling_wan"))
+                else ""
+            )
+        )
+        create_deadline_source_fallback = (
+            "经办本次填报"
+            if bid_deadline is not None
+            else ("上传招标文件自动识别" if tender_criteria.get("bid_deadline") else "")
+        )
+        snapshot_precision = _build_snapshot_precision_fields(
+            report,
+            eff_ceiling_wan=eff_ceiling_wan,
+            eff_deadline=eff_deadline,
+            manual_ceiling_wan=manual_ceiling_wan,
+            manual_bid_deadline=manual_bid_deadline,
+            ceiling_source_fallback=create_ceiling_source_fallback,
+            deadline_source_fallback=create_deadline_source_fallback,
+        )
         version_snapshot = _build_version_tender_snapshot(
             tender_criteria=tender_criteria,
             tender_filename=safe_tender_name,
@@ -1329,6 +1683,7 @@ def create_standalone_audit_case_and_run(
             tender_sha256=tender_sha,
             tender_size_bytes=tender_size,
             company_name_hint=(company_name_hint or "").strip()[:160],
+            **snapshot_precision,
         )
         report_with_snapshot = {**report, _VERSION_TENDER_SNAPSHOT_KEY: version_snapshot}
         with db._transaction() as conn:
@@ -1447,6 +1802,12 @@ def add_standalone_audit_version(
     """Upload a revised bid version (v2, v3...) into an existing standalone audit case."""
     with db._transaction() as conn:
         case_row = _require_case(conn, db, actor_id, case_id, write=False)
+        prev_audit_row = conn.execute(
+            "SELECT * FROM standalone_bid_audits WHERE case_id = %s ORDER BY version_no DESC LIMIT 1",
+            (case_id,),
+        ).fetchone()
+    prev_audit = dict(prev_audit_row) if prev_audit_row else None
+    prev_manual_ceiling, prev_manual_deadline = _parse_previous_manual_inputs(prev_audit, case_row)
 
     tender_criteria = dict(case_row.get("tender_criteria_json") or {})
     new_tender_meta: dict[str, Any] | None = None
@@ -1489,9 +1850,36 @@ def add_standalone_audit_version(
         if effective_tenders:
             eff_in_ceiling = ceiling_wan
             eff_in_deadline = bid_deadline
+            ceiling_source_override = "经办本次填报" if ceiling_wan is not None else None
+            deadline_source_override = "经办本次填报" if bid_deadline is not None else None
+            manual_ceiling_wan = _manual_ceiling_snapshot_value(ceiling_wan)
+            manual_bid_deadline = bid_deadline.isoformat() if bid_deadline is not None else None
         else:
-            eff_in_ceiling = ceiling_wan if ceiling_wan is not None else case_row.get("ceiling_wan")
-            eff_in_deadline = bid_deadline if bid_deadline is not None else case_row.get("bid_deadline_date")
+            if ceiling_wan is not None:
+                eff_in_ceiling = ceiling_wan
+                ceiling_source_override = "经办本次填报"
+                manual_ceiling_wan = _manual_ceiling_snapshot_value(ceiling_wan)
+            elif prev_manual_ceiling is not None:
+                eff_in_ceiling = prev_manual_ceiling
+                ceiling_source_override = "沿用上版经办填报"
+                manual_ceiling_wan = _manual_ceiling_snapshot_value(prev_manual_ceiling)
+            else:
+                eff_in_ceiling = None
+                ceiling_source_override = None
+                manual_ceiling_wan = None
+            if bid_deadline is not None:
+                eff_in_deadline = bid_deadline
+                deadline_source_override = "经办本次填报"
+                manual_bid_deadline = bid_deadline.isoformat()
+            elif prev_manual_deadline is not None:
+                eff_in_deadline = prev_manual_deadline
+                deadline_source_override = "沿用上版经办填报"
+                manual_bid_deadline = prev_manual_deadline.isoformat()
+            else:
+                eff_in_deadline = None
+                deadline_source_override = None
+                manual_bid_deadline = None
+        eff_in_ceiling_dec = _coerce_decimal(eff_in_ceiling)
 
         safe_name, source_format, report, proof_audit, wps_result, eff_ceiling_wan, eff_deadline = _execute_bid_audit_core(
             db=db,
@@ -1509,6 +1897,10 @@ def add_standalone_audit_version(
             ocr_transport=ocr_transport,
             llm_http_caller=llm_http_caller,
             progress=progress,
+            ceiling_source_override=ceiling_source_override,
+            deadline_source_override=deadline_source_override,
+            emit_manual_conflict_for_ceiling=eff_in_ceiling_dec is not None and eff_in_ceiling_dec > 0,
+            emit_manual_conflict_for_deadline=eff_in_deadline is not None,
         )
         progress.start_step("save", label="正在保存修订版本并生成复审报告…", detail="", percent=97)
     except Exception as exc:
@@ -1516,9 +1908,16 @@ def add_standalone_audit_version(
         raise
 
     audit_id = uuid4().hex
+    cleanup_keys: list[str] = []
+    conflict_message = "该审标案件的招标文件或基准条件已被其他提交更新，请刷新页面后重新上传复审"
     try:
         with db._transaction() as conn:
             locked_case = _require_case(conn, db, actor_id, case_id, write=True)
+            if new_tender_meta is None and (
+                locked_case.get("tender_storage_key") != case_row.get("tender_storage_key")
+                or locked_case.get("tender_sha256") != case_row.get("tender_sha256")
+            ):
+                raise Conflict(conflict_message)
             ver_row = conn.execute(
                 "SELECT COALESCE(MAX(version_no), 0) + 1 AS next_ver FROM standalone_bid_audits WHERE case_id = %s",
                 (case_id,),
@@ -1529,6 +1928,7 @@ def add_standalone_audit_version(
             src_key = f"{prefix}/source.{source_format}"
             src_sha = hashlib.sha256(bid_bytes).hexdigest()
             _store_immutable_bytes(store, src_key, bid_bytes)
+            cleanup_keys.append(src_key)
 
             ref_docx_key = ref_docx_sha = ref_pdf_key = ref_pdf_sha = None
             ref_docx_len = ref_pdf_len = None
@@ -1539,10 +1939,12 @@ def add_standalone_audit_version(
                 ref_docx_sha = hashlib.sha256(rd).hexdigest()
                 ref_docx_len = len(rd)
                 _store_immutable_bytes(store, ref_docx_key, rd)
+                cleanup_keys.append(ref_docx_key)
                 ref_pdf_key = f"{prefix}/delivery.pdf"
                 ref_pdf_sha = hashlib.sha256(rp).hexdigest()
                 ref_pdf_len = len(rp)
                 _store_immutable_bytes(store, ref_pdf_key, rp)
+                cleanup_keys.append(ref_pdf_key)
 
             if new_tender_meta is not None:
                 conn.execute(
@@ -1584,6 +1986,27 @@ def add_standalone_audit_version(
                 snap_key = case_row.get("tender_storage_key")
                 snap_sha = case_row.get("tender_sha256")
                 snap_size = case_row.get("tender_size_bytes")
+            if eff_in_ceiling_dec is not None and eff_in_ceiling_dec > 0:
+                revision_ceiling_source_fallback = ceiling_source_override or "经办本次填报"
+            elif tender_criteria.get("ceiling_yuan") or tender_criteria.get("ceiling_wan"):
+                revision_ceiling_source_fallback = "上传招标文件自动识别"
+            else:
+                revision_ceiling_source_fallback = ""
+            if eff_in_deadline is not None:
+                revision_deadline_source_fallback = deadline_source_override or "经办本次填报"
+            elif tender_criteria.get("bid_deadline"):
+                revision_deadline_source_fallback = "上传招标文件自动识别"
+            else:
+                revision_deadline_source_fallback = ""
+            snapshot_precision = _build_snapshot_precision_fields(
+                report,
+                eff_ceiling_wan=eff_ceiling_wan,
+                eff_deadline=eff_deadline,
+                manual_ceiling_wan=manual_ceiling_wan,
+                manual_bid_deadline=manual_bid_deadline,
+                ceiling_source_fallback=revision_ceiling_source_fallback,
+                deadline_source_fallback=revision_deadline_source_fallback,
+            )
             version_snapshot = _build_version_tender_snapshot(
                 tender_criteria=tender_criteria,
                 tender_filename=snap_filename,
@@ -1591,6 +2014,7 @@ def add_standalone_audit_version(
                 tender_sha256=snap_sha,
                 tender_size_bytes=snap_size,
                 company_name_hint=eff_company_hint[:160],
+                **snapshot_precision,
             )
             report_with_snapshot = {**report, _VERSION_TENDER_SNAPSHOT_KEY: version_snapshot}
             audit_row = conn.execute(
@@ -1633,6 +2057,16 @@ def add_standalone_audit_version(
                 actor_id=actor_id,
                 provenance={"case_id": case_id, "audit_id": audit_id, "version_no": version_no, "overall_status": report["overall_status"]},
             )
+    except Conflict:
+        for key in cleanup_keys:
+            try:
+                path = store.resolve(key)
+                if path.is_file():
+                    path.unlink()
+            except Exception:
+                pass
+        progress.fail(conflict_message)
+        raise
     except Exception as exc:
         progress.fail(str(exc) or type(exc).__name__)
         raise
@@ -2404,6 +2838,19 @@ def load_standalone_audit_file(
     return path.read_bytes(), media, fname
 
 
+_AI_REVIEW_LOCKS_GUARD = threading.Lock()
+_AI_REVIEW_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_ai_review_lock(audit_id: str) -> threading.Lock:
+    with _AI_REVIEW_LOCKS_GUARD:
+        lock = _AI_REVIEW_LOCKS.get(audit_id)
+        if lock is None:
+            lock = threading.Lock()
+            _AI_REVIEW_LOCKS[audit_id] = lock
+        return lock
+
+
 def run_standalone_bid_ai_review(
     db: Database,
     library,
@@ -2415,6 +2862,29 @@ def run_standalone_bid_ai_review(
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> dict[str, Any]:
     """Run on-demand 5-dimension DeepSeek semantic deep review on a standalone audit version."""
+    with _get_ai_review_lock(audit_id):
+        return _run_standalone_bid_ai_review_unlocked(
+            db,
+            library,
+            actor_id,
+            case_id,
+            audit_id,
+            force=force,
+            http_caller=http_caller,
+        )
+
+
+def _run_standalone_bid_ai_review_unlocked(
+    db: Database,
+    library,
+    actor_id: str,
+    case_id: str,
+    audit_id: str,
+    *,
+    force: bool = False,
+    http_caller: Callable[[str, dict, str, int], bytes] | None = None,
+) -> dict[str, Any]:
+    """Run on-demand AI review; caller must hold the per-audit in-process lock."""
     store = library.store
     with db._transaction() as conn:
         case_row = _require_case(conn, db, actor_id, case_id, write=True)
@@ -2505,6 +2975,19 @@ def run_standalone_bid_ai_review(
 
     include_perf_dim = bool(safe_perf_items or quals or credits or staff or (tender_criteria.get("performance_requirements") or {}).get("has_requirement"))
     report_json = row.get("report_json") or {}
+    if not isinstance(report_json, dict):
+        report_json = {}
+    report_context = report_json.get("context") if isinstance(report_json.get("context"), dict) else {}
+    row_deadline = row.get("bid_deadline_date")
+    if isinstance(row_deadline, datetime):
+        effective_bid_deadline = row_deadline.date().isoformat()
+    elif isinstance(row_deadline, date):
+        effective_bid_deadline = row_deadline.isoformat()
+    elif row_deadline:
+        effective_bid_deadline = str(row_deadline)
+    else:
+        raw_ctx_deadline = report_context.get("bid_deadline")
+        effective_bid_deadline = str(raw_ctx_deadline) if raw_ctx_deadline else None
     det_findings = report_json.get("findings") or []
     safe_blockers = []
     for f in det_findings:
@@ -2524,7 +3007,7 @@ def run_standalone_bid_ai_review(
             "project_name": case_row["title"],
             "bidder_company_name": frozen_tender.get("company_name_hint") or company_name or "",
             "tender_code": tender_criteria.get("tender_code"),
-            "bid_deadline": tender_criteria.get("bid_deadline") or (row["bid_deadline_date"].isoformat() if row.get("bid_deadline_date") else None),
+            "bid_deadline": effective_bid_deadline or tender_criteria.get("bid_deadline"),
             "final_filename": redact_bid_pricing_text(orig_name, in_pricing_section=False)[0],
             "source_format": source_format,
             "version_no": int(row["version_no"]),
@@ -2664,6 +3147,22 @@ def run_standalone_bid_ai_review(
 
     with db._transaction() as conn:
         _require_case(conn, db, actor_id, case_id, write=True)
+        locked_ai_row = conn.execute(
+            "SELECT * FROM standalone_bid_audits WHERE audit_id = %s FOR UPDATE",
+            (audit_id,),
+        ).fetchone()
+        if not locked_ai_row:
+            raise NotFound("未找到该独立审核版本")
+        existing_locked_ai = locked_ai_row.get("ai_review_json")
+        if existing_locked_ai and not force:
+            if isinstance(existing_locked_ai, str):
+                try:
+                    existing_locked_ai = json.loads(existing_locked_ai)
+                except Exception:
+                    pass
+            preserved_row = dict(row)
+            preserved_row["ai_review_json"] = existing_locked_ai
+            return _serialize_audit_version(preserved_row, include_detail=True)
         updated = conn.execute(
             """UPDATE standalone_bid_audits
                   SET ai_review_json = %s::jsonb

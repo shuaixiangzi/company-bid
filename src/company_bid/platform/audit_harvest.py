@@ -69,6 +69,7 @@ _LOGICAL_STRIP_RE = re.compile(
     r"[\s（）()【】\[\]{}·、，,。.\-—－_：:；;/／\\|\"'“”‘’]+"
 )
 _QUAL_LOGICAL_SUFFIXES = ("副本", "正本", "扫描件")
+_FINGERPRINT_EXCLUDED_FACT_KEYS = frozenset({"source_bid_label", "source_filename", "filename"})
 
 _PUBLIC_ITEM_FIELDS = (
     "harvest_id",
@@ -241,26 +242,152 @@ def _normalize_logical_name(text: str) -> str:
     return _LOGICAL_STRIP_RE.sub("", s)
 
 
-def _logical_dedup_key(kind: str, category: str, title: str, person_name: str = "") -> str | None:
+def _safe_float_value(raw: Any) -> float | None:
+    """Best-effort numeric conversion that tolerates dirty audit fields."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if math.isfinite(value) else None
+    if not isinstance(raw, str):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if math.isfinite(value) else None
+    text = unicodedata.normalize("NFKC", raw).strip()
+    if not text:
+        return None
+    compact = re.sub(r"\s+", "", text).replace(",", "").replace("，", "")
+    match = re.search(r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)", compact)
+    if not match:
+        return None
+    try:
+        value = float(match.group(0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    tail = compact[match.end():]
+    if "亿" in tail:
+        value *= 10000.0
+    elif "万" not in tail and "元" in tail:
+        value /= 10000.0
+    return value if math.isfinite(value) else None
+
+
+def _normalize_valid_through(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, datetime):
+        return raw.date().isoformat()
+    if isinstance(raw, date):
+        return raw.isoformat()
+    text = unicodedata.normalize("NFKC", str(raw)).strip()
+    if not text:
+        return ""
+    try:
+        parsed = _parse_iso_date(text)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, datetime):
+        return parsed.date().isoformat()
+    if isinstance(parsed, date):
+        return parsed.isoformat()
+    return re.sub(r"\s+", "", text).lower()
+
+
+def _normalize_amount_for_key(value: Any) -> str:
+    amount = _safe_float_value(value)
+    if amount is None:
+        return ""
+    return format(amount, ".10g")
+
+
+def _normalize_fingerprint_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return _normalize_amount_for_key(value) or str(value)
+    text = unicodedata.normalize("NFKC", str(value)).strip().lower()
+    return re.sub(r"\s+", " ", text)
+
+
+def _content_fingerprint(
+    *,
+    kind: str,
+    category: str,
+    title: str,
+    valid_through: Any = None,
+    structured_facts: dict[str, Any] | None = None,
+    sha256: str = "",
+) -> str:
+    facts: dict[str, str] = {}
+    if isinstance(structured_facts, dict):
+        for key in sorted(structured_facts):
+            if str(key) in _FINGERPRINT_EXCLUDED_FACT_KEYS:
+                continue
+            value = structured_facts[key]
+            if value is None or value == "":
+                continue
+            if isinstance(value, (str, int, float, bool)):
+                normalized = _normalize_fingerprint_scalar(value)
+                if normalized:
+                    facts[str(key)] = normalized
+    payload = {
+        "kind": str(kind or ""),
+        "category": str(category or ""),
+        "title": _normalize_logical_name(title),
+        "valid_through": _normalize_valid_through(valid_through),
+        "facts": facts,
+        "sha256": str(sha256 or "").strip().lower(),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _logical_dedup_key(
+    kind: str,
+    category: str,
+    title: str,
+    person_name: str = "",
+    *,
+    valid_through: Any = "",
+    client_name: str = "",
+    amount_wan: Any = None,
+) -> str | None:
     cat = str(category or "").strip()
+    version_parts: list[str] = []
+    vt_norm = _normalize_valid_through(valid_through)
+    if vt_norm:
+        version_parts.append(f"vt={vt_norm}")
+    if kind == "performance":
+        client_norm = _normalize_logical_name(client_name)
+        if client_norm:
+            version_parts.append(f"client={client_norm}")
+        amount_norm = _normalize_amount_for_key(amount_wan)
+        if amount_norm:
+            version_parts.append(f"amount={amount_norm}")
+    suffix = "|" + "|".join(version_parts) if version_parts else ""
     if cat == "business_license":
-        return "business_license"
+        return f"business_license{suffix}"
     if kind == "qualification":
         norm = _normalize_logical_name(title)
         changed = True
         while changed:
             changed = False
-            for suffix in _QUAL_LOGICAL_SUFFIXES:
-                if norm.endswith(suffix) and len(norm) > len(suffix):
-                    norm = norm[: -len(suffix)]
+            for suffix_word in _QUAL_LOGICAL_SUFFIXES:
+                if norm.endswith(suffix_word) and len(norm) > len(suffix_word):
+                    norm = norm[: -len(suffix_word)]
                     changed = True
         if norm:
-            return f"{cat}:{norm}"
+            return f"{cat}:{norm}{suffix}"
         return None
     if kind == "performance":
         norm = _normalize_logical_name(title)
         if len(norm) >= 4:
-            return f"performance_contract:{norm}"
+            return f"performance_contract:{norm}{suffix}"
         return None
     if kind == "personnel":
         norm = _normalize_logical_name(person_name)
@@ -321,7 +448,7 @@ def _load_existing_library_state(conn: Any) -> dict[str, Any]:
     existing_logical_keys: dict[str, str] = {}
     try:
         logical_rows = conn.execute(
-            """SELECT material_id, category, title, structured_facts
+            """SELECT material_id, category, title, structured_facts, valid_through
                  FROM company_material_versions
                 WHERE availability <> 'inactive'"""
         ).fetchall()
@@ -335,15 +462,34 @@ def _load_existing_library_state(conn: Any) -> dict[str, Any]:
             category = str(_row_get(r, "category") or "").strip()
             title = str(_row_get(r, "title") or "").strip()
             facts = _coerce_facts(_row_get(r, "structured_facts"))
+            row_vt_raw = _row_get(r, "valid_through")
+            valid_through = (
+                row_vt_raw
+                if row_vt_raw not in (None, "")
+                else facts.get("valid_through")
+            )
             if category == "business_license":
-                existing_logical_keys["business_license"] = material_id
+                cert_title = str(facts.get("certificate_name") or title or "").strip()
+                key = _logical_dedup_key(
+                    "qualification", category, cert_title, valid_through=valid_through
+                )
+                if key:
+                    existing_logical_keys[key] = material_id
             elif category in {"qualification_certificate", "financial_audit"}:
                 cert_title = str(facts.get("certificate_name") or title or "").strip()
-                key = _logical_dedup_key("qualification", category, cert_title)
+                key = _logical_dedup_key(
+                    "qualification", category, cert_title, valid_through=valid_through
+                )
                 if key:
                     existing_logical_keys[key] = material_id
             elif category == "performance_contract":
-                key = _logical_dedup_key("performance", category, title)
+                key = _logical_dedup_key(
+                    "performance",
+                    category,
+                    title,
+                    client_name=str(facts.get("client_name") or ""),
+                    amount_wan=facts.get("contract_amount_wan"),
+                )
                 if key:
                     existing_logical_keys[key] = material_id
             elif category == "personnel_social_security":
@@ -903,6 +1049,9 @@ def _build_harvest_candidates(
             str(base["category"]),
             title,
             person_name=str(facts_for_key.get("person_name") or ""),
+            valid_through=base.get("valid_through"),
+            client_name=str(facts_for_key.get("client_name") or ""),
+            amount_wan=facts_for_key.get("contract_amount_wan"),
         )
         same_logical_in_library = bool(
             logical_key and not already and existing_logical_keys.get(logical_key)
@@ -940,6 +1089,14 @@ def _build_harvest_candidates(
             same_logical_in_library=same_logical_in_library,
             same_logical_in_batch=same_logical_in_batch,
         )
+        content_fingerprint = _content_fingerprint(
+            kind=kind,
+            category=str(base["category"]),
+            title=title,
+            valid_through=base.get("valid_through"),
+            structured_facts=facts_for_key,
+            sha256=sha,
+        )
         item: dict[str, Any] = {
             "harvest_id": harvest_id,
             "kind": kind,
@@ -967,6 +1124,7 @@ def _build_harvest_candidates(
             "format": ext,
             "size_bytes": len(blob),
             "sha256": sha,
+            "content_fingerprint": content_fingerprint,
             "import_key": import_key,
             "structured_facts": base.get("structured_facts") or {},
             "tags": list(base.get("tags") or []),
@@ -1059,15 +1217,16 @@ def _build_harvest_candidates(
         }
         if pf.get("client"):
             facts["client_name"] = str(pf["client"])[:160]
-        if pf.get("effective_amount_wan") is not None:
-            facts["contract_amount_wan"] = float(pf["effective_amount_wan"])
+        amount_wan = _safe_float_value(pf.get("effective_amount_wan"))
+        if amount_wan is not None:
+            facts["contract_amount_wan"] = amount_wan
         if signed_year:
             facts["signed_year"] = signed_year
         summary_parts = []
         if pf.get("client"):
             summary_parts.append(f"甲方：{pf['client']}")
-        if pf.get("effective_amount_wan") is not None:
-            summary_parts.append(f"金额：{pf['effective_amount_wan']}万")
+        if amount_wan is not None:
+            summary_parts.append(f"金额：{amount_wan}万")
         if eff_dt:
             summary_parts.append(f"日期：{eff_dt}")
         item = _register_media(

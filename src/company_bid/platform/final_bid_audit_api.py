@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal, InvalidOperation
 import logging
+import re
 from typing import Annotated
 from urllib.parse import quote
 
@@ -70,18 +71,32 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
         ceiling_wan: Decimal | None = None
         raw_ceiling = (values.get("ceiling_wan") or "").strip()
         if raw_ceiling:
+            if len(raw_ceiling) > 32 or "e" in raw_ceiling or "E" in raw_ceiling:
+                return _error_json(422, "final_audit_invalid_ceiling", "最高限价（万元）必须为正数")
             try:
                 ceiling_wan = Decimal(raw_ceiling)
-                if ceiling_wan <= 0:
-                    raise ValueError
             except (InvalidOperation, ValueError):
                 return _error_json(422, "final_audit_invalid_ceiling", "最高限价（万元）必须为正数")
+            if (
+                not ceiling_wan.is_finite()
+                or ceiling_wan <= 0
+                or ceiling_wan >= Decimal("1000000000000")
+            ):
+                return _error_json(422, "final_audit_invalid_ceiling", "最高限价（万元）必须为正数")
+            if ceiling_wan.normalize().as_tuple().exponent < -6:
+                return _error_json(
+                    422,
+                    "final_audit_invalid_ceiling",
+                    "最高限价（万元）最多支持 6 位小数（精确到分）",
+                )
 
         bid_deadline: date | None = None
         raw_deadline = (values.get("bid_deadline") or "").strip()
         if raw_deadline:
+            if not re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", raw_deadline, flags=re.ASCII):
+                return _error_json(422, "final_audit_invalid_deadline", "开标截止日期格式应为 YYYY-MM-DD")
             try:
-                bid_deadline = date.fromisoformat(raw_deadline[:10])
+                bid_deadline = date.fromisoformat(raw_deadline)
             except ValueError:
                 return _error_json(422, "final_audit_invalid_deadline", "开标截止日期格式应为 YYYY-MM-DD")
 
@@ -115,7 +130,7 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
             return _error_json(
                 500,
                 "final_audit_failed",
-                f"终稿体检处理异常（{type(exc).__name__}），请查看服务端日志或重试。",
+                "终稿体检处理异常，请稍后重试。",
             )
 
     @router.get("/projects/{project_id}/final-audits")
@@ -155,7 +170,7 @@ def install_final_bid_audit_routes(app: FastAPI, db, library, current_user) -> N
             return _error_json(
                 500,
                 "final_audit_ai_failed",
-                f"AI 语义深度复核处理异常（{type(exc).__name__}），请查看服务端日志或重试。",
+                "AI 语义深度复核处理异常，请稍后重试。",
             )
 
     @router.get("/projects/{project_id}/final-audits/{audit_id}/files/{kind}")

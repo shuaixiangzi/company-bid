@@ -48,6 +48,19 @@ const selectedAiDim = ref<FinalBidAiReviewDimension | ''>('');
 const showAiPreview = ref(false);
 const runningAiReview = ref(false);
 const aiReviewError = ref('');
+const showAllVersions = ref(false);
+let selectAuditSeq = 0;
+let aiReviewSeq = 0;
+
+const visibleAudits = computed(() => {
+  if (showAllVersions.value || audits.value.length <= 6) return audits.value;
+  const first = audits.value.slice(0, 6);
+  const selected = audits.value.find((item) => item.audit_id === selectedAuditId.value);
+  if (selected && !first.some((item) => item.audit_id === selected.audit_id)) {
+    return [...first, selected];
+  }
+  return first;
+});
 
 const AI_REVIEW_ROADMAP = [
   {
@@ -135,14 +148,24 @@ function openAiReviewSection() {
 
 async function triggerAiReview(force = false) {
   if (!activeDetail.value || runningAiReview.value) return;
+  const reqProjectId = props.projectId;
+  const reqAuditId = activeDetail.value.audit_id;
+  const seq = ++aiReviewSeq;
   runningAiReview.value = true;
   aiReviewError.value = '';
   activeTab.value = 'ai_review';
+  const isStillCurrent = () =>
+    seq === aiReviewSeq &&
+    props.projectId === reqProjectId &&
+    selectedAuditId.value === reqAuditId &&
+    activeDetail.value?.audit_id === reqAuditId;
   try {
-    const updated = await api.runFinalBidAiReview(props.projectId, activeDetail.value.audit_id, { force });
+    const updated = await api.runFinalBidAiReview(reqProjectId, reqAuditId, { force });
+    if (!isStillCurrent()) return;
     activeDetail.value = updated;
     selectedAiDim.value = '';
-    const listRes = await api.listFinalBidAudits(props.projectId);
+    const listRes = await api.listFinalBidAudits(reqProjectId);
+    if (!isStillCurrent()) return;
     audits.value = listRes.items || [];
     emit('summaryChange', { count: audits.value.length, latest: audits.value[0] ?? null });
     const cnt = updated.ai_review?.counts?.total ?? 0;
@@ -151,11 +174,14 @@ async function triggerAiReview(force = false) {
       '已完成深度复核，请逐项对照原件确认',
     );
   } catch (err) {
+    if (!isStillCurrent()) return;
     const msg = err instanceof Error ? err.message : 'AI 语义深度复核执行失败';
     aiReviewError.value = msg;
     toast.error('AI 语义深度复核未完成', msg);
   } finally {
-    runningAiReview.value = false;
+    if (seq === aiReviewSeq) {
+      runningAiReview.value = false;
+    }
   }
 }
 const SEVERITY_RANK: Record<string, number> = { blocker: 0, warning: 1, info: 2 };
@@ -361,9 +387,11 @@ function fileUrl(kind: 'source_file' | 'source_docx' | 'source_pdf' | 'refreshed
 
 async function loadAudits(selectId?: string) {
   if (!props.projectId) return;
+  const reqProjectId = props.projectId;
   loadingList.value = true;
   try {
-    const res = await api.listFinalBidAudits(props.projectId);
+    const res = await api.listFinalBidAudits(reqProjectId);
+    if (props.projectId !== reqProjectId) return;
     audits.value = res.items || [];
     emit('summaryChange', { count: audits.value.length, latest: audits.value[0] ?? null });
     const targetId = selectId || (audits.value[0]?.audit_id ?? '');
@@ -375,7 +403,7 @@ async function loadAudits(selectId?: string) {
     }
   } catch (err) {
     // Non-fatal: keep panel usable for fresh uploads
-    if (err instanceof ApiError && err.status !== 404) {
+    if (props.projectId === reqProjectId && err instanceof ApiError && err.status !== 404) {
       toast.error(err.message);
     }
   } finally {
@@ -384,18 +412,40 @@ async function loadAudits(selectId?: string) {
 }
 
 async function selectAudit(auditId: string) {
+  const seq = ++selectAuditSeq;
+  const reqProjectId = props.projectId;
+  // A manual version switch invalidates any in-flight AI review bound to the old version.
+  aiReviewSeq += 1;
+  runningAiReview.value = false;
   selectedAuditId.value = auditId;
   loadingDetail.value = true;
   aiReviewError.value = '';
   try {
-    activeDetail.value = await api.getFinalBidAudit(props.projectId, auditId);
+    const detail = await api.getFinalBidAudit(reqProjectId, auditId);
+    if (
+      seq !== selectAuditSeq ||
+      props.projectId !== reqProjectId ||
+      selectedAuditId.value !== auditId
+    ) {
+      return;
+    }
+    activeDetail.value = detail;
     selectedCheckId.value = '';
     selectedAiDim.value = '';
-    activeTab.value = activeDetail.value.blocker_count > 0 ? 'blocker' : 'all';
+    activeTab.value = detail.blocker_count > 0 ? 'blocker' : 'all';
   } catch (err) {
+    if (
+      seq !== selectAuditSeq ||
+      props.projectId !== reqProjectId ||
+      selectedAuditId.value !== auditId
+    ) {
+      return;
+    }
     toast.error(err instanceof Error ? err.message : '加载体检报告失败');
   } finally {
-    loadingDetail.value = false;
+    if (seq === selectAuditSeq) {
+      loadingDetail.value = false;
+    }
   }
 }
 
@@ -434,6 +484,9 @@ async function submitAudit() {
     });
     pendingFile.value = null;
     notes.value = '';
+    selectAuditSeq += 1;
+    aiReviewSeq += 1;
+    runningAiReview.value = false;
     activeDetail.value = created;
     selectedAuditId.value = created.audit_id;
     selectedCheckId.value = '';
@@ -458,6 +511,9 @@ async function submitAudit() {
 watch(
   () => props.projectId,
   () => {
+    selectAuditSeq += 1;
+    aiReviewSeq += 1;
+    runningAiReview.value = false;
     void loadAudits();
   },
 );
@@ -501,7 +557,7 @@ onMounted(() => {
         </button>
         <div v-if="audits.length" class="fba-version-strip">
           <button
-            v-for="item in audits.slice(0, 6)"
+            v-for="item in visibleAudits"
             :key="item.audit_id"
             type="button"
             class="fba-ver-pill"
@@ -511,6 +567,15 @@ onMounted(() => {
             <span class="fba-ver-dot" />
             <span>v{{ item.version_no }}</span>
             <span class="fba-ver-count">{{ item.blocker_count > 0 ? `${item.blocker_count}红` : item.warning_count > 0 ? `${item.warning_count}醒` : '待核' }}</span>
+          </button>
+          <button
+            v-if="audits.length > 6"
+            type="button"
+            class="fba-ver-pill fba-ver-more"
+            :aria-expanded="showAllVersions"
+            @click="showAllVersions = !showAllVersions"
+          >
+            <span>{{ showAllVersions ? '收起版本' : `展开全部（${audits.length} 版）` }}</span>
           </button>
         </div>
       </div>
@@ -1082,7 +1147,7 @@ onMounted(() => {
               当前 PDF 为纯扫描图片版，无法提取可核查文字，暂不可执行 AI 语义复核；请上传文字版 PDF 或 Word（.docx）后重试。
             </div>
             <div v-else-if="activeDetail.blocker_count > 0" class="fba-ai-warn-box">
-              提示：当前 v{{ activeDetail.version_no }} 尚有 <strong>{{ activeDetail.blocker_count }}</strong> 项确定性红线阻断未清零，建议优先清完红线后再触发 AI 复核以避免重复花钱（也可直接点击右上按钮提前摸底）。
+              提示：当前 v{{ activeDetail.version_no }} 尚有 <strong>{{ activeDetail.blocker_count }}</strong> 项确定性红线阻断未清零，建议优先清完红线后再触发 AI 复核（也可直接点击右上按钮提前摸底）。
             </div>
             <div class="fba-ai-grid">
               <div v-for="item in AI_REVIEW_ROADMAP" :key="item.title" class="fba-ai-item">

@@ -152,21 +152,60 @@ export class IdempotentKeyTracker {
   }
 }
 
+function humanizeFastApiValidationMessage(raw: string): string {
+  const msg = raw.trim();
+  if (!msg) return '';
+  if (/^field required$/i.test(msg)) return '必填项缺失（Field required）';
+  if (/^value is not a valid /i.test(msg)) return `取值格式不正确（${msg}）`;
+  if (/^input should be /i.test(msg)) return `输入不符合要求（${msg}）`;
+  if (/^string should /i.test(msg)) return `文本格式不符合要求（${msg}）`;
+  return msg;
+}
+
+function formatFastApiValidationDetail(detail: unknown[]): string {
+  const parts: string[] = [];
+  for (const item of detail) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as { loc?: unknown[]; msg?: string };
+    const locParts = Array.isArray(record.loc)
+      ? record.loc.filter((seg) => typeof seg === 'string' || typeof seg === 'number').map(String)
+      : [];
+    const prefix = locParts.length > 1 && ['body', 'query', 'path', 'header', 'cookie'].includes(locParts[0])
+      ? locParts.slice(1)
+      : locParts;
+    const locPath = prefix
+      .map((seg, idx) => (/^\d+$/.test(seg) && idx > 0 ? `[${seg}]` : seg))
+      .join('.');
+    const msg = humanizeFastApiValidationMessage(typeof record.msg === 'string' ? record.msg : '');
+    const line = locPath && msg ? `${locPath}：${msg}` : msg || locPath;
+    if (line) parts.push(line);
+  }
+  return parts.join('；');
+}
+
 async function parseError(response: Response): Promise<ApiError> {
   let code = 'service_error';
   let message = '';
   try {
     const body = (await response.json()) as {
-      detail?: string;
+      detail?: unknown;
       error?: { code?: string; message?: string };
     };
     if (body?.error?.code) {
       code = body.error.code;
     } else if (typeof body?.detail === 'string') {
       code = body.detail;
+    } else if (Array.isArray(body?.detail) && code === 'service_error') {
+      code = 'invalid_request';
     }
     if (body?.error?.message) {
       message = body.error.message;
+    }
+    if (!message && Array.isArray(body?.detail)) {
+      const summary = formatFastApiValidationDetail(body.detail.slice(0, 3));
+      message = summary
+        ? `提交的参数未通过校验：${summary}${body.detail.length > 3 ? `；等共 ${body.detail.length} 项` : ''}`
+        : '提交的参数未通过校验，请检查输入项后重试。';
     }
   } catch {
     // Fallback to HTTP status code mapping below.
@@ -213,10 +252,12 @@ async function request<T>(path: string, options: RequestInit = {}, config = {}):
   return (await response.text()) as unknown as T;
 }
 
-function downloadName(response: Response): string {
+function downloadName(response: Response, fallback = '公司档案汇总.docx'): string {
   const disposition = response.headers.get('content-disposition') || '';
-  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
-  let filename = /filename="([^"]+)"/i.exec(disposition)?.[1] || '公司档案汇总.docx';
+  const encoded = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i.exec(disposition)?.[1]?.trim().replace(/^"|"$/g, '');
+  const quoted = /filename\s*=\s*"([^"]+)"/i.exec(disposition)?.[1];
+  const bare = /filename\s*=\s*([^;]+)/i.exec(disposition)?.[1]?.trim().replace(/^"|"$/g, '');
+  let filename = quoted || bare || fallback;
   if (encoded) {
     try {
       filename = decodeURIComponent(encoded);
@@ -224,7 +265,29 @@ function downloadName(response: Response): string {
       // The plain filename remains usable if its encoded counterpart is malformed.
     }
   }
-  return filename.replace(/[\\/]/g, '_');
+  return (filename || fallback).replace(/[\\/]/g, '_');
+}
+
+export async function downloadAuthenticatedFile(url: string, fallbackName?: string): Promise<void> {
+  const response = await fetch(url, { credentials: 'include' });
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  const blob = await response.blob();
+  const filename = downloadName(response, fallbackName?.trim() || '下载文件');
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export interface StandaloneAuditCaseCreatePayload {

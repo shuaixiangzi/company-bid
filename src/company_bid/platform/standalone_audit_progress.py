@@ -13,6 +13,7 @@ Security & hygiene:
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import logging
 import os
@@ -78,6 +79,7 @@ def _persist_record(store: LocalStore | None, rec: dict[str, Any]) -> None:
         return
     try:
         data = {k: v for k, v in rec.items() if k not in _TRANSIENT_PERSIST_KEYS}
+        data["owner_pid"] = os.getpid()
         atomic_json(_progress_path(store, owner, progress_id), data)
     except Exception as exc:
         logger.warning("Failed to persist standalone audit progress %s: %s", progress_id, exc)
@@ -91,6 +93,88 @@ def _read_disk_record(path: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True when the process with ``pid`` appears to still be alive."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(0x1000, False, pid_int)
+            if not handle:
+                try:
+                    last_error = int(kernel32.GetLastError())
+                except Exception:
+                    last_error = 0
+                return last_error == 5  # ERROR_ACCESS_DENIED: process exists
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return getattr(exc, "errno", None) == errno.EPERM
+    return True
+
+
+def _progress_id_conflicts(
+    owner_user_id: str,
+    progress_id: str,
+    store: LocalStore | None,
+) -> bool:
+    rec = _REGISTRY.get((owner_user_id, progress_id))
+    if rec is not None and rec.get("status") == "running":
+        return True
+    if store is not None:
+        try:
+            disk_rec = _read_disk_record(_progress_path(store, owner_user_id, progress_id))
+        except Exception:
+            disk_rec = None
+        if disk_rec is not None and disk_rec.get("status") == "running":
+            return True
+    return False
+
+
+def _allocate_available_progress_id(
+    owner_user_id: str,
+    requested: str,
+    store: LocalStore | None,
+) -> str:
+    base = requested[:55].rstrip("_-") or "aud"
+    for _ in range(32):
+        candidate = f"{base}_{uuid4().hex[:8]}"
+        if not _progress_id_conflicts(owner_user_id, candidate, store):
+            return candidate
+    return f"aud_{uuid4().hex[:16]}"
 
 
 def _scan_disk_progress(
@@ -190,6 +274,11 @@ class StandaloneAuditProgress:
         now_epoch = time.time()
         with _LOCK:
             _prune_expired(now)
+            if _progress_id_conflicts(owner_user_id, self.progress_id, self._store):
+                self.progress_id = _allocate_available_progress_id(
+                    owner_user_id, self.progress_id, self._store
+                )
+                self._key = (owner_user_id, self.progress_id)
             rec = {
                 "progress_id": self.progress_id,
                 "status": "running",
@@ -222,6 +311,7 @@ class StandaloneAuditProgress:
                 "steps": steps,
                 "error": None,
                 "_owner_user_id": owner_user_id,
+                "owner_pid": os.getpid(),
                 "_pid": os.getpid(),
                 "_instance_id": _PROCESS_INSTANCE_ID,
                 "_started_mono": self._started_mono,
@@ -461,7 +551,11 @@ def _snapshot_record(
     now_epoch: float,
     include_found: bool = False,
 ) -> dict[str, Any]:
-    snap = copy.deepcopy({k: v for k, v in rec.items() if not str(k).startswith("_")})
+    snap = copy.deepcopy({
+        k: v
+        for k, v in rec.items()
+        if not str(k).startswith("_") and k != "owner_pid"
+    })
     if include_found:
         snap["found"] = True
     snap["elapsed_ms"] = _elapsed_ms(rec, now_mono, now_epoch)
@@ -619,6 +713,19 @@ def recover_interrupted_standalone_audit_progress(store: LocalStore | None) -> i
         if rec is None:
             continue
         if rec.get("status") != "running" or _is_same_process(rec):
+            continue
+        owner_pid: int | None = None
+        if rec.get("owner_pid") is not None:
+            try:
+                owner_pid = int(rec["owner_pid"])
+            except (TypeError, ValueError):
+                owner_pid = None
+        if (
+            owner_pid is not None
+            and owner_pid > 0
+            and owner_pid != os.getpid()
+            and _pid_is_alive(owner_pid)
+        ):
             continue
         now = time.time()
         rec["status"] = "failed"
