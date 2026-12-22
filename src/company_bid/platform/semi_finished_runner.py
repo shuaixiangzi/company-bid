@@ -55,6 +55,12 @@ _SDK_BOUNDED_STOP_ERRORS = {
     "input_context_limit": "SEMI_FINISHED_SDK_CONTEXT_LIMIT",
 }
 _WORK_ID_RE = re.compile(r"[0-9a-f]{24}\Z")
+VALID_WRITE_SCOPES = ("business_only", "business_plus_tech_l1")
+
+
+def _resolve_write_scope(config: dict | None) -> str:
+    value = (config or {}).get("write_scope")
+    return value if value in VALID_WRITE_SCOPES else "business_only"
 
 
 class _PublishLimitSettled(ProviderFailure):
@@ -117,8 +123,9 @@ def runner_fingerprint() -> str:
         "pdf_embedded.py", "tender_embedded_intake.py", "uploads.py", "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py")]
     paths.extend(root / name for name in (
         "server.py", "draft.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
-        "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "runner/run_sdk.py",
-        "runner/verify-wire.mjs", "runner/budget-v3.mjs", "runner/settled-usage.mjs", "runner/settle-platform.mjs"))
+        "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "business-tech-l1-semi-finished.zh.md",
+        "runner/run_sdk.py", "runner/verify-wire.mjs", "runner/budget-v3.mjs", "runner/settled-usage.mjs",
+        "runner/settle-platform.mjs"))
     paths.extend(source.parent / name for name in ("rendering.py", "intake.py", "evidence.py", "tender_xlsx.py",
                                                    "material_deepseek_ocr.py", "material_ocr_quality.py", "embeddings.py",
                                                    "archive_personnel.py"))
@@ -238,7 +245,11 @@ def _verify_sdk_configuration(ctx):
 
 
 def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline, *,
-                credential=None, ocr_reserved=Decimal(0), prompt_path: Path | None = None):
+                credential=None, ocr_reserved=Decimal(0), prompt_path: Path | None = None,
+                write_scope: str | None = None):
+    effective_scope = _resolve_write_scope(ctx.execution_config) if write_scope is None else (
+        write_scope if write_scope in VALID_WRITE_SCOPES else "business_only"
+    )
     cost_ceiling = min(SDK_MAX_ESTIMATED_USD, budget.max_estimated_usd - ocr_reserved)
     if budget.max_model_calls < 1 or cost_ceiling <= 0:
         raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
@@ -256,18 +267,21 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     session_id = "platform-" + uuid4().hex
     sdk_output = work / "sdk"
     session = sdk_output / "sessions" / session_id
-    selected_prompt = prompt_path if prompt_path is not None else (harness / "business-semi-finished.zh.md")
+    selected_prompt = prompt_path if prompt_path is not None else (
+        harness / ("business-tech-l1-semi-finished.zh.md" if effective_scope == "business_plus_tech_l1"
+                   else "business-semi-finished.zh.md"))
     command = [sys.executable, "-B", "-m", __name__, "sdk", str(harness / "runner/run_sdk.py"),
                "--engine", str(sdk_output), "--node", sdk["node"], "--cli", sdk["cli"], "--key-env", _KEY_ENV,
                "--mcp-command", sys.executable, "--mcp-arg=-B", f"--mcp-arg={harness / 'server.py'}",
                "--mcp-arg=--manifest", f"--mcp-arg={manifest['path']}",
                "--mcp-arg=--output", f"--mcp-arg={output}", "--mcp-arg=--mode", "--mcp-arg=semi-finished",
+               "--mcp-arg=--write-scope", f"--mcp-arg={effective_scope}",
                "--session-id", session_id, "--effort", "low", "--platform-budget", meter["path"],
                "--prompt", str(selected_prompt)]
     # The shared model slot prevents a separate platform model job from
     # bypassing configured concurrency while this bounded SDK turn runs.
     quota = getattr(ctx.executor.store, "quota", None)
-    sdk_env = {**env, _KEY_ENV: credential}
+    sdk_env = {**env, _KEY_ENV: credential, "DSH_BID_WRITE_SCOPE": effective_scope}
     store_root = getattr(getattr(ctx.executor, "store", None), "root", None)
     if store_root is not None:
         sdk_env["COMPANY_BID_M2_ROOT"] = str(Path(store_root).resolve())
@@ -551,7 +565,11 @@ def _copy_sqlite_readonly(source: Path, dest: Path) -> None:
 
 
 def _try_host_publish(ctx, harness: Path, manifest_path: str, output: Path, title: str,
-                      env: dict, work: Path, guard, deadline: float, *, allow_degraded: bool) -> dict | None:
+                      env: dict, work: Path, guard, deadline: float, *, allow_degraded: bool,
+                      write_scope: str | None = None) -> dict | None:
+    effective_scope = _resolve_write_scope(ctx.execution_config) if write_scope is None else (
+        write_scope if write_scope in VALID_WRITE_SCOPES else "business_only"
+    )
     result_file = output / "host-publish-result.private.json"
     if result_file.exists():
         result_file.unlink()
@@ -559,7 +577,7 @@ def _try_host_publish(ctx, harness: Path, manifest_path: str, output: Path, titl
         sys.executable, "-B", "-m", __name__, "republish",
         str(harness), manifest_path, str(output), "1" if allow_degraded else "0",
     ]
-    sub_env = {**env, "COMPANY_BID_OFFLINE_PROJECT_TITLE": title}
+    sub_env = {**env, "COMPANY_BID_OFFLINE_PROJECT_TITLE": title, "DSH_BID_WRITE_SCOPE": effective_scope}
     with work_slot("render", ctx=ctx):
         code = run_process(
             command, cwd=work, env=sub_env,
@@ -599,6 +617,7 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
     parent_run_id = str(republish_cfg.get("parent_run_id") or "")
     parent_work_id = str(republish_cfg.get("parent_work_id") or "")
     allow_degraded = bool(republish_cfg.get("allow_degraded", True))
+    write_scope = _resolve_write_scope(ctx.execution_config)
     if not _WORK_ID_RE.fullmatch(parent_work_id):
         raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
     parent_work = store.root / "dsh" / parent_work_id
@@ -693,6 +712,7 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
     stats = {
         "backend": backend, "version": version, "guardrail_status": guardrail_status,
         "bid_delivery": delivery, "published_via": "zero_cost_republish",
+        "write_scope": write_scope,
         "republished_from_run_id": parent_run_id,
         "ocr_calls": 0, "ocr_reserved_upper_usd": "0", "ocr_page_fee_estimate_cny": "0",
         "claim_review_calls": 0,
@@ -721,6 +741,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
     parent_run_id = str(revise_cfg.get("parent_run_id") or "")
     parent_work_id = str(revise_cfg.get("parent_work_id") or "")
     allow_degraded = bool(revise_cfg.get("allow_degraded", True))
+    write_scope = _resolve_write_scope(ctx.execution_config)
     snapshot = revise_cfg.get("confirmation_snapshot")
     if not _WORK_ID_RE.fullmatch(parent_work_id) or not isinstance(snapshot, dict):
         raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
@@ -839,6 +860,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
     stats = {
         "backend": backend, "version": version, "guardrail_status": guardrail_status,
         "bid_delivery": delivery, "published_via": published_via,
+        "write_scope": write_scope,
         "republished_from_run_id": parent_run_id,
         "confirmation_applied": {**revise_meta, "mode": "ai_revise"},
         "ocr_calls": 0, "ocr_reserved_upper_usd": "0", "ocr_page_fee_estimate_cny": "0",
@@ -859,6 +881,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
 def run_semi_finished(ctx, data) -> dict:
     started = time.monotonic()
     config = ctx.execution_config
+    write_scope = _resolve_write_scope(config)
     backend = config.get("platform_model_backend", "offline")
     if backend not in {"offline", "deepseek"}:
         raise ProviderFailure("SEMI_FINISHED_BACKEND_INVALID")
@@ -1024,6 +1047,7 @@ def run_semi_finished(ctx, data) -> dict:
             )
             command = [sys.executable, "-B", "-m", __name__, "offline", str(harness), manifest["path"], str(output)]
             env["COMPANY_BID_OFFLINE_PROJECT_TITLE"] = title
+            env["DSH_BID_WRITE_SCOPE"] = write_scope
             with work_slot("render", ctx=ctx):
                 code = run_process(command, cwd=work, env=env, stdout_path=work / "offline-stdout.private.log",
                                    stderr_path=work / "offline-stderr.private.log", guard=guard, deadline=deadline, gated=True)
@@ -1062,7 +1086,7 @@ def run_semi_finished(ctx, data) -> dict:
     )
     ocr_fee_cny = PAGE_PRICE_CNY * ocr["ocr_calls"]
     stats = {"backend": backend, "version": version, "guardrail_status": guardrail_status, "bid_delivery": delivery,
-             "published_via": published_via,
+             "published_via": published_via, "write_scope": write_scope,
              **ocr, "ocr_reserved_upper_usd": str(ocr_reserved),
              "ocr_page_fee_estimate_cny": str(ocr_fee_cny), "claim_review_calls": 0,
              "unread_supplement_count": len(_json(Path(manifest["path"]))["unread_supplements"]),
@@ -1080,6 +1104,7 @@ def run_semi_finished(ctx, data) -> dict:
 def _offline_draft(harness, manifest, output, title):
     # The subprocess has its own environment because the standalone MCP uses
     # environment-bound state and several Workers can draft concurrently.
+    write_scope = os.environ.get("DSH_BID_WRITE_SCOPE", "business_only")
     sys.path.insert(0, harness)
     os.environ.update(DSH_BID_MANIFEST=manifest, DSH_BID_OUTPUT=output, DSH_BID_PUBLISH_MODE="semi_finished")
     import draft
@@ -1172,13 +1197,43 @@ def _offline_draft(harness, manifest, output, title):
                 xlsx_issue_notes.append(f"原表无缓存值公式（共 {len(uncached)} 处）：" + "、".join(uncached[:8]))
     if len(official) > 1:
         write("bid", "forms", 5, official)
-    write("bid", "technical", 6, [heading("技术方案"), para("【待办-P1：技术正文待编】")])
+    technical_blocks = [heading("技术方案")]
+    if write_scope == "business_plus_tech_l1":
+        technical_blocks.extend([
+            {**heading("1. 项目理解与重难点编制提纲"), "level": 2, "anchor": "tech_l1_overview"},
+            para("招标原件摘要：" + sources.main_row["title"]),
+            *[para(("项目补充文件：" if row.get("role") == "project_supplement" else "采购随附文件：") + row["title"])
+              for key, row in sources.pdf_rows.items() if key != sources.main_row["source_id"]],
+            para("【待办-P1：技术负责人结合本标工况补写重难点分析与应对方案】"),
+            {**heading("2. 技术条款点对点应答表（技术偏离表）"), "level": 2, "anchor": "tech_l1_spec_response"},
+            {"type": "table", "rows": [
+                ["序号", "招标技术条款/参数要求", "招标原文位置", "响应情况", "偏离说明与待补事项"],
+                ["1", "【待办-P1：摘录并核对招标技术条款/参数要求】", "【待办-P1：填写招标原件对应条款位置与页码】",
+                 "【待办-P1：技术负责人核定响应指标与偏离结论】", "【待办-P1：技术负责人核定响应指标与偏离结论】"],
+            ]},
+            {**heading("3. 实施组织、进度计划与质量 QHSE 方案提纲"), "level": 2, "anchor": "tech_l1_plan_qhse"},
+            para("【待办-P1：技术负责人补写实施方案、质量控制与应急预案细则】"),
+            para("【待办-P2：插入项目组织架构图与进度横道图】"),
+            {**heading("4. 拟投入主要设备与检测仪器表"), "level": 2, "anchor": "tech_l1_equipment"},
+            {"type": "table", "rows": [
+                ["序号", "设备/仪器名称", "规格型号", "数量", "来源（自有/租赁）", "检定/证明核验"],
+                ["1", "【待办-P2：按公司设备台账核填拟投入机具】", "", "", "", "【待办-P2：核附设备检定/购置证明】"],
+            ]},
+        ])
+    else:
+        technical_blocks.append(para("【待办-P1：技术正文待编】"))
+    write("bid", "technical", 6, technical_blocks)
     if sources.authorizations:
         write("bid", "decisions", 7, [heading("本次经办决定"),
                                       *[para(row["statement"]) for row in sources.authorizations]])
+    p1_items = ["核定大小写报价、税费、分项合计及本项目的拟派人员。", *xlsx_issue_notes]
+    if write_scope == "business_plus_tech_l1":
+        p1_items.append(
+            "技术标 L1 接手事项：核定技术条款点对点应答表/偏离表结论，补写各技术子节实施细则，并核填拟投入设备表及进度图示。"
+        )
     issues = [
         ("P0 否决条款及资格证明", ["逐项核对原件的实质性条款，按项目范围核验有效证照和资格证明。"]),
-        ("P1 报价与项目决定", ["核定大小写报价、税费、分项合计及本项目的拟派人员。", *xlsx_issue_notes]),
+        ("P1 报价与项目决定", p1_items),
         ("P2 补件与签章", ["补齐签字、盖章、授权及公司档案以外的项目证明材料。"]),
         ("P3 条款及版式澄清", ["核对采购原件和随附表式的格式、提交时点及需要采购人澄清的商务条件。"]),
     ]

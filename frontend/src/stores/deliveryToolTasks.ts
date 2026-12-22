@@ -6,6 +6,7 @@ import type {
   DeliveryToolOutput,
   DeliveryToolRecordSummary,
   DeliveryToolType,
+  DeliveryHandoffPreview,
   DualCompareResponse,
   WpsDeliverResponse,
 } from '@/api/types';
@@ -23,14 +24,24 @@ export interface DeliveryRunningTaskItem {
   elapsedText: string;
 }
 
+export interface DeliveryToolFinishedEvent {
+  toolType: 'wps_deliver' | 'compress';
+  status: 'completed' | 'warning' | 'failed';
+  recordId: string | null;
+  title: string;
+  error: string;
+  at: number;
+}
+
 // Module-level singleton state: survives route changes and view unmounts.
-const activeTab = ref<DeliveryToolActiveTab>('dual');
+const activeTab = ref<DeliveryToolActiveTab>('wps_slim');
 
 const dualWord = ref<File | null>(null);
 const dualPdf = ref<File | null>(null);
 const wpsFile = ref<File | null>(null);
 const slimFile = ref<File | null>(null);
 const slimPreset = ref<SlimPreset>('balanced');
+const linkedHandoff = ref<DeliveryHandoffPreview | null>(null);
 
 const dualLoading = ref(false);
 const dualStartedAtMs = ref<number | null>(null);
@@ -40,6 +51,8 @@ const dualResult = ref<DualCompareResponse | null>(null);
 const wpsLoading = ref(false);
 const wpsStartedAtMs = ref<number | null>(null);
 const wpsActiveTitle = ref('');
+const wpsLastTitle = ref('');
+const wpsLastError = ref('');
 const wpsResult = ref<WpsDeliverResponse | null>(null);
 
 const wpsDetailOpen = ref(false);
@@ -54,7 +67,10 @@ const wpsDetailIsLegacy = ref(false);
 const slimLoading = ref(false);
 const slimStartedAtMs = ref<number | null>(null);
 const slimActiveTitle = ref('');
+const slimLastTitle = ref('');
+const slimLastError = ref('');
 const slimResult = ref<CompressBidResponse | null>(null);
+const lastFinishedEvent = ref<DeliveryToolFinishedEvent | null>(null);
 
 const historyRecords = ref<DeliveryToolRecordSummary[]>([]);
 const historyLoading = ref(false);
@@ -231,22 +247,12 @@ const slimElapsedText = computed(() => {
 const runningTasks = computed<DeliveryRunningTaskItem[]>(() => {
   void clockTick.value;
   const items: DeliveryRunningTaskItem[] = [];
-  if (dualLoading.value) {
-    items.push({
-      key: 'local-dual',
-      tool_type: 'dual_compare',
-      toolLabel: toolTypeLabel('dual_compare'),
-      title: dualActiveTitle.value.trim() || dualWord.value?.name || dualPdf.value?.name || '双稿比对处理中',
-      tab: 'dual',
-      elapsedText: dualElapsedText.value,
-    });
-  }
   if (wpsLoading.value) {
     items.push({
       key: 'local-wps',
       tool_type: 'wps_deliver',
       toolLabel: toolTypeLabel('wps_deliver'),
-      title: wpsActiveTitle.value.trim() || wpsFile.value?.name || 'WPS 刷目录处理中',
+      title: wpsActiveTitle.value.trim() || wpsFile.value?.name || linkedHandoff.value?.bid_file.filename || 'WPS 刷目录处理中',
       tab: 'wps_slim',
       elapsedText: wpsElapsedText.value,
     });
@@ -256,13 +262,14 @@ const runningTasks = computed<DeliveryRunningTaskItem[]>(() => {
       key: 'local-slim',
       tool_type: 'compress',
       toolLabel: toolTypeLabel('compress'),
-      title: slimActiveTitle.value.trim() || slimFile.value?.name || '体积瘦身处理中',
+      title: slimActiveTitle.value.trim() || slimFile.value?.name || linkedHandoff.value?.bid_file.filename || '体积瘦身处理中',
       tab: 'wps_slim',
       elapsedText: slimElapsedText.value,
     });
   }
   for (const task of serverActiveTasks.value) {
     if (!task || task.status !== 'running') continue;
+    if (task.tool_type !== 'wps_deliver' && task.tool_type !== 'compress') continue;
     if (isToolLocallyRunning(task.tool_type)) continue;
     const label = toolTypeLabel(task.tool_type);
     items.push({
@@ -279,9 +286,14 @@ const runningTasks = computed<DeliveryRunningTaskItem[]>(() => {
 
 const runningCount = computed(() => runningTasks.value.length);
 
+const visibleHistoryRecords = computed(() =>
+  historyRecords.value.filter((rec) => rec.tool_type !== 'dual_compare'),
+);
+
 const filteredHistory = computed(() => {
   const q = historySearch.value.trim().toLowerCase();
   return historyRecords.value.filter((rec) => {
+    if (rec.tool_type === 'dual_compare') return false;
     if (historyTypeFilter.value !== 'all' && rec.tool_type !== historyTypeFilter.value) return false;
     if (!q) return true;
     return rec.title.toLowerCase().includes(q) || toolTypeLabel(rec.tool_type).includes(q);
@@ -327,9 +339,15 @@ function setWpsFile(file: File): void {
   }
   wpsReqSeq += 1;
   wpsResult.value = null;
+  wpsLastTitle.value = '';
   wpsStartedAtMs.value = null;
   wpsActiveTitle.value = '';
   wpsFile.value = file;
+}
+
+function clearWpsFile(): void {
+  if (wpsLoading.value || isWpsServerRunning.value) return;
+  wpsFile.value = null;
 }
 
 function setSlimFile(file: File): void {
@@ -339,9 +357,35 @@ function setSlimFile(file: File): void {
   }
   slimReqSeq += 1;
   slimResult.value = null;
+  slimLastTitle.value = '';
   slimStartedAtMs.value = null;
   slimActiveTitle.value = '';
   slimFile.value = file;
+}
+
+function clearSlimFile(): void {
+  if (slimLoading.value || isSlimServerRunning.value) return;
+  slimFile.value = null;
+}
+
+function dismissWpsResult(): void {
+  wpsResult.value = null;
+  wpsLastTitle.value = '';
+  wpsLastError.value = '';
+}
+
+function dismissSlimResult(): void {
+  slimResult.value = null;
+  slimLastTitle.value = '';
+  slimLastError.value = '';
+}
+
+function setLinkedHandoff(preview: DeliveryHandoffPreview | null): void {
+  linkedHandoff.value = preview;
+}
+
+function clearLinkedHandoff(): void {
+  linkedHandoff.value = null;
 }
 
 async function startDualCompare(): Promise<void> {
@@ -391,33 +435,69 @@ async function startWpsDeliver(): Promise<void> {
     return;
   }
   const file = wpsFile.value;
-  if (!file) {
+  const handoff = file ? null : linkedHandoff.value;
+  if (!file && !handoff) {
     toast.error('请先选择待刷域的 Word (.docx) 文件');
     return;
   }
   const reqSeq = ++wpsReqSeq;
   const epoch = resetEpoch;
+  const taskTitle = file?.name || handoff?.bid_file.filename || '';
   wpsResult.value = null;
+  wpsLastError.value = '';
+  wpsLastTitle.value = taskTitle;
   wpsLoading.value = true;
   wpsStartedAtMs.value = Date.now();
-  wpsActiveTitle.value = file.name;
+  wpsActiveTitle.value = taskTitle;
   ensureTimers();
   try {
-    const res = await api.runWpsDeliver(file);
+    let res: WpsDeliverResponse;
+    if (file) {
+      res = await api.runWpsDeliver(file);
+    } else if (handoff) {
+      res = await api.runWpsDeliver(null, {
+        fromProjectId: handoff.project_id,
+        fromRunId: handoff.run_id,
+      });
+    } else {
+      return;
+    }
     if (epoch !== resetEpoch || reqSeq !== wpsReqSeq) return;
     wpsResult.value = res;
+    wpsFile.value = null;
+    let evStatus: 'completed' | 'warning' | 'failed' = 'completed';
     if (res.status === 'refreshed' && !wpsResultHasErrors(res)) {
       toast.info('WPS 目录已刷新并导出目录更新版 PDF，请人工复核域与页码');
     } else if (wpsResultHasErrors(res)) {
+      evStatus = 'warning';
       toast.error(`WPS 域核验发现 ${res.field_errors?.length ?? 0} 处域错，请下载文件后按页号人工修正`);
     } else {
-      toast.error(res.error_reason || 'WPS 刷域节点不可用');
+      evStatus = 'failed';
+      wpsLastError.value = res.error_reason || 'WPS 刷域节点不可用';
+      toast.error(wpsLastError.value);
     }
+    lastFinishedEvent.value = {
+      toolType: 'wps_deliver',
+      status: evStatus,
+      recordId: res.record_id || null,
+      title: taskTitle,
+      error: wpsLastError.value,
+      at: Date.now(),
+    };
     void loadHistory();
   } catch (err) {
     if (epoch !== resetEpoch || reqSeq !== wpsReqSeq) return;
     wpsResult.value = null;
-    toast.error(err instanceof ApiError ? err.message : 'WPS 刷域导出失败');
+    wpsLastError.value = err instanceof ApiError ? err.message : 'WPS 刷域导出失败';
+    lastFinishedEvent.value = {
+      toolType: 'wps_deliver',
+      status: 'failed',
+      recordId: null,
+      title: taskTitle,
+      error: wpsLastError.value,
+      at: Date.now(),
+    };
+    toast.error(wpsLastError.value);
   } finally {
     if (epoch === resetEpoch && reqSeq === wpsReqSeq) {
       wpsLoading.value = false;
@@ -435,7 +515,8 @@ async function startBidCompress(): Promise<void> {
     return;
   }
   const file = slimFile.value;
-  if (!file) {
+  const handoff = file ? null : linkedHandoff.value;
+  if (!file && !handoff) {
     toast.error('请先选择需瘦身的 Word 或 PDF 标书');
     return;
   }
@@ -447,25 +528,57 @@ async function startBidCompress(): Promise<void> {
         : { maxEdge: 1800, jpegQuality: 82 };
   const reqSeq = ++slimReqSeq;
   const epoch = resetEpoch;
+  const taskTitle = file?.name || handoff?.bid_file.filename || '';
   slimResult.value = null;
+  slimLastError.value = '';
+  slimLastTitle.value = taskTitle;
   slimLoading.value = true;
   slimStartedAtMs.value = Date.now();
-  slimActiveTitle.value = file.name;
+  slimActiveTitle.value = taskTitle;
   ensureTimers();
   try {
-    const res = await api.runBidCompress(file, opts);
+    let res: CompressBidResponse;
+    if (file) {
+      res = await api.runBidCompress(file, opts);
+    } else if (handoff) {
+      res = await api.runBidCompress(null, {
+        ...opts,
+        fromProjectId: handoff.project_id,
+        fromRunId: handoff.run_id,
+      });
+    } else {
+      return;
+    }
     if (epoch !== resetEpoch || reqSeq !== slimReqSeq) return;
     slimResult.value = res;
+    slimFile.value = null;
     if (res.saved_bytes <= 0 || res.saved_pct <= 0) {
       toast.info('已尝试重压，当前文件暂无可压缩空间（体积未降）');
     } else {
       toast.success(`瘦身完成，体积减少 ${res.saved_pct}%，请人工复核后使用`);
     }
+    lastFinishedEvent.value = {
+      toolType: 'compress',
+      status: 'completed',
+      recordId: res.record_id || null,
+      title: taskTitle,
+      error: '',
+      at: Date.now(),
+    };
     void loadHistory();
   } catch (err) {
     if (epoch !== resetEpoch || reqSeq !== slimReqSeq) return;
     slimResult.value = null;
-    toast.error(err instanceof ApiError ? err.message : '文件瘦身失败');
+    slimLastError.value = err instanceof ApiError ? err.message : '文件瘦身失败';
+    lastFinishedEvent.value = {
+      toolType: 'compress',
+      status: 'failed',
+      recordId: null,
+      title: taskTitle,
+      error: slimLastError.value,
+      at: Date.now(),
+    };
+    toast.error(slimLastError.value);
   } finally {
     if (epoch === resetEpoch && reqSeq === slimReqSeq) {
       slimLoading.value = false;
@@ -547,7 +660,8 @@ function openWpsCurrentDetail(): void {
     : undefined;
   wpsDetailOpen.value = true;
   wpsDetailLoading.value = false;
-  wpsDetailTitle.value = wpsFile.value?.name || matchedRecord?.title || '当前处理文件';
+  wpsDetailTitle.value =
+    wpsLastTitle.value || wpsFile.value?.name || linkedHandoff.value?.bid_file.filename || matchedRecord?.title || '当前处理文件';
   wpsDetailCreatedAt.value = matchedRecord?.created_at || '';
   wpsDetailRecordId.value = res.record_id || '';
   wpsDetailResult.value = res;
@@ -614,12 +728,14 @@ async function deleteDeliveryToolRecord(recordId: string): Promise<void> {
   }
   if (wpsResult.value?.record_id === recordId) {
     wpsResult.value = null;
+    wpsLastTitle.value = '';
   }
   if (wpsDetailRecordId.value === recordId) {
     closeWpsDetail();
   }
   if (slimResult.value?.record_id === recordId) {
     slimResult.value = null;
+    slimLastTitle.value = '';
   }
   toast.success('已删除处理记录');
   await loadHistory();
@@ -686,6 +802,16 @@ async function syncActiveDeliveryTasks(): Promise<void> {
       notifiedTerminalIds.add(item.task_id);
       if (isToolLocallyRunning(item.tool_type)) continue;
       notifyServerTaskFinished(item);
+      if (item.tool_type === 'wps_deliver' || item.tool_type === 'compress') {
+        lastFinishedEvent.value = {
+          toolType: item.tool_type,
+          status: item.status === 'failed' ? 'failed' : item.status === 'warning' ? 'warning' : 'completed',
+          recordId: item.record_id || null,
+          title: (item.title || '').trim() || toolTypeLabel(item.tool_type),
+          error: (item.error || '').trim(),
+          at: Date.now(),
+        };
+      }
       shouldReloadHistory = true;
     }
     for (const trackedId of Array.from(trackedServerRunningIds)) {
@@ -715,11 +841,12 @@ function resetDeliveryToolTasks(): void {
   pendingResync = false;
   inFlight = false;
   stopTimers();
-  activeTab.value = 'dual';
+  activeTab.value = 'wps_slim';
   dualWord.value = null;
   dualPdf.value = null;
   wpsFile.value = null;
   slimFile.value = null;
+  linkedHandoff.value = null;
   slimPreset.value = 'balanced';
   dualReqSeq += 1;
   wpsReqSeq += 1;
@@ -733,11 +860,16 @@ function resetDeliveryToolTasks(): void {
   wpsLoading.value = false;
   wpsStartedAtMs.value = null;
   wpsActiveTitle.value = '';
+  wpsLastTitle.value = '';
+  wpsLastError.value = '';
   wpsResult.value = null;
   slimLoading.value = false;
   slimStartedAtMs.value = null;
   slimActiveTitle.value = '';
+  slimLastTitle.value = '';
+  slimLastError.value = '';
   slimResult.value = null;
+  lastFinishedEvent.value = null;
   historyRecords.value = [];
   historyLoading.value = false;
   historyError.value = '';
@@ -761,6 +893,7 @@ export function useDeliveryToolTasks() {
     wpsFile,
     slimFile,
     slimPreset,
+    linkedHandoff,
     dualLoading,
     dualStartedAtMs,
     dualActiveTitle,
@@ -768,6 +901,8 @@ export function useDeliveryToolTasks() {
     wpsLoading,
     wpsStartedAtMs,
     wpsActiveTitle,
+    wpsLastTitle,
+    wpsLastError,
     wpsResult,
     wpsDetailOpen,
     wpsDetailLoading,
@@ -780,7 +915,10 @@ export function useDeliveryToolTasks() {
     slimLoading,
     slimStartedAtMs,
     slimActiveTitle,
+    slimLastTitle,
+    slimLastError,
     slimResult,
+    lastFinishedEvent,
     historyRecords,
     historyLoading,
     historyError,
@@ -798,12 +936,19 @@ export function useDeliveryToolTasks() {
     isWpsServerRunning,
     isDualServerRunning,
     isSlimServerRunning,
+    visibleHistoryRecords,
     filteredHistory,
     toolTypeLabel,
     setDualWord,
     setDualPdf,
     setWpsFile,
+    clearWpsFile,
     setSlimFile,
+    clearSlimFile,
+    dismissWpsResult,
+    dismissSlimResult,
+    setLinkedHandoff,
+    clearLinkedHandoff,
     startDualCompare,
     startWpsDeliver,
     startBidCompress,

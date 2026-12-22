@@ -67,7 +67,7 @@ def _make_transport(calls: list[bytes], text: str = "营业执照\n企业名称�
 
 def test_deepseek_vision_budget_ledger_exact_cost_and_hard_block(tmp_path: Path, monkeypatch):
     store = LocalStore(tmp_path / "store")
-    monkeypatch.setenv("COMPANY_BID_ASSISTANT_MAX_USD", "0.015")
+    monkeypatch.setenv("COMPANY_BID_ASSISTANT_MAX_USD", "0.035")
     calls: list[bytes] = []
     transport = _make_transport(calls)
 
@@ -76,13 +76,15 @@ def test_deepseek_vision_budget_ledger_exact_cost_and_hard_block(tmp_path: Path,
     r1 = bpa.ocr_image_bytes_deepseek_vision(img1, store=store, transport=transport, label="a.png")
     assert r1["status"] == "ok"
     assert r1["cached"] is False
+    assert r1["attempts"] == 1
+    assert r1["automatic_retries"] == 0
     r2 = bpa.ocr_image_bytes_deepseek_vision(img2, store=store, transport=transport, label="b.png")
     assert r2["status"] == "ok"
     assert r2["cached"] is False
     assert len(calls) == 2
 
     expected_cost = model_cost(_USAGE)
-    assert expected_cost is not None and expected_cost <= Decimal("0.007")
+    assert expected_cost is not None and expected_cost <= bpa.DEEPSEEK_VISION_RESERVATION_USD
     db = sqlite3.connect(store.resolve("assistant-calls") / "ledger.sqlite3")
     try:
         rows = db.execute("SELECT state, charged_upper, operation FROM calls ORDER BY rowid").fetchall()
@@ -234,3 +236,53 @@ def test_prune_ocr_cache_evicts_oldest_by_files_and_bytes(tmp_path: Path):
     assert not files2[2].exists()
     assert all(path.is_file() for path in files2[3:])
     assert all(sha256(path.read_bytes()).hexdigest() == sha256(b'"' + b"a" * 98 + b'"').hexdigest() for path in files2[3:])
+
+
+def test_deepseek_vision_retries_transient_errors_up_to_two_and_respects_budget(tmp_path: Path, monkeypatch):
+    # 1. Timeout -> HTTP 502 -> 200 OK on 3rd attempt (2 automatic retries)
+    store1 = LocalStore(tmp_path / "vision_retry_ok")
+    monkeypatch.setenv("COMPANY_BID_ASSISTANT_MAX_USD", "1.0")
+    attempts_1: list[int] = []
+
+    def _flaky_transport(_endpoint: str, _api_key: str, _payload: bytes, _timeout: float):
+        attempts_1.append(1)
+        if len(attempts_1) == 1:
+            raise TimeoutError("read timed out")
+        if len(attempts_1) == 2:
+            return 502, b"bad gateway"
+        return 200, _vision_response("营业执照\n企业名称：重试成功有限公司")
+
+    res1 = bpa.ocr_image_bytes_deepseek_vision(_make_png(21), store=store1, transport=_flaky_transport, label="retry.png")
+    assert res1["status"] == "ok"
+    assert res1["attempts"] == 3
+    assert res1["automatic_retries"] == 2
+    assert len(attempts_1) == 3
+    assert "重试成功有限公司" in res1["text"]
+
+    # 2. HTTP 401 non-retryable stops immediately after 1 attempt
+    store2 = LocalStore(tmp_path / "vision_401")
+    attempts_2: list[int] = []
+
+    def _auth_fail(*_args):
+        attempts_2.append(1)
+        return 401, b"unauthorized"
+
+    res2 = bpa.ocr_image_bytes_deepseek_vision(_make_png(22), store=store2, transport=_auth_fail, label="auth.png")
+    assert res2["status"] == "failed"
+    assert res2["error_code"] == "DEEPSEEK_VISION_HTTP_401"
+    assert res2["attempts"] == 1
+    assert res2["automatic_retries"] == 0
+    assert len(attempts_2) == 1
+
+    # 3. Exhausted budget stops before retry #1 (only 1 reservation fits in 0.02 USD)
+    store3 = LocalStore(tmp_path / "vision_retry_budget")
+    monkeypatch.setenv("COMPANY_BID_ASSISTANT_MAX_USD", "0.02")
+    attempts_3: list[int] = []
+
+    def _always_502(*_args):
+        attempts_3.append(1)
+        return 502, b"bad gateway"
+
+    res3 = bpa.ocr_image_bytes_deepseek_vision(_make_png(23), store=store3, transport=_always_502, label="bstop.png")
+    assert res3["status"] == "budget_exceeded"
+    assert len(attempts_3) == 1

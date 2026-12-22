@@ -22,8 +22,11 @@ const router = createRouter({
     { path: '/tender-unpack', name: 'tender-unpack', component: TenderUnpackView, meta: { title: '招标文件速拆' } },
     { path: '/tender-unpack/:unpackId', name: 'tender-unpack-detail', component: TenderUnpackView, meta: { title: '招标文件速拆' } },
     { path: '/audit', name: 'audit-center', component: StandaloneAuditCenterView, meta: { title: '成品标书审核中心' } },
+    { path: '/audit/tasks/:progressId', name: 'audit-task', component: StandaloneAuditCenterView, meta: { title: '成品标书审核进度' } },
     { path: '/audit/:caseId', name: 'audit-case', component: StandaloneAuditCenterView, meta: { title: '成品标书审核中心' } },
-    { path: '/tools', name: 'delivery-tools', component: DeliveryToolsView, meta: { title: '交标工具箱' } },
+    { path: '/tools', name: 'delivery-tools', component: DeliveryToolsView, meta: { title: 'WPS 更新目录导 PDF & 体积瘦身' } },
+    { path: '/tools/running/:taskKey', name: 'delivery-tool-running', component: DeliveryToolsView, meta: { title: '交标工具处理进度' } },
+    { path: '/tools/:recordId', name: 'delivery-tool-detail', component: DeliveryToolsView, meta: { title: '交标工具处理详情' } },
     { path: '/projects', name: 'projects', component: ProjectsView, meta: { title: '项目工作台' } },
     {
       path: '/projects/:projectId',

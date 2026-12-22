@@ -27,7 +27,7 @@ const pillars: PillarItem[] = [
   {
     code: '03',
     title: '脱敏深审 · 衔接编标',
-    desc: '报价、身份证号与银行账号自动脱敏后再按需发起 DeepSeek 5 维语义复核；同时保留公司档案共用与编标初稿工作台，按账号独立隔离。',
+    desc: '投标报价自动本地脱敏后再发起 DeepSeek 语义复核；同时保留公司档案共用与编标初稿工作台，按账号独立隔离。',
   },
 ];
 
@@ -205,7 +205,7 @@ onBeforeUnmount(() => {
 
           <footer class="showcase-foot reveal r5">
             <Icon name="shield" :size="13" />
-            <span>原件与审标历史保存在本单位受控存储区，扫描图支持内网 OCR，AI 深度复核前报价与敏感字段自动脱敏</span>
+            <span>原件与审标历史保存在本单位受控存储区，AI 深度复核前投标报价自动脱敏保护</span>
           </footer>
         </section>
 

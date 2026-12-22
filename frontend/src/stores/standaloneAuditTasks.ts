@@ -320,12 +320,14 @@ async function startCreateAudit(
   payload: StandaloneAuditCaseCreatePayload,
 ): Promise<StandaloneAuditAsyncAccepted> {
   const progressId = generateIdempotencyKey('aud');
+  const bidFilename = payload.bidFile?.name || payload.handoffFilename || '已关联标书文件';
+  const bidSize = payload.bidFile?.size ?? payload.handoffSizeBytes ?? 0;
   const localTask = makeLocalUploadTask({
     progressId,
     mode: 'create',
-    title: payload.title?.trim() || titleFromFilename(payload.bidFile.name),
-    bidFilename: payload.bidFile.name,
-    bidSize: payload.bidFile.size,
+    title: payload.title?.trim() || titleFromFilename(bidFilename),
+    bidFilename,
+    bidSize,
     caseId: null,
   });
   localUploading.set(progressId, localTask);
@@ -356,7 +358,7 @@ async function startCreateAudit(
         : item,
     );
     void syncActiveTasks();
-    return accepted;
+    return { ...accepted, progress_id: trackedId };
   } catch (err) {
     removeLocalPlaceholder(progressId);
     toast.error('标书审核提交失败', err instanceof ApiError ? err.message : '请检查文件格式后重试');
@@ -406,7 +408,7 @@ async function startRevisionAudit(
         : item,
     );
     void syncActiveTasks();
-    return accepted;
+    return { ...accepted, progress_id: trackedId };
   } catch (err) {
     removeLocalPlaceholder(progressId);
     toast.error('上传修订版失败', err instanceof ApiError ? err.message : '请稍后重试');

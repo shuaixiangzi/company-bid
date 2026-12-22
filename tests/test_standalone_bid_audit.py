@@ -209,9 +209,9 @@ def test_extract_tender_audit_criteria_and_zero_library_proof_audit(tmp_path: Pa
     assert p1["amount_status"] == "pass"
     assert p1["proof_bundle_status"] == "pass"
     assert set(p1["proof_types"]) >= {"contract", "award_notice", "acceptance", "invoice"}
-    # Sensitive bank account was redacted in excerpts
+    # Non-pricing proof details (e.g. bank account) stay intact; only current bid pricing is redacted
     joined_excerpts = " ".join(p1["redacted_excerpts"])
-    assert "6222021234567890123" not in joined_excerpts
+    assert "6222021234567890123" in joined_excerpts
 
     p2 = perf_items["某办公楼装饰装修工程"]
     assert p2["verdict"] == "likely_unqualified"
@@ -1591,17 +1591,9 @@ def test_qualifications_audit_report_substance_and_credit_alias(scoped_calls):
 
 
 def test_stable_pseudonyms_on_body_and_markdown_scans(scoped_calls):
-    from company_bid.platform.intranet_paddle_ocr import SensitivePseudonymizer, redact_sensitive_text_for_llm
-
     llm, replies, payloads, options = scoped_calls
-    redactor = SensitivePseudonymizer()
     account, phone, id_card = "6212345678901234567", "13800001234", "11010119900101001X"
-    scan, counts = redact_sensitive_text_for_llm(
-        f"| 账号 | {account} | {phone} | {id_card} |", redactor=redactor, redact_itemized_pricing=False,
-    )
-    assert counts["bank_accounts"] == 1
-    assert redactor.tag_id_card(id_card.lower()) == "[已脱敏-身份证#01]"
-    assert redactor.tag_id_card("11010119900101002X") == "[已脱敏-身份证#02]"
+    scan = f"| 账号 | {account} | {phone} | {id_card} |"
     doc = Document()
     doc.add_paragraph("本项目投标文件的基本信息表。" * 15)
     doc.add_paragraph(f"投标总价：123456.78元，联系电话 {phone}，身份证 {id_card}")
@@ -1615,15 +1607,17 @@ def test_stable_pseudonyms_on_body_and_markdown_scans(scoped_calls):
          "title": "无图推断", "location": "技术方案", "detail": "应忽略"},
     ]}
     findings, meta = llm.audit_body_semantics_llm(
-        _extract_document_view(doc), "docx", {}, pdf_page_map=page_map, redactor=redactor,
+        _extract_document_view(doc), "docx", {}, pdf_page_map=page_map,
         company_proof_pages=[{"bucket": "qualification", "redacted_text": scan, "raw_text": account}],
         pricing_meta={"totals_found": [{"yuan": 123456.78}]}, **options,
     )
     body = payloads["body_semantics"]
     wire = json.dumps(body, ensure_ascii=False)
-    assert all(s not in wire for s in (account, phone, id_card, "123456.78"))
-    for tag in ("[已脱敏-身份证#01]", "[已脱敏-银行账号#01]", "[已脱敏-手机号#01]"):
-        assert tag in scan and tag in str(body["final_bid_body"]) and tag in str(body["company_proof_pages"])
+    # Current bid pricing must remain strictly redacted, while non-pricing entity/ID fields pass through intact.
+    assert "123456.78" not in wire
+    assert "[已脱敏-报价金额]" in wire
+    for kept in (account, phone, id_card):
+        assert kept in str(body["final_bid_body"]) and kept in str(body["company_proof_pages"])
     assert body["pdf_page_map"] == page_map and meta["physical_sections_sent"] == 1
     assert len(findings) == 1 and findings[0]["title"].startswith("【填报与表证核验】")
 
@@ -1739,7 +1733,7 @@ def test_adjacent_native_text_is_independent_redacted_evidence(scoped_calls):
     paired, = payloads["body_semantics"]["company_proof_pages"]
     assert paired["docx_placement"] == "in_front_of_text"
     assert "经营状况声明" in paired["text"] and "[段落3] 经营状况声明" in paired["native_after"]
-    assert "13800001111" not in paired["native_after"] and "手机号#01" in paired["native_after"]
+    assert "13800001111" in paired["native_after"]
     assert "999987" not in paired["native_after"] and meta["scans_with_adjacent_text"] == 1
     assert "native_after" not in scans[0]
 
@@ -1812,8 +1806,7 @@ def test_tender_page_quotes_are_local_redacted_and_only_verifiable_sources_count
     fs, meta = llm.audit_body_semantics_llm(_extract_document_view(doc), "docx", criteria, **options)
     sources = payloads["body_semantics"]["tender_reference"]["main_sources"]
     assert list(sources) == ["招标第2页", "招标第9页"]
-    assert "12345678901234567890" not in str(sources) and "无关内部记录" not in str(sources)
-    assert "银行账号#" in str(sources)
+    assert "12345678901234567890" in str(sources) and "无关内部记录" not in str(sources)
     assert [x["severity"] for x in fs] == ["info", "info", "warning", "warning", "info", "warning", "blocker"]
     assert fs[0]["tender_citations"] == [q1, q2] and not fs[0]["tender_reference_unverified"]
     assert "替用户选择" not in fs[2]["suggestion"]
@@ -3002,3 +2995,120 @@ def test_list_standalone_audit_cases_harvest_status_without_file_io():
     assert by_case["case_empty"]["harvested_material_count"] == 0
     assert by_case["case_empty"]["harvestable_total_count"] == 0
     assert by_case["case_empty"]["harvested_via_same_source"] is False
+
+
+def test_scoped_deepseek_automatic_retry_up_to_two_and_no_retry_on_fatal(tmp_path: Path, monkeypatch):
+    from urllib.error import HTTPError
+    from company_bid.platform import standalone_llm_auditor as llm
+
+    class _SimpleOut(llm.BaseModel):
+        ok: bool
+
+    usage = {
+        "prompt_tokens": 500,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 500,
+        "completion_tokens": 80,
+    }
+    good_resp = json.dumps(
+        {
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+            "usage": usage,
+        }
+    ).encode("utf-8")
+    bad_json_resp = json.dumps(
+        {
+            "choices": [{"finish_reason": "stop", "message": {"content": "{not-json"}}],
+            "usage": usage,
+        }
+    ).encode("utf-8")
+
+    # 1. Transient network error -> malformed JSON -> success on 3rd attempt (2 automatic retries)
+    store1 = LocalStore(tmp_path / "retry_ok")
+    attempts_1: list[int] = []
+
+    def _flaky_then_ok(*_args):
+        attempts_1.append(1)
+        if len(attempts_1) == 1:
+            raise OSError("transient reset")
+        if len(attempts_1) == 2:
+            return bad_json_resp
+        return good_resp
+
+    parsed, meta = llm._call_scoped_deepseek(
+        store=store1,
+        db=None,
+        operation="body_semantics",
+        payload={"hello": "world"},
+        instructions="return ok",
+        schema=_SimpleOut,
+        http_caller=_flaky_then_ok,
+    )
+    assert parsed.ok is True
+    assert len(attempts_1) == 3
+    assert meta["attempts"] == 3
+    assert meta["automatic_retries"] == 2
+    assert meta["max_automatic_retries"] == 2
+    assert meta["cost_cny"] > 0
+
+    # 2. Persistent 503 fails after 3 attempts (initial + 2 retries)
+    store2 = LocalStore(tmp_path / "retry_503")
+    attempts_2: list[int] = []
+
+    def _always_503(endpoint, *_args):
+        attempts_2.append(1)
+        raise HTTPError(endpoint, 503, "Service Unavailable", {}, BytesIO(b"busy"))
+
+    with pytest.raises(llm.ScopedAuditLLMError) as exc_503:
+        llm._call_scoped_deepseek(
+            store=store2,
+            db=None,
+            operation="body_semantics",
+            payload={"hello": "world"},
+            instructions="return ok",
+            schema=_SimpleOut,
+            http_caller=_always_503,
+        )
+    assert len(attempts_2) == 3
+    assert exc_503.value.code == "transport_failed"
+    assert exc_503.value.call_meta["attempts"] == 3
+    assert exc_503.value.call_meta["automatic_retries"] == 2
+
+    # 3. Fatal 401 auth error must NOT retry
+    store3 = LocalStore(tmp_path / "no_retry_401")
+    attempts_3: list[int] = []
+
+    def _always_401(endpoint, *_args):
+        attempts_3.append(1)
+        raise HTTPError(endpoint, 401, "Unauthorized", {}, BytesIO(b"bad key"))
+
+    with pytest.raises(llm.ScopedAuditLLMError) as exc_401:
+        llm._call_scoped_deepseek(
+            store=store3,
+            db=None,
+            operation="body_semantics",
+            payload={"hello": "world"},
+            instructions="return ok",
+            schema=_SimpleOut,
+            http_caller=_always_401,
+        )
+    assert len(attempts_3) == 1
+    assert exc_401.value.call_meta["attempts"] == 1
+    assert exc_401.value.call_meta["automatic_retries"] == 0
+
+    # 4. Budget exceeded blocks before any HTTP call and must NOT retry
+    store4 = LocalStore(tmp_path / "no_retry_budget")
+    monkeypatch.setenv("COMPANY_BID_ASSISTANT_MAX_USD", "0.000001")
+    attempts_4: list[int] = []
+    with pytest.raises(llm.ScopedAuditLLMError) as exc_budget:
+        llm._call_scoped_deepseek(
+            store=store4,
+            db=None,
+            operation="body_semantics",
+            payload={"hello": "world"},
+            instructions="return ok",
+            schema=_SimpleOut,
+            http_caller=lambda *_a: (attempts_4.append(1), good_resp)[1],
+        )
+    assert exc_budget.value.code == "assistant_budget_exceeded"
+    assert attempts_4 == []

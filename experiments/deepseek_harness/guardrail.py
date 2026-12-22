@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 import hashlib
 import json
+import os
 import re
 import unicodedata
 
@@ -19,6 +20,8 @@ SOFT_HIGH_RISK_RULES = frozenset({
     "prescribed_response_order",
     "prescribed_response_number_mismatch",
     "archive_credential_falsely_reported_missing",
+    "tech_l1_missing_spec_response_table",
+    "tech_l1_unverified_full_compliance",
 })
 SOFT_WARNING_RULES = frozenset({
     "missing_evaluation_index_table",
@@ -37,7 +40,18 @@ SOFT_WARNING_RULES = frozenset({
     "checklist_bloated",
     "empty_checklist",
     "continuation_chapter_h1",
+    "tech_l1_empty_placeholder",
 })
+
+VALID_WRITE_SCOPES = ("business_only", "business_plus_tech_l1")
+
+
+def resolve_write_scope(raw: str | None = None) -> str:
+    """Normalize the semi-finished write scope; unknown or empty values fall back safely."""
+    if raw is None:
+        raw = os.environ.get("DSH_BID_WRITE_SCOPE", "business_only")
+    value = raw.strip() if isinstance(raw, str) else ""
+    return value if value in VALID_WRITE_SCOPES else "business_only"
 
 
 def rule_tier(rule: str | None) -> str:
@@ -3494,13 +3508,258 @@ def _check_missed_archive_credentials(docs: dict, loaded_knowledge, findings: li
                 })
 
 
-def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
+_TECH_CHAPTER_KEY_RE = re.compile(r"tech|technical", re.IGNORECASE)
+_TECH_CHAPTER_TITLE_RE = re.compile(r"技术方案|技术部分|技术文件|服务方案|施工组织设计|实施方案|技术标")
+_TECH_TENDER_SPEC_RE = re.compile(r"技术规范|技术规格|技术要求|技术参数|技术偏离|服务内容与技术要求|采购需求|★|▲")
+_TECH_RESPONSE_TITLE_RE = re.compile(
+    r"技术.{0,8}(?:偏离|应答|响应)|规范.{0,6}(?:偏离|应答|响应)"
+    r"|参数.{0,6}(?:偏离|应答|响应)|点对点|偏离表"
+)
+_PURE_COMMERCIAL_DEV_RE = re.compile(r"商务.{0,8}(?:偏离|应答|响应)")
+_TECH_CONTEXT_HINT_RE = re.compile(r"技术|规范|规格|参数|点对点")
+_TECH_PLACEHOLDER_RE = re.compile(r"技术正文待编|技术正文暂缓|正文暂缓|正文待补|暂缓|占位|待编|另行编制")
+_TECH_FULL_COMPLIANCE_EXACT_RE = re.compile(r"^(?:无偏离|完全满足|全部满足|完全响应|全部响应|正偏离|均满足|完全符合)$")
+_TECH_FULL_COMPLIANCE_PHRASES = ("无偏离", "完全满足", "全部满足", "完全响应", "全部响应", "正偏离", "均满足", "完全符合")
+_TECH_COMPLIANCE_NEGATION_RE = re.compile(r"不|未|非|否|无法|不能|难以|负偏离|存在偏离|有偏离|部分满足|部分响应|部分偏离")
+_TECH_DEVIATION_AUTH_RE = re.compile(r"技术偏离|无偏离|技术指标已确认")
+
+
+def _heading_level(block: dict) -> int:
+    try:
+        return max(int(block.get("level", 1)), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _tech_chapter_entries(docs: dict):
+    entries = []
+    for key, blocks in docs.get("bid", []):
+        matched_title = ""
+        for block in blocks:
+            if block.get("type") in {"heading", "title"} and _heading_level(block) <= 2:
+                text = _norm(block.get("text"))
+                if _TECH_CHAPTER_TITLE_RE.search(text):
+                    matched_title = text
+                    break
+        if _TECH_CHAPTER_KEY_RE.search(str(key)) or matched_title:
+            entries.append((key, blocks, matched_title or str(key)))
+    return entries
+
+
+def _chapter_is_empty_tech_placeholder(blocks: list[dict]) -> bool:
+    has_subheading = False
+    has_table = False
+    texts = []
+    for block in blocks:
+        btype = block.get("type")
+        if btype in {"heading", "title"}:
+            if _heading_level(block) >= 2:
+                has_subheading = True
+            texts.append(str(block.get("text") or ""))
+        elif btype in {"table", "source_table", "issued_form"}:
+            has_table = True
+        elif btype == "toc":
+            continue
+        else:
+            for field in ("text", "caption"):
+                value = block.get(field)
+                if isinstance(value, str):
+                    texts.append(value)
+    if has_subheading or has_table:
+        return False
+    plain = "\n".join(texts)
+    compact = _compact(plain)
+    return len(compact) <= 120 or (
+        bool(_TECH_PLACEHOLDER_RE.search(_norm(plain))) and len(compact) <= 240
+    )
+
+
+def _tech_table_context_texts(chapter_key: str, blocks: list[dict], index: int, block: dict,
+                              loaded_knowledge) -> list[str]:
+    texts = [str(chapter_key or "")]
+    first_heading = next((item for item in blocks if item.get("type") in {"heading", "title"}), None)
+    if first_heading:
+        texts.append(str(first_heading.get("text") or ""))
+    previous_heading = next(
+        (blocks[pos] for pos in range(index - 1, -1, -1)
+         if blocks[pos].get("type") in {"heading", "title"}),
+        None,
+    )
+    if previous_heading:
+        texts.append(str(previous_heading.get("text") or ""))
+    for field in ("caption", "title", "header", "headers"):
+        value = block.get(field)
+        if isinstance(value, (list, tuple)):
+            texts.append(" ".join(str(item) for item in value))
+        elif value:
+            texts.append(str(value))
+    rows = None
+    if block.get("type") == "table":
+        rows = block.get("rows") or []
+    elif block.get("type") == "source_table":
+        if loaded_knowledge is not None:
+            try:
+                rows = _read_source_table(loaded_knowledge, block)["rows"]
+            except Exception:
+                rows = None
+        if not rows:
+            rows = block.get("rows") or []
+    if block.get("type") in {"source_table", "issued_form"} and loaded_knowledge is not None:
+        sid = block.get("source_id")
+        if sid:
+            meta = loaded_knowledge.docx_rows.get(sid) or loaded_knowledge.pdf_rows.get(sid)
+            if isinstance(meta, dict) and meta.get("title"):
+                texts.append(str(meta["title"]))
+    if rows and isinstance(rows[0], (list, tuple)):
+        texts.append(" ".join(str(cell) for cell in rows[0]))
+    return [_compact(text) for text in texts if text]
+
+
+def _tech_response_tables(docs: dict, loaded_knowledge):
+    tables = []
+    for key, blocks in docs.get("bid", []):
+        for index, block in enumerate(blocks):
+            if block.get("type") not in {"table", "source_table", "issued_form"}:
+                continue
+            contexts = _tech_table_context_texts(key, blocks, index, block, loaded_knowledge)
+            joined = " ".join(contexts)
+            if not any(_TECH_RESPONSE_TITLE_RE.search(context) for context in contexts):
+                continue
+            if _PURE_COMMERCIAL_DEV_RE.search(joined) and not _TECH_CONTEXT_HINT_RE.search(joined):
+                continue
+            tables.append((key, block, index + 1))
+    return tables
+
+
+def _is_unverified_full_compliance_cell(value: str) -> bool:
+    if not value:
+        return False
+    normalized = _norm(str(value))
+    if "【待办-P" in value or "【待办-P" in normalized:
+        return False
+    stripped = re.sub(r"[\s。；;，,、.！!？?：:（）()【】\[\]“”\"']+", "", normalized)
+    if not stripped:
+        return False
+    if _TECH_FULL_COMPLIANCE_EXACT_RE.fullmatch(stripped):
+        return True
+    if not any(phrase in stripped for phrase in _TECH_FULL_COMPLIANCE_PHRASES):
+        return False
+    return not bool(_TECH_COMPLIANCE_NEGATION_RE.search(stripped))
+
+
+def _check_tech_l1_deliverables(docs, loaded_knowledge, tender_compact, auth_compact, findings):
+    """Check L1 technical deliverables only when business_plus_tech_l1 scope is active."""
+    tech_chapters = _tech_chapter_entries(docs)
+    if not tech_chapters:
+        first_key = docs["bid"][0][0] if docs.get("bid") else "tech"
+        findings.append({
+            "doc": "bid", "key": first_key, "location": "document",
+            "rule": "tech_l1_empty_placeholder", "matched": "未找到技术方案章节",
+            "issue": "未在《投标文件》中定位到技术方案、技术部分、服务方案、施工组织设计等章节。",
+            "action": (
+                "请按技术标 L1 要求在招标目录指定位置建立技术章节，展开 2～3 级技术评分子节并设置稳定 anchor，"
+                "补齐技术条款点对点应答/偏离表、分节编制提纲与图表占位。"
+            ),
+        })
+    else:
+        for key, blocks, matched_title in tech_chapters:
+            if not _chapter_is_empty_tech_placeholder(blocks):
+                continue
+            location = "document"
+            for block_index, block in enumerate(blocks, 1):
+                if block.get("type") in {"heading", "title", "p", "table", "source_table", "issued_form"}:
+                    location = f"block:{block_index}"
+                    break
+            findings.append({
+                "doc": "bid", "key": key, "location": location,
+                "rule": "tech_l1_empty_placeholder", "matched": matched_title[:80],
+                "issue": "技术标 L1 章节仍为空壳占位，或缺少 2～3 级技术子节与表格，未形成评分对齐骨架与可核定成果。",
+                "action": (
+                    "请按技术标 L1 要求补齐 2～3 级技术评分对齐子节及稳定 anchor、技术条款点对点应答/偏离表、"
+                    "分节编制提纲与图表占位；待技术负责人核定处保留【待办-P1：...】标签。"
+                ),
+            })
+
+    response_tables = _tech_response_tables(docs, loaded_knowledge)
+    spec_match = _TECH_TENDER_SPEC_RE.search(_compact(tender_compact))
+    if spec_match and not response_tables:
+        first_key = tech_chapters[0][0] if tech_chapters else (docs["bid"][0][0] if docs.get("bid") else "tech")
+        findings.append({
+            "doc": "bid", "key": first_key, "location": "tender:tech_spec",
+            "rule": "tech_l1_missing_spec_response_table", "matched": spec_match.group(0),
+            "issue": "招标原件含技术规范、技术要求、技术参数、★/▲等条款，但《投标文件》未见技术条款点对点应答表/技术偏离表。",
+            "action": (
+                "请按技术标 L1 要求建立技术条款点对点应答表/技术偏离表：有原表时用 source_table/issued_form 还原，"
+                "无原表时建规范可编辑表格；响应指标统一留【待办-P1：技术负责人核定响应指标与偏离结论】。"
+            ),
+        })
+
+    if not response_tables:
+        return
+    if _TECH_DEVIATION_AUTH_RE.search(_compact(auth_compact)):
+        return
+    for key, block, block_no in response_tables:
+        samples = []
+        if block.get("type") == "table":
+            rows = block.get("rows") or []
+            for row_index, row in enumerate(rows[1:], 2):
+                if not isinstance(row, (list, tuple)):
+                    continue
+                for col_index, cell in enumerate(row, 1):
+                    text = "" if cell is None else str(cell)
+                    if not _is_unverified_full_compliance_cell(text):
+                        continue
+                    samples.append((f"block:{block_no}:row:{row_index}:col:{col_index}", text.strip()))
+                    if len(samples) >= 3:
+                        break
+                if len(samples) >= 3:
+                    break
+        elif block.get("type") == "source_table":
+            for fill in block.get("fills") or []:
+                if not (isinstance(fill, (list, tuple)) and len(fill) == 3):
+                    continue
+                row, col, value = fill
+                text = "" if value is None else str(value)
+                if not _is_unverified_full_compliance_cell(text):
+                    continue
+                row_label = int(row) + 1 if isinstance(row, int) else row
+                col_label = int(col) + 1 if isinstance(col, int) else col
+                samples.append((f"block:{block_no}:fill:{row_label}:{col_label}", text.strip()))
+                if len(samples) >= 3:
+                    break
+            if len(samples) < 3:
+                for append_index, append_row in enumerate(block.get("append_rows") or [], 1):
+                    if not isinstance(append_row, (list, tuple)):
+                        continue
+                    for col_index, value in enumerate(append_row, 1):
+                        text = "" if value is None else str(value)
+                        if not _is_unverified_full_compliance_cell(text):
+                            continue
+                        samples.append((f"block:{block_no}:append:{append_index}:col:{col_index}", text.strip()))
+                        if len(samples) >= 3:
+                            break
+                    if len(samples) >= 3:
+                        break
+        for location, matched in samples:
+            findings.append({
+                "doc": "bid", "key": key, "location": location,
+                "rule": "tech_l1_unverified_full_compliance", "matched": matched[:80],
+                "issue": "技术应答/偏离表数据行直接断言无偏离、完全满足或全部响应，但未见本项目明确的技术偏离核定授权。",
+                "action": (
+                    "在取得项目明确授权或技术负责人逐条核定前，请将响应情况与偏离结论改为"
+                    "【待办-P1：技术负责人核定响应指标与偏离结论】，并保留招标原文条款与出处说明。"
+                ),
+            })
+
+
+def verify_semi_finished(manifest_path, docs: dict, root, title: str, *, write_scope: str | None = None) -> dict:
     """Run deterministic zero-cost guardrail checks on semi-finished business docs."""
     if __package__:
         from . import knowledge
     else:
         import knowledge
 
+    active_scope = resolve_write_scope(write_scope)
     findings: list[dict] = []
     loaded_knowledge = None
     tender_compact = ""
@@ -3545,6 +3804,8 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
     _check_xlsx_commercial_coverage(docs, loaded_knowledge, findings)
     _check_evaluation_index(docs, loaded_knowledge, findings)
     _check_commitment_clauses(docs, loaded_knowledge, findings)
+    if active_scope == "business_plus_tech_l1":
+        _check_tech_l1_deliverables(docs, loaded_knowledge, tender_compact, auth_compact, findings)
 
     # Deduplicate identical (doc, key, location, rule) findings
     deduped = []
@@ -3561,6 +3822,7 @@ def verify_semi_finished(manifest_path, docs: dict, root, title: str) -> dict:
         "passed": not deduped,
         "version": GUARDRAIL_VERSION,
         "mode": "semi_finished",
+        "write_scope": active_scope,
         "todo_marker_counts": todo_counts,
         "tier_counts": tiers["counts"],
         "degradable": tiers["degradable"],

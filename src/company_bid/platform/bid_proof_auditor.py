@@ -16,8 +16,9 @@ may be empty or incomplete:
    - Qualification & license expiry dates vs bid deadline
    - Credit query screenshot freshness & site coverage
    - Key personnel certificate & social security consistency
-5. Produces redacted summaries ready for optional DeepSeek semantic review (never
-   fabricating facts and never auto-certifying formal qualification).
+5. Produces bid-proof summaries ready for optional DeepSeek semantic review (never
+   fabricating facts and never auto-certifying formal qualification; sensitive-data redaction
+   for standalone final bid audits covers bid pricing only).
 """
 
 from __future__ import annotations
@@ -82,20 +83,32 @@ from .dashscope_ocr import (
     dashscope_ocr_status,
 )
 from .intranet_paddle_ocr import (
-    SensitivePseudonymizer,
     analyze_intranet_page_quality,
     check_intranet_ocr_health,
     intranet_ocr_url,
-    redact_sensitive_text_for_llm,
 )
 from .semi_finished_runner import _credential as _resolve_deepseek_credential
 
 logger = logging.getLogger(__name__)
 
+
+def _env_positive_int(name: str, default: int, *, minimum: int = 1, maximum: int = 5000) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, val))
+
+
 PROOF_AUDIT_SCHEMA_VERSION = "standalone_proof_audit.v1"
 TENDER_CRITERIA_SCHEMA_VERSION = "standalone_tender_criteria.v1"
-DEFAULT_MAX_OCR_IMAGES = 280
-DEFAULT_MAX_TENDER_OCR_PAGES = 40
+DEFAULT_MAX_OCR_IMAGES = _env_positive_int("COMPANY_BID_AUDIT_MAX_OCR_IMAGES", 500, minimum=1, maximum=2000)
+DEFAULT_MAX_TENDER_OCR_PAGES = _env_positive_int("COMPANY_BID_AUDIT_MAX_TENDER_OCR_PAGES", 80, minimum=1, maximum=400)
+STANDALONE_AUDIT_MAX_AUTOMATIC_RETRIES = 2
+DEEPSEEK_VISION_RESERVATION_USD = Decimal("0.015")
 _MAX_IMAGE_LONG_EDGE = 2400
 _MIN_PROOF_IMAGE_SIDE = 180
 _MIN_PROOF_IMAGE_BYTES = 1024
@@ -182,6 +195,7 @@ _CREDIT_SITES = (
     ("国家企业信用信息公示系统", ("国家企业信用信息公示系统", "gsxt.gov")),
     ("中国政府采购网", ("中国政府采购网", "ccgp.gov", "政府采购严重违法失信")),
     ("中国裁判文书网", ("中国裁判文书网", "裁判文书网", "wenshu.court")),
+    ("全国建筑市场监管公共服务平台", ("全国建筑市场监管公共服务平台", "建筑市场监管公共服务平台", "jzsc.mohurd.gov.cn", "四库一平台")),
 )
 
 _STANDARD_VAT_RATES = (1, 3, 5, 6, 9, 13)
@@ -1301,6 +1315,10 @@ class _VisionStoreHolder:
         self.store = store
 
 
+def _is_retryable_http_status(status_code: int) -> bool:
+    return status_code in {408, 429} or 500 <= status_code <= 599
+
+
 def ocr_image_bytes_deepseek_vision(
     raw_image_bytes: bytes,
     *,
@@ -1309,13 +1327,17 @@ def ocr_image_bytes_deepseek_vision(
     transport: Callable[[str, str, bytes, float], tuple[int, bytes]] | None = None,
     label: str = "proof.png",
     bucket_hint: str = "",
+    max_retries: int = STANDALONE_AUDIT_MAX_AUTOMATIC_RETRIES,
 ) -> dict[str, Any]:
     """Native multimodal vision reader using `deepseek-flash` (`thinking=disabled`, `detail=high`) with SHA-256 disk cache.
 
     Never invoked automatically as a fallback from `intranet_paddle`; only called when explicitly configured
-    (`COMPANY_BID_ARCHIVE_OCR_ENGINE=deepseek` or `deepseek_vision`). Zero automatic retries (`max_attempts=1`).
+    (`COMPANY_BID_AUDIT_VISION_ENGINE=deepseek` or `deepseek_vision`). Retries transient transport,
+    408/429/5xx HTTP, and malformed-response errors up to `max_retries` times (default 2).
     """
     import base64
+
+    eff_retries = max(0, min(int(max_retries), 2))
 
     try:
         key = _resolve_deepseek_credential()
@@ -1333,6 +1355,8 @@ def ocr_image_bytes_deepseek_vision(
             "estimated_cny": 0.0,
             "image_sha256": sha256(raw_image_bytes).hexdigest(),
             "error_code": "DEEPSEEK_VISION_KEY_MISSING",
+            "attempts": 0,
+            "automatic_retries": 0,
         }
 
     norm = _normalize_image_to_png(raw_image_bytes)
@@ -1348,6 +1372,8 @@ def ocr_image_bytes_deepseek_vision(
             "estimated_cny": 0.0,
             "image_sha256": sha256(raw_image_bytes).hexdigest(),
             "error_code": "IMAGE_DECODE_FAILED",
+            "attempts": 0,
+            "automatic_retries": 0,
         }
     png_bytes, orig_w, orig_h = norm
     image_sha = sha256(png_bytes).hexdigest()
@@ -1403,6 +1429,8 @@ def ocr_image_bytes_deepseek_vision(
                             "width": orig_w,
                             "height": orig_h,
                             "error_code": None,
+                            "attempts": 0,
+                            "automatic_retries": 0,
                         }
             except Exception:
                 pass
@@ -1437,166 +1465,218 @@ def ocr_image_bytes_deepseek_vision(
     }
     payload_bytes = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
     caller = transport or _dashscope_default_transport
-    upper = Decimal("0.007")
+    upper = DEEPSEEK_VISION_RESERVATION_USD
     holder = _VisionStoreHolder(store) if store is not None else None
-    call_id: str | None = None
-    evidence: dict[str, Any] = {}
-    state = "transport_unknown"
-    amount: Decimal | None = None
-    if holder is not None:
-        call_id = uuid4().hex
-        evidence = {
-            "model": model,
-            "operation": "standalone_audit_vision",
-            "image_sha256": image_sha,
-            "label": label[:80],
-            "automatic_retries": 0,
-        }
-        try:
-            admit(holder, call_id, "standalone_audit_vision", upper, evidence)
-        except ArchiveAssistantError as exc:
-            return {
-                "status": "budget_exceeded",
-                "text": "",
-                "items": [],
-                "avg_score": None,
-                "quality_reasons": [],
-                "math_issues": [],
-                "cached": False,
-                "estimated_cny": 0.0,
-                "image_sha256": image_sha,
-                "error_code": exc.code,
-            }
-    try:
-        try:
-            status_code, resp_bytes = caller(DEEPSEEK_DIRECT_ENDPOINT, key or "test-key", payload_bytes, timeout)
-        except Exception as exc:
-            if holder is not None:
-                state = "transport_failed"
-            logger.warning("Standalone audit DeepSeek vision failed (%s): %s", type(exc).__name__, str(exc)[:160])
-            return {
-                "status": "unreachable",
-                "text": "",
-                "items": [],
-                "avg_score": None,
-                "quality_reasons": [],
-                "math_issues": [],
-                "cached": False,
-                "estimated_cny": 0.0,
-                "image_sha256": image_sha,
-                "error_code": "DEEPSEEK_VISION_UNREACHABLE",
-            }
+    base_call_id = uuid4().hex
+    total_est_cny = 0.0
+    last_failure: dict[str, Any] = {
+        "status": "failed",
+        "text": "",
+        "items": [],
+        "avg_score": None,
+        "quality_reasons": [],
+        "math_issues": [],
+        "cached": False,
+        "estimated_cny": 0.0,
+        "image_sha256": image_sha,
+        "error_code": "DEEPSEEK_VISION_FAILED",
+        "attempts": 0,
+        "automatic_retries": 0,
+    }
 
-        if status_code != 200:
-            if holder is not None:
-                state = "http_error"
-                evidence["http_status"] = status_code
-            return {
-                "status": "failed",
-                "text": "",
-                "items": [],
-                "avg_score": None,
-                "quality_reasons": [],
-                "math_issues": [],
-                "cached": False,
-                "estimated_cny": 0.0,
+    for attempt in range(eff_retries + 1):
+        call_id: str | None = None
+        evidence: dict[str, Any] = {}
+        state = "transport_unknown"
+        amount: Decimal | None = None
+        if holder is not None:
+            call_id = base_call_id if attempt == 0 else f"{base_call_id}_r{attempt}"
+            evidence = {
+                "model": model,
+                "operation": "standalone_audit_vision",
                 "image_sha256": image_sha,
-                "error_code": f"DEEPSEEK_VISION_HTTP_{status_code}",
+                "label": label[:80],
+                "attempt": attempt + 1,
+                "max_automatic_retries": eff_retries,
+                "automatic_retries": attempt,
             }
-
-        try:
-            resp_obj = json.loads(resp_bytes.decode("utf-8"))
-            choices = resp_obj.get("choices") or []
-            msg = (choices[0].get("message") or {}) if choices else {}
-            content = msg.get("content")
-            if isinstance(content, list):
-                raw_text = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
-            else:
-                raw_text = str(content or "")
-            if key:
-                raw_text = redact_secret(raw_text, key)
-            clean_text, had_loop = _sanitize_ocr_repetitions(_clean_dashscope_ocr_output(raw_text))
-            raw_usage = resp_obj.get("usage")
-            usage = raw_usage if isinstance(raw_usage, dict) else {}
-            cny_info = deepseek_cost_cny(usage, model=model)
-            est_cny = float(cny_info["actual_cost_cny"]) if cny_info is not None else DEEPSEEK_VISION_ESTIMATED_CNY_PER_PAGE
-            if holder is not None and isinstance(raw_usage, dict):
-                evidence["usage"] = raw_usage
-                if cny_info is not None:
-                    evidence["actual_cost_cny"] = str(cny_info["actual_cost_cny"])
-                actual = model_cost(raw_usage)
-                if actual is not None and actual <= upper:
-                    amount = actual
-            state = "completed"
-        except Exception:
-            return {
-                "status": "failed",
-                "text": "",
-                "items": [],
-                "avg_score": None,
-                "quality_reasons": [],
-                "math_issues": [],
-                "cached": False,
-                "estimated_cny": 0.0,
-                "image_sha256": image_sha,
-                "error_code": "DEEPSEEK_VISION_RESPONSE_INVALID",
-            }
-
-        has_red_seal = _parse_vision_red_seal_flag(clean_text)
-        quality = analyze_intranet_page_quality(
-            document_id=image_sha[:12],
-            filename=label,
-            page_no=1,
-            text=clean_text,
-            items=[],
-            has_red_seal=has_red_seal,
-            page_tier="core",
-        )
-        q_reasons = list(quality.get("reasons") or [])
-        if had_loop:
-            q_reasons.append("检测到多模态转录复读循环已自动截断，请目视复核原图")
-        result = {
-            "status": "ok",
-            "text": clean_text,
-            "items": [],
-            "avg_score": None,
-            "quality_reasons": q_reasons,
-            "math_issues": quality.get("math_issues") or [],
-            "has_red_seal": has_red_seal,
-            "cached": False,
-            "estimated_cny": round(est_cny, 6),
-            "model": model,
-            "image_sha256": image_sha,
-            "width": orig_w,
-            "height": orig_h,
-            "error_code": None,
-        }
-        if cache_path is not None and not (had_loop and len(clean_text) < 180):
             try:
-                atomic_json(
-                    cache_path,
-                    {
-                        "image_sha256": image_sha,
-                        "cache_key": cache_key,
-                        "prompt_version": _DEEPSEEK_VISION_PROMPT_VERSION,
-                        "bucket_hint": bucket_hint,
-                        "model": model,
-                        "text": clean_text,
-                        "has_red_seal": has_red_seal,
-                        "credit_zoom": want_credit_zoom,
-                        "quality_reasons": result["quality_reasons"],
-                        "math_issues": result["math_issues"],
-                    },
+                admit(holder, call_id, "standalone_audit_vision", upper, evidence)
+            except ArchiveAssistantError as exc:
+                return {
+                    "status": "budget_exceeded",
+                    "text": "",
+                    "items": [],
+                    "avg_score": None,
+                    "quality_reasons": [],
+                    "math_issues": [],
+                    "cached": False,
+                    "estimated_cny": round(total_est_cny, 6),
+                    "image_sha256": image_sha,
+                    "error_code": exc.code,
+                    "attempts": attempt,
+                    "automatic_retries": attempt,
+                }
+
+        retryable = False
+        try:
+            try:
+                status_code, resp_bytes = caller(DEEPSEEK_DIRECT_ENDPOINT, key or "test-key", payload_bytes, timeout)
+            except Exception as exc:
+                if holder is not None:
+                    state = "transport_failed"
+                logger.warning(
+                    "Standalone audit DeepSeek vision attempt %d/%d failed (%s): %s",
+                    attempt + 1,
+                    eff_retries + 1,
+                    type(exc).__name__,
+                    str(exc)[:160],
                 )
-            except Exception:
-                pass
-        return result
-    finally:
-        if holder is not None and call_id is not None:
+                last_failure = {
+                    "status": "unreachable",
+                    "text": "",
+                    "items": [],
+                    "avg_score": None,
+                    "quality_reasons": [],
+                    "math_issues": [],
+                    "cached": False,
+                    "estimated_cny": round(total_est_cny, 6),
+                    "image_sha256": image_sha,
+                    "error_code": "DEEPSEEK_VISION_UNREACHABLE",
+                    "attempts": attempt + 1,
+                    "automatic_retries": attempt,
+                }
+                retryable = True
+                continue
+
+            if status_code != 200:
+                if holder is not None:
+                    state = "http_error"
+                    evidence["http_status"] = status_code
+                last_failure = {
+                    "status": "failed",
+                    "text": "",
+                    "items": [],
+                    "avg_score": None,
+                    "quality_reasons": [],
+                    "math_issues": [],
+                    "cached": False,
+                    "estimated_cny": round(total_est_cny, 6),
+                    "image_sha256": image_sha,
+                    "error_code": f"DEEPSEEK_VISION_HTTP_{status_code}",
+                    "attempts": attempt + 1,
+                    "automatic_retries": attempt,
+                }
+                retryable = _is_retryable_http_status(status_code)
+                if retryable:
+                    continue
+                return last_failure
+
             try:
-                finish(holder, call_id, state, amount, evidence)
+                resp_obj = json.loads(resp_bytes.decode("utf-8"))
+                choices = resp_obj.get("choices") or []
+                msg = (choices[0].get("message") or {}) if choices else {}
+                content = msg.get("content")
+                if isinstance(content, list):
+                    raw_text = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+                else:
+                    raw_text = str(content or "")
+                if key:
+                    raw_text = redact_secret(raw_text, key)
+                clean_text, had_loop = _sanitize_ocr_repetitions(_clean_dashscope_ocr_output(raw_text))
+                raw_usage = resp_obj.get("usage")
+                usage = raw_usage if isinstance(raw_usage, dict) else {}
+                cny_info = deepseek_cost_cny(usage, model=model)
+                est_cny = float(cny_info["actual_cost_cny"]) if cny_info is not None else DEEPSEEK_VISION_ESTIMATED_CNY_PER_PAGE
+                total_est_cny += est_cny
+                if holder is not None and isinstance(raw_usage, dict):
+                    evidence["usage"] = raw_usage
+                    if cny_info is not None:
+                        evidence["actual_cost_cny"] = str(cny_info["actual_cost_cny"])
+                    actual = model_cost(raw_usage)
+                    if actual is not None and actual <= upper * Decimal("3"):
+                        amount = actual
+                state = "completed"
             except Exception:
-                logger.warning("Failed to finalize standalone audit vision ledger entry", exc_info=True)
+                state = "response_invalid"
+                last_failure = {
+                    "status": "failed",
+                    "text": "",
+                    "items": [],
+                    "avg_score": None,
+                    "quality_reasons": [],
+                    "math_issues": [],
+                    "cached": False,
+                    "estimated_cny": round(total_est_cny, 6),
+                    "image_sha256": image_sha,
+                    "error_code": "DEEPSEEK_VISION_RESPONSE_INVALID",
+                    "attempts": attempt + 1,
+                    "automatic_retries": attempt,
+                }
+                retryable = True
+                continue
+
+            has_red_seal = _parse_vision_red_seal_flag(clean_text)
+            quality = analyze_intranet_page_quality(
+                document_id=image_sha[:12],
+                filename=label,
+                page_no=1,
+                text=clean_text,
+                items=[],
+                has_red_seal=has_red_seal,
+                page_tier="core",
+            )
+            q_reasons = list(quality.get("reasons") or [])
+            if had_loop:
+                q_reasons.append("检测到多模态转录复读循环已自动截断，请目视复核原图")
+            result = {
+                "status": "ok",
+                "text": clean_text,
+                "items": [],
+                "avg_score": None,
+                "quality_reasons": q_reasons,
+                "math_issues": quality.get("math_issues") or [],
+                "has_red_seal": has_red_seal,
+                "cached": False,
+                "estimated_cny": round(total_est_cny, 6),
+                "model": model,
+                "image_sha256": image_sha,
+                "width": orig_w,
+                "height": orig_h,
+                "error_code": None,
+                "attempts": attempt + 1,
+                "automatic_retries": attempt,
+            }
+            if cache_path is not None and not (had_loop and len(clean_text) < 180):
+                try:
+                    atomic_json(
+                        cache_path,
+                        {
+                            "image_sha256": image_sha,
+                            "cache_key": cache_key,
+                            "prompt_version": _DEEPSEEK_VISION_PROMPT_VERSION,
+                            "bucket_hint": bucket_hint,
+                            "model": model,
+                            "text": clean_text,
+                            "has_red_seal": has_red_seal,
+                            "credit_zoom": want_credit_zoom,
+                            "quality_reasons": result["quality_reasons"],
+                            "math_issues": result["math_issues"],
+                        },
+                    )
+                except Exception:
+                    pass
+            return result
+        finally:
+            if holder is not None and call_id is not None:
+                try:
+                    finish(holder, call_id, state, amount, evidence)
+                except Exception:
+                    logger.warning("Failed to finalize standalone audit vision ledger entry", exc_info=True)
+            if retryable and attempt < eff_retries and transport is None:
+                time.sleep(0.5 * (2 ** attempt))
+
+    return last_failure
 
 
 def prune_ocr_cache(
@@ -1748,10 +1828,8 @@ def _lenient_extract_xlsx_xml(raw_bytes: bytes) -> tuple[str, int]:
                 ws_root = etree.fromstring(zin.read(spath), parser=parser)
             except Exception:
                 continue
-            rows_seen = 0
+            sheet_lines: list[str] = []
             for row in ws_root.xpath(".//*[local-name()='sheetData']/*[local-name()='row']"):
-                if rows_seen >= 600:
-                    break
                 vals: list[str] = []
                 for c in row.xpath("./*[local-name()='c']"):
                     ctype = (c.get("t") or "").strip()
@@ -1774,8 +1852,17 @@ def _lenient_extract_xlsx_xml(raw_bytes: bytes) -> tuple[str, int]:
                     if val_str:
                         vals.append(val_str)
                 if vals:
-                    rows_seen += 1
-                    parts.append(" | ".join(vals))
+                    sheet_lines.append(" | ".join(vals))
+            if len(sheet_lines) <= 2400:
+                parts.extend(sheet_lines)
+            else:
+                omitted = len(sheet_lines) - 1800
+                parts.extend(sheet_lines[:1400])
+                parts.append(
+                    f"...[工作表「{sname}」共 {len(sheet_lines)} 行，超长保留首 1400 行与尾 400 行，"
+                    f"已省略中间 {omitted} 行，请对照原始 Excel 核对]..."
+                )
+                parts.extend(sheet_lines[-400:])
         return "\n".join(parts), len(sheet_entries)
 
 
@@ -1803,14 +1890,26 @@ def _read_xlsx_bytes_text(raw_bytes: bytes) -> tuple[str, int]:
     for sheet in sheets:
         sname = str(sheet.get("name") or "Sheet")
         parts.append(f"[工作表：{sname}]")
-        for row in (sheet.get("rows") or [])[:600]:
+        sheet_lines: list[str] = []
+        for row in (sheet.get("rows") or []):
             vals = [
                 re.sub(r"\s+", " ", str(c.get("value") or "")).strip()
                 for c in (row.get("cells") or [])
             ]
             non_empty = [v for v in vals if v]
             if non_empty:
-                parts.append(" | ".join(non_empty))
+                sheet_lines.append(" | ".join(non_empty))
+        # Fit-first up to 2400 non-empty rows per sheet; if truly massive, preserve head+tail (totals!) with explicit sentinel
+        if len(sheet_lines) <= 2400:
+            parts.extend(sheet_lines)
+        else:
+            omitted = len(sheet_lines) - 1800
+            parts.extend(sheet_lines[:1400])
+            parts.append(
+                f"...[工作表「{sname}」共 {len(sheet_lines)} 行，超长保留首 1400 行与尾 400 行，"
+                f"已省略中间 {omitted} 行，请对照原始 Excel 核对]..."
+            )
+            parts.extend(sheet_lines[-400:])
     return "\n".join(parts), len(sheets)
 
 
@@ -2862,6 +2961,7 @@ class ProofImageCandidate:
     page_native_text: str = ""
     paragraph_index: int | None = None
     docx_placement: str | None = None
+    extra_locations: list[str] = field(default_factory=list)
 
 
 def _classify_bucket(chapter: str, nearby: str, *, top_chapter: str = "") -> str:
@@ -2875,15 +2975,21 @@ def _classify_bucket(chapter: str, nearby: str, *, top_chapter: str = "") -> str
             k in text
             for k in (
                 "劳动合同", "聘用合同", "社保证明", "社保", "社会保险", "身份证", "身份证明",
-                "安全员", "安全负责人", "资料员", "施工员", "质检员", "质量员",
-                "质量负责人", "材料员", "造价员", "作业人员", "现场人员",
+                "安全员", "安全负责人", "HSE负责人", "QHSE负责人", "安全总监", "质量总监",
+                "资料负责人", "竣工资料负责人", "施工负责人",
+                "资料员", "施工员", "质检员", "质量员", "质量负责人", "材料员", "造价员",
+                "作业人员", "现场人员", "人员资质", "主要人员", "拟投入人员",
                 "简历", "执业", "职称", "建造师", "岗位证", "上岗证", "特种作业",
             )
         ):
             return "personnel"
         if any(
             k in text
-            for k in ("信誉", "信用中国", "信用记录", "信用信息", "公示系统", "失信", "违法", "诉讼", "裁判文书", "企查查", "天眼查")
+            for k in (
+                "信誉", "信用中国", "信用记录", "信用信息", "信用截图", "公示系统",
+                "建筑市场", "监管公共服务平台", "查询截图", "执行信息公开",
+                "失信", "违法", "诉讼", "裁判文书", "企查查", "天眼查",
+            )
         ):
             return "credit"
         if any(
@@ -2903,8 +3009,10 @@ def _classify_bucket(chapter: str, nearby: str, *, top_chapter: str = "") -> str
     if ch_hit is not None:
         return ch_hit
 
-    # 2. Explicit personnel/team chapter (including `8.2 项目管理机构`)
+    # 2. Explicit personnel/team chapter (including `8.2 项目管理机构`) or personnel header table (`姓名 职务`)
     if any(k in ch for k in ("人员", "项目经理", "项目负责人", "技术负责人", "团队", "项目组", "项目管理机构", "现场机构")):
+        return "personnel"
+    if ("姓名" in nb and any(k in nb for k in ("职务", "岗位", "职称", "角色", "学历", "证书"))):
         return "personnel"
 
     # 3. Technical proposal chapters (diagrams, Gantt charts, product spec/test report scans)
@@ -3106,6 +3214,11 @@ def _decode_pdf_image_xobject(xobj: Any) -> Image.Image | None:
         if filt is not None and "JPXDecode" in str(filt):
             # Avoid Pillow's JPEG2000 plugin hang loops; caller falls back to fast pdfium full-page rendering.
             return None
+        if "/SMask" in xobj or "/Mask" in xobj:
+            # XObjects with PDF soft/stencil masks (e.g. transparent tables/charts over white pages)
+            # lose background compositing when extracted raw via pypdf and can turn solid black;
+            # fall back to pdfium full-page rendering which composites onto white accurately.
+            return None
     except Exception:
         pass
     for mod_name in ("pypdf._page", "pypdf._xobj_image_helpers"):
@@ -3175,6 +3288,7 @@ def extract_bid_proof_candidates(
     """
     candidates: list[ProofImageCandidate] = []
     seen_hashes: set[str] = set()
+    seen_hash_cand: dict[str, ProofImageCandidate] = {}
     stats = {
         "total_images_seen": 0,
         "skipped_small_or_dup": 0,
@@ -3220,6 +3334,16 @@ def extract_bid_proof_candidates(
                 digest = sha256(blob).hexdigest()
                 if digest in seen_hashes:
                     stats["skipped_small_or_dup"] += 1
+                    prev_cand = seen_hash_cand.get(digest)
+                    if prev_cand is not None and len(prev_cand.extra_locations) < 8:
+                        nearby_tag = _clean_line(" / ".join(recent_texts[-2:]), 40) if loc_prefix.startswith("表") else ""
+                        extra_loc = (
+                            f"{current_chapter}（{loc_prefix} · {nearby_tag}）"
+                            if nearby_tag
+                            else f"{current_chapter}（{loc_prefix}）"
+                        )
+                        if extra_loc != prev_cand.location and extra_loc not in prev_cand.extra_locations:
+                            prev_cand.extra_locations.append(extra_loc)
                     continue
                 try:
                     with Image.open(BytesIO(blob)) as im:
@@ -3238,30 +3362,30 @@ def extract_bid_proof_candidates(
                     if not include_technical_images or not _should_ocr_technical_image(current_chapter, nearby, w, h):
                         stats["skipped_technical_diagrams"] += 1
                         continue
-                candidates.append(
-                    ProofImageCandidate(
-                        candidate_id=f"img_{order:03d}",
-                        order_index=order,
-                        paragraph_index=paragraph_index,
-                        docx_placement=placement,
-                        chapter=current_chapter,
-                        nearby_text=_clean_line(nearby, 140),
-                        location=(
-                            f"{current_chapter}（{loc_prefix} · 第{order}张图）"
-                            if loc_prefix.startswith("表")
-                            else (
-                                f"{current_chapter} · 第{order}张附图"
-                                if loc_prefix.startswith("段落")
-                                else f"{current_chapter} · 图{order}（{loc_prefix}）"
-                            )
-                        ),
-                        bucket=bucket,
-                        image_bytes=blob,
-                        image_sha256=digest,
-                        width=w,
-                        height=h,
-                    )
+                cand = ProofImageCandidate(
+                    candidate_id=f"img_{order:03d}",
+                    order_index=order,
+                    paragraph_index=paragraph_index,
+                    docx_placement=placement,
+                    chapter=current_chapter,
+                    nearby_text=_clean_line(nearby, 140),
+                    location=(
+                        f"{current_chapter}（{loc_prefix} · 第{order}张图）"
+                        if loc_prefix.startswith("表")
+                        else (
+                            f"{current_chapter} · 第{order}张附图"
+                            if loc_prefix.startswith("段落")
+                            else f"{current_chapter} · 图{order}（{loc_prefix}）"
+                        )
+                    ),
+                    bucket=bucket,
+                    image_bytes=blob,
+                    image_sha256=digest,
+                    width=w,
+                    height=h,
                 )
+                seen_hash_cand[digest] = cand
+                candidates.append(cand)
 
         def _extract_rids(elem) -> list[tuple[str, str | None]]:
             found: list[tuple[str, str | None]] = []
@@ -3289,16 +3413,45 @@ def extract_bid_proof_candidates(
                     found.append((rid, None))
             return found
 
+        def _is_toc_sdt(sdt_el) -> bool:
+            for el in sdt_el.iter(qn("w:docPartGallery")):
+                val = str(el.get(qn("w:val")) or "").lower()
+                if "table of contents" in val or "toc" in val:
+                    return True
+            return False
+
+        def _elem_text(el) -> str:
+            return "".join(t.text or "" for t in el.iter(qn("w:t"))).strip()
+
+        def _para_style_val(p_el) -> str:
+            ppr = p_el.find(qn("w:pPr"))
+            if ppr is None:
+                return ""
+            pst = ppr.find(qn("w:pStyle"))
+            return str(pst.get(qn("w:val")) or "") if pst is not None else ""
+
+        def _iter_body_blocks_with_toc(parent, in_toc: bool = False):
+            """Yield (block_elem, in_toc_sdt) matching final_bid_audit._iter_body_blocks paragraph indexing."""
+            for child in parent:
+                tag = child.tag
+                if tag in (qn("w:p"), qn("w:tbl")):
+                    yield child, in_toc
+                elif tag in (qn("w:sdt"), qn("w:sdtContent")):
+                    toc_flag = in_toc or (tag == qn("w:sdt") and _is_toc_sdt(child))
+                    content = child.find(qn("w:sdtContent")) if tag == qn("w:sdt") else child
+                    if content is not None:
+                        yield from _iter_body_blocks_with_toc(content, toc_flag)
+
         para_idx = 0
         tbl_idx = 0
-        for child in document.element.body.iterchildren():
+        for child, in_toc_sdt in _iter_body_blocks_with_toc(document.element.body):
             tag = child.tag.rsplit("}", 1)[-1]
             if tag == "p":
                 para_idx += 1
-                txt = "".join(child.xpath(".//w:t/text()")).strip()
-                style_vals = child.xpath("./w:pPr/w:pStyle/@w:val")
-                style_name = style_vals[0] if style_vals else ""
-                if txt:
+                txt = _elem_text(child)
+                style_name = _para_style_val(child)
+                is_toc_para = in_toc_sdt or style_name.lower().startswith("toc") or "目录" in style_name
+                if txt and not is_toc_para:
                     if _is_heading_text(txt, style_name):
                         clean_h = _clean_line(txt, 60)
                         current_chapter = clean_h
@@ -3308,20 +3461,20 @@ def extract_bid_proof_candidates(
                     if len(recent_texts) > 6:
                         recent_texts = recent_texts[-4:]
                 rids = _extract_rids(child)
-                if rids and not _CURRENT_BID_PRICING_CHAPTER_RE.search(current_chapter):
+                if rids and not is_toc_para and not _CURRENT_BID_PRICING_CHAPTER_RE.search(current_chapter):
                     _handle_rids(rids, f"段落{para_idx}", paragraph_index=para_idx)
             elif tag == "tbl":
                 tbl_idx += 1
                 for r_idx, tr in enumerate(child.findall(qn("w:tr")), 1):
                     row_txt = " ".join(
-                        "".join(tc.xpath(".//w:t/text()")).strip() for tc in tr.findall(qn("w:tc"))
+                        _elem_text(tc) for tc in tr.findall(qn("w:tc"))
                     ).strip()
-                    if row_txt:
+                    if row_txt and not in_toc_sdt:
                         recent_texts.append(_clean_line(row_txt, 90))
                         if len(recent_texts) > 6:
                             recent_texts = recent_texts[-4:]
                     rids = _extract_rids(tr)
-                    if rids and not _CURRENT_BID_PRICING_CHAPTER_RE.search(current_chapter):
+                    if rids and not in_toc_sdt and not _CURRENT_BID_PRICING_CHAPTER_RE.search(current_chapter):
                         _handle_rids(rids, f"表{tbl_idx}行{r_idx}")
     else:
         # PDF mode: Pass 1 scans lightweight page metadata; Pass 2 renders ONLY kept pages at fast compress_level=1
@@ -3565,6 +3718,16 @@ def extract_bid_proof_candidates(
                 digest = sha256(blob).hexdigest()
                 if digest in seen_hashes:
                     stats["skipped_small_or_dup"] += 1
+                    prev_cand = seen_hash_cand.get(digest)
+                    if prev_cand is not None and len(prev_cand.extra_locations) < 8:
+                        nearby_tag = _clean_line(" / ".join(recent_texts[-2:]), 40) if loc_prefix.startswith("表") else ""
+                        extra_loc = (
+                            f"{current_chapter}（{loc_prefix} · {nearby_tag}）"
+                            if nearby_tag
+                            else f"{current_chapter}（{loc_prefix}）"
+                        )
+                        if extra_loc != prev_cand.location and extra_loc not in prev_cand.extra_locations:
+                            prev_cand.extra_locations.append(extra_loc)
                     continue
                 seen_hashes.add(digest)
                 emit_order += 1
@@ -3917,7 +4080,6 @@ def audit_bid_proofs(
         "message": "",
     }
 
-    redactor = SensitivePseudonymizer()
     failed_items: list[dict[str, str]] = []
     ocr_records: list[dict[str, Any]] = []
     budget_hit = threading.Event()
@@ -4039,11 +4201,9 @@ def audit_bid_proofs(
                 # A technical test report may contain invoice or contract wording.
                 # Keep it out of business-proof verdicts, including rule fallback.
                 doc_kind = "technical_spec" if cand.bucket == "technical_spec" else _detect_ocr_doc_kind(ocr_txt, cand.bucket)
-                redacted_text, _ = redact_sensitive_text_for_llm(
-                    ocr_txt,
-                    redact_itemized_pricing=False,
-                    redactor=redactor,
-                )
+                # Standalone audit sensitive-data redaction is scoped to current bid pricing only
+                # (enforced downstream by pricing-page stripping & verify_no_bid_pricing_leaked).
+                redacted_text = ocr_txt
                 ocr_records.append({
                     "candidate_id": cand.candidate_id,
                     "order_index": cand.order_index,
@@ -4053,6 +4213,7 @@ def audit_bid_proofs(
                     "page_no": cand.page_no,
                     "chapter": cand.chapter,
                     "location": cand.location,
+                    "extra_locations": list(cand.extra_locations),
                     "nearby_text": cand.nearby_text,
                     "bucket": cand.bucket,
                     "doc_kind": doc_kind,
@@ -4709,6 +4870,7 @@ def audit_bid_proofs(
                 "page_no": r.get("page_no"),
                 "chapter": r["chapter"],
                 "location": r["location"],
+                "extra_locations": list(r.get("extra_locations") or []),
                 "nearby_text": r["nearby_text"],
                 "bucket": r["bucket"],
                 "doc_kind": r["doc_kind"],
@@ -4719,7 +4881,7 @@ def audit_bid_proofs(
             }
             for r in ocr_records
         ]
-        out["_redactor"] = redactor
+        out["_redactor"] = None
         out["_ocr_failed_items"] = failed_items
     if store is not None and ocr_summary["recognized_count"] > ocr_summary["cached_count"]:
         try:

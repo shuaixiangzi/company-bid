@@ -256,7 +256,7 @@ const isDeepActive = computed(() => props.activePillar === 2);
       <span class="foot-dot" aria-hidden="true" />
       <span class="foot-item">
         <Icon name="check" :size="12" />
-        报价与敏感信息自动脱敏
+        投标报价自动脱敏
       </span>
       <span class="foot-dot" aria-hidden="true" />
       <span class="foot-item">

@@ -39,7 +39,7 @@ include = ["company_bid*", "deepseek_harness", "deepseek_harness.runner"]
 
 [tool.setuptools.package-data]
 "company_bid.platform" = ["migrations/*.sql", "archive_assistant_wire.mjs"]
-"deepseek_harness" = ["business-semi-finished.zh.md", "wps_export.ps1"]
+"deepseek_harness" = ["business-semi-finished.zh.md", "business-tech-l1-semi-finished.zh.md", "wps_export.ps1"]
 "deepseek_harness.runner" = ["verify-wire.mjs", "settled-usage.mjs", "budget-v3.mjs", "settle-platform.mjs"]
 
 [tool.pytest.ini_options]

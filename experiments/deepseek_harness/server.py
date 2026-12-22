@@ -30,10 +30,11 @@ def _docx_progress_receipt(content):
         return None
 
 
-def run(manifest, output, mode="semi-finished"):
+def run(manifest, output, mode="semi-finished", write_scope="business_only"):
     os.environ["DSH_BID_MANIFEST"]=str(manifest.resolve(strict=True))
     os.environ["DSH_BID_OUTPUT"]=str(output.resolve())
     os.environ["DSH_BID_PUBLISH_MODE"]="semi_finished" if mode == "semi-finished" else "legacy"
+    os.environ["DSH_BID_WRITE_SCOPE"]=write_scope if write_scope in ("business_only", "business_plus_tech_l1") else "business_only"
     output.mkdir(exist_ok=True,parents=True)
     import knowledge
     tools = {spec["name"]:(module,spec) for module in (knowledge,draft,preview) for spec in module.tool_specs()}
@@ -129,7 +130,8 @@ if __name__=="__main__":
     cli.add_argument("--manifest",type=Path,default=os.environ.get("DSH_BID_MANIFEST"))
     cli.add_argument("--output",type=Path,default=os.environ.get("DSH_BID_OUTPUT"))
     cli.add_argument("--mode",choices=("semi-finished","legacy"),default="semi-finished")
+    cli.add_argument("--write-scope",choices=("business_only","business_plus_tech_l1"),default="business_only")
     args=cli.parse_args()
     if not args.manifest or not args.output:
         cli.error("provide manifest and output")
-    run(args.manifest,args.output,mode=args.mode)
+    run(args.manifest,args.output,mode=args.mode,write_scope=args.write_scope)

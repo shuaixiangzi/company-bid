@@ -29,6 +29,7 @@ from . import archive_assistant_provider as provider
 from .archive_assistant_intake_sources import MAX_PAGES, multipart, stage_sources
 from .archive_assistant_provider import ArchiveAssistantError
 from .archive_index import active_material_rows
+from .audit_text_packer import compute_waterfill_char_cap, head_tail_trim_explicit
 from .bulk_archive_ingest import ARCHIVES, NEGATIVE_ROLE, ROLE_NAMES, _page_role
 from .library_m3 import GroupKey, MaterialCategory, ShortText, STRUCTURED_FACT_LABELS, _clean_structured_facts
 
@@ -696,24 +697,49 @@ def _model_payload(pages, reads, existing_rows, instruction):
                    for page in pages]
     payload = {"instruction": instruction, "existing_groups": [], "existing_groups_total": 0,
                "structured_fact_labels": STRUCTURED_FACT_LABELS, "page_roles": PAGE_ROLES, "pages": page_inputs}
-    # Preserve room for the JSON Schema and provider framing inside the 100k input cap.
+    # Preserve room for existing_groups, JSON Schema and provider framing inside the 180k input cap.
     base_size = len(json.dumps(payload, ensure_ascii=False))
-    text_per_page = min(2000, max(0, (60_000 - base_size) // len(pages)))
     from .intranet_paddle_ocr import redact_sensitive_text_for_llm
 
+    redacted_texts: list[str] = []
     for page_input in page_inputs:
         raw_page_text = reads[page_input["page_id"]]["text"]
         redacted_text, _ = redact_sensitive_text_for_llm(raw_page_text)
-        page_input["text"] = redacted_text[:text_per_page]
+        redacted_texts.append(redacted_text)
+
+    # Fit-first water-filling + head/tail preservation:
+    # 1) Never chop pages when the batch fits inside 120k chars.
+    # 2) When genuinely oversized, short pages stay 100% intact and long pages keep BOTH head
+    #    (title/name) AND tail (recent social security months, branch footnotes, seals & dates)!
+    page_text_budget = max(8_000, 120_000 - base_size)
+    per_page_cap = compute_waterfill_char_cap([len(t) for t in redacted_texts], page_text_budget, min_cap=300)
+    truncated_page_ids: list[str] = []
+    for page_input, r_text in zip(page_inputs, redacted_texts):
+        if per_page_cap is None or len(r_text) <= per_page_cap:
+            page_input["text"] = r_text
+        else:
+            trimmed, was_t, omitted = head_tail_trim_explicit(
+                r_text, per_page_cap, head_ratio=0.45, unit_hint="扫描页"
+            )
+            page_input["text"] = trimmed
+            if was_t:
+                page_input["truncated"] = True
+                page_input["omitted_chars"] = omitted
+                truncated_page_ids.append(page_input["page_id"])
+    if truncated_page_ids:
+        payload["truncated_page_ids"] = truncated_page_ids
+
     existing = list(target_groups(existing_rows).values())
     payload["existing_groups_total"] = len(existing)
     hints = _compact(" | ".join(f"{page['relative_path']} {page['text'][:200]}" for page in page_inputs))
-    budget = 84_000 - len(json.dumps(payload, ensure_ascii=False))
+    budget = 160_000 - len(json.dumps(payload, ensure_ascii=False))
     for group in sorted(existing, key=lambda option: _compact(option["group_title"]) not in hints):
         size = len(json.dumps(group, ensure_ascii=False)) + 2
         if size <= budget:
             payload["existing_groups"].append(group)
             budget -= size
+    if len(payload["existing_groups"]) < len(existing):
+        payload["existing_groups_truncated"] = True
     return payload
 
 

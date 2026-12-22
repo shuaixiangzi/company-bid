@@ -275,6 +275,8 @@ def result_view(db, engine, actor_id, row) -> dict:
     if pipeline == "semi_finished_agent":
         from .semi_finished_progress import read_live_progress
 
+        write_scope = snapshot["execution_config"].get("write_scope") or "business_only"
+        result["write_scope"] = write_scope
         result["semi_finished_progress"] = read_live_progress(
             engine.store.root, row["run_id"], snapshot, status=row["status"]
         )
@@ -310,9 +312,10 @@ def result_view(db, engine, actor_id, row) -> dict:
                   "estimated_cost_cny", "known_usage_cost_cny", "peak_list_cost_cny",
                   "off_peak_saved_cny", "cache_saved_cny", "peak_calls", "off_peak_calls",
                   "cache_hit_tokens", "cache_miss_tokens", "output_tokens",
-                  "ocr_page_fee_estimate_cny", "total_cost_cny")
+                  "ocr_page_fee_estimate_cny", "total_cost_cny", "write_scope")
         projected = {**{k: summary[k] for k in fields if k in summary},
                      "model_calls": summary["provider_calls"], "files": files}
+        projected.setdefault("write_scope", write_scope)
         ocr_cny = Decimal(str(summary.get("ocr_page_fee_estimate_cny") or "0"))
         if projected.get("estimated_cost_cny") is None:
             recalc = recalculate_run_cny(engine.store.root, row["run_id"], snapshot)

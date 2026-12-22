@@ -575,7 +575,7 @@ def test_tender_unpack_v2_llm_call_accepts_150k_chars_and_180s_timeout(tmp_path:
     assert res["llm_meta"]["status"] == "completed"
     assert res["llm_meta"]["full_verbatim"] is True
     assert seen["timeout"] == 180
-    assert seen["max_tokens"] == 20000
+    assert seen["max_tokens"] == 32000
     assert int(seen["user_len"]) > 130_000
     assert res["score_check"]["status"] == "ok" and res["score_check"]["total_score"] == 100.0
     assert len(res["hard_gates"]) == 1

@@ -2275,10 +2275,15 @@ class Library:
             # Groups containing selected PDF/DOCX files get rendered page PNGs merged into their unified
             # group during freeze_inputs, so exclude them from pre-render PNG-only frozen vectors to keep
             # strict SHA-256 binding integrity (they are indexed live via archive_retrieval/PackageIndex).
-            selected_doc_gids = {
-                f"library-group-{r['category']}-{r['group_key']}"
+            selected_doc_pairs = {
+                (r["category"], r["group_key"])
                 for r in materials
                 if r.get("group_key") and r["format"] in {"pdf", "docx"} and (r.get("selection") or {})
+            }
+            selected_doc_gids = {f"library-group-{cat}-{gkey}" for cat, gkey in selected_doc_pairs}
+            mat_pair_by_eid = {
+                f"library-image-{r['material_id']}-{r['version']}": (r["category"], r.get("group_key"))
+                for r in materials
             }
             groups, evidence = archive_documents(
                 materials,
@@ -2286,7 +2291,12 @@ class Library:
                 ocr_by_sha=ocr_by_sha or None,
             )
             archive_cards = archive_overrides(connection, package_hashes(groups, evidence))
-            png_only_groups = {gid: grp for gid, grp in groups.items() if gid not in selected_doc_gids}
+            png_only_groups = {
+                gid: grp
+                for gid, grp in groups.items()
+                if gid not in selected_doc_gids
+                and not any(mat_pair_by_eid.get(eid) in selected_doc_pairs for eid in grp["evidence_ids"])
+            }
             if semi_finished and png_only_groups and (vectors := frozen_archive_vectors(connection, png_only_groups, evidence, archive_cards)):
                 ref = self.store.put_json(uuid4().hex, "archive-embeddings.private", vectors)
                 vector_binding = {"path": str(self.store.resolve(ref["path"])), "sha256": ref["sha256"]}
@@ -2403,8 +2413,22 @@ class Library:
             {"bulk_archive_ingest", "archive_assistant_intake", "contract_drive_sync"}
             if archive_facts else {"bulk_archive_ingest"}
         )
+        selected_doc_pairs = {
+            (m["category"], m["group_key"])
+            for m in materials
+            if m.get("group_key") and m["category"] != "technical_reference"
+            and ((not m["valid_from"] or m["valid_from"] <= current_date)
+                 and (not m["valid_through"] or current_date <= m["valid_through"]))
+            and m["format"] in {"pdf", "docx"} and (m["selection"] or {})
+        }
+        source_by_id = {s["source_id"]: s for s in sources}
         for (cat, gkey), entries in sorted(grouped_images.items()):
-            if len(entries) == 1 and entries[0][0]["source_metadata"].get("basis") not in grouped_origins:
+            if (len(entries) == 1
+                    and entries[0][0]["source_metadata"].get("basis") not in grouped_origins
+                    and (cat, gkey) not in selected_doc_pairs):
+                # Keep attachment/proof group_id aligned with archive_documents() and company_archive_embeddings,
+                # which index non-bulk single-image rows under library-image-<material_id>-<version>.
+                source_by_id[entries[0][2]].pop("library_group_id", None)
                 single_images.append(entries[0])
                 continue
             entries.sort(key=lambda item: (item[0]["name"], item[1]))

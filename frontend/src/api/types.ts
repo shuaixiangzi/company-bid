@@ -852,6 +852,7 @@ export interface TenderEmbeddedSelection {
 export type NodeKey = 'N0' | 'N1' | 'N2' | 'N3' | 'N4' | 'N5' | 'N6';
 export type RunPipeline = 'automatic' | 'semi_finished_agent';
 export type SemiFinishedBackend = 'offline' | 'deepseek';
+export type WriteScope = 'business_only' | 'business_plus_tech_l1';
 export type RiskPriority = 'P0' | 'P1' | 'P2' | 'P3';
 
 export type RunStatus =
@@ -1080,6 +1081,7 @@ export interface SemiFinishedSummary {
   guardrail_warnings?: GuardrailWarningsSummary | null;
   published_via?: 'strict' | 'degraded_fallback' | 'zero_cost_republish' | 'ai_confirmation_revise' | string;
   republished_from_run_id?: string | null;
+  write_scope?: WriteScope;
   confirmation_applied?: ConfirmationAppliedSummary | null;
   elapsed_seconds: number | null;
   estimated_cost_usd: number | string | null;
@@ -1124,9 +1126,11 @@ export interface RunSummary {
   nodes: RunNodeState[];
   pipeline?: RunPipeline;
   backend?: SemiFinishedBackend | null;
+  write_scope?: WriteScope;
 }
 
 export interface RunDetail extends RunSummary {
+  write_scope?: WriteScope;
   node_timeline?: NodeTimelineItem[];
   warnings?: string[];
   duration_ms?: number;
@@ -2277,6 +2281,7 @@ export interface TenderUnpackResult {
   credit_summary: Record<string, any>;
   required_formats: TenderUnpackFormatItem[];
   risk_alerts: string[];
+  coverage_notices?: string[];
   tender_criteria?: StandaloneTenderCriteria;
   llm_meta?: {
     enabled?: boolean;
@@ -2637,4 +2642,30 @@ export interface DeliveryToolRecordSummary {
 
 export interface DeliveryToolRecordDetail extends DeliveryToolRecordSummary {
   result: Record<string, any>;
+}
+
+export interface HandoffFileSummary {
+  filename: string;
+  size_bytes: number;
+}
+
+export interface AuditHandoffPreview {
+  source_kind: 'project_run' | 'delivery_tool';
+  source_label: string;
+  title: string;
+  bid_file: HandoffFileSummary;
+  tender_files: HandoffFileSummary[];
+  from_project_id?: string;
+  from_run_id?: string;
+  from_delivery_record_id?: string;
+  from_delivery_output_id?: string;
+}
+
+export interface DeliveryHandoffPreview {
+  source_kind: 'project_run';
+  source_label: string;
+  project_id: string;
+  project_name: string;
+  run_id: string;
+  bid_file: HandoffFileSummary;
 }

@@ -103,6 +103,7 @@ class ProjectDecisions(RequestBody):
 
 class StartRun(RequestBody):
     pipeline: Literal["automatic", "semi_finished_agent"] = "automatic"
+    write_scope: Literal["business_only", "business_plus_tech_l1"] = "business_only"
     backend: Literal["offline", "deepseek"] | None = None
     project_decisions: ProjectDecisions | None = None
     apply_project_confirmation: bool = True
@@ -137,6 +138,8 @@ class StartRun(RequestBody):
             raise ValueError("商务半成品需要上传招标原件并完整运行")
         if self.pipeline == "automatic" and (self.backend is not None or self.project_decisions is not None):
             raise ValueError("此后端选择与项目决定仅供商务半成品使用")
+        if self.pipeline == "automatic" and self.write_scope != "business_only":
+            raise ValueError("编写范围选择仅供半成品写标使用")
         if self.fixture_id and (self.pause_before_writing or self.tender_attachment_input_ids or self.tender_embedded_files
                                 or self.supplement_input_ids or self.reuse_model_responses_from_run_id):
             raise ValueError("模拟任务不支持招标附件、项目补充资料或写标前核对")
@@ -211,7 +214,7 @@ def _run_view(row: dict) -> dict:
     view = _public_fields(
         row, "project_id", "run_id", "job_id", "parent_run_id", "fork_from_node", "status", "revision",
         "cursor", "pause_after", "cancel_requested_at", "error_code", "created_at", "updated_at",
-        "wait_reason", "execution_seconds", "platform_budget", "pipeline", "backend",
+        "wait_reason", "execution_seconds", "platform_budget", "pipeline", "backend", "write_scope",
     )
     keys = [node["key"] for node in row["node_manifest"]]
     cursor = row["cursor"]
@@ -233,9 +236,27 @@ def _artifact_view(row: dict) -> dict:
     return _public_fields(row, "artifact_id", "role", "media_type", "sha256", "size_bytes")
 
 
+def _with_write_scope(engine, row: dict) -> dict:
+    if row.get("pipeline") != "semi_finished_agent" or row.get("write_scope"):
+        return row
+    scope = "business_only"
+    state_ref = row.get("state_ref")
+    if engine is not None and isinstance(state_ref, dict) and state_ref.get("path"):
+        try:
+            snap = engine.store.read_json(state_ref)
+            raw_scope = (snap.get("execution_config") or {}).get("write_scope")
+            if isinstance(raw_scope, str) and raw_scope in {"business_only", "business_plus_tech_l1"}:
+                scope = raw_scope
+        except Exception:
+            pass
+    return {**row, "write_scope": scope}
+
+
 def _run_result(request: Request, row: dict) -> dict:
     request.state.run = row
-    return _run_view(row)
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    engine = getattr(app_state, "engine", None)
+    return _run_view(_with_write_scope(engine, row))
 
 
 def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = None) -> str:
@@ -244,6 +265,8 @@ def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = No
         # Preserve existing command identities when optional inputs are omitted.
         if body.pipeline == "automatic":
             payload.pop("pipeline")
+        if body.write_scope == "business_only":
+            payload.pop("write_scope")
         if body.backend is None:
             payload.pop("backend")
         if body.project_decisions is None:
@@ -374,6 +397,7 @@ def create_app(
                         await run_in_threadpool(db.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app.state.engine = engine
     app.add_middleware(_BoundedRequestBody)
 
     @app.middleware("http")
@@ -590,7 +614,7 @@ def create_app(
 
     @app.get("/projects/{project_id}/runs")
     def runs(project_id: OpaqueID, actor: dict = Depends(current_user)):
-        return [_run_view(row) for row in db.list_runs(actor["user_id"], project_id)]
+        return [_run_view(_with_write_scope(engine, row)) for row in db.list_runs(actor["user_id"], project_id)]
 
     @app.post("/projects/{project_id}/runs", status_code=201)
     def start(request: Request, project_id: OpaqueID, body: StartRun, key: CommandKey, actor: dict = Depends(current_user)):
@@ -652,7 +676,8 @@ def create_app(
                                           model_response_origin=origin,
                                           tender_embedded_max_bytes=library.max_upload_bytes if body.tender_embedded_files else None,
                                           pipeline=body.pipeline, backend=body.backend, tender_ocr_recovery=recovery,
-                                          allow_protected_pricing_detail=body.allow_protected_pricing_detail)
+                                          allow_protected_pricing_detail=body.allow_protected_pricing_detail,
+                                          write_scope=body.write_scope)
                 return staged, lambda connection, run_id: frozen.persist(connection, project_id, run_id)
 
             return _run_result(request, db.create_run(

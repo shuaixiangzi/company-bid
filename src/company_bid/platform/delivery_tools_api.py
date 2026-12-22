@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 import logging
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Annotated
 from urllib.parse import quote
@@ -12,6 +14,7 @@ from fastapi import APIRouter, Depends, FastAPI, File, Form, Path as ApiPath, Qu
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from .db import NotFound
 from .delivery_tools import (
     archive_delivery_tool_record,
     compare_word_and_stamped_pdf,
@@ -27,6 +30,11 @@ from .delivery_tools import (
     start_delivery_tool_task,
 )
 from .final_bid_audit import FinalBidValidationError
+from .module_handoff import (
+    HandoffNotReadyError,
+    build_delivery_handoff_preview,
+    load_run_handoff_bid_file,
+)
 from .standalone_bid_audit_api import _error_json, _read_bounded_upload
 
 logger = logging.getLogger(__name__)
@@ -72,6 +80,36 @@ async def _stream_upload_to_tempfile(
         raise
 
 
+def _str_param(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _validate_handoff_bid(
+    handoff: dict,
+    allowed_exts: tuple[str, ...],
+    max_bytes: int,
+    label: str,
+) -> tuple[str, Path]:
+    """Validate a project-run handoff bid for delivery tools and return (filename, source_path)."""
+    filename = str(handoff.get("filename") or "").strip() or "投标文件.docx"
+    lower = filename.lower()
+    if not any(lower.endswith(ext) for ext in allowed_exts):
+        fmt_list = " / ".join(allowed_exts)
+        raise HandoffNotReadyError(f"{label}仅支持 {fmt_list} 格式")
+    try:
+        size_bytes = int(handoff.get("size_bytes") or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0
+    if size_bytes <= 0:
+        raise HandoffNotReadyError("交付件原文件缺失或不可读")
+    if size_bytes > max_bytes:
+        raise FinalBidValidationError(f"{label}体积超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+    src_path = Path(str(handoff.get("path") or ""))
+    if not src_path.is_file():
+        raise HandoffNotReadyError("交付件原文件缺失或不可读")
+    return filename, src_path
+
+
 def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> None:
     router = APIRouter(prefix="/delivery-tools", tags=["delivery-tools"])
     store = getattr(library, "store", None)
@@ -79,6 +117,29 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
     @router.get("/active")
     def list_active_tasks(actor: dict = Depends(current_user)):
         return {"items": list_active_delivery_tool_tasks(actor["user_id"])}
+
+    @router.get("/handoff-preview")
+    async def handoff_preview(
+        from_project_id: str = Query(default=""),
+        from_run_id: str = Query(default=""),
+        actor: dict = Depends(current_user),
+    ):
+        """Return a sanitized preview of an AI bid-writing deliverable carried into delivery tools."""
+        try:
+            return await run_in_threadpool(
+                partial(
+                    build_delivery_handoff_preview,
+                    db,
+                    store,
+                    actor["user_id"],
+                    from_project_id=_str_param(from_project_id),
+                    from_run_id=_str_param(from_run_id),
+                )
+            )
+        except NotFound:
+            return _error_json(404, "handoff_source_not_found", "引用的来源文件不存在或无权访问")
+        except HandoffNotReadyError as exc:
+            return _error_json(422, "handoff_source_not_ready", str(exc))
 
     @router.get("/records")
     def list_records(
@@ -168,13 +229,50 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
 
     @router.post("/wps-deliver")
     async def wps_deliver(
-        docx_file: UploadFile = File(...),
+        docx_file: UploadFile | None = File(default=None),
+        from_project_id: str = Form(default=""),
+        from_run_id: str = Form(default=""),
         actor: dict = Depends(current_user),
     ):
         task_id: str | None = None
         task_finished = False
+        src_project_id = _str_param(from_project_id)
+        src_run_id = _str_param(from_run_id)
+        has_project_ref = bool(src_project_id or src_run_id)
+        uploaded_docx = docx_file is not None and hasattr(docx_file, "read") and bool((getattr(docx_file, "filename", None) or "").strip())
+        if has_project_ref and not (src_project_id and src_run_id):
+            return _error_json(422, "handoff_source_not_ready", "AI 写标来源参数不完整，请同时提供项目与标书版本")
+        if not uploaded_docx and not has_project_ref:
+            return _error_json(
+                422,
+                "wps_deliver_missing_docx_file",
+                "请上传 Word 标书文件（.docx），或从 AI 写标一键带入",
+            )
         try:
-            name, data = await _read_bounded_upload(docx_file, _MAX_TOOL_FILE_BYTES, "Word 标书", (".docx",))
+            if uploaded_docx and docx_file is not None:
+                name, data = await _read_bounded_upload(docx_file, _MAX_TOOL_FILE_BYTES, "Word 标书", (".docx",))
+            else:
+                handoff = await run_in_threadpool(
+                    load_run_handoff_bid_file,
+                    db,
+                    store,
+                    actor["user_id"],
+                    src_project_id,
+                    src_run_id,
+                )
+                name, source_path = _validate_handoff_bid(
+                    handoff, (".docx",), _MAX_TOOL_FILE_BYTES, "Word 标书"
+                )
+                try:
+                    data = await run_in_threadpool(source_path.read_bytes)
+                except OSError as exc:
+                    raise HandoffNotReadyError("交付件原文件缺失或不可读") from exc
+                if not data:
+                    raise HandoffNotReadyError("交付件原文件缺失或不可读")
+                if len(data) > _MAX_TOOL_FILE_BYTES:
+                    raise FinalBidValidationError(
+                        f"Word 标书体积超过上限（最大 {_MAX_TOOL_FILE_BYTES // (1024 * 1024)} MB）"
+                    )
             task_id = start_delivery_tool_task(actor["user_id"], "wps_deliver", name)
             res = await run_in_threadpool(deliver_docx_with_wps, actor["user_id"], name, data)
             if db is not None:
@@ -242,6 +340,14 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
             )
             task_finished = True
             return res
+        except NotFound:
+            finish_delivery_tool_task(task_id, status="failed", error="引用的来源文件不存在或无权访问")
+            task_finished = True
+            return _error_json(404, "handoff_source_not_found", "引用的来源文件不存在或无权访问")
+        except HandoffNotReadyError as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=str(exc))
+            task_finished = True
+            return _error_json(422, "handoff_source_not_ready", str(exc))
         except FinalBidValidationError as exc:
             finish_delivery_tool_task(task_id, status="failed", error=str(exc))
             task_finished = True
@@ -257,16 +363,67 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
 
     @router.post("/compress")
     async def compress_file(
-        bid_file: UploadFile = File(...),
+        bid_file: UploadFile | None = File(default=None),
         max_edge: int = Form(default=1800),
         jpeg_quality: int = Form(default=82),
+        from_project_id: str = Form(default=""),
+        from_run_id: str = Form(default=""),
         actor: dict = Depends(current_user),
     ):
         src_path: Path | None = None
         task_id: str | None = None
         task_finished = False
+        src_project_id = _str_param(from_project_id)
+        src_run_id = _str_param(from_run_id)
+        has_project_ref = bool(src_project_id or src_run_id)
+        uploaded_bid = bid_file is not None and hasattr(bid_file, "read") and bool((getattr(bid_file, "filename", None) or "").strip())
+        if has_project_ref and not (src_project_id and src_run_id):
+            return _error_json(422, "handoff_source_not_ready", "AI 写标来源参数不完整，请同时提供项目与标书版本")
+        if not uploaded_bid and not has_project_ref:
+            return _error_json(
+                422,
+                "compress_missing_bid_file",
+                "请上传标书文件（.docx / .pdf），或从 AI 写标一键带入",
+            )
         try:
-            name, src_path = await _stream_upload_to_tempfile(bid_file, _MAX_TOOL_FILE_BYTES, "标书文件", (".docx", ".pdf"))
+            if uploaded_bid and bid_file is not None:
+                name, src_path = await _stream_upload_to_tempfile(
+                    bid_file, _MAX_TOOL_FILE_BYTES, "标书文件", (".docx", ".pdf")
+                )
+            else:
+                handoff = await run_in_threadpool(
+                    load_run_handoff_bid_file,
+                    db,
+                    store,
+                    actor["user_id"],
+                    src_project_id,
+                    src_run_id,
+                )
+                name, source_path = _validate_handoff_bid(
+                    handoff, (".docx", ".pdf"), _MAX_TOOL_FILE_BYTES, "标书文件"
+                )
+                suffix = Path(name).suffix.lower() or ".docx"
+                with tempfile.NamedTemporaryFile(prefix="delivery_handoff_", suffix=suffix, delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                try:
+                    await run_in_threadpool(shutil.copyfile, source_path, tmp_path)
+                    copied = tmp_path.stat().st_size
+                except OSError as exc:
+                    tmp_path.unlink(missing_ok=True)
+                    raise HandoffNotReadyError("交付件原文件缺失或不可读") from exc
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                if copied <= 0:
+                    tmp_path.unlink(missing_ok=True)
+                    raise HandoffNotReadyError("交付件原文件缺失或不可读")
+                if copied > _MAX_TOOL_FILE_BYTES:
+                    tmp_path.unlink(missing_ok=True)
+                    raise FinalBidValidationError(
+                        f"标书文件体积超过上限（最大 {_MAX_TOOL_FILE_BYTES // (1024 * 1024)} MB）"
+                    )
+                # Always compress a private copy: `finally` unlinks src_path, never the immutable source artifact.
+                src_path = tmp_path
             task_id = start_delivery_tool_task(actor["user_id"], "compress", name)
             res = await run_in_threadpool(
                 compress_bid_file_path,
@@ -322,6 +479,14 @@ def install_delivery_tools_routes(app: FastAPI, db, library, current_user) -> No
             finish_delivery_tool_task(task_id, status="completed", record_id=res.get("record_id"), error=None)
             task_finished = True
             return res
+        except NotFound:
+            finish_delivery_tool_task(task_id, status="failed", error="引用的来源文件不存在或无权访问")
+            task_finished = True
+            return _error_json(404, "handoff_source_not_found", "引用的来源文件不存在或无权访问")
+        except HandoffNotReadyError as exc:
+            finish_delivery_tool_task(task_id, status="failed", error=str(exc))
+            task_finished = True
+            return _error_json(422, "handoff_source_not_ready", str(exc))
         except FinalBidValidationError as exc:
             finish_delivery_tool_task(task_id, status="failed", error=str(exc))
             task_finished = True

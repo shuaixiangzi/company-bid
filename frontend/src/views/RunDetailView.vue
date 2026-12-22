@@ -13,6 +13,7 @@ import type {
   ProjectSummary,
   RiskPriority,
   RunDetail,
+  WriteScope,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
@@ -143,6 +144,9 @@ const isOwner = computed(
 const semiFinishedSummary = computed(() => run.value?.semi_finished_summary);
 const semiProgress = computed(() => run.value?.semi_finished_progress ?? null);
 const isSemiFinished = computed(() => run.value?.pipeline === 'semi_finished_agent' || Boolean(semiFinishedSummary.value));
+const effectiveWriteScope = computed<WriteScope>(
+  () => run.value?.write_scope || semiFinishedSummary.value?.write_scope || 'business_only',
+);
 
 const semiStageMeta = [
   { id: 1, code: '01 · 读取文件', name: '解析招标要求' },
@@ -303,6 +307,7 @@ const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_REFRESH_INVALID: 'Word 自动目录与页码刷新校验未通过，请查看日志排查后重试。',
   SEMI_FINISHED_TIME_LIMIT: '本次制作已超过单次最长耗时限制，请稍后重试。',
   SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED: '招标文件包含扫描页，当前离线校验模式无法识别扫描图，请切换为正式生成模式。',
+  SEMI_FINISHED_ARCHIVE_EMBEDDING_INTEGRITY: '企业资料向量快照与冻结资料分组不一致，任务已安全停止；请联系管理员重建企业资料索引后重试。',
   RUN_BUDGET_ESTIMATED_USD: '当前运行预算不足，任务已安全停止。',
   RUN_BUDGET_PLATFORM_ESTIMATED_USD: '平台累计费用已达到保护上限，请联系管理员放宽上限后重试。',
 };
@@ -536,6 +541,7 @@ const deliverableFiles = computed<DeliverableFile[]>(() => {
   }
   return fallbackFiles.value;
 });
+const hasBidDocxDeliverable = computed(() => deliverableFiles.value.some((f) => f.role === 'bid_docx'));
 
 const filteredL1Sections = computed(() => {
   const sections = run.value?.l1_summary?.sections || [];
@@ -971,6 +977,13 @@ onBeforeUnmount(() => {
           <span v-if="run" class="badge" :class="`badge-${runStatusTone(run.status)}`">
             <span v-if="isActiveRunStatus(run.status)" class="spinner" style="width: 11px; height: 11px" />
             <span>{{ runStatusLabel(run.status, run.pause_reason) }}</span>
+          </span>
+          <span
+            v-if="isSemiFinished && effectiveWriteScope === 'business_plus_tech_l1'"
+            class="badge badge-info"
+            data-testid="run-write-scope-badge"
+          >
+            商务 + 技术标 L1
           </span>
           <RouterLink
             v-if="run?.parent_run_id"
@@ -1924,7 +1937,10 @@ onBeforeUnmount(() => {
             <div v-if="project" class="workspace-handoff-nudge">
               <div>
                 <strong>线下 Word 改完定稿后？</strong>
-                <span style="margin-left: 6px">前往「成品审标」做多模态体检与业绩核验，或在「交标工具」用 WPS 一键刷目录导出 PDF</span>
+                <span v-if="run.status === 'succeeded' && hasBidDocxDeliverable" style="margin-left: 6px">
+                  可将本版标书与招标文件一键带入「成品标书审核」，或送交「交标工具」刷目录与瘦身
+                </span>
+                <span v-else style="margin-left: 6px">前往「成品审标」做多模态体检与业绩核验，或在「交标工具」用 WPS 一键刷目录导出 PDF</span>
               </div>
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
                 <button
@@ -1934,13 +1950,33 @@ onBeforeUnmount(() => {
                 >
                   微调人选与业绩
                 </button>
-                <RouterLink to="/tools" class="btn btn-ghost btn-sm">
-                  WPS 刷目录与双稿比对
-                </RouterLink>
-                <RouterLink to="/audit" class="btn btn-secondary btn-sm">
-                  <Icon name="shield" :size="14" />
-                  <span>前往成品标书审核 →</span>
-                </RouterLink>
+                <template v-if="run.status === 'succeeded' && hasBidDocxDeliverable">
+                  <RouterLink
+                    :to="{ path: '/tools', query: { fromProject: projectId, fromRun: runId } }"
+                    class="btn btn-ghost btn-sm"
+                    data-testid="handoff-delivery-tools-link"
+                  >
+                    送交标工具（刷目录 / 瘦身）
+                  </RouterLink>
+                  <RouterLink
+                    :to="{ path: '/audit', query: { fromProject: projectId, fromRun: runId } }"
+                    class="btn btn-secondary btn-sm"
+                    data-testid="handoff-audit-link"
+                    title="一键带入本版标书与招标文件"
+                  >
+                    <Icon name="shield" :size="14" />
+                    <span>前往成品标书审核 →</span>
+                  </RouterLink>
+                </template>
+                <template v-else>
+                  <RouterLink to="/tools" class="btn btn-ghost btn-sm">
+                    WPS 更新目录导 PDF & 体积瘦身
+                  </RouterLink>
+                  <RouterLink to="/audit" class="btn btn-secondary btn-sm">
+                    <Icon name="shield" :size="14" />
+                    <span>前往成品标书审核 →</span>
+                  </RouterLink>
+                </template>
               </div>
             </div>
           </div>

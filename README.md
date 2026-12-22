@@ -6,6 +6,83 @@
 
 2026-11-12 已迁移至 F 盘。后续开发和新运行以 `F:/company-bid` 为根；`E:/company-bid` 仅保留指向新目录的目录联接，以兼容已有冻结路径和 Python 启动器。原有代码、未提交修改、资料、日志及检查点均已保留，E 盘原副本已移除。迁移校验记录位于 `.local/evidence/storage-migration-20261112/`。
 
+## 启动指令
+
+### 1. 本机一键启动（开发 / 本地预览）
+
+在项目根目录使用**普通权限 PowerShell**（避免管理员提权导致本机 WPS COM 不可用）执行本机受控启动脚本 `.\.local\start-local-try.ps1`（该脚本位于 `.gitignore` 忽略的 `.local/` 目录内）。脚本会自动启动本地回环 PostgreSQL、执行数据库迁移、同时拉起 API 与后台 Worker，默认打开 `http://127.0.0.1:8000/app`，按 `Ctrl+C` 一键安全停止；首次启动会交互式提示设置 `admin`（超管）与 `bidder`（普通编标员）密码。
+
+```powershell
+# 默认模式：DeepSeek 正式通道 + DeepSeek OCR/看图（检测到 dashscope.key 自动启用 hybrid 检索）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\.local\start-local-try.ps1
+
+# 本地离线模式（零外部费用，不调用外部模型与 OCR）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\.local\start-local-try.ps1 -Mode offline
+
+# 常用参数：设置累计美元上限、指定端口、不自动弹浏览器
+powershell -NoProfile -ExecutionPolicy Bypass -File .\.local\start-local-try.ps1 -Mode deepseek -BudgetUsd 1.00 -Port 8001 -NoBrowser
+
+# 切换隔离库配置（default / hardneg / simdrive / pilot / empty）或重置（hardneg 禁止直接 -Reset）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\.local\start-local-try.ps1 -Profile empty -Reset
+
+# 切回内网 GPU OCR，或附加本地只读合同目录供网页同步导入
+powershell -NoProfile -ExecutionPolicy Bypass -File .\.local\start-local-try.ps1 -OcrEngine intranet_paddle -IntranetOcrUrl http://192.168.1.91:9000 -SyncRoot "D:\path\to\contracts"
+```
+
+> 若想后续直接运行 `.\.local\start-local-try.ps1` 而无需每次加 `-ExecutionPolicy Bypass`，可为当前用户放行本地脚本一次：`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`（若被组策略强制锁定，则继续使用上述 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` 形式）。
+
+### 2. 手动分步启动（自定义 PostgreSQL / 前后端开发）
+
+适用于单独安装依赖、自定义环境变量或分终端运行 API、Worker 与前端热重载（环境变量完整说明见 [M2 运行底座](docs/16-m2-runtime.md) 与 [内网生产部署与运维手册](docs/24-intranet-production-deployment.md)）：
+
+```powershell
+# 安装 Python 依赖（按需加 --extra semantic / --extra test / --extra otlp）与构建前端
+uv sync --locked --extra platform
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+向终端注入受控环境变量（至少包含指向独立库的 `COMPANY_BID_M2_DSN`（禁止连接 `ai_bid`）、受控文件根目录 `COMPANY_BID_M2_ROOT`、至少 32 个 UTF-8 字节的 `COMPANY_BID_M2_SESSION_SECRET`，以及 `COMPANY_BID_PLATFORM_BACKEND=deepseek|offline`、`COMPANY_BID_M4_WEB_DIST` 等）后，执行迁移并建号：
+
+```powershell
+uv run --no-sync python -m company_bid.platform.admin migrate
+uv run --no-sync python -m company_bid.platform.admin create-user <username> --role superadmin
+```
+
+在两个终端分别启动 API 与 Worker：
+
+```powershell
+# 终端 1：API（--plaintext-http 仅限本地回环；纯内网非回环 HTTP 需同时加 --allow-lan-http）
+uv run --no-sync python -m company_bid.platform.admin serve --host 127.0.0.1 --port 8000 --plaintext-http
+
+# 终端 2：Worker（--role 可选 all / generation / ingest；加 --once 处理一条后退出）
+uv run --no-sync python -m company_bid.platform.worker --role all
+```
+
+前端开发热重载（默认监听 `http://127.0.0.1:5173/app/`，自动代理 `/auth`、`/company`、`/projects` 至 `http://127.0.0.1:8000`，可用 `VITE_API_TARGET` 覆盖）：
+
+```powershell
+npm --prefix frontend run dev
+```
+
+### 3. 内网生产部署（Linux Docker Compose 主服 + Windows WPS 刷域节点）
+
+- **在 Windows 开发机构建离线发布包**：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-offline-release.ps1
+  ```
+- **Linux 主服启动与日志查看**（完成目录初始化、密钥与模型就位后，在部署目录如 `/home/docker/app/bid-2` 执行，详见 [Linux 部署手册](deploy/linux/README.md)）：
+  ```bash
+  docker compose up -d
+  docker compose ps
+  docker compose logs -f --tail=100 api worker-generation
+  ```
+- **Windows 独立 WPS 刷域轻节点**（在装有 WPS 的常开 Windows 机上用**普通权限 PowerShell**执行，详见 [WPS 节点部署说明](deploy/wps-node/README.md)）：
+  ```powershell
+  cd C:\CompanyBidWpsNode
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\start-wps-node.ps1
+  ```
+
 ## 已确认的产品决定
 
 - 固定一家公司的 2～3 人使用，不做公司主体选择、比对或核验。成员仅查看和操作本人的项目、标书及生成记录；超管可查看全部。

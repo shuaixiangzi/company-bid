@@ -11,9 +11,9 @@ audit version, with:
 - Strict pure-scan guard (blocks unreadable scanned PDFs before spending money).
 - Bounded smart context packaging (chapter outline + full commercial/form clauses +
   multi-chapter technical sampling + targeted tender commercial/scoring excerpts).
-- Single official DeepSeek direct request (`max_attempts=1`, zero automatic retries),
-  durable spend ledger + exact RMB peak/off-peak/cache billing, private wire captures,
-  and strict Pydantic JSON schema validation.
+- Bounded official DeepSeek direct request (`max_attempts=3`, up to 2 automatic retries on
+  transient transport/HTTP/malformed-response failures), durable spend ledger + exact RMB
+  peak/off-peak/cache billing, private wire captures, and strict Pydantic JSON schema validation.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from io import BytesIO
 import json
 import logging
 import re
+import time
 from typing import Any, Callable, Literal
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -37,6 +38,12 @@ from .. import provider
 from ..deepseek_pricing import DEEPSEEK_PRICING_SOURCE, deepseek_cost_cny
 from ..storage import json_bytes
 from .archive_assistant_provider import ArchiveAssistantError, admit, backend, credential, finish, model_cost
+from .audit_text_packer import (
+    filter_truncated_omission_findings,
+    head_tail_trim_explicit,
+    pack_sections_bounded,
+    pack_table_bounded,
+)
 from .db import Database, NotFound
 from .final_bid_audit import (
     DocumentView,
@@ -56,6 +63,7 @@ from .quotas import standalone_slot
 logger = logging.getLogger(__name__)
 
 AI_REVIEW_SCHEMA_VERSION = "final_bid_ai_review.v1"
+FINAL_BID_AI_MAX_AUTOMATIC_RETRIES = 2
 
 REDACTED_BID_AMOUNT = "[已脱敏-报价金额]"
 REDACTED_BID_UPPER = "[已脱敏-大写金额]"
@@ -537,27 +545,38 @@ def verify_no_bid_pricing_leaked(payload: dict[str, Any], pricing_report: dict[s
                         )
 
 
-def _extract_pdf_full_text_bounded(raw_pdf: bytes, *, max_pages: int = 80, max_chars: int = 120_000) -> str:
+def _extract_pdf_full_text_bounded(raw_pdf: bytes, *, max_pages: int | None = None, max_chars: int = 180_000) -> str:
+    """Read native PDF pages with fit-first full coverage (no silent 80-page drop) and explicit omission sentinel."""
     reader = PdfReader(BytesIO(raw_pdf))
+    total_pages = len(reader.pages)
+    limit_pages = min(total_pages, max_pages) if max_pages is not None else total_pages
     parts: list[str] = []
     total = 0
-    for idx, page in enumerate(reader.pages[:max_pages], 1):
+    last_read_page = 0
+    for idx, page in enumerate(reader.pages[:limit_pages], 1):
         try:
             txt = _norm(page.extract_text() or "").strip()
         except Exception:
             txt = ""
+        last_read_page = idx
         if not txt:
             continue
         chunk = f"[招标第{idx}页]\n{txt}"
+        if total + len(chunk) > max_chars and parts:
+            last_read_page = idx - 1
+            break
         parts.append(chunk)
         total += len(chunk)
-        if total >= max_chars:
-            break
+    if last_read_page < total_pages:
+        parts.append(
+            f"...[招标PDF共 {total_pages} 页，因文本超长已省略第 {last_read_page + 1}~{total_pages} 页，"
+            f"禁止据此断言省略页无要求，请人工对照原件核对]..."
+        )
     return "\n\n".join(parts)
 
 
-def _extract_targeted_tender_digest(raw_texts: list[tuple[str, str]], *, max_chars: int = 20_000) -> dict[str, Any]:
-    """Extract front overview + commercial terms + technical scoring clauses from project tenders."""
+def _extract_targeted_tender_digest(raw_texts: list[tuple[str, str]], *, max_chars: int = 56_000) -> dict[str, Any]:
+    """Fit-first tender extraction: pass full verbatim when fitting inside max_chars, otherwise structured bounded digest."""
     if not raw_texts:
         return {
             "available": False,
@@ -565,14 +584,34 @@ def _extract_targeted_tender_digest(raw_texts: list[tuple[str, str]], *, max_cha
             "commercial_clauses": [],
             "technical_and_scoring_clauses": [],
             "sent_chars": 0,
+            "truncated": False,
+            "truncation_notices": [],
+        }
+
+    # Fit-first: if the entire tender text fits cleanly inside max_chars, send 100% verbatim without [:650] micro-chopping!
+    full_blocks = [
+        f"【{label}】\n{_norm(text or '').strip()}"
+        for label, text in raw_texts
+        if (text or "").strip()
+    ]
+    joined_full = "\n\n".join(full_blocks)
+    if joined_full and len(joined_full) <= max_chars:
+        return {
+            "available": True,
+            "overview": joined_full,
+            "commercial_clauses": [],
+            "technical_and_scoring_clauses": [],
+            "sent_chars": len(joined_full),
+            "truncated": False,
+            "truncation_notices": [],
         }
 
     overview_parts: list[str] = []
     commercial_parts: list[str] = []
     technical_parts: list[str] = []
-    overview_budget = min(5_500, max_chars // 3)
-    commercial_budget = min(7_000, max_chars // 3)
-    technical_budget = max(4_000, max_chars - overview_budget - commercial_budget)
+    overview_budget = min(18_000, max_chars // 3)
+    commercial_budget = min(20_000, max_chars // 3)
+    technical_budget = max(8_000, max_chars - overview_budget - commercial_budget)
 
     seen_lines: set[str] = set()
     ov_len = com_len = tech_len = 0
@@ -581,15 +620,15 @@ def _extract_targeted_tender_digest(raw_texts: list[tuple[str, str]], *, max_cha
         lines = [_norm(ln).strip() for ln in (text or "").splitlines() if _norm(ln).strip()]
         if not lines:
             continue
-        # Head overview from each tender source
         if ov_len < overview_budget:
-            head_block = f"【{label}·前部概要】\n" + "\n".join(lines[:45])
-            take = head_block[: max(0, overview_budget - ov_len)]
+            head_block = f"【{label}·前部概要】\n" + "\n".join(lines[:120])
+            take, _, _ = head_tail_trim_explicit(
+                head_block, max(0, overview_budget - ov_len), head_ratio=0.70, unit_hint="招标前部概要"
+            )
             if take:
                 overview_parts.append(take)
                 ov_len += len(take)
 
-        # Sliding window around commercial and technical scoring anchors
         i = 0
         while i < len(lines):
             ln = lines[i]
@@ -598,27 +637,35 @@ def _extract_targeted_tender_digest(raw_texts: list[tuple[str, str]], *, max_cha
             if not (hit_com or hit_tech):
                 i += 1
                 continue
-            window = "\n".join(lines[i : min(len(lines), i + 7)])
+            window = "\n".join(lines[i : min(len(lines), i + 10)])
             sig = re.sub(r"\s+", "", window)[:80]
             if sig in seen_lines:
-                i += 4
+                i += 5
                 continue
             seen_lines.add(sig)
-            snippet = f"[{label}] {window[:650]}"
+            snippet = f"[{label}] {window[:1400]}"
             if hit_tech and tech_len < technical_budget:
-                technical_parts.append(snippet[: technical_budget - tech_len])
-                tech_len += len(technical_parts[-1])
+                commercial_or_tech = snippet[: technical_budget - tech_len]
+                technical_parts.append(commercial_or_tech)
+                tech_len += len(commercial_or_tech)
             elif hit_com and com_len < commercial_budget:
-                commercial_parts.append(snippet[: commercial_budget - com_len])
-                com_len += len(commercial_parts[-1])
-            i += 5
+                commercial_or_tech = snippet[: commercial_budget - com_len]
+                commercial_parts.append(commercial_or_tech)
+                com_len += len(commercial_or_tech)
+            i += 6
 
+    sent = ov_len + com_len + tech_len
+    trunc_notices = [
+        f"招标原文共 {len(joined_full):,} 字，单窗摘录发送 {sent:,} 字，未覆盖章节请人工对照招标原件核对"
+    ]
     return {
         "available": True,
         "overview": "\n\n".join(overview_parts),
         "commercial_clauses": commercial_parts,
         "technical_and_scoring_clauses": technical_parts,
-        "sent_chars": ov_len + com_len + tech_len,
+        "sent_chars": sent,
+        "truncated": True,
+        "truncation_notices": trunc_notices,
     }
 
 
@@ -654,10 +701,14 @@ def _pack_final_bid_digest(
     view: DocumentView,
     *,
     source_format: str,
-    max_body_chars: int = 44_000,
-    max_table_chars: int = 12_000,
+    max_body_chars: int = 64_000,
+    max_table_chars: int = 24_000,
+    max_single_table_chars: int = 16_000,
+    allowed_chapters: set[str] | None = None,
+    exclude_table_indices: set[int] | None = None,
+    exclude_pricing_tables: bool = False,
 ) -> dict[str, Any]:
-    """Pack a multi-chapter final bid into a high-signal bounded digest with explicit anchors (including embedded charts)."""
+    """Pack a multi-chapter final bid with fit-first zero micro-truncation and explicit truncation metadata."""
     chapters_outline = [
         {
             "chapter": redact_bid_pricing_text(ch, in_pricing_section=False)[0],
@@ -666,7 +717,7 @@ def _pack_final_bid_digest(
             "chars": int(view.chapter_stats.get(ch, {}).get("chars", 0)),
             "images": int(view.chapter_stats.get(ch, {}).get("images", 0)),
         }
-        for ch in view.chapter_order[:120]
+        for ch in view.chapter_order[:160]
     ]
 
     # Collect meaningful embedded images (charts/tables/scans, max side >= 240px) by PDF page
@@ -690,6 +741,8 @@ def _pack_final_bid_digest(
         if not txt:
             continue
         ch = p.chapter or "封面/前置"
+        if allowed_chapters is not None and ch not in allowed_chapters:
+            continue
         in_price_ch = bool(_PRICING_CHAPTER_RE.search(ch))
         safe_txt, n_masked = redact_bid_pricing_text(txt, in_pricing_section=in_price_ch)
         masked_items_count += n_masked
@@ -708,7 +761,6 @@ def _pack_final_bid_digest(
         items = by_chapter[ch]
         pages = by_chapter_pages[ch]
         if source_format == "pdf":
-            # Group contiguous slices by page inside this chapter and inject image anchors
             new_items: list[tuple[str, str]] = []
             i = 0
             n = len(items)
@@ -721,7 +773,6 @@ def _pack_final_bid_digest(
                 if pg is not None and pg in pdf_imgs_by_page and pg not in emitted_pdf_img_pages:
                     emitted_pdf_img_pages.add(pg)
                     anchor = (f"PDF第{pg}页", _format_embedded_image_anchor(pdf_imgs_by_page[pg], scope_label="此处"))
-                    # Prefer placing the anchor directly between a sibling leaf heading gap (e.g. 10.3.1 -> 10.3.2)
                     gap_pos: int | None = None
                     for k in range(len(slice_items) - 1):
                         if _is_sibling_heading_gap(slice_items[k][1], slice_items[k + 1][1]):
@@ -754,138 +805,95 @@ def _pack_final_bid_digest(
 
     # Ensure chapters that have ONLY embedded images (zero paragraphs) still show up in sections_digest
     for ch in view.chapter_order:
+        if allowed_chapters is not None and ch not in allowed_chapters:
+            continue
         if ch not in by_chapter and int(view.chapter_stats.get(ch, {}).get("images", 0) or 0) > 0:
             ch_imgs = int(view.chapter_stats[ch]["images"])
             by_chapter[ch] = [("本章附图", f"[本章嵌有 {ch_imgs} 张图片/图表（常为扫描表格/流程图/证明原件，并非空白章节）]")]
             chapter_seq.append(ch)
 
     total_para_chars = sum(len(t) for items in by_chapter.values() for _, t in items)
-    sections_digest: list[dict[str, Any]] = []
-    sent_body_chars = 0
-    truncated = False
+    sections_digest, sent_body_chars, truncated, truncation_notices, truncated_targets = pack_sections_bounded(
+        chapter_seq,
+        by_chapter,
+        max_body_chars=max_body_chars,
+        priority_fn=lambda c: 1.6 if _PRIORITY_CHAPTER_RE.search(c) else 1.0,
+        chapter_label_fn=lambda c: redact_bid_pricing_text(c, in_pricing_section=False)[0],
+    )
 
-    if chapter_seq:
-        # Allocate budget across all chapters with higher weight on priority commercial/form chapters
-        weights: dict[str, float] = {}
-        for ch in chapter_seq:
-            ch_len = sum(len(t) for _, t in by_chapter[ch])
-            priority = 1.6 if _PRIORITY_CHAPTER_RE.search(ch) else 1.0
-            weights[ch] = max(250.0, min(float(ch_len), 6000.0) * priority)
-        total_weight = sum(weights.values()) or 1.0
-
-        for ch in chapter_seq:
-            if sent_body_chars >= max_body_chars:
-                truncated = True
-                break
-            items = by_chapter[ch]
-            ch_total = sum(len(t) for _, t in items)
-            remaining_global = max_body_chars - sent_body_chars
-            ch_budget = min(remaining_global, max(450, int(max_body_chars * (weights[ch] / total_weight))))
-
-            if ch_total <= ch_budget:
-                lines = [f"[{loc}] {txt}" for loc, txt in items]
-                ch_truncated = False
-            else:
-                # Sample head (55%), middle (25%), tail (20%) to catch copied boilerplate anywhere in chapter
-                ch_truncated = True
-                truncated = True
-                head_cap = int(ch_budget * 0.55)
-                mid_cap = int(ch_budget * 0.25)
-                tail_cap = max(120, ch_budget - head_cap - mid_cap)
-
-                head_lines: list[str] = []
-                used = 0
-                head_end = 0
-                for idx_i, (loc, txt) in enumerate(items):
-                    entry = f"[{loc}] {txt[:420]}"
-                    if used + len(entry) > head_cap and head_lines:
-                        break
-                    head_lines.append(entry)
-                    used += len(entry)
-                    head_end = idx_i + 1
-
-                tail_lines: list[str] = []
-                used_t = 0
-                tail_start = len(items)
-                for idx_i in range(len(items) - 1, head_end - 1, -1):
-                    loc, txt = items[idx_i]
-                    entry = f"[{loc}] {txt[:360]}"
-                    if used_t + len(entry) > tail_cap and tail_lines:
-                        break
-                    tail_lines.append(entry)
-                    used_t += len(entry)
-                    tail_start = idx_i
-                tail_lines.reverse()
-
-                mid_lines: list[str] = []
-                if tail_start > head_end + 1 and mid_cap > 80:
-                    mid_slice = items[head_end:tail_start]
-                    # Always preserve embedded-image anchors inside skipped middle slices
-                    sticky_imgs = [(loc, txt) for loc, txt in mid_slice if "张图片/图表" in txt]
-                    step = max(1, len(mid_slice) // 8)
-                    sampled = mid_slice[::step]
-                    merged_mid = list(dict.fromkeys(sticky_imgs + sampled))
-                    used_m = 0
-                    for loc, txt in merged_mid:
-                        entry = f"[{loc}] {txt[:320]}"
-                        if used_m + len(entry) > mid_cap and mid_lines:
-                            break
-                        mid_lines.append(entry)
-                        used_m += len(entry)
-
-                lines = list(head_lines)
-                if mid_lines:
-                    lines.append("...（本节中段抽样）...")
-                    lines.extend(mid_lines)
-                if tail_lines:
-                    lines.append("...（本节后段）...")
-                    lines.extend(tail_lines)
-
-            joined = "\n".join(lines)
-            sent_body_chars += len(joined)
-            sections_digest.append(
-                {
-                    "chapter": redact_bid_pricing_text(ch, in_pricing_section=False)[0],
-                    "truncated": ch_truncated,
-                    "text": joined,
-                }
-            )
-
-    # Pack high-signal tables (deviation tables, bid letter tables, scoring index, summary tables)
+    # Pack high-signal tables with fit-first full row/col retention and explicit truncation metadata
     tables_digest: list[dict[str, Any]] = []
     sent_table_chars = 0
     scored_tables = []
     for tbl in view.tables:
+        if exclude_table_indices and tbl.index in exclude_table_indices:
+            continue
+        ch_tbl = tbl.chapter or "封面/前置"
+        if allowed_chapters is not None and ch_tbl not in allowed_chapters:
+            continue
         flat = " ".join(" ".join(r) for r in tbl.rows[:6])
         if not flat.strip():
             continue
-        score = 2 if (_IMPORTANT_TABLE_RE.search(tbl.chapter) or _IMPORTANT_TABLE_RE.search(flat)) else 1
+        if exclude_pricing_tables and _PRICING_CHAPTER_RE.search(ch_tbl):
+            masked_pricing_tables += 1
+            continue
+        score = 2 if (_IMPORTANT_TABLE_RE.search(ch_tbl) or _IMPORTANT_TABLE_RE.search(flat)) else 1
         scored_tables.append((score, tbl))
     scored_tables.sort(key=lambda pair: (-pair[0], pair[1].index))
 
     for _, tbl in scored_tables:
         if sent_table_chars >= max_table_chars:
             truncated = True
-            break
+            safe_ch_skip, _ = redact_bid_pricing_text(tbl.chapter or "", in_pricing_section=False)
+            skip_loc = f"表{tbl.index}（{safe_ch_skip}）" if safe_ch_skip else f"表{tbl.index}"
+            truncation_notices.append(f"{skip_loc} 因单窗表格预算已满未送入核验，请对照原件核对")
+            truncated_targets.append({"kind": "table", "label": skip_loc, "table_index": tbl.index})
+            continue
         loc = f"PDF第{tbl.page}页 · 表{tbl.index}" if (source_format == "pdf" and tbl.page is not None) else f"表{tbl.index}"
-        safe_rows, tbl_masked, was_pricing_tbl = redact_bid_table_rows(tbl.chapter, tbl.rows[:18])
+        # Pass ALL rows (zero silent rows[:18] truncation!) through pricing redactor first
+        safe_rows, tbl_masked, was_pricing_tbl = redact_bid_table_rows(tbl.chapter, tbl.rows)
         masked_items_count += tbl_masked
         if was_pricing_tbl:
             masked_pricing_tables += 1
-        row_lines: list[str] = []
-        for r in safe_rows:
-            cells = [c[:80] for c in r[:8]]
-            if any(cells):
-                row_lines.append(" | ".join(cells))
-        if not row_lines:
+            if exclude_pricing_tables:
+                continue
+        safe_ch_label, _ = redact_bid_pricing_text(tbl.chapter, in_pricing_section=False)
+        full_loc = f"{loc}（{safe_ch_label}）" if safe_ch_label else loc
+        remaining_tbl_budget = max(400, max_table_chars - sent_table_chars)
+        per_tbl_cap = min(max_single_table_chars, remaining_tbl_budget)
+        packed_tbl = pack_table_bounded(
+            safe_rows,
+            location=full_loc,
+            table_index=tbl.index,
+            chapter=safe_ch_label,
+            max_chars=per_tbl_cap,
+            prefer_head_tail=True,
+            as_matrix=False,
+        )
+        if packed_tbl is None:
             continue
-        txt = "\n".join(row_lines)[:1800]
+        txt = str(packed_tbl["rows"])
         if sent_table_chars + len(txt) > max_table_chars and tables_digest:
             truncated = True
-            break
+            truncation_notices.append(f"{full_loc} 因单窗表格预算已满未送入核验，请对照原件核对")
+            truncated_targets.append({"kind": "table", "label": full_loc, "table_index": tbl.index})
+            continue
         sent_table_chars += len(txt)
-        safe_ch_label, _ = redact_bid_pricing_text(tbl.chapter, in_pricing_section=False)
-        tables_digest.append({"location": f"{loc}（{safe_ch_label}）", "rows": txt})
+        entry_tbl: dict[str, Any] = {
+            "location": full_loc,
+            "total_rows": packed_tbl["total_rows"],
+            "shown_rows": packed_tbl["shown_rows"],
+            "truncated": bool(packed_tbl["truncated"]),
+            "rows": txt,
+        }
+        if packed_tbl.get("omitted_rows"):
+            entry_tbl["omitted_rows"] = packed_tbl["omitted_rows"]
+        if packed_tbl.get("truncated"):
+            truncated = True
+            if packed_tbl.get("truncation_notice"):
+                truncation_notices.append(str(packed_tbl["truncation_notice"]))
+            truncated_targets.append({"kind": "table", "label": full_loc, "table_index": tbl.index})
+        tables_digest.append(entry_tbl)
 
     total_chars = max(view.total_chars, total_para_chars)
     sent_total = sent_body_chars + sent_table_chars
@@ -905,6 +913,8 @@ def _pack_final_bid_digest(
             "tables_sent": len(tables_digest),
             "pricing_masked_items": masked_items_count,
             "pricing_masked_tables": masked_pricing_tables,
+            "truncation_notices": truncation_notices,
+            "truncated_targets": truncated_targets,
         },
     }
 
@@ -989,6 +999,7 @@ def _build_system_instructions(*, include_performance_dim: bool = False) -> str:
         "- 商业报价防泄露说明：为保护交标前商业机密，系统已在内网本地将终稿中的所有投标总价、大写金额、分项单价、合价、税额与下浮率统一脱敏为 "
         "`[已脱敏-报价金额]`、`[已脱敏-大写金额]`、`[已脱敏-报价折扣]`。请勿将这些安全脱敏标记误判为“漏填报价”或“未替换占位符”；报价大小写、限价与算术核算已由内网本地确定性体检完成。\n"
         "- 嵌入式图表/表格豁免：凡终稿摘要中出现 `[此处嵌有 X 张图片/图表...]` 或 `[本章嵌有 X 张图片/图表...]` 标记，说明该小节内容以甘特图、施工进度计划表图片、HSE 风险评估表图片或扫描表格呈现，严禁将其误判为“空章节”或“缺少进度计划/风险表”。\n"
+        "- 抽样截断豁免：凡章节标明 `truncated: true` 或正文含 `...（此处抽样省略 N 段，非连续原文）...` 标记时，前后段落并不连续，严禁据此误报“混入其他小节”“缺少(1)/(2)编号”或“内容不全”。\n"
         "- 只依据输入提供的终稿摘要和招标摘录给出有据可查的建议，严禁凭空编造原文不存在的条款、人名、金额或页码。\n"
         "- 已经在 `deterministic_summary` 中检出的残留【待办】标签、空白日期槽、大小写/算术错误不要重复罗列；聚焦深层语义风险。\n"
         "- 每条 `findings` 必须提供准确 `location`（引用输入里的页码/章节/表号）、原文 `evidence_quote`、`analysis`（风险机理）和可执行的 `suggestion`。\n"
@@ -1095,6 +1106,10 @@ def _normalize_dimension_summaries(
     return out
 
 
+def _is_retryable_http_status(status_code: int) -> bool:
+    return status_code in {408, 429} or 500 <= status_code <= 599
+
+
 def _call_deepseek_once(
     library,
     *,
@@ -1104,9 +1119,10 @@ def _call_deepseek_once(
     payload: dict[str, Any],
     include_performance_dim: bool = False,
     capture_prefix_override: str | None = None,
+    max_retries: int = FINAL_BID_AI_MAX_AUTOMATIC_RETRIES,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> tuple[AiSemanticReviewModelOutput, dict[str, Any]]:
-    """Run one bounded official DeepSeek direct JSON call with capture, ledger, and exact RMB billing."""
+    """Run one bounded official DeepSeek direct JSON call with up to 2 automatic retries, capture, ledger, and RMB billing."""
     try:
         if http_caller is None and backend() != "deepseek":
             raise FinalBidAiReviewError(
@@ -1121,12 +1137,13 @@ def _call_deepseek_once(
     if provider.redact_secret(payload, secret) != payload or secret in instructions:
         raise FinalBidAiReviewError(422, "final_audit_ai_private_input", "输入内容触发安全校验拦截，已中止外发。")
 
+    eff_retries = max(0, min(int(max_retries), 2))
     config = provider.ChatConfig(
         provider.DEEPSEEK_DIRECT_ENDPOINT,
         provider.DEEPSEEK_DIRECT_MODEL,
-        max_attempts=1,
+        max_attempts=1 + eff_retries,
         timeout_seconds=180,
-        max_input_chars=100_000,
+        max_input_chars=160_000,
         max_output_tokens=16000,
         thinking_mode="enabled",
         reasoning_effort="low",
@@ -1149,141 +1166,172 @@ def _call_deepseek_once(
     if secret in wire.decode("utf-8"):
         raise FinalBidAiReviewError(422, "final_audit_ai_private_input", "请求内容触发安全校验拦截，已中止外发。")
 
-    upper = ((len(wire) + 256) * Decimal(".30") + config.max_output_tokens * Decimal("1.20")) / Decimal("1000000")
+    base_upper = ((len(wire) + 256) * Decimal(".30") + config.max_output_tokens * Decimal("1.20")) / Decimal("1000000")
+    upper = (base_upper * Decimal("1.5")).quantize(Decimal("0.000001"))
     rid_short = review_id[:12]
     capture_prefix = capture_prefix_override or f"projects/{project_id}/final-audits/{audit_id}/ai"
     req_key = f"{capture_prefix}/{rid_short}_req.json"
     _store_immutable_bytes(library.store, req_key, wire)
 
-    evidence: dict[str, Any] = {
-        "model": config.model,
-        "request_key": req_key,
-        "request_sha256": hashlib.sha256(wire).hexdigest(),
-        "automatic_retries": 0,
-    }
-
     caller = http_caller or provider.http_request
-    amount: Decimal | None = None
-    state = "transport_unknown"
     started_at = datetime.now(timezone.utc)
 
-    def _execute() -> tuple[AiSemanticReviewModelOutput, dict[str, Any]]:
-        nonlocal amount, state
-        try:
-            admit(library, review_id, "final_bid_ai_review", upper, evidence)
-        except ArchiveAssistantError as exc:
-            raise FinalBidAiReviewError(exc.status, f"final_audit_ai_{exc.code}", exc.message) from None
-        try:
+    for attempt in range(eff_retries + 1):
+        attempt_call_id = review_id if attempt == 0 else f"{review_id}_r{attempt}"
+        suffix = "" if attempt == 0 else f"_r{attempt}"
+        evidence: dict[str, Any] = {
+            "model": config.model,
+            "request_key": req_key,
+            "request_sha256": hashlib.sha256(wire).hexdigest(),
+            "attempt": attempt + 1,
+            "max_automatic_retries": eff_retries,
+            "automatic_retries": attempt,
+        }
+        amount: Decimal | None = None
+        state = "transport_unknown"
+        attempt_started = datetime.now(timezone.utc)
+        retryable = False
+
+        def _execute() -> tuple[AiSemanticReviewModelOutput, dict[str, Any]]:
+            nonlocal amount, state, retryable
             try:
-                raw = caller(config.endpoint, request_body, secret, config.timeout_seconds)
-            except HTTPError as error:
-                with error:
-                    evidence["http_status"] = error.code
-                    err_raw = error.read(2 * 1024 * 1024)
-                redacted_err = provider.redact_secret(err_raw.decode("utf-8", errors="replace"), secret).encode("utf-8")
-                _store_immutable_bytes(library.store, f"{capture_prefix}/{rid_short}_err.bin", redacted_err)
-                state = "http_error"
+                admit(library, attempt_call_id, "final_bid_ai_review", upper, evidence)
+            except ArchiveAssistantError as exc:
+                raise FinalBidAiReviewError(exc.status, f"final_audit_ai_{exc.code}", exc.message) from None
+            try:
+                try:
+                    raw = caller(config.endpoint, request_body, secret, config.timeout_seconds)
+                except HTTPError as error:
+                    with error:
+                        evidence["http_status"] = error.code
+                        err_raw = error.read(2 * 1024 * 1024)
+                    redacted_err = provider.redact_secret(err_raw.decode("utf-8", errors="replace"), secret).encode("utf-8")
+                    _store_immutable_bytes(library.store, f"{capture_prefix}/{rid_short}{suffix}_err.bin", redacted_err)
+                    state = "http_error"
+                    retryable = _is_retryable_http_status(error.code)
+                    retry_hint = f"（已自动重试 {attempt} 次）" if attempt > 0 else ""
+                    raise FinalBidAiReviewError(
+                        502,
+                        "final_audit_ai_transport_failed",
+                        f"DeepSeek 接口请求失败（HTTP {error.code}）{retry_hint}，已保留调用诊断记录。",
+                    ) from None
+
+                if len(raw) > 4 * 1024 * 1024:
+                    state = "response_invalid"
+                    raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "模型响应体超出安全上限。")
+
+                raw_text = raw.decode("utf-8", errors="replace")
+                echoed = bool(secret and secret in raw_text)
+                safe_raw = provider.redact_secret(raw_text, secret).encode("utf-8")
+                resp_key = f"{capture_prefix}/{rid_short}{suffix}_resp.bin"
+                _store_immutable_bytes(library.store, resp_key, safe_raw)
+                evidence["response_key"] = resp_key
+                evidence["response_sha256"] = hashlib.sha256(safe_raw).hexdigest()
+
+                state = "response_invalid"
+                if echoed:
+                    raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "模型响应触发安全校验，已中止使用。")
+
+                try:
+                    resp_obj = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    retryable = True
+                    raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "DeepSeek 返回非合法 JSON，已保存原始记录。") from None
+                if not isinstance(resp_obj, dict):
+                    retryable = True
+                    raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "DeepSeek 响应结构异常。")
+
+                usage = resp_obj.get("usage")
+                amount = model_cost(usage) if isinstance(usage, dict) else None
+                if amount is None or amount > upper * Decimal("2"):
+                    raise FinalBidAiReviewError(502, "final_audit_ai_usage_unreconciled", "DeepSeek 用量字段异常，未能核清费用。")
+                evidence["usage"] = usage
+
+                cny = deepseek_cost_cny(usage, model=config.model, at=attempt_started)
+                billing_cny: dict[str, Any] | None = None
+                if cny is not None:
+                    billing_cny = {
+                        "currency": "CNY",
+                        "provider": "deepseek",
+                        "model": config.model,
+                        "pricing_source": DEEPSEEK_PRICING_SOURCE,
+                        "pricing_tier": cny["pricing_tier"],
+                        "actual_cost_cny": str(cny["actual_cost_cny"]),
+                        "peak_cost_cny": str(cny["peak_cost_cny"]),
+                        "off_peak_saved_cny": str(cny["off_peak_saved_cny"]),
+                        "cache_saved_cny": str(cny["cache_saved_cny"]),
+                        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                        "cache_hit_tokens": int(usage.get("prompt_cache_hit_tokens") or 0),
+                        "cache_miss_tokens": int(usage.get("prompt_cache_miss_tokens") or 0),
+                        "completion_tokens": int(usage.get("completion_tokens") or 0),
+                    }
+                    evidence["billing_cny"] = billing_cny
+
+                choices = resp_obj.get("choices")
+                if (
+                    not isinstance(choices, list)
+                    or len(choices) != 1
+                    or not isinstance(choices[0], dict)
+                    or choices[0].get("finish_reason") != "stop"
+                    or not isinstance(choices[0].get("message"), dict)
+                    or not isinstance(choices[0]["message"].get("content"), str)
+                ):
+                    if not (isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict) and choices[0].get("finish_reason") == "length"):
+                        retryable = True
+                    raise FinalBidAiReviewError(
+                        502,
+                        "final_audit_ai_response_invalid",
+                        "DeepSeek 响应未正常完成（可能被截断或格式不符），已保留原响应。",
+                    )
+
+                try:
+                    parsed = _parse_ai_review_json(choices[0]["message"]["content"])
+                except FinalBidAiReviewError:
+                    retryable = True
+                    raise
+
+                state = "completed"
+                meta = {
+                    "review_id": review_id,
+                    "model": config.model,
+                    "provider": "deepseek",
+                    "thinking_mode": config.thinking_mode,
+                    "reasoning_effort": config.reasoning_effort,
+                    "usage": usage,
+                    "billing_cny": billing_cny,
+                    "request_key": req_key,
+                    "response_key": resp_key,
+                    "attempts": attempt + 1,
+                    "automatic_retries": attempt,
+                    "max_automatic_retries": eff_retries,
+                    "duration_ms": int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000),
+                }
+                return parsed, meta
+            except FinalBidAiReviewError:
+                raise
+            except (OSError, provider.ProviderFailure) as exc:
+                retryable = True
                 raise FinalBidAiReviewError(
                     502,
                     "final_audit_ai_transport_failed",
-                    f"DeepSeek 接口请求失败（HTTP {error.code}），已保留调用诊断记录（未自动重试）。",
+                    f"调用 DeepSeek 接口时发生网络或传输异常（{type(exc).__name__}），已保存诊断记录。",
                 ) from None
+            finally:
+                finish(library, attempt_call_id, state, amount, evidence)
 
-            if len(raw) > 4 * 1024 * 1024:
-                state = "response_invalid"
-                raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "模型响应体超出安全上限。")
-
-            raw_text = raw.decode("utf-8", errors="replace")
-            echoed = bool(secret and secret in raw_text)
-            safe_raw = provider.redact_secret(raw_text, secret).encode("utf-8")
-            resp_key = f"{capture_prefix}/{rid_short}_resp.bin"
-            _store_immutable_bytes(library.store, resp_key, safe_raw)
-            evidence["response_key"] = resp_key
-            evidence["response_sha256"] = hashlib.sha256(safe_raw).hexdigest()
-
-            state = "response_invalid"
-            if echoed:
-                raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "模型响应触发安全校验，已中止使用。")
-
-            try:
-                resp_obj = json.loads(raw_text)
-            except json.JSONDecodeError:
-                raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "DeepSeek 返回非合法 JSON，已保存原始记录。") from None
-            if not isinstance(resp_obj, dict):
-                raise FinalBidAiReviewError(502, "final_audit_ai_response_invalid", "DeepSeek 响应结构异常。")
-
-            usage = resp_obj.get("usage")
-            amount = model_cost(usage) if isinstance(usage, dict) else None
-            if amount is None or amount > upper:
-                raise FinalBidAiReviewError(502, "final_audit_ai_usage_unreconciled", "DeepSeek 用量字段异常，未能核清费用。")
-            evidence["usage"] = usage
-
-            cny = deepseek_cost_cny(usage, model=config.model, at=started_at)
-            billing_cny: dict[str, Any] | None = None
-            if cny is not None:
-                billing_cny = {
-                    "currency": "CNY",
-                    "provider": "deepseek",
-                    "model": config.model,
-                    "pricing_source": DEEPSEEK_PRICING_SOURCE,
-                    "pricing_tier": cny["pricing_tier"],
-                    "actual_cost_cny": str(cny["actual_cost_cny"]),
-                    "peak_cost_cny": str(cny["peak_cost_cny"]),
-                    "off_peak_saved_cny": str(cny["off_peak_saved_cny"]),
-                    "cache_saved_cny": str(cny["cache_saved_cny"]),
-                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                    "cache_hit_tokens": int(usage.get("prompt_cache_hit_tokens") or 0),
-                    "cache_miss_tokens": int(usage.get("prompt_cache_miss_tokens") or 0),
-                    "completion_tokens": int(usage.get("completion_tokens") or 0),
-                }
-                evidence["billing_cny"] = billing_cny
-
-            choices = resp_obj.get("choices")
-            if (
-                not isinstance(choices, list)
-                or len(choices) != 1
-                or not isinstance(choices[0], dict)
-                or choices[0].get("finish_reason") != "stop"
-                or not isinstance(choices[0].get("message"), dict)
-                or not isinstance(choices[0]["message"].get("content"), str)
-            ):
-                raise FinalBidAiReviewError(
-                    502,
-                    "final_audit_ai_response_invalid",
-                    "DeepSeek 响应未正常完成（可能被截断或格式不符），已保留原响应。",
-                )
-
-            parsed = _parse_ai_review_json(choices[0]["message"]["content"])
-
-            state = "completed"
-            meta = {
-                "review_id": review_id,
-                "model": config.model,
-                "provider": "deepseek",
-                "thinking_mode": config.thinking_mode,
-                "reasoning_effort": config.reasoning_effort,
-                "usage": usage,
-                "billing_cny": billing_cny,
-                "request_key": req_key,
-                "response_key": resp_key,
-                "duration_ms": int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000),
-            }
-            return parsed, meta
+        try:
+            if http_caller is not None:
+                return _execute()
+            with standalone_slot(library.db, "model"):
+                return _execute()
         except FinalBidAiReviewError:
+            if retryable and attempt < eff_retries:
+                if http_caller is None:
+                    time.sleep(0.5 * (2 ** attempt))
+                continue
             raise
-        except (OSError, provider.ProviderFailure) as exc:
-            raise FinalBidAiReviewError(
-                502,
-                "final_audit_ai_transport_failed",
-                f"调用 DeepSeek 接口时发生网络或传输异常（{type(exc).__name__}），已保存诊断记录。",
-            ) from None
-        finally:
-            finish(library, review_id, state, amount, evidence)
 
-    if http_caller is not None:
-        return _execute()
-    with standalone_slot(library.db, "model"):
-        return _execute()
+    raise FinalBidAiReviewError(502, "final_audit_ai_transport_failed", "调用 DeepSeek 接口失败，已保存诊断记录。")
 
 
 def run_final_bid_ai_review(
@@ -1350,8 +1398,9 @@ def run_final_bid_ai_review(
             "该终稿可提取正文过短（不足 80 字），无法开展 AI 语义深度复核。",
         )
 
-    bid_digest = _pack_final_bid_digest(view, source_format=source_format)
-    tender_digest = _extract_targeted_tender_digest(tender_texts)
+    bid_digest = _pack_final_bid_digest(view, source_format=source_format, max_body_chars=72_000, max_table_chars=28_000)
+    tender_budget = max(24_000, min(68_000, 148_000 - int(bid_digest["stats"]["sent_chars"])))
+    tender_digest = _extract_targeted_tender_digest(tender_texts, max_chars=tender_budget)
     report_json = row.get("report_json") or {}
     det_context = report_json.get("context") or {}
     det_findings = report_json.get("findings") or []
@@ -1415,7 +1464,6 @@ def run_final_bid_ai_review(
 
     severity_rank = {"high": 0, "medium": 1, "low": 2}
     sorted_findings = sorted(parsed.findings, key=lambda item: severity_rank.get(item.severity, 9))
-    dimensions = _normalize_dimension_summaries(parsed.dimension_summaries, sorted_findings)
 
     finding_dicts = [
         {
@@ -1432,24 +1480,42 @@ def run_final_bid_ai_review(
         }
         for idx, f in enumerate(sorted_findings, 1)
     ]
+    # Double-lock omission guard: intercept any "missing/incomplete list" finding targeting a truncated table/chapter
+    stats = bid_digest["stats"]
+    finding_dicts, guard_notes = filter_truncated_omission_findings(
+        finding_dicts, list(stats.get("truncated_targets") or [])
+    )
+    kept_titles = {(fd["dimension"], fd["title"], fd["location"]) for fd in finding_dicts}
+    kept_parsed_findings = [
+        f for f in sorted_findings if (f.dimension, f.title.strip(), f.location.strip()) in kept_titles
+    ]
+    dimensions = _normalize_dimension_summaries(parsed.dimension_summaries, kept_parsed_findings)
 
     high_cnt = sum(1 for f in finding_dicts if f["severity"] == "high")
     med_cnt = sum(1 for f in finding_dicts if f["severity"] == "medium")
     low_cnt = sum(1 for f in finding_dicts if f["severity"] == "low")
     now_iso = datetime.now(timezone.utc).isoformat()
 
+    all_trunc_notices = list(dict.fromkeys(
+        list(stats.get("truncation_notices") or [])
+        + list(tender_digest.get("truncation_notices") or [])
+        + guard_notes
+    ))
+
     coverage_parts: list[str] = []
-    stats = bid_digest["stats"]
     pct = round(stats["coverage_ratio"] * 100)
     coverage_parts.append(
-        f"本次送审终稿正文与关键表共 {stats['sent_chars']:,} 字（占全文约 {pct}%，共 {stats['chapters_total']} 章 / 抽审 {stats['tables_sent']} 张关键表）"
+        f"本次送审终稿正文与关键表共 {stats['sent_chars']:,} 字（占全文约 {pct}%，共 {stats['chapters_total']} 章 / 送审 {stats['tables_sent']} 张表）"
     )
     if pdf_metrics and pdf_metrics.get("scanned_pages", 0) > 0:
         coverage_parts.append(f"含 {pdf_metrics['scanned_pages']} 页纯图扫描附件未做文字语义审校")
     if tender_digest["available"]:
-        coverage_parts.append(f"已对照本项目招标摘录 {tender_digest['sent_chars']:,} 字")
+        t_mode = "全文" if not tender_digest.get("truncated") else "摘录"
+        coverage_parts.append(f"已对照本项目招标{t_mode} {tender_digest['sent_chars']:,} 字")
     else:
         coverage_parts.append("本项目尚未上传可提取文字的招标原件，本次主要基于终稿内部前后一致性复核")
+    if all_trunc_notices:
+        coverage_parts.append("超长边界提示：" + "；".join(all_trunc_notices[:4]))
     auto_coverage = "；".join(coverage_parts) + "。"
     model_cov = (parsed.coverage_note or "").strip()
     final_coverage_note = f"{auto_coverage} {model_cov}".strip() if model_cov and model_cov not in auto_coverage else auto_coverage
@@ -1483,6 +1549,8 @@ def run_final_bid_ai_review(
             **stats,
             "tender_available": tender_digest["available"],
             "tender_sent_chars": tender_digest["sent_chars"],
+            "tender_truncated": bool(tender_digest.get("truncated")),
+            "truncation_notices": all_trunc_notices,
             "scanned_pages": pdf_metrics["scanned_pages"] if pdf_metrics else 0,
             "note": final_coverage_note,
         },

@@ -457,7 +457,10 @@ def _extract_document_view(doc: Document) -> DocumentView:
             pic_count = len(child.xpath(".//*[local-name()='blip']"))
             heading_styles = {"Heading 1", "Heading 2", "Title", "标题 1", "标题 2"}
             if style_name in heading_styles and text:
-                if style_name in {"Heading 1", "Title", "标题 1"} or text.startswith(("一、", "二、", "三、", "四、", "五、", "六、", "七、", "八、", "九、", "十、", "6.", "7.", "9.", "10.")):
+                if style_name in {"Heading 1", "Title", "标题 1"} or re.match(
+                    r"^(?:[一二三四五六七八九十百]+、|第[一二三四五六七八九十百0-9]+[章节部分篇]|\d+(?:\.\d+)?(?=[、.．\s\u4e00-\u9fff]))",
+                    text,
+                ):
                     current_chapter = text[:60]
                     _ensure_chapter(current_chapter)
             elif text and _is_pseudo_heading(child, text, p):
@@ -1270,13 +1273,21 @@ def _check_todo_and_highlight(ctx: AuditContext) -> tuple[list[dict], str]:
 # Check 2: Raw Refs, Field Errors & Unfilled Blanks
 # ---------------------------------------------------------------------------
 
+_BLANK_ROLE_NAME_SLOT_RE = re.compile(
+    r"(?:本项目经理|拟任项目经理|拟派项目经理|本项目负责人|拟任项目负责人|拟派项目负责人)"
+    r"(?:[：:]\s*|\s{1,}|_{2,}|（\s*）|\(\s*\)|【\s*】)"
+    r"(?=在(?:本?项目|本?工程|合同)?(?:服务|施工|履约|实施)?期间|不在其他项目|不随意更换|同志|担任|负责)"
+)
+
+
 def _check_placeholders_and_refs(ctx: AuditContext) -> tuple[list[dict], str]:
     findings: list[dict] = []
     date_blank_locs: list[str] = []
+    role_blank_hits = 0
     hard_hits = 0
 
     def _scan_text(loc: str, text: str) -> None:
-        nonlocal hard_hits
+        nonlocal hard_hits, role_blank_hits
         if not text:
             return
         if _RAW_REF_RE.search(text):
@@ -1314,6 +1325,17 @@ def _check_placeholders_and_refs(ctx: AuditContext) -> tuple[list[dict], str]:
                         text,
                         "按真实项目信息补齐或删除提示语。",
                     ))
+        if _BLANK_ROLE_NAME_SLOT_RE.search(_norm(text)):
+            role_blank_hits += 1
+            if role_blank_hits <= 8:
+                findings.append(_finding(
+                    "placeholders_and_refs", "placeholders", "warning",
+                    "承诺条款中拟任项目经理/负责人姓名留空",
+                    loc,
+                    "检测到承诺句中「本项目经理 / 项目负责人」后的姓名空槽未填写，可能被评审认定为关键承诺不完整。",
+                    text,
+                    "请补填拟任项目经理/项目负责人真实姓名，并与报价表、人员汇总表保持一致。",
+                ))
         if _DATE_BLANK_RE.search(text):
             date_blank_locs.append(loc)
 
@@ -1339,7 +1361,12 @@ def _check_placeholders_and_refs(ctx: AuditContext) -> tuple[list[dict], str]:
 
     if not findings:
         return [], "无未渲染标记、无模板占位词、无漏填日期槽"
-    return findings, f"检出 {hard_hits} 处硬性占位/域错、{len(date_blank_locs)} 处空白日期槽"
+    parts = [f"检出 {hard_hits} 处硬性占位/域错"]
+    if role_blank_hits:
+        parts.append(f"{role_blank_hits} 处人名空槽")
+    if date_blank_locs or not role_blank_hits:
+        parts.append(f"{len(date_blank_locs)} 处空白日期槽")
+    return findings, "、".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1472,13 +1499,26 @@ def _tax_basis_for_span(norm: str, start: int, end: int) -> str:
     if "incl" in suffix_kinds:
         return "incl"
 
-    prefix_start = max(0, start - 30)
+    prefix_start = max(0, start - 56)
     prefix_kinds: set[str] = set()
     for ts, te, kind, _tok in tokens:
         if te > start or ts < prefix_start:
             continue
         gap = norm[te:start]
-        if re.search(r"[。；;\n]", gap):
+        if "\n\n" in gap or gap.count("\n") > 1:
+            continue
+        if "\n" in gap:
+            before_nl = gap.split("\n", 1)[0]
+            if re.search(r"\d", before_nl) or _CN_UPPER_MONEY_RE.search(before_nl):
+                continue
+        # Ignore a semicolon that merely separates paired uppercase & lowercase of the same amount
+        # (e.g. "总报价：（不包含增值税）\n（大写）：叁拾玖万肆仟玖佰元；（小写）394900.00 元").
+        gap_no_pair_semi = re.sub(
+            r"[；;](?=\s*[（(]?\s*(?:人民币\s*)?小写)",
+            " ",
+            gap,
+        )
+        if re.search(r"[。；;]", gap_no_pair_semi):
             continue
         if re.search(r"\d", gap) or re.search(r"[、+]", gap):
             continue
@@ -1661,12 +1701,35 @@ def _extract_upper_lower_pairs(text: str) -> list[dict[str, Any]]:
         return []
     lower_spans = _find_money_spans(norm)
     boundary_chars = "；;。\n"
+    _pair_lower_after_semi_re = re.compile(
+        r"^\s*(?:[（(]\s*(?:人民币\s*)?小写|小写\s*[:：]|(?:人民币\s*)?[¥￥]|RMB\b)",
+        re.IGNORECASE,
+    )
 
     def _clause_bounds(ps: int, pe: int) -> tuple[int, int]:
-        left = max(norm.rfind(ch, 0, ps) for ch in boundary_chars) + 1
-        rights = [norm.find(ch, pe) for ch in boundary_chars]
-        rights = [r for r in rights if r != -1]
-        return left, (min(rights) if rights else len(norm))
+        left = 0
+        pos = ps - 1
+        while pos >= 0:
+            ch = norm[pos]
+            if ch in boundary_chars:
+                if ch in "；;" and _pair_lower_after_semi_re.match(norm[pos + 1 :]):
+                    pos -= 1
+                    continue
+                left = pos + 1
+                break
+            pos -= 1
+        right = len(norm)
+        pos = pe
+        while pos < len(norm):
+            ch = norm[pos]
+            if ch in boundary_chars:
+                if ch in "；;" and _pair_lower_after_semi_re.match(norm[pos + 1 :]):
+                    pos += 1
+                    continue
+                right = pos
+                break
+            pos += 1
+        return left, right
 
     up_clauses = [_clause_bounds(m.start(), m.end()) for m, _ in up_entries]
     candidates: list[tuple[int, int, int]] = []
@@ -3604,7 +3667,10 @@ def _run_wps_refresh(raw_docx: bytes) -> dict:
         except preview.PreviewError as exc:
             return {"status": "failed", "error_reason": exc.refresh_error_reason}
         except Exception as exc:
-            return {"status": "failed", "error_reason": type(exc).__name__}
+            msg = str(exc).strip()
+            if msg and re.search(r"[\u4e00-\u9fff]", msg) and len(msg) <= 120:
+                return {"status": "failed", "error_reason": msg}
+            return {"status": "failed", "error_reason": f"WPS 导出校验异常（{type(exc).__name__}）"}
 
         receipt = json.loads((export_dir / "receipt.json").read_text(encoding="utf-8"))
         refreshed_docx = (export_dir / "refreshed.docx").read_bytes()

@@ -142,11 +142,11 @@ onBeforeUnmount(() => {
             to="/tools"
             class="topbar-link"
             :class="{ active: isActive('/tools') }"
-            aria-label="交标工具箱"
+            aria-label="WPS 更新目录导 PDF & 体积瘦身"
             :title="
               deliveryRunningCount > 0
                 ? `交标工具（${deliveryRunningCount} 个任务后台运行中）`
-                : '双稿比对 / WPS 刷目录导 PDF / 体积瘦身'
+                : 'WPS 更新目录导 PDF & 体积瘦身'
             "
           >
             <Icon name="package" :size="14" />

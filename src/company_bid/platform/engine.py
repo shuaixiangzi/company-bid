@@ -342,7 +342,11 @@ class Engine:
     def stage_new(self, initial_input: dict, *, fixture=False, pause_before_writing=False,
                   model_response_origin=None, tender_embedded_max_bytes=None, pipeline="automatic", backend=None,
                   tender_ocr_recovery=None, tender_ocr_page_overrides=None, tender_ocr_parent_run_id=None,
-                  allow_protected_pricing_detail: bool = False) -> StagedRun:
+                  allow_protected_pricing_detail: bool = False, write_scope: str = "business_only") -> StagedRun:
+        if write_scope not in {"business_only", "business_plus_tech_l1"}:
+            raise Conflict("不支持的编写范围。")
+        if pipeline != "semi_finished_agent" and write_scope != "business_only":
+            raise Conflict("编写范围选择仅供半成品写标使用。")
         store = StagingStore(self.store.root, self.db)
         if tender_ocr_recovery is not None and (fixture or pipeline != "semi_finished_agent" or (backend or self.backend) != "deepseek"):
             raise Conflict("OCR recovery requires a formal semi-finished run.")
@@ -365,6 +369,8 @@ class Engine:
             config = {"pipeline": pipeline, PLATFORM_BACKEND: selected, "platform_budget": budget.as_dict()}
             if allow_protected_pricing_detail:
                 config["allow_protected_pricing_detail"] = True
+            if write_scope != "business_only":
+                config["write_scope"] = write_scope
             if selected == "deepseek":
                 if self.backend != "deepseek":
                     raise Conflict("The official SDK backend is disabled on this host.")

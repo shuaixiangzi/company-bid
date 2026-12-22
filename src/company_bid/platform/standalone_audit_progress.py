@@ -223,6 +223,7 @@ class StandaloneAuditProgress:
         *,
         has_tender: bool = False,
         run_ocr: bool = True,
+        run_pricing_llm: bool = False,
         ocr_engine_label: str = "OCR",
         mode: str = "create",
         title: str = "",
@@ -261,7 +262,11 @@ class StandaloneAuditProgress:
                 "key": "llm",
                 "label": "智能深度核验",
                 "status": "pending",
-                "detail": "证照信誉 · 人员社保 · 业绩合同 · 正文条款",
+                "detail": (
+                    "证照信誉 · 人员社保 · 业绩合同 · 匿名报价 · 正文条款"
+                    if run_pricing_llm
+                    else "证照信誉 · 人员社保 · 业绩合同 · 正文条款"
+                ),
             },
             {
                 "key": "save",
@@ -306,6 +311,7 @@ class StandaloneAuditProgress:
                     "personnel": "pending",
                     "performance": "pending",
                     "body_semantics": "pending",
+                    **({"pricing_audit": "pending"} if run_pricing_llm else {}),
                 },
                 "llm_module_details": {},
                 "steps": steps,
@@ -447,25 +453,39 @@ class StandaloneAuditProgress:
                     rec["percent"] = max(int(rec["percent"]), 16)
                 return
 
-            # Parallel 4 modules: advance percent smoothly from 74% -> 95%
+            # Parallel audit modules (4 core + optional anonymous pricing_audit;
+            # when body_semantics splits into body_commercial + body_technical, track both chips live!)
             rec["phase"] = "llm"
-            proof_keys = ("qual_and_credit", "personnel", "performance", "body_semantics")
-            finished = sum(1 for k in proof_keys if rec["llm_modules"].get(k) in {"done", "failed", "skipped"})
-            running = [k for k in proof_keys if rec["llm_modules"].get(k) == "running"]
-            pct = 74 + int(round((finished / 4.0) * 21))
+            has_split_body = (
+                "body_commercial" in rec["llm_modules"] or "body_technical" in rec["llm_modules"]
+            )
+            base_keys = ["qual_and_credit", "personnel", "performance"]
+            if "pricing_audit" in rec["llm_modules"]:
+                base_keys.append("pricing_audit")
+            if has_split_body:
+                base_keys.extend(["body_commercial", "body_technical"])
+            else:
+                base_keys.append("body_semantics")
+            total_mods = len(base_keys)
+            finished = sum(1 for k in base_keys if rec["llm_modules"].get(k) in {"done", "failed", "skipped"})
+            running = [k for k in base_keys if rec["llm_modules"].get(k) == "running"]
+            pct = 74 + int(round((finished / float(max(1, total_mods))) * 21))
             rec["percent"] = max(int(rec["percent"]), min(95, pct))
             name_map = {
                 "qual_and_credit": "证照与信誉",
                 "personnel": "人员与社保",
                 "performance": "业绩与合同",
+                "pricing_audit": "匿名报价与清单",
+                "body_commercial": "商务与表证",
+                "body_technical": "技术方案与评分",
                 "body_semantics": "正文内容与条款",
             }
             if running:
                 run_labels = "、".join(name_map.get(k, k) for k in running)
-                rec["label"] = f"智能深度核验中（{finished}/4 已完成）"
+                rec["label"] = f"智能深度核验中（{finished}/{total_mods} 已完成）"
                 rec["detail"] = f"正在核验：{run_labels}"
             else:
-                rec["label"] = f"智能深度核验已完成（{finished}/4）"
+                rec["label"] = f"智能深度核验已完成（{finished}/{total_mods}）"
                 rec["detail"] = detail or "正在汇总核验结论…"
             self._set_step(rec, "llm", "running" if running else "done", rec["detail"])
 

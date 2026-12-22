@@ -2064,10 +2064,17 @@ def _release_binding(title, docs, manifest):
                  Path(__file__).with_name("knowledge.py"), Path(__file__).with_name("freeze_blind.py"),
                  Path(rendering.__file__)]
         schema = "bid.claim-reviewed-release.v1"
-    return {"schema": schema, "content_sha256": _digest([title, docs]),
-            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
-            "code_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
-            "libraries": {name: installed_version(name) for name in libraries}}
+    write_scope = os.environ.get("DSH_BID_WRITE_SCOPE", "business_only")
+    write_scope = write_scope.strip() if isinstance(write_scope, str) else ""
+    if write_scope not in ("business_only", "business_plus_tech_l1"):
+        write_scope = "business_only"
+    binding = {"schema": schema, "content_sha256": _digest([title, docs]),
+               "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+               "code_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+               "libraries": {name: installed_version(name) for name in libraries}}
+    if write_scope == "business_plus_tech_l1":
+        binding["write_scope"] = "business_plus_tech_l1"
+    return binding
 
 
 def _review_record(key):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from functools import partial
 import logging
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Annotated
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, FastAPI, File, Form, Path as ApiPath, UploadFile
+from fastapi import APIRouter, Body, Depends, FastAPI, File, Form, Path as ApiPath, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
@@ -26,10 +27,17 @@ from .audit_harvest import (
 )
 from .bid_proof_auditor import deepseek_vision_status
 from .dashscope_ocr import configured_audit_vision_engine, dashscope_ocr_status
-from .db import Conflict
+from .db import Conflict, NotFound
 from .final_bid_ai_review import FinalBidAiReviewError
 from .final_bid_audit import FinalBidValidationError
 from .intranet_paddle_ocr import check_intranet_ocr_health, intranet_ocr_url
+from .module_handoff import (
+    HandoffNotReadyError,
+    build_audit_handoff_preview,
+    load_delivery_output_handoff,
+    load_run_handoff_bid_file,
+    load_run_handoff_tender_files,
+)
 from .standalone_audit_progress import (
     dismiss_standalone_audit_progress,
     get_standalone_audit_progress,
@@ -302,6 +310,169 @@ async def _collect_tender_uploads_to_files(
     return out
 
 
+def _str_param(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _handoff_bid_suffix(filename: str) -> str:
+    lower = (filename or "").strip().lower()
+    if lower.endswith(".pdf"):
+        return ".pdf"
+    if lower.endswith(".docx"):
+        return ".docx"
+    return ""
+
+
+def _stage_handoff_bid_file(handoff: dict, staging_dir: Path, max_bytes: int) -> tuple[str, Path]:
+    """Copy a handoff bid into the request staging dir (never reference/mutate the immutable source)."""
+    filename = str(handoff.get("filename") or "").strip() or "投标文件.docx"
+    suffix = _handoff_bid_suffix(filename)
+    if not suffix:
+        raise HandoffNotReadyError("仅支持将 .docx 或 .pdf 成品标书带入成品审标")
+    try:
+        size_bytes = int(handoff.get("size_bytes") or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0
+    if size_bytes <= 0:
+        raise HandoffNotReadyError("交付件原文件缺失或不可读")
+    if size_bytes > max_bytes:
+        raise FinalBidValidationError(f"成品标书体积超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+    src_path = Path(str(handoff.get("path") or ""))
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = staging_dir / f"bid{suffix}"
+    try:
+        if not src_path.is_file():
+            raise HandoffNotReadyError("交付件原文件缺失或不可读")
+        shutil.copyfile(src_path, dest_path)
+        copied = dest_path.stat().st_size
+    except HandoffNotReadyError:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except OSError as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HandoffNotReadyError("交付件原文件缺失或不可读") from exc
+    if copied <= 0:
+        dest_path.unlink(missing_ok=True)
+        raise HandoffNotReadyError("交付件原文件缺失或不可读")
+    if copied > max_bytes:
+        dest_path.unlink(missing_ok=True)
+        raise FinalBidValidationError(f"成品标书体积超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+    return filename, dest_path
+
+
+def _read_handoff_bid_bytes(handoff: dict, max_bytes: int) -> tuple[str, bytes]:
+    """Read a handoff bid into memory for the synchronous audit path."""
+    filename = str(handoff.get("filename") or "").strip() or "投标文件.docx"
+    suffix = _handoff_bid_suffix(filename)
+    if not suffix:
+        raise HandoffNotReadyError("仅支持将 .docx 或 .pdf 成品标书带入成品审标")
+    try:
+        size_bytes = int(handoff.get("size_bytes") or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0
+    if size_bytes <= 0:
+        raise HandoffNotReadyError("交付件原文件缺失或不可读")
+    if size_bytes > max_bytes:
+        raise FinalBidValidationError(f"成品标书体积超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+    src_path = Path(str(handoff.get("path") or ""))
+    try:
+        if not src_path.is_file():
+            raise HandoffNotReadyError("交付件原文件缺失或不可读")
+        data = src_path.read_bytes()
+    except HandoffNotReadyError:
+        raise
+    except OSError as exc:
+        raise HandoffNotReadyError("交付件原文件缺失或不可读") from exc
+    if not data:
+        raise HandoffNotReadyError("交付件原文件缺失或不可读")
+    if len(data) > max_bytes:
+        raise FinalBidValidationError(f"成品标书体积超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+    return filename, data
+
+
+def _stage_handoff_tender_files(files: list[dict], staging_dir: Path) -> list[tuple[str, Path]]:
+    """Copy run-frozen tender files into the request staging dir, enforcing upload limits."""
+    if not files:
+        return []
+    if len(files) > _MAX_TENDER_FILES:
+        raise FinalBidValidationError(f"招标文件包最多支持 {_MAX_TENDER_FILES} 份文件（含附件）")
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    out: list[tuple[str, Path]] = []
+    written: list[Path] = []
+    total_bytes = 0
+    try:
+        for index, item in enumerate(files, start=1):
+            filename = str(item.get("filename") or "").strip()
+            lower = filename.lower()
+            matched_ext = next((ext for ext in _ALLOWED_TENDER_EXTS if lower.endswith(ext)), None)
+            if matched_ext is None:
+                continue
+            src_path = Path(str(item.get("path") or ""))
+            if not src_path.is_file():
+                continue
+            dest_path = staging_dir / f"tender_{index}{matched_ext}"
+            try:
+                shutil.copyfile(src_path, dest_path)
+                size_bytes = dest_path.stat().st_size
+            except OSError:
+                dest_path.unlink(missing_ok=True)
+                continue
+            if size_bytes <= 0:
+                dest_path.unlink(missing_ok=True)
+                continue
+            written.append(dest_path)
+            if size_bytes > _MAX_TENDER_BYTES:
+                raise FinalBidValidationError(
+                    f"招标文件/附件《{filename}》体积超过上限（最大 {_MAX_TENDER_BYTES // (1024 * 1024)} MB）"
+                )
+            total_bytes += size_bytes
+            if total_bytes > _MAX_TENDER_TOTAL_BYTES:
+                raise FinalBidValidationError(
+                    f"招标文件包总大小超过上限（最大 {_MAX_TENDER_TOTAL_BYTES // (1024 * 1024)} MB）"
+                )
+            out.append((filename, dest_path))
+    except BaseException:
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise
+    return out
+
+
+def _read_handoff_tender_bytes(files: list[dict]) -> list[tuple[str, bytes]]:
+    """Read run-frozen tender files into memory for the synchronous audit path."""
+    if not files:
+        return []
+    if len(files) > _MAX_TENDER_FILES:
+        raise FinalBidValidationError(f"招标文件包最多支持 {_MAX_TENDER_FILES} 份文件（含附件）")
+    out: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    for item in files:
+        filename = str(item.get("filename") or "").strip()
+        lower = filename.lower()
+        if not any(lower.endswith(ext) for ext in _ALLOWED_TENDER_EXTS):
+            continue
+        src_path = Path(str(item.get("path") or ""))
+        if not src_path.is_file():
+            continue
+        try:
+            data = src_path.read_bytes()
+        except OSError:
+            continue
+        if not data:
+            continue
+        if len(data) > _MAX_TENDER_BYTES:
+            raise FinalBidValidationError(
+                f"招标文件/附件《{filename}》体积超过上限（最大 {_MAX_TENDER_BYTES // (1024 * 1024)} MB）"
+            )
+        total_bytes += len(data)
+        if total_bytes > _MAX_TENDER_TOTAL_BYTES:
+            raise FinalBidValidationError(
+                f"招标文件包总大小超过上限（最大 {_MAX_TENDER_TOTAL_BYTES // (1024 * 1024)} MB）"
+            )
+        out.append((filename, data))
+    return out
+
+
 def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user) -> None:
     store = getattr(library, "store", None)
     if store is not None:
@@ -415,9 +586,36 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
     def list_cases(actor: dict = Depends(current_user)):
         return {"items": list_standalone_audit_cases(db, actor["user_id"])}
 
+    @router.get("/handoff-preview")
+    async def handoff_preview(
+        from_project_id: str = Query(default=""),
+        from_run_id: str = Query(default=""),
+        from_delivery_record_id: str = Query(default=""),
+        from_delivery_output_id: str = Query(default=""),
+        actor: dict = Depends(current_user),
+    ):
+        """Return a sanitized preview of a source carried into standalone audit (no local disk paths)."""
+        try:
+            return await run_in_threadpool(
+                partial(
+                    build_audit_handoff_preview,
+                    db,
+                    store,
+                    actor["user_id"],
+                    from_project_id=_str_param(from_project_id),
+                    from_run_id=_str_param(from_run_id),
+                    from_delivery_record_id=_str_param(from_delivery_record_id),
+                    from_delivery_output_id=_str_param(from_delivery_output_id),
+                )
+            )
+        except NotFound:
+            return _error_json(404, "handoff_source_not_found", "引用的来源文件不存在或无权访问")
+        except HandoffNotReadyError as exc:
+            return _error_json(422, "handoff_source_not_ready", str(exc))
+
     @router.post("/cases", status_code=201)
     async def create_case(
-        bid_file: UploadFile = File(...),
+        bid_file: UploadFile | None = File(default=None),
         tender_file: UploadFile | None = File(default=None),
         tender_files: list[UploadFile] | None = File(default=None),
         title: str = Form(default=""),
@@ -426,9 +624,14 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
         bid_deadline: str = Form(default=""),
         run_wps: str = Form(default="true"),
         run_proof_ocr: str = Form(default="true"),
+        strict_pricing_redaction: str = Form(default="false"),
         notes: str = Form(default=""),
         progress_id: str = Form(default=""),
         from_unpack_id: str = Form(default=""),
+        from_project_id: str = Form(default=""),
+        from_run_id: str = Form(default=""),
+        from_delivery_record_id: str = Form(default=""),
+        from_delivery_output_id: str = Form(default=""),
         async_mode: str = Form(default="false"),
         actor: dict = Depends(current_user),
     ):
@@ -438,8 +641,40 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
         parsed_deadline, err = _parse_deadline(bid_deadline)
         if err is not None:
             return err
+        uploaded_bid = bid_file is not None and hasattr(bid_file, "read") and bool((getattr(bid_file, "filename", None) or "").strip())
+        src_project_id = _str_param(from_project_id)
+        src_run_id = _str_param(from_run_id)
+        src_record_id = _str_param(from_delivery_record_id)
+        src_output_id = _str_param(from_delivery_output_id)
+        has_project_ref = bool(src_project_id or src_run_id)
+        has_delivery_ref = bool(src_record_id or src_output_id)
+        if has_project_ref and has_delivery_ref:
+            return _error_json(
+                422,
+                "handoff_source_not_ready",
+                "一次只能选择一种来源带入成品审标，请勿同时传入 AI 写标与交标工具来源",
+            )
+        if has_project_ref and not (src_project_id and src_run_id):
+            return _error_json(
+                422,
+                "handoff_source_not_ready",
+                "AI 写标来源参数不完整，请同时提供项目与标书版本",
+            )
+        if has_delivery_ref and not (src_record_id and src_output_id):
+            return _error_json(
+                422,
+                "handoff_source_not_ready",
+                "交标工具来源参数不完整，请同时提供记录与产出文件",
+            )
+        if not uploaded_bid and not has_project_ref and not has_delivery_ref:
+            return _error_json(
+                422,
+                "standalone_audit_missing_bid_file",
+                "请上传成品标书文件（.docx / .pdf），或从 AI 写标 / 交标工具一键带入",
+            )
         store = getattr(library, "store", None)
         async_enabled = _parse_bool(async_mode, False)
+        effective_title = title
 
         if async_enabled and store is not None:
             staging_dir = store.resolve(f"standalone-audit-staging/api_{uuid4().hex[:16]}")
@@ -447,18 +682,76 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
             keep_staging = False
             try:
                 try:
-                    bid_name, bid_path, _bid_size = await _stream_bounded_upload_to_file(
-                        bid_file,
-                        _effective_max_bid_bytes(),
-                        "成品标书",
-                        staging_dir,
-                        "bid",
-                    )
-                    collected_tender_paths = await _collect_tender_uploads_to_files(
-                        tender_file, tender_files, staging_dir
-                    )
+                    max_bid_bytes = _effective_max_bid_bytes()
+                    if uploaded_bid and bid_file is not None:
+                        bid_name, bid_path, _bid_size = await _stream_bounded_upload_to_file(
+                            bid_file,
+                            max_bid_bytes,
+                            "成品标书",
+                            staging_dir,
+                            "bid",
+                        )
+                        collected_tender_paths = await _collect_tender_uploads_to_files(
+                            tender_file, tender_files, staging_dir
+                        )
+                    elif has_project_ref:
+                        handoff_bid = await run_in_threadpool(
+                            load_run_handoff_bid_file,
+                            db,
+                            store,
+                            actor["user_id"],
+                            src_project_id,
+                            src_run_id,
+                        )
+                        if not (effective_title or "").strip():
+                            effective_title = str(handoff_bid.get("project_name") or "").strip()
+                        bid_name, bid_path = await run_in_threadpool(
+                            _stage_handoff_bid_file,
+                            handoff_bid,
+                            staging_dir,
+                            max_bid_bytes,
+                        )
+                        collected_tender_paths = await _collect_tender_uploads_to_files(
+                            tender_file, tender_files, staging_dir
+                        )
+                        if not collected_tender_paths and not from_unpack_id.strip():
+                            handoff_tenders = await run_in_threadpool(
+                                load_run_handoff_tender_files,
+                                db,
+                                store,
+                                actor["user_id"],
+                                src_project_id,
+                                src_run_id,
+                            )
+                            collected_tender_paths = await run_in_threadpool(
+                                _stage_handoff_tender_files,
+                                handoff_tenders,
+                                staging_dir,
+                            )
+                    else:
+                        handoff_bid = await run_in_threadpool(
+                            load_delivery_output_handoff,
+                            db,
+                            store,
+                            actor["user_id"],
+                            src_record_id,
+                            src_output_id,
+                        )
+                        bid_name, bid_path = await run_in_threadpool(
+                            _stage_handoff_bid_file,
+                            handoff_bid,
+                            staging_dir,
+                            max_bid_bytes,
+                        )
+                        collected_tender_paths = await _collect_tender_uploads_to_files(
+                            tender_file, tender_files, staging_dir
+                        )
                 except FinalBidValidationError as exc:
                     return _error_json(422, "standalone_audit_invalid_file", str(exc))
+                except NotFound:
+                    return _error_json(404, "handoff_source_not_found", "引用的来源文件不存在或无权访问")
+                except HandoffNotReadyError as exc:
+                    return _error_json(422, "handoff_source_not_ready", str(exc))
 
                 collected_tenders: list[tuple[str, bytes]] | None = None
                 precomputed_criteria = None
@@ -474,8 +767,6 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                         collected_tenders = handoff_files
                         precomputed_criteria = handoff_criteria
                     except Exception as exc:
-                        from .db import NotFound
-
                         if isinstance(exc, NotFound):
                             return _error_json(404, "tender_unpack_not_found", "引用的招标速拆记录不存在或无权访问")
                         if isinstance(exc, TenderUnpackNotReadyError):
@@ -494,20 +785,19 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                         tender_paths=collected_tender_paths or None,
                         staging_dir=staging_dir,
                         precomputed_tender_criteria=precomputed_criteria,
-                        title=title,
+                        title=effective_title,
                         company_name_hint=company_name_hint,
                         ceiling_wan=parsed_ceiling,
                         bid_deadline=parsed_deadline,
                         run_wps=_parse_bool(run_wps, True),
                         run_proof_ocr=_parse_bool(run_proof_ocr, True),
+                        strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
                         notes=notes,
                         progress_id=progress_id.strip() or None,
                     )
                 except FinalBidValidationError as exc:
                     return _error_json(422, "standalone_audit_validation_error", str(exc))
                 except Exception as exc:
-                    from .db import NotFound
-
                     if isinstance(exc, NotFound):
                         raise
                     logger.exception("Standalone bid audit async start failed")
@@ -519,12 +809,63 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                     shutil.rmtree(staging_dir, ignore_errors=True)
 
         try:
-            bid_name, bid_bytes = await _read_bounded_upload(
-                bid_file, _effective_max_bid_bytes(), "成品标书"
-            )
-            collected_tenders = await _collect_tender_uploads(tender_file, tender_files)
+            max_bid_bytes = _effective_max_bid_bytes()
+            if uploaded_bid and bid_file is not None:
+                bid_name, bid_bytes = await _read_bounded_upload(
+                    bid_file, max_bid_bytes, "成品标书"
+                )
+                collected_tenders = await _collect_tender_uploads(tender_file, tender_files)
+            elif has_project_ref:
+                handoff_bid = await run_in_threadpool(
+                    load_run_handoff_bid_file,
+                    db,
+                    store,
+                    actor["user_id"],
+                    src_project_id,
+                    src_run_id,
+                )
+                if not (effective_title or "").strip():
+                    effective_title = str(handoff_bid.get("project_name") or "").strip()
+                bid_name, bid_bytes = await run_in_threadpool(
+                    _read_handoff_bid_bytes,
+                    handoff_bid,
+                    max_bid_bytes,
+                )
+                collected_tenders = await _collect_tender_uploads(tender_file, tender_files)
+                if not collected_tenders and not from_unpack_id.strip():
+                    handoff_tenders = await run_in_threadpool(
+                        load_run_handoff_tender_files,
+                        db,
+                        store,
+                        actor["user_id"],
+                        src_project_id,
+                        src_run_id,
+                    )
+                    collected_tenders = await run_in_threadpool(
+                        _read_handoff_tender_bytes,
+                        handoff_tenders,
+                    )
+            else:
+                handoff_bid = await run_in_threadpool(
+                    load_delivery_output_handoff,
+                    db,
+                    store,
+                    actor["user_id"],
+                    src_record_id,
+                    src_output_id,
+                )
+                bid_name, bid_bytes = await run_in_threadpool(
+                    _read_handoff_bid_bytes,
+                    handoff_bid,
+                    max_bid_bytes,
+                )
+                collected_tenders = await _collect_tender_uploads(tender_file, tender_files)
         except FinalBidValidationError as exc:
             return _error_json(422, "standalone_audit_invalid_file", str(exc))
+        except NotFound:
+            return _error_json(404, "handoff_source_not_found", "引用的来源文件不存在或无权访问")
+        except HandoffNotReadyError as exc:
+            return _error_json(422, "handoff_source_not_ready", str(exc))
 
         precomputed_criteria = None
         if not collected_tenders and from_unpack_id.strip():
@@ -539,8 +880,6 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 collected_tenders = handoff_files
                 precomputed_criteria = handoff_criteria
             except Exception as exc:
-                from .db import NotFound
-
                 if isinstance(exc, NotFound):
                     return _error_json(404, "tender_unpack_not_found", "引用的招标速拆记录不存在或无权访问")
                 if isinstance(exc, TenderUnpackNotReadyError):
@@ -558,20 +897,19 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                     bid_bytes=bid_bytes,
                     tender_files=collected_tenders or None,
                     precomputed_tender_criteria=precomputed_criteria,
-                    title=title,
+                    title=effective_title,
                     company_name_hint=company_name_hint,
                     ceiling_wan=parsed_ceiling,
                     bid_deadline=parsed_deadline,
                     run_wps=_parse_bool(run_wps, True),
                     run_proof_ocr=_parse_bool(run_proof_ocr, True),
+                    strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
                     notes=notes,
                     progress_id=progress_id.strip() or None,
                 )
             except FinalBidValidationError as exc:
                 return _error_json(422, "standalone_audit_validation_error", str(exc))
             except Exception as exc:
-                from .db import NotFound
-
                 if isinstance(exc, NotFound):
                     raise
                 logger.exception("Standalone bid audit async start failed")
@@ -588,20 +926,19 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 bid_bytes=bid_bytes,
                 tender_files=collected_tenders or None,
                 precomputed_tender_criteria=precomputed_criteria,
-                title=title,
+                title=effective_title,
                 company_name_hint=company_name_hint,
                 ceiling_wan=parsed_ceiling,
                 bid_deadline=parsed_deadline,
                 run_wps=_parse_bool(run_wps, True),
                 run_proof_ocr=_parse_bool(run_proof_ocr, True),
+                strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
                 notes=notes,
                 progress_id=progress_id.strip() or None,
             )
         except FinalBidValidationError as exc:
             return _error_json(422, "standalone_audit_validation_error", str(exc))
         except Exception as exc:
-            from .db import NotFound
-
             if isinstance(exc, NotFound):
                 raise
             logger.exception("Standalone bid audit creation failed")
@@ -627,6 +964,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
         bid_deadline: str = Form(default=""),
         run_wps: str = Form(default="true"),
         run_proof_ocr: str = Form(default="true"),
+        strict_pricing_redaction: str = Form(default="false"),
         notes: str = Form(default=""),
         progress_id: str = Form(default=""),
         async_mode: str = Form(default="false"),
@@ -677,6 +1015,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                         bid_deadline=parsed_deadline,
                         run_wps=_parse_bool(run_wps, True),
                         run_proof_ocr=_parse_bool(run_proof_ocr, True),
+                        strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
                         notes=notes,
                         progress_id=progress_id.strip() or None,
                     )
@@ -721,6 +1060,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                     bid_deadline=parsed_deadline,
                     run_wps=_parse_bool(run_wps, True),
                     run_proof_ocr=_parse_bool(run_proof_ocr, True),
+                    strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
                     notes=notes,
                     progress_id=progress_id.strip() or None,
                 )
@@ -752,6 +1092,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 bid_deadline=parsed_deadline,
                 run_wps=_parse_bool(run_wps, True),
                 run_proof_ocr=_parse_bool(run_proof_ocr, True),
+                strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
                 notes=notes,
                 progress_id=progress_id.strip() or None,
             )

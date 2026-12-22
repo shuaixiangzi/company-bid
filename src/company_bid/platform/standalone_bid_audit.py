@@ -65,7 +65,6 @@ from .final_bid_audit import (
     extract_pdf_section_page_map,
     extract_reference_facts_from_texts,
 )
-from .intranet_paddle_ocr import redact_sensitive_text_for_llm
 from .standalone_audit_progress import StandaloneAuditProgress, is_valid_progress_id
 from .standalone_llm_auditor import enhance_proof_audit_with_llm, extract_tender_criteria_llm
 from .store import DOCX_MEDIA_TYPE
@@ -201,17 +200,48 @@ def _merge_proof_checks_into_report(
 
     llm_meta = proof_audit.get("llm_audit") or {}
     body_mod = (llm_meta.get("modules") or {}).get("body_semantics") or {}
+    pricing_mod = (llm_meta.get("modules") or {}).get("pricing_audit") or {}
     body_status = str(body_mod.get("status") or "")
     if not body_status and str(llm_meta.get("status") or "") in {"offline", "failed", "skipped"}:
         body_status = str(llm_meta.get("status") or "")
     checks = base_checks.copy()
+    # Roll anonymous pricing LLM findings into the unified `pricing_and_arithmetic` check counts & summary.
+    pricing_chk = next((c for c in checks if c.get("check_id") == "pricing_and_arithmetic"), None)
+    if pricing_chk is not None:
+        p_all = [f for f in existing_findings + proof_findings if f.get("check_id") == "pricing_and_arithmetic"]
+        pb = sum(1 for f in p_all if f.get("severity") == "blocker")
+        pw = sum(1 for f in p_all if f.get("severity") == "warning")
+        pi = sum(1 for f in p_all if f.get("severity") == "info")
+        pricing_chk["blocker_count"] = pb
+        pricing_chk["warning_count"] = pw
+        pricing_chk["info_count"] = pi
+        pricing_chk["status"] = "fail" if pb > 0 else ("warning" if pw > 0 else "pass")
+        pr_st = str(pricing_mod.get("status") or "")
+        if pr_st == "completed":
+            pr_cnt = int(pricing_mod.get("finding_count") or 0)
+            pr_note = (
+                f"匿名报价直审另检出 {pr_cnt} 项提醒"
+                if pr_cnt > 0
+                else "已完成匿名完整报价直审复核"
+            )
+            cur_sum = str(pricing_chk.get("summary") or "")
+            if pr_note not in cur_sum:
+                pricing_chk["summary"] = f"{cur_sum}；{pr_note}" if cur_sum else pr_note
+        elif pr_st == "failed":
+            cur_sum = str(pricing_chk.get("summary") or "")
+            pr_note = "匿名报价直审未完成（已保留本地规则核验）"
+            if pr_note not in cur_sum:
+                pricing_chk["summary"] = f"{cur_sum}；{pr_note}" if cur_sum else pr_note
     checks.extend([
         _status_for("proof_performance_suitability", perf_summary, "业绩合适性与支撑件核验"),
         _status_for("proof_qual_and_credit", qual_summary, "证照有效期与信誉截图时效"),
         _status_for("proof_personnel_consistency", staff_summary, "人员证书与社保证明一致性"),
     ])
     if body_status == "completed":
-        body_cnt = int(body_mod.get("finding_count") or 0)
+        actual_body_cnt = sum(
+            1 for f in existing_findings + proof_findings if f.get("check_id") == "ai_body_semantics"
+        )
+        body_cnt = actual_body_cnt if actual_body_cnt > 0 or not body_mod.get("finding_count") else 0
         dimensions = "跨项目串标、商务矛盾、评分漏项、高风险承诺、填报与表证"
         if body_mod.get("physical_sections_sent"):
             dimensions += "、实页索引"
@@ -273,16 +303,64 @@ def _merge_proof_checks_into_report(
                 "未取得可比较的报价或招标限价，请核对报价总额、最高限价和计价口径。",
                 ignore_existing_risk=True,
             )
+    unverified_items: list[str] = [
+        str(x).strip() for x in (report.get("unverified_items") or []) if str(x or "").strip()
+    ]
+
+    def _add_unverified(msg: str) -> None:
+        clean = str(msg or "").strip()
+        if clean and clean not in unverified_items:
+            unverified_items.append(clean)
+
+    # Surface any genuine input truncation notices from LLM modules into the boundary strip
+    for n_txt in llm_meta.get("truncation_notices") or ():
+        _add_unverified(str(n_txt))
+
     wps_info = wps_result or report.get("wps") or {}
     wps_status = wps_info.get("status")
     if (source_format or report.get("source_format")) != "pdf" and (
         wps_result is not None or wps_info
     ) and wps_status != "refreshed":
-        state = {"skipped": "已跳过", "failed": "失败", "unavailable": "不可用"}.get(wps_status, "未完成")
-        mark_gap(
-            "wps_and_layout", f"WPS 刷域{state}",
-            "未能核实目录、页码与域更新情况，请打开文件逐项核对。",
-        )
+        if wps_status == "skipped" and wps_info.get("intentional_out_of_scope"):
+            _add_unverified(
+                "目录页码更新与域校验未在成品审标中执行（已归口至「交标工具」，正式交标前请在交标工具刷新目录或人工核对页码）。"
+            )
+        else:
+            state = {"skipped": "已跳过", "failed": "失败", "unavailable": "不可用"}.get(wps_status, "未完成")
+            mark_gap(
+                "wps_and_layout", f"WPS 刷域{state}",
+                "未能核实目录、页码与域更新情况，请打开文件逐项核对。",
+            )
+
+    # Deduplicate deterministic blank-PM-name warning when body semantics already caught the same blank PM slot (with tender citation).
+    has_llm_blank_pm = any(
+        f.get("check_id") == "ai_body_semantics"
+        and any(k in f"{f.get('title') or ''} {f.get('detail') or ''}" for k in ("项目经理", "项目负责人"))
+        and any(k in f"{f.get('title') or ''} {f.get('detail') or ''}" for k in ("未填", "留空", "空缺", "空白"))
+        for f in proof_findings
+    )
+    if has_llm_blank_pm:
+        before_len = len(existing_findings)
+        existing_findings = [
+            f for f in existing_findings
+            if not (
+                f.get("check_id") == "placeholders_and_refs"
+                and str(f.get("title") or "") == "承诺条款中拟任项目经理/负责人姓名留空"
+            )
+        ]
+        if len(existing_findings) != before_len:
+            ph_chk = next((c for c in checks if c.get("check_id") == "placeholders_and_refs"), None)
+            if ph_chk is not None:
+                rem_ph = [f for f in existing_findings if f.get("check_id") == "placeholders_and_refs"]
+                ph_b = sum(1 for f in rem_ph if f.get("severity") == "blocker")
+                ph_w = sum(1 for f in rem_ph if f.get("severity") == "warning")
+                ph_i = sum(1 for f in rem_ph if f.get("severity") == "info")
+                ph_chk["blocker_count"] = ph_b
+                ph_chk["warning_count"] = ph_w
+                ph_chk["info_count"] = ph_i
+                ph_chk["status"] = "fail" if ph_b > 0 else ("warning" if ph_w > 0 else "pass")
+                if not rem_ph:
+                    ph_chk["summary"] = "无未渲染标记、无模板占位词、无漏填日期槽"
 
     all_findings = existing_findings + proof_findings
     blocker = sum(1 for f in all_findings if f.get("severity") == "blocker")
@@ -294,6 +372,7 @@ def _merge_proof_checks_into_report(
     merged["overall_status"] = overall
     merged["checks"] = checks
     merged["findings"] = all_findings
+    merged["unverified_items"] = unverified_items
     merged["counts"] = {
         "blocker": blocker,
         "warning": warning,
@@ -1142,6 +1221,7 @@ def _execute_bid_audit_core(
     run_wps: bool,
     run_proof_ocr: bool,
     max_ocr_images: int,
+    strict_pricing_redaction: bool = False,
     ocr_transport: Callable[[str, bytes, str, float], tuple[int, bytes]] | None = None,
     llm_http_caller: Callable[[str, dict, str, int], bytes] | None = None,
     progress: StandaloneAuditProgress | None = None,
@@ -1198,15 +1278,64 @@ def _execute_bid_audit_core(
         ref_texts.append(("上传招标文件自动提取", str(tender_criteria["reference_digest"])))
     auto_facts = extract_reference_facts_from_texts(ref_texts)
 
+    def _resolve_lot_ceiling(
+        bid_view: Any, bid_fname: str, criteria_obj: dict[str, Any]
+    ) -> tuple[Decimal | None, str]:
+        lots = criteria_obj.get("lot_ceilings") or []
+        if not isinstance(lots, list) or len(lots) < 2:
+            return None, ""
+        # Detect the bid's declared lot number from filename + head paragraphs (cover & bid letter)
+        head_parts = [bid_fname or ""]
+        for p in list(getattr(bid_view, "paragraphs", ()) or ())[:160]:
+            txt = str(getattr(p, "text", "") or "").strip()
+            if txt:
+                head_parts.append(txt[:200])
+        head_blob = "\n".join(head_parts)
+        cn_map = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10"}
+
+        def _lot_num(s: str) -> str | None:
+            m = re.search(r"(?:第?\s*([一二三四五六七八九十\d]{1,2})\s*(?:标段|包|分包)|(?:标段|包|分包)\s*([一二三四五六七八九十\d]{1,2}))", s)
+            if not m:
+                return None
+            tok = (m.group(1) or m.group(2) or "").strip()
+            return cn_map.get(tok, tok) if tok else None
+
+        bid_lot_counts: dict[str, int] = {}
+        for m in re.finditer(r"(?:第?\s*([一二三四五六七八九十\d]{1,2})\s*(?:标段|包|分包)|(?:标段|包|分包)\s*([一二三四五六七八九十\d]{1,2}))", head_blob):
+            tok = (m.group(1) or m.group(2) or "").strip()
+            num = cn_map.get(tok, tok)
+            if num:
+                bid_lot_counts[num] = bid_lot_counts.get(num, 0) + 1
+        if not bid_lot_counts:
+            return None, ""
+        bid_lot = max(bid_lot_counts.items(), key=lambda kv: kv[1])[0]
+        for lc in lots:
+            if not isinstance(lc, dict):
+                continue
+            lc_num = _lot_num(str(lc.get("lot_label") or ""))
+            if lc_num == bid_lot and lc.get("ceiling_yuan"):
+                try:
+                    val = Decimal(str(lc["ceiling_yuan"])).quantize(Decimal("0.01"))
+                    if val > 0:
+                        return val, f"上传招标文件自动识别（{lc.get('lot_label')}）"
+                except Exception:
+                    continue
+        return None, ""
+
     if ceiling_wan is not None and ceiling_wan > 0:
         eff_ceiling_yuan = (ceiling_wan * Decimal(10_000)).quantize(Decimal("0.01"))
         eff_ceiling_src = ceiling_source_override or "经办本次填报"
-    elif tender_criteria.get("ceiling_yuan"):
-        eff_ceiling_yuan = Decimal(str(tender_criteria["ceiling_yuan"])).quantize(Decimal("0.01"))
-        eff_ceiling_src = "上传招标文件自动识别"
     else:
-        eff_ceiling_yuan = auto_facts["ceiling_yuan"]
-        eff_ceiling_src = auto_facts["ceiling_source"]
+        lot_ceil_yuan, lot_ceil_src = _resolve_lot_ceiling(view, bid_filename, tender_criteria)
+        if lot_ceil_yuan is not None:
+            eff_ceiling_yuan = lot_ceil_yuan
+            eff_ceiling_src = lot_ceil_src
+        elif tender_criteria.get("ceiling_yuan"):
+            eff_ceiling_yuan = Decimal(str(tender_criteria["ceiling_yuan"])).quantize(Decimal("0.01"))
+            eff_ceiling_src = "上传招标文件自动识别"
+        else:
+            eff_ceiling_yuan = auto_facts["ceiling_yuan"]
+            eff_ceiling_src = auto_facts["ceiling_source"]
 
     eff_deadline = bid_deadline
     eff_deadline_src = (deadline_source_override or "经办本次填报") if bid_deadline is not None else ""
@@ -1236,7 +1365,11 @@ def _execute_bid_audit_core(
     elif precomputed_wps is not None:
         wps_result = precomputed_wps
     else:
-        wps_result = _run_wps_refresh(bid_bytes) if run_wps else {"status": "skipped", "error_reason": None}
+        wps_result = (
+            _run_wps_refresh(bid_bytes)
+            if run_wps
+            else {"status": "skipped", "error_reason": None, "intentional_out_of_scope": True}
+        )
 
     ctx = AuditContext(
         doc=doc,
@@ -1340,10 +1473,21 @@ def _execute_bid_audit_core(
     if progress is not None:
         progress.start_step(
             "llm",
-            label="正在进行 4 项智能深度核验…",
-            detail="同时核验：证照信誉 · 人员社保 · 业绩合同 · 正文条款",
+            label=(
+                "正在进行 4 项智能深度核验…"
+                if strict_pricing_redaction
+                else "正在进行 5 项智能深度核验…"
+            ),
+            detail=(
+                "同时核验：证照信誉 · 人员社保 · 业绩合同 · 正文条款"
+                if strict_pricing_redaction
+                else "同时核验：证照信誉 · 人员社保 · 业绩合同 · 匿名报价与清单 · 正文条款"
+            ),
             percent=74,
         )
+    existing_pricing_findings = [
+        f for f in (base_report.get("findings") or []) if f.get("check_id") == "pricing_and_arithmetic"
+    ]
     proof_audit = enhance_proof_audit_with_llm(
         proof_audit,
         ocr_pages,
@@ -1357,6 +1501,8 @@ def _execute_bid_audit_core(
         project_name=eff_project_name,
         company_name=eff_company_name,
         pricing_meta=base_report.get("pricing"),
+        existing_pricing_findings=existing_pricing_findings,
+        strict_pricing_redaction=strict_pricing_redaction,
         pdf_page_map=pdf_page_map,
         redactor=redactor,
         ocr_failed_items=ocr_failed_items,
@@ -1517,6 +1663,7 @@ def create_standalone_audit_case_and_run(
     bid_deadline: date | None = None,
     run_wps: bool = True,
     run_proof_ocr: bool = True,
+    strict_pricing_redaction: bool = False,
     max_ocr_images: int = DEFAULT_MAX_OCR_IMAGES,
     notes: str = "",
     ocr_transport: Callable[[str, bytes, str, float], tuple[int, bytes]] | None = None,
@@ -1543,6 +1690,7 @@ def create_standalone_audit_case_and_run(
             progress_id,
             has_tender=bool(effective_tenders or precomputed_tender_criteria),
             run_ocr=run_proof_ocr,
+            run_pricing_llm=not strict_pricing_redaction,
             ocr_engine_label=ocr_lbl,
             mode="create",
             title=title,
@@ -1577,6 +1725,28 @@ def create_standalone_audit_case_and_run(
                 })
             tender_criteria = dict(precomputed_tender_criteria)
             tender_criteria["tender_files"] = stored_tfiles
+            # Hydrate `_per_file_texts` locally (reusing OCR cache, zero duplicate tender LLM call)
+            # so `pricing_audit` and `body_semantics` receive full XLSX BOQ & verbatim tender pages on fromUnpack handoff!
+            if not tender_criteria.get("_per_file_texts"):
+                try:
+                    hydrated = extract_tender_bundle_criteria(
+                        [(rec["filename"], blob) for rec, (_, blob) in zip(stored_tfiles, effective_tenders)],
+                        store=store,
+                        run_ocr=run_proof_ocr,
+                        ocr_transport=ocr_transport,
+                        include_full_text=True,
+                    )
+                    hydrated.pop("_full_text", None)
+                    if hydrated.get("_per_file_texts"):
+                        tender_criteria["_per_file_texts"] = hydrated["_per_file_texts"]
+                    src_metas = hydrated.get("source_files") or []
+                    for idx_h, rec in enumerate(stored_tfiles):
+                        sm = src_metas[idx_h] if idx_h < len(src_metas) and isinstance(src_metas[idx_h], dict) else {}
+                        rec["pages"] = int(sm.get("pages") or rec.get("pages") or 0)
+                        rec["ocr_pages"] = int(sm.get("ocr_pages") or rec.get("ocr_pages") or 0)
+                        rec["chars"] = int(sm.get("chars") or 0)
+                except Exception:
+                    logger.warning("Failed to hydrate _per_file_texts for fromUnpack handoff %s", case_id, exc_info=True)
             safe_tender_name = stored_tfiles[0]["filename"]
             tender_key = stored_tfiles[0]["storage_key"]
             tender_sha = stored_tfiles[0]["sha256"]
@@ -1619,6 +1789,7 @@ def create_standalone_audit_case_and_run(
             run_wps=run_wps,
             run_proof_ocr=run_proof_ocr,
             max_ocr_images=max_ocr_images,
+            strict_pricing_redaction=strict_pricing_redaction,
             ocr_transport=ocr_transport,
             llm_http_caller=llm_http_caller,
             progress=progress,
@@ -1792,6 +1963,7 @@ def add_standalone_audit_version(
     bid_deadline: date | None = None,
     run_wps: bool = True,
     run_proof_ocr: bool = True,
+    strict_pricing_redaction: bool = False,
     max_ocr_images: int = DEFAULT_MAX_OCR_IMAGES,
     notes: str = "",
     ocr_transport: Callable[[str, bytes, str, float], tuple[int, bytes]] | None = None,
@@ -1822,6 +1994,7 @@ def add_standalone_audit_version(
             progress_id,
             has_tender=bool(effective_tenders),
             run_ocr=run_proof_ocr,
+            run_pricing_llm=not strict_pricing_redaction,
             ocr_engine_label=ocr_lbl,
             mode="revision",
             title=case_row["title"],
@@ -1894,6 +2067,7 @@ def add_standalone_audit_version(
             run_wps=run_wps,
             run_proof_ocr=run_proof_ocr,
             max_ocr_images=max_ocr_images,
+            strict_pricing_redaction=strict_pricing_redaction,
             ocr_transport=ocr_transport,
             llm_http_caller=llm_http_caller,
             progress=progress,
@@ -2318,6 +2492,7 @@ def start_standalone_audit_case_async(
     bid_deadline: date | None = None,
     run_wps: bool = True,
     run_proof_ocr: bool = True,
+    strict_pricing_redaction: bool = False,
     max_ocr_images: int = DEFAULT_MAX_OCR_IMAGES,
     notes: str = "",
     ocr_transport: Callable[[str, bytes, str, float], tuple[int, bytes]] | None = None,
@@ -2364,6 +2539,7 @@ def start_standalone_audit_case_async(
             eff_progress_id,
             has_tender=bool(eff_tender_paths or precomputed_tender_criteria),
             run_ocr=run_proof_ocr,
+            run_pricing_llm=not strict_pricing_redaction,
             ocr_engine_label=_resolved_ocr_label(),
             mode="create",
             title=init_title,
@@ -2409,6 +2585,7 @@ def start_standalone_audit_case_async(
                     bid_deadline=bid_deadline,
                     run_wps=run_wps,
                     run_proof_ocr=run_proof_ocr,
+                    strict_pricing_redaction=strict_pricing_redaction,
                     max_ocr_images=max_ocr_images,
                     notes=notes,
                     ocr_transport=ocr_transport,
@@ -2466,6 +2643,7 @@ def start_standalone_audit_version_async(
     bid_deadline: date | None = None,
     run_wps: bool = True,
     run_proof_ocr: bool = True,
+    strict_pricing_redaction: bool = False,
     max_ocr_images: int = DEFAULT_MAX_OCR_IMAGES,
     notes: str = "",
     ocr_transport: Callable[[str, bytes, str, float], tuple[int, bytes]] | None = None,
@@ -2506,6 +2684,7 @@ def start_standalone_audit_version_async(
             eff_progress_id,
             has_tender=bool(eff_tender_paths),
             run_ocr=run_proof_ocr,
+            run_pricing_llm=not strict_pricing_redaction,
             ocr_engine_label=_resolved_ocr_label(),
             mode="revision",
             title=case_row["title"],
@@ -2551,6 +2730,7 @@ def start_standalone_audit_version_async(
                     bid_deadline=bid_deadline,
                     run_wps=run_wps,
                     run_proof_ocr=run_proof_ocr,
+                    strict_pricing_redaction=strict_pricing_redaction,
                     max_ocr_images=max_ocr_images,
                     notes=notes,
                     ocr_transport=ocr_transport,
@@ -2949,13 +3129,13 @@ def _run_standalone_bid_ai_review_unlocked(
         tender_texts.append(("招标文件条件摘录", str(tender_criteria["reference_digest"])))
     tender_digest = _extract_targeted_tender_digest(tender_texts)
 
-    # Redact proof & performance summaries safely (preserve historical contract amounts/dates for suitability, strip personal IDs/phones/banks)
+    # Pass historical performance summaries intact (current bid pricing is strictly redacted & gated below)
     safe_perf_items: list[dict[str, Any]] = []
     for item in perf_items[:15]:
-        safe_title, _ = redact_sensitive_text_for_llm(str(item.get("title") or ""), redact_itemized_pricing=False)
-        safe_client, _ = redact_sensitive_text_for_llm(str(item.get("client") or ""), redact_itemized_pricing=False)
+        safe_title = str(item.get("title") or "").strip()
+        safe_client = str(item.get("client") or "").strip()
         safe_excerpts = [
-            redact_sensitive_text_for_llm(str(ex), redact_itemized_pricing=False)[0][:200]
+            str(ex)[:200]
             for ex in (item.get("redacted_excerpts") or [])[:2]
         ]
         safe_perf_items.append({

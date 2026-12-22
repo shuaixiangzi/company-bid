@@ -15,6 +15,8 @@ const { success, error, info } = useToast();
 const listLoading = ref(false);
 const records = ref<TenderUnpackSummary[]>([]);
 const searchQuery = ref('');
+const statusFilter = ref<'all' | 'completed' | 'running' | 'failed'>('all');
+const showCreateModal = ref(false);
 const detailLoading = ref(false);
 const activeRecord = ref<TenderUnpackDetail | null>(null);
 const activeTab = ref<'disqual' | 'scoring' | 'prep' | 'quals' | 'formats'>('disqual');
@@ -250,16 +252,56 @@ function gateDimColor(dim: string): string {
   return 'purple';
 }
 
+const statusCounts = computed(() => {
+  const counts = { completed: 0, running: 0, failed: 0 };
+  for (const r of records.value) {
+    if (r.status === 'running') counts.running += 1;
+    else if (r.status === 'failed') counts.failed += 1;
+    else counts.completed += 1;
+  }
+  return counts;
+});
+
 const filteredRecords = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return records.value;
-  return records.value.filter(
-    (r) =>
+  return records.value.filter((r) => {
+    if (statusFilter.value === 'running' && r.status !== 'running') return false;
+    if (statusFilter.value === 'failed' && r.status !== 'failed') return false;
+    if (statusFilter.value === 'completed' && (r.status === 'running' || r.status === 'failed')) return false;
+    if (!q) return true;
+    return (
+      (r.project_name || '').toLowerCase().includes(q) ||
       r.title.toLowerCase().includes(q) ||
       (r.tender_code || '').toLowerCase().includes(q) ||
-      r.primary_filename.toLowerCase().includes(q),
-  );
+      r.primary_filename.toLowerCase().includes(q)
+    );
+  });
 });
+
+function openCreateModal() {
+  showCreateModal.value = true;
+}
+
+function closeCreateModal() {
+  if (submitting.value) return;
+  showCreateModal.value = false;
+}
+
+function resetFilters() {
+  statusFilter.value = 'all';
+  searchQuery.value = '';
+}
+
+async function reuploadFromFailed() {
+  await router.push('/tender-unpack');
+  openCreateModal();
+}
+
+function onModalKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && showCreateModal.value && !submitting.value) {
+    closeCreateModal();
+  }
+}
 
 const totalScorePoints = computed(() => {
   const items = activeResult.value?.scoring_items ?? [];
@@ -484,6 +526,7 @@ async function handleSubmit() {
     });
     tenderFiles.value = [];
     formTitle.value = '';
+    showCreateModal.value = false;
     activeRecord.value = detail;
     void loadList();
     if (detail.status === 'running') {
@@ -578,6 +621,7 @@ watch(
 );
 
 onMounted(async () => {
+  window.addEventListener('keydown', onModalKeydown);
   await loadList();
   if (isUnmounted) return;
   const id = route.params.unpackId;
@@ -587,6 +631,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onModalKeydown);
   isUnmounted = true;
   detailLoadSeq += 1;
   stopActiveRunningPoll();
@@ -595,7 +640,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="unpack-page">
+  <div :class="activeRecord ? 'unpack-page' : 'stack-md'">
     <!-- Detail View -->
     <template v-if="activeRecord">
       <div class="up-header-row">
@@ -681,7 +726,7 @@ onBeforeUnmount(() => {
       <div v-else-if="activeRecord.status === 'failed'" class="up-panel up-failed-box">
         <strong>本次招标拆解失败</strong>
         <p>{{ activeRecord.error_message || '未知错误，请检查文件是否加密或损坏后重试。' }}</p>
-        <Button type="primary" @click="router.push('/tender-unpack')">返回重新上传</Button>
+        <Button type="primary" @click="reuploadFromFailed">返回重新上传</Button>
       </div>
 
       <template v-else>
@@ -789,6 +834,17 @@ onBeforeUnmount(() => {
         </div>
         <div v-for="(cf, ci) in consistencyChecks" :key="ci" class="up-conflict-item">
           <strong>{{ cf.title }}</strong>：{{ cf.detail }}
+        </div>
+      </div>
+
+      <!-- Mega-Tender Coverage / AI Fallback Notice -->
+      <div v-if="activeResult?.coverage_notices?.length" class="up-conflict-banner">
+        <div class="up-conflict-head">
+          <Icon name="alert" :size="15" />
+          <strong>拆解覆盖与核对提示（{{ activeResult.coverage_notices.length }} 项）</strong>
+        </div>
+        <div v-for="(cn, cni) in activeResult.coverage_notices" :key="cni" class="up-conflict-item">
+          {{ cn }}
         </div>
       </div>
 
@@ -1143,134 +1199,132 @@ onBeforeUnmount(() => {
       </Modal>
     </template>
 
-    <!-- Landing & History View -->
+    <!-- Landing & History View (List-First, matching /app/projects) -->
     <template v-else>
-      <div class="up-top-intro">
+      <div class="page-header" style="margin-bottom: 0">
         <div>
-          <h1 class="up-title">招标文件速拆</h1>
-          <p class="up-subtitle">上传招标主文件与补遗附件，快速拆出 ★ 废标红线、评分分工表（可导 Excel），并一键带入成品审标。</p>
+          <div class="breadcrumb">标书工作台 / 招标文件速拆</div>
+          <h1 class="page-title">招标文件速拆</h1>
+          <p class="page-subtitle">
+            上传招标主文件与补遗附件，快速拆出 ★ 废标红线、评分分工表（可导 Excel），并一键带入成品审标。
+          </p>
         </div>
-      </div>
-
-      <div class="up-upload-card">
-        <input
-          ref="fileInput"
-          type="file"
-          multiple
-          accept=".pdf,.docx,.xlsx,.xlsm,.txt"
-          style="display: none"
-          @change="onFileChange"
-        />
-        <div
-          class="up-dropzone"
-          :class="{ over: dragOver }"
-          @dragover.prevent="dragOver = true"
-          @dragleave="dragOver = false"
-          @drop.prevent="onDrop"
-          @click="fileInput?.click()"
-        >
-          <Icon name="upload" :size="22" class="up-drop-ico" />
-          <div class="up-drop-main">拖入或点击上传招标文件（支持主文件 + 工程量清单 + 补遗附件多选）</div>
-          <div class="up-drop-sub">支持 PDF / Word (.docx) / Excel (.xlsx / .xlsm) / TXT，最多 15 份 · 后台异步拆解不惧切页刷新</div>
-        </div>
-
-        <div v-if="tenderFiles.length" class="up-file-list">
-          <div v-for="(f, idx) in tenderFiles" :key="`${f.name}-${idx}`" class="up-file-chip">
-            <Tag :color="idx === 0 ? 'volcano' : 'default'">{{ idx === 0 ? '主件' : '附件' }}</Tag>
-            <span class="up-file-name">{{ f.name }}</span>
-            <span class="up-muted">{{ formatBytes(f.size) }}</span>
-            <button v-if="idx > 0" type="button" class="up-mini-btn" @click.stop="promoteMain(idx)">设主件</button>
-            <button type="button" class="up-mini-btn danger" @click.stop="removeFile(idx)">移除</button>
-          </div>
-        </div>
-
-        <div class="up-form-bar">
-          <input
-            v-model="formTitle"
-            class="up-input"
-            type="text"
-            placeholder="可选：自定义项目简称（留空自动取招标项目名）"
-          />
-          <Checkbox v-model:checked="formRunOcr">扫描页自动识图</Checkbox>
-          <Button type="primary" :loading="submitting" :disabled="!tenderFiles.length" @click="handleSubmit">
-            {{ submitting ? '正在深度拆解招标文件…' : '开始速拆并生成分工表' }}
-          </Button>
-        </div>
-
-        <!-- Live Real-Time Unpack Progress Panel -->
-        <div v-if="submitting && liveProgress" class="up-progress-panel" role="status" aria-live="polite">
-          <div class="up-progress-head">
-            <div class="up-progress-title">
-              <span class="up-spinner" />
-              <span>{{ liveProgress.label || '正在拆解招标文件…' }}</span>
-            </div>
-            <div class="up-progress-meta">
-              <span class="up-progress-pct">{{ liveProgress.percent ?? 0 }}%</span>
-              <span class="up-progress-sep">·</span>
-              <span>已用 {{ formattedElapsed }}</span>
-            </div>
-          </div>
-          <div class="up-progress-bar">
-            <div
-              class="up-progress-fill"
-              :style="{ width: `${Math.max(4, Math.min(100, liveProgress.percent ?? 4))}%` }"
-            />
-          </div>
-          <div v-if="liveProgress.detail" class="up-progress-detail">{{ liveProgress.detail }}</div>
-          <div v-if="liveProgress.steps?.length" class="up-step-grid">
-            <div
-              v-for="st in liveProgress.steps"
-              :key="st.key"
-              class="up-step-item"
-              :class="`is-${st.status}`"
-            >
-              <div class="up-step-top">
-                <span class="up-step-dot">
-                  <Icon v-if="st.status === 'done'" name="check" :size="10" />
-                  <span v-else-if="st.status === 'running'" class="up-step-pulse" />
-                </span>
-                <span class="up-step-name">{{ st.label }}</span>
-                <span class="up-step-badge">{{ progressStepBadge(st.status) }}</span>
-              </div>
-              <div v-if="st.detail" class="up-step-detail">{{ st.detail }}</div>
-            </div>
-          </div>
+        <div class="header-actions">
+          <button type="button" class="btn btn-secondary" :disabled="listLoading" @click="loadList">
+            <Icon name="refresh" :size="15" />
+            <span>刷新</span>
+          </button>
+          <button type="button" class="btn btn-primary" @click="openCreateModal">
+            <Icon name="plus" :size="15" />
+            <span>新建招标速拆</span>
+          </button>
         </div>
       </div>
 
       <!-- History List -->
-      <div class="up-history-card">
-        <div class="up-hist-head">
-          <h2>历史拆标记录（{{ records.length }}）</h2>
-          <input v-model="searchQuery" class="up-search" type="search" placeholder="搜索项目名 / 招标编号…" />
+      <div class="card">
+        <div class="card-header">
+          <div class="chip-row">
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'all' }"
+              @click="statusFilter = 'all'"
+            >
+              全部记录（{{ records.length }}）
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'completed' }"
+              @click="statusFilter = 'completed'"
+            >
+              已完成（{{ statusCounts.completed }}）
+            </button>
+            <button
+              v-if="statusCounts.running || statusFilter === 'running'"
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'running' }"
+              @click="statusFilter = 'running'"
+            >
+              拆解中（{{ statusCounts.running }}）
+            </button>
+            <button
+              v-if="statusCounts.failed || statusFilter === 'failed'"
+              type="button"
+              class="chip"
+              :class="{ active: statusFilter === 'failed' }"
+              @click="statusFilter = 'failed'"
+            >
+              拆解失败（{{ statusCounts.failed }}）
+            </button>
+          </div>
+          <input
+            v-model="searchQuery"
+            class="input"
+            style="width: 260px"
+            type="search"
+            placeholder="搜索项目名 / 招标编号…"
+          />
         </div>
-        <div v-if="listLoading" class="up-empty">加载中…</div>
-        <div v-else-if="!filteredRecords.length" class="up-empty">暂无拆标记录，在上方拖入招标文件即可开工。</div>
-        <div v-else class="up-table-wrap">
-          <table class="up-table">
+
+        <div v-if="listLoading" class="empty-state">
+          <span class="spinner" /> 正在加载拆标记录…
+        </div>
+
+        <div v-else-if="!records.length" class="empty-state">
+          <div style="font-weight: 700; color: var(--ink-primary); margin-bottom: 6px; font-size: 15px">
+            暂无拆标记录
+          </div>
+          <div style="margin-bottom: 16px">
+            点击“新建招标速拆”，上传招标主文件与补遗附件即可快速拆出废标红线与评分分工表。
+          </div>
+          <button type="button" class="btn btn-primary" @click="openCreateModal">
+            <Icon name="plus" :size="15" />
+            <span>立即新建速拆</span>
+          </button>
+        </div>
+
+        <div v-else-if="!filteredRecords.length" class="empty-state">
+          <div style="font-weight: 600; color: var(--ink-primary); margin-bottom: 6px; font-size: 14px">
+            当前筛选条件下暂无匹配的拆标记录
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" style="margin-top: 8px" @click="resetFilters">
+            重置筛选
+          </button>
+        </div>
+
+        <div v-else class="table-wrap">
+          <table class="table">
             <thead>
               <tr>
-                <th>项目名称 / 文件</th>
-                <th style="width: 110px">最高限价</th>
-                <th style="width: 110px">开标截止</th>
-                <th style="width: 150px">拆出要素</th>
-                <th style="width: 145px">拆解时间</th>
-                <th style="width: 245px">操作</th>
+                <th style="width: 38%">项目名称 / 文件</th>
+                <th style="width: 120px">最高限价</th>
+                <th style="width: 115px">开标截止</th>
+                <th style="width: 165px">拆出要素</th>
+                <th style="width: 155px">拆解时间</th>
+                <th style="text-align: right">操作</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="rec in filteredRecords" :key="rec.unpack_id">
+              <tr
+                v-for="rec in filteredRecords"
+                :key="rec.unpack_id"
+                class="clickable"
+                @click="router.push(`/tender-unpack/${rec.unpack_id}`)"
+              >
                 <td>
-                  <a class="up-row-title" @click.prevent="router.push(`/tender-unpack/${rec.unpack_id}`)">
+                  <div style="font-weight: 600; color: var(--ink-primary); font-size: 14px">
                     {{ rec.project_name || rec.title }}
-                  </a>
-                  <div class="up-muted" style="font-size: 12px">
+                  </div>
+                  <div class="subtle" style="font-size: 12px; margin-top: 2px">
                     {{ rec.tender_code ? `${rec.tender_code} · ` : '' }}{{ rec.primary_filename }}
                     <span v-if="rec.tender_files.length > 1">（共 {{ rec.tender_files.length }} 份）</span>
                   </div>
                 </td>
-                <td>{{ rec.ceiling_wan != null ? `${rec.ceiling_wan} 万` : '—' }}</td>
-                <td>{{ rec.bid_deadline_date || '—' }}</td>
+                <td class="num">{{ rec.ceiling_wan != null ? `${rec.ceiling_wan} 万` : '—' }}</td>
+                <td class="mono subtle" style="font-size: 12.5px">{{ rec.bid_deadline_date || '—' }}</td>
                 <td>
                   <template v-if="rec.status === 'running'">
                     <Tag color="processing">后台拆解中…</Tag>
@@ -1283,19 +1337,21 @@ onBeforeUnmount(() => {
                     <Tag color="blue">{{ rec.scoring_count }} 评分</Tag>
                   </template>
                 </td>
-                <td class="up-muted" style="font-size: 12px; white-space: nowrap">{{ formatTime(rec.created_at) }}</td>
-                <td class="up-ops-cell">
-                  <div class="up-row-ops">
+                <td class="mono subtle" style="font-size: 12.5px; white-space: nowrap">
+                  {{ formatTime(rec.created_at) }}
+                </td>
+                <td style="text-align: right; white-space: nowrap" @click.stop>
+                  <div style="display: inline-flex; gap: 6px; align-items: center">
                     <button
                       type="button"
-                      class="up-op-btn"
+                      class="btn btn-soft btn-sm"
                       @click="router.push(`/tender-unpack/${rec.unpack_id}`)"
                     >
                       {{ rec.status === 'running' ? '看进度' : '查看' }}
                     </button>
                     <a
                       v-if="rec.status !== 'running' && rec.status !== 'failed'"
-                      class="up-op-btn"
+                      class="btn btn-secondary btn-sm"
                       :href="api.tenderUnpackExportXlsxUrl(rec.unpack_id)"
                       download
                     >
@@ -1304,23 +1360,173 @@ onBeforeUnmount(() => {
                     <button
                       v-if="rec.status !== 'running' && rec.status !== 'failed'"
                       type="button"
-                      class="up-op-btn up-op-btn-accent"
+                      class="btn btn-secondary btn-sm"
                       @click="goAuditWithUnpack(rec.unpack_id)"
                     >
                       去审标
                     </button>
                     <button
                       type="button"
-                      class="up-op-btn up-op-btn-danger"
+                      class="btn btn-ghost btn-sm"
+                      title="删除拆标记录"
+                      aria-label="删除拆标记录"
                       @click="confirmDelete(rec)"
                     >
-                      删除
+                      <Icon name="trash" :size="14" />
                     </button>
                   </div>
                 </td>
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Create Unpack Modal -->
+      <div v-if="showCreateModal" class="modal-backdrop" @click.self="closeCreateModal">
+        <div class="modal-panel up-create-modal">
+          <div class="modal-header">
+            <h3 class="card-title">新建招标速拆</h3>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              :disabled="submitting"
+              aria-label="关闭"
+              @click="closeCreateModal"
+            >
+              <Icon name="x" :size="16" />
+            </button>
+          </div>
+          <form class="up-modal-form" @submit.prevent="handleSubmit">
+            <div class="modal-body stack-md up-modal-body">
+              <input
+                ref="fileInput"
+                type="file"
+                multiple
+                accept=".pdf,.docx,.xlsx,.xlsm,.txt"
+                style="display: none"
+                @change="onFileChange"
+              />
+              <div
+                class="up-dropzone"
+                :class="{ over: dragOver, disabled: submitting }"
+                @dragover.prevent="!submitting && (dragOver = true)"
+                @dragleave="dragOver = false"
+                @drop.prevent="!submitting && onDrop($event)"
+                @click="!submitting && fileInput?.click()"
+              >
+                <Icon name="upload" :size="22" class="up-drop-ico" />
+                <div class="up-drop-main">拖入或点击上传招标文件（支持主文件 + 工程量清单 + 补遗附件多选）</div>
+                <div class="up-drop-sub">支持 PDF / Word (.docx) / Excel (.xlsx / .xlsm) / TXT，最多 15 份 · 后台异步拆解不惧切页刷新</div>
+              </div>
+
+              <div v-if="tenderFiles.length" class="up-file-list" style="margin-top: 0">
+                <div v-for="(f, idx) in tenderFiles" :key="`${f.name}-${idx}`" class="up-file-chip">
+                  <Tag :color="idx === 0 ? 'volcano' : 'default'">{{ idx === 0 ? '主件' : '附件' }}</Tag>
+                  <span class="up-file-name">{{ f.name }}</span>
+                  <span class="up-muted">{{ formatBytes(f.size) }}</span>
+                  <button
+                    v-if="idx > 0"
+                    type="button"
+                    class="up-mini-btn"
+                    :disabled="submitting"
+                    @click.stop="promoteMain(idx)"
+                  >
+                    设主件
+                  </button>
+                  <button
+                    type="button"
+                    class="up-mini-btn danger"
+                    :disabled="submitting"
+                    @click.stop="removeFile(idx)"
+                  >
+                    移除
+                  </button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="unpack-custom-title">自定义项目简称（可选）</label>
+                <input
+                  id="unpack-custom-title"
+                  v-model="formTitle"
+                  class="input"
+                  type="text"
+                  :disabled="submitting"
+                  placeholder="留空自动取招标项目名"
+                />
+              </div>
+
+              <div>
+                <Checkbox v-model:checked="formRunOcr" :disabled="submitting">扫描页自动识图</Checkbox>
+              </div>
+
+              <!-- Live Real-Time Unpack Progress Panel -->
+              <div
+                v-if="submitting && liveProgress"
+                class="up-progress-panel"
+                style="margin-top: 0"
+                role="status"
+                aria-live="polite"
+              >
+                <div class="up-progress-head">
+                  <div class="up-progress-title">
+                    <span class="up-spinner" />
+                    <span>{{ liveProgress.label || '正在拆解招标文件…' }}</span>
+                  </div>
+                  <div class="up-progress-meta">
+                    <span class="up-progress-pct">{{ liveProgress.percent ?? 0 }}%</span>
+                    <span class="up-progress-sep">·</span>
+                    <span>已用 {{ formattedElapsed }}</span>
+                  </div>
+                </div>
+                <div class="up-progress-bar">
+                  <div
+                    class="up-progress-fill"
+                    :style="{ width: `${Math.max(4, Math.min(100, liveProgress.percent ?? 4))}%` }"
+                  />
+                </div>
+                <div v-if="liveProgress.detail" class="up-progress-detail">{{ liveProgress.detail }}</div>
+                <div v-if="liveProgress.steps?.length" class="up-step-grid">
+                  <div
+                    v-for="st in liveProgress.steps"
+                    :key="st.key"
+                    class="up-step-item"
+                    :class="`is-${st.status}`"
+                  >
+                    <div class="up-step-top">
+                      <span class="up-step-dot">
+                        <Icon v-if="st.status === 'done'" name="check" :size="10" />
+                        <span v-else-if="st.status === 'running'" class="up-step-pulse" />
+                      </span>
+                      <span class="up-step-name">{{ st.label }}</span>
+                      <span class="up-step-badge">{{ progressStepBadge(st.status) }}</span>
+                    </div>
+                    <div v-if="st.detail" class="up-step-detail">{{ st.detail }}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="modal-footer">
+              <button
+                type="button"
+                class="btn btn-secondary"
+                :disabled="submitting"
+                @click="closeCreateModal"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                :disabled="submitting || !tenderFiles.length"
+              >
+                <span v-if="submitting" class="spinner" />
+                <span>{{ submitting ? '正在深度拆解招标文件…' : '开始速拆并生成分工表' }}</span>
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     </template>
@@ -2250,6 +2456,23 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   font-size: 12px;
   color: #7c6758;
+}
+.up-dropzone.disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.up-create-modal {
+  max-width: 740px;
+}
+.up-modal-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.up-modal-body .up-step-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .up-brief-risks {
   margin: 0;

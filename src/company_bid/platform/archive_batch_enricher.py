@@ -63,6 +63,7 @@ from . import dashscope_ocr
 from . import intranet_paddle_ocr as intranet_ocr
 from . import protected_pricing
 from .archive_assistant_provider import ArchiveAssistantError
+from .audit_text_packer import head_tail_trim_explicit
 from ..personnel_roles import (
     is_non_technical_signatory_role,
     normalize_personnel_role_category,
@@ -82,7 +83,7 @@ _LOGGER = logging.getLogger(__name__)
 ENRICHER_SCHEMA = "bid.archive-batch-enricher.v1"
 NATIVE_TEXT_MIN_CHARS = 40
 GIANT_PDF_MAX_KEY_PAGES = 24
-MAX_PROMPT_CHARS = 68_000
+MAX_PROMPT_CHARS = 120_000
 
 VALID_PAGE_ROLES = frozenset({
     "合同封面", "合同首页", "合同范围", "合同金额", "分项报价清单", "合同签章页",
@@ -1069,7 +1070,21 @@ def _assemble_prompt_payload(
 
     # Allocate budget to highest-value pages FIRST so long middle clauses never push out core pages
     candidates.sort(key=lambda item: (-item[0], item[1]))
+    # Fit-first check: when the entire contract fits inside MAX_PROMPT_CHARS, send 100% verbatim
+    # without arbitrary per-page tail chopping (4500/1800) so bottom seals/dates/totals survive!
+    prepared_texts: list[str] = []
+    for _prio, _orig_idx, pt in candidates:
+        key = (pt["document_id"], int(pt["page_no"]))
+        raw_page_txt = (
+            redacted_text_by_key[key].strip()
+            if (redact_sensitive and redacted_text_by_key is not None and key in redacted_text_by_key)
+            else pt["text"].strip()
+        )
+        prepared_texts.append(raw_page_txt)
+    fits_all_pages = sum(len(t) for t in prepared_texts) <= MAX_PROMPT_CHARS
+
     chosen_with_order: list[tuple[int, dict]] = []
+    omitted_pages_meta: list[dict[str, object]] = []
     used_chars = 0
     total_redacted = {
         "id_cards": 0,
@@ -1077,25 +1092,34 @@ def _assemble_prompt_payload(
         "phones": 0,
         "itemized_prices": int(pricing_redacted_count or 0) if redacted_text_by_key is not None else 0,
     }
-    for prio, orig_idx, pt in candidates:
+    for (prio, orig_idx, pt), raw_page_txt in zip(candidates, prepared_texts):
         key = (pt["document_id"], int(pt["page_no"]))
-        raw_page_txt = (
-            redacted_text_by_key[key].strip()
-            if (redact_sensitive and redacted_text_by_key is not None and key in redacted_text_by_key)
-            else pt["text"].strip()
-        )
         txt = raw_page_txt
-        max_page_chars = 4500 if prio >= 80 else 1800
-        snippet = txt[:max_page_chars]
-        if used_chars + len(snippet) > MAX_PROMPT_CHARS:
-            if prio >= 85:
-                remaining = MAX_PROMPT_CHARS - used_chars
-                if remaining >= 400:
-                    snippet = txt[: min(1600, remaining)]
-                else:
-                    continue
+        was_trimmed = False
+        omitted_chars = 0
+        if fits_all_pages:
+            snippet = txt
+        else:
+            max_page_chars = 6500 if prio >= 80 else 2400
+            if len(txt) > max_page_chars:
+                snippet, was_trimmed, omitted_chars = head_tail_trim_explicit(
+                    txt, max_page_chars, head_ratio=0.45, unit_hint="合同扫描页"
+                )
             else:
-                continue
+                snippet = txt
+            if used_chars + len(snippet) > MAX_PROMPT_CHARS:
+                if prio >= 85:
+                    remaining = MAX_PROMPT_CHARS - used_chars
+                    if remaining >= 400:
+                        snippet, was_trimmed, omitted_chars = head_tail_trim_explicit(
+                            txt, min(2400, remaining), head_ratio=0.45, unit_hint="合同核心页"
+                        )
+                    else:
+                        omitted_pages_meta.append({"filename": pt["filename"], "page_no": pt["page_no"], "pre_role": pt["pre_role"]})
+                        continue
+                else:
+                    omitted_pages_meta.append({"filename": pt["filename"], "page_no": pt["page_no"], "pre_role": pt["pre_role"]})
+                    continue
         if redact_sensitive:
             already_pricing_redacted = redacted_text_by_key is not None and key in redacted_text_by_key
             snippet, rc = intranet_ocr.redact_sensitive_text_for_llm(
@@ -1104,27 +1128,26 @@ def _assemble_prompt_payload(
             )
             for k in total_redacted:
                 total_redacted[k] += int(rc.get(k, 0))
-        chosen_with_order.append((
-            orig_idx,
-            {
-                "document_id": pt["document_id"],
-                "filename": pt["filename"],
-                "page_no": pt["page_no"],
-                "total_pages": pt["total_doc_pages"],
-                "pre_role": pt["pre_role"],
-                "red_seal_detected": bool(pt.get("has_red_seal")),
-                "text": snippet,
-            },
-        ))
+        blk: dict[str, object] = {
+            "document_id": pt["document_id"],
+            "filename": pt["filename"],
+            "page_no": pt["page_no"],
+            "total_pages": pt["total_doc_pages"],
+            "pre_role": pt["pre_role"],
+            "red_seal_detected": bool(pt.get("has_red_seal")),
+            "text": snippet,
+        }
+        if was_trimmed:
+            blk["truncated"] = True
+            blk["omitted_chars"] = omitted_chars
+        chosen_with_order.append((orig_idx, blk))
         used_chars += len(snippet)
-        if used_chars >= MAX_PROMPT_CHARS:
-            break
 
     # Restore original document + physical page reading order for DeepSeek
     chosen_with_order.sort(key=lambda item: item[0])
     selected_blocks = [blk for _, blk in chosen_with_order]
 
-    payload_obj = {
+    payload_obj: dict[str, object] = {
         "existing_entity_title": pe.title,
         "existing_contract_code": pe.contract_code,
         "ledger_reference": {
@@ -1134,6 +1157,9 @@ def _assemble_prompt_payload(
         },
         "pages": selected_blocks,
     }
+    if omitted_pages_meta:
+        payload_obj["omitted_pages_count"] = len(omitted_pages_meta)
+        payload_obj["omitted_pages_sample"] = omitted_pages_meta[:12]
     return json.dumps(payload_obj, ensure_ascii=False), total_redacted
 
 
@@ -1432,6 +1458,7 @@ def enrich_single_entity(
     # Local intranet itemized-pricing extraction & redaction (carries table context across pages)
     pricing_extraction = protected_pricing.extract_and_redact_pages(page_texts)
 
+    prompt_omitted_pages = 0
     if backend == "deepseek":
         _report_progress("llm", page_index=total_planned_pages, completed_pages=total_planned_pages)
         prompt_payload, redacted_counts = _assemble_prompt_payload(
@@ -1441,6 +1468,10 @@ def enrich_single_entity(
             redacted_text_by_key=pricing_extraction["redacted_by_key"] if redact_sensitive else None,
             pricing_redacted_count=pricing_extraction["redacted_count"] if redact_sensitive else 0,
         )
+        try:
+            prompt_omitted_pages = int((json.loads(prompt_payload) or {}).get("omitted_pages_count") or 0)
+        except Exception:
+            prompt_omitted_pages = 0
         extracted = assistant_provider.json_call(
             library,
             "archive_batch_enrich",
@@ -1480,13 +1511,16 @@ def enrich_single_entity(
         if not _norm(merged_check_facts.get("signed_year")):
             missing_core_fields.append("缺签订年份")
 
-    needs_human_review = bool(ocr_failed or review_pages or verified["conflicts"] or missing_core_fields)
+    needs_human_review = bool(
+        ocr_failed or review_pages or verified["conflicts"] or missing_core_fields or prompt_omitted_pages > 0
+    )
     quality_summary = {
         "ocr_engine": effective_ocr,
         "avg_page_score": round(sum(page_scores) / len(page_scores), 4) if page_scores else None,
         "min_page_score": round(min(page_scores), 4) if page_scores else None,
         "flagged_pages_count": len(review_pages),
         "ocr_failed_count": len(ocr_failed),
+        "prompt_omitted_pages_count": prompt_omitted_pages,
     }
 
     # Atomic per-entity persistence

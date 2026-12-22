@@ -981,7 +981,7 @@ onMounted(() => {
             <div>
               <strong>正在调用 DeepSeek 执行 v{{ activeDetail.version_no }} AI 语义深度复核…</strong>
               <div class="subtle" style="font-size: 12px; margin-top: 2px">
-                正在比对招标要求与终稿正文/表格（4 大维度单次有界调用，无自动重试，约需 15～45 秒）
+                正在比对招标要求与终稿正文/表格（4 大维度有界调用，异常时最多自动重试 2 次，约需 15～45 秒）
               </div>
             </div>
           </div>
@@ -1135,7 +1135,7 @@ onMounted(() => {
               </button>
             </div>
             <div class="fba-ai-drawer-sub">
-              用于捕捉纯规则查不出来的深层语义漏洞，仅在手动点击后发起单次调用（零自动重试、不随上传自动执行）；输出单列为「AI 复核建议」供经办拍板，不替代 8 项确定性红线及人工原件核对。
+              用于捕捉纯规则查不出来的深层语义漏洞，仅在手动点击后发起调用（异常时最多自动重试 2 次、不随上传自动执行）；输出单列为「AI 复核建议」供经办拍板，不替代 8 项确定性红线及人工原件核对。
             </div>
             <div class="fba-ai-shield-row">
               <Icon name="shield" :size="14" style="color: var(--success)" />

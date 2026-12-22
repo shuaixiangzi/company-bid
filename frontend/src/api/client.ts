@@ -37,7 +37,9 @@ import type {
   AuditHarvestBatchPreviewResponse,
   AuditHarvestCommitResponse,
   AuditHarvestPreviewResponse,
+  AuditHandoffPreview,
   CompressBidResponse,
+  DeliveryHandoffPreview,
   DeliveryToolActiveTask,
   DeliveryToolRecordDetail,
   DeliveryToolRecordSummary,
@@ -74,6 +76,7 @@ import type {
   TenderEmbeddedFile,
   TenderEmbeddedSelection,
   TenderPageComposition,
+  WriteScope,
 } from './types';
 import type { AssistantAction, AssistantDetail, AssistantMessage, AssistantQuestionReply, AssistantThread } from './assistantTypes';
 
@@ -291,7 +294,7 @@ export async function downloadAuthenticatedFile(url: string, fallbackName?: stri
 }
 
 export interface StandaloneAuditCaseCreatePayload {
-  bidFile: File;
+  bidFile?: File | null;
   tenderFile?: File | null;
   tenderFiles?: File[];
   title?: string;
@@ -303,6 +306,13 @@ export interface StandaloneAuditCaseCreatePayload {
   notes?: string;
   progressId?: string;
   fromUnpackId?: string;
+  fromProjectId?: string;
+  fromRunId?: string;
+  fromDeliveryRecordId?: string;
+  fromDeliveryOutputId?: string;
+  handoffFilename?: string;
+  handoffSizeBytes?: number;
+  strictPricingRedaction?: boolean;
   asyncMode?: boolean;
 }
 
@@ -315,6 +325,7 @@ export interface StandaloneAuditRevisionPayload {
   bidDeadline?: string;
   runWps?: boolean;
   runProofOcr?: boolean;
+  strictPricingRedaction?: boolean;
   notes?: string;
   progressId?: string;
   asyncMode?: boolean;
@@ -322,7 +333,7 @@ export interface StandaloneAuditRevisionPayload {
 
 function buildStandaloneAuditCaseForm(payload: StandaloneAuditCaseCreatePayload): FormData {
   const form = new FormData();
-  form.append('bid_file', payload.bidFile);
+  if (payload.bidFile) form.append('bid_file', payload.bidFile);
   if (payload.tenderFiles && payload.tenderFiles.length > 0) {
     for (const tf of payload.tenderFiles) {
       form.append('tender_files', tf, tf.name);
@@ -336,9 +347,14 @@ function buildStandaloneAuditCaseForm(payload: StandaloneAuditCaseCreatePayload)
   if (payload.bidDeadline?.trim()) form.append('bid_deadline', payload.bidDeadline.trim());
   form.append('run_wps', payload.runWps === false ? 'false' : 'true');
   form.append('run_proof_ocr', payload.runProofOcr === false ? 'false' : 'true');
+  form.append('strict_pricing_redaction', payload.strictPricingRedaction ? 'true' : 'false');
   if (payload.notes?.trim()) form.append('notes', payload.notes.trim());
   if (payload.progressId?.trim()) form.append('progress_id', payload.progressId.trim());
   if (payload.fromUnpackId?.trim()) form.append('from_unpack_id', payload.fromUnpackId.trim());
+  if (payload.fromProjectId?.trim()) form.append('from_project_id', payload.fromProjectId.trim());
+  if (payload.fromRunId?.trim()) form.append('from_run_id', payload.fromRunId.trim());
+  if (payload.fromDeliveryRecordId?.trim()) form.append('from_delivery_record_id', payload.fromDeliveryRecordId.trim());
+  if (payload.fromDeliveryOutputId?.trim()) form.append('from_delivery_output_id', payload.fromDeliveryOutputId.trim());
   if (payload.asyncMode) form.append('async_mode', 'true');
   return form;
 }
@@ -358,6 +374,7 @@ function buildStandaloneAuditRevisionForm(payload: StandaloneAuditRevisionPayloa
   if (payload.bidDeadline?.trim()) form.append('bid_deadline', payload.bidDeadline.trim());
   form.append('run_wps', payload.runWps === false ? 'false' : 'true');
   form.append('run_proof_ocr', payload.runProofOcr === false ? 'false' : 'true');
+  form.append('strict_pricing_redaction', payload.strictPricingRedaction ? 'true' : 'false');
   if (payload.notes?.trim()) form.append('notes', payload.notes.trim());
   if (payload.progressId?.trim()) form.append('progress_id', payload.progressId.trim());
   if (payload.asyncMode) form.append('async_mode', 'true');
@@ -869,6 +886,7 @@ export const api = {
       supplement_input_ids: string[];
       pipeline?: RunPipeline;
       backend?: SemiFinishedBackend;
+      write_scope?: WriteScope;
       allow_protected_pricing_detail?: boolean;
       reuse_model_responses_from_run_id?: string;
       pause_before_writing?: boolean;
@@ -1075,6 +1093,19 @@ export const api = {
   getStandaloneAuditCapabilities(): Promise<StandaloneAuditCapabilities> {
     return request<StandaloneAuditCapabilities>('/standalone-audits/capabilities');
   },
+  getStandaloneAuditHandoffPreview(params: {
+    fromProjectId?: string;
+    fromRunId?: string;
+    fromDeliveryRecordId?: string;
+    fromDeliveryOutputId?: string;
+  }): Promise<AuditHandoffPreview> {
+    const qs = new URLSearchParams();
+    if (params.fromProjectId?.trim()) qs.set('from_project_id', params.fromProjectId.trim());
+    if (params.fromRunId?.trim()) qs.set('from_run_id', params.fromRunId.trim());
+    if (params.fromDeliveryRecordId?.trim()) qs.set('from_delivery_record_id', params.fromDeliveryRecordId.trim());
+    if (params.fromDeliveryOutputId?.trim()) qs.set('from_delivery_output_id', params.fromDeliveryOutputId.trim());
+    return request<AuditHandoffPreview>(`/standalone-audits/handoff-preview?${qs}`);
+  },
   listStandaloneAuditCases(): Promise<{ items: StandaloneAuditCaseSummary[] }> {
     return request<{ items: StandaloneAuditCaseSummary[] }>('/standalone-audits/cases');
   },
@@ -1231,25 +1262,45 @@ export const api = {
   },
 
   // Last-Mile Delivery Toolbox (/delivery-tools)
+  getDeliveryToolsHandoffPreview(params: {
+    fromProjectId: string;
+    fromRunId: string;
+  }): Promise<DeliveryHandoffPreview> {
+    const qs = new URLSearchParams();
+    qs.set('from_project_id', params.fromProjectId);
+    qs.set('from_run_id', params.fromRunId);
+    return request<DeliveryHandoffPreview>(`/delivery-tools/handoff-preview?${qs}`);
+  },
   runDualCompare(wordFile: File, pdfFile: File): Promise<DualCompareResponse> {
     const form = new FormData();
     form.append('word_file', wordFile, wordFile.name);
     form.append('pdf_file', pdfFile, pdfFile.name);
     return request<DualCompareResponse>('/delivery-tools/dual-compare', { method: 'POST', body: form });
   },
-  runWpsDeliver(docxFile: File): Promise<WpsDeliverResponse> {
+  runWpsDeliver(
+    docxFile: File | null,
+    handoff?: { fromProjectId: string; fromRunId: string },
+  ): Promise<WpsDeliverResponse> {
     const form = new FormData();
-    form.append('docx_file', docxFile, docxFile.name);
+    if (docxFile) form.append('docx_file', docxFile, docxFile.name);
+    if (handoff) {
+      form.append('from_project_id', handoff.fromProjectId);
+      form.append('from_run_id', handoff.fromRunId);
+    }
     return request<WpsDeliverResponse>('/delivery-tools/wps-deliver', { method: 'POST', body: form });
   },
   runBidCompress(
-    bidFile: File,
-    options?: { maxEdge?: number; jpegQuality?: number },
+    bidFile: File | null,
+    options?: { maxEdge?: number; jpegQuality?: number; fromProjectId?: string; fromRunId?: string },
   ): Promise<CompressBidResponse> {
     const form = new FormData();
-    form.append('bid_file', bidFile, bidFile.name);
+    if (bidFile) form.append('bid_file', bidFile, bidFile.name);
     if (options?.maxEdge) form.append('max_edge', String(options.maxEdge));
     if (options?.jpegQuality) form.append('jpeg_quality', String(options.jpegQuality));
+    if (options?.fromProjectId && options?.fromRunId) {
+      form.append('from_project_id', options.fromProjectId);
+      form.append('from_run_id', options.fromRunId);
+    }
     return request<CompressBidResponse>('/delivery-tools/compress', { method: 'POST', body: form });
   },
   deliveryToolDownloadUrl(token: string): string {

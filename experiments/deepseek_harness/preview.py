@@ -462,21 +462,35 @@ def _export(src, work, source_hash, root):
     identity = json.loads((work / "engine.json").read_text(encoding="utf-8-sig"))
     with PdfReader(work / "pages.pdf") as reader:
         metadata = str(reader.metadata).lower()
+        pdf_pages = len(reader.pages)
+        com_pages = int(identity.get("pageCount") or 0)
+        # WPS Writer's ComputeStatistics(wdStatisticPages) can omit odd/even section-break
+        # padding pages that ExportAsFixedFormat emits into pages.pdf (e.g. 120 vs 122).
+        # Keep strict provenance/hash checks while tolerating small section-break deltas
+        # and treating the actual exported PDF page count as authoritative.
+        pad_tol = max(6, int(com_pages * 0.12)) if com_pages > 0 else 0
+        shrink_tol = max(2, int(com_pages * 0.05)) if com_pages > 0 else 0
+        pages_ok = (
+            pdf_pages >= 1
+            and com_pages >= 1
+            and (com_pages - shrink_tol) <= pdf_pages <= (com_pages + pad_tol)
+        )
         if (
             identity["engine"] != "WPS"
             or "wps" not in identity["enginePath"].lower()
             or not any(name in metadata for name in ("wps", "kingsoft"))
-            or len(reader.pages) < 1
-            or len(reader.pages) != identity["pageCount"]
+            or not pages_ok
             or not identity["document_closed_without_saving"]
             or identity["source_sha256"] != source_hash
             or _hash(src) != source_hash
             or _hash(work / "source.docx") != source_hash
         ):
-            raise ValueError("WPS 实页来源或页数无法认证")
+            raise ValueError(f"WPS 实页来源或页数无法认证（PDF={pdf_pages}页，COM={com_pages}页）")
         field_errors = _scan_field_errors(reader.pages)
     receipt = dict(
         identity,
+        pageCount=pdf_pages,
+        wps_com_page_count=com_pages,
         pdf_sha256=_hash(work / "pages.pdf"),
         refreshed_sha256=_hash(work / "refreshed.docx"),
         field_errors=field_errors,

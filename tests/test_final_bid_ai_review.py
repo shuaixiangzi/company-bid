@@ -720,3 +720,48 @@ def test_pack_final_bid_digest_injects_inline_embedded_chart_anchors():
     assert "并非空白章节" in lines[idx_1031 + 1]
 
 
+def test_ai_semantic_deep_review_retries_transient_failure_up_to_two(tmp_path: Path):
+    bid_bytes = _make_docx_bytes(
+        [
+            ("h1", "一、投标函"),
+            ("", "项目名称：2026年东部成品油管道外腐蚀检测服务，投标人：青岛雅合科技发展有限公司。本公司完全响应服务期 60 日历天、质保期 12 个月与交付成果份数要求，严格遵守不分包转包规定。"),
+        ]
+    )
+    db, library, _, owner_id, project_id, audit_id = _seed_audit(
+        tmp_path, filename="终稿重试.docx", raw_bytes=bid_bytes
+    )
+    attempts = {"n": 0}
+
+    def _flaky_http(_endpoint: str, _req: dict, _secret: str, _timeout: int) -> bytes:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OSError("connection reset")
+        if attempts["n"] == 2:
+            return json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "{bad-json"}}],
+                    "usage": {
+                        "prompt_tokens": 400,
+                        "prompt_cache_hit_tokens": 0,
+                        "prompt_cache_miss_tokens": 400,
+                        "completion_tokens": 20,
+                    },
+                }
+            ).encode("utf-8")
+        return _mock_deepseek_ok_response(
+            {
+                "overall_assessment": "重试后完成语义复核，未见明显异常。",
+                "risk_level": "low",
+                "dimension_summaries": [],
+                "findings": [],
+                "coverage_note": "已覆盖全文。",
+            }
+        )
+
+    res = ai_mod.run_final_bid_ai_review(db, library, owner_id, project_id, audit_id, http_caller=_flaky_http)
+    assert attempts["n"] == 3
+    assert res["has_ai_review"] is True
+    assert res["ai_review"]["risk_level"] == "low"
+
+
+

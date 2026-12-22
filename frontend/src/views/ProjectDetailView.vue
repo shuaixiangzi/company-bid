@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { Checkbox, Radio } from 'ant-design-vue';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
-  InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend,
+  InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend, WriteScope,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
@@ -48,6 +48,7 @@ const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
 const selectedPipeline = ref<RunPipeline>('semi_finished_agent');
 const selectedBackend = ref<SemiFinishedBackend>('deepseek');
+const selectedWriteScope = ref<WriteScope>('business_only');
 const allowProtectedPricingDetail = ref(false);
 const selectedModelResponseOrigin = ref('');
 const pauseBeforeWriting = ref(false);
@@ -92,6 +93,14 @@ const primaryTenderInputs = computed(() => tenderInputs.value.filter((item) => i
 const selectedTender = computed(() => primaryTenderInputs.value.find((item) => item.input_id === selectedTenderId.value));
 const isSemiFinished = computed(() => selectedPipeline.value === 'semi_finished_agent');
 const semiFinishedBackend = computed(() => isSuperadmin.value ? selectedBackend.value : 'deepseek');
+const writeScopeLabel = computed(() =>
+  selectedWriteScope.value === 'business_plus_tech_l1' ? '商务 + 技术标 L1 骨架与偏离表' : '仅商务半成品（默认）',
+);
+const writeScopeSummary = computed(() =>
+  selectedWriteScope.value === 'business_plus_tech_l1'
+    ? 'DeepSeek 正式生成 · 输出商务响应、原表与证明附件，并同步生成 2～3 级技术评分对齐目录、技术条款点对点应答表、分节提纲及拟投入设备表模板（不编造公司设备或工法，关键指标留待人工核定）与《待办与风险清单》'
+    : 'DeepSeek 正式生成 · 输出商务响应、原表与证明附件（技术方案留占位），同步生成《待办与风险清单》',
+);
 const includedTenderAttachmentIds = computed(() =>
   tenderInputs.value
     .filter((item) => item.input_id !== selectedTenderId.value && selectedTenderAttachmentIds.value.includes(item.input_id))
@@ -290,6 +299,7 @@ async function handleStartRun() {
       ? {
           pipeline: selectedPipeline.value,
           backend: semiFinishedBackend.value,
+          write_scope: selectedWriteScope.value,
           ...(allowProtectedPricingDetail.value ? { allow_protected_pricing_detail: true } : {}),
         }
       : {
@@ -715,12 +725,52 @@ onMounted(loadWorkspace);
               </div>
               <div class="launch-summary">
                 <div>
-                  <strong>投标文件初稿</strong>
-                  <div class="subtle">
-                    DeepSeek 正式生成 · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案与分项报价留待人工填报）
+                  <strong>投标文件初稿<template v-if="isSemiFinished"> · {{ writeScopeLabel }}</template></strong>
+                  <div class="subtle" data-testid="launch-summary-subtitle">
+                    <template v-if="isSemiFinished">{{ writeScopeSummary }}</template>
+                    <template v-else>
+                      DeepSeek 正式生成 · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案与分项报价留待人工填报）
+                    </template>
                   </div>
                 </div>
               </div>
+              <fieldset
+                v-if="isSemiFinished"
+                class="launch-modes"
+                data-testid="run-write-scope"
+              >
+                <legend class="subtle" style="font-size: 12px; font-weight: 600; padding: 0">编写范围</legend>
+                <div class="launch-mode-grid">
+                  <label class="launch-mode" :class="{ selected: selectedWriteScope === 'business_only' }">
+                    <input
+                      v-model="selectedWriteScope"
+                      type="radio"
+                      name="write-scope"
+                      value="business_only"
+                      :disabled="inputActionsDisabled"
+                      data-testid="run-write-scope-business-only"
+                    />
+                    <span>
+                      <strong style="font-size: 13px">仅商务半成品（默认）</strong>
+                      <small>输出商务响应、原表与证明附件，技术方案留占位。</small>
+                    </span>
+                  </label>
+                  <label class="launch-mode" :class="{ selected: selectedWriteScope === 'business_plus_tech_l1' }">
+                    <input
+                      v-model="selectedWriteScope"
+                      type="radio"
+                      name="write-scope"
+                      value="business_plus_tech_l1"
+                      :disabled="inputActionsDisabled"
+                      data-testid="run-write-scope-business-plus-tech-l1"
+                    />
+                    <span>
+                      <strong style="font-size: 13px">商务 + 技术标 L1 骨架与偏离表</strong>
+                      <small>同步生成 2～3 级技术评分对齐目录、技术条款点对点应答表、分节提纲及拟投入设备表模板（不编造公司设备或工法，关键指标留待人工核定）。</small>
+                    </span>
+                  </label>
+                </div>
+              </fieldset>
               <div v-if="isSemiFinished" style="margin-top: 4px">
                 <Checkbox
                   v-model:checked="allowProtectedPricingDetail"
@@ -765,7 +815,13 @@ onMounted(loadWorkspace);
             <button type="button" class="btn btn-ghost btn-sm" @click="selectProjectTab('runs')">
               查看全部历史版本
             </button>
-            <RouterLink to="/audit" class="btn btn-ghost btn-sm">
+            <RouterLink
+              :to="latestRun.status === 'succeeded'
+                ? { path: '/audit', query: { fromProject: projectId, fromRun: latestRun.run_id } }
+                : '/audit'"
+              class="btn btn-ghost btn-sm"
+              :title="latestRun.status === 'succeeded' ? '一键带入本版标书与招标文件' : undefined"
+            >
               前往成品审标 →
             </RouterLink>
           </div>
@@ -813,7 +869,14 @@ onMounted(loadWorkspace);
                       · {{ shortHash(r.run_id, 10) }}
                     </span>
                   </div>
-                  <div v-if="r.pipeline === 'semi_finished_agent'" class="subtle">投标文件初稿</div>
+                  <div v-if="r.pipeline === 'semi_finished_agent'" class="subtle">
+                    <span
+                      v-if="r.write_scope === 'business_plus_tech_l1'"
+                      class="badge badge-info"
+                      style="font-size: 11px; padding: 0 6px"
+                    >商务 + 技术标 L1</span>
+                    <template v-else>投标文件初稿</template>
+                  </div>
                 </td>
                 <td>
                   <span v-if="r.parent_run_id" class="badge badge-info">
@@ -984,6 +1047,12 @@ onMounted(loadWorkspace);
 
 .launch-modes legend {
   margin-bottom: 6px;
+}
+
+.launch-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px;
 }
 
 .launch-mode {

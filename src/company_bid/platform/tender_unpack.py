@@ -14,6 +14,7 @@ Replaces legacy standalone tender parsers with zero-library, multi-file rapid un
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
 import hashlib
@@ -51,6 +52,7 @@ from .standalone_llm_auditor import (
     _pack_tender_bundle_for_llm,
     _parse_iso_date,
     _safe_float,
+    pack_tender_bundle_with_meta,
 )
 
 logger = logging.getLogger(__name__)
@@ -735,6 +737,47 @@ def _llm_deadline_time_grounded(full_text: str, hhmm: str, target_date: str | No
     return False
 
 
+class TenderUnpackTailSupplementOutput(BaseModel):
+    """Focused secondary window output when a mega-tender (>155K chars) has omitted tail pages/clauses."""
+    model_config = ConfigDict(extra="ignore")
+
+    disqualification_items: list[UnpackDisqualItem] = Field(default_factory=list, max_length=25)
+    required_formats: list[UnpackResponseFormatItem] = Field(default_factory=list, max_length=20)
+    risk_alerts: list[str] = Field(default_factory=list, max_length=10)
+
+
+def _extract_omitted_tender_tail_for_second_window(
+    full_text: str, omitted_pages: list[int], *, max_chars: int = 145_000
+) -> tuple[str, list[int]]:
+    """Build a secondary window covering pages omitted from Window 1 so mega-tenders lose zero clauses."""
+    norm_text = (full_text or "").strip()
+    if omitted_pages:
+        parts = re.split(r"(?m)^\[招标第(\d+)页\][ \t]*\r?\n", norm_text)
+        if len(parts) > 3 and not parts[0].strip():
+            page_map = {int(n): body.strip() for n, body in zip(parts[1::2], parts[2::2]) if body.strip()}
+            selected: list[str] = []
+            still_omitted: list[int] = []
+            used = 0
+            for pno in sorted(set(omitted_pages)):
+                body = page_map.get(pno)
+                if not body:
+                    continue
+                blk = f"[招标第{pno}页]\n{body}"
+                if used + len(blk) + 2 <= max_chars:
+                    selected.append(blk)
+                    used += len(blk) + 2
+                else:
+                    still_omitted.append(pno)
+            return "\n\n".join(selected), still_omitted
+    # Non-paginated mega-tender: take the second half of the main text up to max_chars
+    m_att = re.search(r"\n\n\[招标附件[:：]", norm_text)
+    main_part = norm_text[: m_att.start()] if m_att is not None else norm_text
+    tail_slice = main_part[len(main_part) // 2 :].strip()
+    if len(tail_slice) <= max_chars:
+        return tail_slice, []
+    return tail_slice[:max_chars], [-1]
+
+
 def _enrich_unpack_with_llm(
     full_text: str,
     base_criteria: dict[str, Any],
@@ -750,12 +793,25 @@ def _enrich_unpack_with_llm(
             progress.finish_step("llm", detail="招标正文为空，保留规则初筛结果", status="skipped", percent=92)
         return fallback
 
-    packed = _pack_tender_bundle_for_llm(full_text, max_chars=160_000)
+    packed, pack_meta = pack_tender_bundle_with_meta(full_text, max_chars=155_000)
     redacted_tender, _ = redact_sensitive_text_for_llm(packed, redact_itemized_pricing=False)
-    is_full_verbatim = len(packed) >= len((full_text or "").strip()) - 200
+    is_full_verbatim = bool(pack_meta.get("full_verbatim"))
+    truncation_notices: list[str] = list(pack_meta.get("truncation_notices") or [])
+
+    # When a mega-tender exceeds single-window capacity (>155K chars), spawn a bounded 2nd parallel
+    # supplement window covering the omitted contract/technical/tail pages instead of dropping them!
+    tail_text = ""
+    still_omitted_tail: list[int] = []
+    if not is_full_verbatim:
+        tail_text, still_omitted_tail = _extract_omitted_tender_tail_for_second_window(
+            full_text, list(pack_meta.get("omitted_pages") or []), max_chars=145_000
+        )
+        if tail_text.strip():
+            tail_text, _ = redact_sensitive_text_for_llm(tail_text, redact_itemized_pricing=False)
+
     if progress is not None:
         wan_chars = round(len(redacted_tender) / 10000.0, 2)
-        mode_tag = "整本无截断通读" if is_full_verbatim else "全文重点通读"
+        mode_tag = "整本无截断通读" if is_full_verbatim else ("双窗全本并行通读" if tail_text else "全文重点通读")
         progress.start_step(
             "llm",
             label="DeepSeek 正在深度拆解红线、评分与决策门槛…",
@@ -778,28 +834,113 @@ def _enrich_unpack_with_llm(
         "5. **`qualification_checklist`（企业资格证照清单）**：营业执照、具体资质等级、安许证、ISO/QHSE、审计报告年份等。\n"
         "6. **`required_formats`（指定响应格式清单）**：招标文件响应文件格式中明确列出的固定表格与承诺书清单，标明是否须盖公章/法代签字及是否要求附法人/代理人身份证扫描件。\n"
         "7. **`risk_alerts`（项目排雷提醒）**：提炼 3～10 条写标与报价最容易踩坑的硬陷阱（务必检查是否存在**甲供材料/设备清单**避免重复报价、**招标代理服务费**由谁承担、严苛社保口径、特殊资质、严禁联合体、工程量清单 ★ 重点项限价、高额违约罚款条款等）。\n"
-        "8. 同步精准填好业绩门槛（`perf_*`）、信誉网站与时效（`credit_*`）及人员社保口径（`personnel_*`，若要求附法人或代理人身份证则 `personnel_requires_id_card=true`），方便一键传给后续的成品标书审标模块。"
+        "8. 同步精准填好业绩门槛（`perf_*`）、信誉网站与时效（`credit_*`）及人员社保口径（`personnel_*`，若要求附法人或代理人身份证则 `personnel_requires_id_card=true`），方便一键传给后续的成品标书审标模块。\n"
+        "9. 若正文中出现 `...[招标主件因超长省略...]...` 提示，禁止据此断言省略页没有要求。\n"
+        "10. **输出精简纪律**：思考过程务必极简直接；每条 `source_quote` 控制在 15～60 字核心短句，避免整段抄录导致输出超限。"
     )
+    tail_instructions = (
+        "你是投标拆标专家，正在审阅超长招标文件的【后半本/合同与技术规范补充窗口】（前半本的须知、评分与资格条件已由主窗拆解）。"
+        "请专注从本段原文中补充提取：\n"
+        "1. `disqualification_items`：本段中隐藏的 ★ 实质性技术要求、否决/废标条款、不可偏离项；\n"
+        "2. `required_formats`：本段中出现的指定响应格式/表格/承诺书名称；\n"
+        "3. `risk_alerts`：本段合同条款或技术规范中容易踩坑的硬陷阱（违约罚款、甲供材料/设备、超长质保、严苛验收/工期节点、隐蔽费用承担等）。\n"
+        "严格依据原文输出，无新增项直接返回空列表 `[]`。"
+    )
+    tail_parsed: TenderUnpackTailSupplementOutput | None = None
+    tail_meta: dict[str, Any] = {}
     try:
-        parsed, meta = _call_scoped_deepseek(
-            store=store,
-            db=db,
-            operation="tender_unpack",
-            payload={
-                "source_files": base_criteria.get("source_files") or [],
-                "tender_bundle_text": redacted_tender,
-            },
-            instructions=instructions,
-            schema=TenderUnpackLLMOutput,
-            max_output_tokens=20000,
-            timeout_seconds=180,
-            http_caller=http_caller,
-        )
+        if tail_text:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_main = pool.submit(
+                    _call_scoped_deepseek,
+                    store=store,
+                    db=db,
+                    operation="tender_unpack",
+                    payload={
+                        "source_files": base_criteria.get("source_files") or [],
+                        "tender_bundle_text": redacted_tender,
+                    },
+                    instructions=instructions,
+                    schema=TenderUnpackLLMOutput,
+                    max_output_tokens=32000,
+                    timeout_seconds=180,
+                    http_caller=http_caller,
+                )
+                f_tail = pool.submit(
+                    _call_scoped_deepseek,
+                    store=store,
+                    db=db,
+                    operation="tender_unpack_tail",
+                    payload={
+                        "source_files": base_criteria.get("source_files") or [],
+                        "tender_tail_text": tail_text,
+                    },
+                    instructions=tail_instructions,
+                    schema=TenderUnpackTailSupplementOutput,
+                    max_output_tokens=20000,
+                    timeout_seconds=180,
+                    http_caller=http_caller,
+                )
+                parsed, meta = f_main.result()
+                try:
+                    tail_parsed, tail_meta = f_tail.result()
+                    if not still_omitted_tail:
+                        # All omitted main pages were covered by the 2nd window! Keep only attachment notices if any.
+                        truncation_notices = [n for n in truncation_notices if "招标主件" not in n]
+                except Exception as tail_exc:
+                    logger.warning("Tender unpack tail supplement failed: %s", type(tail_exc).__name__)
+        else:
+            parsed, meta = _call_scoped_deepseek(
+                store=store,
+                db=db,
+                operation="tender_unpack",
+                payload={
+                    "source_files": base_criteria.get("source_files") or [],
+                    "tender_bundle_text": redacted_tender,
+                },
+                instructions=instructions,
+                schema=TenderUnpackLLMOutput,
+                max_output_tokens=32000,
+                timeout_seconds=180,
+                http_caller=http_caller,
+            )
     except ScopedAuditLLMError as exc:
         fallback["llm_meta"] = {"enabled": exc.code != "offline", "status": exc.code, "error": exc.message, "cost_cny": 0.0}
+        fb_notices = list(fallback.get("coverage_notices") or [])
+        fb_msg = (
+            f"AI 深度拆解未完成（{exc.message}），当前仅展示本地规则初筛结果（部分核心要素、评分细则或指定格式可能未完整拆出），建议重新速拆或对照招标原件核对。"
+            if exc.code != "offline"
+            else "当前为离线模式，仅展示本地规则初筛结果；请对照招标原件核对完整要素。"
+        )
+        if fb_msg not in fb_notices:
+            fb_notices.insert(0, fb_msg)
+        fallback["coverage_notices"] = fb_notices
         if progress is not None:
             progress.finish_step("llm", detail=f"已回退本地规则拆解（{exc.code}）", status="skipped", percent=92)
         return fallback
+
+    # Merge tail supplement (deduped) when mega-tender ran dual-window mode
+    if tail_parsed is not None:
+        existing_dq = {re.sub(r"\s+", "", d.clause)[:28] for d in parsed.disqualification_items}
+        for d in tail_parsed.disqualification_items:
+            sig = re.sub(r"\s+", "", d.clause)[:28]
+            if sig and sig not in existing_dq:
+                existing_dq.add(sig)
+                parsed.disqualification_items.append(d)
+        existing_fmt = {re.sub(r"\s+", "", f.form_name) for f in parsed.required_formats}
+        for fm in tail_parsed.required_formats:
+            sig = re.sub(r"\s+", "", fm.form_name)
+            if sig and sig not in existing_fmt:
+                existing_fmt.add(sig)
+                parsed.required_formats.append(fm)
+        existing_rk = {re.sub(r"\s+", "", r)[:24] for r in parsed.risk_alerts}
+        for rk in tail_parsed.risk_alerts:
+            sig = re.sub(r"\s+", "", rk)[:24]
+            if sig and sig not in existing_rk:
+                existing_rk.add(sig)
+                parsed.risk_alerts.append(rk)
+        meta["cost_cny"] = round(float(meta.get("cost_cny") or 0.0) + float(tail_meta.get("cost_cny") or 0.0), 6)
+        meta["dual_window"] = True
 
     # Merge structured criteria cleanly so downstream Standalone Bid Audit inherits 100% of unpacked rules!
     merged_criteria = json.loads(json.dumps({k: v for k, v in base_criteria.items() if k != "_full_text"}, ensure_ascii=False))
@@ -930,6 +1071,7 @@ def _enrich_unpack_with_llm(
         "credit_summary": cred,
         "required_formats": [f.model_dump() for f in parsed.required_formats] or fallback["required_formats"],
         "risk_alerts": [r.strip() for r in parsed.risk_alerts if r.strip()][:14],
+        "coverage_notices": truncation_notices,
         "tender_criteria": merged_criteria,
         "llm_meta": {
             "enabled": True,
@@ -937,8 +1079,10 @@ def _enrich_unpack_with_llm(
             "model": meta["model"],
             "cost_cny": meta["cost_cny"],
             "duration_ms": meta["duration_ms"],
-            "input_chars": len(redacted_tender),
-            "full_verbatim": is_full_verbatim,
+            "input_chars": len(redacted_tender) + (len(tail_text) if tail_parsed is not None else 0),
+            "full_verbatim": is_full_verbatim or (tail_parsed is not None and not still_omitted_tail),
+            "dual_window": bool(meta.get("dual_window")),
+            "truncation_notices": truncation_notices,
         },
     }
     return _ensure_v2_derived_fields(out_res)
