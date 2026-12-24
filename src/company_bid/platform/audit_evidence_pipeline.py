@@ -471,6 +471,7 @@ class AuditEvidenceCorpus:
         Keeps total manifest size bounded (~10K-18K chars) even on 280+ chapter / 500-image mega-bids
         by summarizing bulk proof images by chapter & kind while preserving `search_bid` / `read_image_ocr`.
         """
+        is_pdf_doc = self.source_format == "pdf"
         sec_list = [
             {
                 "section_id": s["section_id"],
@@ -478,7 +479,11 @@ class AuditEvidenceCorpus:
                 "chars": s["char_count"],
                 "table_ids": s["table_ids"][:8],
                 "image_count": s["image_count"],
-                **({"pages": f"{s['page_start']}-{s['page_end']}"} if s.get("page_start") else {}),
+                **(
+                    {"pages": f"{s['page_start']}-{s['page_end']}"}
+                    if (is_pdf_doc and s.get("page_start"))
+                    else ({"est_pages": f"约第{s['page_start']}-{s['page_end']}页"} if s.get("page_start") else {})
+                ),
             }
             for s in self.sections
         ]
@@ -496,7 +501,11 @@ class AuditEvidenceCorpus:
                 "total_rows": t["total_rows"],
                 "non_empty_rows": t["non_empty_rows"],
                 "header": _clean_line(self._transform_text(t["header_preview"], mode), 48),
-                **({"page": t["page"]} if t.get("page") else {}),
+                **(
+                    {"page": t["page"]}
+                    if (is_pdf_doc and t.get("page"))
+                    else ({"est_page": f"约第{t['page']}页"} if t.get("page") else {})
+                ),
             })
         img_fields: dict[str, Any] = {}
         if mode == "business":
@@ -1079,7 +1088,11 @@ def build_audit_evidence_corpus(
         if txt:
             sec["para_count"] += 1
             sec["char_count"] += len(txt)
-            prefix = f"[PDF第{pg}页]" if pg is not None else f"[P{getattr(p, 'index', 0)}]"
+            if pg is not None:
+                is_est = bool(getattr(p, "page_estimated", False)) or (source_format != "pdf")
+                prefix = f"[约第{pg}页]" if is_est else f"[PDF第{pg}页]"
+            else:
+                prefix = f"[P{getattr(p, 'index', 0)}]"
             sec_lines[idx].append(f"{prefix} {txt}")
 
     # 2. Tables (single pass over DocumentView.tables with XML-clean `_iter_unique_row_cells`)

@@ -1448,7 +1448,8 @@ def _extract_native_declaration_excerpts(
         page = getattr(para, "page", None)
         loc_parts = [chapter] if chapter else []
         if page is not None:
-            loc_parts.append(f"PDF第{page}页")
+            is_est = bool(getattr(para, "page_estimated", False))
+            loc_parts.append(f"约第{page}页" if is_est else f"PDF第{page}页")
         location = " · ".join(loc_parts) or "原生正文"
         location_prefix = f"{location}："
         remaining = max_chars - used
@@ -3306,7 +3307,7 @@ _CROSS_DOMAIN_COMMITMENT_RE = re.compile(r"质量承诺|质保承诺|质保期|�
 _PERSONNEL_ROSTER_TABLE_RE = re.compile(
     r"拟投入.*人员|主要人员汇总|项目管理机构(?:组成|配置|配备|汇总|人员)?|人员汇总表|人员配置表|人员配备表|拟委任.*人员"
 )
-_PERFORMANCE_ROSTER_TABLE_RE = re.compile(r"业绩汇总|类似.*业绩|同类.*业绩|业绩情况表|业绩材料|合同汇总")
+_PERFORMANCE_ROSTER_TABLE_RE = re.compile(r"业绩汇总|业绩明细|业绩统计|业绩表|类似.*业绩|同类.*业绩|业绩情况表|业绩材料|合同汇总")
 
 
 def _classify_specialist_table_indices(view: Any) -> dict[str, set[int]]:
@@ -3342,7 +3343,13 @@ def _classify_specialist_table_indices(view: Any) -> dict[str, set[int]]:
                 or _PERFORMANCE_ROSTER_TABLE_RE.search(prec)
                 or _PERFORMANCE_ROSTER_TABLE_RE.search(head)
             )
-            and any(k in head for k in ("发包人", "甲方", "委托", "业主", "合同额", "合同金额", "金额"))
+            and any(
+                k in head
+                for k in (
+                    "发包人", "甲方", "委托", "业主", "买方", "买受人", "采购人",
+                    "合同额", "合同金额", "合同价", "金额", "供货", "签订日期", "项目名称",
+                )
+            )
         ):
             out["performance"].add(tbl.index)
     return out

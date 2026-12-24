@@ -1698,7 +1698,11 @@ def enrich_findings_with_document_locators(
                 return ch
         return None
 
-    def _match_snippet_in_paragraphs(snippet: str) -> DocParagraph | None:
+    def _match_snippet_in_paragraphs(
+        snippet: str,
+        *,
+        restrict_chapter: str | None = None,
+    ) -> DocParagraph | None:
         raw = _norm(snippet or "").strip()
         if not raw:
             return None
@@ -1708,20 +1712,31 @@ def enrich_findings_with_document_locators(
             seg_c = re.sub(r"^(?:表列|原件|简历表|表\d+|序号\d+行?)\s*[:：]\s*", "", seg.strip())
             if len(seg_c) >= 6:
                 candidates_txt.append(seg_c)
+        pool = (
+            [(pc, po) for pc, po in para_search if po.chapter == restrict_chapter]
+            if restrict_chapter
+            else para_search
+        )
+        if not pool:
+            return None
         for cand in candidates_txt:
             comp = _compact_alnum_zh(cand)
             if len(comp) < 6:
                 continue
             probe = comp[:28]
-            for p_comp, p_obj in para_search:
+            for p_comp, p_obj in pool:
                 if probe in p_comp:
                     return p_obj
             if len(probe) > 14:
                 probe_short = probe[:14]
-                for p_comp, p_obj in para_search:
+                for p_comp, p_obj in pool:
                     if probe_short in p_comp:
                         return p_obj
         return None
+
+    has_exact_pdf_map = bool(isinstance(pdf_page_map, dict) and pdf_page_map.get("sections"))
+    docx_est_only = bool(view is not None and getattr(view, "has_estimated_pages", False) and not has_exact_pdf_map)
+    _PDF_PAGE_TEXT_RE = re.compile(r"PDF\s*第\s*(\d{1,5}(?:\s*[～~-]\s*\d{1,5})?)\s*页")
 
     for f in findings:
         if not isinstance(f, dict):
@@ -1729,6 +1744,9 @@ def enrich_findings_with_document_locators(
         loc = _norm(str(f.get("location") or "")).strip()
         if loc and _LEGACY_PARA_NUM_RE.search(loc):
             loc = _LEGACY_PARA_NUM_RE.sub("", loc).strip(" ·•")
+            f["location"] = loc
+        if docx_est_only and loc and _PDF_PAGE_TEXT_RE.search(loc):
+            loc = _PDF_PAGE_TEXT_RE.sub(r"约第\1页", loc)
             f["location"] = loc
 
         # 1. Extract explicit page from location if not already set
@@ -1738,7 +1756,9 @@ def enrich_findings_with_document_locators(
                 f["page_no"] = int(m_pg.group(1))
                 if m_pg.group(2):
                     f["page_end"] = int(m_pg.group(2))
-                f["page_estimated"] = "约第" in m_pg.group(0)
+                f["page_estimated"] = docx_est_only or ("约第" in m_pg.group(0))
+        elif docx_est_only and f.get("page_no") is not None:
+            f["page_estimated"] = True
 
         if view is None:
             continue
@@ -1758,18 +1778,25 @@ def enrich_findings_with_document_locators(
                 if tbl_obj.page is not None:
                     matched_page = (tbl_obj.page, bool(getattr(tbl_obj, "page_estimated", False)))
 
-        # 3. Try matching verbatim snippet directly in paragraphs (gives BOTH exact chapter AND exact page!)
-        if matched_ch is None or (f.get("page_no") is None and matched_page is None):
-            sn_para = _match_snippet_in_paragraphs(str(f.get("snippet") or ""))
-            if sn_para is not None:
-                if matched_ch is None:
-                    matched_ch = sn_para.chapter
-                if matched_page is None and sn_para.page is not None:
-                    matched_page = (sn_para.page, bool(getattr(sn_para, "page_estimated", False)))
-
-        # 4. Match chapter name from location text
+        # 3. Match explicit chapter name from `location` FIRST so boilerplate snippets
+        #    (e.g. repeated company signature lines) never hijack a finding into Chapter 1!
         if matched_ch is None and loc:
             matched_ch = _match_chapter_from_text(loc)
+
+        # 4. Use verbatim snippet to pinpoint exact paragraph/page:
+        #    - When chapter is already known, search ONLY inside that chapter to refine exact page.
+        #    - When chapter is still unknown, search across non-TOC body paragraphs.
+        if matched_ch is not None:
+            if f.get("page_no") is None and matched_page is None:
+                sn_para = _match_snippet_in_paragraphs(str(f.get("snippet") or ""), restrict_chapter=matched_ch)
+                if sn_para is not None and sn_para.page is not None:
+                    matched_page = (sn_para.page, bool(getattr(sn_para, "page_estimated", False)))
+        else:
+            sn_para = _match_snippet_in_paragraphs(str(f.get("snippet") or ""))
+            if sn_para is not None:
+                matched_ch = sn_para.chapter
+                if matched_page is None and sn_para.page is not None:
+                    matched_page = (sn_para.page, bool(getattr(sn_para, "page_estimated", False)))
 
         # 5. Populate structured chapter_label, section_label, and page_no
         if matched_ch:
@@ -1788,6 +1815,8 @@ def enrich_findings_with_document_locators(
                     f["page_no"], f["page_estimated"] = matched_page
                 elif matched_ch in ch_first_page:
                     f["page_no"], f["page_estimated"] = ch_first_page[matched_ch]
+            if docx_est_only and f.get("page_no") is not None:
+                f["page_estimated"] = True
 
     return findings
 

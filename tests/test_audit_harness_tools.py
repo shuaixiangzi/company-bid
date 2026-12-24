@@ -1127,3 +1127,81 @@ def test_body_commercial_mega_bid_budget_guard_never_hits_context_limit(tmp_path
     assert len(captured_len) == 1
     assert captured_len[0] <= 215_000
 
+
+def test_locator_location_priority_docx_est_page_and_unverified_compaction():
+    """Verify:
+    1) Boilerplate snippet in Ch1 never hijacks a finding whose `location` names Ch5.
+    2) DOCX with Word estimated pages never leaks `PDF第X页` (rewrites to `约第X页` & `page_estimated=True`).
+    3) Repetitive mega-bid table/chapter truncation notices collapse cleanly in `_compact_unverified_items`.
+    4) Performance detail cards (`投标人业绩明细表` with `买方名称/项目名称`) classify to `performance`.
+    """
+    from company_bid.platform import final_bid_audit as fba
+    from company_bid.platform import standalone_bid_audit as sba
+    from company_bid.platform import standalone_llm_auditor as sla
+    from company_bid.platform.audit_evidence_pipeline import build_audit_evidence_corpus
+
+    cp = {
+        "(二)投标函附录": {"part": "商务部分", "major": "一、投标函及投标函附录", "leaf": "(二)投标函附录", "chapter_label": "商务部分 · 一、投标函及投标函附录", "path": "商务部分 › 一、投标函及投标函附录 › (二)投标函附录"},
+        "3.财务状况声明": {"part": "商务部分", "major": "五、资格审查资料", "leaf": "3.财务状况声明", "chapter_label": "商务部分 · 五、资格审查资料", "path": "商务部分 › 五、资格审查资料 › 3.财务状况声明"},
+    }
+    paras = [
+        fba.DocParagraph(1, "(二)投标函附录", "Normal", "投标人:测试科技发展有限公司(盖单位章)", False, "", page=17, page_estimated=True),
+        fba.DocParagraph(2, "3.财务状况声明", "Normal", "投标人:测试科技发展有限公司(盖单位章)", False, "", page=109, page_estimated=True),
+    ]
+    tbl_perf = fba.DocTable(
+        72,
+        "(二)投标人业绩明细表",
+        [["项目名称", "某采集仪供货项目"], ["买方名称", "某管道公司"], ["合同价格", "50万元"]],
+        [],
+        page=905,
+        page_estimated=True,
+    )
+    view = fba.DocumentView(
+        paras, [tbl_perf], [], [],
+        ["封面/前置", "(二)投标函附录", "3.财务状况声明", "(二)投标人业绩明细表"],
+        {}, 100, chapter_parents=cp, has_estimated_pages=True,
+    )
+
+    # 1 & 2: Location matches `3.财务状况声明`, boilerplate snippet does NOT hijack to `(二)投标函附录`,
+    #        and `PDF第109页` on a DOCX with estimated pages is normalized to `约第109页` + `page_estimated=True`!
+    f_list = [{
+        "check_id": "ai_body_semantics",
+        "severity": "info",
+        "title": "财务状况声明页浮图叠放",
+        "location": "3.财务状况声明（PDF第109页）",
+        "snippet": "投标人:测试科技发展有限公司(盖单位章)",
+    }]
+    enriched = fba.enrich_findings_with_document_locators(f_list, view)
+    assert enriched[0]["chapter_label"] == "商务部分 · 五、资格审查资料"
+    assert enriched[0]["section_label"] == "3.财务状况声明"
+    assert enriched[0]["page_no"] == 109
+    assert enriched[0]["page_estimated"] is True
+    assert "PDF第109页" not in enriched[0]["location"]
+    assert "约第109页" in enriched[0]["location"]
+
+    # 2b: Corpus section text & manifest use `约第X页` (not `PDF第X页`) for DOCX estimated pages
+    corpus = build_audit_evidence_corpus(view=view, source_format="docx", tender_criteria={}, ocr_pages=[], proof_image_bytes={}, store=None)
+    assert "[约第109页]" in corpus.section_texts["S02"]
+    assert "[PDF第109页]" not in corpus.section_texts["S02"]
+    man = corpus.manifest_for("business")
+    assert all("pages" not in s for s in man["sections"])
+    assert any("est_pages" in s for s in man["sections"])
+
+    # 3: Compaction collapses 86 table notices + 10 sampled + 6 omitted into 3 concise lines!
+    raw_uv = (
+        ["扫描证明图超出单次上限（本次识别 500 张）"]
+        + [f"表{i}（(二)投标人业绩明细表） 因单窗表格预算已满未送入核验，请对照原件核对" for i in range(72, 158)]
+        + [f"章节「节{i}」共 20 段，超长抽样省略 5 段，请人工复核该章节细节" for i in range(1, 11)]
+        + [f"章节「长节{i}」因全文超长未送入单窗核验，请人工复核该章节" for i in range(1, 7)]
+    )
+    compacted = sba._compact_unverified_items(raw_uv)
+    assert len(compacted) == 4
+    assert any("表72～表157 等共 86 张表" in x for x in compacted)
+    assert any("共 10 节" in x for x in compacted)
+    assert any("共 6 节" in x for x in compacted)
+
+    # 4: Performance detail card classifies to `performance` specialist
+    spec_tbls = sla._classify_specialist_table_indices(view)
+    assert 72 in spec_tbls["performance"]
+
+
