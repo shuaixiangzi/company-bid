@@ -120,7 +120,8 @@ _EVIDENCE_REQUEST_RULE_BUSINESS = (
     "- `inspect_image_vision(target, neutral_fields, rotate, region, crop_box)`：调独立视觉模型盲态复看原图（`neutral_fields` 仅填中性字段名，禁止透露待比对读数；支持任意顺时针旋转角 `rotate` 如 `90`/`180`/`25`/`-20` 及区域裁剪 `region` 或 0..1000 `crop_box`）；\n"
     "- `eval_math(expressions=[{label, expr}])`：高精度十进制算术器（支持 `sum`/`round`/`cn_money`/`to_cn_money`/`date_diff`）；\n"
     "- `table_compute(target, col, op='sum'|'count'|'distinct'|'duplicates', row_start, row_end)`：表格列精确统计与查重。\n"
-    "使用原则：凡对表空、扫描字迹/旋转歪斜原图、跨章条款、日期天数或招标原文存疑，优先调工具核清再给终稿；已确认或无须查证时将 `tool_requests` 置空 `[]`。"
+    "使用原则：凡对表空、扫描字迹/旋转歪斜原图、跨章条款、日期天数或招标原文存疑，优先调工具核清再给终稿；"
+    "【查表核实铁律】`document_manifest.tables` 仅展示表头预览，绝不代表表内无数据——凡拟断言某表「仅见表头」「空白」「未填明细」前，若 manifest 显示 `non_empty_rows > 1` 或正文未完整展开该表，**必须先调用 `read_bid_table(table_id)` 核实实际表行再下结论**；已确认或无须查证时将 `tool_requests` 置空 `[]`。"
 )
 _EVIDENCE_REQUEST_RULE_PRICING = (
     "\n【匿名报价与算术查证工具箱（tool_requests，选填，最多 2 轮自主调用，每轮最多 8 条）】\n"
@@ -198,7 +199,7 @@ _HUMAN_READABLE_OUTPUT_RULE = (
     "coverage、text_ops_before、text_ops_after、merged_ranges、key_tables、source_id、img_001（或任何 img_数字）、"
     "basis=、ocr_only、template_note、1823×2572 等开发调试词；\n"
     "2. 定位一律使用业务可读位置：优先写「章节标题 + 实际/估算页码（若有）+ 表名/附件名称」"
-    "（例如「财务承诺函（约第 X 页）」「售后服务承诺 第(3)条」「公司基本情况表」）；"
+    "（PDF 标书写「第 X 页」，Word 估算页写「约第 X 页」，如「财务承诺函（第 10 页）」「售后服务承诺 第(3)条」）；"
     "禁止把 Word 内部段落号写成 P300 / P945，也不要在给用户的定位或说明里写「段落138」「段落139-150」；"
     "若输入中带有 `section_id`（如 S08）或 `table_id`（如 9），请同步填到结构化字段 `section_id` / `table_id` 中以便系统精确定位大章与页码；\n"
     "3. 遇到脱敏标记时用业务语言说明，例如不要写“脱敏标签#06与#01不同、保留脱敏标签”，"

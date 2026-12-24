@@ -1245,4 +1245,97 @@ def test_llm_bid_structure_router_o1_section_locator_and_source_truncation_group
     assert enriched[0]["page_estimated"] is True
 
 
+def test_harness_auto_reads_nonempty_table_on_blank_claim_and_pdf_keeps_exact_page():
+    """Verify:
+    1) When a specialist claims a table is header-only/blank with `tool_requests=[]`, yet `corpus.tables`
+       has `non_empty_rows >= 3`, `run_bounded_tool_loop` auto-executes `read_bid_table` so the LLM
+       sees the real rows and retracts the false blocker itself.
+    2) Native PDF views (`has_estimated_pages=False`) always set `page_estimated=False` even if LLM
+       wrote `约第10页` in `location`.
+    """
+    from pydantic import BaseModel, Field
+    from company_bid.platform import final_bid_audit as fba
+    from company_bid.platform.audit_evidence_pipeline import build_audit_evidence_corpus
+    from company_bid.platform.audit_harness_tools import AuditToolRequest, run_bounded_tool_loop
+
+    class _Item(BaseModel):
+        title: str
+        location: str
+        detail: str
+
+    class _Out(BaseModel):
+        findings: list[_Item] = Field(default_factory=list)
+        tool_requests: list[AuditToolRequest] = Field(default_factory=list)
+
+    tbl = fba.DocTable(
+        7,
+        "(五)企业无相关管理人员亲属及其他利益关系人声明",
+        [
+            ["序号", "姓名", "职务", "身份证号"],
+            ["1", "张三", "法定代表人", "37020019700101001X"],
+            ["2", "李四", "股东", "37020019750202002X"],
+            ["3", "王五", "高级管理人员", "37020019800303003X"],
+        ],
+        [],
+        page=10,
+        page_estimated=False,
+    )
+    pdf_view = fba.DocumentView(
+        [fba.DocParagraph(1, "(五)企业无相关管理人员亲属及其他利益关系人声明", "Heading 1", "声明正文", False, "", page=10, page_estimated=False)],
+        [tbl], [], [],
+        ["封面/前置", "(五)企业无相关管理人员亲属及其他利益关系人声明"],
+        {}, 20, has_estimated_pages=False,
+    )
+    corpus = build_audit_evidence_corpus(view=pdf_view, source_format="pdf", tender_criteria={}, ocr_pages=[], proof_image_bytes={}, store=None)
+
+    turn_counter = {"n": 0}
+    seen_rows: list[str] = []
+
+    def _fake_call(**kwargs):
+        turn_counter["n"] += 1
+        msgs = kwargs["messages"]
+        if turn_counter["n"] == 1:
+            return (
+                _Out(
+                    findings=[_Item(
+                        title="主要管理人员个人身份信息表仅见表头结构，未见人员明细",
+                        location="(五)企业无相关管理人员亲属及其他利益关系人声明",
+                        detail="仅见表头未填明细。",
+                    )],
+                    tool_requests=[],
+                ),
+                {"status": "completed", "cost_cny": 0.01, "usage": {"prompt_tokens": 500, "prompt_cache_hit_tokens": 0, "completion_tokens": 30}},
+            )
+        tr = json.loads(msgs[-1]["content"])["tool_results"]
+        assert tr[0]["action"] == "read_bid_table"
+        assert tr[0]["target"] == "7"
+        seen_rows.append(json.dumps(tr[0]["result"], ensure_ascii=False))
+        assert "张三" in seen_rows[0] and "李四" in seen_rows[0]
+        return (
+            _Out(findings=[], tool_requests=[]),
+            {"status": "completed", "cost_cny": 0.005, "usage": {"prompt_tokens": 600, "prompt_cache_hit_tokens": 480, "completion_tokens": 15}},
+        )
+
+    parsed, meta = run_bounded_tool_loop(
+        call_messages_fn=_fake_call,
+        operation="personnel",
+        system_prompt="SYS",
+        initial_payload={"hello": 1},
+        schema=_Out,
+        corpus=corpus,
+        mode="business",
+        max_tool_rounds=2,
+    )
+    assert turn_counter["n"] == 2
+    assert meta["tools_executed"] == 1
+    assert parsed.findings == []
+
+    # Native PDF finding with accidental "约第10页" stays exact (`page_estimated=False`)
+    pdf_f = [{"title": "测试", "location": "声明（约第10页）", "table_id": 7}]
+    enriched = fba.enrich_findings_with_document_locators(pdf_f, pdf_view)
+    assert enriched[0]["page_no"] == 10
+    assert enriched[0]["page_estimated"] is False
+
+
+
 

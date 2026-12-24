@@ -1064,6 +1064,84 @@ def _extract_tool_requests_from_output(parsed: Any) -> list[AuditToolRequest]:
     return out
 
 
+_BLANK_TABLE_CLAIM_CUES = (
+    "仅见表头", "只有表头", "空白表", "表格为空", "空表",
+    "未填明细", "未见人员明细", "未填写明细", "未填报内容", "表内空白",
+)
+
+
+def _auto_verify_uninspected_nonempty_tables(
+    parsed: Any,
+    corpus: AuditEvidenceCorpus,
+    executed_sigs: set[str],
+) -> list[AuditToolRequest]:
+    """Harness safety net: if a specialist claims a table is blank / header-only without calling
+    `read_bid_table`, yet `corpus.tables` shows `non_empty_rows >= 3`, auto-fetch those real rows
+    so the LLM itself sees the actual content and revises/retracts any hallucinated blank-table blocker.
+    """
+    if parsed is None or not getattr(corpus, "tables", None):
+        return []
+    candidates: list[Any] = []
+    for attr in ("findings", "extra_risks", "general_anomalies"):
+        vals = getattr(parsed, attr, None)
+        if isinstance(vals, list):
+            candidates.extend(vals)
+    pers_list = getattr(parsed, "personnel", None)
+    if isinstance(pers_list, list):
+        for p in pers_list:
+            anoms = getattr(p, "anomalies", None)
+            if isinstance(anoms, list):
+                candidates.extend(anoms)
+    if not candidates:
+        return []
+
+    auto_reqs: list[AuditToolRequest] = []
+    queued_tids: set[int] = set()
+    for item in candidates:
+        title = str(getattr(item, "title", "") or "")
+        loc = str(getattr(item, "location", "") or "")
+        detail = str(getattr(item, "detail", "") or "")
+        blob = f"{title} {loc} {detail}"
+        if not any(cue in blob for cue in _BLANK_TABLE_CLAIM_CUES):
+            continue
+        matched_tids: list[int] = []
+        raw_tid = getattr(item, "table_id", None)
+        if isinstance(raw_tid, int) and raw_tid in corpus.tables:
+            matched_tids.append(raw_tid)
+        if not matched_tids:
+            # Match by explicit section_id or chapter/header substring against non-empty tables in corpus
+            raw_sid = str(getattr(item, "section_id", "") or "").strip().upper()
+            sid_ch = next((s["chapter"] for s in corpus.sections if s["section_id"] == raw_sid), "") if raw_sid else ""
+            norm_blob = re.sub(r"[\s·•（）()【】\[\]《》：:,，。；;]+", "", blob)
+            for tid, tbl in corpus.tables.items():
+                if int(tbl.get("non_empty_rows") or 0) < 3:
+                    continue
+                ch = str(tbl.get("chapter") or "").strip()
+                norm_ch = re.sub(r"[\s·•（）()【】\[\]《》：:,，。；;]+", "", ch)
+                if (sid_ch and ch == sid_ch) or (len(norm_ch) >= 4 and norm_ch in norm_blob):
+                    matched_tids.append(tid)
+        for tid in matched_tids:
+            if tid in queued_tids:
+                continue
+            tbl = corpus.tables.get(tid)
+            if tbl is None or int(tbl.get("non_empty_rows") or 0) < 3:
+                continue
+            rq = AuditToolRequest(
+                action="read_bid_table",
+                target=str(tid),
+                row_start=1,
+                row_end=30,
+                reason="harness_auto_verify_nonempty_table",
+            )
+            if _tool_signature(rq) in executed_sigs:
+                continue
+            queued_tids.add(tid)
+            auto_reqs.append(rq)
+            if len(auto_reqs) >= 3:
+                return auto_reqs
+    return auto_reqs
+
+
 def run_bounded_tool_loop(
     *,
     call_messages_fn: Callable[..., tuple[Any, dict[str, Any]]],
@@ -1154,6 +1232,8 @@ def run_bounded_tool_loop(
         total_completion_tokens += int(usage.get("completion_tokens") or 0)
 
         reqs = _extract_tool_requests_from_output(parsed)
+        if not reqs and round_idx < eff_max_rounds and corpus is not None:
+            reqs = _auto_verify_uninspected_nonempty_tables(parsed, corpus, executed_sigs)
         if not reqs or round_idx >= eff_max_rounds or corpus is None:
             break
 

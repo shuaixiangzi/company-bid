@@ -1786,6 +1786,7 @@ def enrich_findings_with_document_locators(
 
     has_exact_pdf_map = bool(isinstance(pdf_page_map, dict) and pdf_page_map.get("sections"))
     docx_est_only = bool(view is not None and getattr(view, "has_estimated_pages", False) and not has_exact_pdf_map)
+    exact_pdf_view = bool(view is not None and not getattr(view, "has_estimated_pages", False) and bool(ch_first_page))
 
     for f in findings:
         if not isinstance(f, dict):
@@ -1802,9 +1803,11 @@ def enrich_findings_with_document_locators(
                 f["page_no"] = int(m_pg.group(1))
                 if m_pg.group(2):
                     f["page_end"] = int(m_pg.group(2))
-                f["page_estimated"] = docx_est_only or ("约第" in m_pg.group(0))
+                f["page_estimated"] = False if exact_pdf_view else (docx_est_only or ("约第" in m_pg.group(0)))
         elif docx_est_only and f.get("page_no") is not None:
             f["page_estimated"] = True
+        elif exact_pdf_view and f.get("page_no") is not None:
+            f["page_estimated"] = False
 
         if view is None:
             continue
@@ -1875,6 +1878,8 @@ def enrich_findings_with_document_locators(
                     f["page_no"], f["page_estimated"] = ch_first_page[matched_ch]
             if docx_est_only and f.get("page_no") is not None:
                 f["page_estimated"] = True
+            elif exact_pdf_view and f.get("page_no") is not None:
+                f["page_estimated"] = False
 
     return findings
 
