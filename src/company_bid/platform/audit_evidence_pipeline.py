@@ -85,10 +85,12 @@ _BLANK_TABLE_CLAIM_RE = re.compile(
     r"|(?:未填报内容|表内为空|空白表|未见该表|该标题下未见)"
 )
 _OCR_CONFLICT_CUE_RE = re.compile(
-    r"毕业(?:学校|院校|证书)|校名|企业名称|单位名称|专业.*不一致|从事专业|名称.*不一致|名称.*差一字|识别为"
+    r"毕业(?:学校|院校|证书)|校名|企业名称|单位名称|专业.*不一致|从事专业|名称.*不一致|名称.*差一字|识别为|手写签名|乙方姓名"
 )
 _LOW_RES_IMAGE_RE = re.compile(r"低分辨率|分辨率偏低|像素偏小|字迹可能模糊|不清晰")
-_MISSING_CREDIT_SITE_RE = re.compile(r"未检出.*信用查询截图|缺少.*信用.*截图|信用中国")
+_MISSING_CREDIT_SITE_RE = re.compile(
+    r"(?:未检出|缺少|未见|未提供)[^。；;\n]{0,16}(?:信用|信誉|失信|裁判文书|政府采购)[^。；;\n]{0,16}(?:截图|查询|记录)"
+)
 _BLIND_STRIP_RE = re.compile(r"[“\"「『][^”\"」』]{1,40}[”\"」』]|是否(?:一致|为|是)|还是|不一致|矛盾|冲突|原图究竟")
 
 
@@ -338,6 +340,13 @@ def _load_tender_documents(
                 if isinstance(st, dict) and str(st.get("text") or "").strip():
                     fname = str(st.get("filename") or "招标文件")
                     txt = _norm(str(st.get("text") or "")).strip()
+                    for i in range(0, len(txt), 3000):
+                        fallback_chunks.append(f"[{fname}]\n{txt[i : i + 3000]}")
+        if not fallback_chunks and isinstance(criteria.get("_per_file_texts"), (list, tuple)):
+            for row in criteria.get("_per_file_texts") or ():
+                if isinstance(row, (list, tuple)) and len(row) == 3 and isinstance(row[2], str) and row[2].strip():
+                    fname = str(row[0] or "招标文件")
+                    txt = _norm(row[2]).strip()
                     for i in range(0, len(txt), 3000):
                         fallback_chunks.append(f"[{fname}]\n{txt[i : i + 3000]}")
         if not fallback_chunks:
@@ -1223,19 +1232,26 @@ def execute_evidence_requests(
                 auto_guards_triggered.append(f"blind_vision:{matched_im['candidate_id']}")
                 auto_vis_added += 1
 
-        # Auto-Guard 3 (Business Track): if a finding alleges missing credit query screenshot (e.g. 信用中国)
-        # and no tender search for credit clauses was emitted, auto-search real tender PDF (zero cost)!
+        # Auto-Guard 3 (Business Track): if a finding alleges missing credit/reputation query screenshot
+        # and no tender search for credit clauses was emitted, auto-search real tender docs (zero cost)!
         has_credit_search = any(
             rq.action == "search_tender" and any(k in (rq.query or rq.target) for k in ("信用", "信誉"))
             for rq in normalized_reqs
         )
-        if not has_credit_search and corpus.tender_docs and any(
-            _MISSING_CREDIT_SITE_RE.search(f"{f.get('title') or ''} {f.get('detail') or ''}")
-            for f in findings_for_auto_guards
-        ):
+        missing_credit_finding = next(
+            (
+                f for f in findings_for_auto_guards
+                if _MISSING_CREDIT_SITE_RE.search(f"{f.get('title') or ''} {f.get('detail') or ''}")
+            ),
+            None,
+        )
+        if not has_credit_search and corpus.tender_docs and missing_credit_finding is not None:
+            # Extract explicit site keyword from the finding title if present (e.g. "未检出...：某网站")
+            m_site = re.search(r"[:：]\s*([^\s。；;，,]{2,20})", str(missing_credit_finding.get("title") or ""))
+            site_kw = f" {m_site.group(1)}" if m_site else ""
             normalized_reqs.append(AuditEvidenceRequest(
                 action="search_tender",
-                query="信誉要求 信用中国 失信被执行人 评审小组 查询",
+                query=f"信誉要求 信用查询{site_kw} 失信被执行人 评审小组 查询",
                 reason="auto_guard_credit_tender_clause",
             ))
             auto_guards_triggered.append("tender_credit_clause")
@@ -1358,7 +1374,7 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "- `tender_veto_summary`：招标文件否决项摘要。\n\n"
     "你必须严格执行【四项终审宪法】，对每条 `finding_id` 给出绝对语义裁决（严禁使用模糊相对词）：\n"
     "1. 【宪法一 · 红线双向准入铁律】：只有同时满足①明确对应招标文件否决项/明确写“将被否决/废标/响应无效”的实质性条款，且②已有原文或盲态原图实锤证据的问题，才允许给 `final_severity='blocker'`！\n"
-    "   - **严防漏提真红线**：若某条一轮候选被误标为 `info` 或 `warning`（例如承诺书漏填项目编号且文中明引招标前附表“未提供或不符合本条规定的要求，将被否决”），终审**必须将其提级**为 `status='confirmed_defect'`、`final_severity='blocker'`！\n"
+    "   - **严防漏提真红线**：若某条一轮候选被误标为 `info` 或 `warning`（例如核心响应函件/承诺书漏填招标明文要求的必填字段，且文中明引招标否决条款“未提供或不符合本条规定的要求，将被否决”），终审**必须将其提级**为 `status='confirmed_defect'`、`final_severity='blocker'`！\n"
     "   - **严防滥发假红线**：一般填报矛盾、跨章数字不一致、目录页码偏差、描述瑕疵一律不得给 `blocker`；\n"
     "   - 若某张证照与投标人全称仅差 1 个形近字，但 `programmatic_entity_corroboration` 显示同一统一社会信用代码已跨营业执照/证照一致，且盲态异构复核已读成一致全称，则必须 `false_positive_dismissed`；即使两引擎仍有分歧，也绝不准升 `blocker`，至多 `downgraded_info`。\n"
     "2. 【宪法二 · 电子标签章合并铁律】：电子投标文件加密上传前，封面/报价函/投标函附录/授权委托书/各承诺书的签字盖章位留空属于常规待签章状态，**严禁拆成多条 warning 或 blocker**！\n"
@@ -1368,7 +1384,7 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**确实不同（哪怕仅一字之差，如专业名错字）** → 必须 `confirmed_defect`（绝不和稀泥洗白真错！）；\n"
     "   - **视觉引擎失败禁撤铁律**：若 `inspect_image_vision` 返回 `status='failed'` / `'unavailable'` / `'not_found'`，表示本次未能复看到原图，**严禁以“未经视觉确认”为由撤销低分辨率告警或原冲突告警**！必须保留原项并客观提示人工对照原图核对；\n"
     "   - 原表取证显示 `non_empty_rows > 1` 或已移交报价专窗（`handoff_roadsign`） → **仅用于推翻声称“该表未填/空白”的误报**（`false_positive_dismissed`）；**严禁以“业绩表非空/已填报”为由，将“业绩工作范围与招标要求不符”或“业绩证明材料缺口”类实质性预警盲目降级为 `info`**！\n"
-    "   - 低分辨率像素告警**仅当**盲态视觉返回 `status='ok'` 且 `legibility='clear'` 时，才撤销模糊告警（`false_positive_dismissed` 或若另有正反面错位则 `downgraded_info`）；\n"
+    "   - 低分辨率像素告警**仅当**盲态视觉返回 `status='ok'` 且 `legibility='clear'` 时，才撤销模糊告警（`false_positive_dismissed`；若同时发现扫描件内容错位/残缺等其他独立问题则按实际风险保留或降级为 `downgraded_info`）；\n"
     "   - 招标原文明确写明某项信用截图“由评审小组登录网站查询”或已附官方跳转查询页 → 撤销“未检出招标要求的截图”误报（`false_positive_dismissed` 或 `downgraded_info`，并引用招标页码说明）。\n"
     "4. 【宪法四 · 零重复、零漏杀与剔除无异常项铁律】：\n"
     "   - 不同模块报出的同一对象同一缺陷，保留信息最全、定位最准的 1 条为 `confirmed_defect`，其余标为 `merged_duplicate` 并填写 `merged_into_id`；\n"
@@ -1385,12 +1401,12 @@ PRICING_ARBITER_INSTRUCTIONS = (
     "- `llm_pricing_candidates`（ID 为 `AP1`、`AP2`…）：匿名报价专窗第 1 轮输出的候选发现；\n"
     "- `fetched_evidence`：刚刚调取的匿名原始报价表、综合单价分析表及招标盖章清单页。\n\n"
     "严格算术与合并纪律：\n"
-    "1. **精确逐位验算（严禁心算错位）**：所有小数加减乘除（如两分线增值税之和、汇总表增值税减去分线之和、暂列金额×税率）必须对齐小数点逐位核对，例如确认 `A + B` 的每一位进位以及 `差额` 是否恰好等于某项暂列金额/临时用地费乘以税率，绝不能出现算错百元/十元的低级失误！\n"
-    "2. **同因合并**：同一根因引发的连带问题（例如汇总表含某笔暂列金额/临时用地赔偿费，分线清单未列该项，恰好导致汇总表增值税与分线增值税合计相差该费用×税率）应合并为 **1 条**结构完整、因果清楚的发现，不要拆成 2 条重复预警。\n"
+    "1. **精确逐位验算（严禁心算错位）**：所有小数加减乘除（如各分部/分项税额之和与汇总表税额的差额、暂列金额或单列费用×税率）必须对齐小数点逐位核对，确认每一位进位与差额构成，绝不能出现算错百元/十元的低级失误！\n"
+    "2. **同因合并**：同一根因引发的连带问题（例如汇总表含某笔暂列金额或单列费用、而分项清单未列该项，恰好导致汇总表税额与分项税额合计相差该费用×税率）应合并为 **1 条**结构完整、因果清楚的发现，不要拆成 2 条重复预警。\n"
     "3. 请对每条 `LP#`（写入 `local_verdicts`）和每条 `AP#`（写入 `llm_verdicts`）给出绝对语义裁决：\n"
-    "   - `false_positive_dismissed`：确凿误报（如条款序号 1. 被当成 1.00 元、把汇总行与明细行重复相加、把分线小计当总价冲突、把甲供材表 0 元当成零元总报价），在 `rationale` 给出精确数字与表号推翻依据；\n"
+    "   - `false_positive_dismissed`：确凿误报（如条款序号 1. 被当成 1.00 元、把汇总行与明细行重复相加、把分部小计当总价冲突、把发包人提供设备材料表 0 元当成零元总报价），在 `rationale` 给出精确数字与表号推翻依据；\n"
     "   - `downgraded_info`：非总报价错漏但有口径核对价值（如甲供材表填0需确认口径、称谓差异或分档边界提示）；\n"
-    "   - `confirmed_defect`：确凿有效的报价/定额/数量/税额缺陷（如荒地错套旱田、综合单价子目工程量与主清单数量矛盾、税额或暂列/暂估价口径冲突）；\n"
+    "   - `confirmed_defect`：确凿有效的报价/定额/数量/税额缺陷（如定额子目与项目特征明显不符、综合单价子目工程量与主清单数量矛盾、税额或暂列/暂估价口径冲突）；\n"
     "   - `merged_duplicate`：与另一条（填 `merged_into_id`）重复；\n"
     "   - `passed_check_dropped`：核对一致、无需修改的通过项，不留待处理清单。\n"
     "4. 如刚调取的表格或招标盖章清单新发现了第 1 轮尚未列出的实锤定额/数量/口径缺陷，请写入 `new_findings`（经精确验算后输出）。\n"

@@ -22,7 +22,6 @@ from company_bid.platform.standalone_bid_audit import (
 from company_bid.platform.standalone_llm_auditor import (
     BodySemanticFinding,
     BodySemanticsLLMOutput,
-    _converge_perf_missing_qual_findings,
     _is_redacted_amount_gate_false_positive,
 )
 
@@ -433,36 +432,6 @@ def test_ceiling_blocker_uses_bid_snippet():
     blocker = next(f for f in findings if "超过最高投标限价" in f["title"])
     assert "1,200,000.00" in blocker["snippet"]
     assert blocker["snippet"] != "招标限价原文"
-
-
-def test_perf_detected_filters_missing_performance_qual_finding():
-    perf_false_positive = {
-        "check_id": "proof_qual_and_credit",
-        "severity": "warning",
-        "title": "疑似缺少招标要求的企业资质/文件：类似项目业绩合同",
-        "detail": "资格证明章节未见到类似项目业绩合同。",
-        "location": "资格证明章节",
-    }
-    real_missing_qual = {
-        "check_id": "proof_qual_and_credit",
-        "severity": "warning",
-        "title": "疑似缺少招标要求的企业资质/文件：安全生产许可证",
-        "detail": "资格证明章节未见到安全生产许可证。",
-        "location": "资格证明章节",
-    }
-    other_check = {
-        "check_id": "proof_other",
-        "severity": "warning",
-        "title": "疑似缺少类似项目业绩",
-        "detail": "",
-        "location": "正文",
-    }
-    all_findings = [perf_false_positive, real_missing_qual, other_check]
-    assert _converge_perf_missing_qual_findings(all_findings, []) == all_findings
-    kept = _converge_perf_missing_qual_findings(all_findings, [{"title": "已检出业绩合同"}])
-    assert perf_false_positive not in kept
-    assert real_missing_qual in kept
-    assert other_check in kept
 
 
 def test_body_semantics_passes_deadline_and_filters_redacted_gate_fp(monkeypatch):

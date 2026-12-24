@@ -88,8 +88,8 @@ def test_heading2_splits_chapter_8_and_digest_marks_sampled_omission_gaps():
     assert "非连续原文" in sec_84["text"]
 
 
-def test_declared_key_roles_and_pm_credit_convergence_prevent_false_missing_warning():
-    """Confirmed PM from tables/personnel module converges false 'missing PM credit screenshot' warnings."""
+def test_declared_key_roles_extracts_pm_and_filters_header_noise():
+    """Declared role extraction reads key-value tables while filtering generic header words."""
     doc = Document()
     tbl = doc.add_table(rows=3, cols=2)
     tbl.rows[0].cells[0].text = "项目名称"
@@ -102,61 +102,6 @@ def test_declared_key_roles_and_pm_credit_convergence_prevent_false_missing_warn
     view = fba._extract_document_view(doc)
     roles = sla._extract_declared_key_roles(view)
     assert roles == {"项目负责人": ["朱桂伟"]}
-
-    raw_findings = [
-        {
-            "check_id": "proof_qual_and_credit",
-            "severity": "warning",
-            "title": "疑似缺少招标要求的企业资质/文件：项目负责人2023年至2025年无行贿犯罪（裁判文书网截图）",
-            "detail": "已见第123张查询朱桂伟的检索结果为0篇，但截图未见明确标注朱桂伟为本项目项目负责人。",
-        },
-        {
-            "check_id": "proof_qual_and_credit",
-            "severity": "warning",
-            "title": "疑似缺少招标要求的企业资质/文件：安全生产许可证",
-            "detail": "未在扫描件中检出安全生产许可证。",
-        },
-    ]
-    credit_items = [
-        {
-            "site": "中国裁判文书网",
-            "note": "查询日期 2026-04-27（时效正常）",
-            "redacted_excerpt": "当事人：朱桂伟 行贿罪 0 篇",
-        }
-    ]
-    converged = sla._converge_pm_credit_findings(
-        raw_findings,
-        personnel_items=[{"role": "项目负责人", "name": "朱桂伟"}],
-        credit_items=credit_items,
-        ocr_pages=[],
-        declared_roles=roles,
-    )
-    assert len(converged) == 1
-    assert "安全生产许可证" in converged[0]["title"]
-
-
-def test_personnel_cross_contradiction_sanitizer_drops_conflicting_parenthetical():
-    """Never let one personnel finding claim XX has an attachment while another flags XX missing it."""
-    findings = [
-        {
-            "check_id": "proof_personnel_consistency",
-            "severity": "warning",
-            "title": "付春辉表列腐蚀与防护工程师（检测）证书未见扫描附件",
-            "detail": "表11付春辉行证号B34230430071未见扫描页（同批孙善飞B34230430073、谢超B34230430074均有附件），请补充核对。",
-            "snippet": "证号:B34230430071",
-        },
-        {
-            "check_id": "proof_personnel_consistency",
-            "severity": "warning",
-            "title": "谢超表列腐蚀与防护工程师（检测）证书未见扫描附件",
-            "detail": "表11谢超行证号B34230430074未见该证书扫描页，请核对是否漏附。",
-            "snippet": "证号:B34230430074",
-        },
-    ]
-    cleaned = sla._sanitize_personnel_cross_contradictions(findings)
-    assert "谢超B34230430074均有附件" not in cleaned[0]["detail"]
-    assert "B34230430071" in cleaned[0]["detail"]
-    assert len(cleaned) == 2
 
 
 def test_multiline_single_cell_pricing_checks_uppercase_vat_and_missing_tax_amount():
@@ -322,10 +267,10 @@ def test_anonymous_pricing_auditor_strips_identity_keeps_full_tables_and_enforce
     assert "检测子项 23" in sent_wire
     assert "39.49" in sent_wire
     assert "工程量清单" in sent_wire
-    # 3. Duplicate of deterministic '单列增值税税额' suppressed, new finding kept & placeholders humanized!
-    assert len(findings) == 1
-    assert findings[0]["check_id"] == "pricing_and_arithmetic"
-    assert findings[0]["source"] == "anonymous_pricing_llm"
+    # 3. Both anonymous pricing findings are preserved (for Pricing Arbiter reconciliation) & placeholders humanized!
+    assert len(findings) == 2
+    assert all(f["check_id"] == "pricing_and_arithmetic" for f in findings)
+    assert all(f["source"] == "anonymous_pricing_llm" for f in findings)
     assert "[投标单位]" not in findings[0]["detail"]
     assert "投标人" in findings[0]["detail"]
 
@@ -582,13 +527,14 @@ def test_blank_role_slot_rule_intentional_wps_boundary_and_non_pricing_xlsx_filt
 
     # 2. Intentional WPS skip (moved to Delivery Tools) records into unverified_items without adding a warning finding,
     #    and truncation_notices propagate into unverified_items while ai_body_semantics count matches actual findings!
+    tagged_ph = [dict(ph_findings[0], candidate_id="LB1")]
     base_report = {
         "overall_status": "warning",
         "checks": [
             {"check_id": "placeholders_and_refs", "label": "占位符", "category": "placeholders", "status": "warning", "blocker_count": 0, "warning_count": 1, "info_count": 0, "summary": "检出 1 处人名空槽"},
             {"check_id": "wps_and_layout", "label": "目录与图片", "category": "layout_fields", "status": "pass", "blocker_count": 0, "warning_count": 0, "info_count": 0, "summary": "图片清晰度未见低清异常"},
         ],
-        "findings": list(ph_findings),
+        "findings": tagged_ph,
         "pricing": {"within_ceiling": True},
     }
     proof_audit = {
@@ -606,6 +552,11 @@ def test_blank_role_slot_rule_intentional_wps_boundary_and_non_pricing_xlsx_filt
                 "detail": "项目经理姓名留空。",
             }
         ],
+        "_arbitration_actions": {
+            "local_business_actions": {
+                "LB1": {"status": "merged_duplicate", "orig_title": ph_findings[0]["title"]},
+            }
+        },
         "llm_audit": {
             "status": "completed",
             "truncation_notices": ["表99 共 240 行，超长折叠省略 80 行，请人工核对省略行内容"],

@@ -4194,7 +4194,7 @@ def audit_bid_proofs(
                 ocr_txt = str(res.get("text") or "").strip()
                 native_hdr = _norm(cand.page_native_text or "").strip()
                 if native_hdr:
-                    # Keep page's native Word heading/table (e.g. `姓名 | 吴宗祥 | 职务 | 安全员`) alongside native XObject scan
+                    # Keep page's native Word heading/table (e.g. `姓名 | 某人员 | 职务 | 安全员`) alongside native XObject scan
                     hdr_probe = re.sub(r"\s+", "", native_hdr)[:24]
                     if hdr_probe and hdr_probe not in re.sub(r"\s+", "", ocr_txt):
                         ocr_txt = f"[页面原生文字]\n{native_hdr}\n[扫描原图OCR]\n{ocr_txt}" if ocr_txt else native_hdr

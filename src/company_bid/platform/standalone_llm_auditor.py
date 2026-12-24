@@ -177,7 +177,7 @@ _HUMAN_READABLE_OUTPUT_RULE = (
     "coverage、text_ops_before、text_ops_after、merged_ranges、key_tables、source_id、img_001（或任何 img_数字）、"
     "basis=、ocr_only、template_note、1823×2572 等开发调试词；\n"
     "2. 定位一律使用业务可读位置：优先写「章节标题 + PDF 实际页码（若有）+ 表名/附件名称」"
-    "（例如「7.3.1 财务承诺函（PDF 第 101 页）」「10 售后服务承诺 第(3)条」「表5 公司基本情况」）；"
+    "（例如「财务承诺函（PDF 第 X 页）」「售后服务承诺 第(3)条」「公司基本情况表」）；"
     "禁止把 Word 内部段落号写成 P300 / P945，也不要在给用户的定位或说明里写「段落138」「段落139-150」；\n"
     "3. 遇到脱敏标记时用业务语言说明，例如不要写“脱敏标签#06与#01不同、保留脱敏标签”，"
     "直接写“账号栏与营业执照号填成了同一号码，与开户许可证上的银行账号不一致，请按开户许可证更正”。"
@@ -1262,7 +1262,7 @@ def _extract_declared_key_roles(view: Any) -> dict[str, list[str]]:
         rows = getattr(tbl, "rows", None) or []
         if not rows:
             continue
-        # 1. Horizontal key-value rows (e.g. Table 6: ["项目负责人", "朱桂伟"])
+        # 1. Horizontal key-value rows (e.g. ["项目负责人", "某人员"])
         for row in rows[:60]:
             for ci, cell in enumerate(row):
                 lbl = re.sub(r"[\s:：()（）]+", "", _norm(str(cell or "")))
@@ -1271,7 +1271,7 @@ def _extract_declared_key_roles(view: Any) -> dict[str, list[str]]:
                 for role_key, pat in _ROLE_LABEL_PATTERNS:
                     if pat.match(lbl) and ci + 1 < len(row):
                         _add(role_key, str(row[ci + 1] or ""))
-        # 2. Roster header tables (e.g. Table 11: 职务/岗位 | 姓名 ...)
+        # 2. Roster header tables (e.g. 职务/岗位 | 姓名 ...)
         header_idx = None
         role_col = name_col = None
         for ri, row in enumerate(rows[:3]):
@@ -1361,12 +1361,11 @@ def audit_qual_and_credit_llm(
         "以及截图是否显示失信/严重违法/经营异常记录（`has_abnormal_record`）。\n"
         "   - **法定代表人补充查询合规原则**：在「中国执行信息公开网」等网站同时查询【投标人法定代表人/主要负责人个人】与【投标人公司】均属常见合规补充查询，"
         "**严禁将法定代表人个人信用截图误判为“代替公司查询”或“查询主体错误”**！\n"
-        "   - **严控小字/旋转报表/圆形印章 OCR 偏差误报（极其重要！）**：\n"
-        "     ① 财务审计报告的附表页（资产负债表、利润表、现金流量表、所有者权益变动表）常为 90° 横向扫描且盖有圆形弯字红章，极易产生个别字形偏差"
-        "（如“青岛雅合”识成“青岛融合/中青林”、“山东东信”识成“山东鲁东/北京东信”）；只要审计报告封面与审计意见页主体名称及年度正确，"
-        "**严禁对横向财务附表或圆形红章文字的疑似 OCR 偏差报 `extra_risks`！**\n"
-        "     ② 信用查询截图输入框极小字若与投标人名或法定代表人名仅相差 1～2 个形近字（如“青岛雅合”vs“青县聚合”、“王红军”vs“王红星”）"
-        "且查询结果为未找到失信记录，属极小字 OCR 偏差，**不要报为 `extra_risks`！**\n"
+        "   - **严控单次 OCR 偏差误报并善用原图视觉复核（极其重要！）**：\n"
+        "     ① 财务审计报告的附表页（资产负债表、利润表、现金流量表、所有者权益变动表）常为 90° 横向扫描且盖有圆形弯字红章，极易产生个别字形偏差；"
+        "只要审计报告封面与审计意见页主体名称及年度一致，**严禁仅凭横向财务附表或圆形红章文字的疑似 OCR 偏差报 `extra_risks`！**\n"
+        "     ② 核心证照或信用查询截图若与投标人全称或法定代表人姓名存在 1～2 字形近差异（无法确定是原件错字还是小字 OCR 误识），"
+        "**严禁直接下 `blocker` 结论**，请通过 `evidence_requests` 发起 `inspect_image_vision` 请求调取独立视觉模型核对原图，同时仅保留待核风险提示。\n"
         "3. `missing_required_qualifications`：对照 `tender_qualification_requirements`，仅列出招标明确要求但本次已扫描页面中未见到的企业证照、资质证书、审计报告或信用类证明文件（供人工核查）；"
         "严禁把“类似项目业绩”“业绩合同”等业绩类要求列入（业绩由独立业绩核验模块负责）。"
         "若 `declared_key_roles` 已列出标书申报的项目负责人、法定代表人或委托人姓名，且信用/中国裁判文书网等查询截图中已包含对应人名的查询结果，"
@@ -1693,45 +1692,33 @@ def _extract_personnel_tables_text(
     return tables_out
 
 
-_HANDWRITING_CONFUSABLE_GROUPS = (
-    frozenset("亮南岗"),
-    frozenset("明朋"),
-    frozenset("伟健"),
-    frozenset("杰林"),
-    frozenset("军辉"),
-    frozenset("强弘"),
-)
+def _is_single_char_cn_name_diff(expected_name: str, observed_raw: str) -> bool:
+    """Generic check: whether an OCR-observed Chinese name token differs from expected by at most 1 character.
 
-
-def _looks_like_handwriting_ocr_variant(expected_name: str, observed_raw: str) -> bool:
-    """Detect likely cursive handwriting OCR misreads (e.g. 郑亮 vs 郑南/郑岗, 谢超 vs 张超, 于文鹏 vs 于文明)."""
+    Used only to avoid escalating single-pass OCR handwriting doubts straight into unverified blockers
+    before blind heterogeneous vision recheck; relies purely on character overlap, with no hardcoded glyph tables.
+    """
     exp_chars = [ch for ch in expected_name if "\u4e00" <= ch <= "\u9fff"]
-    if not exp_chars:
+    if len(exp_chars) < 2:
         return False
-    # Strip parenthetical comments like `（非谢超）` before comparing
     cleaned = re.sub(r"[（(][^）)]*[）)]", "", observed_raw or "")
     tokens = [t.strip() for t in re.split(r"[/、,，\s]+", cleaned) if t.strip()]
     if not tokens:
         return False
     exp_len = len(exp_chars)
-    exp_set = set(exp_chars)
     for tok in tokens:
         tok_chars = [ch for ch in tok if "\u4e00" <= ch <= "\u9fff"]
-        if not tok_chars:
+        if not tok_chars or abs(len(tok_chars) - exp_len) > 1:
             continue
-        tok_len = len(tok_chars)
-        if abs(tok_len - exp_len) > 1:
-            continue
-        shared = len(exp_set & set(tok_chars))
-        if exp_len >= 3 and tok_len >= 3 and shared >= 2:
-            return True
-        if exp_len == 2 and tok_len == 2:
-            if exp_chars[1] == tok_chars[1]:
+        if len(tok_chars) == exp_len:
+            diffs = sum(1 for a, b in zip(exp_chars, tok_chars) if a != b)
+            if diffs == 1:
                 return True
-            if exp_chars[0] == tok_chars[0] and any(
-                exp_chars[1] in group and tok_chars[1] in group
-                for group in _HANDWRITING_CONFUSABLE_GROUPS
-            ):
+        else:
+            # 1 insertion/deletion (e.g., 2-char vs 3-char containing all expected chars)
+            shorter, longer = (exp_chars, tok_chars) if exp_len < len(tok_chars) else (tok_chars, exp_chars)
+            it = iter(longer)
+            if len(shorter) >= 2 and all(ch in it for ch in shorter):
                 return True
     return False
 
@@ -1897,14 +1884,14 @@ def audit_personnel_llm(
         "2. 有效期严格按【区间右侧截止日】提取：例如身份证“有效期限 2022.12.12-2042.12.12”应填 `id_card_expiry=\"2042-12-12\"`；"
         "若是“长期”填 `\"长期\"`；切勿把左侧起始日或发证日期当截止日！\n"
         "3. **精准高价值异常核查（严控误报与重复！）**：\n"
-        "   - **分公司参保合规原则（极其重要！）**：投标人（`bidder_company_name`）下属各地分公司（例如“青岛雅合科技发展有限公司甘肃分公司”"
-        "     等名称包含投标人主体字号的 `XX分公司`）缴纳的社保属于投标人本单位社保体系！请务必阅读社保证明页尾的“说明/单位编号对应名称/打印时间”；"
+        "   - **分公司参保合规原则（极其重要！）**：投标人（`bidder_company_name`）下属各地分公司（名称包含投标人主体字号的 `XX分公司`）"
+        "     缴纳的社保属于投标人本单位社保体系！请务必阅读社保证明页尾的“说明/单位编号对应名称/打印时间”；"
         "     只要招标文件未明文禁止分公司参保，**绝对不可把分公司参保判为“非本单位社保”红线（`blocker`）或异常**！\n"
-        "   - **手写劳动合同降噪原则（极其重要！）**：扫描件中手写填空的乙方姓名（草书/连笔签名，如“郑亮→邹亮/郑岗”“吴宗祥→吴泉祥”“谢超→郭超”）"
-        "     以及手写签署年份（`2026` 常被识成 `2016`）极易产生形近字 OCR 误识。只要同份合同满足以下任一条件：① 封面/正文/签字页任意一处出现本人姓名或同姓/形近字；"
-        "     ② 家庭住址或身份证号与本人证照一致；③ 仅有手写字形或 `2016/2026` 手写年份偏差，且**无明确的印刷体他人全名/印刷体他人身份证号冲突**，"
-        "     **请视为正常手写签字，不要在 `anomalies` 中刷屏报 `warning`！** 只有确凿发现**印刷体姓名明显属于无关他人**、**印刷体身份证号/出生日期冲突**、"
-        "     或**明确错贴整份他人合同**时才输出异常！\n"
+        "   - **手写劳动合同与视觉复核原则（极其重要！）**：扫描件中手写填空的乙方姓名或手写签署日期极易产生单字/单数字形近 OCR 误识。"
+        "     只要同份合同满足以下任一条件：① 封面/正文/签字页任意一处出现本人姓名或仅有单字形近差异；② 家庭住址或身份证号与本人证照一致；"
+        "     ③ 仅有疑似手写字形或手写日期单数字偏差，且**无明确的印刷体他人全名/印刷体他人身份证号冲突**，"
+        "     **严禁直接下 `blocker`！** 如仍存疑，请通过 `evidence_requests` 发起 `inspect_image_vision` 请求原图视觉复核，并至多标注 `basis=ocr_only` 或 `warning`。"
+        "     只有确凿发现**印刷体姓名明显属于无关他人**、**印刷体身份证号/出生日期冲突**或**明确错贴整份他人合同**时才报高风险异常！\n"
         "   - **身份证按需核查**：仅当 `tender_personnel_requirements.requires_id_card` 为 true 时才提示缺少身份证；"
         "     若招标文件未要求附身份证，**严禁报“未见 XX 身份证扫描件”**！\n"
         "   - **社保口径核查**：务必对照 `social_security_mode`——若是 `any_in_window`（如“近6个月内任意1个月”），只要该窗口内有至少1个月缴费即满足，**不要报月数不足**；"
@@ -2102,19 +2089,19 @@ def audit_personnel_llm(
             if is_lc_mismatch:
                 person_has_lc_anom = True
                 any_lc_finding_emitted = True
-                # If observed name shares characters with expected name and no printed ID conflict is stated, soften to warning
+                # Single-character OCR difference without printed ID conflict must not become an unverified blocker;
+                # keep as warning so blind heterogeneous vision recheck & Business Arbiter can verify the original scan.
                 if (
                     sev == "blocker"
                     and "身份证号" not in anom.detail
-                    and _looks_like_handwriting_ocr_variant(person.name, lc_name or anom.detail)
+                    and _is_single_char_cn_name_diff(person.name, lc_name or anom.detail)
                 ):
                     sev = "warning"
             elif (
                 sev == "blocker"
                 and "劳动合同" in (anom.title + anom.detail)
-                and any(k in (anom.title + anom.detail) for k in ("签署日期", "签订日期", "日期错", "手写"))
-                and "2016" in (anom.title + anom.detail)
-                and "2026" in (anom.title + anom.detail)
+                and "手写" in (anom.title + anom.detail)
+                and any(k in (anom.title + anom.detail) for k in ("签署日期", "签订日期", "日期"))
             ):
                 sev = "warning"
             if sev == "blocker":
@@ -2136,7 +2123,7 @@ def audit_personnel_llm(
         # Deterministic labor-contract fallback ONLY if LLM did not already emit a labor-contract anomaly for this person
         if person.has_labor_contract and lc_name and lc_name != person.name.strip() and not person_has_lc_anom:
             any_lc_finding_emitted = True
-            likely_handwriting = _looks_like_handwriting_ocr_variant(person.name, lc_name)
+            likely_handwriting = _is_single_char_cn_name_diff(person.name, lc_name)
             sev = "warning" if likely_handwriting else "blocker"
             if likely_handwriting:
                 title = f"劳动合同手写签名待目视核对：{person.role} {person.name}（OCR 识为 {lc_name}）"
@@ -2212,48 +2199,9 @@ def audit_personnel_llm(
         meta["evidence_requests"] = [r.model_dump() for r in parsed.evidence_requests]
     if pers_trunc_notices:
         meta["truncation_notices"] = pers_trunc_notices
-    findings = _sanitize_personnel_cross_contradictions(findings)
     personnel_items = [_humanize_finding(x) for x in personnel_items]
     findings = [_humanize_finding(x) for x in findings]
     return personnel_items, findings, meta
-
-
-_MISSING_CERT_CUE_RE = re.compile(r"未见(?:该证书|对应)?扫描|未见附件|缺少扫描|漏附")
-_CERT_NO_TOKEN_RE = re.compile(r"[A-Za-z]{1,4}\d{6,20}|\d{10,20}")
-
-
-def _sanitize_personnel_cross_contradictions(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip contradictory parenthetical '同批XX均有附件' claims when XX's cert is itself flagged missing."""
-    missing_refs: set[str] = set()
-    for f in findings:
-        if f.get("check_id") != "proof_personnel_consistency":
-            continue
-        blob = f"{f.get('title') or ''} {f.get('detail') or ''} {f.get('snippet') or ''}"
-        if not _MISSING_CERT_CUE_RE.search(blob):
-            continue
-        for tok in _CERT_NO_TOKEN_RE.findall(blob):
-            missing_refs.add(tok.upper())
-    if not missing_refs:
-        return findings
-
-    paren_re = re.compile(r"[（(][^）()]*?(?:同批|均有附件|均有扫描|已附)[^）()]*?[）)]")
-    out: list[dict[str, Any]] = []
-    for f in findings:
-        detail = str(f.get("detail") or "")
-        if f.get("check_id") == "proof_personnel_consistency" and detail and paren_re.search(detail):
-            def _drop_if_contradictory(match: re.Match[str]) -> str:
-                seg = match.group(0)
-                if any(tok.upper() in missing_refs for tok in _CERT_NO_TOKEN_RE.findall(seg)):
-                    return ""
-                return seg
-
-            cleaned = paren_re.sub(_drop_if_contradictory, detail)
-            cleaned = re.sub(r"([，,；;。])\s*([，,；;。])", r"\2", cleaned).strip()
-            if cleaned != detail:
-                f = dict(f)
-                f["detail"] = cleaned
-        out.append(f)
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2998,80 +2946,6 @@ def _verified_citations(finding: BodySemanticFinding, sources: dict[str, str]) -
     return valid
 
 
-_PERF_MISSING_QUAL_RE = re.compile(r"类似.*业绩|业绩证明|业绩合同|工程业绩")
-
-
-def _is_perf_missing_qual_finding(finding: dict[str, Any]) -> bool:
-    if finding.get("check_id") != "proof_qual_and_credit":
-        return False
-    title = str(finding.get("title") or "")
-    if "疑似缺少" not in title:
-        return False
-    text = title + "\n" + str(finding.get("detail") or "")
-    return bool(_PERF_MISSING_QUAL_RE.search(text))
-
-
-def _converge_perf_missing_qual_findings(
-    findings: list[dict[str, Any]], perf_items: list[dict[str, Any]] | None
-) -> list[dict[str, Any]]:
-    if not perf_items:
-        return findings
-    return [f for f in findings if not _is_perf_missing_qual_finding(f)]
-
-
-_PM_CREDIT_MISSING_RE = re.compile(r"项目负责人|项目经理")
-_CREDIT_SHOT_TOPIC_RE = re.compile(r"无行贿|行贿|裁判文书|信用|信誉|失信|截图")
-
-
-def _converge_pm_credit_findings(
-    findings: list[dict[str, Any]],
-    personnel_items: list[dict[str, Any]] | None,
-    credit_items: list[dict[str, Any]] | None,
-    ocr_pages: list[dict[str, Any]] | None,
-    declared_roles: dict[str, list[str]] | None,
-) -> list[dict[str, Any]]:
-    """Drop false-positive 'missing PM credit/no-bribery screenshot' warnings once PM identity is confirmed."""
-    pm_names: set[str] = set((declared_roles or {}).get("项目负责人") or [])
-    for item in personnel_items or ():
-        role = str(item.get("role") or "")
-        name = str(item.get("name") or "").strip()
-        if name and _PM_CREDIT_MISSING_RE.search(role):
-            pm_names.add(name)
-    if not pm_names:
-        return findings
-
-    credit_corpus_parts: list[str] = []
-    for c in credit_items or ():
-        credit_corpus_parts.append(f"{c.get('site') or ''} {c.get('note') or ''} {c.get('redacted_excerpt') or ''}")
-    for p in ocr_pages or ():
-        if p.get("bucket") in {"credit", "qualification"} or p.get("doc_kind") == "credit":
-            txt = str(p.get("redacted_text") or p.get("redacted_excerpt") or "")
-            if txt and _CREDIT_SHOT_TOPIC_RE.search(txt):
-                credit_corpus_parts.append(txt)
-    credit_corpus = "\n".join(credit_corpus_parts)
-    covered_pm_names = {name for name in pm_names if name in credit_corpus}
-    if not covered_pm_names:
-        return findings
-
-    out: list[dict[str, Any]] = []
-    for f in findings:
-        if f.get("check_id") == "proof_qual_and_credit":
-            title = str(f.get("title") or "")
-            detail = str(f.get("detail") or "")
-            if (
-                any(k in title for k in ("疑似缺少", "未检出", "缺少"))
-                and _PM_CREDIT_MISSING_RE.search(title + " " + detail)
-                and _CREDIT_SHOT_TOPIC_RE.search(title + " " + detail)
-                and not any(k in detail for k in ("异常记录", "失信", "存在行贿", "有行贿", "旧图", "过期"))
-            ):
-                if any(name in detail for name in covered_pm_names) or any(
-                    name in credit_corpus for name in covered_pm_names
-                ):
-                    continue
-        out.append(f)
-    return out
-
-
 def _is_redacted_amount_gate_false_positive(title: str, detail: str = "", snippet: str = "") -> bool:
     text = f"{title}\n{detail}\n{snippet}"
     if "[已脱敏-" not in text:
@@ -3146,8 +3020,8 @@ def _build_cross_module_fact_digest(
 ) -> dict[str, Any]:
     """Deterministically summarize 100% of specialist personnel & performance tables with ZERO truncation.
 
-    Allows body_commercial & body_technical to verify role/cert claims (e.g. 'holds CP4') and
-    PM name consistency WITHOUT receiving truncated copies of 表11/表33/表10!
+    Allows body_commercial & body_technical to verify role/cert claims and
+    PM name consistency WITHOUT receiving truncated copies of specialist roster tables.
     """
     digest: dict[str, Any] = {}
     if view is None:
@@ -3230,7 +3104,7 @@ def _build_cross_module_fact_digest(
             "note": (
                 "以上为程序完整读取全量人员汇总表（未截断）得到的全部拟投入人员及申报证书清单；"
                 "人员汇总表与人员证照一致性已由独立人员专窗全量审核，严禁报人员汇总表未列全或漏列人员。"
-                "可用于核对正文是否虚报人员表未含的更高级别资质（如CP4等）或承诺函是否漏填项目经理姓名。"
+                "可用于核对正文是否虚报人员表未含的更高级别资质/证书或承诺函是否漏填项目经理姓名。"
             ),
         }
 
@@ -3349,7 +3223,7 @@ def _partition_body_chapters(view: Any) -> tuple[list[str], list[str], int, int]
 def _extract_cross_domain_commitments(
     view: Any, tech_chapters: set[str], source_format: str, *, max_chars: int = 4500
 ) -> list[dict[str, str]]:
-    """Copy short commitment subsections (e.g. 8.4.8 质量承诺) into commercial window for unified warranty comparison."""
+    """Copy short commitment subsections (e.g. technical quality/warranty commitments) into commercial window for unified comparison."""
     if view is None or not tech_chapters:
         return []
     out: list[dict[str, str]] = []
@@ -3388,7 +3262,7 @@ _CORE_COMM_SCAN_KEEP_RE = re.compile(
 def _is_financial_audit_statement_scan(page: dict[str, Any]) -> bool:
     """Identify rotated/tabular financial audit statement scans owned exclusively by `qual_and_credit`."""
     placement = str(page.get("docx_placement") or "")
-    # Never drop floating/overlay pages so layout-overlap checks (e.g. 7.3.1 financial letter) stay intact!
+    # Never drop floating/overlay pages so layout-overlap checks (e.g. floating commitment letters) stay intact!
     if placement and placement != "inline":
         return False
     ch = _norm(str(page.get("chapter") or ""))
@@ -3402,59 +3276,55 @@ def _is_financial_audit_statement_scan(page: dict[str, Any]) -> bool:
 
 
 def _dedupe_body_window_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate overlapping findings across body_commercial & body_technical (including subset/superset merges)."""
+    """Topic-agnostic structural deduplication across body_commercial & body_technical windows."""
     if len(findings) <= 1:
         return findings
     sec_re = re.compile(r"\b\d+(?:\.\d+){1,3}\b")
-    topic_groups = (
-        ("lifetime_warranty", ("终身负责", "终身技术支持", "终身免费", "终身维护", "终身", "质量保证期", "质保期")),
-        ("response_sla", ("7×24", "7x24", "1小时响应", "48小时", "到场时限")),
-        ("pm_blank", ("项目经理", "姓名未填", "姓名空缺", "留空")),
-        ("unresolved_choice", ("有无亲属", "利益关系", "未作明确选择", "未明确选择")),
-    )
     sev_rank = {"blocker": 0, "warning": 1, "info": 2}
 
-    def _topics_of(text: str) -> set[str]:
-        return {name for name, kws in topic_groups if any(k in text for k in kws)}
+    def _bigrams(text: str) -> set[str]:
+        return {text[i : i + 2] for i in range(max(0, len(text) - 1))}
 
     out: list[dict[str, Any]] = []
-    meta_list: list[tuple[str, set[str], set[str], set[str]]] = []
+    meta_list: list[tuple[str, str, set[str], set[str], set[str]]] = []
     for f in findings:
+        dim = str(f.get("dimension") or "")
         title = _quote_key(str(f.get("title") or ""))
         loc = _quote_key(str(f.get("location") or ""))
         snip = _quote_key(str(f.get("snippet") or ""))
         raw_blob = _norm(f"{f.get('title') or ''} {f.get('location') or ''} {f.get('detail') or ''} {f.get('snippet') or ''}")
-        sig_key = f"{f.get('dimension') or ''}|{title}|{loc}"
-        grams = {
+        sig_key = f"{dim}|{title}|{loc}"
+        grams4 = {
             f"{title}{snip}"[i : i + 4]
             for i in range(max(0, len(f"{title}{snip}") - 3))
         }
+        title_grams2 = _bigrams(title)
         secs = set(sec_re.findall(raw_blob))
-        topics = _topics_of(raw_blob)
         matched_idx: int | None = None
-        for idx, (prev_sig, prev_grams, prev_secs, prev_topics) in enumerate(meta_list):
+        for idx, (prev_sig, prev_dim, prev_grams4, prev_title2, prev_secs) in enumerate(meta_list):
             if sig_key == prev_sig:
                 matched_idx = idx
                 break
-            if grams and prev_grams:
-                overlap = len(grams & prev_grams) / float(min(len(grams), len(prev_grams)))
-                if overlap >= 0.72:
+            if grams4 and prev_grams4:
+                overlap4 = len(grams4 & prev_grams4) / float(min(len(grams4), len(prev_grams4)))
+                if overlap4 >= 0.68:
                     matched_idx = idx
                     break
-            # Cross-window subset/superset merge (e.g. commercial covers 8.4.8+10 lifetime warranty, technical covers 8.4.8)
-            if (topics & prev_topics) and (secs & prev_secs):
-                matched_idx = idx
-                break
+            # Generic cross-window subset/superset merge: same dimension + overlapping section ref + high title similarity
+            if dim and dim == prev_dim and (secs & prev_secs) and title_grams2 and prev_title2:
+                title_overlap = len(title_grams2 & prev_title2) / float(min(len(title_grams2), len(prev_title2)))
+                if title_overlap >= 0.42:
+                    matched_idx = idx
+                    break
         if matched_idx is not None:
-            # Keep the higher-severity or broader (more section refs / longer detail) finding
             prev_f = out[matched_idx]
-            prev_score = (-sev_rank.get(str(prev_f.get("severity")), 2), len(meta_list[matched_idx][2]), len(str(prev_f.get("detail") or "")))
+            prev_score = (-sev_rank.get(str(prev_f.get("severity")), 2), len(meta_list[matched_idx][4]), len(str(prev_f.get("detail") or "")))
             cur_score = (-sev_rank.get(str(f.get("severity")), 2), len(secs), len(str(f.get("detail") or "")))
             if cur_score > prev_score:
                 out[matched_idx] = f
-                meta_list[matched_idx] = (sig_key, grams, secs, topics)
+                meta_list[matched_idx] = (sig_key, dim, grams4, title_grams2, secs)
         else:
-            meta_list.append((sig_key, grams, secs, topics))
+            meta_list.append((sig_key, dim, grams4, title_grams2, secs))
             out.append(f)
     return out
 
@@ -3650,7 +3520,7 @@ def _run_body_single_window(
         "- **截断零误报豁免（铁律！）**：凡表格或章节标有 `truncated: true`、含 `...（此处抽样省略 N 段...）...` 或 `...[原表共 X 行...严禁据此断言本表漏列条目]...` 标记，"
         "表示系统因容量省略了部分行/段，**严禁据此断言“漏列人员/业绩/分项”“未列全”“缺少(1)/(2)编号”或“内容缺失”**！\n"
         "- **专窗职责边界**：人员汇总表、业绩汇总表、报价表及财务审计报告附表已由独立专窗全量审核；完整人员名单与全部申报证书以 `cross_module_fact_digest.personnel_roster_full` 为准，严禁报人员汇总表未列全或漏列人员，也严禁对横向财务报表或圆形红章文字的 OCR 偏差报混页风险。\n"
-        "- **合并同类重复发现**：围绕同一主题的多处过高承诺（如多处重复出现的“终身负责”“终身技术支持”与12个月质保期冲突）请合并为 1 条结构清晰的发现列出全部出处，不要拆成多条重复预警。\n"
+        "- **合并同类重复发现**：围绕同一主题的多处过高承诺（如多处重复出现超出合同质保期/责任边界的承诺）请合并为 1 条结构清晰的发现列出全部出处，不要拆成多条重复预警。\n"
         "- 每条问题必须提供准确页码/章节 `location` 和原文 `snippet`，无确凿问题请直接返回空列表 `[]`。\n"
         "- 严禁输出“可放心交标”“体检全部通过”“可直接递交”“无任何风险”等打包票、替人拍板或绝对化结论表述；即使未检出异常，也只客观说明已检查范围与未覆盖边界，并提示经办人对照招标原件人工核对。"
         "\n- **表移交路标豁免**：`final_bid_body.table_handoffs` 列出的表均非空白且已交由独立专窗核验，**严禁将其误报为“未填报/空白”**。"
@@ -3660,30 +3530,30 @@ def _run_body_single_window(
         instructions = (
             "你是投标文件【商务函件、填报与表证】审校专窗专家（技术方案由另一独立专窗负责，报价金额算术由独立报价专窗负责）。"
             + common_rules
-            + "请通读本窗完整的商务函件、承诺书、表5/偏离表/评审索引表、`company_proof_pages`（执照、开户许可、浮图承诺函等）与 `cross_domain_commitments`，逐项核查：\n"
+            + "请通读本窗完整的商务函件、承诺书、公司基本情况表/偏离表/评审索引表、`company_proof_pages`（执照、开户许可、浮图承诺函等）与 `cross_domain_commitments`，逐项核查：\n"
             "1. `form_and_fact_consistency`：\n"
-            "   a. 将公司基本情况表（如表5）逐字段对照执照/开户许可/账户信息原件，逐位核对统一社会信用代码、开户行、银行账号、注册地址、联系方式，抓出错栏、账号填成信用代码等硬伤。\n"
+            "   a. 将公司/企业基本情况表逐字段对照执照/开户许可/账户信息原件，逐位核对统一社会信用代码、开户行、银行账号、注册地址、联系方式，抓出错栏、账号填成信用代码等硬伤。\n"
             "   b. 逐行核对初评、商务及技术评分索引中的手填页码与 `pdf_page_map.sections` 实页（未提供实页表时不猜页码）。\n"
             "   c. 整页浮图/重影核查：对照扫描 text 与 `native_before`/`native_after`，若 `docx_placement` 为 `in_front_of_text`/`behind_text`/`floating` 且图文条款重合，单列 `basis=layout` 提示同页叠放与遮盖核对，不得判成两页重复。\n"
-            "   d. 逐句精读投标函、响应函、资格承诺函、承诺函直至文末：严查**空缺未填人名**（如“本项目经理 [空] 在本项目服务期间”）、**未明确选择的并列选项**（如“无亲属或有无其他利益关系人”，单列 `basis=unresolved_choice`）、残留给编制人的提示语（如“可自行补充”）、以及招标文件内部口径冲突（如无重大事故起算年份两处不同，单列 `basis=tender_conflict`）。\n"
+            "   d. 逐句精读投标函、响应函、资格承诺函、承诺函直至文末：严查**空缺未填人名**（如项目经理/授权人姓名留空）、**未明确选择的并列选项**（如“有/无”“是/否”并列未勾选，单列 `basis=unresolved_choice`）、残留给编制人的提示语（如“可自行补充”）、以及招标文件内部口径冲突（如两处起算时间/条件矛盾，单列 `basis=tender_conflict`）。\n"
             "   e. 若招标存在签章否决要求，合并为一条 `signature_pending`（info）提示人工核对签署人与签章状态，不下缺签结论。\n"
             "2. `commercial_contradictions`：对照招标商务条款、合同质保期/服务期/付款/不分包要求，排查投标函、商务偏离表、质量/售后承诺书与 `cross_domain_commitments` 之间的实质性期限或口径矛盾。\n"
-            "3. `risky_overcommitments`：识别超出招标合同边界的额外高风险承诺（如合同仅约定12个月质保期，投标却承诺终身负责、终身免费返工/技术支持、无要求却自加极端响应/到场时限），同类“终身”承诺合并为1条列出全部出处。\n"
+            "3. `risky_overcommitments`：识别超出招标合同边界的额外高风险承诺（如超出合同约定质保期的终身负责/终身免费返工与技术支持、招标未要求却自加极端响应/到场时限），同类承诺合并为1条列出全部出处。\n"
             "4. `cross_project_contamination`：排查商务函件中把其他项目名、业主、地点当成本项目的确切串标证据。\n"
             + strict_tail
         )
     elif window_role == "technical":
         instructions = (
-            "你是投标文件【技术方案、评分覆盖与技术一致性】审校专窗专家（商务函件、表5账号、报价与证照由其他独立专窗负责，不要重复审商务表证与报价）。"
+            "你是投标文件【技术方案、评分覆盖与技术一致性】审校专窗专家（商务函件、企业基本情况表账号、报价与证照由其他独立专窗负责，不要重复审商务表证与报价）。"
             + common_rules
             + "请通读本窗完整的技术方案正文、技术表格、`cross_module_fact_digest.personnel_roster_full`（完整无截断全员名单与全部申报证书）以及招标技术评分细则与技术要求，逐项核查：\n"
             "1. `cross_project_contamination`：排查技术方案把其他项目名、业主、地点或标的当成当前项目的确切证据（区分历史业绩与合法参照）。\n"
             "2. `technical_scoring_coverage`：对照招标技术评分细则（重难点、HSE、应急预案、进度、质量、培训、售后等），排查正文目录或方案是否漏掉重要得分点。\n"
             "3. `form_and_fact_consistency`：\n"
-            "   a. 对照 `cross_module_fact_digest.personnel_roster_full.all_declared_certificates`，核查技术方案中宣称的关键人员资质等级（如宣称持 CP4、特定注册证或人数）是否超出人员表实际申报范围；\n"
+            "   a. 对照 `cross_module_fact_digest.personnel_roster_full.all_declared_certificates`，核查技术方案中宣称的关键人员资质等级、特定注册/职业资格证书或人数是否超出人员表实际申报范围；\n"
             "   b. 逐段核算组织构成与分组人数（如每组人数与职责人数合计、某类人员总数与组数是否匹配）、实施期次/里程碑日期是否同日重叠或矛盾；\n"
-            "   c. 核查章节内容错位混入（如质量管理章节混入安全生产领导小组、安全章节缺标题）、甲乙方角色写反、明显错别字（如“安全区”误写“安全负责人”、“令一个”、“经典问题手册”误写“典型问题手册”等，`basis=editorial`）；\n"
-            "   d. 核查技术方案自身承诺（如“全部由本单位自有人员实施”）与同章组织配置（如“外聘专家、甲方作业区人员组成”）是否前后自相矛盾。\n"
+            "   c. 核查章节内容错位混入（如质量章节混入安全领导小组、章节缺标题）、甲乙方角色写反、明显错别字或专有名词笔误（`basis=editorial`）；\n"
+            "   d. 核查技术方案自身承诺（如“全部由本单位自有人员实施”）与同章组织配置（如外聘专家或甲方人员参与）是否前后自相矛盾。\n"
             "4. `risky_overcommitments`：仅排查技术方案正文中新增的超出招标合同的极端承诺（商务承诺书由商务专窗审核，避免重复）。\n"
             "5. `technical_param_compliance`：仅当 `technical_spec_ocr_pages` 非空时启用，对照 `tender_criteria.technical_spec_requirements.key_params` 核查产品参数与检测报告，最高 `warning`。\n"
             + strict_tail
@@ -3701,7 +3571,7 @@ def _run_body_single_window(
             "2. `commercial_contradictions`（商务实质性条款前后矛盾）：核对投标函、商务偏差表、承诺书与正文中的服务期/工期、质保期、交付成果、投标有效期、付款、不分包等是否前后矛盾或偏离招标实质性要求。\n"
             "3. `technical_scoring_coverage`（技术评分细则漏项）：对照招标技术评分细则（重难点、HSE、应急预案、进度、质量、培训、售后等），排查正文目录或方案是否漏掉重要得分点。\n"
             "4. `risky_overcommitments`（隐性多余 / 高风险承诺）：识别招标未要求却因套用模板带入的终身免费、极短到场时限、无限连带/无条件全额赔付等高风险承诺。先核对原合同触发条件、责任主体、期限与例外，只报投标新增的范围。逐段核算组织构成与分组人数、任务名单去重数与宣称总数、同日交接、里程碑与总工期。\n"
-            "5. `form_and_fact_consistency`：独立检查表5企业基本信息逐位对照原件、评分索引实页对照 `pdf_page_map.sections`、浮图/整页图同页叠放（`basis=layout`）、承诺书空缺人名/未明确选择的“有或无”（`basis=unresolved_choice`）/编制提示残留/招标冲突（`basis=tender_conflict`）/错别字（`basis=editorial`），以及签章否决合并提示（`signature_pending`）。\n"
+            "5. `form_and_fact_consistency`：独立检查公司基本情况表逐位对照原件、评分索引实页对照 `pdf_page_map.sections`、浮图/整页图同页叠放（`basis=layout`）、承诺书空缺人名/未明确选择的“有或无”（`basis=unresolved_choice`）/编制提示残留/招标冲突（`basis=tender_conflict`）/错别字（`basis=editorial`），以及签章否决合并提示（`signature_pending`）。\n"
             "6. `technical_param_compliance` 仅当 `technical_spec_ocr_pages` 非空时启用，对照 `tender_criteria.technical_spec_requirements.key_params` 核查产品参数与检测报告，最高 `warning`。\n"
             + strict_tail
         )
@@ -3860,7 +3730,7 @@ def audit_body_semantics_llm(
     )
 
     def _run_comm():
-        _emit_sub("body_commercial", "running", "正在全量核验商务函件、承诺书、表5与实页索引")
+        _emit_sub("body_commercial", "running", "正在全量核验商务函件、承诺书、基本情况表与实页索引")
         try:
             res = _run_body_single_window(
                 operation="body_commercial",
@@ -4687,27 +4557,6 @@ def _restore_pricing_placeholders_for_display(text: str) -> str:
     return s
 
 
-def _pricing_finding_overlaps_local(llm_finding: dict[str, Any], local_findings: list[dict[str, Any]]) -> bool:
-    """Avoid duplicating deterministic pricing blockers/warnings already emitted by Python rules."""
-    if not local_findings:
-        return False
-    lt = str(llm_finding.get("title") or "") + " " + str(llm_finding.get("detail") or "")
-    topic_groups = (
-        ("单列增值税税额", ("单列增值税税额", "未单列增值税", "未列明增值税税额", "缺少增值税税额", "未单独列明增值税")),
-        ("超过最高限价", ("超过最高投标限价", "超过最高限价", "超出限价", "报价等于限价", "高于最高限价")),
-        ("大小写不一致", ("大小写金额不一致", "大小写不一致")),
-        ("税率勾稽不一致", ("含税总报价与不含税总报价按税率勾稽不一致", "税率勾稽不一致")),
-        ("算术乘积汇总", ("单价×数量", "合价之和与合计不一致", "分项合计不一致")),
-    )
-    for _name, keywords in topic_groups:
-        if any(k in lt for k in keywords):
-            for lf in local_findings:
-                lft = str(lf.get("title") or "") + " " + str(lf.get("detail") or "")
-                if any(k in lft for k in keywords):
-                    return True
-    return False
-
-
 def audit_pricing_anonymous_llm(
     view: Any,
     source_format: str,
@@ -4801,8 +4650,8 @@ def audit_pricing_anonymous_llm(
         "5. `abnormal_or_template_risk`（异常报价与模板残留）：识别明显量级异常的单价/合价（如多打或少打一位小数）、不平衡报价、"
         "混入无关收费项或残留招标模板提示语（如“此表为示例”，归 `basis=template_note`）。\n"
         "严格要求：\n"
-        "- `local_deterministic_summary.already_reported_local_titles` 中已由本地程序检出的同主题问题**不要重复照搬**；"
-        "仅输出本地程序未覆盖的新问题，或发现额外具体缺项/错项细节时再补充。\n"
+        "- `local_deterministic_summary.already_reported_local_titles` 为本地规则的初筛标题（仅供参考，本地正则可能存在口径误判）；"
+        "请聚焦本地程序未覆盖的实质问题，若发现本地告警之外的真实税额/汇总/清单缺陷，也请如实输出（后续由报价终审裁判统一核对合并）。\n"
         "- 涉及招标要求的每条发现必须在 `tender_citations` 填原键 `source_id` 和连续逐字短引 `quote`（禁止改写拼接）。\n"
         "- `tender_pricing_truncated` 为 true 时不得凭缺页断言招标未作要求。\n"
         "- **思考精简**：内部思考务必极简直接，禁止逐行重算或复述所有正常清单行，只聚焦实质偏差与缺项输出 JSON。\n"
@@ -4868,8 +4717,6 @@ def audit_pricing_anonymous_llm(
                 f.suggestion.strip() or "请对照招标报价格式及工程量清单核对并修正。"
             ),
         }
-        if _pricing_finding_overlaps_local(candidate, existing_pricing_findings or []):
-            continue
         findings.append(_humanize_finding(candidate))
 
     meta["mode"] = "anonymous_full"
@@ -4892,31 +4739,6 @@ def audit_pricing_anonymous_llm(
         _restore_pricing_placeholders_for_display(parsed.checked_summary.strip())
     )
     return findings, meta
-
-
-def _dedupe_pricing_vs_body_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """When both anonymous pricing LLM and body semantics flag the same pricing template/validity note, keep one."""
-    pricing_snippets: list[str] = []
-    for f in findings:
-        if f.get("check_id") == "pricing_and_arithmetic" and f.get("source") == "anonymous_pricing_llm":
-            blob = _quote_key(f"{f.get('title') or ''} {f.get('snippet') or ''} {f.get('location') or ''}")
-            if blob:
-                pricing_snippets.append(blob)
-    if not pricing_snippets:
-        return findings
-
-    overlap_cues = ("此表为示例", "报价有效期", "评审之日起", "分项报价明细表")
-    out: list[dict[str, Any]] = []
-    for f in findings:
-        if f.get("check_id") == "ai_body_semantics":
-            body_blob = _quote_key(f"{f.get('title') or ''} {f.get('snippet') or ''} {f.get('location') or ''}")
-            if any(
-                cue in body_blob and any(cue in ps for ps in pricing_snippets)
-                for cue in overlap_cues
-            ):
-                continue
-        out.append(f)
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -5551,31 +5373,6 @@ def enhance_proof_audit_with_llm(
                 logger.warning("Pricing Arbiter failed (gracefully preserving Round-1 findings): %s", type(exc).__name__)
 
         new_findings = failure_findings + llm_business_findings + llm_pricing_findings
-        if not biz_arb_ok:
-            # Legacy convergence fallback ONLY when Business Arbiter did not complete
-            new_findings = _converge_perf_missing_qual_findings(
-                new_findings, (merged.get("performance") or {}).get("items")
-            )
-            new_findings = _converge_pm_credit_findings(
-                new_findings,
-                merged.get("personnel"),
-                merged.get("credit_screenshots"),
-                proof_pages,
-                declared_key_roles,
-            )
-            new_findings = _dedupe_pricing_vs_body_findings(new_findings)
-    else:
-        new_findings = _converge_perf_missing_qual_findings(
-            new_findings, (merged.get("performance") or {}).get("items")
-        )
-        new_findings = _converge_pm_credit_findings(
-            new_findings,
-            merged.get("personnel"),
-            merged.get("credit_screenshots"),
-            proof_pages,
-            declared_key_roles,
-        )
-        new_findings = _dedupe_pricing_vs_body_findings(new_findings)
 
     # Keep module finding_count synced with post-arbitration counts so check summaries never drift!
     if isinstance(module_meta.get("body_semantics"), dict) and module_meta["body_semantics"].get("status") == "completed":

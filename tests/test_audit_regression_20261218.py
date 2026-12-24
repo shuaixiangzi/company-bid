@@ -687,11 +687,13 @@ def test_social_security_consecutive_months_and_valid_ym():
     assert sla._valid_social_security_ym("2025-03", ref) == "2025-03"
 
 
-def test_handwriting_ocr_variant_detection_cases():
-    assert sla._looks_like_handwriting_ocr_variant("张伟", "张敏") is False
-    assert sla._looks_like_handwriting_ocr_variant("郑亮", "郑南") is True
-    assert sla._looks_like_handwriting_ocr_variant("谢超", "张超") is True
-    assert sla._looks_like_handwriting_ocr_variant("于文鹏", "于文明") is True
+def test_single_char_cn_name_diff_generic_without_lookup_table():
+    assert sla._is_single_char_cn_name_diff("张伟", "张敏") is True
+    assert sla._is_single_char_cn_name_diff("郑亮", "郑南") is True
+    assert sla._is_single_char_cn_name_diff("谢超", "张超") is True
+    assert sla._is_single_char_cn_name_diff("于文鹏", "于文明") is True
+    assert sla._is_single_char_cn_name_diff("郑亮", "邹广") is False
+    assert sla._is_single_char_cn_name_diff("王明", "李强") is False
 
 
 def test_audit_qual_and_credit_passes_native_sme_declaration_excerpts(tmp_path, monkeypatch):

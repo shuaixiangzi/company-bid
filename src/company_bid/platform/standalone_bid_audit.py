@@ -332,37 +332,7 @@ def _merge_proof_checks_into_report(
                 "未能核实目录、页码与域更新情况，请打开文件逐项核对。",
             )
 
-    # Deduplicate deterministic blank-PM-name warning when body semantics already caught the same blank PM slot (with tender citation).
-    has_llm_blank_pm = any(
-        f.get("check_id") == "ai_body_semantics"
-        and any(k in f"{f.get('title') or ''} {f.get('detail') or ''}" for k in ("项目经理", "项目负责人"))
-        and any(k in f"{f.get('title') or ''} {f.get('detail') or ''}" for k in ("未填", "留空", "空缺", "空白"))
-        for f in proof_findings
-    )
-    if has_llm_blank_pm:
-        before_len = len(existing_findings)
-        existing_findings = [
-            f for f in existing_findings
-            if not (
-                f.get("check_id") == "placeholders_and_refs"
-                and str(f.get("title") or "") == "承诺条款中拟任项目经理/负责人姓名留空"
-            )
-        ]
-        if len(existing_findings) != before_len:
-            ph_chk = next((c for c in checks if c.get("check_id") == "placeholders_and_refs"), None)
-            if ph_chk is not None:
-                rem_ph = [f for f in existing_findings if f.get("check_id") == "placeholders_and_refs"]
-                ph_b = sum(1 for f in rem_ph if f.get("severity") == "blocker")
-                ph_w = sum(1 for f in rem_ph if f.get("severity") == "warning")
-                ph_i = sum(1 for f in rem_ph if f.get("severity") == "info")
-                ph_chk["blocker_count"] = ph_b
-                ph_chk["warning_count"] = ph_w
-                ph_chk["info_count"] = ph_i
-                ph_chk["status"] = "fail" if ph_b > 0 else ("warning" if ph_w > 0 else "pass")
-                if not rem_ph:
-                    ph_chk["summary"] = "无未渲染标记、无模板占位词、无漏填日期槽"
-
-    # Apply Split-Track Arbiter verdicts to local deterministic findings (demoting unverified regex blockers!)
+    # Apply Split-Track Arbiter verdicts to local deterministic findings (including duplicate merges & demotions!)
     arb_actions = proof_audit.pop("_arbitration_actions", None)
     if isinstance(arb_actions, dict):
         lp_actions = arb_actions.get("local_pricing_actions") or {}

@@ -2285,7 +2285,7 @@ def _classify_pricing_table_scope(tbl: DocTable) -> tuple[str, str]:
     """Classify pricing table scope as ('grand' | 'sub_unit', sub_unit_key).
 
     Distinguishes project-level grand summary tables (表一:工程造价汇总表 / 报价一览表 / 开标一览表)
-    from multi-line / multi-unit BOQ component tables (e.g. E.1/E.2 for 长郴线 vs 潜湘线) so distinct
+    from multi-line / multi-unit BOQ component tables (e.g. sub-unit A vs sub-unit B) so distinct
     sub-units are NEVER falsely pitted against each other as conflicting bid grand totals.
     """
     top_rows = " ".join(
@@ -3269,7 +3269,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
 
     # 3) Cross-section consistency across 投标函 / 开标一览表 / 报价汇总表 / 分项报价明细表
     # Partition grand project-level totals vs. multi-unit/multi-line BOQ sub-component totals so
-    # distinct sub-lines (e.g. 长郴线 242,907.12 + 潜湘线 288,030.64 = 530,937.76) are NEVER pitted
+    # distinct sub-units (e.g. sub-unit A + sub-unit B = grand subtotal) are NEVER pitted
     # against each other as conflicting bid grand totals!
     grand_totals = [t for t in totals_found if t.get("scope", "grand") == "grand"]
     sub_unit_totals = [t for t in totals_found if t.get("scope") == "sub_unit"]
@@ -3312,7 +3312,7 @@ def _check_pricing_and_arithmetic(ctx: AuditContext) -> tuple[list[dict], str]:
         if u_entry["yuan"] not in known_vals and not _is_tax_pair_of_known(u_entry["yuan"]):
             comparable_groups.append(("", [u_entry] + (by_basis.get("excl") or by_basis.get("incl") or [])[:1]))
 
-    # Also verify same-sub-unit consistency (e.g. 长郴线 E.1 vs 长郴线 E.2) if multiple tables share a sub_unit name
+    # Also verify same-sub-unit consistency (e.g. two tables for the same sub-unit) if multiple tables share a sub_unit name
     by_sub_unit: dict[tuple[str, str], list[dict]] = {}
     for t in sub_unit_totals:
         su = str(t.get("sub_unit") or "").strip()

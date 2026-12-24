@@ -829,3 +829,122 @@ def test_parser_bugfix_merged_cells_date_blanks_and_tax_label_and_clause_index()
     assert len(date_f) == 1
     assert date_f[0]["severity"] == "info"
     assert "1 处" in date_f[0]["title"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Anti-Patch Hygiene & Generalization Regressions
+# ---------------------------------------------------------------------------
+
+def test_no_sample_specific_hardcoding_in_audit_modules():
+    """Ensure P0/P1 sample-specific prompts, lookup tables, and historical names stay out of production audit modules."""
+    root = Path(__file__).resolve().parents[1] / "src" / "company_bid" / "platform"
+    audit_files = (
+        "standalone_llm_auditor.py",
+        "standalone_bid_audit.py",
+        "audit_evidence_pipeline.py",
+        "bid_proof_auditor.py",
+        "final_bid_audit.py",
+    )
+    forbidden = (
+        "青岛雅合",
+        "山东东信",
+        "王红军",
+        "郑亮",
+        "吴宗祥",
+        "谢超",
+        "朱桂伟",
+        "长郴线",
+        "潜湘线",
+        "CP4",
+        "令一个",
+        "经典问题手册",
+        "临时用地赔偿费",
+        "荒地错套旱田",
+        "_HANDWRITING_CONFUSABLE_GROUPS",
+        "_pricing_finding_overlaps_local",
+    )
+    for fname in audit_files:
+        text = (root / fname).read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in text, f"Sample-specific token {token!r} leaked into {fname}"
+
+
+def test_auto_guard_credit_site_triggers_for_any_credit_website():
+    """Auto-Guard 3 must search tender credit clauses for ANY missing credit website, not only '信用中国'."""
+    corpus = aep.build_audit_evidence_corpus(
+        view=None,
+        source_format="docx",
+        ocr_pages=[],
+        tender_criteria={
+            "_per_file_texts": [
+                (
+                    "tender.pdf",
+                    "main",
+                    "[招标第10页]\n信誉要求：中国政府采购网及国家企业信用信息公示系统记录由评审小组现场查询核验。",
+                )
+            ]
+        },
+    )
+    for site in ("国家企业信用信息公示系统", "中国政府采购网"):
+        ev, meta = aep.execute_evidence_requests(
+            corpus,
+            [],
+            mode="business",
+            findings_for_auto_guards=[
+                {
+                    "title": f"未检出招标要求的信用查询截图：{site}",
+                    "detail": f"招标要求提供 {site} 查询记录。",
+                }
+            ],
+        )
+        assert "tender_credit_clause" in meta["auto_guards"]
+        assert any(e["action"] == "search_tender" and site in e["target"] for e in ev)
+
+
+def test_anonymous_pricing_llm_preserves_findings_when_local_rule_shares_keyword(tmp_path):
+    """Anonymous pricing LLM must NOT swallow its findings on keyword overlap before Pricing Arbiter sees them."""
+    store = LocalStore(tmp_path)
+    doc = Document()
+    doc.add_heading("报价一览表", level=1)
+    tbl = doc.add_table(rows=2, cols=3)
+    for c, v in enumerate(["项目名称", "不含税总价", "含税总价"]):
+        tbl.rows[0].cells[c].text = v
+    for c, v in enumerate(["测试项目", "100000.00", "109000.00"]):
+        tbl.rows[1].cells[c].text = v
+    view = fba._extract_document_view(doc)
+
+    def _fake_http(endpoint: str, body: dict, secret: str, timeout: int) -> bytes:
+        return _mock_openai_json({
+            "findings": [
+                {
+                    "dimension": "tax_and_required_components",
+                    "severity": "warning",
+                    "basis": "bid",
+                    "tender_citations": [],
+                    "title": "未单独列明增值税税额行",
+                    "location": "表1",
+                    "detail": "报价表列出了不含税价与含税价，未单列增值税税额。",
+                    "snippet": "不含税总价 100000.00",
+                    "suggestion": "补充增值税税额栏。",
+                }
+            ],
+            "checked_summary": "已核对",
+        })
+
+    findings, _meta = sla.audit_pricing_anonymous_llm(
+        view,
+        "docx",
+        {},
+        existing_pricing_findings=[
+            {
+                "check_id": "pricing_and_arithmetic",
+                "severity": "blocker",
+                "title": "未单列增值税税额（可能为本地误报）",
+                "detail": "本地正则未检出单列增值税税额。",
+            }
+        ],
+        store=store,
+        http_caller=_fake_http,
+    )
+    assert len(findings) == 1
+    assert "增值税税额" in findings[0]["title"]
