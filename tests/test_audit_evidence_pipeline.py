@@ -379,7 +379,7 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
             # Native source format & candidate provenance (`basis`, `snippet`) must be passed so Arbiter distinguishes native DOCX text from OCR scans!
             assert user_pl.get("bid_source_format") == "docx"
             assert "原生原文实锤" in sys_msg
-            assert "压字/弯曲公章慎断规则" in sys_msg
+            assert "压字/弯曲/旋转公章慎断规则" in sys_msg
             assert "双视觉引擎读数互异慎断规则" in sys_msg
             cands = user_pl["candidate_findings"]
             assert any("basis" in c for c in cands)
@@ -1273,3 +1273,45 @@ def test_blind_vision_recheck_auto_zooms_wide_desktop_web_screenshot(monkeypatch
     # Vertical composite stacks full screenshot + 2x center crop -> taller than original 780px!
     assert sent_h > 1100 and sent_w >= 1386
     assert "2 倍高清放大特写" in captured_prompts[0]
+
+
+def test_pricing_table_xml_merge_dedupe_and_internal_review_docx_excluded():
+    """Verify:
+    1. `_serialize_pricing_table_anonymized` collapses XML horizontal merges (e.g. merged `合计总价`) while keeping distinct adjacent `12 | 12`.
+    2. `_pack_anonymous_pricing_tender` excludes non-main internal review `.docx` attachments (`投标文件审核表`).
+    """
+    doc = Document()
+    doc.add_heading("4 分项报价明细表", level=1)
+    tbl = doc.add_table(rows=3, cols=4)
+    for c, v in enumerate(["序号", "内容", "不含税报价(万元)", "备注"]):
+        tbl.rows[0].cells[c].text = v
+    for c, v in enumerate(["1", "检测项", "12", "12"]):
+        tbl.rows[1].cells[c].text = v
+    tbl.rows[2].cells[0].merge(tbl.rows[2].cells[1])
+    tbl.rows[2].cells[0].text = "合计总价"
+    tbl.rows[2].cells[2].text = "39.49"
+    tbl.rows[2].cells[3].text = "税率6%"
+
+    view = fba._extract_document_view(doc)
+    empty_terms = {"bidder_names": [], "bidder_stems": [], "purchaser_names": [], "project_names": [], "tender_codes": [], "person_names": []}
+    ser = sla._serialize_pricing_table_anonymized(view.tables[0], "docx", empty_terms)
+    assert ser is not None
+    # Row 2 keeps distinct adjacent `12 | 12`!
+    assert ser["rows"][1] == ["1", "检测项", "12", "12"]
+    # Row 3 collapses XML merged `合计总价` to ONE cell (not `['合计总价', '合计总价', ...]`)!
+    assert ser["rows"][2] == ["合计总价", "39.49", "税率6%"]
+
+    # Non-main internal review DOCX attachment must be excluded from pricing tender sources
+    sources, _trunc = sla._pack_anonymous_pricing_tender(
+        {
+            "_per_file_texts": [
+                ("招标主件.pdf", "main", "[招标第10页]\n最高投标限价45万元（不含税），须列明不含税价和增值税税额。"),
+                ("通用审核表.docx", "attachment", "投标文件审核表\n项目限价：45万元（含税不含税） | 项目预算金额：39.49万元\n序号 | 审核内容 | 审核意见 | 初审签字 | 复审签字"),
+            ]
+        },
+        empty_terms,
+    )
+    joined = "\n".join(sources.values())
+    assert "最高投标限价45万元" in joined
+    assert "投标文件审核表" not in joined
+    assert "含税不含税" not in joined

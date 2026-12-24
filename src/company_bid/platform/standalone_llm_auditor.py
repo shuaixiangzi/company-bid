@@ -91,7 +91,7 @@ from .final_bid_ai_review import (
     redact_bid_pricing_text,
     verify_no_bid_pricing_leaked,
 )
-from .final_bid_audit import _extract_all_money_yuan, _store_immutable_bytes
+from .final_bid_audit import _extract_all_money_yuan, _iter_unique_row_cells, _store_immutable_bytes
 from .intranet_paddle_ocr import SensitivePseudonymizer
 from .quotas import standalone_slot
 
@@ -644,8 +644,8 @@ def extract_tender_criteria_llm(
     if not (full_text or "").strip():
         return base_criteria
 
-    # Exclude internal review/signoff Excel sheets (e.g. 通用终审表/终审汇总签字表) from tender_criteria input
-    # so internal reviewer names never leak into LLM context or skew extracted requirements.
+    # Exclude internal review/signoff attachments (XLSX/DOCX/PDF e.g. 审核表/终审表/签字表) from tender_criteria input
+    # so internal reviewer names or checklists never leak into LLM context or skew extracted requirements.
     per_files_raw = base_criteria.get("_per_file_texts") or ()
     effective_full_text = full_text
     skipped_fnames: set[str] = set()
@@ -656,17 +656,10 @@ def extract_tender_criteria_llm(
             if not (isinstance(row, (tuple, list)) and len(row) == 3 and isinstance(row[2], str)):
                 continue
             fname, role, ftxt = str(row[0] or ""), str(row[1] or ""), row[2]
-            is_xlsx = fname.lower().endswith((".xlsx", ".xlsm")) or ftxt.lstrip().startswith("[工作表：")
-            if is_xlsx:
-                head_probe = f"{fname}\n{ftxt[:1500]}"
-                has_boq = bool(
-                    _BOQ_ITEMIZED_COL_RE.search(ftxt[:2400])
-                    or ("单价" in ftxt[:2400] and ("合价" in ftxt[:2400] or "数量" in ftxt[:2400]))
-                )
-                if _NON_PRICING_XLSX_RE.search(head_probe) and not has_boq:
-                    skipped_any = True
-                    skipped_fnames.add(fname)
-                    continue
+            if _is_internal_review_attachment(fname, role, ftxt):
+                skipped_any = True
+                skipped_fnames.add(fname)
+                continue
             header = f"=== 招标主文件：{fname} ===" if role == "main" else f"=== 招标附件：{fname} ==="
             kept_parts.append(f"{header}\n{ftxt}")
         if skipped_any and kept_parts:
@@ -1374,8 +1367,8 @@ def audit_qual_and_credit_llm(
         "   - **法定代表人补充查询合规原则**：在「中国执行信息公开网」等网站同时查询【投标人法定代表人/主要负责人个人】与【投标人公司】均属常见合规补充查询，"
         "**严禁将法定代表人个人信用截图误判为“代替公司查询”或“查询主体错误”**！\n"
         "   - **严控单次 OCR 偏差误报并善用原图视觉复核（极其重要！）**：\n"
-        "     ① 财务审计报告的附表页（资产负债表、利润表、现金流量表、所有者权益变动表）常为 90° 横向扫描且盖有圆形弯字红章，极易产生个别字形偏差；"
-        "只要审计报告封面与审计意见页主体名称及年度一致，**严禁仅凭横向财务附表或圆形红章文字的疑似 OCR 偏差报 `extra_risks`！**\n"
+        "     ① 财务审计报告的附表页（资产负债表、利润表、现金流量表、所有者权益变动表）常为 90° 横向扫描且盖有倒置/侧向圆形弯字红章，极易产生个别字形偏差；"
+        "只要审计报告封面与审计意见页主体名称及年度一致，**严禁仅凭横向财务附表或圆形红章文字的疑似 OCR 偏差报 `extra_risks`，也无需仅为横向附表红章发起 `inspect_image_vision`！**\n"
         "     ② 核心证照或信用查询截图若与投标人全称或法定代表人姓名存在 1～2 字形近差异（无法确定是原件错字还是小字 OCR 误识），"
         "**严禁直接下 `blocker` 结论**，请通过 `evidence_requests` 发起 `inspect_image_vision` 请求调取独立视觉模型核对原图，同时仅保留待核风险提示。\n"
         "3. `missing_required_qualifications`：对照 `tender_qualification_requirements`，仅列出招标明确要求但本次已扫描页面中未见到的企业证照、资质证书、审计报告或信用类证明文件（供人工核查）；"
@@ -4322,9 +4315,24 @@ def _table_is_pricing_target(tbl: Any) -> bool:
 
 
 _NON_PRICING_XLSX_RE = re.compile(
-    r"终审.*签字|汇总签字|审批表|会签表|评标委员会|评审打分表|评审签到|开标记录表|内部审核|废标项\s*[（(]详见|审核项\s*\|\s*审核内容"
+    r"终审.*签字|汇总签字|审批表|会签表|评标委员会|评审打分表|评审签到|开标记录表|内部审核|"
+    r"投标文件审核表|通用审核表|通用终审表|初审签字|复审签字|项目制作人|废标项\s*[（(]详见|审核项\s*\|\s*审核内容"
 )
 _BOQ_ITEMIZED_COL_RE = re.compile(r"综合单价|分项报价|工程量清单")
+
+
+def _is_internal_review_attachment(fname: str, role: str, text: str) -> bool:
+    """Return True for non-main internal review/signoff attachments (XLSX/DOCX/etc.) that are NOT tender BOQs."""
+    if role == "main":
+        return False
+    head_probe = f"{fname}\n{text[:1500]}"
+    if not _NON_PRICING_XLSX_RE.search(head_probe):
+        return False
+    has_itemized_boq = bool(
+        _BOQ_ITEMIZED_COL_RE.search(text[:2400])
+        or ("单价" in text[:2400] and ("合价" in text[:2400] or "数量" in text[:2400]))
+    )
+    return not has_itemized_boq
 
 
 def _serialize_pricing_table_anonymized(
@@ -4338,8 +4346,10 @@ def _serialize_pricing_table_anonymized(
     if not rows:
         return None
     anon_rows: list[list[str]] = []
-    for row in rows:
-        cells = [_norm(str(c or "")).strip() for c in row]
+    for r_i, row in enumerate(rows, 1):
+        # Deduplicate XML merged continuation cells (`_iter_unique_row_cells`) so e.g. merged `合计总价`
+        # is never misreported as duplicate text across two columns, while distinct adjacent numbers stay intact.
+        cells = [_norm(str(c or "")).strip() for _c_i, c in _iter_unique_row_cells(tbl, row, r_i)]
         if not any(cells):
             continue
         masked_row = list(cells)
@@ -4487,16 +4497,11 @@ def _pack_anonymous_pricing_tender(
         fname, role, text = str(row[0] or ""), str(row[1] or ""), row[2]
         if not text.strip():
             continue
+        # Exclude internal review/signoff attachments (XLSX/DOCX/etc. such as 投标文件审核表/终审汇总签字表)
+        if _is_internal_review_attachment(fname, role, text):
+            continue
         is_xlsx = fname.lower().endswith((".xlsx", ".xlsm")) or text.lstrip().startswith("[工作表：")
         if is_xlsx:
-            head_probe = f"{fname}\n{text[:1500]}"
-            has_itemized_boq = bool(
-                _BOQ_ITEMIZED_COL_RE.search(text[:2400])
-                or ("单价" in text[:2400] and ("合价" in text[:2400] or "数量" in text[:2400]))
-            )
-            # Filter out unrelated internal approval / signoff sheets (e.g. 终审汇总签字表) unless truly an itemized BOQ
-            if _NON_PRICING_XLSX_RE.search(head_probe) and not has_itemized_boq:
-                continue
             chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
             for c_i, ch in enumerate(chunks, 1):
                 key = f"招标清单附件{f_idx}-块{c_i}"
