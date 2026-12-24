@@ -379,6 +379,7 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
             # Native source format & candidate provenance (`basis`, `snippet`) must be passed so Arbiter distinguishes native DOCX text from OCR scans!
             assert user_pl.get("bid_source_format") == "docx"
             assert "原生原文实锤" in sys_msg
+            assert "压字/弯曲公章慎断规则" in sys_msg
             cands = user_pl["candidate_findings"]
             assert any("basis" in c for c in cands)
             verdicts = []
@@ -638,6 +639,8 @@ def test_blind_vision_recheck_real_dashscope_transport_arg_order_and_cost(monkey
         img_block = body["messages"][0]["content"][0]["image_url"]
         assert "detail" not in img_block
         assert img_block["url"].startswith("data:image/jpeg;base64,")
+        prompt_text = body["messages"][0]["content"][-1]["text"]
+        assert "压字/弯曲印章" in prompt_text
         captured.append((endpoint, api_key, bytes(payload_bytes), float(timeout)))
         resp = {
             "choices": [{"message": {"content": '{"document_type":"毕业证书","extracted_fields":{"校名":"大连理工大学"},"legibility":"clear","confidence":"high"}'}}],
