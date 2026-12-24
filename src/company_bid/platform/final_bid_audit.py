@@ -214,6 +214,7 @@ class DocParagraph:
     has_yellow_highlight: bool
     yellow_text: str
     page: int | None = None
+    page_estimated: bool = False
 
 
 @dataclass
@@ -226,16 +227,137 @@ class DocTable:
     # One-based grid coordinates, from Word cell identity (never equal text).
     merged_ranges: list[tuple[int, int, int, int]] = field(default_factory=list)
     preceding_text: str = ""
+    page_estimated: bool = False
 
 
-def _para_loc(p: DocParagraph) -> str:
-    if p.page is not None:
-        return f"PDF 第 {p.page} 页 · {p.chapter}"
-    return f"{p.chapter} · 段落 {p.index}"
+_PART_HEADING_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十0-9]+[部分篇卷]|(?:商务|技术|报价|资格(?:审查|预审)?|响应|投标(?:文件)?)(?:部分|标|篇|文件|分册))$"
+)
+_MAJOR_CHAPTER_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百0-9]+章|[一二三四五六七八九十百]+[、.．\s])"
+)
+_SUB_CHAPTER_RE = re.compile(
+    r"^(?:[（(][一二三四五六七八九十0-9]+[）)]|\d+[、.．\s](?!\d))"
+)
+_DEEP_SECTION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)*")
+_TOC_STYLE_RE = re.compile(r"^(?:toc\b|目录)", re.IGNORECASE)
+_TOC_TRAILING_PAGE_RE = re.compile(r"(?:\t|\.{3,}|…{2,})\s*\d{1,4}\s*$")
 
 
-def _table_loc(tbl: DocTable, row: int | None = None, col: int | None = None) -> str:
-    prefix = f"PDF 第 {tbl.page} 页 · {tbl.chapter} · 表 {tbl.index}" if tbl.page is not None else f"{tbl.chapter} · 表 {tbl.index}"
+def _is_toc_paragraph(style_name: str, text: str) -> bool:
+    if style_name and _TOC_STYLE_RE.match(style_name.strip()):
+        return True
+    if text and _TOC_TRAILING_PAGE_RE.search(text):
+        return True
+    return False
+
+
+def _classify_heading_level(style_name: str, text: str) -> int:
+    """Classify a detected heading into hierarchy level: 0=Part, 1=Major Chapter, 2=Sub, 3=Leaf."""
+    s = _norm(text or "").strip()
+    st = (style_name or "").strip().lower()
+    if len(s) <= 20 and _PART_HEADING_RE.match(s):
+        return 0
+    if _DEEP_SECTION_RE.match(s):
+        return 3
+    if _MAJOR_CHAPTER_RE.match(s):
+        return 1
+    if _SUB_CHAPTER_RE.match(s):
+        if st in {"heading 1", "标题 1", "title"} and not re.match(r"^[（(]", s):
+            return 1
+        return 2
+    if st in {"heading 1", "标题 1", "title"}:
+        return 1
+    if st in {"heading 2", "标题 2"}:
+        return 2
+    if st in {"heading 3", "heading 4", "标题 3", "标题 4"}:
+        return 3
+    return 2
+
+
+class _ChapterHierarchyTracker:
+    """Track part -> major chapter -> leaf section breadcrumb across DOCX/PDF reading order."""
+
+    def __init__(self) -> None:
+        self.part: str = ""
+        self.major: str = ""
+        self.leaf: str = "封面/前置"
+        self.parents: dict[str, dict[str, str]] = {
+            "封面/前置": {
+                "part": "",
+                "major": "封面/前置",
+                "leaf": "封面/前置",
+                "chapter_label": "封面/前置",
+                "path": "封面/前置",
+            }
+        }
+
+    def enter(self, title: str, style_name: str = "") -> str:
+        clean = _norm(title or "").strip()[:60]
+        if not clean:
+            return self.leaf
+        lvl = _classify_heading_level(style_name, clean)
+        if lvl == 0:
+            self.part = clean
+            self.major = ""
+            self.leaf = clean
+        elif lvl == 1:
+            self.major = clean
+            self.leaf = clean
+        else:
+            self.leaf = clean
+
+        if self.part and self.major and self.part != self.major:
+            chapter_label = f"{self.part} · {self.major}"
+        else:
+            chapter_label = self.major or self.part or self.leaf
+
+        crumbs: list[str] = []
+        for item in (self.part, self.major, self.leaf):
+            if item and item not in crumbs:
+                crumbs.append(item)
+        path = " › ".join(crumbs) if crumbs else clean
+
+        if clean not in self.parents:
+            self.parents[clean] = {
+                "part": self.part,
+                "major": self.major or self.part or clean,
+                "leaf": clean,
+                "chapter_label": chapter_label,
+                "path": path,
+            }
+        return clean
+
+
+def _format_page_prefix(page: int | None, estimated: bool = False, page_end: int | None = None) -> str:
+    if page is None:
+        return ""
+    if page_end is not None and page_end > page:
+        return f"约第 {page}～{page_end} 页" if estimated else f"第 {page}～{page_end} 页"
+    return f"约第 {page} 页" if estimated else f"PDF 第 {page} 页"
+
+
+def _chapter_display_path(chapter: str, chapter_parents: dict[str, dict[str, str]] | None = None) -> str:
+    if chapter_parents and chapter in chapter_parents:
+        return chapter_parents[chapter].get("path") or chapter
+    return chapter
+
+
+def _para_loc(p: DocParagraph, chapter_parents: dict[str, dict[str, str]] | None = None) -> str:
+    ch = _chapter_display_path(p.chapter, chapter_parents)
+    pg = _format_page_prefix(p.page, p.page_estimated)
+    return f"{pg} · {ch}" if pg else ch
+
+
+def _table_loc(
+    tbl: DocTable,
+    row: int | None = None,
+    col: int | None = None,
+    chapter_parents: dict[str, dict[str, str]] | None = None,
+) -> str:
+    ch = _chapter_display_path(tbl.chapter, chapter_parents)
+    pg = _format_page_prefix(tbl.page, tbl.page_estimated)
+    prefix = f"{pg} · {ch} · 表 {tbl.index}" if pg else f"{ch} · 表 {tbl.index}"
     if row is not None and col is not None:
         return f"{prefix} 第 {row} 行第 {col} 列"
     if row is not None:
@@ -271,6 +393,8 @@ class DocumentView:
     chapter_stats: dict[str, dict]
     total_chars: int
     unaccepted_revisions: int = 0
+    chapter_parents: dict[str, dict[str, str]] = field(default_factory=dict)
+    has_estimated_pages: bool = False
 
 
 def _xml_visible_text(el) -> str:
@@ -417,6 +541,36 @@ def _paragraph_yellow_text(p_el) -> tuple[bool, str]:
     return bool(yellow_chunks), " ".join(yellow_chunks)
 
 
+def _count_lrpb_split(el: Any) -> tuple[int, int]:
+    """Count `<w:lastRenderedPageBreak/>` before vs after first visible text in an OOXML block."""
+    lrpb_tag = qn("w:lastRenderedPageBreak")
+    t_tag = qn("w:t")
+    skip_tags = {qn("w:del"), qn("w:moveFrom")}
+    before = 0
+    after = 0
+    saw_text = False
+
+    def _walk(node: Any) -> None:
+        nonlocal before, after, saw_text
+        tag = node.tag
+        if tag in skip_tags:
+            return
+        if tag == lrpb_tag:
+            if saw_text:
+                after += 1
+            else:
+                before += 1
+            return
+        if tag == t_tag and (node.text or "").strip():
+            saw_text = True
+            return
+        for ch in node:
+            _walk(ch)
+
+    _walk(el)
+    return before, after
+
+
 def _extract_document_view(doc: Document) -> DocumentView:
     body = doc.element.body
     para_map = {p._p: p for p in doc.paragraphs}
@@ -428,8 +582,14 @@ def _extract_document_view(doc: Document) -> DocumentView:
     chapter_stats: dict[str, dict] = {
         "封面/前置": {"paragraphs": 0, "tables": 0, "chars": 0, "images": 0, "todos": 0}
     }
+    tracker = _ChapterHierarchyTracker()
     current_chapter = "封面/前置"
     total_chars = 0
+
+    # Zero-cost Word estimated pagination when Word saved <w:lastRenderedPageBreak/> markers
+    total_lrpb = sum(1 for _ in body.iter(qn("w:lastRenderedPageBreak")))
+    use_est_pages = total_lrpb >= 2
+    cur_est_page = 1
 
     def _ensure_chapter(name: str) -> None:
         if name not in chapter_stats:
@@ -459,6 +619,13 @@ def _extract_document_view(doc: Document) -> DocumentView:
     for child in _iter_body_blocks(body):
         tag = child.tag
         if tag == qn("w:p"):
+            if use_est_pages:
+                lrpb_before, lrpb_after = _count_lrpb_split(child)
+                cur_est_page += lrpb_before
+                para_page: int | None = cur_est_page
+                cur_est_page += lrpb_after
+            else:
+                para_page = None
             p = para_map.get(child)
             if p is None:
                 try:
@@ -473,17 +640,25 @@ def _extract_document_view(doc: Document) -> DocumentView:
             text = _norm(_xml_visible_text(child)).strip()
             # Count inline drawings/pictures inside this paragraph
             pic_count = len(child.xpath(".//*[local-name()='blip']"))
-            heading_styles = {"Heading 1", "Heading 2", "Title", "标题 1", "标题 2"}
-            if style_name in heading_styles and text:
-                if style_name in {"Heading 1", "Title", "标题 1"} or re.match(
-                    r"^(?:[一二三四五六七八九十百]+、|第[一二三四五六七八九十百0-9]+[章节部分篇]|\d+(?:\.\d+)?(?=[、.．\s\u4e00-\u9fff]))",
-                    text,
-                ):
-                    current_chapter = text[:60]
+            heading_styles = {"Heading 1", "Heading 2", "Heading 3", "Heading 4", "Title", "标题 1", "标题 2", "标题 3", "标题 4"}
+            if text and not _is_toc_paragraph(style_name, text):
+                if style_name in heading_styles:
+                    if style_name in {"Heading 1", "Title", "标题 1"} or (
+                        len(text) <= 50
+                        and not re.search(r"[。；;！？]", text)
+                        and (
+                            re.match(
+                                r"^(?:[一二三四五六七八九十百]+、|第[一二三四五六七八九十百0-9]+[章节部分篇]|[（(][一二三四五六七八九十0-9]+[）)]|\d+(?:\.\d+)*(?=[、.．\s\u4e00-\u9fff]))",
+                                text,
+                            )
+                            or style_name in {"Heading 2", "标题 2"}
+                        )
+                    ):
+                        current_chapter = tracker.enter(text[:60], style_name)
+                        _ensure_chapter(current_chapter)
+                elif _is_pseudo_heading(child, text, p):
+                    current_chapter = tracker.enter(text[:60], style_name)
                     _ensure_chapter(current_chapter)
-            elif text and _is_pseudo_heading(child, text, p):
-                current_chapter = text[:60]
-                _ensure_chapter(current_chapter)
             if pic_count:
                 _record_element_image_chapters(child, current_chapter)
             if text:
@@ -491,7 +666,10 @@ def _extract_document_view(doc: Document) -> DocumentView:
                 if len(recent_para_texts) > 2:
                     recent_para_texts = recent_para_texts[-2:]
             has_y, y_txt = _paragraph_yellow_text(child)
-            paragraphs.append(DocParagraph(p_idx, current_chapter, style_name, text, has_y, y_txt))
+            paragraphs.append(DocParagraph(
+                p_idx, current_chapter, style_name, text, has_y, y_txt,
+                page=para_page, page_estimated=use_est_pages,
+            ))
             st = chapter_stats[current_chapter]
             st["paragraphs"] += 1
             st["chars"] += len(text)
@@ -499,6 +677,13 @@ def _extract_document_view(doc: Document) -> DocumentView:
             st["todos"] += len(_TODO_TAG_RE.findall(text))
             total_chars += len(text)
         elif tag == qn("w:tbl"):
+            if use_est_pages:
+                lrpb_before, lrpb_after = _count_lrpb_split(child)
+                cur_est_page += lrpb_before
+                tbl_page: int | None = cur_est_page
+                cur_est_page += lrpb_after
+            else:
+                tbl_page = None
             tbl = table_map.get(child)
             if tbl is None:
                 try:
@@ -541,7 +726,8 @@ def _extract_document_view(doc: Document) -> DocumentView:
                       if (r, c) != (end_r, end_c)]
             tables.append(DocTable(
                 t_idx, current_chapter, rows_out, yellow_cells,
-                merged_ranges=merges, preceding_text=" ".join(recent_para_texts[-2:]),
+                page=tbl_page, merged_ranges=merges, preceding_text=" ".join(recent_para_texts[-2:]),
+                page_estimated=use_est_pages,
             ))
             st = chapter_stats[current_chapter]
             st["tables"] += 1
@@ -613,6 +799,8 @@ def _extract_document_view(doc: Document) -> DocumentView:
     return DocumentView(
         paragraphs, tables, extras, images, chapter_order, chapter_stats, total_chars,
         unaccepted_revisions=revision_count,
+        chapter_parents=tracker.parents,
+        has_estimated_pages=use_est_pages,
     )
 
 
@@ -922,6 +1110,7 @@ def _extract_pdf_document_view(raw_pdf: bytes, reader: PdfReader) -> tuple[Docum
 
     # Pass 2: pdfplumber extraction ONLY on text pages (keeps 100+ page image-heavy PDFs fast!)
     text_page_set = set(text_pages)
+    pdf_tracker = _ChapterHierarchyTracker()
     current_chapter = "封面/前置"
     p_idx = 0
     t_idx = 0
@@ -933,7 +1122,7 @@ def _extract_pdf_document_view(raw_pdf: bytes, reader: PdfReader) -> tuple[Docum
     with pdfplumber.open(BytesIO(raw_pdf)) as pdf:
         for idx in range(1, total_pages + 1):
             if idx in bookmark_by_page:
-                current_chapter = bookmark_by_page[idx]
+                current_chapter = pdf_tracker.enter(bookmark_by_page[idx], "Heading 1")
                 _ensure_chapter(current_chapter)
 
             img_cnt = page_img_counts.get(idx, 0)
@@ -1055,9 +1244,10 @@ def _extract_pdf_document_view(raw_pdf: bytes, reader: PdfReader) -> tuple[Docum
             for line in lines:
                 if idx <= min(20, total_pages) and _PDF_TOC_LINE_RE.search(line):
                     toc_entry_count += 1
+                    continue
                 heading = _detect_pdf_heading(line)
                 if heading:
-                    current_chapter = heading
+                    current_chapter = pdf_tracker.enter(heading)
                     _ensure_chapter(current_chapter)
                 # Avoid double-counting table cell lines when already captured in tables
                 compact_line = re.sub(r"\s+", "", line)
@@ -1133,7 +1323,11 @@ def _extract_pdf_document_view(raw_pdf: bytes, reader: PdfReader) -> tuple[Docum
         "front_scanned_ratio": front_scanned_ratio,
         "is_mostly_scanned": is_mostly_scanned,
     }
-    view = DocumentView(paragraphs, tables, extras, images, chapter_order, chapter_stats, total_chars)
+    view = DocumentView(
+        paragraphs, tables, extras, images, chapter_order, chapter_stats, total_chars,
+        chapter_parents=pdf_tracker.parents,
+        has_estimated_pages=False,
+    )
     return view, pdf_metrics
 
 
@@ -1196,32 +1390,53 @@ def _finding(
 def _check_todo_and_highlight(ctx: AuditContext) -> tuple[list[dict], str]:
     findings: list[dict] = []
     todo_count = 0
-    yellow_only_count = 0
+    yellow_items: list[dict[str, Any]] = []
+    cp_map = getattr(ctx.view, "chapter_parents", None) or {}
+
+    def _chapter_meta(ch: str) -> tuple[str, str]:
+        info = cp_map.get(ch) or {}
+        ch_lbl = info.get("chapter_label") or ch
+        sec_lbl = ch if ch != info.get("major") and ch != ch_lbl else ""
+        return ch_lbl, sec_lbl
+
+    def _attach_loc_fields(item: dict[str, Any], ch: str, page: int | None, est: bool) -> dict[str, Any]:
+        ch_lbl, sec_lbl = _chapter_meta(ch)
+        item["chapter_label"] = ch_lbl
+        if sec_lbl:
+            item["section_label"] = sec_lbl
+        if page is not None:
+            item["page_no"] = page
+            item["page_estimated"] = bool(est)
+        return item
 
     for p in ctx.view.paragraphs:
         matches = list(_TODO_TAG_RE.finditer(p.text))
         if matches:
             todo_count += len(matches)
             if len(findings) < 40:
-                findings.append(_finding(
-                    "todo_and_highlight", "placeholders", "blocker",
-                    "正文残留【待办】标记",
-                    _para_loc(p),
-                    f"该段落仍保留 {len(matches)} 处未清理的【待办】标签。",
-                    p.text,
-                    "在 Word 中按 Ctrl+F 搜索「【待办」补齐内容并彻底删除标签与高亮底色。",
+                findings.append(_attach_loc_fields(
+                    _finding(
+                        "todo_and_highlight", "placeholders", "blocker",
+                        "正文残留【待办】标记",
+                        _para_loc(p, cp_map),
+                        f"该段落仍保留 {len(matches)} 处未清理的【待办】标签。",
+                        p.text,
+                        "在 Word 中按 Ctrl+F 搜索「【待办」补齐内容并彻底删除标签与高亮底色。",
+                    ),
+                    p.chapter, p.page, p.page_estimated,
                 ))
         elif p.has_yellow_highlight and p.yellow_text:
-            yellow_only_count += 1
-            if yellow_only_count <= 15:
-                findings.append(_finding(
-                    "todo_and_highlight", "placeholders", "warning",
-                    "正文残留黄色荧光高亮",
-                    _para_loc(p),
-                    "检测到黄色高亮文字（可能为半成品待办底色未清除）。",
-                    p.yellow_text,
-                    "核对内容是否已定稿，并在 Word 中取消黄色突出显示。",
-                ))
+            ch_lbl, sec_lbl = _chapter_meta(p.chapter)
+            yellow_items.append({
+                "kind": "正文",
+                "chapter": p.chapter,
+                "chapter_label": ch_lbl,
+                "section_label": sec_lbl,
+                "location": _para_loc(p, cp_map),
+                "page": p.page,
+                "page_estimated": p.page_estimated,
+                "snippet": _clean_snippet(p.yellow_text),
+            })
 
     for tbl in ctx.view.tables:
         seen_rows: set[tuple[int, int]] = set()
@@ -1233,26 +1448,30 @@ def _check_todo_and_highlight(ctx: AuditContext) -> tuple[list[dict], str]:
                     seen_rows.add((r_i, c_i))
                     todo_count += len(matches)
                     if len(findings) < 40:
-                        findings.append(_finding(
-                            "todo_and_highlight", "placeholders", "blocker",
-                            "表格残留【待办】标记",
-                            _table_loc(tbl, r_i, c_i),
-                            f"该单元格仍保留 {len(matches)} 处未清理的【待办】标签。",
-                            cell,
-                            "按表头口径补填真实内容并删除【待办】标签及高亮。",
+                        findings.append(_attach_loc_fields(
+                            _finding(
+                                "todo_and_highlight", "placeholders", "blocker",
+                                "表格残留【待办】标记",
+                                _table_loc(tbl, r_i, c_i, cp_map),
+                                f"该单元格仍保留 {len(matches)} 处未清理的【待办】标签。",
+                                cell,
+                                "按表头口径补填真实内容并删除【待办】标签及高亮。",
+                            ),
+                            tbl.chapter, tbl.page, tbl.page_estimated,
                         ))
         for r_i, c_i, y_txt in tbl.yellow_cells:
             if not _TODO_TAG_RE.search(y_txt):
-                yellow_only_count += 1
-                if yellow_only_count <= 15:
-                    findings.append(_finding(
-                        "todo_and_highlight", "placeholders", "warning",
-                        "表格残留黄色荧光高亮",
-                        _table_loc(tbl, r_i, c_i),
-                        "单元格存在黄色突出显示底色，请确认已清理完毕。",
-                        y_txt,
-                        "在 Word 中清除单元格文字的黄色高亮。",
-                    ))
+                ch_lbl, sec_lbl = _chapter_meta(tbl.chapter)
+                yellow_items.append({
+                    "kind": "表格",
+                    "chapter": tbl.chapter,
+                    "chapter_label": ch_lbl,
+                    "section_label": f"{sec_lbl} · 表 {tbl.index}" if sec_lbl else f"表 {tbl.index}",
+                    "location": _table_loc(tbl, r_i, c_i, cp_map),
+                    "page": tbl.page,
+                    "page_estimated": tbl.page_estimated,
+                    "snippet": _clean_snippet(y_txt),
+                })
 
     for ex in ctx.view.extras:
         if _TODO_TAG_RE.search(ex.text):
@@ -1266,16 +1485,106 @@ def _check_todo_and_highlight(ctx: AuditContext) -> tuple[list[dict], str]:
                 "定位对应页面或页眉页脚清除标记后重新导出。",
             ))
         elif ex.has_yellow_highlight and ex.text:
-            yellow_only_count += 1
-            if yellow_only_count <= 15:
-                findings.append(_finding(
-                    "todo_and_highlight", "placeholders", "warning",
-                    f"{ex.source}残留黄色荧光高亮",
-                    ex.source,
-                    "检测到黄色荧光高亮底色或 PDF 高亮批注，请确认是否已清理。",
-                    ex.text,
-                    "在 Word/PDF 中清除黄色高亮后重新导出终稿。",
-                ))
+            m_pg = re.search(r"PDF\s*第\s*(\d+)\s*页", ex.source)
+            ex_pg = int(m_pg.group(1)) if m_pg else None
+            yellow_items.append({
+                "kind": ex.source,
+                "chapter": ex.source,
+                "chapter_label": ex.source,
+                "section_label": "",
+                "location": ex.source,
+                "page": ex_pg,
+                "page_estimated": False,
+                "snippet": _clean_snippet(ex.text),
+            })
+
+    yellow_only_count = len(yellow_items)
+    if 1 <= yellow_only_count <= 2:
+        for yi in yellow_items:
+            kind_lbl = yi["kind"]
+            title_txt = (
+                "正文残留黄色荧光高亮" if kind_lbl == "正文"
+                else ("表格残留黄色荧光高亮" if kind_lbl == "表格" else f"{kind_lbl}残留黄色荧光高亮")
+            )
+            detail_txt = (
+                "检测到黄色高亮文字（可能为半成品待办底色未清除，若为刻意强调请确认是否保留）。"
+                if kind_lbl == "正文"
+                else ("单元格存在黄色突出显示底色，请确认是否需清除。" if kind_lbl == "表格"
+                      else "检测到黄色荧光高亮底色或 PDF 高亮批注，请确认是否已清理。")
+            )
+            item = _finding(
+                "todo_and_highlight", "placeholders", "warning",
+                title_txt,
+                yi["location"],
+                detail_txt,
+                yi["snippet"],
+                "核对内容是否已定稿；若为半成品提示底色，请在 Word 中取消黄色突出显示。",
+            )
+            item["chapter_label"] = yi["chapter_label"]
+            if yi["section_label"]:
+                item["section_label"] = yi["section_label"]
+            if yi["page"] is not None:
+                item["page_no"] = yi["page"]
+                item["page_estimated"] = bool(yi["page_estimated"])
+            findings.append(item)
+    elif yellow_only_count >= 3:
+        # Group by major chapter so 14 consecutive highlight lines don't spam 14 identical cards!
+        by_major: dict[str, list[dict[str, Any]]] = {}
+        for yi in yellow_items:
+            by_major.setdefault(yi["chapter_label"], []).append(yi)
+
+        def _emit_grouped_yellow(group_label: str, grp: list[dict[str, Any]]) -> None:
+            kinds = {x["kind"] for x in grp}
+            prefix_kind = "正文/表格" if ({"正文", "表格"} <= kinds) else ("表格" if kinds == {"表格"} else "正文")
+            pages = [x["page"] for x in grp if x["page"] is not None]
+            p_start = min(pages) if pages else None
+            p_end = max(pages) if pages else None
+            p_est = any(x["page_estimated"] for x in grp if x["page"] is not None)
+            pg_txt = _format_page_prefix(p_start, p_est, p_end)
+            # Summarize sub-sections and counts
+            sec_counts: dict[str, int] = {}
+            for x in grp:
+                sec = x["section_label"] or x["chapter"]
+                sec_counts[sec] = sec_counts.get(sec, 0) + 1
+            sec_summary_parts = [f"{k}（{v}处）" for k, v in list(sec_counts.items())[:6]]
+            if len(sec_counts) > 6:
+                sec_summary_parts.append(f"等共 {len(sec_counts)} 节")
+            snippets_uniq: list[str] = []
+            for x in grp:
+                sn = (x["snippet"] or "").strip()
+                if sn and sn not in snippets_uniq:
+                    snippets_uniq.append(sn[:80])
+                if len(snippets_uniq) >= 3:
+                    break
+            loc_str = f"{pg_txt} · {group_label}" if pg_txt else group_label
+            sec_short = (
+                f"{list(sec_counts.keys())[0]} 等 {len(sec_counts)} 节（共 {len(grp)} 处）"
+                if len(sec_counts) > 1
+                else (f"{list(sec_counts.keys())[0]}（共 {len(grp)} 处）" if list(sec_counts.keys())[0] != group_label else f"共 {len(grp)} 处")
+            )
+            item = _finding(
+                "todo_and_highlight", "placeholders", "warning",
+                f"{prefix_kind}共 {len(grp)} 处黄色荧光高亮待确认",
+                loc_str,
+                f"本章检测到 {len(grp)} 处黄色突出显示文字，分布于：{'、'.join(sec_summary_parts)}。若为刻意标黄强调重点指标可忽略；若为半成品待办底色请清除。",
+                " ｜ ".join(snippets_uniq),
+                "复制下方定位词在 Word 中 Ctrl+F 快速定位，核对是否已定稿并决定是否取消黄色突出显示。",
+            )
+            item["chapter_label"] = group_label
+            item["section_label"] = sec_short
+            if p_start is not None:
+                item["page_no"] = p_start
+                if p_end is not None and p_end > p_start:
+                    item["page_end"] = p_end
+                item["page_estimated"] = p_est
+            findings.append(item)
+
+        if len(by_major) <= 3:
+            for ch_lbl, grp in by_major.items():
+                _emit_grouped_yellow(ch_lbl, grp)
+        else:
+            top_chs = "、".join(list(by_major.keys())[:3])
+            _emit_grouped_yellow(f"{top_chs} 等 {len(by_major)} 章", yellow_items)
 
     if ctx.view.unaccepted_revisions > 0:
         findings.append(_finding(
@@ -1290,6 +1599,197 @@ def _check_todo_and_highlight(ctx: AuditContext) -> tuple[list[dict], str]:
         return [], "全文（含表格、页眉页脚、文本框）已清零【待办】标签及黄色荧光底色"
     rev_note = f"、{ctx.view.unaccepted_revisions} 处未接受修订" if ctx.view.unaccepted_revisions > 0 else ""
     return findings, f"检出 {todo_count} 处【待办】残留、{yellow_only_count} 处黄色高亮{rev_note}"
+
+
+_LOC_PAGE_RANGE_RE = re.compile(r"(?:PDF\s*|约)?第\s*(\d{1,5})\s*(?:[～~-]\s*(\d{1,5}))?\s*页")
+_LOC_TABLE_NO_RE = re.compile(r"(?:^|[\s·（(,/、])表\s*(\d{1,4})(?!\d)")
+_LEGACY_PARA_NUM_RE = re.compile(r"\s*[·•]\s*段落\s*\d+(?:\s*[-~～]\s*\d+)?")
+
+
+def _compact_alnum_zh(text: str) -> str:
+    return re.sub(r"[\s:：,，.。;；、（）()【】\[\]\"'“”‘’\-—_<>《》]+", "", _norm(text or "")).lower()
+
+
+def enrich_findings_with_document_locators(
+    findings: list[dict[str, Any]],
+    view: DocumentView | None,
+    *,
+    pdf_page_map: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Enrich every finding (mechanical, OCR, pricing, LLM) with concrete chapter hierarchy & page info.
+
+    - Populates `chapter_label` (top-level / major chapter name, e.g. `技术部分 · 一、投标物资...` or `十四、施工组织设计`)
+    - Populates `section_label` (specific subsection / table detail when distinct)
+    - Populates `page_no` (+ optional `page_end` and `page_estimated`) from exact PDF/WPS page or Word rendered breaks
+    - Strips internal raw `· 段落 NNN` suffixes from user-facing `location`
+    """
+    if not findings:
+        return findings
+
+    cp_map: dict[str, dict[str, str]] = (getattr(view, "chapter_parents", None) or {}) if view is not None else {}
+    ch_order: list[str] = list(getattr(view, "chapter_order", None) or ()) if view is not None else []
+    paragraphs = list(getattr(view, "paragraphs", None) or ()) if view is not None else []
+    tables = list(getattr(view, "tables", None) or ()) if view is not None else []
+
+    # Build fast lookup maps: chapter -> first page, compact chapter -> chapter, table_idx -> DocTable
+    ch_first_page: dict[str, tuple[int, bool]] = {}
+    for p in paragraphs:
+        if p.page is not None and p.chapter not in ch_first_page:
+            ch_first_page[p.chapter] = (p.page, bool(getattr(p, "page_estimated", False)))
+    for t in tables:
+        if t.page is not None and t.chapter not in ch_first_page:
+            ch_first_page[t.chapter] = (t.page, bool(getattr(t, "page_estimated", False)))
+
+    # Overlay exact PDF pages from WPS-exported pdf_page_map when available (beats estimated Word pages!)
+    if isinstance(pdf_page_map, dict):
+        for sec in (pdf_page_map.get("sections") or ()):
+            if not isinstance(sec, dict):
+                continue
+            sec_title = _norm(str(sec.get("title") or sec.get("chapter") or "")).strip()
+            sec_pg = sec.get("pdf_page") or sec.get("page") or sec.get("start_page")
+            if sec_title and isinstance(sec_pg, int) and sec_pg > 0:
+                ch_first_page[sec_title] = (sec_pg, False)
+
+    table_by_idx: dict[int, DocTable] = {int(t.index): t for t in tables}
+
+    # Pre-normalize chapter names for matching (longest specific heading first)
+    ch_entries: list[tuple[str, str]] = []
+    for ch in ch_order:
+        if not ch or ch == "封面/前置":
+            continue
+        comp = _compact_alnum_zh(ch)
+        if len(comp) >= 3:
+            ch_entries.append((ch, comp))
+    ch_entries.sort(key=lambda x: len(x[1]), reverse=True)
+
+    # Pre-normalize non-TOC body paragraphs for snippet-to-location lookup (avoid TOC lines hijacking page 1!)
+    para_search: list[tuple[str, DocParagraph]] = []
+    para_search_cover: list[tuple[str, DocParagraph]] = []
+    for p in paragraphs:
+        if _is_toc_paragraph(p.style, p.text):
+            continue
+        comp = _compact_alnum_zh(p.text)
+        if len(comp) >= 6:
+            if p.chapter == "封面/前置":
+                para_search_cover.append((comp, p))
+            else:
+                para_search.append((comp, p))
+    para_search.extend(para_search_cover)
+
+    def _resolve_chapter_info(ch: str) -> tuple[str, str]:
+        info = cp_map.get(ch) or {}
+        ch_lbl = info.get("chapter_label") or ch
+        major_raw = info.get("major") or ""
+        sec_lbl = ch if (ch and ch != ch_lbl and ch != major_raw) else ""
+        return ch_lbl, sec_lbl
+
+    def _match_chapter_from_text(text: str) -> str | None:
+        comp = _compact_alnum_zh(text)
+        if len(comp) < 3:
+            return None
+        # 1. Exact or contained chapter name match (preferring longest specific chapter)
+        for ch, ch_comp in ch_entries:
+            if ch_comp in comp:
+                return ch
+        # 2. Match bare title without leading numeric/Chinese numbering (e.g. "备品备件储备方案" -> "2.3备品备件储备方案")
+        for ch, ch_comp in ch_entries:
+            bare = re.sub(r"^(?:第[一二三四五六七八九十百0-9]+[章节部分篇]|[一二三四五六七八九十百]+|\d+(?:\.\d+)*)", "", ch_comp)
+            if len(bare) >= 4 and bare in comp:
+                return ch
+        return None
+
+    def _match_snippet_in_paragraphs(snippet: str) -> DocParagraph | None:
+        raw = _norm(snippet or "").strip()
+        if not raw:
+            return None
+        # Drop synthetic prefixes like "表列:...;原件:..." or "序号22行 ..."
+        candidates_txt = [raw]
+        for seg in re.split(r"[｜|；;]", raw):
+            seg_c = re.sub(r"^(?:表列|原件|简历表|表\d+|序号\d+行?)\s*[:：]\s*", "", seg.strip())
+            if len(seg_c) >= 6:
+                candidates_txt.append(seg_c)
+        for cand in candidates_txt:
+            comp = _compact_alnum_zh(cand)
+            if len(comp) < 6:
+                continue
+            probe = comp[:28]
+            for p_comp, p_obj in para_search:
+                if probe in p_comp:
+                    return p_obj
+            if len(probe) > 14:
+                probe_short = probe[:14]
+                for p_comp, p_obj in para_search:
+                    if probe_short in p_comp:
+                        return p_obj
+        return None
+
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        loc = _norm(str(f.get("location") or "")).strip()
+        if loc and _LEGACY_PARA_NUM_RE.search(loc):
+            loc = _LEGACY_PARA_NUM_RE.sub("", loc).strip(" ·•")
+            f["location"] = loc
+
+        # 1. Extract explicit page from location if not already set
+        if f.get("page_no") is None and loc:
+            m_pg = _LOC_PAGE_RANGE_RE.search(loc)
+            if m_pg:
+                f["page_no"] = int(m_pg.group(1))
+                if m_pg.group(2):
+                    f["page_end"] = int(m_pg.group(2))
+                f["page_estimated"] = "约第" in m_pg.group(0)
+
+        if view is None:
+            continue
+
+        matched_ch: str | None = None
+        matched_page: tuple[int, bool] | None = None
+        matched_tbl_label: str = ""
+
+        # 2. Check explicit table index in location (e.g. "表9" / "表 45")
+        m_tbl = _LOC_TABLE_NO_RE.search(loc)
+        if m_tbl:
+            tid = int(m_tbl.group(1))
+            tbl_obj = table_by_idx.get(tid)
+            if tbl_obj is not None:
+                matched_ch = tbl_obj.chapter
+                matched_tbl_label = f"表 {tid}"
+                if tbl_obj.page is not None:
+                    matched_page = (tbl_obj.page, bool(getattr(tbl_obj, "page_estimated", False)))
+
+        # 3. Try matching verbatim snippet directly in paragraphs (gives BOTH exact chapter AND exact page!)
+        if matched_ch is None or (f.get("page_no") is None and matched_page is None):
+            sn_para = _match_snippet_in_paragraphs(str(f.get("snippet") or ""))
+            if sn_para is not None:
+                if matched_ch is None:
+                    matched_ch = sn_para.chapter
+                if matched_page is None and sn_para.page is not None:
+                    matched_page = (sn_para.page, bool(getattr(sn_para, "page_estimated", False)))
+
+        # 4. Match chapter name from location text
+        if matched_ch is None and loc:
+            matched_ch = _match_chapter_from_text(loc)
+
+        # 5. Populate structured chapter_label, section_label, and page_no
+        if matched_ch:
+            ch_lbl, sec_lbl = _resolve_chapter_info(matched_ch)
+            if not f.get("chapter_label"):
+                f["chapter_label"] = ch_lbl
+            if not f.get("section_label"):
+                if sec_lbl and matched_tbl_label and matched_tbl_label not in sec_lbl:
+                    f["section_label"] = f"{sec_lbl} · {matched_tbl_label}"
+                elif sec_lbl:
+                    f["section_label"] = sec_lbl
+                elif matched_tbl_label:
+                    f["section_label"] = matched_tbl_label
+            if f.get("page_no") is None:
+                if matched_page is not None:
+                    f["page_no"], f["page_estimated"] = matched_page
+                elif matched_ch in ch_first_page:
+                    f["page_no"], f["page_estimated"] = ch_first_page[matched_ch]
+
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -4239,6 +4739,8 @@ def evaluate_final_bid(ctx: AuditContext) -> dict:
             "summary": summary_text,
         })
         all_findings.extend(findings)
+
+    all_findings = enrich_findings_with_document_locators(all_findings, ctx.view)
 
     blocker_count = sum(1 for f in all_findings if f["severity"] == "blocker")
     warning_count = sum(1 for f in all_findings if f["severity"] == "warning")

@@ -62,6 +62,7 @@ from .final_bid_audit import (
     _load_pdf_with_validation,
     _run_wps_refresh,
     _store_immutable_bytes,
+    enrich_findings_with_document_locators,
     evaluate_final_bid,
     extract_pdf_section_page_map,
     extract_reference_facts_from_texts,
@@ -94,6 +95,8 @@ def _merge_proof_checks_into_report(
     proof_audit: dict[str, Any],
     wps_result: dict[str, Any] | None = None,
     source_format: str | None = None,
+    view: Any = None,
+    pdf_page_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Roll zero-library proof & performance OCR checks into the unified checklist and KPI counts."""
     proof_findings = list(proof_audit.get("findings") or [])
@@ -298,19 +301,6 @@ def _merge_proof_checks_into_report(
                 return True
         return False
 
-    pricing = report.get("pricing") or {}
-    pricing_llm_completed = str(pricing_mod.get("status") or "") == "completed"
-    if (
-        "pricing" in report
-        and pricing.get("within_ceiling") is None
-        and (not pricing_llm_completed or pricing.get("ceiling_yuan") is None)
-    ):
-        if not _has_uncomparable_pricing_finding():
-            mark_gap(
-                "pricing_and_arithmetic", "报价与限价无法比较",
-                "未取得可比较的报价或招标限价，请核对报价总额、最高限价和计价口径。",
-                ignore_existing_risk=True,
-            )
     unverified_items: list[str] = [
         str(x).strip() for x in (report.get("unverified_items") or []) if str(x or "").strip()
     ]
@@ -319,6 +309,40 @@ def _merge_proof_checks_into_report(
         clean = str(msg or "").strip()
         if clean and clean not in unverified_items:
             unverified_items.append(clean)
+
+    pricing = report.get("pricing") or {}
+    pricing_llm_completed = str(pricing_mod.get("status") or "") == "completed"
+    if "pricing" in report and pricing.get("within_ceiling") is None:
+        if not pricing_llm_completed or pricing.get("ceiling_yuan") is not None:
+            if not _has_uncomparable_pricing_finding():
+                mark_gap(
+                    "pricing_and_arithmetic", "报价与限价无法比较",
+                    "未取得可比较的报价或招标限价，请核对报价总额、最高限价和计价口径。",
+                    ignore_existing_risk=True,
+                )
+        else:
+            _add_unverified(
+                "招标文件未检出统一总价最高限价（或属单价/框架招标），未自动执行总价超限价拦截，请人工对照限价规则复核。"
+            )
+
+    # Surface OCR candidate-cap drops transparently in the boundary strip (e.g. 500/1940 images on mega-bids)
+    dropped_cnt = int(ocr.get("candidates_dropped_count") or 0)
+    dropped_buckets = ocr.get("candidates_dropped_by_bucket") if isinstance(ocr.get("candidates_dropped_by_bucket"), dict) else {}
+    if dropped_cnt > 0:
+        _bucket_cn = {
+            "performance": "业绩",
+            "personnel": "人员",
+            "qualification": "证照",
+            "credit": "信誉",
+            "technical_spec": "技术参数/检测报告",
+            "other": "其他附图",
+        }
+        bk_parts = [f"{_bucket_cn.get(bk, bk)} {cnt} 张" for bk, cnt in dropped_buckets.items() if cnt]
+        bk_note = f"（含 {'、'.join(bk_parts)}）" if bk_parts else ""
+        sel_cnt = int(ocr.get("candidates_selected") or 0)
+        _add_unverified(
+            f"扫描证明图超出单次上限（本次识别 {sel_cnt} 张，另有 {dropped_cnt} 张未识别{bk_note}），请人工复核未识图页。"
+        )
 
     # Surface any genuine input truncation notices from LLM modules into the boundary strip
     for n_txt in llm_meta.get("truncation_notices") or ():
@@ -373,7 +397,11 @@ def _merge_proof_checks_into_report(
     for f in existing_findings:
         f.pop("candidate_id", None)
 
-    all_findings = existing_findings + proof_findings
+    all_findings = enrich_findings_with_document_locators(
+        existing_findings + proof_findings,
+        view,
+        pdf_page_map=pdf_page_map,
+    )
     # Recompute check counts & statuses cleanly from final arbitrated findings so check cards never drift!
     for chk in checks:
         cid_chk = chk.get("check_id")
@@ -1664,6 +1692,8 @@ def _execute_bid_audit_core(
         proof_audit,
         wps_result=wps_result,
         source_format=source_format,
+        view=view,
+        pdf_page_map=pdf_page_map,
     )
     eff_ceiling_wan = (
         (eff_ceiling_yuan / Decimal(10_000)).quantize(Decimal("0.000001"))

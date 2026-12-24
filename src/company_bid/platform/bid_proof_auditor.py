@@ -3629,10 +3629,17 @@ def extract_bid_proof_candidates(
             pending_pdf = [item for idx_p, item in enumerate(pending_pdf) if idx_p not in drop_pdf]
             stats["skipped_audit_footnotes"] = len(drop_pdf)
 
-        priority_pdf = {"credit": 0, "qualification": 1, "personnel": 2, "performance": 3, "technical_spec": 4, "other": 5}
-        if len(pending_pdf) > max_candidates:
-            pending_pdf = sorted(pending_pdf, key=lambda it: (priority_pdf.get(it["bucket"], 9), it["order_index"]))[:max_candidates]
-            pending_pdf.sort(key=lambda it: it["order_index"])
+        selected_pdf, dropped_pdf_counts = _select_capped_proof_items(
+            pending_pdf,
+            max_candidates=max_candidates,
+            bucket_fn=lambda it: str(it["bucket"]),
+            order_fn=lambda it: int(it["order_index"]),
+            reserve_tech=include_technical_images,
+        )
+        pending_pdf = selected_pdf
+        if dropped_pdf_counts:
+            stats["dropped_by_bucket"] = dropped_pdf_counts
+            stats["candidates_dropped_count"] = sum(dropped_pdf_counts.values())
 
         seen_xobj_refs: set[tuple[int, int]] = set()
         decoded_xobj_cache: dict[tuple[int, int], tuple[bytes, str, int, int] | None] = {}
@@ -3829,16 +3836,85 @@ def extract_bid_proof_candidates(
         candidates = [c for idx_c, c in enumerate(candidates) if idx_c not in drop_indices]
         stats["skipped_audit_footnotes"] = stats.get("skipped_audit_footnotes", 0) + len(drop_indices)
 
-    # Prioritize core proof buckets first (credit & qualification & personnel before bulk performance),
-    # preserving original reading order after selection.
-    priority = {"credit": 0, "qualification": 1, "personnel": 2, "performance": 3, "technical_spec": 4, "other": 5}
-    if len(candidates) > max_candidates:
-        selected = sorted(candidates, key=lambda c: (priority.get(c.bucket, 9), c.order_index))[:max_candidates]
-        selected.sort(key=lambda c: c.order_index)
-    else:
-        selected = candidates
+    selected, dropped_docx_counts = _select_capped_proof_items(
+        candidates,
+        max_candidates=max_candidates,
+        bucket_fn=lambda c: str(c.bucket),
+        order_fn=lambda c: int(c.order_index),
+        reserve_tech=include_technical_images,
+    )
+    if dropped_docx_counts:
+        prev_dropped = stats.get("dropped_by_bucket") if isinstance(stats.get("dropped_by_bucket"), dict) else {}
+        merged_drop = dict(prev_dropped)
+        for bk, cnt in dropped_docx_counts.items():
+            merged_drop[bk] = merged_drop.get(bk, 0) + cnt
+        stats["dropped_by_bucket"] = merged_drop
+        stats["candidates_dropped_count"] = sum(merged_drop.values())
     stats["selected_for_ocr"] = len(selected)
     return selected, stats
+
+
+def _select_capped_proof_items(
+    items: list[Any],
+    *,
+    max_candidates: int,
+    bucket_fn: Callable[[Any], str],
+    order_fn: Callable[[Any], int],
+    reserve_tech: bool = False,
+) -> tuple[list[Any], dict[str, int]]:
+    """Select up to `max_candidates` proof items in priority order, reserving quota for `technical_spec`
+    when enabled so 500+ bulk performance contract scans never starve product test reports to zero.
+
+    Returns `(selected_in_reading_order, dropped_counts_by_bucket)`.
+    """
+    if len(items) <= max_candidates:
+        return list(items), {}
+
+    priority = {"credit": 0, "qualification": 1, "personnel": 2, "performance": 3, "technical_spec": 4, "other": 5}
+    selected_ids: set[int] = set()
+    chosen: list[Any] = []
+
+    # Step 1: Always keep highest-priority core buckets first (credit, qualification, personnel)
+    core_items = sorted(
+        [it for it in items if bucket_fn(it) in {"credit", "qualification", "personnel"}],
+        key=lambda it: (priority.get(bucket_fn(it), 9), order_fn(it)),
+    )
+    for it in core_items:
+        if len(chosen) >= max_candidates:
+            break
+        selected_ids.add(id(it))
+        chosen.append(it)
+
+    # Step 2: Reserve bounded quota for `technical_spec` (test reports / spec sheets) before bulk performance
+    if reserve_tech and len(chosen) < max_candidates:
+        remaining = max_candidates - len(chosen)
+        tech_items = sorted(
+            [it for it in items if id(it) not in selected_ids and bucket_fn(it) == "technical_spec"],
+            key=order_fn,
+        )
+        if tech_items:
+            tech_quota = min(len(tech_items), max(25, max_candidates // 10), remaining)
+            for it in tech_items[:tech_quota]:
+                selected_ids.add(id(it))
+                chosen.append(it)
+
+    # Step 3: Fill remaining budget by standard priority (performance -> remaining technical_spec -> other)
+    if len(chosen) < max_candidates:
+        rest = sorted(
+            [it for it in items if id(it) not in selected_ids],
+            key=lambda it: (priority.get(bucket_fn(it), 9), order_fn(it)),
+        )
+        for it in rest[: max_candidates - len(chosen)]:
+            selected_ids.add(id(it))
+            chosen.append(it)
+
+    chosen.sort(key=order_fn)
+    dropped_by_bucket: dict[str, int] = {}
+    for it in items:
+        if id(it) not in selected_ids:
+            bk = bucket_fn(it)
+            dropped_by_bucket[bk] = dropped_by_bucket.get(bk, 0) + 1
+    return chosen, dropped_by_bucket
 
 
 # ---------------------------------------------------------------------------
@@ -4129,6 +4205,8 @@ def audit_bid_proofs(
         "status": "skipped" if (not run_ocr or max_ocr_images <= 0) else ("unconfigured" if not endpoint_ready else "ready"),
         "candidates_total": img_stats["total_images_seen"],
         "candidates_selected": img_stats["selected_for_ocr"],
+        "candidates_dropped_count": int(img_stats.get("candidates_dropped_count") or 0),
+        "candidates_dropped_by_bucket": dict(img_stats.get("dropped_by_bucket") or {}),
         "skipped_technical_diagrams": int(img_stats.get("skipped_technical_diagrams") or 0),
         "extraction_capped": bool(img_stats.get("extraction_capped")),
         "extraction_skipped_reason": str(img_stats.get("extraction_skipped_reason") or ""),

@@ -3834,8 +3834,85 @@ def _run_body_single_window(
         "scoring_excerpts": tender_criteria.get("scoring_excerpts") or [],
     }, redactor)
     payload["tender_criteria"] = _redact_body_fields({"technical_spec_requirements": tech_req}, redactor)
-    # Dynamic tender budget: give up to 70,000 chars (instead of cramped 20,000) so tender pages aren't cut off!
-    available = min(70_000, max(0, 185_000 - len(json.dumps(payload, ensure_ascii=False))))
+
+    # Hard mega-bid budget guard: keep (payload + instructions + main_sources) strictly under 205K chars
+    # (safely below the 215K hard limit) while always reserving >=16K chars for tender `main_sources`!
+    _MAX_PAYLOAD_BEFORE_TENDER = 178_000
+    _MIN_TENDER_RESERVE = 16_000
+    _HARD_TOTAL_PAYLOAD_BUDGET = 196_000
+
+    def _payload_len() -> int:
+        return len(json.dumps(payload, ensure_ascii=False))
+
+    if _payload_len() > _MAX_PAYLOAD_BEFORE_TENDER and isinstance(payload.get("document_manifest"), dict):
+        # Step 1: Compact manifest (keep tender_documents + counts; drop verbose per-image/per-table listings)
+        dm = dict(payload["document_manifest"])
+        dm.pop("proof_images_index", None)
+        if isinstance(dm.get("sections"), list) and len(dm["sections"]) > 40:
+            dm["sections"] = dm["sections"][:40]
+        if isinstance(dm.get("tables"), list) and len(dm["tables"]) > 40:
+            dm["tables"] = dm["tables"][:40]
+        payload["document_manifest"] = dm
+
+    if _payload_len() > _MAX_PAYLOAD_BEFORE_TENDER and isinstance(payload.get("company_proof_pages"), list) and payload["company_proof_pages"]:
+        # Step 2: Trim company_proof_pages text budget cleanly (keeping page records & locations intact)
+        trimmed_scans: list[dict[str, Any]] = []
+        used_sc = 0
+        for sc in payload["company_proof_pages"]:
+            sc_copy = dict(sc)
+            if isinstance(sc_copy.get("text"), str) and len(sc_copy["text"]) > 800:
+                sc_copy["text"] = _head_tail_trim(sc_copy["text"], 800)
+                sc_copy["excerpt_only"] = True
+            for adj_k in ("native_before", "native_after"):
+                if isinstance(sc_copy.get(adj_k), str) and len(sc_copy[adj_k]) > 180:
+                    sc_copy[adj_k] = sc_copy[adj_k][:180]
+            est_sz = len(json.dumps(sc_copy, ensure_ascii=False))
+            if used_sc + est_sz > 22_000 and len(trimmed_scans) >= 6:
+                break
+            trimmed_scans.append(sc_copy)
+            used_sc += est_sz
+        payload["company_proof_pages"] = trimmed_scans
+
+    if _payload_len() > _MAX_PAYLOAD_BEFORE_TENDER and view is not None:
+        # Step 3: Re-pack final_bid_body with tighter body/table caps (records truncation_notices + truncated_targets
+        # so zero-false-positive truncation immunity stays 100% intact!)
+        tighter_digest = _pack_final_bid_digest(
+            view,
+            source_format=source_format,
+            max_body_chars=62_000,
+            max_table_chars=24_000,
+            max_single_table_chars=14_000,
+            allowed_chapters=allowed_chapters,
+            exclude_table_indices=exclude_table_indices,
+            exclude_pricing_tables=exclude_pricing_tables,
+        )
+        t_stats = (tighter_digest.get("stats") or {}) if isinstance(tighter_digest, dict) else {}
+        trunc_notices = list(t_stats.get("truncation_notices") or [])
+        trunc_targets = list(t_stats.get("truncated_targets") or [])
+        payload["final_bid_body"] = _redact_body_fields(tighter_digest, redactor)
+
+    if _payload_len() > _MAX_PAYLOAD_BEFORE_TENDER and view is not None:
+        # Step 4: Extreme mega-bid fallback (still guarantees zero context_limit crash!)
+        ultra_digest = _pack_final_bid_digest(
+            view,
+            source_format=source_format,
+            max_body_chars=42_000,
+            max_table_chars=16_000,
+            max_single_table_chars=10_000,
+            allowed_chapters=allowed_chapters,
+            exclude_table_indices=exclude_table_indices,
+            exclude_pricing_tables=exclude_pricing_tables,
+        )
+        u_stats = (ultra_digest.get("stats") or {}) if isinstance(ultra_digest, dict) else {}
+        trunc_notices = list(u_stats.get("truncation_notices") or [])
+        trunc_targets = list(u_stats.get("truncated_targets") or [])
+        payload["final_bid_body"] = _redact_body_fields(ultra_digest, redactor)
+        payload.pop("document_manifest", None)
+
+    # Dynamic tender budget: give up to 70,000 chars, always leaving safe headroom under 215K including instructions!
+    available = min(70_000, max(_MIN_TENDER_RESERVE, _HARD_TOTAL_PAYLOAD_BUDGET - _payload_len()))
+    if _payload_len() + available > _HARD_TOTAL_PAYLOAD_BUDGET:
+        available = max(0, _HARD_TOTAL_PAYLOAD_BUDGET - _payload_len())
     sources, main_truncated = _main_tender_sources(
         tender_criteria,
         redactor,

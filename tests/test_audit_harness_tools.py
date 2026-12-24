@@ -895,3 +895,235 @@ def test_form_b_qual_does_not_post_inject_credit_site_warning_and_verifies_corpu
     assert body_findings[0]["severity"] == "blocker"
     assert body_findings[0]["tender_reference_unverified"] is False
     assert "未能定位" not in body_findings[0]["detail"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Mega-Bid Generalization & Chapter/Page Locator UX Tests
+# ---------------------------------------------------------------------------
+
+def test_docx_chapter_hierarchy_lrpb_pages_and_yellow_highlight_grouping():
+    """Verify Word <w:lastRenderedPageBreak/> zero-cost pagination, TOC-safe chapter hierarchy,
+    yellow highlight aggregation (>=3 -> 1 card per major chapter), and locator enrichment.
+    """
+    from docx import Document
+    from docx.enum.text import WD_COLOR_INDEX
+    from docx.oxml import OxmlElement
+    from company_bid.platform import final_bid_audit as fba
+
+    doc = Document()
+    # TOC entry should NOT hijack chapter_order
+    p_toc = doc.add_paragraph("一、投标函\t5")
+    p_toc.style = "Normal"
+
+    # Part -> Major Chapter -> Leaf Sub-sections with <w:lastRenderedPageBreak/>
+    h_part = doc.add_heading("技术部分", level=1)
+    p_br1 = doc.add_paragraph()
+    p_br1.add_run()._r.append(OxmlElement("w:lastRenderedPageBreak"))
+    h_ch1 = doc.add_heading("一、投标物资技术性能指标", level=1)
+    p_br2 = doc.add_paragraph()
+    p_br2.add_run()._r.append(OxmlElement("w:lastRenderedPageBreak"))
+    h_sub1 = doc.add_heading("1.1.1 电位采样指标", level=3)
+
+    # 4 yellow-highlighted paragraphs inside the same major chapter -> MUST collapse to 1 card!
+    for i in range(1, 5):
+        py = doc.add_paragraph()
+        r = py.add_run(f"分辨率 0.{i}mV，优于招标文件要求")
+        r.font.highlight_color = WD_COLOR_INDEX.YELLOW
+        if i == 2:
+            r._r.append(OxmlElement("w:lastRenderedPageBreak"))
+
+    # Add a concrete text paragraph in a second sub-section to test snippet-to-chapter+page enrichment
+    doc.add_heading("2.3 备品备件储备方案", level=3)
+    doc.add_paragraph("年度设备检查：每年对某无关污水处理装置进行详细检查。")
+
+    # Add one 【待办】 tag -> MUST stay an individual blocker!
+    doc.add_paragraph("此处还需补填【待办：联系人电话】")
+
+    view = fba._extract_document_view(doc)
+    assert view.has_estimated_pages is True
+    assert not any("\t5" in ch for ch in view.chapter_order)
+    assert "1.1.1 电位采样指标" in view.chapter_parents
+    assert view.chapter_parents["1.1.1 电位采样指标"]["chapter_label"] == "技术部分 · 一、投标物资技术性能指标"
+
+    ctx = fba.AuditContext(doc=doc, view=view, raw_bytes=b"", filename="mega.docx")
+    todo_findings, _ = fba._check_todo_and_highlight(ctx)
+    blockers = [f for f in todo_findings if f["severity"] == "blocker"]
+    warnings = [f for f in todo_findings if f["severity"] == "warning"]
+    assert len(blockers) == 1
+    assert "【待办】" in blockers[0]["title"]
+    assert "段落" not in blockers[0]["location"]
+    assert blockers[0]["chapter_label"] == "技术部分 · 一、投标物资技术性能指标"
+    # 4 yellow highlights in the same major chapter collapsed to 1 clean card!
+    assert len(warnings) == 1
+    assert "4 处黄色荧光高亮" in warnings[0]["title"]
+    assert warnings[0]["chapter_label"] == "技术部分 · 一、投标物资技术性能指标"
+    assert warnings[0]["page_no"] == 3
+    assert warnings[0]["page_end"] == 4
+    assert warnings[0]["page_estimated"] is True
+    assert "优于招标文件要求" in warnings[0]["snippet"]
+
+    # Enrich an LLM finding that only wrote a leaf location & snippet -> resolves major chapter + page!
+    llm_f = [{
+        "check_id": "ai_body_semantics",
+        "severity": "warning",
+        "title": "混入他项目表述",
+        "location": "备品备件储备方案 · 段落 999",
+        "detail": "混入无关设备表述。",
+        "snippet": "每年对某无关污水处理装置进行详细检查",
+        "suggestion": "删除。",
+    }]
+    enriched = fba.enrich_findings_with_document_locators(llm_f, view)
+    assert "段落" not in enriched[0]["location"]
+    assert enriched[0]["chapter_label"] == "技术部分 · 一、投标物资技术性能指标"
+    assert enriched[0]["section_label"] == "2.3 备品备件储备方案"
+    assert enriched[0]["page_no"] == 4
+    assert enriched[0]["page_estimated"] is True
+
+
+def test_ocr_cap_reserves_technical_spec_quota_and_reports_dropped_buckets():
+    """Verify `_select_capped_proof_items` reserves technical_spec quota ahead of bulk performance scans
+    and `_merge_proof_checks_into_report` surfaces dropped images + silences noisy W33 on no-ceiling bids.
+    """
+    from company_bid.platform import bid_proof_auditor as bpa
+    from company_bid.platform import standalone_bid_audit as sba
+
+    items: list[dict] = []
+    idx = 0
+    for bk, cnt in (("credit", 5), ("qualification", 10), ("personnel", 15), ("performance", 80), ("technical_spec", 12), ("other", 20)):
+        for _ in range(cnt):
+            idx += 1
+            items.append({"bucket": bk, "order": idx})
+
+    selected, dropped = bpa._select_capped_proof_items(
+        items,
+        max_candidates=60,
+        bucket_fn=lambda x: x["bucket"],
+        order_fn=lambda x: x["order"],
+        reserve_tech=True,
+    )
+    assert len(selected) == 60
+    sel_tech = sum(1 for x in selected if x["bucket"] == "technical_spec")
+    assert sel_tech == 12  # ALL 12 technical_spec pages preserved instead of starved to 0!
+    assert sum(1 for x in selected if x["bucket"] == "credit") == 5
+    assert sum(1 for x in selected if x["bucket"] == "qualification") == 10
+    assert sum(1 for x in selected if x["bucket"] == "personnel") == 15
+    assert dropped.get("performance", 0) > 0
+    assert dropped.get("other", 0) == 20
+
+    # `_merge_proof_checks_into_report`: when pricing_audit completed AND tender has no ceiling,
+    # do NOT emit noisy warning `报价与限价无法比较`, and DO surface OCR dropped count in unverified_items!
+    report = {
+        "pricing": {"within_ceiling": None, "ceiling_yuan": None},
+        "checks": [{
+            "check_id": "pricing_and_arithmetic",
+            "label": "报价与算术",
+            "category": "pricing",
+            "status": "pass",
+            "blocker_count": 0,
+            "warning_count": 0,
+            "info_count": 0,
+            "summary": "已核对",
+        }],
+        "findings": [],
+        "unverified_items": [],
+    }
+    proof_audit = {
+        "findings": [],
+        "ocr": {
+            "status": "completed",
+            "candidates_selected": 60,
+            "candidates_dropped_count": 82,
+            "candidates_dropped_by_bucket": {"performance": 62, "other": 20},
+        },
+        "llm_audit": {
+            "status": "completed",
+            "modules": {"pricing_audit": {"status": "completed", "finding_count": 0}},
+        },
+    }
+    merged = sba._merge_proof_checks_into_report(report, proof_audit)
+    assert not any("无法比较" in f.get("title", "") for f in merged["findings"])
+    assert any("未检出统一总价最高限价" in u for u in merged["unverified_items"])
+    assert any("另有 82 张未识别" in u and "业绩 62 张" in u for u in merged["unverified_items"])
+
+
+def test_body_commercial_mega_bid_budget_guard_never_hits_context_limit(tmp_path):
+    """Ensure huge commercial body + 500-image manifest + large company scans stays under 215K chars
+    and reserves tender main_sources without throwing `context_limit`.
+    """
+    from datetime import date
+    from company_bid.platform import final_bid_audit as fba
+    from company_bid.platform import standalone_llm_auditor as sla
+    from company_bid.platform.audit_evidence_pipeline import build_audit_evidence_corpus
+    from company_bid.storage import LocalStore
+
+    store = LocalStore(tmp_path / "store")
+    # Build synthetic mega-bid view (~160K chars commercial text + 90 tables + 200 OCR images)
+    paras = []
+    tables = []
+    ch_order = ["封面/前置"]
+    ch_stats = {"封面/前置": {"paragraphs": 0, "tables": 0, "chars": 0, "images": 0, "todos": 0}}
+    for i in range(1, 121):
+        ch = f"一、商务条款分节 {i}"
+        ch_order.append(ch)
+        ch_stats[ch] = {"paragraphs": 1, "tables": 1, "chars": 1500, "images": 0, "todos": 0}
+        paras.append(fba.DocParagraph(i, ch, "Normal", ("本公司承诺严格履行商务条款要求，按期交付并配合验收。" * 55), False, ""))
+        if i <= 85:
+            tables.append(fba.DocTable(i, ch, [["序号", "名称", "说明"], [str(i), f"条款{i}", "满足要求" * 80]], []))
+    view = fba.DocumentView(paras, tables, [], [], ch_order, ch_stats, sum(len(p.text) for p in paras))
+    ocr_pages = [
+        {"candidate_id": f"img_{i:03d}", "order_index": i, "bucket": "qualification", "doc_kind": "qualification", "chapter": f"五、资格审查 {i % 10}", "location": f"资格页 {i}", "redacted_text": "证照内容" * 200}
+        for i in range(1, 201)
+    ]
+    corpus = build_audit_evidence_corpus(view=view, source_format="docx", tender_criteria={}, ocr_pages=ocr_pages, proof_image_bytes={}, store=None)
+    manifest = corpus.manifest_for("business")
+    # Grouped by chapter instead of dumping 200 per-image entries!
+    assert "proof_images_by_chapter" in manifest
+    assert len(json.dumps(manifest, ensure_ascii=False)) < 30_000
+
+    captured_len: list[int] = []
+
+    def _mock_http(endpoint, body, secret, timeout):
+        user_chars = sum(len(str(m.get("content") or "")) for m in body["messages"])
+        captured_len.append(user_chars)
+        assert user_chars <= 215_000
+        return json.dumps({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": json.dumps({"findings": [], "checked_summary": "已完成"}, ensure_ascii=False)},
+            }],
+            "usage": {"prompt_tokens": 1000, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 1000, "completion_tokens": 30},
+        }).encode("utf-8")
+
+    company_scans = [
+        {"location": f"资格页 {i}", "text": "企业证照与承诺书正文内容。" * 120}
+        for i in range(1, 35)
+    ]
+    findings, meta = sla._run_body_single_window(
+        operation="body_commercial",
+        window_role="commercial",
+        view=view,
+        source_format="docx",
+        tender_criteria={"main_source_pages": [{"source_id": "招标第1页", "text": "招标否决条款正文" * 200}]},
+        project_name="超大标测试项目",
+        company_name="测试公司",
+        ref_date=date(2026, 12, 25),
+        pricing_meta=None,
+        pdf_page_map=None,
+        company_scans=company_scans,
+        tech_scans=[],
+        redactor=sla.SensitivePseudonymizer(),
+        allowed_chapters=set(ch_order),
+        exclude_table_indices=None,
+        exclude_pricing_tables=True,
+        cross_module_facts={},
+        cross_domain_commitments=[],
+        document_manifest=manifest,
+        corpus=corpus,
+        store=store,
+        db=None,
+        http_caller=_mock_http,
+    )
+    assert meta["status"] == "completed"
+    assert len(captured_len) == 1
+    assert captured_len[0] <= 215_000
+

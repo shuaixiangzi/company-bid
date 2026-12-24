@@ -466,13 +466,17 @@ class AuditEvidenceCorpus:
         return text
 
     def manifest_for(self, mode: Literal["business", "pricing"]) -> dict[str, Any]:
-        """Build compact, track-safe DocumentManifest + TenderManifest for Round-1 specialists."""
+        """Build compact, track-safe DocumentManifest + TenderManifest for Round-1 specialists.
+
+        Keeps total manifest size bounded (~10K-18K chars) even on 280+ chapter / 500-image mega-bids
+        by summarizing bulk proof images by chapter & kind while preserving `search_bid` / `read_image_ocr`.
+        """
         sec_list = [
             {
                 "section_id": s["section_id"],
-                "chapter": self._transform_text(s["chapter"], mode),
+                "chapter": _clean_line(self._transform_text(s["chapter"], mode), 48),
                 "chars": s["char_count"],
-                "table_ids": s["table_ids"],
+                "table_ids": s["table_ids"][:8],
                 "image_count": s["image_count"],
                 **({"pages": f"{s['page_start']}-{s['page_end']}"} if s.get("page_start") else {}),
             }
@@ -487,39 +491,82 @@ class AuditEvidenceCorpus:
                 continue
             tbl_list.append({
                 "table_id": tid,
-                "chapter": self._transform_text(t["chapter"], mode),
+                "chapter": _clean_line(self._transform_text(t["chapter"], mode), 40),
                 "owner": t["owner_module"],
                 "total_rows": t["total_rows"],
                 "non_empty_rows": t["non_empty_rows"],
-                "header": self._transform_text(t["header_preview"], mode),
+                "header": _clean_line(self._transform_text(t["header_preview"], mode), 48),
                 **({"page": t["page"]} if t.get("page") else {}),
             })
-        img_summary = []
+        img_fields: dict[str, Any] = {}
         if mode == "business":
-            # Compact physical image index (capped at 160 entries for huge bids)
-            for im in self.images[:160]:
-                img_summary.append({
-                    "image_id": im["candidate_id"],
-                    "order": im["order_index"],
-                    "chapter": self._transform_text(im["chapter"], mode),
-                    "location": self._transform_text(im["location"], mode),
-                    "doc_kind": im["doc_kind"],
-                    "px": im["image_px"],
-                    "has_image_bytes": im["candidate_id"] in self.image_bytes_by_key,
-                })
+            img_fields["proof_images_count"] = len(self.images)
+            if len(self.images) <= 60:
+                img_fields["proof_images_index"] = [
+                    {
+                        "image_id": im["candidate_id"],
+                        "order": im["order_index"],
+                        "chapter": _clean_line(self._transform_text(im["chapter"], mode), 36),
+                        "location": _clean_line(self._transform_text(im["location"], mode), 48),
+                        "doc_kind": im["doc_kind"],
+                        "px": im["image_px"],
+                        "has_image_bytes": im["candidate_id"] in self.image_bytes_by_key,
+                    }
+                    for im in self.images
+                ]
+            else:
+                # For large bids (>60 images), group by chapter so manifest stays compact (~3K vs 24K chars)
+                # while specialists can still search_bid(scope="ocr") or read_image_ocr(image_id) on demand.
+                grouped: dict[str, dict[str, Any]] = {}
+                for im in self.images:
+                    ch = _clean_line(self._transform_text(im["chapter"], mode), 36) or "未分章"
+                    rec = grouped.get(ch)
+                    if rec is None:
+                        rec = {
+                            "chapter": ch,
+                            "count": 0,
+                            "first_id": im["candidate_id"],
+                            "last_id": im["candidate_id"],
+                            "kinds": [],
+                        }
+                        grouped[ch] = rec
+                    rec["count"] += 1
+                    rec["last_id"] = im["candidate_id"]
+                    dk = str(im.get("doc_kind") or "")
+                    if dk and dk not in rec["kinds"] and len(rec["kinds"]) < 4:
+                        rec["kinds"].append(dk)
+                img_fields["proof_images_by_chapter"] = list(grouped.values())[:50]
+                # Still expose up to 30 high-priority non-bulk images (credit / qualification) directly
+                core_imgs = [
+                    im for im in self.images
+                    if str(im.get("doc_kind") or "") in {"credit", "license", "qualification", "bank", "audit_report", "commitment"}
+                ][:30]
+                if core_imgs:
+                    img_fields["proof_images_index"] = [
+                        {
+                            "image_id": im["candidate_id"],
+                            "order": im["order_index"],
+                            "chapter": _clean_line(self._transform_text(im["chapter"], mode), 36),
+                            "doc_kind": im["doc_kind"],
+                            "has_image_bytes": im["candidate_id"] in self.image_bytes_by_key,
+                        }
+                        for im in core_imgs
+                    ]
         tender_toc = [
             {
                 "doc_id": h["doc_id"],
                 "page": h["page"],
-                "heading": self._transform_text(h["heading"], mode),
+                "heading": _clean_line(self._transform_text(h["heading"], mode), 48),
             }
             for h in self.tender_toc
         ]
-        return {
+        max_secs = 80
+        max_tbls = 80
+        out: dict[str, Any] = {
             "source_format": self.source_format,
-            "sections": sec_list[:100],
-            "tables": tbl_list[:100],
-            **({"proof_images_count": len(self.images), "proof_images_index": img_summary} if mode == "business" else {}),
+            "sections": sec_list[:max_secs],
+            "tables": tbl_list[:max_tbls],
+            **img_fields,
             "tender_documents": [
                 {
                     **m,
@@ -529,6 +576,11 @@ class AuditEvidenceCorpus:
             ],
             "tender_toc": tender_toc,
         }
+        if len(sec_list) > max_secs:
+            out["sections_omitted"] = len(sec_list) - max_secs
+        if len(tbl_list) > max_tbls:
+            out["tables_omitted"] = len(tbl_list) - max_tbls
+        return out
 
     def table_handoff_roadsigns(self, excluded_table_ids: set[int]) -> list[str]:
         """Generate explicit non-empty handoff notices so no specialist ever mistakes an excluded table for blank."""

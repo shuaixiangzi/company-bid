@@ -1111,8 +1111,161 @@ function cleanDisplayText(raw?: string | null): string {
   s = s.replace(/\btext_ops_before\s*\d+(?:\s*\/\s*(?:text_ops_)?after\s*\d+)?\b/gi, '图片下方存在底层文字');
   s = s.replace(/\bimg_0*(\d+)\b/gi, '第$1张附图');
   s = s.replace(/[（(]\s*段落\s*\d+(?:\s*[-~～]\s*\d+)?\s*[）)]/g, '');
+  s = s.replace(/\s*[·•]\s*段落\s*\d+(?:\s*[-~～]\s*\d+)?/g, '');
   s = s.replace(/。；/g, '；').replace(/；；/g, '；');
   return s.replace(/\s+/g, ' ').trim();
+}
+
+interface FindingLocationDisplay {
+  pageBadge: string;
+  pageEstimated: boolean;
+  pageTitle: string;
+  chapterLabel: string;
+  sectionLabel: string;
+  hasAny: boolean;
+}
+
+function findingLocationInfo(f: FinalBidAuditFinding): FindingLocationDisplay {
+  const rawLoc = cleanDisplayText(f.location);
+  let pageBadge = '';
+  let pageEstimated = Boolean(f.page_estimated);
+  if (typeof f.page_no === 'number' && f.page_no > 0) {
+    const end = typeof f.page_end === 'number' && f.page_end > f.page_no ? f.page_end : null;
+    if (end) {
+      pageBadge = pageEstimated ? `约第 ${f.page_no}～${end} 页` : `第 ${f.page_no}～${end} 页`;
+    } else {
+      pageBadge = pageEstimated ? `约第 ${f.page_no} 页` : `第 ${f.page_no} 页`;
+    }
+  } else if (rawLoc) {
+    const m = rawLoc.match(/(PDF\s*|约)?第\s*(\d{1,5})(?:\s*[～~-]\s*(\d{1,5}))?\s*页/);
+    if (m) {
+      pageEstimated = Boolean(m[1] && m[1].includes('约'));
+      const p1 = m[2];
+      const p2 = m[3];
+      if (p2 && Number(p2) > Number(p1)) {
+        pageBadge = pageEstimated ? `约第 ${p1}～${p2} 页` : `第 ${p1}～${p2} 页`;
+      } else {
+        pageBadge = pageEstimated ? `约第 ${p1} 页` : `第 ${p1} 页`;
+      }
+    }
+  }
+
+  const strippedLoc = rawLoc
+    .replace(/^(?:PDF\s*|约)?第\s*\d{1,5}(?:\s*[～~-]\s*\d{1,5})?\s*页\s*[·•/：:\s]*/g, '')
+    .trim();
+
+  let chapterLabel = cleanDisplayText(f.chapter_label);
+  let sectionLabel = cleanDisplayText(f.section_label);
+
+  if (!chapterLabel && strippedLoc) {
+    if (strippedLoc.includes(' › ')) {
+      const parts = strippedLoc.split(' › ').map((s) => s.trim()).filter(Boolean);
+      if (parts.length >= 2) {
+        chapterLabel = parts.slice(0, -1).join(' › ');
+        sectionLabel = sectionLabel || parts[parts.length - 1];
+      } else {
+        chapterLabel = strippedLoc;
+      }
+    } else {
+      chapterLabel = strippedLoc;
+    }
+  } else if (chapterLabel && !sectionLabel && strippedLoc) {
+    // Preserve extra locator specifics (e.g. "表9，序号22" or sub-section name) if not already covered
+    const normCh = chapterLabel.replace(/\s+/g, '');
+    const normLoc = strippedLoc.replace(/\s+/g, '');
+    if (normLoc && normLoc !== normCh && !normCh.includes(normLoc)) {
+      if (normLoc.startsWith(normCh)) {
+        sectionLabel = strippedLoc.slice(chapterLabel.length).replace(/^[\s·•›/：:]+/, '').trim();
+      } else {
+        sectionLabel = strippedLoc;
+      }
+    }
+  }
+
+  if (sectionLabel && sectionLabel === chapterLabel) {
+    sectionLabel = '';
+  }
+
+  const pageTitle = pageEstimated
+    ? '按 Word 上次保存时的渲染分页估算，实际页码请以 Word 打开为准'
+    : '对应 PDF 物理页码';
+
+  return {
+    pageBadge,
+    pageEstimated,
+    pageTitle,
+    chapterLabel,
+    sectionLabel,
+    hasAny: Boolean(pageBadge || chapterLabel || sectionLabel),
+  };
+}
+
+const copiedLocateKey = ref('');
+let copiedLocateTimer: ReturnType<typeof setTimeout> | null = null;
+
+function findingLocateExcerpt(f: FinalBidAuditFinding): string {
+  const sn = cleanDisplayText(f.snippet);
+  if (!sn) return '';
+  return sn.length > 110 ? sn.slice(0, 109) + '…' : sn;
+}
+
+function extractLocateKeyword(f: FinalBidAuditFinding): string {
+  const sn = cleanDisplayText(f.snippet);
+  if (!sn) return '';
+  const firstSeg = sn.split(/\s*[｜|]\s*/)[0] || sn;
+  let candidate = firstSeg
+    .replace(/^(?:表列|原件|简历表|表\d+|序号\d+行?|CP\d|品牌列填)\s*[:：]?\s*/i, '')
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+    .trim();
+  if (!candidate) candidate = firstSeg.trim();
+  // Prefer a clean contiguous phrase of ~12-26 chars for instant Word Ctrl+F hit
+  if (candidate.length > 26) {
+    const punctIdx = candidate.slice(10, 28).search(/[，,。；;：:]/);
+    if (punctIdx >= 0) {
+      candidate = candidate.slice(0, 10 + punctIdx).trim();
+    } else {
+      candidate = candidate.slice(0, 24).trim();
+    }
+  }
+  return candidate;
+}
+
+async function copyLocateKeyword(key: string, f: FinalBidAuditFinding) {
+  const kw = extractLocateKeyword(f);
+  if (!kw) return;
+  let ok = false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(kw);
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = kw;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch {
+      ok = false;
+    }
+  }
+  if (ok) {
+    copiedLocateKey.value = key;
+    if (copiedLocateTimer) clearTimeout(copiedLocateTimer);
+    copiedLocateTimer = setTimeout(() => {
+      if (copiedLocateKey.value === key) copiedLocateKey.value = '';
+    }, 2200);
+  } else {
+    toast.info('定位词', `请手动复制去 Word 中 Ctrl+F 查找：${kw}`);
+  }
 }
 
 function findingDetailBody(f: FinalBidAuditFinding): string {
@@ -1179,8 +1332,9 @@ function findingDisplayTag(f: FinalBidAuditFinding): string {
 }
 
 function hasFindingEvidence(f: FinalBidAuditFinding): boolean {
+  const sn = cleanDisplayText(f.snippet);
   return Boolean(
-    cleanDisplayText(f.snippet) ||
+    sn.length > 110 ||
       findingCitationsText(f) ||
       findingBasisLabel(f) ||
       f.tender_reference_unverified === true,
@@ -3574,11 +3728,40 @@ onBeforeUnmount(() => {
                 <div class="finding-item-head">
                   <span class="finding-index is-danger mono">{{ idx + 1 }}</span>
                   <h4 class="finding-title">{{ findingDisplayTitle(f) }}</h4>
-                  <span v-if="f.location" class="finding-loc mono" :title="cleanDisplayText(f.location)">
-                    {{ cleanDisplayText(f.location) }}
+                </div>
+                <div v-if="findingLocationInfo(f).hasAny" class="finding-loc-bar">
+                  <span
+                    v-if="findingLocationInfo(f).pageBadge"
+                    class="finding-page-pill mono"
+                    :class="{ 'is-estimated': findingLocationInfo(f).pageEstimated }"
+                    :title="findingLocationInfo(f).pageTitle"
+                  >
+                    {{ findingLocationInfo(f).pageBadge }}
+                  </span>
+                  <span v-if="findingLocationInfo(f).chapterLabel" class="finding-chapter-pill">
+                    <span class="finding-chapter-k">章节</span>
+                    <span class="finding-chapter-v">{{ findingLocationInfo(f).chapterLabel }}</span>
+                  </span>
+                  <span v-if="findingLocationInfo(f).sectionLabel" class="finding-section-crumb">
+                    › {{ findingLocationInfo(f).sectionLabel }}
                   </span>
                 </div>
                 <p class="finding-body">{{ findingDetailBody(f) }}</p>
+                <div v-if="findingLocateExcerpt(f)" class="finding-locate-strip">
+                  <span class="finding-locate-label">原文定位</span>
+                  <span class="finding-locate-text" :title="cleanDisplayText(f.snippet)">
+                    {{ findingLocateExcerpt(f) }}
+                  </span>
+                  <button
+                    type="button"
+                    class="finding-copy-btn"
+                    :class="{ 'is-copied': copiedLocateKey === `b-${idx}` }"
+                    :title="`复制定位词「${extractLocateKeyword(f)}」并在 Word 中 Ctrl+F 查找`"
+                    @click="copyLocateKeyword(`b-${idx}`, f)"
+                  >
+                    {{ copiedLocateKey === `b-${idx}` ? '✓ 已复制 · Ctrl+F' : '复制定位词' }}
+                  </button>
+                </div>
                 <div v-if="f.suggestion" class="finding-action">
                   <span>建议：</span>{{ cleanDisplayText(f.suggestion) }}
                 </div>
@@ -3628,11 +3811,40 @@ onBeforeUnmount(() => {
                 <div class="finding-item-head">
                   <span class="finding-index is-warning mono">{{ blockerFindings.length + idx + 1 }}</span>
                   <h4 class="finding-title">{{ findingDisplayTitle(f) }}</h4>
-                  <span v-if="f.location" class="finding-loc mono" :title="cleanDisplayText(f.location)">
-                    {{ cleanDisplayText(f.location) }}
+                </div>
+                <div v-if="findingLocationInfo(f).hasAny" class="finding-loc-bar">
+                  <span
+                    v-if="findingLocationInfo(f).pageBadge"
+                    class="finding-page-pill mono"
+                    :class="{ 'is-estimated': findingLocationInfo(f).pageEstimated }"
+                    :title="findingLocationInfo(f).pageTitle"
+                  >
+                    {{ findingLocationInfo(f).pageBadge }}
+                  </span>
+                  <span v-if="findingLocationInfo(f).chapterLabel" class="finding-chapter-pill">
+                    <span class="finding-chapter-k">章节</span>
+                    <span class="finding-chapter-v">{{ findingLocationInfo(f).chapterLabel }}</span>
+                  </span>
+                  <span v-if="findingLocationInfo(f).sectionLabel" class="finding-section-crumb">
+                    › {{ findingLocationInfo(f).sectionLabel }}
                   </span>
                 </div>
                 <p class="finding-body">{{ findingDetailBody(f) }}</p>
+                <div v-if="findingLocateExcerpt(f)" class="finding-locate-strip">
+                  <span class="finding-locate-label">原文定位</span>
+                  <span class="finding-locate-text" :title="cleanDisplayText(f.snippet)">
+                    {{ findingLocateExcerpt(f) }}
+                  </span>
+                  <button
+                    type="button"
+                    class="finding-copy-btn"
+                    :class="{ 'is-copied': copiedLocateKey === `w-${idx}` }"
+                    :title="`复制定位词「${extractLocateKeyword(f)}」并在 Word 中 Ctrl+F 查找`"
+                    @click="copyLocateKeyword(`w-${idx}`, f)"
+                  >
+                    {{ copiedLocateKey === `w-${idx}` ? '✓ 已复制 · Ctrl+F' : '复制定位词' }}
+                  </button>
+                </div>
                 <div v-if="f.suggestion" class="finding-action">
                   <span>建议：</span>{{ cleanDisplayText(f.suggestion) }}
                 </div>
@@ -3693,11 +3905,40 @@ onBeforeUnmount(() => {
                 <div class="finding-item-head">
                   <span class="finding-index is-info mono">{{ idx + 1 }}</span>
                   <h4 class="finding-title">{{ findingDisplayTitle(f) }}</h4>
-                  <span v-if="f.location" class="finding-loc mono" :title="cleanDisplayText(f.location)">
-                    {{ cleanDisplayText(f.location) }}
+                </div>
+                <div v-if="findingLocationInfo(f).hasAny" class="finding-loc-bar">
+                  <span
+                    v-if="findingLocationInfo(f).pageBadge"
+                    class="finding-page-pill mono"
+                    :class="{ 'is-estimated': findingLocationInfo(f).pageEstimated }"
+                    :title="findingLocationInfo(f).pageTitle"
+                  >
+                    {{ findingLocationInfo(f).pageBadge }}
+                  </span>
+                  <span v-if="findingLocationInfo(f).chapterLabel" class="finding-chapter-pill">
+                    <span class="finding-chapter-k">章节</span>
+                    <span class="finding-chapter-v">{{ findingLocationInfo(f).chapterLabel }}</span>
+                  </span>
+                  <span v-if="findingLocationInfo(f).sectionLabel" class="finding-section-crumb">
+                    › {{ findingLocationInfo(f).sectionLabel }}
                   </span>
                 </div>
                 <p class="finding-body">{{ findingDetailBody(f) }}</p>
+                <div v-if="findingLocateExcerpt(f)" class="finding-locate-strip">
+                  <span class="finding-locate-label">原文定位</span>
+                  <span class="finding-locate-text" :title="cleanDisplayText(f.snippet)">
+                    {{ findingLocateExcerpt(f) }}
+                  </span>
+                  <button
+                    type="button"
+                    class="finding-copy-btn"
+                    :class="{ 'is-copied': copiedLocateKey === `i-${idx}` }"
+                    :title="`复制定位词「${extractLocateKeyword(f)}」并在 Word 中 Ctrl+F 查找`"
+                    @click="copyLocateKeyword(`i-${idx}`, f)"
+                  >
+                    {{ copiedLocateKey === `i-${idx}` ? '✓ 已复制 · Ctrl+F' : '复制定位词' }}
+                  </button>
+                </div>
                 <div v-if="f.suggestion" class="finding-action">
                   <span>建议：</span>{{ cleanDisplayText(f.suggestion) }}
                 </div>
@@ -6090,14 +6331,120 @@ onBeforeUnmount(() => {
   line-height: 1.4;
 }
 
-.finding-loc {
-  margin-left: auto;
+.finding-loc-bar {
+  margin: 2px 0 2px 30px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.finding-page-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: rgba(180, 83, 9, 0.11);
+  color: #9a3412;
+  border: 1px solid rgba(180, 83, 9, 0.22);
+  white-space: nowrap;
+}
+
+.finding-page-pill.is-estimated {
+  background: rgba(180, 83, 9, 0.06);
+  border-style: dashed;
+  color: #9a4a1a;
+}
+
+.finding-chapter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
   font-size: 12px;
+  line-height: 1.4;
+  max-width: 100%;
+}
+
+.finding-chapter-k {
+  font-size: 10.5px;
+  font-weight: 700;
   color: var(--ink-muted);
-  max-width: 340px;
+  flex-shrink: 0;
+}
+
+.finding-chapter-v {
+  font-weight: 600;
+  color: var(--ink-primary);
+  word-break: break-word;
+}
+
+.finding-section-crumb {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.finding-locate-strip {
+  margin: 2px 0 2px 30px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(248, 245, 240, 0.92);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.finding-locate-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.finding-locate-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.finding-copy-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle, #ddd5c9);
+  background: #fff;
+  color: var(--ink-secondary);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.finding-copy-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.finding-copy-btn.is-copied {
+  border-color: #2f7d4d;
+  color: #2f7d4d;
+  background: rgba(47, 125, 77, 0.08);
 }
 
 .finding-body {

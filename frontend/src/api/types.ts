@@ -1435,6 +1435,11 @@ export interface FinalBidAuditFinding {
     | string;
   tender_citations?: Array<{ source_id: string; quote: string }>;
   tender_reference_unverified?: boolean;
+  chapter_label?: string;
+  section_label?: string;
+  page_no?: number | null;
+  page_end?: number | null;
+  page_estimated?: boolean;
 }
 
 export interface FinalBidAuditCheckItem {
