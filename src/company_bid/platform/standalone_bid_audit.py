@@ -362,7 +362,59 @@ def _merge_proof_checks_into_report(
                 if not rem_ph:
                     ph_chk["summary"] = "无未渲染标记、无模板占位词、无漏填日期槽"
 
+    # Apply Split-Track Arbiter verdicts to local deterministic findings (demoting unverified regex blockers!)
+    arb_actions = proof_audit.pop("_arbitration_actions", None)
+    if isinstance(arb_actions, dict):
+        lp_actions = arb_actions.get("local_pricing_actions") or {}
+        lb_actions = arb_actions.get("local_business_actions") or {}
+        if lp_actions or lb_actions:
+            updated_existing: list[dict[str, Any]] = []
+            for f in existing_findings:
+                cid = str(f.get("candidate_id") or "")
+                action_rec = lp_actions.get(cid) or lb_actions.get(cid)
+                if action_rec is None:
+                    updated_existing.append(f)
+                    continue
+                st_act = str(action_rec.get("status") or "")
+                if st_act in {"false_positive_dismissed", "passed_check_dropped", "merged_duplicate"}:
+                    continue
+                nf = dict(f)
+                if st_act == "downgraded_info":
+                    nf["severity"] = "info"
+                elif action_rec.get("final_severity") in {"blocker", "warning", "info"}:
+                    nf["severity"] = action_rec["final_severity"]
+                for k_field in ("title", "location", "detail", "suggestion"):
+                    val = str(action_rec.get(k_field) or "").strip()
+                    if val:
+                        nf[k_field] = val
+                nf["arbiter_verified"] = True
+                updated_existing.append(nf)
+            existing_findings = updated_existing
+
+    # Strip transient candidate_id tags from findings before persisting/displaying
+    for f in existing_findings:
+        f.pop("candidate_id", None)
+
     all_findings = existing_findings + proof_findings
+    # Recompute check counts & statuses cleanly from final arbitrated findings so check cards never drift!
+    for chk in checks:
+        cid_chk = chk.get("check_id")
+        if not cid_chk:
+            continue
+        c_f = [f for f in all_findings if f.get("check_id") == cid_chk]
+        cb = sum(1 for f in c_f if f.get("severity") == "blocker")
+        cw = sum(1 for f in c_f if f.get("severity") == "warning")
+        ci = sum(1 for f in c_f if f.get("severity") == "info")
+        chk["blocker_count"] = cb
+        chk["warning_count"] = cw
+        chk["info_count"] = ci
+        if cb > 0:
+            chk["status"] = "fail"
+        elif cw > 0:
+            chk["status"] = "warning"
+        elif chk.get("status") in {"fail", "warning", "pass"}:
+            chk["status"] = "pass"
+
     blocker = sum(1 for f in all_findings if f.get("severity") == "blocker")
     warning = sum(1 for f in all_findings if f.get("severity") == "warning")
     info = sum(1 for f in all_findings if f.get("severity") == "info")
@@ -373,6 +425,22 @@ def _merge_proof_checks_into_report(
     merged["checks"] = checks
     merged["findings"] = all_findings
     merged["unverified_items"] = unverified_items
+    if isinstance(arb_actions, dict):
+        merged["arbitration"] = {
+            "evidence_recheck": arb_actions.get("evidence_recheck") or {},
+            "business_arbiter": arb_actions.get("business_arbiter") or {},
+            "pricing_arbiter": arb_actions.get("pricing_arbiter") or {},
+            "local_pricing_overturned": [
+                {"id": k, "title": v.get("orig_title", ""), "rationale": v.get("rationale", "")}
+                for k, v in (arb_actions.get("local_pricing_actions") or {}).items()
+                if v.get("status") in {"false_positive_dismissed", "passed_check_dropped", "merged_duplicate"}
+            ],
+            "local_business_dismissed": [
+                {"id": k, "title": v.get("orig_title", "")}
+                for k, v in (arb_actions.get("local_business_actions") or {}).items()
+                if v.get("status") == "false_positive_dismissed"
+            ],
+        }
     merged["counts"] = {
         "blocker": blocker,
         "warning": warning,
@@ -1457,6 +1525,7 @@ def _execute_bid_audit_core(
                 percent=72,
             )
     ocr_pages = proof_audit.pop("_ocr_pages", [])
+    proof_image_bytes = proof_audit.pop("_proof_image_bytes", {})
     redactor = proof_audit.pop("_redactor", None)
     ocr_failed_items = proof_audit.pop("_ocr_failed_items", [])
     pdf_page_map = extract_pdf_section_page_map(
@@ -1485,9 +1554,39 @@ def _execute_bid_audit_core(
             ),
             percent=74,
         )
-    existing_pricing_findings = [
-        f for f in (base_report.get("findings") or []) if f.get("check_id") == "pricing_and_arithmetic"
-    ]
+    existing_pricing_findings: list[dict[str, Any]] = []
+    local_business_findings: list[dict[str, Any]] = []
+    lp_seq = 0
+    lb_seq = 0
+    for f in base_report.get("findings") or []:
+        if f.get("check_id") == "pricing_and_arithmetic":
+            lp_seq += 1
+            f["candidate_id"] = f"LP{lp_seq}"
+            existing_pricing_findings.append(f)
+        elif f.get("check_id") in {"wps_and_layout", "placeholders_and_refs", "dates_and_deadline"}:
+            lb_seq += 1
+            f["candidate_id"] = f"LB{lb_seq}"
+            local_business_findings.append(f)
+
+    enhance_kwargs: dict[str, Any] = {
+        "store": store,
+        "db": db,
+        "source_format": source_format,
+        "project_name": eff_project_name,
+        "company_name": eff_company_name,
+        "pricing_meta": base_report.get("pricing"),
+        "existing_pricing_findings": existing_pricing_findings,
+        "strict_pricing_redaction": strict_pricing_redaction,
+        "pdf_page_map": pdf_page_map,
+        "redactor": redactor,
+        "ocr_failed_items": ocr_failed_items,
+        "http_caller": llm_http_caller,
+        "on_module_event": (progress.update_llm_module if progress is not None else None),
+    }
+    if getattr(enhance_proof_audit_with_llm, "__module__", "").endswith("standalone_llm_auditor"):
+        enhance_kwargs["local_business_findings"] = local_business_findings
+        enhance_kwargs["proof_image_bytes"] = proof_image_bytes
+
     proof_audit = enhance_proof_audit_with_llm(
         proof_audit,
         ocr_pages,
@@ -1495,19 +1594,7 @@ def _execute_bid_audit_core(
         tender_criteria,
         ref_date_eff,
         announcement_dt,
-        store=store,
-        db=db,
-        source_format=source_format,
-        project_name=eff_project_name,
-        company_name=eff_company_name,
-        pricing_meta=base_report.get("pricing"),
-        existing_pricing_findings=existing_pricing_findings,
-        strict_pricing_redaction=strict_pricing_redaction,
-        pdf_page_map=pdf_page_map,
-        redactor=redactor,
-        ocr_failed_items=ocr_failed_items,
-        http_caller=llm_http_caller,
-        on_module_event=(progress.update_llm_module if progress is not None else None),
+        **enhance_kwargs,
     )
     if progress is not None:
         lm = proof_audit.get("llm_audit") or {}

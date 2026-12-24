@@ -56,6 +56,14 @@ from .. import provider
 from ..deepseek_pricing import DEEPSEEK_PRICING_SOURCE, deepseek_cost_cny
 from ..storage import LocalStore, json_bytes
 from .archive_assistant_provider import ArchiveAssistantError, admit, backend, credential, finish, model_cost
+from .audit_evidence_pipeline import (
+    AuditEvidenceCorpus,
+    AuditEvidenceRequest,
+    build_audit_evidence_corpus,
+    execute_evidence_requests,
+    run_business_arbiter,
+    run_pricing_arbiter,
+)
 from .audit_text_packer import (
     filter_truncated_omission_findings,
     head_tail_trim_explicit,
@@ -77,6 +85,7 @@ from .final_bid_ai_review import (
     _PRICING_CHAPTER_RE,
     _TENDER_COMMERCIAL_RE,
     _extract_targeted_tender_digest,
+    _is_non_pricing_form_table,
     _pack_final_bid_digest,
     _strip_json_fences,
     redact_bid_pricing_text,
@@ -88,8 +97,22 @@ from .quotas import standalone_slot
 
 logger = logging.getLogger(__name__)
 
-LLM_AUDITOR_SCHEMA_VERSION = "standalone_llm_auditor.v3"
+LLM_AUDITOR_SCHEMA_VERSION = "standalone_llm_auditor.v4"
 STANDALONE_LLM_MAX_AUTOMATIC_RETRIES = 2
+
+_EVIDENCE_REQUEST_RULE_BUSINESS = (
+    "\n【1 跳按需取证能力（evidence_requests，选填，最多 5 条）】\n"
+    "输入包含全书只读结构地图 `document_manifest`（各章节、每张表及非空行数、附图索引、招标文件清单与目录）。\n"
+    "- 凡本窗未展开但在 `document_manifest` 显示有非空行的表格，**严禁直接断言“未填报/空白”**，可发起 `read_bid_table(target=表号)` 调表核验；\n"
+    "- 凡扫描件单源 OCR 与标书文字存在名称/校名/专业/证号疑似冲突，可发起 `inspect_image_vision(target=image_id, neutral_fields=[中性字段名])` 申请独立视觉模型盲态复看原图（**`neutral_fields` 只写字段名，严禁透露标书或 OCR 读数**）；\n"
+    "- 凡需跨章核对工程量/错引章节/附件物理串贴/招标原文脚注（如信用截图是否由评审小组查询、业绩是否强制验收单），可发起 `read_bid_section`、`read_adjacent_images`、`search_tender` 或 `read_tender_pages`；\n"
+    "- 无须取证时返回空列表 `[]`。"
+)
+_EVIDENCE_REQUEST_RULE_PRICING = (
+    "\n【1 跳匿名取证能力（evidence_requests，选填，最多 4 条）】\n"
+    "输入包含匿名报价结构地图 `document_manifest`。如发现单价/合价悬殊、综合单价分析表未完整展开或需核对招标盖章清单明细页，"
+    "可发起 `read_bid_table(target=表号)`、`search_tender(query=关键词)` 或 `read_tender_pages(doc_id=..., start_page=..., end_page=...)` 调阅匿名明细；无须取证返回 `[]`。"
+)
 
 
 class ScopedAuditLLMError(RuntimeError):
@@ -242,6 +265,7 @@ def _call_scoped_deepseek(
     max_output_tokens: int = 4096,
     timeout_seconds: int = 120,
     max_retries: int = STANDALONE_LLM_MAX_AUTOMATIC_RETRIES,
+    thinking_mode: Literal["enabled", "disabled"] = "enabled",
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Run one bounded DeepSeek direct JSON call with up to 2 automatic retries, ledger accounting, and exact RMB cost."""
@@ -267,8 +291,8 @@ def _call_scoped_deepseek(
             timeout_seconds=bounded_timeout,
             max_input_chars=210_000,
             max_output_tokens=max_output_tokens,
-            thinking_mode="enabled",
-            reasoning_effort="low",
+            thinking_mode=thinking_mode,
+            reasoning_effort="low" if thinking_mode == "enabled" else None,
         )
     except provider.ProviderFailure as exc:
         logger.warning("Standalone LLM auditor (%s) config invalid: %s", operation, exc)
@@ -1003,6 +1027,7 @@ class QualAndCreditLLMOutput(BaseModel):
     credit_screenshots: list[LLMCreditShotItem] = Field(default_factory=list, max_length=25)
     missing_required_qualifications: list[LLMMissingQual] = Field(default_factory=list, max_length=15)
     extra_risks: list[LLMExtraQualRisk] = Field(default_factory=list, max_length=15)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
 
 
 def _strip_pricing_pages_defensively(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1289,6 +1314,7 @@ def audit_qual_and_credit_llm(
     view: Any = None,
     bidder_company_name: str = "",
     declared_key_roles: dict[str, list[str]] | None = None,
+    document_manifest: dict[str, Any] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -1349,20 +1375,23 @@ def audit_qual_and_credit_llm(
         "必须同时核查 `ocr_pages`（扫描件）和 `native_declaration_excerpts`（原生文字章节），"
         "已在原生正文中完整出现的声明函（如《中小企业声明函》）不得误报‘未见’。\n"
         "注意：无需自行判断证照是否过期或截图是否陈旧，系统将用确定性日期程序精确比对。"
-    ) + _HUMAN_READABLE_OUTPUT_RULE
+    ) + _EVIDENCE_REQUEST_RULE_BUSINESS + _HUMAN_READABLE_OUTPUT_RULE
+    qual_payload: dict[str, Any] = {
+        "bidder_company_name": bidder_company_name or "",
+        "declared_key_roles": resolved_roles,
+        "reference_bid_deadline": ref_date.isoformat(),
+        "tender_qualification_requirements": tender_criteria.get("qualification_requirements") or {},
+        "tender_credit_requirements": tender_criteria.get("credit_requirements") or {},
+        "ocr_pages": packed_pages,
+        "native_declaration_excerpts": native_excerpts,
+    }
+    if document_manifest:
+        qual_payload["document_manifest"] = document_manifest
     parsed, meta = _call_scoped_deepseek(
         store=store,
         db=db,
         operation="qual_and_credit",
-        payload={
-            "bidder_company_name": bidder_company_name or "",
-            "declared_key_roles": resolved_roles,
-            "reference_bid_deadline": ref_date.isoformat(),
-            "tender_qualification_requirements": tender_criteria.get("qualification_requirements") or {},
-            "tender_credit_requirements": tender_criteria.get("credit_requirements") or {},
-            "ocr_pages": packed_pages,
-            "native_declaration_excerpts": native_excerpts,
-        },
+        payload=qual_payload,
         instructions=instructions,
         schema=QualAndCreditLLMOutput,
         max_output_tokens=32000,
@@ -1545,6 +1574,8 @@ def audit_qual_and_credit_llm(
         })
 
     meta["pages_sent"] = len(packed_pages)
+    if parsed.evidence_requests:
+        meta["evidence_requests"] = [r.model_dump() for r in parsed.evidence_requests]
     if qual_trunc_notices:
         meta["truncation_notices"] = qual_trunc_notices
     qual_items = [_humanize_finding(x) for x in qual_items]
@@ -1614,6 +1645,7 @@ class PersonnelLLMOutput(BaseModel):
 
     personnel: list[LLMPersonAuditItem] = Field(default_factory=list, max_length=35)
     global_anomalies: list[LLMPersonAnomaly] = Field(default_factory=list, max_length=10)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
 
 
 def _extract_personnel_tables_text(
@@ -1760,6 +1792,7 @@ def audit_personnel_llm(
     bidder_company_name: str = "",
     failed_ocr_locations: list[str] | None = None,
     unread_sources: dict[str, str] | None = None,
+    document_manifest: dict[str, Any] | None = None,
     redactor: SensitivePseudonymizer | None = None,
     store: LocalStore,
     db: Any = None,
@@ -1879,20 +1912,23 @@ def audit_personnel_llm(
         "   - **严格去重与严禁跨人自相矛盾**：单个人员已在 `person.anomalies` 中指出的问题，**绝不要在 `global_anomalies` 中再汇总重复一遍**！"
         "描述某人缺某证扫描件时，只客观陈述该人本人的表格与扫描页事实，**不要顺带断言“同批其他人均有附件”**，防止与另一人的缺件结论自相矛盾！\n"
         "4. 未见明确问题的人员不要强行凑异常；严禁编造页码或姓名。"
-    ) + _HUMAN_READABLE_OUTPUT_RULE
+    ) + _EVIDENCE_REQUEST_RULE_BUSINESS + _HUMAN_READABLE_OUTPUT_RULE
+    pers_payload: dict[str, Any] = {
+        "bidder_company_name": bidder_company_name or "",
+        "reference_bid_deadline": ref_date.isoformat(),
+        "tender_personnel_requirements": pers_req,
+        "claimed_personnel_tables": pers_tables,
+        "personnel_ocr_pages": packed_pages,
+        "failed_ocr_locations": failed_ocr_locations or [],
+        "unread_sources": unread_sources,
+    }
+    if document_manifest:
+        pers_payload["document_manifest"] = document_manifest
     parsed, meta = _call_scoped_deepseek(
         store=store,
         db=db,
         operation="personnel",
-        payload={
-            "bidder_company_name": bidder_company_name or "",
-            "reference_bid_deadline": ref_date.isoformat(),
-            "tender_personnel_requirements": pers_req,
-            "claimed_personnel_tables": pers_tables,
-            "personnel_ocr_pages": packed_pages,
-            "failed_ocr_locations": failed_ocr_locations or [],
-            "unread_sources": unread_sources,
-        },
+        payload=pers_payload,
         instructions=instructions,
         schema=PersonnelLLMOutput,
         max_output_tokens=32000,
@@ -2172,6 +2208,8 @@ def audit_personnel_llm(
         })
 
     meta["pages_sent"] = len(packed_pages)
+    if parsed.evidence_requests:
+        meta["evidence_requests"] = [r.model_dump() for r in parsed.evidence_requests]
     if pers_trunc_notices:
         meta["truncation_notices"] = pers_trunc_notices
     findings = _sanitize_personnel_cross_contradictions(findings)
@@ -2253,6 +2291,7 @@ class PerformanceLLMOutput(BaseModel):
 
     items: list[LLMPerformanceItem] = Field(default_factory=list, max_length=40)
     count_assessment_note: str = ""
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
 
 
 def _extract_performance_tables_text(view: Any, max_chars: int = 36_000) -> list[dict[str, Any]]:
@@ -2381,6 +2420,7 @@ def audit_performance_llm(
     tender_criteria: dict[str, Any],
     ref_date: date,
     *,
+    document_manifest: dict[str, Any] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -2469,18 +2509,22 @@ def audit_performance_llm(
         "只有并列必需而缺具体工作证据才填 required_part_unclear，仅相邻业务填 related_only，其他未能判明填 unspecified。"
         "允许的替代证明已提供，不报另一种缺失。禁止替评委判定资格或打分。\n"
         "4. **合规边界**：你只做事实提取与初审建议，不要擅自判定“绝对合格/废标”，硬性年份与金额门槛将由程序确定性核算。"
-    ) + _HUMAN_READABLE_OUTPUT_RULE
+        "\n5. **物理装订错位排查**：若某张验收单/发票/合同页的物理位置（location/chapter）挂在另一项业绩下，请记录并可发起 `read_adjacent_images` 核查邻接附件。"
+    ) + _EVIDENCE_REQUEST_RULE_BUSINESS + _HUMAN_READABLE_OUTPUT_RULE
+    perf_payload: dict[str, Any] = {
+        "project_name": tender_criteria.get("project_name") or "",
+        "reference_bid_deadline": ref_date.isoformat(),
+        "tender_performance_requirements": tender_criteria.get("performance_requirements") or {},
+        "claimed_performance_tables": perf_tables,
+        "performance_ocr_pages": packed_pages,
+    }
+    if document_manifest:
+        perf_payload["document_manifest"] = document_manifest
     parsed, meta = _call_scoped_deepseek(
         store=store,
         db=db,
         operation="performance",
-        payload={
-            "project_name": tender_criteria.get("project_name") or "",
-            "reference_bid_deadline": ref_date.isoformat(),
-            "tender_performance_requirements": tender_criteria.get("performance_requirements") or {},
-            "claimed_performance_tables": perf_tables,
-            "performance_ocr_pages": packed_pages,
-        },
+        payload=perf_payload,
         instructions=instructions,
         schema=PerformanceLLMOutput,
         max_output_tokens=32000,
@@ -2695,6 +2739,8 @@ def audit_performance_llm(
         "likely_unqualified": sum(1 for x in performance_items if x["verdict"] == "likely_unqualified"),
     }
     meta["pages_sent"] = len(packed_pages)
+    if parsed.evidence_requests:
+        meta["evidence_requests"] = [r.model_dump() for r in parsed.evidence_requests]
     if perf_trunc_notices:
         meta["truncation_notices"] = perf_trunc_notices
     performance_items = [_humanize_finding(x) for x in performance_items]
@@ -2740,6 +2786,7 @@ class BodySemanticsLLMOutput(BaseModel):
 
     findings: list[BodySemanticFinding] = Field(default_factory=list, max_length=20)
     checked_summary: str = Field(default="", max_length=280)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
 
 
 _BODY_DIM_PREFIX = {
@@ -3049,7 +3096,9 @@ _BODY_TECHNICAL_CHAPTER_RE = re.compile(
     r"项目管理机构|人员岗位职责|岗位职责|人员配置|典型问题手册|报告编制|技术响应|技术服务内容|工艺|工法|验收方案"
 )
 _CROSS_DOMAIN_COMMITMENT_RE = re.compile(r"质量承诺|质保承诺|质保期|服务期承诺|售后承诺|工期承诺|保修承诺")
-_PERSONNEL_ROSTER_TABLE_RE = re.compile(r"拟投入.*人员|主要人员汇总|项目管理机构.*汇总|人员汇总表|拟委任.*人员")
+_PERSONNEL_ROSTER_TABLE_RE = re.compile(
+    r"拟投入.*人员|主要人员汇总|项目管理机构(?:组成|配置|配备|汇总|人员)?|人员汇总表|人员配置表|人员配备表|拟委任.*人员"
+)
 _PERFORMANCE_ROSTER_TABLE_RE = re.compile(r"业绩汇总|类似.*业绩|同类.*业绩|业绩情况表|业绩材料|合同汇总")
 
 
@@ -3063,20 +3112,29 @@ def _classify_specialist_table_indices(view: Any) -> dict[str, set[int]]:
         if not rows:
             continue
         ch = _norm(str(getattr(tbl, "chapter", "") or ""))
+        prec = _norm(str(getattr(tbl, "preceding_text", "") or ""))
         head = " ".join(" ".join(_norm(str(c or "")) for c in r[:12]) for r in rows[:3])
         if _table_is_pricing_target(tbl):
             out["pricing"].add(tbl.index)
             continue
         if (
             len(rows) >= 4
-            and (_PERSONNEL_ROSTER_TABLE_RE.search(ch) or _PERSONNEL_ROSTER_TABLE_RE.search(head))
+            and (
+                _PERSONNEL_ROSTER_TABLE_RE.search(ch)
+                or _PERSONNEL_ROSTER_TABLE_RE.search(prec)
+                or _PERSONNEL_ROSTER_TABLE_RE.search(head)
+            )
             and any(k in head for k in ("姓名", "职务", "职称", "证书", "资格"))
         ):
             out["personnel"].add(tbl.index)
             continue
         if (
             len(rows) >= 3
-            and (_PERFORMANCE_ROSTER_TABLE_RE.search(ch) or _PERFORMANCE_ROSTER_TABLE_RE.search(head))
+            and (
+                _PERFORMANCE_ROSTER_TABLE_RE.search(ch)
+                or _PERFORMANCE_ROSTER_TABLE_RE.search(prec)
+                or _PERFORMANCE_ROSTER_TABLE_RE.search(head)
+            )
             and any(k in head for k in ("发包人", "甲方", "委托", "业主", "合同额", "合同金额", "金额"))
         ):
             out["performance"].add(tbl.index)
@@ -3492,6 +3550,7 @@ def _run_body_single_window(
     exclude_pricing_tables: bool,
     cross_module_facts: dict[str, Any],
     cross_domain_commitments: list[dict[str, str]] | None,
+    document_manifest: dict[str, Any] | None = None,
     store: LocalStore,
     db: Any,
     http_caller: Callable[[str, dict, str, int], bytes] | None,
@@ -3536,6 +3595,8 @@ def _run_body_single_window(
         base_payload["cross_module_fact_digest"] = cross_module_facts
     if cross_domain_commitments:
         base_payload["cross_domain_commitments"] = cross_domain_commitments
+    if document_manifest:
+        base_payload["document_manifest"] = document_manifest
 
     payload = _redact_body_fields(base_payload, redactor)
     payload["tender_reference"] = _redact_body_fields({
@@ -3575,7 +3636,8 @@ def _run_body_single_window(
         "- **合并同类重复发现**：围绕同一主题的多处过高承诺（如多处重复出现的“终身负责”“终身技术支持”与12个月质保期冲突）请合并为 1 条结构清晰的发现列出全部出处，不要拆成多条重复预警。\n"
         "- 每条问题必须提供准确页码/章节 `location` 和原文 `snippet`，无确凿问题请直接返回空列表 `[]`。\n"
         "- 严禁输出“可放心交标”“体检全部通过”“可直接递交”“无任何风险”等打包票、替人拍板或绝对化结论表述；即使未检出异常，也只客观说明已检查范围与未覆盖边界，并提示经办人对照招标原件人工核对。"
-    ) + _HUMAN_READABLE_OUTPUT_RULE
+        "\n- **表移交路标豁免**：`final_bid_body.table_handoffs` 列出的表均非空白且已交由独立专窗核验，**严禁将其误报为“未填报/空白”**。"
+    ) + _EVIDENCE_REQUEST_RULE_BUSINESS + _HUMAN_READABLE_OUTPUT_RULE
 
     if window_role == "commercial":
         instructions = (
@@ -3651,6 +3713,8 @@ def _run_body_single_window(
     meta["physical_sections_sent"] = len((pdf_page_map or {}).get("sections") or [])
     meta["checked_summary"] = "" if adjusted else humanize_user_finding_text(parsed.checked_summary.strip())
     meta["finding_count"] = len(findings)
+    if parsed.evidence_requests:
+        meta["evidence_requests"] = [r.model_dump() for r in parsed.evidence_requests]
     if all_trunc_notices:
         meta["truncation_notices"] = all_trunc_notices
     return findings, meta
@@ -3668,6 +3732,7 @@ def audit_body_semantics_llm(
     pdf_page_map: dict[str, Any] | None = None,
     company_proof_pages: list[dict[str, Any]] | None = None,
     technical_spec_pages: list[dict[str, Any]] | None = None,
+    document_manifest: dict[str, Any] | None = None,
     redactor: SensitivePseudonymizer | None = None,
     store: LocalStore,
     db: Any = None,
@@ -3745,6 +3810,7 @@ def audit_body_semantics_llm(
             exclude_pricing_tables=exclude_pricing_tables,
             cross_module_facts=cross_module_facts,
             cross_domain_commitments=None,
+            document_manifest=document_manifest,
             store=store,
             db=db,
             http_caller=http_caller,
@@ -3798,6 +3864,7 @@ def audit_body_semantics_llm(
                 exclude_pricing_tables=exclude_pricing_tables,
                 cross_module_facts=cross_module_facts,
                 cross_domain_commitments=cross_commitments,
+                document_manifest=document_manifest,
                 store=store,
                 db=db,
                 http_caller=http_caller,
@@ -3832,6 +3899,7 @@ def audit_body_semantics_llm(
                     exclude_pricing_tables=True,
                     cross_module_facts=cross_module_facts,
                     cross_domain_commitments=None,
+                    document_manifest=document_manifest,
                     store=store,
                     db=db,
                     http_caller=http_caller,
@@ -3843,6 +3911,7 @@ def audit_body_semantics_llm(
             chunk_findings: list[dict[str, Any]] = []
             chunk_cost = 0.0
             chunk_notices: list[str] = []
+            chunk_reqs: list[dict[str, Any]] = []
             chunk_sources = 0
             chunk_main_trunc = False
             with ThreadPoolExecutor(max_workers=len(tech_chunks)) as cpool:
@@ -3867,6 +3936,7 @@ def audit_body_semantics_llm(
                         exclude_pricing_tables=True,
                         cross_module_facts=cross_module_facts,
                         cross_domain_commitments=None,
+                        document_manifest=document_manifest,
                         store=store,
                         db=db,
                         http_caller=http_caller,
@@ -3880,6 +3950,7 @@ def audit_body_semantics_llm(
                     chunk_sources = max(chunk_sources, int(cm.get("main_sources_sent") or 0))
                     chunk_main_trunc = chunk_main_trunc or bool(cm.get("main_sources_truncated"))
                     chunk_notices.extend(cm.get("truncation_notices") or [])
+                    chunk_reqs.extend(cm.get("evidence_requests") or [])
             chunk_findings = _dedupe_body_window_findings(chunk_findings)
             t_meta: dict[str, Any] = {
                 "status": "completed",
@@ -3892,6 +3963,8 @@ def audit_body_semantics_llm(
                 "finding_count": len(chunk_findings),
                 "checked_summary": "",
             }
+            if chunk_reqs:
+                t_meta["evidence_requests"] = chunk_reqs[:6]
             if chunk_notices:
                 t_meta["truncation_notices"] = list(dict.fromkeys(chunk_notices))
             _emit_sub("body_technical", "done", f"技术方案检出 {len(chunk_findings)} 项提醒")
@@ -3970,6 +4043,9 @@ def audit_body_semantics_llm(
     }
     if combined_notices:
         combined_meta["truncation_notices"] = combined_notices
+    combined_reqs = list(comm_meta.get("evidence_requests") or []) + list(tech_meta.get("evidence_requests") or [])
+    if combined_reqs:
+        combined_meta["evidence_requests"] = combined_reqs[:10]
     return combined_findings, combined_meta
 
 
@@ -4002,6 +4078,7 @@ class PricingAuditLLMOutput(BaseModel):
 
     findings: list[PricingAuditFinding] = Field(default_factory=list, max_length=16)
     checked_summary: str = Field(default="", max_length=280)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=4)
 
 
 _PRICING_DIM_PREFIX = {
@@ -4326,6 +4403,8 @@ def _table_is_pricing_target(tbl: Any) -> bool:
     ch = _norm(str(getattr(tbl, "chapter", "") or ""))
     prec = _norm(str(getattr(tbl, "preceding_text", "") or ""))
     head = " ".join(" ".join(_norm(str(c or "")) for c in r[:12]) for r in rows[:3])
+    if _is_non_pricing_form_table(ch, rows, prec):
+        return False
     if _PRICING_TABLE_EXCLUDE_RE.search(ch):
         return False
     if _PRICING_CHAPTER_RE.search(ch) or _PRICING_CHAPTER_RE.search(prec):
@@ -4622,6 +4701,7 @@ def audit_pricing_anonymous_llm(
     declared_key_roles: dict[str, list[str]] | None = None,
     pricing_meta: dict[str, Any] | None = None,
     existing_pricing_findings: list[dict[str, Any]] | None = None,
+    document_manifest: dict[str, Any] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -4671,7 +4751,7 @@ def audit_pricing_anonymous_llm(
     )
     price_terms_anon = _anonymize_pricing_value(tender_criteria.get("price_terms") or {}, identity_terms)
 
-    payload = {
+    payload: dict[str, Any] = {
         "anonymized_pricing_tables": pricing_tables,
         "anonymized_pricing_paragraphs": pricing_paras,
         "bid_pricing_truncated": bid_truncated,
@@ -4680,6 +4760,8 @@ def audit_pricing_anonymous_llm(
         "tender_pricing_truncated": tender_truncated,
         "local_deterministic_summary": local_summary,
     }
+    if document_manifest:
+        payload["document_manifest"] = _anonymize_pricing_value(document_manifest, identity_terms)
     # Mandatory hard identity-leak gate: NEVER let company/person/code/PII leave in this window!
     verify_no_identity_leaked_in_pricing_payload(payload, identity_terms)
 
@@ -4708,7 +4790,7 @@ def audit_pricing_anonymous_llm(
         "- `tender_pricing_truncated` 为 true 时不得凭缺页断言招标未作要求。\n"
         "- **思考精简**：内部思考务必极简直接，禁止逐行重算或复述所有正常清单行，只聚焦实质偏差与缺项输出 JSON。\n"
         "- 仅输出客观审校意见与修改建议，严禁替评委宣布废标或打包票通过。"
-    ) + _HUMAN_READABLE_OUTPUT_RULE
+    ) + _EVIDENCE_REQUEST_RULE_PRICING + _HUMAN_READABLE_OUTPUT_RULE
 
     parsed, meta = _call_scoped_deepseek(
         store=store,
@@ -4787,6 +4869,8 @@ def audit_pricing_anonymous_llm(
     if pricing_notices:
         meta["truncation_notices"] = pricing_notices
     meta["finding_count"] = len(findings)
+    if parsed.evidence_requests:
+        meta["evidence_requests"] = [r.model_dump() for r in parsed.evidence_requests]
     meta["checked_summary"] = humanize_user_finding_text(
         _restore_pricing_placeholders_for_display(parsed.checked_summary.strip())
     )
@@ -4856,16 +4940,23 @@ def enhance_proof_audit_with_llm(
     company_name: str = "",
     pricing_meta: dict[str, Any] | None = None,
     existing_pricing_findings: list[dict[str, Any]] | None = None,
+    local_business_findings: list[dict[str, Any]] | None = None,
+    proof_image_bytes: dict[str, bytes] | None = None,
     strict_pricing_redaction: bool = False,
     pdf_page_map: dict[str, Any] | None = None,
     redactor: SensitivePseudonymizer | None = None,
     ocr_failed_items: list[dict[str, str]] | None = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
+    vision_caller: Callable[[str, bytes, list[str], str], dict[str, Any]] | None = None,
+    enable_evidence_arbitration: bool = True,
     on_module_event: Callable[[str, str, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run Modules 2, 3, 4, 5, and (unless strict mode) anonymous Module 6 in parallel via DeepSeek.
-
-    Any module that fails gracefully preserves the deterministic fallback result for that module.
+    """Run the 4-stage standalone audit architecture:
+      Stage 1: Unified single-pass DocumentManifest & dual-track Evidence Corpus (DOCX + PDF)
+      Stage 2: 5 parallel scoped specialist modules (with optional 1-hop evidence_requests)
+      Stage 3: Bounded 1-hop evidence execution + programmatic auto-guards + blind heterogeneous vision
+      Stage 4: Split-track fast Arbiters (Business Arbiter + Anonymous Pricing Arbiter)
+    Gracefully degrades per module and per stage if offline or if any downstream stage fails.
     """
     t0 = perf_counter()
     merged = dict(base_proof_audit)
@@ -4923,21 +5014,60 @@ def enhance_proof_audit_with_llm(
                 pass
 
     declared_key_roles = _extract_declared_key_roles(view)
+    specialist_tables = _classify_specialist_table_indices(view)
+    pricing_identity_terms = _collect_pricing_identity_terms(
+        view,
+        tender_criteria,
+        company_name=company_name,
+        project_name=project_name,
+        declared_roles=declared_key_roles,
+    )
+    primary_ocr_engine = str((base_proof_audit.get("ocr") or {}).get("engine") or "")
+
+    # Stage 1: Single-pass unified DocumentManifest + dual-track Evidence Corpus
+    corpus: AuditEvidenceCorpus | None = None
+    business_manifest: dict[str, Any] | None = None
+    pricing_manifest: dict[str, Any] | None = None
+    if view is not None or ocr_pages:
+        try:
+            corpus = build_audit_evidence_corpus(
+                view=view,
+                source_format=source_format,
+                ocr_pages=ocr_pages,
+                proof_image_bytes=proof_image_bytes,
+                tender_criteria=tender_criteria,
+                store=store,
+                specialist_tables=specialist_tables,
+                primary_ocr_engine=primary_ocr_engine,
+                bidder_company_name=company_name,
+                identity_terms=pricing_identity_terms,
+                anonymizer=lambda s: _anonymize_pricing_text(s, pricing_identity_terms),
+            )
+            business_manifest = corpus.manifest_for("business")
+            pricing_manifest = corpus.manifest_for("pricing")
+        except Exception as exc:
+            logger.warning("Building AuditEvidenceCorpus failed (continuing without manifest): %s", type(exc).__name__)
+            corpus = None
 
     def _run_qual():
         _emit("qual_and_credit", "running", "正在核验企业证照与信用截图")
         try:
+            q_kwargs: dict[str, Any] = {
+                "view": view,
+                "bidder_company_name": company_name,
+                "declared_key_roles": declared_key_roles,
+                "store": store,
+                "db": db,
+                "http_caller": http_caller,
+            }
+            if business_manifest and audit_qual_and_credit_llm.__module__ == __name__:
+                q_kwargs["document_manifest"] = business_manifest
             res = audit_qual_and_credit_llm(
                 proof_pages,
                 tender_criteria,
                 ref_date,
                 announcement_date,
-                view=view,
-                bidder_company_name=company_name,
-                declared_key_roles=declared_key_roles,
-                store=store,
-                db=db,
-                http_caller=http_caller,
+                **q_kwargs,
             )
             st = "done" if res[3].get("status") == "completed" else "skipped"
             _emit("qual_and_credit", st, f"已核 {len(res[0])} 证照 · {len(res[1])} 信用图")
@@ -4949,18 +5079,23 @@ def enhance_proof_audit_with_llm(
     def _run_pers():
         _emit("personnel", "running", "正在核验人员证书、社保与劳动合同")
         try:
+            p_kwargs: dict[str, Any] = {
+                "bidder_company_name": company_name,
+                "failed_ocr_locations": list(unread_sources.values()),
+                "unread_sources": unread_sources,
+                "redactor": redactor,
+                "store": store,
+                "db": db,
+                "http_caller": http_caller,
+            }
+            if business_manifest and audit_personnel_llm.__module__ == __name__:
+                p_kwargs["document_manifest"] = business_manifest
             res = audit_personnel_llm(
                 view,
                 proof_pages,
                 tender_criteria,
                 ref_date,
-                bidder_company_name=company_name,
-                failed_ocr_locations=list(unread_sources.values()),
-                unread_sources=unread_sources,
-                redactor=redactor,
-                store=store,
-                db=db,
-                http_caller=http_caller,
+                **p_kwargs,
             )
             st = "done" if res[2].get("status") == "completed" else "skipped"
             _emit("personnel", st, f"已核 {len(res[0])} 名人员")
@@ -4972,14 +5107,19 @@ def enhance_proof_audit_with_llm(
     def _run_perf():
         _emit("performance", "running", "正在归组业绩合同并评估合适性")
         try:
+            pf_kwargs: dict[str, Any] = {
+                "store": store,
+                "db": db,
+                "http_caller": http_caller,
+            }
+            if business_manifest and audit_performance_llm.__module__ == __name__:
+                pf_kwargs["document_manifest"] = business_manifest
             res = audit_performance_llm(
                 view,
                 proof_pages,
                 tender_criteria,
                 ref_date,
-                store=store,
-                db=db,
-                http_caller=http_caller,
+                **pf_kwargs,
             )
             st = "done" if res[3].get("status") == "completed" else "skipped"
             _emit("performance", st, f"已归组 {res[1].get('total', 0)} 项业绩")
@@ -5004,11 +5144,13 @@ def enhance_proof_audit_with_llm(
                 "db": db,
                 "http_caller": http_caller,
             }
-            # Pass sub-module progress callback & pricing flag only when using the real implementation
+            # Pass sub-module progress callback, pricing flag & manifest only when using real implementation
             # (keeps monkeypatched unit-test fakes with legacy signatures working cleanly).
             if audit_body_semantics_llm.__module__ == __name__:
                 body_kwargs["on_sub_module_event"] = _emit
                 body_kwargs["strict_pricing_redaction"] = strict_pricing_redaction
+                if business_manifest:
+                    body_kwargs["document_manifest"] = business_manifest
             res = audit_body_semantics_llm(
                 view,
                 source_format,
@@ -5035,18 +5177,23 @@ def enhance_proof_audit_with_llm(
             }
         _emit("pricing_audit", "running", "正在独立匿名窗口核验完整报价与工程量清单")
         try:
+            pr_kwargs: dict[str, Any] = {
+                "project_name": project_name,
+                "company_name": company_name,
+                "declared_key_roles": declared_key_roles,
+                "pricing_meta": pricing_meta,
+                "existing_pricing_findings": existing_pricing_findings,
+                "store": store,
+                "db": db,
+                "http_caller": http_caller,
+            }
+            if pricing_manifest and audit_pricing_anonymous_llm.__module__ == __name__:
+                pr_kwargs["document_manifest"] = pricing_manifest
             res = audit_pricing_anonymous_llm(
                 view,
                 source_format,
                 tender_criteria,
-                project_name=project_name,
-                company_name=company_name,
-                declared_key_roles=declared_key_roles,
-                pricing_meta=pricing_meta,
-                existing_pricing_findings=existing_pricing_findings,
-                store=store,
-                db=db,
-                http_caller=http_caller,
+                **pr_kwargs,
             )
             st = "done" if res[1].get("status") == "completed" else "skipped"
             _emit("pricing_audit", st, f"检出 {len(res[0])} 项报价与清单提醒" if st == "done" else "无独立报价表")
@@ -5155,18 +5302,265 @@ def enhance_proof_audit_with_llm(
                 "已保留本地确定性报价规则核验结果；请人工复核分项报价清单、税额及跨表口径。",
             ))
 
-    new_findings = _converge_perf_missing_qual_findings(
-        new_findings, (merged.get("performance") or {}).get("items")
+    # ------------------------------------------------------------------
+    # Stage 3 & Stage 4: Bounded 1-Hop Evidence Execution + Split-Track Fast Arbiters
+    # ------------------------------------------------------------------
+    evidence_recheck_meta: dict[str, Any] = {"status": "skipped", "vision_cost_cny": 0.0}
+    business_arbiter_meta: dict[str, Any] = {"status": "skipped", "cost_cny": 0.0}
+    pricing_arbiter_meta: dict[str, Any] = {"status": "skipped", "cost_cny": 0.0}
+    local_pricing_actions: dict[str, dict[str, Any]] = {}
+    local_business_actions: dict[str, dict[str, Any]] = {}
+
+    def _parse_reqs(raw_list: Any) -> list[AuditEvidenceRequest]:
+        parsed_reqs: list[AuditEvidenceRequest] = []
+        for item in raw_list or ():
+            if isinstance(item, AuditEvidenceRequest):
+                parsed_reqs.append(item)
+            elif isinstance(item, dict):
+                try:
+                    parsed_reqs.append(AuditEvidenceRequest.model_validate(item))
+                except Exception:
+                    continue
+        return parsed_reqs
+
+    business_mods_ok = any(
+        (module_meta.get(k) or {}).get("status") in {"completed", "partial"}
+        for k in ("qual_and_credit", "personnel", "performance", "body_semantics")
     )
-    new_findings = _converge_pm_credit_findings(
-        new_findings,
-        merged.get("personnel"),
-        merged.get("credit_screenshots"),
-        proof_pages,
-        declared_key_roles,
-    )
-    new_findings = _dedupe_pricing_vs_body_findings(new_findings)
-    # Keep module finding_count synced with post-dedupe counts so check summaries never drift!
+    pricing_mod_ok = (module_meta.get("pricing_audit") or {}).get("status") == "completed"
+
+    if enable_evidence_arbitration and corpus is not None and (business_mods_ok or pricing_mod_ok):
+        biz_reqs: list[AuditEvidenceRequest] = []
+        for mk in ("qual_and_credit", "personnel", "performance", "body_semantics"):
+            biz_reqs.extend(_parse_reqs((module_meta.get(mk) or {}).get("evidence_requests")))
+        pr_reqs: list[AuditEvidenceRequest] = _parse_reqs(
+            (module_meta.get("pricing_audit") or {}).get("evidence_requests")
+        )
+
+        # Auto-attach referenced pricing tables when local deterministic pricing raised blocker/warning
+        if pricing_mod_ok and any(
+            f.get("severity") in {"blocker", "warning"} for f in (existing_pricing_findings or ())
+        ):
+            existing_pr_tids = {
+                int(m.group(0))
+                for rq in pr_reqs
+                if rq.action == "read_bid_table"
+                for m in [re.search(r"\d+", rq.target)]
+                if m
+            }
+            for lf in existing_pricing_findings or ():
+                blob = f"{lf.get('location') or ''} {lf.get('title') or ''} {lf.get('detail') or ''}"
+                for m in re.finditer(r"表\s*(\d+)", blob):
+                    tid = int(m.group(1))
+                    if tid in corpus.tables and corpus.tables[tid]["owner_module"] == "pricing" and tid not in existing_pr_tids:
+                        existing_pr_tids.add(tid)
+                        pr_reqs.append(AuditEvidenceRequest(
+                            action="read_bid_table",
+                            target=str(tid),
+                            reason="auto_attach_local_pricing_alert_table",
+                        ))
+            # Also ensure core pricing summary tables (non_empty_rows <= 45) are visible for cross-table verification
+            for tid, tbl in sorted(corpus.tables.items()):
+                if len(existing_pr_tids) >= 6:
+                    break
+                if tbl["owner_module"] == "pricing" and 1 <= tbl["non_empty_rows"] <= 45 and tid not in existing_pr_tids:
+                    existing_pr_tids.add(tid)
+                    pr_reqs.append(AuditEvidenceRequest(
+                        action="read_bid_table",
+                        target=str(tid),
+                        reason="auto_attach_core_pricing_summary_table",
+                    ))
+
+        # Partition findings cleanly: failure alerts stay untouched; business vs pricing stay strictly isolated!
+        failure_findings = [
+            f for f in new_findings if f.get("source") in {"module_failure", "ocr_failure"}
+        ]
+        llm_pricing_findings = [
+            f for f in new_findings
+            if f.get("check_id") == "pricing_and_arithmetic" and f.get("source") == "anonymous_pricing_llm"
+        ]
+        llm_business_findings = [
+            f for f in new_findings
+            if f not in failure_findings and f not in llm_pricing_findings
+        ]
+
+        # Tag local business findings so Arbiter verdicts map back to exact local IDs
+        tagged_local_biz: list[dict[str, Any]] = []
+        for idx_lb, lbf in enumerate(local_business_findings or (), 1):
+            cid_lb = str(lbf.get("candidate_id") or f"LB{idx_lb}")
+            tagged_local_biz.append({**lbf, "_local_business_id": cid_lb})
+
+        combined_biz_for_arbiter = llm_business_findings + tagged_local_biz
+        forbidden_tokens = [
+            tok
+            for tok in (
+                [company_name]
+                + [nm for nms in declared_key_roles.values() for nm in nms]
+                + [str(p.get("name") or "") for p in (merged.get("personnel") or ())]
+            )
+            if tok and len(tok.strip()) >= 2
+        ]
+
+        biz_fetched: list[dict[str, Any]] = []
+        biz_ev_meta: dict[str, Any] = {"requests_executed": 0, "vision_calls": 0, "vision_cost_cny": 0.0, "auto_guards": []}
+        pr_fetched: list[dict[str, Any]] = []
+        pr_ev_meta: dict[str, Any] = {"requests_executed": 0, "vision_calls": 0, "vision_cost_cny": 0.0, "auto_guards": []}
+
+        if business_mods_ok and (biz_reqs or combined_biz_for_arbiter):
+            biz_fetched, biz_ev_meta = execute_evidence_requests(
+                corpus,
+                biz_reqs,
+                mode="business",
+                findings_for_auto_guards=combined_biz_for_arbiter,
+                forbidden_blind_tokens=forbidden_tokens,
+                store=store,
+                vision_caller=vision_caller,
+            )
+        if pricing_mod_ok and pr_reqs:
+            pr_fetched, pr_ev_meta = execute_evidence_requests(
+                corpus,
+                pr_reqs,
+                mode="pricing",
+                store=store,
+            )
+
+        evidence_recheck_meta = {
+            "status": "completed",
+            "business_requests_executed": biz_ev_meta.get("requests_executed", 0),
+            "pricing_requests_executed": pr_ev_meta.get("requests_executed", 0),
+            "vision_calls": biz_ev_meta.get("vision_calls", 0),
+            "vision_cost_cny": biz_ev_meta.get("vision_cost_cny", 0.0),
+            "auto_guards": list(biz_ev_meta.get("auto_guards") or []),
+        }
+
+        veto_excerpts = list(tender_criteria.get("disqualification_excerpts") or [])
+        if corpus.tender_docs and not veto_excerpts:
+            veto_hits = corpus.search_tender("否决响应 废标 否决条件", mode="business", max_hits=2, auto_attach_pages=1)
+            veto_excerpts = [pg["text"] for pg in (veto_hits.get("pages") or [])]
+
+        def _exec_biz_arbiter():
+            if not (business_mods_ok and combined_biz_for_arbiter):
+                return None
+            # Only invoke Business Arbiter when there is real reconciliation/verification work:
+            # 1-hop evidence fetched, auto-guards/blind-vision triggered, multiple findings, or multiple sources/local findings.
+            distinct_sources = {
+                str(f.get("check_id") or "") for f in combined_biz_for_arbiter
+            }
+            needs_arbiter = (
+                bool(biz_reqs)
+                or bool(biz_ev_meta.get("auto_guards"))
+                or int(biz_ev_meta.get("vision_calls") or 0) > 0
+                or len(combined_biz_for_arbiter) >= 2
+                or len(distinct_sources) >= 2
+                or bool(tagged_local_biz)
+            )
+            if not needs_arbiter:
+                return None
+            return run_business_arbiter(
+                business_findings=combined_biz_for_arbiter,
+                fetched_evidence=biz_fetched,
+                tender_veto_excerpts=veto_excerpts,
+                call_llm=_call_scoped_deepseek,
+                store=store,
+                db=db,
+                http_caller=http_caller,
+            )
+
+        def _exec_pricing_arbiter():
+            if not pricing_mod_ok:
+                return None
+            return run_pricing_arbiter(
+                local_pricing_findings=list(existing_pricing_findings or ()),
+                llm_pricing_findings=llm_pricing_findings,
+                fetched_evidence=pr_fetched,
+                anonymize_value=lambda v: _anonymize_pricing_value(v, pricing_identity_terms),
+                verify_no_identity_leaked=lambda pl: verify_no_identity_leaked_in_pricing_payload(pl, pricing_identity_terms),
+                restore_display_text=_restore_pricing_placeholders_for_display,
+                call_llm=_call_scoped_deepseek,
+                store=store,
+                db=db,
+                http_caller=http_caller,
+            )
+
+        biz_arb_ok = False
+        with ThreadPoolExecutor(max_workers=2) as apool:
+            f_ba = apool.submit(_exec_biz_arbiter)
+            f_pa = apool.submit(_exec_pricing_arbiter)
+
+            try:
+                ba_res = f_ba.result()
+                if ba_res is not None:
+                    arb_all_biz, business_arbiter_meta = ba_res
+                    if business_arbiter_meta.get("status") == "completed":
+                        biz_arb_ok = True
+                        # Separate surviving LLM findings vs local business finding verdicts
+                        surviving_local_ids: set[str] = set()
+                        clean_llm_biz: list[dict[str, Any]] = []
+                        for item in arb_all_biz:
+                            lbid = item.pop("_local_business_id", None)
+                            if lbid is not None:
+                                surviving_local_ids.add(lbid)
+                                local_business_actions[lbid] = {
+                                    "status": "updated",
+                                    "final_severity": item.get("severity"),
+                                    "title": item.get("title"),
+                                    "location": item.get("location"),
+                                    "detail": item.get("detail"),
+                                    "suggestion": item.get("suggestion"),
+                                }
+                            else:
+                                clean_llm_biz.append(_humanize_finding(item))
+                        # Any local business finding NOT in surviving_local_ids was dismissed/merged by Arbiter!
+                        for orig_lb in tagged_local_biz:
+                            lbid = orig_lb["_local_business_id"]
+                            if lbid not in surviving_local_ids:
+                                local_business_actions[lbid] = {
+                                    "status": "false_positive_dismissed",
+                                    "orig_title": str(orig_lb.get("title") or ""),
+                                }
+                        llm_business_findings = clean_llm_biz
+            except Exception as exc:
+                business_arbiter_meta = {**_failure_meta(exc), "status": "fallback"}
+                logger.warning("Business Arbiter failed (gracefully preserving Round-1 findings): %s", type(exc).__name__)
+
+            try:
+                pa_res = f_pa.result()
+                if pa_res is not None:
+                    arb_pr_findings, local_pricing_actions, pricing_arbiter_meta = pa_res
+                    if pricing_arbiter_meta.get("status") == "completed":
+                        llm_pricing_findings = [_humanize_finding(x) for x in arb_pr_findings]
+            except Exception as exc:
+                pricing_arbiter_meta = {**_failure_meta(exc), "status": "fallback"}
+                logger.warning("Pricing Arbiter failed (gracefully preserving Round-1 findings): %s", type(exc).__name__)
+
+        new_findings = failure_findings + llm_business_findings + llm_pricing_findings
+        if not biz_arb_ok:
+            # Legacy convergence fallback ONLY when Business Arbiter did not complete
+            new_findings = _converge_perf_missing_qual_findings(
+                new_findings, (merged.get("performance") or {}).get("items")
+            )
+            new_findings = _converge_pm_credit_findings(
+                new_findings,
+                merged.get("personnel"),
+                merged.get("credit_screenshots"),
+                proof_pages,
+                declared_key_roles,
+            )
+            new_findings = _dedupe_pricing_vs_body_findings(new_findings)
+    else:
+        new_findings = _converge_perf_missing_qual_findings(
+            new_findings, (merged.get("performance") or {}).get("items")
+        )
+        new_findings = _converge_pm_credit_findings(
+            new_findings,
+            merged.get("personnel"),
+            merged.get("credit_screenshots"),
+            proof_pages,
+            declared_key_roles,
+        )
+        new_findings = _dedupe_pricing_vs_body_findings(new_findings)
+
+    # Keep module finding_count synced with post-arbitration counts so check summaries never drift!
     if isinstance(module_meta.get("body_semantics"), dict) and module_meta["body_semantics"].get("status") == "completed":
         module_meta["body_semantics"]["finding_count"] = sum(
             1 for f in new_findings if f.get("check_id") == "ai_body_semantics"
@@ -5182,6 +5576,19 @@ def enhance_proof_audit_with_llm(
         if f.get("source") == "ocr_failure" or f.get("check_id") not in replaced_check_ids
     ]
     merged["findings"] = kept_findings + new_findings
+    merged["_arbitration_actions"] = {
+        "local_pricing_actions": local_pricing_actions,
+        "local_business_actions": local_business_actions,
+        "evidence_recheck": evidence_recheck_meta,
+        "business_arbiter": {
+            k: v for k, v in business_arbiter_meta.items()
+            if k in {"status", "input_count", "output_count", "dismissed_count", "merged_count", "downgraded_count", "new_findings_count", "summary_note"}
+        },
+        "pricing_arbiter": {
+            k: v for k, v in pricing_arbiter_meta.items()
+            if k in {"status", "local_overturned_count", "local_downgraded_count", "llm_dismissed_count", "new_findings_count", "summary_note"}
+        },
+    }
 
     all_truncation_notices: list[str] = []
     for m_val in module_meta.values():
@@ -5197,7 +5604,14 @@ def enhance_proof_audit_with_llm(
     modules_partial = sum(1 for m in module_values if m.get("status") == "partial")
     modules_failed = sum(1 for m in module_values if m.get("status") == "failed") + modules_partial
     modules_skipped = sum(1 for m in module_values if m.get("status") == "skipped")
-    total_cost_cny = round(sum(float(m.get("cost_cny") or 0.0) for m in module_values), 6)
+    extra_cost_cny = (
+        float(evidence_recheck_meta.get("vision_cost_cny") or 0.0)
+        + float(business_arbiter_meta.get("cost_cny") or 0.0)
+        + float(pricing_arbiter_meta.get("cost_cny") or 0.0)
+    )
+    total_cost_cny = round(
+        sum(float(m.get("cost_cny") or 0.0) for m in module_values) + extra_cost_cny, 6
+    )
     if modules_failed > 0:
         overall_llm_status = "partial" if (modules_ok > 0 or modules_partial > 0) else "failed"
     elif modules_ok > 0:
@@ -5216,6 +5630,9 @@ def enhance_proof_audit_with_llm(
         "modules_total": len(active_mods) or len(module_meta),
         "modules_total_all": len(module_meta),
         "modules": module_meta,
+        "evidence_recheck": evidence_recheck_meta,
+        "business_arbiter": business_arbiter_meta,
+        "pricing_arbiter": pricing_arbiter_meta,
         "truncation_notices": all_truncation_notices,
         "total_cost_cny": total_cost_cny,
         "duration_ms": int((perf_counter() - t0) * 1000),

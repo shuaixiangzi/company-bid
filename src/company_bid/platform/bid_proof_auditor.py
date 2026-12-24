@@ -4874,6 +4874,7 @@ def audit_bid_proofs(
                 "nearby_text": r["nearby_text"],
                 "bucket": r["bucket"],
                 "doc_kind": r["doc_kind"],
+                "image_sha256": r.get("image_sha256") or "",
                 "redacted_text": r["redacted_text"],
                 "redacted_excerpt": r["redacted_excerpt"],
                 "math_issues": r["math_issues"],
@@ -4881,6 +4882,11 @@ def audit_bid_proofs(
             }
             for r in ocr_records
         ]
+        out["_proof_image_bytes"] = {
+            cand.candidate_id: cand.image_bytes
+            for cand in candidates
+            if getattr(cand, "image_bytes", None)
+        }
         out["_redactor"] = None
         out["_ocr_failed_items"] = failed_items
     if store is not None and ocr_summary["recognized_count"] > ocr_summary["cached_count"]:

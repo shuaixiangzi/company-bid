@@ -178,6 +178,17 @@ _IMPORTANT_TABLE_RE = re.compile(
 _PRICING_CHAPTER_RE = re.compile(
     r"报价|价格文件|开标一览|分项报价|费用明细|预算明细|投标函价格表|响应函价格表"
 )
+_NON_PRICING_FORM_TABLE_RE = re.compile(
+    r"评审索引|初步评审|详细评审|评分索引|评分标准|评分表|自评表|"
+    r"投标函附录|响应函附录|报价函附录|"
+    r"偏离表|偏差表|基本情况表|企业基本情况|公司基本情况|"
+    r"授权委托|法定代表人|项目管理机构|主要人员|人员简历|人员配置|人员汇总|"
+    r"类似项目|同类项目|业绩汇总|业绩情况|评审因素|评审内容|响应文件页码|条款内容|合同条款号|约定内容"
+)
+_STRICT_PRICING_HDR_RE = re.compile(
+    r"综合单价|分项单价|评标(?:综合)?单价|评标合价|工程量清单|合价|单价|"
+    r"含税总?价|不含税总?价|价税合计|投标总?报价|响应总?报价|报价金额|金额[:：(（]?\s*元"
+)
 _PRICING_TABLE_RE = re.compile(
     r"报价|价格表|价格文件|开标一览|单价|合价|总价|含税|不含税|价税合计|税额|金额|费用明细|预算明细|下浮|折扣|费率"
 )
@@ -351,12 +362,30 @@ def redact_bid_pricing_text(text: str, *, in_pricing_section: bool = False) -> t
     return out, count
 
 
-def redact_bid_table_rows(chapter: str, rows: list[list[str]]) -> tuple[list[list[str]], int, bool]:
+def _is_non_pricing_form_table(chapter: str, rows: list[list[str]], preceding_text: str = "") -> bool:
+    """Identify commercial/form tables (review index, bid-letter appendix, deviations, personnel, etc.)
+    that must stay visible in commercial review windows even if placed under a pricing H1 (e.g. `一、报价函`)
+    or containing the phrase `报价函签字盖章` in a data cell.
+    """
+    hdr0 = " ".join(_norm(c) for c in (rows[0] if rows else ()))
+    ctx = _norm(f"{chapter or ''} {preceding_text or ''} {hdr0}")
+    if not _NON_PRICING_FORM_TABLE_RE.search(ctx):
+        return False
+    # If row 0 itself has explicit pricing columns (e.g. 单价/合价/总报价), treat as a real pricing table.
+    return not bool(_STRICT_PRICING_HDR_RE.search(hdr0))
+
+
+def redact_bid_table_rows(
+    chapter: str, rows: list[list[str]], *, preceding_text: str = ""
+) -> tuple[list[list[str]], int, bool]:
     """Redact pricing cells in tables while preserving item descriptions and non-price specs."""
     if not rows:
         return [], 0, False
     head_flat = " ".join(" ".join(_norm(c) for c in r) for r in rows[:3])
-    is_pricing_table = bool(_PRICING_TABLE_RE.search(chapter or "") or _PRICING_TABLE_RE.search(head_flat))
+    if _is_non_pricing_form_table(chapter, rows, preceding_text):
+        is_pricing_table = False
+    else:
+        is_pricing_table = bool(_PRICING_TABLE_RE.search(chapter or "") or _PRICING_TABLE_RE.search(head_flat))
     masked_count = 0
 
     if not is_pricing_table:
@@ -823,21 +852,41 @@ def _pack_final_bid_digest(
 
     # Pack high-signal tables with fit-first full row/col retention and explicit truncation metadata
     tables_digest: list[dict[str, Any]] = []
+    table_handoffs: list[str] = []
     sent_table_chars = 0
     scored_tables = []
+
+    def _record_handoff(tbl_obj: Any, reason_lbl: str) -> None:
+        non_empty = sum(1 for r in (tbl_obj.rows or ()) if any(str(c).strip() for c in r))
+        if non_empty <= 0:
+            return
+        safe_ch, _ = redact_bid_pricing_text(tbl_obj.chapter or "", in_pricing_section=False)
+        hdr = " | ".join(
+            redact_bid_pricing_text(str(c).strip(), in_pricing_section=False)[0][:18]
+            for c in (tbl_obj.rows[0] if tbl_obj.rows else ())[:4]
+            if str(c).strip()
+        )
+        loc_tag = f"表{tbl_obj.index}（{safe_ch}）" if safe_ch else f"表{tbl_obj.index}"
+        hdr_note = f" / 表头：{hdr}" if hdr else ""
+        table_handoffs.append(f"{loc_tag}{hdr_note} 共 {non_empty} 行非空，{reason_lbl}，并非空白")
+
     for tbl in view.tables:
-        if exclude_table_indices and tbl.index in exclude_table_indices:
-            continue
         ch_tbl = tbl.chapter or "封面/前置"
         if allowed_chapters is not None and ch_tbl not in allowed_chapters:
+            continue
+        if exclude_table_indices and tbl.index in exclude_table_indices:
+            _record_handoff(tbl, "已由对应专窗或结构化摘要核验")
             continue
         flat = " ".join(" ".join(r) for r in tbl.rows[:6])
         if not flat.strip():
             continue
-        if exclude_pricing_tables and _PRICING_CHAPTER_RE.search(ch_tbl):
+        tbl_prec = str(getattr(tbl, "preceding_text", "") or "")
+        is_protected_form = _is_non_pricing_form_table(ch_tbl, tbl.rows, tbl_prec)
+        if exclude_pricing_tables and _PRICING_CHAPTER_RE.search(ch_tbl) and not is_protected_form:
             masked_pricing_tables += 1
+            _record_handoff(tbl, "已移交独立匿名报价专窗核验")
             continue
-        score = 2 if (_IMPORTANT_TABLE_RE.search(ch_tbl) or _IMPORTANT_TABLE_RE.search(flat)) else 1
+        score = 2 if (_IMPORTANT_TABLE_RE.search(ch_tbl) or _IMPORTANT_TABLE_RE.search(flat) or is_protected_form) else 1
         scored_tables.append((score, tbl))
     scored_tables.sort(key=lambda pair: (-pair[0], pair[1].index))
 
@@ -851,11 +900,15 @@ def _pack_final_bid_digest(
             continue
         loc = f"PDF第{tbl.page}页 · 表{tbl.index}" if (source_format == "pdf" and tbl.page is not None) else f"表{tbl.index}"
         # Pass ALL rows (zero silent rows[:18] truncation!) through pricing redactor first
-        safe_rows, tbl_masked, was_pricing_tbl = redact_bid_table_rows(tbl.chapter, tbl.rows)
+        tbl_prec = str(getattr(tbl, "preceding_text", "") or "")
+        safe_rows, tbl_masked, was_pricing_tbl = redact_bid_table_rows(
+            tbl.chapter, tbl.rows, preceding_text=tbl_prec
+        )
         masked_items_count += tbl_masked
         if was_pricing_tbl:
             masked_pricing_tables += 1
             if exclude_pricing_tables:
+                _record_handoff(tbl, "已移交独立匿名报价专窗核验")
                 continue
         safe_ch_label, _ = redact_bid_pricing_text(tbl.chapter, in_pricing_section=False)
         full_loc = f"{loc}（{safe_ch_label}）" if safe_ch_label else loc
@@ -903,6 +956,7 @@ def _pack_final_bid_digest(
         "chapters_outline": chapters_outline,
         "sections": sections_digest,
         "key_tables": tables_digest,
+        "table_handoffs": table_handoffs,
         "stats": {
             "total_chars": total_chars,
             "sent_chars": sent_total,
