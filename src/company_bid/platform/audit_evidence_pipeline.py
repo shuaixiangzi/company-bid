@@ -19,11 +19,12 @@ Design contracts:
    - Strictly BLIND heterogeneous visual re-verification (never leaks bid-claimed text into the
      vision prompt; automatically routes to an independent 2nd vision engine such as DashScope
      `qwen3.5-ocr` or zoomed-crop fallback to defeat single-model font echo chambers).
-   - Hard caps: max 1 hop, max 6 requests per track, max 4 blind vision re-checks per audit,
+   - Hard caps: max 1 hop, max 12/6 requests per track, max 6 blind vision re-checks per audit,
      zero automatic retries on vision re-checks.
-4. Split-Track Fast Arbiters with Absolute Semantic Enums:
-   - Business Arbiter (`thinking=disabled`) applies the 4 Constitutions (Blocker Veto Gate,
-     E-Bid Signing Merge to <=1 info, Blind Evidence Verification, Zero Duplicate / Drop Passed).
+4. Split-Track Arbiters with Absolute Semantic Enums:
+   - Business Arbiter (`thinking=enabled`, low effort) applies the 4 Constitutions (Blocker Veto
+     Gate, E-Bid Signing Merge to <=1 info, Blind Evidence Verification & `*`-mask rule, Zero
+     Duplicate / Drop Passed) and digests 1-hop fetched evidence.
    - Anonymous Pricing Arbiter overturns false local deterministic regex blockers/warnings via
      absolute ID-indexed verdicts (`confirmed_defect` / `downgraded_info` /
      `false_positive_dismissed` / `merged_duplicate`), eliminating R1->R2 polarity flips.
@@ -661,6 +662,15 @@ class AuditEvidenceCorpus:
         ]
         return {"status": "ok", "doc_id": did, "pages": out}
 
+    @staticmethod
+    def _extract_explicit_image_order(key: str) -> int | None:
+        m = re.search(r"img_0*(\d+)|第\s*(\d+)\s*张(?:附图|扫描件|原图|图)?", key, re.IGNORECASE)
+        if m:
+            return int(m.group(1) or m.group(2))
+        if re.fullmatch(r"\d+", key):
+            return int(key)
+        return None
+
     def read_adjacent_images(self, target: str, radius: int = 3) -> dict[str, Any]:
         key = str(target or "").strip()
         r = max(1, min(int(radius or 3), 5))
@@ -670,9 +680,11 @@ class AuditEvidenceCorpus:
                 idx = i
                 break
         if idx is None:
-            m = re.search(r"(\d+)", key)
-            if m:
-                oi = int(m.group(1))
+            oi = self._extract_explicit_image_order(key)
+            if oi is None:
+                m = re.search(r"(\d+)", key)
+                oi = int(m.group(1)) if m else None
+            if oi is not None:
                 idx = next((i for i, im in enumerate(self.images) if im["order_index"] == oi), None)
         if idx is None:
             return {"status": "not_found", "target": key, "error": f"未找到附图 {key}"}
@@ -699,9 +711,11 @@ class AuditEvidenceCorpus:
             return None, None
         im = self.images_by_key.get(key)
         if im is None:
-            m = re.search(r"(\d+)", key)
-            if m:
-                oi = int(m.group(1))
+            oi = self._extract_explicit_image_order(key)
+            if oi is None:
+                m = re.search(r"(\d+)", key)
+                oi = int(m.group(1)) if m else None
+            if oi is not None:
                 im = next((x for x in self.images if x["order_index"] == oi), None)
         if im is None:
             return None, None
@@ -1138,17 +1152,31 @@ def execute_evidence_requests(
     req_cap = max_requests if max_requests is not None else (
         MAX_BUSINESS_EVIDENCE_REQUESTS if mode == "business" else MAX_PRICING_EVIDENCE_REQUESTS
     )
-    dedup_keys: set[tuple[str, str, str]] = set()
+    dedup_keys: dict[tuple[str, str, str], AuditEvidenceRequest] = {}
     normalized_reqs: list[AuditEvidenceRequest] = []
 
     for rq in requests or ():
         if mode == "pricing" and rq.action in {"inspect_image_vision", "read_adjacent_images"}:
             continue  # Pricing track NEVER inspects raw proof images (may contain bidder identity!)
-        dkey = (rq.action, str(rq.target or "").strip(), str(rq.query or f"{rq.doc_id}:{rq.start_page}-{rq.end_page}").strip())
+        eff_rq = rq
+        if rq.action == "inspect_image_vision":
+            im_rec, _ = corpus.resolve_image_record(rq.target)
+            if im_rec is not None:
+                eff_rq = rq.model_copy(update={"target": im_rec["candidate_id"]})
+        dkey = (
+            eff_rq.action,
+            str(eff_rq.target or "").strip(),
+            str(eff_rq.query or f"{eff_rq.doc_id}:{eff_rq.start_page}-{eff_rq.end_page}").strip(),
+        )
         if dkey in dedup_keys:
+            # Merge neutral_fields when two specialists independently request vision on the same physical image
+            if eff_rq.action == "inspect_image_vision" and eff_rq.neutral_fields:
+                prev = dedup_keys[dkey]
+                merged_fields = list(dict.fromkeys([*prev.neutral_fields, *eff_rq.neutral_fields]))[:8]
+                prev.neutral_fields = merged_fields
             continue
-        dedup_keys.add(dkey)
-        normalized_reqs.append(rq)
+        dedup_keys[dkey] = eff_rq
+        normalized_reqs.append(eff_rq)
         if len(normalized_reqs) >= req_cap:
             break
 
@@ -1185,52 +1213,113 @@ def execute_evidence_requests(
                     if len(auto_guards_triggered) >= 4:
                         break
 
-        # Auto-Guard 2 (Business Track): if a finding alleges an OCR single-source name/school/major conflict
-        # or a low-res pixel alarm AND we have raw image bytes, always queue up to 3 auto-guard blind vision
-        # checks BEFORE priority capping so finding-backed alerts beat speculative non-finding vision checks!
-        queued_vis_ids = {
-            rq.target for rq in normalized_reqs if rq.action == "inspect_image_vision"
-        }
+        # Auto-Guard 2 (Business Track): precision tiered blind-vision auto-queueing.
+        # Pass A (exact physical target): pixel dimensions (WxH / W×H), candidate_id, explicit "第N张", or exact location.
+        # Pass B (excerpt-scored chapter fallback): ONLY for OCR-conflict findings with no exact hit AND no specialist
+        # vision request already queued in that chapter — picks best text-overlap image instead of blindly index 0!
+        queued_vis_ids: set[str] = set()
+        queued_vis_chapters: set[str] = set()
+        for rq in normalized_reqs:
+            if rq.action == "inspect_image_vision":
+                im_rec, _ = corpus.resolve_image_record(rq.target)
+                cid = im_rec["candidate_id"] if im_rec is not None else rq.target
+                queued_vis_ids.add(cid)
+                if im_rec is not None and im_rec.get("chapter"):
+                    queued_vis_chapters.add(str(im_rec["chapter"]))
+
+        auto_vis_cap = min(3, max_vision_calls)
         auto_vis_added = 0
-        for f in findings_for_auto_guards:
-            if auto_vis_added >= min(3, max_vision_calls):
+        unmatched_ocr_findings: list[tuple[dict[str, Any], str]] = []
+
+        def _queue_auto_vis(im: dict[str, Any], *, is_low_res: bool) -> None:
+            nonlocal auto_vis_added
+            cid = im["candidate_id"]
+            queued_vis_ids.add(cid)
+            if im.get("chapter"):
+                queued_vis_chapters.add(str(im["chapter"]))
+            fields = (
+                ["证件类型", "全部文字", "图像清晰度"]
+                if is_low_res
+                else ["证照类型", "企业名称或姓名", "毕业学校与专业", "证书编号与有效期", "印章文字", "图像清晰度"]
+            )
+            normalized_reqs.append(AuditEvidenceRequest(
+                action="inspect_image_vision",
+                target=cid,
+                neutral_fields=fields,
+                reason="auto_guard_blind_vision_recheck",
+            ))
+            auto_guards_triggered.append(f"blind_vision:{cid}")
+            auto_vis_added += 1
+
+        # Pass A: Exact physical target match (low-res pixel alarms first so exact dimension hits never get starved!)
+        ordered_candidates_for_vis = sorted(
+            findings_for_auto_guards,
+            key=lambda item: (
+                0 if _LOW_RES_IMAGE_RE.search(f"{item.get('title') or ''} {item.get('detail') or ''}") else 1
+            ),
+        )
+        for f in ordered_candidates_for_vis:
+            if auto_vis_added >= auto_vis_cap:
                 break
             blob = f"{f.get('title') or ''} {f.get('location') or ''} {f.get('detail') or ''}"
             is_ocr_conflict = bool(_OCR_CONFLICT_CUE_RE.search(blob))
             is_low_res = bool(_LOW_RES_IMAGE_RE.search(blob))
             if not (is_ocr_conflict or is_low_res):
                 continue
-            # Try matching image by candidate_id, chapter, or explicit dimension
+            explicit_orders = {int(n) for n in re.findall(r"第\s*(\d+)\s*张(?:附图|扫描件|原图|图)?", blob)}
             matched_im = None
             for im in corpus.images:
                 cid = im["candidate_id"]
-                if cid in queued_vis_ids or cid not in corpus.image_bytes_by_key:
+                if cid not in corpus.image_bytes_by_key:
                     continue
                 px = im["image_px"]
-                px_tag = f"{px[0]}×{px[1]}" if len(px) == 2 and px[0] and px[1] else ""
+                px_hits = False
+                if len(px) == 2 and px[0] and px[1]:
+                    px_hits = (f"{px[0]}×{px[1]}" in blob) or (f"{px[0]}x{px[1]}" in blob.lower())
                 if (
                     cid in blob
-                    or (px_tag and px_tag in blob)
-                    or (im["location"] and len(im["location"]) >= 4 and im["location"] in blob)
-                    or (is_ocr_conflict and im["chapter"] and len(im["chapter"]) >= 4 and im["chapter"] in blob)
+                    or px_hits
+                    or (im["order_index"] in explicit_orders)
+                    or (im["location"] and len(im["location"]) >= 6 and im["location"] in blob)
                 ):
                     matched_im = im
                     break
             if matched_im is not None:
-                queued_vis_ids.add(matched_im["candidate_id"])
-                fields = (
-                    ["证件类型", "全部文字", "图像清晰度"]
-                    if is_low_res
-                    else ["证照类型", "企业名称或姓名", "毕业学校与专业", "证书编号与有效期", "印章文字", "图像清晰度"]
-                )
-                normalized_reqs.append(AuditEvidenceRequest(
-                    action="inspect_image_vision",
-                    target=matched_im["candidate_id"],
-                    neutral_fields=fields,
-                    reason="auto_guard_blind_vision_recheck",
-                ))
-                auto_guards_triggered.append(f"blind_vision:{matched_im['candidate_id']}")
-                auto_vis_added += 1
+                if matched_im["candidate_id"] not in queued_vis_ids:
+                    _queue_auto_vis(matched_im, is_low_res=is_low_res)
+            elif is_ocr_conflict:
+                unmatched_ocr_findings.append((f, blob))
+
+        # Pass B: Excerpt-scored chapter fallback (ONLY when no specialist/Pass-A vision request covers that chapter!)
+        def _cn_bigrams(text: str) -> set[str]:
+            chars = re.sub(r"[\s，。；：、（）()【】\[\]\"'“”‘’]", "", _norm(text or ""))
+            return {chars[i : i + 2] for i in range(max(0, len(chars) - 1))}
+
+        for _f, blob in unmatched_ocr_findings:
+            if auto_vis_added >= auto_vis_cap:
+                break
+            blob_grams = _cn_bigrams(blob)
+            best_im = None
+            best_score = -1
+            for im in corpus.images:
+                cid = im["candidate_id"]
+                ch = str(im.get("chapter") or "")
+                if (
+                    cid in queued_vis_ids
+                    or cid not in corpus.image_bytes_by_key
+                    or not ch
+                    or len(ch) < 4
+                    or ch in queued_vis_chapters
+                    or ch not in blob
+                ):
+                    continue
+                im_grams = _cn_bigrams(f"{im.get('location') or ''} {im.get('redacted_excerpt') or ''}")
+                score = len(blob_grams & im_grams)
+                if score > best_score:
+                    best_score = score
+                    best_im = im
+            if best_im is not None:
+                _queue_auto_vis(best_im, is_low_res=False)
 
         # Auto-Guard 3 (Business Track): if a finding alleges missing credit/reputation query screenshot
         # and no tender search for credit clauses was emitted, auto-search real tender docs (zero cost)!
@@ -1381,6 +1470,7 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "   - 如有多条此类签字/盖章留空发现，只保留 1 条 `downgraded_info`（合并为“多处签署页签字/盖章状态需电子签章前核对”），其余全部标为 `merged_duplicate` 指向该条（唯独对招标明文要求电子注册证书内必须手写本人签名的特例除外）。\n"
     "3. 【宪法三 · 证据反查、防迎合与引擎故障安全铁律】：\n"
     "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**一致** → 立即 `false_positive_dismissed`（彻底消除一次 OCR 误报）；\n"
+    "   - **官方查验截图脱敏星号规则**：官方监管平台/赋码查验/信用查询截图中的 `*` 脱敏占位符（如“张*”“王*明”中的 `*`）是对真实姓名/证件字符的常规隐藏；只要可见首尾字与字数同盲态视觉复核读出的原图全名一致，即属于**完全一致**，严禁把 `*` 脱敏符误判为姓名差异！\n"
     "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**确实不同（哪怕仅一字之差，如专业名错字）** → 必须 `confirmed_defect`（绝不和稀泥洗白真错！）；\n"
     "   - **视觉引擎失败禁撤铁律**：若 `inspect_image_vision` 返回 `status='failed'` / `'unavailable'` / `'not_found'`，表示本次未能复看到原图，**严禁以“未经视觉确认”为由撤销低分辨率告警或原冲突告警**！必须保留原项并客观提示人工对照原图核对；\n"
     "   - 原表取证显示 `non_empty_rows > 1` 或已移交报价专窗（`handoff_roadsign`） → **仅用于推翻声称“该表未填/空白”的误报**（`false_positive_dismissed`）；**严禁以“业绩表非空/已填报”为由，将“业绩工作范围与招标要求不符”或“业绩证明材料缺口”类实质性预警盲目降级为 `info`**！\n"
@@ -1391,7 +1481,8 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "   - 严禁漏杀任何独立且已核实的真实缺陷；\n"
     "   - 凡“经核对与招标一致、无需调整”的通过性提示，一律标为 `passed_check_dropped`，不得留在待处理清单里；\n"
     "   - 若 1 跳取证新调回的原表/章节/邻接附件发现了此前未被任何候选覆盖的实锤缺陷（如跨章错引、附件跨业绩错贴、简历表专业/职务与证照原件差一字），请写入 `new_findings`；\n"
-    "   - 所有面向用户的标题/位置/详情使用自然业务中文，严禁出现内部字段名或裸 `img_001`。\n"
+    "   - 所有面向用户的标题/位置/详情使用自然业务中文，严禁出现内部字段名或裸 `img_001`；\n"
+    "   - **思考极简纪律**：内部思考按 `F1..Fn` 逐条用 1 句定论（重点核对否决提级、星号脱敏、盲态复核与 1 跳新证），禁止整段复述输入材料，核完立即输出 JSON。\n"
 )
 
 PRICING_ARBITER_INSTRUCTIONS = (
@@ -1410,7 +1501,8 @@ PRICING_ARBITER_INSTRUCTIONS = (
     "   - `merged_duplicate`：与另一条（填 `merged_into_id`）重复；\n"
     "   - `passed_check_dropped`：核对一致、无需修改的通过项，不留待处理清单。\n"
     "4. 如刚调取的表格或招标盖章清单新发现了第 1 轮尚未列出的实锤定额/数量/口径缺陷，请写入 `new_findings`（经精确验算后输出）。\n"
-    "5. 严禁把匿名占位符 `[投标单位]`/`[本项目]` 误报为漏填。"
+    "5. 严禁把匿名占位符 `[投标单位]`/`[本项目]` 误报为漏填。\n"
+    "6. **思考极简纪律**：仅对存在争议的候选条目与关键合计行做必要逐位验算，禁止在思考中逐行抄写或重复验算全部正常清单行，算清关键差额后立即输出 JSON。"
 )
 
 
@@ -1424,7 +1516,7 @@ def run_business_arbiter(
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run fast non-thinking Business Final Arbiter with hard pricing-leak gate & ID-indexed verdicts."""
+    """Run Business Final Arbiter (low-effort thinking) with hard pricing-leak gate & ID-indexed verdicts."""
     if not business_findings and not fetched_evidence:
         return [], {"status": "skipped", "reason": "no_candidates", "cost_cny": 0.0}
 
@@ -1454,6 +1546,8 @@ def run_business_arbiter(
     # Mandatory hard pricing-leak gate before leaving process!
     verify_no_bid_pricing_leaked(payload)
 
+    # Enable low-effort thinking with generous output budget so veto promotion, masked-name matching
+    # (e.g. `*` placeholders), and 1-hop fetched table cross-checks are verified accurately without truncation.
     parsed, meta = call_llm(
         store=store,
         db=db,
@@ -1461,9 +1555,9 @@ def run_business_arbiter(
         payload=payload,
         instructions=BUSINESS_ARBITER_INSTRUCTIONS,
         schema=BusinessArbiterOutput,
-        max_output_tokens=8192,
-        timeout_seconds=120,
-        thinking_mode="disabled",
+        max_output_tokens=24000,
+        timeout_seconds=150,
+        thinking_mode="enabled",
         http_caller=http_caller,
     )
 

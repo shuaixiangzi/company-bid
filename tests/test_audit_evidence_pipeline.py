@@ -325,7 +325,7 @@ def test_auto_guards_catch_blank_table_hallucination_ocr_conflict_and_tender_nex
 def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real_defects(tmp_path):
     """Full 4-stage flow:
     - Specialists emit 1-hop evidence_requests
-    - Business Arbiter (thinking=disabled!) dismisses OCR false positive & low-res alarm, merges #10+#21,
+    - Business Arbiter (thinking=enabled, low effort!) dismisses OCR false positive & low-res alarm, merges #10+#21,
       merges e-bid blank-sign warnings into 1 info, preserves real 1-char typo & real blocker
     - Anonymous Pricing Arbiter overturns local deterministic false blockers (LP1, LP2) via absolute enum
       and adds 1-hop BOQ defect (`沟渠破除 9m vs 6m`)
@@ -372,8 +372,9 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
         sys_msg = body["messages"][0]["content"]
         recorded_requests.append({"sys": sys_msg[:60], "thinking": body.get("thinking"), "body": body})
         if "业务终审仲裁器" in sys_msg:
-            # Verify Business Arbiter strictly runs with thinking=disabled!
-            assert body.get("thinking") == {"type": "disabled"}
+            # Verify Business Arbiter runs with thinking=enabled & generous output cap (no truncation / no `*`-mask brain-farts!)
+            assert body.get("thinking") == {"type": "enabled"}
+            assert int(body.get("max_tokens") or 0) >= 20000
             user_pl = json.loads(body["messages"][1]["content"])
             cands = user_pl["candidate_findings"]
             verdicts = []
@@ -948,3 +949,120 @@ def test_anonymous_pricing_llm_preserves_findings_when_local_rule_shares_keyword
     )
     assert len(findings) == 1
     assert "增值税税额" in findings[0]["title"]
+
+
+def test_auto_guard_2_precision_targeting_canonical_dedupe_and_exact_pixel_priority():
+    """Auto-Guard 2 must:
+    1. Resolve explicit '第19张附图' (not leading chapter '1') and canonical-dedupe duplicate specialist vision requests.
+    2. Prioritize exact pixel-dimension low-res matches (e.g. 415x268 -> img_004) over fuzzy chapter fallbacks.
+    3. Never steal vision quota by grabbing chapter index 0 (e.g. img_005) when a specialist already queued img_007
+       in that chapter; and when Pass B fallback IS needed, select highest excerpt overlap rather than index 0.
+    """
+    ocr_pages = [
+        {
+            "candidate_id": "img_004", "order_index": 4, "chapter": "三、授权委托书",
+            "location": "三、授权委托书（第4张图）", "image_px": [415, 268],
+            "bucket": "personnel", "doc_kind": "id_card",
+            "redacted_text": "居民身份证 委托代理人", "redacted_excerpt": "居民身份证 委托代理人",
+        },
+        {
+            "candidate_id": "img_005", "order_index": 5, "chapter": "八、营业执照与资质证书",
+            "location": "八、营业执照与资质证书 · 第5张附图", "image_px": [1675, 1185],
+            "bucket": "qualification", "doc_kind": "qualification",
+            "redacted_text": "营业执照 统一社会信用代码", "redacted_excerpt": "营业执照 统一社会信用代码",
+        },
+        {
+            "candidate_id": "img_007", "order_index": 7, "chapter": "八、营业执照与资质证书",
+            "location": "八、营业执照与资质证书 · 第7张附图", "image_px": [1754, 1241],
+            "bucket": "qualification", "doc_kind": "qualification",
+            "redacted_text": "安全生产许可证 某测试公司", "redacted_excerpt": "安全生产许可证 某测试公司",
+        },
+        {
+            "candidate_id": "img_019", "order_index": 19, "chapter": "1.财务报告",
+            "location": "1.财务报告 · 第19张附图", "image_px": [1345, 1901],
+            "bucket": "qualification", "doc_kind": "qualification",
+            "redacted_text": "审计报告签字页 注册会计师", "redacted_excerpt": "审计报告签字页 注册会计师",
+        },
+        {
+            "candidate_id": "img_091", "order_index": 91, "chapter": "2.项目经理资料",
+            "location": "2.项目经理资料 · 第91张附图", "image_px": [598, 381],
+            "bucket": "personnel", "doc_kind": "id_card",
+            "redacted_text": "居民身份证", "redacted_excerpt": "居民身份证",
+        },
+        {
+            "candidate_id": "img_093", "order_index": 93, "chapter": "2.项目经理资料",
+            "location": "2.项目经理资料 · 第93张附图", "image_px": [1424, 961],
+            "bucket": "personnel", "doc_kind": "personnel_cert",
+            "redacted_text": "普通高等学校毕业证书 计算机网络技术专业", "redacted_excerpt": "普通高等学校毕业证书 计算机网络技术专业",
+        },
+    ]
+    img_bytes = {p["candidate_id"]: _png_bytes(p["image_px"][0], p["image_px"][1]) for p in ocr_pages}
+    corpus = aep.build_audit_evidence_corpus(
+        view=None,
+        source_format="docx",
+        ocr_pages=ocr_pages,
+        proof_image_bytes=img_bytes,
+        primary_ocr_engine="deepseek",
+    )
+
+    # 1. Explicit "第19张附图" resolves to img_019, NOT chapter prefix "1"!
+    im19, _ = corpus.resolve_image_record("1.财务报告 第19张附图（审计报告签字页）")
+    assert im19 is not None and im19["candidate_id"] == "img_019"
+
+    seen_calls: list[tuple[str, list[str]]] = []
+
+    def _fake_vis(sha: str, raw: bytes, fields: list[str], engine: str) -> dict[str, Any]:
+        cid = next(k for k, v in img_bytes.items() if v == raw)
+        seen_calls.append((cid, list(fields)))
+        return {"status": "ok", "cost_cny": 0.001, "result": {"legibility": "clear", "confidence": "high"}}
+
+    # Specialists request img_007 TWICE (by ID and by descriptive text) and img_019 by text,
+    # while forgetting img_004 (415x268 low-res) and img_093 (graduation cert in chapter with img_091 first!).
+    _ev, meta = aep.execute_evidence_requests(
+        corpus,
+        [
+            aep.AuditEvidenceRequest(
+                action="inspect_image_vision",
+                target="img_007",
+                neutral_fields=["企业名称", "有效期"],
+                reason="名称不一致",
+            ),
+            aep.AuditEvidenceRequest(
+                action="inspect_image_vision",
+                target="安全生产许可证扫描件（八、营业执照与资质证书第7张附图）",
+                neutral_fields=["企业名称", "证号"],
+                reason="名称不一致",
+            ),
+            aep.AuditEvidenceRequest(
+                action="inspect_image_vision",
+                target="1.财务报告 第19张附图",
+                neutral_fields=["注册会计师签名"],
+                reason="签名冲突",
+            ),
+        ],
+        mode="business",
+        findings_for_auto_guards=[
+            {"title": "安全生产许可证企业名称识别异常", "location": "八、营业执照与资质证书", "detail": "名称差一字"},
+            {"title": "项目经理毕业证书校名与简历表不一致", "location": "2.项目经理资料", "detail": "毕业证书专业计算机网络技术校名冲突"},
+            {"title": "检出1张低分辨率嵌入图片", "location": "三、授权委托书", "detail": "尺寸偏小(415×268像素)"},
+        ],
+        vision_caller=_fake_vis,
+    )
+
+    called_ids = [cid for cid, _ in seen_calls]
+    # img_007 deduplicated to EXACTLY 1 call (merging neutral_fields)!
+    assert called_ids.count("img_007") == 1
+    img7_fields = next(fs for cid, fs in seen_calls if cid == "img_007")
+    assert "有效期" in img7_fields and "证号" in img7_fields
+    # img_005 (license at index 0 of chapter 8) MUST NOT be grabbed since img_007 is already queued!
+    assert "img_005" not in called_ids
+    # img_004 (exact pixel match 415x268) MUST be queued & inspected!
+    assert "blind_vision:img_004" in meta["auto_guards"]
+    assert "img_004" in called_ids
+    # Pass B for chapter 2 MUST score excerpt overlap and pick img_093 (diploma), NOT img_091 (ID card at index 0)!
+    assert "blind_vision:img_093" in meta["auto_guards"]
+    assert "img_093" in called_ids
+    assert "img_091" not in called_ids
+    # img_019 resolved accurately!
+    assert "img_019" in called_ids
+    assert meta["vision_calls"] == 4

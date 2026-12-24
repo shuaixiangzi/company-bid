@@ -1898,7 +1898,8 @@ def audit_personnel_llm(
         "     重点排查**明显属于无关第三方公司缴纳的社保**（不含本单位及各地分公司）、**缺少招标要求的险种（如缺养老/工伤/失业）**。\n"
         "   - **严格去重与严禁跨人自相矛盾**：单个人员已在 `person.anomalies` 中指出的问题，**绝不要在 `global_anomalies` 中再汇总重复一遍**！"
         "描述某人缺某证扫描件时，只客观陈述该人本人的表格与扫描页事实，**不要顺带断言“同批其他人均有附件”**，防止与另一人的缺件结论自相矛盾！\n"
-        "4. 未见明确问题的人员不要强行凑异常；严禁编造页码或姓名。"
+        "4. 未见明确问题的人员不要强行凑异常；严禁编造页码或姓名。\n"
+        "5. **思考极简纪律**：内部思考禁止逐页复述或逐行抄写正常匹配的社保月份与证书原文，只记录关键身份证号对应关系、实质差异与缺件后直接输出 JSON。"
     ) + _EVIDENCE_REQUEST_RULE_BUSINESS + _HUMAN_READABLE_OUTPUT_RULE
     pers_payload: dict[str, Any] = {
         "bidder_company_name": bidder_company_name or "",
@@ -2458,6 +2459,7 @@ def audit_performance_llm(
         "允许的替代证明已提供，不报另一种缺失。禁止替评委判定资格或打分。\n"
         "4. **合规边界**：你只做事实提取与初审建议，不要擅自判定“绝对合格/废标”，硬性年份与金额门槛将由程序确定性核算。"
         "\n5. **物理装订错位排查**：若某张验收单/发票/合同页的物理位置（location/chapter）挂在另一项业绩下，请记录并可发起 `read_adjacent_images` 核查邻接附件。"
+        "\n6. **思考极简纪律**：内部思考直接按合同归组提取金额、日期、证明类型与工作范围要点，禁止逐页复述扫描件全文或重复推演，核完即刻输出 JSON。"
     ) + _EVIDENCE_REQUEST_RULE_BUSINESS + _HUMAN_READABLE_OUTPUT_RULE
     perf_payload: dict[str, Any] = {
         "project_name": tender_criteria.get("project_name") or "",
