@@ -1315,3 +1315,74 @@ def test_pricing_table_xml_merge_dedupe_and_internal_review_docx_excluded():
     assert "最高投标限价45万元" in joined
     assert "投标文件审核表" not in joined
     assert "含税不含税" not in joined
+
+
+def test_deadline_extraction_skips_distribution_window_and_uses_review_time_plus_date_summary_refresh():
+    """Verify:
+    1. `_extract_deadline_parts` ignores tender-file distribution end dates (`询比文件发放时间至...`) and falls back to `评审时间`/`开启时间`.
+    2. Explicit submission deadline still overrides `评审时间`.
+    3. `dates_and_deadline` check summary refreshes cleanly when local date alerts are merged by Business Arbiter.
+    """
+    from company_bid.platform import bid_proof_auditor as bpa
+
+    inquiry_txt = (
+        "四、时间安排\n"
+        "1、询比文件发放时间：2026年4月15日11:00:00至 2026年4月28日11:00:00（北京时间）。\n"
+        "2、询比文件发放方式：电子平台\n"
+        "3、评审时间：2026年4月29日8:30（北京时间）\n"
+    )
+    dt, tm = bpa._extract_deadline_parts(inquiry_txt)
+    assert dt == date(2026, 4, 29)
+    assert tm == "08:30"
+
+    explicit_txt = (
+        "1、评审时间：2026年5月10日9:00\n"
+        "2、响应文件递交截止时间：2026年5月8日14:30\n"
+    )
+    dt2, tm2 = bpa._extract_deadline_parts(explicit_txt)
+    assert dt2 == date(2026, 5, 8)
+    assert tm2 == "14:30"
+
+    base_rep = {
+        "overall_status": "fail",
+        "checks": [
+            {
+                "check_id": "dates_and_deadline",
+                "label": "日期",
+                "category": "dates",
+                "status": "fail",
+                "blocker_count": 2,
+                "warning_count": 0,
+                "info_count": 0,
+                "summary": "检出 2 项日期逻辑异常",
+            }
+        ],
+        "findings": [
+            {"candidate_id": "LB2", "check_id": "dates_and_deadline", "severity": "blocker", "title": "封面落款日期晚于开标截止时间", "location": "封面", "detail": "落款日期异常"},
+            {"candidate_id": "LB3", "check_id": "dates_and_deadline", "severity": "blocker", "title": "承诺落款日期晚于开标截止时间", "location": "承诺函", "detail": "落款日期异常"},
+        ],
+        "pricing": {"within_ceiling": True},
+    }
+    merged = sba._merge_proof_checks_into_report(
+        base_rep,
+        {
+            "ocr": {"status": "completed", "message": "完成"},
+            "performance": {"counts": {"total": 0}},
+            "qualifications": [],
+            "credit_screenshots": [],
+            "personnel": [],
+            "findings": [],
+            "_arbitration_actions": {
+                "local_business_actions": {
+                    "LB2": {"status": "false_positive_dismissed", "orig_title": "封面日期"},
+                    "LB3": {"status": "false_positive_dismissed", "orig_title": "承诺日期"},
+                }
+            },
+            "llm_audit": {"status": "completed", "modules": {}},
+        },
+        source_format="docx",
+    )
+    dt_chk = next(c for c in merged["checks"] if c["check_id"] == "dates_and_deadline")
+    assert dt_chk["status"] == "pass"
+    assert "2 项日期逻辑异常" not in dt_chk["summary"]
+    assert "已复核合并" in dt_chk["summary"]

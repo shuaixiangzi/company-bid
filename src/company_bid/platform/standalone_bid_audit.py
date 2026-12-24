@@ -409,6 +409,11 @@ def _merge_proof_checks_into_report(
                     chk["summary"] = "无未渲染标记、无模板占位词、无漏填日期槽（已复核合并）"
                 else:
                     chk["summary"] = f"保留 {cb} 处硬性占位/域错、{cw + ci} 处待核空槽"
+            elif cid_chk == "dates_and_deadline" and (arb_actions.get("local_business_actions") or {}):
+                if cb == 0 and cw == 0 and ci == 0:
+                    chk["summary"] = "落款与截止日期逻辑核验已复核合并（详见正文语义或未见异常）"
+                else:
+                    chk["summary"] = f"保留 {cb + cw + ci} 项日期逻辑异常"
 
     blocker = sum(1 for f in all_findings if f.get("severity") == "blocker")
     warning = sum(1 for f in all_findings if f.get("severity") == "warning")

@@ -675,7 +675,7 @@ def extract_tender_criteria_llm(
     if store is not None and http_caller is None:
         model_name = provider.DEEPSEEK_DIRECT_MODEL
         cache_key = hashlib.sha256(
-            f"tender_criteria_v5|{model_name}|{packed}".encode("utf-8")
+            f"tender_criteria_v6|{model_name}|{packed}".encode("utf-8")
         ).hexdigest()
         try:
             cache_path = store.resolve(
@@ -709,7 +709,9 @@ def extract_tender_criteria_llm(
         "1. 基本要素：`project_name`（完整项目名称）、`tender_code`（招标/项目编号）、"
         "`ceiling_wan`（最高限价/控制价/预算金额，换算为万元纯数字，如 120000 元填 12.0；若无或分项限价无法合并则 null）、"
         "`lot_ceilings`（仅当本项目划分多个标段/包且各标段有独立最高限价时，逐标段填写 `lot_label` 如「标段一」「标段二」、`ceiling_wan` 纯数字万元、`ceiling_basis` 及原句 `ceiling_quote`；单标段留空数组 `[]`）、"
-        "`bid_deadline`（投标/响应文件递交截止或开标日期，YYYY-MM-DD；如有补遗答疑延期以最新为准）、"
+        "`bid_deadline`（投标/响应文件递交截止日期，YYYY-MM-DD；如有补遗答疑延期以最新为准。"
+        "**严禁把“招标/采购/询比文件发放、发售、获取、下载或报名截止时间”误填为 `bid_deadline`**！"
+        "若采购公告未单独列出响应文件递交截止时间、仅列出“开标时间/开启时间/评审时间”，则以开标/开启/评审日期作为 `bid_deadline`）、"
         "`announcement_date`（招标公告发布/文件发出日期，YYYY-MM-DD；未提及填 null）。\n"
         "2. 业绩要求（`perf_*`）：是否要求业绩、起算日期（YYYY-MM-DD，如“近三年”请对照 bid_deadline 推算并在 perf_since_expr 写明原文）、"
         "单笔最低金额（万元）、资格硬门槛最低项数、要求的支撑件类型（从 contract/award_notice/acceptance/invoice/owner_eval 中选择）、"
