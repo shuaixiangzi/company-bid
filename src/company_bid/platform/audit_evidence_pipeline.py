@@ -297,8 +297,13 @@ def _load_tender_documents(
                     "reason": role_info["reason"][:200],
                 })
                 continue
-            role = "main" if tf.get("role") == "main" else "attachment"
-            semantic_role = (role_info or {}).get("role") or ("tender_main" if role == "main" else "tender_supplement")
+            has_semantic_main = any(v["role"] == "tender_main" for v in role_by_name.values())
+            if has_semantic_main:
+                semantic_role = (role_info or {}).get("role") or "tender_supplement"
+                role = "main" if semantic_role == "tender_main" else "attachment"
+            else:
+                role = "main" if tf.get("role") == "main" else "attachment"
+                semantic_role = (role_info or {}).get("role") or ("tender_main" if role == "main" else "tender_supplement")
             doc_id = f"tender_{idx}"
             blob: bytes | None = None
             raw_in_mem = tf.get("_raw_bytes")

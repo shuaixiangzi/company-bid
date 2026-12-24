@@ -221,16 +221,18 @@ def _merge_proof_checks_into_report(
         if pr_st == "completed":
             pr_cnt = int(pricing_mod.get("finding_count") or 0)
             pr_note = (
-                f"匿名报价直审另检出 {pr_cnt} 项提醒"
+                f"独立匿名报价专窗检出 {pr_cnt} 项提醒"
                 if pr_cnt > 0
-                else "已完成匿名完整报价直审复核"
+                else "独立匿名报价专窗复核未见异常"
             )
             cur_sum = str(pricing_chk.get("summary") or "")
-            if pr_note not in cur_sum:
-                pricing_chk["summary"] = f"{cur_sum}；{pr_note}" if cur_sum else pr_note
+            if not cur_sum or cur_sum == "已交由独立匿名报价专窗核算":
+                pricing_chk["summary"] = pr_note
+            elif pr_note not in cur_sum:
+                pricing_chk["summary"] = f"{cur_sum}；{pr_note}"
         elif pr_st == "failed":
             cur_sum = str(pricing_chk.get("summary") or "")
-            pr_note = "匿名报价直审未完成（已保留本地规则核验）"
+            pr_note = "匿名报价直审未完成，请人工复核报价表与清单"
             if pr_note not in cur_sum:
                 pricing_chk["summary"] = f"{cur_sum}；{pr_note}" if cur_sum else pr_note
     checks.extend([
@@ -297,7 +299,12 @@ def _merge_proof_checks_into_report(
         return False
 
     pricing = report.get("pricing") or {}
-    if "pricing" in report and pricing.get("within_ceiling") is None:
+    pricing_llm_completed = str(pricing_mod.get("status") or "") == "completed"
+    if (
+        "pricing" in report
+        and pricing.get("within_ceiling") is None
+        and (not pricing_llm_completed or pricing.get("ceiling_yuan") is None)
+    ):
         if not _has_uncomparable_pricing_finding():
             mark_gap(
                 "pricing_and_arithmetic", "报价与限价无法比较",

@@ -741,3 +741,157 @@ def test_standalone_audit_rejects_offline_llm_mode(tmp_path, monkeypatch):
             max_ocr_images=5,
             llm_http_caller=None,
         )
+
+
+def test_semantic_tender_main_overrides_upload_order_for_main_sources_and_price_terms(tmp_path):
+    """Out-of-order uploads (e.g. tech scheme uploaded first, real tender_main third) MUST route
+    `tender_main` as primary for BOTH `price_terms` verification AND `_main_tender_sources`."""
+    from company_bid.platform import standalone_llm_auditor as sla
+    from company_bid.platform.intranet_paddle_ocr import SensitivePseudonymizer
+    from company_bid.storage import LocalStore
+
+    store = LocalStore(tmp_path / "store")
+    base_criteria = {
+        "source_files": [
+            {"filename": "技术方案V3.pdf", "role": "main"},
+            {"filename": "工程量清单.pdf", "role": "attachment"},
+            {"filename": "正式询比文件主件.pdf", "role": "attachment"},
+        ],
+        "_per_file_texts": [
+            ("技术方案V3.pdf", "main", "[招标第1页]\n技术方案概述：24处防腐层开挖。"),
+            ("工程量清单.pdf", "attachment", "[招标第1页]\n分部分项清单明细。"),
+            (
+                "正式询比文件主件.pdf",
+                "attachment",
+                "[招标第1页]\n最高限价不超过72.4217万元（不含税）。\n[招标第2页]\n承诺书未填写项目编号将被否决响应。",
+            ),
+        ],
+    }
+
+    def _mock_http(endpoint, body, secret, timeout):
+        return json.dumps({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": json.dumps({
+                        "file_roles": [
+                            {"filename": "技术方案V3.pdf", "role": "tender_supplement", "reason": "技术方案附件"},
+                            {"filename": "工程量清单.pdf", "role": "tender_boq", "reason": "工程量清单"},
+                            {"filename": "正式询比文件主件.pdf", "role": "tender_main", "reason": "正式招标主件"},
+                        ],
+                        "project_name": "测试防腐项目",
+                        "ceiling_wan": 72.4217,
+                        "ceiling_basis": "excl",
+                        "ceiling_comparison": "lte",
+                        "ceiling_quote": "最高限价不超过72.4217万元（不含税）",
+                    }, ensure_ascii=False),
+                },
+            }],
+            "usage": {"prompt_tokens": 300, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 300, "completion_tokens": 80},
+        }).encode("utf-8")
+
+    merged = sla.extract_tender_criteria_llm(
+        "full text",
+        base_criteria,
+        store=store,
+        http_caller=_mock_http,
+    )
+    # Real `tender_main` promoted to semantic main -> `price_terms` verified against it!
+    assert merged["price_terms"]["ceiling_yuan"] == 724217.0
+    assert merged["price_terms"]["basis"] == "excl"
+    assert merged["_per_file_texts"][0][0] == "正式询比文件主件.pdf"
+    assert merged["_per_file_texts"][0][1] == "main"
+
+    # `_main_tender_sources` reads the 2 pages of `正式询比文件主件.pdf`, NOT slot-0 `技术方案V3.pdf`!
+    sources, _trunc = sla._main_tender_sources(merged, SensitivePseudonymizer(), 20_000)
+    joined = "\n".join(sources.values())
+    assert "承诺书未填写项目编号将被否决响应" in joined
+    assert "技术方案概述" not in joined
+
+
+def test_form_b_qual_does_not_post_inject_credit_site_warning_and_verifies_corpus_citations(tmp_path):
+    """Verify two residual-rule cleanups:
+    1. In Form B (`corpus` present), `audit_qual_and_credit_llm` does NOT blindly tack on a Python
+       post-hoc 'missing credit site' warning behind the LLM's back when the LLM verified via `search_tender`
+       that the site is queried by the review panel.
+    2. `_verified_citations` verifies quotes fetched from active `corpus.tender_docs` (no false unverified prefix)
+       and `_postprocess_body_findings` does not demote missing-required-field defects to `info`.
+    """
+    from datetime import date
+    from company_bid.platform import standalone_llm_auditor as sla
+    from company_bid.storage import LocalStore
+
+    store = LocalStore(tmp_path / "store")
+    corpus = _make_test_corpus()
+    corpus.tender_docs["tender_1"] = ["信誉要求：信用中国由评审小组在评审现场登录网站查询，响应人无需提供截图。\n承诺书未填项目编号将被否决。"]
+
+    def _mock_qual_http(endpoint, body, secret, timeout):
+        if len(body["messages"]) == 2:
+            return json.dumps({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps({
+                            "qualifications": [],
+                            "credit_screenshots": [],
+                            "missing_required_qualifications": [],
+                            "extra_risks": [],
+                            "tool_requests": [{"action": "search_tender", "query": "信用中国 评审小组"}],
+                        }, ensure_ascii=False),
+                    },
+                }],
+                "usage": {"prompt_tokens": 400, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 400, "completion_tokens": 50},
+            }).encode("utf-8")
+        # Turn 2: LLM saw "由评审小组查询" in tool_results and cleanly returns empty missing list!
+        return json.dumps({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": json.dumps({
+                        "qualifications": [],
+                        "credit_screenshots": [],
+                        "missing_required_qualifications": [],
+                        "extra_risks": [],
+                        "tool_requests": [],
+                    }, ensure_ascii=False),
+                },
+            }],
+            "usage": {"prompt_tokens": 500, "prompt_cache_hit_tokens": 380, "prompt_cache_miss_tokens": 120, "completion_tokens": 30},
+        }).encode("utf-8")
+
+    _q, _c, findings, meta = sla.audit_qual_and_credit_llm(
+        [{"candidate_id": "img_001", "bucket": "qualification", "doc_kind": "qualification", "location": "执照", "redacted_text": "营业执照"}],
+        {"credit_requirements": {"required_sites": ["信用中国"]}},
+        date(2026, 12, 25),
+        None,
+        corpus=corpus,
+        store=store,
+        http_caller=_mock_qual_http,
+    )
+    assert meta["ran_tool_loop"] is True
+    assert not any("信用中国" in f["title"] for f in findings)
+
+    # `_postprocess_body_findings` verifies citation against `corpus.tender_docs` even if missing from `sources`
+    parsed_body = sla.BodySemanticsLLMOutput.model_validate({
+        "findings": [{
+            "dimension": "form_and_fact_consistency",
+            "severity": "blocker",
+            "basis": "template_note",
+            "tender_citations": [{"source_id": "tender_1", "quote": "承诺书未填项目编号将被否决"}],
+            "title": "承诺书（五）未填写项目编号并残留模板提示语",
+            "location": "十六、承诺书（五）",
+            "detail": "未填写项目编号，招标明文规定将被否决。",
+        }],
+        "checked_summary": "完成检查",
+    })
+    body_findings, _adj, _notes = sla._postprocess_body_findings(
+        parsed_body,
+        {},
+        tech_scans=[],
+        truncated_targets=[],
+        corpus=corpus,
+    )
+    assert len(body_findings) == 1
+    assert body_findings[0]["severity"] == "blocker"
+    assert body_findings[0]["tender_reference_unverified"] is False
+    assert "未能定位" not in body_findings[0]["detail"]

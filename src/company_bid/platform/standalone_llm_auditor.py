@@ -817,6 +817,50 @@ def _perf_excerpts_indicate_scoring_only(excerpts: list[str] | None) -> bool:
     return bool(_PERF_SCORING_BONUS_RE.search(blob)) and not bool(_PERF_HARD_GATE_RE.search(blob))
 
 
+def _normalize_per_file_roles(
+    per_files: Any,
+    file_roles: Any,
+) -> list[tuple[str, str, str]]:
+    """Align `_per_file_texts` roles with Stage 0 semantic `file_roles` so out-of-order uploads
+    always route the real `tender_main` file as primary (`main`), while keeping upload-order fallback
+    when `file_roles` has no `tender_main` entry."""
+    valid_rows: list[tuple[str, str, str]] = []
+    for row in per_files or ():
+        if isinstance(row, (tuple, list)) and len(row) == 3 and isinstance(row[2], str):
+            valid_rows.append((str(row[0] or ""), str(row[1] or ""), row[2]))
+    if not valid_rows or not file_roles:
+        return valid_rows
+
+    role_by_name: dict[str, str] = {}
+    for item in file_roles:
+        if isinstance(item, dict):
+            fn = str(item.get("filename") or "").strip()
+            rl = str(item.get("role") or "").strip()
+            if fn and rl:
+                role_by_name[fn] = rl
+        elif hasattr(item, "filename") and hasattr(item, "role"):
+            fn = str(getattr(item, "filename") or "").strip()
+            rl = str(getattr(item, "role") or "").strip()
+            if fn and rl:
+                role_by_name[fn] = rl
+
+    main_names = {fn for fn, rl in role_by_name.items() if rl == "tender_main"}
+    if not main_names:
+        return valid_rows
+
+    mains: list[tuple[str, str, str]] = []
+    others: list[tuple[str, str, str]] = []
+    for fname, orig_role, txt in valid_rows:
+        sem_role = role_by_name.get(fname, "")
+        if fname in main_names:
+            mains.append((fname, "main", txt))
+        elif sem_role in {"tender_boq", "tender_supplement", "non_tender_internal", "suspected_unrelated"}:
+            others.append((fname, "attachment", txt))
+        else:
+            others.append((fname, orig_role, txt))
+    return mains + others
+
+
 def extract_tender_criteria_llm(
     full_text: str,
     base_criteria: dict[str, Any],
@@ -839,7 +883,7 @@ def extract_tender_criteria_llm(
     if store is not None and http_caller is None:
         model_name = provider.DEEPSEEK_DIRECT_MODEL
         cache_key = hashlib.sha256(
-            f"tender_criteria_v7|{model_name}|{packed}".encode("utf-8")
+            f"tender_criteria_v8|{model_name}|{packed}".encode("utf-8")
         ).hexdigest()
         try:
             cache_path = store.resolve(
@@ -890,8 +934,10 @@ def extract_tender_criteria_llm(
         "一种材料内部的必备页不改变材料之间的任选关系，评分加分选项不要混入资格必备件。"
         "`perf_min_count` 仅当招标文件规定了【资格硬门槛最低业绩数量】（如“资格要求：须提供不少于 2 项类似业绩，否则无效”）时填写；"
         "若只是评分加分项（如“每提供 1 个得 1 分、最高 5 分”），`perf_min_count` 必须为 null（不得填 1），此类加分项原文仅放入 scoring_excerpts。\n"
-        "3. 信誉/信用要求（`credit_*`）：明确要求查询的信用网站名称（如「信用中国」「国家企业信用信息公示系统」「中国执行信息公开网」「中国政府采购网」等）、"
-        "截图时间要求（如“公告发布后至截标前”）及原文摘录。\n"
+        "3. 信誉/信用要求（`credit_*`）：`credit_required_sites` **仅提取招标文件明确要求【投标人/响应人自行提供查询截图】的信用网站名称**"
+        "（如「信用中国」「国家企业信用信息公示系统」「中国执行信息公开网」「中国政府采购网」等）；"
+        "**若招标正文或表尾脚注写明某网站“由评审小组/评标委员会/采购人现场登录网站查询”或不要求投标人自附截图，严禁将其列入 `credit_required_sites`**（仅可在 `credit_excerpts` 中保留原句）。"
+        "同时提取截图时间要求（如“公告发布后至截标前”）及原文摘录。\n"
         "4. 人员与社保要求（`personnel_*`）：要求配置的关键岗位（项目经理/技术负责人/安全员/资料员等）、"
         "证书要求（建造师/安全B证/安全C证/职称/特种作业等）、社保月数与缴纳口径（务必区分：`personnel_social_security_mode=\"any_in_window\"` "
         "表示“近N个月内任意一个月”，`\"consecutive\"` 表示“连续缴纳N个月”，未说明填 `\"unspecified\"`）、要求险种（如养老/工伤/失业）、"
@@ -954,6 +1000,11 @@ def extract_tender_criteria_llm(
             merged["excluded_internal_files"] = excluded_internal
         if suspected_unrelated:
             merged["suspected_unrelated_files"] = suspected_unrelated
+        # Re-align `_per_file_texts` using semantic `file_roles` so out-of-order uploads always put real `tender_main` first!
+        if merged.get("_per_file_texts"):
+            merged["_per_file_texts"] = _normalize_per_file_roles(
+                merged["_per_file_texts"], merged["file_roles"]
+            )
     if parsed.project_name.strip():
         merged["project_name"] = parsed.project_name.strip()[:160]
     if parsed.tender_code and parsed.tender_code.strip():
@@ -978,11 +1029,11 @@ def extract_tender_criteria_llm(
     if lot_ceilings_clean:
         merged["lot_ceilings"] = lot_ceilings_clean
 
-    # The comparison operator attaches only to the quoted amount in the primary
-    # source. Do not carry it to a manually changed cap or to a checklist sample.
-    main = next((row[2] for row in base_criteria.get("_per_file_texts") or []
-                 if isinstance(row, (tuple, list)) and len(row) == 3 and row[1] == "main"), "")
-    source_key = _quote_key(main or (full_text if not base_criteria.get("_per_file_texts") else ""))
+    # The comparison operator attaches only to the quoted amount in the semantic primary
+    # tender source (preferring Stage 0 `file_roles == tender_main` over raw upload order).
+    eff_per_files = _normalize_per_file_roles(merged.get("_per_file_texts"), merged.get("file_roles"))
+    main = "\n\n".join(row[2] for row in eff_per_files if row[1] == "main")
+    source_key = _quote_key(main or (full_text if not eff_per_files else ""))
     price_terms: dict[str, Any] = {}
     quote = _quote_key(parsed.ceiling_quote)
     ceiling_target = Decimal(str(merged["ceiling_yuan"])) if merged.get("ceiling_yuan") is not None else None
@@ -1560,8 +1611,10 @@ def audit_qual_and_credit_llm(
         "     ① 财务审计报告的附表页（资产负债表、利润表、现金流量表、所有者权益变动表）常为 90° 横向扫描且盖有倒置/侧向圆形弯字红章，极易产生个别字形偏差；"
         "只要审计报告封面与审计意见页主体名称及年度一致，**严禁仅凭横向财务附表或圆形红章文字的疑似 OCR 偏差报 `extra_risks`，也无需仅为横向附表红章发起 `inspect_image_vision`！**\n"
         "     ② 核心证照或信用查询截图若与投标人全称或法定代表人姓名存在 1～2 字形近差异（无法确定是原件错字还是小字 OCR 误识），"
-        "**严禁直接下 `blocker` 结论**，请通过 `evidence_requests` 发起 `inspect_image_vision` 请求调取独立视觉模型核对原图，同时仅保留待核风险提示。\n"
-        "3. `missing_required_qualifications`：对照 `tender_qualification_requirements`，仅列出招标明确要求但本次已扫描页面中未见到的企业证照、资质证书、审计报告或信用类证明文件（供人工核查）；"
+        "**严禁直接下 `blocker` 结论**，请直接通过 `tool_requests` 发起 `inspect_image_vision` 调独立视觉模型复看原图后再定论。\n"
+        "3. `missing_required_qualifications`：对照 `tender_qualification_requirements` 与 `tender_credit_requirements`，"
+        "仅列出招标明确要求【投标人自行提供】但本次已扫描页面与原生正文中均未见到的企业证照、资质证书、审计报告或信用查询截图（供人工核查）；"
+        "**核查缺失信用网站截图前，请先调用 `search_tender` 核对招标信誉条款原文及页尾脚注**——若招标原文写明某网站“由评审小组/评标委员会自行查询”，则不得报缺少该网站截图！"
         "严禁把“类似项目业绩”“业绩合同”等业绩类要求列入（业绩由独立业绩核验模块负责）。"
         "若 `declared_key_roles` 已列出标书申报的项目负责人、法定代表人或委托人姓名，且信用/中国裁判文书网等查询截图中已包含对应人名的查询结果，"
         "即视为已覆盖该角色的信用查询，**严禁以“截图未注明其为项目负责人”为由误报缺少项目负责人/法定代表人信用或无行贿截图**！\n"
@@ -1725,22 +1778,26 @@ def audit_qual_and_credit_llm(
             "redacted_excerpt": _clean_line(c.quote, 220),
         })
 
-    # Required credit sites check
-    req_sites_raw = list((tender_criteria.get("credit_requirements") or {}).get("required_sites") or [])
-    req_sites = list(dict.fromkeys(_canonical_credit_site(s) for s in req_sites_raw if str(s).strip()))
-    if req_sites:
-        missing_sites = [s for s in req_sites if s not in seen_credit_sites]
-        if missing_sites:
-            findings.append({
-                "check_id": "proof_qual_and_credit",
-                "category": "proof_ocr",
-                "severity": "warning",
-                "title": f"未检出招标要求的信用查询截图：{'、'.join(missing_sites)}",
-                "location": "信誉/资格证明章节",
-                "detail": f"招标文件要求提供 {'、'.join(req_sites)} 查询记录，当前已识别截图覆盖：{'、'.join(sorted(seen_credit_sites)) or '无'}。",
-                "snippet": "",
-                "suggestion": "请核对标书中是否已完整粘贴全部要求的信用查询截图。",
-            })
+    # In Form B (`ran_tool_loop=True`), `qual_and_credit` verifies missing credit screenshots against
+    # real tender text via `search_tender` inside its tool loop; never blindly inject a post-hoc
+    # Python warning behind its back (which misses "由评审小组自行查询" footnotes!).
+    # Keep deterministic fallback ONLY for legacy single-turn invocations without a corpus.
+    if not meta.get("ran_tool_loop"):
+        req_sites_raw = list((tender_criteria.get("credit_requirements") or {}).get("required_sites") or [])
+        req_sites = list(dict.fromkeys(_canonical_credit_site(s) for s in req_sites_raw if str(s).strip()))
+        if req_sites:
+            missing_sites = [s for s in req_sites if s not in seen_credit_sites]
+            if missing_sites:
+                findings.append({
+                    "check_id": "proof_qual_and_credit",
+                    "category": "proof_ocr",
+                    "severity": "warning",
+                    "title": f"未检出招标要求的信用查询截图：{'、'.join(missing_sites)}",
+                    "location": "信誉/资格证明章节",
+                    "detail": f"招标文件要求提供 {'、'.join(req_sites)} 查询记录，当前已识别截图覆盖：{'、'.join(sorted(seen_credit_sites)) or '无'}。",
+                    "snippet": "",
+                    "suggestion": "请核对标书中是否已完整粘贴全部要求的信用查询截图。",
+                })
 
     missing_qual_titles: list[str] = []
     for mq in parsed.missing_required_qualifications:
@@ -2095,11 +2152,15 @@ def audit_personnel_llm(
         "   - **分公司参保合规原则（极其重要！）**：投标人（`bidder_company_name`）下属各地分公司（名称包含投标人主体字号的 `XX分公司`）"
         "     缴纳的社保属于投标人本单位社保体系！请务必阅读社保证明页尾的“说明/单位编号对应名称/打印时间”；"
         "     只要招标文件未明文禁止分公司参保，**绝对不可把分公司参保判为“非本单位社保”红线（`blocker`）或异常**！\n"
-        "   - **手写劳动合同与视觉复核原则（极其重要！）**：扫描件中手写填空的乙方姓名或手写签署日期极易产生单字/单数字形近 OCR 误识。"
-        "     只要同份合同满足以下任一条件：① 封面/正文/签字页任意一处出现本人姓名或仅有单字形近差异；② 家庭住址或身份证号与本人证照一致；"
-        "     ③ 仅有疑似手写字形或手写日期单数字偏差，且**无明确的印刷体他人全名/印刷体他人身份证号冲突**，"
-        "     **严禁直接下 `blocker`！** 如仍存疑，请通过 `evidence_requests` 发起 `inspect_image_vision` 请求原图视觉复核，并至多标注 `basis=ocr_only` 或 `warning`。"
-        "     只有确凿发现**印刷体姓名明显属于无关他人**、**印刷体身份证号/出生日期冲突**或**明确错贴整份他人合同**时才报高风险异常！\n"
+        "   - **逐项核对简历表、人员配置表与证书扫描原件**：对每位关键人员，逐项比对表格中填写的**毕业学校、毕业专业、职称从事专业、执业资格及证书编号**"
+        "与所附毕业证、职称证、建造师/安全考核等证书扫描原件（留意“电力”与“电气”等单字差异、职称“从事专业”与人员表专业口径差异、简历表填“/”却实际附有多本证书等），确有不一致须列入本人 `anomalies`。\n"
+        "   - **善用 `inspect_image_vision` 核实扫描疑点（勿把未核实的 OCR 疑点留给用户！）**："
+        "凡遇到扫描件 OCR 读数疑似异常或自相矛盾（例如两份同单位社保证明的“当前参保人数”差异悬殊、证书专业/校名/证号模糊或差一字、劳动合同手写姓名或手写日期疑为形近字），"
+        "请**直接通过 `tool_requests` 调用 `inspect_image_vision` 复看原图**（如原图歪斜或倒置，指定 `rotate` 顺时针角度及 `region`/`crop_box`）核清后再下结论；"
+        "视觉复看确认与标书一致即消除误报（并把 `labor_contract_employee_name` 修正为本人真实姓名），确凿不一致则明确记录！\n"
+        "   - **手写劳动合同与视觉复核原则**：扫描件手写乙方姓名或签署日期若仅有单字形近差异且无印刷体他人全名/他人身份证号冲突，"
+        "**严禁直接下 `blocker`！** 优先调用 `inspect_image_vision` 复看原图核实；未能复看时至多标 `basis=ocr_only` 或 `warning`。"
+        "只有确凿发现印刷体姓名/身份证号属于无关他人或错贴整份他人合同时才报高风险异常！\n"
         "   - **身份证按需核查**：仅当 `tender_personnel_requirements.requires_id_card` 为 true 时才提示缺少身份证；"
         "     若招标文件未要求附身份证，**严禁报“未见 XX 身份证扫描件”**！\n"
         "   - **社保口径核查**：务必对照 `social_security_mode`——若是 `any_in_window`（如“近6个月内任意1个月”），只要该窗口内有至少1个月缴费即满足，**不要报月数不足**；"
@@ -2336,8 +2397,15 @@ def audit_personnel_llm(
                 "suggestion": anom.suggestion or "请核对原件扫描件与人员配置表是否一致。",
             })
 
-        # Deterministic labor-contract fallback ONLY if LLM did not already emit a labor-contract anomaly for this person
-        if person.has_labor_contract and lc_name and lc_name != person.name.strip() and not person_has_lc_anom:
+        # Deterministic labor-contract fallback ONLY when LLM didn't emit a labor-contract anomaly AND
+        # didn't already clear it via in-specialist vision recheck!
+        if (
+            person.has_labor_contract
+            and lc_name
+            and lc_name != person.name.strip()
+            and not person_has_lc_anom
+            and not (meta.get("ran_tool_loop") and int(meta.get("vision_calls") or 0) > 0)
+        ):
             any_lc_finding_emitted = True
             likely_handwriting = _is_single_char_cn_name_diff(person.name, lc_name)
             sev = "warning" if likely_handwriting else "blocker"
@@ -3120,18 +3188,30 @@ def _main_tender_sources(
     criteria: dict[str, Any], redactor: SensitivePseudonymizer, budget: int,
     *, comparison_text: str = "",
 ) -> tuple[dict[str, str], bool]:
-    """Bounded, page-addressable reading of the primary file already used for extraction."""
-    main = next((row[2] for row in criteria.get("_per_file_texts") or ()
-                 if isinstance(row, (tuple, list)) and len(row) == 3 and row[1] == "main"
-                 and isinstance(row[2], str)), "")
+    """Bounded, page-addressable reading of the semantic primary tender file (`file_roles == tender_main` preferred)."""
+    eff_files = _normalize_per_file_roles(criteria.get("_per_file_texts"), criteria.get("file_roles"))
+    excluded = _excluded_tender_filenames(criteria)
+    main_rows = [row for row in eff_files if row[1] == "main" and row[0] not in excluded and row[2].strip()]
+    if not main_rows:
+        return {}, False
+    main = "\n\n".join(row[2] for row in main_rows)
     if not main.strip() or budget <= 0:
         return {}, bool(main.strip())
     # These delimiters are written by _read_tender_text. DOCX chunks are not pages.
-    blocks = re.split(r"(?m)^\[招标第(\d+)页\][ \t]*\r?\n", main)
-    if len(blocks) > 1 and not blocks[0].strip():
-        entries = [(f"招标第{n}页", text) for n, text in zip(blocks[1::2], blocks[2::2])]
+    if len(main_rows) == 1:
+        blocks = re.split(r"(?m)^\[招标第(\d+)页\][ \t]*\r?\n", main)
+        if len(blocks) > 1 and not blocks[0].strip():
+            entries = [(f"招标第{n}页", text) for n, text in zip(blocks[1::2], blocks[2::2])]
+        else:
+            entries = [(f"主件文本块{i // 1800 + 1}", main[i:i + 1800]) for i in range(0, len(main), 1800)]
     else:
-        entries = [(f"主件文本块{i // 1800 + 1}", main[i:i + 1800]) for i in range(0, len(main), 1800)]
+        entries = []
+        for idx_m, (_fn, _rl, mtxt) in enumerate(main_rows, 1):
+            blocks = re.split(r"(?m)^\[招标第(\d+)页\][ \t]*\r?\n", mtxt)
+            if len(blocks) > 1 and not blocks[0].strip():
+                entries.extend((f"主件{idx_m}第{n}页", text) for n, text in zip(blocks[1::2], blocks[2::2]))
+            else:
+                entries.extend((f"主件{idx_m}块{i // 1800 + 1}", mtxt[i:i + 1800]) for i in range(0, len(mtxt), 1800))
     sources: dict[str, str] = {}
     if len(dict(entries)) != len(entries):
         return {}, True  # Do not silently alias duplicate page markers.
@@ -3167,13 +3247,35 @@ def _quote_key(text: str) -> str:
     return "".join(_norm(text).split())
 
 
-def _verified_citations(finding: BodySemanticFinding, sources: dict[str, str]) -> list[dict[str, str]]:
+def _verified_citations(
+    finding: Any,
+    sources: dict[str, str],
+    *,
+    corpus: AuditEvidenceCorpus | None = None,
+    mode: Literal["business", "pricing"] = "business",
+) -> list[dict[str, str]]:
     valid = []
     for cite in finding.tender_citations:
         key = _quote_key(cite.quote)
-        if len(key) >= 4 and key in _quote_key(sources.get(cite.source_id, "")):
-            if cite.model_dump() not in valid:
-                valid.append(cite.model_dump())
+        if len(key) < 4:
+            continue
+        matched = key in _quote_key(sources.get(cite.source_id, ""))
+        # Also verify quotes fetched via Form B `search_tender` / `read_tender_pages` against active corpus tender docs!
+        if not matched and corpus is not None and corpus.tender_docs:
+            for pages in corpus.tender_docs.values():
+                for ptxt in pages:
+                    if not ptxt:
+                        continue
+                    if key in _quote_key(ptxt):
+                        matched = True
+                        break
+                    if mode == "pricing" and corpus.anonymizer is not None and key in _quote_key(corpus.anonymizer(ptxt)):
+                        matched = True
+                        break
+                if matched:
+                    break
+        if matched and cite.model_dump() not in valid:
+            valid.append(cite.model_dump())
     return valid
 
 
@@ -3570,6 +3672,7 @@ def _postprocess_body_findings(
     *,
     tech_scans: list[dict[str, Any]],
     truncated_targets: list[dict[str, Any]],
+    corpus: AuditEvidenceCorpus | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
     findings: list[dict[str, Any]] = []
     adjusted = False
@@ -3578,23 +3681,26 @@ def _postprocess_body_findings(
             adjusted = True
             continue
         severity = f.severity
-        citations = _verified_citations(f, sources)
+        citations = _verified_citations(f, sources, corpus=corpus, mode="business")
         needs_source = f.basis in {"template_note", "tender_conflict", "signature_pending", "unresolved_choice"}
         unverified = (
             len(citations) < len(f.tender_citations)
             or (needs_source and len(citations) < (2 if f.basis == "tender_conflict" else 1))
         )
         cite_blob = " ".join(c.get("quote", "") for c in citations)
+        has_missing_slot = bool(_MISSING_REQUIRED_SLOT_RE.search(f.title + " " + f.detail))
         is_verified_veto_missing = (
             bool(citations)
             and bool(_VETO_CLAUSE_RE.search(cite_blob + " " + f.detail))
-            and bool(_MISSING_REQUIRED_SLOT_RE.search(f.title + " " + f.detail))
+            and has_missing_slot
         )
         if f.basis == "template_note":
-            # Never silence a real missing-required-field veto violation (e.g. commitment letter missing project code
-            # where the tender explicitly states noncompliance will be rejected) just because a template footer note remains!
+            # Never silence a real missing-required-field violation (e.g. commitment letter missing project code)
+            # just because a template footer note ALSO remains on the same page!
             if is_verified_veto_missing:
                 severity = "blocker" if not unverified else "warning"
+            elif has_missing_slot:
+                severity = "warning" if severity != "info" else "info"
             else:
                 severity = "info"
         elif f.basis in {"tender_conflict", "ocr_only", "editorial", "signature_pending"}:
@@ -3777,7 +3883,7 @@ def _run_body_single_window(
             "   a. 将公司/企业基本情况表逐字段对照执照/开户许可/账户信息原件，逐位核对统一社会信用代码、开户行、银行账号、注册地址、联系方式，抓出错栏、账号填成信用代码等硬伤。\n"
             "   b. 逐行核对初评、商务及技术评分索引中的手填页码与 `pdf_page_map.sections` 实页（未提供实页表时不猜页码）。\n"
             "   c. 整页浮图/重影核查：对照扫描 text 与 `native_before`/`native_after`，若 `docx_placement` 为 `in_front_of_text`/`behind_text`/`floating` 且图文条款重合，单列 `basis=layout` 提示同页叠放与遮盖核对，不得判成两页重复。\n"
-            "   d. 逐句精读投标函、响应函、资格承诺函、承诺函直至文末：严查**空缺未填人名**（如项目经理/授权人姓名留空）、**未明确选择的并列选项**（如“有/无”“是/否”并列未勾选，单列 `basis=unresolved_choice`）、残留给编制人的提示语（如“可自行补充”）、以及招标文件内部口径冲突（如两处起算时间/条件矛盾，单列 `basis=tender_conflict`）。\n"
+            "   d. 逐句精读投标函、响应函、投标函附录、资格承诺函、承诺书直至文末：严查**空缺未填必填项**（如项目编号、标段号、项目经理、工期、质量、保修/缺陷责任期、授权人姓名留空——若对应招标否决条款必须标 `basis=bid` 及 `severity=blocker`，**切勿仅因页尾残留格式注脚就降为 `basis=template_note`！** `basis=template_note` 仅用于单纯残留模板提示语、无实质内容漏填的情形）、**未明确选择的并列选项**（如“有/无”“是/否”并列未勾选，单列 `basis=unresolved_choice`）、以及招标文件内部口径冲突（单列 `basis=tender_conflict`）。\n"
             "   e. 若招标存在签章否决要求，合并为一条 `signature_pending`（info）提示人工核对签署人与签章状态，不下缺签结论。\n"
             "2. `commercial_contradictions`：对照招标商务条款、合同质保期/服务期/付款/不分包要求，排查投标函、商务偏离表、质量/售后承诺书与 `cross_domain_commitments` 之间的实质性期限或口径矛盾。\n"
             "3. `risky_overcommitments`：识别超出招标合同边界的额外高风险承诺（如超出合同约定质保期的终身负责/终身免费返工与技术支持、招标未要求却自加极端响应/到场时限），同类承诺合并为1条列出全部出处。\n"
@@ -3837,7 +3943,7 @@ def _run_body_single_window(
         http_caller=http_caller,
     )
     findings, adjusted, guard_notes = _postprocess_body_findings(
-        parsed, sources, tech_scans=tech_scans, truncated_targets=trunc_targets
+        parsed, sources, tech_scans=tech_scans, truncated_targets=trunc_targets, corpus=corpus
     )
     all_trunc_notices = list(dict.fromkeys(trunc_notices + guard_notes))
     meta["technical_spec_pages_sent"] = len(tech_scans)
@@ -4748,16 +4854,13 @@ def _pack_anonymous_pricing_tender(
     used_boq = 0
     used_clause = 0
     truncated = False
-    per_files = tender_criteria.get("_per_file_texts") or ()
-
+    per_files = _normalize_per_file_roles(tender_criteria.get("_per_file_texts"), tender_criteria.get("file_roles"))
     boq_entries: list[tuple[str, str]] = []
     clause_entries: list[tuple[int, str, str]] = []
 
     excluded_fnames = _excluded_tender_filenames(tender_criteria)
     for f_idx, row in enumerate(per_files, 1):
-        if not (isinstance(row, (tuple, list)) and len(row) == 3 and isinstance(row[2], str)):
-            continue
-        fname, role, text = str(row[0] or ""), str(row[1] or ""), row[2]
+        fname, role, text = row[0], row[1], row[2]
         if not text.strip():
             continue
         # Exclude files semantically classified as `non_tender_internal` or `suspected_unrelated`
@@ -4945,8 +5048,8 @@ def audit_pricing_anonymous_llm(
         "5. `abnormal_or_template_risk`（异常报价与模板残留）：识别明显量级异常的单价/合价（如多打或少打一位小数）、不平衡报价、"
         "混入无关收费项或残留招标模板提示语（如“此表为示例”，归 `basis=template_note`）。\n"
         "严格要求：\n"
-        "- `local_deterministic_summary.already_reported_local_titles` 为本地规则的初筛标题（仅供参考，本地正则可能存在口径误判）；"
-        "请聚焦本地程序未覆盖的实质问题，若发现本地告警之外的真实税额/汇总/清单缺陷，也请如实输出（后续由报价终审裁判统一核对合并）。\n"
+        "- 你是独立匿名报价与工程量清单的最终核验专窗：凡需核对分项加总、税额勾稽、不可竞争费、最高限价或大小写一致，请直接调用 `table_compute` 与 `eval_math` 精确验算后再输出终稿；"
+        "`local_deterministic_summary` 仅提供招标限价等参考事实，请以实际表内数字与精确算术核验为准。\n"
         "- 涉及招标要求的每条发现必须在 `tender_citations` 填原键 `source_id` 和连续逐字短引 `quote`（禁止改写拼接）。\n"
         "- `tender_pricing_truncated` 为 true 时不得凭缺页断言招标未作要求。\n"
         "- **思考精简**：内部思考务必极简直接，禁止逐行重算或复述所有正常清单行，只聚焦实质偏差与缺项输出 JSON。\n"
@@ -4974,7 +5077,7 @@ def audit_pricing_anonymous_llm(
     findings: list[dict[str, Any]] = []
     for f in parsed.findings:
         severity = f.severity
-        citations = _verified_citations(f, tender_sources)
+        citations = _verified_citations(f, tender_sources, corpus=corpus, mode="pricing")
         needs_source = f.basis in {"template_note", "tender_conflict"}
         unverified = (
             len(citations) < len(f.tender_citations)
