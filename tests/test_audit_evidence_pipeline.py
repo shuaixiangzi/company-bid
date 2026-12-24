@@ -1073,3 +1073,161 @@ def test_auto_guard_2_precision_targeting_canonical_dedupe_and_exact_pixel_prior
     # img_019 resolved accurately!
     assert "img_019" in called_ids
     assert meta["vision_calls"] == 4
+
+
+def test_pricing_arbiter_verifies_llm_math_without_local_conflicts_and_humanizes_arbiter_ids(tmp_path):
+    """Verify the 4 blind-test fixes:
+    1. Pricing Arbiter runs whenever `llm_pricing_findings` is non-empty (even with 0 local conflicts / 0 1-hop reqs)
+       and applies `refined_detail` + `refined_suggestion`.
+    2. `humanize_user_finding_text` strips leaked internal Arbiter IDs (`F26`, `AP1`, `LP1`) while preserving real codes.
+    3. `placeholders_and_refs` check summary refreshes when local placeholder alerts are merged by Business Arbiter.
+    4. `_run_body_single_window` enforces cross-track pricing-chapter ownership only when `exclude_pricing_tables=True`.
+    """
+    store = LocalStore(tmp_path)
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _fake_call_llm(**kwargs):
+        seen_payloads.append(kwargs["payload"])
+        return (
+            aep.PricingArbiterOutput(
+                llm_verdicts=[
+                    aep.PricingFindingVerdict(
+                        finding_id="AP1",
+                        status="confirmed_defect",
+                        final_severity="info",
+                        refined_detail="不含税394900.00元、含税418594.00元、税率6%，精确税额为23694.00元。",
+                        refined_suggestion="在报价表增设增值税税额栏并填写23694.00元（大写贰万叁仟陆佰玖拾肆元整）。",
+                        rationale="更正一轮心算偏差23700->23694",
+                    )
+                ],
+                summary_note="已复核税额算术。",
+            ),
+            {"status": "completed", "cost_cny": 0.03},
+        )
+
+    final_pr, _local_act, pr_meta = aep.run_pricing_arbiter(
+        local_pricing_findings=[],
+        llm_pricing_findings=[
+            {
+                "check_id": "pricing_and_arithmetic",
+                "category": "pricing",
+                "source": "anonymous_pricing_llm",
+                "severity": "info",
+                "title": "报价表未单独列明增值税税额",
+                "location": "3 报价表",
+                "detail": "税额应为23700.00元。",
+                "snippet": "不含税 394900.00; 含税 418594.00; 税率6%",
+                "suggestion": "填写23700.00元。",
+            }
+        ],
+        fetched_evidence=[],
+        anonymize_value=lambda v: v,
+        verify_no_identity_leaked=lambda _p: None,
+        restore_display_text=lambda s: s,
+        call_llm=_fake_call_llm,
+        store=store,
+    )
+    assert pr_meta["status"] == "completed"
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["llm_pricing_candidates"][0]["snippet"].startswith("不含税")
+    assert "23694.00" in final_pr[0]["detail"]
+    assert "23694.00" in final_pr[0]["suggestion"]
+
+    # 2. Internal arbiter candidate IDs stripped cleanly without harming real certificate/standard codes
+    assert sla.humanize_user_finding_text("请填写项目经理姓名，并与F26合并处理。") == "请填写项目经理姓名。"
+    assert sla.humanize_user_finding_text("多处签署栏空白（已合并至F17）。") == "多处签署栏空白。"
+    assert sla.humanize_user_finding_text("证号B34230430071、GB/T 21246、CP3证书齐全。") == "证号B34230430071、GB/T 21246、CP3证书齐全。"
+
+    # 3. `placeholders_and_refs` summary refreshes when LB1 is merged by Business Arbiter
+    base_rep = {
+        "overall_status": "warning",
+        "checks": [
+            {
+                "check_id": "placeholders_and_refs",
+                "label": "占位符",
+                "category": "placeholders",
+                "status": "warning",
+                "blocker_count": 0,
+                "warning_count": 1,
+                "info_count": 0,
+                "summary": "检出 0 处硬性占位/域错、1 处人名空槽",
+            }
+        ],
+        "findings": [
+            {
+                "candidate_id": "LB1",
+                "check_id": "placeholders_and_refs",
+                "severity": "warning",
+                "title": "承诺条款中拟任项目经理/负责人姓名留空",
+                "location": "11 承诺函",
+                "detail": "姓名留空",
+            }
+        ],
+        "pricing": {"within_ceiling": True},
+    }
+    merged = sba._merge_proof_checks_into_report(
+        base_rep,
+        {
+            "ocr": {"status": "completed", "message": "完成"},
+            "performance": {"counts": {"total": 0}},
+            "qualifications": [],
+            "credit_screenshots": [],
+            "personnel": [],
+            "findings": [
+                {
+                    "check_id": "ai_body_semantics",
+                    "severity": "warning",
+                    "title": "承诺函项目经理姓名留空",
+                    "location": "11 承诺函",
+                    "detail": "项目经理姓名空槽未填。",
+                }
+            ],
+            "_arbitration_actions": {
+                "local_business_actions": {"LB1": {"status": "false_positive_dismissed", "orig_title": "人名留空"}}
+            },
+            "llm_audit": {"status": "completed", "modules": {"body_semantics": {"status": "completed", "finding_count": 1}}},
+        },
+        source_format="docx",
+    )
+    ph_chk = next(c for c in merged["checks"] if c["check_id"] == "placeholders_and_refs")
+    assert ph_chk["status"] == "pass"
+    assert "1 处人名空槽" not in ph_chk["summary"]
+    assert "已复核合并" in ph_chk["summary"]
+
+    # 4. Cross-track pricing-chapter dedupe rule injected ONLY when exclude_pricing_tables=True
+    doc = Document()
+    doc.add_heading("1 投标函", level=1)
+    doc.add_paragraph("投标人承诺完全响应采购文件要求。")
+    view = fba._extract_document_view(doc)
+    captured_sys: list[str] = []
+
+    def _cap_http(_ep, body, _sec, _to):
+        captured_sys.append(body["messages"][0]["content"])
+        return _mock_openai_json({"findings": [], "checked_summary": "ok"})
+
+    for excl in (True, False):
+        sla._run_body_single_window(
+            operation="body_commercial",
+            window_role="commercial",
+            view=view,
+            source_format="docx",
+            tender_criteria={},
+            project_name="测试项目",
+            company_name="测试公司",
+            ref_date=date(2026, 6, 1),
+            pricing_meta=None,
+            pdf_page_map=None,
+            company_scans=[],
+            tech_scans=[],
+            redactor=sla.SensitivePseudonymizer(),
+            allowed_chapters=None,
+            exclude_table_indices=None,
+            exclude_pricing_tables=excl,
+            cross_module_facts={},
+            cross_domain_commitments=None,
+            store=store,
+            db=None,
+            http_caller=_cap_http,
+        )
+    assert "报价章节跨轨防重边界" in captured_sys[0]
+    assert "报价章节跨轨防重边界" not in captured_sys[1]

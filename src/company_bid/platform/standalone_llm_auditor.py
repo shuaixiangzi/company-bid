@@ -229,8 +229,20 @@ def humanize_user_finding_text(text: str) -> str:
     )
     s = re.sub(r"(?<![A-Za-z0-9_])img_0*(\d+)(?![0-9])", r"第\1张附图", s)
     s = re.sub(r"[（(]\s*段落\s*\d+(?:\s*[-~～]\s*\d+)?\s*[）)]", "", s)
+    # Strip leaked internal arbiter candidate references (e.g. "（已合并至F2）" / "，并与F26合并处理") without touching real codes
+    s = re.sub(
+        r"[（(]\s*(?:已?合并(?:至|到|入)?|并入|原|同)?\s*(?:F|LB|LP|AP)\d{1,3}(?:\s*[、,，与和]\s*(?:F|LB|LP|AP)\d{1,3})*\s*(?:合并处理|统一处理|一并处理|合并|处理)?\s*[）)]",
+        "",
+        s,
+    )
+    s = re.sub(
+        r"[，,；;]?\s*(?:并?与|已?合并(?:至|到|入)|并入)\s*(?:F|LB|LP|AP)\d{1,3}(?:\s*[、,，与和]\s*(?:F|LB|LP|AP)\d{1,3})*\s*(?:合并处理|统一处理|一并处理|合并|处理)?",
+        "",
+        s,
+    )
     # Clean redundant punctuation and spaces left behind by template joins.
     s = s.replace("。；", "；")
+    s = re.sub(r"[，,；;]\s*([。！？])", r"\1", s)
     while "；；" in s:
         s = s.replace("；；", "；")
     s = re.sub(r"[ \t]{2,}", " ", s)
@@ -3526,6 +3538,12 @@ def _run_body_single_window(
         "- 每条问题必须提供准确页码/章节 `location` 和原文 `snippet`，无确凿问题请直接返回空列表 `[]`。\n"
         "- 严禁输出“可放心交标”“体检全部通过”“可直接递交”“无任何风险”等打包票、替人拍板或绝对化结论表述；即使未检出异常，也只客观说明已检查范围与未覆盖边界，并提示经办人对照招标原件人工核对。"
         "\n- **表移交路标豁免**：`final_bid_body.table_handoffs` 列出的表均非空白且已交由独立专窗核验，**严禁将其误报为“未填报/空白”**。"
+        + (
+            "\n- **报价章节跨轨防重边界**：本次已启用独立匿名报价专窗，凡位于报价表、开标一览表、分项报价明细表与工程量清单章节内的全部问题"
+            "（包括表内税额/税率、表下模板示例提示语、报价表备注及报价有效期注释），均归口独立报价专窗全量核验，**本窗严禁重复报出报价表/分项报价明细表及其表注问题**！"
+            if exclude_pricing_tables
+            else ""
+        )
     ) + _EVIDENCE_REQUEST_RULE_BUSINESS + _HUMAN_READABLE_OUTPUT_RULE
 
     if window_role == "commercial":
@@ -4648,7 +4666,7 @@ def audit_pricing_anonymous_llm(
         "3. `cross_table_and_basis_consistency`（跨表口径与金额一致）：核对投标函/响应函、报价表/开标一览表、分项报价明细表与备注"
         "之间的总价、分项合计、含税/不含税口径、报价有效期与费用包含范围是否一致。\n"
         "4. `uppercase_and_unit_accuracy`（大小写与计量单位）：重点复核多行混排、复杂句式中的大小写金额、元/万元单位混用、"
-        "小数位数取舍是否符合招标规定（所有算术运算请自行精确验算并参照 `local_deterministic_summary`，切勿错算）。\n"
+        "小数位数取舍是否符合招标规定（所有算术与推导税额必须逐位精确相减或相乘，如同时用 `含税价 - 不含税价` 与 `不含税价 × 税率` 相互核验，严禁心算估算凑整！）。\n"
         "5. `abnormal_or_template_risk`（异常报价与模板残留）：识别明显量级异常的单价/合价（如多打或少打一位小数）、不平衡报价、"
         "混入无关收费项或残留招标模板提示语（如“此表为示例”，归 `basis=template_note`）。\n"
         "严格要求：\n"
@@ -5342,13 +5360,14 @@ def enhance_proof_audit_with_llm(
                             lbid = item.pop("_local_business_id", None)
                             if lbid is not None:
                                 surviving_local_ids.add(lbid)
+                                clean_lb = _humanize_finding(item)
                                 local_business_actions[lbid] = {
                                     "status": "updated",
-                                    "final_severity": item.get("severity"),
-                                    "title": item.get("title"),
-                                    "location": item.get("location"),
-                                    "detail": item.get("detail"),
-                                    "suggestion": item.get("suggestion"),
+                                    "final_severity": clean_lb.get("severity"),
+                                    "title": clean_lb.get("title"),
+                                    "location": clean_lb.get("location"),
+                                    "detail": clean_lb.get("detail"),
+                                    "suggestion": clean_lb.get("suggestion"),
                                 }
                             else:
                                 clean_llm_biz.append(_humanize_finding(item))

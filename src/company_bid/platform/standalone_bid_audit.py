@@ -404,6 +404,11 @@ def _merge_proof_checks_into_report(
                     chk["summary"] = "版面与嵌入图核验未见阻断或预警"
                 else:
                     chk["summary"] = f"检出 {cb} 项排版阻断、{cw + ci} 项提醒"
+            elif cid_chk == "placeholders_and_refs" and (arb_actions.get("local_business_actions") or {}):
+                if cb == 0 and cw == 0 and ci == 0:
+                    chk["summary"] = "无未渲染标记、无模板占位词、无漏填日期槽（已复核合并）"
+                else:
+                    chk["summary"] = f"保留 {cb} 处硬性占位/域错、{cw + ci} 处待核空槽"
 
     blocker = sum(1 for f in all_findings if f.get("severity") == "blocker")
     warning = sum(1 for f in all_findings if f.get("severity") == "warning")

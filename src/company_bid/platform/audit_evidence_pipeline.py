@@ -189,6 +189,7 @@ class PricingFindingVerdict(BaseModel):
     refined_title: str = Field(default="", max_length=160)
     refined_location: str = Field(default="", max_length=200)
     refined_detail: str = Field(default="", max_length=1000)
+    refined_suggestion: str = Field(default="", max_length=320)
     rationale: str = Field(default="", max_length=360)
 
 
@@ -1486,7 +1487,7 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "   - 严禁漏杀任何独立且已核实的真实缺陷；\n"
     "   - 凡“经核对与招标一致、无需调整”的通过性提示，一律标为 `passed_check_dropped`，不得留在待处理清单里；\n"
     "   - 若 1 跳取证新调回的原表/章节/邻接附件补充了**某条已有候选同一对象的附带瑕疵**（如同一份业绩表的额外空栏），请直接并入该已有候选的 `refined_detail` 中说明，不要再另起一条重叠的 `new_findings`；仅对此前未被任何候选覆盖的全新独立缺陷写入 `new_findings`；\n"
-    "   - 所有面向用户的标题/位置/详情使用自然业务中文，严禁出现内部字段名或裸 `img_001`；\n"
+    "   - 所有面向用户的标题/位置/详情/建议（`refined_title`/`refined_location`/`refined_detail`/`refined_suggestion`）使用自然业务中文，严禁出现内部字段名、裸 `img_001` 或内部候选编号（如 `F1`、`F26`、`LB1`、`LP1`、`AP1` 等）；\n"
     "   - **思考极简纪律**：内部思考严格控制在简短清单内（每条候选最多 1 行短结论，只核对否决提级、星号脱敏、压字公章、盲态复核与 1 跳新证，严禁长篇复述输入材料或重复核对无争议字段），核完立即输出 JSON。\n"
 )
 
@@ -1497,7 +1498,7 @@ PRICING_ARBITER_INSTRUCTIONS = (
     "- `llm_pricing_candidates`（ID 为 `AP1`、`AP2`…）：匿名报价专窗第 1 轮输出的候选发现；\n"
     "- `fetched_evidence`：刚刚调取的匿名原始报价表、综合单价分析表及招标盖章清单页。\n\n"
     "严格算术与合并纪律：\n"
-    "1. **精确逐位验算（严禁心算错位）**：所有小数加减乘除（如各分部/分项税额之和与汇总表税额的差额、暂列金额或单列费用×税率）必须对齐小数点逐位核对，确认每一位进位与差额构成，绝不能出现算错百元/十元的低级失误！\n"
+    "1. **精确逐位验算（严禁心算错位或四舍五入估算）**：所有小数加减乘除（含 `AP#` 详情与建议中推算的税额 `含税价 - 不含税价`、`不含税价 × 税率`、各分部/分项税额之和与汇总表税额的差额、暂列金额或单列费用×税率）必须对齐小数点逐位精确核对，发现 `AP#` 中推导数字或大写金额有哪怕 1 元误差时，必须在 `refined_detail` 与 `refined_suggestion` 中一并更正！\n"
     "2. **同因合并**：同一根因引发的连带问题（例如汇总表含某笔暂列金额或单列费用、而分项清单未列该项，恰好导致汇总表税额与分项税额合计相差该费用×税率）应合并为 **1 条**结构完整、因果清楚的发现，不要拆成 2 条重复预警。\n"
     "3. 请对每条 `LP#`（写入 `local_verdicts`）和每条 `AP#`（写入 `llm_verdicts`）给出绝对语义裁决：\n"
     "   - `false_positive_dismissed`：确凿误报（如条款序号 1. 被当成 1.00 元、把汇总行与明细行重复相加、把分部小计当总价冲突、把发包人提供设备材料表 0 元当成零元总报价），在 `rationale` 给出精确数字与表号推翻依据；\n"
@@ -1506,7 +1507,7 @@ PRICING_ARBITER_INSTRUCTIONS = (
     "   - `merged_duplicate`：与另一条（填 `merged_into_id`）重复；\n"
     "   - `passed_check_dropped`：核对一致、无需修改的通过项，不留待处理清单。\n"
     "4. 如刚调取的表格或招标盖章清单新发现了第 1 轮尚未列出的实锤定额/数量/口径缺陷，请写入 `new_findings`（经精确验算后输出）。\n"
-    "5. 严禁把匿名占位符 `[投标单位]`/`[本项目]` 误报为漏填。\n"
+    "5. 严禁把匿名占位符 `[投标单位]`/`[本项目]` 误报为漏填；面向用户的 `refined_title`/`refined_detail`/`refined_suggestion` 严禁出现内部候选编号（如 `LP1`、`AP1`）。\n"
     "6. **思考极简纪律**：仅对存在争议的候选条目与关键合计行做必要逐位验算，禁止在思考中逐行抄写或重复验算全部正常清单行，算清关键差额后立即输出 JSON。"
 )
 
@@ -1693,11 +1694,11 @@ def run_pricing_arbiter(
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
-    """Run strictly anonymized Pricing Arbiter to resolve local deterministic blockers & 1-hop BOQ lookups."""
+    """Run strictly anonymized Pricing Arbiter to verify local blockers, 1-hop BOQ lookups, and Round-1 pricing math."""
     has_local_risk = any(
         f.get("severity") in {"blocker", "warning"} for f in (local_pricing_findings or ())
     )
-    if not fetched_evidence and not has_local_risk:
+    if not fetched_evidence and not has_local_risk and not llm_pricing_findings:
         return list(llm_pricing_findings), {}, {"status": "skipped", "reason": "no_conflicts_or_requests", "cost_cny": 0.0}
 
     local_candidates: list[dict[str, Any]] = []
@@ -1724,6 +1725,8 @@ def run_pricing_arbiter(
             "title": str(af.get("title") or ""),
             "location": str(af.get("location") or ""),
             "detail": str(af.get("detail") or "")[:600],
+            "snippet": str(af.get("snippet") or "")[:240],
+            "suggestion": str(af.get("suggestion") or "")[:280],
         })
 
     payload = anonymize_value({
@@ -1792,6 +1795,8 @@ def run_pricing_arbiter(
             updated["location"] = restore_display_text(v.refined_location.strip())
         if v.refined_detail.strip():
             updated["detail"] = restore_display_text(v.refined_detail.strip())
+        if v.refined_suggestion.strip():
+            updated["suggestion"] = restore_display_text(v.refined_suggestion.strip())
         updated["arbiter_verified"] = True
         final_llm_findings.append(updated)
 
