@@ -443,6 +443,7 @@ def test_standalone_audit_http_routes_and_5dim_ai_review_and_isolation(tmp_path:
     monkeypatch.setattr(sba_api, "create_standalone_audit_case_and_run", _fake_create_case)
     monkeypatch.setattr(sba_api, "list_standalone_audit_cases", _fake_list_cases)
     monkeypatch.setattr(sba_api, "get_standalone_audit_case", _fake_get_case)
+    monkeypatch.setattr(sba, "_llm_backend", lambda: "deepseek")
 
     app = create_app(
         db,

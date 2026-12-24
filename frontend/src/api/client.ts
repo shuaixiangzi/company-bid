@@ -312,7 +312,6 @@ export interface StandaloneAuditCaseCreatePayload {
   fromDeliveryOutputId?: string;
   handoffFilename?: string;
   handoffSizeBytes?: number;
-  strictPricingRedaction?: boolean;
   asyncMode?: boolean;
 }
 
@@ -325,7 +324,6 @@ export interface StandaloneAuditRevisionPayload {
   bidDeadline?: string;
   runWps?: boolean;
   runProofOcr?: boolean;
-  strictPricingRedaction?: boolean;
   notes?: string;
   progressId?: string;
   asyncMode?: boolean;
@@ -347,7 +345,6 @@ function buildStandaloneAuditCaseForm(payload: StandaloneAuditCaseCreatePayload)
   if (payload.bidDeadline?.trim()) form.append('bid_deadline', payload.bidDeadline.trim());
   form.append('run_wps', payload.runWps === false ? 'false' : 'true');
   form.append('run_proof_ocr', payload.runProofOcr === false ? 'false' : 'true');
-  form.append('strict_pricing_redaction', payload.strictPricingRedaction ? 'true' : 'false');
   if (payload.notes?.trim()) form.append('notes', payload.notes.trim());
   if (payload.progressId?.trim()) form.append('progress_id', payload.progressId.trim());
   if (payload.fromUnpackId?.trim()) form.append('from_unpack_id', payload.fromUnpackId.trim());
@@ -374,7 +371,6 @@ function buildStandaloneAuditRevisionForm(payload: StandaloneAuditRevisionPayloa
   if (payload.bidDeadline?.trim()) form.append('bid_deadline', payload.bidDeadline.trim());
   form.append('run_wps', payload.runWps === false ? 'false' : 'true');
   form.append('run_proof_ocr', payload.runProofOcr === false ? 'false' : 'true');
-  form.append('strict_pricing_redaction', payload.strictPricingRedaction ? 'true' : 'false');
   if (payload.notes?.trim()) form.append('notes', payload.notes.trim());
   if (payload.progressId?.trim()) form.append('progress_id', payload.progressId.trim());
   if (payload.asyncMode) form.append('async_mode', 'true');

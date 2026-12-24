@@ -791,7 +791,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                         bid_deadline=parsed_deadline,
                         run_wps=_parse_bool(run_wps, True),
                         run_proof_ocr=_parse_bool(run_proof_ocr, True),
-                        strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
+                        strict_pricing_redaction=False,
                         notes=notes,
                         progress_id=progress_id.strip() or None,
                     )
@@ -903,7 +903,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                     bid_deadline=parsed_deadline,
                     run_wps=_parse_bool(run_wps, True),
                     run_proof_ocr=_parse_bool(run_proof_ocr, True),
-                    strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
+                    strict_pricing_redaction=False,
                     notes=notes,
                     progress_id=progress_id.strip() or None,
                 )
@@ -932,7 +932,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 bid_deadline=parsed_deadline,
                 run_wps=_parse_bool(run_wps, True),
                 run_proof_ocr=_parse_bool(run_proof_ocr, True),
-                strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
+                strict_pricing_redaction=False,
                 notes=notes,
                 progress_id=progress_id.strip() or None,
             )
@@ -1015,7 +1015,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                         bid_deadline=parsed_deadline,
                         run_wps=_parse_bool(run_wps, True),
                         run_proof_ocr=_parse_bool(run_proof_ocr, True),
-                        strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
+                        strict_pricing_redaction=False,
                         notes=notes,
                         progress_id=progress_id.strip() or None,
                     )
@@ -1060,7 +1060,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                     bid_deadline=parsed_deadline,
                     run_wps=_parse_bool(run_wps, True),
                     run_proof_ocr=_parse_bool(run_proof_ocr, True),
-                    strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
+                    strict_pricing_redaction=False,
                     notes=notes,
                     progress_id=progress_id.strip() or None,
                 )
@@ -1092,7 +1092,7 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
                 bid_deadline=parsed_deadline,
                 run_wps=_parse_bool(run_wps, True),
                 run_proof_ocr=_parse_bool(run_proof_ocr, True),
-                strict_pricing_redaction=_parse_bool(strict_pricing_redaction, False),
+                strict_pricing_redaction=False,
                 notes=notes,
                 progress_id=progress_id.strip() or None,
             )

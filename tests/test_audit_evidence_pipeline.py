@@ -370,17 +370,15 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
 
     def _fake_http(endpoint: str, body: dict[str, Any], secret: str, timeout: int) -> bytes:
         sys_msg = body["messages"][0]["content"]
+        n_msgs = len(body["messages"])
         recorded_requests.append({"sys": sys_msg[:60], "thinking": body.get("thinking"), "body": body})
-        if "业务终审仲裁器" in sys_msg:
-            # Verify Business Arbiter runs with thinking=enabled & generous output cap (no truncation / no `*`-mask brain-farts!)
+        if "跨专窗终审统筹官" in sys_msg or "业务终审仲裁器" in sys_msg:
+            # Verify Cross-Specialist Final Coordinator runs with thinking=enabled & generous output cap
             assert body.get("thinking") == {"type": "enabled"}
             assert int(body.get("max_tokens") or 0) >= 20000
             user_pl = json.loads(body["messages"][1]["content"])
-            # Native source format & candidate provenance (`basis`, `snippet`) must be passed so Arbiter distinguishes native DOCX text from OCR scans!
             assert user_pl.get("bid_source_format") == "docx"
             assert "原生原文实锤" in sys_msg
-            assert "压字/弯曲/旋转公章慎断规则" in sys_msg
-            assert "双视觉引擎读数互异慎断规则" in sys_msg
             cands = user_pl["candidate_findings"]
             assert any("basis" in c for c in cands)
             verdicts = []
@@ -472,9 +470,23 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
                     },
                 ],
                 "checked_summary": "完成商务初审",
-                "evidence_requests": [],
+                "tool_requests": [],
             })
         if "关键人员资格" in sys_msg:
+            if n_msgs == 2:
+                return _mock_openai_json({
+                    "personnel": [],
+                    "global_anomalies": [],
+                    "tool_requests": [{
+                        "action": "inspect_image_vision",
+                        "target": "img_115",
+                        "neutral_fields": ["毕业学校", "专业"],
+                        "reason": "盲态复核毕业证专业",
+                    }],
+                })
+            # Turn 2 after in-specialist blind vision tool executed!
+            tool_msg = json.loads(body["messages"][-1]["content"])
+            assert tool_msg["tool_results"][0]["result"]["result"]["extracted_fields"]["专业"] == "电力系统自动化技术"
             return _mock_openai_json({
                 "personnel": [{
                     "name": "孙善飞",
@@ -495,32 +507,44 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
                     "location": "表37与表34",
                     "detail": "简历表填/，表34列明CP3/CPL3。",
                 }],
-                "evidence_requests": [{
-                    "action": "inspect_image_vision",
-                    "target": "img_115",
-                    "neutral_fields": ["毕业学校", "专业"],
-                    "reason": "盲态复核毕业证专业",
-                }],
+                "tool_requests": [],
             })
         if "企业资质" in sys_msg or "证照" in sys_msg:
+            if n_msgs == 2:
+                return _mock_openai_json({
+                    "qualifications": [],
+                    "credit_screenshots": [],
+                    "missing_required_qualifications": [],
+                    "extra_risks": [{
+                        "severity": "warning",
+                        "title": "安全生产许可证企业名称识别为雍合",
+                        "location": "八、安全生产许可证",
+                        "detail": "OCR识别为青岛雍合科技发展有限公司",
+                    }],
+                    "tool_requests": [{
+                        "action": "inspect_image_vision",
+                        "target": "img_012",
+                        "neutral_fields": ["企业名称", "有效期"],
+                        "reason": "单字OCR差异复核原图",
+                    }],
+                })
+            # Turn 2: blind vision confirmed original image reads "青岛雅合科技发展有限公司" -> specialist self-dismisses false positive!
+            tool_msg = json.loads(body["messages"][-1]["content"])
+            assert tool_msg["tool_results"][0]["result"]["result"]["extracted_fields"]["企业名称"] == "青岛雅合科技发展有限公司"
             return _mock_openai_json({
                 "qualifications": [],
                 "credit_screenshots": [],
                 "missing_required_qualifications": [],
-                "extra_risks": [{
-                    "severity": "warning",
-                    "title": "安全生产许可证企业名称识别为雍合",
-                    "location": "八、安全生产许可证",
-                    "detail": "OCR识别为青岛雍合科技发展有限公司",
-                }],
-                "evidence_requests": [{
-                    "action": "inspect_image_vision",
-                    "target": "img_012",
-                    "neutral_fields": ["企业名称", "有效期"],
-                    "reason": "单字OCR差异复核原图",
-                }],
+                "extra_risks": [],
+                "tool_requests": [],
             })
         if "独立匿名报价直审窗口" in sys_msg:
+            if n_msgs == 2:
+                return _mock_openai_json({
+                    "findings": [],
+                    "checked_summary": "调表核验中",
+                    "tool_requests": [{"action": "read_bid_table", "target": "1", "reason": "核验总汇表"}],
+                })
             return _mock_openai_json({
                 "findings": [{
                     "dimension": "abnormal_or_template_risk",
@@ -531,8 +555,8 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
                     "location": "表15",
                     "detail": "荒地套用旱田定额，单价相差10倍。",
                 }],
-                "checked_summary": "已完成初审",
-                "evidence_requests": [{"action": "read_bid_table", "target": "1", "reason": "核验总汇表"}],
+                "checked_summary": "已完成复核",
+                "tool_requests": [],
             })
         # Fallback
         return _mock_openai_json({"findings": [], "checked_summary": "ok"})
@@ -1301,13 +1325,20 @@ def test_pricing_table_xml_merge_dedupe_and_internal_review_docx_excluded():
     # Row 3 collapses XML merged `合计总价` to ONE cell (not `['合计总价', '合计总价', ...]`)!
     assert ser["rows"][2] == ["合计总价", "39.49", "税率6%"]
 
-    # Non-main internal review DOCX attachment must be excluded from pricing tender sources
+    # Non-main files semantically classified in `file_roles` as `non_tender_internal` or `suspected_unrelated`
+    # must be excluded from pricing tender sources without brittle keyword blacklists!
     sources, _trunc = sla._pack_anonymous_pricing_tender(
         {
+            "file_roles": [
+                {"filename": "招标主件.pdf", "role": "tender_main", "reason": "正式招标主文件"},
+                {"filename": "通用审核表.docx", "role": "non_tender_internal", "reason": "内部审核表"},
+                {"filename": "其他项目清单.pdf", "role": "suspected_unrelated", "reason": "非本项目文件"},
+            ],
             "_per_file_texts": [
                 ("招标主件.pdf", "main", "[招标第10页]\n最高投标限价45万元（不含税），须列明不含税价和增值税税额。"),
-                ("通用审核表.docx", "attachment", "投标文件审核表\n项目限价：45万元（含税不含税） | 项目预算金额：39.49万元\n序号 | 审核内容 | 审核意见 | 初审签字 | 复审签字"),
-            ]
+                ("通用审核表.docx", "attachment", "投标文件审核表\n项目限价：45万元（含税不含税） | 项目预算金额：39.49万元"),
+                ("其他项目清单.pdf", "attachment", "其他项目最高限价999万元"),
+            ],
         },
         empty_terms,
     )
@@ -1315,13 +1346,14 @@ def test_pricing_table_xml_merge_dedupe_and_internal_review_docx_excluded():
     assert "最高投标限价45万元" in joined
     assert "投标文件审核表" not in joined
     assert "含税不含税" not in joined
+    assert "其他项目最高限价" not in joined
 
 
-def test_deadline_extraction_skips_distribution_window_and_uses_review_time_plus_date_summary_refresh():
+def test_deadline_extraction_skips_distribution_window_and_uses_open_time_plus_date_summary_refresh():
     """Verify:
-    1. `_extract_deadline_parts` ignores tender-file distribution end dates (`询比文件发放时间至...`) and falls back to `评审时间`/`开启时间`.
-    2. Explicit submission deadline still overrides `评审时间`.
-    3. `dates_and_deadline` check summary refreshes cleanly when local date alerts are merged by Business Arbiter.
+    1. `_extract_deadline_parts` ignores tender-file distribution end dates (`询比文件发放时间至...`) and captures `开启时间`.
+    2. Explicit submission deadline overrides `开启时间`.
+    3. `dates_and_deadline` check summary refreshes cleanly when local date alerts are merged by Coordinator.
     """
     from company_bid.platform import bid_proof_auditor as bpa
 
@@ -1329,14 +1361,14 @@ def test_deadline_extraction_skips_distribution_window_and_uses_review_time_plus
         "四、时间安排\n"
         "1、询比文件发放时间：2026年4月15日11:00:00至 2026年4月28日11:00:00（北京时间）。\n"
         "2、询比文件发放方式：电子平台\n"
-        "3、评审时间：2026年4月29日8:30（北京时间）\n"
+        "3、响应文件开启时间：2026年4月29日8:30（北京时间）\n"
     )
     dt, tm = bpa._extract_deadline_parts(inquiry_txt)
     assert dt == date(2026, 4, 29)
     assert tm == "08:30"
 
     explicit_txt = (
-        "1、评审时间：2026年5月10日9:00\n"
+        "1、响应文件开启时间：2026年5月10日9:00\n"
         "2、响应文件递交截止时间：2026年5月8日14:30\n"
     )
     dt2, tm2 = bpa._extract_deadline_parts(explicit_txt)

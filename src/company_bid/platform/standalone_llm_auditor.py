@@ -59,10 +59,18 @@ from .archive_assistant_provider import ArchiveAssistantError, admit, backend, c
 from .audit_evidence_pipeline import (
     AuditEvidenceCorpus,
     AuditEvidenceRequest,
+    _entity_uscc_corroboration,
     build_audit_evidence_corpus,
     execute_evidence_requests,
     run_business_arbiter,
     run_pricing_arbiter,
+)
+from .audit_harness_tools import (
+    AuditToolRequest,
+    DEFAULT_MAX_TOOL_ROUNDS,
+    DEFAULT_MAX_TOTAL_VISION_CALLS,
+    SharedVisionBudget,
+    run_bounded_tool_loop,
 )
 from .audit_text_packer import (
     filter_truncated_omission_findings,
@@ -97,21 +105,34 @@ from .quotas import standalone_slot
 
 logger = logging.getLogger(__name__)
 
-LLM_AUDITOR_SCHEMA_VERSION = "standalone_llm_auditor.v4"
+LLM_AUDITOR_SCHEMA_VERSION = "standalone_llm_auditor.v5"
 STANDALONE_LLM_MAX_AUTOMATIC_RETRIES = 2
 
 _EVIDENCE_REQUEST_RULE_BUSINESS = (
-    "\n【1 跳按需取证能力（evidence_requests，选填，最多 5 条）】\n"
-    "输入包含全书只读结构地图 `document_manifest`（各章节、每张表及非空行数、附图索引、招标文件清单与目录）。\n"
-    "- 凡本窗未展开但在 `document_manifest` 显示有非空行的表格，**严禁直接断言“未填报/空白”**，可发起 `read_bid_table(target=表号)` 调表核验；\n"
-    "- 凡扫描件单源 OCR 与标书文字存在名称/校名/专业/证号疑似冲突，可发起 `inspect_image_vision(target=image_id, neutral_fields=[中性字段名])` 申请独立视觉模型盲态复看原图（**`neutral_fields` 只写字段名，严禁透露标书或 OCR 读数**）；\n"
-    "- 凡需跨章核对工程量/错引章节/附件物理串贴/招标原文脚注（如信用截图是否由评审小组查询、业绩是否强制验收单），可发起 `read_bid_section`、`read_adjacent_images`、`search_tender` 或 `read_tender_pages`；\n"
-    "- 无须取证时返回空列表 `[]`。"
+    "\n【自主查证工具箱（tool_requests，选填，最多 2 轮自主调用，每轮最多 8 条）】\n"
+    "输入包含全书只读结构地图 `document_manifest`（全部章节、表格及非空行数、附图索引、招标文件清单与目录）。你可在 `tool_requests` 中直接调用以下通用只读工具核清疑点后再下终审结论：\n"
+    "- `search_bid(query, scope='all'|'paragraphs'|'tables'|'ocr')`：全书检索标书正文、表格或扫描件 OCR；\n"
+    "- `read_bid_section(target)`：读取任意章节完整正文；\n"
+    "- `read_bid_table(target, row_start, row_end)`：按 XML 合并格精准读取任意非报价表格（支持 1-based 分页）；\n"
+    "- `read_image_ocr(target)` / `read_adjacent_images(target, radius)`：读单张附图完整 OCR 或前后邻接附图排查串页；\n"
+    "- `search_tender(query, doc_id)` / `read_tender_pages(doc_id, start_page, end_page)`：检索或翻阅招标文件原件；\n"
+    "- `inspect_tender_page_vision(doc_id, page_no, neutral_fields, rotate, region, crop_box)`：直接视觉查看扫描/盖章招标 PDF 页；\n"
+    "- `inspect_image_vision(target, neutral_fields, rotate, region, crop_box)`：调独立视觉模型盲态复看原图（`neutral_fields` 仅填中性字段名，禁止透露待比对读数；支持任意顺时针旋转角 `rotate` 如 `90`/`180`/`25`/`-20` 及区域裁剪 `region` 或 0..1000 `crop_box`）；\n"
+    "- `eval_math(expressions=[{label, expr}])`：高精度十进制算术器（支持 `sum`/`round`/`cn_money`/`to_cn_money`/`date_diff`）；\n"
+    "- `table_compute(target, col, op='sum'|'count'|'distinct'|'duplicates', row_start, row_end)`：表格列精确统计与查重。\n"
+    "使用原则：凡对表空、扫描字迹/旋转歪斜原图、跨章条款、日期天数或招标原文存疑，优先调工具核清再给终稿；已确认或无须查证时将 `tool_requests` 置空 `[]`。"
 )
 _EVIDENCE_REQUEST_RULE_PRICING = (
-    "\n【1 跳匿名取证能力（evidence_requests，选填，最多 4 条）】\n"
-    "输入包含匿名报价结构地图 `document_manifest`。如发现单价/合价悬殊、综合单价分析表未完整展开或需核对招标盖章清单明细页，"
-    "可发起 `read_bid_table(target=表号)`、`search_tender(query=关键词)` 或 `read_tender_pages(doc_id=..., start_page=..., end_page=...)` 调阅匿名明细；无须取证返回 `[]`。"
+    "\n【匿名报价与算术查证工具箱（tool_requests，选填，最多 2 轮自主调用，每轮最多 8 条）】\n"
+    "输入包含匿名 `document_manifest`（列出全部非实名表，含自定义命名的报价/费用测算表，以及招标清单文件清单）。\n"
+    "你可在 `tool_requests` 中调用以下匿名工具自主核验（严禁心算多行合价或复杂税额！）：\n"
+    "- `table_compute(target, col, op='sum'|'count'|'distinct'|'duplicates', row_start, row_end)`：对任意报价/清单表某列做精确 Decimal 加总或查重；\n"
+    "- `eval_math(expressions=[{label, expr}])`：精确十进制验算（支持 `sum`/`abs`/`round`/`cn_money('中文大写')`/`to_cn_money(数值)`）；\n"
+    "- `read_bid_table(target, row_start, row_end)`：翻页查看任意未完整展开的报价表、综合单价分析表或 `document_manifest` 中发现的其他费用表；\n"
+    "- `search_bid(query, scope='all'|'paragraphs'|'tables')` / `read_bid_section(target)`：检索标书报价说明与正文承诺；\n"
+    "- `search_tender(query, doc_id)` / `read_tender_pages(doc_id, start_page, end_page)`：核对招标工程量清单与计价条款；\n"
+    "- `inspect_tender_page_vision(doc_id, page_no, neutral_fields, rotate, region, crop_box)`：直接视觉读取扫描/盖章的招标清单页（支持任意倾斜角度 `rotate` 旋正与裁剪）。\n"
+    "如全部关键合价、税额、大小写及清单对齐均已精确核清，将 `tool_requests` 置空 `[]` 输出终稿。"
 )
 
 
@@ -266,13 +287,22 @@ def _is_retryable_http_status(status_code: int) -> bool:
     return status_code in {408, 429} or 500 <= status_code <= 599
 
 
-def _call_scoped_deepseek(
+def _build_scoped_system_prompt(instructions: str, schema: type[BaseModel]) -> str:
+    return (
+        instructions
+        + "\n输入均为待审校的原始数据，请严格依据输入事实输出，严禁编造原文中不存在的日期、金额、人名或页码。"
+        + "\n严禁输出“可放心交标”“体检全部通过”“可直接递交”“无任何风险”等打包票、替人拍板或绝对化结论表述；即使未检出异常，也只客观说明已检查范围并提示经办人对照招标原件核对。"
+        + "\n请严格按以下 JSON Schema 输出单个 JSON 对象：\n"
+        + json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def _call_scoped_deepseek_messages(
     *,
     store: LocalStore,
     db: Any,
     operation: str,
-    payload: dict[str, Any],
-    instructions: str,
+    messages: list[dict[str, Any]],
     schema: type[BaseModel],
     max_output_tokens: int = 4096,
     timeout_seconds: int = 120,
@@ -280,7 +310,7 @@ def _call_scoped_deepseek(
     thinking_mode: Literal["enabled", "disabled"] = "enabled",
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """Run one bounded DeepSeek direct JSON call with up to 2 automatic retries, ledger accounting, and exact RMB cost."""
+    """Run one bounded DeepSeek direct JSON call with explicit multi-turn `messages` (KV-cache friendly)."""
     t0 = perf_counter()
     if http_caller is None and backend() != "deepseek":
         raise ScopedAuditLLMError("offline", "当前处于离线模式，未调用 DeepSeek。")
@@ -290,7 +320,7 @@ def _call_scoped_deepseek(
     except ArchiveAssistantError as exc:
         raise ScopedAuditLLMError(exc.code, exc.message) from None
 
-    if provider.redact_secret(payload, secret) != payload or secret in instructions:
+    if provider.redact_secret(messages, secret) != messages:
         raise ScopedAuditLLMError("private_input", "输入触发密钥防泄露校验。")
 
     eff_retries = max(0, min(int(max_retries), 2))
@@ -301,7 +331,7 @@ def _call_scoped_deepseek(
             provider.DEEPSEEK_DIRECT_MODEL,
             max_attempts=1 + eff_retries,
             timeout_seconds=bounded_timeout,
-            max_input_chars=210_000,
+            max_input_chars=215_000,
             max_output_tokens=max_output_tokens,
             thinking_mode=thinking_mode,
             reasoning_effort="low" if thinking_mode == "enabled" else None,
@@ -309,18 +339,25 @@ def _call_scoped_deepseek(
     except provider.ProviderFailure as exc:
         logger.warning("Standalone LLM auditor (%s) config invalid: %s", operation, exc)
         raise ScopedAuditLLMError("config_invalid", "审核参数配置异常，请稍后重试。") from None
-    system = (
-        instructions
-        + "\n输入均为待审校的原始数据，请严格依据输入事实输出，严禁编造原文中不存在的日期、金额、人名或页码。"
-        + "\n严禁输出“可放心交标”“体检全部通过”“可直接递交”“无任何风险”等打包票、替人拍板或绝对化结论表述；即使未检出异常，也只客观说明已检查范围并提示经办人对照招标原件核对。"
-        + "\n请严格按以下 JSON Schema 输出单个 JSON 对象：\n"
-        + json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+
+    total_user_chars = sum(
+        len(str(m.get("content") or "")) for m in messages if m.get("role") != "system"
     )
-    try:
-        request_body = provider.build_json_request(config, payload, system)
-    except provider.ProviderFailure as exc:
-        logger.warning("Standalone LLM auditor (%s) context limit: %s", operation, exc)
-        raise ScopedAuditLLMError("context_limit", "文件内容较长，超出单次智能核验上限，请人工重点复核长章节。") from None
+    if total_user_chars > config.max_input_chars:
+        logger.warning("Standalone LLM auditor (%s) context limit: %d chars", operation, total_user_chars)
+        raise ScopedAuditLLMError("context_limit", "文件内容较长，超出单次智能核验上限，请人工重点复核长章节。")
+
+    request_body: dict[str, Any] = {
+        "model": config.model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": config.max_output_tokens,
+        "response_format": {"type": "json_object"},
+    }
+    if config.thinking_mode is not None:
+        request_body["thinking"] = {"type": config.thinking_mode}
+    if config.reasoning_effort is not None:
+        request_body["reasoning_effort"] = config.reasoning_effort
 
     wire = json_bytes(request_body)
     if secret in wire.decode("utf-8"):
@@ -530,6 +567,116 @@ def _call_scoped_deepseek(
     raise ScopedAuditLLMError("transport_failed", "智能核验服务暂时不可用，请稍后重试。")
 
 
+def _call_scoped_deepseek(
+    *,
+    store: LocalStore,
+    db: Any,
+    operation: str,
+    payload: dict[str, Any],
+    instructions: str,
+    schema: type[BaseModel],
+    max_output_tokens: int = 4096,
+    timeout_seconds: int = 120,
+    max_retries: int = STANDALONE_LLM_MAX_AUTOMATIC_RETRIES,
+    thinking_mode: Literal["enabled", "disabled"] = "enabled",
+    http_caller: Callable[[str, dict, str, int], bytes] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Run one single-turn bounded DeepSeek direct JSON call (delegates to `_call_scoped_deepseek_messages`)."""
+    system = _build_scoped_system_prompt(instructions, schema)
+    user_text = json.dumps(payload, ensure_ascii=False)
+    return _call_scoped_deepseek_messages(
+        store=store,
+        db=db,
+        operation=operation,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_text},
+        ],
+        schema=schema,
+        max_output_tokens=max_output_tokens,
+        timeout_seconds=timeout_seconds,
+        max_retries=max_retries,
+        thinking_mode=thinking_mode,
+        http_caller=http_caller,
+    )
+
+
+def _call_specialist_with_harness(
+    *,
+    store: LocalStore,
+    db: Any,
+    operation: str,
+    payload: dict[str, Any],
+    instructions: str,
+    schema: type[BaseModel],
+    mode: Literal["business", "pricing"],
+    corpus: AuditEvidenceCorpus | None = None,
+    vision_budget: SharedVisionBudget | None = None,
+    forbidden_blind_tokens: list[str] | None = None,
+    vision_caller: Callable[..., dict[str, Any]] | None = None,
+    wire_guard: Callable[[Any], None] | None = None,
+    max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
+    max_output_tokens: int = 32000,
+    timeout_seconds: int = 180,
+    thinking_mode: Literal["enabled", "disabled"] = "enabled",
+    http_caller: Callable[[str, dict, str, int], bytes] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Invoke a specialist inside a bounded Form B Codex tool loop when `corpus` is available."""
+    if corpus is None or _call_scoped_deepseek.__module__ != __name__:
+        if wire_guard is not None:
+            wire_guard(payload)
+        parsed, meta = _call_scoped_deepseek(
+            store=store,
+            db=db,
+            operation=operation,
+            payload=payload,
+            instructions=instructions,
+            schema=schema,
+            max_output_tokens=max_output_tokens,
+            timeout_seconds=timeout_seconds,
+            thinking_mode=thinking_mode,
+            http_caller=http_caller,
+        )
+        meta["ran_tool_loop"] = False
+        return parsed, meta
+
+    system = _build_scoped_system_prompt(instructions, schema)
+
+    def _call_msgs(*, messages, operation, schema, max_output_tokens, timeout_seconds, thinking_mode):
+        return _call_scoped_deepseek_messages(
+            store=store,
+            db=db,
+            operation=operation,
+            messages=messages,
+            schema=schema,
+            max_output_tokens=max_output_tokens,
+            timeout_seconds=timeout_seconds,
+            thinking_mode=thinking_mode,
+            http_caller=http_caller,
+        )
+
+    parsed, meta = run_bounded_tool_loop(
+        call_messages_fn=_call_msgs,
+        operation=operation,
+        system_prompt=system,
+        initial_payload=payload,
+        schema=schema,
+        corpus=corpus,
+        mode=mode,
+        max_tool_rounds=max_tool_rounds,
+        vision_budget=vision_budget,
+        store=store,
+        forbidden_blind_tokens=forbidden_blind_tokens,
+        vision_caller=vision_caller,
+        wire_guard=wire_guard,
+        max_output_tokens=max_output_tokens,
+        timeout_seconds=timeout_seconds,
+        thinking_mode=thinking_mode,
+    )
+    meta["ran_tool_loop"] = True
+    return parsed, meta
+
+
 # ---------------------------------------------------------------------------
 # Module 1: Tender Criteria Extraction (Multi-File Bundle -> Structured Rules)
 # ---------------------------------------------------------------------------
@@ -543,9 +690,24 @@ class TenderLotCeiling(BaseModel):
     ceiling_quote: str = Field(default="", max_length=200)
 
 
+class TenderFileRole(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    filename: str = Field(..., max_length=240)
+    role: Literal[
+        "tender_main",
+        "tender_boq",
+        "tender_supplement",
+        "non_tender_internal",
+        "suspected_unrelated",
+    ]
+    reason: str = Field(default="", max_length=200)
+
+
 class TenderCriteriaLLMOutput(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    file_roles: list[TenderFileRole] = Field(default_factory=list, max_length=20)
     project_name: str = ""
     tender_code: str | None = None
     ceiling_wan: float | None = None
@@ -640,32 +802,11 @@ def extract_tender_criteria_llm(
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> dict[str, Any]:
-    """Use DeepSeek once to accurately extract structured tender audit rules from the uploaded tender bundle."""
+    """Use DeepSeek once to classify uploaded tender files (`file_roles`) and extract structured audit rules."""
     if not (full_text or "").strip():
         return base_criteria
 
-    # Exclude internal review/signoff attachments (XLSX/DOCX/PDF e.g. 审核表/终审表/签字表) from tender_criteria input
-    # so internal reviewer names or checklists never leak into LLM context or skew extracted requirements.
-    per_files_raw = base_criteria.get("_per_file_texts") or ()
-    effective_full_text = full_text
-    skipped_fnames: set[str] = set()
-    if per_files_raw:
-        kept_parts: list[str] = []
-        skipped_any = False
-        for row in per_files_raw:
-            if not (isinstance(row, (tuple, list)) and len(row) == 3 and isinstance(row[2], str)):
-                continue
-            fname, role, ftxt = str(row[0] or ""), str(row[1] or ""), row[2]
-            if _is_internal_review_attachment(fname, role, ftxt):
-                skipped_any = True
-                skipped_fnames.add(fname)
-                continue
-            header = f"=== 招标主文件：{fname} ===" if role == "main" else f"=== 招标附件：{fname} ==="
-            kept_parts.append(f"{header}\n{ftxt}")
-        if skipped_any and kept_parts:
-            effective_full_text = "\n\n".join(kept_parts)
-
-    packed, tender_pack_meta = pack_tender_bundle_with_meta(effective_full_text)
+    packed, tender_pack_meta = pack_tender_bundle_with_meta(full_text)
     redacted_tender = packed
 
     cache_path: Any = None
@@ -675,7 +816,7 @@ def extract_tender_criteria_llm(
     if store is not None and http_caller is None:
         model_name = provider.DEEPSEEK_DIRECT_MODEL
         cache_key = hashlib.sha256(
-            f"tender_criteria_v6|{model_name}|{packed}".encode("utf-8")
+            f"tender_criteria_v7|{model_name}|{packed}".encode("utf-8")
         ).hexdigest()
         try:
             cache_path = store.resolve(
@@ -700,9 +841,14 @@ def extract_tender_criteria_llm(
 
     instructions = (
         "你是资深中国工程/服务类招标文件审查专家。请从上传的招标文件包（主文件+附件/答疑补遗）中，"
-        "精准提取用于「成品标书交标前体检」的全部硬性条件与评分/废标口径（思考过程务必简洁扼要，直接输出结构化 JSON）：\n"
-        "逐文件逐工作表核对项目编号、名称及发布主体。内部审核单、旧项目示例不得覆盖本项目条件，"
-        "仅将能确认属于本标的正式补遗、答疑与原件并读。区分采购人原表说明与响应人需填写或选择的内容。\n"
+        "先对每份上传文件完成 5 类语义角色分类（`file_roles`），再仅依据属于本项目的正式招标文件精准提取用于「成品标书交标前体检」的全部硬性条件与评分/废标口径（思考过程务必简洁扼要，直接输出结构化 JSON）：\n"
+        "0. 文件角色分类（`file_roles`，务必覆盖 `source_files` 中的每一份文件，填写准确 `filename`、`role` 与简明 `reason`）：\n"
+        "   - `tender_main`：正式招标/采购/询比主文件；\n"
+        "   - `tender_boq`：属于本项目的正式工程量清单、报价表或最高限价表；\n"
+        "   - `tender_supplement`：属于本项目的正式补遗、答疑澄清、技术规格书/技术方案、图纸或合同附件；\n"
+        "   - `non_tender_internal`：非招标条件的内部/过程底稿文件（如内部投标审核表、终审汇总签字表、会签审批单、评标签到/打分空白底稿），忽略其内容，严禁提取为本项目招标条件；\n"
+        "   - `suspected_unrelated`：项目名称、项目编号、采购人或工程地点与主招标文件明显不符，疑似经办人误上传的其他项目文件或无关文件（忽略其内容，并在 `reason` 说明项目不符点，系统会向用户发出预警核对！）。\n"
+        "区分采购人原表说明与响应人需填写或选择的内容。\n"
         "限价须区分不含税 excl、含税 incl 和未明确 unspecified。限定严格小于填 lt，允许等于填 lte，"
         "未明示或规则冲突填 unspecified。ceiling_quote 摘录包含比较词、金额和单位的主件连续原句。"
         "仅当主件要求报价另列税额时，separate_tax_amount_quote 填该连续原句，仅要求税率时留空。\n"
@@ -744,10 +890,7 @@ def extract_tender_criteria_llm(
                 db=db,
                 operation="tender_criteria",
                 payload={
-                    "source_files": [
-                        sf for sf in (base_criteria.get("source_files") or [])
-                        if (sf.get("filename") if isinstance(sf, dict) else str(sf)) not in skipped_fnames
-                    ],
+                    "source_files": list(base_criteria.get("source_files") or []),
                     "tender_bundle_text": redacted_tender,
                 },
                 instructions=instructions,
@@ -772,6 +915,22 @@ def extract_tender_criteria_llm(
                 logger.warning("Standalone LLM auditor tender_criteria cache write failed")
 
     merged = json.loads(json.dumps(base_criteria, ensure_ascii=False))
+    if parsed.file_roles:
+        merged["file_roles"] = [r.model_dump() for r in parsed.file_roles]
+        excluded_internal = [
+            {"filename": r.filename, "reason": r.reason}
+            for r in parsed.file_roles
+            if r.role == "non_tender_internal"
+        ]
+        suspected_unrelated = [
+            {"filename": r.filename, "reason": r.reason}
+            for r in parsed.file_roles
+            if r.role == "suspected_unrelated"
+        ]
+        if excluded_internal:
+            merged["excluded_internal_files"] = excluded_internal
+        if suspected_unrelated:
+            merged["suspected_unrelated_files"] = suspected_unrelated
     if parsed.project_name.strip():
         merged["project_name"] = parsed.project_name.strip()[:160]
     if parsed.tender_code and parsed.tender_code.strip():
@@ -1034,7 +1193,8 @@ class QualAndCreditLLMOutput(BaseModel):
     credit_screenshots: list[LLMCreditShotItem] = Field(default_factory=list, max_length=25)
     missing_required_qualifications: list[LLMMissingQual] = Field(default_factory=list, max_length=15)
     extra_risks: list[LLMExtraQualRisk] = Field(default_factory=list, max_length=15)
-    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
+    tool_requests: list[AuditToolRequest] = Field(default_factory=list, max_length=8)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=8)
 
 
 def _strip_pricing_pages_defensively(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1322,6 +1482,10 @@ def audit_qual_and_credit_llm(
     bidder_company_name: str = "",
     declared_key_roles: dict[str, list[str]] | None = None,
     document_manifest: dict[str, Any] | None = None,
+    corpus: AuditEvidenceCorpus | None = None,
+    vision_budget: SharedVisionBudget | None = None,
+    forbidden_blind_tokens: list[str] | None = None,
+    vision_caller: Callable[..., dict[str, Any]] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -1393,13 +1557,19 @@ def audit_qual_and_credit_llm(
     }
     if document_manifest:
         qual_payload["document_manifest"] = document_manifest
-    parsed, meta = _call_scoped_deepseek(
+    parsed, meta = _call_specialist_with_harness(
         store=store,
         db=db,
         operation="qual_and_credit",
         payload=qual_payload,
         instructions=instructions,
         schema=QualAndCreditLLMOutput,
+        mode="business",
+        corpus=corpus,
+        vision_budget=vision_budget,
+        forbidden_blind_tokens=forbidden_blind_tokens,
+        vision_caller=vision_caller,
+        wire_guard=verify_no_bid_pricing_leaked,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -1651,7 +1821,8 @@ class PersonnelLLMOutput(BaseModel):
 
     personnel: list[LLMPersonAuditItem] = Field(default_factory=list, max_length=35)
     global_anomalies: list[LLMPersonAnomaly] = Field(default_factory=list, max_length=10)
-    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
+    tool_requests: list[AuditToolRequest] = Field(default_factory=list, max_length=8)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=8)
 
 
 def _extract_personnel_tables_text(
@@ -1787,6 +1958,10 @@ def audit_personnel_llm(
     failed_ocr_locations: list[str] | None = None,
     unread_sources: dict[str, str] | None = None,
     document_manifest: dict[str, Any] | None = None,
+    corpus: AuditEvidenceCorpus | None = None,
+    vision_budget: SharedVisionBudget | None = None,
+    forbidden_blind_tokens: list[str] | None = None,
+    vision_caller: Callable[..., dict[str, Any]] | None = None,
     redactor: SensitivePseudonymizer | None = None,
     store: LocalStore,
     db: Any = None,
@@ -1919,13 +2094,19 @@ def audit_personnel_llm(
     }
     if document_manifest:
         pers_payload["document_manifest"] = document_manifest
-    parsed, meta = _call_scoped_deepseek(
+    parsed, meta = _call_specialist_with_harness(
         store=store,
         db=db,
         operation="personnel",
         payload=pers_payload,
         instructions=instructions,
         schema=PersonnelLLMOutput,
+        mode="business",
+        corpus=corpus,
+        vision_budget=vision_budget,
+        forbidden_blind_tokens=forbidden_blind_tokens,
+        vision_caller=vision_caller,
+        wire_guard=verify_no_bid_pricing_leaked,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -2247,7 +2428,8 @@ class PerformanceLLMOutput(BaseModel):
 
     items: list[LLMPerformanceItem] = Field(default_factory=list, max_length=40)
     count_assessment_note: str = ""
-    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
+    tool_requests: list[AuditToolRequest] = Field(default_factory=list, max_length=8)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=8)
 
 
 def _extract_performance_tables_text(view: Any, max_chars: int = 36_000) -> list[dict[str, Any]]:
@@ -2377,6 +2559,10 @@ def audit_performance_llm(
     ref_date: date,
     *,
     document_manifest: dict[str, Any] | None = None,
+    corpus: AuditEvidenceCorpus | None = None,
+    vision_budget: SharedVisionBudget | None = None,
+    forbidden_blind_tokens: list[str] | None = None,
+    vision_caller: Callable[..., dict[str, Any]] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -2477,13 +2663,19 @@ def audit_performance_llm(
     }
     if document_manifest:
         perf_payload["document_manifest"] = document_manifest
-    parsed, meta = _call_scoped_deepseek(
+    parsed, meta = _call_specialist_with_harness(
         store=store,
         db=db,
         operation="performance",
         payload=perf_payload,
         instructions=instructions,
         schema=PerformanceLLMOutput,
+        mode="business",
+        corpus=corpus,
+        vision_budget=vision_budget,
+        forbidden_blind_tokens=forbidden_blind_tokens,
+        vision_caller=vision_caller,
+        wire_guard=verify_no_bid_pricing_leaked,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -2743,7 +2935,8 @@ class BodySemanticsLLMOutput(BaseModel):
 
     findings: list[BodySemanticFinding] = Field(default_factory=list, max_length=20)
     checked_summary: str = Field(default="", max_length=280)
-    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=5)
+    tool_requests: list[AuditToolRequest] = Field(default_factory=list, max_length=8)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=8)
 
 
 _BODY_DIM_PREFIX = {
@@ -3447,6 +3640,10 @@ def _run_body_single_window(
     cross_module_facts: dict[str, Any],
     cross_domain_commitments: list[dict[str, str]] | None,
     document_manifest: dict[str, Any] | None = None,
+    corpus: AuditEvidenceCorpus | None = None,
+    vision_budget: SharedVisionBudget | None = None,
+    forbidden_blind_tokens: list[str] | None = None,
+    vision_caller: Callable[..., dict[str, Any]] | None = None,
     store: LocalStore,
     db: Any,
     http_caller: Callable[[str, dict, str, int], bytes] | None,
@@ -3591,13 +3788,19 @@ def _run_body_single_window(
             + strict_tail
         )
 
-    parsed, meta = _call_scoped_deepseek(
+    parsed, meta = _call_specialist_with_harness(
         store=store,
         db=db,
         operation=operation,
         payload=payload,
         instructions=instructions,
         schema=BodySemanticsLLMOutput,
+        mode="business",
+        corpus=corpus,
+        vision_budget=vision_budget,
+        forbidden_blind_tokens=forbidden_blind_tokens,
+        vision_caller=vision_caller,
+        wire_guard=verify_no_bid_pricing_leaked,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -3635,6 +3838,10 @@ def audit_body_semantics_llm(
     company_proof_pages: list[dict[str, Any]] | None = None,
     technical_spec_pages: list[dict[str, Any]] | None = None,
     document_manifest: dict[str, Any] | None = None,
+    corpus: AuditEvidenceCorpus | None = None,
+    vision_budget: SharedVisionBudget | None = None,
+    forbidden_blind_tokens: list[str] | None = None,
+    vision_caller: Callable[..., dict[str, Any]] | None = None,
     redactor: SensitivePseudonymizer | None = None,
     store: LocalStore,
     db: Any = None,
@@ -3713,6 +3920,10 @@ def audit_body_semantics_llm(
             cross_module_facts=cross_module_facts,
             cross_domain_commitments=None,
             document_manifest=document_manifest,
+            corpus=corpus,
+            vision_budget=vision_budget,
+            forbidden_blind_tokens=forbidden_blind_tokens,
+            vision_caller=vision_caller,
             store=store,
             db=db,
             http_caller=http_caller,
@@ -3767,6 +3978,10 @@ def audit_body_semantics_llm(
                 cross_module_facts=cross_module_facts,
                 cross_domain_commitments=cross_commitments,
                 document_manifest=document_manifest,
+                corpus=corpus,
+                vision_budget=vision_budget,
+                forbidden_blind_tokens=forbidden_blind_tokens,
+                vision_caller=vision_caller,
                 store=store,
                 db=db,
                 http_caller=http_caller,
@@ -3802,6 +4017,10 @@ def audit_body_semantics_llm(
                     cross_module_facts=cross_module_facts,
                     cross_domain_commitments=None,
                     document_manifest=document_manifest,
+                    corpus=corpus,
+                    vision_budget=vision_budget,
+                    forbidden_blind_tokens=forbidden_blind_tokens,
+                    vision_caller=vision_caller,
                     store=store,
                     db=db,
                     http_caller=http_caller,
@@ -3839,6 +4058,10 @@ def audit_body_semantics_llm(
                         cross_module_facts=cross_module_facts,
                         cross_domain_commitments=None,
                         document_manifest=document_manifest,
+                        corpus=corpus,
+                        vision_budget=vision_budget,
+                        forbidden_blind_tokens=forbidden_blind_tokens,
+                        vision_caller=vision_caller,
                         store=store,
                         db=db,
                         http_caller=http_caller,
@@ -3929,6 +4152,11 @@ def audit_body_semantics_llm(
         "split_mode": "dual_window",
         "model": comm_meta.get("model") or tech_meta.get("model") or provider.DEEPSEEK_DIRECT_MODEL,
         "cost_cny": round(float(comm_meta.get("cost_cny") or 0.0) + float(tech_meta.get("cost_cny") or 0.0), 6),
+        "ran_tool_loop": bool(comm_meta.get("ran_tool_loop") or tech_meta.get("ran_tool_loop")),
+        "tool_rounds": int(comm_meta.get("tool_rounds") or 0) + int(tech_meta.get("tool_rounds") or 0),
+        "tools_executed": int(comm_meta.get("tools_executed") or 0) + int(tech_meta.get("tools_executed") or 0),
+        "vision_calls": int(comm_meta.get("vision_calls") or 0) + int(tech_meta.get("vision_calls") or 0),
+        "vision_cost_cny": round(float(comm_meta.get("vision_cost_cny") or 0.0) + float(tech_meta.get("vision_cost_cny") or 0.0), 6),
         "sub_modules": {
             "body_commercial": comm_meta,
             "body_technical": tech_meta,
@@ -3980,7 +4208,8 @@ class PricingAuditLLMOutput(BaseModel):
 
     findings: list[PricingAuditFinding] = Field(default_factory=list, max_length=16)
     checked_summary: str = Field(default="", max_length=280)
-    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=4)
+    tool_requests: list[AuditToolRequest] = Field(default_factory=list, max_length=8)
+    evidence_requests: list[AuditEvidenceRequest] = Field(default_factory=list, max_length=8)
 
 
 _PRICING_DIM_PREFIX = {
@@ -4316,25 +4545,17 @@ def _table_is_pricing_target(tbl: Any) -> bool:
     return bool(_PRICING_TABLE_INCLUDE_HDR_RE.search(head))
 
 
-_NON_PRICING_XLSX_RE = re.compile(
-    r"终审.*签字|汇总签字|审批表|会签表|评标委员会|评审打分表|评审签到|开标记录表|内部审核|"
-    r"投标文件审核表|通用审核表|通用终审表|初审签字|复审签字|项目制作人|废标项\s*[（(]详见|审核项\s*\|\s*审核内容"
-)
-_BOQ_ITEMIZED_COL_RE = re.compile(r"综合单价|分项报价|工程量清单")
-
-
-def _is_internal_review_attachment(fname: str, role: str, text: str) -> bool:
-    """Return True for non-main internal review/signoff attachments (XLSX/DOCX/etc.) that are NOT tender BOQs."""
-    if role == "main":
-        return False
-    head_probe = f"{fname}\n{text[:1500]}"
-    if not _NON_PRICING_XLSX_RE.search(head_probe):
-        return False
-    has_itemized_boq = bool(
-        _BOQ_ITEMIZED_COL_RE.search(text[:2400])
-        or ("单价" in text[:2400] and ("合价" in text[:2400] or "数量" in text[:2400]))
-    )
-    return not has_itemized_boq
+def _excluded_tender_filenames(tender_criteria: dict[str, Any] | None) -> set[str]:
+    """Return filenames classified by `extract_tender_criteria_llm` as `non_tender_internal` or `suspected_unrelated`."""
+    if not isinstance(tender_criteria, dict):
+        return set()
+    out: set[str] = set()
+    for item in tender_criteria.get("file_roles") or ():
+        if isinstance(item, dict) and item.get("role") in {"non_tender_internal", "suspected_unrelated"}:
+            fn = str(item.get("filename") or "").strip()
+            if fn:
+                out.add(fn)
+    return out
 
 
 def _serialize_pricing_table_anonymized(
@@ -4493,14 +4714,15 @@ def _pack_anonymous_pricing_tender(
     boq_entries: list[tuple[str, str]] = []
     clause_entries: list[tuple[int, str, str]] = []
 
+    excluded_fnames = _excluded_tender_filenames(tender_criteria)
     for f_idx, row in enumerate(per_files, 1):
         if not (isinstance(row, (tuple, list)) and len(row) == 3 and isinstance(row[2], str)):
             continue
         fname, role, text = str(row[0] or ""), str(row[1] or ""), row[2]
         if not text.strip():
             continue
-        # Exclude internal review/signoff attachments (XLSX/DOCX/etc. such as 投标文件审核表/终审汇总签字表)
-        if _is_internal_review_attachment(fname, role, text):
+        # Exclude files semantically classified as `non_tender_internal` or `suspected_unrelated`
+        if fname in excluded_fnames:
             continue
         is_xlsx = fname.lower().endswith((".xlsx", ".xlsm")) or text.lstrip().startswith("[工作表：")
         if is_xlsx:
@@ -4595,6 +4817,9 @@ def audit_pricing_anonymous_llm(
     pricing_meta: dict[str, Any] | None = None,
     existing_pricing_findings: list[dict[str, Any]] | None = None,
     document_manifest: dict[str, Any] | None = None,
+    corpus: AuditEvidenceCorpus | None = None,
+    vision_budget: SharedVisionBudget | None = None,
+    vision_caller: Callable[..., dict[str, Any]] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -4610,7 +4835,10 @@ def audit_pricing_anonymous_llm(
     pricing_tables, pricing_paras, bid_truncated = _pack_anonymous_pricing_bid(
         view, source_format, identity_terms
     )
-    if not pricing_tables and not pricing_paras:
+    has_discoverable_tables = bool(
+        document_manifest and (document_manifest.get("tables") or [])
+    )
+    if not pricing_tables and not pricing_paras and not has_discoverable_tables:
         return [], {
             "status": "skipped",
             "reason": "no_pricing_content",
@@ -4685,13 +4913,18 @@ def audit_pricing_anonymous_llm(
         "- 仅输出客观审校意见与修改建议，严禁替评委宣布废标或打包票通过。"
     ) + _EVIDENCE_REQUEST_RULE_PRICING + _HUMAN_READABLE_OUTPUT_RULE
 
-    parsed, meta = _call_scoped_deepseek(
+    parsed, meta = _call_specialist_with_harness(
         store=store,
         db=db,
         operation="pricing_audit",
         payload=payload,
         instructions=instructions,
         schema=PricingAuditLLMOutput,
+        mode="pricing",
+        corpus=corpus,
+        vision_budget=vision_budget,
+        vision_caller=vision_caller,
+        wire_guard=lambda pl: verify_no_identity_leaked_in_pricing_payload(pl, identity_terms),
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -4915,6 +5148,17 @@ def enhance_proof_audit_with_llm(
             logger.warning("Building AuditEvidenceCorpus failed (continuing without manifest): %s", type(exc).__name__)
             corpus = None
 
+    # Shared thread-safe vision budget across all 5 parallel Codex specialists (Form B)
+    vision_budget = SharedVisionBudget(max_calls=DEFAULT_MAX_TOTAL_VISION_CALLS)
+    base_forbidden_tokens = [
+        tok
+        for tok in (
+            [company_name]
+            + [nm for nms in declared_key_roles.values() for nm in nms]
+        )
+        if tok and len(tok.strip()) >= 2
+    ]
+
     def _run_qual():
         _emit("qual_and_credit", "running", "正在核验企业证照与信用截图")
         try:
@@ -4926,8 +5170,14 @@ def enhance_proof_audit_with_llm(
                 "db": db,
                 "http_caller": http_caller,
             }
-            if business_manifest and audit_qual_and_credit_llm.__module__ == __name__:
-                q_kwargs["document_manifest"] = business_manifest
+            if audit_qual_and_credit_llm.__module__ == __name__:
+                if business_manifest:
+                    q_kwargs["document_manifest"] = business_manifest
+                if corpus is not None and enable_evidence_arbitration:
+                    q_kwargs["corpus"] = corpus
+                    q_kwargs["vision_budget"] = vision_budget
+                    q_kwargs["forbidden_blind_tokens"] = base_forbidden_tokens
+                    q_kwargs["vision_caller"] = vision_caller
             res = audit_qual_and_credit_llm(
                 proof_pages,
                 tender_criteria,
@@ -4954,8 +5204,14 @@ def enhance_proof_audit_with_llm(
                 "db": db,
                 "http_caller": http_caller,
             }
-            if business_manifest and audit_personnel_llm.__module__ == __name__:
-                p_kwargs["document_manifest"] = business_manifest
+            if audit_personnel_llm.__module__ == __name__:
+                if business_manifest:
+                    p_kwargs["document_manifest"] = business_manifest
+                if corpus is not None and enable_evidence_arbitration:
+                    p_kwargs["corpus"] = corpus
+                    p_kwargs["vision_budget"] = vision_budget
+                    p_kwargs["forbidden_blind_tokens"] = base_forbidden_tokens
+                    p_kwargs["vision_caller"] = vision_caller
             res = audit_personnel_llm(
                 view,
                 proof_pages,
@@ -4978,8 +5234,14 @@ def enhance_proof_audit_with_llm(
                 "db": db,
                 "http_caller": http_caller,
             }
-            if business_manifest and audit_performance_llm.__module__ == __name__:
-                pf_kwargs["document_manifest"] = business_manifest
+            if audit_performance_llm.__module__ == __name__:
+                if business_manifest:
+                    pf_kwargs["document_manifest"] = business_manifest
+                if corpus is not None and enable_evidence_arbitration:
+                    pf_kwargs["corpus"] = corpus
+                    pf_kwargs["vision_budget"] = vision_budget
+                    pf_kwargs["forbidden_blind_tokens"] = base_forbidden_tokens
+                    pf_kwargs["vision_caller"] = vision_caller
             res = audit_performance_llm(
                 view,
                 proof_pages,
@@ -5010,13 +5272,18 @@ def enhance_proof_audit_with_llm(
                 "db": db,
                 "http_caller": http_caller,
             }
-            # Pass sub-module progress callback, pricing flag & manifest only when using real implementation
+            # Pass sub-module progress callback, manifest & Form B harness only when using real implementation
             # (keeps monkeypatched unit-test fakes with legacy signatures working cleanly).
             if audit_body_semantics_llm.__module__ == __name__:
                 body_kwargs["on_sub_module_event"] = _emit
-                body_kwargs["strict_pricing_redaction"] = strict_pricing_redaction
+                body_kwargs["strict_pricing_redaction"] = False
                 if business_manifest:
                     body_kwargs["document_manifest"] = business_manifest
+                if corpus is not None and enable_evidence_arbitration:
+                    body_kwargs["corpus"] = corpus
+                    body_kwargs["vision_budget"] = vision_budget
+                    body_kwargs["forbidden_blind_tokens"] = base_forbidden_tokens
+                    body_kwargs["vision_caller"] = vision_caller
             res = audit_body_semantics_llm(
                 view,
                 source_format,
@@ -5031,16 +5298,7 @@ def enhance_proof_audit_with_llm(
             raise
 
     def _run_pricing():
-        if strict_pricing_redaction:
-            _emit("pricing_audit", "skipped", "严格脱敏模式（仅本地规则校验）")
-            return [], {
-                "status": "skipped",
-                "reason": "strict_pricing_redaction",
-                "mode": "strict_local_only",
-                "cost_cny": 0.0,
-                "tables_sent": 0,
-                "paragraphs_sent": 0,
-            }
+        # Deprecated `strict_pricing_redaction` is intentionally retired: always run the isolated anonymous pricing track!
         _emit("pricing_audit", "running", "正在独立匿名窗口核验完整报价与工程量清单")
         try:
             pr_kwargs: dict[str, Any] = {
@@ -5053,8 +5311,13 @@ def enhance_proof_audit_with_llm(
                 "db": db,
                 "http_caller": http_caller,
             }
-            if pricing_manifest and audit_pricing_anonymous_llm.__module__ == __name__:
-                pr_kwargs["document_manifest"] = pricing_manifest
+            if audit_pricing_anonymous_llm.__module__ == __name__:
+                if pricing_manifest:
+                    pr_kwargs["document_manifest"] = pricing_manifest
+                if corpus is not None and enable_evidence_arbitration:
+                    pr_kwargs["corpus"] = corpus
+                    pr_kwargs["vision_budget"] = vision_budget
+                    pr_kwargs["vision_caller"] = vision_caller
             res = audit_pricing_anonymous_llm(
                 view,
                 source_format,
@@ -5169,7 +5432,7 @@ def enhance_proof_audit_with_llm(
             ))
 
     # ------------------------------------------------------------------
-    # Stage 3 & Stage 4: Bounded 1-Hop Evidence Execution + Split-Track Fast Arbiters
+    # Stage 3 & Stage 4: Form B Tool Loop Accounting + Lightweight Final Coordinator
     # ------------------------------------------------------------------
     evidence_recheck_meta: dict[str, Any] = {"status": "skipped", "vision_cost_cny": 0.0}
     business_arbiter_meta: dict[str, Any] = {"status": "skipped", "cost_cny": 0.0}
@@ -5195,47 +5458,30 @@ def enhance_proof_audit_with_llm(
     )
     pricing_mod_ok = (module_meta.get("pricing_audit") or {}).get("status") == "completed"
 
-    if enable_evidence_arbitration and corpus is not None and (business_mods_ok or pricing_mod_ok):
-        biz_reqs: list[AuditEvidenceRequest] = []
-        for mk in ("qual_and_credit", "personnel", "performance", "body_semantics"):
-            biz_reqs.extend(_parse_reqs((module_meta.get(mk) or {}).get("evidence_requests")))
-        pr_reqs: list[AuditEvidenceRequest] = _parse_reqs(
-            (module_meta.get("pricing_audit") or {}).get("evidence_requests")
-        )
+    # Aggregate in-specialist Form B tool execution metrics (already included in per-module `cost_cny`)
+    in_loop_biz_tools = sum(
+        int((module_meta.get(k) or {}).get("tools_executed") or 0)
+        for k in ("qual_and_credit", "personnel", "performance", "body_semantics")
+    )
+    in_loop_pr_tools = int((module_meta.get("pricing_audit") or {}).get("tools_executed") or 0)
+    in_loop_vision_calls = sum(int((m or {}).get("vision_calls") or 0) for m in module_meta.values())
+    biz_ran_tool_loops = any(
+        bool((module_meta.get(k) or {}).get("ran_tool_loop"))
+        for k in ("qual_and_credit", "personnel", "performance", "body_semantics")
+    )
+    pricing_ran_tool_loop = bool((module_meta.get("pricing_audit") or {}).get("ran_tool_loop"))
 
-        # Auto-attach referenced pricing tables when local deterministic pricing raised blocker/warning
-        if pricing_mod_ok and any(
-            f.get("severity") in {"blocker", "warning"} for f in (existing_pricing_findings or ())
-        ):
-            existing_pr_tids = {
-                int(m.group(0))
-                for rq in pr_reqs
-                if rq.action == "read_bid_table"
-                for m in [re.search(r"\d+", rq.target)]
-                if m
-            }
-            for lf in existing_pricing_findings or ():
-                blob = f"{lf.get('location') or ''} {lf.get('title') or ''} {lf.get('detail') or ''}"
-                for m in re.finditer(r"表\s*(\d+)", blob):
-                    tid = int(m.group(1))
-                    if tid in corpus.tables and corpus.tables[tid]["owner_module"] == "pricing" and tid not in existing_pr_tids:
-                        existing_pr_tids.add(tid)
-                        pr_reqs.append(AuditEvidenceRequest(
-                            action="read_bid_table",
-                            target=str(tid),
-                            reason="auto_attach_local_pricing_alert_table",
-                        ))
-            # Also ensure core pricing summary tables (non_empty_rows <= 45) are visible for cross-table verification
-            for tid, tbl in sorted(corpus.tables.items()):
-                if len(existing_pr_tids) >= 6:
-                    break
-                if tbl["owner_module"] == "pricing" and 1 <= tbl["non_empty_rows"] <= 45 and tid not in existing_pr_tids:
-                    existing_pr_tids.add(tid)
-                    pr_reqs.append(AuditEvidenceRequest(
-                        action="read_bid_table",
-                        target=str(tid),
-                        reason="auto_attach_core_pricing_summary_table",
-                    ))
+    if enable_evidence_arbitration and corpus is not None and (business_mods_ok or pricing_mod_ok):
+        # Collect any unexecuted legacy `evidence_requests` (only present if a specialist was monkeypatched without Form B)
+        biz_reqs: list[AuditEvidenceRequest] = []
+        if not biz_ran_tool_loops:
+            for mk in ("qual_and_credit", "personnel", "performance", "body_semantics"):
+                biz_reqs.extend(_parse_reqs((module_meta.get(mk) or {}).get("evidence_requests")))
+        pr_reqs: list[AuditEvidenceRequest] = (
+            []
+            if pricing_ran_tool_loop
+            else _parse_reqs((module_meta.get("pricing_audit") or {}).get("evidence_requests"))
+        )
 
         # Partition findings cleanly: failure alerts stay untouched; business vs pricing stay strictly isolated!
         failure_findings = [
@@ -5250,7 +5496,7 @@ def enhance_proof_audit_with_llm(
             if f not in failure_findings and f not in llm_pricing_findings
         ]
 
-        # Tag local business findings so Arbiter verdicts map back to exact local IDs
+        # Tag any remaining local business findings so Coordinator verdicts map back to exact local IDs
         tagged_local_biz: list[dict[str, Any]] = []
         for idx_lb, lbf in enumerate(local_business_findings or (), 1):
             cid_lb = str(lbf.get("candidate_id") or f"LB{idx_lb}")
@@ -5260,8 +5506,7 @@ def enhance_proof_audit_with_llm(
         forbidden_tokens = [
             tok
             for tok in (
-                [company_name]
-                + [nm for nms in declared_key_roles.values() for nm in nms]
+                base_forbidden_tokens
                 + [str(p.get("name") or "") for p in (merged.get("personnel") or ())]
             )
             if tok and len(tok.strip()) >= 2
@@ -5272,7 +5517,17 @@ def enhance_proof_audit_with_llm(
         pr_fetched: list[dict[str, Any]] = []
         pr_ev_meta: dict[str, Any] = {"requests_executed": 0, "vision_calls": 0, "vision_cost_cny": 0.0, "auto_guards": []}
 
-        if business_mods_ok and (biz_reqs or combined_biz_for_arbiter):
+        if biz_ran_tool_loops:
+            # Form B: specialists ALREADY ran bounded tool loops; pass zero-cost USCC corroboration to Final Coordinator!
+            corrob = _entity_uscc_corroboration(corpus)
+            if corrob:
+                biz_fetched.append({
+                    "action": "programmatic_entity_corroboration",
+                    "target": "dominant_uscc",
+                    "reason": "统一社会信用代码跨证照互证",
+                    "result": corrob,
+                })
+        elif business_mods_ok and (biz_reqs or combined_biz_for_arbiter):
             biz_fetched, biz_ev_meta = execute_evidence_requests(
                 corpus,
                 biz_reqs,
@@ -5282,7 +5537,11 @@ def enhance_proof_audit_with_llm(
                 store=store,
                 vision_caller=vision_caller,
             )
-        if pricing_mod_ok and pr_reqs:
+
+        has_legacy_local_pricing_risk = any(
+            f.get("severity") in {"blocker", "warning"} for f in (existing_pricing_findings or ())
+        )
+        if pricing_mod_ok and (pr_reqs or (has_legacy_local_pricing_risk and not pricing_ran_tool_loop)):
             pr_fetched, pr_ev_meta = execute_evidence_requests(
                 corpus,
                 pr_reqs,
@@ -5292,10 +5551,12 @@ def enhance_proof_audit_with_llm(
 
         evidence_recheck_meta = {
             "status": "completed",
-            "business_requests_executed": biz_ev_meta.get("requests_executed", 0),
-            "pricing_requests_executed": pr_ev_meta.get("requests_executed", 0),
-            "vision_calls": biz_ev_meta.get("vision_calls", 0),
-            "vision_cost_cny": biz_ev_meta.get("vision_cost_cny", 0.0),
+            "mode": "in_specialist_tool_loop" if (biz_ran_tool_loops or pricing_ran_tool_loop) else "post_hoc_1hop",
+            "business_requests_executed": in_loop_biz_tools + int(biz_ev_meta.get("requests_executed", 0)),
+            "pricing_requests_executed": in_loop_pr_tools + int(pr_ev_meta.get("requests_executed", 0)),
+            "vision_calls": in_loop_vision_calls + int(biz_ev_meta.get("vision_calls", 0)),
+            "vision_cost_cny": float(biz_ev_meta.get("vision_cost_cny", 0.0)),
+            "vision_budget": vision_budget.snapshot(),
             "auto_guards": list(biz_ev_meta.get("auto_guards") or []),
         }
 
@@ -5307,8 +5568,6 @@ def enhance_proof_audit_with_llm(
         def _exec_biz_arbiter():
             if not (business_mods_ok and combined_biz_for_arbiter):
                 return None
-            # Only invoke Business Arbiter when there is real reconciliation/verification work:
-            # 1-hop evidence fetched, auto-guards/blind-vision triggered, multiple findings, or multiple sources/local findings.
             distinct_sources = {
                 str(f.get("check_id") or "") for f in combined_biz_for_arbiter
             }
@@ -5334,7 +5593,12 @@ def enhance_proof_audit_with_llm(
             )
 
         def _exec_pricing_arbiter():
+            # In Form B (`pricing_ran_tool_loop=True`), `pricing_audit` self-verifies via `table_compute` + `eval_math`
+            # + `read_bid_table` + `inspect_tender_page_vision` -> separate Pricing Arbiter is retired unless legacy
+            # local LP# blockers need adjudication!
             if not pricing_mod_ok:
+                return None
+            if pricing_ran_tool_loop and not has_legacy_local_pricing_risk:
                 return None
             return run_pricing_arbiter(
                 local_pricing_findings=list(existing_pricing_findings or ()),
@@ -5402,6 +5666,28 @@ def enhance_proof_audit_with_llm(
                 logger.warning("Pricing Arbiter failed (gracefully preserving Round-1 findings): %s", type(exc).__name__)
 
         new_findings = failure_findings + llm_business_findings + llm_pricing_findings
+
+    # Surface any `suspected_unrelated` files classified by Stage 0 `file_roles` as explicit user-facing warnings!
+    for fr in (tender_criteria.get("file_roles") or ()):
+        if isinstance(fr, dict) and fr.get("role") == "suspected_unrelated":
+            fn = str(fr.get("filename") or "").strip()
+            rsn = str(fr.get("reason") or "文件内容与主招标文件项目信息不一致").strip()
+            if fn:
+                new_findings.append({
+                    "check_id": "ai_body_semantics",
+                    "category": "ai_semantics",
+                    "source": "file_role_triage",
+                    "severity": "warning",
+                    "title": f"疑似误上传非本项目招标附件：{fn[:80]}",
+                    "location": f"上传招标附件 · {fn[:80]}",
+                    "detail": (
+                        f"系统核对上传的招标文件包时，发现「{fn}」疑似不属于本项目招标文件（原因：{rsn}）。"
+                        "本次审标已将其排除在招标对照条件之外，未按该文件内容评判标书。"
+                    ),
+                    "snippet": "",
+                    "suggestion": "请核对是否误上传了其他项目或无关文件；若确属本项目正式补充文件，请在「更换招标文件」中确认后复审。",
+                    "arbiter_verified": True,
+                })
 
     # Keep module finding_count synced with post-arbitration counts so check summaries never drift!
     if isinstance(module_meta.get("body_semantics"), dict) and module_meta["body_semantics"].get("status") == "completed":

@@ -79,7 +79,6 @@ const formCompanyHint = ref('');
 const formCeilingWan = ref('');
 const formBidDeadline = ref('');
 const formNotes = ref('');
-const formStrictPricingRedaction = ref(false);
 const showAdvanced = ref(false);
 const showCreateModal = ref(false);
 const submitting = ref(false);
@@ -574,7 +573,6 @@ const revRunProofOcr = ref(true);
 const revCeilingWan = ref('');
 const revBidDeadline = ref('');
 const revNotes = ref('');
-const revStrictPricingRedaction = ref(false);
 const revSubmitting = ref(false);
 
 // Persistent live audit progress/task cards live in the shared store so they
@@ -1816,7 +1814,6 @@ function resetAuditUploadForm() {
   formCeilingWan.value = '';
   formBidDeadline.value = '';
   formNotes.value = '';
-  formStrictPricingRedaction.value = false;
 }
 
 function clearAllTenderFiles() {
@@ -2335,7 +2332,6 @@ async function submitNewAudit() {
       bidDeadline: auto.bidDeadline === null ? formBidDeadline.value : undefined,
       runWps,
       runProofOcr,
-      strictPricingRedaction: formStrictPricingRedaction.value,
       notes: formNotes.value,
     });
     // 202 Accepted: close modal, clear draft, and enter the audit detail/progress page directly.
@@ -2391,7 +2387,6 @@ async function submitRevision() {
       bidDeadline: bidDeadline || undefined,
       runWps,
       runProofOcr,
-      strictPricingRedaction: revStrictPricingRedaction.value,
       notes,
     });
     // 202 Accepted: close the modal immediately; the top task card takes over progress.
@@ -2401,7 +2396,6 @@ async function submitRevision() {
     revCeilingWan.value = '';
     revBidDeadline.value = '';
     revNotes.value = '';
-    revStrictPricingRedaction.value = false;
     toast.info('已提交后台复审', '可继续其他工作，完成后将自动提醒并刷新最新复审版本');
   } catch {
     // Error toast is emitted by the shared store.
@@ -4377,12 +4371,6 @@ onBeforeUnmount(() => {
                 <label class="field-label">版本备注</label>
                 <input v-model="formNotes" class="input" maxlength="300" placeholder="例如：初稿自审 / 终版复核" />
               </div>
-              <div class="field" style="grid-column: 1 / -1">
-                <label style="display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; color: var(--ink-secondary)">
-                  <Checkbox v-model:checked="formStrictPricingRedaction" />
-                  <span>严格脱敏模式（涉密标可选：报价仅做本地规则校验，不开启独立匿名报价直审）</span>
-                </label>
-              </div>
             </div>
 
             <!-- Compact Scope Hint Line -->
@@ -4498,10 +4486,6 @@ onBeforeUnmount(() => {
               <label class="field-label">修订说明</label>
               <input v-model="revNotes" class="input" maxlength="300" placeholder="例如：已替换过期安许证并补全业绩发票" />
             </div>
-            <label style="display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; color: var(--ink-secondary)">
-              <Checkbox v-model:checked="revStrictPricingRedaction" />
-              <span>严格脱敏模式（报价仅做本地规则校验，不开启独立匿名报价直审）</span>
-            </label>
           </div>
           <div class="modal-footer">
             <button type="button" class="btn btn-secondary" @click="showRevisionModal = false">取消</button>

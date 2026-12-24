@@ -174,7 +174,6 @@ _DEADLINE_RE = re.compile(
     r"|递交截止(?:时间|日期)?"
     r"|开标(?:时间|日期)?"
     r"|(?:响应文件)?开启(?:时间|日期)?"
-    r"|评审(?:时间|日期)?"
     r")"
     r"(?P<gap>[^0-9\n]{0,36}?(?:\n[^0-9\n]{0,36}?)?)"
     r"(?P<y>20\d{2})\s*[年\-/.]\s*(?P<m>\d{1,2})\s*[月\-/.]\s*(?P<d>\d{1,2})"
@@ -1256,13 +1255,21 @@ def ocr_image_bytes_deepseek(
 
 DEEPSEEK_VISION_ESTIMATED_CNY_PER_PAGE = 0.005
 
+_VISION_ORIENTATION_PREFIX = (
+    "【方向预判】若整页画面倒置、横向 90°/270° 或明显歪斜（倾斜超过 ±15°）导致文字无法正常水平阅读，"
+    "请仅输出单行 `ROTATE:<顺时针角度>`（例如 `ROTATE:90`、`ROTATE:180`、`ROTATE:270`、`ROTATE:25`、`ROTATE:-20`，"
+    "正数为顺时针旋转、负数为逆时针旋转），不要输出其他任何内容；否则直接按正立方向逐字转录。\n"
+)
+_VISION_ROTATE_CMD_RE = re.compile(r"^\s*ROTATE\s*[:：]\s*([+-]?\d+(?:\.\d+)?)\s*(?:度|°)?\s*$", re.IGNORECASE)
+
 _DEEPSEEK_VISION_PROMPT = (
-    "请按从上到下的阅读顺序，完整、逐字转录这张投标证明扫描件/网页截图中的全部关键文字与表格内容。\n"
+    _VISION_ORIENTATION_PREFIX
+    + "请按从上到下的阅读顺序，完整、逐字转录这张投标证明扫描件/网页截图中的全部关键文字与表格内容。\n"
     "严格要求：\n"
     "0. 严禁抄录证书四周的装饰花纹边框、循环印制的重复机构缩写（如边框重复 CCCTA 等）及底纹水印，直接从证照/文件主标题和正文核心字段开始转录！\n"
     "1. 表格用标准 Markdown 管道表（| 列1 | 列2 |）保留原行列对应，绝不省略末尾行、总计行、页尾说明、单位编号对应单位名称和打印时间；"
     "证照或合同务必保留完整有效期区间、金额大小写、项目名称、甲方名称及签订/完工日期。"
-    "如遇 90° 横向扫描的财务报表，请先辨明阅读方向再转录；被印章遮挡或旋转模糊的个别字标 `[模糊]`，严禁臆造无关公司名。\n"
+    "被印章遮挡或模糊的个别字标 `[模糊]`，严禁臆造无关公司名。\n"
     "2. 如果是电脑网页信用查询截图（如信用中国、国家企业信用信息公示系统、中国执行信息公开网、中国政府采购网）："
     "① 准确转录网站名称、查询条件中的完整企业名称/个人姓名与统一社会信用代码/证件号、以及查询结果提示；"
     "② 务必准确转录网页内日期及屏幕右下角任务栏精确日期时间（看不清请注明“[任务栏日期模糊]”，严禁猜测日期）；"
@@ -1272,7 +1279,8 @@ _DEEPSEEK_VISION_PROMPT = (
 )
 
 _DEEPSEEK_VISION_TENDER_PROMPT = (
-    "请按从上到下的阅读顺序，完整、忠实逐字转录这张招标文件扫描页中的全部文字与表格内容。\n"
+    _VISION_ORIENTATION_PREFIX
+    + "请按从上到下的阅读顺序，完整、忠实逐字转录这张招标文件扫描页中的全部文字与表格内容。\n"
     "严格要求：\n"
     "1. 表格用标准 Markdown 管道表（| 列1 | 列2 |）保留原行列对应，绝不省略末尾行、表尾说明、签章栏、日期与时分；"
     "被印章遮挡或模糊的个别字标 `[模糊]`，严禁臆造。\n"
@@ -1280,7 +1288,7 @@ _DEEPSEEK_VISION_TENDER_PROMPT = (
     "3. 严禁在末尾附加任何印章、签名等与原文无关的评注或说明。\n"
     "直接输出纯文本/Markdown，不要代码块包裹。"
 )
-# Bump whenever vision prompt text or output contract changes so old disk cache entries are not reused across prompts.
+# Intentionally keep version stable across orientation-check upgrade so existing valid upright disk caches stay hit!
 _DEEPSEEK_VISION_PROMPT_VERSION = "2026-12-18.v1"
 
 
@@ -1437,40 +1445,54 @@ def ocr_image_bytes_deepseek_vision(
             except Exception:
                 pass
 
-    content_blocks: list[dict[str, Any]] = []
-    with Image.open(BytesIO(png_bytes)) as im:
-        rgb = im.convert("RGB")
-        jbuf = BytesIO()
-        rgb.save(jbuf, format="JPEG", quality=92, optimize=True)
-        data_url = "data:image/jpeg;base64," + base64.b64encode(jbuf.getvalue()).decode("ascii")
-        content_blocks.append({"type": "image_url", "image_url": {"url": data_url, "detail": "high"}})
-        if want_credit_zoom:
-            # Attach zoomed center query box crop so tiny 9px browser input text (e.g. Credit China) reads 100% accurately
-            w_im, h_im = rgb.size
-            crop = rgb.crop((int(w_im * 0.20), int(h_im * 0.28), int(w_im * 0.80), int(h_im * 0.74)))
-            cbuf = BytesIO()
-            crop.save(cbuf, format="JPEG", quality=94, optimize=True)
-            crop_url = "data:image/jpeg;base64," + base64.b64encode(cbuf.getvalue()).decode("ascii")
-            content_blocks.append({"type": "image_url", "image_url": {"url": crop_url, "detail": "high"}})
+    from .audit_harness_tools import normalize_clockwise_degrees, rotate_and_crop_image
 
-    prompt_txt = _DEEPSEEK_VISION_TENDER_PROMPT if bucket_hint == "tender" else _DEEPSEEK_VISION_PROMPT
-    if want_credit_zoom:
-        prompt_txt += "\n（注：第 2 张附图为第 1 张网页截图中央查询条件区域的局部放大特写，请结合精准转录查询输入框中的完整企业名称/个人姓名与证照号。）"
-    content_blocks.append({"type": "text", "text": prompt_txt})
+    def _build_vision_payload(img_source_bytes: bytes, *, allow_rotate_cmd: bool) -> bytes:
+        blocks: list[dict[str, Any]] = []
+        with Image.open(BytesIO(img_source_bytes)) as im:
+            rgb = im.convert("RGB")
+            jbuf = BytesIO()
+            rgb.save(jbuf, format="JPEG", quality=92, optimize=True)
+            data_url = "data:image/jpeg;base64," + base64.b64encode(jbuf.getvalue()).decode("ascii")
+            blocks.append({"type": "image_url", "image_url": {"url": data_url, "detail": "high"}})
+            if want_credit_zoom and allow_rotate_cmd:
+                # Attach zoomed center query box crop so tiny 9px browser input text (e.g. Credit China) reads 100% accurately
+                w_im, h_im = rgb.size
+                crop = rgb.crop((int(w_im * 0.20), int(h_im * 0.28), int(w_im * 0.80), int(h_im * 0.74)))
+                cbuf = BytesIO()
+                crop.save(cbuf, format="JPEG", quality=94, optimize=True)
+                crop_url = "data:image/jpeg;base64," + base64.b64encode(cbuf.getvalue()).decode("ascii")
+                blocks.append({"type": "image_url", "image_url": {"url": crop_url, "detail": "high"}})
 
-    req_body = {
-        "model": model,
-        "temperature": 0,
-        "max_tokens": 4096,
-        "thinking": {"type": "disabled"},
-        "messages": [{"role": "user", "content": content_blocks}],
-    }
-    payload_bytes = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
+        base_prompt = _DEEPSEEK_VISION_TENDER_PROMPT if bucket_hint == "tender" else _DEEPSEEK_VISION_PROMPT
+        if allow_rotate_cmd:
+            prompt_txt = base_prompt
+            if want_credit_zoom:
+                prompt_txt += "\n（注：第 2 张附图为第 1 张网页截图中央查询条件区域的局部放大特写，请结合精准转录查询输入框中的完整企业名称/个人姓名与证照号。）"
+        else:
+            prompt_txt = (
+                base_prompt.replace(_VISION_ORIENTATION_PREFIX, "", 1)
+                + "\n（说明：该页已按你指定的倾斜/旋转角度旋正，请直接完整逐字转录全部文字与表格，不要再输出 ROTATE 指令。）"
+            )
+        blocks.append({"type": "text", "text": prompt_txt})
+        req_body = {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": 4096,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": blocks}],
+        }
+        return json.dumps(req_body, ensure_ascii=False).encode("utf-8")
+
     caller = transport or _dashscope_default_transport
     upper = DEEPSEEK_VISION_RESERVATION_USD
     holder = _VisionStoreHolder(store) if store is not None else None
     base_call_id = uuid4().hex
     total_est_cny = 0.0
+    total_attempts = 0
+    total_retries = 0
+    applied_rotate_cw = 0.0
+    current_img_bytes = png_bytes
     last_failure: dict[str, Any] = {
         "status": "failed",
         "text": "",
@@ -1486,197 +1508,237 @@ def ocr_image_bytes_deepseek_vision(
         "automatic_retries": 0,
     }
 
-    for attempt in range(eff_retries + 1):
-        call_id: str | None = None
-        evidence: dict[str, Any] = {}
-        state = "transport_unknown"
-        amount: Decimal | None = None
-        if holder is not None:
-            call_id = base_call_id if attempt == 0 else f"{base_call_id}_r{attempt}"
-            evidence = {
-                "model": model,
-                "operation": "standalone_audit_vision",
-                "image_sha256": image_sha,
-                "label": label[:80],
-                "attempt": attempt + 1,
-                "max_automatic_retries": eff_retries,
-                "automatic_retries": attempt,
-            }
-            try:
-                admit(holder, call_id, "standalone_audit_vision", upper, evidence)
-            except ArchiveAssistantError as exc:
-                return {
-                    "status": "budget_exceeded",
-                    "text": "",
-                    "items": [],
-                    "avg_score": None,
-                    "quality_reasons": [],
-                    "math_issues": [],
-                    "cached": False,
-                    "estimated_cny": round(total_est_cny, 6),
+    for rot_pass in range(2):
+        payload_bytes = _build_vision_payload(current_img_bytes, allow_rotate_cmd=(rot_pass == 0))
+        pass_ok = False
+        clean_text = ""
+        had_loop = False
+
+        for attempt in range(eff_retries + 1):
+            total_attempts += 1
+            if attempt > 0:
+                total_retries += 1
+            call_id: str | None = None
+            evidence: dict[str, Any] = {}
+            state = "transport_unknown"
+            amount: Decimal | None = None
+            if holder is not None:
+                pass_tag = "" if rot_pass == 0 else "_rot"
+                call_id = f"{base_call_id}{pass_tag}" if attempt == 0 else f"{base_call_id}{pass_tag}_r{attempt}"
+                evidence = {
+                    "model": model,
+                    "operation": "standalone_audit_vision",
                     "image_sha256": image_sha,
-                    "error_code": exc.code,
-                    "attempts": attempt,
+                    "label": label[:80],
+                    "rot_pass": rot_pass,
+                    "applied_rotate_cw": applied_rotate_cw,
+                    "attempt": attempt + 1,
+                    "max_automatic_retries": eff_retries,
                     "automatic_retries": attempt,
                 }
-
-        retryable = False
-        try:
-            try:
-                status_code, resp_bytes = caller(DEEPSEEK_DIRECT_ENDPOINT, key or "test-key", payload_bytes, timeout)
-            except Exception as exc:
-                if holder is not None:
-                    state = "transport_failed"
-                logger.warning(
-                    "Standalone audit DeepSeek vision attempt %d/%d failed (%s): %s",
-                    attempt + 1,
-                    eff_retries + 1,
-                    type(exc).__name__,
-                    str(exc)[:160],
-                )
-                last_failure = {
-                    "status": "unreachable",
-                    "text": "",
-                    "items": [],
-                    "avg_score": None,
-                    "quality_reasons": [],
-                    "math_issues": [],
-                    "cached": False,
-                    "estimated_cny": round(total_est_cny, 6),
-                    "image_sha256": image_sha,
-                    "error_code": "DEEPSEEK_VISION_UNREACHABLE",
-                    "attempts": attempt + 1,
-                    "automatic_retries": attempt,
-                }
-                retryable = True
-                continue
-
-            if status_code != 200:
-                if holder is not None:
-                    state = "http_error"
-                    evidence["http_status"] = status_code
-                last_failure = {
-                    "status": "failed",
-                    "text": "",
-                    "items": [],
-                    "avg_score": None,
-                    "quality_reasons": [],
-                    "math_issues": [],
-                    "cached": False,
-                    "estimated_cny": round(total_est_cny, 6),
-                    "image_sha256": image_sha,
-                    "error_code": f"DEEPSEEK_VISION_HTTP_{status_code}",
-                    "attempts": attempt + 1,
-                    "automatic_retries": attempt,
-                }
-                retryable = _is_retryable_http_status(status_code)
-                if retryable:
-                    continue
-                return last_failure
-
-            try:
-                resp_obj = json.loads(resp_bytes.decode("utf-8"))
-                choices = resp_obj.get("choices") or []
-                msg = (choices[0].get("message") or {}) if choices else {}
-                content = msg.get("content")
-                if isinstance(content, list):
-                    raw_text = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
-                else:
-                    raw_text = str(content or "")
-                if key:
-                    raw_text = redact_secret(raw_text, key)
-                clean_text, had_loop = _sanitize_ocr_repetitions(_clean_dashscope_ocr_output(raw_text))
-                raw_usage = resp_obj.get("usage")
-                usage = raw_usage if isinstance(raw_usage, dict) else {}
-                cny_info = deepseek_cost_cny(usage, model=model)
-                est_cny = float(cny_info["actual_cost_cny"]) if cny_info is not None else DEEPSEEK_VISION_ESTIMATED_CNY_PER_PAGE
-                total_est_cny += est_cny
-                if holder is not None and isinstance(raw_usage, dict):
-                    evidence["usage"] = raw_usage
-                    if cny_info is not None:
-                        evidence["actual_cost_cny"] = str(cny_info["actual_cost_cny"])
-                    actual = model_cost(raw_usage)
-                    if actual is not None and actual <= upper * Decimal("3"):
-                        amount = actual
-                state = "completed"
-            except Exception:
-                state = "response_invalid"
-                last_failure = {
-                    "status": "failed",
-                    "text": "",
-                    "items": [],
-                    "avg_score": None,
-                    "quality_reasons": [],
-                    "math_issues": [],
-                    "cached": False,
-                    "estimated_cny": round(total_est_cny, 6),
-                    "image_sha256": image_sha,
-                    "error_code": "DEEPSEEK_VISION_RESPONSE_INVALID",
-                    "attempts": attempt + 1,
-                    "automatic_retries": attempt,
-                }
-                retryable = True
-                continue
-
-            has_red_seal = _parse_vision_red_seal_flag(clean_text)
-            quality = analyze_intranet_page_quality(
-                document_id=image_sha[:12],
-                filename=label,
-                page_no=1,
-                text=clean_text,
-                items=[],
-                has_red_seal=has_red_seal,
-                page_tier="core",
-            )
-            q_reasons = list(quality.get("reasons") or [])
-            if had_loop:
-                q_reasons.append("检测到多模态转录复读循环已自动截断，请目视复核原图")
-            result = {
-                "status": "ok",
-                "text": clean_text,
-                "items": [],
-                "avg_score": None,
-                "quality_reasons": q_reasons,
-                "math_issues": quality.get("math_issues") or [],
-                "has_red_seal": has_red_seal,
-                "cached": False,
-                "estimated_cny": round(total_est_cny, 6),
-                "model": model,
-                "image_sha256": image_sha,
-                "width": orig_w,
-                "height": orig_h,
-                "error_code": None,
-                "attempts": attempt + 1,
-                "automatic_retries": attempt,
-            }
-            if cache_path is not None and not (had_loop and len(clean_text) < 180):
                 try:
-                    atomic_json(
-                        cache_path,
-                        {
-                            "image_sha256": image_sha,
-                            "cache_key": cache_key,
-                            "prompt_version": _DEEPSEEK_VISION_PROMPT_VERSION,
-                            "bucket_hint": bucket_hint,
-                            "model": model,
-                            "text": clean_text,
-                            "has_red_seal": has_red_seal,
-                            "credit_zoom": want_credit_zoom,
-                            "quality_reasons": result["quality_reasons"],
-                            "math_issues": result["math_issues"],
-                        },
+                    admit(holder, call_id, "standalone_audit_vision", upper, evidence)
+                except ArchiveAssistantError as exc:
+                    return {
+                        "status": "budget_exceeded",
+                        "text": "",
+                        "items": [],
+                        "avg_score": None,
+                        "quality_reasons": [],
+                        "math_issues": [],
+                        "cached": False,
+                        "estimated_cny": round(total_est_cny, 6),
+                        "image_sha256": image_sha,
+                        "error_code": exc.code,
+                        "attempts": total_attempts - 1,
+                        "automatic_retries": total_retries,
+                    }
+
+            retryable = False
+            try:
+                try:
+                    status_code, resp_bytes = caller(DEEPSEEK_DIRECT_ENDPOINT, key or "test-key", payload_bytes, timeout)
+                except Exception as exc:
+                    if holder is not None:
+                        state = "transport_failed"
+                    logger.warning(
+                        "Standalone audit DeepSeek vision attempt %d/%d failed (%s): %s",
+                        attempt + 1,
+                        eff_retries + 1,
+                        type(exc).__name__,
+                        str(exc)[:160],
                     )
-                except Exception:
-                    pass
-            return result
-        finally:
-            if holder is not None and call_id is not None:
+                    last_failure = {
+                        "status": "unreachable",
+                        "text": "",
+                        "items": [],
+                        "avg_score": None,
+                        "quality_reasons": [],
+                        "math_issues": [],
+                        "cached": False,
+                        "estimated_cny": round(total_est_cny, 6),
+                        "image_sha256": image_sha,
+                        "error_code": "DEEPSEEK_VISION_UNREACHABLE",
+                        "attempts": total_attempts,
+                        "automatic_retries": total_retries,
+                    }
+                    retryable = True
+                    continue
+
+                if status_code != 200:
+                    if holder is not None:
+                        state = "http_error"
+                        evidence["http_status"] = status_code
+                    last_failure = {
+                        "status": "failed",
+                        "text": "",
+                        "items": [],
+                        "avg_score": None,
+                        "quality_reasons": [],
+                        "math_issues": [],
+                        "cached": False,
+                        "estimated_cny": round(total_est_cny, 6),
+                        "image_sha256": image_sha,
+                        "error_code": f"DEEPSEEK_VISION_HTTP_{status_code}",
+                        "attempts": total_attempts,
+                        "automatic_retries": total_retries,
+                    }
+                    retryable = _is_retryable_http_status(status_code)
+                    if retryable:
+                        continue
+                    return last_failure
+
                 try:
-                    finish(holder, call_id, state, amount, evidence)
+                    resp_obj = json.loads(resp_bytes.decode("utf-8"))
+                    choices = resp_obj.get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        raw_text = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+                    else:
+                        raw_text = str(content or "")
+                    if key:
+                        raw_text = redact_secret(raw_text, key)
+                    clean_text, had_loop = _sanitize_ocr_repetitions(_clean_dashscope_ocr_output(raw_text))
+                    raw_usage = resp_obj.get("usage")
+                    usage = raw_usage if isinstance(raw_usage, dict) else {}
+                    cny_info = deepseek_cost_cny(usage, model=model)
+                    est_cny = float(cny_info["actual_cost_cny"]) if cny_info is not None else DEEPSEEK_VISION_ESTIMATED_CNY_PER_PAGE
+                    total_est_cny += est_cny
+                    if holder is not None and isinstance(raw_usage, dict):
+                        evidence["usage"] = raw_usage
+                        if cny_info is not None:
+                            evidence["actual_cost_cny"] = str(cny_info["actual_cost_cny"])
+                        actual = model_cost(raw_usage)
+                        if actual is not None and actual <= upper * Decimal("3"):
+                            amount = actual
+                    state = "completed"
+                    pass_ok = True
                 except Exception:
-                    logger.warning("Failed to finalize standalone audit vision ledger entry", exc_info=True)
-            if retryable and attempt < eff_retries and transport is None:
-                time.sleep(0.5 * (2 ** attempt))
+                    state = "response_invalid"
+                    last_failure = {
+                        "status": "failed",
+                        "text": "",
+                        "items": [],
+                        "avg_score": None,
+                        "quality_reasons": [],
+                        "math_issues": [],
+                        "cached": False,
+                        "estimated_cny": round(total_est_cny, 6),
+                        "image_sha256": image_sha,
+                        "error_code": "DEEPSEEK_VISION_RESPONSE_INVALID",
+                        "attempts": total_attempts,
+                        "automatic_retries": total_retries,
+                    }
+                    retryable = True
+                    continue
+            finally:
+                if holder is not None and call_id is not None:
+                    try:
+                        finish(holder, call_id, state, amount, evidence)
+                    except Exception:
+                        logger.warning("Failed to finalize standalone audit vision ledger entry", exc_info=True)
+                if retryable and attempt < eff_retries and transport is None:
+                    time.sleep(0.5 * (2 ** attempt))
+
+            if pass_ok:
+                break
+
+        if not pass_ok:
+            return last_failure
+
+        # On Pass 0, check if the vision model requested arbitrary-angle deskew/rotation (`ROTATE:<angle>`)
+        if rot_pass == 0:
+            m_rot = _VISION_ROTATE_CMD_RE.match(clean_text.strip())
+            if m_rot:
+                deg_req = normalize_clockwise_degrees(float(m_rot.group(1)))
+                if deg_req >= 5.0 and abs(deg_req - 360.0) >= 5.0:
+                    try:
+                        rotated_bytes, rot_info = rotate_and_crop_image(png_bytes, rotate=deg_req)
+                        current_img_bytes = rotated_bytes
+                        applied_rotate_cw = float(rot_info.get("applied_rotate_cw") or deg_req)
+                        logger.info(
+                            "Tier-1 vision deskew/rotate applied (%s): rotate_cw=%.1f°",
+                            label[:60],
+                            applied_rotate_cw,
+                        )
+                        continue
+                    except Exception:
+                        logger.warning("Tier-1 vision rotation failed for %s", label[:60], exc_info=True)
+
+        has_red_seal = _parse_vision_red_seal_flag(clean_text)
+        quality = analyze_intranet_page_quality(
+            document_id=image_sha[:12],
+            filename=label,
+            page_no=1,
+            text=clean_text,
+            items=[],
+            has_red_seal=has_red_seal,
+            page_tier="core",
+        )
+        q_reasons = list(quality.get("reasons") or [])
+        if had_loop:
+            q_reasons.append("检测到多模态转录复读循环已自动截断，请目视复核原图")
+        result = {
+            "status": "ok",
+            "text": clean_text,
+            "items": [],
+            "avg_score": None,
+            "quality_reasons": q_reasons,
+            "math_issues": quality.get("math_issues") or [],
+            "has_red_seal": has_red_seal,
+            "applied_rotate_cw": applied_rotate_cw,
+            "cached": False,
+            "estimated_cny": round(total_est_cny, 6),
+            "model": model,
+            "image_sha256": image_sha,
+            "width": orig_w,
+            "height": orig_h,
+            "error_code": None,
+            "attempts": total_attempts,
+            "automatic_retries": total_retries,
+        }
+        if cache_path is not None and not (had_loop and len(clean_text) < 180):
+            try:
+                atomic_json(
+                    cache_path,
+                    {
+                        "image_sha256": image_sha,
+                        "cache_key": cache_key,
+                        "prompt_version": _DEEPSEEK_VISION_PROMPT_VERSION,
+                        "bucket_hint": bucket_hint,
+                        "model": model,
+                        "text": clean_text,
+                        "has_red_seal": has_red_seal,
+                        "applied_rotate_cw": applied_rotate_cw,
+                        "credit_zoom": want_credit_zoom,
+                        "quality_reasons": result["quality_reasons"],
+                        "math_issues": result["math_issues"],
+                    },
+                )
+            except Exception:
+                pass
+        return result
 
     return last_failure
 

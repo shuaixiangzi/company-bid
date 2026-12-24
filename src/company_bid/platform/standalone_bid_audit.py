@@ -32,6 +32,7 @@ from docx import Document
 from pypdf import PdfReader
 
 from ..storage import LocalStore
+from .archive_assistant_provider import backend as _llm_backend
 from .bid_proof_auditor import (
     DEFAULT_MAX_OCR_IMAGES,
     audit_bid_proofs,
@@ -486,6 +487,7 @@ def _append_manual_conflict_warnings(
         finding = {
             "check_id": check_id,
             "category": (chk.get("category") or "") if chk else "",
+            "source": "manual_conflict_warning",
             "severity": "warning",
             "title": title,
             "location": location,
@@ -1298,6 +1300,10 @@ def _execute_bid_audit_core(
     emit_manual_conflict_for_ceiling: bool = True,
     emit_manual_conflict_for_deadline: bool = True,
 ) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any], Decimal | None, date | None]:
+    if llm_http_caller is None and _llm_backend() != "deepseek":
+        raise FinalBidValidationError(
+            "成品审标需要可用的大模型审核服务（DeepSeek），当前未配置或处于离线状态，无法启动审标。请在系统配置 DeepSeek API Key 后重试。"
+        )
     if progress is not None:
         progress.start_step("rules", label="正在解析标书并执行基础废标红线检查…", detail=bid_filename, percent=17)
     lower_name = (bid_filename or "").strip().lower()
@@ -1471,9 +1477,55 @@ def _execute_bid_audit_core(
         ceiling_label=ceiling_label,
         deadline_label=deadline_label,
     )
+    # Online-only Codex architecture: retire legacy local heuristic regex judges (LP# pricing regex blockers,
+    # 164-date-slot / blank-PM regexes, low-res pixel alarms, heuristic date regexes). Keep ONLY zero-FP
+    # mechanical signals (`todo_and_highlight`, explicit broken Word field errors, unrendered template tags,
+    # and explicit user-manual vs tender conflict warnings); all pricing/date/form/image judgments run via
+    # the 5 Codex specialists equipped with `table_compute`, `eval_math`, and arbitrary-angle vision!
+    _kept_mechanical_findings: list[dict[str, Any]] = []
+    for f in base_report.get("findings") or []:
+        cid = str(f.get("check_id") or "")
+        src = str(f.get("source") or "")
+        ttl = str(f.get("title") or "")
+        if src == "manual_conflict_warning" or cid in {"todo_and_highlight", "draft_diff_and_p0"}:
+            _kept_mechanical_findings.append(f)
+        elif cid == "wps_and_layout" and ("域" in ttl or "错误!" in ttl or "空白页" in ttl):
+            _kept_mechanical_findings.append(f)
+        elif cid == "placeholders_and_refs" and any(k in ttl for k in ("未渲染", "模板占位", "待补", "错误!", "TBD")):
+            _kept_mechanical_findings.append(f)
+    base_report["findings"] = _kept_mechanical_findings
     for chk in base_report.get("checks") or []:
-        if chk.get("check_id") == "archive_personnel_and_certs":
+        cid_c = str(chk.get("check_id") or "")
+        if cid_c == "archive_personnel_and_certs":
             chk["summary"] = "独立审标模式 · 证照与人员状态以本次上传的标书原件核验为准"
+        c_list = [f for f in _kept_mechanical_findings if f.get("check_id") == cid_c]
+        cb = sum(1 for f in c_list if f.get("severity") == "blocker")
+        cw = sum(1 for f in c_list if f.get("severity") == "warning")
+        ci = sum(1 for f in c_list if f.get("severity") == "info")
+        chk["blocker_count"] = cb
+        chk["warning_count"] = cw
+        chk["info_count"] = ci
+        if cb > 0:
+            chk["status"] = "fail"
+        elif cw > 0:
+            chk["status"] = "warning"
+        elif chk.get("status") in {"fail", "warning", "pass"}:
+            chk["status"] = "pass"
+        if cid_c == "pricing_and_arithmetic" and not c_list:
+            chk["summary"] = "已交由独立匿名报价专窗核算"
+        elif cid_c == "dates_and_deadline" and not c_list:
+            chk["summary"] = "日期与时效由智能核验专窗统一校验"
+        elif cid_c == "placeholders_and_refs" and not c_list:
+            chk["summary"] = "未发现硬性未渲染模板标签（表单填报由商务专窗核验）"
+        elif cid_c == "wps_and_layout" and not c_list:
+            chk["summary"] = "版面与域结构未见明显异常"
+    base_report["counts"] = {
+        "blocker": sum(1 for f in _kept_mechanical_findings if f.get("severity") == "blocker"),
+        "warning": sum(1 for f in _kept_mechanical_findings if f.get("severity") == "warning"),
+        "info": sum(1 for f in _kept_mechanical_findings if f.get("severity") == "info"),
+        "checks_total": len(base_report.get("checks") or []),
+        "checks_passed": sum(1 for c in (base_report.get("checks") or []) if c.get("status") == "pass"),
+    }
     if progress is not None:
         bc = base_report["counts"]
         pg_note = f"{wps_result.get('page_count')} 页 · " if wps_result.get("page_count") else ""
@@ -1542,28 +1594,17 @@ def _execute_bid_audit_core(
     if progress is not None:
         progress.start_step(
             "llm",
-            label=(
-                "正在进行 4 项智能深度核验…"
-                if strict_pricing_redaction
-                else "正在进行 5 项智能深度核验…"
-            ),
-            detail=(
-                "同时核验：证照信誉 · 人员社保 · 业绩合同 · 正文条款"
-                if strict_pricing_redaction
-                else "同时核验：证照信誉 · 人员社保 · 业绩合同 · 匿名报价与清单 · 正文条款"
-            ),
+            label="正在进行 5 项智能深度核验…",
+            detail="同时核验：证照信誉 · 人员社保 · 业绩合同 · 匿名报价与清单 · 正文条款",
             percent=74,
         )
     existing_pricing_findings: list[dict[str, Any]] = []
     local_business_findings: list[dict[str, Any]] = []
-    lp_seq = 0
     lb_seq = 0
     for f in base_report.get("findings") or []:
-        if f.get("check_id") == "pricing_and_arithmetic":
-            lp_seq += 1
-            f["candidate_id"] = f"LP{lp_seq}"
-            existing_pricing_findings.append(f)
-        elif f.get("check_id") in {"wps_and_layout", "placeholders_and_refs", "dates_and_deadline"}:
+        if f.get("source") == "manual_conflict_warning":
+            continue
+        if f.get("check_id") in {"wps_and_layout", "placeholders_and_refs", "dates_and_deadline"}:
             lb_seq += 1
             f["candidate_id"] = f"LB{lb_seq}"
             local_business_findings.append(f)
@@ -1576,7 +1617,7 @@ def _execute_bid_audit_core(
         "company_name": eff_company_name,
         "pricing_meta": base_report.get("pricing"),
         "existing_pricing_findings": existing_pricing_findings,
-        "strict_pricing_redaction": strict_pricing_redaction,
+        "strict_pricing_redaction": False,
         "pdf_page_map": pdf_page_map,
         "redactor": redactor,
         "ocr_failed_items": ocr_failed_items,
@@ -1777,7 +1818,7 @@ def create_standalone_audit_case_and_run(
             progress_id,
             has_tender=bool(effective_tenders or precomputed_tender_criteria),
             run_ocr=run_proof_ocr,
-            run_pricing_llm=not strict_pricing_redaction,
+            run_pricing_llm=True,
             ocr_engine_label=ocr_lbl,
             mode="create",
             title=title,
@@ -2081,7 +2122,7 @@ def add_standalone_audit_version(
             progress_id,
             has_tender=bool(effective_tenders),
             run_ocr=run_proof_ocr,
-            run_pricing_llm=not strict_pricing_redaction,
+            run_pricing_llm=True,
             ocr_engine_label=ocr_lbl,
             mode="revision",
             title=case_row["title"],
@@ -2626,7 +2667,7 @@ def start_standalone_audit_case_async(
             eff_progress_id,
             has_tender=bool(eff_tender_paths or precomputed_tender_criteria),
             run_ocr=run_proof_ocr,
-            run_pricing_llm=not strict_pricing_redaction,
+            run_pricing_llm=True,
             ocr_engine_label=_resolved_ocr_label(),
             mode="create",
             title=init_title,
@@ -2771,7 +2812,7 @@ def start_standalone_audit_version_async(
             eff_progress_id,
             has_tender=bool(eff_tender_paths),
             run_ocr=run_proof_ocr,
-            run_pricing_llm=not strict_pricing_redaction,
+            run_pricing_llm=True,
             ocr_engine_label=_resolved_ocr_label(),
             mode="revision",
             title=case_row["title"],

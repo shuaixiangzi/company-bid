@@ -510,3 +510,234 @@ def test_run_bounded_tool_loop_preserves_kv_prefix_and_caps_rounds():
     for msgs in recorded_messages:
         assert msgs[0] == recorded_messages[0][0]
         assert msgs[1] == recorded_messages[0][1]
+
+
+# ---------------------------------------------------------------------------
+# 6. Step 2 Integration Tests: Tier-1 Arbitrary Skew Rotation, 5-Class `file_roles`,
+#    Online-Only Gate, and Pricing Self-Verification (No Separate Pricing Arbiter)
+# ---------------------------------------------------------------------------
+
+def test_tier1_deepseek_vision_arbitrary_skew_rotate_and_cache_reuse(tmp_path):
+    from company_bid.platform import bid_proof_auditor as bpa
+    from company_bid.storage import LocalStore
+
+    store = LocalStore(tmp_path / "store")
+    raw_img = _make_marker_image_bytes(400, 200)
+    calls: list[dict] = []
+
+    def _mock_transport(endpoint: str, api_key: str, payload_bytes: bytes, timeout: float):
+        req = json.loads(payload_bytes.decode("utf-8"))
+        prompt_text = req["messages"][0]["content"][-1]["text"]
+        calls.append({"prompt": prompt_text, "n_blocks": len(req["messages"][0]["content"])})
+        if len(calls) == 1:
+            # Pass 1: Vision detects 25° clockwise skew on a scanned performance/tender page!
+            assert "ROTATE:<顺时针角度>" in prompt_text
+            content = "ROTATE:25"
+        else:
+            # Pass 2: Straightened upright image received; prompt forbids another ROTATE loop!
+            assert "已按你指定的倾斜/旋转角度旋正" in prompt_text
+            content = "营业执照\n名称：测试工程有限公司\n统一社会信用代码：91370200123456789X\n有清晰红色公章"
+        resp = {
+            "choices": [{"message": {"content": content}}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 20},
+        }
+        return 200, json.dumps(resp, ensure_ascii=False).encode("utf-8")
+
+    # First call: 2 passes (ROTATE:25 -> upright transcription) and writes upright disk cache
+    res1 = bpa.ocr_image_bytes_deepseek_vision(
+        raw_img,
+        store=store,
+        transport=_mock_transport,
+        label="skewed_license.png",
+        max_retries=0,
+    )
+    assert res1["status"] == "ok"
+    assert res1["applied_rotate_cw"] == 25.0
+    assert "测试工程有限公司" in res1["text"]
+    assert res1["has_red_seal"] is True
+    assert len(calls) == 2
+
+    # Second call with SAME raw skewed bytes: MUST hit upright disk cache with 0 API calls!
+    res2 = bpa.ocr_image_bytes_deepseek_vision(
+        raw_img,
+        store=store,
+        transport=_mock_transport,
+        label="skewed_license.png",
+        max_retries=0,
+    )
+    assert res2["status"] == "ok"
+    assert res2["cached"] is True
+    assert "测试工程有限公司" in res2["text"]
+    assert len(calls) == 2
+
+
+def test_file_roles_triage_alerts_suspected_unrelated_and_pricing_self_verifies_without_arbiter(tmp_path):
+    from datetime import date
+    from docx import Document
+    from company_bid.platform import final_bid_audit as fba
+    from company_bid.platform import standalone_llm_auditor as sla
+    from company_bid.storage import LocalStore
+
+    store = LocalStore(tmp_path / "store")
+
+    # 1. Stage 0 `extract_tender_criteria_llm` classifies 5-class `file_roles`
+    def _mock_criteria_http(endpoint, body, secret, timeout):
+        return json.dumps({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": json.dumps({
+                        "file_roles": [
+                            {"filename": "本项目招标文件.pdf", "role": "tender_main", "reason": "正式招标主件"},
+                            {"filename": "内部终审表.xlsx", "role": "non_tender_internal", "reason": "内部审核签字底稿"},
+                            {"filename": "B项目工程量清单.xlsx", "role": "suspected_unrelated", "reason": "项目名称为B项目，与主件A项目不符"},
+                        ],
+                        "project_name": "A项目管道检验工程",
+                        "bid_deadline": "2026-12-25",
+                    }, ensure_ascii=False),
+                },
+            }],
+            "usage": {"prompt_tokens": 400, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 400, "completion_tokens": 80},
+        }).encode("utf-8")
+
+    criteria = sla.extract_tender_criteria_llm(
+        "=== 招标主文件：本项目招标文件.pdf ===\nA项目管道检验工程\n=== 招标附件：B项目工程量清单.xlsx ===\nB项目清单",
+        {
+            "source_files": [
+                {"filename": "本项目招标文件.pdf", "role": "main"},
+                {"filename": "内部终审表.xlsx", "role": "attachment"},
+                {"filename": "B项目工程量清单.xlsx", "role": "attachment"},
+            ]
+        },
+        store=store,
+        http_caller=_mock_criteria_http,
+    )
+    assert len(criteria["file_roles"]) == 3
+    assert criteria["suspected_unrelated_files"][0]["filename"] == "B项目工程量清单.xlsx"
+    assert criteria["excluded_internal_files"][0]["filename"] == "内部终审表.xlsx"
+
+    # 2. Form B end-to-end: `pricing_audit` uses `table_compute` + `eval_math` in its own loop
+    #    and NO separate `Pricing Arbiter` call is issued!
+    doc = Document()
+    doc.add_heading("六、报价一览表", level=1)
+    tbl = doc.add_table(rows=3, cols=3)
+    for r, row_vals in enumerate([
+        ["序号", "项目名称", "合价(元)"],
+        ["1", "子项A", "100000.00"],
+        ["2", "子项B", "200000.00"],
+    ]):
+        for c, v in enumerate(row_vals):
+            tbl.rows[r].cells[c].text = v
+    view = fba._extract_document_view(doc)
+
+    seen_sys: list[str] = []
+
+    def _mock_form_b_http(endpoint, body, secret, timeout):
+        sys_msg = body["messages"][0]["content"]
+        seen_sys.append(sys_msg[:80])
+        n_msgs = len(body["messages"])
+        if "独立匿名报价直审窗口" in sys_msg:
+            if n_msgs == 2:
+                return json.dumps({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps({
+                                "findings": [],
+                                "checked_summary": "核算中",
+                                "tool_requests": [
+                                    {"action": "table_compute", "target": "1", "col": "合价", "op": "sum"},
+                                    {"action": "eval_math", "expressions": [{"label": "vat", "expr": "round(300000 * 1.09, 2)"}]},
+                                ],
+                            }, ensure_ascii=False),
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 500, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 500, "completion_tokens": 60},
+                }).encode("utf-8")
+            # Turn 2: verify exact Decimal tool results delivered!
+            tool_res = json.loads(body["messages"][-1]["content"])["tool_results"]
+            assert tool_res[0]["result"]["sum"] == "300000"
+            assert tool_res[1]["result"]["results"][0]["value"] == "327000"
+            return json.dumps({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps({
+                            "findings": [{
+                                "dimension": "tax_and_required_components",
+                                "severity": "warning",
+                                "basis": "bid",
+                                "tender_citations": [],
+                                "title": "报价表未单列增值税税额",
+                                "location": "六、报价一览表",
+                                "detail": "不含税合计300000元，按9%含税应为327000元，表中未单列税额。",
+                            }],
+                            "checked_summary": "已用工具精确验算合价与税额",
+                            "tool_requests": [],
+                        }, ensure_ascii=False),
+                    },
+                }],
+                "usage": {"prompt_tokens": 600, "prompt_cache_hit_tokens": 480, "prompt_cache_miss_tokens": 120, "completion_tokens": 80},
+            }).encode("utf-8")
+        return json.dumps({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": json.dumps({"findings": [], "checked_summary": "ok", "tool_requests": []})},
+            }],
+            "usage": {"prompt_tokens": 300, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 300, "completion_tokens": 30},
+        }).encode("utf-8")
+
+    enhanced = sla.enhance_proof_audit_with_llm(
+        {"ocr": {"status": "no_images"}, "findings": []},
+        [],
+        view,
+        criteria,
+        date(2026, 12, 25),
+        None,
+        store=store,
+        source_format="docx",
+        project_name="A项目管道检验工程",
+        company_name="测试工程有限公司",
+        http_caller=_mock_form_b_http,
+    )
+    # Separate Pricing Arbiter was NOT called (pricing self-verified in its own tool loop)!
+    assert not any("独立匿名报价终审裁判" in s for s in seen_sys)
+    assert enhanced["llm_audit"]["modules"]["pricing_audit"]["tool_rounds"] == 1
+    assert enhanced["llm_audit"]["modules"]["pricing_audit"]["tools_executed"] == 2
+    # `suspected_unrelated` file surfaced as explicit user-facing warning!
+    unrelated_warnings = [f for f in enhanced["findings"] if f.get("source") == "file_role_triage"]
+    assert len(unrelated_warnings) == 1
+    assert unrelated_warnings[0]["severity"] == "warning"
+    assert "B项目工程量清单.xlsx" in unrelated_warnings[0]["title"]
+    # `non_tender_internal` was silently excluded without nagging warning!
+    assert not any("内部终审表.xlsx" in str(f.get("title") or "") for f in enhanced["findings"])
+
+
+def test_standalone_audit_rejects_offline_llm_mode(tmp_path, monkeypatch):
+    from docx import Document
+    from company_bid.platform import standalone_bid_audit as sba
+    from company_bid.platform.final_bid_audit import FinalBidValidationError
+    from company_bid.storage import LocalStore
+
+    monkeypatch.setattr(sba, "_llm_backend", lambda: "offline")
+    doc = Document()
+    doc.add_paragraph("投标文件测试正文")
+    buf = BytesIO()
+    doc.save(buf)
+
+    with pytest.raises(FinalBidValidationError, match="大模型审核服务"):
+        sba._execute_bid_audit_core(
+            db=None,  # type: ignore[arg-type]
+            store=LocalStore(tmp_path / "store"),
+            bid_filename="test.docx",
+            bid_bytes=buf.getvalue(),
+            case_title="离线拦截测试",
+            company_name_hint="",
+            tender_criteria={},
+            ceiling_wan=None,
+            bid_deadline=None,
+            run_wps=False,
+            run_proof_ocr=False,
+            max_ocr_images=5,
+            llm_http_caller=None,
+        )

@@ -274,12 +274,12 @@ def test_anonymous_pricing_auditor_strips_identity_keeps_full_tables_and_enforce
     assert "[投标单位]" not in findings[0]["detail"]
     assert "投标人" in findings[0]["detail"]
 
-    # 4. Strict mode skips anonymous pricing LLM with 0 calls
-    strict_called = {"n": 0}
-    def _never_price(_endpoint, req_body, _secret, _timeout):
+    # 4. Deprecated `strict_pricing_redaction` is retired: anonymous pricing track ALWAYS runs!
+    pricing_called = {"n": 0}
+    def _track_price(_endpoint, req_body, _secret, _timeout):
         msg = json.dumps(req_body, ensure_ascii=False)
         if "独立匿名报价直审窗口" in msg:
-            strict_called["n"] += 1
+            pricing_called["n"] += 1
         return json.dumps({
             "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"findings": [], "checked_summary": ""})}}],
             "usage": {"prompt_tokens": 500, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 500, "completion_tokens": 40},
@@ -288,11 +288,10 @@ def test_anonymous_pricing_auditor_strips_identity_keeps_full_tables_and_enforce
     enhanced = sla.enhance_proof_audit_with_llm(
         {}, [], view, tender_criteria, date(2026, 4, 29), None,
         store=store, source_format="docx", company_name="青岛雅合科技发展有限公司",
-        strict_pricing_redaction=True, http_caller=_never_price,
+        strict_pricing_redaction=True, http_caller=_track_price,
     )
-    assert strict_called["n"] == 0
-    assert enhanced["llm_audit"]["modules"]["pricing_audit"]["status"] == "skipped"
-    assert enhanced["llm_audit"]["modules"]["pricing_audit"]["reason"] == "strict_pricing_redaction"
+    assert pricing_called["n"] == 1
+    assert enhanced["llm_audit"]["modules"]["pricing_audit"]["status"] == "completed"
 
 
 def test_identity_leak_guard_blocks_outbound_pricing_call_if_company_remains():
@@ -583,13 +582,17 @@ def test_blank_role_slot_rule_intentional_wps_boundary_and_non_pricing_xlsx_filt
     assert any("交标工具" in x for x in merged["unverified_items"])
     assert any("表99" in x for x in merged["unverified_items"])
 
-    # 3. Non-pricing internal signoff Excel sheet filtered out of anonymous pricing tender sources
+    # 3. Non-pricing internal signoff Excel sheet classified by `file_roles` filtered out of anonymous pricing tender sources
     tender_sources, _ = sla._pack_anonymous_pricing_tender(
         {
+            "file_roles": [
+                {"filename": "终审汇总签字表.xlsx", "role": "non_tender_internal", "reason": "内部审核签字底稿"},
+                {"filename": "工程量清单.xlsx", "role": "tender_boq", "reason": "正式工程量清单"},
+            ],
             "_per_file_texts": [
                 ("终审汇总签字表.xlsx", "attachment", "[工作表：终审汇总签字表]\n项目终审签字表\n项目名称：其他项目\n开标时间：2025年12月31日\n评审委员签字：张三"),
                 ("工程量清单.xlsx", "attachment", "[工作表：分项报价清单]\n序号 | 名称 | 计量单位 | 数量 | 综合单价 | 合价 | 不含税总价\n1 | 巡检 | 项 | 1 | 1000 | 1000"),
-            ]
+            ],
         },
         {"bidder_names": [], "bidder_stems": [], "purchaser_names": [], "project_names": [], "tender_codes": [], "person_names": []},
     )
@@ -639,9 +642,12 @@ def test_standalone_audit_v3_polish_dedupe_fin_audit_filter_and_strict_signoff_x
         "redacted_text": "开户许可证 基本存款账户 账号 37101985110051003781",
     }) is False
 
-    # 3. Internal signoff Excel sheet with `含税`/`不含税` text is STILL filtered out when lacking itemized BOQ columns!
+    # 3. Internal signoff Excel sheet classified as `non_tender_internal` in `file_roles` is excluded semantically!
     sources, _ = sla._pack_anonymous_pricing_tender(
         {
+            "file_roles": [
+                {"filename": "终审表.xlsx", "role": "non_tender_internal", "reason": "内部终审汇总签字表"},
+            ],
             "_per_file_texts": [
                 (
                     "终审表.xlsx",
@@ -649,7 +655,7 @@ def test_standalone_audit_v3_polish_dedupe_fin_audit_filter_and_strict_signoff_x
                     "[工作表：终审汇总签字表]\n项目终审签字表\n项目限价：| 935.3820 万元(R含税 £不含税)\n"
                     "审核项 | 审核内容 | 审核意见 | 备注\n废标项(详见sheet2废标项) | 价格形式",
                 ),
-            ]
+            ],
         },
         {"bidder_names": [], "bidder_stems": [], "purchaser_names": [], "project_names": [], "tender_codes": [], "person_names": []},
     )
