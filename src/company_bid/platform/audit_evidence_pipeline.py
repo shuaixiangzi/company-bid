@@ -890,6 +890,37 @@ class _PipelineStoreHolder:
         self.store = store
 
 
+def _compose_with_zoomed_center(img: Image.Image) -> Image.Image:
+    """Stack full image (top) + 2x magnified central content crop (bottom) into ONE image.
+
+    Single-image composite works identically on single-image OCR endpoints (e.g. DashScope qwen3.5-ocr)
+    and multi-image vision models, giving crystal-clear glyphs for tiny-font desktop web screenshots
+    and small-print scans while preserving full-page context (URL bar, footer timestamps, seals).
+    """
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    crop = rgb.crop((int(w * 0.10), int(h * 0.16), int(w * 0.90), int(h * 0.78)))
+    cw, ch = crop.size
+    target_w = min(2200, max(w, cw * 2))
+    scale = target_w / float(max(1, cw))
+    zoom = crop.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.Resampling.LANCZOS)
+    zw, zh = zoom.size
+    # Scale top full image to match width if narrower, keeping aspect ratio intact
+    top_w, top_h = w, h
+    if top_w < zw:
+        t_scale = zw / float(max(1, top_w))
+        top_img = rgb.resize((max(1, int(top_w * t_scale)), max(1, int(top_h * t_scale))), Image.Resampling.LANCZOS)
+    else:
+        top_img = rgb
+    gap = 12
+    canvas_w = max(top_img.size[0], zw)
+    canvas_h = top_img.size[1] + gap + zh
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (235, 235, 235))
+    canvas.paste(top_img, (0, 0))
+    canvas.paste(zoom, (0, top_img.size[1] + gap))
+    return canvas
+
+
 def _encode_jpeg_data_url(img: Image.Image, *, max_edge: int = 2200, quality: int = 93) -> str:
     rgb = img.convert("RGB")
     w, h = rgb.size
@@ -986,16 +1017,26 @@ def blind_vision_recheck(
     is_dashscope = engine.startswith("dashscope")
     img_url_extra = {} if is_dashscope else {"detail": "high"}
     with Image.open(BytesIO(img_bytes)) as im:
-        content_blocks: list[dict[str, Any]] = [
-            {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(im), **img_url_extra}}
-        ]
-        if use_zoom_crop:
-            w, h = im.size
-            crop = im.crop((int(w * 0.08), int(h * 0.22), int(w * 0.88), int(h * 0.72)))
-            content_blocks.append(
-                {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(crop, max_edge=2200), **img_url_extra}}
-            )
-            prompt += "\n（附第 2 张图为原图核心文字区高清放大特写，请结合逐字辨认细笔画汉字与印章。）"
+        w, h = im.size
+        is_wide_screenshot = w >= 1000 and (w / float(max(1, h))) >= 1.45
+        need_zoom = use_zoom_crop or is_wide_screenshot
+        if need_zoom and is_dashscope:
+            # Single-image vertical composite keeps 100% compatibility with single-image OCR APIs
+            composite = _compose_with_zoomed_center(im)
+            content_blocks: list[dict[str, Any]] = [
+                {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(composite, max_edge=2600), **img_url_extra}}
+            ]
+            prompt += "\n（说明：图下半部分为原图中心正文/表格区的 2 倍高清放大特写，请优先依据下半部分放大区逐字辨认细小汉字，结合上半部分核对页面完整信息。）"
+        else:
+            content_blocks = [
+                {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(im), **img_url_extra}}
+            ]
+            if need_zoom:
+                crop = im.crop((int(w * 0.10), int(h * 0.16), int(w * 0.90), int(h * 0.78)))
+                content_blocks.append(
+                    {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(crop, max_edge=2200), **img_url_extra}}
+                )
+                prompt += "\n（附第 2 张图为原图核心文字区高清放大特写，请结合逐字辨认细笔画汉字与印章。）"
     content_blocks.append({"type": "text", "text": prompt})
 
     if is_dashscope:
@@ -1477,7 +1518,8 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**一致** → 立即 `false_positive_dismissed`（彻底消除一次 OCR 误报）；\n"
     "   - **官方查验截图脱敏星号规则**：官方监管平台/赋码查验/信用查询截图中的 `*` 脱敏占位符（如“张*”“王*明”中的 `*`）是对真实姓名/证件字符的常规隐藏；只要可见首尾字与字数同盲态视觉复核读出的原图全名一致，即属于**完全一致**，严禁把 `*` 脱敏符误判为姓名差异！\n"
     "   - **压字/弯曲公章慎断规则**：若页面无对应印刷体落款、仅靠被正文压盖或环形弯曲公章读出 1～2 字差异（且同份文件的唯一报告编码、文号或统一社会信用代码已一致），**严禁据此单独新增或保留名称不符告警**；主体/机构名称核对须以清晰印刷体抬头/落款或跨页唯一编号为准。\n"
-    "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**确实不同（哪怕仅一字之差，如专业名错字）** → 必须 `confirmed_defect`（绝不和稀泥洗白真错！）；\n"
+    "   - **双视觉引擎读数互异慎断规则**：对整屏网页截图或扫描件中的极小字字段，若一次 OCR 读出值 A、盲态视觉二审读出值 B、标书/营业执照填报值 C **三者互不一致（A ≠ B ≠ C）**，表明该极小字区域在缩放下机器辨认不可靠，**严禁将二审单方读数 B 断言为原件确凿不一致的 `warning`/`blocker`**！尤其当同页统一社会信用代码/报告编码已跨证照互证一致、且无失信/处罚等实质异常时，应撤销此类极小字误报（`false_positive_dismissed`），至多在确有必要时给 `downgraded_info` 提示人工目视核对。\n"
+    "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**确实不同（且与一次 OCR 读数吻合或清晰印刷体大字确认有误，如专业名/校名/证号确凿错字）** → 必须 `confirmed_defect`（绝不和稀泥洗白真错！）；\n"
     "   - **视觉引擎失败禁撤铁律**：若 `inspect_image_vision` 返回 `status='failed'` / `'unavailable'` / `'not_found'`，表示本次未能复看到原图，**严禁以“未经视觉确认”为由撤销低分辨率告警或原冲突告警**！必须保留原项并客观提示人工对照原图核对；\n"
     "   - 原表取证显示 `non_empty_rows > 1` 或已移交报价专窗（`handoff_roadsign`） → **仅用于推翻声称“该表未填/空白”的误报**（`false_positive_dismissed`）；**严禁以“业绩表非空/已填报”为由，将“业绩工作范围与招标要求不符”或“业绩证明材料缺口”类实质性预警盲目降级为 `info`**！\n"
     "   - 低分辨率像素告警**仅当**盲态视觉返回 `status='ok'` 且 `legibility='clear'` 时，才撤销模糊告警（`false_positive_dismissed`；若同时发现扫描件内容错位/残缺等其他独立问题则按实际风险保留或降级为 `downgraded_info`）；\n"

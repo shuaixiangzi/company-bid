@@ -380,6 +380,7 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
             assert user_pl.get("bid_source_format") == "docx"
             assert "原生原文实锤" in sys_msg
             assert "压字/弯曲公章慎断规则" in sys_msg
+            assert "双视觉引擎读数互异慎断规则" in sys_msg
             cands = user_pl["candidate_findings"]
             assert any("basis" in c for c in cands)
             verdicts = []
@@ -1231,3 +1232,44 @@ def test_pricing_arbiter_verifies_llm_math_without_local_conflicts_and_humanizes
         )
     assert "报价章节跨轨防重边界" in captured_sys[0]
     assert "报价章节跨轨防重边界" not in captured_sys[1]
+
+
+def test_blind_vision_recheck_auto_zooms_wide_desktop_web_screenshot(monkeypatch):
+    """Wide landscape web screenshots (e.g. 1386x780) automatically get a 2x zoomed central composite in single image block for DashScope."""
+    import base64
+
+    captured_dims: list[tuple[int, int]] = []
+    captured_prompts: list[str] = []
+
+    def _transport(_ep: str, _key: str, payload_bytes: bytes, _to: float) -> tuple[int, bytes]:
+        body = json.loads(payload_bytes.decode("utf-8"))
+        blocks = body["messages"][0]["content"]
+        # DashScope path MUST stay single image_url block (no multi-image rejection)
+        img_blocks = [b for b in blocks if b.get("type") == "image_url"]
+        assert len(img_blocks) == 1
+        data_url = img_blocks[0]["image_url"]["url"]
+        raw_jpeg = base64.b64decode(data_url.split(",", 1)[1])
+        with Image.open(BytesIO(raw_jpeg)) as sent_im:
+            captured_dims.append(sent_im.size)
+        captured_prompts.append(blocks[-1]["text"])
+        resp = {
+            "choices": [{"message": {"content": '{"document_type":"信用网页截图","extracted_fields":{"住所":"某市某区某路11号"},"legibility":"clear","confidence":"high"}'}}],
+            "usage": {"prompt_tokens": 1400, "completion_tokens": 60},
+        }
+        return 200, json.dumps(resp, ensure_ascii=False).encode("utf-8")
+
+    monkeypatch.setattr(aep, "dashscope_ocr_status", lambda: {"ok": True, "configured": True})
+    monkeypatch.setattr(aep, "resolve_dashscope_api_key", lambda: "sk-test-dashscope")
+    monkeypatch.setattr(aep, "_dashscope_default_transport", _transport)
+
+    res = aep.blind_vision_recheck(
+        _png_bytes(1386, 780),
+        ["住所"],
+        primary_ocr_engine="deepseek",
+    )
+    assert res["status"] == "ok"
+    assert len(captured_dims) == 1
+    sent_w, sent_h = captured_dims[0]
+    # Vertical composite stacks full screenshot + 2x center crop -> taller than original 780px!
+    assert sent_h > 1100 and sent_w >= 1386
+    assert "2 倍高清放大特写" in captured_prompts[0]
