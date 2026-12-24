@@ -4892,8 +4892,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
   flex: 1;
   overflow: hidden;
+}
+
+.audit-modal-form > .modal-body {
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 .harvest-modal-title {
@@ -4969,8 +4975,9 @@ onBeforeUnmount(() => {
 
 .wb-drop-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  min-width: 0;
 }
 
 .wb-dropzone {
@@ -4984,6 +4991,8 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 10px;
   min-height: 126px;
+  min-width: 0;
+  max-width: 100%;
   transition:
     border-color 0.16s ease,
     background 0.16s ease,
@@ -5013,7 +5022,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .wb-drop-label {
@@ -5074,6 +5085,8 @@ onBeforeUnmount(() => {
   background: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
   margin: auto 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .wb-file-ext {
@@ -5169,6 +5182,9 @@ onBeforeUnmount(() => {
   gap: 6px;
   max-height: 158px;
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .wb-tender-item {
@@ -5180,6 +5196,8 @@ onBeforeUnmount(() => {
   background: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
   font-size: 12.5px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .wb-file-ext-sm {
@@ -6852,6 +6870,8 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   background: var(--bg-subtle);
   cursor: pointer;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .rev-file-pick:hover {
