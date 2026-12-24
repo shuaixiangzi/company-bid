@@ -601,6 +601,27 @@ def _call_scoped_deepseek(
     )
 
 
+_TOOL_ACTION_LABELS: dict[str, str] = {
+    "search_bid": "检索标书",
+    "read_bid_section": "调阅章节",
+    "read_bid_table": "调阅原表",
+    "read_image_ocr": "读图OCR",
+    "read_adjacent_images": "查邻接附图",
+    "search_tender": "检索招标",
+    "read_tender_pages": "翻阅招标页",
+    "inspect_tender_page_vision": "看招标原图",
+    "inspect_image_vision": "复看原图",
+    "eval_math": "精确算术",
+    "table_compute": "表列核算",
+}
+
+
+def _format_tool_round_detail(round_no: int, actions: list[str]) -> str:
+    labels = list(dict.fromkeys(_TOOL_ACTION_LABELS.get(a, a) for a in actions if a))
+    suffix = "、".join(labels[:3]) + ("等" if len(labels) > 3 else "")
+    return f"第{round_no}轮查证：{suffix}" if suffix else f"第{round_no}轮工具查证"
+
+
 def _call_specialist_with_harness(
     *,
     store: LocalStore,
@@ -615,6 +636,7 @@ def _call_specialist_with_harness(
     forbidden_blind_tokens: list[str] | None = None,
     vision_caller: Callable[..., dict[str, Any]] | None = None,
     wire_guard: Callable[[Any], None] | None = None,
+    on_tool_round: Callable[[int, list[str]], None] | None = None,
     max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
     max_output_tokens: int = 32000,
     timeout_seconds: int = 180,
@@ -669,6 +691,7 @@ def _call_specialist_with_harness(
         forbidden_blind_tokens=forbidden_blind_tokens,
         vision_caller=vision_caller,
         wire_guard=wire_guard,
+        on_tool_round=on_tool_round,
         max_output_tokens=max_output_tokens,
         timeout_seconds=timeout_seconds,
         thinking_mode=thinking_mode,
@@ -1486,6 +1509,7 @@ def audit_qual_and_credit_llm(
     vision_budget: SharedVisionBudget | None = None,
     forbidden_blind_tokens: list[str] | None = None,
     vision_caller: Callable[..., dict[str, Any]] | None = None,
+    on_tool_round: Callable[[int, list[str]], None] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -1570,6 +1594,7 @@ def audit_qual_and_credit_llm(
         forbidden_blind_tokens=forbidden_blind_tokens,
         vision_caller=vision_caller,
         wire_guard=verify_no_bid_pricing_leaked,
+        on_tool_round=on_tool_round,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -1962,6 +1987,7 @@ def audit_personnel_llm(
     vision_budget: SharedVisionBudget | None = None,
     forbidden_blind_tokens: list[str] | None = None,
     vision_caller: Callable[..., dict[str, Any]] | None = None,
+    on_tool_round: Callable[[int, list[str]], None] | None = None,
     redactor: SensitivePseudonymizer | None = None,
     store: LocalStore,
     db: Any = None,
@@ -2107,6 +2133,7 @@ def audit_personnel_llm(
         forbidden_blind_tokens=forbidden_blind_tokens,
         vision_caller=vision_caller,
         wire_guard=verify_no_bid_pricing_leaked,
+        on_tool_round=on_tool_round,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -2563,6 +2590,7 @@ def audit_performance_llm(
     vision_budget: SharedVisionBudget | None = None,
     forbidden_blind_tokens: list[str] | None = None,
     vision_caller: Callable[..., dict[str, Any]] | None = None,
+    on_tool_round: Callable[[int, list[str]], None] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -2676,6 +2704,7 @@ def audit_performance_llm(
         forbidden_blind_tokens=forbidden_blind_tokens,
         vision_caller=vision_caller,
         wire_guard=verify_no_bid_pricing_leaked,
+        on_tool_round=on_tool_round,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -3644,6 +3673,7 @@ def _run_body_single_window(
     vision_budget: SharedVisionBudget | None = None,
     forbidden_blind_tokens: list[str] | None = None,
     vision_caller: Callable[..., dict[str, Any]] | None = None,
+    on_tool_round: Callable[[int, list[str]], None] | None = None,
     store: LocalStore,
     db: Any,
     http_caller: Callable[[str, dict, str, int], bytes] | None,
@@ -3801,6 +3831,7 @@ def _run_body_single_window(
         forbidden_blind_tokens=forbidden_blind_tokens,
         vision_caller=vision_caller,
         wire_guard=verify_no_bid_pricing_leaked,
+        on_tool_round=on_tool_round,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -3924,6 +3955,11 @@ def audit_body_semantics_llm(
             vision_budget=vision_budget,
             forbidden_blind_tokens=forbidden_blind_tokens,
             vision_caller=vision_caller,
+            on_tool_round=(
+                (lambda rnd, acts: on_sub_module_event("body_semantics", "running", _format_tool_round_detail(rnd, acts)))
+                if on_sub_module_event is not None
+                else None
+            ),
             store=store,
             db=db,
             http_caller=http_caller,
@@ -3982,6 +4018,7 @@ def audit_body_semantics_llm(
                 vision_budget=vision_budget,
                 forbidden_blind_tokens=forbidden_blind_tokens,
                 vision_caller=vision_caller,
+                on_tool_round=(lambda rnd, acts: _emit_sub("body_commercial", "running", _format_tool_round_detail(rnd, acts))),
                 store=store,
                 db=db,
                 http_caller=http_caller,
@@ -4021,6 +4058,7 @@ def audit_body_semantics_llm(
                     vision_budget=vision_budget,
                     forbidden_blind_tokens=forbidden_blind_tokens,
                     vision_caller=vision_caller,
+                    on_tool_round=(lambda rnd, acts: _emit_sub("body_technical", "running", _format_tool_round_detail(rnd, acts))),
                     store=store,
                     db=db,
                     http_caller=http_caller,
@@ -4062,6 +4100,7 @@ def audit_body_semantics_llm(
                         vision_budget=vision_budget,
                         forbidden_blind_tokens=forbidden_blind_tokens,
                         vision_caller=vision_caller,
+                        on_tool_round=(lambda rnd, acts: _emit_sub("body_technical", "running", _format_tool_round_detail(rnd, acts))),
                         store=store,
                         db=db,
                         http_caller=http_caller,
@@ -4820,6 +4859,7 @@ def audit_pricing_anonymous_llm(
     corpus: AuditEvidenceCorpus | None = None,
     vision_budget: SharedVisionBudget | None = None,
     vision_caller: Callable[..., dict[str, Any]] | None = None,
+    on_tool_round: Callable[[int, list[str]], None] | None = None,
     store: LocalStore,
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
@@ -4925,6 +4965,7 @@ def audit_pricing_anonymous_llm(
         vision_budget=vision_budget,
         vision_caller=vision_caller,
         wire_guard=lambda pl: verify_no_identity_leaked_in_pricing_payload(pl, identity_terms),
+        on_tool_round=on_tool_round,
         max_output_tokens=32000,
         timeout_seconds=180,
         http_caller=http_caller,
@@ -5178,6 +5219,7 @@ def enhance_proof_audit_with_llm(
                     q_kwargs["vision_budget"] = vision_budget
                     q_kwargs["forbidden_blind_tokens"] = base_forbidden_tokens
                     q_kwargs["vision_caller"] = vision_caller
+                    q_kwargs["on_tool_round"] = lambda rnd, acts: _emit("qual_and_credit", "running", _format_tool_round_detail(rnd, acts))
             res = audit_qual_and_credit_llm(
                 proof_pages,
                 tender_criteria,
@@ -5212,6 +5254,7 @@ def enhance_proof_audit_with_llm(
                     p_kwargs["vision_budget"] = vision_budget
                     p_kwargs["forbidden_blind_tokens"] = base_forbidden_tokens
                     p_kwargs["vision_caller"] = vision_caller
+                    p_kwargs["on_tool_round"] = lambda rnd, acts: _emit("personnel", "running", _format_tool_round_detail(rnd, acts))
             res = audit_personnel_llm(
                 view,
                 proof_pages,
@@ -5242,6 +5285,7 @@ def enhance_proof_audit_with_llm(
                     pf_kwargs["vision_budget"] = vision_budget
                     pf_kwargs["forbidden_blind_tokens"] = base_forbidden_tokens
                     pf_kwargs["vision_caller"] = vision_caller
+                    pf_kwargs["on_tool_round"] = lambda rnd, acts: _emit("performance", "running", _format_tool_round_detail(rnd, acts))
             res = audit_performance_llm(
                 view,
                 proof_pages,
@@ -5318,6 +5362,7 @@ def enhance_proof_audit_with_llm(
                     pr_kwargs["corpus"] = corpus
                     pr_kwargs["vision_budget"] = vision_budget
                     pr_kwargs["vision_caller"] = vision_caller
+                    pr_kwargs["on_tool_round"] = lambda rnd, acts: _emit("pricing_audit", "running", _format_tool_round_detail(rnd, acts))
             res = audit_pricing_anonymous_llm(
                 view,
                 source_format,
@@ -5580,17 +5625,25 @@ def enhance_proof_audit_with_llm(
                 or bool(tagged_local_biz)
             )
             if not needs_arbiter:
+                _emit("final_coordinator", "skipped", "无跨专窗冲突，直接定稿")
                 return None
-            return run_business_arbiter(
-                business_findings=combined_biz_for_arbiter,
-                fetched_evidence=biz_fetched,
-                tender_veto_excerpts=veto_excerpts,
-                call_llm=_call_scoped_deepseek,
-                store=store,
-                source_format=source_format,
-                db=db,
-                http_caller=http_caller,
-            )
+            _emit("final_coordinator", "running", "正在跨专窗去重、签章合并与红线终审")
+            try:
+                res = run_business_arbiter(
+                    business_findings=combined_biz_for_arbiter,
+                    fetched_evidence=biz_fetched,
+                    tender_veto_excerpts=veto_excerpts,
+                    call_llm=_call_scoped_deepseek,
+                    store=store,
+                    source_format=source_format,
+                    db=db,
+                    http_caller=http_caller,
+                )
+                _emit("final_coordinator", "done", "跨专窗终审统筹已完成")
+                return res
+            except Exception as exc:
+                _emit("final_coordinator", "failed", _failure_meta(exc)["error"])
+                raise
 
         def _exec_pricing_arbiter():
             # In Form B (`pricing_ran_tool_loop=True`), `pricing_audit` self-verifies via `table_compute` + `eval_math`

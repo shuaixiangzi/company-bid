@@ -1080,6 +1080,7 @@ def run_bounded_tool_loop(
     forbidden_blind_tokens: list[str] | None = None,
     vision_caller: Callable[..., dict[str, Any]] | None = None,
     wire_guard: Callable[[Any], None] | None = None,
+    on_tool_round: Callable[[int, list[str]], None] | None = None,
     max_output_tokens: int = 8192,
     timeout_seconds: int = 120,
     thinking_mode: Literal["enabled", "disabled"] = "enabled",
@@ -1165,6 +1166,12 @@ def run_bounded_tool_loop(
                 fresh_reqs.append(rq)
         if not fresh_reqs:
             break
+
+        if on_tool_round is not None:
+            try:
+                on_tool_round(round_idx + 1, [rq.action for rq in fresh_reqs])
+            except Exception:
+                pass
 
         batch_results, batch_meta = execute_tool_batch(
             corpus,

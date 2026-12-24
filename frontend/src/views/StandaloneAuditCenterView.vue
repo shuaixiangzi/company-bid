@@ -585,6 +585,7 @@ const taskLlmModuleLabels: Array<[string, string]> = [
   ['body_commercial', '商务与表证'],
   ['body_technical', '技术方案与评分'],
   ['body_semantics', '正文内容与条款'],
+  ['final_coordinator', '终审统筹'],
 ];
 
 function taskLlmModules(task: StandaloneAuditProgress) {
@@ -594,6 +595,7 @@ function taskLlmModules(task: StandaloneAuditProgress) {
   return taskLlmModuleLabels
     .filter(([key]) => {
       if (key === 'pricing_audit') return key in mods;
+      if (key === 'final_coordinator') return key in mods;
       if (key === 'body_commercial' || key === 'body_technical') return hasSplitBody;
       if (key === 'body_semantics') return !hasSplitBody;
       return true;
@@ -604,6 +606,14 @@ function taskLlmModules(task: StandaloneAuditProgress) {
       status: mods[key] || 'pending',
       detail: details[key] || '',
     }));
+}
+
+function llmChipBadge(mod: { status: string; detail?: string }): string {
+  if (mod.status === 'running' && mod.detail) {
+    const m = mod.detail.match(/第(\d+)轮查证/);
+    if (m) return `第${m[1]}轮查证`;
+  }
+  return progressStepBadge(mod.status);
 }
 
 function formatTaskCard(task: StandaloneAuditTask) {
@@ -2725,7 +2735,7 @@ onBeforeUnmount(() => {
               >
                 <i />
                 <span>{{ m.name }}</span>
-                <em>{{ progressStepBadge(m.status) }}</em>
+                <em>{{ llmChipBadge(m) }}</em>
               </span>
             </div>
           </div>
@@ -4377,7 +4387,7 @@ onBeforeUnmount(() => {
             <div class="wb-scope-strip">
               <Icon name="shield" :size="13" style="color: var(--brand); flex-shrink: 0" />
               <span>
-                上传一次自动完成：基础废标红线排查 · 扫描证照/信誉/社保/劳动合同与业绩核验 · <strong>独立匿名完整报价直审</strong>（自动隐去公司、项目与人员身份）与正文条款核查
+                上传一次自动完成：全书结构建图与高亮待补扫描 · 证照/信誉/社保/劳动合同与业绩自主查证 · <strong>独立匿名完整报价与精确算术核验</strong>（自动隐去公司、项目与人员身份）· 正文条款复核与跨专窗终审统筹
               </span>
             </div>
           </div>

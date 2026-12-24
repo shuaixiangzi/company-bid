@@ -1305,7 +1305,7 @@ def _execute_bid_audit_core(
             "成品审标需要可用的大模型审核服务（DeepSeek），当前未配置或处于离线状态，无法启动审标。请在系统配置 DeepSeek API Key 后重试。"
         )
     if progress is not None:
-        progress.start_step("rules", label="正在解析标书并执行基础废标红线检查…", detail=bid_filename, percent=17)
+        progress.start_step("rules", label="正在解析标书并构建全书结构索引…", detail=bid_filename, percent=17)
     lower_name = (bid_filename or "").strip().lower()
     is_pdf = lower_name.endswith(".pdf") or (not lower_name.endswith(".docx") and b"%PDF-" in bid_bytes[:1024])
     source_format = "pdf" if is_pdf else "docx"
@@ -1527,11 +1527,14 @@ def _execute_bid_audit_core(
         "checks_passed": sum(1 for c in (base_report.get("checks") or []) if c.get("status") == "pass"),
     }
     if progress is not None:
-        bc = base_report["counts"]
         pg_note = f"{wps_result.get('page_count')} 页 · " if wps_result.get("page_count") else ""
+        ch_count = len({getattr(p, "chapter", "") or "封面/前置" for p in (getattr(view, "paragraphs", ()) or ())})
+        tbl_count = len(getattr(view, "tables", ()) or ())
+        mech_cnt = len(_kept_mechanical_findings)
+        mech_note = f" · 检出 {mech_cnt} 处高亮/待补" if mech_cnt else ""
         progress.finish_step(
             "rules",
-            detail=f"{pg_note}基础规则检查完成：红线 {bc['blocker']} · 预警 {bc['warning']}",
+            detail=f"{pg_note}已构建 {ch_count} 章 · {tbl_count} 张表结构索引{mech_note}",
             percent=22,
         )
 
@@ -1594,8 +1597,8 @@ def _execute_bid_audit_core(
     if progress is not None:
         progress.start_step(
             "llm",
-            label="正在进行 5 项智能深度核验…",
-            detail="同时核验：证照信誉 · 人员社保 · 业绩合同 · 匿名报价与清单 · 正文条款",
+            label="正在启动多专窗自主查证（支持调表 / 精确算术 / 原图复看）…",
+            detail="并行核验：证照信誉 · 人员社保 · 业绩合同 · 匿名报价与清单 · 商务与技术正文",
             percent=74,
         )
     existing_pricing_findings: list[dict[str, Any]] = []
@@ -1683,7 +1686,7 @@ def _validate_and_store_tender_bundle(
         progress.start_step(
             "tender",
             label=f"正在读取 {len(tender_files)} 份招标文件及附件…",
-            detail="提取项目要素、开标截止日、限价与业绩门槛",
+            detail="文件角色识别、提取限价、截止日与废标条款",
             percent=6,
         )
     from .bid_proof_auditor import _extract_docx_natural_order_text, _read_xlsx_bytes_text
@@ -1755,7 +1758,14 @@ def _validate_and_store_tender_bundle(
     if progress is not None:
         dl_txt = f"开标日 {criteria['bid_deadline']}" if criteria.get("bid_deadline") else "未检出开标日"
         ceil_txt = f" · 限价 {criteria['ceiling_wan']} 万" if criteria.get("ceiling_wan") is not None else ""
-        progress.finish_step("tender", detail=f"{len(prepared)} 份文件 · {dl_txt}{ceil_txt}", percent=16)
+        unrel_cnt = len(criteria.get("suspected_unrelated_files") or ())
+        intern_cnt = len(criteria.get("excluded_internal_files") or ())
+        triage_txt = ""
+        if unrel_cnt:
+            triage_txt += f" · 发现 {unrel_cnt} 份疑似非本项目文件"
+        if intern_cnt:
+            triage_txt += f" · 已排除 {intern_cnt} 份内部底稿"
+        progress.finish_step("tender", detail=f"{len(prepared)} 份文件 · {dl_txt}{ceil_txt}{triage_txt}", percent=16)
     src_metas = criteria.get("source_files") or []
     for idx, rec in enumerate(stored_records):
         sm = src_metas[idx] if idx < len(src_metas) and isinstance(src_metas[idx], dict) else {}

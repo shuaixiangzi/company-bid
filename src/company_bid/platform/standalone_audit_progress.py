@@ -244,28 +244,28 @@ class StandaloneAuditProgress:
                 "key": "tender",
                 "label": "读取招标文件与要求",
                 "status": "pending" if has_tender else "skipped",
-                "detail": "等待读取招标文件…" if has_tender else "本次未上传招标对照",
+                "detail": "文件角色识别、提取限价、截止日与废标条款" if has_tender else "本次未上传招标对照",
             },
             {
                 "key": "rules",
-                "label": "基础废标红线检查",
+                "label": "解析标书与结构建图",
                 "status": "pending",
-                "detail": "等待解析标书正文与表格",
+                "detail": "提取章节、合并格表格与待补高亮",
             },
             {
                 "key": "ocr",
                 "label": "扫描证明图识别",
                 "status": "pending" if run_ocr else "skipped",
-                "detail": "等待筛选证明页" if run_ocr else "未开启扫描证明识图",
+                "detail": "筛选证明页并按需自动旋正识图" if run_ocr else "未开启扫描证明识图",
             },
             {
                 "key": "llm",
-                "label": "智能深度核验",
+                "label": "多专窗自主查证与统筹",
                 "status": "pending",
                 "detail": (
-                    "证照信誉 · 人员社保 · 业绩合同 · 匿名报价 · 正文条款"
+                    "证照 · 人员 · 业绩 · 匿名报价 · 正文 · 终审统筹"
                     if run_pricing_llm
-                    else "证照信誉 · 人员社保 · 业绩合同 · 正文条款"
+                    else "证照 · 人员 · 业绩 · 正文 · 终审统筹"
                 ),
             },
             {
@@ -453,7 +453,21 @@ class StandaloneAuditProgress:
                     rec["percent"] = max(int(rec["percent"]), 16)
                 return
 
-            # Parallel audit modules (4 core + optional anonymous pricing_audit;
+            if module_key == "final_coordinator":
+                rec["phase"] = "llm"
+                if status == "running":
+                    rec["percent"] = max(int(rec["percent"]), 94)
+                    rec["label"] = "正在跨专窗终审统筹…"
+                    rec["detail"] = detail or "跨专窗去重、电子签章合并与红线准入复核"
+                    self._set_step(rec, "llm", "running", rec["detail"])
+                else:
+                    rec["percent"] = max(int(rec["percent"]), 96)
+                    rec["label"] = "多专窗查证与终审统筹已完成"
+                    rec["detail"] = detail or "正在归档生成审标报告…"
+                    self._set_step(rec, "llm", "done", rec["detail"])
+                return
+
+            # Parallel audit modules (4 core + anonymous pricing_audit;
             # when body_semantics splits into body_commercial + body_technical, track both chips live!)
             rec["phase"] = "llm"
             has_split_body = (
@@ -469,8 +483,8 @@ class StandaloneAuditProgress:
             total_mods = len(base_keys)
             finished = sum(1 for k in base_keys if rec["llm_modules"].get(k) in {"done", "failed", "skipped"})
             running = [k for k in base_keys if rec["llm_modules"].get(k) == "running"]
-            pct = 74 + int(round((finished / float(max(1, total_mods))) * 21))
-            rec["percent"] = max(int(rec["percent"]), min(95, pct))
+            pct = 74 + int(round((finished / float(max(1, total_mods))) * 20))
+            rec["percent"] = max(int(rec["percent"]), min(94, pct))
             name_map = {
                 "qual_and_credit": "证照与信誉",
                 "personnel": "人员与社保",
@@ -479,15 +493,20 @@ class StandaloneAuditProgress:
                 "body_commercial": "商务与表证",
                 "body_technical": "技术方案与评分",
                 "body_semantics": "正文内容与条款",
+                "final_coordinator": "终审统筹",
             }
             if running:
                 run_labels = "、".join(name_map.get(k, k) for k in running)
-                rec["label"] = f"智能深度核验中（{finished}/{total_mods} 已完成）"
-                rec["detail"] = f"正在核验：{run_labels}"
+                rec["label"] = f"多专窗自主查证中（{finished}/{total_mods} 已完成）"
+                if detail and "查证" in detail:
+                    rec["detail"] = f"{name_map.get(module_key, module_key)}：{detail}"
+                else:
+                    rec["detail"] = f"正在核验：{run_labels}"
             else:
-                rec["label"] = f"智能深度核验已完成（{finished}/{total_mods}）"
-                rec["detail"] = detail or "正在汇总核验结论…"
-            self._set_step(rec, "llm", "running" if running else "done", rec["detail"])
+                rec["label"] = f"各专窗核验已完成（{finished}/{total_mods}）"
+                rec["detail"] = detail or "即将进入跨专窗终审统筹…"
+            coord_running = rec["llm_modules"].get("final_coordinator") == "running"
+            self._set_step(rec, "llm", "running" if (running or coord_running) else "done", rec["detail"])
 
         self._mutate(_apply)
 
