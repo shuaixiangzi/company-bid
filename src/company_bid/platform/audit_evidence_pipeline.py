@@ -1339,8 +1339,9 @@ def blind_vision_recheck(
         "你是客观独立的文档原图转录员。请仅依据眼前这张原始图片，逐字原样转录以下要素，"
         "绝不脑补、猜字或纠正错别字，看到什么字就写什么字：\n"
         f"需逐字转录的要素：{fields_str}\n"
-        "若某要素在正文中并无印刷体文字，仅见于被正文压盖或弯曲变形的圆形/椭圆印章中且无法完整辨认，"
-        "请在对应字段填“未见印刷体（仅见压字/弯曲印章）”并在 unclear_parts 说明，严禁猜测补全印章内模糊字！\n"
+        "若某要素在正文中并无印刷体文字，仅见于被正文压盖或弯曲变形的圆形/椭圆印章中，或被红章压盖/字号极小无法100%清晰辨认，"
+        "请在对应字段填“未见印刷体（仅见压字/弯曲印章或印章遮挡无法确切辨认）”并在 unclear_parts 说明，严禁猜测或拼凑其他公司名、年份或数字！\n"
+        "请严格区分「编制单位/持证单位」与「审计机构/会计师事务所/签发机关」各自印章，严禁把审计机构或发证机关印章文字混读为编制单位。\n"
         "请同时客观评估图片方向与清晰度：若整页明显倒置或倾斜（含 90°/180°/270° 或 15°~45° 倾斜），请在 orientation_hint 说明建议顺时针旋转角度；"
         "字迹清楚可读标 clear，局部模糊标 partial，严重模糊无法辨认标 blurry。\n"
         '严格仅输出一个 JSON 对象：{"document_type":"图片证照/单据/截图类型",'
@@ -1354,8 +1355,9 @@ def blind_vision_recheck(
     already_cropped = transform_info.get("applied_region") not in {None, "full"}
     with Image.open(BytesIO(eff_bytes)) as im:
         w, h = im.size
+        is_landscape_dense = (not already_cropped) and w >= 1000 and (w / float(max(1, h))) >= 1.15
         is_wide_screenshot = (not already_cropped) and w >= 1000 and (w / float(max(1, h))) >= 1.45
-        need_zoom = (not already_cropped) and (use_zoom_crop or is_wide_screenshot)
+        need_zoom = (not already_cropped) and (use_zoom_crop or is_wide_screenshot or is_landscape_dense)
         if need_zoom and is_dashscope:
             # Single-image vertical composite keeps 100% compatibility with single-image OCR APIs
             composite = _compose_with_zoomed_center(im)
@@ -1368,11 +1370,20 @@ def blind_vision_recheck(
                 {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(im), **img_url_extra}}
             ]
             if need_zoom:
-                crop = im.crop((int(w * 0.10), int(h * 0.16), int(w * 0.90), int(h * 0.78)))
-                content_blocks.append(
-                    {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(crop, max_edge=2200), **img_url_extra}}
-                )
-                prompt += "\n（附第 2 张图为原图核心文字区高清放大特写，请结合逐字辨认细笔画汉字与印章。）"
+                if is_landscape_dense:
+                    # Landscape dense tables (e.g. financial statements / wide certificates) keep title,
+                    # entity name, and report date in the top header band (y=0.03..0.38): NEVER slice off top 16%!
+                    crop = im.crop((int(w * 0.03), int(h * 0.03), int(w * 0.97), int(h * 0.38)))
+                    content_blocks.append(
+                        {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(crop, max_edge=2400), **img_url_extra}}
+                    )
+                    prompt += "\n（附第 2 张图为原图顶部抬头/编制单位/日期区高清放大特写，请优先依据该放大图逐字辨认表头单位名、报表日期与印章。）"
+                else:
+                    crop = im.crop((int(w * 0.06), int(h * 0.06), int(w * 0.94), int(h * 0.78)))
+                    content_blocks.append(
+                        {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(crop, max_edge=2200), **img_url_extra}}
+                    )
+                    prompt += "\n（附第 2 张图为原图核心文字区高清放大特写，请结合逐字辨认细笔画汉字与印章。）"
     content_blocks.append({"type": "text", "text": prompt})
 
     if is_dashscope:

@@ -117,7 +117,7 @@ _EVIDENCE_REQUEST_RULE_BUSINESS = (
     "- `read_image_ocr(target)` / `read_adjacent_images(target, radius)`：读单张附图完整 OCR 或前后邻接附图排查串页；\n"
     "- `search_tender(query, doc_id)` / `read_tender_pages(doc_id, start_page, end_page)`：检索或翻阅招标文件原件；\n"
     "- `inspect_tender_page_vision(doc_id, page_no, neutral_fields, rotate, region, crop_box)`：直接视觉查看扫描/盖章招标 PDF 页；\n"
-    "- `inspect_image_vision(target, neutral_fields, rotate, region, crop_box)`：调独立视觉模型盲态复看原图（`neutral_fields` 仅填中性字段名，禁止透露待比对读数；支持任意顺时针旋转角 `rotate` 如 `90`/`180`/`25`/`-20` 及区域裁剪 `region` 或 0..1000 `crop_box`）；\n"
+    "- `inspect_image_vision(target, neutral_fields, rotate, region, crop_box)`：调独立视觉模型盲态复看原图（`neutral_fields` 仅填中性字段名，禁止透露待比对读数；支持任意顺时针旋转角 `rotate` 如 `90`/`180`/`25`/`-20` 及区域裁剪 `region` 如 `'top'`/`'bottom'` 或 0..1000 `crop_box`；复看宽幅财务报表顶部单位名或日期时优先传 `region='top'`；若视觉返回印章遮挡/模糊，不得据此断言混入他单位报表）；\n"
     "- `eval_math(expressions=[{label, expr}])`：高精度十进制算术器（支持 `sum`/`round`/`cn_money`/`to_cn_money`/`date_diff`）；\n"
     "- `table_compute(target, col, op='sum'|'count'|'distinct'|'duplicates', row_start, row_end)`：表格列精确统计与查重。\n"
     "使用原则：凡对表空、扫描字迹/旋转歪斜原图、跨章条款、日期天数或招标原文存疑，优先调工具核清再给终稿；"
@@ -2526,6 +2526,7 @@ class LLMPerformanceItem(BaseModel):
         "alternative_supported", "all_supported", "required_part_unclear", "related_only", "unspecified"
     ] = "unspecified"
     locations: list[str] = Field(default_factory=list, max_length=8)
+    section_id: str = Field(default="", max_length=24)
     evidence_quote: str = ""
 
 
@@ -2952,6 +2953,19 @@ def audit_performance_llm(
         }
         performance_items.append(item_dict)
 
+        item_sid = it.section_id.strip()
+        if not item_sid and corpus is not None and getattr(corpus, "sections", None):
+            # Resolve section_id cleanly from any matched image order in `it.locations` if LLM omitted section_id
+            loc_join = " ".join(it.locations or ())
+            if getattr(corpus, "images", None):
+                for im in corpus.images:
+                    if f"第{im['order_index']}张" in loc_join or im["candidate_id"] in loc_join:
+                        im_ch = str(im.get("chapter") or "")
+                        if im_ch:
+                            item_sid = next((s["section_id"] for s in corpus.sections if s["chapter"] == im_ch), "")
+                        if item_sid:
+                            break
+
         if verdict == "likely_unqualified":
             findings.append({
                 "check_id": "proof_performance_suitability",
@@ -2959,6 +2973,7 @@ def audit_performance_llm(
                 "severity": "blocker",
                 "title": f"业绩疑似不满足招标条件：{item_dict['title'][:40]}",
                 "location": " / ".join(item_dict["locations"][:2]),
+                **({"section_id": item_sid} if item_sid else {}),
                 "detail": "；".join(s.rstrip("。；; ") for s in issues_fail if s.strip()),
                 "snippet": excerpts[0] if excerpts else "",
                 "suggestion": "请核对原件金额、签订/完工日期或更换符合招标门槛的类似业绩（AI 初审供人工确认）。",
@@ -2970,6 +2985,7 @@ def audit_performance_llm(
                 "severity": "info" if reading_only else "warning",
                 "title": ("业绩扫描读数待核：" if reading_only else "业绩待人工复核：") + item_dict["title"][:40],
                 "location": " / ".join(item_dict["locations"][:2]),
+                **({"section_id": item_sid} if item_sid else {}),
                 "detail": "；".join(s.rstrip("。；; ") for s in issues_warn if s.strip()),
                 "snippet": excerpts[0] if excerpts else "",
                 "suggestion": "请核查业绩支撑件齐备性、金额大小写及专业相关性。",

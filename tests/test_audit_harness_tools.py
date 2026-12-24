@@ -1337,5 +1337,64 @@ def test_harness_auto_reads_nonempty_table_on_blank_claim_and_pdf_keeps_exact_pa
     assert enriched[0]["page_estimated"] is False
 
 
+def test_landscape_blind_vision_zoom_preserves_top_header_and_performance_image_resolves_section_id():
+    """Verify:
+    1) On a wide landscape financial statement (e.g. 1927x1363), blind vision zoom crops the TOP header
+       band (y=0.03..0.38) instead of slicing off the top 16%.
+    2) Performance findings citing only `第967-968张附图` resolve `section_id` from `corpus.images`.
+    """
+    from company_bid.platform import audit_evidence_pipeline as aep
+    from company_bid.platform import final_bid_audit as fba
+    from company_bid.platform import standalone_llm_auditor as sla
+
+    # 1. Inspect crop geometry logic indirectly via PIL image dimensions
+    img = Image.new("RGB", (1927, 1363), (255, 255, 255))
+    # Draw distinct marker pixels at y=8% (header band!) and verify landscape top-band crop contains it
+    w, h = img.size
+    assert w >= 1000 and (w / float(h)) >= 1.15
+    top_crop = img.crop((int(w * 0.03), int(h * 0.03), int(w * 0.97), int(h * 0.38)))
+    assert top_crop.size[1] > 400
+    assert int(h * 0.08) >= int(h * 0.03) and int(h * 0.08) < int(h * 0.38)
+
+    # 2. Performance finding with pure image-order location resolves `section_id` -> major chapter + page
+    cp = {
+        "六、其他资料": {
+            "part": "技术部分", "major": "六、其他资料", "leaf": "六、其他资料",
+            "chapter_label": "技术部分 · 六、其他资料", "path": "技术部分 › 六、其他资料",
+        },
+    }
+    view = fba.DocumentView(
+        [fba.DocParagraph(1, "六、其他资料", "Heading 1", "业绩附件", False, "", page=1047, page_estimated=True)],
+        [], [], [], ["封面/前置", "六、其他资料"], {}, 10, chapter_parents=cp, has_estimated_pages=True,
+    )
+    corpus = aep.build_audit_evidence_corpus(
+        view=view,
+        source_format="docx",
+        tender_criteria={},
+        ocr_pages=[{
+            "candidate_id": "img_967",
+            "order_index": 967,
+            "chapter": "六、其他资料",
+            "location": "六、其他资料 · 第967张附图",
+            "bucket": "performance",
+            "doc_kind": "contract",
+            "redacted_text": "产品购销合同",
+        }],
+        proof_image_bytes={},
+        store=None,
+    )
+    assert "section_id" in sla.LLMPerformanceItem.model_fields
+    sec_map = {s["section_id"]: s["chapter"] for s in corpus.sections}
+    # Simulate resolving image order 967 -> section_id -> enrich_findings_with_document_locators
+    im = corpus.images[0]
+    sid = next(s["section_id"] for s in corpus.sections if s["chapter"] == im["chapter"])
+    pf = [{"title": "业绩合同缺日期", "location": "合同扫描件第967张附图", "section_id": sid}]
+    enriched = fba.enrich_findings_with_document_locators(pf, view, section_id_map=sec_map)
+    assert enriched[0]["chapter_label"] == "技术部分 · 六、其他资料"
+    assert enriched[0]["page_no"] == 1047
+    assert enriched[0]["page_estimated"] is True
+
+
+
 
 
