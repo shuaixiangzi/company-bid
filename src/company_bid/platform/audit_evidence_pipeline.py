@@ -1458,12 +1458,14 @@ def execute_evidence_requests(
 BUSINESS_ARBITER_INSTRUCTIONS = (
     "你是成品审标【业务终审仲裁器】（仅处理非报价业务发现，严禁涉及真实投标金额）。\n"
     "输入包含：\n"
-    "- `candidate_findings`：带有唯一 `finding_id`（如 `F1`、`F2`…）的初审与本地规则候选发现；\n"
+    "- `bid_source_format`：投标文件来源格式（`docx` 表示正文与原生表格均为可编辑原生文档文本，并非扫描 OCR；`pdf` 可能含原生文本或扫描页）；\n"
+    "- `candidate_findings`：带有唯一 `finding_id`（如 `F1`、`F2`…）的初审与本地规则候选发现（含 `basis`、`snippet` 与已程序定位核实的 `verified_tender_citations`）；\n"
     "- `fetched_evidence`：刚刚执行 1 跳取证拿回来的原表、跨章原文、真实招标原文、邻接附件、盲态异构原图视觉复核结果及统一社会信用代码互证；\n"
     "- `tender_veto_summary`：招标文件否决项摘要。\n\n"
     "你必须严格执行【四项终审宪法】，对每条 `finding_id` 给出绝对语义裁决（严禁使用模糊相对词）：\n"
     "1. 【宪法一 · 红线双向准入铁律】：只有同时满足①明确对应招标文件否决项/明确写“将被否决/废标/响应无效”的实质性条款，且②已有原文或盲态原图实锤证据的问题，才允许给 `final_severity='blocker'`！\n"
-    "   - **严防漏提真红线**：若某条一轮候选被误标为 `info` 或 `warning`（例如核心响应函件/承诺书漏填招标明文要求的必填字段，且文中明引招标否决条款“未提供或不符合本条规定的要求，将被否决”），终审**必须将其提级**为 `status='confirmed_defect'`、`final_severity='blocker'`！\n"
+    "   - **原生正文与扫描图片证据区分（重要！）**：来自 `docx` 原生正文/原生表格（`check_id='ai_body_semantics'` 且 `basis!='ocr_only'`）以及 1 跳 `read_bid_section`/`read_bid_table` 调回的原生原文、连同已程序定位的 `verified_tender_citations`，本身即属于**原生原文实锤**（DOCX 正文本身不是扫描图，严禁以“未见原图”为由拒绝提级！）；只有涉及**扫描图片/证照截图 OCR 争议**时，才要求盲态视觉原图复核或跨证照互证作为实锤依据。\n"
+    "   - **严防漏提真红线**：若某条一轮候选被误标为 `info` 或 `warning`（例如核心响应函件/承诺书在原生正文中漏填招标明文要求的必填字段，且文中或 `verified_tender_citations` 明引招标否决条款“未提供或不符合本条规定的要求，将被否决”），终审**必须将其提级**为 `status='confirmed_defect'`、`final_severity='blocker'`！\n"
     "   - **严防滥发假红线**：一般填报矛盾、跨章数字不一致、目录页码偏差、描述瑕疵一律不得给 `blocker`；\n"
     "   - 若某张证照与投标人全称仅差 1 个形近字，但 `programmatic_entity_corroboration` 显示同一统一社会信用代码已跨营业执照/证照一致，且盲态异构复核已读成一致全称，则必须 `false_positive_dismissed`；即使两引擎仍有分歧，也绝不准升 `blocker`，至多 `downgraded_info`。\n"
     "2. 【宪法二 · 电子标签章合并铁律】：电子投标文件加密上传前，封面/报价函/投标函附录/授权委托书/各承诺书的签字盖章位留空属于常规待签章状态，**严禁拆成多条 warning 或 blocker**！\n"
@@ -1480,7 +1482,7 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "   - 不同模块报出的同一对象同一缺陷，保留信息最全、定位最准的 1 条为 `confirmed_defect`，其余标为 `merged_duplicate` 并填写 `merged_into_id`；\n"
     "   - 严禁漏杀任何独立且已核实的真实缺陷；\n"
     "   - 凡“经核对与招标一致、无需调整”的通过性提示，一律标为 `passed_check_dropped`，不得留在待处理清单里；\n"
-    "   - 若 1 跳取证新调回的原表/章节/邻接附件发现了此前未被任何候选覆盖的实锤缺陷（如跨章错引、附件跨业绩错贴、简历表专业/职务与证照原件差一字），请写入 `new_findings`；\n"
+    "   - 若 1 跳取证新调回的原表/章节/邻接附件补充了**某条已有候选同一对象的附带瑕疵**（如同一份业绩表的额外空栏），请直接并入该已有候选的 `refined_detail` 中说明，不要再另起一条重叠的 `new_findings`；仅对此前未被任何候选覆盖的全新独立缺陷写入 `new_findings`；\n"
     "   - 所有面向用户的标题/位置/详情使用自然业务中文，严禁出现内部字段名或裸 `img_001`；\n"
     "   - **思考极简纪律**：内部思考按 `F1..Fn` 逐条用 1 句定论（重点核对否决提级、星号脱敏、盲态复核与 1 跳新证），禁止整段复述输入材料，核完立即输出 JSON。\n"
 )
@@ -1513,6 +1515,7 @@ def run_business_arbiter(
     tender_veto_excerpts: list[str],
     call_llm: Callable[..., tuple[Any, dict[str, Any]]],
     store: LocalStore,
+    source_format: str = "",
     db: Any = None,
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1528,17 +1531,33 @@ def run_business_arbiter(
         safe_title, _ = redact_bid_pricing_text(str(f.get("title") or ""))
         safe_loc, _ = redact_bid_pricing_text(str(f.get("location") or ""))
         safe_detail, _ = redact_bid_pricing_text(str(f.get("detail") or ""))
-        indexed_candidates.append({
+        safe_snip, _ = redact_bid_pricing_text(str(f.get("snippet") or ""))
+        entry: dict[str, Any] = {
             "finding_id": fid,
             "check_id": str(f.get("check_id") or ""),
             "source": str(f.get("source") or ""),
+            "basis": str(f.get("basis") or ""),
             "severity": str(f.get("severity") or "warning"),
             "title": safe_title[:180],
             "location": safe_loc[:180],
             "detail": safe_detail[:600],
-        })
+        }
+        if safe_snip.strip():
+            entry["snippet"] = safe_snip[:200]
+        raw_cites = f.get("tender_citations") or []
+        if raw_cites and not f.get("tender_reference_unverified"):
+            entry["verified_tender_citations"] = [
+                {
+                    "source_id": str(c.get("source_id") or "")[:60],
+                    "quote": redact_bid_pricing_text(str(c.get("quote") or ""))[0][:200],
+                }
+                for c in raw_cites[:4]
+                if isinstance(c, dict) and str(c.get("quote") or "").strip()
+            ]
+        indexed_candidates.append(entry)
 
-    payload = {
+    payload: dict[str, Any] = {
+        "bid_source_format": (source_format or "unknown").strip().lower(),
         "tender_veto_summary": [redact_bid_pricing_text(str(x))[0][:600] for x in (tender_veto_excerpts or ())[:12]],
         "candidate_findings": indexed_candidates,
         "fetched_evidence": fetched_evidence,

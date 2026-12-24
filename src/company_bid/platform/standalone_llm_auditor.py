@@ -5303,6 +5303,7 @@ def enhance_proof_audit_with_llm(
                 tender_veto_excerpts=veto_excerpts,
                 call_llm=_call_scoped_deepseek,
                 store=store,
+                source_format=source_format,
                 db=db,
                 http_caller=http_caller,
             )

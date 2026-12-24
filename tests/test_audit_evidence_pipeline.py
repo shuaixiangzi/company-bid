@@ -376,7 +376,11 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
             assert body.get("thinking") == {"type": "enabled"}
             assert int(body.get("max_tokens") or 0) >= 20000
             user_pl = json.loads(body["messages"][1]["content"])
+            # Native source format & candidate provenance (`basis`, `snippet`) must be passed so Arbiter distinguishes native DOCX text from OCR scans!
+            assert user_pl.get("bid_source_format") == "docx"
+            assert "原生原文实锤" in sys_msg
             cands = user_pl["candidate_findings"]
+            assert any("basis" in c for c in cands)
             verdicts = []
             keep_tech_id = ""
             keep_sign_id = ""
