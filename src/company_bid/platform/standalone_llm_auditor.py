@@ -3459,6 +3459,10 @@ def _dedupe_body_window_findings(findings: list[dict[str, Any]]) -> list[dict[st
     return out
 
 
+_VETO_CLAUSE_RE = re.compile(r"将被否决|否决其响应|否决响应|予以否决|按废标处理|响应无效|作无效响应处理|废标")
+_MISSING_REQUIRED_SLOT_RE = re.compile(r"未填|未见填写|未见.*编号|漏填|缺少|缺失|未提供|未载明|空缺")
+
+
 def _postprocess_body_findings(
     parsed: BodySemanticsLLMOutput,
     sources: dict[str, str],
@@ -3479,7 +3483,20 @@ def _postprocess_body_findings(
             len(citations) < len(f.tender_citations)
             or (needs_source and len(citations) < (2 if f.basis == "tender_conflict" else 1))
         )
-        if f.basis in {"template_note", "tender_conflict", "ocr_only", "editorial", "signature_pending"}:
+        cite_blob = " ".join(c.get("quote", "") for c in citations)
+        is_verified_veto_missing = (
+            bool(citations)
+            and bool(_VETO_CLAUSE_RE.search(cite_blob + " " + f.detail))
+            and bool(_MISSING_REQUIRED_SLOT_RE.search(f.title + " " + f.detail))
+        )
+        if f.basis == "template_note":
+            # Never silence a real missing-required-field veto violation (e.g. commitment letter missing project code
+            # where the tender explicitly states noncompliance will be rejected) just because a template footer note remains!
+            if is_verified_veto_missing:
+                severity = "blocker" if not unverified else "warning"
+            else:
+                severity = "info"
+        elif f.basis in {"tender_conflict", "ocr_only", "editorial", "signature_pending"}:
             severity = "info"
         elif severity == "blocker" and (unverified or f.basis in {"layout", "unresolved_choice"}):
             severity = "warning"

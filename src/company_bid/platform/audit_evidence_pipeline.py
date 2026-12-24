@@ -73,18 +73,22 @@ from .final_bid_audit import _iter_unique_row_cells, _norm
 logger = logging.getLogger(__name__)
 
 EVIDENCE_PIPELINE_SCHEMA_VERSION = "audit_evidence_pipeline.v1"
-MAX_BUSINESS_EVIDENCE_REQUESTS = 10
+MAX_BUSINESS_EVIDENCE_REQUESTS = 12
 MAX_PRICING_EVIDENCE_REQUESTS = 6
-MAX_BLIND_VISION_RECHECKS = 4
+MAX_BLIND_VISION_RECHECKS = 6
 MAX_TENDER_PAGES_PER_READ = 4
 BLIND_VISION_RESERVATION_USD = Decimal("0.012")
 
 _USCC_RE = re.compile(r"\b[0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}\b")
-_BLANK_CLAIM_RE = re.compile(r"未填(?:报|写)?|空白|空缺|未见(?:该|.*表|.*内容)|漏填")
+_BLANK_TABLE_CLAIM_RE = re.compile(
+    r"(?:(?:表\s*\d+|索引表|附录|情况表|汇总表|一览表|明细表|清单|表格|简历表)[^。；;\n]{0,14}(?:未填(?:报|写)?|空白|空缺|为空|未见填报|未见内容))"
+    r"|(?:未填报内容|表内为空|空白表|未见该表|该标题下未见)"
+)
 _OCR_CONFLICT_CUE_RE = re.compile(
     r"毕业(?:学校|院校|证书)|校名|企业名称|单位名称|专业.*不一致|从事专业|名称.*不一致|名称.*差一字|识别为"
 )
 _LOW_RES_IMAGE_RE = re.compile(r"低分辨率|分辨率偏低|像素偏小|字迹可能模糊|不清晰")
+_MISSING_CREDIT_SITE_RE = re.compile(r"未检出.*信用查询截图|缺少.*信用.*截图|信用中国")
 _BLIND_STRIP_RE = re.compile(r"[“\"「『][^”\"」』]{1,40}[”\"」』]|是否(?:一致|为|是)|还是|不一致|矛盾|冲突|原图究竟")
 
 
@@ -953,20 +957,21 @@ def blind_vision_recheck(
         '"legibility":"clear|partial|blurry","unclear_parts":"模糊处说明或空字符串","confidence":"high|medium|low"}'
     )
 
+    is_dashscope = engine.startswith("dashscope")
+    img_url_extra = {} if is_dashscope else {"detail": "high"}
     with Image.open(BytesIO(img_bytes)) as im:
         content_blocks: list[dict[str, Any]] = [
-            {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(im), "detail": "high"}}
+            {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(im), **img_url_extra}}
         ]
         if use_zoom_crop:
             w, h = im.size
             crop = im.crop((int(w * 0.08), int(h * 0.22), int(w * 0.88), int(h * 0.72)))
             content_blocks.append(
-                {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(crop, max_edge=2200), "detail": "high"}}
+                {"type": "image_url", "image_url": {"url": _encode_jpeg_data_url(crop, max_edge=2200), **img_url_extra}}
             )
             prompt += "\n（附第 2 张图为原图核心文字区高清放大特写，请结合逐字辨认细笔画汉字与印章。）"
     content_blocks.append({"type": "text", "text": prompt})
 
-    is_dashscope = engine.startswith("dashscope")
     if is_dashscope:
         url = dashscope_ocr_endpoint()
         model = dashscope_ocr_model()
@@ -1016,7 +1021,8 @@ def blind_vision_recheck(
             }
 
     try:
-        status_code, resp_bytes = _dashscope_default_transport(url, wire, secret, 75.0)
+        # `_default_transport` signature: (endpoint: str, api_key: str, payload_bytes: bytes, timeout: float)
+        status_code, resp_bytes = _dashscope_default_transport(url, secret, wire, 75.0)
         if status_code < 200 or status_code >= 300:
             state = "http_error"
             return {
@@ -1030,7 +1036,9 @@ def blind_vision_recheck(
         resp_obj = json.loads(resp_bytes.decode("utf-8", errors="replace"))
         usage = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
         if is_dashscope:
-            cost_cny = float(_estimate_dashscope_ocr_cny(usage))
+            p_tok = int(usage.get("prompt_tokens") or 0)
+            c_tok = int(usage.get("completion_tokens") or 0)
+            cost_cny = float(_estimate_dashscope_ocr_cny(p_tok, c_tok))
         else:
             amount = model_cost(usage)
             cny = deepseek_cost_cny(usage, model=model, at=started_at)
@@ -1062,7 +1070,7 @@ def blind_vision_recheck(
         }
     except Exception as exc:
         state = "failed"
-        logger.warning("Blind vision recheck (%s) failed: %s", engine, type(exc).__name__)
+        logger.warning("Blind vision recheck (%s) failed: %s: %s", engine, type(exc).__name__, str(exc)[:180])
         return {
             "status": "failed",
             "engine": engine,
@@ -1135,7 +1143,7 @@ def execute_evidence_requests(
         if len(normalized_reqs) >= req_cap:
             break
 
-    # Zero-cost Auto-Guard 1 (Business Track): if any R1 finding claims a non-empty table is blank,
+    # Zero-cost Auto-Guard 1 (Business Track): if any R1 finding explicitly claims a non-empty table is blank,
     # automatically fetch that table even if the specialist forgot to emit `read_bid_table`!
     auto_guards_triggered: list[str] = []
     if mode == "business" and findings_for_auto_guards:
@@ -1147,15 +1155,16 @@ def execute_evidence_requests(
             if m
         }
         for f in findings_for_auto_guards:
-            blob = f"{f.get('title') or ''} {f.get('location') or ''} {f.get('detail') or ''}"
-            if not _BLANK_CLAIM_RE.search(blob):
+            title_loc = f"{f.get('title') or ''} {f.get('location') or ''}"
+            blob = f"{title_loc} {f.get('detail') or ''}"
+            if not _BLANK_TABLE_CLAIM_RE.search(blob):
                 continue
             for tid, tbl in corpus.tables.items():
                 if tbl["non_empty_rows"] <= 1 or tid in fetched_tids:
                     continue
                 ch = tbl["chapter"]
-                matched_by_num = bool(re.search(rf"表\s*{tid}(?!\d)", blob))
-                matched_by_ch = bool(ch and len(ch) >= 4 and ch in blob)
+                matched_by_num = bool(re.search(rf"表\s*{tid}(?!\d)", title_loc))
+                matched_by_ch = bool(ch and len(ch) >= 4 and ch in title_loc)
                 if matched_by_num or matched_by_ch:
                     fetched_tids.add(tid)
                     normalized_reqs.append(AuditEvidenceRequest(
@@ -1168,13 +1177,14 @@ def execute_evidence_requests(
                         break
 
         # Auto-Guard 2 (Business Track): if a finding alleges an OCR single-source name/school/major conflict
-        # or a low-res pixel alarm AND we have raw image bytes, auto-queue blind vision re-check (up to budget)!
+        # or a low-res pixel alarm AND we have raw image bytes, always queue up to 3 auto-guard blind vision
+        # checks BEFORE priority capping so finding-backed alerts beat speculative non-finding vision checks!
         queued_vis_ids = {
             rq.target for rq in normalized_reqs if rq.action == "inspect_image_vision"
         }
-        vis_budget_left = max(0, max_vision_calls - len(queued_vis_ids))
+        auto_vis_added = 0
         for f in findings_for_auto_guards:
-            if vis_budget_left <= 0:
+            if auto_vis_added >= min(3, max_vision_calls):
                 break
             blob = f"{f.get('title') or ''} {f.get('location') or ''} {f.get('detail') or ''}"
             is_ocr_conflict = bool(_OCR_CONFLICT_CUE_RE.search(blob))
@@ -1211,15 +1221,36 @@ def execute_evidence_requests(
                     reason="auto_guard_blind_vision_recheck",
                 ))
                 auto_guards_triggered.append(f"blind_vision:{matched_im['candidate_id']}")
-                vis_budget_left -= 1
+                auto_vis_added += 1
+
+        # Auto-Guard 3 (Business Track): if a finding alleges missing credit query screenshot (e.g. 信用中国)
+        # and no tender search for credit clauses was emitted, auto-search real tender PDF (zero cost)!
+        has_credit_search = any(
+            rq.action == "search_tender" and any(k in (rq.query or rq.target) for k in ("信用", "信誉"))
+            for rq in normalized_reqs
+        )
+        if not has_credit_search and corpus.tender_docs and any(
+            _MISSING_CREDIT_SITE_RE.search(f"{f.get('title') or ''} {f.get('detail') or ''}")
+            for f in findings_for_auto_guards
+        ):
+            normalized_reqs.append(AuditEvidenceRequest(
+                action="search_tender",
+                query="信誉要求 信用中国 失信被执行人 评审小组 查询",
+                reason="auto_guard_credit_tender_clause",
+            ))
+            auto_guards_triggered.append("tender_credit_clause")
 
     # Separate fast local lookups from parallel blind vision calls
+    # Prioritize vision requests directly tied to an emitted finding (so finding-backing scans never get starved!)
+    findings_blob_all = " ".join(
+        f"{f.get('title') or ''} {f.get('location') or ''} {f.get('detail') or ''}"
+        for f in (findings_for_auto_guards or ())
+    )
     results: list[dict[str, Any]] = []
-    vision_reqs: list[AuditEvidenceRequest] = []
+    all_vision_reqs: list[AuditEvidenceRequest] = []
     for rq in normalized_reqs:
         if rq.action == "inspect_image_vision":
-            if len(vision_reqs) < max_vision_calls:
-                vision_reqs.append(rq)
+            all_vision_reqs.append(rq)
             continue
         if rq.action == "read_bid_section":
             res = corpus.read_bid_section(rq.target, mode=mode)
@@ -1239,6 +1270,21 @@ def execute_evidence_requests(
             "reason": rq.reason,
             "result": res,
         })
+
+    def _vis_priority(rq: AuditEvidenceRequest) -> int:
+        if rq.reason.startswith("auto_guard"):
+            return 0
+        im_rec, _ = corpus.resolve_image_record(rq.target)
+        loc = str((im_rec or {}).get("location") or "")
+        ch = str((im_rec or {}).get("chapter") or "")
+        if any(k in (rq.reason or "") for k in ("不一致", "冲突", "模糊", "偏差")):
+            if (loc and loc in findings_blob_all) or (ch and len(ch) >= 4 and ch in findings_blob_all):
+                return 0
+            return 1
+        return 2
+
+    all_vision_reqs.sort(key=_vis_priority)
+    vision_reqs = all_vision_reqs[:max_vision_calls]
 
     vision_cost_cny = 0.0
     vision_calls_run = 0
@@ -1311,39 +1357,44 @@ BUSINESS_ARBITER_INSTRUCTIONS = (
     "- `fetched_evidence`：刚刚执行 1 跳取证拿回来的原表、跨章原文、真实招标原文、邻接附件、盲态异构原图视觉复核结果及统一社会信用代码互证；\n"
     "- `tender_veto_summary`：招标文件否决项摘要。\n\n"
     "你必须严格执行【四项终审宪法】，对每条 `finding_id` 给出绝对语义裁决（严禁使用模糊相对词）：\n"
-    "1. 【宪法一 · 红线准入铁律】：只有同时满足①明确对应招标文件否决项/明确写“将被否决/废标”的实质性条款，且②已有原文或盲态原图实锤证据的问题，才允许给 `final_severity='blocker'`！\n"
-    "   - 一般填报矛盾、跨章数字不一致、目录页码偏差、描述瑕疵一律不得给 `blocker`；\n"
+    "1. 【宪法一 · 红线双向准入铁律】：只有同时满足①明确对应招标文件否决项/明确写“将被否决/废标/响应无效”的实质性条款，且②已有原文或盲态原图实锤证据的问题，才允许给 `final_severity='blocker'`！\n"
+    "   - **严防漏提真红线**：若某条一轮候选被误标为 `info` 或 `warning`（例如承诺书漏填项目编号且文中明引招标前附表“未提供或不符合本条规定的要求，将被否决”），终审**必须将其提级**为 `status='confirmed_defect'`、`final_severity='blocker'`！\n"
+    "   - **严防滥发假红线**：一般填报矛盾、跨章数字不一致、目录页码偏差、描述瑕疵一律不得给 `blocker`；\n"
     "   - 若某张证照与投标人全称仅差 1 个形近字，但 `programmatic_entity_corroboration` 显示同一统一社会信用代码已跨营业执照/证照一致，且盲态异构复核已读成一致全称，则必须 `false_positive_dismissed`；即使两引擎仍有分歧，也绝不准升 `blocker`，至多 `downgraded_info`。\n"
     "2. 【宪法二 · 电子标签章合并铁律】：电子投标文件加密上传前，封面/报价函/投标函附录/授权委托书/各承诺书的签字盖章位留空属于常规待签章状态，**严禁拆成多条 warning 或 blocker**！\n"
     "   - 如有多条此类签字/盖章留空发现，只保留 1 条 `downgraded_info`（合并为“多处签署页签字/盖章状态需电子签章前核对”），其余全部标为 `merged_duplicate` 指向该条（唯独对招标明文要求电子注册证书内必须手写本人签名的特例除外）。\n"
-    "3. 【宪法三 · 证据反查与防迎合铁律】：\n"
-    "   - 盲态视觉复核确认原图与标书填报**一致** → 立即 `false_positive_dismissed`（彻底消除一次 OCR 误报）；\n"
-    "   - 盲态视觉复核确认原图与标书填报**确实不同（哪怕仅一字之差，如专业名错字）** → 必须 `confirmed_defect`（绝不和稀泥洗白真错！）；\n"
-    "   - 原表取证显示 `non_empty_rows > 1` 或已移交报价专窗（`handoff_roadsign`） → 凡声称“该表未填/空白”的发现必须 `false_positive_dismissed`；\n"
-    "   - 低分辨率像素告警经盲态视觉确认 `legibility='clear'` 字迹清晰可读 → 撤销模糊告警（`false_positive_dismissed` 或若另有正反面错位则 `downgraded_info`）；\n"
-    "   - 招标原文明确写明某项信用截图“由评审小组登录网站查询”或已附官方跳转查询页 → 撤销“未检出招标要求的截图”误报（`false_positive_dismissed` 或 `downgraded_info`）。\n"
+    "3. 【宪法三 · 证据反查、防迎合与引擎故障安全铁律】：\n"
+    "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**一致** → 立即 `false_positive_dismissed`（彻底消除一次 OCR 误报）；\n"
+    "   - 盲态视觉复核（`status='ok'`）确认原图与标书填报**确实不同（哪怕仅一字之差，如专业名错字）** → 必须 `confirmed_defect`（绝不和稀泥洗白真错！）；\n"
+    "   - **视觉引擎失败禁撤铁律**：若 `inspect_image_vision` 返回 `status='failed'` / `'unavailable'` / `'not_found'`，表示本次未能复看到原图，**严禁以“未经视觉确认”为由撤销低分辨率告警或原冲突告警**！必须保留原项并客观提示人工对照原图核对；\n"
+    "   - 原表取证显示 `non_empty_rows > 1` 或已移交报价专窗（`handoff_roadsign`） → **仅用于推翻声称“该表未填/空白”的误报**（`false_positive_dismissed`）；**严禁以“业绩表非空/已填报”为由，将“业绩工作范围与招标要求不符”或“业绩证明材料缺口”类实质性预警盲目降级为 `info`**！\n"
+    "   - 低分辨率像素告警**仅当**盲态视觉返回 `status='ok'` 且 `legibility='clear'` 时，才撤销模糊告警（`false_positive_dismissed` 或若另有正反面错位则 `downgraded_info`）；\n"
+    "   - 招标原文明确写明某项信用截图“由评审小组登录网站查询”或已附官方跳转查询页 → 撤销“未检出招标要求的截图”误报（`false_positive_dismissed` 或 `downgraded_info`，并引用招标页码说明）。\n"
     "4. 【宪法四 · 零重复、零漏杀与剔除无异常项铁律】：\n"
     "   - 不同模块报出的同一对象同一缺陷，保留信息最全、定位最准的 1 条为 `confirmed_defect`，其余标为 `merged_duplicate` 并填写 `merged_into_id`；\n"
     "   - 严禁漏杀任何独立且已核实的真实缺陷；\n"
     "   - 凡“经核对与招标一致、无需调整”的通过性提示，一律标为 `passed_check_dropped`，不得留在待处理清单里；\n"
-    "   - 若 1 跳取证新发现了此前未被任何候选覆盖的实锤缺陷（如跨章错引、附件跨业绩错贴、前后工程量矛盾），可写入 `new_findings`；\n"
+    "   - 若 1 跳取证新调回的原表/章节/邻接附件发现了此前未被任何候选覆盖的实锤缺陷（如跨章错引、附件跨业绩错贴、简历表专业/职务与证照原件差一字），请写入 `new_findings`；\n"
     "   - 所有面向用户的标题/位置/详情使用自然业务中文，严禁出现内部字段名或裸 `img_001`。\n"
 )
 
 PRICING_ARBITER_INSTRUCTIONS = (
     "你是成品审标【独立匿名报价终审裁判】（严禁涉及投标人/项目/人员实名信息）。\n"
     "输入包含：\n"
-    "- `local_deterministic_candidates`（ID 为 `LP1`、`LP2`…）：本地规则正则生成的报价候选警报，注意本地正则极易把条款序号（如“1.本清单...”）、分线汇总小计或发包人甲供材表（合计0）误判为总报价不一致或零元总报价红线！\n"
+    "- `local_deterministic_candidates`（ID 为 `LP1`、`LP2`…）：本地规则正则生成的报价候选警报，注意本地正则极易把条款序号（如“1.本清单...”）、分线汇总小计、分层明细重复相加或发包人甲供材表（合计0）误判为总报价不一致或加总错误！\n"
     "- `llm_pricing_candidates`（ID 为 `AP1`、`AP2`…）：匿名报价专窗第 1 轮输出的候选发现；\n"
     "- `fetched_evidence`：刚刚调取的匿名原始报价表、综合单价分析表及招标盖章清单页。\n\n"
-    "请精确验算各表层级与算术关系，并对每条 `LP#`（写入 `local_verdicts`）和每条 `AP#`（写入 `llm_verdicts`）给出绝对语义裁决：\n"
-    "- `false_positive_dismissed`：确凿误报（如条款序号 1. 被当成 1.00 元报价、把两条分线清单小计互相比较当成总价矛盾、把甲供材表 0 元当成零元总报价、或经查综合单价分析表证实原初步怀疑不成立），在 `rationale` 给出精确数字/表号推翻依据；\n"
-    "- `downgraded_info`：非总报价错漏但有口径核对价值（如甲供材表填0需确认口径、分档边界提示）；\n"
-    "- `confirmed_defect`：确凿有效的报价/定额/数量/税额缺陷（如荒地错套旱田、综合单价子目工程量与主清单数量矛盾、税额或暂列/暂估价口径冲突）；\n"
-    "- `merged_duplicate`：与另一条（填 `merged_into_id`）重复；\n"
-    "- `passed_check_dropped`：核对一致、无需修改的通过项，不留待处理清单。\n"
-    "如刚调取的综合单价分析表或招标盖章清单新发现了第 1 轮尚未列出的实锤定额/数量/口径缺陷，请写入 `new_findings`。\n"
-    "严禁把匿名占位符 `[投标单位]`/`[本项目]` 误报为漏填。"
+    "严格算术与合并纪律：\n"
+    "1. **精确逐位验算（严禁心算错位）**：所有小数加减乘除（如两分线增值税之和、汇总表增值税减去分线之和、暂列金额×税率）必须对齐小数点逐位核对，例如确认 `A + B` 的每一位进位以及 `差额` 是否恰好等于某项暂列金额/临时用地费乘以税率，绝不能出现算错百元/十元的低级失误！\n"
+    "2. **同因合并**：同一根因引发的连带问题（例如汇总表含某笔暂列金额/临时用地赔偿费，分线清单未列该项，恰好导致汇总表增值税与分线增值税合计相差该费用×税率）应合并为 **1 条**结构完整、因果清楚的发现，不要拆成 2 条重复预警。\n"
+    "3. 请对每条 `LP#`（写入 `local_verdicts`）和每条 `AP#`（写入 `llm_verdicts`）给出绝对语义裁决：\n"
+    "   - `false_positive_dismissed`：确凿误报（如条款序号 1. 被当成 1.00 元、把汇总行与明细行重复相加、把分线小计当总价冲突、把甲供材表 0 元当成零元总报价），在 `rationale` 给出精确数字与表号推翻依据；\n"
+    "   - `downgraded_info`：非总报价错漏但有口径核对价值（如甲供材表填0需确认口径、称谓差异或分档边界提示）；\n"
+    "   - `confirmed_defect`：确凿有效的报价/定额/数量/税额缺陷（如荒地错套旱田、综合单价子目工程量与主清单数量矛盾、税额或暂列/暂估价口径冲突）；\n"
+    "   - `merged_duplicate`：与另一条（填 `merged_into_id`）重复；\n"
+    "   - `passed_check_dropped`：核对一致、无需修改的通过项，不留待处理清单。\n"
+    "4. 如刚调取的表格或招标盖章清单新发现了第 1 轮尚未列出的实锤定额/数量/口径缺陷，请写入 `new_findings`（经精确验算后输出）。\n"
+    "5. 严禁把匿名占位符 `[投标单位]`/`[本项目]` 误报为漏填。"
 )
 
 
@@ -1551,11 +1602,8 @@ def run_pricing_arbiter(
     # Mandatory hard identity-leak gate before leaving process!
     verify_no_identity_leaked(payload)
 
-    # Enable low-effort thinking when deep BOQ analysis tables were fetched; fast non-thinking otherwise!
-    has_deep_boq = any(
-        (ev.get("action") == "read_bid_table" and int((ev.get("result") or {}).get("rows_shown") or 0) >= 35)
-        for ev in (fetched_evidence or ())
-    )
+    # Always enable low-effort thinking for Pricing Arbiter so multi-digit decimal arithmetic
+    # (VAT reconciliation, multi-line sums) is verified step-by-step instead of miscalculated mentally!
     parsed, meta = call_llm(
         store=store,
         db=db,
@@ -1563,9 +1611,9 @@ def run_pricing_arbiter(
         payload=payload,
         instructions=PRICING_ARBITER_INSTRUCTIONS,
         schema=PricingArbiterOutput,
-        max_output_tokens=20000 if has_deep_boq else 8192,
+        max_output_tokens=20000,
         timeout_seconds=150,
-        thinking_mode="enabled" if has_deep_boq else "disabled",
+        thinking_mode="enabled",
         http_caller=http_caller,
     )
 

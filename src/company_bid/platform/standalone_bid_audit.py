@@ -414,6 +414,26 @@ def _merge_proof_checks_into_report(
             chk["status"] = "warning"
         elif chk.get("status") in {"fail", "warning", "pass"}:
             chk["status"] = "pass"
+        # Refresh stale local rule summaries when Arbiters overturned/dismissed local alerts
+        if isinstance(arb_actions, dict):
+            if cid_chk == "pricing_and_arithmetic" and (arb_actions.get("local_pricing_actions") or {}):
+                local_rem = [f for f in c_f if f.get("source") != "anonymous_pricing_llm"]
+                llm_rem = [f for f in c_f if f.get("source") == "anonymous_pricing_llm"]
+                parts_pr: list[str] = []
+                if local_rem:
+                    parts_pr.append(f"本地规则保留 {len(local_rem)} 项报价/算术异常")
+                else:
+                    parts_pr.append("本地报价/算术核验未见实质异常（已排除误报）")
+                if llm_rem:
+                    parts_pr.append(f"匿名报价直审检出 {len(llm_rem)} 项提醒")
+                elif str(pricing_mod.get("status") or "") == "completed":
+                    parts_pr.append("已完成匿名完整报价直审复核")
+                chk["summary"] = "；".join(parts_pr)
+            elif cid_chk == "wps_and_layout" and (arb_actions.get("local_business_actions") or {}):
+                if cb == 0 and cw == 0 and ci == 0:
+                    chk["summary"] = "版面与嵌入图核验未见阻断或预警"
+                else:
+                    chk["summary"] = f"检出 {cb} 项排版阻断、{cw + ci} 项提醒"
 
     blocker = sum(1 for f in all_findings if f.get("severity") == "blocker")
     warning = sum(1 for f in all_findings if f.get("severity") == "warning")

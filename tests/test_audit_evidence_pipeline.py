@@ -605,11 +605,130 @@ def test_end_to_end_4stage_arbiters_overturn_false_blockers_dedupe_and_keep_real
     assert chk_map["pricing_and_arithmetic"]["status"] == "warning"
     assert chk_map["wps_and_layout"]["status"] == "pass"
     assert chk_map["archive_personnel_and_certs"]["status"] == "skipped"
+    # Check summary texts were refreshed after arbitration overturned local alerts!
+    assert "已排除误报" in chk_map["pricing_and_arithmetic"]["summary"]
+    assert "未见阻断或预警" in chk_map["wps_and_layout"]["summary"]
+    # Verify Pricing Arbiter ran with thinking=enabled (never disabled for decimal math!)
+    pr_arb_reqs = [r for r in recorded_requests if "独立匿名报价终审裁判" in r["sys"]]
+    assert len(pr_arb_reqs) == 1
+    assert pr_arb_reqs[0]["thinking"] == {"type": "enabled"}
     # 7. Transient keys stripped; transparent `arbitration` audit trail recorded!
     assert "_arbitration_actions" not in enhanced
     assert all("candidate_id" not in f for f in merged["findings"])
     assert len(merged["arbitration"]["local_pricing_overturned"]) == 2
     assert merged["counts"]["blocker"] == 1
+
+
+def test_blind_vision_recheck_real_dashscope_transport_arg_order_and_cost(monkeypatch):
+    """Exercise real `blind_vision_recheck` transport wiring (no vision_caller bypass!) to prevent swapped-arg TypeError."""
+    captured: list[tuple[str, str, bytes, float]] = []
+
+    def _strict_transport(endpoint: str, api_key: str, payload_bytes: bytes, timeout: float) -> tuple[int, bytes]:
+        assert isinstance(endpoint, str) and endpoint.startswith("https://")
+        assert isinstance(api_key, str) and api_key == "sk-test-dashscope"
+        assert isinstance(payload_bytes, (bytes, bytearray))
+        assert isinstance(timeout, (int, float))
+        body = json.loads(payload_bytes.decode("utf-8"))
+        # DashScope qwen3.5-ocr image_url must NOT inject unsupported `detail` field
+        img_block = body["messages"][0]["content"][0]["image_url"]
+        assert "detail" not in img_block
+        assert img_block["url"].startswith("data:image/jpeg;base64,")
+        captured.append((endpoint, api_key, bytes(payload_bytes), float(timeout)))
+        resp = {
+            "choices": [{"message": {"content": '{"document_type":"毕业证书","extracted_fields":{"校名":"大连理工大学"},"legibility":"clear","confidence":"high"}'}}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 60},
+        }
+        return 200, json.dumps(resp, ensure_ascii=False).encode("utf-8")
+
+    monkeypatch.setattr(aep, "dashscope_ocr_status", lambda: {"ok": True, "configured": True})
+    monkeypatch.setattr(aep, "resolve_dashscope_api_key", lambda: "sk-test-dashscope")
+    monkeypatch.setattr(aep, "_dashscope_default_transport", _strict_transport)
+
+    res = aep.blind_vision_recheck(
+        _png_bytes(600, 400),
+        ["校名", "证书编号"],
+        primary_ocr_engine="deepseek",
+    )
+    assert res["status"] == "ok"
+    assert res["engine"] == "dashscope_qwen_ocr"
+    assert res["cost_cny"] > 0
+    assert res["result"]["extracted_fields"]["校名"] == "大连理工大学"
+    assert len(captured) == 1
+
+
+def test_postprocess_body_findings_preserves_veto_blocker_even_when_basis_is_template_note():
+    """Missing required project code backed by verified tender veto clause must NOT be clamped to info by template_note."""
+    sources = {
+        "响应人须知前附表15": "须按第六章承诺书格式完善项目编号等信息，未提供或提供的承诺书不符合本条规定的要求，将被否决。",
+        "第六章示例": "此表为示例，编制时可参考。",
+    }
+    parsed = sla.BodySemanticsLLMOutput.model_validate({
+        "findings": [
+            {
+                "dimension": "form_and_fact_consistency",
+                "severity": "warning",
+                "basis": "template_note",
+                "tender_citations": [{"source_id": "响应人须知前附表15", "quote": "未提供或提供的承诺书不符合本条规定的要求，将被否决"}],
+                "title": "《承诺书》未见项目编号并保留格式提示",
+                "location": "十六、（五）承诺书",
+                "detail": "承诺书未见填写项目编号，文末仍保留格式提示。",
+            },
+            {
+                "dimension": "form_and_fact_consistency",
+                "severity": "warning",
+                "basis": "template_note",
+                "tender_citations": [{"source_id": "第六章示例", "quote": "此表为示例"}],
+                "title": "保留“此表为示例”提示语",
+                "location": "表9",
+                "detail": "表尾仍保留招标模板说明语。",
+            },
+        ],
+        "checked_summary": "完成",
+    })
+    out, _adj, _notes = sla._postprocess_body_findings(
+        parsed, sources, tech_scans=[], truncated_targets=[]
+    )
+    assert len(out) == 2
+    assert out[0]["severity"] == "blocker"  # Real verified veto missing required field preserved as blocker!
+    assert out[1]["severity"] == "info"     # Pure harmless template note still clamped to info!
+
+
+def test_auto_guard_precision_no_spurious_table_fetch_and_auto_credit_tender_lookup(tmp_path):
+    """Auto-Guard 1 ignores '未见项目编号/未见防腐层修复', while Auto-Guard 3 fetches tender credit clauses automatically."""
+    doc = Document()
+    doc.add_heading("六、报价一览表", level=1)
+    t1 = doc.add_table(rows=3, cols=2)
+    for r, vals in enumerate([["项目", "金额"], ["A", "100"], ["合计", "100"]]):
+        for c, v in enumerate(vals):
+            t1.rows[r].cells[c].text = v
+    view = fba._extract_document_view(doc)
+    store = LocalStore(tmp_path / "store")
+    corpus = aep.build_audit_evidence_corpus(
+        view=view,
+        source_format="docx",
+        tender_criteria={
+            "source_texts": [{
+                "filename": "tender.pdf",
+                "text": "2.4 信誉要求：信用中国失信被执行人由评审小组登录网站查询，以查询结果为准。",
+            }]
+        },
+        store=store,
+    )
+    results, meta = aep.execute_evidence_requests(
+        corpus,
+        [],
+        mode="business",
+        findings_for_auto_guards=[
+            {"title": "承诺书未见项目编号", "location": "十六、承诺书", "detail": "未见项目编号"},
+            {"title": "未检出招标要求的信用查询截图：信用中国", "location": "信誉章节", "detail": "缺少信用中国"},
+        ],
+    )
+    assert not any(g.startswith("blank_table:") for g in meta["auto_guards"])
+    assert "tender_credit_clause" in meta["auto_guards"]
+    assert any(
+        r["action"] == "search_tender" and "评审小组登录网站查询" in json.dumps(r["result"], ensure_ascii=False)
+        for r in results
+    )
 
 
 def test_arbiter_graceful_fallback_preserves_round1_findings(tmp_path):
