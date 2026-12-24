@@ -736,6 +736,7 @@ def _pack_final_bid_digest(
     allowed_chapters: set[str] | None = None,
     exclude_table_indices: set[int] | None = None,
     exclude_pricing_tables: bool = False,
+    section_id_by_chapter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Pack a multi-chapter final bid with fit-first zero micro-truncation and explicit truncation metadata."""
     chapters_outline = [
@@ -779,7 +780,11 @@ def _pack_final_bid_digest(
             by_chapter[ch] = []
             by_chapter_pages[ch] = []
             chapter_seq.append(ch)
-        loc = f"PDF第{p.page}页" if (source_format == "pdf" and p.page is not None) else f"段{p.index}"
+        if p.page is not None:
+            is_est = bool(getattr(p, "page_estimated", False)) or (source_format != "pdf")
+            loc = f"约第{p.page}页" if is_est else f"PDF第{p.page}页"
+        else:
+            loc = f"段{p.index}"
         by_chapter[ch].append((loc, safe_txt))
         by_chapter_pages[ch].append(p.page if source_format == "pdf" else None)
 
@@ -848,6 +853,7 @@ def _pack_final_bid_digest(
         max_body_chars=max_body_chars,
         priority_fn=lambda c: 1.6 if _PRIORITY_CHAPTER_RE.search(c) else 1.0,
         chapter_label_fn=lambda c: redact_bid_pricing_text(c, in_pricing_section=False)[0],
+        section_id_by_chapter=section_id_by_chapter,
     )
 
     # Pack high-signal tables with fit-first full row/col retention and explicit truncation metadata
@@ -890,15 +896,21 @@ def _pack_final_bid_digest(
         scored_tables.append((score, tbl))
     scored_tables.sort(key=lambda pair: (-pair[0], pair[1].index))
 
+    sid_by_ch = section_id_by_chapter or {}
+    skipped_tables_by_ch: dict[str, list[int]] = {}
     for _, tbl in scored_tables:
         if sent_table_chars >= max_table_chars:
             truncated = True
             safe_ch_skip, _ = redact_bid_pricing_text(tbl.chapter or "", in_pricing_section=False)
             skip_loc = f"表{tbl.index}（{safe_ch_skip}）" if safe_ch_skip else f"表{tbl.index}"
-            truncation_notices.append(f"{skip_loc} 因单窗表格预算已满未送入核验，请对照原件核对")
+            skipped_tables_by_ch.setdefault(safe_ch_skip or "未分章", []).append(int(tbl.index))
             truncated_targets.append({"kind": "table", "label": skip_loc, "table_index": tbl.index})
             continue
-        loc = f"PDF第{tbl.page}页 · 表{tbl.index}" if (source_format == "pdf" and tbl.page is not None) else f"表{tbl.index}"
+        if tbl.page is not None:
+            is_est_t = bool(getattr(tbl, "page_estimated", False)) or (source_format != "pdf")
+            loc = f"约第{tbl.page}页 · 表{tbl.index}" if is_est_t else f"PDF第{tbl.page}页 · 表{tbl.index}"
+        else:
+            loc = f"表{tbl.index}"
         # Pass ALL rows (zero silent rows[:18] truncation!) through pricing redactor first
         tbl_prec = str(getattr(tbl, "preceding_text", "") or "")
         safe_rows, tbl_masked, was_pricing_tbl = redact_bid_table_rows(
@@ -928,17 +940,20 @@ def _pack_final_bid_digest(
         txt = str(packed_tbl["rows"])
         if sent_table_chars + len(txt) > max_table_chars and tables_digest:
             truncated = True
-            truncation_notices.append(f"{full_loc} 因单窗表格预算已满未送入核验，请对照原件核对")
+            skipped_tables_by_ch.setdefault(safe_ch_label or "未分章", []).append(int(tbl.index))
             truncated_targets.append({"kind": "table", "label": full_loc, "table_index": tbl.index})
             continue
         sent_table_chars += len(txt)
         entry_tbl: dict[str, Any] = {
+            "table_id": int(tbl.index),
             "location": full_loc,
             "total_rows": packed_tbl["total_rows"],
             "shown_rows": packed_tbl["shown_rows"],
             "truncated": bool(packed_tbl["truncated"]),
             "rows": txt,
         }
+        if tbl.chapter in sid_by_ch:
+            entry_tbl["section_id"] = sid_by_ch[tbl.chapter]
         if packed_tbl.get("omitted_rows"):
             entry_tbl["omitted_rows"] = packed_tbl["omitted_rows"]
         if packed_tbl.get("truncated"):
@@ -947,6 +962,18 @@ def _pack_final_bid_digest(
                 truncation_notices.append(str(packed_tbl["truncation_notice"]))
             truncated_targets.append({"kind": "table", "label": full_loc, "table_index": tbl.index})
         tables_digest.append(entry_tbl)
+
+    # Group skipped tables by chapter right at source (zero regex re-parsing downstream!)
+    for ch_key, tids in skipped_tables_by_ch.items():
+        tids_sorted = sorted(tids)
+        if len(tids_sorted) <= 2:
+            for tid in tids_sorted:
+                skip_lbl = f"表{tid}（{ch_key}）" if ch_key != "未分章" else f"表{tid}"
+                truncation_notices.append(f"{skip_lbl} 因单窗表格预算已满未送入核验，请对照原件核对")
+        else:
+            truncation_notices.append(
+                f"{ch_key}（表{tids_sorted[0]}～表{tids_sorted[-1]} 等共 {len(tids_sorted)} 张表）因单窗表格预算已满未送入核验，请对照原件核对"
+            )
 
     total_chars = max(view.total_chars, total_para_chars)
     sent_total = sent_body_chars + sent_table_chars

@@ -230,8 +230,8 @@ class DocTable:
     page_estimated: bool = False
 
 
-_PART_HEADING_RE = re.compile(
-    r"^(?:第[一二三四五六七八九十0-9]+[部分篇卷]|(?:商务|技术|报价|资格(?:审查|预审)?|响应|投标(?:文件)?)(?:部分|标|篇|文件|分册))$"
+_VOLUME_PART_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十0-9]+[部分篇卷]|[\u4e00-\u9fff]{1,6}(?:部分|分册))$"
 )
 _MAJOR_CHAPTER_RE = re.compile(
     r"^(?:第[一二三四五六七八九十百0-9]+章|[一二三四五六七八九十百]+[、.．\s])"
@@ -252,20 +252,62 @@ def _is_toc_paragraph(style_name: str, text: str) -> bool:
     return False
 
 
-def _classify_heading_level(style_name: str, text: str) -> int:
-    """Classify a detected heading into hierarchy level: 0=Part, 1=Major Chapter, 2=Sub, 3=Leaf."""
+def _paragraph_outline_level(p_el: Any, p_proxy: Any) -> int | None:
+    """Read native OOXML `<w:outlineLvl w:val="N"/>` from paragraph or its style chain (0=Heading 1 .. 3=Heading 4)."""
+    ppr = p_el.find(qn("w:pPr")) if p_el is not None else None
+    if ppr is not None:
+        oel = ppr.find(qn("w:outlineLvl"))
+        if oel is not None:
+            try:
+                val = int(oel.get(qn("w:val")))
+                if 0 <= val <= 3:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    if p_proxy is not None:
+        try:
+            cur = p_proxy.style
+            seen: set[int] = set()
+            while cur is not None and id(cur) not in seen:
+                seen.add(id(cur))
+                sppr = cur._element.find(qn("w:pPr"))
+                if sppr is not None:
+                    oel = sppr.find(qn("w:outlineLvl"))
+                    if oel is not None:
+                        val = int(oel.get(qn("w:val")))
+                        if 0 <= val <= 3:
+                            return val
+                cur = cur.base_style
+        except Exception:
+            pass
+    return None
+
+
+def _classify_heading_level(style_name: str, text: str, outline_level: int | None = None) -> int:
+    """Classify a heading into hierarchy level: 0=Volume/Part, 1=Major Chapter, 2=Sub, 3=Leaf.
+
+    Prioritizes native Word `w:outlineLvl` when present; falls back to universal structural numbering
+    for plain-text/PDF headings without outline metadata.
+    """
     s = _norm(text or "").strip()
-    st = (style_name or "").strip().lower()
-    if len(s) <= 20 and _PART_HEADING_RE.match(s):
+    if len(s) <= 14 and _VOLUME_PART_RE.match(s):
         return 0
     if _DEEP_SECTION_RE.match(s):
         return 3
     if _MAJOR_CHAPTER_RE.match(s):
         return 1
+    if outline_level is not None:
+        if outline_level == 0:
+            return 1
+        if outline_level == 1:
+            return 2
+        return 3
     if _SUB_CHAPTER_RE.match(s):
+        st = (style_name or "").strip().lower()
         if st in {"heading 1", "标题 1", "title"} and not re.match(r"^[（(]", s):
             return 1
         return 2
+    st = (style_name or "").strip().lower()
     if st in {"heading 1", "标题 1", "title"}:
         return 1
     if st in {"heading 2", "标题 2"}:
@@ -292,11 +334,11 @@ class _ChapterHierarchyTracker:
             }
         }
 
-    def enter(self, title: str, style_name: str = "") -> str:
+    def enter(self, title: str, style_name: str = "", outline_level: int | None = None) -> str:
         clean = _norm(title or "").strip()[:60]
         if not clean:
             return self.leaf
-        lvl = _classify_heading_level(style_name, clean)
+        lvl = _classify_heading_level(style_name, clean, outline_level=outline_level)
         if lvl == 0:
             self.part = clean
             self.major = ""
@@ -640,24 +682,18 @@ def _extract_document_view(doc: Document) -> DocumentView:
             text = _norm(_xml_visible_text(child)).strip()
             # Count inline drawings/pictures inside this paragraph
             pic_count = len(child.xpath(".//*[local-name()='blip']"))
+            outline_lvl = _paragraph_outline_level(child, p)
             heading_styles = {"Heading 1", "Heading 2", "Heading 3", "Heading 4", "Title", "标题 1", "标题 2", "标题 3", "标题 4"}
             if text and not _is_toc_paragraph(style_name, text):
-                if style_name in heading_styles:
-                    if style_name in {"Heading 1", "Title", "标题 1"} or (
-                        len(text) <= 50
-                        and not re.search(r"[。；;！？]", text)
-                        and (
-                            re.match(
-                                r"^(?:[一二三四五六七八九十百]+、|第[一二三四五六七八九十百0-9]+[章节部分篇]|[（(][一二三四五六七八九十0-9]+[）)]|\d+(?:\.\d+)*(?=[、.．\s\u4e00-\u9fff]))",
-                                text,
-                            )
-                            or style_name in {"Heading 2", "标题 2"}
-                        )
-                    ):
-                        current_chapter = tracker.enter(text[:60], style_name)
-                        _ensure_chapter(current_chapter)
+                if (outline_lvl is not None or style_name in heading_styles) and (
+                    outline_lvl == 0
+                    or style_name in {"Heading 1", "Title", "标题 1"}
+                    or (len(text) <= 55 and not re.search(r"[。；;！？]", text))
+                ):
+                    current_chapter = tracker.enter(text[:60], style_name, outline_level=outline_lvl)
+                    _ensure_chapter(current_chapter)
                 elif _is_pseudo_heading(child, text, p):
-                    current_chapter = tracker.enter(text[:60], style_name)
+                    current_chapter = tracker.enter(text[:60], style_name, outline_level=None)
                     _ensure_chapter(current_chapter)
             if pic_count:
                 _record_element_image_chapters(child, current_chapter)
@@ -1615,13 +1651,15 @@ def enrich_findings_with_document_locators(
     view: DocumentView | None,
     *,
     pdf_page_map: dict[str, Any] | None = None,
+    section_id_map: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Enrich every finding (mechanical, OCR, pricing, LLM) with concrete chapter hierarchy & page info.
+    """Enrich every finding with concrete chapter hierarchy & page info.
 
-    - Populates `chapter_label` (top-level / major chapter name, e.g. `技术部分 · 一、投标物资...` or `十四、施工组织设计`)
-    - Populates `section_label` (specific subsection / table detail when distinct)
-    - Populates `page_no` (+ optional `page_end` and `page_estimated`) from exact PDF/WPS page or Word rendered breaks
-    - Strips internal raw `· 段落 NNN` suffixes from user-facing `location`
+    Primary path (O(1) structured lookup, zero text-scraping):
+      - `finding["section_id"]` -> exact chapter in `section_id_map`
+      - `finding["table_id"]` -> exact `DocTable` in `view.tables`
+    Fallback path (for OCR / legacy findings without `section_id`):
+      - Match explicit chapter name in `location`, then refine page inside that chapter via `snippet`.
     """
     if not findings:
         return findings
@@ -1630,6 +1668,21 @@ def enrich_findings_with_document_locators(
     ch_order: list[str] = list(getattr(view, "chapter_order", None) or ()) if view is not None else []
     paragraphs = list(getattr(view, "paragraphs", None) or ()) if view is not None else []
     tables = list(getattr(view, "tables", None) or ()) if view is not None else []
+
+    # Build default S01..SNN map aligned with corpus.sections order if caller didn't pass one
+    eff_sec_map: dict[str, str] = dict(section_id_map or {})
+    if not eff_sec_map and view is not None:
+        seen_ch: list[str] = []
+        for p in paragraphs:
+            ch = p.chapter or "封面/前置"
+            if ch not in seen_ch:
+                seen_ch.append(ch)
+        for t in tables:
+            ch = t.chapter or "封面/前置"
+            if ch not in seen_ch:
+                seen_ch.append(ch)
+        for idx_s, ch in enumerate(seen_ch, 1):
+            eff_sec_map[f"S{idx_s:02d}"] = ch
 
     # Build fast lookup maps: chapter -> first page, compact chapter -> chapter, table_idx -> DocTable
     ch_first_page: dict[str, tuple[int, bool]] = {}
@@ -1652,7 +1705,7 @@ def enrich_findings_with_document_locators(
 
     table_by_idx: dict[int, DocTable] = {int(t.index): t for t in tables}
 
-    # Pre-normalize chapter names for matching (longest specific heading first)
+    # Pre-normalize chapter names for fallback matching (longest specific heading first)
     ch_entries: list[tuple[str, str]] = []
     for ch in ch_order:
         if not ch or ch == "封面/前置":
@@ -1662,7 +1715,7 @@ def enrich_findings_with_document_locators(
             ch_entries.append((ch, comp))
     ch_entries.sort(key=lambda x: len(x[1]), reverse=True)
 
-    # Pre-normalize non-TOC body paragraphs for snippet-to-location lookup (avoid TOC lines hijacking page 1!)
+    # Pre-normalize non-TOC body paragraphs for snippet-to-page refinement
     para_search: list[tuple[str, DocParagraph]] = []
     para_search_cover: list[tuple[str, DocParagraph]] = []
     for p in paragraphs:
@@ -1687,11 +1740,9 @@ def enrich_findings_with_document_locators(
         comp = _compact_alnum_zh(text)
         if len(comp) < 3:
             return None
-        # 1. Exact or contained chapter name match (preferring longest specific chapter)
         for ch, ch_comp in ch_entries:
             if ch_comp in comp:
                 return ch
-        # 2. Match bare title without leading numeric/Chinese numbering (e.g. "备品备件储备方案" -> "2.3备品备件储备方案")
         for ch, ch_comp in ch_entries:
             bare = re.sub(r"^(?:第[一二三四五六七八九十百0-9]+[章节部分篇]|[一二三四五六七八九十百]+|\d+(?:\.\d+)*)", "", ch_comp)
             if len(bare) >= 4 and bare in comp:
@@ -1706,7 +1757,6 @@ def enrich_findings_with_document_locators(
         raw = _norm(snippet or "").strip()
         if not raw:
             return None
-        # Drop synthetic prefixes like "表列:...;原件:..." or "序号22行 ..."
         candidates_txt = [raw]
         for seg in re.split(r"[｜|；;]", raw):
             seg_c = re.sub(r"^(?:表列|原件|简历表|表\d+|序号\d+行?)\s*[:：]\s*", "", seg.strip())
@@ -1736,7 +1786,6 @@ def enrich_findings_with_document_locators(
 
     has_exact_pdf_map = bool(isinstance(pdf_page_map, dict) and pdf_page_map.get("sections"))
     docx_est_only = bool(view is not None and getattr(view, "has_estimated_pages", False) and not has_exact_pdf_map)
-    _PDF_PAGE_TEXT_RE = re.compile(r"PDF\s*第\s*(\d{1,5}(?:\s*[～~-]\s*\d{1,5})?)\s*页")
 
     for f in findings:
         if not isinstance(f, dict):
@@ -1744,9 +1793,6 @@ def enrich_findings_with_document_locators(
         loc = _norm(str(f.get("location") or "")).strip()
         if loc and _LEGACY_PARA_NUM_RE.search(loc):
             loc = _LEGACY_PARA_NUM_RE.sub("", loc).strip(" ·•")
-            f["location"] = loc
-        if docx_est_only and loc and _PDF_PAGE_TEXT_RE.search(loc):
-            loc = _PDF_PAGE_TEXT_RE.sub(r"约第\1页", loc)
             f["location"] = loc
 
         # 1. Extract explicit page from location if not already set
@@ -1767,25 +1813,37 @@ def enrich_findings_with_document_locators(
         matched_page: tuple[int, bool] | None = None
         matched_tbl_label: str = ""
 
-        # 2. Check explicit table index in location (e.g. "表9" / "表 45")
-        m_tbl = _LOC_TABLE_NO_RE.search(loc)
-        if m_tbl:
-            tid = int(m_tbl.group(1))
-            tbl_obj = table_by_idx.get(tid)
-            if tbl_obj is not None:
-                matched_ch = tbl_obj.chapter
-                matched_tbl_label = f"表 {tid}"
-                if tbl_obj.page is not None:
-                    matched_page = (tbl_obj.page, bool(getattr(tbl_obj, "page_estimated", False)))
+        # 2a. Primary O(1) structured lookup via LLM-supplied `table_id`
+        raw_tid = f.get("table_id")
+        if isinstance(raw_tid, int) and raw_tid in table_by_idx:
+            tbl_obj = table_by_idx[raw_tid]
+            matched_ch = tbl_obj.chapter
+            matched_tbl_label = f"表 {raw_tid}"
+            if tbl_obj.page is not None:
+                matched_page = (tbl_obj.page, bool(getattr(tbl_obj, "page_estimated", False)))
 
-        # 3. Match explicit chapter name from `location` FIRST so boilerplate snippets
-        #    (e.g. repeated company signature lines) never hijack a finding into Chapter 1!
+        # 2b. Primary O(1) structured lookup via LLM-supplied `section_id`
+        raw_sid = str(f.get("section_id") or "").strip().upper()
+        if matched_ch is None and raw_sid and raw_sid in eff_sec_map:
+            matched_ch = eff_sec_map[raw_sid]
+
+        # 2c. Fallback: table number mentioned in location (e.g. "表9")
+        if matched_ch is None and loc:
+            m_tbl = _LOC_TABLE_NO_RE.search(loc)
+            if m_tbl:
+                tid = int(m_tbl.group(1))
+                tbl_obj = table_by_idx.get(tid)
+                if tbl_obj is not None:
+                    matched_ch = tbl_obj.chapter
+                    matched_tbl_label = f"表 {tid}"
+                    if tbl_obj.page is not None:
+                        matched_page = (tbl_obj.page, bool(getattr(tbl_obj, "page_estimated", False)))
+
+        # 3. Fallback: match explicit chapter name from `location` before snippet search
         if matched_ch is None and loc:
             matched_ch = _match_chapter_from_text(loc)
 
-        # 4. Use verbatim snippet to pinpoint exact paragraph/page:
-        #    - When chapter is already known, search ONLY inside that chapter to refine exact page.
-        #    - When chapter is still unknown, search across non-TOC body paragraphs.
+        # 4. Refine page via snippet inside matched chapter (or full body if chapter still unknown)
         if matched_ch is not None:
             if f.get("page_no") is None and matched_page is None:
                 sn_para = _match_snippet_in_paragraphs(str(f.get("snippet") or ""), restrict_chapter=matched_ch)

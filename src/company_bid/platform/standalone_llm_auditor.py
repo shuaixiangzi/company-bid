@@ -197,9 +197,10 @@ _HUMAN_READABLE_OUTPUT_RULE = (
     "pdf_page_map.sections、page_image_layers、docx_placement、in_front_of_text、behind_text、floating、"
     "coverage、text_ops_before、text_ops_after、merged_ranges、key_tables、source_id、img_001（或任何 img_数字）、"
     "basis=、ocr_only、template_note、1823×2572 等开发调试词；\n"
-    "2. 定位一律使用业务可读位置：优先写「章节标题 + PDF 实际页码（若有）+ 表名/附件名称」"
-    "（例如「财务承诺函（PDF 第 X 页）」「售后服务承诺 第(3)条」「公司基本情况表」）；"
-    "禁止把 Word 内部段落号写成 P300 / P945，也不要在给用户的定位或说明里写「段落138」「段落139-150」；\n"
+    "2. 定位一律使用业务可读位置：优先写「章节标题 + 实际/估算页码（若有）+ 表名/附件名称」"
+    "（例如「财务承诺函（约第 X 页）」「售后服务承诺 第(3)条」「公司基本情况表」）；"
+    "禁止把 Word 内部段落号写成 P300 / P945，也不要在给用户的定位或说明里写「段落138」「段落139-150」；"
+    "若输入中带有 `section_id`（如 S08）或 `table_id`（如 9），请同步填到结构化字段 `section_id` / `table_id` 中以便系统精确定位大章与页码；\n"
     "3. 遇到脱敏标记时用业务语言说明，例如不要写“脱敏标签#06与#01不同、保留脱敏标签”，"
     "直接写“账号栏与营业执照号填成了同一号码，与开户许可证上的银行账号不一致，请按开户许可证更正”。"
 )
@@ -1255,6 +1256,8 @@ class LLMExtraQualRisk(BaseModel):
     severity: Literal["blocker", "warning"] = "warning"
     title: str = Field(min_length=1, max_length=120)
     location: str = ""
+    section_id: str = Field(default="", max_length=24)
+    table_id: int | None = Field(default=None)
     detail: str = Field(min_length=1, max_length=400)
     snippet: str = ""
     suggestion: str = ""
@@ -1827,6 +1830,8 @@ def audit_qual_and_credit_llm(
             "severity": risk.severity,
             "title": risk.title,
             "location": risk.location or "资格与信誉章节",
+            **({"section_id": risk.section_id.strip()} if risk.section_id.strip() else {}),
+            **({"table_id": risk.table_id} if isinstance(risk.table_id, int) else {}),
             "detail": risk.detail,
             "snippet": _clean_line(risk.snippet, 220),
             "suggestion": risk.suggestion or "请对照原件复核该项风险。",
@@ -1866,6 +1871,8 @@ class LLMPersonAnomaly(BaseModel):
     unread_source_id: str = ""
     title: str = Field(min_length=1, max_length=120)
     location: str = ""
+    section_id: str = Field(default="", max_length=24)
+    table_id: int | None = Field(default=None)
     detail: str = Field(min_length=1, max_length=400)
     snippet: str = ""
     suggestion: str = ""
@@ -2393,6 +2400,8 @@ def audit_personnel_llm(
                 "title": _person_anomaly_title(anom),
                 "basis": anom.basis,
                 "location": anom.location or person.location or "人员证明章节",
+                **({"section_id": anom.section_id.strip()} if anom.section_id.strip() else {}),
+                **({"table_id": anom.table_id} if isinstance(anom.table_id, int) else {}),
                 "detail": anom.detail,
                 "snippet": _clean_line(anom.snippet, 220),
                 "suggestion": anom.suggestion or "请核对原件扫描件与人员配置表是否一致。",
@@ -3023,6 +3032,8 @@ class BodySemanticFinding(BaseModel):
     tender_citations: list[TenderCitation] = Field(default_factory=list, max_length=4)
     title: str = Field(min_length=1, max_length=130)
     location: str = Field(min_length=1, max_length=160)
+    section_id: str = Field(default="", max_length=24)
+    table_id: int | None = Field(default=None)
     snippet: str = Field(default="", max_length=260)
     detail: str = Field(min_length=1, max_length=480)
     suggestion: str = Field(default="", max_length=320)
@@ -3307,24 +3318,218 @@ _CROSS_DOMAIN_COMMITMENT_RE = re.compile(r"质量承诺|质保承诺|质保期|�
 _PERSONNEL_ROSTER_TABLE_RE = re.compile(
     r"拟投入.*人员|主要人员汇总|项目管理机构(?:组成|配置|配备|汇总|人员)?|人员汇总表|人员配置表|人员配备表|拟委任.*人员"
 )
-_PERFORMANCE_ROSTER_TABLE_RE = re.compile(r"业绩汇总|业绩明细|业绩统计|业绩表|类似.*业绩|同类.*业绩|业绩情况表|业绩材料|合同汇总")
+_PERFORMANCE_ROSTER_TABLE_RE = re.compile(r"业绩汇总|类似.*业绩|同类.*业绩|业绩情况表|业绩材料|合同汇总")
 
 
-def _classify_specialist_table_indices(view: Any) -> dict[str, set[int]]:
-    """Identify table indices owned in full by pricing / personnel / performance specialists."""
+class BidChapterRouteItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    group_id: str = Field(min_length=1, max_length=24)
+    domain: Literal["commercial", "pricing", "personnel", "performance", "technical"] = "commercial"
+
+
+class BidStructureRoutingOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    routes: list[BidChapterRouteItem] = Field(default_factory=list, max_length=180)
+
+
+def route_bid_structure_llm(
+    view: Any,
+    corpus: AuditEvidenceCorpus | None,
+    *,
+    store: LocalStore,
+    db: Any = None,
+    http_caller: Callable[[str, dict, str, int], bytes] | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Fast LLM semantic chapter router: assigns each bid chapter to one of 5 specialist domains
+    (`commercial`, `pricing`, `personnel`, `performance`, `technical`) from its TOC skeleton,
+    eliminating brittle business-keyword regexes for chapter & table routing.
+
+    All text is pricing-redacted before leaving the local machine. Runs with `thinking_mode="disabled"`
+    for ~1.5s latency and ~¥0.003 cost. Gracefully degrades to `{}` if skipped or unavailable.
+    """
+    if view is None:
+        return {}, {"status": "skipped", "reason": "no_view", "cost_cny": 0.0}
+    non_cover_chs = [c for c in (getattr(view, "chapter_order", None) or ()) if c and c != "封面/前置"]
+    if len(non_cover_chs) < 5:
+        return {}, {"status": "skipped", "reason": "compact_bid", "cost_cny": 0.0}
+
+    cp_map: dict[str, dict[str, str]] = getattr(view, "chapter_parents", None) or {}
+    ch_stats: dict[str, dict[str, Any]] = getattr(view, "chapter_stats", None) or {}
+
+    # Collect short sample table headers and first text snippet per chapter (pricing-redacted)
+    tbl_headers_by_ch: dict[str, list[str]] = {}
+    tbl_count_by_ch: dict[str, int] = {}
+    for tbl in getattr(view, "tables", ()) or ():
+        ch = tbl.chapter or "封面/前置"
+        tbl_count_by_ch[ch] = tbl_count_by_ch.get(ch, 0) + 1
+        if len(tbl_headers_by_ch.get(ch, ())) < 2 and tbl.rows:
+            hdr = " | ".join(_norm(str(c or "")).strip()[:16] for c in tbl.rows[0][:5] if str(c or "").strip())
+            if hdr:
+                safe_hdr, _ = redact_bid_pricing_text(hdr, in_pricing_section=False)
+                tbl_headers_by_ch.setdefault(ch, []).append(safe_hdr)
+
+    preview_by_ch: dict[str, str] = {}
+    for p in getattr(view, "paragraphs", ()) or ():
+        ch = p.chapter or "封面/前置"
+        if ch in preview_by_ch:
+            continue
+        t = _norm(p.text).strip()
+        if t and t != ch and len(t) >= 6:
+            safe_t, _ = redact_bid_pricing_text(t[:60], in_pricing_section=False)
+            preview_by_ch[ch] = safe_t
+
+    # Group leaf sections cleanly when >90 chapters so even 350-chapter mega-bids route in <=90 nodes!
+    use_grouped = len(non_cover_chs) > 90
+    groups: list[dict[str, Any]] = []
+    group_members: dict[str, list[str]] = {}
+    if not use_grouped:
+        for idx, ch in enumerate(non_cover_chs, 1):
+            gid = f"G{idx:03d}"
+            info = cp_map.get(ch) or {}
+            safe_ch, _ = redact_bid_pricing_text(ch, in_pricing_section=False)
+            safe_path, _ = redact_bid_pricing_text(info.get("path") or ch, in_pricing_section=False)
+            groups.append({
+                "group_id": gid,
+                "chapter": safe_ch,
+                **({"path": safe_path} if safe_path != safe_ch else {}),
+                "tables": tbl_count_by_ch.get(ch, 0),
+                **({"table_headers": tbl_headers_by_ch[ch]} if ch in tbl_headers_by_ch else {}),
+                "images": int((ch_stats.get(ch) or {}).get("images") or 0),
+                **({"preview": preview_by_ch[ch]} if ch in preview_by_ch else {}),
+            })
+            group_members[gid] = [ch]
+    else:
+        # Group by (chapter_label, level-2 section) when chapter has many leaf sub-sections, keeping distinct
+        # sub-chapters (like (一)业绩汇总表 vs (二)业绩明细表 vs (三)正在供货) individually routable!
+        bucket_order: list[str] = []
+        bucket_chs: dict[str, list[str]] = {}
+        for ch in non_cover_chs:
+            info = cp_map.get(ch) or {}
+            major = info.get("chapter_label") or ch
+            # Keep distinct table-bearing sub-chapters separate from pure-prose sub-sections under the same major
+            has_tbls = tbl_count_by_ch.get(ch, 0) > 0
+            key = f"{major} :: {ch}" if (has_tbls and ch != major) else major
+            if key not in bucket_chs:
+                bucket_order.append(key)
+                bucket_chs[key] = []
+            bucket_chs[key].append(ch)
+        # If still >110 buckets, collapse purely by `major`
+        if len(bucket_order) > 110:
+            bucket_order = []
+            bucket_chs = {}
+            for ch in non_cover_chs:
+                info = cp_map.get(ch) or {}
+                key = info.get("chapter_label") or ch
+                if key not in bucket_chs:
+                    bucket_order.append(key)
+                    bucket_chs[key] = []
+                bucket_chs[key].append(ch)
+        for idx, key in enumerate(bucket_order[:140], 1):
+            gid = f"G{idx:03d}"
+            members = bucket_chs[key]
+            safe_key, _ = redact_bid_pricing_text(key, in_pricing_section=False)
+            t_cnt = sum(tbl_count_by_ch.get(m, 0) for m in members)
+            im_cnt = sum(int((ch_stats.get(m) or {}).get("images") or 0) for m in members)
+            hdrs: list[str] = []
+            for m in members:
+                for h in tbl_headers_by_ch.get(m, ()):
+                    if h not in hdrs and len(hdrs) < 2:
+                        hdrs.append(h)
+            sub_names = [redact_bid_pricing_text(m, in_pricing_section=False)[0][:24] for m in members[:4] if m != key]
+            groups.append({
+                "group_id": gid,
+                "chapter": safe_key,
+                "sub_count": len(members),
+                **({"sub_samples": sub_names} if sub_names else {}),
+                "tables": t_cnt,
+                **({"table_headers": hdrs} if hdrs else {}),
+                "images": im_cnt,
+            })
+            group_members[gid] = members
+
+    instructions = (
+        "你是投标文件结构导航员。请根据标书章节骨架，将每个 group_id 精确归类到 5 个专业审核领域之一：\n"
+        "- `pricing`：报价函/投标函价格表、开标一览表、报价汇总表、分项报价清单、工程量清单、综合单价分析表、备品备件/质保期外服务费报价表等专门报价章节；\n"
+        "- `performance`：投标人类似项目业绩汇总表、业绩明细表、过往供货案例卡片、在建/新承接项目情况表、合同/发票/验收业绩证明材料等专门业绩章节；\n"
+        "- `personnel`：拟投入项目人员汇总表/配置表、项目经理/主要人员简历表、人员资格证书与社保证明章节（纯技术方案中的组织机构文字仍归 `technical`）；\n"
+        "- `technical`：技术方案、施工组织设计、产品技术性能指标描述、技术规格逐条响应、检验检测、安装调试、进度计划、质量/安全/HSE、备品备件方案、售后服务与培训方案等技术章节；\n"
+        "- `commercial`：封面、评审索引表、投标函/响应函、法定代表人身份证明、授权委托书、投标保证金、公司基本情况表、资质/财务/信誉/无关联声明/承诺书、商务偏离表等商务与资格章节。\n"
+        "请覆盖输入中全部 group_id，直接输出 JSON。"
+    )
+    payload = {"bid_outline": groups}
+    try:
+        parsed, meta = _call_scoped_deepseek(
+            store=store,
+            db=db,
+            operation="bid_structure_routing",
+            payload=payload,
+            instructions=instructions,
+            schema=BidStructureRoutingOutput,
+            max_output_tokens=4000,
+            timeout_seconds=45,
+            thinking_mode="disabled",
+            http_caller=http_caller,
+        )
+    except Exception as exc:
+        logger.warning("LLM bid structure routing failed (falling back cleanly): %s", type(exc).__name__)
+        return {}, _failure_meta(exc)
+
+    chapter_domains: dict[str, str] = {}
+    domain_counts: dict[str, int] = {}
+    for rt in parsed.routes:
+        members = group_members.get(rt.group_id.strip())
+        if not members:
+            continue
+        for ch in members:
+            chapter_domains[ch] = rt.domain
+        domain_counts[rt.domain] = domain_counts.get(rt.domain, 0) + len(members)
+    meta["groups_sent"] = len(groups)
+    meta["chapters_routed"] = len(chapter_domains)
+    meta["domain_counts"] = domain_counts
+    return chapter_domains, meta
+
+
+def _classify_specialist_table_indices(
+    view: Any,
+    *,
+    chapter_domains: dict[str, str] | None = None,
+) -> dict[str, set[int]]:
+    """Identify table indices owned in full by pricing / personnel / performance specialists.
+
+    When `chapter_domains` (from `route_bid_structure_llm`) is provided, uses LLM semantic chapter
+    ownership directly instead of keyword regexes; retains minimal structural fallback for offline tests.
+    """
     out: dict[str, set[int]] = {"pricing": set(), "personnel": set(), "performance": set()}
     if view is None:
         return out
+    domains = chapter_domains or {}
     for tbl in getattr(view, "tables", ()) or ():
         rows = getattr(tbl, "rows", None) or []
         if not rows:
             continue
         ch = _norm(str(getattr(tbl, "chapter", "") or ""))
-        prec = _norm(str(getattr(tbl, "preceding_text", "") or ""))
-        head = " ".join(" ".join(_norm(str(c or "")) for c in r[:12]) for r in rows[:3])
         if _table_is_pricing_target(tbl):
             out["pricing"].add(tbl.index)
             continue
+        # Primary path: LLM semantic chapter routing (zero business-keyword regexes!)
+        sem_domain = domains.get(getattr(tbl, "chapter", "") or "") or domains.get(ch)
+        if sem_domain == "pricing":
+            out["pricing"].add(tbl.index)
+            continue
+        if sem_domain == "performance":
+            out["performance"].add(tbl.index)
+            continue
+        if sem_domain == "personnel" and len(rows) >= 3:
+            out["personnel"].add(tbl.index)
+            continue
+        if domains:
+            continue
+
+        # Minimal offline/test fallback ONLY when `chapter_domains` wasn't produced by LLM router
+        prec = _norm(str(getattr(tbl, "preceding_text", "") or ""))
+        head = " ".join(" ".join(_norm(str(c or "")) for c in r[:12]) for r in rows[:3])
         if (
             len(rows) >= 4
             and (
@@ -3343,13 +3548,7 @@ def _classify_specialist_table_indices(view: Any) -> dict[str, set[int]]:
                 or _PERFORMANCE_ROSTER_TABLE_RE.search(prec)
                 or _PERFORMANCE_ROSTER_TABLE_RE.search(head)
             )
-            and any(
-                k in head
-                for k in (
-                    "发包人", "甲方", "委托", "业主", "买方", "买受人", "采购人",
-                    "合同额", "合同金额", "合同价", "金额", "供货", "签订日期", "项目名称",
-                )
-            )
+            and any(k in head for k in ("发包人", "甲方", "委托", "业主", "合同额", "合同金额", "金额"))
         ):
             out["performance"].add(tbl.index)
     return out
@@ -3495,11 +3694,15 @@ def _classify_body_chapter(chapter_name: str) -> Literal["commercial", "technica
     return "neutral"
 
 
-def _partition_body_chapters(view: Any) -> tuple[list[str], list[str], int, int]:
+def _partition_body_chapters(
+    view: Any,
+    *,
+    chapter_domains: dict[str, str] | None = None,
+) -> tuple[list[str], list[str], int, int]:
     """Partition view chapters into (commercial_chapters, technical_chapters, comm_chars, tech_chars).
 
-    Tracks the active top-level section domain as chapters are walked in document order so leaf
-    technical subsections like `(2)阴极保护系统检测` inherit `technical` from their parent chapter!
+    When `chapter_domains` (from `route_bid_structure_llm`) is provided, uses LLM semantic routing directly
+    without regex chapter classification; falls back cleanly to heuristic inheritance when absent.
     """
     if view is None:
         return [], [], 0, 0
@@ -3523,6 +3726,18 @@ def _partition_body_chapters(view: Any) -> tuple[list[str], list[str], int, int]
     for p in getattr(view, "paragraphs", ()) or ():
         ch = p.chapter or "封面/前置"
         chars_by_ch[ch] = chars_by_ch.get(ch, 0) + len(_norm(p.text).strip())
+
+    if chapter_domains:
+        for ch in ordered:
+            c_len = chars_by_ch.get(ch, 0)
+            sem = chapter_domains.get(ch) or chapter_domains.get(_norm(ch or "").strip())
+            if sem == "technical":
+                tech_chs.append(ch)
+                tech_chars += c_len
+            else:
+                comm_chs.append(ch)
+                comm_chars += c_len
+        return comm_chs, tech_chs, comm_chars, tech_chars
 
     # Pre-scan top numeric chapter roots (e.g. `8` for `8.1 巡检方案`) so leaf headings inherit cleanly
     active_domain: Literal["commercial", "technical"] = "commercial"
@@ -3747,6 +3962,8 @@ def _postprocess_body_findings(
             "severity": severity,
             "title": title_clean,
             "location": f.location.strip(),
+            **({"section_id": f.section_id.strip()} if f.section_id.strip() else {}),
+            **({"table_id": f.table_id} if isinstance(f.table_id, int) else {}),
             "detail": detail,
             "snippet": _clean_line(f.snippet, 220),
             "suggestion": (
@@ -3791,6 +4008,11 @@ def _run_body_single_window(
     db: Any,
     http_caller: Callable[[str, dict, str, int], bytes] | None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    section_id_by_chapter = (
+        {s["chapter"]: s["section_id"] for s in corpus.sections}
+        if corpus is not None and getattr(corpus, "sections", None)
+        else None
+    )
     bid_digest = (
         _pack_final_bid_digest(
             view,
@@ -3801,6 +4023,7 @@ def _run_body_single_window(
             allowed_chapters=allowed_chapters,
             exclude_table_indices=exclude_table_indices,
             exclude_pricing_tables=exclude_pricing_tables,
+            section_id_by_chapter=section_id_by_chapter,
         )
         if view
         else {}
@@ -3892,6 +4115,7 @@ def _run_body_single_window(
             allowed_chapters=allowed_chapters,
             exclude_table_indices=exclude_table_indices,
             exclude_pricing_tables=exclude_pricing_tables,
+            section_id_by_chapter=section_id_by_chapter,
         )
         t_stats = (tighter_digest.get("stats") or {}) if isinstance(tighter_digest, dict) else {}
         trunc_notices = list(t_stats.get("truncation_notices") or [])
@@ -3909,6 +4133,7 @@ def _run_body_single_window(
             allowed_chapters=allowed_chapters,
             exclude_table_indices=exclude_table_indices,
             exclude_pricing_tables=exclude_pricing_tables,
+            section_id_by_chapter=section_id_by_chapter,
         )
         u_stats = (ultra_digest.get("stats") or {}) if isinstance(ultra_digest, dict) else {}
         trunc_notices = list(u_stats.get("truncation_notices") or [])
@@ -4069,6 +4294,7 @@ def audit_body_semantics_llm(
     http_caller: Callable[[str, dict, str, int], bytes] | None = None,
     on_sub_module_event: Callable[[str, str, str], None] | None = None,
     strict_pricing_redaction: bool = False,
+    chapter_domains: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compare non-price facts, physical pagination and tender-driven scan evidence.
 
@@ -4088,13 +4314,13 @@ def audit_body_semantics_llm(
         return [], {"status": "skipped", "reason": "insufficient_body_text", "cost_cny": 0.0}
 
     redactor = redactor or SensitivePseudonymizer()
-    specialist_tables = _classify_specialist_table_indices(view)
+    specialist_tables = _classify_specialist_table_indices(view, chapter_domains=chapter_domains)
     cross_module_facts = _build_cross_module_fact_digest(view, specialist_tables)
-    # Exclude personnel/performance roster tables from raw key_tables dump once full structured digest covers them!
+    # Exclude specialist tables owned by personnel / performance specialists from raw key_tables dump
     exclude_raw_tables: set[int] = set()
-    if cross_module_facts.get("personnel_roster_full"):
+    if cross_module_facts.get("personnel_roster_full") or chapter_domains:
         exclude_raw_tables |= specialist_tables.get("personnel") or set()
-    if cross_module_facts.get("performance_summary_full"):
+    if cross_module_facts.get("performance_summary_full") or chapter_domains:
         exclude_raw_tables |= specialist_tables.get("performance") or set()
     exclude_pricing_tables = not strict_pricing_redaction and bool(specialist_tables.get("pricing"))
 
@@ -4116,7 +4342,7 @@ def audit_body_semantics_llm(
             seen_anchors.add(anchor)
     _attach_adjacent_text(company_scans, view, source_format, redactor)
 
-    comm_chs, tech_chs, comm_chars, tech_chars = _partition_body_chapters(view)
+    comm_chs, tech_chs, comm_chars, tech_chars = _partition_body_chapters(view, chapter_domains=chapter_domains)
     has_substantial_comm = bool(comm_chs) and (comm_chars >= 400 or bool(company_scans))
     has_substantial_tech = bool(tech_chs) and (tech_chars >= 1200 or bool(tech_scans))
 
@@ -4427,6 +4653,8 @@ class PricingAuditFinding(BaseModel):
     tender_citations: list[TenderCitation] = Field(default_factory=list, max_length=4)
     title: str = Field(min_length=1, max_length=130)
     location: str = Field(min_length=1, max_length=160)
+    section_id: str = Field(default="", max_length=24)
+    table_id: int | None = Field(default=None)
     snippet: str = Field(default="", max_length=260)
     detail: str = Field(min_length=1, max_length=480)
     suggestion: str = Field(default="", max_length=320)
@@ -4830,7 +5058,11 @@ def _serialize_pricing_table_anonymized(
     if not anon_rows:
         return None
     page = getattr(tbl, "page", None)
-    loc = f"PDF第{page}页 · 表{tbl.index}" if (source_format == "pdf" and page is not None) else f"表{tbl.index}"
+    if page is not None:
+        is_est_p = bool(getattr(tbl, "page_estimated", False)) or (source_format != "pdf")
+        loc = f"约第{page}页 · 表{tbl.index}" if is_est_p else f"PDF第{page}页 · 表{tbl.index}"
+    else:
+        loc = f"表{tbl.index}"
     ch = _anonymize_pricing_text(str(getattr(tbl, "chapter", "") or ""), identity_terms)
     full_loc = f"{loc}（{ch}）" if ch else loc
     packed = pack_table_bounded(
@@ -4845,6 +5077,7 @@ def _serialize_pricing_table_anonymized(
     if packed is None:
         return None
     out: dict[str, Any] = {
+        "table_id": int(tbl.index),
         "location": full_loc,
         "chapter": ch,
         "row_count": packed["total_rows"],
@@ -4911,7 +5144,11 @@ def _pack_anonymous_pricing_bid(
         if not anon_txt:
             continue
         page = getattr(para, "page", None)
-        loc = f"PDF第{page}页" if (source_format == "pdf" and page is not None) else f"段{para.index}"
+        if page is not None:
+            is_est_pr = bool(getattr(para, "page_estimated", False)) or (source_format != "pdf")
+            loc = f"约第{page}页" if is_est_pr else f"PDF第{page}页"
+        else:
+            loc = f"段{para.index}"
         entry = {
             "chapter": _anonymize_pricing_text(ch, identity_terms),
             "locator": loc,
@@ -5188,6 +5425,8 @@ def audit_pricing_anonymous_llm(
             "source": "anonymous_pricing_llm",
             "dimension": f.dimension,
             "basis": f.basis,
+            **({"section_id": f.section_id.strip()} if f.section_id.strip() else {}),
+            **({"table_id": f.table_id} if isinstance(f.table_id, int) else {}),
             "tender_citations": [
                 {
                     "source_id": c["source_id"],
@@ -5341,7 +5580,20 @@ def enhance_proof_audit_with_llm(
                 pass
 
     declared_key_roles = _extract_declared_key_roles(view)
-    specialist_tables = _classify_specialist_table_indices(view)
+
+    # Stage 0.5: Fast LLM semantic bid structure router (replaces brittle chapter/table routing regexes!)
+    chapter_domains: dict[str, str] = {}
+    structure_routing_meta: dict[str, Any] = {"status": "skipped", "cost_cny": 0.0}
+    if enable_evidence_arbitration and view is not None:
+        chapter_domains, structure_routing_meta = route_bid_structure_llm(
+            view,
+            None,
+            store=store,
+            db=db,
+            http_caller=http_caller,
+        )
+
+    specialist_tables = _classify_specialist_table_indices(view, chapter_domains=chapter_domains or None)
     pricing_identity_terms = _collect_pricing_identity_terms(
         view,
         tender_criteria,
@@ -5508,6 +5760,8 @@ def enhance_proof_audit_with_llm(
             if audit_body_semantics_llm.__module__ == __name__:
                 body_kwargs["on_sub_module_event"] = _emit
                 body_kwargs["strict_pricing_redaction"] = False
+                if chapter_domains:
+                    body_kwargs["chapter_domains"] = chapter_domains
                 if business_manifest:
                     body_kwargs["document_manifest"] = business_manifest
                 if corpus is not None and enable_evidence_arbitration:
@@ -5974,7 +6228,8 @@ def enhance_proof_audit_with_llm(
     modules_failed = sum(1 for m in module_values if m.get("status") == "failed") + modules_partial
     modules_skipped = sum(1 for m in module_values if m.get("status") == "skipped")
     extra_cost_cny = (
-        float(evidence_recheck_meta.get("vision_cost_cny") or 0.0)
+        float(structure_routing_meta.get("cost_cny") or 0.0)
+        + float(evidence_recheck_meta.get("vision_cost_cny") or 0.0)
         + float(business_arbiter_meta.get("cost_cny") or 0.0)
         + float(pricing_arbiter_meta.get("cost_cny") or 0.0)
     )
@@ -5988,6 +6243,9 @@ def enhance_proof_audit_with_llm(
     else:
         overall_llm_status = "skipped"
 
+    if corpus is not None and getattr(corpus, "sections", None):
+        merged["_section_id_map"] = {s["section_id"]: s["chapter"] for s in corpus.sections}
+
     merged["llm_audit"] = {
         "schema_version": LLM_AUDITOR_SCHEMA_VERSION,
         "enabled": True,
@@ -5999,6 +6257,7 @@ def enhance_proof_audit_with_llm(
         "modules_total": len(active_mods) or len(module_meta),
         "modules_total_all": len(module_meta),
         "modules": module_meta,
+        "bid_structure_routing": structure_routing_meta,
         "evidence_recheck": evidence_recheck_meta,
         "business_arbiter": business_arbiter_meta,
         "pricing_arbiter": pricing_arbiter_meta,

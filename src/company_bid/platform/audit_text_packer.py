@@ -244,6 +244,7 @@ def pack_sections_bounded(
     max_body_chars: int = 88_000,
     priority_fn: Callable[[str], float] | None = None,
     chapter_label_fn: Callable[[str], str] | None = None,
+    section_id_by_chapter: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], int, bool, list[str], list[dict[str, Any]]]:
     """Pack chapter paragraphs with fit-first zero micro-truncation and explicit boundary metadata.
 
@@ -255,6 +256,7 @@ def pack_sections_bounded(
     truncated_targets: list[dict[str, Any]] = []
     if not chapter_seq:
         return sections_digest, 0, False, truncation_notices, truncated_targets
+    sid_map = section_id_by_chapter or {}
 
     # Compute exact rendered size across all selected chapters first (fit-first!)
     rendered_by_ch: dict[str, list[str]] = {}
@@ -273,13 +275,16 @@ def pack_sections_bounded(
             joined = "\n".join(lines)
             sent_body_chars += len(joined)
             label = chapter_label_fn(ch) if chapter_label_fn else ch
-            sections_digest.append({
+            entry_sec: dict[str, Any] = {
                 "chapter": label,
                 "total_paragraphs": len(lines),
                 "shown_paragraphs": len(lines),
                 "truncated": False,
                 "text": joined,
-            })
+            }
+            if ch in sid_map:
+                entry_sec["section_id"] = sid_map[ch]
+            sections_digest.append(entry_sec)
         return sections_digest, sent_body_chars, False, truncation_notices, truncated_targets
 
     # Truly over max_body_chars -> allocate budget across chapters (still never mid-paragraph chop unless > 2800 chars!)
@@ -292,6 +297,8 @@ def pack_sections_bounded(
 
     sent_body_chars = 0
     any_truncated = False
+    sampled_chapters: list[tuple[str, int, int]] = []
+    omitted_chapters: list[str] = []
     for ch in chapter_seq:
         label = chapter_label_fn(ch) if chapter_label_fn else ch
         items = by_chapter.get(ch) or ()
@@ -299,7 +306,7 @@ def pack_sections_bounded(
         ch_total = size_by_ch[ch]
         if sent_body_chars >= max_body_chars:
             any_truncated = True
-            truncation_notices.append(f"章节「{label}」因全文超长未送入单窗核验，请人工复核该章节")
+            omitted_chapters.append(label)
             truncated_targets.append({"kind": "chapter", "label": label, "table_index": None})
             continue
 
@@ -309,13 +316,16 @@ def pack_sections_bounded(
         if ch_total <= ch_budget:
             joined = "\n".join(lines_full)
             sent_body_chars += len(joined)
-            sections_digest.append({
+            entry_fit: dict[str, Any] = {
                 "chapter": label,
                 "total_paragraphs": len(lines_full),
                 "shown_paragraphs": len(lines_full),
                 "truncated": False,
                 "text": joined,
-            })
+            }
+            if ch in sid_map:
+                entry_fit["section_id"] = sid_map[ch]
+            sections_digest.append(entry_fit)
             continue
 
         any_truncated = True
@@ -398,19 +408,40 @@ def pack_sections_bounded(
         omitted_paras = max(0, len(items) - shown_paras)
         joined = "\n".join(lines)
         sent_body_chars += len(joined)
-        sections_digest.append({
+        entry_trunc: dict[str, Any] = {
             "chapter": label,
             "total_paragraphs": len(items),
             "shown_paragraphs": shown_paras,
             "omitted_paragraphs": omitted_paras,
             "truncated": True,
             "text": joined,
-        })
+        }
+        if ch in sid_map:
+            entry_trunc["section_id"] = sid_map[ch]
+        sections_digest.append(entry_trunc)
         if omitted_paras > 0:
-            truncation_notices.append(
-                f"章节「{label}」共 {len(items)} 段，超长抽样省略 {omitted_paras} 段，请人工复核该章节细节"
-            )
+            sampled_chapters.append((label, len(items), omitted_paras))
             truncated_targets.append({"kind": "chapter", "label": label, "table_index": None})
+
+    # Structured source-side summary (zero downstream string re-parsing!)
+    if len(sampled_chapters) <= 3:
+        for lbl, tot_p, om_p in sampled_chapters:
+            truncation_notices.append(
+                f"章节「{lbl}」共 {tot_p} 段，超长抽样省略 {om_p} 段，请人工复核该章节细节"
+            )
+    else:
+        preview = "、".join(lbl for lbl, _, _ in sampled_chapters[:4])
+        truncation_notices.append(
+            f"长章节抽样省略：共 {len(sampled_chapters)} 节（含 {preview} 等）因单窗容量限制抽样省略部分段落，请重点复核长章节细节"
+        )
+    if len(omitted_chapters) <= 3:
+        for lbl in omitted_chapters:
+            truncation_notices.append(f"章节「{lbl}」因全文超长未送入单窗核验，请人工复核该章节")
+    else:
+        preview = "、".join(omitted_chapters[:4])
+        truncation_notices.append(
+            f"超长章节未送入单窗：共 {len(omitted_chapters)} 节（含 {preview} 等）因全文超长未送入单窗核验，请人工复核"
+        )
 
     return sections_digest, sent_body_chars, any_truncated, truncation_notices, truncated_targets
 

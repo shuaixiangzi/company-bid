@@ -90,66 +90,6 @@ def _require_case(conn, db: Database, actor_id: str, case_id: str, *, write: boo
     return dict(row)
 
 
-_UV_TABLE_SKIP_RE = re.compile(r"^表(\d+)（([^）]+)）\s*因单窗表格预算已满未送入核验")
-_UV_SEC_SAMPLE_RE = re.compile(r"^章节「([^」]+)」共\s*\d+\s*段，超长抽样省略\s*\d+\s*段")
-_UV_SEC_OMIT_RE = re.compile(r"^章节「([^」]+)」因全文超长未送入单窗核验")
-
-
-def _compact_unverified_items(items: list[str]) -> list[str]:
-    """Collapse repetitive mega-bid per-table / per-section truncation notices into concise grouped summaries."""
-    if len(items) <= 6:
-        return items
-    tbl_by_ch: dict[str, list[tuple[int, str]]] = {}
-    sampled_secs: list[tuple[str, str]] = []
-    omitted_secs: list[tuple[str, str]] = []
-    others: list[str] = []
-
-    for msg in items:
-        s = str(msg or "").strip()
-        if not s:
-            continue
-        if m := _UV_TABLE_SKIP_RE.match(s):
-            tbl_by_ch.setdefault(m.group(2).strip(), []).append((int(m.group(1)), s))
-        elif m := _UV_SEC_SAMPLE_RE.match(s):
-            sampled_secs.append((m.group(1).strip(), s))
-        elif m := _UV_SEC_OMIT_RE.match(s):
-            omitted_secs.append((m.group(1).strip(), s))
-        else:
-            if s not in others:
-                others.append(s)
-
-    out: list[str] = list(others)
-    for ch, entries in tbl_by_ch.items():
-        if len(entries) <= 2:
-            for _tid, raw_s in entries:
-                if raw_s not in out:
-                    out.append(raw_s)
-        else:
-            tids = sorted(tid for tid, _ in entries)
-            out.append(
-                f"{ch}（表{tids[0]}～表{tids[-1]} 等共 {len(entries)} 张表）因单窗表格预算已满未送入核验，请对照原件核对"
-            )
-    if len(sampled_secs) <= 3:
-        for _sec, raw_s in sampled_secs:
-            if raw_s not in out:
-                out.append(raw_s)
-    else:
-        preview = "、".join(sec for sec, _ in sampled_secs[:4])
-        out.append(
-            f"长章节抽样省略：共 {len(sampled_secs)} 节（含 {preview} 等）因单窗容量限制抽样省略部分段落，请重点复核长章节细节"
-        )
-    if len(omitted_secs) <= 3:
-        for _sec, raw_s in omitted_secs:
-            if raw_s not in out:
-                out.append(raw_s)
-    else:
-        preview = "、".join(sec for sec, _ in omitted_secs[:4])
-        out.append(
-            f"超长章节未送入单窗：共 {len(omitted_secs)} 节（含 {preview} 等）因全文超长未送入单窗核验，请人工复核"
-        )
-    return out
-
-
 def _merge_proof_checks_into_report(
     report: dict[str, Any],
     proof_audit: dict[str, Any],
@@ -408,8 +348,6 @@ def _merge_proof_checks_into_report(
     for n_txt in llm_meta.get("truncation_notices") or ():
         _add_unverified(str(n_txt))
 
-    unverified_items = _compact_unverified_items(unverified_items)
-
     wps_info = wps_result or report.get("wps") or {}
     wps_status = wps_info.get("status")
     if (source_format or report.get("source_format")) != "pdf" and (
@@ -459,10 +397,12 @@ def _merge_proof_checks_into_report(
     for f in existing_findings:
         f.pop("candidate_id", None)
 
+    section_id_map = proof_audit.pop("_section_id_map", None)
     all_findings = enrich_findings_with_document_locators(
         existing_findings + proof_findings,
         view,
         pdf_page_map=pdf_page_map,
+        section_id_map=section_id_map if isinstance(section_id_map, dict) else None,
     )
     # Recompute check counts & statuses cleanly from final arbitrated findings so check cards never drift!
     for chk in checks:

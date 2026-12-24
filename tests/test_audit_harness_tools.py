@@ -1128,80 +1128,121 @@ def test_body_commercial_mega_bid_budget_guard_never_hits_context_limit(tmp_path
     assert captured_len[0] <= 215_000
 
 
-def test_locator_location_priority_docx_est_page_and_unverified_compaction():
-    """Verify:
-    1) Boilerplate snippet in Ch1 never hijacks a finding whose `location` names Ch5.
-    2) DOCX with Word estimated pages never leaks `PDF第X页` (rewrites to `约第X页` & `page_estimated=True`).
-    3) Repetitive mega-bid table/chapter truncation notices collapse cleanly in `_compact_unverified_items`.
-    4) Performance detail cards (`投标人业绩明细表` with `买方名称/项目名称`) classify to `performance`.
+def test_llm_bid_structure_router_o1_section_locator_and_source_truncation_grouping(tmp_path):
+    """Verify the 4 regex-free architectural pillars:
+    1) `route_bid_structure_llm` routes non-standard chapter names (e.g. `过往供货案例卡片`, `单价清单`,
+       `实施组织安排`) to specialist domains, driving both table ownership and dual-window split WITHOUT regexes.
+    2) Source-side structured truncation grouping inside `pack_sections_bounded` & `_pack_final_bid_digest`
+       emits grouped notices directly (zero downstream string re-parsing).
+    3) O(1) `section_id` / `table_id` lookup in `enrich_findings_with_document_locators` resolves exact
+       chapter & page even when `snippet` is repeated boilerplate.
+    4) DOCX estimated pages use `[约第X页]` / `est_pages` (never `PDF第X页`) across corpus & manifest.
     """
     from company_bid.platform import final_bid_audit as fba
-    from company_bid.platform import standalone_bid_audit as sba
+    from company_bid.platform import final_bid_ai_review as fbar
     from company_bid.platform import standalone_llm_auditor as sla
     from company_bid.platform.audit_evidence_pipeline import build_audit_evidence_corpus
+    from company_bid.storage import LocalStore
 
+    store = LocalStore(tmp_path / "store")
     cp = {
-        "(二)投标函附录": {"part": "商务部分", "major": "一、投标函及投标函附录", "leaf": "(二)投标函附录", "chapter_label": "商务部分 · 一、投标函及投标函附录", "path": "商务部分 › 一、投标函及投标函附录 › (二)投标函附录"},
-        "3.财务状况声明": {"part": "商务部分", "major": "五、资格审查资料", "leaf": "3.财务状况声明", "chapter_label": "商务部分 · 五、资格审查资料", "path": "商务部分 › 五、资格审查资料 › 3.财务状况声明"},
+        "投标函附录": {"part": "商务部分", "major": "一、响应函", "leaf": "投标函附录", "chapter_label": "商务部分 · 一、响应函", "path": "商务部分 › 一、响应函 › 投标函附录"},
+        "财务状况声明": {"part": "商务部分", "major": "二、资格与财务", "leaf": "财务状况声明", "chapter_label": "商务部分 · 二、资格与财务", "path": "商务部分 › 二、资格与财务 › 财务状况声明"},
+        "单价清单": {"part": "商务部分", "major": "三、价格文件", "leaf": "单价清单", "chapter_label": "商务部分 · 三、价格文件", "path": "商务部分 › 三、价格文件 › 单价清单"},
+        "过往供货案例卡片": {"part": "商务部分", "major": "四、过往案例", "leaf": "过往供货案例卡片", "chapter_label": "商务部分 · 四、过往案例", "path": "商务部分 › 四、过往案例 › 过往供货案例卡片"},
+        "实施组织安排": {"part": "技术部分", "major": "五、实施组织安排", "leaf": "实施组织安排", "chapter_label": "技术部分 · 五、实施组织安排", "path": "技术部分 › 五、实施组织安排"},
     }
     paras = [
-        fba.DocParagraph(1, "(二)投标函附录", "Normal", "投标人:测试科技发展有限公司(盖单位章)", False, "", page=17, page_estimated=True),
-        fba.DocParagraph(2, "3.财务状况声明", "Normal", "投标人:测试科技发展有限公司(盖单位章)", False, "", page=109, page_estimated=True),
+        fba.DocParagraph(1, "投标函附录", "Normal", "投标人:测试科技发展有限公司(盖单位章)", False, "", page=17, page_estimated=True),
+        fba.DocParagraph(2, "财务状况声明", "Normal", "投标人:测试科技发展有限公司(盖单位章)", False, "", page=109, page_estimated=True),
+        fba.DocParagraph(3, "单价清单", "Normal", "报价单价说明", False, "", page=129, page_estimated=True),
+        fba.DocParagraph(4, "过往供货案例卡片", "Normal", "公司过往同类供货记录", False, "", page=500, page_estimated=True),
+        fba.DocParagraph(5, "实施组织安排", "Normal", "项目现场安装调试步骤与进度计划说明。", False, "", page=600, page_estimated=True),
     ]
-    tbl_perf = fba.DocTable(
-        72,
-        "(二)投标人业绩明细表",
-        [["项目名称", "某采集仪供货项目"], ["买方名称", "某管道公司"], ["合同价格", "50万元"]],
-        [],
-        page=905,
-        page_estimated=True,
-    )
-    view = fba.DocumentView(
-        paras, [tbl_perf], [], [],
-        ["封面/前置", "(二)投标函附录", "3.财务状况声明", "(二)投标人业绩明细表"],
-        {}, 100, chapter_parents=cp, has_estimated_pages=True,
-    )
+    # Deliberately non-standard table headers/chapters that old regexes would MISS!
+    tables = [
+        fba.DocTable(1, "过往供货案例卡片", [["产品型号", "YH-01"], ["客户简称", "某公司"], ["供货数量", "10台"]], [], page=501, page_estimated=True),
+        fba.DocTable(2, "过往供货案例卡片", [["产品型号", "YH-02"], ["客户简称", "某公司B"], ["供货数量", "20台"]], [], page=502, page_estimated=True),
+        fba.DocTable(3, "过往供货案例卡片", [["产品型号", "YH-03"], ["客户简称", "某公司C"], ["供货数量", "30台"]], [], page=503, page_estimated=True),
+        fba.DocTable(4, "单价清单", [["序号", "名称", "单价"], ["1", "采集仪", "5000"]], [], page=130, page_estimated=True),
+    ]
+    ch_order = ["封面/前置", "投标函附录", "财务状况声明", "单价清单", "过往供货案例卡片", "实施组织安排"]
+    view = fba.DocumentView(paras, tables, [], [], ch_order, {}, 200, chapter_parents=cp, has_estimated_pages=True)
 
-    # 1 & 2: Location matches `3.财务状况声明`, boilerplate snippet does NOT hijack to `(二)投标函附录`,
-    #        and `PDF第109页` on a DOCX with estimated pages is normalized to `约第109页` + `page_estimated=True`!
-    f_list = [{
-        "check_id": "ai_body_semantics",
-        "severity": "info",
-        "title": "财务状况声明页浮图叠放",
-        "location": "3.财务状况声明（PDF第109页）",
-        "snippet": "投标人:测试科技发展有限公司(盖单位章)",
-    }]
-    enriched = fba.enrich_findings_with_document_locators(f_list, view)
-    assert enriched[0]["chapter_label"] == "商务部分 · 五、资格审查资料"
-    assert enriched[0]["section_label"] == "3.财务状况声明"
-    assert enriched[0]["page_no"] == 109
-    assert enriched[0]["page_estimated"] is True
-    assert "PDF第109页" not in enriched[0]["location"]
-    assert "约第109页" in enriched[0]["location"]
+    # 1. LLM Bid Structure Router assigns semantic domains without regex matching
+    def _mock_route_http(endpoint, body, secret, timeout):
+        req_payload = json.loads(body["messages"][-1]["content"])
+        outline = req_payload["bid_outline"]
+        routes = []
+        for item in outline:
+            ch = item["chapter"]
+            dom = (
+                "pricing" if "单价" in ch
+                else ("performance" if "案例" in ch else ("technical" if "实施" in ch else "commercial"))
+            )
+            routes.append({"group_id": item["group_id"], "domain": dom})
+        return json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"routes": routes}, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 300, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 300, "completion_tokens": 60},
+        }).encode("utf-8")
 
-    # 2b: Corpus section text & manifest use `约第X页` (not `PDF第X页`) for DOCX estimated pages
+    chapter_domains, rt_meta = sla.route_bid_structure_llm(view, None, store=store, http_caller=_mock_route_http)
+    assert rt_meta["status"] == "completed"
+    assert chapter_domains["过往供货案例卡片"] == "performance"
+    assert chapter_domains["实施组织安排"] == "technical"
+
+    spec_tbls = sla._classify_specialist_table_indices(view, chapter_domains=chapter_domains)
+    assert {1, 2, 3}.issubset(spec_tbls["performance"])
+    assert 4 in spec_tbls["pricing"]
+
+    comm_chs, tech_chs, _, _ = sla._partition_body_chapters(view, chapter_domains=chapter_domains)
+    assert "实施组织安排" in tech_chs
+    assert "财务状况声明" in comm_chs
+
+    # 2. Source-side structured truncation grouping inside `_pack_final_bid_digest` (0 downstream regexes!)
+    big_tables = [
+        fba.DocTable(i, "附表集合", [["项", "内容"], [str(i), "长说明文本" * 80]], [], page=10 + i, page_estimated=True)
+        for i in range(1, 9)
+    ]
+    big_view = fba.DocumentView(
+        [fba.DocParagraph(1, "附表集合", "Normal", "附表说明", False, "", page=10, page_estimated=True)],
+        big_tables, [], [], ["封面/前置", "附表集合"], {}, 20, has_estimated_pages=True,
+    )
+    digest = fbar._pack_final_bid_digest(
+        big_view, source_format="docx", max_table_chars=600, max_single_table_chars=400,
+        section_id_by_chapter={"附表集合": "S01"},
+    )
+    notices = digest["stats"]["truncation_notices"]
+    # 7+ skipped tables in the same chapter collapsed directly at source into 1 grouped notice!
+    assert any("附表集合（表" in n and "张表）因单窗表格预算已满" in n for n in notices)
+    assert digest["sections"][0]["section_id"] == "S01"
+    assert digest["key_tables"][0]["table_id"] == 1
+    assert "约第10页" in digest["sections"][0]["text"]
+
+    # 3 & 4. O(1) `section_id` lookup + honest DOCX `[约第X页]` in corpus & manifest
     corpus = build_audit_evidence_corpus(view=view, source_format="docx", tender_criteria={}, ocr_pages=[], proof_image_bytes={}, store=None)
-    assert "[约第109页]" in corpus.section_texts["S02"]
-    assert "[PDF第109页]" not in corpus.section_texts["S02"]
+    sec_map = {s["section_id"]: s["chapter"] for s in corpus.sections}
+    fin_sid = next(sid for sid, ch in sec_map.items() if ch == "财务状况声明")
+    assert "[约第109页]" in corpus.section_texts[fin_sid]
+    assert "[PDF第109页]" not in corpus.section_texts[fin_sid]
     man = corpus.manifest_for("business")
     assert all("pages" not in s for s in man["sections"])
     assert any("est_pages" in s for s in man["sections"])
 
-    # 3: Compaction collapses 86 table notices + 10 sampled + 6 omitted into 3 concise lines!
-    raw_uv = (
-        ["扫描证明图超出单次上限（本次识别 500 张）"]
-        + [f"表{i}（(二)投标人业绩明细表） 因单窗表格预算已满未送入核验，请对照原件核对" for i in range(72, 158)]
-        + [f"章节「节{i}」共 20 段，超长抽样省略 5 段，请人工复核该章节细节" for i in range(1, 11)]
-        + [f"章节「长节{i}」因全文超长未送入单窗核验，请人工复核该章节" for i in range(1, 7)]
-    )
-    compacted = sba._compact_unverified_items(raw_uv)
-    assert len(compacted) == 4
-    assert any("表72～表157 等共 86 张表" in x for x in compacted)
-    assert any("共 10 节" in x for x in compacted)
-    assert any("共 6 节" in x for x in compacted)
+    # Even with vague location AND boilerplate snippet from Chapter 1, O(1) `section_id` nails exact chapter & page!
+    f_list = [{
+        "check_id": "ai_body_semantics",
+        "severity": "info",
+        "title": "财务状况声明页浮图叠放",
+        "location": "声明页",
+        "section_id": fin_sid,
+        "snippet": "投标人:测试科技发展有限公司(盖单位章)",
+    }]
+    enriched = fba.enrich_findings_with_document_locators(f_list, view, section_id_map=sec_map)
+    assert enriched[0]["chapter_label"] == "商务部分 · 二、资格与财务"
+    assert enriched[0]["section_label"] == "财务状况声明"
+    assert enriched[0]["page_no"] == 109
+    assert enriched[0]["page_estimated"] is True
 
-    # 4: Performance detail card classifies to `performance` specialist
-    spec_tbls = sla._classify_specialist_table_indices(view)
-    assert 72 in spec_tbls["performance"]
 
 
