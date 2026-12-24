@@ -57,6 +57,12 @@ from ..deepseek_pricing import DEEPSEEK_PRICING_SOURCE, deepseek_cost_cny
 from .. import provider
 from ..storage import LocalStore
 from .archive_assistant_provider import ArchiveAssistantError, admit, finish, model_cost
+from .audit_harness_tools import (
+    AuditToolRequest,
+    compute_table_op,
+    render_pdf_page_bytes,
+    rotate_and_crop_image,
+)
 from .dashscope_ocr import (
     _default_transport as _dashscope_default_transport,
     _estimate_ocr_cny as _estimate_dashscope_ocr_cny,
@@ -99,27 +105,9 @@ _BLIND_STRIP_RE = re.compile(r"[“\"「『][^”\"」』]{1,40}[”\"」』]|�
 # Strict Pydantic Schemas (Shared by Specialists & Split-Track Arbiters)
 # ---------------------------------------------------------------------------
 
-class AuditEvidenceRequest(BaseModel):
-    """One whitelisted read-only 1-hop evidence lookup emitted by a specialist module."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    action: Literal[
-        "read_bid_section",
-        "read_bid_table",
-        "search_tender",
-        "read_tender_pages",
-        "read_adjacent_images",
-        "inspect_image_vision",
-    ]
-    target: str = Field(default="", max_length=120)
-    query: str = Field(default="", max_length=160)
-    doc_id: str = Field(default="", max_length=80)
-    start_page: int | None = None
-    end_page: int | None = None
-    radius: int = 3
-    neutral_fields: list[str] = Field(default_factory=list, max_length=8)
-    reason: str = Field(default="", max_length=240)
+# Backward-compatible alias: AuditEvidenceRequest supports all 11 Codex harness actions
+# (including legacy 6 actions + search_bid, read_image_ocr, inspect_tender_page_vision, eval_math, table_compute).
+AuditEvidenceRequest = AuditToolRequest
 
 
 class BusinessFindingVerdict(BaseModel):
@@ -271,14 +259,28 @@ def _classify_table_owner(
 def _load_tender_documents(
     tender_criteria: dict[str, Any] | None,
     store: LocalStore | None,
-) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
-    """Load searchable page-indexed tender documents from stored files or fall back to criteria excerpts."""
+) -> tuple[dict[str, list[str]], list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Load searchable page-indexed tender documents from stored files or fall back to criteria excerpts.
+
+    Respects `file_roles` in `tender_criteria`: files classified as `non_tender_internal` or
+    `suspected_unrelated` are excluded from active tender indexing and recorded in `excluded_files`.
+    """
     criteria = tender_criteria if isinstance(tender_criteria, dict) else {}
     tender_docs: dict[str, list[str]] = {}
     doc_metas: list[dict[str, Any]] = []
+    file_refs: dict[str, dict[str, Any]] = {}
+    excluded_files: list[dict[str, Any]] = []
+
+    role_by_name: dict[str, dict[str, str]] = {}
+    for item in (criteria.get("file_roles") or ()):
+        if isinstance(item, dict):
+            fn = str(item.get("filename") or "").strip()
+            rl = str(item.get("role") or "").strip()
+            if fn and rl:
+                role_by_name[fn] = {"role": rl, "reason": str(item.get("reason") or "").strip()}
 
     tfiles = criteria.get("tender_files") if isinstance(criteria.get("tender_files"), list) else []
-    if store is not None and tfiles:
+    if tfiles:
         from .bid_proof_auditor import _extract_docx_natural_order_text, _read_xlsx_bytes_text
 
         for idx, tf in enumerate(tfiles, 1):
@@ -287,27 +289,40 @@ def _load_tender_documents(
             skey = str(tf.get("storage_key") or "").strip()
             fname = str(tf.get("filename") or f"tender_{idx}").strip()
             fmt = str(tf.get("format") or "").lower().strip()
-            role = "main" if tf.get("role") == "main" else "attachment"
-            doc_id = f"tender_{idx}"
-            if not skey:
+            role_info = role_by_name.get(fname)
+            if role_info and role_info["role"] in {"non_tender_internal", "suspected_unrelated"}:
+                excluded_files.append({
+                    "filename": fname[:120],
+                    "role": role_info["role"],
+                    "reason": role_info["reason"][:200],
+                })
                 continue
-            try:
-                path = store.resolve(skey)
-                if not path.is_file():
-                    continue
-                blob = path.read_bytes()
-            except Exception:
+            role = "main" if tf.get("role") == "main" else "attachment"
+            semantic_role = (role_info or {}).get("role") or ("tender_main" if role == "main" else "tender_supplement")
+            doc_id = f"tender_{idx}"
+            blob: bytes | None = None
+            raw_in_mem = tf.get("_raw_bytes")
+            if isinstance(raw_in_mem, (bytes, bytearray)):
+                blob = bytes(raw_in_mem)
+            elif store is not None and skey:
+                try:
+                    path = store.resolve(skey)
+                    if path.is_file():
+                        blob = path.read_bytes()
+                except Exception:
+                    blob = None
+            if not blob:
                 continue
 
+            is_pdf = (fmt == "pdf" or blob[:5] == b"%PDF-")
             pages: list[str] = []
             try:
-                if fmt == "pdf" or blob[:5] == b"%PDF-":
+                if is_pdf:
                     reader = PdfReader(BytesIO(blob))
                     pages = [(_norm(pg.extract_text() or "")).strip() for pg in reader.pages]
                 elif fmt in {"xlsx", "xlsm"}:
                     txt, _n = _read_xlsx_bytes_text(blob)
                     if txt.strip():
-                        # Chunk by ~3000 chars per pseudo-page for uniform page retrieval
                         pages = [txt[i : i + 3000] for i in range(0, len(txt), 3000)]
                 elif fmt == "docx":
                     txt = _extract_docx_natural_order_text(blob)
@@ -323,13 +338,23 @@ def _load_tender_documents(
 
             text_pages = sum(1 for p in pages if len(p) >= 20)
             tender_docs[doc_id] = pages
+            file_refs[doc_id] = {
+                "doc_id": doc_id,
+                "storage_key": skey,
+                "filename": fname[:120],
+                "format": "pdf" if is_pdf else fmt,
+                "pages": len(pages),
+                **({"_raw_bytes": blob} if (is_pdf and not skey) else {}),
+            }
             doc_metas.append({
                 "doc_id": doc_id,
                 "filename": fname[:120],
                 "role": role,
+                "semantic_role": semantic_role,
                 "pages": len(pages),
                 "text_pages": text_pages,
                 "searchable": text_pages > 0,
+                "can_inspect_vision": is_pdf and len(pages) > 0,
             })
 
     # Fallback: if no stored files yielded text (unit tests / quick-unpack precomputed criteria),
@@ -341,6 +366,8 @@ def _load_tender_documents(
             for st in src_texts:
                 if isinstance(st, dict) and str(st.get("text") or "").strip():
                     fname = str(st.get("filename") or "招标文件")
+                    if (role_by_name.get(fname) or {}).get("role") in {"non_tender_internal", "suspected_unrelated"}:
+                        continue
                     txt = _norm(str(st.get("text") or "")).strip()
                     for i in range(0, len(txt), 3000):
                         fallback_chunks.append(f"[{fname}]\n{txt[i : i + 3000]}")
@@ -348,6 +375,8 @@ def _load_tender_documents(
             for row in criteria.get("_per_file_texts") or ():
                 if isinstance(row, (list, tuple)) and len(row) == 3 and isinstance(row[2], str) and row[2].strip():
                     fname = str(row[0] or "招标文件")
+                    if (role_by_name.get(fname) or {}).get("role") in {"non_tender_internal", "suspected_unrelated"}:
+                        continue
                     txt = _norm(row[2]).strip()
                     for i in range(0, len(txt), 3000):
                         fallback_chunks.append(f"[{fname}]\n{txt[i : i + 3000]}")
@@ -372,12 +401,14 @@ def _load_tender_documents(
                 "doc_id": "tender_digest",
                 "filename": "招标摘要与关键条款",
                 "role": "main",
+                "semantic_role": "tender_main",
                 "pages": len(fallback_chunks),
                 "text_pages": len(fallback_chunks),
                 "searchable": True,
+                "can_inspect_vision": False,
             })
 
-    return tender_docs, doc_metas
+    return tender_docs, doc_metas, file_refs, excluded_files
 
 
 def _extract_tender_toc_headings(tender_docs: dict[str, list[str]], limit: int = 35) -> list[dict[str, Any]]:
@@ -414,6 +445,8 @@ class AuditEvidenceCorpus:
     tender_docs: dict[str, list[str]]
     tender_doc_metas: list[dict[str, Any]]
     tender_toc: list[dict[str, Any]]
+    tender_file_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    excluded_tender_files: list[dict[str, Any]] = field(default_factory=list)
     primary_ocr_engine: str = ""
     bidder_company_name: str = ""
     identity_terms: dict[str, list[str]] = field(default_factory=dict)
@@ -443,7 +476,9 @@ class AuditEvidenceCorpus:
         tbl_list = []
         for tid in sorted(self.tables):
             t = self.tables[tid]
-            if mode == "pricing" and t["owner_module"] != "pricing":
+            # Pricing track sees ALL non-personnel/non-performance tables (anonymized headers/chapters)
+            # so weirdly named pricing/cost/BOQ tables are discoverable even if regex missed them!
+            if mode == "pricing" and t["owner_module"] in {"personnel", "performance"}:
                 continue
             tbl_list.append({
                 "table_id": tid,
@@ -537,12 +572,108 @@ class AuditEvidenceCorpus:
             "truncated": len(safe_txt) > max_chars,
         }
 
+    def search_bid(
+        self,
+        query: str,
+        *,
+        mode: Literal["business", "pricing"],
+        scope: Literal["all", "paragraphs", "tables", "ocr"] = "all",
+        max_hits: int = 12,
+    ) -> dict[str, Any]:
+        """Full-text keyword search across bid paragraphs, XML-clean tables, and (business track) OCR."""
+        q = str(query or "").strip()
+        if not q:
+            return {"status": "empty", "query": q, "hits": []}
+        terms = [x.strip() for x in re.split(r"[\s,，、/|]+", q) if len(x.strip()) >= 2]
+        if not terms:
+            terms = [q]
+
+        hits: list[dict[str, Any]] = []
+        if scope in {"all", "paragraphs"}:
+            for sec in self.sections:
+                sid = sec["section_id"]
+                raw = self.section_texts.get(sid) or ""
+                if not raw:
+                    continue
+                score = sum(1 for kw in terms if kw in raw)
+                if score > 0:
+                    pos = min((raw.find(kw) for kw in terms if kw in raw), default=0)
+                    snip = raw[max(0, pos - 100) : pos + 280]
+                    hits.append({
+                        "kind": "section",
+                        "target": sid,
+                        "chapter": self._transform_text(sec["chapter"], mode),
+                        "matched_terms": score,
+                        "snippet": _clean_line(self._transform_text(snip, mode), 300),
+                    })
+
+        if scope in {"all", "tables"}:
+            for tid, tbl in self.tables.items():
+                if mode == "pricing" and tbl["owner_module"] in {"personnel", "performance"}:
+                    continue
+                if mode == "business" and tbl["owner_module"] == "pricing":
+                    hdr_blob = f"{tbl['chapter']} {tbl['header_preview']}"
+                    score = sum(1 for kw in terms if kw in hdr_blob)
+                    if score > 0:
+                        hits.append({
+                            "kind": "table_handoff_roadsign",
+                            "target": f"表{tid}",
+                            "chapter": self._transform_text(tbl["chapter"], mode),
+                            "matched_terms": score,
+                            "snippet": f"表{tid}属于报价/清单表（共 {tbl['non_empty_rows']} 行非空），已移交独立匿名报价专窗核验。",
+                        })
+                    continue
+                # Search table rows
+                for r_no, row in enumerate(tbl["rows"], 1):
+                    row_txt = " | ".join(row)
+                    score = sum(1 for kw in terms if kw in row_txt)
+                    if score > 0:
+                        hits.append({
+                            "kind": "table_row",
+                            "target": f"表{tid}",
+                            "row_no": r_no,
+                            "chapter": self._transform_text(tbl["chapter"], mode),
+                            "matched_terms": score,
+                            "snippet": _clean_line(self._transform_text(row_txt, mode), 280),
+                        })
+                        break  # At most 1 top matching row per table to keep hits diverse
+
+        if scope in {"all", "ocr"} and mode == "business":
+            for im in self.images:
+                ocr_txt = im.get("redacted_text") or im.get("redacted_excerpt") or ""
+                if not ocr_txt:
+                    continue
+                score = sum(1 for kw in terms if kw in ocr_txt)
+                if score > 0:
+                    pos = min((ocr_txt.find(kw) for kw in terms if kw in ocr_txt), default=0)
+                    snip = ocr_txt[max(0, pos - 90) : pos + 240]
+                    hits.append({
+                        "kind": "image_ocr",
+                        "target": im["candidate_id"],
+                        "order": im["order_index"],
+                        "chapter": self._transform_text(im["chapter"], "business"),
+                        "location": self._transform_text(im["location"], "business"),
+                        "matched_terms": score,
+                        "snippet": _clean_line(self._transform_text(snip, "business"), 280),
+                    })
+
+        hits.sort(key=lambda x: (-x["matched_terms"], x["kind"], str(x["target"])))
+        return {
+            "status": "ok",
+            "query": q,
+            "scope": scope,
+            "total_hits": len(hits),
+            "hits": hits[:max_hits],
+        }
+
     def read_bid_table(
         self,
         target: str | int,
         *,
         mode: Literal["business", "pricing"],
-        max_rows: int = 45,
+        row_start: int | None = None,
+        row_end: int | None = None,
+        max_rows: int = 60,
     ) -> dict[str, Any]:
         m = re.search(r"\d+", str(target or ""))
         if not m:
@@ -562,16 +693,26 @@ class AuditEvidenceCorpus:
                 "header": self._transform_text(t["header_preview"], "business"),
                 "note": f"表{tid}属于报价/工程量清单表（共 {t['non_empty_rows']} 行非空），已移交独立匿名报价专窗核验，并非空白；商务窗禁止查看具体报价金额。",
             }
-        # On pricing track, refuse non-pricing commercial/personnel identity tables unless explicitly pricing/summary
+        # On pricing track, refuse non-pricing personnel/performance identity tables
         if mode == "pricing" and t["owner_module"] in {"personnel", "performance"}:
             return {
                 "status": "blocked_by_privacy_fence",
                 "table_id": tid,
                 "note": "该表属于人员/业绩实名表，匿名报价专窗禁止调阅实名身份内容。",
             }
+        all_rows = t["rows"]
+        n_rows = len(all_rows)
+        s = max(1, int(row_start)) if row_start is not None else 1
+        cap_end = min(n_rows, s + max_rows - 1)
+        e = min(cap_end, int(row_end)) if row_end is not None else cap_end
+        if s > n_rows or s > e:
+            rows_slice: list[list[str]] = []
+            e = min(n_rows, max(s - 1, 0))
+        else:
+            rows_slice = all_rows[s - 1 : e]
         rows_out = [
             [self._transform_text(c, mode) for c in row]
-            for row in t["rows"][:max_rows]
+            for row in rows_slice
         ]
         return {
             "status": "ok",
@@ -579,10 +720,117 @@ class AuditEvidenceCorpus:
             "chapter": self._transform_text(t["chapter"], mode),
             "owner": t["owner_module"],
             "total_rows": t["total_rows"],
-            "non_empty_rows": t["non_empty_rows"],
+            "non_empty_rows": n_rows,
+            "row_start": s,
+            "row_end": e,
             "rows_shown": len(rows_out),
+            "has_more": e < n_rows,
             "rows": rows_out,
         }
+
+    def read_image_ocr(self, target: str, *, max_chars: int = 6000) -> dict[str, Any]:
+        """Return full primary OCR text for one bid proof image (business track only)."""
+        im, _raw = self.resolve_image_record(target)
+        if im is None:
+            return {"status": "not_found", "target": str(target), "error": f"未找到附图 {target}"}
+        full_txt = self._transform_text(im.get("redacted_text") or im.get("redacted_excerpt") or "", "business")
+        return {
+            "status": "ok",
+            "image_id": im["candidate_id"],
+            "order": im["order_index"],
+            "chapter": self._transform_text(im["chapter"], "business"),
+            "location": self._transform_text(im["location"], "business"),
+            "doc_kind": im["doc_kind"],
+            "px": im["image_px"],
+            "page_no": im.get("page_no"),
+            "text": full_txt[:max_chars],
+            "truncated": len(full_txt) > max_chars,
+        }
+
+    def table_compute(
+        self,
+        target: str | int,
+        *,
+        mode: Literal["business", "pricing"],
+        col: int | str,
+        op: Literal["sum", "count", "distinct", "duplicates"],
+        row_start: int | None = None,
+        row_end: int | None = None,
+    ) -> dict[str, Any]:
+        """Run exact Decimal column sum/count/distinct/duplicates on XML-clean rows with dual-track privacy."""
+        m = re.search(r"\d+", str(target or ""))
+        if not m:
+            return {"status": "not_found", "target": str(target), "error": "缺少有效表号"}
+        tid = int(m.group(0))
+        t = self.tables.get(tid)
+        if t is None:
+            return {"status": "not_found", "table_id": tid, "error": f"未找到表 {tid}"}
+        if mode == "business" and t["owner_module"] == "pricing":
+            return {
+                "status": "handoff_roadsign",
+                "table_id": tid,
+                "note": f"表{tid}属于报价/清单表，商务窗禁止统计其金额列，已交独立匿名报价专窗核算。",
+            }
+        if mode == "pricing" and t["owner_module"] in {"personnel", "performance"}:
+            return {
+                "status": "blocked_by_privacy_fence",
+                "table_id": tid,
+                "note": "该表属于人员/业绩实名表，匿名报价专窗禁止计算实名表。",
+            }
+        safe_rows = [
+            [self._transform_text(c, mode) for c in row]
+            for row in t["rows"]
+        ]
+        res = compute_table_op(safe_rows, col=col, op=op, row_start=row_start, row_end=row_end)
+        res["table_id"] = tid
+        res["chapter"] = self._transform_text(t["chapter"], mode)
+        return res
+
+    def render_tender_page_bytes(
+        self,
+        doc_id: str,
+        page_no: int,
+        *,
+        store: LocalStore | None = None,
+        scale: float = 2.2,
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Render 1-based `page_no` of a tender PDF file to JPEG bytes for on-demand visual inspection."""
+        did = str(doc_id or "").strip()
+        ref = self.tender_file_refs.get(did)
+        if ref is None:
+            # Allow matching by filename substring or fallback to first PDF ref
+            for candidate_ref in self.tender_file_refs.values():
+                if did and did in str(candidate_ref.get("filename") or ""):
+                    ref = candidate_ref
+                    break
+            if ref is None and not did:
+                ref = next((r for r in self.tender_file_refs.values() if r.get("format") == "pdf"), None)
+        if ref is None:
+            return None, {"error": f"未找到招标 PDF 文件 {doc_id or '(空)'}"}
+        if ref.get("format") != "pdf":
+            return None, {"error": f"文件 {ref.get('filename')} 非 PDF 格式，请用 read_tender_pages 读取文本"}
+
+        pdf_bytes: bytes | None = ref.get("_raw_bytes")
+        if not pdf_bytes and store is not None and ref.get("storage_key"):
+            try:
+                p = store.resolve(str(ref["storage_key"]))
+                if p.is_file():
+                    pdf_bytes = p.read_bytes()
+            except Exception as exc:
+                return None, {"error": f"读取招标原件失败: {type(exc).__name__}"}
+        if not pdf_bytes:
+            return None, {"error": f"招标文件 {ref.get('filename')} 原件字节不可用"}
+
+        try:
+            img_bytes, px = render_pdf_page_bytes(pdf_bytes, int(page_no), scale=scale)
+            return img_bytes, {
+                "doc_id": ref["doc_id"],
+                "filename": ref["filename"],
+                "page_no": int(page_no),
+                "px": px,
+            }
+        except Exception as exc:
+            return None, {"error": str(exc)[:180]}
 
     def search_tender(
         self,
@@ -837,8 +1085,8 @@ def build_audit_evidence_corpus(
         if isinstance(p.get("_image_bytes"), (bytes, bytearray)):
             raw_map[cid] = bytes(p["_image_bytes"])
 
-    # 4. Real tender files index
-    tender_docs, tender_doc_metas = _load_tender_documents(tender_criteria, store)
+    # 4. Real tender files index (respects `file_roles` exclusion & preserves PDF refs for vision)
+    tender_docs, tender_doc_metas, tender_file_refs, excluded_tender_files = _load_tender_documents(tender_criteria, store)
     tender_toc = _extract_tender_toc_headings(tender_docs)
 
     return AuditEvidenceCorpus(
@@ -853,6 +1101,8 @@ def build_audit_evidence_corpus(
         tender_docs=tender_docs,
         tender_doc_metas=tender_doc_metas,
         tender_toc=tender_toc,
+        tender_file_refs=tender_file_refs,
+        excluded_tender_files=excluded_tender_files,
         primary_ocr_engine=primary_ocr_engine,
         bidder_company_name=bidder_company_name,
         identity_terms=dict(identity_terms or {}),
@@ -940,18 +1190,29 @@ def blind_vision_recheck(
     forbidden_tokens: list[str] | None = None,
     store: LocalStore | None = None,
     vision_caller: Callable[[str, bytes, list[str], str], dict[str, Any]] | None = None,
+    rotate: float = 0.0,
+    region: str = "full",
+    crop_box: list[float] | None = None,
 ) -> dict[str, Any]:
     """Perform ONE strictly blind, heterogeneous visual re-check on an original scan image.
 
+    Supports arbitrary-angle clockwise rotation (`rotate`: e.g. `90`, `180`, `20`, `30`, `-15`)
+    and named region (`top`/`center`/`bottom`/`bottom_right`...) or normalized `0..1000` `crop_box`.
     Anti-echo-chamber routing:
     - If primary OCR was DeepSeek -> prefers DashScope `qwen3.5-ocr` (independent 2nd engine).
     - If primary OCR was DashScope or Intranet Paddle -> prefers DeepSeek `deepseek-flash` vision.
     - If only a single vision engine is configured -> attaches an automatic zoomed central crop
-      alongside the full image to break full-page small-font misreads.
-    Zero automatic retries; every call records exact engine, latency, and RMB cost.
+      alongside the full image (when viewing full frame) to break small-font misreads.
+    Zero automatic retries; every call records exact engine, applied transform, latency, and RMB cost.
     """
     safe_fields = sanitize_blind_fields(neutral_fields, forbidden_tokens=forbidden_tokens)
-    img_sha = sha256(img_bytes).hexdigest()
+    eff_bytes, transform_info = rotate_and_crop_image(
+        img_bytes,
+        rotate=rotate,
+        region=region,
+        crop_box=crop_box,
+    )
+    img_sha = sha256(eff_bytes).hexdigest()
 
     # Select heterogeneous engine
     prim = (primary_ocr_engine or "").strip().lower()
@@ -984,10 +1245,11 @@ def blind_vision_recheck(
 
     if vision_caller is not None:
         eff_engine = engine if engine != "offline" else "injected_vision"
-        out = dict(vision_caller(img_sha, img_bytes, safe_fields, eff_engine))
+        out = dict(vision_caller(img_sha, eff_bytes, safe_fields, eff_engine))
         out.setdefault("engine", eff_engine)
         out.setdefault("requested_fields", safe_fields)
         out.setdefault("image_sha256", img_sha)
+        out.setdefault("image_transform", transform_info)
         return out
 
     if engine == "offline":
@@ -996,6 +1258,7 @@ def blind_vision_recheck(
             "engine": "offline",
             "requested_fields": safe_fields,
             "image_sha256": img_sha,
+            "image_transform": transform_info,
             "cost_cny": 0.0,
             "error": "未配置可用的独立视觉复核模型",
         }
@@ -1008,18 +1271,21 @@ def blind_vision_recheck(
         f"需逐字转录的要素：{fields_str}\n"
         "若某要素在正文中并无印刷体文字，仅见于被正文压盖或弯曲变形的圆形/椭圆印章中且无法完整辨认，"
         "请在对应字段填“未见印刷体（仅见压字/弯曲印章）”并在 unclear_parts 说明，严禁猜测补全印章内模糊字！\n"
-        "请同时客观评估图片实际可读清晰度：字迹清楚可读标 clear，局部模糊标 partial，严重模糊无法辨认标 blurry。\n"
+        "请同时客观评估图片方向与清晰度：若整页明显倒置或倾斜（含 90°/180°/270° 或 15°~45° 倾斜），请在 orientation_hint 说明建议顺时针旋转角度；"
+        "字迹清楚可读标 clear，局部模糊标 partial，严重模糊无法辨认标 blurry。\n"
         '严格仅输出一个 JSON 对象：{"document_type":"图片证照/单据/截图类型",'
         '"extracted_fields":{"要素名":"逐字原样转录"},"seal_text":"印章内清晰可见文字（无则填无）",'
-        '"legibility":"clear|partial|blurry","unclear_parts":"模糊处说明或空字符串","confidence":"high|medium|low"}'
+        '"legibility":"clear|partial|blurry","orientation_hint":"upright 或建议顺时针旋转角度如 rotate_cw:90 / rotate_cw:-25",'
+        '"unclear_parts":"模糊处说明或空字符串","confidence":"high|medium|low"}'
     )
 
     is_dashscope = engine.startswith("dashscope")
     img_url_extra = {} if is_dashscope else {"detail": "high"}
-    with Image.open(BytesIO(img_bytes)) as im:
+    already_cropped = transform_info.get("applied_region") not in {None, "full"}
+    with Image.open(BytesIO(eff_bytes)) as im:
         w, h = im.size
-        is_wide_screenshot = w >= 1000 and (w / float(max(1, h))) >= 1.45
-        need_zoom = use_zoom_crop or is_wide_screenshot
+        is_wide_screenshot = (not already_cropped) and w >= 1000 and (w / float(max(1, h))) >= 1.45
+        need_zoom = (not already_cropped) and (use_zoom_crop or is_wide_screenshot)
         if need_zoom and is_dashscope:
             # Single-image vertical composite keeps 100% compatibility with single-image OCR APIs
             composite = _compose_with_zoomed_center(im)
@@ -1131,6 +1397,7 @@ def blind_vision_recheck(
             "model": model,
             "requested_fields": safe_fields,
             "image_sha256": img_sha,
+            "image_transform": transform_info,
             "duration_ms": int((perf_counter() - t0) * 1000),
             "cost_cny": round(cost_cny, 6),
             "result": parsed_dict,
