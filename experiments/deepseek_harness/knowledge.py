@@ -98,7 +98,7 @@ def tool_specs() -> list[dict]:
           "rotate_cw": _ROTATE_CW, "region": _REGION, "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
         ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
-        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部有效营业执照/资质/体系认证/财务审计清单（core_credentials）、已过期证照提醒（expired_credentials）、业绩和人员统计，以及简短的公司写标习惯能力表（writing_playbook_index，含可用排版积木与习惯简述，供按需选用）。",
+        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部有效营业执照/资质/体系认证/财务审计清单（core_credentials）、已过期证照提醒（expired_certificates）、业绩和人员统计，以及简短的公司写标习惯能力表（writing_playbook_index，含可用排版积木与习惯简述，供按需选用）。",
          {}, ()),
         ("bid_writing_playbook", "【按需拉取】读取公司已启用的写标习惯卡详细做法、退让条件（招标要求冲突时无条件让位于招标原式）及 draft_write 排版积木示例（如 evidence_card 跨页重复表头卡、image_grid 多列并排粘贴框）。请先看 bid_company_archive_summary 返回的 writing_playbook_index 简表，审清本次招标响应格式后，一次批量传入不冲突的 habit_ids 拉取细则。",
          {"habit_ids": {"type": "array", "maxItems": 20, "items": _STRING,
@@ -426,6 +426,35 @@ def _pdf_grid(page, table):
             "merges": sorted(merges), "bbox": [round(edge, 3) for edge in table.bbox]}
 
 
+_PURE_SPACED_LABEL_RE = re.compile(r"^\s*[\u4e00-\u9fff](?:[ \u3000]+[\u4e00-\u9fff]){1,5}\s*$")
+_TEMPLATE_FILL_GAP_RE = re.compile(r"(?:_{2,}|＿{2,}|\*{3,}|×{2,}|X{3,})")
+_LEADING_BLANK_UNIT_RE = re.compile(r"^[ \u3000]{3,}[\u4e00-\u9fff%元万元天日年月级项份]{1,4}\s*$")
+_INLINE_WIDE_GAP_RE = re.compile(r"[ \u3000]{3,}")
+_TEMPLATE_PAREN_SLOT_RE = re.compile(
+    r"[（(]\s*(?:项目名称|标段名称|标包名称|采购人名称|招标人名称|响应人名称|投标人名称|供应商名称|大写|小写|填写[^）)]{0,12})\s*[）)]"
+)
+_PROMPT_BOX_COLON_NL_RE = re.compile(r"[：:]\s*\n\s*$")
+
+
+def _is_template_fillable_cell(value: str, *, row_cols: int, col_span: int) -> bool:
+    """Detect universal Chinese Word tender template fill-in-the-blank cells (never pure fixed labels)."""
+    if not value or not value.strip():
+        return False
+    if _PURE_SPACED_LABEL_RE.fullmatch(value):
+        return False
+    if _TEMPLATE_FILL_GAP_RE.search(value):
+        return True
+    if _LEADING_BLANK_UNIT_RE.match(value):
+        return True
+    if _TEMPLATE_PAREN_SLOT_RE.search(value) and len(value.strip()) >= 8:
+        return True
+    if _INLINE_WIDE_GAP_RE.search(value) and len(value.strip()) >= 6:
+        return True
+    if _PROMPT_BOX_COLON_NL_RE.search(value) and (col_span >= row_cols or value.count("\n") >= 2):
+        return True
+    return False
+
+
 def _fillable_slots(grid, offset, count):
     rows = grid["rows"]
     anchors = grid.get("_cell_anchors")
@@ -440,11 +469,18 @@ def _fillable_slots(grid, offset, count):
 
     slots = []
     for r in range(offset, offset + count):
+        row_cols = len(rows[r])
         for c, value in enumerate(rows[r]):
             r0, c0, r1, c1 = merged.get((r, c), (r, c, r, c))
-            if (r, c) == (r0, c0) and not value.strip() and (anchors is None or (r, c) in anchors):
+            if (r, c) != (r0, c0) or (anchors is not None and (r, c) not in anchors):
+                continue
+            if not value.strip():
                 slots.append({"cell": [r, c], "range": [r, c, r1, c1],
                               "left_label": label(r, c - 1), "above_label": label(r - 1, c)})
+            elif _is_template_fillable_cell(value, row_cols=row_cols, col_span=(c1 - c0 + 1)):
+                slots.append({"cell": [r, c], "range": [r, c, r1, c1],
+                              "left_label": label(r, c - 1), "above_label": label(r - 1, c),
+                              "template_slot": True})
     return slots
 
 
@@ -564,7 +600,9 @@ class Knowledge:
             self.ocr = _json_bytes(manifest["ocr"]) if manifest.get("ocr") else []
             self.tender_unpack = _json_bytes(manifest["tender_unpack"]) if manifest.get("tender_unpack") else None
             self.writing_habits = _json_bytes(manifest["writing_habits"]) if manifest.get("writing_habits") else []
-            self.expired_credentials = _json_bytes(manifest["expired_credentials"]) if manifest.get("expired_credentials") else []
+            exp_binding = manifest.get("expired_certificates") or manifest.get("expired_credentials")
+            raw_exp = _json_bytes(exp_binding) if exp_binding else []
+            self.expired_certificates = [item for item in raw_exp if isinstance(item, dict)] if isinstance(raw_exp, list) else []
             verified_cards = {}
             if manifest.get("verified_cards"):
                 vc_raw = _json_bytes(manifest["verified_cards"])
@@ -1571,11 +1609,15 @@ class Knowledge:
         from company_bid.platform.writing_habits import LAYOUT_BLOCK_CAPABILITIES, PRECEDENCE_RULE_ZH
 
         out = dict(self.package_index.summary())
-        if self.expired_credentials:
-            out["expired_credentials"] = list(self.expired_credentials)
-            out["expired_credentials_notice"] = (
-                "以下公司证照库内已有原件但已过有效期，系统已自动拦截不可挂载。"
-                "若本标需要，请在《待办与风险清单》P0 明确注明「库内原件已于对应日期过期，须更换最新有效扫描件」，切勿误报为「库内未收录」。"
+        if self.expired_certificates:
+            out["expired_certificates"] = list(self.expired_certificates)
+            out["expired_certificates_notice"] = (
+                "以下公司证照库内已有原件但已过有效期，系统已自动拦截不可挂载："
+                + "；".join(
+                    f"{c.get('title')}（有效期至 {c.get('valid_through')}，已过期 {c.get('days_expired')} 天）"
+                    for c in self.expired_certificates
+                )
+                + "。若本标需要，请在正文与《待办与风险清单》P0 明确注明「库内原件已于对应日期过期，须更换最新有效扫描件」，切勿误报为「库内未收录」。"
             )
         out["writing_playbook_index"] = {
             "precedence_rule": PRECEDENCE_RULE_ZH,

@@ -2342,7 +2342,7 @@ class Library:
             return FrozenLibrary(
                 {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
                  **({"platform_writing_habits": frozen_writing_habits} if frozen_writing_habits else {}),
-                 **({"platform_expired_credentials": expired_creds} if expired_creds else {}),
+                 **({"platform_expired_certificates": expired_creds} if expired_creds else {}),
                  "platform_library_snapshot": {
                      "snapshot_mode": "light",
                      "profile_revision": head["revision"],
@@ -2539,7 +2539,7 @@ class Library:
              **({"platform_archive_embeddings": vector_binding} if vector_binding else {}),
              **({"platform_archive_pdf_ocr": lazy_pdf_ocr_rows} if lazy_pdf_ocr_rows else {}),
              **({"platform_writing_habits": frozen_writing_habits} if frozen_writing_habits else {}),
-             **({"platform_expired_credentials": expired_creds} if expired_creds else {}),
+             **({"platform_expired_certificates": expired_creds} if expired_creds else {}),
              "platform_library_snapshot": {
                  "snapshot_mode": "full",
                  "profile_revision": head["revision"],

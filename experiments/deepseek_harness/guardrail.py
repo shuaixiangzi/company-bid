@@ -121,7 +121,9 @@ def findings_signature(findings: list[dict]) -> str:
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|(?P<label>[^\[\]\r\n]+)\]\]")
-TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:](?=[^【】]*[^\s【】])[^【】]{1,400}】")
+TODO_MARKER_RE = re.compile(
+    r"【待办-(?P<priority>P[0-3])(?:[：:](?=[^【】]*[^\s【】])[^【】]{1,400}|-(?P<anchor>#\d{1,3}))】"
+)
 TODO_CLEAR_NOTICE = "定稿前请在《投标文件》中 Ctrl+F 搜索 【待办-P 并逐项处理清理至 0 处（正文已自动红字黄底高亮）"
 _TODO_SEARCH_LITERAL = re.compile(
     r"(?:Ctrl\s*\+\s*F\s*|搜索\s*|检索\s*|查找\s*)[“\"「']?\s*【待办-P[”\"」']?(?=\s|并|标签|标记|应|清零|逐项|[，。；,.;]|$)",
@@ -135,20 +137,36 @@ _MANUAL_TAG = re.compile(
 
 def _check_todo_markers(docs, findings):
     counts = dict.fromkeys(("P0", "P1", "P2", "P3"), 0)
-    for doc, key, loc, raw, _ in _iter_doc_texts(docs):
+    chapter_anchors: dict[str, set[str]] = {}
+    chapter_non_cell_text: dict[str, list[str]] = {}
+    for doc, key, loc, raw, ctx in _iter_doc_texts(docs):
         if doc not in {"bid", "issues"}:
             continue
-        raw = _TODO_SEARCH_LITERAL.sub("", raw)
-        for tag in _MANUAL_TAG.finditer(raw):
+        raw_clean = _TODO_SEARCH_LITERAL.sub("", raw)
+        if doc == "bid" and ctx.get("type") not in {"table_cell", "source_fill"}:
+            chapter_non_cell_text.setdefault(key, []).append(raw_clean)
+        for tag in _MANUAL_TAG.finditer(raw_clean):
             if valid := TODO_MARKER_RE.fullmatch(tag[0]):
                 if doc == "bid":
                     counts[valid["priority"]] += 1
+                    if valid.group("anchor"):
+                        chapter_anchors.setdefault(key, set()).add(valid.group("anchor"))
             else:
                 findings.append({"doc": doc, "key": key, "location": loc, "rule": "nonstandard_todo_marker",
                                  "matched": tag[0], "issue": f"人工处理标签 {tag[0]} 缺少规范优先级或事项。",
-                                 "action": "改用【待办-P0：事项】至【待办-P3：事项】，保留具体动作。"})
+                                 "action": "改用【待办-P0：事项】至【待办-P3：事项】（表格窄格可用【待办-P1-#1】并在表下注明 #1 说明）。"})
     issues = docs.get("issues", [])
     notice = " ".join(text for _, _, _, text, _ in _iter_doc_texts({"issues": issues}))
+    for key, anchors_used in chapter_anchors.items():
+        haystack = "\n".join(chapter_non_cell_text.get(key, [])) + "\n" + notice
+        for anc in sorted(anchors_used):
+            if anc not in haystack:
+                findings.append({
+                    "doc": "bid", "key": key, "location": "table_footer", "rule": "nonstandard_todo_marker",
+                    "matched": anc,
+                    "issue": f"表格中使用了短待办锚号 {anc}，但表下说明和待办清单均未找到 {anc} 对应的具体事项说明。",
+                    "action": f"在表格紧下方补充包含 {anc} 的【待办-P…：{anc} 具体核填要求】说明段，并同步写入《待办与风险清单》。",
+                })
     wording = re.sub(r"\s+", "", _norm(notice)).casefold()
     if not all(term in wording for term in ("【待办-p", "ctrl+f", "清理至0处")):
         findings.append({"doc": "issues", "key": issues[0][0] if issues else "issues", "location": "document",

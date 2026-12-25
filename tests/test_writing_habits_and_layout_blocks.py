@@ -77,7 +77,7 @@ def _build_fixture_manifest(tmp_path: Path) -> tuple[Path, knowledge.Knowledge]:
     habits_file = tmp_path / "writing-habits.json"
     habits_payload = [_frozen_habit_item(h) for h in DEFAULT_WRITING_HABITS]
     habits_file.write_text(json.dumps(habits_payload, ensure_ascii=False), encoding="utf-8")
-    expired_file = tmp_path / "expired-credentials.json"
+    expired_file = tmp_path / "expired-certificates.json"
     expired_payload = [
         {"category": "qualification_certificate", "title": "安全生产许可证", "valid_through": "2026-10-16", "days_expired": 70}
     ]
@@ -109,7 +109,7 @@ def _build_fixture_manifest(tmp_path: Path) -> tuple[Path, knowledge.Knowledge]:
         "facts": {"path": str(facts_file), "sha256": sha256(facts_file.read_bytes()).hexdigest()},
         "ocr": {"path": str(ocr_file), "sha256": sha256(ocr_file.read_bytes()).hexdigest()},
         "writing_habits": {"path": str(habits_file), "sha256": sha256(habits_file.read_bytes()).hexdigest()},
-        "expired_credentials": {"path": str(expired_file), "sha256": sha256(expired_file.read_bytes()).hexdigest()},
+        "expired_certificates": {"path": str(expired_file), "sha256": sha256(expired_file.read_bytes()).hexdigest()},
     }
     manifest_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     loaded = knowledge.Knowledge(str(manifest_file))
@@ -155,9 +155,10 @@ def test_capability_index_expired_credentials_and_selective_playbook_pull(tmp_pa
     _, loaded = _build_fixture_manifest(tmp_path)
 
     summary = loaded._archive_summary()
-    assert summary["expired_credentials"][0]["title"] == "安全生产许可证"
-    assert summary["expired_credentials"][0]["valid_through"] == "2026-10-16"
-    assert "过期" in summary["expired_credentials_notice"]
+    assert summary["expired_certificates"][0]["title"] == "安全生产许可证"
+    assert summary["expired_certificates"][0]["valid_through"] == "2026-10-16"
+    assert "过期" in summary["expired_certificates_notice"]
+    assert "安全生产许可证" in summary["expired_certificates_notice"]
 
     idx = summary["writing_playbook_index"]
     assert idx["precedence_rule"] == PRECEDENCE_RULE_ZH
@@ -273,6 +274,9 @@ def test_builtin_human_copy_has_zero_programmer_jargon():
             text = str(item.get(field) or "")
             for bad in forbidden:
                 assert bad not in text, f"{item['habit_id']}.{field} leaked jargon {bad!r}: {text}"
+        extra_notes = str((item.get("visual_config") or {}).get("extra_notes") or "")
+        for bad in forbidden:
+            assert bad not in extra_notes, f"{item['habit_id']}.visual_config.extra_notes leaked jargon {bad!r}"
 
 
 def test_compile_visual_config_generates_accurate_ai_specs():
@@ -600,3 +604,123 @@ def test_draft_write_schema_has_no_header_rows_type_collision_and_single_page_br
     assert card_p.paragraph_format.page_break_before is True
     next_h = next(p for p in doc.paragraphs if "技术负责人" in p.text)
     assert next_h.paragraph_format.page_break_before is True
+
+
+def test_expired_certificates_survives_observability_redaction():
+    from company_bid.observability import redact_payload
+
+    sample = {
+        "platform_expired_certificates": [
+            {"category": "qualification_certificate", "title": "安全生产许可证", "valid_through": "2026-10-16", "days_expired": 70}
+        ],
+        "expired_certificates": [
+            {"category": "qualification_certificate", "title": "高新技术企业证书", "valid_through": "2026-11-09", "days_expired": 46}
+        ],
+    }
+    redacted = redact_payload(sample)
+    assert isinstance(redacted["platform_expired_certificates"], list)
+    assert redacted["platform_expired_certificates"][0]["title"] == "安全生产许可证"
+    assert isinstance(redacted["expired_certificates"], list)
+    assert redacted["expired_certificates"][0]["title"] == "高新技术企业证书"
+
+
+def test_compact_table_todo_anchor_highlighting_and_guardrail():
+    # 1. Compact table-cell anchor 【待办-P1-#1】 highlights red+yellow and passes guardrail when #1 is explained below
+    docs_ok = {
+        "bid": [
+            ("org", [
+                {"type": "heading", "level": 1, "text": "项目管理机构"},
+                {"type": "table", "header_rows": 1, "rows": [["岗位", "姓名", "备注"], ["项目经理", "王力志", "【待办-P1-#1】"]]},
+                {"type": "p", "text": "【待办-P1：#1 请经办核实项目经理人选及近三个月社保。】"},
+            ])
+        ],
+        "issues": [("intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    findings: list[dict] = []
+    counts = guardrail._check_todo_markers(docs_ok, findings)
+    assert not findings
+    assert counts["P1"] == 2
+
+    # Word renderer applies yellow highlight + red bold to 【待办-P1-#1】
+    doc = Document()
+    draft._block(doc, docs_ok["bid"][0][1][1], draft.DocumentStyle())
+    cell_runs = doc.tables[0].cell(1, 2).paragraphs[0].runs
+    assert any("【待办-P1-#1】" in r.text and r.font.highlight_color is not None and r.bold for r in cell_runs)
+
+    # 2. Orphan unexplained anchor #9 is caught cleanly by guardrail
+    docs_orphan = {
+        "bid": [
+            ("org", [
+                {"type": "table", "header_rows": 1, "rows": [["岗位", "备注"], ["项目经理", "【待办-P1-#9】"]]},
+            ])
+        ],
+        "issues": [("intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    findings_orphan: list[dict] = []
+    guardrail._check_todo_markers(docs_orphan, findings_orphan)
+    assert any(f["rule"] == "nonstandard_todo_marker" and "#9" in f["issue"] for f in findings_orphan)
+
+
+def test_docx_template_fillable_slots_support_chinese_prompt_and_blank_gap_cells(tmp_path: Path):
+    # Build a realistic Chinese tender DOCX containing 3 common template-cell tables:
+    # (a) 2x1 summary prompt box with *** & trailing newlines
+    # (b) quote table with blank gaps + （项目名称）
+    # (c) resume table with spaced fixed labels ("姓  名", "备    注") and inline blank slots ("      级", "年毕业于   学校   专业")
+    src = Document()
+    t1 = src.add_table(rows=2, cols=1)
+    t1.cell(0, 0).text = "类似项目：\n1、***项目，合同额***万元；\n2、***项目，合同额***万元；\n"
+    t1.cell(1, 0).text = "近年受上级奖励和处罚情况：\n\n\n"
+    t2 = src.add_table(rows=3, cols=2)
+    t2.cell(0, 0).text = "项目名称"
+    t2.cell(0, 1).text = "XX管道防腐修复工程（项目名称）"
+    t2.cell(1, 0).text = "报价"
+    t2.cell(1, 1).text = "小写              元（税率   %）；不含税：          元"
+    t2.cell(2, 0).text = "备    注"
+    t2.cell(2, 1).text = ""
+    t3 = src.add_table(rows=2, cols=4)
+    t3.cell(0, 0).text = "姓  名"
+    t3.cell(0, 1).text = ""
+    t3.cell(0, 2).text = "建造师等级"
+    t3.cell(0, 3).text = "      级"
+    t3.cell(1, 0).text = "毕业学校"
+    t3.cell(1, 1).merge(t3.cell(1, 3)).text = "年毕业于                  学校            专业"
+
+    docx_path = tmp_path / "tender_forms.docx"
+    src.save(docx_path)
+
+    # Check _fillable_slots via _docx_table
+    g1 = knowledge._docx_table(src.tables[0])
+    s1 = knowledge.Knowledge._docx_slots(g1, 0, len(g1["rows"]))
+    assert {(s["row"], s["column"]) for s in s1} == {(0, 0), (1, 0)}
+    assert all(s.get("template_slot") is True for s in s1)
+
+    g2 = knowledge._docx_table(src.tables[1])
+    s2 = knowledge.Knowledge._docx_slots(g2, 0, len(g2["rows"]))
+    assert {(s["row"], s["column"]) for s in s2} == {(0, 1), (1, 1), (2, 1)}
+    # Fixed labels ("项目名称", "报价", "备    注") MUST NOT be fillable!
+    assert not {(0, 0), (1, 0), (2, 0)} & {(s["row"], s["column"]) for s in s2}
+
+    g3 = knowledge._docx_table(src.tables[2])
+    s3 = knowledge.Knowledge._docx_slots(g3, 0, len(g3["rows"]))
+    assert {(s["row"], s["column"]) for s in s3} == {(0, 1), (0, 3), (1, 1)}
+    assert not {(0, 0), (0, 2), (1, 0)} & {(s["row"], s["column"]) for s in s3}
+
+    # Verify draft._prepared_docx_table safely fills multi-line text into template_slot cells!
+    original = Document(docx_path)
+    native1 = {"body_index": 0, "fillable_slots": s1}
+    blk1 = {
+        "type": "source_table",
+        "source_id": "tender-1",
+        "block": 1,
+        "fills": [
+            [0, 0, "类似项目：\n1、海南管网项目，合同额38.99万元；\n2、云南输油二部阴保整改项目，合同额116.21万元。"],
+            [1, 0, "近年受上级奖励和处罚情况：\n【待办-P2-#1】"],
+        ],
+    }
+    rendered_tbl = draft._prepared_docx_table(blk1, original, native1)
+    out_doc = Document()
+    out_doc.element.body.sectPr.addprevious(rendered_tbl)
+    assert "海南管网项目" in out_doc.tables[0].cell(0, 0).text
+    assert "云南输油二部阴保整改项目" in out_doc.tables[0].cell(0, 0).text
+    assert "***" not in out_doc.tables[0].cell(0, 0).text
+    assert "【待办-P2-#1】" in out_doc.tables[0].cell(1, 0).text

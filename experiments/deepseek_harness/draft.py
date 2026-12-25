@@ -1390,7 +1390,8 @@ def _prepared_docx_table(block, original, native, *, document=None):
     if source_table.tag != qn("w:tbl") or _has_unsupported_rel(source_table, original):
         raise ValueError("该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
     copy = deepcopy(source_table)
-    allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
+    slot_meta = {(slot["row"], slot["column"]): slot for slot in native["fillable_slots"]}
+    allowed = set(slot_meta)
     fills = _docx_fills(block)
     if not fills.keys() <= allowed:
         raise ValueError("DOCX 原表只能填写 fillable_slots，固定文字和合并占位不得改写")
@@ -1400,14 +1401,37 @@ def _prepared_docx_table(block, original, native, *, document=None):
     for (row, column), text in fills.items():
         source_row = table.rows[row]
         cell = source_row.cells[column - source_row.grid_cols_before]
-        fill_cells[cell._tc] = (cell, text)
+        fill_cells[cell._tc] = (cell, text, bool(slot_meta[(row, column)].get("template_slot")))
     _flatten_form_fields(copy, filled_cells=fill_cells)
     _keep_form_tables_separate(copy)
-    for cell, text in fill_cells.values():
-        if (any(value.strip() for value in _rendered_paragraphs(cell._tc))
-                or any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict")):
+    for cell, text, is_template_slot in fill_cells.values():
+        if any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
             raise ValueError("DOCX 原表填槽含原文或图表，无法安全写入")
-        _add_text(cell.paragraphs[0], text)
+        if is_template_slot:
+            # Preserve first paragraph's formatting/font while clearing template boilerplate blanks
+            paras = cell._tc.findall(qn("w:p"))
+            if paras:
+                first_p = paras[0]
+                for extra_p in paras[1:]:
+                    cell._tc.remove(extra_p)
+                p_pr = first_p.find(qn("w:pPr"))
+                if p_pr is None or p_pr.find(qn("w:rPr")) is None:
+                    tpl_rpr = first_p.find(f".//{qn('w:r')}/{qn('w:rPr')}")
+                    if tpl_rpr is not None:
+                        if p_pr is None:
+                            p_pr = OxmlElement("w:pPr")
+                            first_p.insert(0, p_pr)
+                        p_pr.append(deepcopy(tpl_rpr))
+                for child in list(first_p):
+                    if child.tag != qn("w:pPr"):
+                        first_p.remove(child)
+        elif any(value.strip() for value in _rendered_paragraphs(cell._tc)):
+            raise ValueError("DOCX 原表填槽含原文或图表，无法安全写入")
+        lines = text.split("\n")
+        _add_text(cell.paragraphs[0], lines[0])
+        for extra_line in lines[1:]:
+            p_new = cell.add_paragraph()
+            _add_text(p_new, extra_line)
     if extra_rows:
         target = _docx_append_target(source_table, len(extra_rows[0]))
         if target is None:
