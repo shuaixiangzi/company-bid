@@ -284,7 +284,7 @@ const canRepublishDraft = computed(
     Boolean(
       isOwner.value &&
         isSemiFinished.value &&
-        run.value?.status === 'failed' &&
+        (run.value?.status === 'failed' || run.value?.status === 'cancelled') &&
         run.value?.semi_finished_republish_available,
     ),
 );
@@ -702,7 +702,7 @@ const latestConfirmationRev = ref(0);
 async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' | 'ai_revise' | 'ai_continue' = 'fast') {
   const isAiContinue = !applyConfirmation && revisionMode === 'ai_continue';
   const allowed = applyConfirmation || isAiContinue
-    ? Boolean(isOwner.value && isSemiFinished.value && run.value?.semi_finished_republish_available && ['failed', 'succeeded'].includes(run.value?.status || ''))
+    ? Boolean(isOwner.value && isSemiFinished.value && run.value?.semi_finished_republish_available && ['failed', 'cancelled', 'succeeded'].includes(run.value?.status || ''))
     : canRepublishDraft.value;
   if (!run.value || !allowed || republishing.value) return;
   const rev = run.value.revision;
@@ -1158,6 +1158,39 @@ onBeforeUnmount(() => {
             <span style="font-size: 12px; opacity: 0.9">
               已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
               {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；可继续 AI 补齐剩余章节，或零费用直接保底出稿。
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="run.status === 'cancelled' && canRepublishDraft" class="banner banner-warning">
+        <Icon name="alert" :size="16" />
+        <div>
+          <div style="font-weight: 600">任务已取消，但已保存的章节草稿可继续恢复</div>
+          <div style="margin-top: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <button
+              v-if="run.backend === 'deepseek'"
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="republishing"
+              @click="handleRepublish(false, 'ai_continue')"
+            >
+              <span v-if="republishing" class="spinner" />
+              <span>从断点继续 AI 续写（免重跑 OCR）</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="run.backend === 'deepseek' ? 'btn-secondary' : 'btn-primary'"
+              :disabled="republishing"
+              @click="handleRepublish(false)"
+            >
+              <span v-if="republishing" class="spinner" />
+              <span>基于现有草稿免费重发</span>
+            </button>
+            <span style="font-size: 12px; opacity: 0.9">
+              已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
+              {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；可从断点继续补齐，或零费用直接保底出稿。
             </span>
           </div>
         </div>

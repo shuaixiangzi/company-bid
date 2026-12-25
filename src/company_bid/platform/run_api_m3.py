@@ -287,7 +287,7 @@ def result_view(db, engine, actor_id, row) -> dict:
             result["semi_finished_costs"] = _failure_costs(
                 db, engine.store, actor_id, row, snapshot, progress
             )
-        if row["status"] in {"failed", "succeeded"}:
+        if row["status"] in {"failed", "cancelled", "succeeded"}:
             from .semi_finished_runner import locate_republishable_draft
 
             draft_info = locate_republishable_draft(engine.store.root, snapshot)

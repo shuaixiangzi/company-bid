@@ -947,6 +947,10 @@ def test_checklist_rejects_unhighlighted_markers_but_allows_clearance_literal(se
     assert [(f["doc"], f["matched"]) for f in findings if f["rule"] == "nonstandard_todo_marker"] == [("issues", tag)]
     p["text"] = f"{guardrail.TODO_CLEAR_NOTICE}。【待办-P3：核对采购澄清回复】"
     assert guardrail.verify_semi_finished(None, docs, tmp_path, "示例")["passed"]
+    long_body = "核对招标文件第18页报价表及工程量清单暂估价条款并补充经办签章确认原件" * 6
+    assert 200 < len(long_body) < 400
+    p["text"] = f"{guardrail.TODO_CLEAR_NOTICE}。【待办-P0：{long_body}】"
+    assert guardrail.verify_semi_finished(None, docs, tmp_path, "示例")["passed"]
 
 
 def test_preliminary_evaluation_items_require_dual_links_in_the_last_cell(semi_env):

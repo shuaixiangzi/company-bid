@@ -20,12 +20,42 @@ def _docx_progress_receipt(content):
         if "items" in data:
             return {"source_id": data["source_id"], "start": data["offset"],
                     "end": data["offset"] + len(data["items"]), "total": data["total"]}
+        if "blocks" in data:
+            full_blocks = [
+                entry["block"] for entry in data["blocks"]
+                if isinstance(entry, dict) and entry.get("full") is True and type(entry.get("block")) is int
+            ]
+            return {
+                "source_id": data["source_id"],
+                "start_block": data["start_block"],
+                "read_until_block": data["read_until_block"],
+                "full_blocks": full_blocks,
+                "total": data["block_count"],
+            }
         if data.get("type") == "table":
             start, end, total = data["rows_offset"], data["next_rows_offset"], data["total_rows"]
         else:
             start, end, total = data["text_offset"], data["next_text_offset"], data["text_length"]
         return {"source_id": data["source_id"], "block": data["block"], "start": start,
                 "end": total if end is None else end, "total": total}
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _page_progress_receipt(content):
+    """Keep only resolved physical page integers from a multi-page PDF response."""
+    try:
+        data = json.loads(content[0]["text"])
+        if not isinstance(data, dict) or "pages" not in data:
+            return None
+        pages = [entry["page"] for entry in data["pages"] if isinstance(entry, dict) and type(entry.get("page")) is int]
+        if not pages:
+            return None
+        return {
+            "start_page": data["start_page"],
+            "read_until_page": data["read_until_page"],
+            "pages": pages,
+        }
     except (IndexError, KeyError, TypeError, ValueError):
         return None
 
@@ -113,6 +143,9 @@ def run(manifest, output, mode="semi-finished", write_scope="business_only"):
                     audit["publish_outcome"] = publish_outcome
                 if name == "bid_tender_docx":
                     audit["docx_progress"] = _docx_progress_receipt(result["content"])
+                elif name == "bid_tender_page":
+                    if page_progress := _page_progress_receipt(result["content"]):
+                        audit["page_progress"] = page_progress
                 with (output/"tool-events.private.jsonl").open("a",encoding="utf-8") as log:
                     log.write(json.dumps(audit,ensure_ascii=False)+"\n")
             else:

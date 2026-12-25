@@ -578,7 +578,7 @@ class Engine:
         config = dict(parent.get("execution_config") or {})
         if config.get("pipeline") != "semi_finished_agent":
             raise Conflict("仅半成品写标任务支持基于草稿重发或修订。")
-        if parent.get("status") not in {"failed", "succeeded"}:
+        if parent.get("status") not in {"failed", "cancelled", "succeeded"}:
             raise Conflict("请等待当前任务结束后再基于草稿重发或修订。")
         draft_info = locate_republishable_draft(self.store.root, parent)
         if draft_info is None:

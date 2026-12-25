@@ -27,7 +27,7 @@ class RunBudgetExceeded(RuntimeError):
 
 @dataclass(frozen=True)
 class RunBudget:
-    max_model_calls: int = 150
+    max_model_calls: int = 220
     max_ocr_pages: int = 300
     max_estimated_usd: Decimal = Decimal("2.50")
     max_execution_seconds: int = 3600

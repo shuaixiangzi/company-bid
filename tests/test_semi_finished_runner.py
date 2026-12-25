@@ -684,3 +684,80 @@ def test_locate_republishable_draft_reads_frozen_sqlite_safely(tmp_path):
     }
     found = runner.locate_republishable_draft(tmp_path, snapshot)
     assert found == {"work_id": work_id, "bid_chapters": 2, "issues_chapters": 1, "project_title": "巡检项目响应文件"}
+
+
+def test_official_release_missing_releases_dir_raises_release_missing(tmp_path):
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_RELEASE_MISSING"):
+        runner._official_release(tmp_path, "a" * 64, backend="deepseek")
+
+
+def test_draft_needs_host_publish_and_rescue_flows(tmp_path, monkeypatch):
+    import sqlite3
+
+    output = tmp_path / "draft"
+    output.mkdir()
+    db_path = output / "draft.sqlite"
+    con = sqlite3.connect(str(db_path))
+    con.execute("CREATE TABLE chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,PRIMARY KEY(role,key))")
+    con.execute("INSERT INTO chapters VALUES ('bid','cover',1,'{}',1)")
+    con.commit()
+    con.close()
+
+    # Without tool-events.private.jsonl, returns None (safe for mocked unit tests).
+    assert runner._draft_needs_host_publish(output) is None
+
+    events_path = output / "tool-events.private.jsonl"
+    # Chapters written, never published -> unpublished_draft
+    events_path.write_text(
+        json.dumps({"tool": "draft_write", "ok": True, "arguments": {"doc": "bid", "key": "cover"}}) + "\n",
+        encoding="utf-8",
+    )
+    assert runner._draft_needs_host_publish(output) == "unpublished_draft"
+
+    # Published cleanly -> None
+    events_path.write_text(
+        "\n".join([
+            json.dumps({"tool": "draft_write", "ok": True, "arguments": {"doc": "bid", "key": "cover"}}),
+            json.dumps({"tool": "draft_publish", "ok": True, "arguments": {"project_title": "测试项目标书"}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert runner._draft_needs_host_publish(output) is None
+    assert runner._last_publish_title(output, "fallback") == "测试项目标书"
+
+    # Edited after last passing publish -> stale_after_edit
+    events_path.write_text(
+        "\n".join([
+            json.dumps({"tool": "draft_publish", "ok": True, "arguments": {"project_title": "测试项目标书"}}),
+            json.dumps({"tool": "draft_edit", "ok": True, "arguments": {"doc": "bid", "key": "cover"}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert runner._draft_needs_host_publish(output) == "stale_after_edit"
+
+    captured = {}
+
+    def fake_host_publish(_ctx, _harness, _manifest, _out, title, *_args, **_kw):
+        captured["title"] = title
+        return {"version": "v-rescued-1", "guardrail_mode": "strict"}
+
+    monkeypatch.setattr(runner, "_try_host_publish", fake_host_publish)
+    ctx = SimpleNamespace(run_id="r" * 32)
+    store = SimpleNamespace(root=tmp_path)
+    ver, mode = runner._rescue_unpublished_draft(
+        ctx, tmp_path, str(tmp_path / "m.json"), output, "fallback", {}, tmp_path, store, "w" * 24,
+        lambda: None, time.monotonic() + 30, allow_degraded=True,
+    )
+    assert (ver, mode) == ("v-rescued-1", "strict")
+    assert captured["title"] == "测试项目标书"
+
+    # Hard block during rescue raises SEMI_FINISHED_REPUBLISH_HARD_BLOCKED
+    monkeypatch.setattr(runner, "_try_host_publish", lambda *_a, **_k: None)
+    (output / "host-publish-result.private.json").write_text(
+        json.dumps({"status": "hard_blocked"}), encoding="utf-8",
+    )
+    with pytest.raises(ProviderFailure, match="SEMI_FINISHED_REPUBLISH_HARD_BLOCKED"):
+        runner._rescue_unpublished_draft(
+            ctx, tmp_path, str(tmp_path / "m.json"), output, "fallback", {}, tmp_path, store, "w" * 24,
+            lambda: None, time.monotonic() + 30, allow_degraded=True,
+        )

@@ -500,6 +500,8 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str, refre
                       host_published_version: str | None = None, allow_degraded: bool = False,
                       wps_available: bool = True, wps_degraded_reason: str | None = None):
     releases = output / "releases"
+    if not releases.is_dir():
+        raise ProviderFailure("SEMI_FINISHED_RELEASE_MISSING")
     directories = [path for path in releases.iterdir() if path.is_dir() and _RELEASE.fullmatch(path.name)]
     if not directories:
         raise ProviderFailure("SEMI_FINISHED_RELEASE_MISSING")
@@ -717,6 +719,108 @@ def _read_host_publish_failure(output: Path) -> tuple[str, str | None]:
     return "failed", None
 
 
+def _draft_needs_host_publish(output: Path) -> str | None:
+    """Detect if a completed SDK turn left chapters unpublished or edited after the last passing publish."""
+    events_path = output / "tool-events.private.jsonl"
+    db_path = output / "draft.sqlite"
+    if not (events_path.is_file() and db_path.is_file()):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM chapters WHERE role = 'bid'").fetchone()
+            bid_count = int(row[0]) if row else 0
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    if bid_count < 1:
+        return None
+    last_publish_idx = -1
+    last_mutation_idx = -1
+    try:
+        lines = events_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("ok") is not True:
+            continue
+        tool = ev.get("tool")
+        if tool == "draft_publish":
+            last_publish_idx = idx
+        elif tool in {"draft_write", "draft_edit"}:
+            last_mutation_idx = idx
+    if last_publish_idx < 0:
+        return "unpublished_draft"
+    if last_mutation_idx > last_publish_idx:
+        return "stale_after_edit"
+    return None
+
+
+def _last_publish_title(output: Path, fallback: str) -> str:
+    events_path = output / "tool-events.private.jsonl"
+    if events_path.is_file():
+        try:
+            for line in reversed(events_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                if ev.get("tool") == "draft_publish":
+                    title = (ev.get("arguments") or {}).get("project_title")
+                    if isinstance(title, str) and title.strip():
+                        return title.strip()
+        except (OSError, ValueError, TypeError):
+            pass
+    return fallback
+
+
+def _rescue_unpublished_draft(
+    ctx, harness: Path, manifest_path: str | None, output: Path, title: str,
+    env: dict, work: Path, store, work_id: str, guard, deadline: float,
+    *, allow_degraded: bool, write_scope: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Run host-side publish if the model exited cleanly with unpublished chapters or post-publish edits."""
+    reason = _draft_needs_host_publish(output)
+    if reason is None or not manifest_path:
+        return None, None
+    from .semi_finished_progress import write_milestone
+
+    write_milestone(
+        store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
+        detail=("检测到最后一次发稿后草稿仍有修订但未重新发布，正在自动同步发布最新草稿…"
+                if reason == "stale_after_edit"
+                else "检测到草稿章节已保存但尚未执行最终发稿，正在自动完成合规核查与出稿…"),
+        record_event=True,
+    )
+    effective_title = _last_publish_title(output, title)
+    rescued = _try_host_publish(
+        ctx, harness, manifest_path, output, effective_title, env, work, guard, deadline,
+        allow_degraded=allow_degraded, write_scope=write_scope,
+    )
+    if not rescued or not rescued.get("version"):
+        fail_status, fail_reason = _read_host_publish_failure(output)
+        write_milestone(
+            store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+            detail=("自动补发失败：草稿仍存在结构性红线阻断项（如书签断链、无效原表块或未填模板键）。"
+                    if fail_status == "hard_blocked"
+                    else f"自动补发失败：{fail_reason or '渲染或排版校验异常'}。"),
+            publish_failure_reason=fail_reason or fail_status,
+            record_event=True,
+        )
+        if fail_status == "hard_blocked":
+            raise ProviderFailure("SEMI_FINISHED_REPUBLISH_HARD_BLOCKED")
+        raise ProviderFailure(
+            "SEMI_FINISHED_RELEASE_MISSING" if reason == "unpublished_draft" else "SEMI_FINISHED_RELEASE_INVALID"
+        )
+    return rescued["version"], str(rescued.get("guardrail_mode") or "strict")
+
+
 def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, store, guard, deadline: float, started: float) -> dict:
     from .semi_finished_progress import write_milestone
 
@@ -778,7 +882,7 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
             fail_status, fail_reason = _read_host_publish_failure(output)
             if fail_status == "hard_blocked":
                 write_milestone(store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
-                                detail="历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。",
+                                detail="历史草稿仍存在结构性红线阻断项（如书签断链、无效原表块、未知证据编号或未填模板键），无法自动保底出稿。",
                                 publish_failure_reason="hard_blocked")
                 raise ProviderFailure("SEMI_FINISHED_REPUBLISH_HARD_BLOCKED")
             if fail_status == "render_error":
@@ -889,8 +993,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
         write_milestone(
             store.root, ctx.run_id, stage=3, work_id=work_id, phase="sdk_running",
             detail=(
-                f"正在复用历史草稿执行 AI 精准修订（复用已解析招标文件，重点核验变更人员原图与 {affected_cnt} 个受影响章节，"
-                f"预算上限 US$ {budget.max_estimated_usd}）…"
+                f"正在复用历史草稿执行 AI 精准修订（复用已解析招标文件，重点核验变更人员原图与 {affected_cnt} 个受影响章节）…"
             ),
             record_event=True,
         )
@@ -935,6 +1038,16 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
             host_published_version = fallback["version"]
             if fallback.get("guardrail_mode") == "degraded_with_warnings":
                 published_via = "degraded_fallback"
+
+        if host_published_version is None:
+            rescued_ver, rescued_mode = _rescue_unpublished_draft(
+                ctx, harness, manifest["path"], output, title, env, work, store, work_id, guard, deadline,
+                allow_degraded=allow_degraded,
+            )
+            if rescued_ver is not None:
+                host_published_version = rescued_ver
+                if rescued_mode == "degraded_with_warnings":
+                    published_via = "degraded_fallback"
 
         write_milestone(
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
@@ -1079,6 +1192,16 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
             host_published_version = fallback["version"]
             if fallback.get("guardrail_mode") == "degraded_with_warnings":
                 published_via = "degraded_fallback"
+
+        if host_published_version is None:
+            rescued_ver, rescued_mode = _rescue_unpublished_draft(
+                ctx, harness, str(child_manifest), output, title, env, work, store, work_id, guard, deadline,
+                allow_degraded=allow_degraded, write_scope=write_scope,
+            )
+            if rescued_ver is not None:
+                host_published_version = rescued_ver
+                if rescued_mode == "degraded_with_warnings":
+                    published_via = "degraded_fallback"
 
         write_milestone(
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
@@ -1289,6 +1412,14 @@ def run_semi_finished(ctx, data) -> dict:
                 money = exc.summary
                 host_published_version = fallback["version"]
                 published_via = "degraded_fallback" if fallback.get("guardrail_mode") == "degraded_with_warnings" else "strict"
+            if host_published_version is None:
+                rescued_ver, rescued_mode = _rescue_unpublished_draft(
+                    ctx, harness, manifest.get("path"), output, title, env, work, store, work_id, guard, deadline,
+                    allow_degraded=True, write_scope=write_scope,
+                )
+                if rescued_ver is not None:
+                    host_published_version = rescued_ver
+                    published_via = "degraded_fallback" if rescued_mode == "degraded_with_warnings" else "strict"
         else:
             write_milestone(
                 store.root, ctx.run_id, stage=3, work_id=work_id, phase="offline_draft",

@@ -613,3 +613,43 @@ def test_prepare_ai_continuation_workspace_and_scope_aware_sdk_ceilings(tmp_path
     assert runner._sdk_time_limit_seconds("business_plus_tech_l1") == 1800
     assert runner._sdk_cost_ceiling_usd("business_only") == Decimal("1.00")
     assert runner._sdk_cost_ceiling_usd("business_plus_tech_l1") == Decimal("2.00")
+
+
+def test_stage_republish_allows_cancelled_parent_with_saved_draft(tmp_path: Path, monkeypatch):
+    store = LocalStore(tmp_path)
+    parent_run_id = "c" * 32
+    attempt_id = "a1"
+    work_id = digest([parent_run_id, attempt_id])[:24]
+    work = tmp_path / "dsh" / work_id
+    (work / "draft").mkdir(parents=True)
+    (work / "manifest.private.local.json").write_text("{}", encoding="utf-8")
+    _create_sample_draft(work / "draft" / "draft.sqlite")
+
+    initial = {"project": {"name": "已取消项目"}}
+    initial_ref = store.put_json(parent_run_id, "initial-input", initial)
+    exec_cfg = {
+        "pipeline": "semi_finished_agent",
+        "platform_model_backend": "deepseek",
+        "platform_budget": RunBudget().as_dict(),
+        "semi_finished_sdk": {"node": "node", "cli": "cli", "version": "0.2.2-rc.5"},
+    }
+    parent_state = {
+        "schema_version": "m1.local.v1",
+        "run_id": parent_run_id,
+        "status": "cancelled",
+        "initial_input_ref": initial_ref,
+        "initial_input_hash": digest(initial),
+        "execution_config": exec_cfg,
+        "config_hash": digest(exec_cfg),
+        "nodes": [{"key": "SEMI_FINISHED", "attempts": [{"attempt_id": attempt_id}]}],
+    }
+    state_ref = store.put_json(parent_run_id, "executor-state", parent_state)
+    fake_db = SimpleNamespace(state_ref=lambda rid: state_ref if rid == parent_run_id else None)
+    eng = Engine(fake_db, tmp_path, backend="deepseek")
+
+    staged_cont = eng.stage_republish(parent_run_id, allow_degraded=True, revision_mode="ai_continue")
+    assert staged_cont.state["fork_reason"] == "semi_finished_continue"
+    assert "semi_finished_continue" in staged_cont.state["execution_config"]
+
+    staged_fast = eng.stage_republish(parent_run_id, allow_degraded=True, revision_mode="fast")
+    assert staged_fast.state["fork_reason"] == "semi_finished_republish"

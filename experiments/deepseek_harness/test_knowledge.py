@@ -434,3 +434,96 @@ def test_bid_tender_map_returns_structure_and_unpack_blueprint(corpus):
     assert tmap["unpack_blueprint"]["source_unpack_id"] == "unpack-001"
     assert tmap["unpack_blueprint"]["reference_only"] is True
     assert tmap["unpack_blueprint"]["key_facts"]["ceiling_wan"] == 120.5
+
+
+def test_validate_integer_array_accepts_item_indices_and_rejects_invalid(corpus, monkeypatch):
+    monkeypatch.delenv("COMPANY_BID_M2_DSN", raising=False)
+    monkeypatch.delenv("COMPANY_BID_M2_ROOT", raising=False)
+    ok_res, _ = result("bid_company_check_protected_pricing", group_id="G001", item_indices=[1, 3, 5])
+    assert "参数" not in str(ok_res.get("error", ""))
+    assert ok_res.get("found") is False
+
+    for bad in ([0], [True], [1.5], list(range(1, 202))):
+        err, _ = result("bid_company_check_protected_pricing", group_id="G001", item_indices=bad)
+        assert "item_indices" in err.get("error", "")
+
+
+def test_bid_tender_map_populates_writing_preflight(corpus):
+    root, manifest = corpus
+    form = Document()
+    form.add_paragraph("报价一览表")
+    tbl = form.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "项目名称"
+    tbl.cell(0, 1).text = "投标总价"
+    form.add_paragraph("投标人名称（盖章）：________")
+    form.add_paragraph("法定代表人或授权代表（签字）：________")
+    form_path = root / "附件1-报价一览表格式.docx"
+    form.save(form_path)
+    manifest["docx"].append({
+        **_binding(form_path),
+        "source_id": "D-FORM-1",
+        "title": form_path.name,
+        "role": "tender",
+    })
+    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    knowledge._loaded.cache_clear()
+
+    tmap, _ = result("bid_tender_map")
+    preflight = tmap.get("writing_preflight") or {}
+    issued_ids = [item["source_id"] for item in preflight.get("required_issued_forms", [])]
+    assert "D-FORM-1" in issued_ids
+
+
+def test_multi_page_pdf_and_docx_range_reading(corpus):
+    root, manifest = corpus
+    multi_pdf = root / "multi.pdf"
+    c = Canvas(str(multi_pdf), pagesize=(200, 200))
+    for i in range(1, 9):
+        c.drawString(20, 170, f"Chapter {i}: mandatory clause payload {i * 111}")
+        c.showPage()
+    c.save()
+    manifest["pdf"] = {**_binding(multi_pdf), "source_id": "T1", "title": "MultiTender", "role": "tender"}
+
+    multi_docx = root / "multi.docx"
+    d = Document()
+    for i in range(1, 9):
+        d.add_paragraph(f"Paragraph block {i} detailed requirement text.")
+    tbl = d.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "ColA"
+    tbl.cell(0, 1).text = "ColB"
+    tbl.cell(1, 0).text = "ValA"
+    d.save(multi_docx)
+    manifest["docx"] = [{**_binding(multi_docx), "source_id": "D1", "title": "MultiDocx", "role": "tender"}]
+    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    knowledge._loaded.cache_clear()
+
+    batch, _ = result("bid_tender_page", page=1, end_page=8)
+    assert batch["start_page"] == 1
+    assert batch["read_until_page"] == 6
+    assert batch["next_page"] == 7
+    assert [p["page"] for p in batch["pages"]] == [1, 2, 3, 4, 5, 6]
+    assert "Chapter 6" in batch["pages"][-1]["text"]
+
+    tail, _ = result("bid_tender_page", page=7, end_page=8)
+    assert [p["page"] for p in tail["pages"]] == [7, 8]
+    assert tail["next_page"] is None
+
+    capped, _ = result("bid_tender_page", page=1, end_page=6, limit=70)
+    assert capped["read_until_page"] < 6 and capped["next_page"] == capped["read_until_page"] + 1
+
+    bad_view, _ = result("bid_tender_page", page=1, end_page=3, view="image")
+    assert "end_page" in bad_view["error"]
+    bad_order, _ = result("bid_tender_page", page=4, end_page=2)
+    assert "end_page" in bad_order["error"]
+
+    wide_list, _ = result("bid_tender_docx", limit=50)
+    assert len(wide_list["items"]) == 9 and wide_list["next_offset"] is None
+
+    blk_range, _ = result("bid_tender_docx", block=1, end_block=9)
+    assert blk_range["start_block"] == 1 and blk_range["read_until_block"] == 9 and blk_range["next_block"] is None
+    assert len(blk_range["blocks"]) == 9
+    assert blk_range["blocks"][0]["full"] is True and "Paragraph block 1" in blk_range["blocks"][0]["text"]
+    assert blk_range["blocks"][-1]["type"] == "table" and blk_range["blocks"][-1]["full"] is True
+
+    missing_start, _ = result("bid_tender_docx", end_block=4)
+    assert "end_block" in missing_start["error"]

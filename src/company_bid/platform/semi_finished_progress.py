@@ -136,7 +136,7 @@ def _docx_window(row: dict, args: dict, default_source: str | None, default_tota
     offset, limit, rows_offset = args.get("offset", 0), args.get("limit", 12), args.get("rows_offset", 0)
     if (default_source and source == default_source and default_total > 0 and "block" not in args
             and type(offset) is int and 0 <= offset < default_total
-            and type(limit) is int and 1 <= limit <= 25 and type(rows_offset) is int and rows_offset >= 0):
+            and type(limit) is int and 1 <= limit <= 60 and type(rows_offset) is int and rows_offset >= 0):
         return {"source_id": source, "start": offset, "end": min(offset + limit, default_total), "total": default_total}
     return None
 
@@ -410,18 +410,30 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
             receipt = _docx_window(row, args, docx_default_source_id, docx_default_total)
             if receipt is None:
                 continue
-            source, start, end, total = (receipt.get(key) for key in ("source_id", "start", "end", "total"))
-            if (not isinstance(source, str) or not source or any(type(value) is not int for value in (start, end, total))
-                    or not 0 <= start <= end <= total):
+            source = receipt.get("source_id")
+            if not isinstance(source, str) or not source:
                 continue
-            if "block" not in receipt:
-                stats["tender_docx_blocks_previewed"].update((source, block) for block in range(start + 1, end + 1))
-            elif (block := _positive_page(receipt["block"])) is not None:
-                key = (source, block)
-                windows = docx_windows.setdefault(key, set())
-                windows.add((start, end))
-                if _covers_docx_block(windows, total):
-                    stats["tender_docx_blocks_read"].add(key)
+            if "full_blocks" in receipt and isinstance(receipt.get("full_blocks"), list):
+                sb = _positive_page(receipt.get("start_block"))
+                eb = _positive_page(receipt.get("read_until_block"))
+                if sb is not None and eb is not None and sb <= eb:
+                    stats["tender_docx_blocks_previewed"].update((source, blk) for blk in range(sb, eb + 1))
+                for blk in receipt["full_blocks"]:
+                    if _positive_page(blk) is not None:
+                        stats["tender_docx_blocks_read"].add((source, blk))
+            else:
+                start, end, total = (receipt.get(key) for key in ("start", "end", "total"))
+                if (any(type(value) is not int for value in (start, end, total))
+                        or not 0 <= start <= end <= total):
+                    continue
+                if "block" not in receipt:
+                    stats["tender_docx_blocks_previewed"].update((source, block) for block in range(start + 1, end + 1))
+                elif (block := _positive_page(receipt["block"])) is not None:
+                    key = (source, block)
+                    windows = docx_windows.setdefault(key, set())
+                    windows.add((start, end))
+                    if _covers_docx_block(windows, total):
+                        stats["tender_docx_blocks_read"].add(key)
             previewed = len(stats["tender_docx_blocks_previewed"])
             read = len(stats["tender_docx_blocks_read"])
             detail = f"DOCX 已预览结构 {previewed} 块，已全文核读 {read} 块"
@@ -439,9 +451,23 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
             push(ts, 1, detail)
 
         elif tool in {"bid_sources_list", "bid_tender_search", "bid_tender_page"}:
-            if tool == "bid_tender_page" and isinstance(args.get("page"), int) and args["page"] > 0:
-                stats["tender_pages_read"].add(args["page"])
-                stats["last_tender_page"] = args["page"]
+            if tool == "bid_tender_page":
+                page_prog = row.get("page_progress") if ok and isinstance(row.get("page_progress"), dict) else None
+                if page_prog and isinstance(page_prog.get("pages"), list):
+                    valid_pages = [p for p in page_prog["pages"] if type(p) is int and p > 0]
+                    if valid_pages:
+                        stats["tender_pages_read"].update(valid_pages)
+                        stats["last_tender_page"] = valid_pages[-1]
+                elif isinstance(args.get("page"), int) and args["page"] > 0:
+                    p_start = args["page"]
+                    p_end = args.get("end_page")
+                    if ok and type(p_end) is int and p_end >= p_start:
+                        capped_end = min(p_end, p_start + 5)
+                        stats["tender_pages_read"].update(range(p_start, capped_end + 1))
+                        stats["last_tender_page"] = capped_end
+                    else:
+                        stats["tender_pages_read"].add(p_start)
+                        stats["last_tender_page"] = p_start
             elif tool == "bid_tender_search":
                 stats["tender_searches"] += 1
             read_cnt = len(stats["tender_pages_read"])

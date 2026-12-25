@@ -34,6 +34,10 @@ from .quotas import RunBudget, RunBudgetExceeded
 OCR_CAP = Decimal("0.75")
 PAGE_RESERVE = Decimal("0.0015")
 MAX_PAID_PAGES = int(OCR_CAP / PAGE_RESERVE)
+# Frozen adapter descriptor values kept immutable so historical OCR cache &
+# policy serialization hashes remain valid; live admission uses OCR_CAP / MAX_PAID_PAGES in _admit().
+_FROZEN_ADAPTER_MAX_CALLS = 66
+_FROZEN_ADAPTER_MAX_USD = "0.10"
 TEXT_UNREADABLE = "SEMI_FINISHED_TENDER_OCR_TEXT_UNREADABLE"
 RICH_PURPOSE = "rich_layout_recognition"
 TEXT_PURPOSE = "text_recognition"
@@ -60,7 +64,7 @@ def ocr_configuration(*, legacy=False, purpose="rich_layout_recognition", versio
     if type(version) is not int or version not in {1, *_LAYOUT_BY_VERSION} or (legacy and version != 1):
         raise ValueError("Unknown tender OCR policy version.")
     adapter = {"engine": "deepseek_ocr", "purpose": purpose, "max_attempts": 1,
-               "timeout_seconds": 90, "max_run_calls": MAX_PAID_PAGES, "max_run_usd": str(OCR_CAP),
+               "timeout_seconds": 90, "max_run_calls": _FROZEN_ADAPTER_MAX_CALLS, "max_run_usd": _FROZEN_ADAPTER_MAX_USD,
                "reserve_usd_per_page": str(PAGE_RESERVE)}
     adapter["expected_engine_fingerprint"] = official.engine_fingerprint(adapter)
     identity = {

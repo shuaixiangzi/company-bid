@@ -79,11 +79,12 @@ def tool_specs() -> list[dict]:
          {"scope": _enum("all", "tender", "company"), "category": _STRING, **_PAGING}, ()),
         ("bid_tender_search", "搜索 PDF 原生文字/OCR、DOCX 块及 XLSX 单元格。结果标明来源角色、物理页、块或工作表和单元格。可用空格分隔多个词。",
          {"query": _STRING, "scope": _enum("all", "pdf", "docx", "xlsx"), **_PAGING}, ("query",)),
-        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，支持 rotate_cw 任意角度顺时针旋正（如 90/180/270 或 ±15°～30° 倾斜纠偏）及 region/crop 局部高清放大。" + image_note,
-         {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
+        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。view='text' 时可传 end_page 一次连续核读最多 6 页（总字符上限约 10000，超限时返回 next_page 续读），大幅减少翻页次数；tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，支持 rotate_cw 任意角度顺时针旋正（如 90/180/270 或 ±15°～30° 倾斜纠偏）及 region/crop 局部高清放大。" + image_note,
+         {"page": _POS, "end_page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
           "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "rotate_cw": _ROTATE_CW, "region": _REGION, "crop": _CROP}, ("page",)),
-        ("bid_tender_docx", "查看 DOCX 正文原序块及可填表槽。列表中 truncated 为 true 的段落只显示预览，须按 block 核读全文。block 从 1 起，行列坐标从 0 起。默认取 DOCX 主件或首份 DOCX。",
-         {"source_id": _STRING, "block": _POS, "rows_offset": _INT, **_PAGING}, ()),
+        ("bid_tender_docx", "查看 DOCX 正文原序块及可填表槽。列表模式默认返回 25 块（limit 最大 60），truncated 为 true 的段落只显示预览，须按 block 核读全文；传 block 与 end_block 可一次连续核读最多 30 个连续块（总字符上限约 10000，超限时返回 next_block 续读），大幅减少逐块翻阅轮次。block 从 1 起，行列坐标从 0 起。默认取 DOCX 主件或首份 DOCX。",
+         {"source_id": _STRING, "block": _POS, "end_block": _POS, "rows_offset": _INT,
+          "offset": _INT, "limit": {**_POS, "maximum": 60}}, ()),
         ("bid_tender_xlsx", "查看 XLSX 工作表目录或按行列分页读取原生坐标、合并范围、缓存显示值和公式原文。没有缓存时不计算。传 cell 可单读某个长单元格。",
          {"source_id": _STRING, "sheet": _STRING, "rows_offset": _INT, "columns_offset": _INT,
           "columns_limit": {**_POS, "maximum": 40}, "cell": _STRING, **_PAGING}, ()),
@@ -747,8 +748,87 @@ class Knowledge:
                 with closing(page.render(scale=min(3, 2400 / max(page.get_size())))) as bitmap:
                     return _image_block(bitmap.to_pil(), crop, rotate_cw=rotate_cw, region=region)
 
+    def _page_range_view(self, page, end_page, *, source_id=None, limit=None):
+        source_id = self._pdf_source(source_id)
+        pdf = _fetch(self.pdf_rows, source_id, "采购 PDF")
+        total_pages = len(self.pdf_texts[source_id])
+        if not 1 <= page <= total_pages:
+            raise EvidenceError("物理页超出冻结 PDF 范围。")
+        if end_page < page:
+            raise EvidenceError("end_page 不得小于 page。")
+        requested_end = min(end_page, total_pages)
+        batch_end = min(requested_end, page + 5)
+        char_budget = min(limit or 10000, 12000)
+        pages_out = []
+        used_chars = 0
+        next_page = None
+        unread_map = getattr(self, "unread_ocr_pages", {}).get(source_id, {})
+        symbol_map = self.pdf_symbol_counts.get(source_id, {})
+        for pno in range(page, batch_end + 1):
+            unread = unread_map.get(pno)
+            if unread is not None:
+                entry = {
+                    "page": pno,
+                    "text_source": "unread_ocr",
+                    "unread_ocr_page": unread,
+                    "notice": "该扫描页自动识别返回空文本或不可读，请单页调用 view=image 核看原图并在清单列待核。",
+                }
+                pages_out.append(entry)
+                used_chars += 120
+                continue
+            text = self._page(pno, source_id)
+            transcript = self.tender_ocr[source_id].get(pno)
+            grids = self._page_grids(pno, source_id)
+            summaries = [{"table": idx, "row_count": len(g["rows"]), "column_count": len(g["widths"]),
+                          "merges_count": len(g["merges"])} for idx, g in enumerate(grids, 1)]
+            cost = max(len(text), 40)
+            if pages_out and used_chars + cost > char_budget:
+                next_page = pno
+                break
+            entry = {
+                "page": pno,
+                "text_source": _OFFICIAL_OCR if transcript is not None else "native",
+                "native_tables": summaries,
+            }
+            if len(text) > char_budget:
+                entry["text"] = text[:char_budget]
+                entry["truncated"] = True
+                entry["text_length"] = len(text)
+                entry["next_text_offset"] = char_budget
+                used_chars += char_budget
+            else:
+                entry["text"] = text
+                used_chars += cost
+            if transcript is not None:
+                entry["ocr_provenance"] = _public(transcript, "rendered_png_sha256", "response_sha256", "purpose")
+                if ocr_tables := transcript.get("tables"):
+                    entry["ocr_tables"] = ocr_tables
+                if transcript.get("layout_findings"):
+                    entry["layout_findings"] = transcript["layout_findings"]
+                    entry["layout_notice"] = "OCR 表格有行尾空占位格，请查看原页图核对相应行列。"
+            if count := symbol_map.get(pno):
+                entry["pua_symbol_count"] = count
+                entry["symbol_notice"] = "原生文字含未确认的勾选框或公式符号，请单页 view=image 核对原图。"
+            pages_out.append(entry)
+        if next_page is None and batch_end < requested_end:
+            next_page = batch_end + 1
+        return [_text_block({
+            "source_id": source_id,
+            "source_sha256": pdf["sha256"],
+            **_public(pdf, "role"),
+            "start_page": page,
+            "read_until_page": pages_out[-1]["page"],
+            "total_pages": total_pages,
+            "next_page": next_page,
+            "pages": pages_out,
+        })]
+
     def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None,
-                   crop=None, source_id=None, rotate_cw=0.0, region=None):
+                   crop=None, source_id=None, rotate_cw=0.0, region=None, end_page=None):
+        if end_page is not None and end_page != page:
+            if view != "text":
+                raise EvidenceError("连续多页读取（end_page）仅支持 view='text'；查看原图或表网格请单页调用。")
+            return self._page_range_view(page, end_page, source_id=source_id, limit=limit)
         source_id = self._pdf_source(source_id)
         pdf = _fetch(self.pdf_rows, source_id, "采购 PDF")
         text = self._page(page, source_id)
@@ -853,13 +933,16 @@ class Knowledge:
         return {**{key: value for key, value in item.items() if not key.startswith("_")},
                 "source_id": source_id, "fillable_slots": self._docx_slots(item, 0, len(item["rows"]))}
 
-    def _docx_view(self, source_id=None, block=None, offset=0, limit=12, rows_offset=0):
+    def _docx_view(self, source_id=None, block=None, end_block=None, offset=0, limit=None, rows_offset=0):
         source_id = self._docx_source(source_id)
         blocks = _fetch(self.docx_blocks, source_id, "官方随附 DOCX")
         header = _public(self.docx_rows[source_id], "source_id", "sha256", "title", "parent_id", "role")
         header.update(is_main=self.main_tender == {"format": "docx", "source_id": source_id}, block_count=len(blocks))
         structure_keys = ("block", "type", "paragraph_kind", "heading_level", "style")
         if block is None:
+            if end_block is not None:
+                raise EvidenceError("指定 end_block 时须同时提供起始 block。")
+            list_limit = 25 if limit is None else min(limit, 60)
             summaries = []
             for item in blocks:
                 if item["type"] == "paragraph":
@@ -871,10 +954,84 @@ class Knowledge:
                     summary = {"row_count": len(item["rows"]), "column_count": len(item["widths"]),
                                "first_row": [cell[:80] for cell in item["rows"][0]] if item["rows"] else []}
                 summaries.append({**_public(item, *structure_keys), **summary})
-            return {**header, **_window(summaries, offset, limit)}
+            return {**header, **_window(summaries, offset, list_limit)}
+        if end_block is not None and end_block != block:
+            if end_block < block:
+                raise EvidenceError("end_block 不得小于 block。")
+            self._docx_block(source_id, block)
+            requested_end = min(end_block, len(blocks))
+            batch_end = min(requested_end, block + 29)
+            char_budget = 10000
+            items_out = []
+            used_chars = 0
+            next_block = None
+            for bno in range(block, batch_end + 1):
+                item = blocks[bno - 1]
+                if item["type"] == "paragraph":
+                    txt = item["text"]
+                    cost = max(len(txt), 30)
+                    if items_out and used_chars + cost > char_budget:
+                        next_block = bno
+                        break
+                    if len(txt) > char_budget:
+                        items_out.append({
+                            **_public(item, *structure_keys),
+                            "text": txt[:char_budget],
+                            "truncated": True,
+                            "text_length": len(txt),
+                            "next_text_offset": char_budget,
+                            "full": False,
+                        })
+                        used_chars += char_budget
+                    else:
+                        items_out.append({**_public(item, *structure_keys), "text": txt, "full": True})
+                        used_chars += cost
+                else:
+                    all_rows = item["rows"]
+                    preview_rows = []
+                    table_chars = 0
+                    max_preview_rows = min(len(all_rows), 15)
+                    for row in all_rows[:max_preview_rows]:
+                        row_cost = sum(len(cell) for cell in row) + 12
+                        if preview_rows and items_out and used_chars + table_chars + row_cost > char_budget:
+                            break
+                        if preview_rows and table_chars + row_cost > char_budget:
+                            break
+                        preview_rows.append(row)
+                        table_chars += row_cost
+                    if not preview_rows and all_rows:
+                        if items_out and used_chars + 200 > char_budget:
+                            next_block = bno
+                            break
+                        preview_rows.append(all_rows[0])
+                        table_chars += sum(len(cell) for cell in all_rows[0]) + 12
+                    is_full_table = len(preview_rows) == len(all_rows)
+                    entry = {
+                        **_public(item, *structure_keys),
+                        "row_count": len(all_rows),
+                        "column_count": len(item["widths"]),
+                        "merges_count": len(item["merges"]),
+                        "fillable_slots_count": len(self._docx_slots(item, 0, len(all_rows))),
+                        "rows": preview_rows,
+                        "full": is_full_table,
+                    }
+                    if not is_full_table:
+                        entry["truncated_rows"] = True
+                        entry["note"] = "表行已截断；如需完整网格或 fillable_slots 坐标，请单块调用 bid_tender_docx(block=...)"
+                    items_out.append(entry)
+                    used_chars += max(table_chars, 60)
+            if next_block is None and batch_end < requested_end:
+                next_block = batch_end + 1
+            return {
+                **header,
+                "start_block": block,
+                "read_until_block": items_out[-1]["block"],
+                "next_block": next_block,
+                "blocks": items_out,
+            }
         item = self._docx_block(source_id, block)
         if item["type"] == "table":
-            data = self._grid_page(item, rows_offset, limit)
+            data = self._grid_page(item, rows_offset, 12 if limit is None else limit)
             data["fillable_slots"] = self._docx_slots(item, rows_offset, len(data["rows"]))
         else:
             data = _text_window(item["text"], offset, 6000)
@@ -1117,14 +1274,8 @@ class Knowledge:
             "xlsx_maps": xlsx_maps,
             "unread_supplements_count": len(self.unread_supplements),
         }
-        try:
-            if __package__:
-                from . import guardrail as _guardrail
-            else:
-                import guardrail as _guardrail
-            out["writing_preflight"] = _guardrail.writing_preflight_summary(self)
-        except Exception:
-            pass
+        if preflight := self._writing_preflight():
+            out["writing_preflight"] = preflight
         if self.tender_unpack is not None:
             out["unpack_blueprint"] = self.tender_unpack
         return out
@@ -1610,10 +1761,18 @@ def _validate(args, schema):
         elif rule["type"] == "boolean":
             valid = type(value) is bool
         elif rule["type"] == "array":
-            item_type = rule.get("items", {}).get("type")
+            item_rule = rule.get("items") or {}
+            item_type = item_rule.get("type")
+            min_items = rule.get("minItems", 0)
+            max_items = rule.get("maxItems", 20)
             if item_type == "string":
-                valid = (isinstance(value, list) and len(value) <= rule.get("maxItems", 20)
+                valid = (isinstance(value, list) and min_items <= len(value) <= max_items
                          and all(isinstance(v, str) and 1 <= len(v.strip()) <= 80 for v in value))
+            elif item_type == "integer":
+                lo = item_rule.get("minimum", -10_000_000)
+                hi = item_rule.get("maximum", 10_000_000)
+                valid = (isinstance(value, list) and min_items <= len(value) <= max_items
+                         and all(type(v) is int and lo <= v <= hi for v in value))
             else:
                 valid = (isinstance(value, list) and len(value) == 4
                          and all(type(v) in {int, float} and math.isfinite(v) and 0 <= v <= 1 for v in value))

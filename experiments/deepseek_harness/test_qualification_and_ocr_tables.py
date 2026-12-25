@@ -32,7 +32,7 @@ def test_v6_blocks_affirmative_qualification_without_blocking_human_review(corpu
 
     receipt = guardrail.verify_semi_finished(root / "manifest.json", docs, root, "资格核验测试")
 
-    assert receipt["version"] == "semi-finished-guardrail.v11"
+    assert receipt["version"] == guardrail.GUARDRAIL_VERSION
     assert receipt["passed"] is not blocked
     assert bool([item for item in receipt["findings"] if item["rule"] == "overreach_qualification"]) is blocked
 

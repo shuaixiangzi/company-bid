@@ -121,7 +121,7 @@ def findings_signature(findings: list[dict]) -> str:
 
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|(?P<label>[^\[\]\r\n]+)\]\]")
-TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:](?=[^【】]*[^\s【】])[^【】]{1,200}】")
+TODO_MARKER_RE = re.compile(r"【待办-(?P<priority>P[0-3])[：:](?=[^【】]*[^\s【】])[^【】]{1,400}】")
 TODO_CLEAR_NOTICE = "定稿前请在《投标文件》中 Ctrl+F 搜索 【待办-P 并逐项处理清理至 0 处（正文已自动红字黄底高亮）"
 _TODO_SEARCH_LITERAL = re.compile(
     r"(?:Ctrl\s*\+\s*F\s*|搜索\s*|检索\s*|查找\s*)[“\"「']?\s*【待办-P[”\"」']?(?=\s|并|标签|标记|应|清零|逐项|[，。；,.;]|$)",

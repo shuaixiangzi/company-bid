@@ -295,3 +295,29 @@ def test_live_progress_and_recalculate_run_cny_resolve_work_id_during_running(tm
     assert Decimal(str(cost["estimated_cost_cny"])) == Decimal("0.15")
     assert Decimal(str(cost["total_cost_cny"])) == Decimal("0.1545")
 
+
+def test_range_reading_progress_counts_multi_page_and_docx_blocks(tmp_path):
+    run_id, attempt_id = "1" * 32, "2" * 32
+    work_id = digest([run_id, attempt_id])[:24]
+    snap = _snapshot(run_id, attempt_id)
+    write_milestone(
+        tmp_path, run_id, stage=1, work_id=work_id, phase="sdk_running",
+        detail="开始核读",
+        counts={"tender_pages_total": 20, "tender_docx_blocks_total": 10},
+    )
+    draft_dir = tmp_path / "dsh" / work_id / "draft"
+    draft_dir.mkdir(parents=True)
+    events = [
+        {"tool": "bid_tender_page", "arguments": {"page": 1, "end_page": 6}, "ok": True,
+         "page_progress": {"start_page": 1, "read_until_page": 4, "pages": [1, 2, 3, 4]}},
+        {"tool": "bid_tender_page", "arguments": {"page": 5, "end_page": 7}, "ok": True},
+        {"tool": "bid_tender_docx", "arguments": {"block": 1, "end_block": 5}, "ok": True,
+         "docx_progress": {"source_id": "main.docx", "start_block": 1, "read_until_block": 5, "full_blocks": [1, 2, 3, 5], "total": 10}},
+    ]
+    (draft_dir / "tool-events.private.jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+
+    live = read_live_progress(tmp_path, run_id, snap, status="running")
+    assert live["counts"]["tender_pages_read"] == 7
+    assert live["counts"]["tender_docx_blocks_previewed"] == 5
+    assert live["counts"]["tender_docx_blocks_read"] == 4
+
