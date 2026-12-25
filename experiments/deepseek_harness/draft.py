@@ -61,8 +61,8 @@ GRAMMAR = (
     "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows，分组横幅行可用 merges 跨列合并。"
     "证件粘贴位可用空字符串矩阵和 header_rows=0，min_row_height_cm 可设最小行高 0.3–6 厘米，内容较高时自动扩展。"
-    "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、append_rows([[各列文本]])、header_rows，保留原件网格及最小行高。"
-    "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；按 bid_tender_docx 的 fillable_slots 零基坐标填槽，行数超出原表空白行时直接用 append_rows 克隆原表数据行追加（自动跨页重复原表头，勿另建样式不一致的普通 table 续表），禁止覆盖固定文字和改动几何。"
+    "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、cell_edits([[零基行,零基列,原文子串before,替换文本after]])、append_rows([[各列文本]])、header_rows，保留原件网格及最小行高。"
+    "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；空单元格按 bid_tender_docx 的 fillable_slots 零基坐标用 fills 填槽，含模板文字/空格/占位符的非空单元格用 cell_edits([[零基行,零基列,原文子串before,替换文本after]])精准原位替换（before 须在该格唯一命中，保留同格其余原文及字体边框）；行数超出原表空白行时直接用 append_rows 克隆原表数据行追加（自动跨页重复原表头，勿另建样式不一致的普通 table 续表），禁止改写固定表头和改动几何。"
     "显式 min_row_height_cm 可覆盖 table/source_table 的最小行高。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true/false 控制 A4 横向页（≥7 列且内容拥挤的多列宽表默认自动切 A4 横向页，表后自动恢复竖向）。"
@@ -104,6 +104,8 @@ def tool_specs():
                  "landscape":{"type":"boolean","description":"仅 table/source_table，使用 A4 横向页"},
                  "append_rows":{"type":"array","items":{"type":"array","items":text},
                                 "description":"仅 source_table，在原件空白数据行填满后按原表行模板追加行（保持原件字体、列宽与跨页重复表头）"},
+                 "cell_edits":{"type":"array","items":{"type":"array"},
+                               "description":"仅 source_table，对含模板占位/空格/提示文字的非空单元格做精准原位替换：[[零基行,零基列,原文子串before,替换文本after]]，before 须在该格唯一命中"},
                  "replacements":{"type":"object","additionalProperties":text,
                                  "description":"仅 issued_form，键为原表域名或从 1 开始的待办域序号，值为已核事实"},
                  "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
@@ -254,12 +256,19 @@ def _check_block(block):
         if kind != "source_table":
             raise ValueError("append_rows 仅用于 source_table")
         _append_rows(block)
+    if "cell_edits" in block:
+        if kind != "source_table":
+            raise ValueError("cell_edits 仅用于 source_table")
+        _source_cell_edits(block)
     if kind == "source_table":
         if "block" in block:
             if (not _check_text(block.get("source_id")) or type(block["block"]) is not int or block["block"] < 1
                     or {"page", "table", "landscape", "widths", "merges", "rows", "header_rows", "min_row_height_cm"} & block.keys()):
                 raise ValueError("DOCX 原表使用 source_id 和从 1 开始的 block，保留原件表式及页面几何")
-            _docx_fills(block)
+            fill_coords = set(_docx_fills(block))
+            edit_coords = {(r, c) for r, c, _, _ in _source_cell_edits(block)}
+            if fill_coords & edit_coords:
+                raise ValueError("source_table 同一单元格不可同时出现在 fills 和 cell_edits 中")
         elif not all(isinstance(block.get(k), int) and block[k] > 0 for k in ("page", "table")):
             raise ValueError("page、table 从 1 开始")
 
@@ -294,6 +303,33 @@ def _docx_fills(block):
             raise ValueError("DOCX 原表 fills 坐标必须有效且唯一")
         cells[tuple(fill[:2])] = _check_text(fill[2])
     return cells
+
+
+def _source_cell_edits(block):
+    edits = block.get("cell_edits", [])
+    if not isinstance(edits, list):
+        raise ValueError("source_table.cell_edits 必须是 [零基行, 零基列, before, after] 数组")
+    cleaned = []
+    for item in edits:
+        if (not isinstance(item, list) or len(item) != 4
+                or type(item[0]) is not int or type(item[1]) is not int or min(item[:2]) < 0):
+            raise ValueError("source_table.cell_edits 每项必须为 [零基行, 零基列, before, after]")
+        before = _check_text(item[2]).replace("\r\n", "\n")
+        after = _check_text(item[3]).replace("\r\n", "\n")
+        if not before:
+            raise ValueError("source_table.cell_edits 的 before 必须为非空原文子串")
+        cleaned.append((item[0], item[1], before, after))
+    return cleaned
+
+
+def _apply_cell_edit_text(current_text: str, before: str, after: str, row: int, col: int) -> str:
+    norm = current_text.replace("\r\n", "\n")
+    hits = norm.count(before)
+    if hits == 0:
+        raise ValueError(f"source_table.cell_edits 第{row}行第{col}列未找到原文片段")
+    if hits > 1:
+        raise ValueError(f"source_table.cell_edits 第{row}行第{col}列原文片段出现多次，请扩大 before 上下文")
+    return norm.replace(before, after, 1)
 
 
 def _form_key(text):
@@ -540,6 +576,10 @@ def _table(d,block,style,*,force_landscape=None):
             if not (0<=i<len(rows) and 0<=j<len(rows[i])):
                 raise ValueError(f"填表坐标超界：{i},{j}")
             rows[i][j]=_check_text(text)
+        for i, j, before, after in _source_cell_edits(block):
+            if not (0 <= i < len(rows) and 0 <= j < len(rows[i])):
+                raise ValueError(f"cell_edits 坐标超界：{i},{j}")
+            rows[i][j] = _apply_cell_edit_text(rows[i][j], before, after, i, j)
         extra_rows = _append_rows(block)
         options = {**native, **block}
         if extra_rows:
@@ -1390,48 +1430,76 @@ def _prepared_docx_table(block, original, native, *, document=None):
     if source_table.tag != qn("w:tbl") or _has_unsupported_rel(source_table, original):
         raise ValueError("该 DOCX 原表无法安全装配，请核对表格块或外部关系部件")
     copy = deepcopy(source_table)
-    slot_meta = {(slot["row"], slot["column"]): slot for slot in native["fillable_slots"]}
-    allowed = set(slot_meta)
+    allowed = {(slot["row"], slot["column"]) for slot in native["fillable_slots"]}
     fills = _docx_fills(block)
     if not fills.keys() <= allowed:
-        raise ValueError("DOCX 原表只能填写 fillable_slots，固定文字和合并占位不得改写")
+        raise ValueError("DOCX 原表 fills 只能填写空槽 fillable_slots；非空模板格请用 cell_edits 原位替换")
+    cell_edits = _source_cell_edits(block)
     extra_rows = _append_rows(block)
     table = Table(copy, original)
+
+    # Map each logical cell anchor (row, col) -> cell so cell_edits cannot target merge interiors
+    tc_owner = {}
+    anchor_cells = {}
+    for r_i, source_row in enumerate(table.rows):
+        for c_offset, cell in enumerate(source_row.cells):
+            c_i = source_row.grid_cols_before + c_offset
+            if cell._tc not in tc_owner:
+                tc_owner[cell._tc] = (r_i, c_i)
+                anchor_cells[(r_i, c_i)] = cell
+
     fill_cells = {}
     for (row, column), text in fills.items():
         source_row = table.rows[row]
         cell = source_row.cells[column - source_row.grid_cols_before]
-        fill_cells[cell._tc] = (cell, text, bool(slot_meta[(row, column)].get("template_slot")))
-    _flatten_form_fields(copy, filled_cells=fill_cells)
+        fill_cells[cell._tc] = (cell, text)
+
+    edits_by_tc = {}
+    for row, column, before, after in cell_edits:
+        cell = anchor_cells.get((row, column))
+        if cell is None:
+            raise ValueError(f"DOCX 原表 cell_edits 坐标 ({row},{column}) 越界或落入合并格内部")
+        edits_by_tc.setdefault(cell._tc, (cell, []))[1].append((row, column, before, after))
+
+    all_targeted = {**fill_cells, **{tc: pair for tc, pair in edits_by_tc.items()}}
+    _flatten_form_fields(copy, filled_cells=all_targeted)
     _keep_form_tables_separate(copy)
-    for cell, text, is_template_slot in fill_cells.values():
-        if any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
-            raise ValueError("DOCX 原表填槽含原文或图表，无法安全写入")
-        if is_template_slot:
-            # Preserve first paragraph's formatting/font while clearing template boilerplate blanks
-            paras = cell._tc.findall(qn("w:p"))
-            if paras:
-                first_p = paras[0]
-                for extra_p in paras[1:]:
-                    cell._tc.remove(extra_p)
-                p_pr = first_p.find(qn("w:pPr"))
-                if p_pr is None or p_pr.find(qn("w:rPr")) is None:
-                    tpl_rpr = first_p.find(f".//{qn('w:r')}/{qn('w:rPr')}")
-                    if tpl_rpr is not None:
-                        if p_pr is None:
-                            p_pr = OxmlElement("w:pPr")
-                            first_p.insert(0, p_pr)
-                        p_pr.append(deepcopy(tpl_rpr))
-                for child in list(first_p):
-                    if child.tag != qn("w:pPr"):
-                        first_p.remove(child)
-        elif any(value.strip() for value in _rendered_paragraphs(cell._tc)):
+
+    for cell, text in fill_cells.values():
+        if (any(value.strip() for value in _rendered_paragraphs(cell._tc))
+                or any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict")):
             raise ValueError("DOCX 原表填槽含原文或图表，无法安全写入")
         lines = text.split("\n")
         _add_text(cell.paragraphs[0], lines[0])
         for extra_line in lines[1:]:
-            p_new = cell.add_paragraph()
-            _add_text(p_new, extra_line)
+            _add_text(cell.add_paragraph(), extra_line)
+
+    for cell, ops in edits_by_tc.values():
+        if any(_field_instructions(cell._tc)) or cell._tc.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
+            raise ValueError("DOCX 原表目标单元格含域或图表，无法通过 cell_edits 改写")
+        updated = cell.text
+        for row, column, before, after in ops:
+            updated = _apply_cell_edit_text(updated, before, after, row, column)
+        paras = cell._tc.findall(qn("w:p"))
+        if paras:
+            first_p = paras[0]
+            for extra_p in paras[1:]:
+                cell._tc.remove(extra_p)
+            p_pr = first_p.find(qn("w:pPr"))
+            if p_pr is None or p_pr.find(qn("w:rPr")) is None:
+                tpl_rpr = first_p.find(f".//{qn('w:r')}/{qn('w:rPr')}")
+                if tpl_rpr is not None:
+                    if p_pr is None:
+                        p_pr = OxmlElement("w:pPr")
+                        first_p.insert(0, p_pr)
+                    p_pr.append(deepcopy(tpl_rpr))
+            for child in list(first_p):
+                if child.tag != qn("w:pPr"):
+                    first_p.remove(child)
+        lines = updated.split("\n")
+        _add_text(cell.paragraphs[0], lines[0])
+        for extra_line in lines[1:]:
+            _add_text(cell.add_paragraph(), extra_line)
     if extra_rows:
         target = _docx_append_target(source_table, len(extra_rows[0]))
         if target is None:

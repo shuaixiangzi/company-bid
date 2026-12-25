@@ -661,11 +661,10 @@ def test_compact_table_todo_anchor_highlighting_and_guardrail():
     assert any(f["rule"] == "nonstandard_todo_marker" and "#9" in f["issue"] for f in findings_orphan)
 
 
-def test_docx_template_fillable_slots_support_chinese_prompt_and_blank_gap_cells(tmp_path: Path):
-    # Build a realistic Chinese tender DOCX containing 3 common template-cell tables:
-    # (a) 2x1 summary prompt box with *** & trailing newlines
-    # (b) quote table with blank gaps + （项目名称）
-    # (c) resume table with spaced fixed labels ("姓  名", "备    注") and inline blank slots ("      级", "年毕业于   学校   专业")
+def test_source_table_cell_edits_replaces_any_template_cell_with_zero_regexes(tmp_path: Path):
+    # Pure empty-cell _fillable_slots + universal LLM-driven cell_edits([row, col, before, after])
+    # works on ANY tender template text (***, blank units like "    台", checkboxes "□是 □否",
+    # inline quotes preserving non-competitive safety fee) without any brittle keyword regexes!
     src = Document()
     t1 = src.add_table(rows=2, cols=1)
     t1.cell(0, 0).text = "类似项目：\n1、***项目，合同额***万元；\n2、***项目，合同额***万元；\n"
@@ -674,53 +673,111 @@ def test_docx_template_fillable_slots_support_chinese_prompt_and_blank_gap_cells
     t2.cell(0, 0).text = "项目名称"
     t2.cell(0, 1).text = "XX管道防腐修复工程（项目名称）"
     t2.cell(1, 0).text = "报价"
-    t2.cell(1, 1).text = "小写              元（税率   %）；不含税：          元"
+    t2.cell(1, 1).text = "小写              元（税率   %）；不含税：          元\n安全生产费：不含税10674.89元（不可竞争费）。"
     t2.cell(2, 0).text = "备    注"
     t2.cell(2, 1).text = ""
     t3 = src.add_table(rows=2, cols=4)
-    t3.cell(0, 0).text = "姓  名"
-    t3.cell(0, 1).text = ""
-    t3.cell(0, 2).text = "建造师等级"
-    t3.cell(0, 3).text = "      级"
+    t3.cell(0, 0).text = "拟投入设备"
+    t3.cell(0, 1).text = "    台"
+    t3.cell(0, 2).text = "是否接受"
+    t3.cell(0, 3).text = "□是  □否"
     t3.cell(1, 0).text = "毕业学校"
     t3.cell(1, 1).merge(t3.cell(1, 3)).text = "年毕业于                  学校            专业"
 
     docx_path = tmp_path / "tender_forms.docx"
     src.save(docx_path)
 
-    # Check _fillable_slots via _docx_table
+    # 1. _fillable_slots is pure empty-cell detection (zero business regex guessing)
     g1 = knowledge._docx_table(src.tables[0])
     s1 = knowledge.Knowledge._docx_slots(g1, 0, len(g1["rows"]))
-    assert {(s["row"], s["column"]) for s in s1} == {(0, 0), (1, 0)}
-    assert all(s.get("template_slot") is True for s in s1)
-
+    assert s1 == []
     g2 = knowledge._docx_table(src.tables[1])
     s2 = knowledge.Knowledge._docx_slots(g2, 0, len(g2["rows"]))
-    assert {(s["row"], s["column"]) for s in s2} == {(0, 1), (1, 1), (2, 1)}
-    # Fixed labels ("项目名称", "报价", "备    注") MUST NOT be fillable!
-    assert not {(0, 0), (1, 0), (2, 0)} & {(s["row"], s["column"]) for s in s2}
+    assert {(s["row"], s["column"]) for s in s2} == {(2, 1)}
 
-    g3 = knowledge._docx_table(src.tables[2])
-    s3 = knowledge.Knowledge._docx_slots(g3, 0, len(g3["rows"]))
-    assert {(s["row"], s["column"]) for s in s3} == {(0, 1), (0, 3), (1, 1)}
-    assert not {(0, 0), (0, 2), (1, 0)} & {(s["row"], s["column"]) for s in s3}
-
-    # Verify draft._prepared_docx_table safely fills multi-line text into template_slot cells!
+    # 2. cell_edits surgically updates t1 (*** + trailing blank prompt) with multi-line output & TODO highlight
     original = Document(docx_path)
     native1 = {"body_index": 0, "fillable_slots": s1}
     blk1 = {
         "type": "source_table",
         "source_id": "tender-1",
         "block": 1,
-        "fills": [
-            [0, 0, "类似项目：\n1、海南管网项目，合同额38.99万元；\n2、云南输油二部阴保整改项目，合同额116.21万元。"],
-            [1, 0, "近年受上级奖励和处罚情况：\n【待办-P2-#1】"],
+        "cell_edits": [
+            [0, 0, "1、***项目，合同额***万元；\n2、***项目，合同额***万元；", "1、海南管网项目，合同额38.99万元；\n2、云南阴保整改项目，合同额116.21万元。"],
+            [1, 0, "近年受上级奖励和处罚情况：", "近年受上级奖励和处罚情况：\n【待办-P2-#1】"],
         ],
     }
-    rendered_tbl = draft._prepared_docx_table(blk1, original, native1)
-    out_doc = Document()
-    out_doc.element.body.sectPr.addprevious(rendered_tbl)
-    assert "海南管网项目" in out_doc.tables[0].cell(0, 0).text
-    assert "云南输油二部阴保整改项目" in out_doc.tables[0].cell(0, 0).text
-    assert "***" not in out_doc.tables[0].cell(0, 0).text
-    assert "【待办-P2-#1】" in out_doc.tables[0].cell(1, 0).text
+    rendered1 = draft._prepared_docx_table(blk1, original, native1)
+    out1 = Document()
+    out1.element.body.sectPr.addprevious(rendered1)
+    assert "海南管网项目" in out1.tables[0].cell(0, 0).text
+    assert "云南阴保整改项目" in out1.tables[0].cell(0, 0).text
+    assert "***" not in out1.tables[0].cell(0, 0).text
+    assert "【待办-P2-#1】" in out1.tables[0].cell(1, 0).text
+
+    # 3. cell_edits on t2 preserves untouched safety-fee sentence while editing blanks + fills empty remark cell!
+    native2 = {"body_index": 1, "fillable_slots": s2}
+    blk2 = {
+        "type": "source_table",
+        "source_id": "tender-1",
+        "block": 2,
+        "fills": [[2, 1, "【待办-P2-#2】"]],
+        "cell_edits": [
+            [0, 1, "（项目名称）", ""],
+            [1, 1, "小写              元（税率   %）；不含税：          元", "小写【待办-P1-#1】元（税率9%）；不含税：【待办-P1-#1】元"],
+        ],
+    }
+    rendered2 = draft._prepared_docx_table(blk2, original, native2)
+    out2 = Document()
+    out2.element.body.sectPr.addprevious(rendered2)
+    assert out2.tables[0].cell(0, 1).text == "XX管道防腐修复工程"
+    assert "安全生产费：不含税10674.89元（不可竞争费）。" in out2.tables[0].cell(1, 1).text
+    assert "【待办-P1-#1】" in out2.tables[0].cell(1, 1).text
+    assert out2.tables[0].cell(2, 1).text == "【待办-P2-#2】"
+
+    # 4. Works on arbitrary unseen patterns ("    台", "□是  □否", merged cell "年毕业于...学校...专业")!
+    g3 = knowledge._docx_table(src.tables[2])
+    native3 = {"body_index": 2, "fillable_slots": knowledge.Knowledge._docx_slots(g3, 0, len(g3["rows"]))}
+    blk3 = {
+        "type": "source_table",
+        "source_id": "tender-1",
+        "block": 3,
+        "cell_edits": [
+            [0, 1, "    台", "6台"],
+            [0, 3, "□是", "☑是"],
+            [1, 1, "年毕业于                  学校            专业", "2015年毕业于中国石油大学油气储运专业"],
+        ],
+    }
+    rendered3 = draft._prepared_docx_table(blk3, original, native3)
+    out3 = Document()
+    out3.element.body.sectPr.addprevious(rendered3)
+    assert out3.tables[0].cell(0, 1).text == "6台"
+    assert out3.tables[0].cell(0, 3).text == "☑是  □否"
+    assert "中国石油大学" in out3.tables[0].cell(1, 1).text
+
+    # 5. Safety rejections: missing before, ambiguous before, merge interior, and fill/edit overlap
+    with pytest.raises(ValueError, match="未找到原文片段"):
+        draft._prepared_docx_table(
+            {"type": "source_table", "source_id": "tender-1", "block": 2, "cell_edits": [[0, 0, "不存在的文字", "改"]]},
+            original, native2,
+        )
+    with pytest.raises(ValueError, match="合并格内部"):
+        draft._prepared_docx_table(
+            {"type": "source_table", "source_id": "tender-1", "block": 3, "cell_edits": [[1, 2, "学校", "大学"]]},
+            original, native3,
+        )
+    with pytest.raises(ValueError, match="不可同时出现"):
+        draft._check_block({
+            "type": "source_table", "source_id": "tender-1", "block": 2,
+            "fills": [[2, 1, "a"]], "cell_edits": [[2, 1, "x", "y"]],
+        })
+
+    # 6. Guardrail scans TODO markers inside cell_edits!
+    docs_guard = {
+        "bid": [("quote", [blk2, {"type": "p", "text": "【待办-P1：#1 填报含税/不含税报价；#2 备注栏核填。】"}])],
+        "issues": [("intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    findings: list[dict] = []
+    counts = guardrail._check_todo_markers(docs_guard, findings)
+    assert not findings
+    assert counts["P1"] >= 2 and counts["P2"] >= 1

@@ -518,6 +518,15 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                                 "row_index": r0 + 1,
                                 "col_index": c0 + 1,
                             }
+                    for edit in block.get("cell_edits", []):
+                        if isinstance(edit, list) and len(edit) == 4:
+                            r0, c0, _before, after = edit
+                            yield doc, key, f"block:{b_idx}:cell_edit:{r0 + 1}:{c0 + 1}", after or "", {
+                                "type": "source_fill",
+                                "block": block,
+                                "row_index": r0 + 1,
+                                "col_index": c0 + 1,
+                            }
                     for a_idx, a_row in enumerate(block.get("append_rows", []), 1):
                         if isinstance(a_row, list):
                             for c_idx, val in enumerate(a_row, 1):
@@ -2059,6 +2068,14 @@ def _evaluation_navigation(docs, loaded_knowledge, sources, findings=None, *, re
                 for row, col, value in block.get("fills", []):
                     if 0 <= row < len(rows) and 0 <= col < len(rows[row]):
                         rows[row][col] = value
+                for edit in block.get("cell_edits", []):
+                    if isinstance(edit, list) and len(edit) == 4:
+                        r0, c0, before, after = edit
+                        if 0 <= r0 < len(rows) and 0 <= c0 < len(rows[r0]) and isinstance(before, str) and before:
+                            cur = str(rows[r0][c0] or "").replace("\r\n", "\n")
+                            b_norm = before.replace("\r\n", "\n")
+                            if cur.count(b_norm) == 1:
+                                rows[r0][c0] = cur.replace(b_norm, str(after or "").replace("\r\n", "\n"), 1)
                 for extra_row in block.get("append_rows", []):
                     if isinstance(extra_row, list):
                         rows.append([str(c or "") for c in extra_row])
@@ -2494,6 +2511,26 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
                 fills = [(row, col) for row, col, _ in block.get("fills", [])]
                 if len(fills) != len(set(fills)) or not set(fills) <= allowed:
                     raise ValueError()
+                raw_edits = block.get("cell_edits", [])
+                if raw_edits:
+                    if not isinstance(raw_edits, list):
+                        raise ValueError()
+                    work_rows = [list(r) for r in (native.get("rows") or [])]
+                    fill_set = set(fills)
+                    for edit in raw_edits:
+                        if (not isinstance(edit, list) or len(edit) != 4
+                                or type(edit[0]) is not int or type(edit[1]) is not int):
+                            raise ValueError()
+                        er, ec, ebefore, eafter = edit
+                        if (er, ec) in fill_set or not (0 <= er < len(work_rows) and 0 <= ec < len(work_rows[er])):
+                            raise ValueError()
+                        if not isinstance(ebefore, str) or not ebefore or not isinstance(eafter, str):
+                            raise ValueError()
+                        cur_txt = str(work_rows[er][ec] or "").replace("\r\n", "\n")
+                        b_norm = ebefore.replace("\r\n", "\n")
+                        if cur_txt.count(b_norm) != 1:
+                            raise ValueError()
+                        work_rows[er][ec] = cur_txt.replace(b_norm, eafter.replace("\r\n", "\n"), 1)
                 extra_rows = block.get("append_rows", [])
                 if extra_rows:
                     expected_cols = len(native["rows"][0]) if native.get("rows") else 0

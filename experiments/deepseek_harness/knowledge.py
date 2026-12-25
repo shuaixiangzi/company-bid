@@ -426,35 +426,6 @@ def _pdf_grid(page, table):
             "merges": sorted(merges), "bbox": [round(edge, 3) for edge in table.bbox]}
 
 
-_PURE_SPACED_LABEL_RE = re.compile(r"^\s*[\u4e00-\u9fff](?:[ \u3000]+[\u4e00-\u9fff]){1,5}\s*$")
-_TEMPLATE_FILL_GAP_RE = re.compile(r"(?:_{2,}|＿{2,}|\*{3,}|×{2,}|X{3,})")
-_LEADING_BLANK_UNIT_RE = re.compile(r"^[ \u3000]{3,}[\u4e00-\u9fff%元万元天日年月级项份]{1,4}\s*$")
-_INLINE_WIDE_GAP_RE = re.compile(r"[ \u3000]{3,}")
-_TEMPLATE_PAREN_SLOT_RE = re.compile(
-    r"[（(]\s*(?:项目名称|标段名称|标包名称|采购人名称|招标人名称|响应人名称|投标人名称|供应商名称|大写|小写|填写[^）)]{0,12})\s*[）)]"
-)
-_PROMPT_BOX_COLON_NL_RE = re.compile(r"[：:]\s*\n\s*$")
-
-
-def _is_template_fillable_cell(value: str, *, row_cols: int, col_span: int) -> bool:
-    """Detect universal Chinese Word tender template fill-in-the-blank cells (never pure fixed labels)."""
-    if not value or not value.strip():
-        return False
-    if _PURE_SPACED_LABEL_RE.fullmatch(value):
-        return False
-    if _TEMPLATE_FILL_GAP_RE.search(value):
-        return True
-    if _LEADING_BLANK_UNIT_RE.match(value):
-        return True
-    if _TEMPLATE_PAREN_SLOT_RE.search(value) and len(value.strip()) >= 8:
-        return True
-    if _INLINE_WIDE_GAP_RE.search(value) and len(value.strip()) >= 6:
-        return True
-    if _PROMPT_BOX_COLON_NL_RE.search(value) and (col_span >= row_cols or value.count("\n") >= 2):
-        return True
-    return False
-
-
 def _fillable_slots(grid, offset, count):
     rows = grid["rows"]
     anchors = grid.get("_cell_anchors")
@@ -469,18 +440,11 @@ def _fillable_slots(grid, offset, count):
 
     slots = []
     for r in range(offset, offset + count):
-        row_cols = len(rows[r])
         for c, value in enumerate(rows[r]):
             r0, c0, r1, c1 = merged.get((r, c), (r, c, r, c))
-            if (r, c) != (r0, c0) or (anchors is not None and (r, c) not in anchors):
-                continue
-            if not value.strip():
+            if (r, c) == (r0, c0) and not value.strip() and (anchors is None or (r, c) in anchors):
                 slots.append({"cell": [r, c], "range": [r, c, r1, c1],
                               "left_label": label(r, c - 1), "above_label": label(r - 1, c)})
-            elif _is_template_fillable_cell(value, row_cols=row_cols, col_span=(c1 - c0 + 1)):
-                slots.append({"cell": [r, c], "range": [r, c, r1, c1],
-                              "left_label": label(r, c - 1), "above_label": label(r - 1, c),
-                              "template_slot": True})
     return slots
 
 
