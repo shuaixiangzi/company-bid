@@ -19,6 +19,7 @@ STRUCTURAL_HARD_RULES = frozenset({
     "tender_source_unavailable",
     "unknown_evidence",
     "docx_source_table_invalid",
+    "docx_source_section_invalid",
     "toc_required",
     "dangling_pageref",
     "duplicate_anchor",
@@ -122,7 +123,7 @@ def findings_signature(findings: list[dict]) -> str:
 _REF_RE = re.compile(r"\[\[page:([A-Za-z][A-Za-z0-9_]{0,38})\]\]")
 _LINK_RE = re.compile(r"\[\[link:([A-Za-z][A-Za-z0-9_]{0,38})\|(?P<label>[^\[\]\r\n]+)\]\]")
 TODO_MARKER_RE = re.compile(
-    r"【待办-(?P<priority>P[0-3])(?:[：:](?=[^【】]*[^\s【】])[^【】]{1,400}|-(?P<anchor>#\d{1,3}))】"
+    r"【待办-(?P<priority>P[0-3])(?:(?:-(?P<anchor_with_body>#\d{1,3}))?[：:](?=[^【】]*[^\s【】])[^【】]{1,400}|-(?P<anchor>#\d{1,3}))】"
 )
 TODO_CLEAR_NOTICE = "定稿前请在《投标文件》中 Ctrl+F 搜索 【待办-P 并逐项处理清理至 0 处（正文已自动红字黄底高亮）"
 _TODO_SEARCH_LITERAL = re.compile(
@@ -536,6 +537,15 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                                     "row_index": a_idx,
                                     "col_index": c_idx,
                                 }
+                elif btype == "source_section":
+                    for e_idx, edit in enumerate(block.get("edits", []), 1):
+                        if isinstance(edit, list) and len(edit) in {2, 3}:
+                            after = edit[-1]
+                            if isinstance(after, str):
+                                yield doc, key, f"block:{b_idx}:edit:{e_idx}", after, {
+                                    "type": "source_section_edit",
+                                    "block": block,
+                                }
 
 
 def _visible_text(text):
@@ -674,9 +684,17 @@ def _check_template_keys(docs, loaded, findings):
     for key, blocks in bid:
         for index, block in enumerate(blocks, 1):
             kind = block["type"]
-            if kind not in {"issued_form", "source_table"}:
+            if kind not in {"issued_form", "source_table", "source_section"}:
                 continue
             try:
+                if kind == "source_section":
+                    sec_info = loaded.docx_section_blocks(block["source_id"], block["start_block"], block["end_block"])
+                    texts = draft.rendered_form_paragraph_texts(
+                        block, docx_bytes=loaded.tender_docx_bytes(block["source_id"]), section_info=sec_info,
+                    )
+                    for paragraph, text in enumerate(texts, 1):
+                        check(key, f"block:{index}:section:paragraph:{paragraph}", text)
+                    continue
                 native = _read_source_table(loaded, block) if kind == "source_table" else None
                 if kind == "issued_form" or "block" in block:
                     texts = draft.rendered_form_paragraph_texts(
@@ -1041,6 +1059,19 @@ def _commitment_clause_lines(block, loaded_knowledge):
         except (AttributeError, IndexError, KeyError, ValueError):
             return []  # Rendering handles invalid table references.
         return ["\t".join(row) for row in rows]
+    if block["type"] == "source_section" and loaded_knowledge is not None:
+        try:
+            if __package__:
+                from . import draft
+            else:
+                import draft
+            sec_info = loaded_knowledge.docx_section_blocks(block["source_id"], block["start_block"], block["end_block"])
+            texts = draft.rendered_form_paragraph_texts(
+                block, docx_bytes=loaded_knowledge.tender_docx_bytes(block["source_id"]), section_info=sec_info,
+            )
+            return [ln for txt in texts for ln in _norm(txt).splitlines() if ln.strip()]
+        except (AttributeError, IndexError, KeyError, ValueError):
+            return []
     return []
 
 
@@ -2492,6 +2523,29 @@ def _check_docx_response_tables(loaded_knowledge, docs, findings):
         for index, block in enumerate(blocks, 1):
             if block["type"] == "issued_form" and block.get("source_id") != primary:
                 whole_attachments.add(block.get("source_id"))
+            if block["type"] == "source_section":
+                source_id = block.get("source_id")
+                try:
+                    if source_id not in docx:
+                        raise ValueError("未知的招标 DOCX 来源编号")
+                    sec_info = loaded_knowledge.docx_section_blocks(source_id, block.get("start_block"), block.get("end_block"))
+                    if source_id not in doc_cache:
+                        from io import BytesIO
+                        from docx import Document
+                        doc_cache[source_id] = Document(BytesIO(loaded_knowledge.tender_docx_bytes(source_id)))
+                    if __package__:
+                        from . import draft
+                    else:
+                        import draft
+                    draft._prepared_docx_section(block, doc_cache[source_id], sec_info)
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    findings.append({
+                        "doc": "bid", "key": key, "location": f"block:{index}",
+                        "rule": "docx_source_section_invalid", "source_id": source_id,
+                        "issue": f"source_section 克隆原段校验失败：{exc}",
+                        "action": "用 bid_tender_docx 核对纯段落起止块号（不含表格）及 edits 中的唯一原文片段 before。",
+                    })
+                continue
             if block["type"] != "source_table" or "block" not in block:
                 continue
             source_id, number = block.get("source_id"), block["block"]

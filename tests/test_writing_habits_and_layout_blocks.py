@@ -781,3 +781,277 @@ def test_source_table_cell_edits_replaces_any_template_cell_with_zero_regexes(tm
     counts = guardrail._check_todo_markers(docs_guard, findings)
     assert not findings
     assert counts["P1"] >= 2 and counts["P2"] >= 1
+
+
+def test_docx_paragraph_layout_cues_and_source_section_cloning(tmp_path: Path, monkeypatch):
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement
+
+    src = Document()
+    # Block 1: pure page-break spacer paragraph
+    p_brk = src.add_paragraph("")
+    br = OxmlElement("w:br")
+    br.set(qn("w:type"), "page")
+    p_brk.add_run()._r.append(br)
+    # Block 2: centered Heading 3
+    h3 = src.add_heading("一、报价函", level=3)
+    h3.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    # Block 3: ordinary body paragraph (1.5x line spacing, 2-char indent -> no extra layout cue keys!)
+    p_body = src.add_paragraph("1．我方愿意以总报价人民币________元响应本项目（项目名称）。")
+    p_body_ppr = p_body._p.get_or_add_pPr()
+    sp = OxmlElement("w:spacing")
+    sp.set(qn("w:line"), "360")
+    sp.set(qn("w:lineRule"), "auto")
+    p_body_ppr.append(sp)
+    ind2 = OxmlElement("w:ind")
+    ind2.set(qn("w:firstLineChars"), "200")
+    p_body_ppr.append(ind2)
+    # Block 4: empty spacer before signoff
+    src.add_paragraph("")
+    # Block 5: signoff line with firstLineChars=1400
+    p_sig1 = src.add_paragraph("响应人（盖章）：")
+    ind14 = OxmlElement("w:ind")
+    ind14.set(qn("w:firstLineChars"), "1400")
+    p_sig1._p.get_or_add_pPr().append(ind14)
+    # Block 6: address line with firstLineChars=1400
+    p_addr = src.add_paragraph("地址：")
+    ind14b = OxmlElement("w:ind")
+    ind14b.set(qn("w:firstLineChars"), "1400")
+    p_addr._p.get_or_add_pPr().append(ind14b)
+    # Block 7: date line with right alignment
+    p_date = src.add_paragraph("日期：____年__月__日")
+    p_date.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    # Block 8: table (must be rejected if included in source_section!)
+    t_after = src.add_table(rows=1, cols=2)
+    t_after.cell(0, 0).text = "栏位"
+    t_after.cell(0, 1).text = ""
+
+    docx_path = tmp_path / "tender_letter.docx"
+    src.save(docx_path)
+    raw_docx = docx_path.read_bytes()
+
+    # 1. Verify objective OOXML layout cues in _docx_blocks
+    blocks = knowledge.Knowledge._docx_blocks(raw_docx)
+    assert blocks[0].get("page_break") is True
+    assert blocks[1].get("align") == "center" and blocks[1].get("heading_level") == 3
+    # Ordinary 2-char body paragraph emits NO clutter cues
+    assert "page_break" not in blocks[2] and "align" not in blocks[2] and "indent_chars" not in blocks[2]
+    assert blocks[4].get("indent_chars") == 14.0
+    assert blocks[6].get("align") == "right"
+
+    # Build minimal manifest including this tender DOCX
+    manifest_file, loaded = _build_fixture_manifest(tmp_path)
+    manifest_data = json.loads(manifest_file.read_text("utf-8"))
+    manifest_data["docx"] = [{
+        "source_id": "tender-docx", "title": "招标文件.docx", "path": str(docx_path),
+        "sha256": sha256(raw_docx).hexdigest(), "role": "tender",
+    }]
+    manifest_file.write_text(json.dumps(manifest_data, ensure_ascii=False), encoding="utf-8")
+    loaded2 = knowledge.Knowledge(str(manifest_file))
+    monkeypatch.setattr(knowledge, "_knowledge", lambda: loaded2)
+
+    # 2. docx_section_blocks accepts pure paragraph range and rejects table-containing range
+    sec_info = loaded2.docx_section_blocks("tender-docx", 1, 7)
+    assert len(sec_info["blocks"]) == 7
+    assert draft._source_section_ends_with_signoff(sec_info) is True
+    with pytest.raises(knowledge.EvidenceError, match="仅支持纯段落区间"):
+        loaded2.docx_section_blocks("tender-docx", 3, 8)
+
+    # 3. Render with source_section (2-tuple + 3-tuple edits, including TODO highlight) & verify pagination after signoff
+    out_docx = tmp_path / "cloned_letter.docx"
+    sec_block = {
+        "type": "source_section",
+        "source_id": "tender-docx",
+        "start_block": 3,
+        "end_block": 7,
+        "edits": [
+            ["________元响应本项目（项目名称）", "【待办-P1-#1】元响应本项目"],
+            [5, "响应人（盖章）：", "响应人（盖章）：青岛雅合科技发展有限公司"],
+            [6, "地址：", "地址：青岛市黄岛区"],
+        ],
+    }
+    draft._render(
+        "bid",
+        [
+            ("quote", [
+                {"type": "heading", "level": 1, "text": "一、报价函"},
+                sec_block,
+                {"type": "p", "text": "【待办-P1-#1：核填最终报价总价。】"},
+                {"type": "heading", "level": 2, "text": "（二）投标函附录"},
+                {"type": "table", "rows": [["项目", "内容"], ["工期", "30天"]]},
+            ])
+        ],
+        out_docx,
+        "测试项目",
+    )
+    rendered = Document(out_docx)
+    # Zero leaked page breaks or outline levels inside cloned paragraphs
+    assert len(rendered.element.body.xpath(".//w:br[@w:type='page']")) == 0
+    # Body paragraph kept line="360" & TODO highlight; signoff kept firstLineChars="1400" & right align!
+    body_p = next(p for p in rendered.paragraphs if "我方愿意以总报价" in p.text)
+    assert body_p._p.xpath("./w:pPr/w:spacing/@w:line") == ["360"]
+    assert any("【待办-P1-#1】" in r.text and r.bold and r._r.xpath("./w:rPr/w:highlight[@w:val='yellow']") for r in body_p.runs)
+    sig_p = next(p for p in rendered.paragraphs if "青岛雅合科技发展有限公司" in p.text)
+    assert sig_p._p.xpath("./w:pPr/w:ind/@w:firstLineChars") == ["1400"]
+    date_p = next(p for p in rendered.paragraphs if "____年__月__日" in p.text)
+    assert date_p._p.xpath("./w:pPr/w:jc/@w:val") == ["right"]
+    # Heading after signed source_section + trailing TODO note automatically breaks onto a new page!
+    app_h = next(p for p in rendered.paragraphs if "投标函附录" in p.text)
+    assert app_h.paragraph_format.page_break_before is True
+
+    # 4. Guardrail catches invalid source_section edits as hard rule docx_source_section_invalid
+    bad_docs = {
+        "bid": [("quote", [{
+            "type": "source_section", "source_id": "tender-docx", "start_block": 3, "end_block": 7,
+            "edits": [["不存在的原文", "替换"]],
+        }])],
+        "issues": [("intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    g_findings: list[dict] = []
+    guardrail._check_docx_response_tables(loaded2, bad_docs, g_findings)
+    assert any(f["rule"] == "docx_source_section_invalid" for f in g_findings)
+    assert guardrail.rule_tier("docx_source_section_invalid") == "hard"
+
+
+def test_signoff_cluster_right_indent_and_universal_business_pagination(tmp_path: Path, monkeypatch):
+    _, loaded = _build_fixture_manifest(tmp_path)
+    monkeypatch.setattr(knowledge, "_knowledge", lambda: loaded)
+
+    out = tmp_path / "pagination_and_signoff.docx"
+    chapters = [
+        ("cover", [{"type": "title", "text": "响应文件"}]),
+        ("toc", [{"type": "heading", "text": "目　录"}, {"type": "toc"}]),
+        ("review_index", [
+            {"type": "heading", "level": 1, "text": "评审索引表"},
+            {"type": "heading", "level": 2, "text": "（一）初步评审索引表"},
+            {"type": "table", "header_rows": 1, "rows": [["序号", "标准", "位置"], ["1", "执照", "第1页"]]},
+            {"type": "heading", "level": 2, "text": "（二）详细评审索引表"},
+            {"type": "table", "header_rows": 1, "rows": [["序号", "标准", "位置"], ["1", "业绩", "第2页"]]},
+        ]),
+        ("quote", [
+            {"type": "heading", "level": 1, "text": "一、报价函"},
+            {"type": "p", "text": "1. 我方承诺响应本次采购全部条款。"},
+            {"type": "p", "text": "响应人（盖章）：青岛雅合科技发展有限公司"},
+            {"type": "p", "text": "法定代表人或委托代理人（签字）：【待办-P1：签字】"},
+            {"type": "p", "text": "地址：青岛市黄岛区"},
+            {"type": "p", "text": "电话：0532-86672018"},
+            {"type": "p", "text": "邮编：266555"},
+            {"type": "p", "text": "日期：____年__月__日"},
+            {"type": "heading", "level": 2, "text": "（二）投标函附录"},
+            {"type": "table", "header_rows": 1, "rows": [["条款", "约定"], ["质保期", "12个月"]]},
+        ]),
+        ("org", [
+            {"type": "heading", "level": 1, "text": "九、项目管理机构"},
+            {"type": "heading", "level": 2, "text": "（一）项目管理机构组成表"},
+            {"type": "table", "header_rows": 1, "rows": [["岗位", "姓名"], ["项目经理", "王力志"]]},
+            {"type": "heading", "level": 2, "text": "（二）主要人员简历表"},
+            {"type": "heading", "level": 3, "text": "1、项目经理—王力志"},
+            {"type": "table", "header_rows": 0, "rows": [["姓名", "王力志"], ["职务", "项目经理"]]},
+            {"type": "evidence_card", "header_rows": [["姓名", "职务"], ["王力志", "项目经理"]], "group_id": "grp-wang"},
+            {"type": "p", "text": "【待办-P1：请核对王力志社保原件。】"},
+            {"type": "heading", "level": 3, "text": "2、技术负责人—朱桂伟"},
+            {"type": "table", "header_rows": 0, "rows": [["姓名", "朱桂伟"], ["职务", "技术负责人"]]},
+        ]),
+        ("others", [
+            {"type": "heading", "level": 1, "text": "十六、其他材料"},
+            {"type": "p", "text": "以下按采购文件要求提交相关承诺书："},
+            {"type": "heading", "level": 2, "text": "1、廉洁承诺书"},
+            {"type": "p", "text": "我方承诺严格遵守廉洁从业规定。"},
+            {"type": "p", "text": "承诺人（盖章）：青岛雅合科技发展有限公司"},
+            {"type": "p", "text": "日期：____年__月__日"},
+            {"type": "heading", "level": 2, "text": "2、保密承诺书"},
+            {"type": "p", "text": "我方承诺对采购人资料严格保密。"},
+            {"type": "p", "text": "承诺人（盖章）：青岛雅合科技发展有限公司"},
+            {"type": "p", "text": "日期：____年__月__日"},
+        ]),
+        ("tech", [
+            {"type": "heading", "level": 1, "text": "十、技术方案"},
+            {"type": "heading", "level": 2, "text": "1.1 工程概况"},
+            {"type": "p", "text": "本工程位于湖南岳阳作业区长郴管道沿线。"},
+            {"type": "heading", "level": 2, "text": "1.2 施工方法"},
+            {"type": "p", "text": "采用人工与机械配合开挖验证方式实施。"},
+            {"type": "p", "text": "显式缩进测试段", "indent_chars": 12},
+        ]),
+    ]
+    draft._render("bid", chapters, out, "测试项目")
+    doc = Document(out)
+    by_text = {p.text: p for p in doc.paragraphs if p.text}
+
+    # 1. Review index sub-tables separated cleanly (parent + first child stay together!)
+    assert by_text["（一）初步评审索引表"].paragraph_format.page_break_before is None
+    assert by_text["（二）详细评审索引表"].paragraph_format.page_break_before is True
+
+    # 2. Signoff cluster right-shifted with top seal clearance and keep_with_next
+    sig_first = by_text["响应人（盖章）：青岛雅合科技发展有限公司"]
+    sig_mid = by_text["电话：0532-86672018"]
+    sig_last = next(p for p in doc.paragraphs if p.text == "日期：____年__月__日")
+    assert sig_first.paragraph_format.left_indent.cm == pytest.approx(7.2, abs=0.05)
+    assert sig_first.paragraph_format.space_before.pt == pytest.approx(14.0, abs=0.5)
+    assert sig_first.paragraph_format.keep_with_next is True
+    assert sig_mid.paragraph_format.left_indent.cm == pytest.approx(7.2, abs=0.05)
+    assert sig_mid.paragraph_format.keep_with_next is True
+    assert sig_last.paragraph_format.keep_with_next is not True
+    # Heading after signed letter breaks cleanly
+    assert by_text["（二）投标函附录"].paragraph_format.page_break_before is True
+
+    # 3. Org hierarchy: parent + first child stay together; sibling form sections & post-card personnel break cleanly!
+    assert by_text["（一）项目管理机构组成表"].paragraph_format.page_break_before is None
+    assert by_text["（二）主要人员简历表"].paragraph_format.page_break_before is True
+    assert by_text["1、项目经理—王力志"].paragraph_format.page_break_before is None
+    assert by_text["2、技术负责人—朱桂伟"].paragraph_format.page_break_before is True
+
+    # 4. Commitment letters in same chapter separated cleanly
+    assert by_text["1、廉洁承诺书"].paragraph_format.page_break_before is None
+    assert by_text["2、保密承诺书"].paragraph_format.page_break_before is True
+
+    # 5. Pure technical prose subsections flow uninterrupted without forced page breaks
+    assert by_text["1.1 工程概况"].paragraph_format.page_break_before is None
+    assert by_text["1.2 施工方法"].paragraph_format.page_break_before is None
+    # Explicit indent_chars works cleanly
+    assert by_text["显式缩进测试段"].paragraph_format.left_indent.pt == pytest.approx(144.0, abs=0.5)
+
+
+def test_issued_form_without_caption_has_no_stray_blank_paragraph(monkeypatch):
+    form = Document()
+    tbl = form.add_table(rows=1, cols=2)
+    tbl.cell(0, 0).text = "投标报价"
+    tbl.cell(0, 1).text = "100万元"
+    buf = BytesIO()
+    form.save(buf)
+    monkeypatch.setattr(knowledge, "tender_docx_bytes", lambda _sid: buf.getvalue())
+
+    target = Document()
+    anchor_p = draft._block(target, {"type": "issued_form", "source_id": "f1"}, None)
+    assert len(target.paragraphs) == 0
+    assert len(target.tables) == 1
+    assert anchor_p.text == "投标报价"
+
+
+def test_guardrail_todo_marker_accepts_anchored_body_and_rejects_bare_tags():
+    docs = {
+        "bid": [
+            ("ch1", [
+                {"type": "table", "header_rows": 1, "rows": [["项", "值"], ["报价", "【待办-P1-#1】"]]},
+                {"type": "p", "text": "【待办-P1-#1：核填最终含税总价及税率。】"},
+            ])
+        ],
+        "issues": [("intro", [{"type": "p", "text": guardrail.TODO_CLEAR_NOTICE}])],
+    }
+    findings: list[dict] = []
+    counts = guardrail._check_todo_markers(docs, findings)
+    assert not findings
+    assert counts["P1"] == 2
+
+    # Word renderer highlights 【待办-P1-#1：...】 red bold + yellow
+    doc = Document()
+    draft._block(doc, docs["bid"][0][1][1], draft.DocumentStyle())
+    assert any(
+        "【待办-P1-#1：" in r.text and r.bold and r._r.xpath("./w:rPr/w:highlight[@w:val='yellow']")
+        for r in doc.paragraphs[0].runs
+    )
+
+    # Bare 【待办-P1】 and empty 【待办-P1-#1：】 are still rejected
+    assert guardrail.TODO_MARKER_RE.fullmatch("【待办-P1】") is None
+    assert guardrail.TODO_MARKER_RE.fullmatch("【待办-P1-#1：】") is None
+    assert guardrail.TODO_MARKER_RE.fullmatch("【待办-P1-#1：   】") is None
+

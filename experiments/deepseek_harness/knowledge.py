@@ -472,21 +472,65 @@ def _docx_paragraph(paragraph):
     result = {"type": "paragraph", "text": paragraph.text, "paragraph_kind": "paragraph"}
     if style is not None:
         result["style"] = style.name
-    prop = paragraph._p.find(qn("w:pPr"))
+    direct_ppr = paragraph._p.find(qn("w:pPr"))
+    # Objective OOXML layout cues (only emitted when truthy/non-default so standard body blocks stay compact)
+    has_page_break = False
+    if direct_ppr is not None:
+        pbb = direct_ppr.find(qn("w:pageBreakBefore"))
+        if pbb is not None and pbb.get(qn("w:val"), "1").lower() not in {"0", "false", "off"}:
+            has_page_break = True
+        sect_pr = direct_ppr.find(qn("w:sectPr"))
+        if sect_pr is not None:
+            sect_type = sect_pr.find(qn("w:type"))
+            if sect_type is None or sect_type.get(qn("w:val")) != "continuous":
+                has_page_break = True
+        ind = direct_ppr.find(qn("w:ind"))
+        if ind is not None:
+            chars_vals = [
+                int(ind.get(qn("w:" + k)))
+                for k in ("firstLineChars", "leftChars")
+                if (ind.get(qn("w:" + k)) or "").lstrip("-").isdigit()
+            ]
+            twip_vals = [
+                int(ind.get(qn("w:" + k)))
+                for k in ("firstLine", "left")
+                if (ind.get(qn("w:" + k)) or "").lstrip("-").isdigit()
+            ]
+            if chars_vals and max(chars_vals) >= 600:
+                result["indent_chars"] = round(max(chars_vals) / 100.0, 1)
+            elif not chars_vals and twip_vals and max(twip_vals) >= 1440:
+                result["indent_chars"] = round(max(twip_vals) / 240.0, 1)
+    if not has_page_break and paragraph._p.xpath(".//w:br[@w:type='page']"):
+        has_page_break = True
+    if has_page_break:
+        result["page_break"] = True
+
+    prop = direct_ppr
     seen = set()
+    jc_resolved = False
+    heading_resolved = False
     while prop is not None or style is not None:
-        outline = prop.find(qn("w:outlineLvl")) if prop is not None else None
-        if outline is not None:
-            value = outline.get(qn("w:val"), "")
-            if len(value) == 1 and value in "012345678":
-                result.update(paragraph_kind="heading", heading_level=int(value) + 1)
-            break
-        if style is None or style.style_id in seen:
+        if prop is not None and not jc_resolved:
+            jc = prop.find(qn("w:jc"))
+            if jc is not None:
+                jc_val = (jc.get(qn("w:val")) or "").lower()
+                if jc_val in {"center", "right"}:
+                    result["align"] = jc_val
+                jc_resolved = True
+        if not heading_resolved:
+            outline = prop.find(qn("w:outlineLvl")) if prop is not None else None
+            if outline is not None:
+                value = outline.get(qn("w:val"), "")
+                if len(value) == 1 and value in "012345678":
+                    result.update(paragraph_kind="heading", heading_level=int(value) + 1)
+                heading_resolved = True
+            elif style is not None:
+                if match := re.fullmatch(r"(?:heading|标题)\s*([1-9])", style.style_id or "", re.IGNORECASE):
+                    result.update(paragraph_kind="heading", heading_level=int(match[1]))
+                    heading_resolved = True
+        if (jc_resolved and heading_resolved) or style is None or style.style_id in seen:
             break
         seen.add(style.style_id)
-        if match := re.fullmatch(r"(?:heading|标题)\s*([1-9])", style.style_id or "", re.IGNORECASE):
-            result.update(paragraph_kind="heading", heading_level=int(match[1]))
-            break
         prop = style.element.find(qn("w:pPr"))
         style = style.base_style
     return result
@@ -1027,12 +1071,41 @@ class Knowledge:
         return {**{key: value for key, value in item.items() if not key.startswith("_")},
                 "source_id": source_id, "fillable_slots": self._docx_slots(item, 0, len(item["rows"]))}
 
+    def docx_section_blocks(self, source_id, start_block, end_block):
+        """Return a contiguous paragraph-only range and physical body indices for native XML cloning."""
+        source_id = self._docx_source(source_id)
+        self.tender_docx_bytes(source_id)
+        blocks = _fetch(self.docx_blocks, source_id, "招标 DOCX")
+        if (type(start_block) is not int or type(end_block) is not int
+                or not 1 <= start_block <= end_block <= len(blocks)):
+            raise EvidenceError("source_section 块号范围超出冻结 DOCX 范围。")
+        if end_block - start_block + 1 > 80:
+            raise EvidenceError("source_section 单次最多引用 80 个连续段落块，请按小节拆分。")
+        selected = blocks[start_block - 1:end_block]
+        non_para = [item["block"] for item in selected if item["type"] != "paragraph"]
+        if non_para:
+            raise EvidenceError(
+                f"source_section 仅支持纯段落区间（第 {non_para[0]} 块为表格，请用 source_table 装配并在表前后分段引用）。"
+            )
+        return {
+            "source_id": source_id,
+            "start_block": start_block,
+            "end_block": end_block,
+            "blocks": [
+                {"block": item["block"], "body_index": item["body_index"], "text": item["text"]}
+                for item in selected
+            ],
+        }
+
     def _docx_view(self, source_id=None, block=None, end_block=None, offset=0, limit=None, rows_offset=0):
         source_id = self._docx_source(source_id)
         blocks = _fetch(self.docx_blocks, source_id, "官方随附 DOCX")
         header = _public(self.docx_rows[source_id], "source_id", "sha256", "title", "parent_id", "role")
         header.update(is_main=self.main_tender == {"format": "docx", "source_id": source_id}, block_count=len(blocks))
-        structure_keys = ("block", "type", "paragraph_kind", "heading_level", "style")
+        structure_keys = (
+            "block", "type", "paragraph_kind", "heading_level", "style",
+            "page_break", "align", "indent_chars",
+        )
         if block is None:
             if end_block is not None:
                 raise EvidenceError("指定 end_block 时须同时提供起始 block。")
@@ -1878,6 +1951,10 @@ def tender_docx_bytes(source_id: str | None = None) -> bytes:
 
 def docx_table_block(source_id: str, block: int) -> dict:
     return _knowledge().docx_table_block(source_id, block)
+
+
+def docx_section_blocks(source_id: str, start_block: int, end_block: int) -> dict:
+    return _knowledge().docx_section_blocks(source_id, start_block, end_block)
 
 
 def evidence_image(evidence_id: str) -> tuple[bytes, str]:

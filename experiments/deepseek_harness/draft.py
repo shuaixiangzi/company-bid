@@ -26,6 +26,7 @@ from docx.oxml.ns import qn
 from docx.section import Section
 from docx.shared import Cm, Pt, RGBColor
 from docx.table import Table
+from docx.text.paragraph import Paragraph
 from docx.text.run import Run
 from PIL import Image
 
@@ -53,16 +54,17 @@ KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,38}\Z")
 _ANCHOR = r"[A-Za-z][A-Za-z0-9_]{0,38}"
 REF = re.compile(rf"\[\[page:(?P<page>{_ANCHOR})\]\]|\[\[link:(?P<link>{_ANCHOR})\|(?P<label>[^\[\]\r\n]+)\]\]")
 _INLINE_TEXT = re.compile(rf"{REF.pattern}|(?P<todo>{TODO_MARKER_RE.pattern})")
-TYPES = {"title","heading","p","break","toc","table","source_table","evidence","group","issued_form","evidence_card","image_grid"}
+TYPES = {"title","heading","p","break","toc","table","source_table","source_section","evidence","group","issued_form","evidence_card","image_grid"}
 TEXT_BLOCKS = {"title", "heading", "p"}
 TABLE_BLOCKS = {"table", "source_table"}
 GRAMMAR = (
     "逐章写入。blocks 是对象数组，每块 type 如下。title/heading/p 用 text，heading 可用 level 1–3，"
-    "可选 align(left/center/right)、page_break_before。break 换页，toc 插入真实目录域。"
+    "可选 align(left/center/right)、page_break_before，p 另可选 indent_chars(0–24 左缩进字符数)。break 换页，toc 插入真实目录域。"
     "table 用 rows(字符串二维数组)，可选 widths(相对列宽)、merges([[r0,c0,r1,c1]])、header_rows，分组横幅行可用 merges 跨列合并。"
     "证件粘贴位可用空字符串矩阵和 header_rows=0，min_row_height_cm 可设最小行高 0.3–6 厘米，内容较高时自动扩展。"
     "source_table 用 page,table(均从1开始)，可选 source_id（非主件 PDF）、fills([[零基行,零基列,文本]])、cell_edits([[零基行,零基列,原文子串before,替换文本after]])、append_rows([[各列文本]])、header_rows，保留原件网格及最小行高。"
     "DOCX 原表用 source_id + block（一基块号），不可同时传 page/table；空单元格按 bid_tender_docx 的 fillable_slots 零基坐标用 fills 填槽，含模板文字/空格/占位符的非空单元格用 cell_edits([[零基行,零基列,原文子串before,替换文本after]])精准原位替换（before 须在该格唯一命中，保留同格其余原文及字体边框）；行数超出原表空白行时直接用 append_rows 克隆原表数据行追加（自动跨页重复原表头，勿另建样式不一致的普通 table 续表），禁止改写固定表头和改动几何。"
+    "source_section 用 source_id + start_block + end_block（均从1开始的纯段落区间，最多80段且不含表格），原样克隆招标 DOCX 固定信函/声明/承诺书及签章落款的原始段落样式、行距与右移缩进，可选 edits([[原文子串before,替换文本after]] 或 [[块号,before,after]]) 原位替换占位或空槽（自动保留原段落样式与红黄待办高亮），可选 page_break_before。"
     "显式 min_row_height_cm 可覆盖 table/source_table 的最小行高。"
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true/false 控制 A4 横向页（≥7 列且内容拥挤的多列宽表默认自动切 A4 横向页，表后自动恢复竖向）。"
@@ -106,6 +108,12 @@ def tool_specs():
                                 "description":"仅 source_table，在原件空白数据行填满后按原表行模板追加行（保持原件字体、列宽与跨页重复表头）"},
                  "cell_edits":{"type":"array","items":{"type":"array"},
                                "description":"仅 source_table，对含模板占位/空格/提示文字的非空单元格做精准原位替换：[[零基行,零基列,原文子串before,替换文本after]]，before 须在该格唯一命中"},
+                 "start_block":{"type":"integer","minimum":1,"description":"仅 source_section，起始 DOCX 段落块号（从 1 开始）"},
+                 "end_block":{"type":"integer","minimum":1,"description":"仅 source_section，结束 DOCX 段落块号（含，纯段落区间最多 80 段）"},
+                 "edits":{"type":"array","items":{"type":"array"},
+                          "description":"仅 source_section，原位替换区间内占位/空槽：[[before,after]] 或 [[块号,before,after]]"},
+                 "indent_chars":{"type":"number","minimum":0,"maximum":24,
+                                 "description":"仅 p，显式设置整段左缩进字符数（0–24，如落款右移）"},
                  "replacements":{"type":"object","additionalProperties":text,
                                  "description":"仅 issued_form，键为原表域名或从 1 开始的待办域序号，值为已核事实"},
                  "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
@@ -163,6 +171,10 @@ def _check_block(block):
     kind=block["type"]
     if "landscape" in block and (kind not in TABLE_BLOCKS or not isinstance(block["landscape"], bool)):
         raise ValueError("landscape 仅用于 table/source_table，取布尔值")
+    if "indent_chars" in block:
+        ic = block["indent_chars"]
+        if kind != "p" or type(ic) not in (int, float) or not 0 <= ic <= 24:
+            raise ValueError("indent_chars 仅用于 p，范围为 0–24 字符")
     if "min_row_height_cm" in block:
         height = block["min_row_height_cm"]
         if kind not in (TABLE_BLOCKS | {"image_grid"}) or type(height) not in (int, float) or not 0.3 <= height <= 6:
@@ -260,6 +272,20 @@ def _check_block(block):
         if kind != "source_table":
             raise ValueError("cell_edits 仅用于 source_table")
         _source_cell_edits(block)
+    if "edits" in block:
+        if kind != "source_section":
+            raise ValueError("edits 仅用于 source_section")
+        _source_section_edits(block)
+    if kind == "source_section":
+        sb, eb = block.get("start_block"), block.get("end_block")
+        if (not _check_text(block.get("source_id")).strip()
+                or type(sb) is not int or type(eb) is not int
+                or sb < 1 or eb < sb or eb - sb + 1 > 80
+                or {"page", "table", "block", "rows", "fills", "cell_edits", "append_rows", "landscape"} & block.keys()):
+            raise ValueError("source_section 需提供 source_id 及有效的纯段落块号范围 start_block..end_block（最多 80 段）")
+        for target_blk, _, _ in _source_section_edits(block):
+            if target_blk is not None and not (sb <= target_blk <= eb):
+                raise ValueError("source_section.edits 中的块号超出 start_block..end_block 范围")
     if kind == "source_table":
         if "block" in block:
             if (not _check_text(block.get("source_id")) or type(block["block"]) is not int or block["block"] < 1
@@ -330,6 +356,28 @@ def _apply_cell_edit_text(current_text: str, before: str, after: str, row: int, 
     if hits > 1:
         raise ValueError(f"source_table.cell_edits 第{row}行第{col}列原文片段出现多次，请扩大 before 上下文")
     return norm.replace(before, after, 1)
+
+
+def _source_section_edits(block):
+    edits = block.get("edits", [])
+    if not isinstance(edits, list):
+        raise ValueError("source_section.edits 必须是 [before, after] 或 [块号, before, after] 数组")
+    cleaned = []
+    for item in edits:
+        if isinstance(item, list) and len(item) == 2:
+            target_blk = None
+            before = _check_text(item[0]).replace("\r\n", "\n")
+            after = _check_text(item[1]).replace("\r\n", "\n")
+        elif isinstance(item, list) and len(item) == 3 and type(item[0]) is int and item[0] >= 1:
+            target_blk = item[0]
+            before = _check_text(item[1]).replace("\r\n", "\n")
+            after = _check_text(item[2]).replace("\r\n", "\n")
+        else:
+            raise ValueError("source_section.edits 每项必须为 [before, after] 或 [块号, before, after]")
+        if not before:
+            raise ValueError("source_section.edits 的 before 必须为非空原文子串")
+        cleaned.append((target_blk, before, after))
+    return cleaned
 
 
 def _form_key(text):
@@ -1358,6 +1406,14 @@ def _docx_table_block(source_id, block):
     return knowledge.docx_table_block(source_id, block)
 
 
+def _docx_section_blocks(source_id, start_block, end_block):
+    if __package__:
+        from . import knowledge
+    else:
+        import knowledge
+    return knowledge.docx_section_blocks(source_id, start_block, end_block)
+
+
 _FOOTER_NOTE_CELL = re.compile(r"^(?:备注|注|说明)\s*[:：]?$")
 
 
@@ -1529,6 +1585,164 @@ def _prepared_docx_table(block, original, native, *, document=None):
     return copy
 
 
+def _template_run_rpr(p_elem):
+    picked = None
+    for run in p_elem.findall(qn("w:r")):
+        rpr = run.find(qn("w:rPr"))
+        if rpr is not None and any((t.text or "").strip() for t in run.findall(qn("w:t"))):
+            picked = deepcopy(rpr)
+            break
+    if picked is None:
+        for run in p_elem.findall(qn("w:r")):
+            rpr = run.find(qn("w:rPr"))
+            if rpr is not None:
+                picked = deepcopy(rpr)
+                break
+    if picked is None:
+        p_pr = p_elem.find(qn("w:pPr"))
+        if p_pr is not None and (p_rpr := p_pr.find(qn("w:rPr"))) is not None:
+            picked = deepcopy(p_rpr)
+    if picked is not None:
+        for hl in list(picked.findall(qn("w:highlight"))):
+            if (hl.get(qn("w:val")) or "").lower() == "none":
+                picked.remove(hl)
+    return picked
+
+
+def _apply_template_rpr(run_elem, tpl_rpr, *, in_hyperlink=False):
+    if tpl_rpr is None:
+        return
+    existing = run_elem.find(qn("w:rPr"))
+    is_todo = existing is not None and existing.find(qn("w:highlight")) is not None
+    if existing is None and not in_hyperlink:
+        run_elem.insert(0, deepcopy(tpl_rpr))
+        return
+    merged = deepcopy(tpl_rpr)
+    if is_todo or in_hyperlink:
+        for tag in ("w:color", "w:b", "w:bCs", "w:highlight", "w:shd", "w:u", "w14:textFill"):
+            for node in list(merged.findall(qn(tag))):
+                merged.remove(node)
+    if existing is not None:
+        run_elem.remove(existing)
+    run_elem.insert(0, merged)
+    run_obj = Run(run_elem, None)
+    if in_hyperlink:
+        run_obj.underline = True
+        run_obj.font.color.rgb = RGBColor(0x05, 0x63, 0xC1)
+    if is_todo:
+        _style_todo_run(run_obj, keep_color=in_hyperlink)
+
+
+def _rewrite_cloned_paragraph(p_elem, original, new_text):
+    tpl_rpr = _template_run_rpr(p_elem)
+    for child in list(p_elem):
+        if child.tag != qn("w:pPr"):
+            p_elem.remove(child)
+    para = Paragraph(p_elem, original)
+    _add_text(para, new_text)
+    if tpl_rpr is not None:
+        for child in p_elem:
+            if child.tag == qn("w:r"):
+                _apply_template_rpr(child, tpl_rpr, in_hyperlink=False)
+            elif child.tag == qn("w:hyperlink"):
+                for hrun in child.findall(qn("w:r")):
+                    _apply_template_rpr(hrun, tpl_rpr, in_hyperlink=True)
+
+
+def _prepared_docx_section(block, original, section_info, *, document=None):
+    _check_block(block)
+    entries = section_info["blocks"]
+    if not entries:
+        raise ValueError("source_section 区间为空")
+    wrapper = OxmlElement("w:body")
+    cloned = []
+    break_only_blocks = set()
+    for entry in entries:
+        src_p = original.element.body[entry["body_index"]]
+        if src_p.tag != qn("w:p") or _has_unsupported_rel(src_p, original):
+            raise ValueError("该 DOCX 原段含外部部件或非段落元素，无法通过 source_section 安全克隆")
+        p_copy = deepcopy(src_p)
+        has_page_br = bool(p_copy.xpath(".//w:br[@w:type='page']"))
+        for br in list(p_copy.xpath(".//w:br[@w:type='page'] | .//w:lastRenderedPageBreak")):
+            if (parent := br.getparent()) is not None:
+                parent.remove(br)
+        p_pr = p_copy.find(qn("w:pPr"))
+        if p_pr is not None:
+            for tag in (qn("w:pageBreakBefore"), qn("w:sectPr")):
+                for node in list(p_pr.findall(tag)):
+                    p_pr.remove(node)
+        if has_page_br and not Paragraph(p_copy, original).text.strip() and not p_copy.xpath(".//w:drawing | .//w:object | .//w:pict"):
+            break_only_blocks.add(entry["block"])
+        wrapper.append(p_copy)
+        cloned.append((entry["block"], p_copy))
+
+    _flatten_form_fields(wrapper)
+    _strip_outline_levels(wrapper)
+
+    edits = _source_section_edits(block)
+    if edits:
+        texts = {blk_no: Paragraph(p_el, original).text.replace("\r\n", "\n") for blk_no, p_el in cloned}
+        modified = set()
+        for target_blk, before, after in edits:
+            if target_blk is not None:
+                if target_blk not in texts:
+                    raise ValueError(f"source_section.edits 块号 {target_blk} 不在所选区间内")
+                hits = texts[target_blk].count(before)
+                if hits == 0:
+                    raise ValueError(f"source_section.edits 第 {target_blk} 块未找到原文片段")
+                if hits > 1:
+                    raise ValueError(f"source_section.edits 第 {target_blk} 块原文片段出现多次，请扩大 before 上下文")
+                texts[target_blk] = texts[target_blk].replace(before, after, 1)
+                modified.add(target_blk)
+            else:
+                matched_blocks = [(blk_no, txt.count(before)) for blk_no, txt in texts.items() if txt.count(before) > 0]
+                total_hits = sum(cnt for _, cnt in matched_blocks)
+                if total_hits == 0:
+                    raise ValueError("source_section.edits 未在所选区间找到原文片段")
+                if total_hits > 1:
+                    raise ValueError("source_section.edits 原文片段在区间内出现多次，请改用 [块号, before, after] 或扩大 before 上下文")
+                hit_blk = matched_blocks[0][0]
+                texts[hit_blk] = texts[hit_blk].replace(before, after, 1)
+                modified.add(hit_blk)
+        for blk_no, p_el in cloned:
+            if blk_no not in modified:
+                continue
+            if any(_field_instructions(p_el)) or p_el.xpath(".//w:tbl | .//w:drawing | .//w:object | .//w:pict"):
+                raise ValueError(f"source_section 第 {blk_no} 块含域或图表，无法通过 edits 改写")
+            _rewrite_cloned_paragraph(p_el, original, texts[blk_no])
+            break_only_blocks.discard(blk_no)
+
+    # Drop leading/trailing pure page-break spacer paragraphs so cloning never creates stray blank pages.
+    while len(cloned) > 1 and cloned[0][0] in break_only_blocks:
+        _, drop_el = cloned.pop(0)
+        wrapper.remove(drop_el)
+    while len(cloned) > 1 and cloned[-1][0] in break_only_blocks:
+        _, drop_el = cloned.pop()
+        wrapper.remove(drop_el)
+
+    if document is not None:
+        _clone_embedded_images(wrapper, original, document)
+    return wrapper
+
+
+def _copy_docx_section(document, block, original, section_info, *, page_break_before=False):
+    wrapper = _prepared_docx_section(block, original, section_info, document=document)
+    _copy_form_styles(document, original, wrapper)
+    end = document.element.body.sectPr
+    inserted = []
+    for element in list(wrapper):
+        if element.tag == qn("w:p"):
+            end.addprevious(element)
+            inserted.append(element)
+    if not inserted:
+        p = document.add_paragraph("")
+    else:
+        p = Paragraph(inserted[0], document)
+    if page_break_before:
+        p.paragraph_format.page_break_before = True
+    return p
+
+
 def _prepared_issued_form(block, original, *, document=None):
     _check_block(block)
     body = deepcopy(original.element.body)
@@ -1553,11 +1767,13 @@ def _rendered_paragraphs(body):
                       and next(node.iterancestors(qn("w:del")), None) is None)
 
 
-def rendered_form_paragraph_texts(block, *, docx_bytes, native=None):
+def rendered_form_paragraph_texts(block, *, docx_bytes, native=None, section_info=None):
     """Expose the same frozen source text and user fills that reach the Word body."""
     original = Document(BytesIO(docx_bytes))
     if block["type"] == "issued_form":
         body = _prepared_issued_form(block, original)
+    elif block["type"] == "source_section":
+        body = _prepared_docx_section(block, original, section_info)
     else:
         body = _prepared_docx_table(block, original, native)
     return list(_rendered_paragraphs(body))
@@ -1657,13 +1873,19 @@ def _keep_form_table_line_height(document, source):
             successor.addprevious(deepcopy(original))
 
 
-def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=None,native_form=None,force_landscape=None):
+def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=None,native_form=None,section_info=None,force_landscape=None):
     kind=b["type"]
     if kind == "source_table" and "block" in b:
         _check_block(b)
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
         native = native_form if native_form is not None else _docx_table_block(b["source_id"], b["block"])
         return _copy_docx_table(d, b, original, native)
+    if kind == "source_section":
+        _check_block(b)
+        original = original_form if original_form is not None else _issued_form_document(b["source_id"])
+        sec_info = section_info if section_info is not None else _docx_section_blocks(b["source_id"], b["start_block"], b["end_block"])
+        pb = bool(b.get("page_break_before")) if evidence_page_break is None else bool(evidence_page_break)
+        return _copy_docx_section(d, b, original, sec_info, page_break_before=pb)
     if kind in TABLE_BLOCKS:
         return _table(d,b,style,force_landscape=force_landscape)
     if kind=="evidence":
@@ -1690,14 +1912,25 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=
         body = _prepared_issued_form(b, original, document=d)
         _copy_form_styles(d, original, body)
         _keep_form_table_line_height(d, original)
-        p=d.add_paragraph(b.get("caption",""))
-        p.paragraph_format.keep_with_next = True
+        caption = b.get("caption", "")
+        p = None
+        if caption:
+            p = d.add_paragraph(caption)
+            p.paragraph_format.keep_with_next = True
+        first_p = None
         for element in list(body):
             if element.tag != qn("w:sectPr"):
                 d.element.body.sectPr.addprevious(element)
+                if first_p is None:
+                    if element.tag == qn("w:p"):
+                        first_p = Paragraph(element, d)
+                    elif element.tag == qn("w:tbl"):
+                        tbl_obj = Table(element, d)
+                        if tbl_obj.rows and tbl_obj.rows[0].cells and tbl_obj.rows[0].cells[0].paragraphs:
+                            first_p = tbl_obj.rows[0].cells[0].paragraphs[0]
             if element.tag == qn("w:tbl"):
                 _keep_short_fixed_table(Table(element, d), d.sections[-1])
-        return p
+        return p if p is not None else (first_p if first_p is not None else d.add_paragraph(""))
     if kind=="break":
         return d.add_page_break()
     if toc_heading:
@@ -1718,6 +1951,9 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=
         p.alignment=align[b["align"]]
         if b["align"] in {"center", "right"}:
             _indent(p._p, 0, style.body_pt)
+    if kind == "p" and "indent_chars" in b:
+        _indent(p._p, 0, style.body_pt)
+        p.paragraph_format.left_indent = Pt(float(b["indent_chars"]) * style.body_pt)
     return p
 
 
@@ -1971,6 +2207,146 @@ def _table_section(document, style, landscape, previous_break):
         section.page_width, section.page_height = Cm(29.7), Cm(21)
 
 
+_SIGNOFF_ENTITY_RE = re.compile(
+    r"^(?:响应人|响应单位|投标人|投标单位|供应商|报价人|报价单位|申请人|承诺人|声明人|竞标人|参选人|比选申请人|"
+    r"法定代表人|企业法定代表人|单位负责人|委托代理人|授权代理人|授权委托人|授权代表|被授权人|签字代表)"
+    r"(?:\s*(?:名称|全称|或其委托代理人|或授权代表|或委托代理人|或授权代理人))?"
+    r"(?:\s*[（(][^）)\n]{1,16}[）)])*"
+    r"(?:\s*[：:]|\s*$)"
+)
+_SIGNOFF_AUX_RE = re.compile(
+    r"^(?:(?:签署|投标|响应|报价|填写|落款)?日期|地\s*址|电\s*话|传\s*真|邮\s*编|邮政编码|网\s*址|"
+    r"电子邮箱|邮\s*箱|开户银行|银行账号|联系人|联系电话|手\s*机)(?:\s*[（(][^）)\n]{1,10}[）)])*\s*[：:]"
+    r"|^[_＿\s\d零〇一二三四五六七八九十]{0,8}年[_＿\s\d一二三四五六七八九十]{0,6}月[_＿\s\d一二三四五六七八九十]{0,6}日$"
+    r"|^[（(](?:盖(?:单位)?(?:公)?章|签字(?:或盖章)?|盖章)[）)]$"
+)
+_TRAILING_NOTE_RE = re.compile(r"^(?:注|备注|说明|附注|填写说明|温馨提示)[：:]")
+_FORM_OR_PROOF_TYPES = frozenset({
+    "table", "source_table", "issued_form", "image_grid", "evidence", "group", "evidence_card",
+})
+
+
+def _norm_signoff_line(text: str) -> str:
+    return re.sub(r"[\s\u3000]+", " ", unicodedata.normalize("NFKC", text or "")).strip()
+
+
+def _is_signoff_entity_line(text: str) -> bool:
+    s = _norm_signoff_line(text)
+    if not (2 <= len(s) <= 80) or REF.search(s):
+        return False
+    return bool(_SIGNOFF_ENTITY_RE.match(s))
+
+
+def _is_signoff_aux_line(text: str) -> bool:
+    s = _norm_signoff_line(text)
+    if not (2 <= len(s) <= 80) or REF.search(s):
+        return False
+    return bool(_SIGNOFF_AUX_RE.match(s))
+
+
+def _is_signoff_candidate_p(block: dict) -> tuple[bool, bool]:
+    """Return (is_candidate, has_entity_line) for a plain `p` block without explicit align/indent."""
+    if block.get("type") != "p" or "align" in block or "indent_chars" in block:
+        return False, False
+    raw = (block.get("text") or "").strip()
+    if not raw or REF.search(raw):
+        return False, False
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines or len(lines) > 8:
+        return False, False
+    has_entity = False
+    for ln in lines:
+        if _is_signoff_entity_line(ln):
+            has_entity = True
+        elif not _is_signoff_aux_line(ln):
+            return False, False
+    return True, has_entity
+
+
+def _detect_signoff_clusters(blocks: list[dict]) -> dict[int, tuple[bool, bool]]:
+    """Map block index -> (is_first, is_last) for contiguous formal signoff/contact/date clusters."""
+    clusters: dict[int, tuple[bool, bool]] = {}
+    idx = 0
+    total = len(blocks)
+    while idx < total:
+        ok, has_ent = _is_signoff_candidate_p(blocks[idx])
+        if not ok:
+            idx += 1
+            continue
+        run = [idx]
+        run_has_entity = has_ent
+        end = idx + 1
+        while end < total and len(run) < 8:
+            ok2, has_ent2 = _is_signoff_candidate_p(blocks[end])
+            if not ok2:
+                break
+            run.append(end)
+            run_has_entity = run_has_entity or has_ent2
+            end += 1
+        # Either 2..8 consecutive signoff paragraphs, or a single multi-line signoff paragraph.
+        single_multiline = (
+            len(run) == 1
+            and len([ln for ln in (blocks[run[0]].get("text") or "").splitlines() if ln.strip()]) >= 2
+        )
+        if run_has_entity and (len(run) >= 2 or single_multiline):
+            for pos, blk_i in enumerate(run):
+                clusters[blk_i] = (pos == 0, pos == len(run) - 1)
+        idx = end
+    return clusters
+
+
+def _source_section_ends_with_signoff(section_info: dict) -> bool:
+    non_empty = [
+        _norm_signoff_line(item.get("text") or "")
+        for item in section_info.get("blocks", [])
+        if (item.get("text") or "").strip()
+    ]
+    if not non_empty:
+        return False
+    tail = non_empty[-6:]
+    entity_hits = sum(1 for ln in tail if _is_signoff_entity_line(ln))
+    aux_hits = sum(1 for ln in tail if _is_signoff_aux_line(ln))
+    if entity_hits < 1 or (entity_hits + aux_hits) < 2:
+        return False
+    last = tail[-1]
+    return bool(_is_signoff_entity_line(last) or _is_signoff_aux_line(last) or _TRAILING_NOTE_RE.match(last))
+
+
+def _is_trailing_note_or_todo(block: dict) -> bool:
+    if block.get("type") != "p":
+        return False
+    txt = (block.get("text") or "").strip()
+    if not txt:
+        return True
+    if _TRAILING_NOTE_RE.match(txt):
+        return True
+    stripped = TODO_MARKER_RE.sub("", txt).strip(" 。，,;；:：()（）")
+    return not stripped
+
+
+def _subsection_profile(
+    blocks: list[dict],
+    heading_index: int,
+    signoff_indices: set[int],
+    section_signoff_indices: set[int],
+) -> tuple[bool, bool]:
+    """Return (has_form_or_proof, has_signoff) inside the subtree owned by blocks[heading_index]."""
+    level = blocks[heading_index].get("level", 1)
+    has_form_or_proof = False
+    has_signoff = False
+    for j in range(heading_index + 1, len(blocks)):
+        blk = blocks[j]
+        if blk.get("type") == "heading" and blk.get("level", 1) <= level:
+            break
+        if blk.get("type") in _FORM_OR_PROOF_TYPES:
+            has_form_or_proof = True
+        if j in signoff_indices or j in section_signoff_indices:
+            has_signoff = True
+        if has_form_or_proof and has_signoff:
+            break
+    return has_form_or_proof, has_signoff
+
+
 def _render(role,chapters,target,title,names=None):
     active_names = names or _active_names()
     style=DocumentStyle()
@@ -1985,6 +2361,7 @@ def _render(role,chapters,target,title,names=None):
     default_grid_key = tuple(sorted(default_grid.attrib.items())) if default_grid is not None else None
     forms = {}
     word_tables = {}
+    word_sections = {}
 
     def _load_word_form(block):
         source_id = block["source_id"]
@@ -1998,6 +2375,16 @@ def _render(role,chapters,target,title,names=None):
                 word_tables[ref] = _docx_table_block(*ref)
             nat = word_tables[ref]
         return orig, nat
+
+    def _load_word_section(block):
+        source_id = block["source_id"]
+        if source_id not in forms:
+            forms[source_id] = _issued_form_document(source_id)
+        orig = forms[source_id]
+        ref = (source_id, block["start_block"], block["end_block"])
+        if ref not in word_sections:
+            word_sections[ref] = _docx_section_blocks(*ref)
+        return orig, word_sections[ref]
 
     def _norm_hdr_cell(value):
         return re.sub(r"[\s　]+", "", unicodedata.normalize("NFKC", str(value or ""))).casefold()
@@ -2092,6 +2479,11 @@ def _render(role,chapters,target,title,names=None):
     previous_toc = False
     previous_review_index = False
     previous_was_evidence = False
+    seen_evidence_in_section = False
+    after_signed_doc = False
+    seen_form_or_proof_in_section = False
+    seen_content_in_section = False
+    prev_heading_level = None
     has_previous_chapter = False
     carried_anchors = []
     for ch_index, (key, raw_blocks) in enumerate(chapters):
@@ -2110,6 +2502,12 @@ def _render(role,chapters,target,title,names=None):
             and blocks[0]["type"] != "break" and not blocks[0].get("page_break_before")
             and (previous_review_index or _is_top_level_chapter_heading(blocks[0]))
         )
+        if cover_break or toc_break or chapter_break:
+            seen_evidence_in_section = False
+            after_signed_doc = False
+            seen_form_or_proof_in_section = False
+            seen_content_in_section = False
+            prev_heading_level = None
         def _load_pdf_table_rows(block):
             try:
                 import knowledge
@@ -2192,7 +2590,28 @@ def _render(role,chapters,target,title,names=None):
         previous_review_index = is_review_index
         has_previous_chapter = True
         after_toc_in_chapter = False
+        if cover_chapter or toc_chapter:
+            seen_evidence_in_section = False
+            after_signed_doc = False
+            seen_form_or_proof_in_section = False
+            seen_content_in_section = False
+            prev_heading_level = None
         cover_layout = _cover_layout(blocks, style, title, d.sections[-1]) if cover_chapter else {}
+        signoff_clusters = (
+            _detect_signoff_clusters(blocks)
+            if role == "bid" and not cover_chapter and not toc_chapter else {}
+        )
+        signoff_indices = set(signoff_clusters)
+        section_signoff_indices = set()
+        if role == "bid" and not cover_chapter and not toc_chapter:
+            for s_idx, s_blk in enumerate(blocks):
+                if s_blk["type"] == "source_section":
+                    try:
+                        _, s_info = _load_word_section(s_blk)
+                        if _source_section_ends_with_signoff(s_info):
+                            section_signoff_indices.add(s_idx)
+                    except Exception:
+                        pass
         for i,b in enumerate(blocks):
             if _is_orphan_duplicate_heading(role, chapters, ch_index, blocks, i):
                 orphan_anchor = b.get("anchor")
@@ -2206,9 +2625,12 @@ def _render(role,chapters,target,title,names=None):
             form_block, form_role = _response_form_for_position(blocks, i)
             original = None
             native = None
+            section_info = None
             source_geometry = None
             source_grid = None
-            if form_block and _uses_word_geometry(form_block):
+            if kind == "source_section":
+                original, section_info = _load_word_section(render_block)
+            elif form_block and _uses_word_geometry(form_block):
                 original, native = _load_word_form(form_block)
                 source_section = _word_source_section(original, native)
                 source_geometry = _issued_form_geometry(source_section)
@@ -2243,9 +2665,40 @@ def _render(role,chapters,target,title,names=None):
                                       and kind in {"heading", "table", "source_table", "issued_form"}
                                       and not b.get("page_break_before"))
             after_evidence_heading_break = (
-                role == "bid" and previous_was_evidence and kind == "heading"
+                role == "bid" and (previous_was_evidence or seen_evidence_in_section) and kind == "heading"
                 and previous_break is None and not b.get("page_break_before")
             )
+            after_evidence_table_break = (
+                role == "bid" and not cover_chapter and not toc_chapter
+                and previous_was_evidence and previous_break is None and not b.get("page_break_before")
+                and (
+                    kind in TABLE_BLOCKS
+                    or (
+                        kind == "p"
+                        and not _is_trailing_note_or_todo(b)
+                        and len((b.get("text") or "").strip()) <= 60
+                        and i + 1 < len(blocks)
+                        and blocks[i + 1]["type"] in TABLE_BLOCKS
+                    )
+                )
+            )
+            after_signed_heading_break = (
+                role == "bid" and not cover_chapter and not toc_chapter
+                and after_signed_doc and kind == "heading"
+                and previous_break is None and not b.get("page_break_before")
+            )
+            business_subform_break = False
+            if (role == "bid" and not cover_chapter and not toc_chapter
+                    and kind == "heading" and previous_break is None and not b.get("page_break_before")):
+                cur_level = render_block.get("level", 1)
+                sub_has_form, sub_has_signoff = _subsection_profile(
+                    blocks, i, signoff_indices, section_signoff_indices,
+                )
+                if seen_form_or_proof_in_section and (sub_has_form or sub_has_signoff):
+                    business_subform_break = True
+                elif (seen_content_in_section and sub_has_signoff
+                      and (prev_heading_level is None or cur_level <= prev_heading_level)):
+                    business_subform_break = True
             inline_chapter_break = (
                 role == "bid" and i > 0 and kind == "heading" and b.get("level", 1) == 1
                 and bool(_CHAPTER_HEADING_RE.match((b.get("text") or "").strip()))
@@ -2255,21 +2708,46 @@ def _render(role,chapters,target,title,names=None):
                           or i == 0 and (cover_break_before_evidence or toc_break or chapter_break)
                           or same_chapter_toc_break
                           or after_evidence_heading_break
+                          or after_evidence_table_break
+                          or after_signed_heading_break
+                          or business_subform_break
                           or inline_chapter_break) and not section_started
             if kind == "toc":
                 after_toc_in_chapter = True
             elif kind == "break" or page_break or section_started or same_chapter_toc_break:
                 after_toc_in_chapter = False
-            self_page_break = kind in {"evidence", "group", "evidence_card", "image_grid"}
+            self_page_break = kind in {"evidence", "group", "evidence_card", "image_grid", "source_section"}
             toc_heading = toc_chapter and kind == "heading" and "".join(b["text"].split()) == "目录"
             if page_break and kind not in TEXT_BLOCKS and not self_page_break:
                 d.add_page_break()
             p=_block(d,render_block,style,toc_heading=toc_heading,evidence_page_break=bool(self_page_break and page_break),
-                     original_form=original if form_role == "self" else None,
+                     original_form=original if (form_role == "self" or kind == "source_section") else None,
                      native_form=native if form_role == "self" else None,
+                     section_info=section_info,
                      force_landscape=wants_landscape if kind in TABLE_BLOCKS else None)
             previous_break = p if kind == "break" else None
-            previous_was_evidence = kind in {"evidence", "group", "evidence_card"}
+            if kind in {"break", "heading"}:
+                previous_was_evidence = False
+                seen_evidence_in_section = False
+                after_signed_doc = False
+                seen_form_or_proof_in_section = False
+                seen_content_in_section = False
+                prev_heading_level = render_block.get("level", 1) if kind == "heading" else None
+            else:
+                if kind in {"evidence", "group", "evidence_card"}:
+                    previous_was_evidence = True
+                    seen_evidence_in_section = True
+                elif not (previous_was_evidence and _is_trailing_note_or_todo(b)):
+                    previous_was_evidence = False
+                if (i in signoff_clusters and signoff_clusters[i][1]) or i in section_signoff_indices:
+                    after_signed_doc = True
+                elif not (after_signed_doc and _is_trailing_note_or_todo(b)):
+                    if kind in _FORM_OR_PROOF_TYPES or kind == "source_section" or (kind == "p" and not _is_trailing_note_or_todo(b)):
+                        after_signed_doc = False
+                if kind in _FORM_OR_PROOF_TYPES:
+                    seen_form_or_proof_in_section = True
+                if kind in _FORM_OR_PROOF_TYPES or kind == "source_section" or (kind == "p" and (b.get("text") or "").strip()):
+                    seen_content_in_section = True
             if kind in {"heading", "p"} and form_role == "intro":
                 p.paragraph_format.keep_together = True
                 p.paragraph_format.keep_with_next = True
@@ -2282,6 +2760,16 @@ def _render(role,chapters,target,title,names=None):
                     p.paragraph_format.keep_with_next = True
             if i in cover_layout and not toc_heading:
                 _cover_text(p, b, style, cover_layout[i])
+            elif i in signoff_clusters and not cover_chapter and not toc_chapter and form_role != "intro":
+                is_first_sig, is_last_sig = signoff_clusters[i]
+                _indent(p._p, 0, style.body_pt)
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                p.paragraph_format.left_indent = Cm(7.2)
+                p.paragraph_format.keep_together = True
+                if is_first_sig:
+                    p.paragraph_format.space_before = Pt(14)
+                if not is_last_sig:
+                    p.paragraph_format.keep_with_next = True
             elif not toc_heading and b.get("compact") and kind in TEXT_BLOCKS:
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(4)
