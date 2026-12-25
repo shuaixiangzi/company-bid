@@ -355,14 +355,15 @@ class Engine:
             raise ProviderFailure("SEMI_FINISHED_TENDER_OCR_OVERRIDE_INVALID")
         if pipeline == "semi_finished_agent":
             from .quotas import RunBudget
-            from .semi_finished_runner import SDK_MAX_ESTIMATED_USD
+            from .semi_finished_runner import _sdk_cost_ceiling_usd
             from .tender_ocr import MAX_PAID_PAGES, OCR_CAP, ocr_configuration
 
             selected = backend or self.backend
             limit = RunBudget.from_environment()
+            sdk_cap = _sdk_cost_ceiling_usd(write_scope)
             budget = RunBudget(max_model_calls=limit.max_model_calls if selected == "deepseek" else 0,
                                max_ocr_pages=min(limit.max_ocr_pages, MAX_PAID_PAGES) if selected == "deepseek" else 0,
-                               max_estimated_usd=min(limit.max_estimated_usd, SDK_MAX_ESTIMATED_USD + OCR_CAP)
+                               max_estimated_usd=min(limit.max_estimated_usd, sdk_cap + OCR_CAP)
                                if selected == "deepseek" else Decimal(0),
                                max_execution_seconds=limit.max_execution_seconds if selected == "deepseek"
                                else min(900, limit.max_execution_seconds))
@@ -609,6 +610,14 @@ class Engine:
             **({"project_title": draft_info["project_title"]} if draft_info.get("project_title") else {}),
             **({"confirmation_snapshot": confirmation_snapshot} if confirmation_snapshot is not None else {}),
         }
+        def _child_sdk_config():
+            try:
+                return sdk_configuration()
+            except ProviderFailure:
+                if config.get("semi_finished_sdk"):
+                    return config["semi_finished_sdk"]
+                raise
+
         if use_ai_revise:
             env_budget = RunBudget.from_environment()
             revise_budget = replace(
@@ -621,7 +630,7 @@ class Engine:
             child_config = {
                 **config,
                 "platform_budget": revise_budget.as_dict(),
-                "semi_finished_sdk": config.get("semi_finished_sdk") or sdk_configuration(),
+                "semi_finished_sdk": _child_sdk_config(),
                 "semi_finished_revise": common_payload,
             }
             fork_reason = "semi_finished_revise"
@@ -637,7 +646,7 @@ class Engine:
             child_config = {
                 **config,
                 "platform_budget": cont_budget.as_dict(),
-                "semi_finished_sdk": config.get("semi_finished_sdk") or sdk_configuration(),
+                "semi_finished_sdk": _child_sdk_config(),
                 "semi_finished_continue": common_payload,
             }
             fork_reason = "semi_finished_continue"

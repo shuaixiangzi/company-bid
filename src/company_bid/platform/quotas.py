@@ -28,8 +28,8 @@ class RunBudgetExceeded(RuntimeError):
 @dataclass(frozen=True)
 class RunBudget:
     max_model_calls: int = 150
-    max_ocr_pages: int = 150
-    max_estimated_usd: Decimal = Decimal("1.50")
+    max_ocr_pages: int = 300
+    max_estimated_usd: Decimal = Decimal("2.50")
     max_execution_seconds: int = 3600
 
     def __post_init__(self):

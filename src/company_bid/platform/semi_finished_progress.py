@@ -400,7 +400,13 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
         stats["tool_calls"] += 1
         stats["last_time"] = ts
 
-        if tool == "bid_tender_docx" and ok:
+        if tool == "bid_tender_map":
+            detail = "已获取招标全本结构地图，正在按章节与原表定位核心要求…"
+            push(ts, 1, "获取招标全本结构地图与原表导航")
+            stats["last_stage"] = max(stats["last_stage"], 1)
+            stats["last_detail"] = detail
+
+        elif tool == "bid_tender_docx" and ok:
             receipt = _docx_window(row, args, docx_default_source_id, docx_default_total)
             if receipt is None:
                 continue
@@ -514,6 +520,12 @@ def _parse_tool_events(work_dir: Path, *, docx_default_source_id: str | None = N
             detail = "正在查看待完善明细，定位需要修改的章节…"
             push(ts, 4, "查看检查明细并准备修改")
             stats["last_stage"] = max(stats["last_stage"], 4)
+            stats["last_detail"] = detail
+
+        elif tool == "draft_preview":
+            detail = "正在核对最终 Word 目录与排版效果…"
+            push(ts, 5, "核对交付 Word 排版与目录状态")
+            stats["last_stage"] = max(stats["last_stage"], 5)
             stats["last_detail"] = detail
 
     with _TOOL_EVENTS_LOCK:

@@ -1035,7 +1035,7 @@ class Database:
             run_ceiling = budget.max_estimated_usd
             if self.run_transport_ceiling is not None:
                 run_ceiling = min(run_ceiling, self.run_transport_ceiling)
-            if amount <= 0 or amount > Decimal("1.00") or self._run_dispatched_usd(connection, claim.run_id) + amount > run_ceiling:
+            if amount <= 0 or amount > Decimal("2.50") or self._run_dispatched_usd(connection, claim.run_id) + amount > run_ceiling:
                 raise RunBudgetExceeded("RUN_BUDGET_ESTIMATED_USD")
             connection.execute("SELECT pg_advisory_xact_lock(1974162531, 3)")
             inserted = connection.execute("""INSERT INTO sdk_budget_reservations (run_id, reserved_usd)

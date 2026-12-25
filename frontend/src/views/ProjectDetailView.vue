@@ -703,6 +703,17 @@ onMounted(loadWorkspace);
                   </div>
                 </div>
               </div>
+              <div
+                v-if="typeof route.query.fromUnpack === 'string' && route.query.fromUnpack.trim()"
+                class="banner banner-info"
+                style="padding: 8px 12px; font-size: 12.5px"
+                data-testid="linked-unpack-banner"
+              >
+                <Icon name="file" :size="15" />
+                <span>
+                  已自动关联前置「招标速拆」蓝图，写标开场将直接复用已拆解的废标红线与评分结构（具体金额与条款仍回查招标原件核实）。
+                </span>
+              </div>
               <fieldset
                 class="launch-modes"
                 data-testid="run-write-scope"

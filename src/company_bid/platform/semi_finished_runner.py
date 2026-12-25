@@ -125,7 +125,6 @@ def _probe_wps_availability(preview, store_root: Path, run_id: str, *, context_l
                     f"WPS 刷域节点暂不可用，已切换为降级交付模式"
                     f"（正常执行{context_label}并输出可编辑 Word，交标前请在本地 WPS 或交标工具一键刷新目录与页码）。"
                 ),
-                refresh_error_reason=reason,
                 record_event=True,
             )
             return False, reason
@@ -196,8 +195,9 @@ def runner_fingerprint() -> str:
     root = harness_dir()
     source = Path(__file__).resolve().parent
     paths = [source / name for name in (
-        "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py", "protected_pricing.py",
-        "pdf_embedded.py", "tender_embedded_intake.py", "uploads.py", "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py")]
+        "semi_finished_runner.py", "semi_finished_inputs.py", "semi_finished_process.py", "semi_finished_revise.py",
+        "protected_pricing.py", "pdf_embedded.py", "tender_embedded_intake.py", "uploads.py",
+        "tender_ocr.py", "tender_ocr_recovery.py", "tender_ocr_overrides.py")]
     paths.extend(root / name for name in (
         "server.py", "draft.py", "preview.py", "wps_export.ps1", "guardrail.py", "knowledge.py",
         "freeze_blind.py", "package_index.py", "business-semi-finished.zh.md", "business-tech-l1-semi-finished.zh.md",

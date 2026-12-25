@@ -1605,7 +1605,8 @@ def _validate(args, schema):
         elif rule["type"] == "integer":
             valid = type(value) is int and rule["minimum"] <= value <= rule.get("maximum", 10_000_000)
         elif rule["type"] == "number":
-            valid = type(value) in {int, float} and rule.get("minimum", -1e12) <= value <= rule.get("maximum", 1e12)
+            valid = (type(value) in {int, float} and math.isfinite(value)
+                     and rule.get("minimum", -1e12) <= value <= rule.get("maximum", 1e12))
         elif rule["type"] == "boolean":
             valid = type(value) is bool
         elif rule["type"] == "array":
@@ -1614,7 +1615,8 @@ def _validate(args, schema):
                 valid = (isinstance(value, list) and len(value) <= rule.get("maxItems", 20)
                          and all(isinstance(v, str) and 1 <= len(v.strip()) <= 80 for v in value))
             else:
-                valid = isinstance(value, list) and len(value) == 4 and all(type(v) in {int, float} and 0 <= v <= 1 for v in value)
+                valid = (isinstance(value, list) and len(value) == 4
+                         and all(type(v) in {int, float} and math.isfinite(v) and 0 <= v <= 1 for v in value))
         if not valid:
             raise EvidenceError(f"参数 {key} 超出允许范围。")
 

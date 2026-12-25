@@ -431,6 +431,28 @@ def test_wps_preflight_degrades_gracefully_by_default_when_node_offline(tmp_path
     assert seen_sdk_flags == {"wps_available": False, "wps_degraded_reason": "wps_remote_unreachable"}
     assert result["semi_finished_summary"]["bid_delivery"]["status"] == "wps_offline_degraded"
     assert result["semi_finished_summary"]["bid_delivery"]["toc_refresh_pending"] is True
+    progress_file = semi_finished_progress._progress_path(store.root, ctx.run_id)
+    progress_snap = json.loads(progress_file.read_bytes())
+    assert "refresh_error_reason" not in progress_snap
+
+
+def test_progress_tracks_bid_tender_map_and_draft_preview(tmp_path):
+    from company_bid.platform import semi_finished_progress
+
+    work = tmp_path / "work"
+    (work / "draft").mkdir(parents=True)
+    events = [
+        {"tool": "bid_tender_map", "ok": True, "time": 1700000001.0, "arguments": {}},
+        {"tool": "draft_preview", "ok": True, "time": 1700000002.0, "arguments": {"doc": "bid", "view": "summary"}},
+    ]
+    (work / "draft" / "tool-events.private.jsonl").write_text(
+        "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n", encoding="utf-8"
+    )
+    parsed = semi_finished_progress._parse_tool_events(work)
+    assert parsed["tool_calls"] == 2
+    assert parsed["last_stage"] == 5
+    assert any("全本结构地图" in item["text"] for item in parsed["feed"])
+    assert any("排版与目录" in item["text"] for item in parsed["feed"])
 
 
 def test_wps_final_failure_updates_progress_without_publishing(tmp_path, monkeypatch):

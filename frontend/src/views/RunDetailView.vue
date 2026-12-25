@@ -296,16 +296,16 @@ const semiFinishedErrorMessages: Record<string, string> = {
   SEMI_FINISHED_SDK_MALFORMED_RESPONSE: 'AI 返回的内容格式多次异常，自动重试后仍未恢复，请返回项目重新创建版本。',
   SEMI_FINISHED_SDK_PROVIDER_QUOTA: '模型接口账户额度或余额不足，请联系管理员检查账户后重试。',
   SEMI_FINISHED_SDK_CREDENTIAL_UNAVAILABLE: '未检测到可用的模型接口密钥，请联系管理员检查配置。',
-  SEMI_FINISHED_SDK_CALL_LIMIT: '本次制作交互轮次已达上限，任务已安全停止。',
-  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，且未能自动保底出稿。请查看最近一次发稿结果与重发日志，或在调整后尝试基于草稿重发。',
-  SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR: '发稿或 Word 排版工具发生内部异常，任务已提前安全停止；修复后可点击“基于现有草稿重发”。',
-  SEMI_FINISHED_REPUBLISH_HARD_BLOCKED: '历史草稿仍存在红线阻断项（如越权承诺、书签断链或未填模板键），无法自动保底出稿。',
+  SEMI_FINISHED_SDK_CALL_LIMIT: '本次制作交互轮次已达上限，任务已安全停止。如已保存部分章节，可直接点击下方“从断点继续 AI 续写”补齐剩余章节。',
+  SEMI_FINISHED_SDK_PUBLISH_LIMIT: '已达到发稿尝试上限，且未能自动保底出稿。请查看最近一次发稿结果与重发日志，或点击“从断点继续 AI 续写 / 基于现有草稿免费重发”。',
+  SEMI_FINISHED_SDK_INTERNAL_TOOL_ERROR: '发稿或 Word 排版工具发生内部异常，任务已提前安全停止；修复后可点击“基于现有草稿免费重发”。',
+  SEMI_FINISHED_REPUBLISH_HARD_BLOCKED: '历史草稿仍存在结构性红线阻断项（如书签断链、无效原表块、未知证据编号或未填模板键），无法自动保底出稿；可点击“从断点继续 AI 续写”自动修复。',
   SEMI_FINISHED_REPUBLISH_SOURCE_INVALID: '未找到有效的历史冻结草稿或来源清单，无法重发。',
   SEMI_FINISHED_REPUBLISH_FAILED: '基于历史草稿重发失败，请查看调试日志排查。',
-  SEMI_FINISHED_SDK_CONTEXT_LIMIT: '本轮标书内容与工具上下文已达到单次模型上下文保护上限，任务已安全停止。',
+  SEMI_FINISHED_SDK_CONTEXT_LIMIT: '本轮标书内容与工具上下文已达到单次模型上下文保护上限，任务已安全停止；请点击下方“从断点继续 AI 续写”在全新上下文中补齐剩余章节。',
   SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED: '制作前的 WPS 检查失败，请检查服务的运行账号和 WPS 安装。',
   SEMI_FINISHED_REFRESH_INVALID: 'Word 自动目录与页码刷新校验未通过，请查看日志排查后重试。',
-  SEMI_FINISHED_TIME_LIMIT: '本次制作已超过单次最长耗时限制，请稍后重试。',
+  SEMI_FINISHED_TIME_LIMIT: '本次制作已超过单次最长耗时限制，任务已安全停止；如已保存部分章节，可点击下方“从断点继续 AI 续写”继续完成。',
   SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED: '招标文件包含扫描页，当前离线校验模式无法识别扫描图，请切换为正式生成模式。',
   SEMI_FINISHED_ARCHIVE_EMBEDDING_INTEGRITY: '企业资料向量快照与冻结资料分组不一致，任务已安全停止；请联系管理员重建企业资料索引后重试。',
   RUN_BUDGET_ESTIMATED_USD: '当前运行预算不足，任务已安全停止。',
@@ -328,7 +328,9 @@ const refreshMessages: Record<string, string> = {
 const semiFinishedErrorDetail = computed(() => {
   const code = run.value?.error_code;
   const reason = semiProgress.value?.refresh_error_reason;
-  if (reason && refreshMessages[reason]) return refreshMessages[reason];
+  if (code?.startsWith('SEMI_FINISHED_REFRESH_') && reason && refreshMessages[reason]) {
+    return refreshMessages[reason];
+  }
   const pubReason = semiProgress.value?.publish_failure_reason;
   if (code === 'SEMI_FINISHED_SDK_PUBLISH_LIMIT') {
     if (pubReason === 'hard_blocked') {

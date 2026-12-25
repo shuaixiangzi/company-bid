@@ -682,7 +682,7 @@ def create_app(
                         from .tender_unpack import load_matching_unpack_blueprint
 
                         blueprint = load_matching_unpack_blueprint(
-                            db, actor["user_id"], tender_sha, unpack_id=body.source_unpack_id,
+                            db, actor["user_id"], tender_sha, unpack_id=body.source_unpack_id, connection=connection,
                         )
                     except Exception:
                         blueprint = None
