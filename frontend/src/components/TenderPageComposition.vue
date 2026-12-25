@@ -33,35 +33,43 @@ onUnmounted(() => controller.abort());
   <p v-else-if="failed" class="composition-note subtle" role="status">暂未取得 PDF 页数构成，制作时将重新检查原件。</p>
   <div
     v-else-if="composition && composition.image_only_pages_count"
-    class="banner banner-info composition-banner"
+    class="composition-pill"
     role="status"
     data-testid="tender-scan-notice"
   >
-    <Icon name="file" :size="15" />
-    <div>
-      <strong>检测到 {{ composition.image_only_pages_count }}/{{ composition.total_pages }} 页为扫描图</strong>
-      <span v-if="composition.cached_ocr_pages_count"> · 已识别过 {{ composition.cached_ocr_pages_count }} 页（将复用缓存）</span>
-      <div v-if="usesTenderOcr && uncachedPages">开始制作时，将自动识别这 {{ uncachedPages }} 页扫描图里的文字（已识别页后续自动复用缓存）。</div>
-      <div v-else-if="usesTenderOcr">这些扫描页此前已识别过，本次制作将直接复用缓存。</div>
-      <div v-else>正式制作时会自动识别扫描页文字，并复用已识别页面缓存。</div>
-    </div>
+    <Icon name="file" :size="13" />
+    <span>
+      扫描件 {{ composition.image_only_pages_count }}/{{ composition.total_pages }} 页 ·
+      <template v-if="usesTenderOcr && uncachedPages">
+        制作时自动识图<template v-if="composition.cached_ocr_pages_count">（已缓存 {{ composition.cached_ocr_pages_count }} 页）</template>
+      </template>
+      <template v-else-if="usesTenderOcr">已全部缓存，制作时直接复用</template>
+      <template v-else>正式制作时自动识图</template>
+    </span>
   </div>
 </template>
 
 <style scoped>
 .composition-note {
-  margin: 8px 0 0;
+  margin: 6px 0 0;
   font-size: 12px;
 }
 
-.composition-banner {
-  margin-top: 8px;
+.composition-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-secondary);
   font-size: 12px;
-  align-items: flex-start;
 }
 
-.composition-banner > svg {
+.composition-pill > svg {
   flex: none;
-  margin-top: 2px;
+  color: var(--info);
 }
 </style>

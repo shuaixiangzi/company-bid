@@ -534,6 +534,10 @@ class Knowledge:
             self._light_archive_search = None
             self.company = manifest.get("company")
             self.facts = _json_bytes(manifest["facts"])
+            self.excluded_tender_files = list(manifest.get("excluded_tender_files") or [])
+            self.tender_file_roles = (
+                _json_bytes(manifest["tender_file_roles"]) if manifest.get("tender_file_roles") else None
+            )
             self.authorizations = []
             if "authorizations" in manifest:
                 if __package__:
@@ -541,7 +545,14 @@ class Knowledge:
                 else:
                     from freeze_blind import project_decisions
                 original = manifest["authorization_source"]
-                source_id, decisions = project_decisions(_bytes(original), self.main_row["sha256"])
+                allowed_shas = {
+                    row["sha256"]
+                    for row in (*self.pdf_rows.values(), *self.docx_rows.values(), *self.xlsx_rows.values())
+                    if row.get("role", "tender") == "tender" and row.get("sha256")
+                } | {
+                    row["sha256"] for row in self.excluded_tender_files if isinstance(row, dict) and row.get("sha256")
+                } | {self.main_row["sha256"]}
+                source_id, decisions = project_decisions(_bytes(original), allowed_shas)
                 if original["source_id"] != source_id or _json_bytes(manifest["authorizations"]) != decisions:
                     raise EvidenceError("本次项目办理决定与冻结原始输入不一致。")
                 self.authorizations = decisions
@@ -1276,6 +1287,14 @@ class Knowledge:
         }
         if preflight := self._writing_preflight():
             out["writing_preflight"] = preflight
+        if self.tender_file_roles and self.tender_file_roles.get("file_roles"):
+            out["file_roles"] = self.tender_file_roles["file_roles"]
+        if self.excluded_tender_files:
+            out["excluded_tender_files"] = self.excluded_tender_files
+            out["excluded_tender_files_notice"] = (
+                "以下上传文件经语义归类判定为非招标内部底稿或疑似其他项目无关文件，已自动隔离不作为招标依据，"
+                "请在《待办与风险清单》P0/P3 提醒经办核对是否误传。"
+            )
         if self.tender_unpack is not None:
             out["unpack_blueprint"] = self.tender_unpack
         return out

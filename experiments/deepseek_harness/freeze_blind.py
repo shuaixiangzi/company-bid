@@ -107,7 +107,9 @@ def encode(value):
 
 def project_decisions(raw, tender_sha256):
     supplied = json.loads(raw.decode("utf-8-sig"))
-    if supplied.get("tender_sha256") != tender_sha256:
+    allowed = tender_sha256 if isinstance(tender_sha256, (set, frozenset, list, tuple)) else (tender_sha256,)
+    bound_sha = supplied.get("tender_sha256")
+    if not isinstance(bound_sha, str) or bound_sha not in allowed:
         raise ValueError("Project decisions refer to a different procurement original.")
     decisions = supplied.get("decisions")
     if not isinstance(decisions, list) or not decisions:
@@ -124,7 +126,7 @@ def project_decisions(raw, tender_sha256):
             raise ValueError("A project decision requires a unique ID and statement.")
         seen.add(key)
         approved.append({"authorization_id":key, "statement":statement, "source_refs":[source_id],
-                         "tender_sha256":tender_sha256, "status":"verified_project_authorization"})
+                         "tender_sha256":bound_sha, "status":"verified_project_authorization"})
     return source_id, approved
 
 

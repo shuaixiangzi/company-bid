@@ -1966,7 +1966,7 @@ def create_project_from_tender_unpack(
 def load_matching_unpack_blueprint(
     db: Database,
     actor_id: str,
-    tender_sha256: str,
+    tender_sha256: str | list[str] | tuple[str, ...] | set[str],
     *,
     unpack_id: str | None = None,
     connection: Any = None,
@@ -1974,12 +1974,15 @@ def load_matching_unpack_blueprint(
     """Return a compact, reference-only blueprint from a completed Tender Unpack matching this tender.
 
     Looks up explicit ``unpack_id`` first (enforcing ownership), or falls back to the caller's
-    most recent completed unpack record whose frozen tender files include ``tender_sha256``.
+    most recent completed unpack record whose frozen tender files intersect ``tender_sha256``.
     Reuses an existing DB ``connection`` when supplied to avoid nested transactions.
     Never raises on missing records.
     """
-    target_sha = str(tender_sha256 or "").strip().lower()
-    if not target_sha and not unpack_id:
+    if isinstance(tender_sha256, str):
+        target_shas = {tender_sha256.strip().lower()} if tender_sha256.strip() else set()
+    else:
+        target_shas = {str(s or "").strip().lower() for s in (tender_sha256 or ()) if str(s or "").strip()}
+    if not target_shas and not unpack_id:
         return None
     row: dict[str, Any] | None = None
 
@@ -1993,7 +1996,7 @@ def load_matching_unpack_blueprint(
             ).fetchone()
             if cand is not None and (is_admin or cand.get("owner_user_id") == actor["user_id"]):
                 return dict(cand)
-        if target_sha:
+        if target_shas:
             if is_admin:
                 cands = conn.execute(
                     """SELECT * FROM tender_unpack_records
@@ -2009,7 +2012,7 @@ def load_matching_unpack_blueprint(
                 ).fetchall()
             for cand in cands or ():
                 files = cand.get("tender_files_json") if isinstance(cand.get("tender_files_json"), list) else []
-                if any(str(item.get("sha256") or "").strip().lower() == target_sha for item in files if isinstance(item, dict)):
+                if any(str(item.get("sha256") or "").strip().lower() in target_shas for item in files if isinstance(item, dict)):
                     return dict(cand)
         return None
 

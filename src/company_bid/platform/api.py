@@ -681,8 +681,12 @@ def create_app(
                     try:
                         from .tender_unpack import load_matching_unpack_blueprint
 
+                        all_tender_shas = [
+                            row["sha256"] for row in frozen.input_rows
+                            if row.get("purpose") == "tender" and row.get("sha256")
+                        ] or [tender_sha]
                         blueprint = load_matching_unpack_blueprint(
-                            db, actor["user_id"], tender_sha, unpack_id=body.source_unpack_id, connection=connection,
+                            db, actor["user_id"], all_tender_shas, unpack_id=body.source_unpack_id, connection=connection,
                         )
                     except Exception:
                         blueprint = None

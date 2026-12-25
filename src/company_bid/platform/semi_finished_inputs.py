@@ -324,10 +324,15 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
     overrides = certify_overrides(ctx, tender, guard)
     recoveries = certify_recoveries(ctx, tender, guard, overrides=overrides)
     scans, unread_ocr_pages, readings = [], [], []
+    tender_pdf_count = sum(1 for row in tender if row.get("role") == "tender")
+    tender_docx_count = sum(1 for row in docx if row.get("role") == "tender")
     for row in tender:
         guard()
+        # Only fail-fast per file when it is the sole tender document; multi-file bundles enforce
+        # bundle-level readability after reading all files so upload order never causes a false stop.
+        per_file_is_main = row is main and tender_pdf_count == 1 and tender_docx_count == 0
         records, unread, reading = read_tender_pdf(ctx, row, work, backend, guard, credential=credential,
-                                                  is_main=row is main, overrides=overrides, recoveries=recoveries,
+                                                  is_main=per_file_is_main, overrides=overrides, recoveries=recoveries,
                                                   on_progress=partial(report_progress, source=row) if on_progress else None)
         scans.extend(records)
         unread_ocr_pages.extend(unread)
@@ -335,6 +340,119 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         finished["ocr_done"] += len(records) + len(unread)
         finished["ocr_live"] += reading["ocr_live_pages"]
         finished["ocr_cached"] += reading["ocr_cache_hits"] + reading["simulated_ocr_cache_hits"]
+    if tender_pdf_count > 0 and tender_docx_count == 0:
+        total_readable = sum(
+            r["native_text_pages"] + r["ocr_read_pages"]
+            for row, r in zip(tender, readings) if row.get("role") == "tender"
+        )
+        if total_readable == 0:
+            raise ProviderFailure("SEMI_FINISHED_TENDER_NATIVE_TEXT_REQUIRED")
+
+    # Semantic content-based tender file role classification (shared 5-role taxonomy with standalone audit;
+    # zero filename regexes). Runs only on role=="tender" sources using already-read/OCR'd head text.
+    from .tender_file_roles import (
+        classify_tender_bundle_roles,
+        extract_docx_head_excerpt,
+        extract_pdf_head_excerpt,
+        extract_xlsx_head_excerpt,
+    )
+
+    all_tender_sha256s = {
+        row["sha256"] for row in (*tender, *docx, *xlsx) if row.get("role") == "tender"
+    }
+    scans_by_sid: dict[str, list[dict]] = defaultdict(list)
+    for rec in scans:
+        scans_by_sid[rec["source_id"]].append(rec)
+    parent_sha_map = {row["source_id"]: row["sha256"] for row in (*tender, *docx, *xlsx)}
+    bundle_entries: list[dict] = []
+    for row in tender:
+        if row.get("role") != "tender":
+            continue
+        excerpt, units = extract_pdf_head_excerpt(Path(row["path"]), scans_by_sid.get(row["source_id"]))
+        bundle_entries.append({
+            "source_id": row["source_id"],
+            "sha256": row["sha256"],
+            "filename": row["title"],
+            "format": "pdf",
+            "is_embedded": bool(row.get("parent_id")),
+            "parent_id": row.get("parent_id"),
+            "parent_sha256": parent_sha_map.get(row.get("parent_id") or "", ""),
+            "readable_units": units,
+            "head_excerpt": excerpt,
+        })
+    for row in docx:
+        if row.get("role") != "tender":
+            continue
+        excerpt, units = extract_docx_head_excerpt(Path(row["path"]))
+        bundle_entries.append({
+            "source_id": row["source_id"],
+            "sha256": row["sha256"],
+            "filename": row["title"],
+            "format": "docx",
+            "is_embedded": bool(row.get("parent_id")),
+            "parent_id": row.get("parent_id"),
+            "parent_sha256": parent_sha_map.get(row.get("parent_id") or "", ""),
+            "readable_units": units,
+            "head_excerpt": excerpt,
+        })
+    for row in xlsx:
+        if row.get("role") != "tender":
+            continue
+        excerpt, units = extract_xlsx_head_excerpt(Path(row["path"]))
+        bundle_entries.append({
+            "source_id": row["source_id"],
+            "sha256": row["sha256"],
+            "filename": row["title"],
+            "format": "xlsx",
+            "is_embedded": False,
+            "parent_id": None,
+            "parent_sha256": "",
+            "readable_units": units,
+            "head_excerpt": excerpt,
+        })
+    role_classification = classify_tender_bundle_roles(
+        bundle_entries,
+        backend=backend,
+        credential=credential,
+        cache_dir=root / "tender-file-roles-cache",
+    )
+    excluded_tender_files: list[dict] = []
+    if role_classification.get("classification_source") in {"llm", "llm_cached"}:
+        excluded_ids = set(role_classification.get("excluded_source_ids") or [])
+        role_by_sid = {r["source_id"]: r for r in role_classification.get("file_roles") or []}
+        if excluded_ids:
+            for row in (*tender, *docx, *xlsx):
+                if row["source_id"] in excluded_ids:
+                    info = role_by_sid.get(row["source_id"]) or {}
+                    excluded_tender_files.append({
+                        "source_id": row["source_id"],
+                        "filename": row["title"],
+                        "sha256": row["sha256"],
+                        "role": str(info.get("role") or "suspected_unrelated"),
+                        "reason": str(info.get("reason") or ""),
+                    })
+            tender = [row for row in tender if row["source_id"] not in excluded_ids]
+            docx = [row for row in docx if row["source_id"] not in excluded_ids]
+            xlsx = [row for row in xlsx if row["source_id"] not in excluded_ids]
+            scans = [rec for rec in scans if rec["source_id"] not in excluded_ids]
+            unread_ocr_pages = [rec for rec in unread_ocr_pages if rec["source_id"] not in excluded_ids]
+        semantic_main_id = role_classification.get("main_source_id")
+        if semantic_main_id:
+            semantic_main = next(
+                (row for row in (*tender, *docx) if row["source_id"] == semantic_main_id and row.get("role") == "tender"),
+                None,
+            )
+            if semantic_main is not None:
+                main = semantic_main
+                main_format = Path(main["path"]).suffix.lower()[1:]
+                if main_format == "docx":
+                    docx.remove(main)
+                    docx.insert(0, main)
+                    body = Document(main["path"]).element.body
+                    main_blocks = len(body.findall(qn("w:p"))) + len(body.findall(qn("w:tbl")))
+    elif role_classification.get("file_roles"):
+        # In offline/fallback mode, keep caller's explicit main_tender for deterministic test contracts.
+        role_classification["main_source_id"] = main["source_id"]
 
     attachments = list(intake["attachments"])
     selections = [item for item in intake["evidence_selections"]
@@ -381,6 +499,10 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         manifest["verified_cards"] = write_json_binding(work, "verified-cards.private.json", {"cards": overlay})
     if reference := data.get("platform_archive_embeddings"):
         manifest["archive_embeddings"] = _freeze_archive_vectors(reference, group_rows, image_rows, root, work)
+    if role_classification.get("file_roles"):
+        manifest["tender_file_roles"] = write_json_binding(work, "tender-file-roles.private.json", role_classification)
+    if excluded_tender_files:
+        manifest["excluded_tender_files"] = excluded_tender_files
     if unpack_ref := data.get("platform_tender_unpack"):
         raw_unpack = verified_path(unpack_ref, root).read_bytes()
         if sha256(raw_unpack).hexdigest() != unpack_ref["sha256"]:
@@ -391,7 +513,7 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         if sha256(raw).hexdigest() != decision["sha256"]:
             raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
         package = importlib.import_module("deepseek_harness.freeze_blind")
-        source_id, authorizations = package.project_decisions(raw, main["sha256"])
+        source_id, authorizations = package.project_decisions(raw, all_tender_sha256s or main["sha256"])
         manifest["authorization_source"] = {"source_id": source_id,
             **write_binding(work, "project-decisions-original.private.json", raw)}
         manifest["authorizations"] = write_json_binding(work, "project-decisions.private.json", authorizations)

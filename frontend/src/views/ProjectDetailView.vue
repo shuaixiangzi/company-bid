@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { Checkbox, Radio } from 'ant-design-vue';
+import { Checkbox } from 'ant-design-vue';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
   InputPurpose, ProjectInputItem, ProjectSummary, RunSummary, WriteScope,
@@ -41,13 +41,13 @@ const deletingInput = ref(false);
 const showDeleteModal = ref(false);
 const deletingProject = ref(false);
 
-// Start run selection
-const selectedTenderId = ref<string>('');
-const selectedTenderAttachmentIds = ref<string[]>([]);
+// Start run selection (flat zero-regex upload bundle; backend LLM classifies tender_main/boq/supplement/unrelated)
+const excludedTenderIds = ref<string[]>([]);
 const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
 const selectedWriteScope = ref<WriteScope>('business_only');
 const allowProtectedPricingDetail = ref(false);
+const showAdvancedOptions = ref(false);
 const startingRun = ref(false);
 const startKeyTracker = new IdempotentKeyTracker();
 
@@ -84,24 +84,20 @@ const supplementInputs = computed(() => inputs.value.filter((item) => item.purpo
 function isPrimaryTenderFormat(format: string): boolean {
   return ['pdf', 'docx'].includes(format.toLowerCase());
 }
-const primaryTenderInputs = computed(() => tenderInputs.value.filter((item) => isPrimaryTenderFormat(item.format)));
-const selectedTender = computed(() => primaryTenderInputs.value.find((item) => item.input_id === selectedTenderId.value));
-const writeScopeLabel = computed(() =>
-  selectedWriteScope.value === 'business_plus_tech_l1' ? '商务 + 技术标 L1 骨架与偏离表' : '仅商务半成品（默认）',
+const activeTenderSources = computed(() =>
+  tenderInputs.value.filter((item) => !excludedTenderIds.value.includes(item.input_id)),
 );
-const writeScopeSummary = computed(() =>
-  selectedWriteScope.value === 'business_plus_tech_l1'
-    ? 'DeepSeek 正式生成 · 输出商务响应、原表与证明附件，并同步生成 2～3 级技术评分对齐目录、技术条款点对点应答表、分节提纲及拟投入设备表模板（不编造公司设备或工法，关键指标留待人工核定）与《待办与风险清单》'
-    : 'DeepSeek 正式生成 · 输出商务响应、原表与证明附件（技术方案留占位），同步生成《待办与风险清单》',
+const activePrimaryTender = computed(() =>
+  activeTenderSources.value.find((item) => isPrimaryTenderFormat(item.format)) ?? null,
 );
 const includedTenderAttachmentIds = computed(() =>
-  tenderInputs.value
-    .filter((item) => item.input_id !== selectedTenderId.value && selectedTenderAttachmentIds.value.includes(item.input_id))
+  activeTenderSources.value
+    .filter((item) => item.input_id !== activePrimaryTender.value?.input_id)
     .map((item) => item.input_id),
 );
-const activeTenderSources = computed(() => tenderInputs.value.filter((item) =>
-  item.input_id === selectedTenderId.value || includedTenderAttachmentIds.value.includes(item.input_id),
-));
+const advancedOverrideCount = computed(
+  () => (selectedWriteScope.value === 'business_plus_tech_l1' ? 1 : 0) + (allowProtectedPricingDetail.value ? 1 : 0),
+);
 const activeTenderPdfs = computed(() =>
   activeTenderSources.value.filter((file) => file.format.toLowerCase() === 'pdf'),
 );
@@ -131,7 +127,7 @@ const inputActionsDisabled = computed(
   () => loading.value || uploadingPurpose.value !== null || deletingInput.value || startingRun.value,
 );
 const canStartRun = computed(
-  () => isOwner.value && !inputActionsDisabled.value && Boolean(selectedTender.value),
+  () => isOwner.value && !inputActionsDisabled.value && Boolean(activePrimaryTender.value),
 );
 const sortedRuns = computed(() =>
   [...runs.value].sort((a, b) => b.created_at.localeCompare(a.created_at)),
@@ -172,16 +168,8 @@ async function loadWorkspace() {
       showSupplements.value = true;
     }
     selectedSupplementIds.value = includedSupplementIds.value;
-    if (!selectedTender.value) {
-      selectPrimaryTender(primaryTenderInputs.value.length === 1 ? primaryTenderInputs.value[0].input_id : '');
-    }
-    if (route.query.fromUnpack && selectedTenderId.value && !selectedTenderAttachmentIds.value.length) {
-      selectedTenderAttachmentIds.value = tenderInputs.value
-        .filter((item) => item.input_id !== selectedTenderId.value)
-        .map((item) => item.input_id);
-    } else {
-      selectedTenderAttachmentIds.value = includedTenderAttachmentIds.value;
-    }
+    const validTenderIds = new Set(tenderInputs.value.map((item) => item.input_id));
+    excludedTenderIds.value = excludedTenderIds.value.filter((id) => validTenderIds.has(id));
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载项目工作区失败。';
   } finally {
@@ -189,16 +177,11 @@ async function loadWorkspace() {
   }
 }
 
-function selectPrimaryTender(inputId: string) {
-  selectedTenderId.value = inputId;
-  selectedTenderAttachmentIds.value = selectedTenderAttachmentIds.value.filter((id) => id !== inputId);
-}
-
-function toggleTenderAttachment(inputId: string, checked: boolean) {
-  const next = new Set(selectedTenderAttachmentIds.value);
-  if (checked) next.add(inputId);
-  else next.delete(inputId);
-  selectedTenderAttachmentIds.value = [...next];
+function toggleTenderIncluded(inputId: string, included: boolean) {
+  const next = new Set(excludedTenderIds.value);
+  if (included) next.delete(inputId);
+  else next.add(inputId);
+  excludedTenderIds.value = [...next];
 }
 
 function toggleSupplement(inputId: string, checked: boolean) {
@@ -228,10 +211,6 @@ async function uploadFiles(files: FileList | null, purpose: InputPurpose) {
         purpose === 'tender' ? '招标原件上传成功' : '项目补充资料上传成功',
         `${saved.filename}（${formatBytes(saved.size_bytes)}）`,
       );
-      if (purpose === 'tender' && isPrimaryTenderFormat(saved.format) &&
-          !selectedTenderId.value && primaryTenderInputs.value.length === 0) {
-        selectPrimaryTender(saved.input_id);
-      }
     }
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '上传失败，请检查文件格式。';
@@ -260,7 +239,7 @@ async function handleDeleteInput(item: ProjectInputItem) {
   deletingInput.value = true;
   try {
     await api.deleteProjectInput(projectId.value, item.input_id);
-    if (selectedTenderId.value === item.input_id) selectedTenderId.value = '';
+    excludedTenderIds.value = excludedTenderIds.value.filter((id) => id !== item.input_id);
     selectedSupplementIds.value = selectedSupplementIds.value.filter((id) => id !== item.input_id);
     toast.success('文件已移除', item.filename);
     await loadWorkspace();
@@ -272,14 +251,14 @@ async function handleDeleteInput(item: ProjectInputItem) {
 }
 
 async function handleStartRun() {
-  if (!canStartRun.value) return;
+  if (!canStartRun.value || !activePrimaryTender.value) return;
   const tenderAttachments = includedTenderAttachmentIds.value;
   const embeddedFiles = includedEmbeddedFiles.value;
   const sourceUnpackId = typeof route.query.fromUnpack === 'string' && route.query.fromUnpack.trim()
     ? route.query.fromUnpack.trim()
     : '';
   const payload: Parameters<typeof api.startRun>[1] = {
-    tender_input_id: selectedTenderId.value,
+    tender_input_id: activePrimaryTender.value.input_id,
     ...(tenderAttachments.length ? { tender_attachment_input_ids: tenderAttachments } : {}),
     ...(embeddedFiles.length ? { tender_embedded_files: embeddedFiles } : {}),
     supplement_input_ids: includedSupplementIds.value,
@@ -326,8 +305,10 @@ async function confirmDeleteProject() {
 
 watch(projectId, () => {
   activeProjectTab.value = parseProjectTab(route.query.tab, 'create');
+  excludedTenderIds.value = [];
   showSupplements.value = false;
   showPreRunConfirmation.value = false;
+  showAdvancedOptions.value = false;
   preRunSummary.value = null;
   void loadWorkspace();
 });
@@ -414,8 +395,8 @@ onMounted(loadWorkspace);
           >
             <Icon name="play" :size="14" />
             <span>标书制作</span>
-            <span class="workspace-tab-pill" :class="selectedTender ? 'tone-success' : tenderInputs.length > 0 ? 'tone-info' : 'tone-muted'">
-              {{ selectedTender ? '已选招标主件' : tenderInputs.length > 0 ? `已传 ${tenderInputs.length} 份原件` : '待上传招标文件' }}
+            <span class="workspace-tab-pill" :class="activePrimaryTender ? 'tone-success' : tenderInputs.length > 0 ? 'tone-info' : 'tone-muted'">
+              {{ activePrimaryTender ? `已纳入 ${activeTenderSources.length} 份文件` : tenderInputs.length > 0 ? '需至少 1 份 PDF/DOCX' : '待上传招标文件' }}
             </span>
           </button>
 
@@ -447,11 +428,11 @@ onMounted(loadWorkspace);
           </div>
         </div>
 
-        <!-- Step 1: Primary Tender File Upload (single calm focus) -->
+        <!-- Step 1: Tender File Bundle Upload (flat zero-friction list; backend classifies roles by content) -->
         <div class="card">
           <div class="card-header">
-            <h2 class="card-title">1. 上传招标文件原件</h2>
-            <span class="badge badge-brand">主件必选 · PDF / DOCX / 官方 XLSX 附件</span>
+            <h2 class="card-title">1. 上传招标文件及附件</h2>
+            <span class="badge badge-brand">PDF / DOCX / XLSX · 内容自动归类</span>
           </div>
           <div class="card-body stack-md">
             <div
@@ -474,59 +455,51 @@ onMounted(loadWorkspace);
               />
               <Icon name="upload" :size="tenderInputs.length > 0 ? 18 : 22" />
               <div style="font-weight: 600; margin-top: 4px">
-                {{ uploadingPurpose === 'tender' ? '正在上传并检查文件…' : tenderInputs.length > 0 ? '继续上传招标附件或补充澄清文件' : '点击或拖拽上传招标文件' }}
+                {{ uploadingPurpose === 'tender' ? '正在上传并检查文件…' : tenderInputs.length > 0 ? '继续上传更多招标附件或澄清补遗' : '点击或拖拽上传本次全部招标文件及附件' }}
               </div>
               <div class="subtle" style="font-size: 12px; margin-top: 2px">
-                PDF / DOCX 可设为主件或招标附件；XLSX 仅作官方招标附件。请上传未加密的原件。
+                支持 PDF / DOCX / XLSX 原件，直接全部拖入即可，无需手动区分主件与附件。
               </div>
             </div>
 
             <div v-if="tenderInputs.length" class="stack-sm">
-              <div class="subtle" style="font-size: 12.5px">
-                <template v-if="!primaryTenderInputs.length">
-                  请先上传 PDF 或 DOCX 主件。已上传的 XLSX 可勾选为招标附件。
-                </template>
-                <template v-else-if="tenderInputs.length === 1">
-                  已自动设为本次招标主件；若招标人另发了独立的技术规范或澄清文件，可继续上传到此处勾选为附件。
+              <div class="subtle" style="font-size: 12px">
+                <template v-if="!activePrimaryTender">
+                  请至少纳入 1 份 PDF 或 DOCX 招标文件；已上传的 XLSX 表格将随整包自动读取。
                 </template>
                 <template v-else>
-                  请指定 1 份作为招标主件，其余上传文件可按需勾选为额外招标附件（按列表顺序读取）。
+                  以下文件与 PDF 内嵌附件已全部默认纳入，启动后系统按正文内容自动识别主文件、清单与附件，并拦截误传的无关文件。
                 </template>
               </div>
               <div
                 v-for="item in tenderInputs"
                 :key="item.input_id"
                 class="file-row tender-file-row"
-                :class="{ selected: selectedTenderId === item.input_id || selectedTenderAttachmentIds.includes(item.input_id) }"
+                :class="{
+                  selected: !excludedTenderIds.includes(item.input_id),
+                  excluded: excludedTenderIds.includes(item.input_id),
+                }"
               >
                 <div class="file-row-info">
-                  <div class="file-row-name">{{ item.filename }}</div>
-                  <div class="file-row-meta mono">
-                    {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
+                  <div class="tender-head-line">
+                    <span class="file-row-name">{{ item.filename }}</span>
+                    <span v-if="!excludedTenderIds.includes(item.input_id)" class="badge badge-success" style="font-size: 11px">已纳入</span>
+                    <span v-else class="badge badge-muted" style="font-size: 11px">暂不参与</span>
                   </div>
-                  <div v-if="tenderInputs.length === 1 && selectedTender" class="tender-roles">
-                    <span class="badge badge-brand">当前招标主件</span>
-                  </div>
-                  <div v-else class="tender-roles">
-                    <Radio
-                      name="selected-tender"
-                      :aria-label="`将 ${item.filename} 设为招标主件`"
-                      :checked="selectedTenderId === item.input_id"
-                      :disabled="inputActionsDisabled || !isPrimaryTenderFormat(item.format)"
-                      @change="() => selectPrimaryTender(item.input_id)"
-                    >
-                      {{ selectedTenderId === item.input_id ? '当前主件' : isPrimaryTenderFormat(item.format) ? '设为主件' : '仅作招标附件' }}
-                    </Radio>
-                    <Checkbox
-                      name="selected-tender-attachments"
-                      :aria-label="`将 ${item.filename} 加入招标附件`"
-                      :title="selectedTenderId === item.input_id ? '当前文件已设为主件，无需再勾为附件' : '勾选后作为额外招标附件与主件一并读取'"
-                      :checked="selectedTenderAttachmentIds.includes(item.input_id)"
-                      :disabled="inputActionsDisabled || selectedTenderId === item.input_id"
-                      @update:checked="(v) => toggleTenderAttachment(item.input_id, Boolean(v))"
-                    >
-                      {{ selectedTenderId === item.input_id ? '附件（主件无需再选）' : '作为额外附件读取' }}
-                    </Checkbox>
+                  <div class="tender-sub-line">
+                    <span class="file-row-meta mono">
+                      {{ item.format.toUpperCase() }} · {{ formatBytes(item.size_bytes) }}<template v-if="isSuperadmin"> · SHA {{ shortHash(item.sha256, 8) }}</template>
+                    </span>
+                    <div class="tender-inline-actions">
+                      <button
+                        type="button"
+                        class="inline-link-btn"
+                        :disabled="inputActionsDisabled"
+                        @click.stop="toggleTenderIncluded(item.input_id, excludedTenderIds.includes(item.input_id))"
+                      >
+                        {{ excludedTenderIds.includes(item.input_id) ? '重新纳入' : '暂不参与' }}
+                      </button>
+                    </div>
                   </div>
                   <TenderPageComposition
                     v-if="activeTenderPdfs.includes(item)"
@@ -555,7 +528,7 @@ onMounted(loadWorkspace);
                 </button>
               </div>
             </div>
-            <div v-else class="subtle" style="font-size: 12.5px">尚未上传招标原件。上传后即可直接点击下方「开始制作标书」。</div>
+            <div v-else class="subtle" style="font-size: 12.5px">尚未上传招标文件。全部拖入后即可直接点击下方「开始制作标书」。</div>
           </div>
         </div>
 
@@ -687,95 +660,77 @@ onMounted(loadWorkspace);
           </div>
         </div>
 
-        <!-- Step 2: Start Generation Action Bar -->
+        <!-- Step 2: Start Generation Action Bar (one-click zero-friction default) -->
         <div class="card launch-card">
-          <div class="card-body launch-row">
-            <div class="stack-sm" style="flex: 1; min-width: 260px">
-              <div style="font-weight: 600; font-size: 15px">2. 开始制作新版标书</div>
-              <div class="muted" style="font-size: 13px">
-                开始制作时会锁定当前文件与公司资料，后续修改档案不影响已生成的标书；后台自动制作，关闭页面不受影响。
-              </div>
-              <div class="launch-summary">
-                <div>
-                  <strong>投标文件初稿 · {{ writeScopeLabel }}</strong>
-                  <div class="subtle" data-testid="launch-summary-subtitle">
-                    {{ writeScopeSummary }}
-                  </div>
+          <div class="card-body stack-sm">
+            <div class="launch-row">
+              <div class="stack-xs" style="flex: 1; min-width: 260px">
+                <div style="font-weight: 600; font-size: 15px">2. 开始制作标书</div>
+                <div class="subtle" style="font-size: 13px" data-testid="launch-summary-subtitle">
+                  <template v-if="selectedWriteScope === 'business_plus_tech_l1'">
+                    自动匹配公司资料，输出商务响应、技术标 L1 骨架与偏离表及《待办与风险清单》（后台自动运行，关闭页面不受影响）。
+                  </template>
+                  <template v-else>
+                    自动匹配公司资料，输出商务半成品与《待办与风险清单》；技术标部分仅留框架占位，需人工补充。
+                  </template>
                 </div>
-              </div>
-              <div
-                v-if="typeof route.query.fromUnpack === 'string' && route.query.fromUnpack.trim()"
-                class="banner banner-info"
-                style="padding: 8px 12px; font-size: 12.5px"
-                data-testid="linked-unpack-banner"
-              >
-                <Icon name="file" :size="15" />
-                <span>
-                  已自动关联前置「招标速拆」蓝图，写标开场将直接复用已拆解的废标红线与评分结构（具体金额与条款仍回查招标原件核实）。
-                </span>
-              </div>
-              <fieldset
-                class="launch-modes"
-                data-testid="run-write-scope"
-              >
-                <legend class="subtle" style="font-size: 12px; font-weight: 600; padding: 0">编写范围</legend>
-                <div class="launch-mode-grid">
-                  <label class="launch-mode" :class="{ selected: selectedWriteScope === 'business_only' }">
-                    <input
-                      v-model="selectedWriteScope"
-                      type="radio"
-                      name="write-scope"
-                      value="business_only"
-                      :disabled="inputActionsDisabled"
-                      data-testid="run-write-scope-business-only"
-                    />
-                    <span>
-                      <strong style="font-size: 13px">仅商务半成品（默认）</strong>
-                      <small>输出商务响应、原表与证明附件，技术方案留占位。</small>
-                    </span>
-                  </label>
-                  <label class="launch-mode" :class="{ selected: selectedWriteScope === 'business_plus_tech_l1' }">
-                    <input
-                      v-model="selectedWriteScope"
-                      type="radio"
-                      name="write-scope"
-                      value="business_plus_tech_l1"
-                      :disabled="inputActionsDisabled"
-                      data-testid="run-write-scope-business-plus-tech-l1"
-                    />
-                    <span>
-                      <strong style="font-size: 13px">商务 + 技术标 L1 骨架与偏离表</strong>
-                      <small>同步生成 2～3 级技术评分对齐目录、技术条款点对点应答表、分节提纲及拟投入设备表模板（不编造公司设备或工法，关键指标留待人工核定）。</small>
-                    </span>
-                  </label>
-                </div>
-              </fieldset>
-              <div style="margin-top: 4px">
-                <Checkbox
-                  v-model:checked="allowProtectedPricingDetail"
-                  :disabled="inputActionsDisabled"
-                  data-testid="run-allow-protected-pricing"
+                <div
+                  v-if="typeof route.query.fromUnpack === 'string' && route.query.fromUnpack.trim()"
+                  class="launch-inline-tag"
+                  data-testid="linked-unpack-banner"
                 >
-                  <span style="font-size: 12.5px">
-                    允许本次写标解密查看合同分项单价明细（默认关闭；未开启时仍支持内网零外发的分项金额门槛核验，开启后按次审计留痕）
+                  <Icon name="file" :size="13" />
+                  <span>已自动关联前置「招标速拆」蓝图（具体金额与条款仍回查招标原件核实）</span>
+                </div>
+                <div class="launch-meta-row">
+                  <span v-if="supplementInputs.length" class="subtle" style="font-size: 12px" aria-live="polite">
+                    含 {{ includedSupplementIds.length }} 份私有补充资料 ·
                   </span>
-                </Checkbox>
+                  <button
+                    type="button"
+                    class="inline-link-btn"
+                    data-testid="toggle-advanced-options"
+                    @click="showAdvancedOptions = !showAdvancedOptions"
+                  >
+                    高级选项<template v-if="advancedOverrideCount">（已开启 {{ advancedOverrideCount }} 项）</template>
+                    {{ showAdvancedOptions ? ' ▴' : ' ▾' }}
+                  </button>
+                </div>
               </div>
-              <div v-if="supplementInputs.length" class="muted" style="font-size: 13px" aria-live="polite">
-                本次使用 {{ includedSupplementIds.length }} 份项目补充资料，可在上方可选准备项中勾选。
-              </div>
+              <button
+                type="button"
+                class="btn btn-primary btn-lg"
+                data-testid="start-run-btn"
+                :disabled="!canStartRun"
+                @click="handleStartRun"
+              >
+                <span v-if="startingRun" class="spinner" />
+                <Icon v-else name="play" :size="16" />
+                <span>{{ startingRun ? '正在启动…' : '开始制作标书' }}</span>
+              </button>
             </div>
-            <button
-              type="button"
-              class="btn btn-primary btn-lg"
-              data-testid="start-run-btn"
-              :disabled="!canStartRun"
-              @click="handleStartRun"
-            >
-              <span v-if="startingRun" class="spinner" />
-              <Icon v-else name="play" :size="16" />
-              <span>{{ startingRun ? '正在启动…' : '开始制作标书' }}</span>
-            </button>
+
+            <div v-show="showAdvancedOptions" class="advanced-options-drawer" data-testid="run-write-scope">
+              <Checkbox
+                :checked="selectedWriteScope === 'business_plus_tech_l1'"
+                :disabled="inputActionsDisabled"
+                data-testid="run-write-scope-business-plus-tech-l1"
+                @update:checked="(v) => { selectedWriteScope = v ? 'business_plus_tech_l1' : 'business_only'; }"
+              >
+                <span style="font-size: 12.5px">
+                  同步生成技术标 L1 骨架与点对点偏离表（默认仅生成商务半成品，技术部分留占位）
+                </span>
+              </Checkbox>
+              <Checkbox
+                v-model:checked="allowProtectedPricingDetail"
+                :disabled="inputActionsDisabled"
+                data-testid="run-allow-protected-pricing"
+              >
+                <span style="font-size: 12.5px">
+                  允许本次写标解密查看合同分项单价明细（默认关闭；未开启时仍支持内网零外发门槛核验，开启后按次审计留痕）
+                </span>
+              </Checkbox>
+            </div>
           </div>
         </div>
 
@@ -970,11 +925,86 @@ onMounted(loadWorkspace);
 
 .tender-file-row {
   align-items: flex-start;
+  cursor: default;
 }
 
 .file-row.selected {
   border-color: var(--brand);
   background: var(--brand-soft);
+}
+
+.file-row.excluded {
+  opacity: 0.68;
+  background: var(--bg-subtle);
+}
+
+.tender-head-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tender-sub-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.tender-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.inline-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.inline-link-btn:hover:not(:disabled) {
+  color: var(--brand-ink);
+  text-decoration: underline;
+}
+
+.inline-link-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.launch-inline-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.launch-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.advanced-options-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 4px;
+  border-top: 1px dashed var(--border-hairline);
 }
 
 .file-row-info {
