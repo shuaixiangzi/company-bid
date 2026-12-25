@@ -792,6 +792,34 @@ class Library:
                 req = sample_body
         return render_habit_sample_docx(req)
 
+    def extract_writing_habit_from_docx(self, actor_id, incoming, *, user_hint: str = "") -> dict[str, Any]:
+        from .archive_assistant_provider import ArchiveAssistantError
+        from .uploads import LibraryProblem, detect_type
+        from .writing_habit_extractor import extract_writing_habit_from_docx
+
+        self.require_admin(actor_id)
+        try:
+            detect_type(incoming, frozenset({"docx"}))
+        except LibraryProblem as exc:
+            if exc.code in {"upload_unsupported_format", "upload_legacy_office"}:
+                raise ArchiveAssistantError(
+                    422,
+                    "habit_extract_docx_only",
+                    "仅支持上传 .docx 格式的 Word 片段（若为旧版 .doc 请先在 Word / WPS 中另存为 .docx 后再上传）。",
+                ) from exc
+            raise
+        result = extract_writing_habit_from_docx(
+            self,
+            incoming.temporary,
+            filename=incoming.filename,
+            user_hint=user_hint,
+        )
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            self.db._audit(connection, "company.writing_habit_extracted_from_docx", actor_id=actor_id)
+        return result
+
     @staticmethod
     def _material(connection, material_id, version=None):
         row = connection.execute(_MATERIALS + """ WHERE v.material_id = %s AND (%s::integer IS NULL OR v.version = %s)

@@ -127,6 +127,21 @@ export interface WritingHabitSamplePayload {
   visual_config?: WritingHabitVisualConfig;
 }
 
+export interface WritingHabitExtractResponse {
+  source_filename: string;
+  extraction_summary: string;
+  document_stats: {
+    paragraphs: number;
+    tables: number;
+    images: number;
+    repeat_header_tables: number;
+    truncated_blocks?: number;
+  };
+  draft: WritingHabitCreatePayload & {
+    visual_config: WritingHabitVisualConfig;
+  };
+}
+
 export interface MaterialSelection {
   pages: number[];
   package_parts: string[];

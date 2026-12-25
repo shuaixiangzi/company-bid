@@ -32,6 +32,7 @@ import type {
   CompanyArchiveSummary,
   CompanyProfile,
   WritingHabitCreatePayload,
+  WritingHabitExtractResponse,
   WritingHabitItem,
   WritingHabitPatchPayload,
   WritingHabitSamplePayload,
@@ -456,6 +457,17 @@ export const api = {
     const m = disp.match(/filename\*=UTF-8''([^;]+)/i);
     const filename = m ? decodeURIComponent(m[1]) : `写标样例-${payload.title || '习惯'}.docx`;
     return { blob, filename };
+  },
+  extractWritingHabitFromDocx(file: File, userHint?: string): Promise<WritingHabitExtractResponse> {
+    const form = new FormData();
+    if (userHint && userHint.trim()) {
+      form.append('user_hint', userHint.trim());
+    }
+    form.append('file', file, file.name);
+    return request<WritingHabitExtractResponse>('/company/writing-habits/extract-from-docx', {
+      method: 'POST',
+      body: form,
+    });
   },
   getLibraryHealth(): Promise<LibraryHealth> {
     return request<LibraryHealth>('/company/library/health');

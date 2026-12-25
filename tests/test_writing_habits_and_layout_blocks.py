@@ -381,3 +381,139 @@ def test_render_habit_sample_docx_custom_rule():
     full_text = "\n".join(p.text for p in doc.paragraphs)
     assert "报价清单汇总要求" in full_text
     assert "合计行加粗居中" in full_text
+
+
+def test_extract_docx_habit_digest_roundtrip_structures(tmp_path: Path):
+    from company_bid.platform.archive_assistant_provider import ArchiveAssistantError
+    from company_bid.platform.writing_habit_extractor import extract_docx_habit_digest
+
+    by_id = {h["habit_id"]: h for h in DEFAULT_WRITING_HABITS}
+
+    # 1. proof_card sample -> detects 3x2 table, repeat_header_rows=[0, 1], merged body cell with 2 images
+    h_card = by_id["personnel_proof_card"]
+    raw_card, _ = render_habit_sample_docx(
+        WritingHabitSampleRequest(
+            title=h_card["title"],
+            visual_config=h_card["visual_config"],
+        )
+    )
+    card_path = tmp_path / "card.docx"
+    card_path.write_bytes(raw_card)
+    d_card = extract_docx_habit_digest(card_path, filename="card.docx")
+    assert d_card["stats"]["tables"] == 1
+    assert d_card["stats"]["repeat_header_tables"] == 1
+    assert d_card["stats"]["images"] == 2
+    tbl_card = next(b for b in d_card["blocks"] if b["type"] == "table")
+    assert tbl_card["repeat_header_rows"] == [0, 1]
+    assert tbl_card["rows_count"] == 3 and tbl_card["cols_count"] == 2
+    assert tbl_card["rows_preview"][2]["cells"][0]["col_span"] == 2
+    assert tbl_card["rows_preview"][2]["cells"][0]["image_count"] == 2
+
+    # 2. image_grid sample -> detects 2-col table, min row height >= 5cm, TODO highlight
+    h_grid = by_id["id_card_pair_grid"]
+    raw_grid, _ = render_habit_sample_docx(
+        WritingHabitSampleRequest(
+            title=h_grid["title"],
+            visual_config=h_grid["visual_config"],
+        )
+    )
+    grid_path = tmp_path / "grid.docx"
+    grid_path.write_bytes(raw_grid)
+    d_grid = extract_docx_habit_digest(grid_path, filename="grid.docx")
+    tbl_grid = next(b for b in d_grid["blocks"] if b["type"] == "table")
+    assert tbl_grid["cols_count"] == 2
+    assert tbl_grid["max_row_height_cm"] >= 5.0
+    assert tbl_grid["rows_preview"][0]["cells"][0].get("has_todo_highlight") is True
+
+    # 3. index_links sample -> detects PAGEREF + internal hyperlinks
+    h_idx = by_id["review_index_fine_links"]
+    raw_idx, _ = render_habit_sample_docx(
+        WritingHabitSampleRequest(
+            title=h_idx["title"],
+            visual_config=h_idx["visual_config"],
+        )
+    )
+    idx_path = tmp_path / "idx.docx"
+    idx_path.write_bytes(raw_idx)
+    d_idx = extract_docx_habit_digest(idx_path, filename="idx.docx")
+    assert d_idx["stats"]["has_pageref_fields"] is True
+    assert d_idx["stats"]["has_internal_hyperlinks"] is True
+
+    # 4. Completely empty docx -> clean 422 ArchiveAssistantError
+    empty_path = tmp_path / "empty.docx"
+    Document().save(empty_path)
+    with pytest.raises(ArchiveAssistantError) as exc_info:
+        extract_docx_habit_digest(empty_path, filename="empty.docx")
+    assert exc_info.value.status == 422
+    assert exc_info.value.code == "habit_extract_empty_docx"
+
+
+def test_extract_writing_habit_from_docx_normalization_and_jargon_guard(tmp_path: Path, monkeypatch):
+    from company_bid.platform import writing_habit_extractor as ext
+
+    h_grid = next(h for h in DEFAULT_WRITING_HABITS if h["habit_id"] == "id_card_pair_grid")
+    raw_grid, _ = render_habit_sample_docx(
+        WritingHabitSampleRequest(title=h_grid["title"], visual_config=h_grid["visual_config"])
+    )
+    docx_path = tmp_path / "id_sample.docx"
+    docx_path.write_bytes(raw_grid)
+
+    # Simulate strict JSON returned by DeepSeek (including integer min_row_height_cm & leaked jargon)
+    fake_llm_json = json.dumps({
+        "title": "法人与代理人身份证四格并排框",
+        "chapter_scope": "身份与授权",
+        "bid_types": ["通用", "施工工程"],
+        "trigger_hint": "使用 image_grid 粘贴法人与授权代表身份证正反面。",
+        "when_to_skip": "若招标文件自带 writing_preflight.required_docx_response_tables 原表则优先用原表。",
+        "visual_config": {
+            "kind": "image_grid",
+            "grid_columns": 2,
+            "min_row_height_cm": 5,
+            "cells": [
+                {"label": "法定代表人身份证正面", "placeholder": "【待办-P0：粘贴正面】"},
+                {"label": "法定代表人身份证反面", "placeholder": "【待办-P0：粘贴反面】"},
+            ],
+            "extra_notes": "若使用 evidence_card 不合适时改用本粘贴框。",
+        },
+        "extraction_summary": "识别到 2 列身份证粘贴表，行高约 5.2cm，已自动生成多列并排粘贴框配置。",
+    }, ensure_ascii=False)
+
+    parsed_strict = ext.ExtractedWritingHabitOutput.model_validate_json(fake_llm_json, strict=True)
+    captured: dict = {}
+
+    def _fake_json_call(library, operation, payload, instructions, schema, *, max_tokens=4000):
+        captured["operation"] = operation
+        captured["user_hint"] = payload.get("user_hint")
+        captured["tables"] = payload["docx_structure"]["stats"]["tables"]
+        assert schema is ext.ExtractedWritingHabitOutput
+        return parsed_strict
+
+    monkeypatch.setattr(ext, "json_call", _fake_json_call)
+
+    res = ext.extract_writing_habit_from_docx(
+        object(),
+        docx_path,
+        filename="id_sample.docx",
+        user_hint="只看身份证并排粘贴框",
+    )
+    assert captured["operation"] == "writing_habit_extract"
+    assert captured["user_hint"] == "只看身份证并排粘贴框"
+    assert captured["tables"] == 1
+
+    draft_data = res["draft"]
+    # Jargon sanitized out of all human-facing fields
+    for field in ("title", "trigger_hint", "when_to_skip"):
+        assert "image_grid" not in draft_data[field]
+        assert "writing_preflight" not in draft_data[field]
+    assert "evidence_card" not in draft_data["visual_config"]["extra_notes"]
+
+    # grid_columns mapped cleanly to canonical visual_config.columns
+    assert draft_data["visual_config"]["kind"] == "image_grid"
+    assert draft_data["visual_config"]["columns"] == 2
+    assert draft_data["visual_config"]["min_row_height_cm"] == 5.0
+    assert draft_data["block_types"] == ["image_grid"]
+    assert json.loads(draft_data["example_json"])["type"] == "image_grid"
+
+    # Draft payload validates directly against WritingHabitCreate
+    validated = WritingHabitCreate(**draft_data)
+    assert validated.title == "法人与代理人身份证四格并排框"

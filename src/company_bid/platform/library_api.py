@@ -227,6 +227,24 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
         })
 
+    @router.post("/company/writing-habits/extract-from-docx")
+    async def extract_company_writing_habit_from_docx(request: Request, actor: dict = Depends(current_user)):
+        from .writing_habit_extractor import MAX_HABIT_SNIPPET_BYTES
+
+        await run_in_threadpool(library.require_admin, actor["user_id"])
+        async with stream_upload(
+            request,
+            library.temporary_root,
+            fields=frozenset({"user_hint"}),
+            max_bytes=min(library.max_upload_bytes, MAX_HABIT_SNIPPET_BYTES),
+        ) as (incoming, values):
+            return await run_in_threadpool(
+                library.extract_writing_habit_from_docx,
+                actor["user_id"],
+                incoming,
+                user_hint=str(values.get("user_hint") or ""),
+            )
+
     @router.get("/company/library/health")
     def company_library_health(actor: dict = Depends(current_user)):
         return library.library_health(actor["user_id"])

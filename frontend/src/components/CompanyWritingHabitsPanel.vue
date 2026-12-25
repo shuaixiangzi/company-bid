@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { Switch } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
+  WritingHabitExtractResponse,
   WritingHabitItem,
   WritingHabitVisualConfig,
   WritingHabitVisualKind,
@@ -29,6 +30,21 @@ const editingHabitId = ref<string | null>(null);
 const saving = ref(false);
 const studioDownloading = ref(false);
 const formError = ref('');
+
+// One-click Word (.docx) snippet AI import
+const importModalOpen = ref(false);
+const importTargetMode = ref<'create' | 'fill_current'>('create');
+const importFile = ref<File | null>(null);
+const importHint = ref('');
+const importDragging = ref(false);
+const importing = ref(false);
+const importError = ref('');
+const importFileInput = ref<HTMLInputElement | null>(null);
+const aiExtractedMeta = ref<{
+  sourceFilename: string;
+  summary: string;
+  stats: WritingHabitExtractResponse['document_stats'];
+} | null>(null);
 
 const SCOPE_OPTIONS = ['人员管理', '身份与授权', '企业业绩', '证照资质', '信誉情况', '财务审计', '评审索引', '报价清单', '技术方案', '通用'];
 const STYLE_TEMPLATE_OPTIONS: Array<{ value: WritingHabitVisualKind; label: string; desc: string }> = [
@@ -164,6 +180,14 @@ const availableScopes = computed(() => {
   return [...set];
 });
 
+const scopeSelectOptions = computed(() => {
+  const cur = form.chapter_scope.trim();
+  if (cur && !SCOPE_OPTIONS.includes(cur)) {
+    return [cur, ...SCOPE_OPTIONS];
+  }
+  return SCOPE_OPTIONS;
+});
+
 const enabledCount = computed(() => items.value.filter((it) => it.enabled).length);
 const filteredItems = computed(() =>
   scopeFilter.value === '全部'
@@ -176,20 +200,33 @@ function styleKindLabel(vc?: WritingHabitVisualConfig): string {
   return STYLE_TEMPLATE_OPTIONS.find((o) => o.value === k)?.label || '自定义规范';
 }
 
-function hydrateFormFromItem(item: WritingHabitItem) {
-  editingHabitId.value = item.habit_id;
+function applyFieldsToForm(src: {
+  title: string;
+  chapter_scope?: string;
+  bid_types?: string[];
+  sort_order?: number;
+  enabled?: boolean;
+  trigger_hint: string;
+  when_to_skip?: string;
+  guidance?: string;
+  visual_config?: WritingHabitVisualConfig;
+}) {
   formError.value = '';
-  form.title = item.title;
-  form.chapter_scope = item.chapter_scope || '通用';
-  form.bid_types_text = (item.bid_types || ['通用']).join('、');
-  form.sort_order = item.sort_order;
-  form.enabled = item.enabled;
-  form.trigger_hint = item.trigger_hint;
-  form.when_to_skip = item.when_to_skip;
+  form.title = src.title || '';
+  form.chapter_scope = src.chapter_scope || '通用';
+  form.bid_types_text = (src.bid_types && src.bid_types.length ? src.bid_types : ['通用']).join('、');
+  if (typeof src.sort_order === 'number') {
+    form.sort_order = src.sort_order;
+  }
+  if (typeof src.enabled === 'boolean') {
+    form.enabled = src.enabled;
+  }
+  form.trigger_hint = src.trigger_hint || '';
+  form.when_to_skip = src.when_to_skip || '';
 
-  const vc = item.visual_config || {};
+  const vc = src.visual_config || {};
   form.kind = (vc.kind as WritingHabitVisualKind) || 'custom_rule';
-  form.extraNotes = vc.extra_notes || (form.kind === 'custom_rule' ? item.guidance : '') || '';
+  form.extraNotes = vc.extra_notes || (form.kind === 'custom_rule' ? src.guidance : '') || '';
 
   // proof_card
   form.cardColumns = Array.isArray(vc.columns) && vc.columns.length
@@ -240,6 +277,12 @@ function hydrateFormFromItem(item: WritingHabitItem) {
   form.keepDeviationTodo = vc.keep_deviation_todo !== false;
 }
 
+function hydrateFormFromItem(item: WritingHabitItem) {
+  editingHabitId.value = item.habit_id;
+  aiExtractedMeta.value = null;
+  applyFieldsToForm(item);
+}
+
 function openStudioForItem(item: WritingHabitItem) {
   hydrateFormFromItem(item);
   studioOpen.value = true;
@@ -247,6 +290,7 @@ function openStudioForItem(item: WritingHabitItem) {
 
 function openCreateStudio() {
   editingHabitId.value = null;
+  aiExtractedMeta.value = null;
   formError.value = '';
   form.title = '';
   form.chapter_scope = '通用';
@@ -262,6 +306,74 @@ function openCreateStudio() {
     { title: '第二项内容', note: '说明或原件位' },
   ];
   studioOpen.value = true;
+}
+
+function openWordImportModal(mode: 'create' | 'fill_current' = 'create') {
+  importTargetMode.value = mode;
+  importFile.value = null;
+  importHint.value = '';
+  importError.value = '';
+  importDragging.value = false;
+  importModalOpen.value = true;
+}
+
+function handleImportFileSelected(file: File | null) {
+  importError.value = '';
+  if (!file) {
+    importFile.value = null;
+    return;
+  }
+  if (!file.name.toLowerCase().endsWith('.docx')) {
+    importError.value = '仅支持上传 .docx 格式的 Word 片段（若为旧版 .doc 请先在 Word / WPS 中另存为 .docx）。';
+    return;
+  }
+  importFile.value = file;
+}
+
+function onImportInputChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  handleImportFileSelected(input.files?.[0] || null);
+  input.value = '';
+}
+
+function onImportDrop(event: DragEvent) {
+  importDragging.value = false;
+  const file = event.dataTransfer?.files?.[0] || null;
+  handleImportFileSelected(file);
+}
+
+async function handleRunWordExtract() {
+  if (!importFile.value) {
+    importError.value = '请先选择一个 .docx 格式的 Word 片段文件。';
+    return;
+  }
+  importing.value = true;
+  importError.value = '';
+  try {
+    const res = await api.extractWritingHabitFromDocx(importFile.value, importHint.value);
+    if (importTargetMode.value === 'create') {
+      editingHabitId.value = null;
+      form.sort_order = (items.value.length + 1) * 10;
+      form.enabled = true;
+    }
+    applyFieldsToForm({
+      ...res.draft,
+      sort_order: importTargetMode.value === 'create' ? (items.value.length + 1) * 10 : form.sort_order,
+      enabled: importTargetMode.value === 'create' ? true : form.enabled,
+    });
+    aiExtractedMeta.value = {
+      sourceFilename: res.source_filename,
+      summary: res.extraction_summary,
+      stats: res.document_stats,
+    };
+    importModalOpen.value = false;
+    studioOpen.value = true;
+    toast.success('AI 已从 Word 片段自动填好全部配置', '请核对右侧 Word 预览，确认无误直接点保存即可。');
+  } catch (err) {
+    importError.value = err instanceof ApiError ? err.message : 'AI 解析 Word 片段失败，请稍后重试。';
+  } finally {
+    importing.value = false;
+  }
 }
 
 function moveArrayItem<T>(arr: T[], idx: number, dir: -1 | 1) {
@@ -456,8 +568,12 @@ onMounted(loadHabits);
           <button type="button" class="btn btn-secondary btn-sm" :disabled="resetting" @click="handleResetDefaults">
             恢复默认样式
           </button>
-          <button type="button" class="btn btn-primary btn-sm" @click="openCreateStudio">
-            + 新增写标习惯
+          <button type="button" class="btn btn-secondary btn-sm" @click="openCreateStudio">
+            + 手动新建
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" @click="openWordImportModal('create')">
+            <Icon name="sparkles" :size="14" />
+            <span>上传 Word 片段自动生成</span>
           </button>
         </template>
       </div>
@@ -589,6 +705,42 @@ onMounted(loadHabits);
         <div class="studio-body">
           <!-- Left: Zero-code human visual editor -->
           <div class="studio-left">
+            <!-- AI Extracted Review Banner OR Quick Upload Bar -->
+            <div v-if="aiExtractedMeta" class="studio-ai-banner">
+              <div class="studio-ai-banner-top">
+                <span class="studio-ai-pill">
+                  <Icon name="sparkles" :size="13" />
+                  <span>AI 已从《{{ aiExtractedMeta.sourceFilename }}》自动填写全部字段</span>
+                </span>
+                <button
+                  v-if="isSuperadmin"
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  @click="openWordImportModal('fill_current')"
+                >
+                  换个 Word 重新识别
+                </button>
+              </div>
+              <div class="studio-ai-summary">{{ aiExtractedMeta.summary }}</div>
+              <div class="studio-ai-stats">
+                识别结构：{{ aiExtractedMeta.stats.paragraphs }} 段正文 · {{ aiExtractedMeta.stats.tables }} 张表格 · {{ aiExtractedMeta.stats.images }} 张图片
+                <template v-if="aiExtractedMeta.stats.repeat_header_tables">
+                  · {{ aiExtractedMeta.stats.repeat_header_tables }} 张跨页重复表头
+                </template>
+                —— 请直接核对右侧预览效果，微调后点击保存即可。
+              </div>
+            </div>
+            <div v-else-if="isSuperadmin" class="studio-quick-import-bar">
+              <div>
+                <strong style="font-size: 12.5px">嫌手动填写麻烦？直接上传一份标书 Word 片段</strong>
+                <div class="subtle" style="font-size: 11.5px">AI 自动识别里面的表头、粘贴框、章节顺序与退让条件，填好后你只需核对保存。</div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" @click="openWordImportModal('fill_current')">
+                <Icon name="upload" :size="13" />
+                <span>上传 Word 自动填表</span>
+              </button>
+            </div>
+
             <div v-if="formError" class="banner banner-danger" role="alert">{{ formError }}</div>
 
             <div class="grid-2">
@@ -599,7 +751,7 @@ onMounted(loadHabits);
               <div class="field">
                 <label class="field-label">适用章节</label>
                 <select v-model="form.chapter_scope" class="input" :disabled="!isSuperadmin">
-                  <option v-for="sc in SCOPE_OPTIONS" :key="sc" :value="sc">{{ sc }}</option>
+                  <option v-for="sc in scopeSelectOptions" :key="sc" :value="sc">{{ sc }}</option>
                 </select>
               </div>
             </div>
@@ -910,6 +1062,99 @@ onMounted(loadHabits);
         </div>
       </div>
     </div>
+
+    <!-- One-Click Word (.docx) Snippet AI Import Modal -->
+    <div v-if="importModalOpen" class="modal-backdrop" @click.self="!importing && (importModalOpen = false)">
+      <div class="import-modal" role="dialog" aria-modal="true" aria-label="上传 Word 片段自动生成写标习惯">
+        <div class="modal-header">
+          <div>
+            <h3 class="card-title">
+              <span style="display: inline-flex; align-items: center; gap: 6px">
+                <Icon name="sparkles" :size="16" />
+                <span>上传 Word 片段，AI 自动填好全部配置</span>
+              </span>
+            </h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              从历史标书里复制粘贴 1～5 页样例另存为 `.docx` 上传，系统自动识别排版样式并生成预览，您只需审核并点击保存。
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" :disabled="importing" @click="importModalOpen = false">
+            <Icon name="x" :size="16" />
+          </button>
+        </div>
+
+        <div class="import-body">
+          <div v-if="importError" class="banner banner-danger" role="alert">
+            <Icon name="alert" :size="15" />
+            <span>{{ importError }}</span>
+          </div>
+
+          <input
+            ref="importFileInput"
+            type="file"
+            accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            style="display: none"
+            @change="onImportInputChange"
+          />
+
+          <div
+            class="import-dropzone"
+            :class="{ dragging: importDragging, selected: !!importFile, busy: importing }"
+            @dragover.prevent="importDragging = true"
+            @dragleave.prevent="importDragging = false"
+            @drop.prevent="onImportDrop"
+            @click="!importing && importFileInput?.click()"
+          >
+            <Icon :name="importFile ? 'file' : 'upload'" :size="26" />
+            <template v-if="importFile">
+              <strong class="import-file-name">{{ importFile.name }}</strong>
+              <span class="subtle" style="font-size: 12px">
+                {{ (importFile.size / 1024).toFixed(1) }} KB · 点击或拖入其他 .docx 文件可替换
+              </span>
+            </template>
+            <template v-else>
+              <strong style="font-size: 14px">点击选择或拖拽 `.docx` 样例文件到此处</strong>
+              <span class="subtle" style="font-size: 12px">
+                支持带表格、跨页表头、图片粘贴框、多级标题或评审索引链接的真实标书片段（≤ 50 MB）
+              </span>
+            </template>
+          </div>
+
+          <div class="field">
+            <label class="field-label">补充关注点（可选，不填则由 AI 自动识别全片段）</label>
+            <input
+              v-model="importHint"
+              class="input"
+              type="text"
+              :disabled="importing"
+              placeholder="例如：只提取里面的身份证双列粘贴框；或：这是我们施工类项目业绩表的标准样式"
+            />
+          </div>
+
+          <div v-if="importing" class="import-progress-box">
+            <span class="spinner" />
+            <div>
+              <div style="font-weight: 600; font-size: 13px">正在解析 Word 结构并由 AI 自动填写表单…</div>
+              <div class="subtle" style="font-size: 12px">正在读取标题层级、表格行列、跨页表头标记、贴图分布与链接域，通常耗时 5～15 秒。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="studio-footer">
+          <button type="button" class="btn btn-secondary" :disabled="importing" @click="importModalOpen = false">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="!importFile || importing"
+            @click="handleRunWordExtract"
+          >
+            <span v-if="importing" class="spinner" />
+            <Icon v-else name="sparkles" :size="14" />
+            <span>{{ importing ? 'AI 识别中…' : '开始 AI 识别并自动填表' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -1171,5 +1416,122 @@ onMounted(loadHabits);
   padding: 12px 20px;
   border-top: 1px solid var(--border-hairline);
   background: var(--bg-subtle);
+}
+
+.studio-ai-banner {
+  background: #effaf3;
+  border: 1px solid #9ad9b1;
+  border-radius: 12px;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: #165934;
+}
+
+.studio-ai-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.studio-ai-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.studio-ai-summary {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #194d2f;
+}
+
+.studio-ai-stats {
+  font-size: 11.5px;
+  color: #2f6c47;
+}
+
+.studio-quick-import-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-subtle);
+}
+
+.import-modal {
+  width: min(580px, 94vw);
+  background: var(--bg-surface);
+  border-radius: 16px;
+  border: 1px solid var(--border-hairline);
+  box-shadow: 0 24px 60px rgba(20, 16, 12, 0.24);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.import-body {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.import-dropzone {
+  border: 2px dashed var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  padding: 28px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--ink-primary);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.import-dropzone:hover,
+.import-dropzone.dragging {
+  border-color: var(--brand);
+  background: var(--brand-soft, #fff5ef);
+}
+
+.import-dropzone.selected {
+  border-style: solid;
+  border-color: #2d8a56;
+  background: #f2fbf6;
+}
+
+.import-dropzone.busy {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.import-file-name {
+  font-size: 14px;
+  color: #165934;
+  word-break: break-all;
+}
+
+.import-progress-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
 }
 </style>
