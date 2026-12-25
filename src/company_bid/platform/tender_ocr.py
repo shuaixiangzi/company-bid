@@ -31,7 +31,7 @@ from ..storage import RunLockedError, StorageError, atomic_json, digest, process
 from .quotas import RunBudget, RunBudgetExceeded
 
 
-OCR_CAP = Decimal("0.10")
+OCR_CAP = Decimal("0.75")
 PAGE_RESERVE = Decimal("0.0015")
 MAX_PAID_PAGES = int(OCR_CAP / PAGE_RESERVE)
 TEXT_UNREADABLE = "SEMI_FINISHED_TENDER_OCR_TEXT_UNREADABLE"
@@ -799,7 +799,10 @@ def read_tender_pdf(ctx, row, work, backend, guard, credential=None, *, is_main=
                                                      on_empty=record_dispatch)
                 record_dispatch(decision)
                 if isinstance(text, UnreadOCR):
-                    if is_main:
+                    # Preserve fail-fast when the main tender has produced zero readable pages so far
+                    # (e.g. broken/corrupted scan-only PDF), while letting an isolated unreadable
+                    # graphic/divider/stamp page inside a readable main tender degrade to visual inspection.
+                    if is_main and native == 0 and not scans:
                         raise ProviderFailure(TEXT_UNREADABLE)
                     unread_pages.append({"source_id": row["source_id"], "source_sha256": row["sha256"],
                                          "page": page.number, "rendered_png_sha256": receipt["key"]["rendered_png_sha256"],

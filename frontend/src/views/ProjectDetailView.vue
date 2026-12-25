@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { Checkbox, Radio } from 'ant-design-vue';
 import { api, ApiError, IdempotentKeyTracker } from '@/api/client';
 import type {
-  InputPurpose, NodeKey, ProjectInputItem, ProjectSummary, RunPipeline, RunSummary, SemiFinishedBackend, WriteScope,
+  InputPurpose, ProjectInputItem, ProjectSummary, RunSummary, WriteScope,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
@@ -46,13 +46,8 @@ const selectedTenderId = ref<string>('');
 const selectedTenderAttachmentIds = ref<string[]>([]);
 const selectedEmbeddedByParent = ref<Record<string, string[]>>({});
 const selectedSupplementIds = ref<string[]>([]);
-const selectedPipeline = ref<RunPipeline>('semi_finished_agent');
-const selectedBackend = ref<SemiFinishedBackend>('deepseek');
 const selectedWriteScope = ref<WriteScope>('business_only');
 const allowProtectedPricingDetail = ref(false);
-const selectedModelResponseOrigin = ref('');
-const pauseBeforeWriting = ref(false);
-const stopAfterNode = ref<NodeKey | ''>('');
 const startingRun = ref(false);
 const startKeyTracker = new IdempotentKeyTracker();
 
@@ -91,8 +86,6 @@ function isPrimaryTenderFormat(format: string): boolean {
 }
 const primaryTenderInputs = computed(() => tenderInputs.value.filter((item) => isPrimaryTenderFormat(item.format)));
 const selectedTender = computed(() => primaryTenderInputs.value.find((item) => item.input_id === selectedTenderId.value));
-const isSemiFinished = computed(() => selectedPipeline.value === 'semi_finished_agent');
-const semiFinishedBackend = computed(() => isSuperadmin.value ? selectedBackend.value : 'deepseek');
 const writeScopeLabel = computed(() =>
   selectedWriteScope.value === 'business_plus_tech_l1' ? '商务 + 技术标 L1 骨架与偏离表' : '仅商务半成品（默认）',
 );
@@ -158,10 +151,6 @@ const deleteBlockedReason = computed(() => {
   if (hasActiveRun.value) return '有任务正在制作中，请先取消制作或等待完成后再删除';
   return '';
 });
-const modelResponseOrigins = computed(() => sortedRuns.value.filter(
-  (run) => run.pipeline !== 'semi_finished_agent' && run.platform_budget !== null &&
-    run.cursor >= 2 && ['succeeded', 'failed', 'paused_debug'].includes(run.status),
-));
 
 async function loadWorkspace() {
   loading.value = true;
@@ -193,9 +182,6 @@ async function loadWorkspace() {
     } else {
       selectedTenderAttachmentIds.value = includedTenderAttachmentIds.value;
     }
-    if (!modelResponseOrigins.value.some((run) => run.run_id === selectedModelResponseOrigin.value)) {
-      selectedModelResponseOrigin.value = '';
-    }
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载项目工作区失败。';
   } finally {
@@ -204,7 +190,6 @@ async function loadWorkspace() {
 }
 
 function selectPrimaryTender(inputId: string) {
-  if (inputId !== selectedTenderId.value) selectedModelResponseOrigin.value = '';
   selectedTenderId.value = inputId;
   selectedTenderAttachmentIds.value = selectedTenderAttachmentIds.value.filter((id) => id !== inputId);
 }
@@ -290,25 +275,19 @@ async function handleStartRun() {
   if (!canStartRun.value) return;
   const tenderAttachments = includedTenderAttachmentIds.value;
   const embeddedFiles = includedEmbeddedFiles.value;
+  const sourceUnpackId = typeof route.query.fromUnpack === 'string' && route.query.fromUnpack.trim()
+    ? route.query.fromUnpack.trim()
+    : '';
   const payload: Parameters<typeof api.startRun>[1] = {
     tender_input_id: selectedTenderId.value,
     ...(tenderAttachments.length ? { tender_attachment_input_ids: tenderAttachments } : {}),
     ...(embeddedFiles.length ? { tender_embedded_files: embeddedFiles } : {}),
     supplement_input_ids: includedSupplementIds.value,
-    ...(isSemiFinished.value
-      ? {
-          pipeline: selectedPipeline.value,
-          backend: semiFinishedBackend.value,
-          write_scope: selectedWriteScope.value,
-          ...(allowProtectedPricingDetail.value ? { allow_protected_pricing_detail: true } : {}),
-        }
-      : {
-          ...(isSuperadmin.value && selectedModelResponseOrigin.value
-            ? { reuse_model_responses_from_run_id: selectedModelResponseOrigin.value }
-            : {}),
-          pause_before_writing: pauseBeforeWriting.value,
-          ...(isSuperadmin.value && stopAfterNode.value ? { stop_after_node: stopAfterNode.value } : {}),
-        }),
+    pipeline: 'semi_finished_agent',
+    backend: 'deepseek',
+    write_scope: selectedWriteScope.value,
+    ...(allowProtectedPricingDetail.value ? { allow_protected_pricing_detail: true } : {}),
+    ...(sourceUnpackId ? { source_unpack_id: sourceUnpackId } : {}),
   };
   const key = startKeyTracker.forPayload('start', { projectId: projectId.value, ...payload });
   startingRun.value = true;
@@ -317,13 +296,7 @@ async function handleStartRun() {
     startKeyTracker.reset();
     toast.success(
       '已加入标书制作队列',
-      payload.pipeline === 'semi_finished_agent'
-        ? '完成后可下载《投标文件》初稿与《待办与风险清单》。'
-        : payload.pause_before_writing
-          ? '将在规划完成后暂停并提示填写项目核对信息。'
-          : payload.stop_after_node
-            ? `将在 ${payload.stop_after_node} 完成后暂停，可在进度页继续运行。`
-            : '后台将自动完成全部步骤并生成 Word 文件。',
+      '完成后可下载《投标文件》初稿与《待办与风险清单》。',
     );
     await router.push(`/projects/${projectId.value}/runs/${created.run_id}`);
   } catch (err) {
@@ -559,7 +532,7 @@ onMounted(loadWorkspace);
                     v-if="activeTenderPdfs.includes(item)"
                     :project-id="projectId"
                     :input-id="item.input_id"
-                    :uses-tender-ocr="isSemiFinished && semiFinishedBackend === 'deepseek'"
+                    :uses-tender-ocr="true"
                   />
                   <TenderEmbeddedFiles
                     v-if="activeTenderPdfs.includes(item)"
@@ -609,7 +582,6 @@ onMounted(loadWorkspace);
               </button>
 
               <button
-                v-if="isSemiFinished"
                 type="button"
                 class="prep-toggle-btn"
                 :class="{ active: showPreRunConfirmation }"
@@ -702,7 +674,7 @@ onMounted(loadWorkspace);
           </div>
 
           <!-- Collapsible Pre-Run Confirmation Checklist -->
-          <div v-if="isSemiFinished" v-show="showPreRunConfirmation" class="prep-drawer-section prep-drawer-flush">
+          <div v-show="showPreRunConfirmation" class="prep-drawer-section prep-drawer-flush">
             <ProjectConfirmationPanel
               :project-id="projectId"
               :project-name="project.name"
@@ -725,17 +697,13 @@ onMounted(loadWorkspace);
               </div>
               <div class="launch-summary">
                 <div>
-                  <strong>投标文件初稿<template v-if="isSemiFinished"> · {{ writeScopeLabel }}</template></strong>
+                  <strong>投标文件初稿 · {{ writeScopeLabel }}</strong>
                   <div class="subtle" data-testid="launch-summary-subtitle">
-                    <template v-if="isSemiFinished">{{ writeScopeSummary }}</template>
-                    <template v-else>
-                      DeepSeek 正式生成 · 同步输出《投标文件》初稿和《待办与风险清单》（技术方案与分项报价留待人工填报）
-                    </template>
+                    {{ writeScopeSummary }}
                   </div>
                 </div>
               </div>
               <fieldset
-                v-if="isSemiFinished"
                 class="launch-modes"
                 data-testid="run-write-scope"
               >
@@ -771,7 +739,7 @@ onMounted(loadWorkspace);
                   </label>
                 </div>
               </fieldset>
-              <div v-if="isSemiFinished" style="margin-top: 4px">
+              <div style="margin-top: 4px">
                 <Checkbox
                   v-model:checked="allowProtectedPricingDetail"
                   :disabled="inputActionsDisabled"

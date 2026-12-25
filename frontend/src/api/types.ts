@@ -1076,10 +1076,18 @@ export interface ConfirmationAppliedSummary {
   warning_count: number;
 }
 
+export interface BidDeliverySummary {
+  status: 'refreshed' | 'wps_offline_degraded' | 'offline_original' | string;
+  refresh_error_reason?: string | null;
+  toc_refresh_pending?: boolean;
+  toc_entry_count?: number;
+}
+
 export interface SemiFinishedSummary {
   guardrail_status: 'passed' | 'passed_with_warnings' | 'passed_with_high_risk_warnings' | 'blocked' | 'pending';
   guardrail_warnings?: GuardrailWarningsSummary | null;
-  published_via?: 'strict' | 'degraded_fallback' | 'zero_cost_republish' | 'ai_confirmation_revise' | string;
+  bid_delivery?: BidDeliverySummary | null;
+  published_via?: 'strict' | 'degraded_fallback' | 'zero_cost_republish' | 'ai_confirmation_revise' | 'ai_draft_continue' | string;
   republished_from_run_id?: string | null;
   write_scope?: WriteScope;
   confirmation_applied?: ConfirmationAppliedSummary | null;

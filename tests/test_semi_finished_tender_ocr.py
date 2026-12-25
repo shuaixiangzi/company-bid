@@ -657,3 +657,30 @@ def test_platform_zero_page_budget_blocks_uncached_scan_before_dispatch(web, mon
     assert _view(owner, f"{route}/{response.json()['run_id']}")["error_code"] == "SEMI_FINISHED_OCR_BUDGET_EXCEEDED"
     with _schema(db) as connection:
         assert connection.execute("SELECT count(*) AS n FROM provider_call_attempts").fetchone()["n"] == 0
+
+
+def test_ocr_cap_lifted_and_isolated_unread_page_on_readable_main_tender_degrades(tmp_path, monkeypatch):
+    from experiments.deepseek_harness import knowledge
+
+    assert tender_ocr.MAX_PAID_PAGES >= 500
+    pdf = tmp_path / "mixed-main.pdf"
+    _scan_pdf(pdf, native=True, scans=1)  # page 1 native text, page 2 scan
+    source = _manifest(tmp_path, pdf)
+
+    def empty_scan(*args, purpose, identity, **kwargs):
+        return _reply("", purpose)
+
+    monkeypatch.setattr(official, "_transport", _forbid_network)
+    executor, run = _freeze(tmp_path, source, empty_scan)
+    state = executor.execute(run)
+    assert state["status"] == "succeeded", state.get("error_code")
+    data = executor.store.read_json(state["nodes"][0]["output_ref"])["data"]
+    binding, summary = data["manifest"], data["stats"]
+    assert summary["native_text_pages"] == 1
+    assert summary["ocr_unread_pages"] == 1
+    loaded = knowledge.Knowledge(binding["path"])
+    view = json.loads(loaded._page_view(2)[0]["text"])
+    assert view["text_source"] == "unread_ocr"
+    monkeypatch.setenv("DSH_BID_MCP_IMAGES", "1")
+    img_reply = loaded._page_view(2, view="image", rotate_cw=90)
+    assert img_reply[1]["type"] == "image"

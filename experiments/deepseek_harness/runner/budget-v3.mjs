@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { settledUsage } from './settled-usage.mjs';
 
 export const nanos = 1_000_000_000;
-export const MAX_PLATFORM_SDK_USD = 1.00;
+export const MAX_PLATFORM_SDK_USD = 2.50;
 export const DEFAULT_MAX_TRANSIENT_FAILURES = 3;
 export const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
 const inputPrice = 300;

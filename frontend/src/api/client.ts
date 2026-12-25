@@ -884,6 +884,7 @@ export const api = {
       backend?: SemiFinishedBackend;
       write_scope?: WriteScope;
       allow_protected_pricing_detail?: boolean;
+      source_unpack_id?: string;
       reuse_model_responses_from_run_id?: string;
       pause_before_writing?: boolean;
       stop_after_node?: NodeKey;
@@ -974,7 +975,7 @@ export const api = {
     idempotencyKey: string,
     allowDegraded = true,
     applyConfirmation = false,
-    revisionMode: 'fast' | 'ai_revise' = 'fast',
+    revisionMode: 'fast' | 'ai_revise' | 'ai_continue' = 'fast',
   ): Promise<RunSummary> {
     return request<RunSummary>(`/projects/${projectId}/runs/${runId}/republish`, {
       method: 'POST',

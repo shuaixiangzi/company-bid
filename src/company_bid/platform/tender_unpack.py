@@ -1961,3 +1961,74 @@ def create_project_from_tender_unpack(
         "imported_files": imported,
         "skipped_files": skipped,
     }
+
+
+def load_matching_unpack_blueprint(
+    db: Database,
+    actor_id: str,
+    tender_sha256: str,
+    *,
+    unpack_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return a compact, reference-only blueprint from a completed Tender Unpack matching this tender.
+
+    Looks up explicit ``unpack_id`` first (enforcing ownership), or falls back to the caller's
+    most recent completed unpack record whose frozen tender files include ``tender_sha256``.
+    Never raises on missing records.
+    """
+    target_sha = str(tender_sha256 or "").strip().lower()
+    if not target_sha and not unpack_id:
+        return None
+    row: dict[str, Any] | None = None
+    try:
+        with db._transaction() as conn:
+            actor = db._actor(conn, actor_id)
+            is_admin = actor.get("role") == "superadmin"
+            if unpack_id:
+                cand = conn.execute(
+                    "SELECT * FROM tender_unpack_records WHERE unpack_id = %s AND NOT archived AND status = 'succeeded'",
+                    (unpack_id,),
+                ).fetchone()
+                if cand is not None and (is_admin or cand.get("owner_user_id") == actor["user_id"]):
+                    row = dict(cand)
+            if row is None and target_sha:
+                if is_admin:
+                    cands = conn.execute(
+                        """SELECT * FROM tender_unpack_records
+                            WHERE NOT archived AND status = 'succeeded'
+                            ORDER BY created_at DESC LIMIT 30"""
+                    ).fetchall()
+                else:
+                    cands = conn.execute(
+                        """SELECT * FROM tender_unpack_records
+                            WHERE owner_user_id = %s AND NOT archived AND status = 'succeeded'
+                            ORDER BY created_at DESC LIMIT 30""",
+                        (actor["user_id"],),
+                    ).fetchall()
+                for cand in cands or ():
+                    files = cand.get("tender_files_json") if isinstance(cand.get("tender_files_json"), list) else []
+                    if any(str(item.get("sha256") or "").strip().lower() == target_sha for item in files if isinstance(item, dict)):
+                        row = dict(cand)
+                        break
+    except Exception:
+        return None
+    if row is None:
+        return None
+    res = row.get("result_json") if isinstance(row.get("result_json"), dict) else {}
+    if not res:
+        return None
+    return {
+        "schema_version": "tender_unpack_blueprint.v1",
+        "source_unpack_id": str(row.get("unpack_id") or ""),
+        "reference_only": True,
+        "notice": "来自前置「招标速拆」的结构化参考摘要，仅用于快速导航与防漏核对；所有金额、日期、资格条件与原表结构均须回查冻结招标原件核实。",
+        "key_facts": res.get("key_facts") or {},
+        "hard_gates": (res.get("hard_gates") or [])[:20],
+        "disqualification_items": (res.get("disqualification_items") or [])[:25],
+        "scoring_items": (res.get("scoring_items") or [])[:40],
+        "required_formats": (res.get("required_formats") or [])[:30],
+        "performance_summary": res.get("performance_summary") or {},
+        "personnel_summary": res.get("personnel_summary") or {},
+        "credit_summary": res.get("credit_summary") or {},
+        "risk_alerts": (res.get("risk_alerts") or [])[:12],
+    }

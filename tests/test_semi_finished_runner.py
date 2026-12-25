@@ -359,13 +359,14 @@ def test_sdk_preflight_stops_before_tender_freeze(tmp_path, monkeypatch, sdk_mat
         runner.run_semi_finished(ctx, {})
 
 
-def test_wps_preflight_stops_before_freeze_and_preserves_safe_failure(tmp_path, monkeypatch):
+def test_wps_preflight_stops_before_freeze_when_strict_required(tmp_path, monkeypatch):
     from company_bid.platform import semi_finished_progress
 
     ctx = SimpleNamespace(executor=SimpleNamespace(store=LocalStore(tmp_path)),
                           execution_config={"platform_model_backend": "deepseek"},
                           run_id="a" * 32, attempt_id="b" * 32)
     preview = runner._harness_module("preview")
+    monkeypatch.setenv("COMPANY_BID_WPS_REQUIRED", "1")
     monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda ctx: None)
     monkeypatch.setattr(runner, "_credential", lambda: "synthetic")
     monkeypatch.setattr(runner, "freeze_inputs", lambda *args, **kwargs: pytest.fail("Tender freeze was attempted"))
@@ -383,6 +384,53 @@ def test_wps_preflight_stops_before_freeze_and_preserves_safe_failure(tmp_path, 
     assert milestones[0]["phase"] == "failed"
     assert milestones[0]["refresh_error_reason"] == "wps_com_elevated_hkcu_blocked"
     assert "test-only detail" not in milestones[0]["detail"]
+
+
+def test_wps_preflight_degrades_gracefully_by_default_when_node_offline(tmp_path, monkeypatch):
+    from company_bid.platform import semi_finished_progress
+
+    store = LocalStore(tmp_path)
+    ctx = SimpleNamespace(
+        executor=SimpleNamespace(store=store),
+        execution_config={"platform_model_backend": "deepseek"},
+        run_id="a" * 32,
+        attempt_id="b" * 32,
+        store_bytes=lambda name, blob, media: {"path": name, "sha256": sha256(blob).hexdigest()},
+    )
+    preview = runner._harness_module("preview")
+    monkeypatch.delenv("COMPANY_BID_WPS_REQUIRED", raising=False)
+    monkeypatch.setattr(runner, "_verify_sdk_configuration", lambda ctx: None)
+    monkeypatch.setattr(runner, "_credential", lambda: "synthetic")
+    monkeypatch.setattr(preview, "preflight_wps", lambda: (_ for _ in ()).throw(
+        preview.PreviewError("remote unreachable", refresh_error_reason="wps_remote_unreachable")
+    ))
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(json.dumps({"unread_supplements": []}), encoding="utf-8")
+    ocr = dict.fromkeys(("ocr_calls", "ocr_cache_hits", "simulated_ocr_calls", "simulated_ocr_cache_hits",
+                         "native_text_pages", "pua_symbol_pages", "pua_symbol_count", "blank_pages", "unread_native_pages",
+                         "ocr_read_pages", "ocr_unread_pages", "project_pages_total", "project_ocr_total"), 0)
+    monkeypatch.setattr(runner, "freeze_inputs", lambda *args, **kwargs: ({"path": str(manifest_file), "sha256": "a" * 64}, "样例", ocr))
+    monkeypatch.setattr(runner, "ocr_run_reserve", lambda ctx: Decimal(0))
+    seen_sdk_flags = {}
+
+    def fake_sdk(*args, **kwargs):
+        seen_sdk_flags["wps_available"] = kwargs.get("wps_available")
+        seen_sdk_flags["wps_degraded_reason"] = kwargs.get("wps_degraded_reason")
+        return {"provider_calls": 1, "known_usage_calls": 1, "unknown_usage_calls": 0,
+                "estimated_cost_usd": 0.01, "known_usage_cost_estimate_usd": 0.01, "unknown_reserved_usd": 0}
+
+    monkeypatch.setattr(runner, "_sdk_runner", fake_sdk)
+    monkeypatch.setattr(runner, "_official_release", lambda *args, **kwargs: (
+        "c" * 64,
+        {"bid_docx": b"bid", "issues_docx": b"issues"},
+        {"status": "wps_offline_degraded", "refresh_error_reason": kwargs.get("wps_degraded_reason"), "toc_refresh_pending": True},
+    ))
+    monkeypatch.setattr(runner, "_release_guardrail_meta", lambda *args, **kwargs: ("passed", None))
+    monkeypatch.setattr(runner, "priority_counts", lambda blob: {"P0": 0, "P1": 0, "P2": 0, "P3": 0})
+    result = runner.run_semi_finished(ctx, {})
+    assert seen_sdk_flags == {"wps_available": False, "wps_degraded_reason": "wps_remote_unreachable"}
+    assert result["semi_finished_summary"]["bid_delivery"]["status"] == "wps_offline_degraded"
+    assert result["semi_finished_summary"]["bid_delivery"]["toc_refresh_pending"] is True
 
 
 def test_wps_final_failure_updates_progress_without_publishing(tmp_path, monkeypatch):
@@ -471,7 +519,7 @@ def test_standalone_budgeted_sdk_authenticates_settlement_without_forwarding_cre
     assert json.loads((tmp_path / "settlement.private.json").read_bytes()) == summary
 
 
-@pytest.mark.parametrize("outcome", ["refreshed", "unavailable", "invalid", "changed"])
+@pytest.mark.parametrize("outcome", ["refreshed", "unavailable_degraded", "unavailable_strict", "invalid", "changed"])
 def test_official_release_requires_certified_bid(tmp_path, monkeypatch, outcome):
     def json_file(path, value):
         raw = json.dumps(value, ensure_ascii=False).encode()
@@ -502,9 +550,14 @@ def test_official_release_requires_certified_bid(tmp_path, monkeypatch, outcome)
     refreshed.write_bytes(b"certified editable Word")
     refreshed_hash = sha256(refreshed.read_bytes()).hexdigest()
 
+    if outcome == "unavailable_strict":
+        monkeypatch.setenv("COMPANY_BID_WPS_REQUIRED", "1")
+    else:
+        monkeypatch.delenv("COMPANY_BID_WPS_REQUIRED", raising=False)
+
     def certify(root, selected):
         assert root == tmp_path and selected == version
-        if outcome == "unavailable":
+        if outcome in {"unavailable_degraded", "unavailable_strict"}:
             raise preview.WpsUnavailable()
         if outcome == "invalid":
             raise preview.PreviewError(refresh_error_reason="field_errors_remaining")
@@ -512,9 +565,16 @@ def test_official_release_requires_certified_bid(tmp_path, monkeypatch, outcome)
                            "refreshed_sha256": refreshed_hash if outcome == "refreshed" else "0" * 64}
 
     monkeypatch.setattr(preview, "certify_delivery", certify)
+    if outcome == "unavailable_degraded":
+        selected, docs, metadata = runner._official_release(tmp_path, binding["manifest_sha256"], backend="deepseek")
+        assert selected == version and docs["bid_docx"] == b"bid_docx"
+        assert metadata["status"] == "wps_offline_degraded"
+        assert metadata["refresh_error_reason"] == "wps_unavailable"
+        assert metadata["toc_refresh_pending"] is True
+        return
     if outcome != "refreshed":
         reasons = {"changed": "wps_receipt_invalid", "invalid": "field_errors_remaining",
-                   "unavailable": "wps_unavailable"}
+                   "unavailable_strict": "wps_unavailable"}
         with pytest.raises(ProviderFailure, match="SEMI_FINISHED_REFRESH_INVALID") as caught:
             runner._official_release(tmp_path, binding["manifest_sha256"], backend="deepseek")
         assert caught.value.reason == reasons[outcome]
@@ -568,7 +628,7 @@ def test_official_release_accepts_verified_degraded_release_and_blocks_hard_find
     assert status == "passed_with_high_risk_warnings" and warn["tier_counts"]["soft_high_risk"] == 1
 
     hard_root = tmp_path / "hard"
-    hard_findings = [{"rule": "overreach_qualification", "issue": "越权", "action": "改待核"}]
+    hard_findings = [{"rule": "dangling_pageref", "issue": "书签断链", "action": "修正书签"}]
     hver, hmsha = build_release(hard_root, hard_findings, mode="degraded_with_warnings")
     with pytest.raises(ProviderFailure, match="SEMI_FINISHED_RELEASE_INVALID"):
         runner._official_release(hard_root, hmsha, backend="offline", host_published_version=hver, allow_degraded=True)

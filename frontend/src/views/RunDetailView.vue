@@ -697,8 +697,9 @@ async function handleResume() {
 
 const latestConfirmationRev = ref(0);
 
-async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' | 'ai_revise' = 'fast') {
-  const allowed = applyConfirmation
+async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' | 'ai_revise' | 'ai_continue' = 'fast') {
+  const isAiContinue = !applyConfirmation && revisionMode === 'ai_continue';
+  const allowed = applyConfirmation || isAiContinue
     ? Boolean(isOwner.value && isSemiFinished.value && run.value?.semi_finished_republish_available && ['failed', 'succeeded'].includes(run.value?.status || ''))
     : canRepublishDraft.value;
   if (!run.value || !allowed || republishing.value) return;
@@ -707,13 +708,13 @@ async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' |
   const rid = runId.value;
   const isAiRevise = applyConfirmation && revisionMode === 'ai_revise';
   const key = republishKeys.forPayload(
-    isAiRevise ? 'republish_ai_revise' : applyConfirmation ? 'republish_confirm' : 'republish',
+    isAiContinue ? 'republish_ai_continue' : isAiRevise ? 'republish_ai_revise' : applyConfirmation ? 'republish_confirm' : 'republish',
     {
       runId: rid,
       rev,
       allowDegraded: true,
       applyConfirmation,
-      ...(applyConfirmation ? { revisionMode, confirmationRev: latestConfirmationRev.value } : {}),
+      ...(applyConfirmation || isAiContinue ? { revisionMode, ...(applyConfirmation ? { confirmationRev: latestConfirmationRev.value } : {}) } : {}),
     },
   );
   republishing.value = true;
@@ -721,22 +722,29 @@ async function handleRepublish(applyConfirmation = false, revisionMode: 'fast' |
     const child = await api.republishRun(pid, rid, rev, key, true, applyConfirmation, revisionMode);
     republishKeys.reset();
     toast.success(
-      isAiRevise
-        ? '已创建 AI 精准修订任务'
-        : applyConfirmation
-          ? '已创建快速同步重发任务'
-          : '已创建草稿重发任务',
-      isAiRevise
-        ? '复用现有草稿与已解析招标文件，仅核看变更原图并精准修订受影响章节与待办清单。'
-        : applyConfirmation
-          ? '正在原地替换选定人员/业绩、回填基础参数并重新刷新目录，不调用 AI。'
-          : '复用已保存草稿重新核验排版并刷新目录。',
+      isAiContinue
+        ? '已创建断点 AI 续写任务'
+        : isAiRevise
+          ? '已创建 AI 精准修订任务'
+          : applyConfirmation
+            ? '已创建快速同步重发任务'
+            : '已创建草稿重发任务',
+      isAiContinue
+        ? '复用已有章节草稿与已解析招标文件（免重跑 OCR），在全新上下文中补齐剩余章节并出稿。'
+        : isAiRevise
+          ? '复用现有草稿与已解析招标文件，仅核看变更原图并精准修订受影响章节与待办清单。'
+          : applyConfirmation
+            ? '正在原地替换选定人员/业绩、回填基础参数并重新刷新目录，不调用 AI。'
+            : '复用已保存草稿重新核验排版并刷新目录。',
     );
     if (projectId.value === pid && runId.value === rid) {
       await router.push(`/projects/${pid}/runs/${child.run_id}`);
     }
   } catch (err) {
-    toast.error(isAiRevise ? '发起 AI 精准修订失败' : '草稿重发失败', err instanceof ApiError ? err.message : '请刷新重试。');
+    toast.error(
+      isAiContinue ? '发起断点续写失败' : isAiRevise ? '发起 AI 精准修订失败' : '草稿重发失败',
+      err instanceof ApiError ? err.message : '请刷新重试。',
+    );
   } finally {
     republishing.value = false;
   }
@@ -1015,16 +1023,29 @@ onBeforeUnmount(() => {
           {{ run.cancel_requested_at ? '取消中…' : '取消任务' }}
         </button>
         <button
-          v-if="canRepublishDraft"
+          v-if="canRepublishDraft && run.backend === 'deepseek'"
           type="button"
           class="btn btn-primary"
+          data-testid="continue-draft-btn"
+          :disabled="republishing"
+          @click="handleRepublish(false, 'ai_continue')"
+        >
+          <span v-if="republishing" class="spinner" />
+          <Icon v-else name="play" :size="15" />
+          <span>从断点继续 AI 续写</span>
+        </button>
+        <button
+          v-if="canRepublishDraft"
+          type="button"
+          class="btn"
+          :class="run.backend === 'deepseek' ? 'btn-secondary' : 'btn-primary'"
           data-testid="republish-run-btn"
           :disabled="republishing"
           @click="handleRepublish(false)"
         >
           <span v-if="republishing" class="spinner" />
           <Icon v-else name="refresh" :size="15" />
-          <span>基于现有草稿重发</span>
+          <span>基于现有草稿免费重发</span>
         </button>
         <button
           v-if="isOwner && !isSemiFinished && run.status === 'failed'"
@@ -1113,17 +1134,28 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="canRepublishDraft" style="margin-top: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
             <button
+              v-if="run.backend === 'deepseek'"
               type="button"
               class="btn btn-primary btn-sm"
+              :disabled="republishing"
+              @click="handleRepublish(false, 'ai_continue')"
+            >
+              <span v-if="republishing" class="spinner" />
+              <span>从断点继续 AI 续写（免重跑 OCR）</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="run.backend === 'deepseek' ? 'btn-secondary' : 'btn-primary'"
               :disabled="republishing"
               @click="handleRepublish(false)"
             >
               <span v-if="republishing" class="spinner" />
-              <span>基于现有草稿重发</span>
+              <span>基于现有草稿免费重发</span>
             </button>
             <span style="font-size: 12px; opacity: 0.9">
               已保留 {{ run.semi_finished_republish_draft?.bid_chapters ?? 0 }} 章主稿与
-              {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；不调用 AI，若无红线阻断将自动带警示出稿。
+              {{ run.semi_finished_republish_draft?.issues_chapters ?? 0 }} 节清单；可继续 AI 补齐剩余章节，或零费用直接保底出稿。
             </span>
           </div>
         </div>
@@ -1502,6 +1534,9 @@ onBeforeUnmount(() => {
             <span v-if="semiFinishedSummary?.published_via === 'zero_cost_republish'" class="badge badge-muted">
               历史草稿重发
             </span>
+            <span v-else-if="semiFinishedSummary?.published_via === 'ai_draft_continue'" class="badge badge-brand">
+              断点 AI 续写出稿
+            </span>
             <span v-else-if="semiFinishedSummary?.published_via === 'ai_confirmation_revise'" class="badge badge-brand">
               AI 精准修订出稿
             </span>
@@ -1595,6 +1630,28 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div
+            v-if="semiFinishedSummary?.bid_delivery?.status === 'wps_offline_degraded'"
+            class="banner banner-warning"
+            style="margin-top: 12px"
+            data-testid="wps-degraded-delivery-banner"
+          >
+            <Icon name="alert" :size="16" />
+            <div style="min-width: 0; flex: 1">
+              <div style="font-weight: 600">WPS 刷域节点暂离线，已直接交付可编辑 Word 初稿</div>
+              <div style="font-size: 12px; margin-top: 2px">
+                正文、原表与自动目录域均已完整生成；交标前请在本地 WPS 中右键更新目录/页码，或点击右侧按钮送「交标工具」刷新目录。
+              </div>
+            </div>
+            <RouterLink
+              :to="{ path: '/tools', query: { fromProject: projectId, fromRun: runId } }"
+              class="btn btn-secondary btn-sm"
+              style="flex-shrink: 0"
+            >
+              送交标工具刷新目录
+            </RouterLink>
+          </div>
+
           <div class="delivery-downloads">
             <a
               v-for="file in deliverableFiles"
@@ -1625,6 +1682,32 @@ onBeforeUnmount(() => {
               </div>
               <Icon name="download" :size="18" style="flex-shrink: 0" />
             </a>
+          </div>
+
+          <div
+            style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.14)"
+          >
+            <span style="font-size: 12px; color: var(--hero-muted)">
+              免重复上传：直接带入本版《投标文件》与招标原件进入下一环节
+            </span>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <RouterLink
+                :to="{ path: '/audit', query: { fromProject: projectId, fromRun: runId } }"
+                class="btn btn-secondary btn-sm"
+                data-testid="hero-handoff-audit"
+              >
+                <Icon name="shield" :size="14" />
+                <span>送成品审标深度体检</span>
+              </RouterLink>
+              <RouterLink
+                :to="{ path: '/tools', query: { fromProject: projectId, fromRun: runId } }"
+                class="btn btn-secondary btn-sm"
+                data-testid="hero-handoff-tools"
+              >
+                <Icon name="package" :size="14" />
+                <span>送交标工具刷目录 / 瘦身</span>
+              </RouterLink>
+            </div>
           </div>
         </section>
 

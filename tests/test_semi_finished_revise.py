@@ -528,7 +528,7 @@ def test_run_revise_offline_mocked_sdk(tmp_path: Path, monkeypatch, trigger_fall
         "unknown_reserved_usd": "0",
     }
 
-    def _fake_sdk_runner(_ctx, work, manifest, output, harness, env, b, guard, deadline, *, credential=None, ocr_reserved=Decimal(0), prompt_path=None):
+    def _fake_sdk_runner(_ctx, work, manifest, output, harness, env, b, guard, deadline, *, credential=None, ocr_reserved=Decimal(0), prompt_path=None, **_kw):
         captured["work"] = work
         captured["manifest"] = manifest
         captured["ocr_reserved"] = ocr_reserved
@@ -547,7 +547,7 @@ def test_run_revise_offline_mocked_sdk(tmp_path: Path, monkeypatch, trigger_fall
     monkeypatch.setattr(
         runner,
         "_official_release",
-        lambda _out, _msha, *, backend, host_published_version=None, allow_degraded=False: (
+        lambda _out, _msha, *, backend, host_published_version=None, allow_degraded=False, **_kw: (
             host_published_version or "v-strict-1",
             {"bid_docx": b"BID-DOCX", "issues_docx": b"ISSUES-DOCX"},
             {"refreshed": True},
@@ -579,3 +579,37 @@ def test_run_revise_offline_mocked_sdk(tmp_path: Path, monkeypatch, trigger_fall
     else:
         assert "guardrail_warnings" not in summary
     assert sha256(parent_db.read_bytes()).hexdigest() == parent_db_sha
+
+
+def test_prepare_ai_continuation_workspace_and_scope_aware_sdk_ceilings(tmp_path: Path):
+    from company_bid.platform import semi_finished_runner as runner
+    from company_bid.platform.semi_finished_revise import prepare_ai_continuation_workspace
+
+    db_path = tmp_path / "draft.sqlite"
+    con = sqlite3.connect(str(db_path))
+    con.execute("CREATE TABLE chapters(role TEXT,key TEXT,position INTEGER,body TEXT,rev INTEGER,PRIMARY KEY(role,key))")
+    con.execute(
+        "INSERT INTO chapters VALUES ('bid','cover',1,?,1)",
+        (json.dumps({"blocks": [{"type": "title", "text": "投标文件"}]}, ensure_ascii=False),),
+    )
+    con.execute(
+        "INSERT INTO chapters VALUES ('bid','business',2,?,1)",
+        (json.dumps({"blocks": [{"type": "heading", "level": 1, "text": "一、商务响应"}]}, ensure_ascii=False),),
+    )
+    con.commit()
+    con.close()
+
+    prompt_text, meta = prepare_ai_continuation_workspace(
+        db_path, {}, project_title="广西阴保项目", write_scope="business_plus_tech_l1"
+    )
+    assert meta["mode"] == "ai_continue"
+    assert meta["existing_bid_chapters"] == 2
+    assert meta["existing_issues_chapters"] == 0
+    assert "bid_tender_map" in prompt_text
+    assert "技术条款点对点应答表" in prompt_text
+    assert "一、商务响应" in prompt_text
+
+    assert runner._sdk_time_limit_seconds("business_only") == 900
+    assert runner._sdk_time_limit_seconds("business_plus_tech_l1") == 1800
+    assert runner._sdk_cost_ceiling_usd("business_only") == Decimal("1.00")
+    assert runner._sdk_cost_ceiling_usd("business_plus_tech_l1") == Decimal("2.00")

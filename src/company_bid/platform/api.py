@@ -126,6 +126,9 @@ class StartRun(RequestBody):
     reuse_model_responses_from_run_id: OpaqueID | None = Field(
         default=None, description="Use authenticated model responses from this same-project run and its ancestors.",
     )
+    source_unpack_id: OpaqueID | None = Field(
+        default=None, description="Optional completed tender unpack record to supply a reference-only structural blueprint.",
+    )
     pause_before_writing: bool = False
     stop_after_node: NodeKey | None = None
 
@@ -171,12 +174,14 @@ class Rerun(RunCommand):
 class RepublishRun(RunCommand):
     allow_degraded: bool = True
     apply_confirmation: bool = False
-    revision_mode: Literal["fast", "ai_revise"] = "fast"
+    revision_mode: Literal["fast", "ai_revise", "ai_continue"] = "fast"
 
     @model_validator(mode="after")
     def validate_revision_mode(self):
         if self.revision_mode == "ai_revise" and not self.apply_confirmation:
             raise ValueError("AI 精准修订需要启用 apply_confirmation。")
+        if self.revision_mode == "ai_continue" and self.apply_confirmation:
+            raise ValueError("断点 AI 续写不支持同时应用确认清单，请续写完成后再修订或使用 AI 精准修订。")
         return self
 
 
@@ -278,6 +283,8 @@ def _command_fingerprint(action: str, body: RequestBody, run_id: str | None = No
             payload.pop("tender_embedded_files")
         if body.reuse_model_responses_from_run_id is None:
             payload.pop("reuse_model_responses_from_run_id")
+        if body.source_unpack_id is None:
+            payload.pop("source_unpack_id")
     fingerprint = json.dumps(
         {"action": action, "run_id": run_id, "body": payload},
         sort_keys=True,
@@ -670,6 +677,19 @@ def create_app(
                     reference = engine.store.put_json(uuid4().hex, "project-decisions", decisions_doc)
                     initial = {**initial, "platform_project_decisions": {
                         "sha256": reference["sha256"], "path": str(engine.store.resolve(reference["path"]))}}
+                if body.pipeline == "semi_finished_agent":
+                    try:
+                        from .tender_unpack import load_matching_unpack_blueprint
+
+                        blueprint = load_matching_unpack_blueprint(
+                            db, actor["user_id"], tender_sha, unpack_id=body.source_unpack_id,
+                        )
+                    except Exception:
+                        blueprint = None
+                    if blueprint is not None:
+                        bp_ref = engine.store.put_json(uuid4().hex, "tender-unpack-blueprint", blueprint)
+                        initial = {**initial, "platform_tender_unpack": {
+                            "sha256": bp_ref["sha256"], "path": str(engine.store.resolve(bp_ref["path"]))}}
                 recovery = None
                 if body.pipeline == "semi_finished_agent" and (body.backend or engine.backend) == "deepseek":
                     recovery = discover_recovery(engine.store, db, connection, project_id, initial)

@@ -381,6 +381,11 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         manifest["verified_cards"] = write_json_binding(work, "verified-cards.private.json", {"cards": overlay})
     if reference := data.get("platform_archive_embeddings"):
         manifest["archive_embeddings"] = _freeze_archive_vectors(reference, group_rows, image_rows, root, work)
+    if unpack_ref := data.get("platform_tender_unpack"):
+        raw_unpack = verified_path(unpack_ref, root).read_bytes()
+        if sha256(raw_unpack).hexdigest() != unpack_ref["sha256"]:
+            raise ProviderFailure("SEMI_FINISHED_SOURCE_INTEGRITY")
+        manifest["tender_unpack"] = write_binding(work, "tender-unpack.private.json", raw_unpack)
     if decision := data.get("platform_project_decisions"):
         raw = verified_path(decision, root).read_bytes()
         if sha256(raw).hexdigest() != decision["sha256"]:

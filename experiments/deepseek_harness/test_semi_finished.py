@@ -195,7 +195,7 @@ def test_detailed_evaluation_navigation_requires_each_item_and_live_target(equip
         docs["bid"][2][1][1]["rows"][-1][-1] = "第90页"
     review = guardrail.verify_semi_finished(None, docs, equipment_tender, "设备供货")
     assert review["passed"] == (not missing)
-    assert review["version"] == "semi-finished-guardrail.v11"
+    assert review["version"] == guardrail.GUARDRAIL_VERSION
     findings = review["findings"]
     expected_rule = "review_navigation" if defect == "static_page" else "missing_evaluation_index_table"
     assert all(f["rule"] == expected_rule and f["severity"] == "review_navigation" for f in findings)
@@ -1489,9 +1489,13 @@ def test_structural_eval_column_repeated_banner_and_quoted_todo_literal(semi_env
 
 
 def test_guardrail_tiers_and_degraded_publish_pinning(semi_env, monkeypatch):
-    assert guardrail.rule_tier("overreach_qualification") == "hard"
+    assert guardrail.rule_tier("dangling_pageref") == "hard"
+    assert guardrail.rule_tier("unknown_evidence") == "hard"
     assert guardrail.rule_tier("unknown_future_rule") == "hard"
+    assert guardrail.rule_tier("overreach_qualification") == "soft_high_risk"
+    assert guardrail.rule_tier("missing_mandatory_fixed_amount") == "soft_high_risk"
     assert guardrail.rule_tier("missing_native_docx_response_form") == "soft_high_risk"
+    assert guardrail.rule_tier("cover_date_filled") == "soft_warning"
     assert guardrail.rule_tier("missing_evaluation_index_table") == "soft_warning"
 
     monkeypatch.setenv("DSH_BID_PUBLISH_MODE", "semi_finished")
@@ -1523,8 +1527,8 @@ def test_guardrail_tiers_and_degraded_publish_pinning(semi_env, monkeypatch):
     hard_review = {
         "passed": False,
         "findings": [
-            {"doc": "bid", "key": "cover", "location": "block:1", "rule": "overreach_qualification",
-             "issue": "越权宣称满足资格", "action": "改为待核"},
+            {"doc": "bid", "key": "toc", "location": "block:1", "rule": "dangling_pageref",
+             "issue": "书签断链", "action": "修复书签目标"},
         ],
     }
     monkeypatch.setattr(draft, "_review_release", lambda *args: hard_review)

@@ -558,16 +558,19 @@ class Engine:
         confirmation_snapshot: dict | None = None,
         revision_mode: str = "fast",
     ) -> StagedRun:
-        """Stage a child run from a saved semi-finished draft (zero-cost sync or bounded AI revision)."""
+        """Stage a child run from a saved semi-finished draft (zero-cost sync, bounded AI revision, or AI continuation)."""
         from .quotas import RunBudget
         from .semi_finished_revise import (
+            CONTINUE_MAX_ESTIMATED_USD,
+            CONTINUE_MAX_EXECUTION_SECONDS,
+            CONTINUE_MAX_MODEL_CALLS,
             REVISE_MAX_ESTIMATED_USD,
             REVISE_MAX_EXECUTION_SECONDS,
             REVISE_MAX_MODEL_CALLS,
         )
         from .semi_finished_runner import locate_republishable_draft, sdk_configuration
 
-        if revision_mode not in {"fast", "ai_revise"}:
+        if revision_mode not in {"fast", "ai_revise", "ai_continue"}:
             raise Conflict("不支持的修订模式。")
         store = StagingStore(self.store.root, self.db, parent_run_id=parent_run_id)
         parent = store.read_state(parent_run_id)
@@ -588,10 +591,15 @@ class Engine:
 
         config.pop("semi_finished_republish", None)
         config.pop("semi_finished_revise", None)
+        config.pop("semi_finished_continue", None)
         parent_backend = config.get("platform_model_backend", "offline")
         use_ai_revise = (
             revision_mode == "ai_revise"
             and confirmation_snapshot is not None
+            and parent_backend == "deepseek"
+        )
+        use_ai_continue = (
+            revision_mode == "ai_continue"
             and parent_backend == "deepseek"
         )
         common_payload = {
@@ -617,6 +625,22 @@ class Engine:
                 "semi_finished_revise": common_payload,
             }
             fork_reason = "semi_finished_revise"
+        elif use_ai_continue:
+            env_budget = RunBudget.from_environment()
+            cont_budget = replace(
+                env_budget,
+                max_model_calls=min(env_budget.max_model_calls, CONTINUE_MAX_MODEL_CALLS),
+                max_ocr_pages=0,
+                max_estimated_usd=min(env_budget.max_estimated_usd, Decimal(CONTINUE_MAX_ESTIMATED_USD)),
+                max_execution_seconds=min(env_budget.max_execution_seconds, CONTINUE_MAX_EXECUTION_SECONDS),
+            )
+            child_config = {
+                **config,
+                "platform_budget": cont_budget.as_dict(),
+                "semi_finished_sdk": config.get("semi_finished_sdk") or sdk_configuration(),
+                "semi_finished_continue": common_payload,
+            }
+            fork_reason = "semi_finished_continue"
         else:
             base_budget = RunBudget.from_dict(config["platform_budget"]) if "platform_budget" in config else RunBudget()
             zero_budget = replace(base_budget, max_model_calls=0, max_ocr_pages=0, max_estimated_usd=Decimal("0"))

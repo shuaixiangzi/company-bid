@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 from contextlib import closing
 from functools import lru_cache
@@ -38,7 +39,23 @@ _STR_LIST = {"type": "array", "maxItems": 10, "items": _STRING}
 _PAGING = {"offset": _INT, "limit": {**_POS, "maximum": 25}}
 _CROP = {"type": "array", "minItems": 4, "maxItems": 4,
          "items": {"type": "number", "minimum": 0, "maximum": 1},
-         "description": "[left,top,right,bottom], fractions of displayed page or photo, origin top left."}
+         "description": "[left,top,right,bottom], fractions of displayed (post-rotation) page or photo, origin top left."}
+_ROTATE_CW = {"type": "number", "minimum": -360, "maximum": 360,
+              "description": "Clockwise rotation in degrees applied BEFORE crop/region (supports 90/180/270 for sideways tables/stamps AND arbitrary tilt angles like 15, -20, 30 for skewed scans)."}
+_NAMED_REGIONS = {
+    "full": (0.0, 0.0, 1.0, 1.0),
+    "top": (0.0, 0.0, 1.0, 0.45),
+    "center": (0.10, 0.16, 0.90, 0.78),
+    "bottom": (0.0, 0.55, 1.0, 1.0),
+    "left": (0.0, 0.0, 0.55, 1.0),
+    "right": (0.45, 0.0, 1.0, 1.0),
+    "top_left": (0.0, 0.0, 0.55, 0.50),
+    "top_right": (0.45, 0.0, 1.0, 0.50),
+    "bottom_left": (0.0, 0.50, 0.55, 1.0),
+    "bottom_right": (0.45, 0.50, 1.0, 1.0),
+}
+_REGION = {"type": "string", "enum": list(_NAMED_REGIONS.keys()),
+           "description": "Named zoom region applied AFTER rotate_cw (ignored if explicit crop is given)."}
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OFFICIAL_OCR = "deepseek_official_ocr"
 _DOCX_PREVIEW_LENGTH = 150
@@ -56,13 +73,15 @@ def _enum(*values):
 def tool_specs() -> list[dict]:
     image_note = "当前会话发送图片块。" if _images_enabled() else "当前模型连接使用文本证据，image 返回文字入口和可用文字。"
     definitions = [
+        ("bid_tender_map", "【推荐首步调用】一次性获取全部冻结招标文件的结构化全本导航地图：主件/附件清单、DOCX 章节目录与原表索引、PDF 书签/章节页码与关键区域定位（公告/资格/评分/报价/响应格式/技术规范/合同）、XLSX 工作表表头预览、写标预检摘要，以及前置「招标速拆」结构化参考蓝图（如有）。大幅减少盲翻，具体条款与原表仍须回查对应原件核实。",
+         {}, ()),
         ("bid_sources_list", "分页枚举冻结目录。tender 列 PDF、DOCX 和 XLSX 及其来源角色；company 列公司原件组及原件页数（优先排营业执照、资质/体系认证和审计报告，可传 category 精准筛选）。",
          {"scope": _enum("all", "tender", "company"), "category": _STRING, **_PAGING}, ()),
         ("bid_tender_search", "搜索 PDF 原生文字/OCR、DOCX 块及 XLSX 单元格。结果标明来源角色、物理页、块或工作表和单元格。可用空格分隔多个词。",
          {"query": _STRING, "scope": _enum("all", "pdf", "docx", "xlsx"), **_PAGING}, ("query",)),
-        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，可用归一化坐标裁剪。" + image_note,
+        ("bid_tender_page", "按从 1 起的物理页查看原生文字或官方 OCR 转录，text_source 标明文字来源，native_tables 列出可复用的原生网格。tables 枚举原生表或官方 OCR 行列摘要，含空白填写行数；table 读指定原生表（表从 1 起，行列从 0 起），fillable_slots 列出本次窗口空槽的左上坐标、合并范围和相邻标签；image 查看原页渲染图，支持 rotate_cw 任意角度顺时针旋正（如 90/180/270 或 ±15°～30° 倾斜纠偏）及 region/crop 局部高清放大。" + image_note,
          {"page": _POS, "source_id": _STRING, "view": _enum("text", "tables", "table", "image"), "table": _POS,
-          "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "crop": _CROP}, ("page",)),
+          "rows_offset": _INT, "text_offset": _INT, "limit": _POS, "rotate_cw": _ROTATE_CW, "region": _REGION, "crop": _CROP}, ("page",)),
         ("bid_tender_docx", "查看 DOCX 正文原序块及可填表槽。列表中 truncated 为 true 的段落只显示预览，须按 block 核读全文。block 从 1 起，行列坐标从 0 起。默认取 DOCX 主件或首份 DOCX。",
          {"source_id": _STRING, "block": _POS, "rows_offset": _INT, **_PAGING}, ()),
         ("bid_tender_xlsx", "查看 XLSX 工作表目录或按行列分页读取原生坐标、合并范围、缓存显示值和公式原文。没有缓存时不计算。传 cell 可单读某个长单元格。",
@@ -72,10 +91,10 @@ def tool_specs() -> list[dict]:
          {"query": _STRING, "category": _STRING, **_PAGING}, ("query",)),
         ("bid_company_group", "按冻结组编号分页列出图像证据编号及原件页序。",
          {"group_id": _STRING, **_PAGING}, ("group_id",)),
-        ("bid_company_evidence", "查看冻结公司证明图及可用的逐图认证官方 OCR。目录提示、OCR 和已核事实有不同来源；可分区裁剪原图。" + image_note,
+        ("bid_company_evidence", "查看冻结公司证明图及已有官方 OCR 转录。支持 rotate_cw 任意角度顺时针旋正（如横放 90° 或倾斜 ±20° 扫描件）及 region/crop 局部高清放大。" + image_note,
          {"evidence_id": _STRING, "view": {**_enum("text", "image", "both", "ocr"), "description":
-           "text 返回已有文字；ocr 按需读取此编号的完整原图，每张最多一次 DeepSeek 官网 OCR，有缓存时复用。用于认真核对相关候选。"},
-          "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
+           "优先使用 both 或 image 直接查看高清原图（配合 rotate_cw/region/crop 旋正放大）；text 仅返回已有文字；ocr 返回已缓存或按需 OCR（未启用按需 OCR 时若会话支持多模态将自动回退返回原图）。"},
+          "rotate_cw": _ROTATE_CW, "region": _REGION, "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
         ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
         ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部营业执照/资质/体系认证/财务审计清单（core_credentials），以及业绩和人员统计。",
@@ -207,7 +226,7 @@ def _unread_ocr_by_source(rows, pdf_sources, main_id):
                 "source_id", "source_sha256", "page", "rendered_png_sha256", "reason"}:
             raise EvidenceError("待核扫描页记录格式无效。")
         source_id, page = row["source_id"], row["page"]
-        if (not isinstance(source_id, str) or source_id == main_id or source_id not in indexed
+        if (not isinstance(source_id, str) or source_id not in indexed
                 or row["source_sha256"] != pdf_sources[source_id]["sha256"] or row["reason"] != TEXT_UNREADABLE
                 or not isinstance(row["rendered_png_sha256"], str) or not _SHA256.fullmatch(row["rendered_png_sha256"])
                 or type(page) is not int or page < 1 or page in indexed[source_id]):
@@ -292,18 +311,54 @@ def _text_window(text, offset, limit):
             "next_text_offset": offset + limit if offset + limit < len(text) else None}
 
 
-def _image_block(image, crop):
-    if crop is not None:
-        left, top, right, bottom = crop
+def _normalize_rotate_cw(angle) -> float:
+    if angle is None or isinstance(angle, bool):
+        return 0.0
+    try:
+        val = float(angle)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val):
+        return 0.0
+    deg = val % 360.0
+    if deg < 0.5 or abs(deg - 360.0) < 0.5:
+        return 0.0
+    return round(deg, 2)
+
+
+def _image_block(image, crop, *, rotate_cw=0.0, region=None):
+    image = image.convert("RGB")
+    deg = _normalize_rotate_cw(rotate_cw)
+    if deg != 0.0:
+        if abs(deg - 90.0) <= 0.5:
+            image = image.transpose(Image.Transpose.ROTATE_270)
+        elif abs(deg - 180.0) <= 0.5:
+            image = image.transpose(Image.Transpose.ROTATE_180)
+        elif abs(deg - 270.0) <= 0.5:
+            image = image.transpose(Image.Transpose.ROTATE_90)
+        else:
+            image = image.rotate(
+                -deg,
+                expand=True,
+                resample=Image.Resampling.BICUBIC,
+                fillcolor=(255, 255, 255),
+            )
+    effective_crop = crop
+    if effective_crop is None and isinstance(region, str) and region in _NAMED_REGIONS and region != "full":
+        effective_crop = list(_NAMED_REGIONS[region])
+    zoomed = False
+    if effective_crop is not None:
+        left, top, right, bottom = effective_crop
         width, height = image.size
         edges = (int(left * width), int(top * height), int(right * width), int(bottom * height))
         if not 0 <= left < right <= 1 or not 0 <= top < bottom <= 1 or edges[0] == edges[2] or edges[1] == edges[3]:
             raise EvidenceError("裁剪坐标未形成有效区域。")
         image = image.crop(edges)
-    image = image.convert("RGB")
-    image.thumbnail((1600, 1600))
+        zoomed = True
+    max_dim = 2000 if zoomed else 1600
+    image.thumbnail((max_dim, max_dim))
     out = io.BytesIO()
-    image.save(out, format="JPEG", quality=88)
+    image.save(out, format="JPEG", quality=92 if zoomed else 88)
     return {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(out.getvalue()).decode("ascii")}
 
 
@@ -490,6 +545,7 @@ class Knowledge:
                     raise EvidenceError("本次项目办理决定与冻结原始输入不一致。")
                 self.authorizations = decisions
             self.ocr = _json_bytes(manifest["ocr"]) if manifest.get("ocr") else []
+            self.tender_unpack = _json_bytes(manifest["tender_unpack"]) if manifest.get("tender_unpack") else None
             verified_cards = {}
             if manifest.get("verified_cards"):
                 vc_raw = _json_bytes(manifest["verified_cards"])
@@ -685,13 +741,14 @@ class Knowledge:
                     os.environ[key_name] = prior_key
             return self._company_ocr_rows(row)
 
-    def _pdf_image(self, page_number, crop, source_id=None):
+    def _pdf_image(self, page_number, crop, source_id=None, *, rotate_cw=0.0, region=None):
         with pypdfium2.PdfDocument(self.pdf_data[self._pdf_source(source_id)]) as pdf:
             with closing(pdf[page_number - 1]) as page:
                 with closing(page.render(scale=min(3, 2400 / max(page.get_size())))) as bitmap:
-                    return _image_block(bitmap.to_pil(), crop)
+                    return _image_block(bitmap.to_pil(), crop, rotate_cw=rotate_cw, region=region)
 
-    def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None, crop=None, source_id=None):
+    def _page_view(self, page, view="text", table=1, rows_offset=0, text_offset=0, limit=None,
+                   crop=None, source_id=None, rotate_cw=0.0, region=None):
         source_id = self._pdf_source(source_id)
         pdf = _fetch(self.pdf_rows, source_id, "采购 PDF")
         text = self._page(page, source_id)
@@ -700,15 +757,20 @@ class Knowledge:
         unread = getattr(self, "unread_ocr_pages", {}).get(source_id, {}).get(page)
         if unread is not None:
             header.update(unread_ocr_page=unread, text_source="unread_ocr",
-                          notice="该扫描页自动识别返回空文本或不可读，未编造正文。请用 view=image 核看原图，"
-                                 "并在《待办与风险清单》注明附件名称及物理页码，交经办核对原件。")
+                          notice="该扫描页自动识别返回空文本或不可读，未编造正文。请用 view=image 核看原图（支持 rotate_cw/region/crop 旋正放大），"
+                                 "并在《待办与风险清单》注明来源名称及物理页码，交经办核对原件。")
         ocr_tables = transcript.get("tables", []) if transcript is not None else []
         if transcript and transcript.get("layout_findings"):
             header.update(layout_findings=transcript["layout_findings"],
                           layout_notice="OCR 表格有行尾空占位格，请查看原页图核对相应行列。")
         if view == "image":
             if _images_enabled():
-                return [_text_block({**header, "crop": crop}), self._pdf_image(page, crop, source_id)]
+                img_header = {**header, "crop": crop}
+                if _normalize_rotate_cw(rotate_cw):
+                    img_header["rotate_cw"] = _normalize_rotate_cw(rotate_cw)
+                if region and region != "full":
+                    img_header["region"] = region
+                return [_text_block(img_header), self._pdf_image(page, crop, source_id, rotate_cw=rotate_cw, region=region)]
             header["image_delivery"] = "当前模型使用文本工具。以下为本原页原生文字和已认证的 OCR 转录；网格使用 view=tables 或 table。"
         if unread is not None:
             return [_text_block(header)]
@@ -871,6 +933,201 @@ class Knowledge:
                 "rows_offset": rows_offset, "columns_offset": columns_offset,
                 "next_rows_offset": end_row if end_row < selected["row_count"] else None,
                 "next_columns_offset": end_column if end_column < selected["column_count"] else None}
+
+    @staticmethod
+    def _classify_tender_zone(text: str) -> str | None:
+        sample = unicodedata.normalize("NFKC", text or "").strip()
+        if not sample:
+            return None
+        if re.search(r"(?:响应文件|投标文件|比选文件|询比文件).{0,6}格式|格式要求|范本|附件格式", sample):
+            return "response_format"
+        if re.search(r"工程量清单|报价表|报价要求|开标一览表|分项报价|最高(?:投标|响应)?限价|控制价|暂估价|暂列金额", sample):
+            return "pricing"
+        if re.search(r"评标办法|评审标准|评审办法|评分标准|评分细则|综合评分|初步评审|详细评审|废标|否决", sample):
+            return "evaluation"
+        if re.search(r"技术规范|技术要求|采购需求|服务需求|工程技术|施工技术|技术标准|验收标准", sample):
+            return "technical"
+        if re.search(r"合同条款|合同协议|专用合同|通用合同|合同范本", sample):
+            return "contract"
+        if re.search(r"资格要求|资格条件|合格投标人|资质要求|供应商资格", sample):
+            return "qualification"
+        if re.search(r"招标公告|采购公告|询比公告|比选公告|谈判公告|投标人须知|供应商须知|前附表", sample):
+            return "announcement"
+        return None
+
+    @staticmethod
+    def _pdf_outline_bookmarks(pdf_bytes: bytes) -> list[dict]:
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(pdf_bytes))
+            raw_outline = reader.outline
+            if not raw_outline:
+                return []
+            items: list[dict] = []
+
+            def walk(entries, depth=1):
+                for entry in entries:
+                    if len(items) >= 60:
+                        return
+                    if isinstance(entry, list):
+                        walk(entry, min(depth + 1, 3))
+                        continue
+                    title = str(getattr(entry, "title", "") or "").strip()
+                    if not title:
+                        continue
+                    try:
+                        page_no = reader.get_destination_page_number(entry) + 1
+                    except Exception:
+                        continue
+                    items.append({"page": page_no, "level": depth, "title": title[:80]})
+
+            walk(raw_outline)
+            return items
+        except Exception:
+            return []
+
+    def _tender_map(self) -> dict:
+        """Build a zero-cost, single-call structural map across all frozen tender sources."""
+        heading_line_re = re.compile(
+            r"^\s*(?:第[一二三四五六七八九十百\d]+[章节部分篇卷]\s*[^\n]{1,50}|"
+            r"[一二三四五六七八九十]+、\s*[^\n]{1,48}|"
+            r"(?:附[件录表]\s*\d*[\s:：、.-]*[^\n]{1,48}))\s*$"
+        )
+        files = []
+        pdf_maps = []
+        for sid, row in self.pdf_rows.items():
+            texts = self.pdf_texts[sid]
+            unread = sorted(self.unread_ocr_pages[sid])
+            files.append({
+                **_public(row, "source_id", "title", "role"),
+                "format": "pdf",
+                "is_main": self.main_tender == {"format": "pdf", "source_id": sid},
+                "physical_pages": len(texts),
+                **({"unread_ocr_pages": unread} if unread else {}),
+            })
+            headings = []
+            key_zones: dict[str, list[int]] = {}
+            for page_no, page_text in enumerate(texts, 1):
+                lines = [ln.strip() for ln in unicodedata.normalize("NFKC", page_text or "").splitlines() if ln.strip()]
+                page_zone = self._classify_tender_zone(" ".join(lines[:12]))
+                if page_zone:
+                    zone_pages = key_zones.setdefault(page_zone, [])
+                    if len(zone_pages) < 25:
+                        zone_pages.append(page_no)
+                for ln in lines[:10]:
+                    if len(headings) >= 80:
+                        break
+                    if 2 <= len(ln) <= 65 and heading_line_re.match(ln):
+                        z = self._classify_tender_zone(ln)
+                        entry = {"page": page_no, "title": ln}
+                        if z:
+                            entry["zone"] = z
+                        headings.append(entry)
+            bookmarks = self._pdf_outline_bookmarks(self.pdf_data[sid])
+            pdf_maps.append({
+                "source_id": sid,
+                "title": row["title"],
+                "physical_pages": len(texts),
+                "bookmarks": bookmarks,
+                "headings": headings,
+                "key_zones": key_zones,
+                "unread_ocr_pages": unread,
+            })
+
+        docx_maps = []
+        for sid, row in self.docx_rows.items():
+            blocks = self.docx_blocks[sid]
+            files.append({
+                **_public(row, "source_id", "title", "role"),
+                "format": "docx",
+                "is_main": self.main_tender == {"format": "docx", "source_id": sid},
+                "block_count": len(blocks),
+            })
+            headings = []
+            tables = []
+            for item in blocks:
+                if item["type"] == "paragraph":
+                    txt = item["text"].strip()
+                    is_heading = item.get("paragraph_kind") == "heading" or (
+                        2 <= len(txt) <= 65 and bool(heading_line_re.match(txt))
+                    )
+                    if is_heading and txt and len(headings) < 80:
+                        entry = {
+                            "block": item["block"],
+                            "level": item.get("heading_level") or 2,
+                            "title": txt[:80],
+                        }
+                        if zone := self._classify_tender_zone(txt):
+                            entry["zone"] = zone
+                        headings.append(entry)
+                elif item["type"] == "table":
+                    if len(tables) < 40:
+                        first_row = [cell.strip()[:40] for cell in (item["rows"][0] if item["rows"] else [])[:6]]
+                        tables.append({
+                            "block": item["block"],
+                            "row_count": len(item["rows"]),
+                            "column_count": len(item["widths"]),
+                            "fillable_slots": len(self._docx_slots(item, 0, len(item["rows"]))),
+                            "first_row": first_row,
+                        })
+            for idx, hd in enumerate(headings):
+                next_blk = headings[idx + 1]["block"] - 1 if idx + 1 < len(headings) else len(blocks)
+                hd["end_block"] = max(hd["block"], next_blk)
+            docx_maps.append({
+                "source_id": sid,
+                "title": row["title"],
+                "block_count": len(blocks),
+                "headings": headings,
+                "tables": tables,
+                "total_tables": sum(1 for item in blocks if item["type"] == "table"),
+            })
+
+        xlsx_maps = []
+        for sid, row in self.xlsx_rows.items():
+            sheets = self.xlsx_sheets[sid]
+            files.append({
+                **_public(row, "source_id", "title", "role"),
+                "format": "xlsx",
+                "sheet_count": len(sheets),
+            })
+            sheet_summaries = []
+            for tab in sheets[:30]:
+                header_preview = []
+                for r in tab.get("rows", [])[:3]:
+                    vals = [str(c.get("value") or "").strip()[:36] for c in r.get("cells", [])[:8] if str(c.get("value") or "").strip()]
+                    if vals:
+                        header_preview.append(vals)
+                sheet_summaries.append({
+                    **self._sheet_summary(tab),
+                    "header_preview": header_preview[:2],
+                })
+            xlsx_maps.append({
+                "source_id": sid,
+                "title": row["title"],
+                "sheets": sheet_summaries,
+                "total_sheets": len(sheets),
+            })
+
+        out = {
+            "main_tender": self.main_tender,
+            "files": files,
+            "pdf_maps": pdf_maps,
+            "docx_maps": docx_maps,
+            "xlsx_maps": xlsx_maps,
+            "unread_supplements_count": len(self.unread_supplements),
+        }
+        try:
+            if __package__:
+                from . import guardrail as _guardrail
+            else:
+                import guardrail as _guardrail
+            out["writing_preflight"] = _guardrail.writing_preflight_summary(self)
+        except Exception:
+            pass
+        if self.tender_unpack is not None:
+            out["unpack_blueprint"] = self.tender_unpack
+        return out
 
     def _sources(self, scope="all", category=None, offset=0, limit=12):
         tender = [{**_public(row, "source_id", "title", "sha256", "parent_id", "role"), "format": "pdf",
@@ -1144,7 +1401,8 @@ class Knowledge:
             )
         return self.package_index.search_personnel(**kwargs)
 
-    def _company_evidence(self, evidence_id, view="both", crop=None, text_offset=0, limit=None):
+    def _company_evidence(self, evidence_id, view="both", crop=None, text_offset=0, limit=None,
+                          rotate_cw=0.0, region=None):
         row = _fetch(self.evidence, evidence_id, "公司原件")
         if row["group_id"] in self._departed_groups:
             raise EvidenceError("已离职人员档案不可用作投标证明。")
@@ -1154,8 +1412,25 @@ class Knowledge:
         if view in {"both", "image"} and not _images_enabled():
             view = "text"
             header["image_delivery"] = "当前模型使用文本工具。相关候选如无文字，可调用本工具 view=ocr 按需读取原图。"
+        fallback_to_image = False
         if view in {"text", "both", "ocr"}:
-            rows = self._read_official_company_ocr(row) if view == "ocr" else self._company_ocr_rows(row)
+            if view == "ocr":
+                cached_rows = self._company_ocr_rows(row)
+                if cached_rows:
+                    rows = cached_rows
+                elif os.environ.get("DSH_BID_OCR_CREDENTIAL_FILE"):
+                    rows = self._read_official_company_ocr(row)
+                elif _images_enabled():
+                    rows = []
+                    fallback_to_image = True
+                    header["ocr_fallback_notice"] = (
+                        "本次会话直接使用多模态原图识读（未单独挂载按需 OCR），已直接返回原图；"
+                        "如需旋正或放大请传 view='image' 配合 rotate_cw / region / crop。"
+                    )
+                else:
+                    rows = self._read_official_company_ocr(row)
+            else:
+                rows = self._company_ocr_rows(row)
             header["ocr_available"] = any(match["text"].strip() for match in rows)
             header["ocr_unverified_transcription"] = [
                 self._ocr_text(match, text_offset, limit, redact_pricing=True) for match in rows
@@ -1164,12 +1439,16 @@ class Knowledge:
                 header["invoice_unit_price_notice"] = "该页为增值税发票原图（印有明细单价），如附入标书请在《待办与风险清单》提示经办确认是否需遮盖单价列。"
             if row.get("contains_itemized_pricing_image"):
                 header["pricing_image_notice"] = "该页原图含分项报价表（印有明细单价），如确需附入标书请在《待办与风险清单》提示经办确认是否需遮盖单价列。"
-        if view in {"text", "ocr"}:
+        if view in {"text", "ocr"} and not fallback_to_image:
             return [_text_block(header)]
         header["crop"] = crop
+        if _normalize_rotate_cw(rotate_cw):
+            header["rotate_cw"] = _normalize_rotate_cw(rotate_cw)
+        if region and region != "full":
+            header["region"] = region
         image, _ = self.evidence_image(evidence_id)
         with Image.open(io.BytesIO(image)) as original:
-            return [_text_block(header), _image_block(ImageOps.exif_transpose(original), crop)]
+            return [_text_block(header), _image_block(ImageOps.exif_transpose(original), crop, rotate_cw=rotate_cw, region=region)]
 
     def _check_protected_pricing(self, group_id, keywords=None, item_indices=None, min_amount_wan=None,
                                  include_category_subtotal=True, items_offset=0, items_limit=30, reason=""):
@@ -1347,7 +1626,8 @@ def call(name: str, args: dict) -> list[dict]:
             raise EvidenceError("未知证据工具。")
         _validate(args, spec["inputSchema"])
         knowledge = _knowledge()
-        methods = {"bid_sources_list": knowledge._sources, "bid_tender_search": knowledge._tender_search,
+        methods = {"bid_tender_map": knowledge._tender_map,
+                   "bid_sources_list": knowledge._sources, "bid_tender_search": knowledge._tender_search,
                    "bid_tender_page": knowledge._page_view, "bid_tender_docx": knowledge._docx_view,
                    "bid_tender_xlsx": knowledge._xlsx_view,
                    "bid_company_search": knowledge._company_search, "bid_company_group": knowledge._company_group,

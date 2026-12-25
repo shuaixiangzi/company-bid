@@ -179,7 +179,7 @@ test('non-retryable unknown usage stops the next provider dispatch immediately',
 test('allows bounded transient retries with conservative accounting and enforces the ceiling', async t => {
     const fixture = isolated(t);
     assert.throws(() => startPlatformMeter({
-        deadline: Date.now() + 5000, limit_nanos: 1_000_000_001, max_calls: 5, output: fixture.directory,
+        deadline: Date.now() + 5000, limit_nanos: 2_500_000_001, max_calls: 5, output: fixture.directory,
     }, fixture.ledger), /Invalid platform SDK budget configuration/);
 
     let calls = 0;

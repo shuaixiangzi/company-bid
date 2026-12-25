@@ -147,6 +147,27 @@ _REMOTE_ALLOWED_ERROR_REASONS = frozenset({
     "wps_remote_busy",
 })
 
+WPS_DEGRADABLE_REASONS = frozenset({
+    "wps_unavailable",
+    "com_class_not_registered",
+    "wps_com_elevated_hkcu_blocked",
+    "wps_remote_unreachable",
+    "wps_remote_unauthorized",
+    "wps_remote_busy",
+    "wps_timeout",
+    "wps_activation_failed",
+    "wps_export_failed",
+})
+
+
+def is_wps_degradable_reason(reason: str | None) -> bool:
+    """Return True when a WPS failure is an environment/connectivity issue rather than a Word field error."""
+    return isinstance(reason, str) and reason in WPS_DEGRADABLE_REASONS
+
+
+def _wps_strict_required() -> bool:
+    return os.environ.get("COMPANY_BID_WPS_REQUIRED", "0").strip().lower() in {"1", "true", "yes"}
+
 
 def _remote_wps_config() -> tuple[str, str, int] | None:
     environ = getattr(os, "environ", None)
@@ -551,14 +572,31 @@ def certify_delivery(root, version):
 
 
 def tool_specs():
-    return [{"name":"draft_preview","description":"查看已发布版本某一份 Word 的 WPS 实页。view=summary 取页数和域错误，text/image 按物理页抽查。",
+    return [{"name":"draft_preview","description":"查看已发布版本某一份 Word 的 WPS 实页。view=summary 取页数和域错误，text/image 按物理页抽查。若返回 wps_available=false（WPS 节点暂离线），说明已切换降级交付，请勿重复调用，直接输出交付摘要结束。",
              "inputSchema":{"type":"object","properties":{"version":{"type":"string"},
                  "doc":{"type":"string","enum":list(_active_names())},"view":{"type":"string","enum":["summary","text","image"]},
                  "page":{"type":"integer","minimum":1}},"required":["version","doc"],"additionalProperties":False}}]
 
 
+def _degraded_preview_reply(reason: str | None) -> list[dict]:
+    payload = {
+        "wps_available": False,
+        "degraded_mode": True,
+        "reason": reason or "wps_unavailable",
+        "notice": "当前环境 WPS 刷域预览节点暂离线，已跳过实页抽查并正常交付可编辑 Word。请勿重复调用 draft_preview，直接输出简短交付摘要结束。",
+    }
+    return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
+
+
 def call(name,args):
-    directory=ensure(Path(os.environ["DSH_BID_OUTPUT"]),args["version"],args["doc"])
+    if os.environ.get("DSH_WPS_AVAILABLE", "1").strip() == "0" and not _wps_strict_required():
+        return _degraded_preview_reply(os.environ.get("DSH_WPS_DEGRADED_REASON"))
+    try:
+        directory=ensure(Path(os.environ["DSH_BID_OUTPUT"]),args["version"],args["doc"])
+    except PreviewError as exc:
+        if not _wps_strict_required() and is_wps_degradable_reason(exc.refresh_error_reason):
+            return _degraded_preview_reply(exc.refresh_error_reason)
+        raise
     receipt=json.loads((directory/"receipt.json").read_bytes())
     count=receipt["pageCount"]
     if args.get("view","summary")=="summary":

@@ -606,6 +606,7 @@ def test_start_command_fingerprint_ignores_default_write_scope():
         "tender_attachment_input_ids",
         "tender_embedded_files",
         "reuse_model_responses_from_run_id",
+        "source_unpack_id",
     ):
         legacy_payload.pop(key, None)
     expected = hashlib.sha256(

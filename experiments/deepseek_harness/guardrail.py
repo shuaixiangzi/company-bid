@@ -10,7 +10,20 @@ import re
 import unicodedata
 
 
-GUARDRAIL_VERSION = "semi-finished-guardrail.v11"
+GUARDRAIL_VERSION = "semi-finished-guardrail.v12"
+
+# Only true structural, rendering, and evidence-integrity invariants hard-block publication.
+# All semantic/regex heuristics are soft_high_risk (P0-pinned in degraded delivery) or soft_warning,
+# so a regex false positive can never discard a completed bid draft.
+STRUCTURAL_HARD_RULES = frozenset({
+    "tender_source_unavailable",
+    "unknown_evidence",
+    "docx_source_table_invalid",
+    "toc_required",
+    "dangling_pageref",
+    "duplicate_anchor",
+    "unfilled_template_key",
+})
 
 SOFT_HIGH_RISK_RULES = frozenset({
     "missing_native_docx_response_form",
@@ -22,6 +35,15 @@ SOFT_HIGH_RISK_RULES = frozenset({
     "archive_credential_falsely_reported_missing",
     "tech_l1_missing_spec_response_table",
     "tech_l1_unverified_full_compliance",
+    # Downgraded from hard: still surfaced on 1st publish & pinned as P0 high-risk in degraded delivery.
+    "missing_mandatory_fixed_amount",
+    "overreach_qualification",
+    "overreach_score",
+    "overreach_self_score_cell",
+    "overreach_qual_status_cell",
+    "unapproved_identity",
+    "unapproved_delivery_commitment",
+    "unverified_current_credit",
 })
 SOFT_WARNING_RULES = frozenset({
     "missing_evaluation_index_table",
@@ -41,6 +63,12 @@ SOFT_WARNING_RULES = frozenset({
     "empty_checklist",
     "continuation_chapter_h1",
     "tech_l1_empty_placeholder",
+    # Downgraded from hard: regex-inferred semantic checks should advise rather than abort delivery.
+    "cover_date_filled",
+    "checklist_vs_bid_clause_contradiction",
+    "unilateral_conflict_resolution",
+    "unverified_credit_form_pending",
+    "unverified_submission_completion",
 })
 
 VALID_WRITE_SCOPES = ("business_only", "business_plus_tech_l1")

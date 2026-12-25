@@ -122,3 +122,17 @@ def test_export_writes_private_diagnostics_but_keeps_public_reason_safe(tmp_path
     assert caught.value.refresh_error_reason == "com_class_not_registered"
     assert "private-location" not in str(caught.value)
     assert detail in (tmp_path / "wps-failures.private.log").read_bytes()
+
+
+def test_draft_preview_returns_clean_degraded_reply_when_wps_offline(monkeypatch):
+    import json
+
+    monkeypatch.setenv("DSH_WPS_AVAILABLE", "0")
+    monkeypatch.setenv("DSH_WPS_DEGRADED_REASON", "wps_remote_unreachable")
+    monkeypatch.delenv("COMPANY_BID_WPS_REQUIRED", raising=False)
+    monkeypatch.setattr(preview, "ensure", lambda *args, **kwargs: pytest.fail("ensure should not run when DSH_WPS_AVAILABLE=0"))
+    reply = preview.call("draft_preview", {"version": "a" * 64, "doc": "bid", "view": "summary"})
+    payload = json.loads(reply[0]["text"])
+    assert payload["wps_available"] is False
+    assert payload["degraded_mode"] is True
+    assert payload["reason"] == "wps_remote_unreachable"

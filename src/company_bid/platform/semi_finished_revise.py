@@ -46,6 +46,11 @@ REVISE_MAX_ESTIMATED_USD = "0.20"
 REVISE_MAX_ESTIMATED_CNY = "1.33"
 REVISE_MAX_EXECUTION_SECONDS = 420
 
+# Bounded caps for fresh-context AI draft continuation from a frozen draft.sqlite (zero tender OCR).
+CONTINUE_MAX_MODEL_CALLS = 64
+CONTINUE_MAX_ESTIMATED_USD = "0.80"
+CONTINUE_MAX_EXECUTION_SECONDS = 1200
+
 _PERSONNEL_ROSTER_HINTS = (
     "拟任岗位", "拟派岗位", "主要人员", "人员要求", "简历表",
     "基本情况表", "项目组人员",
@@ -568,3 +573,87 @@ def prepare_ai_revision_workspace(
         "warning_count": len(warnings),
     }
     return "\n".join(lines) + "\n", summary_meta
+
+
+def prepare_ai_continuation_workspace(
+    db_path: Path,
+    parent_manifest_obj: dict[str, Any],
+    *,
+    project_title: str,
+    write_scope: str = "business_only",
+) -> tuple[str, dict[str, Any]]:
+    """Build a concise fresh-context continuation prompt from an existing ``draft.sqlite``.
+
+    Preserves all already-written chapters and guides the model to complete remaining
+    business/Tech-L1 chapters and ``issues`` before publishing.
+    """
+    bid_chapters: list[dict[str, Any]] = []
+    issues_chapters: list[dict[str, Any]] = []
+    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT role, key, position, rev, body FROM chapters ORDER BY role, position, key"
+        ).fetchall()
+    finally:
+        conn.close()
+    for role, key, position, rev, body_raw in rows:
+        try:
+            body = json.loads(body_raw)
+            blocks = body.get("blocks") if isinstance(body, dict) else []
+        except Exception:
+            blocks = []
+        item = {
+            "doc": str(role),
+            "key": str(key),
+            "order": int(position or 0),
+            "rev": int(rev or 1),
+            "block_count": len(blocks) if isinstance(blocks, list) else 0,
+            "heading": _chapter_heading(blocks if isinstance(blocks, list) else [], str(key)),
+        }
+        if role == "bid":
+            bid_chapters.append(item)
+        elif role == "issues":
+            issues_chapters.append(item)
+
+    scope_label = "商务 + 技术标 L1（评分对齐骨架 + 技术条款点对点应答表 + 图表占位）" if write_scope == "business_plus_tech_l1" else "商务半成品"
+    lines = [
+        f"你正在对《{project_title}》（编写范围：{scope_label}）执行**断点续写**。前一轮会话已将部分章节持久化到 `draft.sqlite`，请复用全部已完成章节，在全新上下文中高效补齐剩余缺失部分并完成发稿。",
+        "",
+        "### 一、草稿当前已保存章节（切勿推倒重写已完成章节）",
+        f"- **《投标文件》（`bid`）已保存 {len(bid_chapters)} 章**：",
+    ]
+    for ch in bid_chapters:
+        lines.append(f"  - `bid.{ch['key']}`（order={ch['order']}, rev={ch['rev']}, {ch['block_count']} 块）《{ch['heading']}》")
+    if not bid_chapters:
+        lines.append("  - （暂无）")
+    lines.append(f"- **《待办与风险清单》（`issues`）已保存 {len(issues_chapters)} 节**：")
+    for ch in issues_chapters:
+        lines.append(f"  - `issues.{ch['key']}`（order={ch['order']}, rev={ch['rev']}, {ch['block_count']} 块）《{ch['heading']}》")
+    if not issues_chapters:
+        lines.append("  - （尚未生成，本次必须补齐 P0～P3 待办清单）")
+
+    lines.extend([
+        "",
+        "### 二、续写步骤与严格边界",
+        "1. **先拿全本导航图**：首步调用 `bid_tender_map` 与 `draft_status()`，迅速对照招标目录、评分项与已写章节，识别仍缺失的指定商务章、原表、业绩/人员证明挂载、评审索引跳转书签，以及是否缺少 `issues` 清单。",
+        *(
+            [
+                "2. **技术标 L1 补齐要求**：确认《投标文件》已包含 2～3 级技术评分对齐骨架、《技术条款点对点应答表 / 技术偏离表》（关键指标留 `【待办-P1：技术负责人核定响应指标与偏离结论】`，严禁未经授权填“无偏离”）、分节编制提纲及拟投入机具设备表模板（严禁虚构公司设备或工法），并在 `issues` P1 单列「技术标 L1 接手补写与技术偏离核定清单」。"
+            ]
+            if write_scope == "business_plus_tech_l1"
+            else [
+                "2. **商务半成品补齐要求**：确保封面（`cover`）、目录（`toc`）、目录后评审索引表、招标指定顺序各商务章及原生表（`source_table`/`issued_form`）与核心公司证照/业绩/人员原件均已齐备。"
+            ]
+        ),
+        "3. **原地续写、禁止重复造章**：仅补写缺失章节或用 `draft_edit`/`draft_write` 修正存在缺漏的章节（修改旧章务必传 `expected_revision`）；已完整的章节保持原样。多模态看图支持 `rotate_cw` 任意角度旋正与 `region`/`crop` 局部放大。",
+        "4. **可直交黑字边界**：`bid` 中黑字即正式提交稿，人工填报/决策/补件一律包进红字黄底 `【待办-P0：...】`～`【待办-P3：...】`，严禁判资格、算自评分或写入内部块号/坐标/工具名；`issues` 开头保留 `Ctrl+F` 搜索 `【待办-P` 清理至 0 处提示并精简在 3～8 页内。",
+        f"5. **发布与收尾**：补齐后立即调用 `draft_publish(project_title={json.dumps(project_title, ensure_ascii=False)})`；若护栏退回则用 `draft_review_findings` 修复后再发。发布通过后调用 `draft_preview(view=\"summary\")`（若返回 `wps_available: false` 直接结束），最后输出简短交付摘要。",
+    ])
+    meta = {
+        "mode": "ai_continue",
+        "write_scope": write_scope,
+        "existing_bid_chapters": len(bid_chapters),
+        "existing_issues_chapters": len(issues_chapters),
+        "existing_chapter_keys": [f"{c['doc']}.{c['key']}" for c in [*bid_chapters, *issues_chapters]],
+    }
+    return "\n".join(lines) + "\n", meta

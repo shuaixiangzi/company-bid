@@ -42,7 +42,10 @@ _SCHEMA = "bid.semi-finished-release.v1"
 _OFFICIAL_SDK = "0.2.2-rc.5"
 _KEY_ENV = "COMPANY_BID_DEEPSEEK_API_KEY"
 _SDK_MAX_SECONDS = 900
+_SDK_TECH_L1_MAX_SECONDS = 1800
 SDK_MAX_ESTIMATED_USD = Decimal("1.00")
+SDK_TECH_L1_MAX_ESTIMATED_USD = Decimal("2.00")
+_SDK_HARD_MAX_USD = Decimal("2.50")
 SDK_MAX_TRANSIENT_FAILURES = 3
 _SDK_BOUNDED_STOP_ERRORS = {
     "cost_limit": "SEMI_FINISHED_SDK_BUDGET_EXHAUSTED",
@@ -61,6 +64,80 @@ VALID_WRITE_SCOPES = ("business_only", "business_plus_tech_l1")
 def _resolve_write_scope(config: dict | None) -> str:
     value = (config or {}).get("write_scope")
     return value if value in VALID_WRITE_SCOPES else "business_only"
+
+
+def _sdk_effort() -> str:
+    raw = os.environ.get("COMPANY_BID_SEMI_FINISHED_EFFORT", "low").strip().lower()
+    return raw if raw in {"low", "medium"} else "low"
+
+
+def _sdk_time_limit_seconds(write_scope: str) -> int:
+    default = _SDK_TECH_L1_MAX_SECONDS if write_scope == "business_plus_tech_l1" else _SDK_MAX_SECONDS
+    raw = os.environ.get("COMPANY_BID_SEMI_FINISHED_SDK_SECONDS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if 60 <= val <= 3600:
+                return val
+        except ValueError:
+            pass
+    return default
+
+
+def _sdk_cost_ceiling_usd(write_scope: str) -> Decimal:
+    default = SDK_TECH_L1_MAX_ESTIMATED_USD if write_scope == "business_plus_tech_l1" else SDK_MAX_ESTIMATED_USD
+    raw = os.environ.get("COMPANY_BID_SEMI_FINISHED_MAX_USD", "").strip()
+    if raw:
+        try:
+            val = Decimal(raw)
+            if val.is_finite() and Decimal("0.05") <= val <= _SDK_HARD_MAX_USD:
+                return val
+        except Exception:
+            pass
+    return default
+
+
+def _wps_required() -> bool:
+    return os.environ.get("COMPANY_BID_WPS_REQUIRED", "0").strip().lower() in {"1", "true", "yes"}
+
+
+def _probe_wps_availability(preview, store_root: Path, run_id: str, *, context_label: str) -> tuple[bool, str | None]:
+    """Probe WPS COM/remote node; degrade cleanly when unavailable unless COMPANY_BID_WPS_REQUIRED=1."""
+    from .semi_finished_progress import write_milestone
+
+    try:
+        preview.preflight_wps()
+        return True, None
+    except preview.PreviewError as exc:
+        reason = getattr(exc, "refresh_error_reason", None) or "wps_unavailable"
+        degradable = (
+            not _wps_required()
+            and hasattr(preview, "is_wps_degradable_reason")
+            and preview.is_wps_degradable_reason(reason)
+        )
+        if degradable:
+            write_milestone(
+                store_root,
+                run_id,
+                stage=1,
+                phase="freezing",
+                detail=(
+                    f"WPS 刷域节点暂不可用，已切换为降级交付模式"
+                    f"（正常执行{context_label}并输出可编辑 Word，交标前请在本地 WPS 或交标工具一键刷新目录与页码）。"
+                ),
+                refresh_error_reason=reason,
+                record_event=True,
+            )
+            return False, reason
+        write_milestone(
+            store_root,
+            run_id,
+            stage=1,
+            phase="failed",
+            detail=f"WPS 刷域前置检查未通过，已停止{context_label}。",
+            refresh_error_reason=reason,
+        )
+        raise RefreshFailure("SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED", reason) from exc
 
 
 class _PublishLimitSettled(ProviderFailure):
@@ -150,7 +227,7 @@ def sdk_configuration() -> dict:
             raise ValueError
         return {"node": str(node), "node_sha256": _hash(node), "cli": str(cli), "cli_sha256": _hash(cli),
                 "package_sha256": _hash(package_path), "version": _OFFICIAL_SDK,
-                "provider": "deepseek-official", "model": "deepseek-flash", "effort": "low"}
+                "provider": "deepseek-official", "model": "deepseek-flash", "effort": _sdk_effort()}
     except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError):
         raise ProviderFailure("SEMI_FINISHED_SDK_CONFIGURATION_INVALID") from None
 
@@ -164,7 +241,7 @@ def _environment(harness: Path) -> dict:
              "COMPANY_BID_EMBEDDING_PROVIDER", "COMPANY_BID_DASHSCOPE_KEY_FILE",
              "COMPANY_BID_DASHSCOPE_API_KEY", "COMPANY_BID_HARNESS_LIGHT_SEARCH",
              "COMPANY_BID_WPS_REMOTE_URL", "COMPANY_BID_WPS_REMOTE_TOKEN",
-             "COMPANY_BID_WPS_REMOTE_TIMEOUT")
+             "COMPANY_BID_WPS_REMOTE_TIMEOUT", "COMPANY_BID_WPS_REQUIRED")
     env = {key: os.environ[key] for key in names if key in os.environ}
     if key_file := env.get("COMPANY_BID_DASHSCOPE_KEY_FILE"):
         env["COMPANY_BID_DASHSCOPE_KEY_FILE"] = str(Path(key_file).resolve())
@@ -246,14 +323,16 @@ def _verify_sdk_configuration(ctx):
 
 def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadline, *,
                 credential=None, ocr_reserved=Decimal(0), prompt_path: Path | None = None,
-                write_scope: str | None = None):
-    effective_scope = _resolve_write_scope(ctx.execution_config) if write_scope is None else (
+                write_scope: str | None = None, wps_available: bool = True,
+                wps_degraded_reason: str | None = None):
+    effective_scope = _resolve_write_scope(getattr(ctx, "execution_config", None)) if write_scope is None else (
         write_scope if write_scope in VALID_WRITE_SCOPES else "business_only"
     )
-    cost_ceiling = min(SDK_MAX_ESTIMATED_USD, budget.max_estimated_usd - ocr_reserved)
+    cost_ceiling = min(_sdk_cost_ceiling_usd(effective_scope), budget.max_estimated_usd - ocr_reserved)
     if budget.max_model_calls < 1 or cost_ceiling <= 0:
         raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
     sdk = _verify_sdk_configuration(ctx)
+    effort = sdk.get("effort") if isinstance(sdk, dict) and sdk.get("effort") in {"low", "medium"} else _sdk_effort()
     if credential is None:
         credential = _credential()
     remaining = deadline - time.monotonic()
@@ -262,6 +341,7 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
     meter = write_json_binding(work, "meter-config.private.json", {
         "deadline": int((time.time() + remaining) * 1000), "max_calls": budget.max_model_calls,
         "limit_nanos": int(cost_ceiling * 1_000_000_000), "max_transient_failures": SDK_MAX_TRANSIENT_FAILURES,
+        "max_publish_attempts": 3,
         "output": str(output),
     })
     session_id = "platform-" + uuid4().hex
@@ -276,12 +356,15 @@ def _sdk_runner(ctx, work, manifest, output, harness, env, budget, guard, deadli
                "--mcp-arg=--manifest", f"--mcp-arg={manifest['path']}",
                "--mcp-arg=--output", f"--mcp-arg={output}", "--mcp-arg=--mode", "--mcp-arg=semi-finished",
                "--mcp-arg=--write-scope", f"--mcp-arg={effective_scope}",
-               "--session-id", session_id, "--effort", "low", "--platform-budget", meter["path"],
+               "--session-id", session_id, "--effort", effort, "--platform-budget", meter["path"],
                "--prompt", str(selected_prompt)]
     # The shared model slot prevents a separate platform model job from
     # bypassing configured concurrency while this bounded SDK turn runs.
     quota = getattr(ctx.executor.store, "quota", None)
-    sdk_env = {**env, _KEY_ENV: credential, "DSH_BID_WRITE_SCOPE": effective_scope}
+    sdk_env = {**env, _KEY_ENV: credential, "DSH_BID_WRITE_SCOPE": effective_scope,
+               "DSH_WPS_AVAILABLE": "1" if wps_available else "0"}
+    if not wps_available and wps_degraded_reason:
+        sdk_env["DSH_WPS_DEGRADED_REASON"] = wps_degraded_reason
     store_root = getattr(getattr(ctx.executor, "store", None), "root", None)
     if store_root is not None:
         sdk_env["COMPANY_BID_M2_ROOT"] = str(Path(store_root).resolve())
@@ -414,7 +497,8 @@ def _release_guardrail_meta(output: Path, version: str) -> tuple[str, dict | Non
 
 
 def _official_release(output: Path, manifest_sha256: str, *, backend: str, refresh_offline=False,
-                      host_published_version: str | None = None, allow_degraded: bool = False):
+                      host_published_version: str | None = None, allow_degraded: bool = False,
+                      wps_available: bool = True, wps_degraded_reason: str | None = None):
     releases = output / "releases"
     directories = [path for path in releases.iterdir() if path.is_dir() and _RELEASE.fullmatch(path.name)]
     if not directories:
@@ -469,12 +553,34 @@ def _official_release(output: Path, manifest_sha256: str, *, backend: str, refre
     original = receipt["files"][_DOCUMENTS["bid_docx"][1]]
     delivery = {"status": "offline_original", "source_sha256": original, "delivered_sha256": original}
     if backend == "deepseek" or refresh_offline:
+        if not wps_available and not _wps_required():
+            delivery = {
+                "status": "wps_offline_degraded",
+                "source_sha256": original,
+                "delivered_sha256": original,
+                "refresh_error_reason": wps_degraded_reason or "wps_unavailable",
+                "toc_refresh_pending": True,
+            }
+            return release.name, docs, delivery
         preview = _harness_module("preview")
         try:
             refreshed, certificate = preview.certify_delivery(output, release.name)
             blob = refreshed.read_bytes()
             delivered = sha256(blob).hexdigest()
         except preview.PreviewError as exc:
+            if (
+                not _wps_required()
+                and hasattr(preview, "is_wps_degradable_reason")
+                and preview.is_wps_degradable_reason(exc.refresh_error_reason)
+            ):
+                delivery = {
+                    "status": "wps_offline_degraded",
+                    "source_sha256": original,
+                    "delivered_sha256": original,
+                    "refresh_error_reason": exc.refresh_error_reason,
+                    "toc_refresh_pending": True,
+                }
+                return release.name, docs, delivery
             raise RefreshFailure("SEMI_FINISHED_REFRESH_INVALID", exc.refresh_error_reason) from exc
         except OSError as exc:
             raise RefreshFailure("SEMI_FINISHED_REFRESH_INVALID", "wps_receipt_invalid") from exc
@@ -625,15 +731,12 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
     parent_manifest = parent_work / "manifest.private.local.json"
     if not (parent_db.is_file() and parent_manifest.is_file()):
         raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
+    wps_available, wps_degraded_reason = True, None
     if backend == "deepseek":
         preview = _harness_module("preview")
-        try:
-            preview.preflight_wps()
-        except preview.PreviewError as exc:
-            write_milestone(store.root, ctx.run_id, stage=1, phase="failed",
-                            detail="WPS 刷域前置检查未通过，已停止重发。",
-                            refresh_error_reason=exc.refresh_error_reason)
-            raise RefreshFailure("SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED", exc.refresh_error_reason) from exc
+        wps_available, wps_degraded_reason = _probe_wps_availability(
+            preview, store.root, ctx.run_id, context_label="重发"
+        )
         guard()
     package_index_class()
     work = _work_directory(ctx)
@@ -689,12 +792,15 @@ def _run_republish(ctx, data, republish_cfg: dict, backend: str, harness: Path, 
             raise ProviderFailure("SEMI_FINISHED_REPUBLISH_FAILED")
         write_milestone(
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
-            detail="护栏核验与 Word 渲染已完成，正在刷新目录与页码…",
+            detail=("护栏核验与 Word 渲染已完成，WPS 节点暂离线，直接导出可编辑 Word…"
+                    if not wps_available
+                    else "护栏核验与 Word 渲染已完成，正在刷新目录与页码…"),
             record_event=True,
         )
         version, docs, delivery = _official_release(
             output, manifest_sha, backend=backend,
             host_published_version=published["version"], allow_degraded=allow_degraded,
+            wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
         )
         guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:
@@ -755,13 +861,9 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
     _verify_sdk_configuration(ctx)
     credential = _credential()
     preview = _harness_module("preview")
-    try:
-        preview.preflight_wps()
-    except preview.PreviewError as exc:
-        write_milestone(store.root, ctx.run_id, stage=1, phase="failed",
-                        detail="WPS 刷域前置检查未通过，已停止精准修订。",
-                        refresh_error_reason=exc.refresh_error_reason)
-        raise RefreshFailure("SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED", exc.refresh_error_reason) from exc
+    wps_available, wps_degraded_reason = _probe_wps_availability(
+        preview, store.root, ctx.run_id, context_label="精准修订"
+    )
     guard()
     package_index_class()
     work = _work_directory(ctx)
@@ -802,6 +904,7 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
             money = _sdk_runner(
                 ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
                 credential=credential, ocr_reserved=Decimal(0), prompt_path=Path(prompt_binding["path"]),
+                wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
             )
         except _PublishLimitSettled as exc:
             write_milestone(
@@ -835,13 +938,16 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
 
         write_milestone(
             store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
-            detail="AI 精准修订与发稿核验已完成，正在刷新 Word 目录与页码…",
+            detail=("AI 精准修订与发稿核验已完成，WPS 节点暂离线，直接导出可编辑 Word…"
+                    if not wps_available
+                    else "AI 精准修订与发稿核验已完成，正在刷新 Word 目录与页码…"),
             record_event=True,
         )
         version, docs, delivery = _official_release(
             output, manifest["sha256"], backend=backend,
             host_published_version=host_published_version,
             allow_degraded=host_published_version is not None and allow_degraded,
+            wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
         )
         guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:
@@ -866,6 +972,149 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
         "ocr_calls": 0, "ocr_reserved_upper_usd": "0", "ocr_page_fee_estimate_cny": "0",
         "claim_review_calls": 0,
         "unread_supplement_count": len(child_manifest_obj.get("unread_supplements") or []),
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "priority_counts": priority_counts(docs["issues_docx"]),
+        **{key: money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
+                                       "estimated_cost_usd", "known_usage_cost_estimate_usd", "unknown_reserved_usd")},
+        **_cny_money_summary(money),
+    }
+    if guardrail_warnings is not None:
+        stats["guardrail_warnings"] = guardrail_warnings
+    refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
+    return {"files": refs, "semi_finished_summary": stats}
+
+
+def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, store, budget, guard, deadline: float, started: float) -> dict:
+    """Fresh-context bounded AI draft continuation on an existing frozen ``draft.sqlite`` (zero tender OCR)."""
+    if backend != "deepseek":
+        return _run_republish(ctx, data, continue_cfg, backend, harness, store, guard, deadline, started)
+    from .semi_finished_progress import write_milestone
+    from .semi_finished_revise import prepare_ai_continuation_workspace
+
+    parent_run_id = str(continue_cfg.get("parent_run_id") or "")
+    parent_work_id = str(continue_cfg.get("parent_work_id") or "")
+    allow_degraded = bool(continue_cfg.get("allow_degraded", True))
+    write_scope = _resolve_write_scope(ctx.execution_config)
+    if not _WORK_ID_RE.fullmatch(parent_work_id):
+        raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
+    parent_work = store.root / "dsh" / parent_work_id
+    parent_db = parent_work / "draft" / "draft.sqlite"
+    parent_manifest = parent_work / "manifest.private.local.json"
+    if not (parent_db.is_file() and parent_manifest.is_file()):
+        raise ProviderFailure("SEMI_FINISHED_REPUBLISH_SOURCE_INVALID")
+    if budget.max_model_calls < 1 or budget.max_estimated_usd <= 0:
+        raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
+    _verify_sdk_configuration(ctx)
+    credential = _credential()
+    preview = _harness_module("preview")
+    wps_available, wps_degraded_reason = _probe_wps_availability(
+        preview, store.root, ctx.run_id, context_label="断点续写"
+    )
+    guard()
+    package_index_class()
+    work = _work_directory(ctx)
+    work_id = work.name
+    output = work / "draft"
+    output.mkdir(parents=True, exist_ok=True)
+    env = _environment(harness)
+    host_published_version = None
+    published_via = "ai_draft_continue"
+    try:
+        _copy_sqlite_readonly(parent_db, output / "draft.sqlite")
+        manifest_bytes = parent_manifest.read_bytes()
+        manifest_sha = sha256(manifest_bytes).hexdigest()
+        child_manifest = work / "manifest.private.local.json"
+        child_manifest.write_bytes(manifest_bytes)
+        manifest_obj = json.loads(manifest_bytes.decode("utf-8-sig"))
+        title = (str(continue_cfg.get("project_title") or "").strip()
+                 or str((data.get("project") or {}).get("name") or "").strip()
+                 or str((manifest_obj.get("project") or {}).get("name") or "").strip()
+                 or "投标文件")
+        prompt_text, cont_meta = prepare_ai_continuation_workspace(
+            output / "draft.sqlite", manifest_obj, project_title=title, write_scope=write_scope,
+        )
+        prompt_binding = write_binding(work, "continuation-prompt.private.md", prompt_text.encode("utf-8"))
+        write_milestone(
+            store.root, ctx.run_id, stage=3, work_id=work_id, phase="sdk_running",
+            detail=(
+                f"正在从断点续写剩余章节（保留已有 {cont_meta['existing_bid_chapters']} 章主稿与 "
+                f"{cont_meta['existing_issues_chapters']} 节清单，免重跑招标 OCR）…"
+            ),
+            record_event=True,
+        )
+        guard()
+        sdk_deadline = min(deadline, time.monotonic() + budget.max_execution_seconds)
+
+        def sdk_guard():
+            guard(sdk_deadline)
+
+        manifest_binding = {"path": str(child_manifest), "sha256": manifest_sha}
+        try:
+            money = _sdk_runner(
+                ctx, work, manifest_binding, output, harness, env, budget, sdk_guard, sdk_deadline,
+                credential=credential, ocr_reserved=Decimal(0), prompt_path=Path(prompt_binding["path"]),
+                write_scope=write_scope, wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
+            )
+        except _PublishLimitSettled as exc:
+            write_milestone(
+                store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
+                detail="断点续写自动发稿已达上限，正在检查是否可无红线带警示保底出稿…",
+                record_event=True,
+            )
+            fallback = _try_host_publish(
+                ctx, harness, str(child_manifest), output, title, env, work, guard, deadline,
+                allow_degraded=allow_degraded, write_scope=write_scope,
+            )
+            if not fallback or not fallback.get("version"):
+                fail_status, fail_reason = _read_host_publish_failure(output)
+                write_milestone(
+                    store.root, ctx.run_id, stage=4, work_id=work_id, phase="failed",
+                    detail=("断点续写草稿仍存在结构性红线阻断项未能消解。"
+                            if fail_status == "hard_blocked"
+                            else f"断点续写自动保底出稿失败：{fail_reason or '请查看调试日志'}。"),
+                    publish_failure_reason=fail_reason or fail_status, record_event=True,
+                )
+                raise
+            money = exc.summary
+            host_published_version = fallback["version"]
+            if fallback.get("guardrail_mode") == "degraded_with_warnings":
+                published_via = "degraded_fallback"
+
+        write_milestone(
+            store.root, ctx.run_id, stage=5, work_id=work_id, phase="publishing",
+            detail=("断点续写与发稿核验已完成，WPS 节点暂离线，直接导出可编辑 Word…"
+                    if not wps_available
+                    else "断点续写与发稿核验已完成，正在刷新 Word 目录与页码…"),
+            record_event=True,
+        )
+        version, docs, delivery = _official_release(
+            output, manifest_sha, backend=backend,
+            host_published_version=host_published_version,
+            allow_degraded=host_published_version is not None and allow_degraded,
+            wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
+        )
+        guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
+    except RefreshFailure as exc:
+        write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="failed",
+                        detail="WPS 刷域未通过，未发布 Word 文件。", refresh_error_reason=exc.reason)
+        raise
+    except ProviderFailure:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        raise ProviderFailure("SEMI_FINISHED_INPUT_OR_RELEASE_INVALID") from None
+    guard()
+    done_detail = ("断点续写已完成并交付两份可编辑 Word（已保留历史章节）。"
+                   if guardrail_status == "passed"
+                   else "断点续写已带警示保底出稿，请优先核对《待办与风险清单》顶部提示。")
+    write_milestone(store.root, ctx.run_id, stage=5, work_id=work_id, phase="completed", detail=done_detail)
+    stats = {
+        "backend": backend, "version": version, "guardrail_status": guardrail_status,
+        "bid_delivery": delivery, "published_via": published_via,
+        "write_scope": write_scope,
+        "republished_from_run_id": parent_run_id,
+        "ocr_calls": 0, "ocr_reserved_upper_usd": "0", "ocr_page_fee_estimate_cny": "0",
+        "claim_review_calls": 0,
+        "unread_supplement_count": len(manifest_obj.get("unread_supplements") or []),
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "priority_counts": priority_counts(docs["issues_docx"]),
         **{key: money[key] for key in ("provider_calls", "known_usage_calls", "unknown_usage_calls",
@@ -904,6 +1153,8 @@ def run_semi_finished(ctx, data) -> dict:
 
     guard()
     harness = harness_dir()
+    if continue_cfg := config.get("semi_finished_continue"):
+        return _run_continue(ctx, data, continue_cfg, backend, harness, store, budget, guard, deadline, started)
     if revise_cfg := config.get("semi_finished_revise"):
         return _run_revise(ctx, data, revise_cfg, backend, harness, store, budget, guard, deadline, started)
     if republish_cfg := config.get("semi_finished_republish"):
@@ -911,19 +1162,16 @@ def run_semi_finished(ctx, data) -> dict:
     from .semi_finished_progress import write_milestone
 
     credential = None
+    wps_available, wps_degraded_reason = True, None
     if backend == "deepseek":
         if budget.max_model_calls < 1 or budget.max_estimated_usd <= 0:
             raise ProviderFailure("SEMI_FINISHED_SDK_BUDGET_EXHAUSTED")
         _verify_sdk_configuration(ctx)
         credential = _credential()
         preview = _harness_module("preview")
-        try:
-            preview.preflight_wps()
-        except preview.PreviewError as exc:
-            write_milestone(store.root, ctx.run_id, stage=1, phase="failed",
-                            detail="WPS 刷域前置检查未通过，已停止制作。",
-                            refresh_error_reason=exc.refresh_error_reason)
-            raise RefreshFailure("SEMI_FINISHED_REFRESH_PREFLIGHT_FAILED", exc.refresh_error_reason) from exc
+        wps_available, wps_degraded_reason = _probe_wps_availability(
+            preview, store.root, ctx.run_id, context_label="制作"
+        )
         guard()
     # Make the identical namespace available in an editable checkout as well
     # as in an installed wheel, without having to import draft.py in the Worker.
@@ -996,14 +1244,15 @@ def run_semi_finished(ctx, data) -> dict:
         published_via = "strict"
         if backend == "deepseek":
             guard()
-            sdk_deadline = min(deadline, time.monotonic() + _SDK_MAX_SECONDS)
+            sdk_deadline = min(deadline, time.monotonic() + _sdk_time_limit_seconds(write_scope))
 
             def sdk_guard():
                 guard(sdk_deadline)
 
             try:
                 money = _sdk_runner(ctx, work, manifest, output, harness, env, budget, sdk_guard, sdk_deadline,
-                                    credential=credential, ocr_reserved=ocr_reserved)
+                                    credential=credential, ocr_reserved=ocr_reserved,
+                                    wps_available=wps_available, wps_degraded_reason=wps_degraded_reason)
             except _PublishLimitSettled as exc:
                 write_milestone(
                     store.root, ctx.run_id, stage=4, work_id=work_id, phase="publishing",
@@ -1068,6 +1317,7 @@ def run_semi_finished(ctx, data) -> dict:
                 output, manifest["sha256"], backend=backend,
                 host_published_version=host_published_version,
                 allow_degraded=host_published_version is not None,
+                wps_available=wps_available, wps_degraded_reason=wps_degraded_reason,
             )
         guardrail_status, guardrail_warnings = _release_guardrail_meta(output, version)
     except RefreshFailure as exc:

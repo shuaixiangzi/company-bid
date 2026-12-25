@@ -315,6 +315,12 @@ def result_view(db, engine, actor_id, row) -> dict:
                   "ocr_page_fee_estimate_cny", "total_cost_cny", "write_scope")
         projected = {**{k: summary[k] for k in fields if k in summary},
                      "model_calls": summary["provider_calls"], "files": files}
+        if isinstance(raw_delivery := summary.get("bid_delivery"), dict):
+            projected["bid_delivery"] = {
+                k: raw_delivery[k]
+                for k in ("status", "refresh_error_reason", "toc_refresh_pending", "toc_entry_count")
+                if k in raw_delivery
+            }
         projected.setdefault("write_scope", write_scope)
         ocr_cny = Decimal(str(summary.get("ocr_page_fee_estimate_cny") or "0"))
         if projected.get("estimated_cost_cny") is None:

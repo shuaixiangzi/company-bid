@@ -386,3 +386,51 @@ def test_fillable_slots_exclude_merge_interiors_and_read_neighbor_owner():
             "merges": [[0, 0, 2, 0], [0, 1, 0, 2], [1, 1, 2, 2]]}
     assert knowledge._fillable_slots(grid, 1, 2) == [
         {"cell": [1, 1], "range": [1, 1, 2, 2], "left_label": "负责岗位", "above_label": "人员姓名"}]
+
+
+def test_vision_tools_support_arbitrary_rotation_named_region_and_ocr_fallback(corpus, monkeypatch):
+    import base64
+
+    monkeypatch.setenv("DSH_BID_MCP_IMAGES", "1")
+    monkeypatch.delenv("DSH_BID_OCR_CREDENTIAL_FILE", raising=False)
+    # 1. Company evidence supports 90° and arbitrary tilt + named region
+    header, blocks = result("bid_company_evidence", evidence_id="E001", view="image", rotate_cw=90, region="top_right")
+    assert header["rotate_cw"] == 90.0 and header["region"] == "top_right"
+    assert len(blocks) == 1 and blocks[0]["type"] == "image"
+    with Image.open(io.BytesIO(base64.b64decode(blocks[0]["data"]))) as im:
+        assert im.width > 0 and im.height > 0
+
+    header_tilt, blocks_tilt = result("bid_tender_page", page=1, view="image", rotate_cw=-18.5, region="center")
+    assert header_tilt["rotate_cw"] == 341.5 and header_tilt["region"] == "center"
+    assert len(blocks_tilt) == 1 and blocks_tilt[0]["type"] == "image"
+
+    # 2. view="ocr" without OCR credential gracefully falls back to multimodal image when images are enabled
+    fb_header, fb_blocks = result("bid_company_evidence", evidence_id="E001", view="ocr")
+    assert "ocr_fallback_notice" in fb_header
+    assert len(fb_blocks) == 1 and fb_blocks[0]["type"] == "image"
+
+
+def test_bid_tender_map_returns_structure_and_unpack_blueprint(corpus):
+    root, manifest = corpus
+    unpack_file = root / "tender-unpack.json"
+    unpack_payload = {
+        "schema_version": "tender_unpack_blueprint.v1",
+        "source_unpack_id": "unpack-001",
+        "reference_only": True,
+        "key_facts": {"project_name": "测试阴保标", "ceiling_wan": 120.5},
+        "hard_gates": [{"title": "防水防腐保温一级"}],
+        "scoring_items": [{"dimension": "商务", "item": "类似业绩", "max_score": 20}],
+    }
+    raw = json.dumps(unpack_payload, ensure_ascii=False).encode("utf-8")
+    unpack_file.write_bytes(raw)
+    manifest["tender_unpack"] = {"path": str(unpack_file), "sha256": hashlib.sha256(raw).hexdigest()}
+    (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    knowledge._loaded.cache_clear()
+
+    tmap, _ = result("bid_tender_map")
+    assert tmap["main_tender"]["format"] == "pdf"
+    assert len(tmap["pdf_maps"]) == 1
+    assert tmap["pdf_maps"][0]["physical_pages"] >= 1
+    assert tmap["unpack_blueprint"]["source_unpack_id"] == "unpack-001"
+    assert tmap["unpack_blueprint"]["reference_only"] is True
+    assert tmap["unpack_blueprint"]["key_facts"]["ceiling_wan"] == 120.5
