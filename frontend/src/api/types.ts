@@ -30,6 +30,42 @@ export interface WritingHabitLayoutBlock {
   summary: string;
 }
 
+export type WritingHabitVisualKind =
+  | 'proof_card'
+  | 'image_grid'
+  | 'ordered_sections'
+  | 'paired_layout'
+  | 'index_links'
+  | 'custom_rule';
+
+export interface WritingHabitVisualConfig {
+  kind?: WritingHabitVisualKind;
+  // proof_card
+  columns?: Array<{ label: string; sample?: string; field_hint?: string }> | number;
+  repeat_header?: boolean;
+  role_order?: string[];
+  missing_placeholder?: string;
+  // image_grid
+  min_row_height_cm?: number;
+  cells?: Array<{ label?: string; placeholder?: string }>;
+  // ordered_sections
+  lead_section?: string;
+  one_heading_per_item?: boolean;
+  items?: Array<{ title: string; note?: string }>;
+  // paired_layout
+  variant?: 'resume_and_card' | 'performance_showcase';
+  summary_columns?: string[];
+  item_prefix?: string;
+  pair_detail_and_proof?: boolean;
+  prefill_known_facts?: boolean;
+  separate_buckets?: boolean;
+  // index_links
+  link_granularity?: 'subsection' | 'chapter';
+  keep_deviation_todo?: boolean;
+  // shared human note
+  extra_notes?: string;
+}
+
 export interface WritingHabitItem {
   habit_id: string;
   title: string;
@@ -43,6 +79,7 @@ export interface WritingHabitItem {
   guidance: string;
   block_types: string[];
   example_json: string;
+  visual_config: WritingHabitVisualConfig;
   updated_at?: string | null;
 }
 
@@ -61,9 +98,10 @@ export interface WritingHabitCreatePayload {
   sort_order?: number;
   trigger_hint: string;
   when_to_skip: string;
-  guidance: string;
-  block_types: string[];
+  guidance?: string;
+  block_types?: string[];
   example_json?: string;
+  visual_config?: WritingHabitVisualConfig;
 }
 
 export interface WritingHabitPatchPayload {
@@ -77,6 +115,16 @@ export interface WritingHabitPatchPayload {
   guidance?: string;
   block_types?: string[];
   example_json?: string;
+  visual_config?: WritingHabitVisualConfig;
+}
+
+export interface WritingHabitSamplePayload {
+  title: string;
+  chapter_scope?: string;
+  trigger_hint?: string;
+  when_to_skip?: string;
+  guidance?: string;
+  visual_config?: WritingHabitVisualConfig;
 }
 
 export interface MaterialSelection {

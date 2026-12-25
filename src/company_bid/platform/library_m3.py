@@ -772,6 +772,26 @@ class Library:
             "items": items,
         }
 
+    def render_writing_habit_sample(self, actor_id, sample_body=None, *, habit_id: str | None = None) -> tuple[bytes, str]:
+        from .writing_habits import WritingHabitSampleRequest, get_writing_habit, render_habit_sample_docx
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            if habit_id is not None:
+                item = get_writing_habit(connection, habit_id)
+                req = WritingHabitSampleRequest(
+                    title=item["title"],
+                    chapter_scope=item["chapter_scope"],
+                    trigger_hint=item["trigger_hint"],
+                    when_to_skip=item["when_to_skip"],
+                    guidance=item["guidance"],
+                    visual_config=item.get("visual_config") or {},
+                )
+            else:
+                req = sample_body
+        return render_habit_sample_docx(req)
+
     @staticmethod
     def _material(connection, material_id, version=None):
         row = connection.execute(_MATERIALS + """ WHERE v.material_id = %s AND (%s::integer IS NULL OR v.version = %s)

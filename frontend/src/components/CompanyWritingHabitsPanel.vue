@@ -4,30 +4,42 @@ import { Switch } from 'ant-design-vue';
 import { api, ApiError } from '@/api/client';
 import type {
   WritingHabitItem,
-  WritingHabitLayoutBlock,
+  WritingHabitVisualConfig,
+  WritingHabitVisualKind,
 } from '@/api/types';
 import { useAuth } from '@/stores/auth';
 import { useToast } from '@/stores/toast';
 import Icon from '@/components/Icon.vue';
+import WritingHabitPaperPreview from '@/components/WritingHabitPaperPreview.vue';
 
 const { isSuperadmin } = useAuth();
 const toast = useToast();
 
 const loading = ref(true);
 const loadError = ref('');
-const precedenceRule = ref('');
-const layoutBlocks = ref<WritingHabitLayoutBlock[]>([]);
 const items = ref<WritingHabitItem[]>([]);
 const scopeFilter = ref<string>('全部');
-const expandedIds = reactive<Record<string, boolean>>({});
 const togglingId = ref<string | null>(null);
+const downloadingId = ref<string | null>(null);
 const resetting = ref(false);
 
-// Modal state for create / edit
-const modalOpen = ref(false);
+// Split-pane Visual Studio Modal ("左改右看")
+const studioOpen = ref(false);
 const editingHabitId = ref<string | null>(null);
 const saving = ref(false);
+const studioDownloading = ref(false);
 const formError = ref('');
+
+const SCOPE_OPTIONS = ['人员管理', '身份与授权', '企业业绩', '证照资质', '信誉情况', '财务审计', '评审索引', '报价清单', '技术方案', '通用'];
+const STYLE_TEMPLATE_OPTIONS: Array<{ value: WritingHabitVisualKind; label: string; desc: string }> = [
+  { value: 'proof_card', label: '跨页重复表头卡片框', desc: '如人员证照卡：顶部表头跨页自动重复，下方贴多页原件' },
+  { value: 'image_grid', label: '多列并排粘贴框', desc: '如法人/代理人身份证正反面双列并排粘贴' },
+  { value: 'ordered_sections', label: '分项子标题排序清单', desc: '如证照固定顺序、信誉分网站截图小节、财务分节' },
+  { value: 'paired_layout', label: '汇总表 + 逐项成套排布', desc: '如业绩总表配逐项情况表与原件，或简历表紧邻证照卡' },
+  { value: 'index_links', label: '评审索引精准跳转', desc: '评审表页码栏动态超链到细分小节，不写死静态页码' },
+  { value: 'custom_rule', label: '自定义文字规范', desc: '用大白话描述任意专属写作或排版要求' },
+];
+
 const form = reactive({
   title: '',
   chapter_scope: '通用',
@@ -36,19 +48,113 @@ const form = reactive({
   enabled: true,
   trigger_hint: '',
   when_to_skip: '',
-  guidance: '',
-  block_types: [] as string[],
-  example_json: '',
+  // Structured visual_config fields
+  kind: 'custom_rule' as WritingHabitVisualKind,
+  // proof_card
+  cardColumns: [
+    { label: '姓名', sample: '王力志', field_hint: '拟派人员姓名' },
+    { label: '职务', sample: '项目经理', field_hint: '本次投标拟任职务' },
+  ] as Array<{ label: string; sample: string; field_hint: string }>,
+  repeatHeader: true,
+  roleOrder: ['项目经理（项目负责人）', '技术负责人', '安全负责人', '现场技术员', '资料员'] as string[],
+  missingPlaceholder: '',
+  // image_grid
+  gridCols: 2,
+  gridHeightCm: 5.2,
+  gridCells: [
+    { label: '法定代表人身份证正面', placeholder: '【待办-P0：粘贴法定代表人身份证正面复印件并盖公章】' },
+    { label: '法定代表人身份证反面', placeholder: '【待办-P0：粘贴法定代表人身份证反面复印件并盖公章】' },
+  ] as Array<{ label: string; placeholder: string }>,
+  // ordered_sections
+  leadSection: '',
+  oneHeadingPerItem: true,
+  sectionItems: [] as Array<{ title: string; note: string }>,
+  // paired_layout
+  pairedVariant: 'performance_showcase' as 'resume_and_card' | 'performance_showcase',
+  summaryColumnsText: '序号、项目名称、委托人/发包人、合同金额、签订/服务时间、备注',
+  itemPrefix: '业绩',
+  pairDetailAndProof: true,
+  prefillKnownFacts: true,
+  separateBuckets: true,
+  // index_links
+  linkGranularity: 'subsection' as 'subsection' | 'chapter',
+  keepDeviationTodo: true,
+  // shared human note
+  extraNotes: '',
 });
 
-const SCOPE_OPTIONS = ['人员管理', '身份与授权', '企业业绩', '证照资质', '信誉情况', '财务审计', '评审索引', '报价清单', '技术方案', '通用'];
-const BLOCK_OPTIONS = [
-  { value: 'evidence_card', label: 'evidence_card（跨页重复表头卡片）' },
-  { value: 'image_grid', label: 'image_grid（多列并排贴图/粘贴框）' },
-  { value: 'source_table', label: 'source_table（复用招标原表）' },
-  { value: 'table', label: 'table（标准可编辑表格）' },
-  { value: 'group', label: 'group（整组原件图）' },
-];
+const liveVisualConfig = computed<WritingHabitVisualConfig>(() => {
+  if (form.kind === 'proof_card') {
+    return {
+      kind: 'proof_card',
+      columns: form.cardColumns.map((c) => ({
+        label: c.label.trim(),
+        sample: c.sample.trim(),
+        field_hint: c.field_hint.trim(),
+      })).filter((c) => c.label),
+      repeat_header: form.repeatHeader,
+      role_order: form.roleOrder.map((r) => r.trim()).filter(Boolean),
+      missing_placeholder: form.missingPlaceholder.trim(),
+      extra_notes: form.extraNotes.trim(),
+    };
+  }
+  if (form.kind === 'image_grid') {
+    return {
+      kind: 'image_grid',
+      columns: Math.max(1, Math.min(3, Number(form.gridCols) || 2)),
+      min_row_height_cm: Math.max(1, Math.min(6, Number(form.gridHeightCm) || 5.2)),
+      cells: form.gridCells.map((c) => ({
+        label: c.label.trim(),
+        placeholder: c.placeholder.trim(),
+      })).filter((c) => c.label || c.placeholder),
+      extra_notes: form.extraNotes.trim(),
+    };
+  }
+  if (form.kind === 'ordered_sections') {
+    return {
+      kind: 'ordered_sections',
+      lead_section: form.leadSection.trim(),
+      one_heading_per_item: form.oneHeadingPerItem,
+      items: form.sectionItems.map((it) => ({
+        title: it.title.trim(),
+        note: it.note.trim(),
+      })).filter((it) => it.title),
+      extra_notes: form.extraNotes.trim(),
+    };
+  }
+  if (form.kind === 'paired_layout') {
+    if (form.pairedVariant === 'resume_and_card') {
+      return {
+        kind: 'paired_layout',
+        variant: 'resume_and_card',
+        pair_detail_and_proof: form.pairDetailAndProof,
+        prefill_known_facts: form.prefillKnownFacts,
+        extra_notes: form.extraNotes.trim(),
+      };
+    }
+    return {
+      kind: 'paired_layout',
+      variant: 'performance_showcase',
+      summary_columns: form.summaryColumnsText.split(/[、,，|/\s]+/).map((s) => s.trim()).filter(Boolean),
+      item_prefix: form.itemPrefix.trim() || '业绩',
+      pair_detail_and_proof: form.pairDetailAndProof,
+      separate_buckets: form.separateBuckets,
+      extra_notes: form.extraNotes.trim(),
+    };
+  }
+  if (form.kind === 'index_links') {
+    return {
+      kind: 'index_links',
+      link_granularity: form.linkGranularity,
+      keep_deviation_todo: form.keepDeviationTodo,
+      extra_notes: form.extraNotes.trim(),
+    };
+  }
+  return {
+    kind: 'custom_rule',
+    extra_notes: form.extraNotes.trim(),
+  };
+});
 
 const availableScopes = computed(() => {
   const set = new Set<string>(['全部']);
@@ -65,13 +171,180 @@ const filteredItems = computed(() =>
     : items.value.filter((it) => it.chapter_scope === scopeFilter.value),
 );
 
+function styleKindLabel(vc?: WritingHabitVisualConfig): string {
+  const k = vc?.kind || 'custom_rule';
+  return STYLE_TEMPLATE_OPTIONS.find((o) => o.value === k)?.label || '自定义规范';
+}
+
+function hydrateFormFromItem(item: WritingHabitItem) {
+  editingHabitId.value = item.habit_id;
+  formError.value = '';
+  form.title = item.title;
+  form.chapter_scope = item.chapter_scope || '通用';
+  form.bid_types_text = (item.bid_types || ['通用']).join('、');
+  form.sort_order = item.sort_order;
+  form.enabled = item.enabled;
+  form.trigger_hint = item.trigger_hint;
+  form.when_to_skip = item.when_to_skip;
+
+  const vc = item.visual_config || {};
+  form.kind = (vc.kind as WritingHabitVisualKind) || 'custom_rule';
+  form.extraNotes = vc.extra_notes || (form.kind === 'custom_rule' ? item.guidance : '') || '';
+
+  // proof_card
+  form.cardColumns = Array.isArray(vc.columns) && vc.columns.length
+    ? vc.columns.map((c) => ({
+      label: String(c.label || ''),
+      sample: String(c.sample || ''),
+      field_hint: String(c.field_hint || ''),
+    }))
+    : [
+      { label: '姓名', sample: '王力志', field_hint: '拟派人员姓名' },
+      { label: '职务', sample: '项目经理', field_hint: '本次投标拟任职务' },
+    ];
+  form.repeatHeader = vc.repeat_header !== false;
+  form.roleOrder = Array.isArray(vc.role_order) && vc.role_order.length
+    ? [...vc.role_order]
+    : ['项目经理（项目负责人）', '技术负责人', '安全负责人', '现场技术员', '资料员'];
+  form.missingPlaceholder = vc.missing_placeholder || '';
+
+  // image_grid
+  form.gridCols = typeof vc.columns === 'number' ? vc.columns : 2;
+  form.gridHeightCm = Number(vc.min_row_height_cm) || 5.2;
+  form.gridCells = Array.isArray(vc.cells) && vc.cells.length
+    ? vc.cells.map((c) => ({ label: String(c.label || ''), placeholder: String(c.placeholder || '') }))
+    : [
+      { label: '法定代表人身份证正面', placeholder: '【待办-P0：粘贴法定代表人身份证正面复印件并盖公章】' },
+      { label: '法定代表人身份证反面', placeholder: '【待办-P0：粘贴法定代表人身份证反面复印件并盖公章】' },
+    ];
+
+  // ordered_sections
+  form.leadSection = vc.lead_section || '';
+  form.oneHeadingPerItem = vc.one_heading_per_item !== false;
+  form.sectionItems = Array.isArray(vc.items) && vc.items.length
+    ? vc.items.map((it) => ({ title: String(it.title || ''), note: String(it.note || '') }))
+    : [{ title: '示例小节一', note: '附对应扫描原件' }];
+
+  // paired_layout
+  form.pairedVariant = vc.variant === 'resume_and_card' ? 'resume_and_card' : 'performance_showcase';
+  form.summaryColumnsText = Array.isArray(vc.summary_columns) && vc.summary_columns.length
+    ? vc.summary_columns.join('、')
+    : '序号、项目名称、委托人/发包人、合同金额、签订/服务时间、备注';
+  form.itemPrefix = vc.item_prefix || '业绩';
+  form.pairDetailAndProof = vc.pair_detail_and_proof !== false;
+  form.prefillKnownFacts = vc.prefill_known_facts !== false;
+  form.separateBuckets = vc.separate_buckets !== false;
+
+  // index_links
+  form.linkGranularity = vc.link_granularity === 'chapter' ? 'chapter' : 'subsection';
+  form.keepDeviationTodo = vc.keep_deviation_todo !== false;
+}
+
+function openStudioForItem(item: WritingHabitItem) {
+  hydrateFormFromItem(item);
+  studioOpen.value = true;
+}
+
+function openCreateStudio() {
+  editingHabitId.value = null;
+  formError.value = '';
+  form.title = '';
+  form.chapter_scope = '通用';
+  form.bid_types_text = '通用';
+  form.sort_order = (items.value.length + 1) * 10;
+  form.enabled = true;
+  form.trigger_hint = '';
+  form.when_to_skip = '若招标文件格式章已提供专用原表或明确规定了排版方式，必须优先服从招标文件并跳过本习惯。';
+  form.kind = 'custom_rule';
+  form.extraNotes = '';
+  form.sectionItems = [
+    { title: '第一项内容', note: '说明或原件位' },
+    { title: '第二项内容', note: '说明或原件位' },
+  ];
+  studioOpen.value = true;
+}
+
+function moveArrayItem<T>(arr: T[], idx: number, dir: -1 | 1) {
+  const next = idx + dir;
+  if (next < 0 || next >= arr.length) return;
+  const tmp = arr[idx];
+  arr[idx] = arr[next];
+  arr[next] = tmp;
+}
+
+function applyIdGridPreset(mode: 'legal_only' | 'legal_and_agent') {
+  form.gridCols = 2;
+  if (mode === 'legal_only') {
+    form.gridCells = [
+      { label: '法定代表人身份证正面', placeholder: '【待办-P0：粘贴法定代表人身份证正面复印件并盖公章】' },
+      { label: '法定代表人身份证反面', placeholder: '【待办-P0：粘贴法定代表人身份证反面复印件并盖公章】' },
+    ];
+  } else {
+    form.gridCells = [
+      { label: '法定代表人身份证正面', placeholder: '【待办-P0：粘贴法定代表人身份证正面复印件并盖公章】' },
+      { label: '法定代表人身份证反面', placeholder: '【待办-P0：粘贴法定代表人身份证反面复印件并盖公章】' },
+      { label: '委托代理人身份证正面', placeholder: '【待办-P1：如委托代理则粘贴代理人身份证正面复印件】' },
+      { label: '委托代理人身份证反面', placeholder: '【待办-P1：如委托代理则粘贴代理人身份证反面复印件】' },
+    ];
+  }
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function downloadSampleForCard(item: WritingHabitItem) {
+  downloadingId.value = item.habit_id;
+  try {
+    const { blob, filename } = await api.downloadWritingHabitSampleDocx({
+      title: item.title,
+      chapter_scope: item.chapter_scope,
+      trigger_hint: item.trigger_hint,
+      when_to_skip: item.when_to_skip,
+      guidance: item.guidance,
+      visual_config: item.visual_config || {},
+    });
+    triggerBlobDownload(blob, filename);
+    toast.success('已生成真实 Word 样例', `可在 WPS / Word 中查看「${filename}」`);
+  } catch (err) {
+    toast.error('生成样例失败', err instanceof ApiError ? err.message : '请稍后重试。');
+  } finally {
+    downloadingId.value = null;
+  }
+}
+
+async function downloadSampleFromStudio() {
+  studioDownloading.value = true;
+  try {
+    const { blob, filename } = await api.downloadWritingHabitSampleDocx({
+      title: form.title.trim() || '写标习惯预览样例',
+      chapter_scope: form.chapter_scope,
+      trigger_hint: form.trigger_hint.trim(),
+      when_to_skip: form.when_to_skip.trim(),
+      guidance: form.extraNotes.trim(),
+      visual_config: liveVisualConfig.value,
+    });
+    triggerBlobDownload(blob, filename);
+    toast.success('已生成当前配置的真实 Word 样例', `可在 WPS / Word 中直接核对排版效果`);
+  } catch (err) {
+    toast.error('生成样例失败', err instanceof ApiError ? err.message : '请稍后重试。');
+  } finally {
+    studioDownloading.value = false;
+  }
+}
+
 async function loadHabits() {
   loading.value = true;
   loadError.value = '';
   try {
     const res = await api.listWritingHabits(false);
-    precedenceRule.value = res.precedence_rule;
-    layoutBlocks.value = res.layout_blocks;
     items.value = res.items;
   } catch (err) {
     loadError.value = err instanceof ApiError ? err.message : '加载公司写标习惯失败。';
@@ -94,70 +367,20 @@ async function handleToggle(item: WritingHabitItem, checked: boolean) {
   }
 }
 
-function openCreateModal() {
-  editingHabitId.value = null;
+async function handleSaveStudio() {
   formError.value = '';
-  form.title = '';
-  form.chapter_scope = '通用';
-  form.bid_types_text = '通用';
-  form.sort_order = (items.value.length + 1) * 10;
-  form.enabled = true;
-  form.trigger_hint = '';
-  form.when_to_skip = '若招标文件格式章已提供专用原表或明确规定了排版方式，必须优先服从招标文件并跳过本习惯。';
-  form.guidance = '';
-  form.block_types = [];
-  form.example_json = '';
-  modalOpen.value = true;
-}
-
-function openEditModal(item: WritingHabitItem) {
-  editingHabitId.value = item.habit_id;
-  formError.value = '';
-  form.title = item.title;
-  form.chapter_scope = item.chapter_scope || '通用';
-  form.bid_types_text = (item.bid_types || ['通用']).join('、');
-  form.sort_order = item.sort_order;
-  form.enabled = item.enabled;
-  form.trigger_hint = item.trigger_hint;
-  form.when_to_skip = item.when_to_skip;
-  form.guidance = item.guidance;
-  form.block_types = [...(item.block_types || [])];
-  form.example_json = item.example_json || '';
-  modalOpen.value = true;
-}
-
-function toggleBlockType(val: string) {
-  const set = new Set(form.block_types);
-  if (set.has(val)) set.delete(val);
-  else set.add(val);
-  form.block_types = [...set];
-}
-
-async function handleSave() {
-  formError.value = '';
-  const bidTypes = form.bid_types_text
-    .split(/[、,，/\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const bidTypes = form.bid_types_text.split(/[、,，/\s]+/).map((s) => s.trim()).filter(Boolean);
   if (form.title.trim().length < 2) {
-    formError.value = '习惯名称至少 2 个字。';
+    formError.value = '请填写习惯名称（至少 2 个字）。';
     return;
   }
   if (form.trigger_hint.trim().length < 4) {
-    formError.value = '请填写简短的触发/适用场景（至少 4 个字，供 AI 首步能力表快速判断）。';
+    formError.value = '请简短说明什么场景下启用本习惯（至少 4 个字）。';
     return;
   }
-  if (form.guidance.trim().length < 6) {
-    formError.value = '请填写具体执行做法（至少 6 个字）。';
+  if (form.kind === 'custom_rule' && form.extraNotes.trim().length < 6) {
+    formError.value = '请用大白话写清期望的排版或编写要求（至少 6 个字）。';
     return;
-  }
-  if (form.example_json.trim()) {
-    try {
-      JSON.parse(form.example_json.trim());
-    } catch {
-      formError.value = '积木示例 JSON 格式不合法，请检查括号与双引号或留空。';
-      return;
-    }
   }
   saving.value = true;
   try {
@@ -169,21 +392,20 @@ async function handleSave() {
       enabled: form.enabled,
       trigger_hint: form.trigger_hint.trim(),
       when_to_skip: form.when_to_skip.trim(),
-      guidance: form.guidance.trim(),
-      block_types: form.block_types,
-      example_json: form.example_json.trim(),
+      visual_config: liveVisualConfig.value,
+      ...(form.kind === 'custom_rule' ? { guidance: form.extraNotes.trim() } : {}),
     };
     if (editingHabitId.value) {
       await api.updateWritingHabit(editingHabitId.value, payload);
-      toast.success('写标习惯已更新', '下次发起 AI 写标时自动生效。');
+      toast.success('写标习惯已保存', '已同步更新 AI 执行规范，下次写标立即生效。');
     } else {
       await api.createWritingHabit(payload);
-      toast.success('已新增写标习惯', '下次发起 AI 写标时将自动出现在 AI 能力表中。');
+      toast.success('已新增写标习惯', '下次写标时 AI 将自动识别并在合适章节采用。');
     }
-    modalOpen.value = false;
+    studioOpen.value = false;
     await loadHabits();
   } catch (err) {
-    formError.value = err instanceof ApiError ? err.message : '保存写标习惯失败。';
+    formError.value = err instanceof ApiError ? err.message : '保存失败，请检查填写内容。';
   } finally {
     saving.value = false;
   }
@@ -201,14 +423,14 @@ async function handleDelete(item: WritingHabitItem) {
 }
 
 async function handleResetDefaults() {
-  if (!window.confirm('将恢复 8 条内置公司写标习惯为初始推荐版本（不会删除您手动新增的自定义习惯），确认继续？')) {
+  if (!window.confirm('将恢复 8 条内置公司写标习惯为初始推荐样式（不会删除您手动新增的自定义习惯），确认继续？')) {
     return;
   }
   resetting.value = true;
   try {
     const res = await api.resetWritingHabits();
     items.value = res.items;
-    toast.success('已恢复内置写标习惯默认设置');
+    toast.success('已恢复内置写标习惯默认样式');
   } catch (err) {
     toast.error('恢复失败', err instanceof ApiError ? err.message : '请稍后重试。');
   } finally {
@@ -223,18 +445,18 @@ onMounted(loadHabits);
   <div class="card" data-testid="company-writing-habits-panel">
     <div class="card-header">
       <div>
-        <h2 class="card-title">公司写标习惯手册（Playbook）</h2>
+        <h2 class="card-title">公司写标习惯与版式样例</h2>
         <div class="subtle" style="font-size: 12.5px; margin-top: 2px">
-          AI 写标启动时自动看到已启用习惯的简短能力表，并结合招标格式按需自主拉取；修改后下次写标立即生效。
+          可视化查看并调整团队常用的标书排版习惯，支持直接下载真实 Word 样例核对；修改后下次 AI 写标自动生效。
         </div>
       </div>
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-        <span class="badge badge-brand">已启用 {{ enabledCount }}/{{ items.length }} 条</span>
+        <span class="badge badge-brand">已启用 {{ enabledCount }}/{{ items.length }} 项</span>
         <template v-if="isSuperadmin">
           <button type="button" class="btn btn-secondary btn-sm" :disabled="resetting" @click="handleResetDefaults">
-            恢复内置默认
+            恢复默认样式
           </button>
-          <button type="button" class="btn btn-primary btn-sm" @click="openCreateModal">
+          <button type="button" class="btn btn-primary btn-sm" @click="openCreateStudio">
             + 新增写标习惯
           </button>
         </template>
@@ -242,23 +464,13 @@ onMounted(loadHabits);
     </div>
 
     <div class="card-body stack-md">
-      <!-- First-priority governance callout -->
       <div class="habit-precedence-box">
         <Icon name="shield" :size="16" />
         <div>
-          <div style="font-weight: 600; font-size: 13px">优先级铁律：本次招标文件指定格式 ＞ 公司写标习惯卡 ＞ 系统默认版式</div>
-          <div style="font-size: 12.5px; margin-top: 3px; opacity: 0.92">
-            {{ precedenceRule || '凡招标文件已提供原生表格、粘贴框或明确摆放要求时，AI 无条件以招标文件为第一导向，自动跳过冲突的公司习惯。' }}
+          <div style="font-weight: 600; font-size: 13px">第一导向：本次招标文件指定格式 ＞ 公司写标习惯 ＞ 系统默认版式</div>
+          <div style="font-size: 12px; margin-top: 2px; opacity: 0.92">
+            以下样式仅在招标文件未限定具体格式或注明“格式自拟”时由 AI 自动采用；若招标文件已自带原表、粘贴框或摆放要求，系统始终以招标文件为准。
           </div>
-        </div>
-      </div>
-
-      <!-- Available generic layout blocks -->
-      <div v-if="layoutBlocks.length" class="habit-blocks-strip">
-        <span class="subtle" style="font-size: 12px; font-weight: 600">AI 可调用的通用排版积木：</span>
-        <div v-for="blk in layoutBlocks" :key="blk.type" class="habit-block-chip" :title="blk.summary">
-          <code class="mono">{{ blk.type }}</code>
-          <span>{{ blk.title }}</span>
         </div>
       </div>
 
@@ -267,7 +479,7 @@ onMounted(loadHabits);
         <span>{{ loadError }}</span>
       </div>
 
-      <div v-else-if="loading" class="subtle" style="padding: 20px 0">正在加载写标习惯手册…</div>
+      <div v-else-if="loading" class="subtle" style="padding: 20px 0">正在加载写标习惯与版式预览…</div>
 
       <template v-else>
         <div class="chip-row">
@@ -283,166 +495,418 @@ onMounted(loadHabits);
           </button>
         </div>
 
-        <div class="habit-list">
+        <div class="habit-gallery">
           <div
             v-for="item in filteredItems"
             :key="item.habit_id"
-            class="habit-card"
+            class="habit-demo-card"
             :class="{ disabled: !item.enabled }"
           >
-            <div class="habit-card-head">
-              <div class="habit-card-title-row">
-                <strong style="font-size: 14px">{{ item.title }}</strong>
-                <span class="badge badge-info">{{ item.chapter_scope }}</span>
-                <span v-for="bt in item.bid_types" :key="bt" class="badge badge-muted">{{ bt }}</span>
-                <span v-if="item.is_builtin" class="badge badge-muted" style="font-size: 11px">内置</span>
-                <span v-else class="badge badge-brand" style="font-size: 11px">自定义</span>
-                <code v-for="blk in item.block_types" :key="blk" class="habit-code-tag mono">{{ blk }}</code>
+            <div class="habit-demo-head">
+              <div class="habit-demo-title-wrap">
+                <strong class="habit-demo-title">{{ item.title }}</strong>
+                <div class="habit-demo-tags">
+                  <span class="badge badge-info">{{ item.chapter_scope }}</span>
+                  <span class="badge badge-muted">{{ styleKindLabel(item.visual_config) }}</span>
+                  <span v-if="!item.is_builtin" class="badge badge-brand">自定义</span>
+                </div>
               </div>
-
-              <div class="habit-card-actions">
-                <Switch
-                  v-if="isSuperadmin"
-                  :checked="item.enabled"
-                  :loading="togglingId === item.habit_id"
-                  size="small"
-                  @change="(v) => handleToggle(item, Boolean(v))"
-                />
-                <span v-else class="badge" :class="item.enabled ? 'badge-success' : 'badge-muted'">
-                  {{ item.enabled ? '已启用' : '已停用' }}
-                </span>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  @click="expandedIds[item.habit_id] = !expandedIds[item.habit_id]"
-                >
-                  {{ expandedIds[item.habit_id] ? '收起细则 ▴' : '展开细则 ▾' }}
-                </button>
-                <template v-if="isSuperadmin">
-                  <button type="button" class="btn btn-ghost btn-sm" @click="openEditModal(item)">编辑</button>
-                  <button
-                    v-if="!item.is_builtin"
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    style="color: var(--danger)"
-                    @click="handleDelete(item)"
-                  >
-                    删除
-                  </button>
-                </template>
-              </div>
+              <Switch
+                v-if="isSuperadmin"
+                :checked="item.enabled"
+                :loading="togglingId === item.habit_id"
+                size="small"
+                @change="(v) => handleToggle(item, Boolean(v))"
+              />
+              <span v-else class="badge" :class="item.enabled ? 'badge-success' : 'badge-muted'">
+                {{ item.enabled ? '已启用' : '已停用' }}
+              </span>
             </div>
 
-            <div class="habit-trigger-line">
-              <span class="habit-label">能力简述：</span>{{ item.trigger_hint }}
+            <div class="habit-demo-summary">{{ item.trigger_hint }}</div>
+
+            <!-- Live Word A4 Mini Demo right on every card -->
+            <div class="habit-demo-preview-click" @click="openStudioForItem(item)">
+              <WritingHabitPaperPreview
+                :title="item.title"
+                :trigger-hint="item.trigger_hint"
+                :guidance="item.guidance"
+                :visual-config="item.visual_config || {}"
+                compact
+              />
             </div>
 
-            <div v-if="item.when_to_skip" class="habit-skip-line">
-              <span class="habit-skip-tag">招标优先 · 退让条件</span>
-              <span>{{ item.when_to_skip }}</span>
+            <div v-if="item.when_to_skip" class="habit-skip-compact" :title="item.when_to_skip">
+              <span class="habit-skip-tag">招标优先</span>
+              <span class="habit-skip-text">{{ item.when_to_skip }}</span>
             </div>
 
-            <div v-if="expandedIds[item.habit_id]" class="habit-detail-drawer">
-              <div class="habit-guidance">{{ item.guidance }}</div>
-              <pre v-if="item.example_json" class="habit-example mono">{{ item.example_json }}</pre>
+            <div class="habit-demo-footer">
+              <button type="button" class="btn btn-secondary btn-sm" @click="openStudioForItem(item)">
+                {{ isSuperadmin ? '可视化调整样式' : '查看大图预览' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :disabled="downloadingId === item.habit_id"
+                @click="downloadSampleForCard(item)"
+              >
+                <Icon name="download" :size="13" />
+                <span>{{ downloadingId === item.habit_id ? '生成中…' : '下载 Word 样例' }}</span>
+              </button>
+              <button
+                v-if="isSuperadmin && !item.is_builtin"
+                type="button"
+                class="btn btn-ghost btn-sm"
+                style="color: var(--danger); margin-left: auto"
+                @click="handleDelete(item)"
+              >
+                删除
+              </button>
             </div>
           </div>
         </div>
       </template>
     </div>
 
-    <!-- Create / Edit Modal -->
-    <div v-if="modalOpen" class="modal-backdrop" @click.self="modalOpen = false">
-      <div class="modal-panel wide" role="dialog" aria-modal="true" :aria-label="editingHabitId ? '编辑写标习惯' : '新增写标习惯'">
+    <!-- Split-Pane Visual Studio Modal ("左改右看") -->
+    <div v-if="studioOpen" class="modal-backdrop" @click.self="studioOpen = false">
+      <div class="studio-modal" role="dialog" aria-modal="true" :aria-label="editingHabitId ? '可视化调整写标样式' : '新增写标习惯'">
         <div class="modal-header">
-          <h3 class="card-title">{{ editingHabitId ? '编辑写标习惯' : '新增写标习惯' }}</h3>
-          <button type="button" class="btn btn-ghost btn-sm" @click="modalOpen = false">
+          <div>
+            <h3 class="card-title">
+              {{ editingHabitId ? (isSuperadmin ? '可视化调整写标样式' : '查看写标版式样例') : '新增公司写标习惯' }}
+            </h3>
+            <div class="subtle" style="font-size: 12px; margin-top: 2px">
+              左侧直接调整样式与顺序，右侧实时预览 Word 效果；系统自动同步给 AI 执行，无需编写代码。
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" @click="studioOpen = false">
             <Icon name="x" :size="16" />
           </button>
         </div>
-        <div class="modal-body stack-md">
-          <div v-if="formError" class="banner banner-danger" role="alert">{{ formError }}</div>
 
-          <div class="grid-2">
-            <div class="field">
-              <label class="field-label">习惯名称 *</label>
-              <input v-model="form.title" class="input" type="text" placeholder="如：人员证照跨页表头卡" />
+        <div class="studio-body">
+          <!-- Left: Zero-code human visual editor -->
+          <div class="studio-left">
+            <div v-if="formError" class="banner banner-danger" role="alert">{{ formError }}</div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label class="field-label">习惯名称 *</label>
+                <input v-model="form.title" class="input" type="text" :disabled="!isSuperadmin" placeholder="如：人员证照跨页表头卡" />
+              </div>
+              <div class="field">
+                <label class="field-label">适用章节</label>
+                <select v-model="form.chapter_scope" class="input" :disabled="!isSuperadmin">
+                  <option v-for="sc in SCOPE_OPTIONS" :key="sc" :value="sc">{{ sc }}</option>
+                </select>
+              </div>
             </div>
-            <div class="field">
-              <label class="field-label">适用章节 *</label>
-              <select v-model="form.chapter_scope" class="input">
-                <option v-for="sc in SCOPE_OPTIONS" :key="sc" :value="sc">{{ sc }}</option>
-              </select>
+
+            <div class="grid-2">
+              <div class="field">
+                <label class="field-label">版式类型</label>
+                <select v-model="form.kind" class="input" :disabled="!isSuperadmin">
+                  <option v-for="opt in STYLE_TEMPLATE_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field-label">适用标类（顿号分隔）</label>
+                <input v-model="form.bid_types_text" class="input" type="text" :disabled="!isSuperadmin" placeholder="通用 / 施工工程、技术服务" />
+              </div>
             </div>
-          </div>
 
-          <div class="grid-2">
             <div class="field">
-              <label class="field-label">适用标类（顿号或逗号分隔）</label>
-              <input v-model="form.bid_types_text" class="input" type="text" placeholder="通用 / 施工工程、技术服务" />
+              <label class="field-label">什么时候使用（一句话概括）*</label>
+              <input v-model="form.trigger_hint" class="input" type="text" :disabled="!isSuperadmin" placeholder="例如：附拟派人员证书和社保时，每人用跨页表头卡归集原件" />
             </div>
-            <div class="field">
-              <label class="field-label">展示排序（越小越靠前）</label>
-              <input v-model.number="form.sort_order" class="input" type="number" min="0" max="9999" />
-            </div>
-          </div>
 
-          <div class="field">
-            <label class="field-label">能力简述（1 句话，展示在 AI 首步能力表供自主判断）*</label>
-            <input v-model="form.trigger_hint" class="input" type="text" placeholder="简明说明什么场景下选用本习惯" />
-          </div>
+            <!-- Dynamic Visual Controls by kind -->
+            <div class="studio-section-box">
+              <!-- A. Proof Card Controls -->
+              <template v-if="form.kind === 'proof_card'">
+                <div class="studio-box-head">
+                  <strong>卡片表头列设置</strong>
+                  <button
+                    v-if="isSuperadmin && form.cardColumns.length < 6"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="form.cardColumns.push({ label: '职称', sample: '工程师', field_hint: '职称或等级' })"
+                  >
+                    + 加一列
+                  </button>
+                </div>
+                <div class="stack-xs">
+                  <div v-for="(col, idx) in form.cardColumns" :key="idx" class="inline-edit-row">
+                    <input v-model="col.label" class="input input-sm" :disabled="!isSuperadmin" placeholder="表头列名（如 姓名）" />
+                    <input v-model="col.sample" class="input input-sm" :disabled="!isSuperadmin" placeholder="预览示例值（如 王力志）" />
+                    <input v-model="col.field_hint" class="input input-sm" :disabled="!isSuperadmin" placeholder="AI填写说明" />
+                    <button
+                      v-if="isSuperadmin && form.cardColumns.length > 1"
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      title="删除列"
+                      @click="form.cardColumns.splice(idx, 1)"
+                    >
+                      <Icon name="trash" :size="13" />
+                    </button>
+                  </div>
+                </div>
 
-          <div class="field">
-            <label class="field-label">退让条件（与招标文件要求冲突时的处理原则）</label>
-            <textarea
-              v-model="form.when_to_skip"
-              class="input"
-              rows="2"
-              placeholder="明确写明什么情况下必须服从招标文件并跳过本习惯"
-            />
-          </div>
+                <label class="studio-check-row" style="margin-top: 8px">
+                  <input v-model="form.repeatHeader" type="checkbox" :disabled="!isSuperadmin" />
+                  <span><strong>跨页自动重复表头</strong>（扫描件超过 1 页时，后续每页顶部自动带上「{{ form.cardColumns.map(c => c.label).filter(Boolean).join(' | ') }}」表头）</span>
+                </label>
 
-          <div class="field">
-            <label class="field-label">详细执行做法（AI 主动拉取本习惯后遵循的细则）*</label>
-            <textarea
-              v-model="form.guidance"
-              class="input"
-              rows="5"
-              placeholder="按 1. 2. 3. 写清编排结构、排序、表头字段和待办处理方式"
-            />
-          </div>
+                <div class="studio-box-head" style="margin-top: 10px">
+                  <strong>人员岗位排布顺序</strong>
+                  <button
+                    v-if="isSuperadmin && form.roleOrder.length < 10"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="form.roleOrder.push('质检员')"
+                  >
+                    + 加岗位
+                  </button>
+                </div>
+                <div class="stack-xs">
+                  <div v-for="(_, idx) in form.roleOrder" :key="idx" class="inline-order-row">
+                    <span class="order-idx">{{ idx + 1 }}</span>
+                    <input v-model="form.roleOrder[idx]" class="input input-sm" :disabled="!isSuperadmin" />
+                    <template v-if="isSuperadmin">
+                      <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === 0" @click="moveArrayItem(form.roleOrder, idx, -1)">↑</button>
+                      <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === form.roleOrder.length - 1" @click="moveArrayItem(form.roleOrder, idx, 1)">↓</button>
+                      <button type="button" class="btn btn-ghost btn-sm" @click="form.roleOrder.splice(idx, 1)">
+                        <Icon name="trash" :size="13" />
+                      </button>
+                    </template>
+                  </div>
+                </div>
 
-          <div class="field">
-            <label class="field-label">关联的排版积木（可选）</label>
-            <div class="habit-block-checks">
-              <label v-for="opt in BLOCK_OPTIONS" :key="opt.value" class="habit-check-pill">
-                <input
-                  type="checkbox"
-                  :checked="form.block_types.includes(opt.value)"
-                  @change="toggleBlockType(opt.value)"
+                <div class="field" style="margin-top: 8px">
+                  <label class="field-label">缺页时的红字待办提示（可选）</label>
+                  <input v-model="form.missingPlaceholder" class="input input-sm" :disabled="!isSuperadmin" placeholder="如：【待办-P1：补齐该人员近三个月社保证明】" />
+                </div>
+              </template>
+
+              <!-- B. Image Grid Controls -->
+              <template v-else-if="form.kind === 'image_grid'">
+                <div class="studio-box-head">
+                  <strong>粘贴框布局</strong>
+                  <div v-if="isSuperadmin" style="display: flex; gap: 6px; flex-wrap: wrap">
+                    <button type="button" class="btn btn-ghost btn-sm" @click="applyIdGridPreset('legal_only')">仅法人（2格）</button>
+                    <button type="button" class="btn btn-ghost btn-sm" @click="applyIdGridPreset('legal_and_agent')">法人+代理人（4格）</button>
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label class="field-label">并排列数</label>
+                    <select v-model.number="form.gridCols" class="input input-sm" :disabled="!isSuperadmin">
+                      <option :value="2">2 列左右并排（推荐，紧凑占 1 页）</option>
+                      <option :value="1">1 列上下单排</option>
+                      <option :value="3">3 列并排</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label">空白粘贴框保底高度：<strong>{{ Number(form.gridHeightCm).toFixed(1) }} cm</strong></label>
+                    <input
+                      v-model.number="form.gridHeightCm"
+                      type="range"
+                      min="2.5"
+                      max="6.0"
+                      step="0.2"
+                      :disabled="!isSuperadmin"
+                      style="width: 100%; margin-top: 6px"
+                    />
+                  </div>
+                </div>
+
+                <div class="studio-box-head" style="margin-top: 8px">
+                  <strong>各格标题与缺图提示</strong>
+                  <button
+                    v-if="isSuperadmin && form.gridCells.length < 8"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="form.gridCells.push({ label: '新增证件位', placeholder: '【待办-P1：粘贴对应复印件】' })"
+                  >
+                    + 加一格
+                  </button>
+                </div>
+                <div class="stack-xs">
+                  <div v-for="(cell, idx) in form.gridCells" :key="idx" class="inline-grid-cell-row">
+                    <input v-model="cell.label" class="input input-sm" :disabled="!isSuperadmin" placeholder="格顶标题" />
+                    <input v-model="cell.placeholder" class="input input-sm" :disabled="!isSuperadmin" placeholder="缺扫描件时的红字待办提示" />
+                    <button
+                      v-if="isSuperadmin && form.gridCells.length > 1"
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      @click="form.gridCells.splice(idx, 1)"
+                    >
+                      <Icon name="trash" :size="13" />
+                    </button>
+                  </div>
+                </div>
+              </template>
+
+              <!-- C. Ordered Sections Controls -->
+              <template v-else-if="form.kind === 'ordered_sections'">
+                <div class="field">
+                  <label class="field-label">章节前置声明/承诺小节（可选，留空则不加）</label>
+                  <input v-model="form.leadSection" class="input input-sm" :disabled="!isSuperadmin" placeholder="如：信用承诺函 / 财务状况声明" />
+                </div>
+                <label class="studio-check-row" style="margin: 6px 0 8px">
+                  <input v-model="form.oneHeadingPerItem" type="checkbox" :disabled="!isSuperadmin" />
+                  <span>每项独立设子标题（自动进入目录，便于评审索引精准跳转）</span>
+                </label>
+                <div class="studio-box-head">
+                  <strong>子节展示顺序（可上下调序）</strong>
+                  <button
+                    v-if="isSuperadmin && form.sectionItems.length < 15"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    @click="form.sectionItems.push({ title: '新增子节', note: '' })"
+                  >
+                    + 加一项
+                  </button>
+                </div>
+                <div class="stack-xs">
+                  <div v-for="(it, idx) in form.sectionItems" :key="idx" class="inline-order-row">
+                    <span class="order-idx">{{ idx + 1 }}</span>
+                    <input v-model="it.title" class="input input-sm" :disabled="!isSuperadmin" placeholder="子标题名称" />
+                    <input v-model="it.note" class="input input-sm" :disabled="!isSuperadmin" placeholder="简短说明（可选）" />
+                    <template v-if="isSuperadmin">
+                      <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === 0" @click="moveArrayItem(form.sectionItems, idx, -1)">↑</button>
+                      <button type="button" class="btn btn-ghost btn-sm" :disabled="idx === form.sectionItems.length - 1" @click="moveArrayItem(form.sectionItems, idx, 1)">↓</button>
+                      <button type="button" class="btn btn-ghost btn-sm" @click="form.sectionItems.splice(idx, 1)">
+                        <Icon name="trash" :size="13" />
+                      </button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+
+              <!-- D. Paired Layout Controls -->
+              <template v-else-if="form.kind === 'paired_layout'">
+                <div class="field">
+                  <label class="field-label">成套场景</label>
+                  <select v-model="form.pairedVariant" class="input input-sm" :disabled="!isSuperadmin">
+                    <option value="performance_showcase">业绩总表 + 逐项成套排布</option>
+                    <option value="resume_and_card">个人简历表 + 证照卡紧邻成套</option>
+                  </select>
+                </div>
+                <template v-if="form.pairedVariant === 'performance_showcase'">
+                  <div class="grid-2" style="margin-top: 6px">
+                    <div class="field">
+                      <label class="field-label">分节编号前缀</label>
+                      <input v-model="form.itemPrefix" class="input input-sm" :disabled="!isSuperadmin" placeholder="业绩" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">汇总表默认列（招标无原表时）</label>
+                      <input v-model="form.summaryColumnsText" class="input input-sm" :disabled="!isSuperadmin" />
+                    </div>
+                  </div>
+                  <label class="studio-check-row" style="margin-top: 6px">
+                    <input v-model="form.pairDetailAndProof" type="checkbox" :disabled="!isSuperadmin" />
+                    <span>单项目情况表与该项目合同/验收原件紧邻成套，不拆成两堆</span>
+                  </label>
+                  <label class="studio-check-row">
+                    <input v-model="form.separateBuckets" type="checkbox" :disabled="!isSuperadmin" />
+                    <span>资格业绩、商务评分业绩与项目经理业绩分区展示</span>
+                  </label>
+                </template>
+                <template v-else>
+                  <label class="studio-check-row" style="margin-top: 6px">
+                    <input v-model="form.pairDetailAndProof" type="checkbox" :disabled="!isSuperadmin" />
+                    <span>每人简历表正下方紧跟该人的跨页表头证照卡</span>
+                  </label>
+                  <label class="studio-check-row">
+                    <input v-model="form.prefillKnownFacts" type="checkbox" :disabled="!isSuperadmin" />
+                    <span>自动填实库内已核清的姓名、职称、建造师与安考证号（不整表留白）</span>
+                  </label>
+                </template>
+              </template>
+
+              <!-- E. Review Index Hyperlinks Controls -->
+              <template v-else-if="form.kind === 'index_links'">
+                <div class="field">
+                  <label class="field-label">跳转精准度</label>
+                  <select v-model="form.linkGranularity" class="input input-sm" :disabled="!isSuperadmin">
+                    <option value="subsection">精准跳转到具体证照/人员三级子节（推荐）</option>
+                    <option value="chapter">跳转到对应一级/二级大章首页</option>
+                  </select>
+                </div>
+                <label class="studio-check-row" style="margin-top: 6px">
+                  <input v-model="form.keepDeviationTodo" type="checkbox" :disabled="!isSuperadmin" />
+                  <span>偏离情况栏保留经办复核待办，禁止 AI 未经确认擅自填“无偏离”</span>
+                </label>
+              </template>
+
+              <!-- F. Shared extra human notes / custom rule body -->
+              <div class="field" style="margin-top: 8px">
+                <label class="field-label">{{ form.kind === 'custom_rule' ? '期望的排版或编写要求（用大白话写清即可）*' : '补充细节说明（可选）' }}</label>
+                <textarea
+                  v-model="form.extraNotes"
+                  class="input"
+                  :rows="form.kind === 'custom_rule' ? 5 : 2"
+                  :disabled="!isSuperadmin"
+                  placeholder="直接用平时带同事做标书的大白话写清楚要求即可"
                 />
-                <span>{{ opt.label }}</span>
-              </label>
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="field-label">与招标文件冲突时的退让条件（始终以招标文件为第一导向）</label>
+              <textarea
+                v-model="form.when_to_skip"
+                class="input"
+                rows="2"
+                :disabled="!isSuperadmin"
+                placeholder="例如：若招标文件已提供自带原表或规定了不同摆放方式，优先按招标文件执行，跳过本习惯。"
+              />
             </div>
           </div>
 
-          <div class="field">
-            <label class="field-label">draft_write 积木 JSON 示例（可选，留空不附）</label>
-            <textarea
-              v-model="form.example_json"
-              class="input mono"
-              rows="3"
-              placeholder='例如：{"type":"evidence_card","header_rows":[["姓名","职务"],["王力志","项目经理"]],"repeat_header":true,"group_id":"<组ID>"}'
-            />
-          </div>
+          <!-- Right: Live Word A4 Preview + Download Real .docx -->
+          <div class="studio-right">
+            <div class="studio-preview-bar">
+              <div>
+                <strong style="font-size: 13px">实时 Word 排版效果预览</strong>
+                <div class="subtle" style="font-size: 11.5px">左侧修改时此处即时联动更新</div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="studioDownloading"
+                @click="downloadSampleFromStudio"
+              >
+                <Icon name="download" :size="13" />
+                <span>{{ studioDownloading ? '正在生成…' : '下载真实 Word 样例 (.docx)' }}</span>
+              </button>
+            </div>
 
-          <div style="display: flex; justify-content: flex-end; gap: 10px">
-            <button type="button" class="btn btn-secondary" @click="modalOpen = false">取消</button>
-            <button type="button" class="btn btn-primary" :disabled="saving" @click="handleSave">
-              <span v-if="saving" class="spinner" />
-              <span>{{ saving ? '保存中…' : '保存习惯' }}</span>
-            </button>
+            <WritingHabitPaperPreview
+              :title="form.title || '写标习惯样例'"
+              :trigger-hint="form.trigger_hint"
+              :guidance="form.extraNotes"
+              :visual-config="liveVisualConfig"
+            />
+
+            <div class="studio-preview-tip">
+              <Icon name="shield" :size="14" />
+              <span>下载的 `.docx` 由正式写标 Word 引擎实时渲染，可在 WPS / Word 中核对真实的字体、边框与跨页重复表头效果。</span>
+            </div>
           </div>
+        </div>
+
+        <div class="studio-footer">
+          <button type="button" class="btn btn-secondary" @click="studioOpen = false">关闭</button>
+          <button v-if="isSuperadmin" type="button" class="btn btn-primary" :disabled="saving" @click="handleSaveStudio">
+            <span v-if="saving" class="spinner" />
+            <span>{{ saving ? '保存中…' : '保存并立即生效' }}</span>
+          </button>
         </div>
       </div>
     </div>
@@ -461,50 +925,156 @@ onMounted(loadHabits);
   color: #7c4200;
 }
 
-.habit-blocks-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-hairline);
+.habit-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 14px;
 }
 
-.habit-block-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: 999px;
+.habit-demo-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: 14px;
   background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  font-size: 12px;
-}
-
-.habit-list {
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
-.habit-card {
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.habit-demo-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 4px 16px rgba(32, 26, 18, 0.05);
 }
 
-.habit-card.disabled {
-  opacity: 0.62;
+.habit-demo-card.disabled {
+  opacity: 0.58;
   background: var(--bg-subtle);
 }
 
-.habit-card-head {
+.habit-demo-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.habit-demo-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.habit-demo-title {
+  font-size: 14.5px;
+  color: var(--ink-primary);
+}
+
+.habit-demo-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.habit-demo-summary {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+
+.habit-demo-preview-click {
+  cursor: pointer;
+  border-radius: 10px;
+  transition: transform 0.14s ease;
+}
+
+.habit-demo-preview-click:hover {
+  transform: translateY(-1px);
+}
+
+.habit-skip-compact {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #7c4200;
+  background: #fffaf2;
+  border: 1px solid #f5dfc0;
+  border-radius: 8px;
+  padding: 5px 9px;
+  line-height: 1.4;
+}
+
+.habit-skip-tag {
+  flex-shrink: 0;
+  font-weight: 600;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #fde8c8;
+  color: #7c4200;
+}
+
+.habit-skip-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.habit-demo-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+/* Split-pane visual studio modal */
+.studio-modal {
+  width: min(1160px, 95vw);
+  max-height: 92vh;
+  background: var(--bg-surface);
+  border-radius: 16px;
+  border: 1px solid var(--border-hairline);
+  box-shadow: 0 24px 60px rgba(20, 16, 12, 0.24);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.studio-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(360px, 0.92fr);
+  gap: 18px;
+  padding: 18px 20px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+@media (max-width: 960px) {
+  .studio-body {
+    grid-template-columns: 1fr;
+  }
+}
+
+.studio-left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.studio-right {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.studio-preview-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -512,104 +1082,94 @@ onMounted(loadHabits);
   flex-wrap: wrap;
 }
 
-.habit-card-title-row {
+.studio-preview-tip {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.habit-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.habit-code-tag {
-  font-size: 11px;
-  padding: 2px 6px;
-  border-radius: 6px;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
   background: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
-  color: var(--ink-secondary);
-}
-
-.habit-trigger-line {
-  font-size: 13px;
-  color: var(--ink-primary);
-  line-height: 1.5;
-}
-
-.habit-label {
-  color: var(--ink-secondary);
-  font-weight: 500;
-}
-
-.habit-skip-line {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 12px;
-  color: #7c4200;
-  background: #fffaf2;
-  border: 1px solid #f5dfc0;
   border-radius: 8px;
-  padding: 6px 10px;
+  padding: 8px 10px;
   line-height: 1.45;
 }
 
-.habit-skip-tag {
-  flex-shrink: 0;
-  font-weight: 600;
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #fde8c8;
-  color: #7c4200;
-}
-
-.habit-detail-drawer {
-  border-top: 1px dashed var(--border-hairline);
-  padding-top: 10px;
+.studio-section-box {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.habit-guidance {
-  white-space: pre-wrap;
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--ink-secondary);
-}
-
-.habit-example {
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-hairline);
-  font-size: 11.5px;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-.habit-block-checks {
+.studio-box-head {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  font-size: 12.5px;
 }
 
-.habit-check-pill {
-  display: inline-flex;
+.inline-edit-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.2fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.inline-grid-cell-row {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.inline-order-row {
+  display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 10px;
-  border-radius: 8px;
+}
+
+.order-idx {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
-  background: var(--bg-subtle);
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.input-sm {
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+
+.studio-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
   cursor: pointer;
+  line-height: 1.45;
+}
+
+.studio-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
 }
 </style>

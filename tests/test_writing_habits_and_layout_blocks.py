@@ -23,7 +23,10 @@ from company_bid.platform.writing_habits import (
     PRECEDENCE_RULE_ZH,
     WritingHabitCreate,
     WritingHabitPatch,
+    WritingHabitSampleRequest,
     _frozen_habit_item,
+    compile_visual_config,
+    render_habit_sample_docx,
 )
 
 HARNESS_DIR = Path(__file__).resolve().parents[1] / "experiments" / "deepseek_harness"
@@ -260,3 +263,121 @@ def test_guardrail_checks_unknown_evidence_and_mounted_credentials_in_new_blocks
     findings2: list[dict] = []
     guardrail._check_missed_archive_credentials(ok_docs, loaded, findings2)
     assert not findings2
+
+
+def test_builtin_human_copy_has_zero_programmer_jargon():
+    forbidden = ("evidence_card", "image_grid", "source_table", "writing_preflight", "header_rows", "repeat_header")
+    for item in DEFAULT_WRITING_HABITS:
+        assert isinstance(item.get("visual_config"), dict) and item["visual_config"].get("kind")
+        for field in ("title", "trigger_hint", "when_to_skip"):
+            text = str(item.get(field) or "")
+            for bad in forbidden:
+                assert bad not in text, f"{item['habit_id']}.{field} leaked jargon {bad!r}: {text}"
+
+
+def test_compile_visual_config_generates_accurate_ai_specs():
+    # 1. Custom 3-column proof_card compiles exact header_rows & repeat_header into AI guidance + JSON
+    g1, b1, ex1 = compile_visual_config({
+        "kind": "proof_card",
+        "columns": [
+            {"label": "姓名", "sample": "张明", "field_hint": "人员姓名"},
+            {"label": "职务", "sample": "技术负责人", "field_hint": "本次拟任职务"},
+            {"label": "职称", "sample": "高级工程师", "field_hint": "职称等级"},
+        ],
+        "repeat_header": True,
+        "role_order": ["项目经理", "技术负责人"],
+        "missing_placeholder": "【待办-P1：补齐社保】",
+        "extra_notes": "严禁沿用旧岗位",
+    })
+    assert b1 == ["evidence_card"]
+    parsed1 = json.loads(ex1)
+    assert parsed1["type"] == "evidence_card"
+    assert parsed1["header_rows"] == [["姓名", "职务", "职称"], ["张明", "技术负责人", "高级工程师"]]
+    assert parsed1["repeat_header"] is True
+    assert "项目经理 → 技术负责人" in g1 and "严禁沿用旧岗位" in g1
+
+    # 2. Custom 2-col 4-cell image_grid
+    g2, b2, ex2 = compile_visual_config({
+        "kind": "image_grid",
+        "columns": 2,
+        "min_row_height_cm": 4.8,
+        "cells": [
+            {"label": "法人正面", "placeholder": "【待办-P0：粘法人正面】"},
+            {"label": "法人反面", "placeholder": "【待办-P0：粘法人反面】"},
+            {"label": "代理人正面", "placeholder": "【待办-P0：粘代理人正面】"},
+            {"label": "代理人反面", "placeholder": "【待办-P0：粘代理人反面】"},
+        ],
+    })
+    assert b2 == ["image_grid"]
+    parsed2 = json.loads(ex2)
+    assert parsed2["columns"] == 2
+    assert parsed2["min_row_height_cm"] == 4.8
+    assert len(parsed2["cells"]) == 4
+    assert "法人正面" in g2 and "代理人反面" in g2
+
+    # 3. ordered_sections
+    g3, b3, ex3 = compile_visual_config({
+        "kind": "ordered_sections",
+        "lead_section": "信用承诺函",
+        "one_heading_per_item": True,
+        "items": [{"title": "信用中国", "note": "失信查询"}, {"title": "裁判文书网", "note": "无行贿"}],
+    })
+    assert b3 == ["group"] and ex3 == ""
+    assert "信用承诺函" in g3 and "(1) 信用中国" in g3 and "(2) 裁判文书网" in g3
+
+
+@pytest.mark.parametrize("habit", list(DEFAULT_WRITING_HABITS), ids=[h["habit_id"] for h in DEFAULT_WRITING_HABITS])
+def test_render_habit_sample_docx_for_all_builtins(habit: dict):
+    req = WritingHabitSampleRequest(
+        title=habit["title"],
+        chapter_scope=habit["chapter_scope"],
+        trigger_hint=habit["trigger_hint"],
+        when_to_skip=habit["when_to_skip"],
+        guidance=habit["guidance"],
+        visual_config=habit["visual_config"],
+    )
+    raw_bytes, filename = render_habit_sample_docx(req)
+    assert filename.startswith("写标样例-") and filename.endswith(".docx")
+    assert len(raw_bytes) > 4000
+
+    doc = Document(BytesIO(raw_bytes))
+    kind = habit["visual_config"]["kind"]
+    if kind == "proof_card":
+        assert len(doc.tables) == 1
+        trs = doc.tables[0]._tbl.findall(qn("w:tr"))
+        assert len(trs) == 3
+        assert trs[0].find(f"./{qn('w:trPr')}/{qn('w:tblHeader')}") is not None
+        assert trs[1].find(f"./{qn('w:trPr')}/{qn('w:tblHeader')}") is not None
+        assert trs[2].find(f"./{qn('w:trPr')}/{qn('w:cantSplit')}") is None
+        assert len(trs[2].findall(f".//{qn('w:drawing')}")) == 2
+    elif kind == "image_grid":
+        assert len(doc.tables) == 1
+        assert len(doc.tables[0].columns) == 2
+        all_text = "\n".join(c.text for r in doc.tables[0].rows for c in r.cells)
+        assert "法定代表人身份证正面" in all_text and "法定代表人身份证反面" in all_text
+    elif kind == "index_links":
+        assert len(doc.tables) == 1
+        xml_str = doc.element.xml
+        assert "PAGEREF demo_lic" in xml_str
+        assert "w:anchor=\"demo_lic\"" in xml_str
+        bookmarks = doc.element.findall(f".//{qn('w:bookmarkStart')}")
+        bm_map = {b.get(qn("w:name")): b.get(qn("w:id")) for b in bookmarks}
+        assert bm_map.get("demo_lic") == "1"
+        assert bm_map.get("demo_pm") == "2"
+
+
+def test_render_habit_sample_docx_custom_rule():
+    req = WritingHabitSampleRequest(
+        title="报价清单汇总要求",
+        chapter_scope="报价清单",
+        trigger_hint="含分项报价表时适用",
+        when_to_skip="招标提供固定报价模板时优先用招标模板",
+        guidance="合计行加粗居中，金额保留两位小数。",
+        visual_config={"kind": "custom_rule", "extra_notes": "合计行加粗居中，金额保留两位小数。"},
+    )
+    raw_bytes, filename = render_habit_sample_docx(req)
+    assert filename.endswith(".docx")
+    doc = Document(BytesIO(raw_bytes))
+    full_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "报价清单汇总要求" in full_text
+    assert "合计行加粗居中" in full_text

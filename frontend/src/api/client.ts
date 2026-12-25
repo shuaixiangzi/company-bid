@@ -34,6 +34,7 @@ import type {
   WritingHabitCreatePayload,
   WritingHabitItem,
   WritingHabitPatchPayload,
+  WritingHabitSamplePayload,
   WritingHabitsResponse,
   DeliverableFile,
   FinalBidAuditDetail,
@@ -444,6 +445,17 @@ export const api = {
     return request<WritingHabitsResponse>('/company/writing-habits/reset-defaults', {
       method: 'POST',
     });
+  },
+  async downloadWritingHabitSampleDocx(payload: WritingHabitSamplePayload): Promise<{ blob: Blob; filename: string }> {
+    const response = await requestResponse('/company/writing-habits/sample-docx', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const blob = await response.blob();
+    const disp = response.headers.get('Content-Disposition') || '';
+    const m = disp.match(/filename\*=UTF-8''([^;]+)/i);
+    const filename = m ? decodeURIComponent(m[1]) : `写标样例-${payload.title || '习惯'}.docx`;
+    return { blob, filename };
   },
   getLibraryHealth(): Promise<LibraryHealth> {
     return request<LibraryHealth>('/company/library/health');

@@ -21,7 +21,7 @@ from .library_m3 import (BatchMaterialStatusRequest, BatchVerifyEntitiesRequest,
                          MaterialGroupRenameRequest, MaterialPatch, MaterialWrite, PackageCardUpdateRequest,
                          PersonnelGroupStatusRequest, ProfileWrite)
 from .uploads import FILE_TYPES, LibraryProblem, stream_upload
-from .writing_habits import WritingHabitCreate, WritingHabitPatch
+from .writing_habits import WritingHabitCreate, WritingHabitPatch, WritingHabitSampleRequest
 
 
 def _opaque_id(value):
@@ -208,6 +208,24 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     @router.post("/company/writing-habits/reset-defaults")
     def reset_company_writing_habits(actor: dict = Depends(current_user)):
         return library.reset_writing_habits(actor["user_id"])
+
+    @router.post("/company/writing-habits/sample-docx")
+    def preview_writing_habit_sample_docx(body: WritingHabitSampleRequest, actor: dict = Depends(current_user)):
+        content, filename = library.render_writing_habit_sample(actor["user_id"], body)
+        return Response(content, media_type=FILE_TYPES["docx"][1], headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        })
+
+    @router.get("/company/writing-habits/{habit_id}/sample-docx")
+    def download_writing_habit_sample_docx(habit_id: str, actor: dict = Depends(current_user)):
+        content, filename = library.render_writing_habit_sample(actor["user_id"], habit_id=habit_id)
+        return Response(content, media_type=FILE_TYPES["docx"][1], headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        })
 
     @router.get("/company/library/health")
     def company_library_health(actor: dict = Depends(current_user)):
