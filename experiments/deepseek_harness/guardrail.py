@@ -457,6 +457,27 @@ def _iter_doc_texts(docs: dict[str, list[tuple[str, list[dict]]]]):
                     if btype == "issued_form":
                         for field, value in block.get("replacements", {}).items():
                             yield doc, key, f"block:{b_idx}:replacement:{field}", value, {"type": btype, "block": block}
+                elif btype == "evidence_card":
+                    if block.get("caption"):
+                        yield doc, key, f"block:{b_idx}:caption", block["caption"], {"type": btype, "block": block}
+                    for r_idx, row in enumerate(block.get("header_rows") or [], 1):
+                        for c_idx, cell in enumerate(row, 1):
+                            yield doc, key, f"block:{b_idx}:header:{r_idx}:{c_idx}", cell or "", {
+                                "type": "table_cell", "headers": (block.get("header_rows") or [[]])[0],
+                                "row_index": r_idx, "col_index": c_idx, "row": row,
+                            }
+                    if block.get("placeholder"):
+                        yield doc, key, f"block:{b_idx}:placeholder", block["placeholder"], {"type": btype, "block": block}
+                elif btype == "image_grid":
+                    if block.get("caption"):
+                        yield doc, key, f"block:{b_idx}:caption", block["caption"], {"type": btype, "block": block}
+                    for c_idx, cell in enumerate(block.get("cells") or [], 1):
+                        if not isinstance(cell, dict):
+                            continue
+                        if cell.get("label"):
+                            yield doc, key, f"block:{b_idx}:cell:{c_idx}:label", cell["label"], {"type": btype, "block": block}
+                        if cell.get("placeholder"):
+                            yield doc, key, f"block:{b_idx}:cell:{c_idx}:placeholder", cell["placeholder"], {"type": btype, "block": block}
                 elif btype == "table":
                     rows = block.get("rows", [])
                     headers = rows[0] if rows else []
@@ -775,9 +796,16 @@ def _check_performance_attachment_order(docs: dict, loaded_knowledge, findings: 
         for key, blocks in chapters:
             for index, block in enumerate(blocks):
                 kind = block["type"]
-                if kind not in {"group", "evidence"}:
+                if kind not in {"group", "evidence", "evidence_card"}:
                     continue
-                gid = block.get("group_id") if kind == "group" else evidence.get(block.get("evidence_id"), {}).get("group_id")
+                if kind == "group":
+                    gid = block.get("group_id")
+                elif kind == "evidence":
+                    gid = evidence.get(block.get("evidence_id"), {}).get("group_id")
+                else:
+                    gid = block.get("group_id") or (
+                        evidence.get((block.get("evidence_ids") or [None])[0], {}).get("group_id")
+                    )
                 card = cards.get(gid)
                 if card is not None and card["kind"] != "performance":
                     continue
@@ -1416,6 +1444,46 @@ def _check_evidence_and_gaps(docs: dict, loaded_knowledge, findings: list[dict])
                             "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
                             "issue": f"引用了冻结清单中不存在的公司原件 {eid}。", "action": "仅引用已冻结档案中的 evidence_id。",
                         })
+                    elif doc == "bid":
+                        mounted_groups.append(loaded_knowledge.evidence[eid]["group_id"])
+                elif btype == "evidence_card":
+                    if gid := block.get("group_id"):
+                        if gid not in loaded_knowledge.groups:
+                            findings.append({
+                                "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
+                                "issue": f"引用了冻结清单中不存在的资料组 {gid}。", "action": "仅引用已冻结档案中的 group_id。",
+                            })
+                        elif doc == "bid":
+                            mounted_groups.append(gid)
+                    for eid in (block.get("evidence_ids") or []):
+                        if eid not in loaded_knowledge.evidence:
+                            findings.append({
+                                "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
+                                "issue": f"引用了冻结清单中不存在的公司原件 {eid}。", "action": "仅引用已冻结档案中的 evidence_id。",
+                            })
+                        elif doc == "bid":
+                            mounted_groups.append(loaded_knowledge.evidence[eid]["group_id"])
+                elif btype == "image_grid":
+                    for cell in (block.get("cells") or []):
+                        if not isinstance(cell, dict):
+                            continue
+                        if gid := cell.get("group_id"):
+                            if gid not in loaded_knowledge.groups:
+                                findings.append({
+                                    "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
+                                    "issue": f"引用了冻结清单中不存在的资料组 {gid}。", "action": "仅引用已冻结档案中的 group_id。",
+                                })
+                            elif doc == "bid":
+                                mounted_groups.append(gid)
+                        ceids = ([cell["evidence_id"]] if cell.get("evidence_id") else []) + list(cell.get("evidence_ids") or [])
+                        for eid in ceids:
+                            if eid not in loaded_knowledge.evidence:
+                                findings.append({
+                                    "doc": doc, "key": key, "location": f"block:{b_idx}", "rule": "unknown_evidence",
+                                    "issue": f"引用了冻结清单中不存在的公司原件 {eid}。", "action": "仅引用已冻结档案中的 evidence_id。",
+                                })
+                            elif doc == "bid":
+                                mounted_groups.append(loaded_knowledge.evidence[eid]["group_id"])
                 elif btype == "issued_form":
                     sid = block["source_id"]
                     if sid not in loaded_knowledge.docx_rows:
@@ -3483,6 +3551,21 @@ def _check_missed_archive_credentials(docs: dict, loaded_knowledge, findings: li
                 mounted_groups.add(block["group_id"])
             elif btype == "evidence" and (eid := block.get("evidence_id")) in loaded_knowledge.evidence:
                 mounted_groups.add(loaded_knowledge.evidence[eid]["group_id"])
+            elif btype == "evidence_card":
+                if block.get("group_id"):
+                    mounted_groups.add(block["group_id"])
+                for eid in (block.get("evidence_ids") or []):
+                    if eid in loaded_knowledge.evidence:
+                        mounted_groups.add(loaded_knowledge.evidence[eid]["group_id"])
+            elif btype == "image_grid":
+                for cell in (block.get("cells") or []):
+                    if not isinstance(cell, dict):
+                        continue
+                    if cell.get("group_id"):
+                        mounted_groups.add(cell["group_id"])
+                    for eid in ([cell["evidence_id"]] if cell.get("evidence_id") else []) + list(cell.get("evidence_ids") or []):
+                        if eid in loaded_knowledge.evidence:
+                            mounted_groups.add(loaded_knowledge.evidence[eid]["group_id"])
 
     unmounted = [
         card for card in getattr(pkg_idx, "others", [])

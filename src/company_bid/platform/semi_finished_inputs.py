@@ -547,6 +547,10 @@ def freeze_inputs(ctx, data, work, guard, *, backend=None, credential=None, on_p
         manifest["tender_file_roles"] = write_json_binding(work, "tender-file-roles.private.json", role_classification)
     if excluded_tender_files:
         manifest["excluded_tender_files"] = excluded_tender_files
+    if writing_habits := data.get("platform_writing_habits"):
+        manifest["writing_habits"] = write_json_binding(work, "writing-habits.private.json", list(writing_habits))
+    if expired_creds := data.get("platform_expired_credentials"):
+        manifest["expired_credentials"] = write_json_binding(work, "expired-credentials.private.json", list(expired_creds))
     if unpack_ref := data.get("platform_tender_unpack"):
         raw_unpack = verified_path(unpack_ref, root).read_bytes()
         if sha256(raw_unpack).hexdigest() != unpack_ref["sha256"]:

@@ -21,6 +21,7 @@ from .library_m3 import (BatchMaterialStatusRequest, BatchVerifyEntitiesRequest,
                          MaterialGroupRenameRequest, MaterialPatch, MaterialWrite, PackageCardUpdateRequest,
                          PersonnelGroupStatusRequest, ProfileWrite)
 from .uploads import FILE_TYPES, LibraryProblem, stream_upload
+from .writing_habits import WritingHabitCreate, WritingHabitPatch
 
 
 def _opaque_id(value):
@@ -183,6 +184,30 @@ def install_library_routes(app: FastAPI, library: Library, current_user):
     @router.put("/company/profile")
     def revise_company_profile(body: ProfileWrite, actor: dict = Depends(current_user)):
         return library.put_profile(actor["user_id"], body)
+
+    @router.get("/company/writing-habits")
+    def company_writing_habits(
+        enabled_only: bool = Query(default=False),
+        actor: dict = Depends(current_user),
+    ):
+        return library.list_writing_habits(actor["user_id"], enabled_only=enabled_only)
+
+    @router.post("/company/writing-habits", status_code=201)
+    def create_company_writing_habit(body: WritingHabitCreate, actor: dict = Depends(current_user)):
+        return library.create_writing_habit(actor["user_id"], body)
+
+    @router.patch("/company/writing-habits/{habit_id}")
+    def update_company_writing_habit(habit_id: str, body: WritingHabitPatch, actor: dict = Depends(current_user)):
+        return library.update_writing_habit(actor["user_id"], habit_id, body)
+
+    @router.delete("/company/writing-habits/{habit_id}", status_code=204)
+    def delete_company_writing_habit(habit_id: str, actor: dict = Depends(current_user)):
+        library.delete_writing_habit(actor["user_id"], habit_id)
+        return Response(status_code=204)
+
+    @router.post("/company/writing-habits/reset-defaults")
+    def reset_company_writing_habits(actor: dict = Depends(current_user)):
+        return library.reset_writing_habits(actor["user_id"])
 
     @router.get("/company/library/health")
     def company_library_health(actor: dict = Depends(current_user)):

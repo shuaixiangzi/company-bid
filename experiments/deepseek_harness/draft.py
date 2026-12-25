@@ -53,7 +53,7 @@ KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,38}\Z")
 _ANCHOR = r"[A-Za-z][A-Za-z0-9_]{0,38}"
 REF = re.compile(rf"\[\[page:(?P<page>{_ANCHOR})\]\]|\[\[link:(?P<link>{_ANCHOR})\|(?P<label>[^\[\]\r\n]+)\]\]")
 _INLINE_TEXT = re.compile(rf"{REF.pattern}|(?P<todo>{TODO_MARKER_RE.pattern})")
-TYPES = {"title","heading","p","break","toc","table","source_table","evidence","group","issued_form"}
+TYPES = {"title","heading","p","break","toc","table","source_table","evidence","group","issued_form","evidence_card","image_grid"}
 TEXT_BLOCKS = {"title", "heading", "p"}
 TABLE_BLOCKS = {"table", "source_table"}
 GRAMMAR = (
@@ -67,6 +67,8 @@ GRAMMAR = (
     "table/source_table 未指定 header_rows 时，键值对表单默认不重复首行。"
     "table/source_table 可用布尔 landscape=true/false 控制 A4 横向页（≥7 列且内容拥挤的多列宽表默认自动切 A4 横向页，表后自动恢复竖向）。"
     "evidence 用 evidence_id、可选 caption，引入冻结原图；group 用 group_id、可选 caption，按原序装配。"
+    "evidence_card 为带跨页自动重复表头的证明卡片框（如人员证照卡或业绩卡）：用 header_rows(1–4行字符串矩阵)、group_id 或 evidence_ids(不可同传) 或 placeholder，可选 repeat_header(默认 true)、widths、caption。"
+    "image_grid 为多列并排贴图/空白粘贴框（如 2 列并排身份证正反面粘贴框）：用 columns(1–3,默认2)、cells([{label?,evidence_id?|evidence_ids?|group_id?,placeholder?}])，可选 min_row_height_cm(0.3–6)、caption。"
     "issued_form 用 source_id 复制内嵌 Word 原生段表，保留 PAGE/NUMPAGES/PAGEREF/TOC 域；"
     "其余域保留实际显示文字，模板键和空域转为红黄待办；可选 replacements 按域名或按文档顺序从 1 开始的待办域序号写入已核事实。"
     "含外部关系部件的表单仍须用 bid_tender_docx 核对原字段。"
@@ -105,7 +107,12 @@ def tool_specs():
                  "replacements":{"type":"object","additionalProperties":text,
                                  "description":"仅 issued_form，键为原表域名或从 1 开始的待办域序号，值为已核事实"},
                  "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
-                                      "description":"table/source_table 的显式最小行高（厘米），内容可撑高"}},
+                                      "description":"table/source_table/image_grid 的显式最小行高（0.3–6 厘米），内容可撑高"},
+                 "header_rows":{"type":"array","items":{"type":"array","items":text},
+                                "description":"仅 evidence_card，1–4行字符串矩阵作为跨页自动重复表头（如 [['姓名','职务'],['王力志','项目经理']]）"},
+                 "repeat_header":{"type":"boolean","description":"仅 evidence_card，跨页自动重复 header_rows（默认 true）"},
+                 "columns":{"type":"integer","minimum":1,"maximum":3,"description":"仅 image_grid，并排列数（1–3，默认 2）"},
+                 "cells":{"type":"array","description":"仅 image_grid，单元格数组 [{label?,evidence_id?|evidence_ids?|group_id?,placeholder?}]"}},
                  "required":["type"],"additionalProperties":True}},
              "sources":{"type":"array","items":text},"expected_revision":{"type":"integer"}},
              ("doc","key","order","blocks")),
@@ -158,8 +165,8 @@ def _check_block(block):
         raise ValueError("landscape 仅用于 table/source_table，取布尔值")
     if "min_row_height_cm" in block:
         height = block["min_row_height_cm"]
-        if kind not in TABLE_BLOCKS or type(height) not in (int, float) or not 0.3 <= height <= 6:
-            raise ValueError("min_row_height_cm 仅用于 table/source_table，范围为 0.3–6 厘米")
+        if kind not in (TABLE_BLOCKS | {"image_grid"}) or type(height) not in (int, float) or not 0.3 <= height <= 6:
+            raise ValueError("min_row_height_cm 仅用于 table/source_table/image_grid，范围为 0.3–6 厘米")
     if kind in TEXT_BLOCKS:
         _check_text(block.get("text"))
     if kind=="heading" and block.get("level",1) not in (1,2,3):
@@ -176,6 +183,68 @@ def _check_block(block):
     for k,field in (("group","group_id"),("evidence","evidence_id"),("issued_form","source_id")):
         if kind==k and not _check_text(block.get(field)):
             raise ValueError("缺少 "+field)
+    if kind == "evidence_card":
+        hrows = block.get("header_rows")
+        if not isinstance(hrows, list) or not 1 <= len(hrows) <= 4 or not isinstance(hrows[0], list) or not 1 <= len(hrows[0]) <= 6:
+            raise ValueError("evidence_card.header_rows 需为 1–4 行、1–6 列的非空字符串矩阵")
+        ncols = len(hrows[0])
+        for row in hrows:
+            if not isinstance(row, list) or len(row) != ncols:
+                raise ValueError("evidence_card.header_rows 每行列数应一致")
+            for cell in row:
+                _check_text(cell)
+        if "repeat_header" in block and not isinstance(block["repeat_header"], bool):
+            raise ValueError("evidence_card.repeat_header 必须为布尔值")
+        if "caption" in block:
+            _check_text(block["caption"])
+        if "widths" in block:
+            w = block["widths"]
+            if not isinstance(w, list) or len(w) != ncols or not all(isinstance(x, (int, float)) and x > 0 for x in w):
+                raise ValueError("evidence_card.widths 列宽数量或数值无效")
+        has_group = "group_id" in block and block["group_id"] is not None
+        has_eids = "evidence_ids" in block and block["evidence_ids"] is not None
+        has_ph = "placeholder" in block and block["placeholder"] is not None
+        if has_group and has_eids:
+            raise ValueError("evidence_card 不可同时传 group_id 和 evidence_ids")
+        if has_group and not _check_text(block["group_id"]).strip():
+            raise ValueError("evidence_card.group_id 必须为非空文本")
+        if has_eids:
+            eids = block["evidence_ids"]
+            if not isinstance(eids, list) or not 1 <= len(eids) <= 60 or not all(_check_text(x).strip() for x in eids):
+                raise ValueError("evidence_card.evidence_ids 需为 1–60 项非空证据编号数组")
+        if has_ph:
+            _check_text(block["placeholder"])
+        if not (has_group or has_eids or has_ph):
+            raise ValueError("evidence_card 必须提供 group_id、evidence_ids 或 placeholder 之一")
+    if kind == "image_grid":
+        cols = block.get("columns", 2)
+        if type(cols) is not int or not 1 <= cols <= 3:
+            raise ValueError("image_grid.columns 取 1、2 或 3")
+        if "caption" in block:
+            _check_text(block["caption"])
+        cells = block.get("cells")
+        if not isinstance(cells, list) or not 1 <= len(cells) <= 12:
+            raise ValueError("image_grid.cells 需为 1–12 项单元格对象数组")
+        for cell in cells:
+            if not isinstance(cell, dict):
+                raise ValueError("image_grid.cells 每一项必须是对象")
+            img_modes = sum(1 for k in ("evidence_id", "evidence_ids", "group_id") if cell.get(k) is not None)
+            if img_modes > 1:
+                raise ValueError("image_grid 单个格内仅允许指定 evidence_id、evidence_ids 或 group_id 之一")
+            if "label" in cell and cell["label"] is not None:
+                _check_text(cell["label"])
+            if "placeholder" in cell and cell["placeholder"] is not None:
+                _check_text(cell["placeholder"])
+            if cell.get("evidence_id") is not None and not _check_text(cell["evidence_id"]).strip():
+                raise ValueError("image_grid cell.evidence_id 必须非空")
+            if cell.get("group_id") is not None and not _check_text(cell["group_id"]).strip():
+                raise ValueError("image_grid cell.group_id 必须非空")
+            if cell.get("evidence_ids") is not None:
+                ceids = cell["evidence_ids"]
+                if not isinstance(ceids, list) or not 1 <= len(ceids) <= 8 or not all(_check_text(x).strip() for x in ceids):
+                    raise ValueError("image_grid cell.evidence_ids 需为 1–8 项非空证据编号数组")
+            if not any(cell.get(k) for k in ("label", "placeholder", "evidence_id", "evidence_ids", "group_id")):
+                raise ValueError("image_grid 单元格至少需提供 label、placeholder 或原图编号")
     if "replacements" in block:
         if kind != "issued_form":
             raise ValueError("replacements 仅用于 issued_form")
@@ -648,6 +717,176 @@ def _picture(d,item,caption,*,page_break_before=False,max_height_cm=20.0):
         (label if caption else p).paragraph_format.page_break_before=True
     p.add_run().add_picture(BytesIO(data),width=Cm(min(15.7,max_height_cm*w/h)))
     return p
+
+
+def _strip_cant_split(tr_element):
+    tr_pr = tr_element.find(qn("w:trPr"))
+    if tr_pr is None:
+        return
+    for node in list(tr_pr.findall(qn("w:cantSplit"))):
+        tr_pr.remove(node)
+
+
+def _evidence_card(d, block, style, *, page_break_before=False):
+    """Render a reusable proof card with cross-page repeating header rows (e.g. 姓名|职务 + scans)."""
+    import knowledge
+
+    card_style = style or DocumentStyle()
+    caption_p = None
+    if block.get("caption"):
+        caption_p = d.add_paragraph()
+        _add_text(caption_p, block["caption"])
+        caption_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _indent(caption_p._p, 0, card_style.body_pt)
+        caption_p.paragraph_format.keep_with_next = True
+        if page_break_before:
+            caption_p.paragraph_format.page_break_before = True
+
+    eids: list[str] = []
+    if block.get("group_id"):
+        pages = knowledge.evidence_group(block["group_id"])
+        if not pages and not block.get("placeholder"):
+            raise ValueError("证据组为空")
+        eids = [p["evidence_id"] for p in pages]
+    elif block.get("evidence_ids"):
+        eids = list(block["evidence_ids"])
+
+    hrows = block["header_rows"]
+    ncols = len(hrows[0])
+    repeat = block.get("repeat_header", True)
+    t = d.add_table(rows=len(hrows) + 1, cols=ncols)
+    for r_idx, row in enumerate(hrows):
+        for c_idx, val in enumerate(row):
+            _add_text(t.cell(r_idx, c_idx).paragraphs[0], val or "")
+    widths = block.get("widths") or [1] * ncols
+    _format_table(d, t, widths, card_style, header_rows=len(hrows) if repeat else 0)
+    # Bold only the label row (row 0); keep row 1+ centered regular so value rows stay clean like real bids.
+    for r_idx in range(1, len(hrows)):
+        for cell in t.rows[r_idx].cells:
+            for paragraph in cell.paragraphs:
+                paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                for run in paragraph.runs:
+                    _font(run, name=card_style.font_family, size=card_style.table_pt, bold=False)
+
+    body_row = t.rows[len(hrows)]
+    # CRITICAL: allow the image container row to split cleanly across pages while header_rows repeats!
+    _strip_cant_split(body_row._tr)
+    body_cell = t.cell(len(hrows), 0).merge(t.cell(len(hrows), ncols - 1)) if ncols > 1 else t.cell(len(hrows), 0)
+    for extra in list(body_cell.paragraphs[1:]):
+        if not extra.text.strip():
+            extra._p.getparent().remove(extra._p)
+
+    used_first = False
+    for eid in eids:
+        raw, _ = knowledge.evidence_image(eid)
+        data, w, h = _prepare_word_image(raw)
+        p = body_cell.paragraphs[0] if not used_first else body_cell.add_paragraph()
+        used_first = True
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _indent(p._p, 0, card_style.table_pt)
+        p.paragraph_format.space_before = Pt(3)
+        p.paragraph_format.space_after = Pt(4)
+        p.add_run().add_picture(BytesIO(data), width=Cm(min(14.8, 18.0 * w / h)))
+
+    if block.get("placeholder"):
+        p = body_cell.paragraphs[0] if not used_first else body_cell.add_paragraph()
+        used_first = True
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _indent(p._p, 0, card_style.table_pt)
+        p.paragraph_format.space_before = Pt(6)
+        p.paragraph_format.space_after = Pt(6)
+        _add_text(p, block["placeholder"])
+        if not eids:
+            body_row.height = Cm(4.2)
+            body_row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+
+    anchor_p = caption_p if caption_p is not None else t.cell(0, 0).paragraphs[0]
+    if page_break_before and caption_p is None:
+        anchor_p.paragraph_format.page_break_before = True
+    return anchor_p
+
+
+def _image_grid(d, block, style, *, page_break_before=False):
+    """Render a multi-column image or blank paste-box grid (e.g. side-by-side ID cards)."""
+    import knowledge
+
+    grid_style = style or DocumentStyle()
+    caption_p = None
+    if block.get("caption"):
+        caption_p = d.add_paragraph()
+        _add_text(caption_p, block["caption"])
+        caption_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _indent(caption_p._p, 0, grid_style.body_pt)
+        caption_p.paragraph_format.keep_with_next = True
+        if page_break_before:
+            caption_p.paragraph_format.page_break_before = True
+
+    cols = int(block.get("columns", 2))
+    cells = block["cells"]
+    nrows = (len(cells) + cols - 1) // cols
+    t = d.add_table(rows=nrows, cols=cols)
+    _format_table(d, t, [1] * cols, grid_style, header_rows=0)
+    col_max_w_cm = max(4.2, (15.0 / cols) - 0.5)
+    explicit_h = block.get("min_row_height_cm")
+    row_has_image = [False] * nrows
+
+    for idx, spec in enumerate(cells):
+        r, c = divmod(idx, cols)
+        cell = t.cell(r, c)
+        used_first = False
+        if spec.get("label"):
+            lp = cell.paragraphs[0]
+            used_first = True
+            lp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _indent(lp._p, 0, grid_style.table_pt)
+            lp.paragraph_format.space_before = Pt(2)
+            lp.paragraph_format.space_after = Pt(3)
+            _add_text(lp, spec["label"])
+            for run in lp.runs:
+                _font(run, name=grid_style.font_family, size=grid_style.table_pt, bold=True)
+
+        eids: list[str] = []
+        if spec.get("evidence_id"):
+            eids = [spec["evidence_id"]]
+        elif spec.get("evidence_ids"):
+            eids = list(spec["evidence_ids"])
+        elif spec.get("group_id"):
+            eids = [p["evidence_id"] for p in knowledge.evidence_group(spec["group_id"])]
+
+        max_h_cm = 8.5 if len(eids) >= 2 else 11.0
+        for eid in eids:
+            row_has_image[r] = True
+            raw, _ = knowledge.evidence_image(eid)
+            data, w, h = _prepare_word_image(raw)
+            ip = cell.paragraphs[0] if not used_first else cell.add_paragraph()
+            used_first = True
+            ip.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _indent(ip._p, 0, grid_style.table_pt)
+            ip.paragraph_format.space_before = Pt(2)
+            ip.paragraph_format.space_after = Pt(3)
+            ip.add_run().add_picture(BytesIO(data), width=Cm(min(col_max_w_cm, max_h_cm * w / h)))
+
+        if spec.get("placeholder"):
+            pp = cell.paragraphs[0] if not used_first else cell.add_paragraph()
+            used_first = True
+            pp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _indent(pp._p, 0, grid_style.table_pt)
+            pp.paragraph_format.space_before = Pt(4)
+            pp.paragraph_format.space_after = Pt(4)
+            _add_text(pp, spec["placeholder"])
+
+    for r_idx, row in enumerate(t.rows):
+        if explicit_h is not None:
+            row.height = Cm(float(explicit_h))
+            row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        elif not row_has_image[r_idx]:
+            row.height = Cm(5.0)
+            row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+
+    anchor_p = caption_p if caption_p is not None else t.cell(0, 0).paragraphs[0]
+    if page_break_before and caption_p is None:
+        anchor_p.paragraph_format.page_break_before = True
+    return anchor_p
 
 
 def _field_instructions(body):
@@ -1347,6 +1586,10 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form
         for page in pages[1:]:
             _picture(d,page["evidence_id"],"",page_break_before=True,max_height_cm=20.5)
         return first
+    if kind == "evidence_card":
+        return _evidence_card(d, b, style, page_break_before=bool(b.get("page_break_before")))
+    if kind == "image_grid":
+        return _image_grid(d, b, style, page_break_before=bool(b.get("page_break_before")))
     if kind=="issued_form":
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
         body = _prepared_issued_form(b, original, document=d)

@@ -24,6 +24,61 @@ export interface CompanyProfile {
   sources?: Record<string, string>;
 }
 
+export interface WritingHabitLayoutBlock {
+  type: string;
+  title: string;
+  summary: string;
+}
+
+export interface WritingHabitItem {
+  habit_id: string;
+  title: string;
+  chapter_scope: string;
+  bid_types: string[];
+  enabled: boolean;
+  is_builtin: boolean;
+  sort_order: number;
+  trigger_hint: string;
+  when_to_skip: string;
+  guidance: string;
+  block_types: string[];
+  example_json: string;
+  updated_at?: string | null;
+}
+
+export interface WritingHabitsResponse {
+  precedence_rule: string;
+  layout_blocks: WritingHabitLayoutBlock[];
+  items: WritingHabitItem[];
+}
+
+export interface WritingHabitCreatePayload {
+  habit_id?: string;
+  title: string;
+  chapter_scope: string;
+  bid_types: string[];
+  enabled?: boolean;
+  sort_order?: number;
+  trigger_hint: string;
+  when_to_skip: string;
+  guidance: string;
+  block_types: string[];
+  example_json?: string;
+}
+
+export interface WritingHabitPatchPayload {
+  title?: string;
+  chapter_scope?: string;
+  bid_types?: string[];
+  enabled?: boolean;
+  sort_order?: number;
+  trigger_hint?: string;
+  when_to_skip?: string;
+  guidance?: string;
+  block_types?: string[];
+  example_json?: string;
+}
+
 export interface MaterialSelection {
   pages: number[];
   package_parts: string[];

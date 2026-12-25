@@ -1093,6 +1093,22 @@ def _run_revise(ctx, data, revise_cfg: dict, backend: str, harness: Path, store,
     }
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
+    selected_habits: list[str] = []
+    ev_log = output / "tool-events.private.jsonl"
+    if ev_log.is_file():
+        try:
+            for line in ev_log.read_text("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                if ev.get("tool") == "bid_writing_playbook" and ev.get("ok"):
+                    for hid in (ev.get("arguments") or {}).get("habit_ids") or ["all"]:
+                        if isinstance(hid, str) and hid not in selected_habits:
+                            selected_habits.append(hid)
+        except Exception:
+            pass
+    if selected_habits:
+        stats["selected_writing_habits"] = selected_habits
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 
@@ -1246,6 +1262,22 @@ def _run_continue(ctx, data, continue_cfg: dict, backend: str, harness: Path, st
     }
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
+    selected_habits: list[str] = []
+    ev_log = output / "tool-events.private.jsonl"
+    if ev_log.is_file():
+        try:
+            for line in ev_log.read_text("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                if ev.get("tool") == "bid_writing_playbook" and ev.get("ok"):
+                    for hid in (ev.get("arguments") or {}).get("habit_ids") or ["all"]:
+                        if isinstance(hid, str) and hid not in selected_habits:
+                            selected_habits.append(hid)
+        except Exception:
+            pass
+    if selected_habits:
+        stats["selected_writing_habits"] = selected_habits
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 
@@ -1478,6 +1510,22 @@ def run_semi_finished(ctx, data) -> dict:
              **_cny_money_summary(money, ocr_cny=ocr_fee_cny)}
     if guardrail_warnings is not None:
         stats["guardrail_warnings"] = guardrail_warnings
+    selected_habits: list[str] = []
+    ev_log = output / "tool-events.private.jsonl"
+    if ev_log.is_file():
+        try:
+            for line in ev_log.read_text("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                if ev.get("tool") == "bid_writing_playbook" and ev.get("ok"):
+                    for hid in (ev.get("arguments") or {}).get("habit_ids") or ["all"]:
+                        if isinstance(hid, str) and hid not in selected_habits:
+                            selected_habits.append(hid)
+        except Exception:
+            pass
+    if selected_habits:
+        stats["selected_writing_habits"] = selected_habits
     refs = {role: ctx.store_bytes(_DOCUMENTS[role][0], blob, DOCX_MEDIA_TYPE) for role, blob in docs.items()}
     return {"files": refs, "semi_finished_summary": stats}
 

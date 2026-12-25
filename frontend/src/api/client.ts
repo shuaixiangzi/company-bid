@@ -31,6 +31,10 @@ import type {
   BatchMaterialStatusResponse,
   CompanyArchiveSummary,
   CompanyProfile,
+  WritingHabitCreatePayload,
+  WritingHabitItem,
+  WritingHabitPatchPayload,
+  WritingHabitsResponse,
   DeliverableFile,
   FinalBidAuditDetail,
   FinalBidAuditSummary,
@@ -413,6 +417,32 @@ export const api = {
     return request<CompanyProfile>('/company/profile', {
       method: 'PUT',
       body: JSON.stringify(payload),
+    });
+  },
+  listWritingHabits(enabledOnly = false): Promise<WritingHabitsResponse> {
+    const q = enabledOnly ? '?enabled_only=true' : '';
+    return request<WritingHabitsResponse>(`/company/writing-habits${q}`);
+  },
+  createWritingHabit(payload: WritingHabitCreatePayload): Promise<WritingHabitItem> {
+    return request<WritingHabitItem>('/company/writing-habits', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateWritingHabit(habitId: string, payload: WritingHabitPatchPayload): Promise<WritingHabitItem> {
+    return request<WritingHabitItem>(`/company/writing-habits/${encodeURIComponent(habitId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteWritingHabit(habitId: string): Promise<void> {
+    return request<void>(`/company/writing-habits/${encodeURIComponent(habitId)}`, {
+      method: 'DELETE',
+    });
+  },
+  resetWritingHabits(): Promise<WritingHabitsResponse> {
+    return request<WritingHabitsResponse>('/company/writing-habits/reset-defaults', {
+      method: 'POST',
     });
   },
   getLibraryHealth(): Promise<LibraryHealth> {

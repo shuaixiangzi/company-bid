@@ -34,6 +34,7 @@ import {
 import Icon from '@/components/Icon.vue';
 import CompanyMaterialDetailModal from '@/components/CompanyMaterialDetailModal.vue';
 import CompanyMaterialPreviewModal from '@/components/CompanyMaterialPreviewModal.vue';
+import CompanyWritingHabitsPanel from '@/components/CompanyWritingHabitsPanel.vue';
 import ArchivePackageCardModal from '@/components/ArchivePackageCardModal.vue';
 import ArchivePdfPageTaggerModal from '@/components/ArchivePdfPageTaggerModal.vue';
 import MonthlySocialSecurityModal from '@/components/MonthlySocialSecurityModal.vue';
@@ -54,7 +55,7 @@ import { inferFilenameHints, mergePerFileHints } from '@/utils/filenameHints';
 const { isSuperadmin } = useAuth();
 const toast = useToast();
 
-const activeTab = ref<'materials' | 'profile'>('materials');
+const activeTab = ref<'materials' | 'profile' | 'habits'>('materials');
 const loading = ref(true);
 const loadError = ref('');
 const showHealthDrawer = ref(false);
@@ -2197,6 +2198,14 @@ onMounted(loadAll);
       >
         公司基础档案（v{{ profile.revision }}）
       </button>
+      <button
+        type="button"
+        class="tab-btn"
+        :class="{ active: activeTab === 'habits' }"
+        @click="activeTab = 'habits'"
+      >
+        写标习惯手册
+      </button>
     </div>
 
     <!-- Tab 1: Materials -->
@@ -3694,7 +3703,7 @@ onMounted(loadAll);
     </div>
 
     <!-- Tab 2: Fixed Company Profile -->
-    <div v-else class="card">
+    <div v-else-if="activeTab === 'profile'" class="card">
       <div class="card-header">
         <div>
           <h2 class="card-title">公司基础档案</h2>
@@ -3770,6 +3779,9 @@ onMounted(loadAll);
         </div>
       </div>
     </div>
+
+    <!-- Tab 3: Company Writing Habits Playbook -->
+    <CompanyWritingHabitsPanel v-else-if="activeTab === 'habits'" />
 
     <!-- Simplified Upload Modal (advanced facts & technical options folded cleanly) -->
     <div v-if="showUploadModal" class="modal-backdrop" @click.self="showUploadModal = false">

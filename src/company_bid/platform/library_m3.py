@@ -715,6 +715,63 @@ class Library:
         dispatch_webhook_async(notice)
         return document
 
+    def list_writing_habits(self, actor_id, *, enabled_only: bool = False):
+        from .writing_habits import LAYOUT_BLOCK_CAPABILITIES, PRECEDENCE_RULE_ZH, list_writing_habits
+
+        with self.db._transaction() as connection:
+            self.db._actor(connection, actor_id)
+            self._company(connection)
+            items = list_writing_habits(connection, enabled_only=enabled_only)
+        return {
+            "precedence_rule": PRECEDENCE_RULE_ZH,
+            "layout_blocks": list(LAYOUT_BLOCK_CAPABILITIES),
+            "items": items,
+        }
+
+    def create_writing_habit(self, actor_id, body):
+        from .writing_habits import create_writing_habit
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            item = create_writing_habit(connection, actor_id, body)
+            self.db._audit(connection, "company.writing_habit_created", actor_id=actor_id)
+        return item
+
+    def update_writing_habit(self, actor_id, habit_id: str, body):
+        from .writing_habits import update_writing_habit
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            item = update_writing_habit(connection, actor_id, habit_id, body)
+            self.db._audit(connection, "company.writing_habit_updated", actor_id=actor_id)
+        return item
+
+    def delete_writing_habit(self, actor_id, habit_id: str):
+        from .writing_habits import delete_writing_habit
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            delete_writing_habit(connection, habit_id)
+            self.db._audit(connection, "company.writing_habit_deleted", actor_id=actor_id)
+
+    def reset_writing_habits(self, actor_id):
+        from .writing_habits import LAYOUT_BLOCK_CAPABILITIES, PRECEDENCE_RULE_ZH, list_writing_habits, seed_builtin_writing_habits
+
+        with self.db._transaction() as connection:
+            self._admin(connection, actor_id)
+            self._company(connection, write=True)
+            seed_builtin_writing_habits(connection, overwrite_existing=True)
+            self.db._audit(connection, "company.writing_habits_reset", actor_id=actor_id)
+            items = list_writing_habits(connection)
+        return {
+            "precedence_rule": PRECEDENCE_RULE_ZH,
+            "layout_blocks": list(LAYOUT_BLOCK_CAPABILITIES),
+            "items": items,
+        }
+
     @staticmethod
     def _material(connection, material_id, version=None):
         row = connection.execute(_MATERIALS + """ WHERE v.material_id = %s AND (%s::integer IS NULL OR v.version = %s)
@@ -2197,13 +2254,47 @@ class Library:
             "SELECT count(*) AS n FROM archive_entities WHERE to_rev IS NULL AND status = 'active'"
         ).fetchone()["n"])
         use_light = bool(light_snapshot) if light_snapshot is not None else (entity_count > light_snapshot_threshold())
+        frozen_writing_habits = []
+        if semi_finished:
+            from .writing_habits import load_frozen_writing_habits
+
+            frozen_writing_habits = load_frozen_writing_habits(connection)
 
         if use_light:
+            today_date = datetime.now(_COMPANY_TIMEZONE).date()
+            expired_creds = []
+            if semi_finished:
+                try:
+                    exp_rows = connection.execute(
+                        """SELECT v.category, COALESCE(v.group_title, v.title) AS title, v.valid_through
+                             FROM company_material_versions v
+                            WHERE v.availability = 'active'
+                              AND v.category IN ('business_license', 'qualification_certificate', 'financial_audit')
+                              AND v.valid_through IS NOT NULL AND v.valid_through < %s
+                              AND v.version = (SELECT max(n.version) FROM company_material_versions n WHERE n.material_id = v.material_id)
+                            ORDER BY v.category, v.valid_through DESC""",
+                        (today_date,),
+                    ).fetchall()
+                    seen_exp: set[tuple[str, str]] = set()
+                    for er in exp_rows:
+                        ek = (er["category"], str(er["title"]))
+                        if ek not in seen_exp:
+                            seen_exp.add(ek)
+                            expired_creds.append({
+                                "category": er["category"],
+                                "title": str(er["title"]),
+                                "valid_through": er["valid_through"].isoformat(),
+                                "days_expired": (today_date - er["valid_through"]).days,
+                            })
+                except Exception:
+                    expired_creds = []
             manifest = self._manifest(project, profile, reference, tender, tender_attachments, supplements, [],
                                       readable_supplement_formats=TENDER_FORMATS if semi_finished else MAIN_TENDER_FORMATS,
                                       archive_facts=semi_finished)
             return FrozenLibrary(
                 {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
+                 **({"platform_writing_habits": frozen_writing_habits} if frozen_writing_habits else {}),
+                 **({"platform_expired_credentials": expired_creds} if expired_creds else {}),
                  "platform_library_snapshot": {
                      "snapshot_mode": "light",
                      "profile_revision": head["revision"],
@@ -2377,11 +2468,30 @@ class Library:
             if semi_finished and png_only_groups and (vectors := frozen_archive_vectors(connection, png_only_groups, evidence, archive_cards)):
                 ref = self.store.put_json(uuid4().hex, "archive-embeddings.private", vectors)
                 vector_binding = {"path": str(self.store.resolve(ref["path"])), "sha256": ref["sha256"]}
+        expired_creds: list[dict] = []
+        if semi_finished:
+            today_exp = datetime.now(_COMPANY_TIMEZONE).date()
+            seen_exp: set[tuple[str, str]] = set()
+            for m in materials:
+                if (m["category"] in {"business_license", "qualification_certificate", "financial_audit"}
+                        and m.get("valid_through") and m["valid_through"] < today_exp):
+                    title_exp = str(m.get("group_title") or m["name"])
+                    ek = (m["category"], title_exp)
+                    if ek not in seen_exp:
+                        seen_exp.add(ek)
+                        expired_creds.append({
+                            "category": m["category"],
+                            "title": title_exp,
+                            "valid_through": m["valid_through"].isoformat(),
+                            "days_expired": (today_exp - m["valid_through"]).days,
+                        })
         return FrozenLibrary(
             {"manifest": manifest, **({ORIGINS_KEY: origins} if origins else {}),
              **({"platform_archive_cards": archive_cards} if archive_cards else {}),
              **({"platform_archive_embeddings": vector_binding} if vector_binding else {}),
              **({"platform_archive_pdf_ocr": lazy_pdf_ocr_rows} if lazy_pdf_ocr_rows else {}),
+             **({"platform_writing_habits": frozen_writing_habits} if frozen_writing_habits else {}),
+             **({"platform_expired_credentials": expired_creds} if expired_creds else {}),
              "platform_library_snapshot": {
                  "snapshot_mode": "full",
                  "profile_revision": head["revision"],

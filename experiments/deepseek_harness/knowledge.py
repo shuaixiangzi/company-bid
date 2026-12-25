@@ -98,8 +98,11 @@ def tool_specs() -> list[dict]:
           "rotate_cw": _ROTATE_CW, "region": _REGION, "crop": _CROP, "text_offset": _INT, "limit": _POS}, ("evidence_id",)),
         ("bid_company_facts", "列出公司已核档案事实和经办人明确提供的本次项目决定，各项均有来源编号。",
          _PAGING, ()),
-        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部营业执照/资质/体系认证/财务审计清单（core_credentials），以及业绩和人员统计。",
+        ("bid_company_archive_summary", "查看冻结公司档案库收录范围、分类数量、全部有效营业执照/资质/体系认证/财务审计清单（core_credentials）、已过期证照提醒（expired_credentials）、业绩和人员统计，以及简短的公司写标习惯能力表（writing_playbook_index，含可用排版积木与习惯简述，供按需选用）。",
          {}, ()),
+        ("bid_writing_playbook", "【按需拉取】读取公司已启用的写标习惯卡详细做法、退让条件（招标要求冲突时无条件让位于招标原式）及 draft_write 排版积木示例（如 evidence_card 跨页重复表头卡、image_grid 多列并排粘贴框）。请先看 bid_company_archive_summary 返回的 writing_playbook_index 简表，审清本次招标响应格式后，一次批量传入不冲突的 habit_ids 拉取细则。",
+         {"habit_ids": {"type": "array", "maxItems": 20, "items": _STRING,
+                        "description": "从 writing_playbook_index 中选出的 habit_id 列表；省略或传 ['all'] 返回全部已启用习惯。"}}, ()),
         ("bid_company_search_performances", "按年份、金额、业主单位、人员岗位和必备证明页检索业绩套包（可按 limit<=20 或 offset 翻页凑满初评+详评所需项数）。涉及指定业主时优先传 owner（多个业主可用空格分隔按任一匹配）。查拟派人员个人业绩时传 person_name 与可选 person_role（如 项目经理/技术负责人/安全员/参与；不传 person_name 则按企业业绩检索，不产生人员提示）。个人业绩结果按三梯队返回：attested_personal（原件载明可直接引用）> claimed_needs_proof（内部认领须在待办提示补业主证明）> unassigned_potential（未登记人员的同类大合同，严禁直接写成已完成个人业绩，仅作待办参考）。若返回 low_confidence=true 说明库内无高相关业绩，禁止强行凑数。",
          {"query": _STRING, "owner": _STRING, "person_name": _STRING, "person_role": _STRING,
           "include_unassigned_candidates": {**_BOOL, "default": True},
@@ -560,6 +563,8 @@ class Knowledge:
                 self.authorizations = decisions
             self.ocr = _json_bytes(manifest["ocr"]) if manifest.get("ocr") else []
             self.tender_unpack = _json_bytes(manifest["tender_unpack"]) if manifest.get("tender_unpack") else None
+            self.writing_habits = _json_bytes(manifest["writing_habits"]) if manifest.get("writing_habits") else []
+            self.expired_credentials = _json_bytes(manifest["expired_credentials"]) if manifest.get("expired_credentials") else []
             verified_cards = {}
             if manifest.get("verified_cards"):
                 vc_raw = _json_bytes(manifest["verified_cards"])
@@ -1563,7 +1568,54 @@ class Knowledge:
         return result
 
     def _archive_summary(self):
-        return self.package_index.summary()
+        from company_bid.platform.writing_habits import LAYOUT_BLOCK_CAPABILITIES, PRECEDENCE_RULE_ZH
+
+        out = dict(self.package_index.summary())
+        if self.expired_credentials:
+            out["expired_credentials"] = list(self.expired_credentials)
+            out["expired_credentials_notice"] = (
+                "以下公司证照库内已有原件但已过有效期，系统已自动拦截不可挂载。"
+                "若本标需要，请在《待办与风险清单》P0 明确注明「库内原件已于对应日期过期，须更换最新有效扫描件」，切勿误报为「库内未收录」。"
+            )
+        out["writing_playbook_index"] = {
+            "precedence_rule": PRECEDENCE_RULE_ZH,
+            "layout_blocks": list(LAYOUT_BLOCK_CAPABILITIES),
+            "habits": [
+                {
+                    "habit_id": h["habit_id"],
+                    "title": h["title"],
+                    "chapter_scope": h.get("chapter_scope", "通用"),
+                    "bid_types": h.get("bid_types", ["通用"]),
+                    "trigger_hint": h.get("trigger_hint", ""),
+                    "block_types": h.get("block_types", []),
+                }
+                for h in self.writing_habits
+            ],
+            "how_to_use": (
+                "审清本次招标响应格式后，严格以招标原表和摆放要求为第一导向；"
+                "对招标未限定细节的章节，一次批量调用 bid_writing_playbook(habit_ids=[...]) 拉取适用习惯的详细做法与积木示例。"
+            ),
+        }
+        return out
+
+    def _writing_playbook(self, habit_ids=None):
+        from company_bid.platform.writing_habits import LAYOUT_BLOCK_CAPABILITIES, PRECEDENCE_RULE_ZH
+
+        by_id = {h["habit_id"]: h for h in self.writing_habits}
+        if not habit_ids or "all" in habit_ids:
+            matched = list(self.writing_habits)
+            unknown = []
+        else:
+            matched = [by_id[hid] for hid in dict.fromkeys(habit_ids) if hid in by_id]
+            unknown = [hid for hid in dict.fromkeys(habit_ids) if hid not in by_id]
+        result = {
+            "precedence_rule": PRECEDENCE_RULE_ZH,
+            "layout_blocks": list(LAYOUT_BLOCK_CAPABILITIES),
+            "habits": matched,
+        }
+        if unknown:
+            result["unknown_habit_ids"] = unknown
+        return result
 
     def bind_light_archive_search(self, callback):
         """Bind a revision-isolated archive search callback (frozen_catalog_revision) for light snapshots."""
@@ -1893,6 +1945,7 @@ def call(name: str, args: dict) -> list[dict]:
                    "bid_company_evidence": knowledge._company_evidence,
                    "bid_company_facts": knowledge._company_facts,
                    "bid_company_archive_summary": knowledge._archive_summary,
+                   "bid_writing_playbook": knowledge._writing_playbook,
                    "bid_company_search_performances": knowledge._search_performances,
                    "bid_company_search_personnel": knowledge._search_personnel,
                    "bid_company_check_protected_pricing": knowledge._check_protected_pricing,

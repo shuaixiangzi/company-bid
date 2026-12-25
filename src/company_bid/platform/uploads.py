@@ -75,6 +75,7 @@ _ERRORS = {
     "sync_root_not_configured": (403, "服务端未配置允许同步的本地目录白名单（COMPANY_BID_SYNC_ALLOWED_ROOTS），请使用命令行同步工具或联系管理员配置。"),
     "sync_path_forbidden": (403, "所选路径不在允许同步的受控根目录内。"),
     "sync_path_not_found": (404, "所选目录或台账文件不存在。"),
+    "builtin_habit_cannot_delete": (400, "内置写标习惯不可删除，可关闭开关停用或编辑微调。"),
 }
 
 
