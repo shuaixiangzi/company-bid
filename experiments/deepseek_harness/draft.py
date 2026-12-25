@@ -108,8 +108,6 @@ def tool_specs():
                                  "description":"仅 issued_form，键为原表域名或从 1 开始的待办域序号，值为已核事实"},
                  "min_row_height_cm":{"type":"number","minimum":0.3,"maximum":6,
                                       "description":"table/source_table/image_grid 的显式最小行高（0.3–6 厘米），内容可撑高"},
-                 "header_rows":{"type":"array","items":{"type":"array","items":text},
-                                "description":"仅 evidence_card，1–4行字符串矩阵作为跨页自动重复表头（如 [['姓名','职务'],['王力志','项目经理']]）"},
                  "repeat_header":{"type":"boolean","description":"仅 evidence_card，跨页自动重复 header_rows（默认 true）"},
                  "columns":{"type":"integer","minimum":1,"maximum":3,"description":"仅 image_grid，并排列数（1–3，默认 2）"},
                  "cells":{"type":"array","description":"仅 image_grid，单元格数组 [{label?,evidence_id?|evidence_ids?|group_id?,placeholder?}]"}},
@@ -171,6 +169,9 @@ def _check_block(block):
         _check_text(block.get("text"))
     if kind=="heading" and block.get("level",1) not in (1,2,3):
         raise ValueError("heading.level 取 1、2 或 3")
+    if kind in TABLE_BLOCKS and "header_rows" in block:
+        if type(block["header_rows"]) is not int or block["header_rows"] < 0:
+            raise ValueError("table/source_table.header_rows 必须为非负整数")
     if kind=="table":
         rows=block.get("rows")
         if not isinstance(rows,list) or not rows or not isinstance(rows[0],list) or not rows[0]:
@@ -1564,7 +1565,7 @@ def _keep_form_table_line_height(document, source):
             successor.addprevious(deepcopy(original))
 
 
-def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form=None,native_form=None,force_landscape=None):
+def _block(d,b,style,*,toc_heading=False,evidence_page_break=None,original_form=None,native_form=None,force_landscape=None):
     kind=b["type"]
     if kind == "source_table" and "block" in b:
         _check_block(b)
@@ -1574,22 +1575,24 @@ def _block(d,b,style,*,toc_heading=False,evidence_page_break=False,original_form
     if kind in TABLE_BLOCKS:
         return _table(d,b,style,force_landscape=force_landscape)
     if kind=="evidence":
-        return _picture(d,b["evidence_id"],b.get("caption",""),page_break_before=evidence_page_break,
+        return _picture(d,b["evidence_id"],b.get("caption",""),page_break_before=bool(evidence_page_break),
                         max_height_cm=20.5 if evidence_page_break else 18.5)
     if kind=="group":
         import knowledge
         pages=knowledge.evidence_group(b["group_id"])
         if not pages:
             raise ValueError("证据组为空")
-        first=_picture(d,pages[0]["evidence_id"],b.get("caption",""),page_break_before=evidence_page_break,
+        first=_picture(d,pages[0]["evidence_id"],b.get("caption",""),page_break_before=bool(evidence_page_break),
                        max_height_cm=20.5 if evidence_page_break else 18.5)
         for page in pages[1:]:
             _picture(d,page["evidence_id"],"",page_break_before=True,max_height_cm=20.5)
         return first
     if kind == "evidence_card":
-        return _evidence_card(d, b, style, page_break_before=bool(b.get("page_break_before")))
+        pb = bool(b.get("page_break_before")) if evidence_page_break is None else bool(evidence_page_break)
+        return _evidence_card(d, b, style, page_break_before=pb)
     if kind == "image_grid":
-        return _image_grid(d, b, style, page_break_before=bool(b.get("page_break_before")))
+        pb = bool(b.get("page_break_before")) if evidence_page_break is None else bool(evidence_page_break)
+        return _image_grid(d, b, style, page_break_before=pb)
     if kind=="issued_form":
         original = original_form if original_form is not None else _issued_form_document(b["source_id"])
         body = _prepared_issued_form(b, original, document=d)
@@ -2165,16 +2168,16 @@ def _render(role,chapters,target,title,names=None):
                 after_toc_in_chapter = True
             elif kind == "break" or page_break or section_started or same_chapter_toc_break:
                 after_toc_in_chapter = False
-            evidence = kind in {"evidence", "group"}
+            self_page_break = kind in {"evidence", "group", "evidence_card", "image_grid"}
             toc_heading = toc_chapter and kind == "heading" and "".join(b["text"].split()) == "目录"
-            if page_break and kind not in TEXT_BLOCKS and not evidence:
+            if page_break and kind not in TEXT_BLOCKS and not self_page_break:
                 d.add_page_break()
-            p=_block(d,render_block,style,toc_heading=toc_heading,evidence_page_break=bool(evidence and page_break),
+            p=_block(d,render_block,style,toc_heading=toc_heading,evidence_page_break=bool(self_page_break and page_break),
                      original_form=original if form_role == "self" else None,
                      native_form=native if form_role == "self" else None,
                      force_landscape=wants_landscape if kind in TABLE_BLOCKS else None)
             previous_break = p if kind == "break" else None
-            previous_was_evidence = evidence
+            previous_was_evidence = kind in {"evidence", "group", "evidence_card"}
             if kind in {"heading", "p"} and form_role == "intro":
                 p.paragraph_format.keep_together = True
                 p.paragraph_format.keep_with_next = True

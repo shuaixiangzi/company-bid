@@ -558,3 +558,45 @@ def test_extract_normalizer_cleans_bid_types_and_missing_placeholder():
     raw2 = raw.model_copy(update={"bid_types": ["施工工程", "技术服务", "通用"]})
     out2 = normalize_extracted_habit(raw2, filename="人员2.docx", stats={"paragraphs": 2, "tables": 1, "images": 11})
     assert out2["draft"]["bid_types"] == ["通用"]
+
+
+def test_draft_write_schema_has_no_header_rows_type_collision_and_single_page_break(tmp_path: Path, monkeypatch):
+    _, loaded = _build_fixture_manifest(tmp_path)
+    monkeypatch.setattr(knowledge, "_knowledge", lambda: loaded)
+
+    # 1. draft_write JSON schema must NOT force header_rows to type=array (collides with table integer header_rows!)
+    write_tool = next(t for t in draft.tool_specs() if t["name"] == "draft_write")
+    block_props = write_tool["inputSchema"]["properties"]["blocks"]["items"]["properties"]
+    assert "header_rows" not in block_props or block_props["header_rows"].get("type") != "array"
+
+    # Both table (integer header_rows) and evidence_card (2D array header_rows) validate cleanly
+    draft._check_block({"type": "table", "rows": [["A", "B"], ["1", "2"]], "header_rows": 1})
+    draft._check_block({"type": "evidence_card", "header_rows": [["姓名", "职务"], ["王力志", "项目经理"]], "group_id": "grp-wang"})
+    with pytest.raises(ValueError, match="非负整数"):
+        draft._check_block({"type": "table", "rows": [["A", "B"], ["1", "2"]], "header_rows": [["A", "B"]]})
+
+    # 2. Full _render with page_break_before=True on evidence_card must NOT emit a double blank-page break,
+    #    and a heading following evidence_card cleanly starts on a new page!
+    out_docx = tmp_path / "rendered.docx"
+    draft._render(
+        "bid",
+        [
+            ("ch_pers", [
+                {"type": "heading", "level": 1, "text": "人员证明"},
+                {"type": "evidence_card", "page_break_before": True, "header_rows": [["姓名", "职务"], ["王力志", "项目经理"]], "group_id": "grp-wang"},
+                {"type": "heading", "level": 2, "text": "技术负责人—朱桂伟"},
+                {"type": "p", "text": "正文段落。"},
+            ])
+        ],
+        out_docx,
+        "测试项目",
+    )
+    doc = Document(str(out_docx))
+    # Must NOT have an explicit <w:br w:type="page"/> paragraph right before the evidence_card table
+    explicit_brs = doc.element.body.xpath(".//w:br[@w:type='page']")
+    assert len(explicit_brs) == 0
+    # Card header first cell carries pageBreakBefore (1 break only) AND following heading carries pageBreakBefore
+    card_p = doc.tables[0].cell(0, 0).paragraphs[0]
+    assert card_p.paragraph_format.page_break_before is True
+    next_h = next(p for p in doc.paragraphs if "技术负责人" in p.text)
+    assert next_h.paragraph_format.page_break_before is True
