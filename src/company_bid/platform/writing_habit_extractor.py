@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .archive_assistant_provider import ArchiveAssistantError, json_call
 from .writing_habits import PRECEDENCE_RULE_ZH, compile_visual_config
 
-MAX_HABIT_SNIPPET_BYTES = 50 * 1024 * 1024
+MAX_HABIT_SNIPPET_BYTES = 200 * 1024 * 1024
 _MAX_DIGEST_BLOCKS = 80
 _MAX_TABLE_ROWS = 14
 _MAX_TABLE_COLS = 10

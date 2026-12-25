@@ -517,3 +517,12 @@ def test_extract_writing_habit_from_docx_normalization_and_jargon_guard(tmp_path
     # Draft payload validates directly against WritingHabitCreate
     validated = WritingHabitCreate(**draft_data)
     assert validated.title == "法人与代理人身份证四格并排框"
+
+
+def test_extract_upload_path_bypass_16kb_request_body_limit():
+    from company_bid.platform import api as platform_api
+    from company_bid.platform.writing_habit_extractor import MAX_HABIT_SNIPPET_BYTES
+
+    assert platform_api._UPLOAD_PATH.fullmatch("/company/writing-habits/extract-from-docx") is not None
+    assert platform_api._UPLOAD_PATH.fullmatch("/company/personnel-groups/grp-1/social-security") is not None
+    assert MAX_HABIT_SNIPPET_BYTES >= 200 * 1024 * 1024

@@ -1075,7 +1075,7 @@ onMounted(loadHabits);
               </span>
             </h3>
             <div class="subtle" style="font-size: 12px; margin-top: 2px">
-              从历史标书里复制粘贴 1～5 页样例另存为 `.docx` 上传，系统自动识别排版样式并生成预览，您只需审核并点击保存。
+              从历史标书里复制粘贴 1～5 页样例另存为 .docx 上传，系统自动识别排版样式并生成预览，您只需审核并点击保存。
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" :disabled="importing" @click="importModalOpen = false">
@@ -1113,9 +1113,9 @@ onMounted(loadHabits);
               </span>
             </template>
             <template v-else>
-              <strong style="font-size: 14px">点击选择或拖拽 `.docx` 样例文件到此处</strong>
+              <strong style="font-size: 14px">点击选择或拖拽 .docx 样例文件到此处</strong>
               <span class="subtle" style="font-size: 12px">
-                支持带表格、跨页表头、图片粘贴框、多级标题或评审索引链接的真实标书片段（≤ 50 MB）
+                支持带表格、跨页表头、图片粘贴框、多级标题或评审索引链接的真实标书片段（≤ 200 MB）
               </span>
             </template>
           </div>

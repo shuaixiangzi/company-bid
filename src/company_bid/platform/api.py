@@ -48,7 +48,7 @@ CommandKey = Annotated[
 _MAX_REQUEST_SIZE = 16 * 1024
 _MAX_FIXTURE_SIZE = 1024 * 1024
 _UPLOAD_PATH = re.compile(
-    r"/(?:projects/[^/]+/(?:inputs|final-audits)|company/materials(?:/[^/]+/versions)?|standalone-audits/cases(?:/[^/]+/versions)?|tender-unpack|delivery-tools/(?:dual-compare|wps-deliver|compress))$"
+    r"/(?:projects/[^/]+/(?:inputs|final-audits)|company/(?:materials(?:/[^/]+/versions)?|writing-habits/extract-from-docx|personnel-groups/[^/]+/social-security)|standalone-audits/cases(?:/[^/]+/versions)?|tender-unpack|delivery-tools/(?:dual-compare|wps-deliver|compress))$"
 )
 _DELIVERY_NAMES = {
     "bid_docx": "投标文件.docx",
@@ -346,6 +346,10 @@ class _BoundedRequestBody:
                 limit = 512 * 1024 * 1024
             elif re.fullmatch(r"/company/assistant/(?:intake/sessions/[^/]+/commit|chat/threads/[^/]+/actions)", scope["path"]):
                 limit = 2 * 1024 * 1024
+            elif scope["path"].startswith("/company/writing-habits"):
+                limit = 256 * 1024
+        elif scope["method"] == "PATCH" and scope["path"].startswith("/company/writing-habits"):
+            limit = 256 * 1024
 
         async def bounded_receive():
             nonlocal size
