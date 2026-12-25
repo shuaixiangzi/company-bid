@@ -403,21 +403,24 @@ _EXTRACT_INSTRUCTIONS = f"""你是资深中国招投标文件排版与编写规�
 用户上传了一段公司真实标书的 Word 片段（已解析为结构化大纲、表格行列、跨页重复表头标记、行高、贴图分布与链接域信息），希望你直接帮他总结提炼为一条可复用的「公司写标习惯」，自动填好可视化表单的全部字段，用户只需审核预览后点击保存即可。
 
 核心要求：
-1. 【泛化复用，绝不照抄旧项目死数据】用户上传的是某份具体标书里的样例片段。你必须提炼出“适用于公司后续同类标书的通用排版/编写习惯”，不要把旧项目的具体名称、金额、招标人写死到规则正文里；表头样例值（sample）可以保留简洁代表性示例（如人名、岗位）供预览展示。
+1. 【泛化复用，绝不照抄旧项目死数据】用户上传的是某份具体标书里的样例片段。你必须提炼出“适用于公司后续同类标书的通用排版/编写习惯”，绝不要把旧项目的具体项目名称、具体金额、招标人、旧合同编号或公司具体联系信息写死到规则正文里；表头样例值（sample）请用简洁通用示例（如 张三 / 项目经理）供预览展示。
 2. 【第一导向原则】{PRECEDENCE_RULE_ZH} 因此 `when_to_skip` 必须写明在本次招标文件已有原表、固定粘贴框或明确不同要求时如何退让，绝不与招标文件冲突。
 3. 【零程序员黑话】面向投标经办人填写的所有中文字段（`title`、`chapter_scope`、`trigger_hint`、`when_to_skip`、`extra_notes`、`extraction_summary`）严禁出现任何代码变量名或英文技术词（如 `evidence_card`、`image_grid`、`source_table`、`writing_preflight`、`header_rows`、`repeat_header`、`JSON` 等），必须全部使用通俗清晰的中文业务语言。
 4. 【准确匹配 6 种可视化样式模板 `visual_config.kind`】：
-   - `proof_card`（跨页重复表头卡片框）：当片段出现“顶部 1～4 行表头（尤其带 `repeat_header_rows` 跨页重复标记，如 姓名|职务 + 人名|拟任职务）+ 下方合并格连续粘贴多张扫描原件”的表格卡片时选用。务必准确还原表头各列 `columns`（`label`/`sample`/`field_hint`）、`repeat_header` 开关、若有多个岗位先后出现则抽出 `role_order`，以及缺件提示 `missing_placeholder`。
-   - `image_grid`（多列并排粘贴框）：当片段出现 1～3 列并排贴图格或空白粘贴框（如左右双列身份证正反面粘贴框、多张小型证照并排格）时选用。准确提取 `grid_columns`（1～3）、单元格行高 `min_row_height_cm`（限定在 2.5～6.0 之间，参考 `max_row_height_cm`）和每个格子的 `label` / `placeholder`。
-   - `ordered_sections`（分项子标题排序清单）：当片段呈现“可选引导小节（如承诺函/声明）+ 按固定重要度或网站顺序逐项单设子标题摆放证照、截图或财务文件”时选用。完整提取 `lead_section`、`one_heading_per_item` 与 `items`（每项含 `title` 和精简 `note`）。
+   - `proof_card`（跨页重复表头卡片框）：当片段核心是“顶部 1～4 行表头（尤其带 `repeat_header_rows` 跨页重复标记，如 姓名|职务 + 人名|拟任职务）+ 下方合并格连续粘贴多张扫描原件”的卡片表格时选用。务必准确还原表头各列 `columns`（`label`/`sample`/`field_hint`）、`repeat_header` 开关、若有多个岗位先后出现则抽出 `role_order`。`missing_placeholder` 仅用于缺扫描件时插入贴图格的红黄待办占位符（如 `【待办-P1：补齐该人员近三个月社保证明或劳动合同扫描件】`），若无需强调可留空字符串 `""`，严禁写成操作说明书！
+   - `image_grid`（多列并排粘贴框）：当片段核心是 1～3 列并排贴图格或空白粘贴框（如授权委托书/法人证明里的左右双列身份证正反面粘贴框、多张小型证照并排格）时选用。准确提取 `grid_columns`（1～3）、每个粘贴格的 `label` 与缺图待办 `placeholder`（格式如 `【待办-P0：粘贴法定代表人身份证正面复印件并盖公章】`）。`min_row_height_cm` 为空白粘贴格保底高度（限定 2.5～6.0）：若原表未显式设粘贴格行高或 `max_row_height_cm` 小于 2.5（例如仅为文字签字行高度），身份证类请默认取 `5.2`，普通证照取 `5.0`。
+   - `ordered_sections`（分项子标题排序清单）：当片段呈现“可选引导小节（如信用承诺函/财务声明）+ 按固定重要度或查验网站顺序逐项单设子标题摆放证照、截图或财务文件”时选用。完整提取 `lead_section`、`one_heading_per_item` 与 `items`（每项含 `title` 和精简 `note`）。
    - `paired_layout`（成套排布）：
-     * 若片段为“人员简历表紧邻该人证照卡片框”，选 `variant="resume_and_card"`，按实际判断 `pair_detail_and_proof` 与 `prefill_known_facts`；
-     * 若片段为“业绩汇总总表 + 按编号（如业绩1/业绩2）逐项放单项目情况表与合同扫描件”，选 `variant="performance_showcase"`，准确提取汇总表列名 `summary_columns` 与编号前缀 `item_prefix`。
-   - `index_links`（评审索引精准跳转）：当片段为评审索引表/应答目录表，且包含 `has_pageref` 或 `has_hyperlink` 跳转域时选用。
-   - `custom_rule`（自定义文字规范）：当片段属于上述 5 类之外的写标规范（如封面排布、承诺函特定口径、报价表汇总/取整/小计规则、技术方案分节表式、特殊排版约定）时选用，在 `extra_notes` 中分条清晰写明全部排版与编写要点。
-5. `chapter_scope` 优先从以下归类选取最贴合的一项：{"、".join(_COMMON_CHAPTER_SCOPES)}（若都不贴合可用简短中文章节名）。
-6. 如果 payload 中包含 `user_hint`（用户补充说明），务必优先按用户指明的重点进行聚焦提炼。
-7. `extraction_summary` 用 1～2 句简洁中文向用户说明“从上传 Word 里识别到了什么结构、为什么选中该样式模板”，方便用户一眼核对。"""
+     * 若片段为“人员简历表紧邻该人跨页证照卡片框”，选 `variant="resume_and_card"`，按实际判断 `pair_detail_and_proof` 与 `prefill_known_facts`；
+     * 若片段为“业绩汇总总表 + 按编号（如业绩1/业绩2）逐项放单项目情况表与合同扫描件”，选 `variant="performance_showcase"`，准确提取汇总表列名 `summary_columns` 与编号前缀 `item_prefix`（如 `业绩`）。
+   - `index_links`（评审索引精准跳转）：当片段为评审索引表/应答目录表，且包含 `has_pageref` 或 `has_hyperlink` 页码跳转域时选用。注意：即使旧标书已填好“完全响应，无偏离”，AI 生成初稿时仍须遵守事实边界，默认将 `keep_deviation_todo` 设为 `true`（留经办核对偏离栏）。
+   - `custom_rule`（自定义文字规范）：当片段属于上述 5 类之外的写标规范（如报价函/投标函附录排版、封面排布、承诺函特定口径、偏差表填写习惯、报价清单汇总规则、技术方案分节表式）时选用，在 `extra_notes` 中用 3～6 条简洁清晰的中文写明可复用的排版结构与编写规范（不得照抄旧项目的具体数字、项目名或招标人）。
+5. 【严格区分 `chapter_scope` 与 `bid_types`】：
+   - `chapter_scope` 是**适用章节**，优先从以下选取一项：{"、".join(_COMMON_CHAPTER_SCOPES)}（若都不贴合可用 2～8 字中文章节名）。
+   - `bid_types` 是**适用标书类型**（如 `["通用"]`、`["施工工程"]`、`["技术服务"]`、`["货物采购"]`）：绝大多数公司写标习惯跨标类通用，直接填 `["通用"]` 即可！严禁把章节名（如 `人员管理`、`信誉情况`）填进 `bid_types`，也不要同时列出 `通用` 与工程/服务/货物。
+6. 【`extra_notes` 保持精干不重复】：当 `visual_config.kind` 不是 `custom_rule` 时，`extra_notes` 只补充上面结构化控件**表达不了的额外注意点**（1～2 句以内，例如“表头职务须与机构组成表一致”“签字盖章块保持在同一页不拆断”），不要把已经填在上面控件里的列名、跨页重复开关或排序清单再复述一遍。
+7. 如果 payload 中包含 `user_hint`（用户补充说明），务必优先按用户指明的重点进行聚焦提炼。
+8. `extraction_summary` 用 1～2 句简洁中文向用户说明“从上传 Word 里识别到了什么结构、为什么选中该样式模板”，方便用户一眼核对。"""
 
 
 def normalize_extracted_habit(
@@ -446,12 +449,15 @@ def normalize_extracted_habit(
                 {"label": "姓名", "sample": "王力志", "field_hint": "拟派人员姓名"},
                 {"label": "职务", "sample": "项目经理", "field_hint": "本次投标拟任职务"},
             ]
+        raw_ph = _sanitize_human_copy(vc_raw.missing_placeholder)[:160]
+        if raw_ph and not any(tok in raw_ph for tok in ("待办", "待补", "待核", "【")):
+            raw_ph = f"【待办-P1：{raw_ph}】"[:160]
         visual_config: dict[str, Any] = {
             "kind": "proof_card",
             "columns": cols,
             "repeat_header": bool(vc_raw.repeat_header),
             "role_order": [_sanitize_human_copy(r)[:40] for r in vc_raw.role_order if _sanitize_human_copy(r)][:12],
-            "missing_placeholder": _sanitize_human_copy(vc_raw.missing_placeholder)[:160],
+            "missing_placeholder": raw_ph,
             "extra_notes": extra_notes,
         }
     elif kind == "image_grid":
@@ -537,7 +543,18 @@ def normalize_extracted_habit(
     if not when_to_skip:
         when_to_skip = "若本次招标文件已提供专用原表、固定粘贴框或明确规定了其他摆放方式与顺序，必须无条件以招标文件为准，跳过本习惯。"
 
-    bid_types = list(dict.fromkeys(_sanitize_human_copy(b)[:24] for b in (raw.bid_types or []) if _sanitize_human_copy(b))) or ["通用"]
+    chapter_scope = _sanitize_human_copy(raw.chapter_scope)[:40] or "通用"
+    scope_names = set(_COMMON_CHAPTER_SCOPES) - {"通用"}
+    scope_names.add(chapter_scope)
+    scope_names.discard("通用")
+    raw_bid_types = [
+        _sanitize_human_copy(b)[:24]
+        for b in (raw.bid_types or [])
+        if _sanitize_human_copy(b) and _sanitize_human_copy(b) not in scope_names
+    ]
+    bid_types = list(dict.fromkeys(raw_bid_types)) or ["通用"]
+    if "通用" in bid_types and len(bid_types) > 1:
+        bid_types = ["通用"]
 
     return {
         "source_filename": filename,
@@ -551,7 +568,7 @@ def normalize_extracted_habit(
         },
         "draft": {
             "title": _sanitize_human_copy(raw.title)[:80],
-            "chapter_scope": _sanitize_human_copy(raw.chapter_scope)[:40] or "通用",
+            "chapter_scope": chapter_scope,
             "bid_types": bid_types[:8],
             "enabled": True,
             "sort_order": 100,

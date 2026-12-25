@@ -1048,7 +1048,7 @@ onMounted(loadHabits);
 
             <div class="studio-preview-tip">
               <Icon name="shield" :size="14" />
-              <span>下载的 `.docx` 由正式写标 Word 引擎实时渲染，可在 WPS / Word 中核对真实的字体、边框与跨页重复表头效果。</span>
+              <span>下载的 .docx 由正式写标 Word 引擎实时渲染，可在 WPS / Word 中核对真实的字体、边框与跨页重复表头效果。</span>
             </div>
           </div>
         </div>

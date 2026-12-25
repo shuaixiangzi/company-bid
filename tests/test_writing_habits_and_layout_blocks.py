@@ -526,3 +526,35 @@ def test_extract_upload_path_bypass_16kb_request_body_limit():
     assert platform_api._UPLOAD_PATH.fullmatch("/company/writing-habits/extract-from-docx") is not None
     assert platform_api._UPLOAD_PATH.fullmatch("/company/personnel-groups/grp-1/social-security") is not None
     assert MAX_HABIT_SNIPPET_BYTES >= 200 * 1024 * 1024
+
+
+def test_extract_normalizer_cleans_bid_types_and_missing_placeholder():
+    from company_bid.platform.writing_habit_extractor import (
+        ExtractedWritingHabitOutput,
+        normalize_extracted_habit,
+    )
+
+    raw = ExtractedWritingHabitOutput.model_validate({
+        "title": "人员资质跨页表头卡",
+        "chapter_scope": "人员管理",
+        "bid_types": ["人员管理"],
+        "trigger_hint": "展示人员证照扫描件时使用跨页表头卡片。",
+        "when_to_skip": "招标文件提供原表时以招标文件为准。",
+        "visual_config": {
+            "kind": "proof_card",
+            "columns": [{"label": "姓名", "sample": "张三", "field_hint": "人员姓名"}],
+            "repeat_header": True,
+            "role_order": ["项目经理"],
+            "missing_placeholder": "补齐该人员近三个月社保扫描件",
+            "extra_notes": "职务与机构表保持一致。",
+        },
+        "extraction_summary": "识别到人员证照跨页表头卡。",
+    })
+    out = normalize_extracted_habit(raw, filename="人员2.docx", stats={"paragraphs": 2, "tables": 1, "images": 11})
+    assert out["draft"]["bid_types"] == ["通用"]
+    assert out["draft"]["visual_config"]["missing_placeholder"].startswith("【待办-P1：")
+
+    # Also collapses redundant ["通用", "施工工程", "技术服务"] -> ["通用"]
+    raw2 = raw.model_copy(update={"bid_types": ["施工工程", "技术服务", "通用"]})
+    out2 = normalize_extracted_habit(raw2, filename="人员2.docx", stats={"paragraphs": 2, "tables": 1, "images": 11})
+    assert out2["draft"]["bid_types"] == ["通用"]
