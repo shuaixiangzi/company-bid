@@ -2221,6 +2221,77 @@ def audit_personnel_llm(
     scan_ids = {p["source_id"] for p in packed_pages}
     scan_locations = {p["location"] for p in packed_pages if p["location"]}
 
+    def _resolve_person_loc_refs(
+        person_obj: LLMPersonnelItem,
+        explicit_sid: str = "",
+        explicit_tid: int | None = None,
+        extra_loc: str = "",
+    ) -> dict[str, Any]:
+        """Resolve structured section_id / table_id for personnel findings from corpus images/tables."""
+        sid = explicit_sid.strip()
+        tid = explicit_tid if isinstance(explicit_tid, int) else None
+        if corpus is not None and getattr(corpus, "sections", None):
+            ch_to_sid = {str(s.get("chapter") or ""): str(s.get("section_id") or "") for s in corpus.sections if s.get("chapter")}
+            if not sid:
+                loc_candidates = [
+                    extra_loc,
+                    person_obj.location,
+                    person_obj.labor_contract_location,
+                    person_obj.id_card_location,
+                    *(c.location for c in person_obj.matched_certs),
+                    *person_obj.social_security_locations,
+                ]
+                loc_blob = " ".join(x for x in loc_candidates if isinstance(x, str) and x.strip())
+                src_ids = {c.source_id for c in person_obj.matched_certs if getattr(c, "source_id", "")}
+                if getattr(corpus, "images", None):
+                    for im in corpus.images:
+                        im_ch = str(im.get("chapter") or "")
+                        if not im_ch or im_ch not in ch_to_sid:
+                            continue
+                        if (
+                            im.get("candidate_id") in src_ids
+                            or f"第{im.get('order_index')}张" in loc_blob
+                            or (im.get("candidate_id") and str(im.get("candidate_id")) in loc_blob)
+                        ):
+                            sid = ch_to_sid[im_ch]
+                            break
+            pname = person_obj.name.strip()
+            raw_tables = getattr(corpus, "tables", None)
+            if (not sid or tid is None) and pname and len(pname) >= 2 and raw_tables:
+                # Prefer a small individual card table (e.g. 姓名|职务 / 韩涛|技术员) over the summary roster table
+                tbl_pairs = (
+                    list(raw_tables.items())
+                    if isinstance(raw_tables, dict)
+                    else [(t.get("table_id") if isinstance(t, dict) else getattr(t, "index", None), t) for t in raw_tables]
+                )
+                best_tid: int | None = None
+                best_tbl: dict[str, Any] | None = None
+                for cand_tid, tbl in tbl_pairs:
+                    if not isinstance(tbl, dict):
+                        continue
+                    rows = tbl.get("rows") or []
+                    head_txt = " ".join(" ".join(str(c) for c in row) for row in rows[:4])
+                    if pname not in head_txt:
+                        continue
+                    if best_tbl is None or len(rows) < len(best_tbl.get("rows") or []):
+                        best_tbl = tbl
+                        best_tid = int(cand_tid) if isinstance(cand_tid, int) else (
+                            int(tbl["table_id"]) if isinstance(tbl.get("table_id"), int) else None
+                        )
+                if best_tbl is not None:
+                    if tid is None and best_tid is not None:
+                        tid = best_tid
+                    if not sid:
+                        tch = str(best_tbl.get("chapter") or "")
+                        if tch and tch in ch_to_sid:
+                            sid = ch_to_sid[tch]
+        refs: dict[str, Any] = {}
+        if sid:
+            refs["section_id"] = sid
+        if tid is not None:
+            refs["table_id"] = tid
+        return refs
+
     for person in parsed.personnel:
         issues_blocker: list[str] = []
         issues_warn: list[str] = []
@@ -2250,6 +2321,7 @@ def audit_personnel_llm(
                     "severity": "blocker",
                     "title": f"关键人员扫描证书已过期：{person.role} {person.name}（{cert.cert_name}）",
                     "location": cert.location or person.location or "人员证明章节",
+                    **_resolve_person_loc_refs(person, extra_loc=cert.location),
                     "detail": msg,
                     "snippet": _clean_line(cert.quote, 220),
                     "suggestion": "请更换有效期内的注册/执业/安全证书扫描件。",
@@ -2263,6 +2335,7 @@ def audit_personnel_llm(
                     "severity": "warning",
                     "title": f"关键人员证书临近到期：{person.role} {person.name}（{cert.cert_name}）",
                     "location": cert.location or person.location or "人员证明章节",
+                    **_resolve_person_loc_refs(person, extra_loc=cert.location),
                     "detail": msg,
                     "snippet": _clean_line(cert.quote, 220),
                     "suggestion": "请确认评标期证书有效或附续期证明。",
@@ -2277,6 +2350,7 @@ def audit_personnel_llm(
                 "severity": "warning",
                 "title": f"人员证书原件待核：{person.role} {person.name}",
                 "location": person.location or "人员配置表",
+                **_resolve_person_loc_refs(person),
                 "detail": msg,
                 "snippet": "",
                 "suggestion": "请对照表格和扫描件核对证书名称及证号。",
@@ -2294,6 +2368,7 @@ def audit_personnel_llm(
                     "severity": "blocker",
                     "title": f"关键人员身份证已过期：{person.role} {person.name}",
                     "location": person.id_card_location or person.location or "人员证明章节",
+                    **_resolve_person_loc_refs(person, extra_loc=person.id_card_location),
                     "detail": msg,
                     "snippet": "",
                     "suggestion": "请更新有效居民身份证扫描件。",
@@ -2320,6 +2395,7 @@ def audit_personnel_llm(
                         "severity": "warning",
                         "title": f"社保证明可能超出近 {req_ss_months} 个月窗口：{person.role} {person.name}",
                         "location": (person.social_security_locations[0] if person.social_security_locations else person.location) or "人员证明章节",
+                        **_resolve_person_loc_refs(person, extra_loc=(person.social_security_locations[0] if person.social_security_locations else "")),
                         "detail": msg,
                         "snippet": "",
                         "suggestion": "请核对是否已附上近期内最新月份的单位社保证明。",
@@ -2341,6 +2417,7 @@ def audit_personnel_llm(
                         "severity": "warning",
                         "title": f"社保证明月数可能不足：{person.role} {person.name}",
                         "location": (person.social_security_locations[0] if person.social_security_locations else person.location) or "人员证明章节",
+                        **_resolve_person_loc_refs(person, extra_loc=(person.social_security_locations[0] if person.social_security_locations else "")),
                         "detail": msg,
                         "snippet": "",
                         "suggestion": "请核对社保证明页是否完整，必要时补充最近连续参保明细。",
@@ -2354,6 +2431,7 @@ def audit_personnel_llm(
                     "severity": "warning",
                     "title": f"社保证明月数可能不足：{person.role} {person.name}",
                     "location": (person.social_security_locations[0] if person.social_security_locations else person.location) or "人员证明章节",
+                    **_resolve_person_loc_refs(person, extra_loc=(person.social_security_locations[0] if person.social_security_locations else "")),
                     "detail": msg,
                     "snippet": "",
                     "suggestion": "请核对社保证明页是否完整，必要时补充最新连续参保明细。",
@@ -2401,8 +2479,7 @@ def audit_personnel_llm(
                 "title": _person_anomaly_title(anom),
                 "basis": anom.basis,
                 "location": anom.location or person.location or "人员证明章节",
-                **({"section_id": anom.section_id.strip()} if anom.section_id.strip() else {}),
-                **({"table_id": anom.table_id} if isinstance(anom.table_id, int) else {}),
+                **_resolve_person_loc_refs(person, anom.section_id, anom.table_id, anom.location),
                 "detail": anom.detail,
                 "snippet": _clean_line(anom.snippet, 220),
                 "suggestion": anom.suggestion or "请核对原件扫描件与人员配置表是否一致。",
@@ -2436,6 +2513,7 @@ def audit_personnel_llm(
                 "severity": sev,
                 "title": title,
                 "location": person.labor_contract_location or person.location or "人员证明章节",
+                **_resolve_person_loc_refs(person, extra_loc=person.labor_contract_location),
                 "detail": msg,
                 "snippet": "",
                 "suggestion": sug,

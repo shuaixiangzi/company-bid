@@ -1137,8 +1137,9 @@ function findingLocationInfo(f: FinalBidAuditFinding): FindingLocationDisplay {
       pageBadge = pageEstimated ? `约第 ${f.page_no} 页` : `第 ${f.page_no} 页`;
     }
   } else if (rawLoc) {
+    const isPdfDoc = (activeAudit.value?.source_format || '').toLowerCase() === 'pdf';
     const m = rawLoc.match(/(PDF\s*|约)?第\s*(\d{1,5})(?:\s*[～~-]\s*(\d{1,5}))?\s*页/);
-    if (m) {
+    if (m && (isPdfDoc || Boolean(m[1]))) {
       pageEstimated = Boolean(m[1] && m[1].includes('约'));
       const p1 = m[2];
       const p2 = m[3];
@@ -2395,6 +2396,45 @@ async function openCase(caseId: string, auditId?: string) {
   }
 }
 
+const exportMenuOpen = ref(false);
+const exportMenuRef = ref<HTMLElement | null>(null);
+const exportingFormat = ref<'docx' | 'xlsx' | null>(null);
+
+function onExportMenuOutsideClick(e: MouseEvent) {
+  if (!exportMenuOpen.value) return;
+  const el = exportMenuRef.value;
+  if (el && e.target instanceof Node && !el.contains(e.target)) {
+    exportMenuOpen.value = false;
+  }
+}
+
+async function handleExportAuditReport(format: 'docx' | 'xlsx'): Promise<void> {
+  if (!activeCase.value || !activeAudit.value || exportingFormat.value) return;
+  exportMenuOpen.value = false;
+  exportingFormat.value = format;
+  const stem = (activeCase.value.case.title || activeAudit.value.original_filename || '成品标书')
+    .replace(/\.(docx|pdf|doc)$/i, '')
+    .trim();
+  const fallback =
+    format === 'xlsx'
+      ? `${stem}_v${activeAudit.value.version_no}_审标整改清单.xlsx`
+      : `${stem}_v${activeAudit.value.version_no}_审标报告.docx`;
+  try {
+    await downloadAuthenticatedFile(
+      api.standaloneAuditExportUrl(activeCase.value.case.case_id, activeAudit.value.audit_id, format),
+      fallback,
+    );
+    toast.success(
+      format === 'xlsx' ? 'Excel 整改清单已导出' : 'Word 审标报告已导出',
+      fallback,
+    );
+  } catch (err) {
+    toast.error('导出审标报告失败', err instanceof ApiError ? err.message : '请稍后重试');
+  } finally {
+    exportingFormat.value = null;
+  }
+}
+
 async function handleDownloadFile(url: string, fallbackName?: string): Promise<void> {
   try {
     await downloadAuthenticatedFile(url, fallbackName);
@@ -2716,6 +2756,7 @@ watch(lastCompletedEvent, async (ev) => {
 
 onMounted(async () => {
   window.addEventListener('keydown', onCreateModalKeydown);
+  document.addEventListener('click', onExportMenuOutsideClick);
   void syncActiveTasks();
   await Promise.all([loadCapabilities(), loadCases()]);
   const pid = route.params.progressId;
@@ -2740,6 +2781,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onCreateModalKeydown);
+  document.removeEventListener('click', onExportMenuOutsideClick);
 });
 
 // NOTE: Background polling and clock belong to the shared standaloneAuditTasks store
@@ -3440,6 +3482,47 @@ onBeforeUnmount(() => {
               <Icon name="download" :size="14" />
               <span>原上传稿</span>
             </a>
+            <div ref="exportMenuRef" class="audit-export-dropdown">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="Boolean(exportingFormat)"
+                :aria-expanded="exportMenuOpen"
+                title="导出当前版本的完整审标结果（支持 Word 审标报告与 Excel 整改清单）"
+                @click.stop="exportMenuOpen = !exportMenuOpen"
+              >
+                <span v-if="exportingFormat" class="spinner" style="width: 12px; height: 12px" />
+                <Icon v-else name="file" :size="14" />
+                <span>{{ exportingFormat ? '正在导出…' : '导出审标结果' }}</span>
+                <Icon :name="exportMenuOpen ? 'arrow-up' : 'arrow-down'" :size="11" />
+              </button>
+              <div v-if="exportMenuOpen" class="audit-export-menu" role="menu">
+                <button
+                  type="button"
+                  class="audit-export-item"
+                  role="menuitem"
+                  @click="handleExportAuditReport('docx')"
+                >
+                  <div class="audit-export-item-title">
+                    <span>Word 审标报告</span>
+                    <span class="audit-export-ext mono">.docx</span>
+                  </div>
+                  <div class="audit-export-item-sub">完整图文排版、分级卡片与核验依据，适合传阅汇报和归档</div>
+                </button>
+                <button
+                  type="button"
+                  class="audit-export-item"
+                  role="menuitem"
+                  @click="handleExportAuditReport('xlsx')"
+                >
+                  <div class="audit-export-item-title">
+                    <span>Excel 整改跟踪清单</span>
+                    <span class="audit-export-ext mono">.xlsx</span>
+                  </div>
+                  <div class="audit-export-item-sub">4 张分表、冻结表头与自动筛选，含定位词和整改列，适合多人分工打勾</div>
+                </button>
+              </div>
+            </div>
             <a
               v-if="activeAudit.has_refreshed_docx"
               class="btn btn-secondary btn-sm"
@@ -7253,5 +7336,68 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   font-size: 12.5px;
   color: var(--ink-secondary);
+}
+
+.audit-export-dropdown {
+  position: relative;
+  display: inline-flex;
+}
+
+.audit-export-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 288px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 12px 32px rgba(45, 29, 18, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.audit-export-item {
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.audit-export-item:hover {
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+}
+
+.audit-export-item-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.audit-export-ext {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(140, 70, 39, 0.1);
+  color: var(--brand-ink);
+}
+
+.audit-export-item-sub {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
 }
 </style>

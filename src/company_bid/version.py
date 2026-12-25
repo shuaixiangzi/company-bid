@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "2026.12.25"
+APP_VERSION = "2026.12.25.2"
 
 _BUILD_META_CANDIDATES = (
     Path("/app/build-meta.json"),

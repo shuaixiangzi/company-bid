@@ -88,6 +88,7 @@ AUDIT_ACTION_META: dict[str, tuple[str, str, str, str]] = {
     "standalone_audit.created": ("audit_check", "独立审标", "发起独立成品标书审核", "info"),
     "standalone_audit.version_added": ("audit_check", "独立审标", "上传修订版标书复审", "info"),
     "standalone_audit.ai_reviewed": ("audit_check", "独立审标", "执行独立审标 AI 深度复核", "info"),
+    "standalone_audit.exported": ("audit_check", "独立审标", "导出独立审标报告", "info"),
     "standalone_audit.archived": ("audit_check", "独立审标", "归档独立审标记录", "warning"),
     "company.profile_revised": ("library", "公司档案", "更新公司主体画像", "info"),
     "company.material_version_added": ("library", "公司档案", "上传/新增公司资料", "info"),

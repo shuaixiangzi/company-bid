@@ -1182,6 +1182,13 @@ export const api = {
     const base = `/standalone-audits/cases/${encodeURIComponent(caseId)}/versions/${encodeURIComponent(auditId)}/files/${kind}`;
     return fileId ? `${base}?file_id=${encodeURIComponent(fileId)}` : base;
   },
+  standaloneAuditExportUrl(
+    caseId: string,
+    auditId: string,
+    format: 'docx' | 'xlsx',
+  ): string {
+    return `/standalone-audits/cases/${encodeURIComponent(caseId)}/versions/${encodeURIComponent(auditId)}/export?format=${format}`;
+  },
   getAuditHarvestPreview(caseId: string, auditId: string): Promise<AuditHarvestPreviewResponse> {
     return request<AuditHarvestPreviewResponse>(
       `/standalone-audits/cases/${encodeURIComponent(caseId)}/versions/${encodeURIComponent(auditId)}/harvest-preview`,

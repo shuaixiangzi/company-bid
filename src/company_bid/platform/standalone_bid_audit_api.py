@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -38,6 +38,13 @@ from .module_handoff import (
     load_run_handoff_bid_file,
     load_run_handoff_tender_files,
 )
+from .standalone_audit_export import (
+    DOCX_MEDIA_TYPE,
+    XLSX_MEDIA_TYPE,
+    build_export_filename,
+    render_standalone_audit_docx,
+    render_standalone_audit_xlsx,
+)
 from .standalone_audit_progress import (
     dismiss_standalone_audit_progress,
     get_standalone_audit_progress,
@@ -50,6 +57,7 @@ from .standalone_bid_audit import (
     get_standalone_audit_case,
     list_standalone_audit_cases,
     load_standalone_audit_file,
+    resolve_standalone_audit_source_path,
     run_standalone_bid_ai_review,
     start_standalone_audit_case_async,
     start_standalone_audit_version_async,
@@ -1153,6 +1161,45 @@ def install_standalone_bid_audit_routes(app: FastAPI, db, library, current_user)
         headers = {
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=300",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        }
+        return Response(content=blob, media_type=media_type, headers=headers)
+
+    @router.get("/cases/{case_id}/versions/{audit_id}/export")
+    async def export_audit_report(
+        case_id: OpaqueId,
+        audit_id: OpaqueId,
+        format: Literal["docx", "xlsx"] = Query(default="docx"),
+        actor: dict = Depends(current_user),
+    ):
+        detail = await run_in_threadpool(
+            get_standalone_audit_case, db, actor["user_id"], case_id, audit_id=audit_id
+        )
+        if not detail.get("active_audit"):
+            raise NotFound("未找到指定的审核版本")
+        source_path = await run_in_threadpool(
+            resolve_standalone_audit_source_path, db, store, actor["user_id"], case_id, audit_id
+        )
+        if format == "xlsx":
+            blob = await run_in_threadpool(render_standalone_audit_xlsx, detail, source_path=source_path)
+            media_type = XLSX_MEDIA_TYPE
+        else:
+            blob = await run_in_threadpool(render_standalone_audit_docx, detail, source_path=source_path)
+            media_type = DOCX_MEDIA_TYPE
+        filename = build_export_filename(detail, format)
+        try:
+            with db._transaction() as conn:
+                db._audit(
+                    conn,
+                    "standalone_audit.exported",
+                    actor_id=actor["user_id"],
+                    provenance={"case_id": case_id, "audit_id": audit_id, "format": format},
+                )
+        except Exception:
+            pass
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
         }
         return Response(content=blob, media_type=media_type, headers=headers)

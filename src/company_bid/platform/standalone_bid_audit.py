@@ -3195,6 +3195,29 @@ def load_standalone_audit_file(
     return path.read_bytes(), media, fname
 
 
+def resolve_standalone_audit_source_path(
+    db: Database,
+    store: LocalStore,
+    actor_id: str,
+    case_id: str,
+    audit_id: str,
+) -> Path | None:
+    """Return local filesystem Path to the archived source bid file (zero-copy) for fast export locator indexing."""
+    try:
+        with db._transaction() as conn:
+            _require_case(conn, db, actor_id, case_id, write=False)
+            row = conn.execute(
+                "SELECT source_storage_key FROM standalone_bid_audits WHERE case_id = %s AND audit_id = %s",
+                (case_id, audit_id),
+            ).fetchone()
+        if not row or not row.get("source_storage_key"):
+            return None
+        path = store.resolve(str(row["source_storage_key"]))
+        return path if path.is_file() else None
+    except Exception:
+        return None
+
+
 _AI_REVIEW_LOCKS_GUARD = threading.Lock()
 _AI_REVIEW_LOCKS: dict[str, threading.Lock] = {}
 

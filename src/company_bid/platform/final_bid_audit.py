@@ -1638,6 +1638,7 @@ def _check_todo_and_highlight(ctx: AuditContext) -> tuple[list[dict], str]:
 
 
 _LOC_PAGE_RANGE_RE = re.compile(r"(?:PDF\s*|约)?第\s*(\d{1,5})\s*(?:[～~-]\s*(\d{1,5}))?\s*页")
+_BARE_LLM_PAGE_RE = re.compile(r"(?<!PDF)(?<!PDF )(?<!约)[\s·•，,]*第\s*\d{1,5}\s*(?:[～~-]\s*\d{1,5})?\s*页")
 _LOC_TABLE_NO_RE = re.compile(r"(?:^|[\s·（(,/、])表\s*(\d{1,4})(?!\d)")
 _LEGACY_PARA_NUM_RE = re.compile(r"\s*[·•]\s*段落\s*\d+(?:\s*[-~～]\s*\d+)?")
 
@@ -1787,6 +1788,8 @@ def enrich_findings_with_document_locators(
     has_exact_pdf_map = bool(isinstance(pdf_page_map, dict) and pdf_page_map.get("sections"))
     docx_est_only = bool(view is not None and getattr(view, "has_estimated_pages", False) and not has_exact_pdf_map)
     exact_pdf_view = bool(view is not None and not getattr(view, "has_estimated_pages", False) and bool(ch_first_page))
+    docx_no_pages = bool(view is not None and not getattr(view, "has_estimated_pages", False) and not ch_first_page and not has_exact_pdf_map)
+    ch_order_idx: dict[str, int] = {ch: idx for idx, ch in enumerate(ch_order)}
 
     for f in findings:
         if not isinstance(f, dict):
@@ -1796,10 +1799,22 @@ def enrich_findings_with_document_locators(
             loc = _LEGACY_PARA_NUM_RE.sub("", loc).strip(" ·•")
             f["location"] = loc
 
-        # 1. Extract explicit page from location if not already set
-        if f.get("page_no") is None and loc:
+        # 1. Extract explicit page from location if not already set.
+        # On WPS/unpaginated DOCX (no <w:lastRenderedPageBreak/> and no WPS pdf_page_map),
+        # never trust bare LLM-invented "第X页" strings as exact page numbers.
+        if docx_no_pages:
+            if loc and _BARE_LLM_PAGE_RE.search(loc):
+                cleaned_loc = _BARE_LLM_PAGE_RE.sub("", loc).strip(" ·•，,")
+                if cleaned_loc:
+                    loc = cleaned_loc
+                    f["location"] = loc
+            if f.get("page_no") is not None:
+                f.pop("page_no", None)
+                f.pop("page_end", None)
+                f.pop("page_estimated", None)
+        elif f.get("page_no") is None and loc:
             m_pg = _LOC_PAGE_RANGE_RE.search(loc)
-            if m_pg:
+            if m_pg and (exact_pdf_view or "PDF" in m_pg.group(0) or "约" in m_pg.group(0)):
                 f["page_no"] = int(m_pg.group(1))
                 if m_pg.group(2):
                     f["page_end"] = int(m_pg.group(2))
@@ -1830,17 +1845,21 @@ def enrich_findings_with_document_locators(
         if matched_ch is None and raw_sid and raw_sid in eff_sec_map:
             matched_ch = eff_sec_map[raw_sid]
 
-        # 2c. Fallback: table number mentioned in location (e.g. "表9")
-        if matched_ch is None and loc:
-            m_tbl = _LOC_TABLE_NO_RE.search(loc)
-            if m_tbl:
-                tid = int(m_tbl.group(1))
-                tbl_obj = table_by_idx.get(tid)
-                if tbl_obj is not None:
-                    matched_ch = tbl_obj.chapter
-                    matched_tbl_label = f"表 {tid}"
-                    if tbl_obj.page is not None:
-                        matched_page = (tbl_obj.page, bool(getattr(tbl_obj, "page_estimated", False)))
+        # 2c. Fallback: table number mentioned in location or snippet (e.g. "表9" / "表31")
+        if matched_ch is None:
+            for probe_txt in (loc, _norm(str(f.get("snippet") or ""))):
+                if not probe_txt:
+                    continue
+                m_tbl = _LOC_TABLE_NO_RE.search(probe_txt)
+                if m_tbl:
+                    tid = int(m_tbl.group(1))
+                    tbl_obj = table_by_idx.get(tid)
+                    if tbl_obj is not None:
+                        matched_ch = tbl_obj.chapter
+                        matched_tbl_label = f"表 {tid}"
+                        if tbl_obj.page is not None:
+                            matched_page = (tbl_obj.page, bool(getattr(tbl_obj, "page_estimated", False)))
+                        break
 
         # 3. Fallback: match explicit chapter name from `location` before snippet search
         if matched_ch is None and loc:
@@ -1848,7 +1867,7 @@ def enrich_findings_with_document_locators(
 
         # 4. Refine page via snippet inside matched chapter (or full body if chapter still unknown)
         if matched_ch is not None:
-            if f.get("page_no") is None and matched_page is None:
+            if not docx_no_pages and f.get("page_no") is None and matched_page is None:
                 sn_para = _match_snippet_in_paragraphs(str(f.get("snippet") or ""), restrict_chapter=matched_ch)
                 if sn_para is not None and sn_para.page is not None:
                     matched_page = (sn_para.page, bool(getattr(sn_para, "page_estimated", False)))
@@ -1856,10 +1875,10 @@ def enrich_findings_with_document_locators(
             sn_para = _match_snippet_in_paragraphs(str(f.get("snippet") or ""))
             if sn_para is not None:
                 matched_ch = sn_para.chapter
-                if matched_page is None and sn_para.page is not None:
+                if not docx_no_pages and matched_page is None and sn_para.page is not None:
                     matched_page = (sn_para.page, bool(getattr(sn_para, "page_estimated", False)))
 
-        # 5. Populate structured chapter_label, section_label, and page_no
+        # 5. Populate structured chapter_label, section_label, chapter_path, doc_order, and page_no
         if matched_ch:
             ch_lbl, sec_lbl = _resolve_chapter_info(matched_ch)
             if not f.get("chapter_label"):
@@ -1871,7 +1890,12 @@ def enrich_findings_with_document_locators(
                     f["section_label"] = sec_lbl
                 elif matched_tbl_label:
                     f["section_label"] = matched_tbl_label
-            if f.get("page_no") is None:
+            full_path = _chapter_display_path(matched_ch, cp_map)
+            if full_path and not f.get("chapter_path"):
+                f["chapter_path"] = full_path
+            if matched_ch in ch_order_idx and f.get("doc_order") is None:
+                f["doc_order"] = ch_order_idx[matched_ch]
+            if not docx_no_pages and f.get("page_no") is None:
                 if matched_page is not None:
                     f["page_no"], f["page_estimated"] = matched_page
                 elif matched_ch in ch_first_page:
